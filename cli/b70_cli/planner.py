@@ -49,7 +49,8 @@ VALID_PROFILES = ("single", "concurrent", "long-ctx")
 TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
                  "mistral_deepseek", "generic_json", "off")
 VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
-NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({"qwen35", "qwen35moe", "qwen4exp", "gemma4"})
+# Wave-16P: LFM2-VL (lfm2 text + clip.projector_type lfm2) attaches its mmproj to the native Lfm3Graph.
+NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({"qwen35", "qwen35moe", "qwen4exp", "gemma4", "lfm2", "lfm2moe", "lfm3"})
 
 
 def parse_ctx_size(raw: str | int | None) -> int | None:
@@ -1324,7 +1325,7 @@ class B70UniversalAdapter:
         if opts.use_vision:
             if arch_low not in NATIVE_VISION_UNIVERSAL_ARCHS:
                 raise ValueError(
-                    f"--vision requires a native multimodal model (Inkling-2, qwen35, qwen35moe, qwen4exp or gemma4); "
+                    f"--vision requires a native multimodal model (Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4 or LFM2-VL); "
                     f"got arch='{arch_low}' for '{entry.id}'. Use --vision-helper for text-only models."
                 )
             if not entry.vision_path or not Path(entry.vision_path).is_file():

@@ -13,10 +13,12 @@
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
 #endif
+#include "lfm3_vision.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -25,9 +27,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace b70 {
@@ -466,6 +470,8 @@ public:
             switch (ti.type) {
                 case GGML_Q8_0: case GGML_Q4_0: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
                 case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_F16: case GGML_BF16: case GGML_F32:
+                // Wave-16P: K-quant / IQ1_S low-bit releases (e.g. LiquidAI_LFM2-VL-1.6B-Q2_K.gguf).
+                case GGML_Q2_K: case GGML_Q3_K: case GGML_IQ1_S:
                     break;
                 case GGML_NVFP4: case GGML_Q5_0: case GGML_IQ1_M: case GGML_IQ2_XXS: case GGML_IQ2_XS:
                 case GGML_IQ2_S: case GGML_IQ3_XXS: case GGML_IQ3_S:
@@ -637,6 +643,7 @@ public:
 
     void reset() override {
         cur_pos = 0;
+        seq_had_picture_ = false;
         lookup_.clear();
         lookup_hist_.clear();
         hc.on_reset();
@@ -689,7 +696,7 @@ public:
     // through d_up), then every short-conv layer's (l_cache - 1) x n_embd conv_state window (it IS the recurrent state).
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("LFM3", 1); }
-    bool supports_host_prefill() const override { return hc.active(1); }
+    bool supports_host_prefill() const override { return hc.active(1) || vision_; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         const int start = cur_pos;
@@ -701,14 +708,123 @@ public:
             ~PrefillGuard() {
                 g.in_prefill_ = false;
                 const int committed = g.cur_pos - start;
-                if (committed > 0) g.lookup_hist_.insert(g.lookup_hist_.end(), tokens, tokens + committed);
+                if (committed > 0) g.append_lookup_history(tokens, committed);
             }
         } guard{*this, start, tokens};
         in_prefill_ = true;
+        if (vision_ && tokens && n && n <= size_t(max_ctx - start)) {
+            bool has_picture = false;
+            for (size_t i = 0; i < n && !has_picture; ++i) has_picture = tokens[i] >= cfg.vocab_size;
+            if (has_picture || seq_had_picture_) {
+                // Wave-16P: picture ids are per-process handles, not content. Any sequence that has seen a picture
+                // neither restores nor saves a host prefix snapshot; it runs plain chunks.
+                seq_had_picture_ = true;
+                hc.invalidate();
+                hc.last = {};
+                const size_t chunk_size = size_t(std::clamp(max_chunk, 1, MAX_PREFILL_CHUNK));
+                int32_t next_tok = -1;
+                for (size_t off = 0; off < n;) {
+                    const size_t chunk = std::min(chunk_size, n - off);
+                    next_tok = forward_chunk(tokens + off, static_cast<int>(chunk), off + chunk == n);
+                    off += chunk;
+                }
+                hc.last.evaluated = n;
+                return next_tok;
+            }
+        }
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
-        if (hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (!seq_had_picture_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+    }
+
+    // ---- Wave-16P: LFM2-VL pictures (--vision <mmproj.gguf>, clip.projector_type lfm2 / lfm2v) ----
+    // Rows are encoded straight into a rank-0 device slab (TP = 1: no host shadow, zero PCIe on lookup) and copied
+    // into d_x right after the token-embedding lookup. LFM2 keeps its 1D text RoPE over picture rows. Without an
+    // encoder nothing here allocates and the text path is unchanged.
+    void attach_vision(const std::string& mmproj) {
+        if (vision_) throw std::logic_error("Lfm3Graph: an image encoder is attached already");
+        const int slab_mb = env_int("B70_LFM_VISION_DEV_MB", 128);
+        if (slab_mb < 8 || slab_mb > 65536) throw std::invalid_argument("B70_LFM_VISION_DEV_MB must be 8..65536");
+        const size_t prev_allocs = dev->allocs.size(), prev_vram = dev->total_vram_bytes;
+        try {
+            vision_ = std::make_unique<lfm3_vision::Encoder>(mmproj, *dev, cfg.n_embd);
+            const size_t need = elems(vision_->max_picture_rows(), cfg.n_embd);
+            picture_slab_count_ = std::max(need, (size_t(slab_mb) << 20) / sizeof(float));
+            picture_slab_ = dev->alloc_dev<float>(picture_slab_count_);
+            dev->q.wait_and_throw();
+        } catch (...) {
+            vision_.reset();
+            picture_slab_ = nullptr;
+            picture_slab_count_ = 0;
+            try { dev->q.wait(); } catch (...) {}
+            while (dev->allocs.size() > prev_allocs) {
+                sycl::free(dev->allocs.back(), dev->ctx);
+                dev->allocs.pop_back();
+            }
+            dev->total_vram_bytes = prev_vram;
+            throw;
+        }
+        vision_path_ = mmproj;
+    }
+    bool has_vision() const { return bool(vision_); }
+    size_t vision_vram_bytes() const {
+        return vision_ ? vision_->device_bytes() + picture_slab_count_ * sizeof(float) : 0;
+    }
+    int max_picture_rows() const { return vision_ ? vision_->max_picture_rows() : 0; }
+    bool supports_vision() const override { return vision_ != nullptr; }
+    bool is_picture(int32_t id) const noexcept override { return find_picture(id) != nullptr; }
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
+        if (!vision_) throw NoVisionError();
+        if (key < 0 || int64_t(key) >= kPictureKeySpan)
+            throw std::invalid_argument("picture key must be 0.." + std::to_string(kPictureKeySpan - 1));
+        const auto geo = vision_->geometry(w, h);   // std::invalid_argument for a bad size
+        const auto rgb = lfm3_vision::read_rgb(path, geo.rgb_bytes);
+        lfm3_vision::Sha256 sha;
+        sha.update(vision_->projector_identity().data(), vision_->projector_identity().size());
+        const int32_t wh[2] = {w, h};
+        sha.update(wh, sizeof(wh));
+        sha.update(rgb.data(), rgb.size());
+        const auto digest = sha.digest();
+        auto format_reply = [&](const Pic& pic, bool cached) {
+            char b[160];
+            std::snprintf(b, sizeof(b), "@@IMG %d %d %d %.3f%s", key, pic.count, pic.first_id,
+                          cached ? 0.0 : vision_->last_seconds(), cached ? " cached" : "");
+            return std::string(b);
+        };
+        const uint32_t ukey = uint32_t(key);
+        if (const auto it = pics_.find(ukey); it != pics_.end()) {
+            if (it->second.digest != digest || it->second.w != w || it->second.h != h)
+                throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
+            it->second.used = ++picture_clock_;
+            reply = format_reply(it->second, true);
+            return;
+        }
+        const size_t count = elems(geo.rows, cfg.n_embd);
+        if (count > picture_slab_count_) throw std::invalid_argument("picture rows exceed B70_LFM_VISION_DEV_MB");
+        if (int64_t(next_picture_id_) + geo.rows > int64_t(std::numeric_limits<int32_t>::max()))
+            throw std::runtime_error("Lfm3Graph: picture ID space exhausted");
+        const size_t offset = place_picture(count);
+        if (vision_->encode(rgb.data(), rgb.size(), w, h, picture_slab_ + offset) != geo.rows)
+            throw std::logic_error("Lfm3Graph: encoder row count changed");
+        Pic pic;
+        pic.offset = offset;
+        pic.first_id = next_picture_id_;
+        pic.count = geo.rows;
+        pic.w = w;
+        pic.h = h;
+        pic.digest = digest;
+        pic.used = ++picture_clock_;
+        auto result = format_reply(pic, false);
+        pics_.emplace(ukey, pic);
+        try {
+            picture_index_.emplace(pic.first_id, ukey);
+        } catch (...) {
+            pics_.erase(ukey);
+            throw;
+        }
+        next_picture_id_ += geo.rows;
+        reply = std::move(result);
     }
     int hc_wide_slots() const noexcept { return 1; }
     int hc_max_ctx() const noexcept { return max_ctx; }
@@ -751,6 +867,7 @@ public:
     }
     void hc_before_restore(int pos) {
         cur_pos = 0;
+        seq_had_picture_ = false;
         ensure_vmm_kv(pos);
     }
     void hc_after_restore(int pos) { cur_pos = pos; }
@@ -816,16 +933,33 @@ private:
         return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
     }
 
+    // PromptLookup history never holds picture ids (>= vocab), so a draft can never propose one.
+    void append_lookup_history(const int32_t* tokens, int n) {
+        if (!vision_) {
+            lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
+            return;
+        }
+        for (int i = 0; i < n; ++i)
+            if (tokens[i] >= 0 && tokens[i] < cfg.vocab_size) lookup_hist_.push_back(tokens[i]);
+    }
+
     void commit_tokens(const int32_t* tokens, int n) {
-        if (!in_prefill_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
+        if (!in_prefill_) append_lookup_history(tokens, n);
         cur_pos += n;
-        hc.on_tokens(1, tokens, n);
+        if (!seq_had_picture_) hc.on_tokens(1, tokens, n);
     }
 
     void forward_rows(const int32_t* tokens, int M, int logits_rows, bool verifying) {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::invalid_argument("Invalid LFM3 chunk size");
         if (M > max_ctx - cur_pos) throw std::out_of_range("LFM3 context limit exceeded");
-        validate_token_ids(tokens, M, cfg.vocab_size);
+        if (vision_ && !picture_index_.empty()) {
+            if (!tokens) throw std::invalid_argument("LFM3 null token pointer");
+            for (int i = 0; i < M; ++i)
+                if ((tokens[i] < 0 || tokens[i] >= cfg.vocab_size) && !is_picture(tokens[i]))
+                    throw std::out_of_range("LFM3 invalid prompt token " + std::to_string(tokens[i]));
+        } else {
+            validate_token_ids(tokens, M, cfg.vocab_size);
+        }
         ensure_vmm_kv(cur_pos + M);
         // Ordinary multi-row prompt chunks retain their prefill GEMM dispatch.
         VerifyScope scope(verify_mode_on() || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1);
@@ -1078,6 +1212,37 @@ private:
     }
 
     void submit_embedding(const int32_t* tokens, int M, bool inline_tokens) {
+        bool has_picture = false;
+        if (vision_)
+            for (int i = 0; i < M && !has_picture; ++i) has_picture = tokens[i] >= cfg.vocab_size;
+        if (!has_picture) {
+            submit_token_embedding(tokens, M, inline_tokens);
+            return;
+        }
+        // Wave-16P: look picture positions up as token 0, then overwrite them device-to-device from the slab
+        // (in-order queue: after the lookup, before layer 0). One copy per contiguous run of one picture's rows.
+        std::vector<int32_t> ids(tokens, tokens + M);
+        for (int32_t& t : ids)
+            if (t >= cfg.vocab_size) t = 0;
+        submit_token_embedding(ids.data(), M, inline_tokens);
+        const size_t E = static_cast<size_t>(cfg.n_embd);
+        for (int i = 0; i < M;) {
+            const Pic* pic = tokens[i] >= cfg.vocab_size ? find_picture(tokens[i]) : nullptr;
+            if (!pic) {
+                if (tokens[i] >= cfg.vocab_size) throw std::out_of_range("LFM3 unknown picture id");
+                ++i;
+                continue;
+            }
+            const int row0 = tokens[i] - pic->first_id;
+            int run = 1;
+            while (i + run < M && tokens[i + run] == tokens[i] + run && row0 + run < pic->count) ++run;
+            dev->q.memcpy(d_x + size_t(i) * E, picture_slab_ + pic->offset + size_t(row0) * E,
+                          size_t(run) * E * sizeof(float));
+            i += run;
+        }
+    }
+
+    void submit_token_embedding(const int32_t* tokens, int M, bool inline_tokens) {
         if (inline_tokens) {
             InlineTokens8 captured{};
             std::copy_n(tokens, M, captured.ids);
@@ -1291,6 +1456,58 @@ private:
     float *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_logits = nullptr;
     float *d_router_logits = nullptr, *d_exp_wts = nullptr, *d_moe_act = nullptr;
     int32_t* d_exp_ids = nullptr;
+
+    // ---- Wave-16P picture state (empty and unallocated without --vision) ----
+    static constexpr int32_t kPictureId0 = int32_t(1) << 30;
+    static constexpr int64_t kPictureKeySpan = int64_t(1) << 29;
+    struct Pic {
+        size_t offset = 0;   // floats into picture_slab_
+        int32_t first_id = 0;
+        int count = 0, w = 0, h = 0;
+        std::array<uint8_t, 32> digest{};
+        uint64_t used = 0;
+    };
+    std::unique_ptr<lfm3_vision::Encoder> vision_;   // device buffers belong to dev
+    std::string vision_path_;
+    float* picture_slab_ = nullptr;
+    size_t picture_slab_count_ = 0;
+    std::unordered_map<uint32_t, Pic> pics_;
+    std::map<int32_t, uint32_t> picture_index_;   // first_id -> key
+    int32_t next_picture_id_ = kPictureId0;
+    uint64_t picture_clock_ = 0;
+    bool seq_had_picture_ = false;
+
+    const Pic* find_picture(int32_t id) const noexcept {
+        if (id < kPictureId0 || picture_index_.empty()) return nullptr;
+        auto it = picture_index_.upper_bound(id);
+        if (it == picture_index_.begin()) return nullptr;
+        --it;
+        const auto p = pics_.find(it->second);
+        if (p == pics_.end() || id - p->second.first_id >= p->second.count) return nullptr;
+        return &p->second;
+    }
+
+    // First fit in the slab; evict least-recently registered pictures (their ids become invalid) until it fits.
+    size_t place_picture(size_t count) {
+        for (;;) {
+            std::vector<std::pair<size_t, size_t>> spans;   // [offset, end)
+            spans.reserve(pics_.size());
+            for (const auto& [k, p] : pics_) spans.emplace_back(p.offset, p.offset + elems(p.count, cfg.n_embd));
+            std::sort(spans.begin(), spans.end());
+            size_t cursor = 0;
+            for (const auto& [b, e] : spans) {
+                if (b >= cursor && b - cursor >= count) return cursor;
+                cursor = std::max(cursor, e);
+            }
+            if (picture_slab_count_ >= cursor && picture_slab_count_ - cursor >= count) return cursor;
+            if (pics_.empty()) throw std::invalid_argument("picture rows exceed B70_LFM_VISION_DEV_MB");
+            auto victim = pics_.begin();
+            for (auto it = pics_.begin(); it != pics_.end(); ++it)
+                if (it->second.used < victim->second.used) victim = it;
+            picture_index_.erase(victim->second.first_id);
+            pics_.erase(victim);
+        }
+    }
 };
 
 } // namespace b70

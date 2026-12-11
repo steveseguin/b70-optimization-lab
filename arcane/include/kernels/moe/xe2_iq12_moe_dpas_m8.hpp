@@ -33,10 +33,11 @@ using kquant_moe_dpas::launch_moe_slot_reduce;
 
 inline constexpr bool is_iq12_dpas_type(uint32_t wtype) {
     return wtype == GGML_IQ2_S || wtype == GGML_IQ2_XS ||
-           wtype == GGML_IQ2_XXS || wtype == GGML_IQ1_M;
+           wtype == GGML_IQ2_XXS || wtype == GGML_IQ1_M || wtype == GGML_IQ1_S;
 }
 
 inline constexpr size_t block_bytes(uint32_t wtype) {
+    if (wtype == GGML_IQ1_S)   return 50u;
     if (wtype == GGML_IQ1_M)   return 56u;
     if (wtype == GGML_IQ2_XXS) return 66u;
     if (wtype == GGML_IQ2_XS)  return 74u;
@@ -72,6 +73,11 @@ inline constexpr size_t xmx_tile_bytes(uint32_t wtype) {
 //   [  0..127] dw (512 B): qs[8 dw] interleaved by (ib=0..7, row=0..15)
 //   [128..191] dw (256 B): qh[4 dw] interleaved by (q_half=0..3, row=0..15)
 //   [192..223] dw (128 B): scales[2 dw] interleaved by (sc_half=0..1, row=0..15)
+//
+// IQ1_S [16 rows x 256 K] tile = 800 B = 200 uint32_t = 400 uint16_t:
+//   [  0..127] dw (512 B): qs[8 dw] interleaved by (ib=0..7, row=0..15)
+//   [128..191] dw (256 B): qh[4 dw] interleaved by (ib_pair=0..3, row=0..15)
+//   [192..199] dw ( 32 B): d (uint16_t) for row=0..15
 // -----------------------------------------------------------------------------
 inline constexpr size_t kIq2sOffQsDw     = 0u;
 inline constexpr size_t kIq2sOffSignsDw  = 128u;
@@ -95,11 +101,17 @@ inline constexpr size_t kIq1mOffQhDw     = 128u;
 inline constexpr size_t kIq1mOffScalesDw = 192u;
 inline constexpr size_t kIq1mTileDw      = 224u;
 
+inline constexpr size_t kIq1sOffQsDw     = 0u;
+inline constexpr size_t kIq1sOffQhDw     = 128u;
+inline constexpr size_t kIq1sOffDHw      = 384u;
+inline constexpr size_t kIq1sTileDw      = 200u;
+
 template <uint32_t WType>
 inline constexpr size_t tile_dw() {
     if constexpr (WType == GGML_IQ2_S)        return kIq2sTileDw;
     else if constexpr (WType == GGML_IQ2_XS)  return kIq2xsTileDw;
     else if constexpr (WType == GGML_IQ2_XXS) return kIq2xxsTileDw;
+    else if constexpr (WType == GGML_IQ1_S)   return kIq1sTileDw;
     else {
         static_assert(WType == GGML_IQ1_M);
         return kIq1mTileDw;
@@ -161,6 +173,8 @@ constexpr size_t raw_halfword_for_xmx(size_t packed_hw, size_t nb) {
             row = t - 512u;
             field = 0u;
         }
+    } else if constexpr (WType == GGML_IQ1_S) {
+        return ::b70::raw_halfword_for_iq1s_xmx(packed_hw, nb);
     } else {
         static_assert(WType == GGML_IQ1_M);
         if (t < 256u) {
@@ -229,6 +243,7 @@ inline bool convert_iq12_gpu_inplace(sycl::queue& q, uint32_t type, uint8_t* wei
         if (type == GGML_IQ2_S)        run.template operator()<GGML_IQ2_S>();
         else if (type == GGML_IQ2_XS)  run.template operator()<GGML_IQ2_XS>();
         else if (type == GGML_IQ2_XXS) run.template operator()<GGML_IQ2_XXS>();
+        else if (type == GGML_IQ1_S)   run.template operator()<GGML_IQ1_S>();
         else                           run.template operator()<GGML_IQ1_M>();
     });
     ::b70::prof_emit(ev);
@@ -295,15 +310,15 @@ ESIMD_INLINE void unpack_iq2_vnni_16(
     emit8(1, ix1, sg1);
 }
 
-ESIMD_INLINE void unpack_iq1m_vnni_16(
+ESIMD_INLINE void unpack_iq1_vnni_16(
     es::simd<uint32_t, 16> ix0, es::simd<uint32_t, 16> ix1,
-    es::simd<uint32_t, 16> qh_step,
+    es::simd<uint32_t, 16> delta_signs,
     es::simd<hf, 256>& bw
 ) SYCL_ESIMD_FUNCTION {
     es::simd<uint32_t, 16> d0_u =
-        0x30003000u | ((qh_step & 0x08u) << 12u) | ((qh_step & 0x08u) << 28u);
+        0x30003000u | ((delta_signs & 0x08u) << 12u) | ((delta_signs & 0x08u) << 28u);
     es::simd<uint32_t, 16> d1_u =
-        0x30003000u | ((qh_step & 0x80u) <<  8u) | ((qh_step & 0x80u) << 24u);
+        0x30003000u | ((delta_signs & 0x80u) <<  8u) | ((delta_signs & 0x80u) << 24u);
     const es::simd<hf, 32> d0_h = d0_u.template bit_cast_view<hf>();
     const es::simd<hf, 32> d1_h = d1_u.template bit_cast_view<hf>();
 
@@ -325,7 +340,7 @@ inline constexpr int lut_dw_for() {
     else if constexpr (WType == GGML_IQ2_XS)  return 2048;
     else if constexpr (WType == GGML_IQ2_XXS) return 1024;
     else {
-        static_assert(WType == GGML_IQ1_M);
+        static_assert(WType == GGML_IQ1_M || WType == GGML_IQ1_S);
         return 8192;
     }
 }
@@ -447,6 +462,37 @@ ESIMD_INLINE void eval_iq12_tile(
                 scale_acc_8(acc, sub_acc, db);
             }
         }
+    } else if constexpr (WType == GGML_IQ1_S) {
+        es::simd<uint16_t, 16> dbits = load_stream_cached<uint16_t, 16>(
+            reinterpret_cast<const uint16_t*>(tile) + kIq1sOffDHw);
+        const es::simd<float, 16> d = es::simd<float, 16>(dbits.template bit_cast_view<hf>());
+        #pragma nounroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const es::simd<uint32_t, 16> qh_pair =
+                load_stream_cached<uint32_t, 16>(tile + kIq1sOffQhDw + pair * 16);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int ib = 2 * pair + j;
+                const es::simd<uint32_t, 16> qh = (qh_pair >> (16 * j)) & 0xffffu;
+                const es::simd<uint32_t, 16> qs =
+                    load_stream_cached<uint32_t, 16>(tile + kIq1sOffQsDw + ib * 16);
+                const es::simd<float, 16> db = d * es::simd<float, 16>(1u + 2u * ((qh >> 12u) & 7u));
+                // IQ1_S shares a single signed delta across all four grid entries.
+                const es::simd<uint32_t, 16> delta_signs = (qh >> 15u) * 0x88u;
+                es::simd<hf, 128> a0, a1;
+                load_a(b * 8 + ib, a0, a1);
+                es::simd<hf, 256> bw;
+                unpack_iq1_vnni_16(
+                    (qs & 0xffu)         | ((qh & 7u) << 8u),
+                    ((qs >> 8u) & 0xffu) | (((qh >> 3u) & 7u) << 8u), delta_signs, bw);
+                es::simd<float, 128> sub_acc = xmx::dpas<8, 8, float>(es::simd<float, 128>(0.0f), bw, a0);
+                unpack_iq1_vnni_16(
+                    ((qs >> 16u) & 0xffu) | (((qh >> 6u) & 7u) << 8u),
+                    (qs >> 24u)           | (((qh >> 9u) & 7u) << 8u), delta_signs, bw);
+                sub_acc = xmx::dpas<8, 8, float>(sub_acc, bw, a1);
+                scale_acc_8(acc, sub_acc, db);
+            }
+        }
     } else {
         static_assert(WType == GGML_IQ1_M);
         es::simd<uint32_t, 32> sc = load_stream_cached<uint32_t, 32>(tile + kIq1mOffScalesDw);
@@ -478,7 +524,7 @@ ESIMD_INLINE void eval_iq12_tile(
                 {
                     const es::simd<uint32_t, 16> qh0 = qh_ib & 0xFFu;
                     const es::simd<float, 16> db0 = dv * es::simd<float, 16>(1u + 2u * ((sc_h >> sc_sh) & 7u));
-                    unpack_iq1m_vnni_16(
+                    unpack_iq1_vnni_16(
                         (qs_ib & 0xFFu)         | ((qh0 & 0x07u) << 8u),
                         ((qs_ib >> 8u) & 0xFFu) | (((qh0 >> 4u) & 0x07u) << 8u),
                         qh0, bw);
@@ -488,7 +534,7 @@ ESIMD_INLINE void eval_iq12_tile(
                 {
                     const es::simd<uint32_t, 16> qh1 = (qh_ib >> 8u) & 0xFFu;
                     const es::simd<float, 16> db1 = dv * es::simd<float, 16>(1u + 2u * ((sc_h >> (sc_sh + 3u)) & 7u));
-                    unpack_iq1m_vnni_16(
+                    unpack_iq1_vnni_16(
                         ((qs_ib >> 16u) & 0xFFu) | ((qh1 & 0x07u) << 8u),
                         (qs_ib >> 24u)           | (((qh1 >> 4u) & 0x07u) << 8u),
                         qh1, bw);
@@ -501,7 +547,7 @@ ESIMD_INLINE void eval_iq12_tile(
 }
 
 // -----------------------------------------------------------------------------
-// Unified U-first Gate + Up + SwiGLU Kernel for IQ2_S / IQ2_XS / IQ2_XXS / IQ1_M
+// Unified U-first Gate + Up + SwiGLU Kernel for IQ2_S / IQ2_XS / IQ2_XXS / IQ1_M / IQ1_S
 // -----------------------------------------------------------------------------
 template <uint32_t WType>
 struct EsimdMoeGateUpIq12DpasKernel {
@@ -580,7 +626,7 @@ struct EsimdMoeGateUpIq12DpasKernel {
 };
 
 // -----------------------------------------------------------------------------
-// Unified Down Projection Kernel for IQ2_S / IQ2_XS / IQ2_XXS / IQ1_M
+// Unified Down Projection Kernel for IQ2_S / IQ2_XS / IQ2_XXS / IQ1_M / IQ1_S
 // -----------------------------------------------------------------------------
 template <uint32_t WType, bool ACT_IS_FP32 = false>
 struct EsimdMoeDownIq12DpasKernel {
@@ -723,6 +769,7 @@ inline sycl::event launch_iq12_gate_up_dpas_m8(
     if (gu_wtype == GGML_IQ2_S)        return launch.template operator()<GGML_IQ2_S>();
     if (gu_wtype == GGML_IQ2_XS)       return launch.template operator()<GGML_IQ2_XS>();
     if (gu_wtype == GGML_IQ2_XXS)      return launch.template operator()<GGML_IQ2_XXS>();
+    if (gu_wtype == GGML_IQ1_S)        return launch.template operator()<GGML_IQ1_S>();
     return launch.template operator()<GGML_IQ1_M>();
 }
 
@@ -746,6 +793,7 @@ inline sycl::event launch_iq12_down_dpas_m8(
     if (dn_wtype == GGML_IQ2_S)        return launch.template operator()<GGML_IQ2_S>();
     if (dn_wtype == GGML_IQ2_XS)       return launch.template operator()<GGML_IQ2_XS>();
     if (dn_wtype == GGML_IQ2_XXS)      return launch.template operator()<GGML_IQ2_XXS>();
+    if (dn_wtype == GGML_IQ1_S)        return launch.template operator()<GGML_IQ1_S>();
     return launch.template operator()<GGML_IQ1_M>();
 }
 

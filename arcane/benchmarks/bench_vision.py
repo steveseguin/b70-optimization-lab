@@ -235,6 +235,24 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "ctx": 8192,
         "env": {"B70_QWEN35_VISION_MAX_TOKENS": "2048"},
     },
+    "lfm2-vl-1.6b-q8": {
+        "label": "LFM2-VL-1.6B (Q8_0)",
+        "arch": "lfm2",
+        "model": "/media/steve/extended-ssd/llm-models/canary-bench/LFM2-VL-1.6B-GGUF/LFM2-VL-1.6B-Q8_0.gguf",
+        "vision": "/media/steve/extended-ssd/llm-models/canary-bench/LFM2-VL-1.6B-GGUF/mmproj-LFM2-VL-1.6B-F16.gguf",
+        "cards": "4",
+        "ctx": 8192,
+        "env": {"B70_LFM2_VISION_MAX_TOKENS": "1024"},
+    },
+    "lfm2-vl-1.6b-q2k": {
+        "label": "LFM2-VL-1.6B (Q2_K)",
+        "arch": "lfm2",
+        "model": "/media/steve/extended-ssd/llm-models/canary-bench/LFM2-VL-1.6B-GGUF/LiquidAI_LFM2-VL-1.6B-Q2_K.gguf",
+        "vision": "/media/steve/extended-ssd/llm-models/canary-bench/LFM2-VL-1.6B-GGUF/mmproj-LFM2-VL-1.6B-F16.gguf",
+        "cards": "4",
+        "ctx": 8192,
+        "env": {"B70_LFM2_VISION_MAX_TOKENS": "1024"},
+    },
     "qwen4-35b-a3b-helper": {
         "label": "Qwen4-35B-A3B + Qwen3.5-4B Vision Helper",
         "arch": "qwen4exp",
@@ -1223,6 +1241,12 @@ class EnginePipeClient:
             end = self.encode_text("<image|>", parse_special=True)
             if len(start) == 1 and len(end) == 1:
                 return start + pic_ids + end
+        elif self.arch in ("lfm2", "lfm2moe", "lfm3"):
+            # Wave-16P: LFM2-VL single tile (llama.cpp mtmd PROJECTOR_TYPE_LFM2).
+            start = self.encode_text("<|image_start|>", parse_special=True)
+            end = self.encode_text("<|image_end|>", parse_special=True)
+            if len(start) == 1 and len(end) == 1:
+                return start + pic_ids + end
         return list(pic_ids)
 
     def build_chat_prompt_ids(self, pic_ids: list[int], user_prompt: str) -> list[int]:
@@ -1236,6 +1260,11 @@ class EnginePipeClient:
             pre = self.encode_text("<|startoftext|><|role_user|><|content_text|>", parse_special=True)
             body = self.encode_text("\n" + user_prompt, parse_special=False)
             post = self.encode_text("<|endofblock|><|role_assistant|><|content_thinking|><|endofblock|><|content_text|>", parse_special=True)
+            return pre + vis + body + post
+        if self.arch in ("lfm2", "lfm2moe"):
+            pre = self.encode_text("<|startoftext|><|im_start|>user\n", parse_special=True)
+            body = self.encode_text(user_prompt, parse_special=False)
+            post = self.encode_text("<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
             return pre + vis + body + post
         return vis + self.encode_text("\n" + user_prompt, parse_special=False)
 

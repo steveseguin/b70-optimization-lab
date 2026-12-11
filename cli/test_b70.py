@@ -2981,5 +2981,25 @@ class TestPromptLookupRouting(unittest.TestCase):
             daemon._configure_dashboard_launch(plan, {"dflash_spec": 2}, "qwen4exp")
 
 
+class TestLfm2VlVision(unittest.TestCase):
+    """Wave-16P Track B: LFM2-VL native --vision (Lfm3Graph + clip.projector_type lfm2)."""
+
+    def test_lfm_archs_are_native_vision(self):
+        from b70_cli import planner as _planner
+        for arch in ("lfm2", "lfm2moe", "lfm3"):
+            self.assertIn(arch, _planner.NATIVE_VISION_UNIVERSAL_ARCHS)
+
+    def test_catalog_entry(self):
+        from b70_cli import catalog as _catalog
+        by_id = {e.id: e for e in _catalog.built_in_catalog()}
+        entry = by_id["lfm2-vl-1.6b"]
+        self.assertEqual(entry.engine, "b70-universal")
+        self.assertEqual(entry.architecture, "lfm2")
+        self.assertEqual(entry.min_b70_cards, 1)
+        files = {f.role: f.filename for f in entry.files}
+        self.assertEqual(files["main"], "LFM2-VL-1.6B-Q8_0.gguf")
+        self.assertEqual(files["vision"], "mmproj-LFM2-VL-1.6B-F16.gguf")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

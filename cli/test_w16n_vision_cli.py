@@ -109,14 +109,34 @@ class Wave16NVisionCliTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--slots 1"):
             planner.build_launch_plan(q4_entry, planner.LaunchOptions(use_vision=True, slots=4), free_cards=[0])
 
+        # Wave-16P Track B: LFM2-VL (lfm2 / lfm2moe / lfm3) forwards --vision to the native Lfm3Graph.
+        for arch in ("lfm2", "lfm2moe", "lfm3"):
+            self.assertIn(arch, planner.NATIVE_VISION_UNIVERSAL_ARCHS)
+            lfm = _write_gguf(self.models / f"{arch}.gguf", arch)
+            lfm_entry = catalog.ModelEntry(
+                id=f"test-{arch}", name=arch, tier=1, engine="b70-universal",
+                architecture=arch, local_path=str(lfm), vision_path=str(mmproj),
+            )
+            plan = planner.build_launch_plan(lfm_entry, planner.LaunchOptions(use_vision=True, use_drafter=False),
+                                             free_cards=[0])
+            self.assertEqual(plan.command[plan.command.index("--vision") + 1], str(mmproj.resolve()))
+
         # A text-only architecture still points at --vision-helper.
-        lfm = _write_gguf(self.models / "lfm3.gguf", "lfm3")
-        lfm_entry = catalog.ModelEntry(
-            id="test-lfm3", name="lfm3", tier=1, engine="b70-universal",
-            architecture="lfm3", local_path=str(lfm), vision_path=str(mmproj),
+        llama = _write_gguf(self.models / "llama.gguf", "llama")
+        llama_entry = catalog.ModelEntry(
+            id="test-llama", name="llama", tier=1, engine="b70-universal",
+            architecture="llama", local_path=str(llama), vision_path=str(mmproj),
         )
         with self.assertRaisesRegex(ValueError, "--vision-helper"):
-            planner.build_launch_plan(lfm_entry, planner.LaunchOptions(use_vision=True), free_cards=[0])
+            planner.build_launch_plan(llama_entry, planner.LaunchOptions(use_vision=True), free_cards=[0])
+
+    def test_catalog_includes_lfm2_vl_with_mmproj(self) -> None:
+        by_id = {e.id: e for e in catalog.built_in_catalog()}
+        entry = by_id["lfm2-vl-1.6b"]
+        self.assertEqual(entry.architecture, "lfm2")
+        self.assertEqual(entry.hf_repo, "LiquidAI/LFM2-VL-1.6B-GGUF")
+        self.assertEqual({f.role for f in entry.files}, {"main", "vision"})
+        self.assertIn("mmproj-LFM2-VL-1.6B-F16.gguf", {f.filename for f in entry.files})
 
     def test_vision_and_audio_helper_flags_forwarded_and_validated(self) -> None:
         qwen4 = _write_gguf(self.models / "qwen4.gguf", "qwen4exp")

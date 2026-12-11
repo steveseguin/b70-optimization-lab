@@ -226,7 +226,7 @@ static void test_q20_iq1s_dequant() {
             assert(std::bit_cast<uint32_t>(got[i]) == std::bit_cast<uint32_t>(expected[i]));
     }
     bool rejected = false;
-    try { b70::dequant_row(b70::GGML_IQ1_S, q20.data(), got.data(), 256); }
+    try { b70::dequant_row(b70::GGML_IQ1_S, q20.data(), got.data(), 256, nullptr); }
     catch (const std::invalid_argument&) { rejected = true; }
     assert(rejected);
     for (const auto type : {b70::GGML_Q2_0, b70::GGML_IQ1_S}) {
@@ -236,6 +236,86 @@ static void test_q20_iq1s_dequant() {
         assert(rejected);
     }
     std::printf("[PASS] Q2_0 + IQ1_S CPU dequant (finite/subnormal/zero scales, grid high bits, both deltas)\n");
+}
+
+static void test_q2k_q3k_dequant() {
+    static_assert(b70::GGML_Q2_K == 10 && b70::GGML_Q3_K == 11);
+    constexpr uint8_t packed_scales[12] = {
+        0xf1, 0xa7, 0x30, 0x4d, 0x8b, 0x09, 0xce, 0x52, 0xb4, 0xc9, 0x6e, 0x13
+    };
+    constexpr int signed_scales[16] = {
+        -31, -9, 0, 29, -5, 9, 30, -30, 31, -22, 3, -12, 8, 16, -4, -27
+    };
+    for (auto type : {b70::GGML_Q2_K, b70::GGML_Q3_K}) {
+        const bool q2 = type == b70::GGML_Q2_K;
+        const size_t bytes = q2 ? 84u : 110u;
+        assert(b70::ggml_block_bytes(type) == bytes && b70::ggml_block_elems(type) == 256);
+        assert(b70::ggml_row_bytes(type, 512) == 2 * bytes);
+        assert(std::string(b70::ggml_type_name(type)) == (q2 ? "Q2_K" : "Q3_K"));
+        std::vector<uint8_t> raw(2 * bytes, 0);
+        std::array<float, 512> expected{}, got{};
+        for (int block = 0; block < 2; ++block) {
+            uint8_t* p = raw.data() + block * bytes;
+            const float scale = block ? -0.5f : 1.0f;
+            p[q2 ? 81 : 109] = block ? 0xb8 : 0x3c;
+            if (q2) p[83] = 0x34; // dmin = 0.25
+            else std::copy_n(packed_scales, 12, p + 96);
+            for (int s = 0; s < 16; ++s) {
+                const int sc = (5 * s + block) % 16;
+                const int min = (11 * s + 1 + block) % 16;
+                if (q2) p[s] = static_cast<uint8_t>(sc | (min << 4));
+                for (int j = 0; j < 16; ++j) {
+                    const int i = 16 * s + j;
+                    const int q = (3 * j + s + 2 * block) % 4;
+                    const bool positive = ((j / 2 + s + block) % 3) == 0;
+                    const int column = 16 * (s % 2) + j;
+                    p[(q2 ? 16 : 32) + (s / 8) * 32 + column] |= q << (2 * ((s / 2) % 4));
+                    if (!q2 && positive) p[column] |= 1u << (s / 2);
+                    expected[block * 256 + i] = q2 ? scale * sc * q - 0.25f * min
+                        : scale * signed_scales[s] * (positive ? q : q - 4);
+                }
+            }
+        }
+        b70::dequant_row(type, raw.data(), got.data(), 512);
+        assert(std::memcmp(expected.data(), got.data(), sizeof(got)) == 0);
+    }
+    std::printf("[PASS] Q2_K and Q3_K exact 16 sub-blocks, both halves and consecutive blocks\n");
+}
+
+static void test_iq1s_tile() {
+    static_assert(b70::GGML_IQ1_S == 19);
+    assert(b70::ggml_block_bytes(b70::GGML_IQ1_S) == 50);
+    // Every raw halfword gets a distinct address. Walk the packed streams in the
+    // DPAS consumer's order, across both row and block strides.
+    constexpr size_t nb = 3;
+    for (size_t b = 0; b < nb; ++b) {
+        size_t packed = b * 400;
+        for (size_t dw = 0; dw < 12; ++dw) { // 8 qs dwords, then 4 qh dwords
+            for (size_t row = 0; row < 16; ++row) {
+                const size_t pos = (row * nb + b) * 25 + 1 + 2 * dw;
+                assert(b70::raw_halfword_for_iq1s_xmx(packed++, nb) == pos);
+                assert(b70::raw_halfword_for_iq1s_xmx(packed++, nb) == pos + 1);
+            }
+        }
+        for (size_t row = 0; row < 16; ++row)
+            assert(b70::raw_halfword_for_iq1s_xmx(packed++, nb) == (row * nb + b) * 25);
+        assert(packed == (b + 1) * 200 * 2);
+    }
+
+    // Grid entry 1 is [+1,-1,-1,-1,-1,-1,-1,-1]. Exercise the default GGUF
+    // table with each IQ1_S scale and alternating delta signs.
+    std::array<uint8_t, 50> block{};
+    block[1] = 0x3c;
+    std::fill_n(block.data() + 2, 32, uint8_t(1));
+    std::array<float, 256> got{};
+    for (int ib = 0; ib < 8; ++ib) block[35 + 2 * ib] = (ib << 4) | ((ib % 2) << 7);
+    b70::dequant_row(b70::GGML_IQ1_S, block.data(), got.data(), 256);
+    for (int i = 0; i < 256; ++i) {
+        const int ib = i / 32;
+        const float expected = (2 * ib + 1) * ((i % 8 == 0 ? 1.f : -1.f) + (ib % 2 ? -0.125f : 0.125f));
+        assert(std::bit_cast<uint32_t>(got[i]) == std::bit_cast<uint32_t>(expected));
+    }
+    std::printf("[PASS] IQ1_S 200-dword DPAS repack map and canonical grid dequantization\n");
 }
 
 static void test_tp_reduction_and_alignment() {
@@ -6245,6 +6325,8 @@ int main() {
     test_ggml_geometry_and_helpers();
     test_prism_ternary_dequant();
     test_q20_iq1s_dequant();
+    test_q2k_q3k_dequant();
+    test_iq1s_tile();
     test_planar_kquant_repack_and_dequant();
     test_tp_reduction_and_alignment();
     test_tp_q12_64_pack_and_reduce();

@@ -3013,11 +3013,19 @@ def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int]) -> list[int]:
         begin, finish = "<|image>", "<image|>"
     elif arch in ("qwen35", "qwen35moe", "qwen4exp"):
         begin, finish = "<|vision_start|>", "<|vision_end|>"
+    elif arch in ("lfm2", "lfm2moe", "lfm3"):
+        # Wave-16P: LFM2-VL single tile (llama.cpp mtmd PROJECTOR_TYPE_LFM2): <|image_start|> rows <|image_end|>.
+        begin, finish = "<|image_start|>", "<|image_end|>"
     else:
         return pic_ids
     start = encode_chat_segments(tok, [(begin, True)], worker=engine)
     end = encode_chat_segments(tok, [(finish, True)], worker=engine)
     if len(start) != 1 or len(end) != 1:
+        if arch in ("lfm2", "lfm2moe", "lfm3"):
+            # A future LFM3 vocab without single-ID image delimiters takes the bare picture rows.
+            if len(pic_ids) > engine.ctx:
+                raise ChatRequestError("Encoded picture exceeds the worker context")
+            return pic_ids
         raise ChatRequestError(f"{arch} vision requires single-token {begin} and {finish} delimiters")
     if len(pic_ids) + 2 > engine.ctx:
         raise ChatRequestError("Encoded picture with vision delimiters exceeds the worker context")

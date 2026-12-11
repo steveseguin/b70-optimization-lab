@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -628,6 +629,20 @@ inline void dot_k45p_row_multi(
     }
 }
 
+// One subgroup covers a 16-element sub-block. Dense and expert dots visit
+// weights in the same order, including across consecutive 110-byte Q3_K blocks.
+template <uint32_t WType, typename F>
+inline void visit_k23_lane(const uint8_t* row, int n_blocks, int lane, F&& visit) {
+    static_assert(WType == GGML_Q2_K || WType == GGML_Q3_K);
+    constexpr int bytes = WType == GGML_Q2_K ? 84 : 110;
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row + static_cast<size_t>(b) * bytes;
+        for (int i = lane; i < 256; i += B70_SG) {
+            visit(b * 256 + i, dequant_k23_value<WType>(blk, i));
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 1. Unified Barrier-Free Weight-Once GemvMR<WType, M_BATCH, R> (grf_size<128>, 0 B spill!)
 //    Covers M=1 AND M=2..4 for Q8_0, Q4_K, Q5_K, Q6_K, BF16, F16, F32.
@@ -680,7 +695,17 @@ struct GemvMRKernel {
             for (int m = 0; m < M_BATCH; ++m) acc[r][m] = 0.0f;
         }
 
-        if constexpr (WType == GGML_Q8_0_P) {
+        if constexpr (WType == GGML_Q2_K || WType == GGML_Q3_K) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                visit_k23_lane<WType>(wr[r], n_blocks, lane, [&](int k, float weight) {
+                    #pragma unroll
+                    for (int m = 0; m < M_BATCH; ++m) {
+                        acc[r][m] = mac(acc[r][m], weight, X[static_cast<size_t>(m) * K + k]);
+                    }
+                });
+            }
+        } else if constexpr (WType == GGML_Q8_0_P) {
             // 64B coalesced uint32_t loads of planar qs (2 blocks/iter) + 16-block scale broadcast + float4 X loads!
             const uint8_t* qs_base = W;
             const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(W + static_cast<size_t>(N) * static_cast<size_t>(K));
@@ -2720,7 +2745,7 @@ inline XmxScratchPool& xmx_scratch_pool() {
 constexpr bool xmx_wtype_uses_fp16(uint32_t wt) {
     return wt == GGML_Q8_0_P || wt == GGML_Q8_0 || wt == GGML_Q4_K || wt == GGML_Q5_K || wt == GGML_Q6_K ||
            wt == GGML_Q4_K_P || wt == GGML_Q5_K_P || wt == GGML_Q6_K_P ||
-           wt == GGML_IQ1_M || wt == GGML_IQ2_XXS || wt == GGML_IQ2_XS ||
+           wt == GGML_IQ1_S || wt == GGML_IQ1_M || wt == GGML_IQ2_XXS || wt == GGML_IQ2_XS ||
            wt == GGML_IQ2_S || wt == GGML_IQ3_XXS || wt == GGML_IQ3_S;
 }
 
@@ -3551,7 +3576,7 @@ struct XmxExactGemmKernel {
 // so existing quant/BF16/F16 kernel identities and codegen remain unchanged.
 template <uint32_t WType, int MT, int NSG = 8>
 struct IQuantXmxGemmKernel {
-    static_assert(WType == GGML_IQ3_S || WType == GGML_IQ4_XS);
+    static_assert(WType == GGML_IQ1_S || WType == GGML_IQ3_S || WType == GGML_IQ4_XS);
     static_assert(MT == 1 || MT == 2);
     static_assert(NSG > 0);
     static constexpr int SG = 16;
@@ -3644,14 +3669,14 @@ struct IQuantXmxGemmKernel {
         const int n_blocks = K / 256;
         for (int b = 0; b < n_blocks; ++b) {
             const uint8_t* blk = wrow + static_cast<size_t>(b) * iquant_detail::block_bytes(WType);
-            const float d = f16_bits_to_f32(iquant_detail::load_u16(blk));
+            const float d = (WType == GGML_IQ1_S) ? 0.0f : f16_bits_to_f32(iquant_detail::load_u16(blk));
             for (int ib = 0; ib < 8; ++ib) {
                 float db;
                 if constexpr (WType == GGML_IQ3_S) {
                     const uint8_t sc = blk[106 + ib / 2];
                     const int sn = (ib & 1) ? (sc >> 4) : (sc & 15);
                     db = d * static_cast<float>(1 + 2 * sn);
-                } else {
+                } else if constexpr (WType == GGML_IQ4_XS) {
                     const uint16_t sh = iquant_detail::load_u16(blk + 2);
                     const uint8_t sl = blk[4 + ib / 2];
                     const int ls = ((sl >> (4 * (ib & 1))) & 15) |
@@ -3661,7 +3686,9 @@ struct IQuantXmxGemmKernel {
                 #pragma unroll
                 for (int step = 0; step < 2; ++step) {
                     ElemT bv[16];
-                    if constexpr (WType == GGML_IQ3_S) {
+                    if constexpr (WType == GGML_IQ1_S) {
+                        db = iquant_detail::load_iquant_xmx_tile<WType>(blk, lut, ib, step, bv);
+                    } else if constexpr (WType == GGML_IQ3_S) {
                         const uint32_t qh = blk[66 + ib];
                         #pragma unroll
                         for (int q = 0; q < 4; ++q) {
@@ -3872,7 +3899,7 @@ struct IQuantXmxGemmFastKernel {
         const int n_blocks = K / 256;
         for (int b = 0; b < n_blocks; ++b) {
             const uint8_t* blk = wrow + static_cast<size_t>(b) * iquant_detail::block_bytes(WType);
-            const float d = f16_bits_to_f32(iquant_detail::load_u16(blk));
+            const float d = (WType == GGML_IQ1_S) ? 0.0f : f16_bits_to_f32(iquant_detail::load_u16(blk));
             for (int ib = 0; ib < 8; ++ib) {
                 float db;
                 if constexpr (WType == GGML_IQ3_S) {
@@ -4036,8 +4063,10 @@ inline bool launch_iquant_xmx_dpas(
     constexpr int IMAX = std::numeric_limits<int>::max();
     // B70_IQ_DENSE_FAST: same output bits, 48-row tiles (the scratch pads M to a multiple of 48 instead of 16).
     // Falls through to the kernel above when the fast launcher declines (alignment / size checks).
-    if (iquant_dense_fast() &&
-        launch_iquant_xmx_dense_fast<WType, NSG>(q, W, X, Y, N, K, M, bias, add_to_y)) return true;
+    if constexpr (WType != GGML_IQ1_S) {
+        if (iquant_dense_fast() &&
+            launch_iquant_xmx_dense_fast<WType, NSG>(q, W, X, Y, N, K, M, bias, add_to_y)) return true;
+    }
     if (!W || !X || !Y || M <= 0 || N < 16 || K <= 0 || (K % 256) != 0 ||
         !iquant_detail::aligned4(X) || !iquant_detail::aligned4(Y) ||
         (bias && !iquant_detail::aligned4(bias)) ||
@@ -4078,9 +4107,11 @@ inline bool try_launch_iquant_xmx_gemm(
     sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
     int N, int K, int M, const float* bias, bool add_to_y
 ) {
-    if (wtype != GGML_IQ3_S && wtype != GGML_IQ4_XS) return false;
+    if (wtype != GGML_IQ1_S && wtype != GGML_IQ3_S && wtype != GGML_IQ4_XS) return false;
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
     if (!use_xmx || ::b70::dispatch_m(M) < 64) return false;
+    if (wtype == GGML_IQ1_S)
+        return launch_iquant_xmx_dpas<GGML_IQ1_S, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
     if (wtype == GGML_IQ3_S)
         return launch_iquant_xmx_dpas<GGML_IQ3_S, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
     return launch_iquant_xmx_dpas<GGML_IQ4_XS, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
@@ -5791,6 +5822,24 @@ inline void launch_gdn_beta_alpha_xmx(
 // -----------------------------------------------------------------------------
 // 4. Batched SIMD16 Weight-Reusing GEMM (M > 1 fallback & K-quants)
 // -----------------------------------------------------------------------------
+// Keep the FP32 reduction order identical for decode and prefill. In particular
+// Q2_K applies its own minimum to each 16 weights before the dot product.
+template <uint32_t WType, int MAX_M>
+    requires (WType == GGML_Q2_K || WType == GGML_Q3_K)
+inline void launch_gemm_typed(
+    sycl::queue& q, const uint8_t* W, const float* X, float* Y,
+    int N, int K, int M, const float* bias = nullptr, bool add_to_y = false
+) {
+    static_assert(MAX_M >= 1 && MAX_M <= 8);
+    if constexpr (MAX_M == 1) {
+        launch_gemv_mr<WType, 1, 1>(q, W, X, Y, N, K, bias, add_to_y);
+    } else {
+        with_rows_1to8(M, [&](auto rows) {
+            launch_gemv_mr<WType, decltype(rows)::value, 1>(q, W, X, Y, N, K, bias, add_to_y);
+        });
+    }
+}
+
 template <uint32_t WType, int MAX_M>
 inline void launch_gemm_typed(
     sycl::queue& q,
@@ -9565,8 +9614,9 @@ inline void launch_gemm(
     bool add_to_y = false,
     bool reuse_p = false,
     bool wide_fp32 = false,
-    bool allow_fp16 = true
+    std::optional<bool> fp16_policy = std::nullopt
 ) {
+    const bool allow_fp16 = fp16_policy.value_or(wtype != GGML_IQ1_S);
     if (wtype == GGML_XEBIT4) {
         launch_xebit4_gemm(q, W, X, Y, N, K, M, bias, add_to_y, /*reuse_rot=*/false);
         return;
@@ -9589,7 +9639,7 @@ inline void launch_gemm(
         (K <= 512 && N <= 2048)
     );
     if (use_xmx && !df2_esimd_m8 && !prefer_simd_wide && Md >= 8 && (N >= 16)) {
-        if (allow_fp16 && (wtype == GGML_IQ3_S || wtype == GGML_IQ4_XS) && Md >= 64) {
+        if (allow_fp16 && (wtype == GGML_IQ1_S || wtype == GGML_IQ3_S || wtype == GGML_IQ4_XS) && Md >= 64) {
             if (try_launch_iquant_xmx_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y)) return;
         }
         auto dispatch_xmx_wide = [&](auto tag) {
@@ -9864,6 +9914,8 @@ inline void launch_gemm(
         case GGML_Q8_0:   dispatch_m(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
         case GGML_Q4_0:   dispatch_m(std::integral_constant<uint32_t, GGML_Q4_0>{});   break;
         case GGML_Q5_0:   dispatch_m(std::integral_constant<uint32_t, GGML_Q5_0>{});   break;
+        case GGML_Q2_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
+        case GGML_Q3_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
         case GGML_Q4_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
         case GGML_Q5_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
         case GGML_Q6_K: {
@@ -9890,6 +9942,7 @@ inline void launch_gemm(
             dispatch_m(std::integral_constant<uint32_t, GGML_Q6_K>{});
             break;
         }
+        case GGML_IQ1_S:
         case GGML_IQ1_M:
         case GGML_IQ2_XXS:
         case GGML_IQ2_XS:
@@ -9923,8 +9976,9 @@ inline void launch_gemm_normed_xmx(
     bool reuse_p = false,
     const float* bias = nullptr,
     bool add_to_y = false,
-    bool allow_fp16 = true
+    std::optional<bool> fp16_policy = std::nullopt
 ) {
+    const bool allow_fp16 = fp16_policy.value_or(wtype != GGML_IQ1_S);
     if (wtype == GGML_XEBIT4) {
         launch_xebit4_gemm(q, W, X, Y, N, K, M, bias, add_to_y, reuse_p);
         return;
@@ -9978,7 +10032,14 @@ inline void dot_row_sg_multi(
     float& o0, float& o1, float& o2, float& o3
 ) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    if constexpr (WType == GGML_Q8_0) {
+    if constexpr (WType == GGML_Q2_K || WType == GGML_Q3_K) {
+        visit_k23_lane<WType>(wrow, K / 256, lane, [&](int k, float weight) {
+            a0 = mac(a0, weight, x0[k]);
+            if constexpr (CNT > 1) a1 = mac(a1, weight, x1[k]);
+            if constexpr (CNT > 2) a2 = mac(a2, weight, x2[k]);
+            if constexpr (CNT > 3) a3 = mac(a3, weight, x3[k]);
+        });
+    } else if constexpr (WType == GGML_Q8_0) {
         const int nb = K / 32;
         for (int b = 0; b < nb; ++b) {
             const uint8_t* blk = wrow + static_cast<size_t>(b) * 34;
@@ -10188,7 +10249,7 @@ inline void dot_row_sg_multi(
 
 template <uint32_t WType>
 inline float dot_row_sg(sycl::sub_group sg, int lane, const uint8_t* wrow, const float* x, int K) {
-    if constexpr (WType == GGML_Q8_0 || WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q6_K || WType == GGML_BF16) {
+    if constexpr (WType == GGML_Q2_K || WType == GGML_Q3_K || WType == GGML_Q8_0 || WType == GGML_Q4_K || WType == GGML_Q5_K || WType == GGML_Q6_K || WType == GGML_BF16) {
         float o0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         dot_row_sg_multi<WType, 1>(sg, lane, wrow, x, x, x, x, K, o0, d1, d2, d3);
         return o0;
@@ -10682,12 +10743,15 @@ inline void launch_moe_gate_up_act_scalar(
     switch (wtype) {
         case GGML_Q8_0:   run(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
         case GGML_Q4_0:   run(std::integral_constant<uint32_t, GGML_Q4_0>{});   break;
+        case GGML_Q2_K:   run(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
+        case GGML_Q3_K:   run(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
         case GGML_Q4_K:   run(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
         case GGML_Q5_K:   run(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
         case GGML_Q6_K:   run(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
         case GGML_Q4_K_P: run(std::integral_constant<uint32_t, GGML_Q4_K_P>{}); break;
         case GGML_Q5_K_P: run(std::integral_constant<uint32_t, GGML_Q5_K_P>{}); break;
         case GGML_Q6_K_P: run(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
+        case GGML_IQ1_S:
         case GGML_IQ1_M:
         case GGML_IQ2_XXS:
         case GGML_IQ2_XS:
@@ -11038,12 +11102,15 @@ inline void launch_moe_down_reduce_scalar(
     switch (wtype) {
         case GGML_Q8_0:   run(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
         case GGML_Q4_0:   run(std::integral_constant<uint32_t, GGML_Q4_0>{});   break;
+        case GGML_Q2_K:   run(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
+        case GGML_Q3_K:   run(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
         case GGML_Q4_K:   run(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
         case GGML_Q5_K:   run(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
         case GGML_Q6_K:   run(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
         case GGML_Q4_K_P: run(std::integral_constant<uint32_t, GGML_Q4_K_P>{}); break;
         case GGML_Q5_K_P: run(std::integral_constant<uint32_t, GGML_Q5_K_P>{}); break;
         case GGML_Q6_K_P: run(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
+        case GGML_IQ1_S:
         case GGML_IQ1_M:
         case GGML_IQ2_XXS:
         case GGML_IQ2_XS:
@@ -11165,7 +11232,7 @@ inline MoeScratchPool& moe_scratch_pool() {
 }
 
 inline constexpr bool moe_iquant_xmx_type_supported(uint32_t wtype) {
-    return wtype == GGML_IQ1_M || wtype == GGML_IQ2_XXS || wtype == GGML_IQ2_XS ||
+    return wtype == GGML_IQ1_S || wtype == GGML_IQ1_M || wtype == GGML_IQ2_XXS || wtype == GGML_IQ2_XS ||
            wtype == GGML_IQ2_S || wtype == GGML_IQ3_XXS || wtype == GGML_IQ3_S;
 }
 
@@ -11875,7 +11942,7 @@ struct MoeGroupedXmxGemmKernel {
             const int n_blocks = K / 256;
             for (int b = 0; b < n_blocks; ++b) {
                 const uint8_t* blk = wrow + static_cast<size_t>(b) * 110u;
-                const float d = f16_bits_to_f32(iquant_detail::load_u16(blk));
+                const float d = (WType == GGML_IQ1_S) ? 0.0f : f16_bits_to_f32(iquant_detail::load_u16(blk));
                 for (int ib = 0; ib < 8; ++ib) {
                     const uint8_t sc = blk[106 + ib / 2];
                     const int sn = (ib & 1) ? (sc >> 4) : (sc & 15);
@@ -12324,7 +12391,7 @@ inline void launch_moe_grouped_iq3s_xmx_fast(
 // instantiation so existing kernels and all small-M/VerifyScope paths are unchanged.
 template <uint32_t WType, int MT, int NSG_ = 8>
 struct MoeGroupedIQuantXmxGemmKernel {
-    static_assert(WType == GGML_IQ1_M || WType == GGML_IQ2_XXS ||
+    static_assert(WType == GGML_IQ1_S || WType == GGML_IQ1_M || WType == GGML_IQ2_XXS ||
                   WType == GGML_IQ2_XS || WType == GGML_IQ2_S || WType == GGML_IQ3_XXS);
     static_assert(MT == 1 || MT == 2);
     static_assert(NSG_ > 0);
@@ -12535,7 +12602,7 @@ inline void launch_moe_grouped_iquant_xmx_gemm(
 // accumulator instead of MT lets a tile hold MT = 6 row blocks (48 tokens) at 128 GRF.
 template <uint32_t WType, int MT, int NSG_ = 8, bool WIDE = false>
 struct MoeGroupedIQuantXmxFastKernel {
-    static_assert(WType == GGML_IQ1_M || WType == GGML_IQ2_XXS ||
+    static_assert(WType == GGML_IQ1_S || WType == GGML_IQ1_M || WType == GGML_IQ2_XXS ||
                   WType == GGML_IQ2_XS || WType == GGML_IQ2_S || WType == GGML_IQ3_XXS);
     static_assert(MT >= 1 && MT <= 6);
     static_assert(NSG_ > 0);
@@ -12633,7 +12700,7 @@ struct MoeGroupedIQuantXmxFastKernel {
             float d_blk = 0.0f;
             uint32_t bw2a[2] = {0u, 0u}, bw2b[2] = {0u, 0u}, bw4[4] = {0u, 0u, 0u, 0u};
             (void)d_blk; (void)bw2a; (void)bw2b; (void)bw4;
-            if constexpr (WIDE) {
+            if constexpr (WIDE && WType != GGML_IQ1_S) {
                 if constexpr (WType != GGML_IQ1_M)
                     d_blk = iquant_detail::half_float(*reinterpret_cast<const uint16_t*>(blk));
                 if constexpr (WType == GGML_IQ2_XS) w8y_detail::load_words_a16<2>(blk + 66, bw2a);        // scales
@@ -12648,7 +12715,7 @@ struct MoeGroupedIQuantXmxFastKernel {
             }
             for (int ib = 0; ib < 8; ++ib) {
                 float db0, db1;
-                if constexpr (WIDE) {
+                if constexpr (WIDE && WType != GGML_IQ1_S) {
                     uint32_t w2[2] = {0u, 0u}, w1a[1] = {0u}, w1b[1] = {0u};
                     (void)w2; (void)w1a; (void)w1b;
                     if constexpr (WType == GGML_IQ2_XXS || WType == GGML_IQ2_XS || WType == GGML_IQ3_XXS)
@@ -12842,7 +12909,7 @@ inline void launch_moe_grouped_iquant_xmx_fast(
     float* Y_grp, const MoeGroupPlan& plan, int N, int K
 ) {
     using KType = MoeGroupedIQuantXmxFastKernel<WType, MT, NSG_>;
-    using KTypeW = MoeGroupedIQuantXmxFastKernel<WType, MT, NSG_, true>;
+    using KTypeW = MoeGroupedIQuantXmxFastKernel<WType, MT, NSG_, WType != GGML_IQ1_S>;
     constexpr int NSG = KType::NSG;
     constexpr int SG = KType::SG;
     if (K <= 0 || (K % 256) != 0 || N <= 0 || plan.max_tiles <= 0 || plan.m_tile != MT * 8)
@@ -12929,6 +12996,7 @@ inline void dispatch_moe_grouped_xmx_gemm(
         case GGML_Q5_K_P: run_mt(std::integral_constant<uint32_t, GGML_Q5_K_P>{}); break;
         case GGML_Q6_K_P: run_mt(std::integral_constant<uint32_t, GGML_Q6_K_P>{}); break;
         case GGML_IQ3_S:  run_mt(std::integral_constant<uint32_t, GGML_IQ3_S>{});  break;
+        case GGML_IQ1_S:   run_mt(std::integral_constant<uint32_t, GGML_IQ1_S>{});   break;
         case GGML_IQ1_M:   run_mt(std::integral_constant<uint32_t, GGML_IQ1_M>{});   break;
         case GGML_IQ2_XXS: run_mt(std::integral_constant<uint32_t, GGML_IQ2_XXS>{}); break;
         case GGML_IQ2_XS:  run_mt(std::integral_constant<uint32_t, GGML_IQ2_XS>{});  break;
@@ -13864,7 +13932,7 @@ inline void launch_moe_ffn_xebit4_xmx(
 //     tokens that routed to it in a single GPU pass (0 B spill / 0 B private at grf_size<128>).
 // -----------------------------------------------------------------------------
 inline bool moe_small_m_type_supported(uint32_t wtype, int K) {
-    if (wtype == GGML_Q4_K || wtype == GGML_Q5_K || wtype == GGML_Q6_K ||
+    if (wtype == GGML_Q2_K || wtype == GGML_Q3_K || wtype == GGML_Q4_K || wtype == GGML_Q5_K || wtype == GGML_Q6_K ||
         wtype == GGML_Q4_K_P || wtype == GGML_Q5_K_P || wtype == GGML_Q6_K_P) return (K % 256) == 0;
     if (wtype == GGML_Q8_0) return (K % 32) == 0;
     if (wtype == GGML_BF16) return (K % 16) == 0;
@@ -15227,6 +15295,8 @@ inline void launch_moe_ffn_grouped_small_m(
         }
     };
     switch (w_gu_type) {
+        case GGML_Q2_K:   run_gu(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
+        case GGML_Q3_K:   run_gu(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
         case GGML_Q4_K:   run_gu(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
         case GGML_Q5_K:   run_gu(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
         case GGML_Q6_K:   run_gu(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
@@ -15297,6 +15367,8 @@ inline void launch_moe_ffn_grouped_small_m(
         }
     };
     switch (w_down_type) {
+        case GGML_Q2_K:   run_dn(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
+        case GGML_Q3_K:   run_dn(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
         case GGML_Q4_K:   run_dn(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
         case GGML_Q5_K:   run_dn(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
         case GGML_Q6_K:   run_dn(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
@@ -15317,7 +15389,7 @@ inline void launch_moe_gate_up_act(
     const uint8_t* W_gate, const uint8_t* W_up,
     const float* X, const int32_t* exp_ids, float* act_out,
     int M, int top_k, int FF_exp, int K,
-    int exp_lo = 0, int exp_hi = 1 << 30
+    int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false
 ) {
     if (wtype == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
         launch_xebit4_moe_gate_up_act_esimd(q, W_gate, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
@@ -15330,6 +15402,7 @@ inline void launch_moe_gate_up_act(
         W_gate && X && exp_ids && act_out &&
         moe_xmx_launch_dims_ok(M, top_k, static_cast<size_t>(K), n_out, exp_lo, exp_hi) &&
         ::b70::dispatch_m(M) >= 4 &&
+        (wtype != GGML_IQ1_S || allow_iq1s_fp16) &&
         (!moe_iquant_xmx_type_supported(wtype) || ::b70::dispatch_m(M) >= 64) &&
         moe_xmx_type_supported(wtype, K, static_cast<int>(n_out))) {
         launch_moe_gate_up_act_xmx(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
@@ -15344,7 +15417,7 @@ inline void launch_moe_down_reduce(
     const int32_t* exp_ids, const float* exp_wts, float* out,
     int M, int top_k, int E, int FF_exp,
     bool add_to_out = false,
-    int exp_lo = 0, int exp_hi = 1 << 30
+    int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false
 ) {
     if (wtype == GGML_XEBIT4) {
         launch_xebit4_moe_down_reduce_esimd(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
@@ -15361,6 +15434,7 @@ inline void launch_moe_down_reduce(
         moe_xmx_launch_dims_ok(M, top_k, static_cast<size_t>(FF_exp),
                                static_cast<size_t>(E), exp_lo, exp_hi) &&
         ::b70::dispatch_m(M) >= 4 &&
+        (wtype != GGML_IQ1_S || allow_iq1s_fp16) &&
         (!moe_iquant_xmx_type_supported(wtype) || ::b70::dispatch_m(M) >= 64) &&
         moe_xmx_type_supported(wtype, FF_exp, E)) {
         launch_moe_down_reduce_xmx(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
@@ -15379,9 +15453,12 @@ inline void launch_moe_ffn(
     bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30,
     int n_exp_total = 0,
-    bool exact_fp32 = false,
+    std::optional<bool> exact_fp32_policy = std::nullopt,
     bool reuse_rot_f16 = false
 ) {
+    // Raw IQ1_S DPAS packs FP32 activations to half. Require an explicit
+    // fast-mode request, including when just one of the experts uses IQ1_S.
+    const bool exact_fp32 = exact_fp32_policy.value_or(w_gu_type == GGML_IQ1_S || w_down_type == GGML_IQ1_S);
     static const bool use_xmx       = env_flag("B70_XMX_PREFILL", true);
     static const bool use_moe_xmx   = env_flag("B70_MOE_XMX", true);
     if (w_gu_type == GGML_XEBIT4 && w_down_type == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
@@ -15429,14 +15506,14 @@ inline void launch_moe_ffn(
                                       M, top_k, FF_exp, E, exp_lo, exp_hi);
     } else {
         launch_moe_gate_up_act(q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, d_moe_act_scratch,
-                               M, top_k, FF_exp, E, exp_lo, exp_hi);
+                               M, top_k, FF_exp, E, exp_lo, exp_hi, !exact_fp32);
     }
     if (exact_fp32 && iquant_dn) {
         launch_moe_down_reduce_scalar(q, w_down_type, W_down, d_moe_act_scratch, exp_ids, exp_wts, out,
                                       M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
     } else {
         launch_moe_down_reduce(q, w_down_type, W_down, d_moe_act_scratch, exp_ids, exp_wts, out,
-                               M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+                               M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, !exact_fp32);
     }
 }
 
@@ -15483,12 +15560,15 @@ inline void launch_embed_lookup(
     float* out, int M, int embd, float scale = 1.0f, InlineTokens8 inline_toks = {}
 ) {
     switch (wtype) {
+        case GGML_Q2_K: case GGML_Q3_K: case GGML_IQ1_S:
         case GGML_Q8_0: case GGML_Q4_0: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
         case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_F16: case GGML_BF16: case GGML_F32:
             break;
         default:
             throw std::runtime_error("launch_embed_lookup unsupported type: " + std::to_string(wtype));
     }
+    const auto* lut = wtype == GGML_IQ1_S ? iquant_detail::device_lut(q) : nullptr;
+    if (wtype == GGML_IQ1_S && !lut) throw std::runtime_error("IQ1_S embedding LUT allocation failed");
     const size_t row_bytes = ggml_row_bytes(wtype, embd);
     const int wg = 256;
     const int blocks_per_row = (embd + wg - 1) / wg;
@@ -15519,6 +15599,12 @@ inline void launch_embed_lookup(
                 uint8_t byte = blk[2 + (i & 15)];
                 int qv = (i < 16) ? (byte & 0x0F) - 8 : (byte >> 4) - 8;
                 val = f16_bits_to_f32(rd_u16(blk)) * static_cast<float>(qv);
+            } else if (wtype == GGML_Q2_K) {
+                val = dequant_k23_value<GGML_Q2_K>(row + static_cast<size_t>(k / 256) * 84, k & 255);
+            } else if (wtype == GGML_Q3_K) {
+                val = dequant_k23_value<GGML_Q3_K>(row + static_cast<size_t>(k / 256) * 110, k & 255);
+            } else if (wtype == GGML_IQ1_S) {
+                val = iquant_detail::iq1s_weight(row + static_cast<size_t>(k / 256) * 50, lut, k & 255);
             } else if (wtype == GGML_Q4_K) {
                 int b = k / 256, r = k & 255;
                 const uint8_t* blk = row + static_cast<size_t>(b) * 144;

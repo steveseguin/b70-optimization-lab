@@ -396,6 +396,22 @@ def built_in_catalog() -> list[ModelEntry]:
             ],
             release=B70_RUNTIME_RELEASE,
         ),
+        ModelEntry(
+            id="lfm2-vl-1.6b",
+            name="LFM2-VL-1.6B (Q8_0 + Vision)",
+            tier=1,
+            engine="b70-universal",
+            architecture="lfm2",
+            aliases=["lfm2-vl", "lfm2-vl-1.6b-q8"],
+            summary="Ultra-fast <1.3 GB native Xe2 B70 edge VLM (LFM2 hybrid short-conv/GQA text + SigLIP2 NaFlex ViT on Xe2 XMX DPAS, single-tile dynamic aspect up to 1024 image tokens) for OCR and browser-UI help via --vision / --vision-helper. One card, one sequence.",
+            min_b70_cards=1,
+            hf_repo="LiquidAI/LFM2-VL-1.6B-GGUF",
+            files=[
+                ModelFileSpec(filename="LFM2-VL-1.6B-Q8_0.gguf", hf_repo="LiquidAI/LFM2-VL-1.6B-GGUF", role="main"),
+                ModelFileSpec(filename="mmproj-LFM2-VL-1.6B-F16.gguf", hf_repo="LiquidAI/LFM2-VL-1.6B-GGUF", role="vision"),
+            ],
+            release=B70_RUNTIME_RELEASE,
+        ),
     ]
 
 

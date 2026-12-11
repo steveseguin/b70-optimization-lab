@@ -6069,14 +6069,15 @@ private:
             launch_packed_dense(q, w, x, y, n, k, rows, bias, add);
             return;
         }
+        const std::optional<bool> fp16_pol = (w.type == GGML_IQ1_S) ? std::nullopt : std::optional<bool>(allow_fp16);
         if (!tile_q6_verify(w.type, rows)) {
-            ::b70::launch_gemm(q, w.type, w.ptr, x, y, n, k, rows, bias, add, reuse, wide, allow_fp16);
+            ::b70::launch_gemm(q, w.type, w.ptr, x, y, n, k, rows, bias, add, reuse, wide, fp16_pol);
             return;
         }
         for (int off = 0; off < rows; off += ::b70::kVerifyChunkMax) {
             const int count = std::min(rows - off, ::b70::kVerifyChunkMax);
             ::b70::launch_gemm(q, w.type, w.ptr, x + size_t(off) * k, y + size_t(off) * n,
-                               n, k, count, bias, add, false, wide, allow_fp16);
+                               n, k, count, bias, add, false, wide, fp16_pol);
         }
     }
 
@@ -6086,9 +6087,10 @@ private:
         if (w.dense_dpas_repacked) {
             launch_packed_dense(q, w, x, y, n, k, rows, bias, add);
         } else if (tile_q6_verify(w.type, rows)) {
-            launch_gemm(q, w, x, y, n, k, rows, bias, add);
+            launch_gemm(q, w, x, y, n, k, rows, bias, add, false, false, allow_fp16);
         } else {
-            ::b70::launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, n, k, rows, reuse, bias, add, allow_fp16);
+            const std::optional<bool> fp16_pol = (w.type == GGML_IQ1_S) ? std::nullopt : std::optional<bool>(allow_fp16);
+            ::b70::launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, n, k, rows, reuse, bias, add, fp16_pol);
         }
     }
 
@@ -7927,9 +7929,13 @@ private:
                     // The fused prefill path also consumes down weights. Run only its gate/up stage
                     // here; both existing GU readers scatter FP32 to [M, eff_top_k, l_ff].
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
-                    const auto gu = wide ? launch_moe_gate_up_act_scalar : launch_moe_gate_up_act;
-                    gu(q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
-                       rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
+                    if (wide) {
+                        launch_moe_gate_up_act_scalar(q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
+                                                      rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
+                    } else {
+                        launch_moe_gate_up_act(q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
+                                               rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, true);
+                    }
                 }
                 auto* storage = rk.kquant_moe_storage;
                 const auto ws = KquantMoeStorage::view(storage, rk.has_iq3_moe_grids,
@@ -8078,7 +8084,9 @@ private:
                                lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
                                rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, p_out,
                                M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count,
-                               /*exact_fp32=*/wide, /*reuse_rot_f16=*/(cur_pack == CurPack::xebit_rotated && !wide));
+                               /*exact_fp32=*/(wide || (quality_mode == QualityMode::Lossless &&
+                                                        (lw.w_gate_exps.type == GGML_IQ1_S || lw.w_down_exps.type == GGML_IQ1_S))),
+                               /*reuse_rot_f16=*/(cur_pack == CurPack::xebit_rotated && !wide));
             }
             if (cfg.expert_weights_scale != 1.0f) {
                 const float sc = cfg.expert_weights_scale;

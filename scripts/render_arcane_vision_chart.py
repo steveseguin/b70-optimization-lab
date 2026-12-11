@@ -109,6 +109,10 @@ def _match_model_group(label: str) -> str | None:
     if "ornith" in low:
         return "2× Ornith-1.5-35B-A3B + MTP" if "2×" in low or "2x" in low else "Ornith-1.5-35B-A3B + MTP"
     if "lfm2" in low or "lfm3" in low:
+        if "q2_k" in low or "q2k" in low:
+            return "LFM2-VL-1.6B (Q2_K 462 MiB)"
+        if "q8_0" in low or "q8" in low:
+            return "LFM2-VL-1.6B (Q8_0)"
         return "LFM2-VL-1.6B"
     if "3.5-4b" in low or "3.5 4b" in low:
         return "Qwen3.5-4B"
@@ -177,8 +181,10 @@ def receipt_to_chart_spec(receipt: dict[str, Any]) -> dict[str, Any]:
         "2× Ornith-1.5-35B-A3B + MTP",
         "Ornith-1.5-35B-A3B + MTP",
         "Inkling-2-Mini + DFlash-2",
-        "Qwen3.5-4B",
+        "LFM2-VL-1.6B (Q8_0)",
+        "LFM2-VL-1.6B (Q2_K 462 MiB)",
         "LFM2-VL-1.6B",
+        "Qwen3.5-4B",
         "Qwen3.8-27B + MTP",
         "Gemma-4-12B",
     )
@@ -261,6 +267,7 @@ def receipt_to_chart_spec(receipt: dict[str, Any]) -> dict[str, Any]:
             "is_helper": is_helper,
             "note": " · ".join(parts) if parts else "not yet measured",
         })
+    p2_rows.sort(key=lambda r: (r["value"] is None, -(r["value"] or 0.0)))
 
     return {
         "title": receipt.get("title") or DEFAULT_TITLE,
@@ -398,11 +405,9 @@ def _draw_panel(fig, ax, transforms, panel: dict[str, Any], layout_fn) -> None:
     ax.tick_params(axis="x", labelsize=8.8, length=0)
     ax.set_xlabel(panel["xlabel"], fontsize=9.2, labelpad=6)
 
-    title_trans = transforms.blended_transform_factory(fig.transFigure, ax.transAxes)
-    ax.text(0.03, 1.045, panel["title"], transform=title_trans, fontsize=11.5, fontweight="bold",
-            color=INK, va="bottom", ha="left", clip_on=False)
-
     trans = transforms.blended_transform_factory(fig.transFigure, ax.transData)
+    ax.text(0.03, -1.02, panel["title"], transform=trans, fontsize=11.5, fontweight="bold",
+            color=INK, va="bottom", ha="left", clip_on=False)
     for yy, title in headers:
         ax.text(0.03, yy + 0.18, title, transform=trans, fontsize=10.5, fontweight="bold", color=INK, va="center", ha="left")
         ax.plot([0.03, 0.96], [yy + 0.52, yy + 0.52], transform=trans, color=RULE, linewidth=0.8, clip_on=False)
@@ -424,12 +429,12 @@ def render(spec: dict[str, Any], out: Path, dpi: int = 300) -> Path:
 
     _, _, _, _, total1 = _layout_panel1(spec["panel1"])
     _, _, _, _, total2 = _layout_panel2(spec["panel2"])
-    height = 2.85 + 0.36 * (total1 + total2)
+    height = 3.15 + 0.36 * (total1 + total2)
     fig, (ax1, ax2) = plt.subplots(
         2, 1, figsize=(11.8, height),
-        gridspec_kw={"height_ratios": [max(total1, 2.0), max(total2, 2.0)], "hspace": 0.48},
+        gridspec_kw={"height_ratios": [max(total1, 2.0), max(total2, 2.0)], "hspace": 0.32},
     )
-    top = 1.0 - 1.68 / height
+    top = 1.0 - 1.88 / height
     bottom = 0.85 / height if spec.get("footnote") else 0.48 / height
     fig.subplots_adjust(left=0.295, right=0.96, top=top, bottom=bottom)
 
