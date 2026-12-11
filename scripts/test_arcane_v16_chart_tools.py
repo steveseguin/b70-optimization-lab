@@ -344,6 +344,29 @@ echo "DECODE  256 tok in 2000.00 ms ($t tok/s) [kv=$kv, tp=1, slots=1, $draft, m
         self.assertEqual(rc, 0)
         self.assertEqual(out.count("SKIPPED gemma4-"), 2)
 
+    def test_empty_real_sweep_does_not_write_receipts_or_start_monitoring(self):
+        run_engine = self._patch("run_engine")
+        (self.models / "gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf").unlink()
+        cases = (
+            ("missing model", ("--lanes", "gemma4-1x"), "model files not on disk"),
+            ("insufficient cards", ("--lanes", "gemma4-2x", "--cards", "0"), "needs 2 cards"),
+            ("inapplicable mode", ("--lanes", "inkling-1x", "--modes", "speed"), "no requested mode applies"),
+        )
+        for reason, args, skipped in cases:
+            with self.subTest(reason=reason):
+                out_json = self.root / "receipts.json"
+                out_chart = self.root / "chart.png"
+                rc, out = self._main(*args, "--out-json", str(out_json), "--out-chart", str(out_chart))
+                self.assertEqual(rc, 2, out)
+                self.assertIn(skipped, out)
+                self.assertIn("no runnable lane-modes", out)
+                self.assertNotIn("TOTAL_NEW_GPU_FAULTS", out)
+                self.assertFalse(out_json.exists())
+                self.assertFalse(out_chart.exists())
+        self.log.assert_not_called()
+        self.memory.assert_not_called()
+        run_engine.assert_not_called()
+
     def test_xebit4_requires_bf16_sidecar(self):
         (self.models / "Qwen4-35B-A3B-XeBit4/ngram_bf16.gguf").unlink()
         rc, out = self._main("--dry-run", "--lanes", "qwen4-xebit4-1x")
