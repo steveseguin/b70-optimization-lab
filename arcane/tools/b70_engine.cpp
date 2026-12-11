@@ -173,6 +173,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
         };
         if (cmd == "Q") {
+            try { eng.reset(); } catch (...) {}
             reply("@@BYE");
             break;
         } else if (b70::tokenizer_pipe::handle(fields, tok, reply)) {

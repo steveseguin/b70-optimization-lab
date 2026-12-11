@@ -100,6 +100,8 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
     if (plan.env.get("B70_MTP_WEIGHTS") or "--mtp-weights" in cmd
             or ("--mtp" in cmd and int(cmd[cmd.index("--mtp") + 1]) > 0)):
         raise ValueError("DFlash cannot be combined with MTP")
+    if "--lookup" in cmd and int(cmd[cmd.index("--lookup") + 1]) > 0:
+        raise ValueError("DFlash cannot be combined with prompt lookup (--lookup)")
     slots = int(cmd[cmd.index("--slots") + 1]) if "--slots" in cmd else 1
     if slots > (1 if flag == "--draft" else 8):
         raise ValueError("Selected slot count is unsupported with DFlash")
@@ -417,8 +419,13 @@ class DaemonController:
         kv = payload.get("kv")
         if kv is not None and kv not in ("f16", "q8_0"):
             raise ValueError("kv must be f16 or q8_0")
+        lookup_raw = payload.get("lookup")
+        if lookup_raw is not None and (type(lookup_raw) is not int or not 0 <= lookup_raw <= 7):
+            raise ValueError("lookup must be an integer from 0 to 7")
         raw_draft = normalize_draft(payload.get("draft"))
         raw_dflash = payload.get("dflash")
+        if lookup_raw and (raw_dflash or payload.get("dflash_spec") is not None):
+            raise ValueError("lookup (prompt lookup) cannot be combined with dflash or dflash_spec")
         if raw_draft is not None and raw_dflash and str(raw_dflash).strip():
             dflash_resolved = str(Path(str(raw_dflash)).expanduser().resolve())
             if dflash_resolved != raw_draft:
@@ -446,6 +453,7 @@ class DaemonController:
             # Validate before a switch or same-name load stops the existing worker.
             mtp_weights=validate_mtp_weights(entry, payload.get("mtp_weights")),
             draft=normalize_draft(payload.get("draft")),
+            lookup=lookup_raw,
             mtp_adaptive=bool(payload.get("mtp_adaptive", False)),
             mtp_tau=float(mtp_tau_raw) if mtp_tau_raw is not None else None,
             mtp_tau_cum=float(mtp_tau_cum_raw) if mtp_tau_cum_raw is not None else None,

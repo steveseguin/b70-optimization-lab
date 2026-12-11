@@ -125,8 +125,8 @@ public:
             if (cfg.arch != "qwen4exp") reject_dflash(cfg.arch);
 
             if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
-                cfg.arch == "phi3"  || cfg.arch == "qwen3moe" || cfg.arch == "lfm3" ||
-                cfg.arch == "lfm2"  || cfg.arch == "lfm2moe") {
+                cfg.arch == "phi3"  || cfg.arch == "qwen3moe" || cfg.arch == "minicpm5" ||
+                cfg.arch == "lfm3"  || cfg.arch == "lfm2"  || cfg.arch == "lfm2moe") {
                 graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "gemma4") {
                 // Wave-13B: TP over cards.size() ranks; Gemma4Graph validates slots / head / FFN / expert divisibility.

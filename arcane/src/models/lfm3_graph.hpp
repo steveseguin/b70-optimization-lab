@@ -378,6 +378,26 @@ inline void launch_scale(sycl::queue& q, float* x, size_t count, float scale) {
     prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), ScaleKernel{x, count, scale}));
 }
 
+struct CopyFloatsKernel {
+    float* dst;
+    const float* src;
+    size_t count;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return kernel_properties(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i < count) dst[i] = src[i];
+    }
+};
+
+inline void launch_copy_floats(sycl::queue& q, float* dst, const float* src, size_t count) {
+    if (count == 0) return;
+    require_in_order(q);
+    constexpr int WG = 256;
+    const size_t glob = ((count + WG - 1) / WG) * WG;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), CopyFloatsKernel{dst, src, count}));
+}
+
 } // namespace lfm3_detail
 
 class Lfm3Graph final : public ModelGraph {
@@ -780,9 +800,11 @@ public:
         const int committed = accepted + 1;
         out_tokens.assign(sampled, sampled + committed);
         // At commit C the last DConv inputs occupy window[C .. C+DConv), even when C < DConv.
+        // Keep the rollback copy on the in-order compute queue to avoid CCS<->BCS engine handoffs.
         for (const Layer& lw : layers) {
-            if (lw.is_conv) dev->q.memcpy(lw.conv_state, lw.verify_window + elems(committed, cfg.n_embd),
-                                          sizeof(float) * elems(d_conv(), cfg.n_embd));
+            if (lw.is_conv) lfm3_detail::launch_copy_floats(dev->q, lw.conv_state,
+                                                            lw.verify_window + elems(committed, cfg.n_embd),
+                                                            elems(d_conv(), cfg.n_embd));
         }
         commit_tokens(batch, committed);
         if (out_drafted) *out_drafted = nd;

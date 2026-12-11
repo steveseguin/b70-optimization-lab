@@ -2867,5 +2867,119 @@ class TestMtpWeights(unittest.TestCase):
                 self.assertEqual(start.call_args.args[0].env["B70_MTP_WEIGHTS"], str(self.weights))
 
 
+
+class TestPromptLookupRouting(unittest.TestCase):
+    """Wave-16K Track B: --lookup / --prompt-lookup planning, MiniCPM5 routing and daemon validation."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.eng = self.root / "b70-universal"
+        for sub in ("bin", "serve", "scripts"):
+            (self.eng / sub).mkdir(parents=True)
+        (self.eng / "bin" / "b70_engine").write_text("", encoding="utf-8")
+        (self.eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
+        self.server = self.eng / "serve" / "universal_server.py"
+        self.server.write_text(
+            'ap.add_argument("--lookup", "--prompt-lookup")\nap.add_argument("--draft")\nap.add_argument("--mode")\n',
+            encoding="utf-8")
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _entry(self, arch):
+        return catalog.resolve_model(str(_make_synthetic_gguf(self.root / f"{arch}.gguf", arch, f"Test {arch}")))
+
+    def _plan(self, entry, **kw):
+        with mock.patch.object(planner, "find_installed_universal_engine", return_value=self.eng):
+            return planner.build_launch_plan(entry, planner.LaunchOptions(**kw), free_cards=[0, 1, 2, 3])
+
+    def test_minicpm5_routes_to_universal(self):
+        self.assertIn("minicpm5", catalog.B70_UNIVERSAL_ARCHS)
+        self.assertEqual(self._entry("minicpm5").engine, "b70-universal")
+
+    def test_lookup_plans_on_supported_archs(self):
+        for arch in ("deepseek2", "glm4moelite", "minicpm5", "lfm3", "llama"):
+            with self.subTest(arch=arch):
+                plan = self._plan(self._entry(arch), lookup=4)
+                self.assertEqual(plan.command[plan.command.index("--lookup") + 1], "4")
+                self.assertIn("lookup=4", plan.topology_label)
+                self.assertNotIn("--slots", plan.command)
+        # --replicas >1 with one slot each is valid.
+        plan = self._plan(self._entry("llama"), lookup=2, replicas=2, slots=1)
+        self.assertEqual(plan.command[plan.command.index("--lookup") + 1], "2")
+
+    def test_lookup_zero_forwarded_and_none_omitted(self):
+        entry = self._entry("llama")
+        plan = self._plan(entry, lookup=0)
+        self.assertEqual(plan.command[plan.command.index("--lookup") + 1], "0")
+        self.assertNotIn("lookup=", plan.topology_label)
+        self.assertNotIn("--lookup", self._plan(entry).command)
+
+    def test_lookup_rejections(self):
+        entry = self._entry("llama")
+        draft = self.root / "drafter.gguf"
+        draft.write_bytes(b"GGUF")
+        for arch in ("qwen4exp", "gemma4"):
+            with self.subTest(arch=arch), self.assertRaisesRegex(ValueError, "not supported for arch"):
+                self._plan(self._entry(arch), lookup=3)
+        for kw, msg in [({"slots": 4}, "--slots 1"), ({"profile": "concurrent"}, "--slots 1"),
+                        ({"mtp": 2}, "mutually exclusive"), ({"draft": str(draft)}, "mutually exclusive|draft"),
+                        ({"lookup": 8}, "0..7"), ({"lookup": True}, "0..7")]:
+            with self.subTest(kw=kw), self.assertRaisesRegex(ValueError, msg):
+                self._plan(entry, **{"lookup": 3, **kw})
+        with mock.patch.object(planner, "find_installed_inkling2_engine", return_value=None, create=True):
+            with self.assertRaisesRegex(ValueError, "--lookup"):
+                planner.Inkling2Adapter().plan(self._entry("inkling2"), planner.LaunchOptions(lookup=2), [0])
+        with self.assertRaisesRegex(ValueError, "--lookup"):
+            planner.LlamaServerAdapter().plan(entry, planner.LaunchOptions(lookup=2), [0])
+
+    def test_older_bundles_fail_closed(self):
+        entry = self._entry("llama")
+        (self.eng / "bin" / "b70_engine").write_bytes(b"\x7fELF old engine --mtp --draft --slots")
+        with self.assertRaisesRegex(ValueError, "predates prompt lookup"):
+            self._plan(entry, lookup=3)
+        self.assertEqual(self._plan(entry, lookup=0).command.count("--lookup"), 1)
+        (self.eng / "bin" / "b70_engine").write_bytes(b"\x7fELF new engine --prompt-lookup")
+        self.assertIn("--lookup", self._plan(entry, lookup=3).command)
+        self.server.write_text('ap.add_argument("--draft")\n', encoding="utf-8")
+        for k in (0, 3):
+            with self.subTest(k=k), self.assertRaisesRegex(ValueError, "does not support --lookup"):
+                self._plan(entry, lookup=k)
+
+    def test_cli_parser_and_switch_payload(self):
+        ap = main.build_parser()
+        args = ap.parse_args(["switch", "m", "--prompt-lookup", "5"])
+        self.assertEqual(args.lookup, 5)
+        self.assertEqual(main._opts_from_args(args).lookup, 5)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ap.parse_args(["switch", "m", "--lookup", "8"])
+        with mock.patch.object(main, "_http_json", return_value={}) as post, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            main.main(["switch", "some-model", "--port", "8001", "--lookup", "0"])
+        self.assertEqual(post.call_args.kwargs["payload"]["lookup"], 0)
+
+    def test_serve_lookup_requires_model(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err, mock.patch.object(main, "run_daemon") as fg:
+            self.assertEqual(main.main(["serve", "--port", "8001", "--lookup", "2"]), 1)
+        self.assertIn("--lookup", err.getvalue())
+        fg.assert_not_called()
+
+    def test_daemon_load_model_validation(self):
+        entry = self._entry("llama")
+        ctrl = daemon.DaemonController(host="127.0.0.1", port=8001)
+        with mock.patch.object(daemon, "resolve_model", return_value=entry), \
+                mock.patch.object(daemon, "stop_worker") as stop:
+            for bad in (8, -1, True, "2", 2.0):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "lookup must be an integer"):
+                    ctrl.load_model({"model": entry.id, "lookup": bad})
+            with self.assertRaisesRegex(ValueError, "dflash"):
+                ctrl.load_model({"model": entry.id, "lookup": 3, "dflash_spec": 2})
+            stop.assert_not_called()
+        plan = mock.Mock(command=[sys.executable, str(self.server), "--lookup", "3"], env={}, backend="b70-universal")
+        with self.assertRaisesRegex(ValueError, "prompt lookup"):
+            daemon._configure_dashboard_launch(plan, {"dflash_spec": 2}, "qwen4exp")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2490,6 +2490,30 @@ def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int, mt
         raise ValueError(f"Invalid --dflash-spec {dflash_spec}; expected 1..7")
 
 
+PROMPT_LOOKUP_MAX = 7  # b70_engine --lookup/--prompt-lookup K (0 disables)
+
+
+def validate_lookup_args(lookup: Any, slots: int, dflash: str, draft: str, mtp: int) -> None:
+    """--lookup K (prompt-lookup n-gram drafting, Wave-16F): None defers to B70_PROMPT_LOOKUP, 0 disables,
+    1..7 is the draft depth. Verified by the unchanged target model; one sequence only and no other drafter."""
+    if lookup is None:
+        return
+    if isinstance(lookup, bool) or not isinstance(lookup, int):
+        raise ValueError(f"Invalid --lookup {lookup!r}; expected an integer 0..{PROMPT_LOOKUP_MAX}")
+    if lookup < 0 or lookup > PROMPT_LOOKUP_MAX:
+        raise ValueError(f"Invalid --lookup {lookup}; expected 0..{PROMPT_LOOKUP_MAX}")
+    if lookup == 0:
+        return
+    if slots > 1:
+        raise ValueError(f"--lookup {lookup} requires --slots 1 (got {slots})")
+    if dflash:
+        raise ValueError(f"--lookup {lookup} and --dflash are mutually exclusive")
+    if draft:
+        raise ValueError(f"--lookup {lookup} and --draft are mutually exclusive")
+    if mtp > 0:
+        raise ValueError(f"--lookup {lookup} and --mtp {mtp} are mutually exclusive")
+
+
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 0..4 or --spec 1..4)
 
 
@@ -2798,8 +2822,16 @@ class WideMtpUnavailable(RuntimeError):
 _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
+# Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
+_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup",)
+
+
 def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
-    return {**caps, **{name: caps.get(name) == "1" for name in _BOOLEAN_CAPABILITIES}}
+    out: dict[str, str | bool] = {**caps, **{name: caps.get(name) == "1" for name in _BOOLEAN_CAPABILITIES}}
+    for name in _OPTIONAL_BOOLEAN_CAPABILITIES:
+        if name in caps:
+            out[name] = caps[name] == "1"
+    return out
 
 
 def _exchange_line(worker: "EngineWorker", command: bytes) -> bytes:
@@ -2839,6 +2871,7 @@ class EngineWorker:
         draft: str = "",
         vision: str = "",
         mtp_weights: str | None = None,
+        lookup: int | None = None,
     ):
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
@@ -2850,6 +2883,7 @@ class EngineWorker:
         validate_p2p_mode(p2p)
         validate_dflash_args(dflash, dflash_spec, mtp, slots, mtp_weights)
         validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots)
+        validate_lookup_args(lookup, slots, dflash, draft, mtp)
 
         card_spec = cards.strip() if cards.strip() else str(card)
         card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
@@ -2870,6 +2904,8 @@ class EngineWorker:
             extra.extend(["--p2p", p2p])
         if mtp >= 0:
             extra.extend(["--mtp", str(mtp)])
+        if lookup is not None:
+            extra.extend(["--lookup", str(lookup)])
         if mtp_adaptive:
             extra.append("--mtp-adaptive")
         if mtp_tau is not None:
@@ -2938,7 +2974,9 @@ class EngineWorker:
         self.draft = draft
         self.vision = vision
         self.dflash_spec = (7 if (dflash and dflash_spec is None) else (dflash_spec or 0)) if (dflash or draft) else 0
-        self.spec_kind = "dflash2" if (dflash or draft) else ("mtp" if mtp > 0 else "none")
+        self.lookup = lookup
+        self.spec_kind = ("dflash2" if (dflash or draft)
+                          else ("lookup" if (lookup or 0) > 0 else ("mtp" if mtp > 0 else "none")))
         # Compatibility fields can fall back to requested settings. Keep native evidence separate.
         self.observed_spec_kind: str | None = None
         self.observed_spec_depth: int | None = None
@@ -3032,8 +3070,27 @@ class EngineWorker:
                                          and self.observed_spec_kind in (None, "mtp")
                                          and 0 < (self.observed_spec_depth or 0) <= 3)
                 self.wide_mtp = self.slots > 1 and (self.mtp > 0 or bool(self.dflash)) and reported_wide_mtp
+                # Called via the class: duck-typed test pipes reuse this loop without the helper.
+                EngineWorker._require_lookup_support(self)
                 self.ready = True
                 break
+
+    def _require_lookup_support(self) -> None:
+        """Fail closed when --lookup K>0 was asked for but the engine never confirmed it.
+
+        Pre-Wave-16F b70_engine builds ignore an unknown --lookup and serve plain decode; the request must
+        not silently degrade. Accept either @@CAP lookup=1 or @@READY spec=lookup mtp=K."""
+        want = getattr(self, "lookup", None)
+        if not want or want <= 0:
+            return
+        if self.capabilities.get("lookup") == "1":
+            return
+        if self.observed_spec_kind == "lookup" and self.observed_spec_depth == want:
+            return
+        raise RuntimeError(
+            f"b70_engine did not confirm --lookup {want} (no @@CAP lookup=1 and @@READY reported "
+            f"spec={self.observed_spec_kind!r} mtp={self.observed_spec_depth!r}); rebuild b70_engine with "
+            "prompt-lookup support or drop --lookup")
 
     def _write_all(self, data: bytes) -> None:
         mv = memoryview(data)
@@ -4032,6 +4089,7 @@ def _spawn_replicas(
     draft: str = "",
     vision: str = "",
     mtp_weights: str | None = None,
+    lookup: int | None = None,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -4059,6 +4117,7 @@ def _spawn_replicas(
             p2p=p2p,
             draft=draft,
             vision=vision,
+            lookup=lookup,
         )
         try:
             sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
@@ -4129,6 +4188,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Disable direct GPU P2P on TP>1 (alias for --p2p off)")
     ap.add_argument("--mtp", type=int, default=-1,
                     help="MTP speculative draft depth 0..7 (-1 = auto); Qwen4 wide MTP uses depths 1..3 with 2..8 slots")
+    ap.add_argument("--lookup", "--prompt-lookup", dest="lookup", type=int, default=None,
+                    help="Prompt-lookup n-gram draft depth 0..7 verified by the target model (--slots 1; no --mtp, "
+                         "--dflash or --draft). Omitted defers to B70_PROMPT_LOOKUP; 0 disables explicitly")
     ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
@@ -4964,6 +5026,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots)
+        validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
     except ValueError as exc:
         ap.error(str(exc))
 
@@ -5011,6 +5074,7 @@ def main(argv: list[str] | None = None) -> int:
         p2p=args.p2p,
         draft=args.draft,
         vision=args.vision,
+        lookup=args.lookup,
     )
 
     with ExitStack() as resources:
@@ -5073,6 +5137,8 @@ def main(argv: list[str] | None = None) -> int:
         mtp_lbl = f"{eng.mtp}{'+adaptive' if eng.mtp_adaptive else ''}"
         if eng.spec_kind == "dflash2":
             mtp_lbl = f"dflash2(k={eng.dflash_spec})"
+        elif eng.spec_kind == "lookup":
+            mtp_lbl = f"lookup(k={eng.mtp})"
         print(
             f"[universal_server] Ready: {args.model_name} "
             f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "

@@ -105,6 +105,7 @@ class LaunchOptions:
     p2p: str | None = None           # TP>1 direct GPU P2P: None (default/env), "auto", or "off"
     mtp_weights: str | None = None   # Optional blk.40 MTP weights override path (GGUF / safetensors / HF dir)
     draft: str | None = None         # Explicit external drafter GGUF (Inkling-2 DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP)
+    lookup: int | None = None        # b70_engine prompt-lookup draft depth 0..7 (None = engine/env default, 0 = off)
     tool_dialect: str = "auto"
     strict_params: bool = False
 
@@ -180,6 +181,33 @@ def _validate_p2p_opt(p2p: str | None) -> str | None:
     if p2p not in ("auto", "off"):
         raise ValueError(f"Invalid --p2p {p2p!r}; expected auto or off")
     return p2p
+
+
+# Wave-16F/16H: b70_engine prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target model) runs on
+# the dense/MoE graph families below, one sequence per replica, with no other drafter.
+PROMPT_LOOKUP_ARCHS = B70_UNIVERSAL_LFM_ARCHS | frozenset({
+    "deepseek2", "glm4moelite", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5",
+})
+PROMPT_LOOKUP_MAX = 7
+
+
+def _validate_lookup_opt(lookup: Any) -> None:
+    if lookup is None:
+        return
+    if isinstance(lookup, bool) or not isinstance(lookup, int) or not 0 <= lookup <= PROMPT_LOOKUP_MAX:
+        raise ValueError(f"Invalid --lookup {lookup!r}; expected an integer 0..{PROMPT_LOOKUP_MAX}")
+
+
+def _engine_supports_lookup(engine_bin: Path) -> bool:
+    """A non-empty b70_engine that predates Wave-16F silently ignores --lookup; look for the flag in the image.
+    Missing or 0-byte stand-ins (unit tests) are treated as supporting it, like the embedded-nextn probe."""
+    try:
+        if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
+            return True
+        with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            return image.find(b"--prompt-lookup") >= 0 or image.find(b"--lookup") >= 0
+    except (OSError, ValueError):
+        return False
 
 
 def _server_supports_flag(server_py: Path, flag: str) -> bool:
@@ -487,6 +515,8 @@ class Inkling2Adapter:
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
         if opts.mtp not in (None, 0):
             raise ValueError("Inkling-2 does not support --mtp; use --draft for its DFlash-2 drafter")
+        if opts.lookup not in (None, 0):
+            raise ValueError("Inkling-2 does not support --lookup (prompt lookup); use --draft for its DFlash-2 drafter")
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
@@ -1166,6 +1196,26 @@ class B70UniversalAdapter:
         on_card = engine_dir / "scripts" / "on-card.sh"
         server_py = engine_dir / "serve" / "universal_server.py"
         tok_arg = "native" if (arch_low == "qwen4exp" or not tok_bin.is_file()) else str(tok_bin)
+        _validate_lookup_opt(opts.lookup)
+        if opts.lookup is not None and opts.lookup > 0:
+            if arch_low not in PROMPT_LOOKUP_ARCHS:
+                raise ValueError(
+                    f"--lookup (prompt lookup) is not supported for arch='{arch_low}' on b70-universal; supported: "
+                    + ", ".join(sorted(PROMPT_LOOKUP_ARCHS)))
+            if draft_path is not None:
+                raise ValueError("--lookup and --draft are mutually exclusive (one drafter per sequence)")
+            if eff_mtp not in (None, 0) or mtp_weights_path is not None:
+                raise ValueError("--lookup and --mtp/--mtp-weights are mutually exclusive (one drafter per sequence)")
+            if eff_slots > 1:
+                raise ValueError(
+                    f"--lookup runs one sequence per replica (--slots 1); got {eff_slots} slots. "
+                    "Use --profile single/long-ctx, or --slots 1 (with --replicas for parallel requests).")
+            if not _engine_supports_lookup(engine_bin):
+                raise ValueError(
+                    f"The bundled engine ({engine_bin}) predates prompt lookup and would ignore --lookup; "
+                    "update the B70 runtime release.")
+        if opts.lookup is not None and not _server_supports_flag(server_py, "--lookup"):
+            raise ValueError("Installed Arcane bundle does not support --lookup; update the B70 runtime release.")
 
         cmd = [
             sys.executable,
@@ -1218,6 +1268,8 @@ class B70UniversalAdapter:
         if mtp_weights_path is not None:
             preflight_mtp_weights_bundle(entry, engine_dir=engine_dir)
             cmd.extend(["--mtp-weights", mtp_weights_path])
+        if opts.lookup is not None:
+            cmd.extend(["--lookup", str(opts.lookup)])
         if opts.mtp_adaptive:
             cmd.append("--mtp-adaptive")
         if opts.mtp_tau is not None:
@@ -1261,6 +1313,8 @@ class B70UniversalAdapter:
             extra_lbl.append(f"slots={eff_slots}")
         if draft_path is not None:
             extra_lbl.append(f"draft={Path(draft_path).name}")
+        if opts.lookup is not None and opts.lookup > 0:
+            extra_lbl.append(f"lookup={opts.lookup}")
         extra_s = (", " + ", ".join(extra_lbl)) if extra_lbl else ""
 
         num_replicas = max(1, len(replica_groups))
@@ -1307,6 +1361,8 @@ class LlamaServerAdapter:
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
+        if opts.lookup not in (None, 0):
+            raise ValueError(f"--lookup (prompt lookup) needs the b70-universal engine; '{self.name}' does not support it")
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:

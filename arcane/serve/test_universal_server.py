@@ -1082,5 +1082,72 @@ class HttpTokenizerLockTest(unittest.TestCase):
         self.assertEqual(lock_states, [("write", True), ("read", True), ("parse", False)])
 
 
+
+class PromptLookupWorkerTest(unittest.TestCase):
+    """Wave-16K: --lookup K forwarding, validation and the older-binary fail-closed handshake."""
+
+    def _worker(self, lines, **kwargs):
+        with (patch.object(server.subprocess, "Popen") as popen,
+              patch.object(server.EngineWorker, "_readline_bytes", side_effect=list(lines))):
+            worker = server.EngineWorker("fake", None, 0, "", "fake.gguf", 4096, "f16", **kwargs)
+        return worker, popen.call_args.args[0]
+
+    def test_cap_lookup_confirms_and_forwards_depth(self):
+        worker, cmd = self._worker([b"@@CAP lookup=1\n", b"@@READY arch=llama slots=1 mtp=4 spec=lookup\n"], lookup=4)
+        self.assertEqual(cmd[cmd.index("--lookup") + 1], "4")
+        self.assertEqual(worker.spec_kind, "lookup")
+        self.assertEqual(worker.lookup, 4)
+        self.assertTrue(worker.ready)
+        self.assertIs(server._health_capabilities(worker.capabilities)["lookup"], True)
+
+    def test_ready_spec_lookup_confirms_without_cap(self):
+        worker, _ = self._worker([b"@@READY arch=deepseek2 slots=1 mtp=3 spec=lookup\n"], lookup=3)
+        self.assertTrue(worker.ready)
+        self.assertEqual(worker.observed_spec_kind, "lookup")
+        self.assertEqual(worker.observed_spec_depth, 3)
+
+    def test_older_binary_fails_closed_and_cleans_up(self):
+        for lines in ([b"@@READY arch=llama slots=1\n"],
+                      [b"@@CAP g2=1\n", b"@@READY arch=llama slots=1 mtp=0 spec=none\n"],
+                      [b"@@READY arch=llama slots=1 mtp=2 spec=lookup\n"]):
+            with self.subTest(lines=lines), patch.object(server.EngineWorker, "close") as close:
+                with self.assertRaisesRegex(RuntimeError, "did not confirm --lookup 4"):
+                    self._worker(lines, lookup=4)
+                close.assert_called_once()
+
+    def test_lookup_zero_and_omitted(self):
+        worker, cmd = self._worker([b"@@READY arch=llama slots=1\n"], lookup=0)
+        self.assertEqual(cmd[cmd.index("--lookup") + 1], "0")
+        self.assertEqual(worker.spec_kind, "none")
+        self.assertTrue(worker.ready)
+        worker, cmd = self._worker([b"@@READY arch=llama slots=1\n"])
+        self.assertNotIn("--lookup", cmd)
+        self.assertIsNone(worker.lookup)
+        self.assertNotIn("lookup", server._health_capabilities(worker.capabilities))
+
+    def test_validation(self):
+        server.validate_lookup_args(None, 8, "dir", "d.gguf", 3)
+        server.validate_lookup_args(0, 8, "dir", "", 3)
+        server.validate_lookup_args(7, 1, "", "", 0)
+        for args, msg in [((8, 1, "", "", 0), "0..7"), ((-1, 1, "", "", 0), "0..7"), ((True, 1, "", "", 0), "integer"),
+                          (("2", 1, "", "", 0), "integer"), ((2, 2, "", "", 0), "--slots 1"),
+                          ((2, 1, "dir", "", 0), "--dflash"), ((2, 1, "", "d.gguf", 0), "--draft"),
+                          ((2, 1, "", "", 1), "--mtp 1")]:
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, msg):
+                server.validate_lookup_args(*args)
+        with patch.object(server.subprocess, "Popen") as popen, self.assertRaisesRegex(ValueError, "--slots 1"):
+            server.EngineWorker("fake", None, 0, "", "fake.gguf", 4096, "f16", slots=4, lookup=2)
+        popen.assert_not_called()
+
+    def test_argparser_aliases(self):
+        ap = server.build_arg_parser()
+        base = ["--engine-bin", "b", "--model", "m.gguf"]
+        self.assertIsNone(ap.parse_args(base).lookup)
+        self.assertEqual(ap.parse_args([*base, "--lookup", "0"]).lookup, 0)
+        self.assertEqual(ap.parse_args([*base, "--prompt-lookup", "5"]).lookup, 5)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            server.main([*base, "--lookup", "3", "--slots", "2"])
+
+
 if __name__ == "__main__":
     unittest.main()

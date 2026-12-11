@@ -126,6 +126,16 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     )
     p.add_argument("--no-drafter", action="store_true", help="Disable speculative drafter / MTP (run plain target).")
     p.add_argument("--mtp", type=int, choices=tuple(range(8)), default=None, help="MTP speculative draft depth 0..7 (native b70_engine, e.g. qwen4exp).")
+    p.add_argument(
+        "--lookup",
+        "--prompt-lookup",
+        dest="lookup",
+        type=int,
+        choices=tuple(range(8)),
+        default=None,
+        help="Prompt-lookup n-gram draft depth 0..7 on native b70-universal (verified by the target model; one "
+        "sequence per replica, no --mtp/--draft). 0 disables; omitted uses the engine default.",
+    )
     p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
     p.add_argument(
         "--draft",
@@ -199,6 +209,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         mtp=getattr(args, "mtp", None),
         mtp_weights=getattr(args, "mtp_weights", None),
         draft=normalize_draft(getattr(args, "draft", None)),
+        lookup=getattr(args, "lookup", None),
         mtp_adaptive=bool(getattr(args, "mtp_adaptive", False)),
         mtp_tau=getattr(args, "mtp_tau", None),
         mtp_tau_cum=getattr(args, "mtp_tau_cum", None),
@@ -479,6 +490,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     draft = normalize_draft(getattr(args, "draft", None))
     if draft is not None and not args.model:
         raise ValueError("--draft requires an initial model for serve")
+    if getattr(args, "lookup", None) is not None and not args.model:
+        raise ValueError("--lookup requires an initial model for serve")
     if not args.model and (args.tool_dialect != "auto" or args.strict_params):
         raise ValueError("--tool-dialect and --strict-params apply to a model load; supply a model for serve")
     initial_load = None
@@ -505,6 +518,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "mtp": args.mtp,
             "mtp_weights": mtp_weights,
             "draft": draft,
+            "lookup": getattr(args, "lookup", None),
             "mtp_adaptive": args.mtp_adaptive,
             "mtp_tau": args.mtp_tau,
             "mtp_tau_cum": args.mtp_tau_cum,
@@ -546,6 +560,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--mtp-weights", mtp_weights])
         if draft is not None:
             cmd.extend(["--draft", draft])
+        if getattr(args, "lookup", None) is not None:
+            cmd.extend(["--lookup", str(args.lookup)])
         if args.mtp_adaptive:
             cmd.append("--mtp-adaptive")
         if args.mtp_tau is not None:
@@ -640,6 +656,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "mtp": args.mtp,
         "mtp_weights": normalize_mtp_weights(getattr(args, "mtp_weights", None)),
         "draft": normalize_draft(getattr(args, "draft", None)),
+        "lookup": getattr(args, "lookup", None),
         "mtp_adaptive": args.mtp_adaptive,
         "mtp_tau": args.mtp_tau,
         "mtp_tau_cum": args.mtp_tau_cum,
