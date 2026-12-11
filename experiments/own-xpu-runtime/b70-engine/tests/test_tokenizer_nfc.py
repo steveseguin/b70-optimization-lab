@@ -12,6 +12,7 @@ import hashlib
 import os
 from pathlib import Path
 import random
+import re
 import shlex
 import subprocess
 import tempfile
@@ -19,6 +20,7 @@ import unicodedata
 
 SHARED = Path(__file__).resolve().parents[2] / "shared"
 UCD_SHA256 = "871238e37e3be0696ec2bd0891119a041b052da1a84485eda05a5438724b223e"
+UCD_PROPS_SHA256 = "8875dccee2bc1a7c1fe568a3b502a9e78c9e0495afd96b6568b4294d0ed1f7e1"
 SOURCE = r"""
 #include "tokenizer_nfc.hpp"
 #include <iostream>
@@ -31,7 +33,12 @@ int main() {
         std::vector<uint32_t> in;
         uint32_t n;
         while (words >> std::hex >> n) in.push_back(n);
-        for (uint32_t cp : b70::nfc::normalize(in)) std::cout << std::hex << cp << ' ';
+        const auto nfc = b70::nfc::normalize(in);
+        if (std::all_of(in.begin(), in.end(), b70::nfc::stable_starter) && nfc != in) {
+            std::cerr << "unsafe NFC fast path\n";
+            return 1;
+        }
+        for (uint32_t cp : nfc) std::cout << std::hex << cp << ' ';
         std::cout << '\n';
     }
 }
@@ -51,6 +58,27 @@ def official_rows(path):
         ]
         # UAX #15 conformance relations for NFC.
         yield from ((c1, c2), (c2, c2), (c3, c2), (c4, c4), (c5, c4))
+
+
+def check_quick_check(path):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != UCD_PROPS_SHA256:
+        raise SystemExit("expected the pinned Unicode 15.1.0 DerivedNormalizationProps.txt")
+    header = (SHARED / "tokenizer_nfc_data.hpp").read_text(encoding="ascii")
+    ranges = header.split("Range not_stable_starters[] = {", 1)[1].split("};", 1)[0]
+    held = {cp for lo, hi in re.findall(r"{0x([\dA-F]+), 0x([\dA-F]+)}", ranges)
+            for cp in range(int(lo, 16), int(hi, 16) + 1)}
+    nfc_no_maybe = set()
+    for row in raw.decode("utf-8").splitlines():
+        fields = list(map(str.strip, row.partition("#")[0].split(";")))
+        if len(fields) != 3 or fields[1] != "NFC_QC" or fields[2] not in {"N", "M"}:
+            continue
+        start, _, end = fields[0].partition("..")
+        nfc_no_maybe.update(range(int(start, 16), int(end or start, 16) + 1))
+    assert nfc_no_maybe <= held
+    if unicodedata.unidata_version == "15.0.0":
+        assert all(cp in held for cp in range(0x110000) if unicodedata.combining(chr(cp)))
+    print(f"Fast path rejects all {len(nfc_no_maybe)} official NFC_QC No/Maybe scalars")
 
 
 def local_rows():
@@ -91,7 +119,10 @@ def check(binary, cases):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ucd", type=Path)
+    ap.add_argument("--props", type=Path, help="optional official Unicode 15.1 DerivedNormalizationProps.txt")
     args = ap.parse_args()
+    if args.props:
+        check_quick_check(args.props)
     with tempfile.TemporaryDirectory() as td:
         src, binary = (Path(td) / name for name in ("probe.cpp", "probe"))
         src.write_text(SOURCE, encoding="ascii")

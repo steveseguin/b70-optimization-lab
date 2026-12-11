@@ -1502,6 +1502,7 @@ private:
     static std::string normalize_hf_segment(std::string_view seg) {
         std::vector<uint32_t> cp;
         cp.reserve(seg.size());
+        bool stable = true;
         for (size_t pos = 0; pos < seg.size();) {
             const size_t start = pos;
             const auto c = decode_utf8_cp(seg.data(), seg.size(), pos);
@@ -1510,8 +1511,11 @@ private:
             if (width != expected || c > 0x10FFFFu || (c >= 0xD800u && c <= 0xDFFFu)) {
                 throw std::invalid_argument("Qwen3.5 Unicode profile expects valid UTF-8");
             }
+            stable = stable && nfc::stable_starter(c);
             cp.push_back(c);
         }
+        // A nonempty input cannot normalize to empty. Use it as the no-copy signal.
+        if (stable) return {};
         std::string normalized;
         normalized.reserve(seg.size());
         for (auto c : nfc::normalize(cp)) normalized += encode_utf8_cp(c);
@@ -1523,7 +1527,7 @@ private:
         std::string normalized;
         if (qwen35_unicode_ && std::any_of(seg.begin(), seg.end(), [](unsigned char c) { return c >= 0x80u; })) {
             normalized = normalize_hf_segment(seg);
-            seg = normalized;
+            if (!normalized.empty()) seg = normalized;
         }
         if (model_type == "gpt2" && uses_gpt4o_pre() && !tiktoken_mode_) {
             std::vector<int32_t> piece_ids;

@@ -60,6 +60,16 @@ inline uint32_t compose(uint32_t a, uint32_t b) {
 }
 } // namespace detail
 
+// Sufficient (not necessary) for NFC: no decomposition changes the scalar,
+// no canonical ordering can change, and no composition can end at the scalar.
+inline bool stable_starter(uint32_t cp) {
+    if (cp < 0x80u) return true;
+    const auto end = std::end(nfc_data::not_stable_starters);
+    const auto it = std::lower_bound(std::begin(nfc_data::not_stable_starters), end, cp,
+                                    [](auto range, uint32_t v) { return range.last < v; });
+    return it == end || cp < it->first;
+}
+
 inline std::vector<uint32_t> normalize(std::span<const uint32_t> input) {
     if (std::all_of(input.begin(), input.end(), [](uint32_t c) { return c < 0x80; })) {
         return {input.begin(), input.end()};
