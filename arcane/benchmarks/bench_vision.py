@@ -1,0 +1,1956 @@
+#!/usr/bin/env python3
+"""Wave-16N Vision & Fast OCR / 1080p Browser-UI Benchmark Suite for Arcane.
+
+Generates deterministic synthetic multimodal benchmarks at three resolutions:
+  - 512x512  (ocr_512):     Crisp invoice + monospace code receipt with ground-truth tokens
+  - 1024x1024 (table_1024): 4-column benchmark table + architecture block diagram
+  - 1920x1080 (browser_1080p): Realistic Chromium browser UI with omnibox, modal, toast,
+                               and 6 distinct labeled buttons (including "Deploy Model")
+
+Supports two benchmark execution backends:
+  1. Direct `b70_engine --serve` pipe (`I` -> `@@IMG`, `R`/`F`/`G`, `Q` -> `@@BYE`)
+     measuring cold/warm encode latency, TTFT, decode tok/s, seq4 burst throughput,
+     `B70_PROF=1` stage splits, and `B70_VIT_XMX=0` vs `1` parity & speedup.
+  2. OpenAI HTTP `/v1/chat/completions` against `universal_server.py`, supporting
+     single/multi-replica parallel throughput (`ThreadPoolExecutor`) and hybrid
+     text-only flagship + `--vision-helper` cold vs SHA-256 warm follow-up turns.
+
+Usage examples:
+  python3 arcane/benchmarks/bench_vision.py --self-test
+  python3 arcane/benchmarks/bench_vision.py --dry-run --out /tmp/arcane_vision_bench.json
+  python3 arcane/benchmarks/bench_vision.py --mode pipe --preset qwen3.5-4b --compare-xmx
+  python3 arcane/benchmarks/bench_vision.py --mode http --server-url http://127.0.0.1:8000 --concurrency 2
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+import datetime as dt
+import hashlib
+import http.client
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import selectors
+import shutil
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+from urllib.parse import urlsplit
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ENGINE_BIN = REPO_ROOT / "arcane" / "build" / "arcane"
+DEFAULT_SERVER_SCRIPT = REPO_ROOT / "arcane" / "serve" / "universal_server.py"
+DEFAULT_OUT_JSON = Path("/tmp/arcane_vision_bench.json")
+
+SCHEMA_VERSION = "arcane-vision-bench/v1"
+
+FONT_MONO_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+)
+FONT_SANS_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+)
+FONT_SANS_BOLD_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+)
+
+# Compact 5x7 uppercase/ASCII bitmap font for pure-Python P6 PPM fallback when Pillow is absent.
+_BITMAP_5X7: dict[str, tuple[str, ...]] = {
+    " ": ("00000", "00000", "00000", "00000", "00000", "00000", "00000"),
+    "!": ("00100", "00100", "00100", "00100", "00100", "00000", "00100"),
+    "$": ("00100", "01111", "10100", "01110", "00101", "11110", "00100"),
+    "%": ("11001", "11010", "00010", "00100", "01000", "01011", "10011"),
+    "(": ("00010", "00100", "01000", "01000", "01000", "00100", "00010"),
+    ")": ("01000", "00100", "00010", "00010", "00010", "00100", "01000"),
+    "+": ("00000", "00100", "00100", "11111", "00100", "00100", "00000"),
+    ",": ("00000", "00000", "00000", "00000", "00110", "00100", "01000"),
+    "-": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
+    ".": ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
+    "/": ("00001", "00010", "00010", "00100", "01000", "01000", "10000"),
+    ":": ("00000", "01100", "01100", "00000", "01100", "01100", "00000"),
+    "=": ("00000", "00000", "11111", "00000", "11111", "00000", "00000"),
+    "_": ("00000", "00000", "00000", "00000", "00000", "00000", "11111"),
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
+    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("00110", "01000", "10000", "11110", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
+    "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "B": ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
+    "C": ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
+    "D": ("11100", "10010", "10001", "10001", "10001", "10010", "11100"),
+    "E": ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
+    "F": ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
+    "G": ("01110", "10001", "10000", "10111", "10001", "10001", "01110"),
+    "H": ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    "I": ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "J": ("00111", "00010", "00010", "00010", "10010", "10010", "01100"),
+    "K": ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
+    "L": ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
+    "M": ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
+    "N": ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
+    "O": ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "P": ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
+    "Q": ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
+    "R": ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
+    "S": ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
+    "T": ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
+    "U": ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    "V": ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
+    "W": ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
+    "X": ("10001", "10001", "01010", "00100", "01010", "10001", "10001"),
+    "Y": ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
+    "Z": ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
+    "a": ("00000", "00000", "01110", "00001", "01111", "10001", "01111"),
+    "b": ("10000", "10000", "11110", "10001", "10001", "10001", "11110"),
+    "c": ("00000", "00000", "01110", "10000", "10000", "10001", "01110"),
+    "d": ("00001", "00001", "01111", "10001", "10001", "10001", "01111"),
+    "e": ("00000", "00000", "01110", "10001", "11111", "10000", "01110"),
+    "f": ("00110", "01001", "01000", "11100", "01000", "01000", "01000"),
+    "g": ("00000", "01111", "10001", "10001", "01111", "00001", "01110"),
+    "h": ("10000", "10000", "11110", "10001", "10001", "10001", "10001"),
+    "i": ("00100", "00000", "01100", "00100", "00100", "00100", "01110"),
+    "k": ("10000", "10000", "10010", "10100", "11000", "10100", "10010"),
+    "l": ("01100", "00100", "00100", "00100", "00100", "00100", "01110"),
+    "m": ("00000", "00000", "11010", "10101", "10101", "10101", "10101"),
+    "n": ("00000", "00000", "11110", "10001", "10001", "10001", "10001"),
+    "o": ("00000", "00000", "01110", "10001", "10001", "10001", "01110"),
+    "p": ("00000", "11110", "10001", "10001", "11110", "10000", "10000"),
+    "q": ("00000", "01111", "10001", "10001", "01111", "00001", "00001"),
+    "r": ("00000", "00000", "10110", "11001", "10000", "10000", "10000"),
+    "s": ("00000", "00000", "01111", "10000", "01110", "00001", "11110"),
+    "t": ("01000", "01000", "11100", "01000", "01000", "01001", "00110"),
+    "u": ("00000", "00000", "10001", "10001", "10001", "10011", "01101"),
+    "v": ("00000", "00000", "10001", "10001", "10001", "01010", "00100"),
+    "w": ("00000", "00000", "10001", "10001", "10101", "10101", "01010"),
+    "x": ("00000", "00000", "10001", "01010", "00100", "01010", "10001"),
+    "y": ("00000", "10001", "10001", "01111", "00001", "10001", "01110"),
+    "z": ("00000", "00000", "11111", "00010", "00100", "01000", "11111"),
+}
+
+MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "qwen3.5-4b": {
+        "label": "Qwen3.5-4B (Q4_K_M)",
+        "arch": "qwen35",
+        "model": "/media/steve/extended-ssd/llm-models/canary-bench/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf",
+        "vision": "/media/steve/extended-ssd/llm-models/canary-bench/Qwen3.5-4B-GGUF/mmproj-BF16.gguf",
+        "cards": "4",
+        "ctx": 8192,
+        "env": {"B70_QWEN35_VISION_MAX_TOKENS": "2048"},
+    },
+    "inkling-2-mini": {
+        "label": "Inkling-2-Mini + DFlash-2",
+        "arch": "inkling2",
+        "model": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+        "vision": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/mmproj-BF16.gguf",
+        "draft": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/dflash2-Inkling-2-Mini-Q8_0.gguf",
+        "cards": "4",
+        "ctx": 8192,
+        "env": {},
+    },
+    "qwen3.8-27b-tp1": {
+        "label": "Qwen3.8-27B Q4_K_M + MTP (1x)",
+        "arch": "qwen35",
+        "model": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "vision": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/mmproj-BF16.gguf",
+        "draft": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/mtp-Qwen3.8-27B-Q8_0.gguf",
+        "spec": 3,
+        "cards": "4",
+        "ctx": 8192,
+        "env": {"B70_QWEN35_VISION_MAX_TOKENS": "2048"},
+    },
+    "qwen3.8-27b-tp2": {
+        "label": "Qwen3.8-27B Q4_K_M + MTP (2x)",
+        "arch": "qwen35",
+        "model": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/Qwen3.8-27B-Q4_K_M.gguf",
+        "vision": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/mmproj-BF16.gguf",
+        "draft": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/mtp-Qwen3.8-27B-Q8_0.gguf",
+        "spec": 3,
+        "cards": "4,5",
+        "ctx": 8192,
+        "env": {"B70_QWEN35_VISION_MAX_TOKENS": "2048"},
+    },
+    "gemma-4-12b": {
+        "label": "Gemma-4-12B-it (Q8_0)",
+        "arch": "gemma4",
+        "model": "/media/steve/extended-ssd/model-cold-storage/windows-models/gemma-4-12B-it-Q8_0.gguf",
+        "vision": "/media/steve/extended-ssd/model-cold-storage/windows-models/mmproj-gemma-4-12B-it-Q8_0.gguf",
+        "cards": "4",
+        "ctx": 8192,
+        "env": {},
+    },
+    "qwen4-35b-a3b-helper": {
+        "label": "Qwen4-35B-A3B + Qwen3.5-4B Vision Helper",
+        "arch": "qwen4exp",
+        "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "vision": "",
+        "vision_helper": "qwen3.5-4b",
+        "cards": "0,1",
+        "helper_card": "4",
+        "ctx": 8192,
+        "env": {},
+    },
+}
+
+
+@dataclass
+class ButtonTarget:
+    label: str
+    bbox_px: list[int]
+    center_px: list[int]
+    bbox_norm1000: list[int]
+    center_norm1000: list[int]
+
+
+@dataclass
+class TestCaseImage:
+    case_id: str
+    width: int
+    height: int
+    rgb_path: Path
+    image_path: Path
+    mime_type: str
+    sha256_rgb: str
+    prompt: str
+    expected_tokens: list[str]
+    reference_text: str
+    table_cells: dict[str, str] = field(default_factory=dict)
+    buttons: list[ButtonTarget] = field(default_factory=list)
+    target_button: str | None = None
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "width": self.width,
+            "height": self.height,
+            "rgb_path": str(self.rgb_path),
+            "image_path": str(self.image_path),
+            "mime_type": self.mime_type,
+            "sha256_rgb": self.sha256_rgb,
+            "prompt": self.prompt,
+            "expected_tokens": self.expected_tokens,
+            "table_cells": self.table_cells,
+            "target_button": self.target_button,
+            "buttons": [asdict(b) for b in self.buttons],
+        }
+
+
+# --------------------------------------------------------------------------- image generation
+
+def resolve_image_workdir(workdir: Path | None = None) -> Path:
+    """Pick /dev/shm when writable for zero-flush RGB handoff, else tempfile dir."""
+    if workdir is not None:
+        workdir.mkdir(parents=True, exist_ok=True)
+        return workdir
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        d = shm / "arcane_vision_bench"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    d = Path(tempfile.gettempdir()) / "arcane_vision_bench"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+class _PureRgbCanvas:
+    """Zero-dependency RGB raster canvas with bitmap font rendering for PPM P6 fallback."""
+
+    def __init__(self, width: int, height: int, bg: tuple[int, int, int] = (255, 255, 255)):
+        self.width = width
+        self.height = height
+        row = bytes(bg) * width
+        self.buf = bytearray(row * height)
+
+    def fill_rect(self, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int]) -> None:
+        cx0 = max(0, min(self.width, x0))
+        cx1 = max(0, min(self.width, x1))
+        cy0 = max(0, min(self.height, y0))
+        cy1 = max(0, min(self.height, y1))
+        if cx1 <= cx0 or cy1 <= cy0:
+            return
+        span = bytes(color) * (cx1 - cx0)
+        stride = self.width * 3
+        row_bytes = len(span)
+        for y in range(cy0, cy1):
+            off = y * stride + cx0 * 3
+            self.buf[off:off + row_bytes] = span
+
+    def stroke_rect(self, x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int], width: int = 2) -> None:
+        self.fill_rect(x0, y0, x1, y0 + width, color)
+        self.fill_rect(x0, y1 - width, x1, y1, color)
+        self.fill_rect(x0, y0, x0 + width, y1, color)
+        self.fill_rect(x1 - width, y0, x1, y1, color)
+
+    def draw_text(self, x: int, y: int, text: str, color: tuple[int, int, int], scale: int = 2) -> None:
+        cursor_x = x
+        adv = 6 * scale
+        for ch in text:
+            glyph = _BITMAP_5X7.get(ch) or _BITMAP_5X7.get(ch.upper())
+            if glyph is None:
+                cursor_x += adv
+                continue
+            for gy, row in enumerate(glyph):
+                for gx, bit in enumerate(row):
+                    if bit == "1":
+                        px = cursor_x + gx * scale
+                        py = y + gy * scale
+                        self.fill_rect(px, py, px + scale, py + scale, color)
+            cursor_x += adv
+
+    def set_pixel(self, x: int, y: int, color: tuple[int, int, int]) -> None:
+        if 0 <= x < self.width and 0 <= y < self.height:
+            off = (y * self.width + x) * 3
+            self.buf[off:off + 3] = bytes(color)
+
+    def to_rgb_bytes(self) -> bytes:
+        return bytes(self.buf)
+
+    def to_ppm_bytes(self) -> bytes:
+        header = f"P6\n{self.width} {self.height}\n255\n".encode("ascii")
+        return header + self.buf
+
+
+def _load_pil_font(candidates: tuple[str, ...], size: int):
+    from PIL import ImageFont
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _apply_nonce_pixel(rgb: bytearray, w: int, h: int, nonce: int) -> None:
+    """Flip the bottom-right pixel deterministically when nonce > 0 to create unique SHA-256 frames."""
+    if nonce <= 0 or w <= 0 or h <= 0:
+        return
+    off = ((h - 1) * w + (w - 1)) * 3
+    rgb[off] = (rgb[off] + nonce * 37) & 0xFF
+    rgb[off + 1] = (rgb[off + 1] + nonce * 73) & 0xFF
+    rgb[off + 2] = (rgb[off + 2] + nonce * 19) & 0xFF
+
+
+def _build_ocr_512_spec() -> dict[str, Any]:
+    lines = [
+        ("ARCANE COMPUTE INVOICE & KERNEL RECEIPT", True),
+        ("Invoice ID: INV-2026-8472", True),
+        ("Issued: 2026-12-11   Target: Intel Arc Pro B70", False),
+        ("Item 1: Xe2 XMX DPAS ViT GEMM   $891.50", False),
+        ("Item 2: SLM FA2 Attention Kernel $500.00", False),
+        ("Total: $1,391.50", True),
+        ("Kernel Signature:", True),
+        ("compute_dpas_tile(M=64, K=4304)", True),
+        ("Status: VERIFIED_PASS  CRC32: 0x8F41C209", False),
+    ]
+    return {
+        "lines": lines,
+        "expected": ["INV-2026-8472", "$1,391.50", "compute_dpas_tile(M=64, K=4304)"],
+        "reference": "INV-2026-8472 $1,391.50 compute_dpas_tile(M=64, K=4304)",
+        "prompt": (
+            "Read the image carefully and transcribe verbatim: "
+            "(1) the Invoice ID, (2) the Total amount, and (3) the Kernel Signature function call."
+        ),
+    }
+
+
+def _build_table_1024_spec() -> dict[str, Any]:
+    headers = ["Model", "Prefill tok/s", "Decode tok/s", "ViT img/s"]
+    rows = [
+        ["Qwen4-35B-A3B", "1420.5", "473.4", "38.2"],
+        ["Inkling-2-Mini", "1890.0", "592.3", "61.5"],
+        ["Qwen3.8-27B", "4833.0", "148.6", "29.4"],
+        ["Qwen3.5-4B", "3210.8", "107.4", "94.8"],
+    ]
+    pipeline = ["RGB Frame", "ViT XMX DPAS", "SLM FA2", "Merger", "3D M-RoPE", "LLM Decode"]
+    return {
+        "headers": headers,
+        "rows": rows,
+        "pipeline": pipeline,
+        "expected": ["473.4", "592.3", "4833.0", "107.4"],
+        "table_cells": {
+            "473.4": "Qwen4-35B-A3B",
+            "592.3": "Inkling-2-Mini",
+            "4833.0": "Qwen3.8-27B",
+            "107.4": "Qwen3.5-4B",
+        },
+        "reference": "Qwen4-35B-A3B 473.4 Inkling-2-Mini 592.3 Qwen3.8-27B 4833.0 Qwen3.5-4B 107.4",
+        "prompt": (
+            "Extract the numeric values from the 4-column benchmark table for "
+            "Qwen4-35B-A3B, Inkling-2-Mini, Qwen3.8-27B, and Qwen3.5-4B, "
+            "specifically including 473.4, 592.3, 4833.0, and 107.4, and list the block diagram stages."
+        ),
+    }
+
+
+def _build_browser_1080p_spec() -> dict[str, Any]:
+    # Put "Deploy Model" at x=[1230..1450], y=[710..770] so pixel center (1340, 740) > 1000
+    # and normalized [0..1000] center is (698, 685) — unambiguous even in auto coord_space.
+    button_defs = [
+        ("Deploy Model", [1230, 710, 1450, 770], (22, 119, 255), (255, 255, 255)),
+        ("Run Benchmark", [980, 710, 1200, 770], (44, 160, 44), (255, 255, 255)),
+        ("Cancel", [730, 710, 950, 770], (235, 238, 243), (26, 26, 26)),
+        ("Inspect Logs", [50, 320, 260, 372], (243, 245, 248), (26, 26, 26)),
+        ("Save Preset", [50, 396, 260, 448], (243, 245, 248), (26, 26, 26)),
+        ("Reset KV", [50, 472, 260, 524], (254, 242, 242), (185, 28, 28)),
+    ]
+    buttons: list[ButtonTarget] = []
+    for label, box, _, _ in button_defs:
+        cx = (box[0] + box[2]) // 2
+        cy = (box[1] + box[3]) // 2
+        buttons.append(ButtonTarget(
+            label=label,
+            bbox_px=box,
+            center_px=[cx, cy],
+            bbox_norm1000=[round(box[0] * 1000 / 1920), round(box[1] * 1000 / 1080),
+                           round(box[2] * 1000 / 1920), round(box[3] * 1000 / 1080)],
+            center_norm1000=[round(cx * 1000 / 1920), round(cy * 1000 / 1080)],
+        ))
+    return {
+        "url": "https://neural.download/arcane",
+        "tabs": ["Arcane Control Panel", "Model Registry", "Vision Bench"],
+        "sidebar": ["Overview", "Deployments", "Benchmarks"],
+        "modal_title": "Deploy Inference Endpoint",
+        "fields": [
+            ("Model Checkpoint", "Qwen3.8-27B-Q4_K_M"),
+            ("Vision Projector", "mmproj-BF16.gguf"),
+            ("Context / Vision Max", "ctx=8192  vision_max_tokens=2048"),
+        ],
+        "toast": "Status: Ready on Intel Arc Pro B70 (TP=2, XMX DPAS active)",
+        "button_defs": button_defs,
+        "buttons": buttons,
+        "target_button": "Deploy Model",
+        "expected": ["https://neural.download/arcane", "Deploy Model"],
+        "reference": "https://neural.download/arcane Deploy Model",
+        "prompt": (
+            "Read the URL in the browser omnibox and return JSON with the exact URL and the "
+            "center coordinates [x, y] in 1920x1080 pixels (or [0..1000] normalized) to click "
+            "the \"Deploy Model\" button: {\"url\": \"...\", \"x\": <int>, \"y\": <int>}."
+        ),
+    }
+
+
+def _render_case_pil(case_id: str, w: int, h: int, spec: dict[str, Any]) -> tuple[bytes, bytes]:
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    if case_id == "ocr_512":
+        draw.rectangle([16, 16, w - 16, h - 16], fill=(250, 251, 253), outline=(30, 41, 59), width=3)
+        draw.rectangle([16, 16, w - 16, 76], fill=(22, 33, 52))
+        f_title = _load_pil_font(FONT_SANS_BOLD_CANDIDATES, 16)
+        f_bold = _load_pil_font(FONT_MONO_CANDIDATES, 19)
+        f_reg = _load_pil_font(FONT_MONO_CANDIDATES, 16)
+        draw.text((28, 36), spec["lines"][0][0], fill=(255, 255, 255), font=f_title)
+        y = 100
+        for line, bold in spec["lines"][1:]:
+            if line.startswith("Total:"):
+                draw.line([30, y - 8, w - 30, y - 8], fill=(180, 190, 205), width=2)
+            font = f_bold if bold else f_reg
+            color = (15, 23, 42) if bold else (51, 65, 85)
+            draw.text((30, y), line, fill=color, font=font)
+            y += 44 if bold else 38
+    elif case_id == "table_1024":
+        f_hdr = _load_pil_font(FONT_SANS_BOLD_CANDIDATES, 32)
+        f_th = _load_pil_font(FONT_SANS_BOLD_CANDIDATES, 22)
+        f_td = _load_pil_font(FONT_MONO_CANDIDATES, 22)
+        f_blk = _load_pil_font(FONT_SANS_BOLD_CANDIDATES, 15)
+        draw.text((48, 36), "Arcane Wave-16N Multimodal Benchmark Matrix", fill=(18, 24, 38), font=f_hdr)
+        tx0, ty0, row_h = 48, 112, 84
+        col_w = [280, 210, 210, 228]
+        # Header
+        cx = tx0
+        for label, cw in zip(spec["headers"], col_w):
+            draw.rectangle([cx, ty0, cx + cw, ty0 + row_h], fill=(28, 42, 68), outline=(203, 213, 225), width=2)
+            draw.text((cx + 16, ty0 + 28), label, fill=(255, 255, 255), font=f_th)
+            cx += cw
+        # Rows
+        for ri, row in enumerate(spec["rows"]):
+            ry = ty0 + (ri + 1) * row_h
+            cx = tx0
+            bg = (248, 250, 252) if ri % 2 == 0 else (255, 255, 255)
+            for ci, (cell, cw) in enumerate(zip(row, col_w)):
+                draw.rectangle([cx, ry, cx + cw, ry + row_h], fill=bg, outline=(148, 163, 184), width=2)
+                font = f_th if ci == 0 else f_td
+                draw.text((cx + 16, ry + 28), cell, fill=(15, 23, 42), font=font)
+                cx += cw
+        # Architecture block diagram below table
+        draw.text((48, 595), "End-to-End Zero-PCIe Vision Pipeline", fill=(30, 41, 59), font=f_th)
+        stages = spec["pipeline"]
+        bx, by, bw, bh, gap = 48, 660, 140, 108, 18
+        palette = [(31, 119, 180), (44, 160, 44), (44, 160, 44), (255, 127, 14), (107, 76, 154), (28, 42, 68)]
+        for idx, (st, col) in enumerate(zip(stages, palette)):
+            x0 = bx + idx * (bw + gap)
+            draw.rounded_rectangle([x0, by, x0 + bw, by + bh], radius=10, fill=col)
+            tb = draw.textbbox((0, 0), st, font=f_blk)
+            tx = x0 + (bw - (tb[2] - tb[0])) // 2
+            ty = by + (bh - (tb[3] - tb[1])) // 2
+            draw.text((tx, ty), st, fill=(255, 255, 255), font=f_blk)
+            if idx + 1 < len(stages):
+                ax0, ay = x0 + bw, by + bh // 2
+                draw.line([ax0 + 2, ay, ax0 + gap - 2, ay], fill=(71, 85, 105), width=4)
+        draw.rectangle([48, 825, w - 48, 955], fill=(241, 245, 249), outline=(148, 163, 184), width=2)
+        draw.text((70, 848), "Key Values: Qwen4-35B-A3B = 473.4  |  Inkling-2-Mini = 592.3", fill=(15, 23, 42), font=f_td)
+        draw.text((70, 892), "            Qwen3.8-27B   = 4833.0 |  Qwen3.5-4B     = 107.4", fill=(15, 23, 42), font=f_td)
+    elif case_id == "browser_1080p":
+        f_ui = _load_pil_font(FONT_SANS_CANDIDATES, 22)
+        f_ui_bold = _load_pil_font(FONT_SANS_BOLD_CANDIDATES, 24)
+        f_title = _load_pil_font(FONT_SANS_BOLD_CANDIDATES, 32)
+        f_url = _load_pil_font(FONT_MONO_CANDIDATES, 22)
+        f_small = _load_pil_font(FONT_SANS_CANDIDATES, 16)
+        # Browser chrome
+        draw.rectangle([0, 0, w, 58], fill=(222, 225, 230))
+        tx = 20
+        for idx, tab in enumerate(spec["tabs"]):
+            fill = (255, 255, 255) if idx == 0 else (206, 211, 218)
+            draw.rounded_rectangle([tx, 10, tx + 290, 58], radius=8, fill=fill)
+            draw.text((tx + 18, 22), tab, fill=(26, 26, 26), font=f_ui)
+            tx += 302
+        # Omnibox bar
+        draw.rectangle([0, 58, w, 124], fill=(255, 255, 255), outline=(218, 220, 224), width=2)
+        draw.rounded_rectangle([180, 70, w - 180, 112], radius=18, fill=(241, 243, 244), outline=(189, 193, 198), width=2)
+        draw.text((210, 79), spec["url"], fill=(32, 33, 36), font=f_url)
+        # Sidebar
+        draw.rectangle([0, 124, 310, h], fill=(248, 249, 251), outline=(218, 220, 224), width=2)
+        draw.text((50, 158), "ARCANE CONSOLE", fill=(30, 41, 59), font=f_ui_bold)
+        sy = 212
+        for item in spec["sidebar"]:
+            draw.text((50, sy), item, fill=(71, 85, 105), font=f_ui)
+            sy += 34
+        # Main modal card
+        draw.rounded_rectangle([380, 190, 1560, 840], radius=14, fill=(255, 255, 255), outline=(203, 213, 225), width=3)
+        draw.text((430, 230), spec["modal_title"], fill=(15, 23, 42), font=f_title)
+        draw.line([430, 286, 1510, 286], fill=(226, 232, 240), width=2)
+        fy = 320
+        for label, val in spec["fields"]:
+            draw.text((430, fy), label, fill=(71, 85, 105), font=f_ui)
+            draw.rounded_rectangle([430, fy + 34, 1510, fy + 86], radius=8, fill=(248, 250, 252), outline=(148, 163, 184), width=2)
+            draw.text((450, fy + 48), val, fill=(15, 23, 42), font=f_url)
+            fy += 116
+        # Buttons
+        for label, box, bg_col, fg_col in spec["button_defs"]:
+            draw.rounded_rectangle(box, radius=8, fill=bg_col, outline=(148, 163, 184) if bg_col[0] > 200 else bg_col, width=2)
+            tb = draw.textbbox((0, 0), label, font=f_ui_bold)
+            tx = box[0] + ((box[2] - box[0]) - (tb[2] - tb[0])) // 2
+            ty = box[1] + ((box[3] - box[1]) - (tb[3] - tb[1])) // 2 - 2
+            draw.text((tx, ty), label, fill=fg_col, font=f_ui_bold)
+        # Status toast
+        draw.rounded_rectangle([380, 920, 1280, 976], radius=8, fill=(236, 253, 245), outline=(16, 185, 129), width=2)
+        draw.text((406, 938), spec["toast"], fill=(6, 95, 70), font=f_small)
+    else:
+        raise ValueError(f"unknown case_id: {case_id}")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return img.tobytes(), buf.getvalue()
+
+
+def _render_case_pure(case_id: str, w: int, h: int, spec: dict[str, Any]) -> tuple[bytes, bytes]:
+    c = _PureRgbCanvas(w, h, bg=(255, 255, 255))
+    if case_id == "ocr_512":
+        c.stroke_rect(12, 12, w - 12, h - 12, (30, 41, 59), width=3)
+        c.fill_rect(12, 12, w - 12, 68, (22, 33, 52))
+        c.draw_text(24, 30, "ARCANE RECEIPT", (255, 255, 255), scale=2)
+        y = 92
+        for line, bold in spec["lines"][1:]:
+            c.draw_text(24, y, line[:40], (15, 23, 42) if bold else (60, 72, 90), scale=2)
+            y += 42
+    elif case_id == "table_1024":
+        c.draw_text(40, 36, "ARCANE BENCHMARK TABLE", (18, 24, 38), scale=3)
+        tx0, ty0, row_h = 40, 110, 80
+        col_w = [280, 210, 210, 220]
+        cx = tx0
+        for label, cw in zip(spec["headers"], col_w):
+            c.fill_rect(cx, ty0, cx + cw, ty0 + row_h, (28, 42, 68))
+            c.stroke_rect(cx, ty0, cx + cw, ty0 + row_h, (203, 213, 225), width=2)
+            c.draw_text(cx + 12, ty0 + 28, label[:16], (255, 255, 255), scale=2)
+            cx += cw
+        for ri, row in enumerate(spec["rows"]):
+            ry = ty0 + (ri + 1) * row_h
+            cx = tx0
+            for cell, cw in zip(row, col_w):
+                c.fill_rect(cx, ry, cx + cw, ry + row_h, (248, 250, 252))
+                c.stroke_rect(cx, ry, cx + cw, ry + row_h, (148, 163, 184), width=2)
+                c.draw_text(cx + 12, ry + 28, cell[:16], (15, 23, 42), scale=2)
+                cx += cw
+        for idx, st in enumerate(spec["pipeline"]):
+            x0 = 40 + idx * 155
+            c.fill_rect(x0, 620, x0 + 138, 720, (31, 119, 180))
+            c.draw_text(x0 + 8, 660, st[:10], (255, 255, 255), scale=2)
+    elif case_id == "browser_1080p":
+        c.fill_rect(0, 0, w, 58, (222, 225, 230))
+        c.fill_rect(180, 70, w - 180, 112, (241, 243, 244))
+        c.stroke_rect(180, 70, w - 180, 112, (189, 193, 198), width=2)
+        c.draw_text(210, 82, spec["url"], (32, 33, 36), scale=2)
+        c.fill_rect(0, 124, 310, h, (248, 249, 251))
+        c.stroke_rect(380, 190, 1560, 840, (203, 213, 225), width=3)
+        c.draw_text(430, 230, spec["modal_title"], (15, 23, 42), scale=3)
+        for label, box, bg_col, fg_col in spec["button_defs"]:
+            c.fill_rect(box[0], box[1], box[2], box[3], bg_col)
+            c.stroke_rect(box[0], box[1], box[2], box[3], (100, 116, 139), width=2)
+            c.draw_text(box[0] + 16, box[1] + 20, label, fg_col, scale=2)
+        c.fill_rect(380, 920, 1280, 976, (236, 253, 245))
+        c.draw_text(400, 940, spec["toast"], (6, 95, 70), scale=2)
+    else:
+        raise ValueError(f"unknown case_id: {case_id}")
+    return c.to_rgb_bytes(), c.to_ppm_bytes()
+
+
+def generate_test_image(
+    case_id: str,
+    workdir: Path | None = None,
+    nonce: int = 0,
+    tag: str = "",
+) -> TestCaseImage:
+    """Deterministically generate one synthetic vision benchmark image (.rgb + .png/.ppm)."""
+    specs = {
+        "ocr_512": (512, 512, _build_ocr_512_spec),
+        "table_1024": (1024, 1024, _build_table_1024_spec),
+        "browser_1080p": (1920, 1080, _build_browser_1080p_spec),
+    }
+    if case_id not in specs:
+        raise ValueError(f"Unknown benchmark case {case_id!r}; expected one of {tuple(specs)}")
+    w, h, builder = specs[case_id]
+    spec = builder()
+    out_dir = resolve_image_workdir(workdir)
+    suffix_tag = f"_{tag}" if tag else ""
+    nonce_tag = f"_n{nonce}" if nonce else ""
+    stem = f"{case_id}{suffix_tag}{nonce_tag}"
+
+    used_pil = False
+    try:
+        from PIL import Image
+        rgb_bytes, encoded_bytes = _render_case_pil(case_id, w, h, spec)
+        ext = ".png"
+        mime = "image/png"
+        used_pil = True
+    except ImportError:
+        rgb_bytes, encoded_bytes = _render_case_pure(case_id, w, h, spec)
+        ext = ".ppm"
+        mime = "image/x-portable-pixmap"
+
+    if nonce > 0:
+        mut = bytearray(rgb_bytes)
+        _apply_nonce_pixel(mut, w, h, nonce)
+        rgb_bytes = bytes(mut)
+        if used_pil:
+            from PIL import Image
+            buf = io.BytesIO()
+            Image.frombytes("RGB", (w, h), rgb_bytes).save(buf, format="PNG")
+            encoded_bytes = buf.getvalue()
+        else:
+            encoded_bytes = f"P6\n{w} {h}\n255\n".encode("ascii") + rgb_bytes
+
+    rgb_path = out_dir / f"{stem}.rgb"
+    img_path = out_dir / f"{stem}{ext}"
+    rgb_path.write_bytes(rgb_bytes)
+    img_path.write_bytes(encoded_bytes)
+    sha256_rgb = hashlib.sha256(rgb_bytes).hexdigest()
+
+    return TestCaseImage(
+        case_id=case_id,
+        width=w,
+        height=h,
+        rgb_path=rgb_path,
+        image_path=img_path,
+        mime_type=mime,
+        sha256_rgb=sha256_rgb,
+        prompt=spec["prompt"],
+        expected_tokens=spec["expected"],
+        reference_text=spec["reference"],
+        table_cells=spec.get("table_cells", {}),
+        buttons=spec.get("buttons", []),
+        target_button=spec.get("target_button"),
+    )
+
+
+def generate_test_suite(workdir: Path | None = None, cases: tuple[str, ...] = ("ocr_512", "table_1024", "browser_1080p")) -> list[TestCaseImage]:
+    return [generate_test_image(cid, workdir=workdir) for cid in cases]
+
+
+# --------------------------------------------------------------------------- quality scoring
+
+def levenshtein_distance(a: str, b: str) -> int:
+    """Compute exact Levenshtein edit distance in O(min(len(a), len(b))) space."""
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            ins = curr[j - 1] + 1
+            dele = prev[j] + 1
+            sub = prev[j - 1] + (0 if ca == cb else 1)
+            curr.append(min(ins, dele, sub))
+        prev = curr
+    return prev[-1]
+
+
+def _norm_ws(s: str) -> str:
+    return re.sub(r"\s+", " ", s.strip())
+
+
+def score_ocr(
+    prediction: str,
+    expected_tokens: list[str],
+    reference_text: str | None = None,
+) -> dict[str, Any]:
+    """Score exact keyword recall and character error rate (CER)."""
+    pred_norm = _norm_ws(prediction)
+    matched: list[str] = []
+    missing: list[str] = []
+    for tok in expected_tokens:
+        if tok in prediction or _norm_ws(tok) in pred_norm:
+            matched.append(tok)
+        else:
+            missing.append(tok)
+    recall = len(matched) / len(expected_tokens) if expected_tokens else 1.0
+
+    ref = reference_text if reference_text is not None else " ".join(expected_tokens)
+    ref_norm = _norm_ws(ref)
+    if not ref_norm:
+        cer = 0.0
+    elif pred_norm == ref_norm:
+        cer = 0.0
+    else:
+        # Also evaluate extracted-token CER when prediction wraps answers in prose.
+        full_cer = levenshtein_distance(pred_norm, ref_norm) / len(ref_norm)
+        if not missing and len(pred_norm) > len(ref_norm):
+            # All required tokens matched inside verbose prose: score against matched token span.
+            extracted = _norm_ws(" ".join(matched))
+            tok_cer = levenshtein_distance(extracted, ref_norm) / len(ref_norm)
+            cer = min(full_cer, tok_cer)
+        else:
+            cer = full_cer
+    return {
+        "ocr_recall": round(recall, 4),
+        "matched_tokens": matched,
+        "missing_tokens": missing,
+        "cer": round(cer, 4),
+        "exact_match": len(missing) == 0,
+    }
+
+
+def score_table_qa(
+    prediction: str,
+    expected_tokens: list[str],
+    table_cells: dict[str, str] | None = None,
+    reference_text: str | None = None,
+) -> dict[str, Any]:
+    """Score structured table extraction accuracy (cell value + optional row association)."""
+    base = score_ocr(prediction, expected_tokens, reference_text=reference_text)
+    if not table_cells:
+        base["table_qa_accuracy"] = base["ocr_recall"]
+        return base
+    paired = 0
+    for val, row_name in table_cells.items():
+        if val in prediction and row_name.lower() in prediction.lower():
+            paired += 1
+    pair_acc = paired / len(table_cells)
+    # Report numeric recall if row names weren't requested verbatim, or combined accuracy.
+    base["table_cell_recall"] = base["ocr_recall"]
+    base["table_row_paired_accuracy"] = round(pair_acc, 4)
+    base["table_qa_accuracy"] = round(0.5 * base["ocr_recall"] + 0.5 * pair_acc if paired else base["ocr_recall"], 4)
+    return base
+
+
+def parse_ui_coordinates(
+    prediction: str,
+    width: int = 1920,
+    height: int = 1080,
+    coord_space: str = "auto",
+) -> tuple[float, float] | None:
+    """Extract (px, py) in image pixels from JSON, bbox, or coordinate text."""
+    # Try JSON object extraction first.
+    for m in re.finditer(r"\{[^{}]*\}", prediction, flags=re.S):
+        try:
+            obj = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            if "x" in obj and "y" in obj and isinstance(obj["x"], (int, float)) and isinstance(obj["y"], (int, float)):
+                return _interpret_xy(float(obj["x"]), float(obj["y"]), width, height, coord_space, prediction)
+            for k in ("center", "point", "click", "coords", "coordinates"):
+                val = obj.get(k)
+                if isinstance(val, (list, tuple)) and len(val) == 2 and all(isinstance(v, (int, float)) for v in val):
+                    return _interpret_xy(float(val[0]), float(val[1]), width, height, coord_space, prediction)
+            for k in ("bbox", "box", "rect"):
+                val = obj.get(k)
+                if isinstance(val, (list, tuple)) and len(val) == 4 and all(isinstance(v, (int, float)) for v in val):
+                    cx = 0.5 * (float(val[0]) + float(val[2]))
+                    cy = 0.5 * (float(val[1]) + float(val[3]))
+                    return _interpret_xy(cx, cy, width, height, coord_space, prediction)
+
+    # Check XML/point tag e.g. <point x="1340" y="740"> or x=..., y=...
+    m_xy = re.search(r'x\s*[=:]\s*["\']?(\d+(?:\.\d+)?)["\']?[,;\s]+y\s*[=:]\s*["\']?(\d+(?:\.\d+)?)', prediction, re.I)
+    if m_xy:
+        return _interpret_xy(float(m_xy.group(1)), float(m_xy.group(2)), width, height, coord_space, prediction)
+
+    # Check [x0, y0, x1, y1] bounding box.
+    m_box = re.search(r"[\[\(]\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*[\]\)]", prediction)
+    if m_box:
+        x0, y0, x1, y1 = map(float, m_box.groups())
+        return _interpret_xy(0.5 * (x0 + x1), 0.5 * (y0 + y1), width, height, coord_space, prediction)
+
+    # Check [x, y] or (x, y).
+    m_pt = re.search(r"[\[\(]\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*[\]\)]", prediction)
+    if m_pt:
+        return _interpret_xy(float(m_pt.group(1)), float(m_pt.group(2)), width, height, coord_space, prediction)
+    return None
+
+
+def _interpret_xy(
+    x: float,
+    y: float,
+    width: int,
+    height: int,
+    coord_space: str,
+    raw_text: str,
+) -> tuple[float, float]:
+    space = coord_space
+    if space == "auto":
+        if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and (x % 1.0 != 0.0 or y % 1.0 != 0.0):
+            space = "norm1"
+        elif x > 1000.0 or y > 1000.0:
+            space = "pixel"
+        elif re.search(r"\bnorm(?:alized)?\b|\[0\.\.1000\]|/1000\b", raw_text, re.I):
+            space = "norm1000"
+        else:
+            space = "pixel"
+    if space == "norm1":
+        return (x * width, y * height)
+    if space == "norm1000":
+        return (x * width / 1000.0, y * height / 1000.0)
+    return (x, y)
+
+
+def score_ui_grounding(
+    prediction: str,
+    target_bbox_px: list[int] | tuple[int, int, int, int],
+    width: int = 1920,
+    height: int = 1080,
+    tol_px: float = 15.0,
+    tol_norm: float = 15.0,
+    coord_space: str = "auto",
+) -> dict[str, Any]:
+    """Score UI button grounding against target pixel bounding box and center."""
+    x0, y0, x1, y1 = target_bbox_px
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1)
+    parsed = parse_ui_coordinates(prediction, width=width, height=height, coord_space=coord_space)
+    if parsed is None:
+        return {
+            "hit": False,
+            "center_hit": False,
+            "norm_hit": False,
+            "box_hit": False,
+            "pred_px": None,
+            "target_px": [round(cx, 1), round(cy, 1)],
+            "dist_px": None,
+            "dist_norm1000": None,
+            "hit_rate": 0.0,
+        }
+    px, py = parsed
+    # If auto mode picked pixel when user clearly emitted norm1000 (or vice versa), preserve explicit mode;
+    # in auto mode with x,y <= 1000, check whether norm1000 is much closer if ambiguous? No, keep deterministic!
+    dx = px - cx
+    dy = py - cy
+    dist_px = math.hypot(dx, dy)
+    dx_norm = abs(dx) * 1000.0 / width
+    dy_norm = abs(dy) * 1000.0 / height
+    dist_norm = math.hypot(dx_norm, dy_norm)
+    center_hit = dist_px <= tol_px
+    norm_hit = max(dx_norm, dy_norm) <= tol_norm
+    box_hit = (x0 <= px <= x1) and (y0 <= py <= y1)
+    return {
+        "hit": center_hit,
+        "center_hit": center_hit,
+        "norm_hit": norm_hit,
+        "box_hit": box_hit,
+        "pred_px": [round(px, 1), round(py, 1)],
+        "target_px": [round(cx, 1), round(cy, 1)],
+        "dist_px": round(dist_px, 2),
+        "dist_norm1000": round(dist_norm, 2),
+        "hit_rate": 1.0 if center_hit else 0.0,
+    }
+
+
+# --------------------------------------------------------------------------- B70_PROF=1 parsing
+
+_PROF_EVENT_RE = re.compile(r"^\[B70_PROF:([^\]]+)\]\s+(\S+)\s+bytes=(\d+)\s+gpu_us=([\d.]+)")
+_PROF_ROW_RE = re.compile(
+    r"^\[B70_PROF:([^:\]]+)\]\s+([A-Za-z0-9_.\-]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)%\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)"
+)
+
+
+def parse_b70_prof(stderr_text: str) -> dict[str, Any]:
+    """Parse [B70_PROF:...] stderr telemetry into canonical vision stage splits."""
+    stages: dict[str, float] = {
+        "preprocess_ms": 0.0,
+        "vit_matmul_ms": 0.0,
+        "vit_attn_ms": 0.0,
+        "image_d2h_ms": 0.0,
+        "image_h2d_ms": 0.0,
+        "mrope_ms": 0.0,
+    }
+    raw_buckets: dict[str, float] = {}
+    saw_any = False
+
+    bucket_map = {
+        "preprocess": "preprocess_ms",
+        "vit_preprocess": "preprocess_ms",
+        "pack_pos": "preprocess_ms",
+        "vit_matmul": "vit_matmul_ms",
+        "vit_gemm": "vit_matmul_ms",
+        "vit_ffn": "vit_matmul_ms",
+        "vit_attn": "vit_attn_ms",
+        "vit_attention": "vit_attn_ms",
+        "picture_swa": "vit_attn_ms",
+        "image_d2h": "image_d2h_ms",
+        "image_h2d": "image_h2d_ms",
+        "mrope": "mrope_ms",
+        "q35_mrope": "mrope_ms",
+    }
+
+    for line in stderr_text.splitlines():
+        line = line.strip()
+        m_ev = _PROF_EVENT_RE.match(line)
+        if m_ev:
+            saw_any = True
+            _, name, _, gpu_us = m_ev.groups()
+            ms = float(gpu_us) / 1000.0
+            raw_buckets[name] = round(raw_buckets.get(name, 0.0) + ms, 4)
+            target = bucket_map.get(name)
+            if target:
+                stages[target] = round(stages[target] + ms, 4)
+            continue
+        m_row = _PROF_ROW_RE.match(line)
+        if m_row:
+            saw_any = True
+            _, bucket, ms_step = m_row.group(1), m_row.group(2), float(m_row.group(3))
+            if bucket == "bucket":
+                continue
+            raw_buckets[bucket] = round(raw_buckets.get(bucket, 0.0) + ms_step, 4)
+            target = bucket_map.get(bucket)
+            if target:
+                stages[target] = round(stages[target] + ms_step, 4)
+
+    return {
+        "enabled": saw_any,
+        **stages,
+        "raw_buckets": raw_buckets,
+    }
+
+
+# --------------------------------------------------------------------------- direct --serve engine pipe
+
+class EnginePipeClient:
+    """Safe subprocess wrapper around `b70_engine --serve` stdin/stdout protocol."""
+
+    def __init__(
+        self,
+        cmd: list[str],
+        env: dict[str, str] | None = None,
+        timeout_s: float = 180.0,
+    ) -> None:
+        self.cmd = cmd
+        self.timeout_s = timeout_s
+        self.capabilities: dict[str, str] = {}
+        self.ready_info: dict[str, str] = {}
+        self.arch = "qwen35"
+        self.ctx = 8192
+        self.eos_id = -1
+        self.has_tok = False
+        self.has_g2 = False
+        self._rx_buf = bytearray()
+        self._stderr_lines: deque[str] = deque(maxlen=4096)
+        self._closed = False
+
+        proc_env = os.environ.copy()
+        if env:
+            proc_env.update(env)
+
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=proc_env,
+            text=False,
+            bufsize=0,
+        )
+        self._stderr_thread: threading.Thread | None = None
+        try:
+            assert self.proc.stdin is not None and self.proc.stdout is not None and self.proc.stderr is not None
+            self._in_fd = self.proc.stdin.fileno()
+            self._out_fd = self.proc.stdout.fileno()
+            self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+            self._stderr_thread.start()
+            self._wait_ready()
+        except BaseException:
+            self.close()
+            raise
+
+    def _drain_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        try:
+            for raw in iter(self.proc.stderr.readline, b""):
+                self._stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+        except Exception:
+            pass
+
+    def stderr_text(self) -> str:
+        return "\n".join(self._stderr_lines)
+
+    def _write_all(self, data: bytes) -> None:
+        mv = memoryview(data)
+        sent = 0
+        while sent < len(mv):
+            n = os.write(self._in_fd, mv[sent:])
+            if n <= 0:
+                raise BrokenPipeError("b70_engine stdin closed")
+            sent += n
+
+    def _readline_bytes(self, timeout_s: float | None = None) -> bytes:
+        wait_s = self.timeout_s if timeout_s is None else timeout_s
+        deadline = time.monotonic() + wait_s
+        buf = self._rx_buf
+        scanned = 0
+        while True:
+            nl = buf.find(b"\n", scanned)
+            if nl != -1:
+                line = bytes(buf[:nl + 1])
+                del buf[:nl + 1]
+                return line
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine reply")
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(self._out_fd, selectors.EVENT_READ)
+                events = sel.select(timeout=rem)
+            finally:
+                sel.close()
+            if not events:
+                raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine stdout")
+            chunk = os.read(self._out_fd, 65536)
+            if not chunk:
+                if buf:
+                    rem_bytes = bytes(buf)
+                    buf.clear()
+                    return rem_bytes
+                return b""
+            scanned = len(buf)
+            buf.extend(chunk)
+
+    def _readline_str(self, timeout_s: float | None = None) -> str:
+        raw = self._readline_bytes(timeout_s=timeout_s)
+        if not raw:
+            raise EOFError(f"b70_engine closed stdout unexpectedly (rc={self.proc.poll()})")
+        line = raw.decode("utf-8", errors="replace").strip()
+        if line.startswith("@@ERR"):
+            raise RuntimeError(f"b70_engine returned error: {line}")
+        return line
+
+    def _wait_ready(self) -> None:
+        while True:
+            line = self._readline_str()
+            fields = line.split()
+            if fields and fields[0] == "@@CAP":
+                for tok in fields[1:]:
+                    k, sep, v = tok.partition("=")
+                    if k and sep:
+                        self.capabilities[k] = v
+                continue
+            if fields and fields[0] == "@@READY":
+                for tok in fields[1:]:
+                    k, sep, v = tok.partition("=")
+                    if k and sep:
+                        self.ready_info[k] = v
+                self.arch = self.ready_info.get("arch", self.arch)
+                if "ctx" in self.ready_info:
+                    self.ctx = int(self.ready_info["ctx"])
+                if "eos" in self.ready_info:
+                    self.eos_id = int(self.ready_info["eos"])
+                self.has_tok = self.ready_info.get("tok") == "1"
+                self.has_g2 = self.capabilities.get("g2") == "1"
+                return
+
+    def register_image(self, key: int, width: int, height: int, rgb_path: Path) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        self._write_all(f"I {key} {width} {height} {rgb_path}\n".encode("utf-8"))
+        line = self._readline_str()
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "@@IMG":
+            raise RuntimeError(f"Unexpected I reply: {line!r}")
+        rkey = int(parts[1])
+        rows = int(parts[2])
+        first_id = int(parts[3])
+        engine_ms = float(parts[4]) * 1000.0
+        cached = "cached" in parts[5:]
+        if rkey != key:
+            raise RuntimeError(f"Mismatched @@IMG key {rkey} != {key}")
+        return {
+            "key": rkey,
+            "rows": rows,
+            "first_id": first_id,
+            "ids": list(range(first_id, first_id + rows)),
+            "engine_encode_ms": round(engine_ms, 3),
+            "wall_encode_ms": round(wall_ms, 3),
+            "cached": cached,
+        }
+
+    def encode_text(self, text: str, parse_special: bool = True) -> list[int]:
+        if not self.has_tok:
+            return [int(b) + 10 for b in text.encode("utf-8")[:64]] or [1]
+        cmd = "E" if parse_special else "E0"
+        hx = text.encode("utf-8").hex()
+        self._write_all(f"{cmd} {hx}\n".encode("ascii"))
+        line = self._readline_str()
+        parts = line.split()
+        if not parts or parts[0] != "@@IDS":
+            raise RuntimeError(f"Unexpected {cmd} reply: {line!r}")
+        return [int(x) for x in parts[1:]]
+
+    def decode_tokens(self, ids: list[int]) -> str:
+        if not ids or not self.has_tok:
+            return ""
+        spaced = " ".join(str(t) for t in ids)
+        self._write_all(f"D {spaced}\n".encode("ascii"))
+        line = self._readline_str()
+        parts = line.split(maxsplit=1)
+        if not parts or parts[0] != "@@TEXT":
+            return ""
+        if len(parts) == 1:
+            return ""
+        return bytes.fromhex(parts[1]).decode("utf-8", errors="replace")
+
+    def reset(self) -> None:
+        self._write_all(b"R\n")
+        line = self._readline_str()
+        if line != "@@OK":
+            raise RuntimeError(f"Unexpected R reply: {line!r}")
+
+    def wrap_vision_ids(self, pic_ids: list[int]) -> list[int]:
+        if self.arch in ("qwen35", "qwen35moe"):
+            start = self.encode_text("<|vision_start|>", parse_special=True)
+            end = self.encode_text("<|vision_end|>", parse_special=True)
+            if len(start) == 1 and len(end) == 1:
+                return start + pic_ids + end
+        elif self.arch == "gemma4":
+            start = self.encode_text("<|image>", parse_special=True)
+            end = self.encode_text("<image|>", parse_special=True)
+            if len(start) == 1 and len(end) == 1:
+                return start + pic_ids + end
+        return list(pic_ids)
+
+    def build_chat_prompt_ids(self, pic_ids: list[int], user_prompt: str) -> list[int]:
+        vis = self.wrap_vision_ids(pic_ids)
+        if self.arch in ("qwen35", "qwen35moe", "qwen4exp"):
+            pre = self.encode_text("<|im_start|>user\n", parse_special=True)
+            body = self.encode_text("\n" + user_prompt, parse_special=False)
+            post = self.encode_text("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", parse_special=True)
+            return pre + vis + body + post
+        if self.arch in ("inkling2", "inkling2_loop"):
+            pre = self.encode_text("<|startoftext|><|role_user|><|content_text|>", parse_special=True)
+            body = self.encode_text("\n" + user_prompt, parse_special=False)
+            post = self.encode_text("<|endofblock|><|role_assistant|><|content_thinking|><|endofblock|><|content_text|>", parse_special=True)
+            return pre + vis + body + post
+        return vis + self.encode_text("\n" + user_prompt, parse_special=False)
+
+    def prefill_and_generate(self, prompt_ids: list[int], max_tokens: int = 128) -> dict[str, Any]:
+        self.reset()
+        t_prefill0 = time.perf_counter()
+        self._write_all(("F " + " ".join(str(t) for t in prompt_ids) + "\n").encode("ascii"))
+        fed = self._readline_str()
+        wall_prefill_ms = (time.perf_counter() - t_prefill0) * 1000.0
+        parts = fed.split()
+        if len(parts) < 4 or parts[0] != "@@FED":
+            raise RuntimeError(f"Unexpected F reply: {fed!r}")
+        engine_prefill_ms = float(parts[3])
+
+        g_cmd = "G2" if self.has_g2 else "G"
+        t_gen0 = time.perf_counter()
+        first_tok_ms: float | None = None
+        self._write_all(f"{g_cmd} {max_tokens}\n".encode("ascii"))
+        gen_ids: list[int] = []
+        done_ms = 0.0
+        saw_eos = False
+        while True:
+            line = self._readline_str()
+            if line.startswith("@@TOK "):
+                if first_tok_ms is None:
+                    first_tok_ms = (time.perf_counter() - t_gen0) * 1000.0
+                gen_ids.append(int(line.split()[1]))
+            elif line.startswith("@@EOS "):
+                saw_eos = True
+            elif line.startswith("@@DONE"):
+                dparts = line.split()
+                if len(dparts) >= 3:
+                    done_ms = float(dparts[2])
+                break
+            else:
+                raise RuntimeError(f"Unexpected G reply line: {line!r}")
+
+        wall_gen_ms = (time.perf_counter() - t_gen0) * 1000.0
+        decode_ms = done_ms if done_ms > 0.0 else wall_gen_ms
+        decode_tok_s = (len(gen_ids) / (decode_ms / 1000.0)) if decode_ms > 0 and gen_ids else 0.0
+        return {
+            "prompt_tokens": len(prompt_ids),
+            "generated_ids": gen_ids,
+            "generated_count": len(gen_ids),
+            "saw_eos": saw_eos,
+            "prefill_ms": round(engine_prefill_ms, 3),
+            "wall_prefill_ms": round(wall_prefill_ms, 3),
+            "first_token_overhead_ms": round(first_tok_ms or 0.0, 3),
+            "prefill_ttft_ms": round(engine_prefill_ms + (first_tok_ms or 0.0), 3),
+            "decode_ms": round(decode_ms, 3),
+            "decode_tok_s": round(decode_tok_s, 2),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.proc.poll() is None:
+                try:
+                    self._write_all(b"Q\n")
+                    deadline = time.monotonic() + 15.0
+                    while time.monotonic() < deadline:
+                        raw = self._readline_bytes(timeout_s=max(0.1, deadline - time.monotonic()))
+                        if not raw or raw.strip() == b"@@BYE":
+                            break
+                    self.proc.wait(timeout=15.0)
+                except Exception:
+                    if self.proc.poll() is None:
+                        self.proc.terminate()
+                        try:
+                            self.proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            self.proc.kill()
+                            self.proc.wait(timeout=5.0)
+        finally:
+            if self._stderr_thread is not None and self._stderr_thread.is_alive():
+                self._stderr_thread.join(timeout=2.0)
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+
+def build_engine_serve_cmd(
+    engine_bin: Path,
+    model_path: str,
+    vision_path: str,
+    cards: str = "4",
+    ctx: int = 8192,
+    mode: str = "lossless",
+    draft_path: str = "",
+    spec_depth: int | None = None,
+) -> list[str]:
+    cmd = [str(engine_bin), "--model", model_path, "--ctx", str(ctx), "--slots", "1", "--mode", mode, "--serve"]
+    if vision_path:
+        cmd.extend(["--vision", vision_path])
+    if "," in cards:
+        cmd.extend(["--cards", cards])
+    else:
+        cmd.extend(["--card", cards])
+    if draft_path:
+        cmd.extend(["--draft", draft_path])
+    if spec_depth is not None:
+        cmd.extend(["--spec", str(spec_depth)])
+    return cmd
+
+
+def _make_key(case_id: str, salt: int) -> int:
+    digest = hashlib.sha256(f"{case_id}:{salt}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") & ((1 << 29) - 1)
+
+
+def _eval_case_quality(case: TestCaseImage, text: str) -> dict[str, Any]:
+    if not text:
+        return {}
+    if case.case_id == "ocr_512":
+        return score_ocr(text, case.expected_tokens, reference_text=case.reference_text)
+    if case.case_id == "table_1024":
+        return score_table_qa(text, case.expected_tokens, table_cells=case.table_cells, reference_text=case.reference_text)
+    if case.case_id == "browser_1080p":
+        ocr_q = score_ocr(text, case.expected_tokens, reference_text=case.reference_text)
+        target = next((b for b in case.buttons if b.label == case.target_button), None)
+        ui_q = score_ui_grounding(text, target.bbox_px, width=case.width, height=case.height) if target else {}
+        return {**ocr_q, **{f"ui_{k}": v for k, v in ui_q.items()}}
+    return {}
+
+
+def run_pipe_suite(
+    cmd: list[str],
+    model_label: str,
+    cases: list[TestCaseImage],
+    env: dict[str, str] | None = None,
+    variant: str = "xmx",
+    max_tokens: int = 128,
+    seq_burst: int = 4,
+    timeout_s: float = 180.0,
+    workdir: Path | None = None,
+) -> dict[str, Any]:
+    """Run cold/warm encode, prefill/decode, and seq4 burst via `b70_engine --serve`."""
+    results: list[dict[str, Any]] = []
+    client = EnginePipeClient(cmd, env=env, timeout_s=timeout_s)
+    try:
+        for idx, case in enumerate(cases):
+            key = _make_key(case.case_id, 1000 + idx)
+            cold = client.register_image(key, case.width, case.height, case.rgb_path)
+            warm = client.register_image(key, case.width, case.height, case.rgb_path)
+
+            prompt_ids = client.build_chat_prompt_ids(cold["ids"], case.prompt)
+            turn = client.prefill_and_generate(prompt_ids, max_tokens=max_tokens)
+            text = client.decode_tokens(turn["generated_ids"])
+            qual = _eval_case_quality(case, text)
+
+            # Sequential N-frame burst (distinct frames with same WxH -> tests #267 geometry reuse + #273 M-RoPE)
+            burst_frames: list[TestCaseImage] = []
+            burst_cold_ms: list[float] = []
+            burst_ids: list[int] = []
+            t_burst_enc0 = time.perf_counter()
+            try:
+                for b_idx in range(seq_burst):
+                    b_case = case if b_idx == 0 else generate_test_image(case.case_id, workdir=workdir, nonce=b_idx + 1, tag="burst")
+                    if b_idx > 0:
+                        burst_frames.append(b_case)
+                    b_key = _make_key(case.case_id, 2000 + idx * 32 + b_idx)
+                    b_reg = client.register_image(b_key, b_case.width, b_case.height, b_case.rgb_path)
+                    burst_cold_ms.append(b_reg["engine_encode_ms"])
+                    burst_ids.extend(client.wrap_vision_ids(b_reg["ids"]))
+                burst_enc_wall_ms = (time.perf_counter() - t_burst_enc0) * 1000.0
+                burst_prompt = burst_ids + client.encode_text("\nSummarize all frames.", parse_special=False)
+                burst_turn = client.prefill_and_generate(burst_prompt, max_tokens=min(32, max_tokens))
+            finally:
+                for bf in burst_frames:
+                    for p in (bf.rgb_path, bf.image_path):
+                        try:
+                            p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+            encode_cold_ms = cold["engine_encode_ms"]
+            encode_img_per_s = round(1000.0 / encode_cold_ms, 2) if encode_cold_ms > 0 else 0.0
+            seq_enc_sum_ms = sum(burst_cold_ms)
+            seq_enc_ms = seq_enc_sum_ms if seq_enc_sum_ms > 0 else burst_enc_wall_ms
+            seq4_img_per_s = round(seq_burst * 1000.0 / seq_enc_ms, 2) if seq_enc_ms > 0 else 0.0
+            total_turn_ms = round(encode_cold_ms + turn["prefill_ttft_ms"] + turn["decode_ms"], 3)
+
+            results.append({
+                "model_label": model_label,
+                "arch": client.arch,
+                "variant": variant,
+                "resolution_id": case.case_id,
+                "width": case.width,
+                "height": case.height,
+                "vision_rows": cold["rows"],
+                "encode_cold_ms": encode_cold_ms,
+                "encode_warm_ms": warm["engine_encode_ms"],
+                "encode_warm_cached": warm["cached"],
+                "encode_img_per_s": encode_img_per_s,
+                "prefill_ttft_ms": turn["prefill_ttft_ms"],
+                "decode_ms": turn["decode_ms"],
+                "decode_tok_s": turn["decode_tok_s"],
+                "total_turn_ms": total_turn_ms,
+                "seq_burst_frames": seq_burst,
+                "seq4_img_per_s": seq4_img_per_s,
+                "seq_burst_frame1_ms": round(burst_cold_ms[0], 3) if burst_cold_ms else None,
+                "seq_burst_reuse_avg_ms": round(statistics.mean(burst_cold_ms[1:]), 3) if len(burst_cold_ms) > 1 else None,
+                "seq_burst_prefill_ttft_ms": burst_turn["prefill_ttft_ms"],
+                "generated_ids": turn["generated_ids"],
+                "generated_text": text,
+                **qual,
+            })
+    finally:
+        client.close()
+    prof = parse_b70_prof(client.stderr_text())
+
+    return {
+        "model_label": model_label,
+        "arch": client.arch,
+        "variant": variant,
+        "capabilities": client.capabilities,
+        "ready": client.ready_info,
+        "prof_stages": prof,
+        "runs": results,
+    }
+
+
+def compare_xmx_vs_simt(simt_res: dict[str, Any], xmx_res: dict[str, Any]) -> list[dict[str, Any]]:
+    """Verify exact greedy token IDs parity and compute speedups between SIMT and XMX runs."""
+    by_case_simt = {r["resolution_id"]: r for r in simt_res["runs"]}
+    comparisons: list[dict[str, Any]] = []
+    for rx in xmx_res["runs"]:
+        cid = rx["resolution_id"]
+        rs = by_case_simt.get(cid)
+        if rs is None:
+            continue
+        ids_s = rs.get("generated_ids", [])
+        ids_x = rx.get("generated_ids", [])
+        parity = ids_s == ids_x
+        mismatch_idx = next((i for i, (a, b) in enumerate(zip(ids_s, ids_x)) if a != b), None)
+        if mismatch_idx is None and len(ids_s) != len(ids_x):
+            mismatch_idx = min(len(ids_s), len(ids_x))
+        vit_speedup = round(rs["encode_cold_ms"] / rx["encode_cold_ms"], 2) if rx["encode_cold_ms"] > 0 else None
+        ttft_speedup = round(rs["prefill_ttft_ms"] / rx["prefill_ttft_ms"], 2) if rx["prefill_ttft_ms"] > 0 else None
+        rx["xmx_token_parity"] = parity
+        rx["vit_speedup_vs_simt"] = vit_speedup
+        comparisons.append({
+            "model_label": rx["model_label"],
+            "resolution_id": cid,
+            "token_parity": parity,
+            "first_mismatch_idx": mismatch_idx,
+            "simt_encode_cold_ms": rs["encode_cold_ms"],
+            "xmx_encode_cold_ms": rx["encode_cold_ms"],
+            "vit_speedup": vit_speedup,
+            "simt_prefill_ttft_ms": rs["prefill_ttft_ms"],
+            "xmx_prefill_ttft_ms": rx["prefill_ttft_ms"],
+            "ttft_speedup": ttft_speedup,
+        })
+    return comparisons
+
+
+# --------------------------------------------------------------------------- HTTP /v1/chat/completions mode
+
+def _http_post_json(url: str, payload: dict[str, Any], timeout_s: float = 180.0) -> tuple[dict[str, Any], float]:
+    parsed = urlsplit(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    base_path = parsed.path.rstrip("/")
+    path = base_path if base_path.endswith("/v1/chat/completions") else f"{base_path}/v1/chat/completions"
+    body = json.dumps(payload).encode("utf-8")
+
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=timeout_s)
+    t0 = time.perf_counter()
+    try:
+        conn.request("POST", path, body=body, headers={"Content-Type": "application/json", "Connection": "close"})
+        resp = conn.getresponse()
+        raw = resp.read()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if resp.status >= 400:
+            raise RuntimeError(f"HTTP {resp.status} from {path}: {raw.decode('utf-8', errors='replace')}")
+        return json.loads(raw.decode("utf-8")), elapsed_ms
+    finally:
+        conn.close()
+
+
+def _image_to_data_url(case: TestCaseImage) -> str:
+    b64 = base64.b64encode(case.image_path.read_bytes()).decode("ascii")
+    return f"data:{case.mime_type};base64,{b64}"
+
+
+def run_http_suite(
+    server_url: str,
+    model_label: str,
+    cases: list[TestCaseImage],
+    model_name: str = "arcane",
+    detail: str = "high",
+    max_tokens: int = 128,
+    concurrency: int = 1,
+    helper_probe: bool = False,
+    timeout_s: float = 180.0,
+    workdir: Path | None = None,
+) -> dict[str, Any]:
+    """Benchmark OpenAI `/v1/chat/completions` (native vision, replicas parallel img/s, and helper cache)."""
+    runs: list[dict[str, Any]] = []
+    for case in cases:
+        data_url = _image_to_data_url(case)
+        payload = {
+            "model": model_name,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": data_url, "detail": detail}},
+                        {"type": "text", "text": case.prompt},
+                    ],
+                }
+            ],
+        }
+        resp, turn_ms = _http_post_json(server_url, payload, timeout_s=timeout_s)
+        msg = ((resp.get("choices") or [{}])[0].get("message") or {})
+        text = msg.get("content") or ""
+        usage = resp.get("usage") or {}
+        comp_tokens = int(usage.get("completion_tokens") or 0)
+        decode_tok_s = round(comp_tokens / (turn_ms / 1000.0), 2) if turn_ms > 0 and comp_tokens > 0 else None
+        qual = _eval_case_quality(case, text)
+
+        parallel_img_per_s = None
+        if concurrency > 1:
+            n_reqs = max(concurrency * 2, 4)
+            t_par0 = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                futs = [pool.submit(_http_post_json, server_url, payload, timeout_s) for _ in range(n_reqs)]
+                for f in as_completed(futs):
+                    f.result()
+            par_s = time.perf_counter() - t_par0
+            parallel_img_per_s = round(n_reqs / par_s, 2) if par_s > 0 else None
+
+        helper_cold_ms = None
+        helper_warm_ms = None
+        helper_speedup = None
+        if helper_probe:
+            cold_case = generate_test_image(case.case_id, workdir=workdir, nonce=7, tag="helper")
+            try:
+                cold_url = _image_to_data_url(cold_case)
+                p1 = {
+                    "model": model_name,
+                    "temperature": 0.0,
+                    "max_tokens": min(64, max_tokens),
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": cold_url, "detail": detail}},
+                        {"type": "text", "text": case.prompt},
+                    ]}],
+                }
+                p2 = {
+                    "model": model_name,
+                    "temperature": 0.0,
+                    "max_tokens": min(64, max_tokens),
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": cold_url, "detail": detail}},
+                        {"type": "text", "text": "Confirm the main identifier or button shown in the image."},
+                    ]}],
+                }
+                _, helper_cold_ms = _http_post_json(server_url, p1, timeout_s=timeout_s)
+                _, helper_warm_ms = _http_post_json(server_url, p2, timeout_s=timeout_s)
+                helper_cold_ms = round(helper_cold_ms, 2)
+                helper_warm_ms = round(helper_warm_ms, 2)
+                helper_speedup = round(helper_cold_ms / helper_warm_ms, 2) if helper_warm_ms > 0 else None
+            finally:
+                for p in (cold_case.rgb_path, cold_case.image_path):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        runs.append({
+            "model_label": model_label,
+            "variant": f"http_c{concurrency}" + ("_helper" if helper_probe else ""),
+            "resolution_id": case.case_id,
+            "width": case.width,
+            "height": case.height,
+            "total_turn_ms": round(turn_ms, 2),
+            "completion_tokens": comp_tokens,
+            "decode_tok_s": decode_tok_s,
+            "parallel_img_per_s": parallel_img_per_s,
+            "helper_cold_ms": helper_cold_ms,
+            "helper_warm_ms": helper_warm_ms,
+            "helper_cache_speedup": helper_speedup,
+            "generated_text": text,
+            **qual,
+        })
+
+    return {
+        "model_label": model_label,
+        "server_url": server_url,
+        "concurrency": concurrency,
+        "helper_probe": helper_probe,
+        "runs": runs,
+    }
+
+
+# --------------------------------------------------------------------------- reporting
+
+def format_markdown_summary(report: dict[str, Any]) -> str:
+    """Render a concise Markdown summary table from a benchmark report."""
+    lines = [
+        f"## Arcane Vision Benchmark Summary (`{report.get('mode', 'unknown')}`)",
+        "",
+        "| Model | Variant | Res | Cold ViT (ms) | Warm ViT (ms) | img/s | TTFT (ms) | Decode tok/s | Seq4 img/s | Par img/s | OCR / QA | UI Hit |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    def _fmt(v: Any, suffix: str = "") -> str:
+        if v is None:
+            return "-"
+        if isinstance(v, float):
+            return f"{v:.1f}{suffix}"
+        return f"{v}{suffix}"
+
+    for r in report.get("runs", []):
+        qa = r.get("table_qa_accuracy", r.get("ocr_recall"))
+        qa_str = f"{qa * 100:.0f}%" if isinstance(qa, (int, float)) else "-"
+        ui = r.get("ui_hit_rate")
+        ui_str = f"{ui * 100:.0f}%" if isinstance(ui, (int, float)) else "-"
+        lines.append(
+            f"| {r.get('model_label', '-')} | {r.get('variant', '-')} | {r.get('resolution_id', '-')} | "
+            f"{_fmt(r.get('encode_cold_ms'))} | {_fmt(r.get('encode_warm_ms'))} | {_fmt(r.get('encode_img_per_s'))} | "
+            f"{_fmt(r.get('prefill_ttft_ms'))} | {_fmt(r.get('decode_tok_s'))} | {_fmt(r.get('seq4_img_per_s'))} | "
+            f"{_fmt(r.get('parallel_img_per_s'))} | {qa_str} | {ui_str} |"
+        )
+    comps = report.get("comparisons") or []
+    if comps:
+        lines.extend(["", "### XMX vs SIMT Parity & Speedup", "",
+                      "| Model | Res | Token Parity | SIMT (ms) | XMX (ms) | ViT Speedup | TTFT Speedup |",
+                      "|---|---|---|---:|---:|---:|---:|"])
+        for c in comps:
+            lines.append(
+                f"| {c['model_label']} | {c['resolution_id']} | {'PASS' if c['token_parity'] else 'FAIL'} | "
+                f"{_fmt(c['simt_encode_cold_ms'])} | {_fmt(c['xmx_encode_cold_ms'])} | "
+                f"{_fmt(c['vit_speedup'], 'x')} | {_fmt(c['ttft_speedup'], 'x')} |"
+            )
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- self-test & dry-run
+
+_MOCK_ENGINE_CODE = r"""
+import sys, time
+print("@@CAP g2=1 sampling=1 host_cache=0 vision=1 wide_mask=0 slot_chunk=0 lookup=0", flush=True)
+print("@@READY arch=qwen35 ctx=8192 kv=f16 vocab=151936 eos=151645 tp=1 slots=1 mtp=0 tok=1", flush=True)
+seen = set()
+last_ids = []
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    parts = line.split()
+    cmd = parts[0]
+    if cmd == "Q":
+        print("@@BYE", flush=True)
+        break
+    elif cmd == "I":
+        key, w, h, path = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
+        with open(path, "rb") as f:
+            data = f.read()
+        assert len(data) == w * h * 3, f"bad rgb size {len(data)}"
+        cached = key in seen
+        seen.add(key)
+        rows = max(4, (w * h) // (32 * 32))
+        sec = 0.002 if cached else (0.015 if w <= 512 else (0.032 if w <= 1024 else 0.055))
+        print(f"@@IMG {key} {rows} 160000 {sec:.4f}{' cached' if cached else ''}", flush=True)
+    elif cmd == "E" or cmd == "E0":
+        hx = parts[1] if len(parts) > 1 else ""
+        txt = bytes.fromhex(hx).decode("utf-8", errors="replace")
+        if txt in ("<|vision_start|>", "<|vision_end|>"):
+            print("@@IDS 151652", flush=True)
+        else:
+            print("@@IDS 10 11 12", flush=True)
+    elif cmd == "D":
+        out = 'INV-2026-8472 $1,391.50 compute_dpas_tile(M=64, K=4304) 473.4 592.3 4833.0 107.4 {"url":"https://neural.download/arcane","x":1340,"y":740} Deploy Model'
+        print("@@TEXT " + out.encode("utf-8").hex(), flush=True)
+    elif cmd == "R":
+        print("@@OK", flush=True)
+    elif cmd == "F":
+        n = len(parts) - 1
+        print(f"@@FED {n} 42 12.50", flush=True)
+    elif cmd in ("G", "G2"):
+        for t in (42, 43, 44, 45):
+            print(f"@@TOK {t}", flush=True)
+        print("@@DONE 4 10.00", flush=True)
+print("[B70_PROF:qwen35_vision] image_d2h bytes=1048576 gpu_us=1250.000", file=sys.stderr, flush=True)
+"""
+
+
+def run_self_test(workdir: Path | None = None) -> int:
+    """Exercise image generation, scoring, mock pipe protocol, and mock HTTP server on CPU."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        cases = generate_test_suite(workdir=tmp_dir)
+        assert len(cases) == 3
+        for c in cases:
+            assert c.rgb_path.stat().st_size == c.width * c.height * 3
+            assert c.image_path.exists()
+
+        # Verify pure-Python P6 PPM fallback produces valid RGB & PPM bytes too.
+        for c in cases:
+            rgb_pure, ppm_pure = _render_case_pure(
+                c.case_id, c.width, c.height,
+                {"ocr_512": _build_ocr_512_spec, "table_1024": _build_table_1024_spec, "browser_1080p": _build_browser_1080p_spec}[c.case_id](),
+            )
+            assert len(rgb_pure) == c.width * c.height * 3
+            assert ppm_pure.startswith(f"P6\n{c.width} {c.height}\n255\n".encode("ascii"))
+
+        # Verify scoring helpers
+        ocr_s = score_ocr("Invoice INV-2026-8472 total $1,391.50 fn compute_dpas_tile(M=64, K=4304)", cases[0].expected_tokens)
+        assert ocr_s["ocr_recall"] == 1.0 and ocr_s["exact_match"]
+        tbl_s = score_table_qa("Qwen4-35B-A3B 473.4 Inkling-2-Mini 592.3 Qwen3.8-27B 4833.0 Qwen3.5-4B 107.4",
+                               cases[1].expected_tokens, table_cells=cases[1].table_cells)
+        assert tbl_s["table_qa_accuracy"] == 1.0
+        ui_s = score_ui_grounding('{"x": 1344, "y": 738}', cases[2].buttons[0].bbox_px)
+        assert ui_s["hit"] and ui_s["dist_px"] < 15.0
+
+        # Mock --serve pipe run (tests I cold/warm, F/G, seq4 burst, B70_PROF parsing, and clean Q -> @@BYE exit)
+        mock_py = tmp_dir / "mock_engine.py"
+        mock_py.write_text(_MOCK_ENGINE_CODE, encoding="utf-8")
+        pipe_res = run_pipe_suite([sys.executable, str(mock_py)], "Mock-Vision-Engine", cases, workdir=tmp_dir)
+        assert len(pipe_res["runs"]) == 3
+        assert all(r["encode_warm_cached"] for r in pipe_res["runs"])
+        assert pipe_res["prof_stages"]["image_d2h_ms"] == 1.25
+
+        # Mock HTTP server run (tests ThreadPoolExecutor concurrency + helper cold/warm cache)
+        import http.server
+        seen_hashes: set[str] = set()
+
+        class _MockHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(ln).decode("utf-8"))
+                parts = req["messages"][0]["content"]
+                img_url = next(p["image_url"]["url"] for p in parts if p.get("type") == "image_url")
+                h = hashlib.sha256(img_url.encode("utf-8")).hexdigest()
+                if h not in seen_hashes:
+                    seen_hashes.add(h)
+                    time.sleep(0.015)
+                else:
+                    time.sleep(0.002)
+                out_text = 'INV-2026-8472 $1,391.50 compute_dpas_tile(M=64, K=4304) 473.4 592.3 4833.0 107.4 {"url":"https://neural.download/arcane","x":1340,"y":740} Deploy Model'
+                body = json.dumps({
+                    "choices": [{"message": {"content": out_text}}],
+                    "usage": {"prompt_tokens": 128, "completion_tokens": 24, "total_tokens": 152},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}"
+            http_res = run_http_suite(url, "Mock-HTTP-Helper", cases, concurrency=2, helper_probe=True, workdir=tmp_dir)
+            assert len(http_res["runs"]) == 3
+            assert all(r["helper_cache_speedup"] is not None for r in http_res["runs"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        report = {
+            "schema_version": SCHEMA_VERSION,
+            "mode": "self-test",
+            "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "cases": [c.to_metadata() for c in cases],
+            "runs": pipe_res["runs"] + http_res["runs"],
+            "comparisons": [],
+        }
+        md = format_markdown_summary(report)
+        assert "Mock-Vision-Engine" in md and "Mock-HTTP-Helper" in md
+        print(md)
+        print("\nself-test PASS")
+        return 0
+
+
+def run_dry_run(presets: list[str], engine_bin: Path, out_json: Path, workdir: Path | None) -> int:
+    cases = generate_test_suite(workdir=workdir)
+    plan = []
+    for name in presets:
+        cfg = MODEL_PRESETS[name]
+        cmd = build_engine_serve_cmd(
+            engine_bin, cfg["model"], cfg.get("vision", ""),
+            cards=cfg["cards"], ctx=cfg["ctx"],
+            draft_path=cfg.get("draft", ""), spec_depth=cfg.get("spec"),
+        )
+        plan.append({
+            "preset": name,
+            "label": cfg["label"],
+            "arch": cfg["arch"],
+            "model_exists": Path(cfg["model"]).exists(),
+            "vision_exists": Path(cfg["vision"]).exists() if cfg.get("vision") else None,
+            "draft_exists": Path(cfg["draft"]).exists() if cfg.get("draft") else None,
+            "command": cmd,
+        })
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "mode": "dry-run",
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "engine_bin": str(engine_bin),
+        "engine_exists": engine_bin.exists(),
+        "cases": [c.to_metadata() for c in cases],
+        "plan": plan,
+        "runs": [],
+        "comparisons": [],
+    }
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"engine_exists": report["engine_exists"], "cases": len(cases), "plan": plan}, indent=2))
+    print(f"wrote dry-run plan to {out_json}")
+    return 0
+
+
+# --------------------------------------------------------------------------- CLI
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--mode", choices=("pipe", "http"), default="pipe", help="benchmark backend mode")
+    ap.add_argument("--preset", action="append", choices=tuple(MODEL_PRESETS.keys()),
+                    help="model preset(s) to benchmark; defaults to all configured presets")
+    ap.add_argument("--engine-bin", type=Path, default=DEFAULT_ENGINE_BIN)
+    ap.add_argument("--model", default="", help="custom GGUF path (overrides --preset)")
+    ap.add_argument("--vision", default="", help="custom mmproj GGUF path")
+    ap.add_argument("--draft", default="", help="optional draft GGUF path")
+    ap.add_argument("--spec", type=int, default=None, help="speculative depth")
+    ap.add_argument("--cards", default="4", help="card or comma-separated cards (e.g. 4 or 4,5)")
+    ap.add_argument("--ctx", type=int, default=8192)
+    ap.add_argument("--engine-mode", choices=("lossless", "balanced", "speed"), default="lossless")
+    ap.add_argument("--label", default="", help="display label for custom model")
+    ap.add_argument("--cases", default="ocr_512,table_1024,browser_1080p", help="comma-separated resolution cases")
+    ap.add_argument("--max-tokens", type=int, default=128)
+    ap.add_argument("--seq-burst", type=int, default=4, help="sequential distinct frames for burst test")
+    ap.add_argument("--compare-xmx", action="store_true", help="compare B70_VIT_XMX=0 vs B70_VIT_XMX=1 parity & speedup")
+    ap.add_argument("--prof", action="store_true", help="enable B70_PROF=1 stage breakdown")
+    ap.add_argument("--server-url", default="http://127.0.0.1:8000", help="HTTP mode base URL")
+    ap.add_argument("--detail", choices=("auto", "low", "high"), default="high")
+    ap.add_argument("--concurrency", type=int, default=1, help="HTTP concurrent request threads")
+    ap.add_argument("--helper-probe", action="store_true", help="measure cold vs warm SHA-256 cached helper follow-up")
+    ap.add_argument("--timeout", type=float, default=180.0, help="per-command / HTTP timeout in seconds")
+    ap.add_argument("--workdir", type=Path, default=None, help="directory for generated test images (default /dev/shm)")
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT_JSON, help="output receipt JSON path")
+    ap.add_argument("--markdown-out", type=Path, default=None, help="optional Markdown summary output path")
+    ap.add_argument("--dry-run", action="store_true", help="generate images, verify paths, emit plan without running GPU")
+    ap.add_argument("--self-test", action="store_true", help="run CPU-only mock pipe + HTTP self-test")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return run_self_test(workdir=args.workdir)
+
+    selected_cases = tuple(c.strip() for c in args.cases.split(",") if c.strip())
+    presets = args.preset or (list(MODEL_PRESETS.keys()) if args.dry_run else ["qwen3.5-4b", "inkling-2-mini", "qwen3.8-27b-tp1", "gemma-4-12b"])
+
+    if args.dry_run:
+        return run_dry_run(presets, args.engine_bin, args.out, args.workdir)
+
+    cases = generate_test_suite(workdir=args.workdir, cases=selected_cases)
+    all_runs: list[dict[str, Any]] = []
+    all_comps: list[dict[str, Any]] = []
+    suites: list[dict[str, Any]] = []
+
+    if args.mode == "pipe":
+        targets: list[dict[str, Any]] = []
+        if args.model:
+            targets.append({
+                "label": args.label or Path(args.model).stem,
+                "model": args.model,
+                "vision": args.vision,
+                "draft": args.draft,
+                "spec": args.spec,
+                "cards": args.cards,
+                "ctx": args.ctx,
+                "env": {},
+            })
+        else:
+            for p in presets:
+                cfg = MODEL_PRESETS[p]
+                if not cfg.get("vision"):
+                    print(f"SKIP {p}: no native --vision mmproj (use --mode http for --vision-helper)", file=sys.stderr)
+                    continue
+                if not Path(cfg["model"]).exists() or not Path(cfg["vision"]).exists():
+                    print(f"SKIP {p}: missing model/vision file on disk", file=sys.stderr)
+                    continue
+                targets.append(cfg)
+
+        for cfg in targets:
+            cmd = build_engine_serve_cmd(
+                args.engine_bin, cfg["model"], cfg["vision"],
+                cards=cfg["cards"], ctx=cfg["ctx"], mode=args.engine_mode,
+                draft_path=cfg.get("draft", ""), spec_depth=cfg.get("spec"),
+            )
+            base_env = dict(cfg.get("env", {}))
+            if args.prof:
+                base_env["B70_PROF"] = "1"
+            if args.compare_xmx:
+                simt_res = run_pipe_suite(
+                    cmd, cfg["label"], cases, env={**base_env, "B70_VIT_XMX": "0"},
+                    variant="simt", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
+                    timeout_s=args.timeout, workdir=args.workdir,
+                )
+                xmx_res = run_pipe_suite(
+                    cmd, cfg["label"], cases, env={**base_env, "B70_VIT_XMX": "1"},
+                    variant="xmx", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
+                    timeout_s=args.timeout, workdir=args.workdir,
+                )
+                comps = compare_xmx_vs_simt(simt_res, xmx_res)
+                suites.extend([simt_res, xmx_res])
+                all_runs.extend(simt_res["runs"] + xmx_res["runs"])
+                all_comps.extend(comps)
+            else:
+                res = run_pipe_suite(
+                    cmd, cfg["label"], cases, env=base_env,
+                    variant="xmx", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
+                    timeout_s=args.timeout, workdir=args.workdir,
+                )
+                suites.append(res)
+                all_runs.extend(res["runs"])
+    else:
+        label = args.label or "HTTP Vision Server"
+        res = run_http_suite(
+            args.server_url, label, cases, detail=args.detail,
+            max_tokens=args.max_tokens, concurrency=args.concurrency,
+            helper_probe=args.helper_probe, timeout_s=args.timeout, workdir=args.workdir,
+        )
+        suites.append(res)
+        all_runs.extend(res["runs"])
+
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "mode": args.mode,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "host": socket.gethostname(),
+        "cases": [c.to_metadata() for c in cases],
+        "suites": suites,
+        "runs": all_runs,
+        "comparisons": all_comps,
+    }
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    md = format_markdown_summary(report)
+    if args.markdown_out:
+        args.markdown_out.parent.mkdir(parents=True, exist_ok=True)
+        args.markdown_out.write_text(md + "\n", encoding="utf-8")
+    print(md)
+    print(f"\nwrote receipt JSON to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

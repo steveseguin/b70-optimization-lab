@@ -5,7 +5,7 @@
 // 2D RoPE, a 2 x 2 merge and a two-matrix GELU projector; BF16 matrices, F32 vectors).
 //
 // Clean-room for b70::Inkling2Graph. The legacy engine's encoder (inkling2/src/vision.hpp) was read for the math and
-// for its summation orders, which this one keeps so the rows come out bit for bit the same:
+// for its summation orders, which the scalar reference path retains:
 //   - pixels: pad right / bottom to multiples of 40 with -1, (v - 127.5) / 127.5, planar, rounded to FP16;
 //   - patch embedding: per output, a fused multiply-add chain over the 1200 patch values in (channel, y, x) order,
 //     plus the position table (bilinear with half-pixel centres and edge clamp when the grid is not 32 x 32);
@@ -19,8 +19,8 @@
 //     then xor-shuffles 8, 4, 2, 1), then P.V by keys in order; out = o x (1 / L). The legacy kernel holds 16 query
 //     rows per sub-group in a 256-register file; this one holds 8 in the 128-register file: each row's operations
 //     and their order are unchanged.
-// Every kernel: 128 registers, sub-groups of 16. Fused multiply-adds are explicit (sycl::fma); every other product and
-// sum is a separate rounding (contraction off inside each kernel, whatever the build flags).
+// The scalar reference uses 128 GRFs and subgroups of 16. The default XMX path uses tiled DPAS
+// products and FP16 attention operands. INK_VISION_MM=exact selects the reference arithmetic.
 // Host memory is ordinary 4 KiB-aligned pageable RAM (PageAlignedBuffer); card copies are eager (copy, queue wait).
 // Host-safe under -DB70_SHARED_HOST_ONLY: the geometry check and the RGB file reader.
 
@@ -29,6 +29,7 @@
 #include "inkling2_cache.hpp"   // ink_state::Xxh64, copy_wait, DrainOnThrow
 
 #ifndef B70_SHARED_HOST_ONLY
+#include "xe2_vit_ops.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
 #endif
@@ -43,6 +44,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -470,20 +472,23 @@ struct Attention : Props {
 struct PatchEmbed : Props {
     const float *pix, *wpe, *pos, *cls, *clsp;
     float* x;
-    int nx, ny, wp, hp;
+    int wp, hp;
+    bool projected;
     sycl::local_accessor<float, 1> col;
     void operator()(sycl::nd_item<1> it) const {
 #pragma clang fp contract(off)
         const int p = int(it.get_group(0)) / (C / 256), o = int(it.get_group(0)) % (C / 256) * 256 + int(it.get_local_id(0));
         const int px = p % wp, py = p / wp, l = int(it.get_local_id(0));
-        for (int k = l; k < KP; k += 256) {
-            const int c = k / (PS * PS), ky = (k / PS) % PS, kx = k % PS;
-            col[k] = pix[(size_t(c) * ny + PS * py + ky) * nx + PS * px + kx];
-        }
-        sycl::group_barrier(it.get_group());
-        const float* wr = wpe + size_t(o) * KP;
+        const size_t offset = size_t(1 + p) * C + o;
         float acc = 0.0f;
-        for (int k = 0; k < KP; ++k) acc = sycl::fma(col[k], wr[k], acc);
+        if (projected) {
+            acc = x[offset];
+        } else {
+            for (int k = l; k < KP; k += 256) col[k] = pix[size_t(p) * KP + k];
+            sycl::group_barrier(it.get_group());
+            const float* wr = wpe + size_t(o) * KP;
+            for (int k = 0; k < KP; ++k) acc = sycl::fma(col[k], wr[k], acc);
+        }
         float pe;
         if (wp == GRID && hp == GRID) {
             pe = pos[size_t(py * GRID + px) * C + o];
@@ -499,7 +504,7 @@ struct PatchEmbed : Props {
             const float c2 = pos[size_t(y1 * GRID + x0) * C + o], d2 = pos[size_t(y1 * GRID + x1) * C + o];
             pe = a * (1.0f - dx) * (1.0f - dy) + b * dx * (1.0f - dy) + c2 * (1.0f - dx) * dy + d2 * dx * dy;
         }
-        x[size_t(1 + p) * C + o] = acc + pe;
+        x[offset] = acc + pe;
         if (p == 0) x[o] = cls[o] + clsp[o];
     }
 };
@@ -533,6 +538,7 @@ public:
     Encoder(const std::string& path, sycl::queue& queue, const std::function<void*(size_t)>& alloc, int max_rows_ = 4096,
             int row_block = 512)
         : q(queue), max_rows(checked_max_rows(max_rows_)), rb(std::max(4, row_block)) {
+        if (!q.is_in_order()) throw std::invalid_argument("Inkling vision requires an in-order queue");
         GGUFFile g(path);
         auto pt = g.meta_s.find("clip.vision.projector_type");
         if (pt == g.meta_s.end() || pt->second != "inkling2v")
@@ -626,6 +632,7 @@ public:
     std::vector<std::pair<const char*, sycl::event>>* trace = nullptr;
 
     size_t device_bytes() const { return weight_bytes + buffer_bytes; }
+    bool uses_xmx() const { return xmx; }
     int max_picture_rows() const { return max_rows; }
     // XXH64 of every projector tensor (name, type, shape, bytes): the encoder's identity in picture digests.
     uint64_t projector_identity() const { return projector_id; }
@@ -641,7 +648,7 @@ public:
         M = geo.rows;
         ink_state::DrainOnThrow drain_all(q);   // out (the caller's) and the card buffers stay valid until a drain
         const auto t0 = std::chrono::steady_clock::now();
-        {   // pad right / bottom with -1, (v - 127.5) / 127.5, planar, FP16-rounded
+        {   // Pad right/bottom with -1 and pack FP16-rounded values in [patch][channel][y][x] order.
             PageAlignedBuffer<float> pix;
             pix.resize(size_t(3) * nx * ny);
             PageAlignedBuffer<float> co, si;
@@ -652,7 +659,9 @@ public:
                     for (int x = 0; x < nx; ++x) {
                         float v = padv;
                         if (x < w && y < h) v = float(sycl::half((float(rgb[(size_t(y) * w + x) * 3 + c]) - 127.5f) / 127.5f));
-                        pix.data()[(size_t(c) * ny + y) * nx + x] = v;
+                        const size_t patch_index = size_t(y / PS) * wp + x / PS;
+                        const int component = (c * PS + y % PS) * PS + x % PS;
+                        pix.data()[patch_index * KP + component] = v;
                     }
             ink_state::copy_wait(q, QKV, pix.data(), pix.count * sizeof(float));   // (free until the first block)
             // cos / sin tables: theta multiplied by 10000^(-2/32) per pair, in float as the reference iterates it
@@ -672,8 +681,12 @@ public:
             ink_state::copy_wait(q, rs, si.data(), si.count * sizeof(float));
         }
         const float* pixd = QKV;
+        if (xmx)
+            note("patch", vit_xe2::matmul(q, patch, pixd, X + C, nullptr, nullptr, C, KP, P,
+                                         false, vit_xe2::Activation::none));
         note("patch", q.submit([&](sycl::handler& hd) {
-            detail::PatchEmbed k{{}, pixd, patch, pos, cls, clsp, X, nx, ny, wp, hp, sycl::local_accessor<float, 1>(KP, hd)};
+            detail::PatchEmbed k{{}, pixd, patch, pos, cls, clsp, X, wp, hp, xmx,
+                                 sycl::local_accessor<float, 1>(xmx ? 1 : KP, hd)};
             hd.parallel_for(sycl::nd_range<1>(size_t(P) * C, 256), k);
         }));
         layer_norm(X, X, prew, preb, np);
@@ -714,7 +727,11 @@ private:
         return v;
     }
     sycl::queue& q;
-    // INK_VISION_MM=lanes: the lane-per-chunk products (Matmul); default: one token per lane (MatmulT). Same sums.
+    // Both historical scalar layouts remain available. Exact also selects the original attention reduction.
+    const bool xmx = [] {
+        const char* v = std::getenv("INK_VISION_MM");
+        return vit_xe2::enabled() && (!v || !*v || std::strcmp(v, "xmx") == 0);
+    }();
     const bool lane_per_token = [] {
         const char* v = std::getenv("INK_VISION_MM");
         return !(v && std::string(v) == "lanes");
@@ -739,6 +756,13 @@ private:
     }
     template<int EPI>
     void matmul(const Mat& m, const float* x, float* y, int n, const float* bias, const float* scale) {
+        if (xmx) {
+            constexpr auto activation = EPI == detail::EPI_GELU ? vit_xe2::Activation::gelu_erf
+                                                                : vit_xe2::Activation::none;
+            note("matmul", vit_xe2::matmul(q, m.w, x, y, bias, scale, m.rows, m.cols, n,
+                                          EPI == detail::EPI_RESIDUAL, activation));
+            return;
+        }
         if (lane_per_token) {
             using K = detail::MatmulT<EPI, token_rows>;
             if (m.rows % (token_rows * K::NSG) || m.cols % 512) throw std::logic_error("vision: matrix shape");
@@ -757,6 +781,10 @@ private:
         note("rope", q.parallel_for(detail::flat_range(size_t(np) * NH * 32), detail::Rope{{}, x, rc, rs, np, wp}));
     }
     void attention(const float* qp, const float* kp, const float* vp, int np) {
+        if (xmx) {
+            note("attention", vit_xe2::attention(q, qp, kp, vp, A, np, NH, HD, C, 0.125f));
+            return;
+        }
         using K = detail::Attention<attn_rows>;
         const int nblk = (np + K::QT - 1) / K::QT;
         float* out = A;

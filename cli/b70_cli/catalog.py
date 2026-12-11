@@ -311,9 +311,10 @@ def built_in_catalog() -> list[ModelEntry]:
             summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, FP16 & Q8_0 KV, 1x/2x/4x TP). Direct b70_engine/universal_server.py supports nextn MTP (--draft, depth 1..4), Qwen3.x-VL mmproj with native 3D M-RoPE (v1.6+), and chatml_qwen tool calls.",
             verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), nextn MTP --spec 3: 54.3 lossless / 73.2 balanced tok/s (1x) | 84.5 / 104.7 (2x TP=2) | no drafter: 16.6 (1x), 23.6 (2x)",
             min_b70_cards=1,
-            hf_repo="",
+            hf_repo="unsloth/Qwen3.8-27B-GGUF",
             files=[
-                ModelFileSpec(filename="Qwen3.8-27B-Q4_K_M.gguf", hf_repo="", role="main"),
+                ModelFileSpec(filename="Qwen3.8-27B-Q4_K_M.gguf", hf_repo="unsloth/Qwen3.8-27B-GGUF", role="main"),
+                ModelFileSpec(filename="mmproj-BF16.gguf", hf_repo="unsloth/Qwen3.8-27B-GGUF", role="vision"),
             ],
             release=B70_RUNTIME_RELEASE,
         ),
@@ -327,9 +328,10 @@ def built_in_catalog() -> list[ModelEntry]:
             summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, ~418 GB/s 1x, 1x/2x/4x TP). Direct b70_engine/universal_server.py supports nextn MTP (--draft, depth 1..4), Qwen3.x-VL mmproj with native 3D M-RoPE (v1.6+), and chatml_qwen tool calls.",
             verified_tps="14.5 tok/s (1x) | 21.1 tok/s (2x TP=2)",
             min_b70_cards=1,
-            hf_repo="",
+            hf_repo="unsloth/Qwen3.8-27B-GGUF",
             files=[
-                ModelFileSpec(filename="Qwen3.8-27B-Q8_0.gguf", hf_repo="", role="main"),
+                ModelFileSpec(filename="Qwen3.8-27B-Q8_0.gguf", hf_repo="unsloth/Qwen3.8-27B-GGUF", role="main"),
+                ModelFileSpec(filename="mmproj-BF16.gguf", hf_repo="unsloth/Qwen3.8-27B-GGUF", role="vision"),
             ],
             release=B70_RUNTIME_RELEASE,
         ),
@@ -359,9 +361,26 @@ def built_in_catalog() -> list[ModelEntry]:
             summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet, FP16 & Q8_0 KV, 1x/2x/4x TP). Direct b70_engine/universal_server.py supports nextn MTP (--draft, depth 1..4), Qwen3.x-VL mmproj with native 3D M-RoPE (v1.6+), and chatml_qwen tool calls.",
             verified_tps="45.0 tok/s (1x, ~405 GB/s)",
             min_b70_cards=1,
-            hf_repo="",
+            hf_repo="unsloth/Qwen3.5-9B-GGUF",
             files=[
-                ModelFileSpec(filename="Qwen3.5-9B-Q8_0.gguf", hf_repo="", role="main"),
+                ModelFileSpec(filename="Qwen3.5-9B-Q8_0.gguf", hf_repo="unsloth/Qwen3.5-9B-GGUF", role="main"),
+                ModelFileSpec(filename="mmproj-BF16.gguf", hf_repo="unsloth/Qwen3.5-9B-GGUF", role="vision"),
+            ],
+            release=B70_RUNTIME_RELEASE,
+        ),
+        ModelEntry(
+            id="qwen3.5-4b",
+            name="Qwen3.5-4B (Q4_K_M + Vision Helper)",
+            tier=1,
+            engine="b70-universal",
+            architecture="qwen35",
+            aliases=["qwen35-4b", "qwen3.5-4b-q4km"],
+            summary="Compact 3.5 GB native Xe2 B70 VLM (hybrid Gated DeltaNet + Xe2 XMX DPAS ViT + 3D M-RoPE, 1080p OCR & browser-UI helper via --vision / --vision-helper).",
+            min_b70_cards=1,
+            hf_repo="unsloth/Qwen3.5-4B-GGUF",
+            files=[
+                ModelFileSpec(filename="Qwen3.5-4B-Q4_K_M.gguf", hf_repo="unsloth/Qwen3.5-4B-GGUF", role="main"),
+                ModelFileSpec(filename="mmproj-BF16.gguf", hf_repo="unsloth/Qwen3.5-4B-GGUF", role="vision"),
             ],
             release=B70_RUNTIME_RELEASE,
         ),
@@ -385,6 +404,7 @@ def get_model_search_dirs(extra_dirs: list[str | Path] | None = None) -> list[Pa
         get_b70_home() / "models",
         Path("/mnt/fast-ai/llm-models"),
         Path("/media/steve/extended-ssd/llm-models/migrated-bench"),
+        Path("/media/steve/extended-ssd/llm-models/canary-bench"),
         Path.home() / "llm-models",
         Path.home() / "models",
     ])
@@ -482,12 +502,12 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
                     entry.drafter_path = drafter
                 if vision:
                     entry.vision_path = vision
-            elif fspec.role == "drafter" and not entry.drafter_path:
-                entry.drafter_path = str(hit)
-            elif fspec.role == "drafter_alt" and not entry.drafter_path:
-                entry.drafter_path = str(hit)
+            elif fspec.role in ("drafter", "drafter_alt") and not entry.drafter_path:
+                if entry.local_path and hit.parent == Path(entry.local_path).parent:
+                    entry.drafter_path = str(hit)
             elif fspec.role == "vision" and not entry.vision_path:
-                entry.vision_path = str(hit)
+                if entry.local_path and hit.parent == Path(entry.local_path).parent:
+                    entry.vision_path = str(hit)
 
     # Add any other discovered local main GGUFs automatically as Tier 1 (if arch matches) or Tier 2
     for p in local_ggufs:

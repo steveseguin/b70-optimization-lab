@@ -48,6 +48,8 @@ VALID_QUALITIES = ("lossless", "balanced", "speed")
 VALID_PROFILES = ("single", "concurrent", "long-ctx")
 TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
                  "mistral_deepseek", "generic_json", "off")
+VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
+NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({"qwen35", "qwen35moe", "gemma4"})
 
 
 def parse_ctx_size(raw: str | int | None) -> int | None:
@@ -108,6 +110,10 @@ class LaunchOptions:
     lookup: int | None = None        # b70_engine prompt-lookup draft depth 0..7 (None = engine/env default, 0 = off)
     tool_dialect: str = "auto"
     strict_params: bool = False
+    vision_helper: str | None = None
+    vision_helper_card: int | None = None
+    vision_helper_mode: str = "auto"
+    audio_helper: str | None = None
 
 
 def normalize_mtp_weights(raw: str | None) -> str | None:
@@ -383,9 +389,37 @@ def preflight_mtp_weights_bundle(entry: ModelEntry, engine_dir: Path | None = No
 def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     if opts.tool_dialect not in TOOL_DIALECTS or type(opts.strict_params) is not bool:
         raise ValueError("Invalid tool dialect or strict_params setting")
+    if opts.vision_helper_mode not in VISION_HELPER_MODES:
+        raise ValueError(f"Invalid --vision-helper-mode {opts.vision_helper_mode!r}; expected one of: {', '.join(VISION_HELPER_MODES)}")
+    if opts.vision_helper_card is not None and (type(opts.vision_helper_card) is not int or opts.vision_helper_card < 0):
+        raise ValueError(f"Invalid --vision-helper-card {opts.vision_helper_card!r}; expected a non-negative card index")
     flags = [] if opts.tool_dialect == "auto" else ["--tool-dialect", opts.tool_dialect]
+    check_flags = [] if opts.tool_dialect == "auto" else ["--tool-dialect"]
     if opts.strict_params:
         flags.append("--strict-params")
+        check_flags.append("--strict-params")
+    vhelper = (opts.vision_helper or "").strip()
+    if opts.vision_helper is not None and not vhelper:
+        raise ValueError("--vision-helper must be a non-empty URL or model spec")
+    if vhelper:
+        flags.extend(["--vision-helper", vhelper])
+        check_flags.append("--vision-helper")
+    if opts.vision_helper_card is not None:
+        if not vhelper:
+            raise ValueError("--vision-helper-card requires --vision-helper")
+        flags.extend(["--vision-helper-card", str(opts.vision_helper_card)])
+        check_flags.append("--vision-helper-card")
+    if opts.vision_helper_mode != "auto":
+        if not vhelper:
+            raise ValueError("--vision-helper-mode requires --vision-helper")
+        flags.extend(["--vision-helper-mode", opts.vision_helper_mode])
+        check_flags.append("--vision-helper-mode")
+    ahelper = (opts.audio_helper or "").strip()
+    if opts.audio_helper is not None and not ahelper:
+        raise ValueError("--audio-helper must be a non-empty endpoint URL")
+    if ahelper:
+        flags.extend(["--audio-helper", ahelper])
+        check_flags.append("--audio-helper")
     if not flags:
         return []
     backend = _select_adapter(entry).name
@@ -394,11 +428,11 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     elif backend == "inkling2":
         bundle = find_installed_inkling2_engine() or install_inkling2_release(entry.release)
         if not inkling_native_serve_supported(bundle):
-            raise ValueError("Tool and sampling flags require a native Arcane serving bundle")
+            raise ValueError("Tool, sampling, and multimodal helper flags require a native Arcane serving bundle")
     else:
-        raise ValueError("Tool and sampling flags require an Arcane serving bundle")
-    for flag in flags:
-        if flag.startswith("--") and not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
+        raise ValueError("Tool, sampling, and multimodal helper flags require an Arcane serving bundle")
+    for flag in check_flags:
+        if not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
             raise ValueError(f"Installed Arcane bundle does not support {flag}")
     return flags
 
@@ -930,7 +964,7 @@ class Inkling2Adapter:
             # when the worker reports vision=1); the wide worker protocol has no image command.
             if not entry.vision_path or not Path(entry.vision_path).is_file():
                 raise FileNotFoundError(
-                    f"--vision needs the Inkling-2 vision projector (mmproj GGUF) next to the model for '{entry.id}'"
+                    f"--vision needs a vision projector (mmproj GGUF) next to the model for '{entry.id}'"
                     + (f"; not found: {entry.vision_path}" if entry.vision_path else "")
                     + f". Run 'b70 pull {entry.id} --vision' or place the mmproj beside the model."
                 )
@@ -1287,6 +1321,26 @@ class B70UniversalAdapter:
             if not _server_supports_flag(server_py, "--draft"):
                 raise ValueError("Installed Arcane bundle does not support --draft; update the B70 runtime release.")
             cmd.extend(["--draft", draft_path])
+        if opts.use_vision:
+            if arch_low not in NATIVE_VISION_UNIVERSAL_ARCHS:
+                raise ValueError(
+                    f"--vision requires a native multimodal model (Inkling-2, qwen35, qwen35moe or gemma4); "
+                    f"got arch='{arch_low}' for '{entry.id}'. Use --vision-helper for text-only models."
+                )
+            if not entry.vision_path or not Path(entry.vision_path).is_file():
+                raise FileNotFoundError(
+                    f"--vision needs a vision projector (mmproj GGUF) next to the model for '{entry.id}'"
+                    + (f"; not found: {entry.vision_path}" if entry.vision_path else "")
+                    + f". Run 'b70 pull {entry.id} --vision' or place the mmproj beside the model."
+                )
+            if eff_slots != 1:
+                raise ValueError(
+                    f"--vision runs one sequence per replica (--slots 1); got {eff_slots} slots. "
+                    "Use --profile single/long-ctx, or --slots 1 (with --replicas for parallel requests)."
+                )
+            if not _server_supports_flag(server_py, "--vision"):
+                raise ValueError("Installed Arcane bundle does not support --vision; update the B70 runtime release.")
+            cmd.extend(["--vision", str(Path(entry.vision_path).resolve())])
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
             cmd.extend(["--p2p", p2p_opt])

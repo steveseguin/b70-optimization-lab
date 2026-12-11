@@ -182,3 +182,401 @@ class VisionRoutingTest(unittest.TestCase):
         ids = [301, 302, 303, 304, 305]
         replacement = server._splice_native_markers(tok, ids, None, {"\x00pid\x00": "picture"}, lambda _: [9001])
         self.assertEqual(replacement, [301, *"é".encode(), 9001, ord("!"), 305])
+
+
+def ppm_url(width, height, fill=(10, 20, 30)):
+    data = f"P6\n{width} {height}\n255\n".encode() + bytes(fill) * (width * height)
+    return "data:image/x-portable-pixmap;base64," + base64.b64encode(data).decode()
+
+
+class MultimodalApiTest(unittest.TestCase):
+    """Wave-16N Track B: detail, Anthropic /v1/messages, Ollama /api/generate, helpers, audio and video."""
+
+    def handler(self, engine, **kwargs):
+        pool = server.ReplicaPool([server.ReplicaWorker(0, "0", engine, None)])
+        return pool, server.make_http_handler(pool, ByteTokenizer(), "test", "renamed-model", ["0"], 0, **kwargs)
+
+    def raw_post(self, engine, path, payload, **kwargs):
+        _, handler = self.handler(engine, **kwargs)
+        request = handler.__new__(handler)
+        raw = json.dumps(payload).encode()
+        request.path, request.rfile, request.wfile = path, io.BytesIO(raw), io.BytesIO()
+        request.headers = {"Content-Length": str(len(raw))}
+        request.send_response, request.send_header, request.end_headers = Mock(), Mock(), Mock()
+        request.do_POST()
+        return request.send_response.call_args.args[0], request.wfile.getvalue()
+
+    def post(self, engine, path, payload, **kwargs):
+        status, raw = self.raw_post(engine, path, payload, **kwargs)
+        return status, json.loads(raw)
+
+    def chat(self, engine, parts, **kwargs):
+        payload = {"max_tokens": 1, "messages": [{"role": "user", "content": parts}]}
+        return self.post(engine, "/v1/chat/completions", payload, **kwargs)
+
+    @staticmethod
+    def prompt_text(engine):
+        return bytes(t for t in engine.prompts[0] if t < 256).decode("utf-8", errors="replace")
+
+    # -- image_url.detail ---------------------------------------------------------------------------
+    def test_detail_caps_longest_side_without_pillow(self):
+        with patch.dict(sys.modules, {"PIL": None}):
+            url = ppm_url(1024, 10)
+            self.assertEqual(server._read_image(server._ImageSource(url, "low"))[:2], (512, 5))
+            self.assertEqual(server._read_image(server._ImageSource(url, "high"))[:2], (1024, 10))
+            self.assertEqual(server._read_image(url)[:2], (1024, 10))
+            wide = ppm_url(2000, 4)
+            self.assertEqual(server._read_image(server._ImageSource(wide, "auto"))[:2], (1920, 4))
+            width, height, pixels = server._read_image(server._ImageSource(url, "low"))
+            self.assertEqual(len(pixels), width * height * 3)
+            self.assertEqual(pixels[:3], bytes((10, 20, 30)))
+
+    def test_detail_reaches_the_engine_and_invalid_detail_is_400(self):
+        engine = ImagePipe({"vision": "1"})
+        part = {"type": "image_url", "image_url": {"url": ppm_url(1024, 8), "detail": "low"}}
+        status, body = self.chat(engine, [part])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(engine.images[0][:2], ("512", "4"))
+        engine = ImagePipe({"vision": "1"})
+        part = {"type": "image_url", "image_url": {"url": DATA_URL, "detail": "ultra"}}
+        status, body = self.chat(engine, [part])
+        self.assertEqual(status, 400, body)
+        self.assertIn("detail", body["error"]["message"])
+        self.assertFalse(engine.images or engine.prompts)
+
+    # -- pre-lock parallel decode and /dev/shm handoff ------------------------------------------------
+    def test_images_decode_in_parallel_before_the_image_lock(self):
+        engine = ImagePipe({"vision": "1"})
+        pool, handler = self.handler(engine)
+        replica = pool.replicas[0]
+        real = server._read_image
+        threads, locked = set(), []
+
+        def read(url, *args):
+            threads.add(threading.get_ident())
+            locked.append(replica.image_lock.locked())
+            return real(url, *args)
+
+        request = handler.__new__(handler)
+        payload = {"max_tokens": 1, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": ppm_url(3, 2, (i, i, i))}} for i in range(3)]}]}
+        raw = json.dumps(payload).encode()
+        request.path, request.rfile, request.wfile = "/v1/chat/completions", io.BytesIO(raw), io.BytesIO()
+        request.headers = {"Content-Length": str(len(raw))}
+        request.send_response, request.send_header, request.end_headers = Mock(), Mock(), Mock()
+        with patch.object(server, "_read_image", side_effect=read):
+            request.do_POST()
+        self.assertEqual(request.send_response.call_args.args[0], 200)
+        self.assertEqual(locked, [False, False, False])
+        self.assertNotIn(threading.get_ident(), threads)
+        # Images keep request order after the concurrent decode.
+        self.assertEqual([img[3][:3] for img in engine.images], [bytes((i, i, i)) for i in range(3)])
+        for *_, path, _pixels in engine.images:
+            self.assertEqual(str(path.parent), server._rgb_staging_dir())
+            self.assertFalse(path.exists())
+
+    def test_rgb_staging_prefers_dev_shm_and_falls_back(self):
+        with patch.object(server.os.path, "isdir", return_value=True), \
+                patch.object(server.os, "access", return_value=True):
+            self.assertEqual(server._rgb_staging_dir(), "/dev/shm")
+        with patch.object(server.os, "access", return_value=False):
+            self.assertEqual(server._rgb_staging_dir(), tempfile.gettempdir())
+
+    # -- Anthropic /v1/messages -----------------------------------------------------------------------
+    def anthropic_payload(self, **extra):
+        ppm_b64 = base64.b64encode(PPM).decode()
+        return {"model": "claude-anything", "max_tokens": 1, "system": [{"type": "text", "text": "Be brief."}],
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What is this?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/x-portable-pixmap",
+                                                 "data": ppm_b64}}]}], **extra}
+
+    def test_anthropic_messages_json_with_image(self):
+        engine = ImagePipe({"vision": "1"})
+        status, body = self.post(engine, "/v1/messages", self.anthropic_payload())
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["type"], "message")
+        self.assertEqual(body["role"], "assistant")
+        self.assertTrue(body["id"].startswith("msg_"))
+        self.assertEqual(body["content"], [{"type": "text", "text": "A"}])
+        self.assertEqual(body["stop_reason"], "max_tokens")
+        self.assertEqual(body["usage"]["output_tokens"], 1)
+        self.assertEqual(body["usage"]["input_tokens"], len(engine.prompts[0]))
+        self.assertEqual(engine.images[0][3], PIXELS)
+        self.assertIn("Be brief.", self.prompt_text(engine))
+
+    def test_anthropic_messages_sse_event_sequence(self):
+        engine = ImagePipe({"vision": "1"})
+        status, raw = self.raw_post(engine, "/v1/messages?beta=true", self.anthropic_payload(stream=True))
+        self.assertEqual(status, 200)
+        events = []
+        for frame in raw.decode().strip().split("\n\n"):
+            name_line, data_line = frame.split("\n")
+            self.assertTrue(name_line.startswith("event: "))
+            data = json.loads(data_line[len("data: "):])
+            self.assertEqual(data["type"], name_line[len("event: "):])
+            events.append(data)
+        self.assertEqual([e["type"] for e in events], [
+            "message_start", "content_block_start", "content_block_delta", "content_block_stop",
+            "message_delta", "message_stop"])
+        self.assertEqual(events[2]["delta"], {"type": "text_delta", "text": "A"})
+        self.assertEqual(events[4]["delta"]["stop_reason"], "max_tokens")
+        self.assertEqual(events[4]["usage"]["output_tokens"], 1)
+
+    def test_anthropic_errors_use_anthropic_shape(self):
+        engine = ImagePipe({"vision": "1"})
+        status, body = self.post(engine, "/v1/messages", {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 400)
+        self.assertEqual(body["type"], "error")
+        self.assertEqual(body["error"]["type"], "invalid_request_error")
+        self.assertIn("max_tokens", body["error"]["message"])
+        engine = ImagePipe({"vision": "0"})
+        status, body = self.post(engine, "/v1/messages", self.anthropic_payload())
+        self.assertEqual(status, 400)
+        self.assertIn("--vision-helper", body["error"]["message"])
+
+    def test_anthropic_request_maps_tools_history_and_sampling(self):
+        req = server._anthropic_chat_request({
+            "model": "m", "max_tokens": 64, "system": "sys", "temperature": 0.2, "top_p": 0.9, "top_k": 5,
+            "stop_sequences": ["END"], "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "tools": [{"name": "get_weather", "description": "Weather", "input_schema": {
+                "type": "object", "properties": {"city": {"type": "string"}}}}],
+            "tool_choice": {"type": "tool", "name": "get_weather"},
+            "messages": [
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "need tool"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "Sunny"}]},
+                    {"type": "text", "text": "Thanks"},
+                    {"type": "image", "source": {"type": "url", "url": "https://example.test/x.png"}}]},
+            ]})
+        self.assertEqual((req["max_tokens"], req["temperature"], req["top_p"], req["top_k"]), (64, 0.2, 0.9, 5))
+        self.assertEqual(req["stop"], ["END"])
+        self.assertTrue(req["enable_thinking"])
+        self.assertEqual(req["tools"][0]["function"]["parameters"]["properties"], {"city": {"type": "string"}})
+        self.assertEqual(req["tool_choice"], {"type": "function", "function": {"name": "get_weather"}})
+        messages = req["messages"]
+        self.assertEqual(messages[0], {"role": "system", "content": "sys"})
+        self.assertEqual(messages[2]["tool_calls"][0]["function"],
+                         {"name": "get_weather", "arguments": '{"city":"Paris"}'})
+        self.assertEqual(messages[2]["reasoning_content"], "need tool")
+        self.assertEqual(messages[3], {"role": "tool", "tool_call_id": "toolu_1", "content": "Sunny"})
+        self.assertEqual(messages[4]["content"][1],
+                         {"type": "image_url", "image_url": {"url": "https://example.test/x.png"}})
+        for bad in ({"max_tokens": 0, "messages": [{"role": "user", "content": "x"}]},
+                    {"max_tokens": 1, "messages": []},
+                    {"max_tokens": 1, "messages": [{"role": "user", "content": [{"type": "document"}]}]},
+                    {"max_tokens": 1, "messages": [{"role": "user", "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "text/plain", "data": ""}}]}]}):
+            with self.subTest(bad=bad), self.assertRaises(server.ChatRequestError):
+                server._anthropic_chat_request(bad)
+
+    def test_anthropic_response_maps_thinking_and_tool_calls(self):
+        msg = {"reasoning_content": "hmm", "content": "ok", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": '{"a": 1}'}}]}
+        body = server._anthropic_message("msg_1", "m", msg, "tool_calls", {"prompt_tokens": 3, "completion_tokens": 4})
+        self.assertEqual([b["type"] for b in body["content"]], ["thinking", "text", "tool_use"])
+        self.assertEqual(body["content"][2]["input"], {"a": 1})
+        self.assertEqual(body["stop_reason"], "tool_use")
+        out = []
+        stream = server._AnthropicStream(out.append, "msg_1", "m", 3)
+        stream.thinking("t")
+        stream.text("x")
+        stream.tool_calls(msg["tool_calls"])
+        stream.finish("tool_calls", 4)
+        kinds = [json.loads(f.decode().split("data: ", 1)[1]) for f in out]
+        self.assertEqual([k["type"] for k in kinds], [
+            "content_block_start", "content_block_delta", "content_block_stop",
+            "content_block_start", "content_block_delta", "content_block_stop",
+            "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"])
+        self.assertEqual(kinds[7]["delta"], {"type": "input_json_delta", "partial_json": '{"a": 1}'})
+        self.assertEqual([k["index"] for k in kinds[:9]], [0, 0, 0, 1, 1, 1, 2, 2, 2])
+
+    # -- Ollama /api/generate and MIME sniffing -------------------------------------------------------
+    def test_ollama_generate_with_images(self):
+        engine = ImagePipe({"vision": "1"})
+        payload = {"model": "renamed-model", "prompt": "Describe", "system": "S", "stream": False,
+                   "images": [base64.b64encode(PPM).decode()], "options": {"num_predict": 1}}
+        status, body = self.post(engine, "/api/generate", payload)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["response"], "A")
+        self.assertTrue(body["done"])
+        self.assertNotIn("message", body)
+        self.assertEqual(engine.images[0][3], PIXELS)
+        status, body = self.post(ImagePipe({"vision": "1"}), "/api/generate",
+                                 {"model": "renamed-model", "prompt": "x", "raw": True})
+        self.assertEqual(status, 400, body)
+
+    def test_ollama_image_mime_is_sniffed_from_magic_bytes(self):
+        for raw, mime in ((b"\x89PNG\r\n\x1a\n" + b"\0" * 8, "image/png"), (b"\xff\xd8\xff\xe0" + b"\0" * 8, "image/jpeg"),
+                          (b"RIFF\0\0\0\0WEBPVP8 ", "image/webp"), (b"GIF89a" + b"\0" * 6, "image/gif"),
+                          (PPM, "image/x-portable-pixmap"), (b"\0" * 12, "image/unknown")):
+            with self.subTest(mime=mime):
+                self.assertEqual(server._sniff_image_mime(base64.b64encode(raw).decode()), mime)
+        req = server._ollama_chat_request({"messages": [
+            {"role": "user", "content": "x", "images": [base64.b64encode(PPM).decode()]}]})
+        url = req["messages"][0]["content"][0]["image_url"]["url"]
+        self.assertTrue(url.startswith("data:image/x-portable-pixmap;base64,"))
+        with patch.dict(sys.modules, {"PIL": None}):
+            self.assertEqual(server._read_image(url), (2, 1, PIXELS))
+
+    # -- --vision-helper sidecar -------------------------------------------------------------------------
+    def test_vision_helper_splices_ocr_for_text_only_primary_and_caches_by_sha256(self):
+        helper = server.VisionHelper("http://127.0.0.1:9", mode="ui")
+        query = Mock(return_value="Sign in [120, 40]")
+        image = {"type": "image_url", "image_url": {"url": DATA_URL}}
+        with patch.object(helper, "_query", query):
+            for _ in range(2):
+                engine = ImagePipe({"vision": "0"})
+                status, body = self.chat(engine, [{"type": "text", "text": "Click"}, image, image],
+                                         vision_helper=helper)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(engine.images, [])
+                text = self.prompt_text(engine)
+                self.assertIn("[Image 1 (2x1) — Vision Helper OCR & UI Layout]\nSign in [120, 40]\n[/Image 1]", text)
+                self.assertIn("[/Image 2]", text)
+        query.assert_called_once_with(2, 1, PIXELS, "ui")
+        self.assertEqual((helper.misses, helper.hits), (1, 2))  # in-request duplicates share one query
+        # A different detail is a different cache key.
+        low = {"type": "image_url", "image_url": {"url": DATA_URL, "detail": "low"}}
+        with patch.object(helper, "_query", query):
+            self.chat(ImagePipe({"vision": "0"}), [low], vision_helper=helper)
+        self.assertEqual(query.call_count, 2)
+
+    def test_vision_capable_primary_ignores_helper(self):
+        helper = server.VisionHelper("http://127.0.0.1:9")
+        engine = ImagePipe({"vision": "1"})
+        with patch.object(helper, "_query") as query:
+            status, body = self.chat(engine, [self.image_part()], vision_helper=helper)
+        self.assertEqual(status, 200, body)
+        query.assert_not_called()
+        self.assertEqual(len(engine.images), 1)
+
+    @staticmethod
+    def image_part():
+        return {"type": "image_url", "image_url": {"url": DATA_URL}}
+
+    def test_vision_helper_http_query_is_openai_compatible(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        seen = []
+
+        class Fake(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                seen.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": " OCR text "}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            helper = server.VisionHelper(f"http://127.0.0.1:{srv.server_port}", mode="auto")
+            self.assertEqual(helper._query(2, 1, PIXELS, "auto"), "OCR text")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        path, payload = seen[0]
+        self.assertEqual(path, "/v1/chat/completions")
+        content = payload["messages"][0]["content"]
+        self.assertIn("[x, y]", content[0]["text"])
+        self.assertIn("2x1", content[0]["text"])
+        self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/"))
+
+    def test_managed_helper_is_reaped_on_startup_failure_and_close(self):
+        with tempfile.TemporaryDirectory() as root:
+            model, mmproj = Path(root, "m.gguf"), Path(root, "mmproj.gguf")
+            model.write_bytes(b"x")
+            mmproj.write_bytes(b"x")
+            spec = f"{model}::{mmproj}"
+            # 1. Exits during startup.
+            dead = Mock()
+            dead.poll.return_value = 3
+            dead.returncode = 3
+            with self.assertRaisesRegex(RuntimeError, "exited"):
+                server.VisionHelper.managed(spec, 5, "auto", engine_bin="eng", popen=Mock(return_value=dead))
+            dead.terminate.assert_not_called()
+            # 2. Never becomes ready: terminated gracefully, never killed.
+            hung = Mock()
+            hung.poll.return_value = None
+            popen = Mock(return_value=hung)
+            with patch.object(server, "_helper_opener") as opener:
+                opener.return_value.open.side_effect = OSError("refused")
+                with self.assertRaisesRegex(RuntimeError, "ready"):
+                    server.VisionHelper.managed(spec, 5, "ocr", engine_bin="eng", start_timeout=0.05, popen=popen)
+            hung.terminate.assert_called_once()
+            hung.wait.assert_called_once_with(timeout=60)
+            hung.kill.assert_not_called()
+            cmd, env = popen.call_args.args[0], popen.call_args.kwargs["env"]
+            self.assertEqual(cmd[cmd.index("--card") + 1], "5")
+            self.assertEqual(cmd[cmd.index("--vision") + 1], str(mmproj.resolve()))
+            self.assertEqual(env["B70_QWEN35_VISION_MAX_TOKENS"], "2048")
+            # 3. Ready, then close() reaps exactly once.
+            live = Mock()
+            live.poll.return_value = None
+            with patch.object(server.VisionHelper, "wait_ready"):
+                helper = server.VisionHelper.managed(spec, 4, "ui", engine_bin="eng", popen=Mock(return_value=live))
+            helper.close()
+            helper.close()
+            live.terminate.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "not found"):
+                server.resolve_helper_spec(f"{model}::{root}/missing.gguf")
+
+    def test_default_helper_card_skips_primary_cards(self):
+        with patch.dict(os.environ, {"ARCANE_B70_CARD_COUNT": "6"}):
+            self.assertEqual(server.default_helper_card(["0"]), 1)
+            self.assertEqual(server.default_helper_card(["0,1", "2,3"]), 4)
+            with self.assertRaises(ValueError):
+                server.default_helper_card(["0,1,2", "3,4,5"])
+
+    # -- input_audio ----------------------------------------------------------------------------------
+    def audio_part(self, fmt="wav", data=b"RIFF\0\0\0\0WAVEfmt "):
+        return {"type": "input_audio", "input_audio": {"data": base64.b64encode(data).decode(), "format": fmt}}
+
+    def test_input_audio_without_helper_is_a_400_not_a_silent_drop(self):
+        engine = ImagePipe({"vision": "1"})
+        status, body = self.chat(engine, [{"type": "text", "text": "hi"}, self.audio_part()])
+        self.assertEqual(status, 400)
+        self.assertIn("Audio input requires --audio-helper", body["error"]["message"])
+        self.assertEqual(engine.prompts, [])
+
+    def test_input_audio_routes_to_audio_helper(self):
+        engine = ImagePipe({"vision": "0"})
+        with patch.object(server, "_audio_helper_transcribe", return_value="hello there") as transcribe:
+            status, body = self.chat(engine, [self.audio_part()], audio_helper="http://127.0.0.1:9")
+        self.assertEqual(status, 200, body)
+        self.assertIn("[Audio Transcript]: hello there", self.prompt_text(engine))
+        self.assertEqual(transcribe.call_args.args[2], "wav")
+        for part in (self.audio_part("aac"), self.audio_part("flac", b"RIFF0000WAVE")):
+            with self.subTest(part=part["input_audio"]["format"]):
+                status, body = self.chat(ImagePipe({"vision": "0"}), [part], audio_helper="http://127.0.0.1:9")
+                self.assertEqual(status, 400, body)
+
+    # -- video ------------------------------------------------------------------------------------------
+    def test_video_frame_list_is_uniformly_sampled_into_ordered_images(self):
+        engine = ImagePipe({"vision": "1"})
+        frames = [ppm_url(1, 1, (i, i, i)) for i in range(5)]
+        with patch.dict(os.environ, {"ARCANE_VIDEO_MAX_FRAMES": "2"}):
+            status, body = self.chat(engine, [{"type": "video", "video": frames}])
+        self.assertEqual(status, 200, body)
+        self.assertEqual([img[3] for img in engine.images], [bytes((1, 1, 1)), bytes((3, 3, 3))])
+        text = self.prompt_text(engine)
+        self.assertLess(text.index("[Frame 1/2]"), text.index("[Frame 2/2]"))
+
+    def test_video_file_without_ffmpeg_is_a_clear_400(self):
+        engine = ImagePipe({"vision": "1"})
+        part = {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}
+        with patch("shutil.which", return_value=None):
+            status, body = self.chat(engine, [part])
+        self.assertEqual(status, 400)
+        self.assertIn("ffmpeg", body["error"]["message"])
+        status, body = self.chat(engine, [{"type": "video_url", "video_url": {"url": "clip.txt"}}])
+        self.assertEqual(status, 400)
+        self.assertIn("Unsupported video format", body["error"]["message"])

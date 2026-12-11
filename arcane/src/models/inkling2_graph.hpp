@@ -3065,6 +3065,8 @@ public:
             throw;
         }
         vision_path = mmproj;
+        std::fprintf(stderr, "[Inkling2] vision arithmetic: %s\n",
+                     vision->uses_xmx() ? "XMX (reduced-precision operands)" : "scalar reference");
     }
     bool has_vision() const { return bool(vision); }
     const std::string& vision_file() const { return vision_path; }

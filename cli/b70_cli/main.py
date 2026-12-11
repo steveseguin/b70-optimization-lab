@@ -171,6 +171,30 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         help="Disable direct GPU P2P on TP>1 (alias for --p2p off).",
     )
     p.add_argument("--vision", action="store_true", help="Enable vision projector (mmproj) if present.")
+    p.add_argument(
+        "--vision-helper",
+        default=None,
+        metavar="URL_OR_SPEC",
+        help="Optional secondary fast OCR/UI vision model for text-only primaries: OpenAI URL or '<model.gguf>::<mmproj.gguf>' / catalog ID.",
+    )
+    p.add_argument(
+        "--vision-helper-card",
+        type=int,
+        default=None,
+        help="GPU card index for a managed --vision-helper sidecar (default: lowest unused card).",
+    )
+    p.add_argument(
+        "--vision-helper-mode",
+        choices=("auto", "ocr", "ui", "describe"),
+        default="auto",
+        help="Prompt preset for --vision-helper (default: auto).",
+    )
+    p.add_argument(
+        "--audio-helper",
+        default=None,
+        metavar="URL",
+        help="Optional OpenAI-compatible /v1/audio/transcriptions endpoint URL for input_audio parts.",
+    )
     p.add_argument("--tool-dialect", choices=TOOL_DIALECTS, default="auto",
                    help="Tool call format for the Arcane worker (default: derive from the model template)")
     p.add_argument("--strict-params", action="store_true", help="Reject unsupported sampling parameters")
@@ -217,6 +241,10 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         replicas=int(getattr(args, "replicas", 1) or 1),
         replica_cards=getattr(args, "replica_cards", None),
         p2p=getattr(args, "p2p", None),
+        vision_helper=getattr(args, "vision_helper", None),
+        vision_helper_card=getattr(args, "vision_helper_card", None),
+        vision_helper_mode=getattr(args, "vision_helper_mode", "auto") or "auto",
+        audio_helper=getattr(args, "audio_helper", None),
     )
 
 
@@ -492,8 +520,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise ValueError("--draft requires an initial model for serve")
     if getattr(args, "lookup", None) is not None and not args.model:
         raise ValueError("--lookup requires an initial model for serve")
-    if not args.model and (args.tool_dialect != "auto" or args.strict_params):
-        raise ValueError("--tool-dialect and --strict-params apply to a model load; supply a model for serve")
+    if not args.model and (
+        args.tool_dialect != "auto"
+        or args.strict_params
+        or getattr(args, "vision_helper", None) is not None
+        or getattr(args, "vision_helper_card", None) is not None
+        or getattr(args, "vision_helper_mode", "auto") != "auto"
+        or getattr(args, "audio_helper", None) is not None
+    ):
+        raise ValueError("--tool-dialect, --strict-params, and multimodal helper flags apply to a model load; supply a model for serve")
     initial_load = None
     if args.model:
         entry = _ensure_model_present(args.model, yes=args.yes)
@@ -526,6 +561,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "replicas": args.replicas,
             "replica_cards": args.replica_cards,
             "p2p": getattr(args, "p2p", None),
+            "vision_helper": getattr(args, "vision_helper", None),
+            "vision_helper_card": getattr(args, "vision_helper_card", None),
+            "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
+            "audio_helper": getattr(args, "audio_helper", None),
         }
 
     if args.daemon:
@@ -578,6 +617,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--p2p", args.p2p])
         if args.vision:
             cmd.append("--vision")
+        if getattr(args, "vision_helper", None) is not None:
+            cmd.extend(["--vision-helper", args.vision_helper])
+        if getattr(args, "vision_helper_card", None) is not None:
+            cmd.extend(["--vision-helper-card", str(args.vision_helper_card)])
+        if getattr(args, "vision_helper_mode", "auto") != "auto":
+            cmd.extend(["--vision-helper-mode", args.vision_helper_mode])
+        if getattr(args, "audio_helper", None) is not None:
+            cmd.extend(["--audio-helper", args.audio_helper])
         if args.ctxkeeper:
             cmd.append("--ctxkeeper")
             if args.ctxkeeper_port is not None:
@@ -664,6 +711,10 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "replicas": args.replicas,
         "replica_cards": args.replica_cards,
         "p2p": getattr(args, "p2p", None),
+        "vision_helper": getattr(args, "vision_helper", None),
+        "vision_helper_card": getattr(args, "vision_helper_card", None),
+        "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
+        "audio_helper": getattr(args, "audio_helper", None),
     }
     res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
     slots = res.get("slots") or ([res["active"]] if res.get("active") else [])

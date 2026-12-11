@@ -2487,7 +2487,7 @@ int main() {
                 with self.subTest("missing value", args=args):
                     refused(*args, msg="needs a file path")
             with self.subTest("non-VLM model --vision", args=["--vision", mmproj]):
-                refused("--vision", mmproj, model=other, msg="--vision requires Inkling-2, qwen35 or gemma4")
+                refused("--vision", mmproj, model=other, msg="--vision requires Inkling-2, qwen35, qwen35moe or gemma4")
             for args in (["--cache-load", state], ["--cache-save", state]):
                 with self.subTest("non-Inkling model", args=args):
                     refused(*args, model=other, msg="Inkling-2 options")

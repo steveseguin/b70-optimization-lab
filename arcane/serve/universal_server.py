@@ -2542,6 +2542,24 @@ class _PictureMarker(str):
     """An internal image position, distinguishable from text supplied by the client."""
 
 
+class _ImageSource(str):
+    """An image URL carrying its OpenAI ``detail`` level (low | high | auto)."""
+
+    detail: str = "auto"
+
+    def __new__(cls, url: str, detail: str = "auto") -> "_ImageSource":
+        obj = super().__new__(cls, url)
+        obj.detail = detail
+        return obj
+
+
+# OpenAI image_url.detail caps on the longest side. auto/high keep 1080p browser screenshots crisp.
+_DETAIL_MAX_SIDE = {"low": 512, "high": 1920, "auto": 1920}
+_VIDEO_EXTENSIONS = (".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v")
+_AUDIO_FORMATS = ("wav", "mp3", "ogg", "flac")
+_AUDIO_BYTES = 32 * 1024 * 1024
+
+
 def _vision_enabled(engine: Any) -> bool:
     # Pre-capability bundles supported I when started with a projector. An
     # explicit capability always takes precedence over the launch argument.
@@ -2549,7 +2567,119 @@ def _vision_enabled(engine: Any) -> bool:
     return caps["vision"] == "1" if "vision" in caps else bool(getattr(engine, "vision", ""))
 
 
-def _mark_chat_images(messages: list[dict], engine: Any) -> tuple[list[dict], dict[str, str]]:
+def _image_detail(part: dict) -> str:
+    image_url = part.get("image_url")
+    detail = image_url.get("detail") if isinstance(image_url, dict) else None
+    if detail is None:
+        detail = part.get("detail")
+    if detail is None:
+        return "auto"
+    if detail not in _DETAIL_MAX_SIDE:
+        raise ChatRequestError("image_url.detail must be one of low, high or auto")
+    return detail
+
+
+def _video_max_frames() -> int:
+    try:
+        value = int(os.environ.get("ARCANE_VIDEO_MAX_FRAMES", "8"))
+    except ValueError:
+        value = 8
+    return max(1, min(value, 64))
+
+
+def _uniform_sample(items: list, limit: int) -> list:
+    if len(items) <= limit:
+        return list(items)
+    return [items[(2 * i + 1) * len(items) // (2 * limit)] for i in range(limit)]
+
+
+def _read_video_bytes(url: str) -> tuple[bytes, str]:
+    if url.startswith("data:"):
+        header, comma, body = url.partition(",")
+        low = header.lower()
+        if not comma or not low.startswith("data:video/") or not low.endswith(";base64") \
+                or len(body) > 4 * ((_IMAGE_BYTES + 2) // 3):
+            raise ChatRequestError("Expected a base64 video data URL of at most 32 MiB")
+        try:
+            data = base64.b64decode(body, validate=True)
+        except ValueError as exc:
+            raise ChatRequestError("Video data URL is not valid base64") from exc
+        return data, "." + (low[len("data:video/"):-len(";base64")].split(";")[0] or "mp4")
+    parsed = urlsplit(url)
+    try:
+        if parsed.scheme in ("http", "https"):
+            data = _fetch_image(url)
+        elif not parsed.scheme or (parsed.scheme == "file" and parsed.netloc in ("", "localhost")):
+            data = _read_local_image(url2pathname(parsed.path) if parsed.scheme else url)
+        else:
+            raise ChatRequestError("Expected a video data URL, HTTP(S) URL or local video file")
+    except (OSError, ValueError, OverflowError, http.client.HTTPException) as exc:
+        raise ChatRequestError("Could not read video") from exc
+    if len(data) > _IMAGE_BYTES:
+        raise ChatRequestError("Video exceeds 32 MiB")
+    return data, Path(parsed.path).suffix.lower() or ".mp4"
+
+
+def _extract_video_frames(url: str, limit: int) -> list[tuple[str, float]]:
+    """Uniformly sample up to ``limit`` PNG frames with ffmpeg; returns (data URL, seconds)."""
+    import shutil
+
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise ChatRequestError("Video input requires ffmpeg/ffprobe on the server; "
+                               "or send the video as a list of frame images")
+    data, suffix = _read_video_bytes(url)
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+        suffix = ".mp4"
+    with tempfile.NamedTemporaryFile(suffix=suffix, dir=_rgb_staging_dir()) as clip:
+        clip.write(data)
+        clip.flush()
+        try:
+            probe = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                    clip.name], capture_output=True, timeout=30, check=True)
+            duration = float(probe.stdout.decode().strip() or "0")
+        except (subprocess.SubprocessError, ValueError, OSError) as exc:
+            raise ChatRequestError("Unsupported or unreadable video format") from exc
+        if not duration > 0:
+            raise ChatRequestError("Unsupported or unreadable video format")
+        frames = []
+        for i in range(limit):
+            at = duration * (2 * i + 1) / (2 * limit)
+            try:
+                out = subprocess.run([ffmpeg, "-v", "error", "-ss", f"{at:.3f}", "-i", clip.name, "-frames:v", "1",
+                                      "-f", "image2pipe", "-vcodec", "png", "-"],
+                                     capture_output=True, timeout=30, check=True).stdout
+            except (subprocess.SubprocessError, OSError) as exc:
+                raise ChatRequestError("Could not extract frames from the video") from exc
+            if out:
+                frames.append(("data:image/png;base64," + base64.b64encode(out).decode(), at))
+        if not frames:
+            raise ChatRequestError("Could not extract frames from the video")
+        return frames
+
+
+def _video_frames(part: dict) -> list[tuple[str, float | None]]:
+    video = part.get("video_url", part.get("video"))
+    if isinstance(video, dict):
+        video = video.get("frames", video.get("url"))
+    limit = _video_max_frames()
+    if isinstance(video, list):
+        if not video or any(not isinstance(f, str) or not f for f in video):
+            raise ChatRequestError("video frames must be a nonempty list of image URLs")
+        return [(frame, None) for frame in _uniform_sample(video, limit)]
+    if not isinstance(video, str) or not video:
+        raise ChatRequestError("video_url must contain a video URL, local path or a list of frame images")
+    low = video.lower()
+    if low.startswith("data:image/"):
+        return [(video, None)]
+    is_video = low.startswith("data:video/") or Path(urlsplit(video).path).suffix.lower() in _VIDEO_EXTENSIONS
+    if not is_video:
+        raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
+    return [(frame, at) for frame, at in _extract_video_frames(video, limit)]
+
+
+def _mark_chat_images(messages: list[dict], engine: Any,
+                      vision_helper: Any = None) -> tuple[list[dict], dict[str, str]]:
     images = {}
     marked = []
     for message in messages:
@@ -2559,21 +2689,125 @@ def _mark_chat_images(messages: list[dict], engine: Any) -> tuple[list[dict], di
             continue
         parts = []
         for part in content:
-            if not isinstance(part, dict) or part.get("type") not in ("image_url", "input_image", "image"):
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in ("input_audio", "audio_url", "audio"):
+                raise ChatRequestError("Audio input requires --audio-helper (an OpenAI-compatible "
+                                       "/v1/audio/transcriptions endpoint)")
+            if kind not in ("image_url", "input_image", "image", "video_url", "video"):
                 parts.append(part)
                 continue
-            if not _vision_enabled(engine):
-                raise ChatRequestError("Image input requires a worker with vision=1")
+            if not _vision_enabled(engine) and vision_helper is None:
+                raise ChatRequestError("Image input requires a worker with vision=1 or --vision-helper")
+            if kind in ("video_url", "video"):
+                frames = _video_frames(part)
+                for index, (url, at) in enumerate(frames, 1):
+                    label = f"[Frame {index}/{len(frames)}" + (f" t={at:.2f}s]" if at is not None else "]")
+                    parts.append({"type": "text", "text": label})
+                    marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
+                    images[marker] = _ImageSource(url, "auto")
+                    parts.append({"type": "text", "text": marker})
+                continue
             url = part.get("image_url", part.get("url"))
             if isinstance(url, dict):
                 url = url.get("url")
             if not isinstance(url, str) or not url:
                 raise ChatRequestError("image_url must contain an image URL or local path")
             marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
-            images[marker] = url
+            images[marker] = _ImageSource(url, _image_detail(part))
             parts.append({"type": "text", "text": marker})
         marked.append({**message, "content": parts})
     return marked, images
+
+
+def _audio_magic_ok(data: bytes, fmt: str) -> bool:
+    if fmt == "wav":
+        return data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+    if fmt == "flac":
+        return data[:4] == b"fLaC"
+    if fmt == "ogg":
+        return data[:4] == b"OggS"
+    return data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0)
+
+
+def _transcribe_chat_audio(messages: list[dict], audio_helper: str | None) -> list[dict]:
+    """Replace input_audio parts with [Audio Transcript] text via --audio-helper; never drop audio silently."""
+    out = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list) or not any(
+                isinstance(p, dict) and p.get("type") in ("input_audio", "audio_url", "audio") for p in content):
+            out.append(message)
+            continue
+        parts = []
+        for part in content:
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind not in ("input_audio", "audio_url", "audio"):
+                parts.append(part)
+                continue
+            if not audio_helper:
+                raise ChatRequestError("Audio input requires --audio-helper (an OpenAI-compatible "
+                                       "/v1/audio/transcriptions endpoint)")
+            if kind != "input_audio":
+                raise ChatRequestError("Send audio as {\"type\": \"input_audio\", \"input_audio\": "
+                                       "{\"data\": \"<base64>\", \"format\": \"wav|mp3|ogg|flac\"}}")
+            audio = part.get("input_audio")
+            if not isinstance(audio, dict) or not isinstance(audio.get("data"), str):
+                raise ChatRequestError("input_audio must contain base64 data and a format")
+            fmt = str(audio.get("format") or "").lower()
+            if fmt not in _AUDIO_FORMATS:
+                raise ChatRequestError("input_audio.format must be one of wav, mp3, ogg or flac")
+            if len(audio["data"]) > 4 * ((_AUDIO_BYTES + 2) // 3):
+                raise ChatRequestError("Audio exceeds 32 MiB")
+            try:
+                data = base64.b64decode(audio["data"], validate=True)
+            except ValueError as exc:
+                raise ChatRequestError("input_audio.data is not valid base64") from exc
+            if not _audio_magic_ok(data, fmt):
+                raise ChatRequestError(f"input_audio data is not a valid {fmt} stream")
+            text = _audio_helper_transcribe(audio_helper, data, fmt)
+            parts.append({"type": "text", "text": f"[Audio Transcript]: {text}"})
+        out.append({**message, "content": parts})
+    return out
+
+
+def _helper_base(url: str) -> str:
+    base = url.rstrip("/")
+    return base if base.endswith("/v1") else base + "/v1"
+
+
+def _helper_opener():
+    import urllib.request
+
+    # Operator-configured helper endpoints are contacted directly, never through an environment proxy.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _audio_helper_transcribe(helper: str, data: bytes, fmt: str) -> str:
+    import urllib.request
+
+    boundary = "arcane-" + uuid.uuid4().hex
+    body = io.BytesIO()
+    for name, value in (("model", "whisper-1"), ("response_format", "json")):
+        body.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    body.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.{fmt}\"\r\n"
+               f"Content-Type: audio/{'mpeg' if fmt == 'mp3' else fmt}\r\n\r\n".encode())
+    body.write(data)
+    body.write(f"\r\n--{boundary}--\r\n".encode())
+    request = urllib.request.Request(_helper_base(helper) + "/audio/transcriptions", data=body.getvalue(),
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with _helper_opener().open(request, timeout=300) as response:
+            raw = response.read(_AUDIO_BYTES)
+    except Exception as exc:
+        raise ChatRequestError(f"Audio helper request failed: {exc}") from exc
+    try:
+        reply = json.loads(raw.decode("utf-8"))
+        text = reply["text"] if isinstance(reply, dict) else None
+    except (ValueError, KeyError):
+        text = raw.decode("utf-8", errors="replace")
+    if not isinstance(text, str):
+        raise ChatRequestError("Audio helper returned no transcript")
+    return text.strip()
 
 
 _IMAGE_BYTES = 32 * 1024 * 1024
@@ -2646,8 +2880,31 @@ def _read_local_image(name: str) -> bytes:
             return stream.read(_IMAGE_BYTES + 1)
 
 
-def _read_image(url: str) -> tuple[int, int, bytes]:
-    """Decode a bounded raster to packed 8-bit RGB, with P6 support on stdlib-only installs."""
+def _resize_rgb_nearest(width: int, height: int, pixels: bytes, new_w: int, new_h: int) -> bytes:
+    """Stdlib-only nearest-neighbour downscale for the Pillow-less P6 path."""
+    out = bytearray()
+    cols = [(x * width // new_w) * 3 for x in range(new_w)]
+    for y in range(new_h):
+        row = (y * height // new_h) * width * 3
+        for col in cols:
+            out += pixels[row + col:row + col + 3]
+    return bytes(out)
+
+
+def _fit_side(width: int, height: int, max_side: int) -> tuple[int, int]:
+    scale = max_side / max(width, height)
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def _read_image(url: str, detail: str | None = None) -> tuple[int, int, bytes]:
+    """Decode a bounded raster to packed 8-bit RGB, with P6 support on stdlib-only installs.
+
+    ``detail`` (low | high | auto) caps the longest side per OpenAI image_url.detail; the
+    default comes from a ``_ImageSource`` URL, else the image is returned at native size.
+    """
+    if detail is None:
+        detail = getattr(url, "detail", None)
+    max_side = _DETAIL_MAX_SIDE.get(detail) if detail else None
     try:
         if url.startswith("data:"):
             header, comma, body = url.partition(",")
@@ -2676,13 +2933,19 @@ def _read_image(url: str) -> tuple[int, int, bytes]:
             if (width < 1 or height < 1 or width * height > _IMAGE_PIXELS
                     or len(pixels) != width * height * 3):
                 raise ChatRequestError("Invalid PPM dimensions or pixel data")
+            if max_side and max(width, height) > max_side:
+                new_w, new_h = _fit_side(width, height, max_side)
+                return new_w, new_h, _resize_rgb_nearest(width, height, pixels, new_w, new_h)
             return width, height, pixels
         try:
             with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "PPM", "GIF", "BMP", "WEBP", "TIFF")) as image:
                 width, height = image.size
                 if width * height > _IMAGE_PIXELS:
                     raise ChatRequestError("Image exceeds 16 megapixels")
-                return width, height, image.convert("RGB").tobytes()
+                rgb = image.convert("RGB")
+                if max_side and max(width, height) > max_side:
+                    rgb = rgb.resize(_fit_side(width, height, max_side), getattr(Image, "Resampling", Image).BICUBIC)
+                return rgb.width, rgb.height, rgb.tobytes()
         except Image.DecompressionBombError as exc:
             raise ChatRequestError("Image exceeds 16 megapixels") from exc
     except ChatRequestError:
@@ -2691,18 +2954,47 @@ def _read_image(url: str) -> tuple[int, int, bytes]:
         raise ChatRequestError("Could not read or decode the image") from exc
 
 
-def _register_image(engine: Any, url: str) -> list[int]:
-    width, height, pixels = _read_image(url)
+def _rgb_staging_dir() -> str:
+    """RAM-backed /dev/shm when writable, so a 6.2 MB 1080p RGB handoff never waits on disk."""
+    shm = "/dev/shm"
+    if os.path.isdir(shm) and os.access(shm, os.W_OK | os.X_OK):
+        return shm
+    return tempfile.gettempdir()
+
+
+_DECODE_WORKERS = 4
+
+
+def _decode_images(images: dict[str, str]) -> dict[str, tuple[int, int, bytes]]:
+    """Fetch, decode and resize every request image concurrently, before any GPU lock is taken."""
+    if not images:
+        return {}
+    keys = list(images)
+    if len(keys) == 1:
+        return {keys[0]: _read_image(images[keys[0]])}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(_DECODE_WORKERS, len(keys))) as pool:
+        decoded = list(pool.map(lambda k: _read_image(images[k]), keys))
+    return dict(zip(keys, decoded))
+
+
+def _register_image(engine: Any, source: str | tuple[int, int, bytes]) -> list[int]:
+    width, height, pixels = _read_image(source) if isinstance(source, str) else source
     digest = hashlib.sha256(f"{width}x{height}:".encode())
     digest.update(pixels)
     key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
     # The engine opens this file itself. Keep its private pathname alive
     # through @@IMG and unlink it even if the command or reply fails.
-    with tempfile.NamedTemporaryFile(suffix=".rgb") as rgb:
-        rgb.write(pixels)
-        rgb.flush()
-        wire = f"I {key} {width} {height} {rgb.name}\n".encode()
+    fd, name = tempfile.mkstemp(suffix=".rgb", prefix="arcane-img-", dir=_rgb_staging_dir())
+    try:
+        with os.fdopen(fd, "wb") as rgb:
+            rgb.write(pixels)
+        wire = f"I {key} {width} {height} {name}\n".encode()
         reply = _exchange_line(engine, wire).split()
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
     if reply[:1] == [b"@@ERR"]:
         raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
     if len(reply) < 4 or reply[0] != b"@@IMG" or int(reply[1]) != key:
@@ -4155,6 +4447,244 @@ def _spawn_replicas(
     return ReplicaPool([r for r in replicas if r is not None])
 
 
+VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
+_HELPER_PROMPTS = {
+    "ocr": ("Transcribe all visible text in this image verbatim, in reading order, preserving line breaks "
+            "and table structure. Output only the transcribed text."),
+    "ui": ("You are the eyes of a text-only assistant controlling a browser or desktop UI. This image is "
+           "{w}x{h} pixels.\n1. OCR: transcribe all visible text verbatim in reading order.\n"
+           "2. UI elements: list every interactive element (button, link, input, checkbox, tab, menu, icon) "
+           "as `- <role> \"<label>\" at [x, y]`, where x, y is the element centre in image pixels.\n"
+           "3. Summary: one sentence describing the screen and its state."),
+    "describe": ("Describe this image in detail: subjects, objects, layout, colours, any visible text "
+                 "(quoted verbatim) and anything notable."),
+}
+
+
+def _encode_helper_image(width: int, height: int, pixels: bytes) -> str:
+    try:
+        from PIL import Image
+    except ImportError:
+        ppm = f"P6\n{width} {height}\n255\n".encode() + pixels
+        return "data:image/x-portable-pixmap;base64," + base64.b64encode(ppm).decode()
+    buf = io.BytesIO()
+    Image.frombytes("RGB", (width, height), pixels).save(buf, format="PNG", compress_level=1)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _visible_card_count() -> int:
+    raw = os.environ.get("ARCANE_B70_CARD_COUNT", "")
+    if raw.isdigit():
+        return int(raw)
+    try:
+        return len([n for n in os.listdir("/dev/dri") if n.startswith("renderD")])
+    except OSError:
+        return 0
+
+
+def default_helper_card(card_groups: list[str]) -> int:
+    """The lowest card index no primary replica uses (an explicit --vision-helper-card always wins)."""
+    used = {int(c) for group in card_groups for c in group.split(",") if c.strip().isdigit()}
+    count = _visible_card_count()
+    for card in range(max(count, max(used, default=-1) + 2)):
+        if card not in used and (count == 0 or card < count):
+            return card
+    raise ValueError("No unused card for the managed --vision-helper; pass --vision-helper-card")
+
+
+def resolve_helper_spec(spec: str) -> tuple[str, str]:
+    """Resolve '<model.gguf>::<mmproj.gguf>' or a b70 catalog ID (with a local mmproj) to two paths."""
+    if "::" in spec:
+        model, mmproj = (part.strip() for part in spec.split("::", 1))
+    else:
+        cli_dir = Path(__file__).resolve().parents[2] / "cli"
+        try:
+            if cli_dir.is_dir() and str(cli_dir) not in sys.path:
+                sys.path.append(str(cli_dir))
+            from b70_cli.catalog import discover_models  # type: ignore
+        except ImportError as exc:
+            raise ValueError(f"--vision-helper {spec!r}: pass <model.gguf>::<mmproj.gguf> or a helper URL") from exc
+        low = spec.lower()
+        entry = next((e for e in discover_models() if e.id == low or low in [a.lower() for a in e.aliases]), None)
+        if entry is None or not entry.local_path or not entry.vision_path:
+            raise ValueError(f"--vision-helper {spec!r}: catalog model with a local mmproj not found "
+                             f"(run 'b70 pull {spec} --vision')")
+        model, mmproj = entry.local_path, entry.vision_path
+    for label, path in (("model", model), ("mmproj", mmproj)):
+        if not path or not Path(path).expanduser().is_file():
+            raise ValueError(f"--vision-helper {label} file not found: {path}")
+    return str(Path(model).expanduser().resolve()), str(Path(mmproj).expanduser().resolve())
+
+
+class VisionHelper:
+    """A secondary OpenAI-compatible vision model that turns images into text for a text-only primary.
+
+    ``url`` is an existing endpoint, or the loopback port of a managed child server (``process``) that
+    this object owns: ``close()`` always reaps it.
+    """
+
+    def __init__(self, url: str, mode: str = "auto", model: str = "vision-helper",
+                 process: subprocess.Popen | None = None, cache_size: int = 64,
+                 max_tokens: int = 2048, timeout: float = 600.0) -> None:
+        if mode not in VISION_HELPER_MODES:
+            raise ValueError(f"--vision-helper-mode must be one of {', '.join(VISION_HELPER_MODES)}")
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("--vision-helper URL must be http(s)://host:port[/v1]")
+        self.base = _helper_base(url)
+        self.mode, self.model, self.process = mode, model, process
+        self.cache_size, self.max_tokens, self.timeout = cache_size, max_tokens, timeout
+        self._cache: collections.OrderedDict[tuple, str] = collections.OrderedDict()
+        self._cache_lock = threading.Lock()
+        self.hits = self.misses = 0
+
+    @classmethod
+    def managed(cls, spec: str, card: int, mode: str, *, engine_bin: str, on_card: str = "",
+                tokhelper: str = "", native_tokenizer_helper: str = "", ctx: int = 8192,
+                start_timeout: float | None = None, popen: Callable[..., Any] = subprocess.Popen) -> "VisionHelper":
+        model, mmproj = resolve_helper_spec(spec)
+        port = _free_local_port()
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--engine-bin", engine_bin, "--model", model,
+               "--vision", mmproj, "--card", str(card), "--ctx", str(ctx), "--host", "127.0.0.1",
+               "--port", str(port), "--model-name", "vision-helper"]
+        if on_card:
+            cmd += ["--on-card", on_card]
+        if tokhelper:
+            cmd += ["--tokhelper", tokhelper]
+        if native_tokenizer_helper:
+            cmd += ["--native-tokenizer-helper", native_tokenizer_helper]
+        # 2048 vision tokens keep a 1920x1080 browser screenshot at full OCR detail.
+        env = {**os.environ, "B70_QWEN35_VISION_MAX_TOKENS": "2048"}
+        process = popen(cmd, env=env, stdin=subprocess.DEVNULL)
+        helper = None
+        try:
+            helper = cls(f"http://127.0.0.1:{port}", mode=mode, process=process)
+            helper.wait_ready(start_timeout if start_timeout is not None
+                              else float(os.environ.get("ARCANE_VISION_HELPER_START_TIMEOUT", "900")))
+            return helper
+        except BaseException:
+            if helper is not None:
+                helper.close()
+            else:
+                cls._reap(process)
+            raise
+
+    def wait_ready(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process is not None and self.process.poll() is not None:
+                raise RuntimeError(f"vision helper exited during startup (code {self.process.returncode})")
+            try:
+                with _helper_opener().open(self.base[:-len("/v1")] + "/health", timeout=5) as response:
+                    if json.loads(response.read().decode("utf-8")).get("status") == "ready":
+                        return
+            except Exception:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError("vision helper did not become ready before the startup timeout")
+
+    @staticmethod
+    def _reap(process: Any) -> None:
+        if process is None or process.poll() is not None:
+            return
+        # On a real Popen child, deliver SIGINT first so Python unwinds EngineWorker/ExitStack even before SIGTERM
+        # handlers install, then send SIGTERM and wait.
+        if isinstance(process, subprocess.Popen):
+            try:
+                process.send_signal(signal.SIGINT)
+            except OSError:
+                pass
+        process.terminate()
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=30)
+
+    def close(self) -> None:
+        process, self.process = self.process, None
+        self._reap(process)
+
+    def _query(self, width: int, height: int, pixels: bytes, mode: str) -> str:
+        import urllib.request
+
+        prompt = _HELPER_PROMPTS["ui" if mode == "auto" else mode].format(w=width, h=height)
+        payload = {"model": self.model, "max_tokens": self.max_tokens, "temperature": 0, "stream": False,
+                   "messages": [{"role": "user", "content": [
+                       {"type": "text", "text": prompt},
+                       {"type": "image_url", "image_url": {"url": _encode_helper_image(width, height, pixels),
+                                                           "detail": "high"}}]}]}
+        request = urllib.request.Request(self.base + "/chat/completions", data=json.dumps(payload).encode(),
+                                         headers={"Content-Type": "application/json"})
+        try:
+            with _helper_opener().open(request, timeout=self.timeout) as response:
+                reply = json.loads(response.read().decode("utf-8"))
+            text = reply["choices"][0]["message"].get("content") or ""
+        except Exception as exc:
+            raise RuntimeError(f"Vision helper request failed: {exc}") from exc
+        return str(text).strip()
+
+    def describe(self, images: dict[str, str], decoded: dict[str, tuple[int, int, bytes]]) -> dict[str, str]:
+        """Helper text per marker; concurrent per unique (sha256, detail, mode), LRU-cached across requests."""
+        keys: dict[str, tuple] = {}
+        for marker, (width, height, pixels) in decoded.items():
+            digest = hashlib.sha256(f"{width}x{height}:".encode())
+            digest.update(pixels)
+            keys[marker] = (digest.hexdigest(), getattr(images[marker], "detail", "auto"), self.mode)
+        results: dict[tuple, str] = {}
+        todo: dict[tuple, str] = {}
+        with self._cache_lock:
+            for marker, key in keys.items():
+                if key in self._cache:
+                    self._cache.move_to_end(key)
+                    results[key] = self._cache[key]
+                    self.hits += 1
+                elif key not in todo:
+                    todo[key] = marker
+                    self.misses += 1
+        if todo:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(_DECODE_WORKERS, len(todo))) as pool:
+                futures = {key: pool.submit(self._query, *decoded[marker], self.mode) for key, marker in todo.items()}
+                fresh = {key: future.result() for key, future in futures.items()}
+            with self._cache_lock:
+                for key, text in fresh.items():
+                    self._cache[key] = text
+                    self._cache.move_to_end(key)
+                while len(self._cache) > self.cache_size:
+                    self._cache.popitem(last=False)
+            results.update(fresh)
+        return {marker: results[key] for marker, key in keys.items()}
+
+    def splice(self, messages: list[dict], images: dict[str, str],
+               decoded: dict[str, tuple[int, int, bytes]]) -> list[dict]:
+        texts = self.describe(images, decoded)
+        order = 0
+        out = []
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list):
+                out.append(message)
+                continue
+            parts = []
+            for part in content:
+                text = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else None
+                if isinstance(text, _PictureMarker) and text in texts:
+                    order += 1
+                    width, height, _ = decoded[text]
+                    part = {"type": "text", "text": (
+                        f"\n[Image {order} ({width}x{height}) — Vision Helper OCR & UI Layout]\n"
+                        f"{texts[text]}\n[/Image {order}]\n")}
+                parts.append(part)
+            out.append({**message, "content": parts})
+        return out
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
@@ -4208,6 +4738,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--strict-params", action="store_true",
                     help="Reject non-greedy sampling parameters when the engine lacks sampling support")
     ap.add_argument("--port", type=int, default=8001)
+    ap.add_argument("--vision-helper", default="", metavar="URL_OR_SPEC",
+                    help="Secondary vision model for text-only primaries: an OpenAI-compatible URL "
+                         "(http://127.0.0.1:PORT[/v1]) or a managed '<model.gguf>::<mmproj.gguf>' / catalog ID")
+    ap.add_argument("--vision-helper-card", type=int, default=None,
+                    help="Card for a managed --vision-helper (default: the lowest card no replica uses)")
+    ap.add_argument("--vision-helper-mode", choices=VISION_HELPER_MODES, default="auto",
+                    help="Helper prompt: auto/ui (OCR + UI elements with [x, y]), ocr, or describe")
+    ap.add_argument("--audio-helper", default="", metavar="URL",
+                    help="OpenAI-compatible /v1/audio/transcriptions endpoint for input_audio parts")
     return ap
 
 
@@ -4259,7 +4798,7 @@ def _ollama_chat_request(body: dict) -> dict:
                 raise ChatRequestError("images must be a list of base64 strings")
             parts = []
             for data in images:
-                url = data if data.startswith("data:image/") else "data:image/unknown;base64," + data
+                url = data if data.startswith("data:image/") else f"data:{_sniff_image_mime(data)};base64," + data
                 parts.append({"type": "image_url", "image_url": {"url": url}})
             text = msg.get("content", "")
             if text:
@@ -4270,6 +4809,294 @@ def _ollama_chat_request(body: dict) -> dict:
     if body.get("tools") is not None and body["tools"] != []:
         req["tools"] = body["tools"]
     return req
+
+
+_IMAGE_MAGIC = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"P6", "image/x-portable-pixmap"),
+    (b"BM", "image/bmp"),
+    (b"II*\x00", "image/tiff"),
+    (b"MM\x00*", "image/tiff"),
+)
+
+
+def _sniff_image_mime(data_b64: str) -> str:
+    """MIME type from an image's magic bytes (Ollama sends bare base64 without a media type)."""
+    try:
+        head = base64.b64decode(data_b64[:24], validate=False)
+    except ValueError:
+        return "image/unknown"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    for magic, mime in _IMAGE_MAGIC:
+        if head.startswith(magic):
+            return mime
+    return "image/unknown"
+
+
+def _ollama_generate_request(body: dict) -> dict:
+    """Map Ollama /api/generate (prompt, images, system) onto the /api/chat request path."""
+    if body.get("raw"):
+        raise ChatRequestError("raw /api/generate is not supported; omit raw to use the model chat template")
+    prompt = body.get("prompt", "")
+    system = body.get("system")
+    if not isinstance(prompt, str):
+        raise ChatRequestError("prompt must be a string")
+    if system is not None and not isinstance(system, str):
+        raise ChatRequestError("system must be a string")
+    user: dict[str, Any] = {"role": "user", "content": prompt}
+    if body.get("images") is not None:
+        user["images"] = body["images"]
+    messages = ([{"role": "system", "content": system}] if system else []) + [user]
+    chat = {k: v for k, v in body.items() if k in ("options", "stream", "think", "model")}
+    return _ollama_chat_request({**chat, "messages": messages})
+
+
+def _ollama_generate_event(event: dict) -> dict:
+    message = event.pop("message", {})
+    out = {"model": event.pop("model"), "created_at": event.pop("created_at"),
+           "response": message.get("content") or ""}
+    if message.get("thinking"):
+        out["thinking"] = message["thinking"]
+    out.update(event)
+    return out
+
+
+_ANTHROPIC_STOP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"}
+
+
+def _anthropic_text_blocks(value: Any, field: str) -> str:
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list) or any(not isinstance(b, dict) or b.get("type") != "text" for b in value):
+        raise ChatRequestError(f"{field} must be a string or a list of text blocks")
+    return "\n\n".join(str(b.get("text") or "") for b in value)
+
+
+def _anthropic_image_part(block: dict) -> dict:
+    source = block.get("source")
+    if not isinstance(source, dict):
+        raise ChatRequestError("image blocks need a source object")
+    if source.get("type") == "base64":
+        media, data = source.get("media_type"), source.get("data")
+        if not isinstance(media, str) or not media.startswith("image/") or not isinstance(data, str):
+            raise ChatRequestError("base64 image sources need an image/* media_type and data")
+        url = f"data:{media};base64,{data}"
+    elif source.get("type") == "url" and isinstance(source.get("url"), str) and source["url"]:
+        url = source["url"]
+    else:
+        raise ChatRequestError("image source.type must be base64 or url")
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def _anthropic_tool_result(block: dict) -> dict:
+    content = block.get("content", "")
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append({"type": "text", "text": str(item.get("text") or "")})
+            elif isinstance(item, dict) and item.get("type") == "image":
+                parts.append(_anthropic_image_part(item))
+            else:
+                raise ChatRequestError("tool_result content must be text or image blocks")
+        if all(p["type"] == "text" for p in parts):
+            content = "".join(p["text"] for p in parts)
+        else:
+            content = parts
+    elif not isinstance(content, str):
+        raise ChatRequestError("tool_result content must be a string or a list of blocks")
+    if block.get("is_error") and isinstance(content, str):
+        content = "Error: " + content
+    tool_id = block.get("tool_use_id")
+    if not isinstance(tool_id, str) or not tool_id:
+        raise ChatRequestError("tool_result blocks need a tool_use_id")
+    return {"role": "tool", "tool_call_id": tool_id, "content": content}
+
+
+def _anthropic_chat_request(body: dict) -> dict:
+    """Map an Anthropic Messages API request onto Arcane's chat pipeline."""
+    max_tokens = body.get("max_tokens")
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ChatRequestError("max_tokens must be a positive integer")
+    stream = body.get("stream", False)
+    if not isinstance(stream, bool):
+        raise ChatRequestError("stream must be a boolean")
+    req: dict[str, Any] = {"max_tokens": max_tokens, "stream": stream}
+    for name in ("temperature", "top_p", "top_k"):
+        if body.get(name) is not None:
+            req[name] = body[name]
+    stops = body.get("stop_sequences")
+    if stops is not None:
+        if not isinstance(stops, list) or any(not isinstance(s, str) or not s for s in stops):
+            raise ChatRequestError("stop_sequences must be a list of nonempty strings")
+        if stops:
+            req["stop"] = stops
+    thinking = body.get("thinking")
+    if thinking is not None:
+        kind = thinking.get("type") if isinstance(thinking, dict) else None
+        if kind not in ("enabled", "disabled", "adaptive"):
+            raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
+        req["enable_thinking"] = kind != "disabled"
+    messages: list[dict] = []
+    system = body.get("system")
+    if system not in (None, "", []):
+        messages.append({"role": "system", "content": _anthropic_text_blocks(system, "system")})
+    raw = body.get("messages")
+    if not isinstance(raw, list) or not raw or any(not isinstance(m, dict) for m in raw):
+        raise ChatRequestError("messages must be a nonempty list of message objects")
+    for m in raw:
+        role, content = m.get("role"), m.get("content")
+        if role not in ("user", "assistant"):
+            raise ChatRequestError("message role must be user or assistant")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list) or not content or any(not isinstance(b, dict) for b in content):
+            raise ChatRequestError("message content must be a string or a nonempty list of content blocks")
+        parts: list[dict] = []
+        calls: list[dict] = []
+        reasoning: list[str] = []
+        for block in content:
+            kind = block.get("type")
+            if kind == "text":
+                parts.append({"type": "text", "text": str(block.get("text") or "")})
+            elif kind == "image" and role == "user":
+                parts.append(_anthropic_image_part(block))
+            elif kind == "tool_use" and role == "assistant":
+                name, args = block.get("name"), block.get("input", {})
+                if not isinstance(name, str) or not isinstance(args, dict):
+                    raise ChatRequestError("tool_use blocks need a name and an input object")
+                calls.append({"id": str(block.get("id") or "toolu_" + uuid.uuid4().hex), "type": "function",
+                              "function": {"name": name, "arguments": _tool_json(args)}})
+            elif kind == "tool_result" and role == "user":
+                messages.append(_anthropic_tool_result(block))
+            elif kind in ("thinking", "redacted_thinking") and role == "assistant":
+                if isinstance(block.get("thinking"), str):
+                    reasoning.append(block["thinking"])
+            else:
+                raise ChatRequestError(f"Unsupported {role} content block type {kind!r}")
+        if role == "assistant":
+            msg: dict[str, Any] = {"role": "assistant", "content": "".join(p["text"] for p in parts)}
+            if calls:
+                msg["tool_calls"] = calls
+            if reasoning:
+                msg["reasoning_content"] = "".join(reasoning)
+            messages.append(msg)
+        elif parts:
+            messages.append({"role": "user", "content": parts})
+    tools = body.get("tools")
+    if tools not in (None, []):
+        if not isinstance(tools, list):
+            raise ChatRequestError("tools must be a list")
+        converted = []
+        for tool in tools:
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or \
+                    tool.get("type") not in (None, "custom"):
+                raise ChatRequestError("Only custom client tools (name, description, input_schema) are supported")
+            fn = {"name": tool["name"], "parameters": tool.get("input_schema") or {"type": "object", "properties": {}}}
+            if tool.get("description"):
+                fn["description"] = tool["description"]
+            converted.append({"type": "function", "function": fn})
+        req["tools"] = converted
+    choice = body.get("tool_choice")
+    if choice is not None:
+        kind = choice.get("type") if isinstance(choice, dict) else None
+        if kind == "tool" and isinstance(choice.get("name"), str):
+            req["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
+        elif kind in ("auto", "any", "none"):
+            req["tool_choice"] = {"auto": "auto", "any": "required", "none": "none"}[kind]
+        else:
+            raise ChatRequestError("tool_choice.type must be auto, any, tool or none")
+    req["messages"] = messages
+    return req
+
+
+def _anthropic_message(msg_id: str, model: str, msg: dict, finish_reason: str, usage: dict) -> dict:
+    content: list[dict] = []
+    if msg.get("reasoning_content"):
+        content.append({"type": "thinking", "thinking": msg["reasoning_content"], "signature": ""})
+    if msg.get("content"):
+        content.append({"type": "text", "text": msg["content"]})
+    for call in msg.get("tool_calls") or []:
+        try:
+            args = _history_arguments(call["function"])
+        except ChatRequestError:
+            args = {}
+        content.append({"type": "tool_use", "id": call.get("id") or "toolu_" + uuid.uuid4().hex,
+                        "name": call["function"]["name"], "input": args})
+    return {"id": msg_id, "type": "message", "role": "assistant", "model": model, "content": content,
+            "stop_reason": _ANTHROPIC_STOP.get(finish_reason, "end_turn"), "stop_sequence": None,
+            "usage": {"input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"]}}
+
+
+class _AnthropicStream:
+    """Anthropic Messages SSE events: message_start, content blocks, message_delta, message_stop."""
+
+    def __init__(self, write: Callable[[bytes], Any], msg_id: str, model: str, input_tokens: int) -> None:
+        self.write, self.msg_id, self.model, self.input_tokens = write, msg_id, model, input_tokens
+        self.block: str | None = None
+        self.index = -1
+
+    def event(self, name: str, data: dict) -> None:
+        self.write(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode("utf-8"))
+
+    def start(self) -> None:
+        self.event("message_start", {"type": "message_start", "message": {
+            "id": self.msg_id, "type": "message", "role": "assistant", "model": self.model, "content": [],
+            "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": self.input_tokens, "output_tokens": 0}}})
+
+    def _open(self, kind: str, block: dict) -> None:
+        self.close_block()
+        self.index += 1
+        self.block = kind
+        self.event("content_block_start", {"type": "content_block_start", "index": self.index,
+                                           "content_block": block})
+
+    def close_block(self) -> None:
+        if self.block is not None:
+            self.event("content_block_stop", {"type": "content_block_stop", "index": self.index})
+            self.block = None
+
+    def thinking(self, text: str) -> None:
+        if text:
+            if self.block != "thinking":
+                self._open("thinking", {"type": "thinking", "thinking": ""})
+            self.event("content_block_delta", {"type": "content_block_delta", "index": self.index,
+                                               "delta": {"type": "thinking_delta", "thinking": text}})
+
+    def text(self, text: str) -> None:
+        if text:
+            if self.block != "text":
+                self._open("text", {"type": "text", "text": ""})
+            self.event("content_block_delta", {"type": "content_block_delta", "index": self.index,
+                                               "delta": {"type": "text_delta", "text": text}})
+
+    def tool_calls(self, calls: list[dict]) -> None:
+        for call in calls:
+            fn = call.get("function") or {}
+            self._open("tool_use", {"type": "tool_use", "id": call.get("id") or "toolu_" + uuid.uuid4().hex,
+                                    "name": fn.get("name", ""), "input": {}})
+            args = fn.get("arguments", "")
+            partial = args if isinstance(args, str) else _tool_json(args)
+            if partial:
+                self.event("content_block_delta", {"type": "content_block_delta", "index": self.index,
+                                                   "delta": {"type": "input_json_delta", "partial_json": partial}})
+            self.close_block()
+
+    def finish(self, finish_reason: str, output_tokens: int, warning: str | None = None) -> None:
+        self.close_block()
+        delta = {"type": "message_delta",
+                 "delta": {"stop_reason": _ANTHROPIC_STOP.get(finish_reason, "end_turn"), "stop_sequence": None},
+                 "usage": {"output_tokens": output_tokens}}
+        if warning:
+            delta["x_arcane_warning"] = warning
+        self.event("message_delta", delta)
+        self.event("message_stop", {"type": "message_stop"})
 
 
 def _structured_output_error(req: dict, ollama: bool) -> str | None:
@@ -4383,6 +5210,8 @@ def make_http_handler(
     strict_params: bool = False,
     tool_dialect: str | None = "auto",
     chat_template: str = "",
+    vision_helper: Any = None,
+    audio_helper: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     primary_eng = pool.primary.engine
     active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else (tool_dialect or "none")
@@ -4462,6 +5291,9 @@ def make_http_handler(
                     "slots": primary_eng.slots,
                     "tokenizer": "native-cpu" if tok_mode == "native" and getattr(tok, "on_cpu_helper", False) is True else tok_mode,
                     "tool_dialect": active_dialect,
+                    "vision_helper": vision_helper is not None,
+                    "audio_helper": bool(audio_helper),
+                    "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
                 })
                 return
@@ -4480,10 +5312,21 @@ def make_http_handler(
 
         def do_POST(self) -> None:
             clock = _GenerationClock(time.perf_counter_ns())
-            ollama = self.path in ("/api/chat", "/api/show")
-            if not ollama and self.path not in ("/v1/chat/completions", "/v1/completions"):
+            ollama = self.path in ("/api/chat", "/api/show", "/api/generate")
+            ollama_generate = self.path == "/api/generate"
+            anthropic = urlsplit(self.path).path == "/v1/messages"
+            if not ollama and not anthropic and self.path not in ("/v1/chat/completions", "/v1/completions"):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
+
+            def error_body(message: str, kind: str = "invalid_request_error") -> dict:
+                if anthropic:
+                    return {"type": "error", "error": {"type": kind, "message": message}}
+                return {"error": message if ollama else {"message": message, "type": kind}}
+
+            def ollama_event(*args, **kwargs) -> dict:
+                event = _ollama_event(*args, **kwargs)
+                return _ollama_generate_event(event) if ollama_generate else event
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length < 0:
@@ -4500,7 +5343,7 @@ def make_http_handler(
                         caps = ["completion"]
                         if active_dialect not in ("none", "off"):
                             caps.append("tools")
-                        if pool.health_summary()["capabilities"]["vision"]:
+                        if pool.health_summary()["capabilities"]["vision"] or vision_helper is not None:
                             caps.append("vision")
                         parameters = f"num_ctx {primary_eng.ctx}"
                         model_info: dict[str, Any] = {"general.architecture": primary_eng.arch}
@@ -4517,10 +5360,13 @@ def make_http_handler(
                 if structured:
                     raise ChatRequestError(structured)
                 if ollama:
-                    req = _ollama_chat_request(req)
+                    req = _ollama_generate_request(req) if ollama_generate else _ollama_chat_request(req)
+                elif anthropic:
+                    req = _anthropic_chat_request(req)
                 max_tokens = int(512 if req.get("max_tokens") is None else req["max_tokens"])
             except (ValueError, TypeError, OverflowError) as exc:
-                self._json(400, {"error": str(exc) if ollama else {"message": str(exc)}})
+                self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}}
+                           if anthropic else {"error": str(exc) if ollama else {"message": str(exc)}})
                 return
             stream = bool(req.get("stream", False))
             stream_opts = req.get("stream_options")
@@ -4532,7 +5378,8 @@ def make_http_handler(
             gen_n = 0
             image_request = ExitStack()
             try:
-                is_chat = ollama or self.path == "/v1/chat/completions"
+                is_chat = ollama or anthropic or self.path == "/v1/chat/completions"
+                images: dict[str, Any] = {}
                 if is_chat:
                     messages = req.get("messages", [])
                     if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
@@ -4542,6 +5389,14 @@ def make_http_handler(
                     tool_prompt = ToolPrompt(active_dialect, chat_template)
                     messages = tool_prompt.prepare(req, messages, arch=primary_eng.arch,
                                                    native=bool(getattr(primary_eng, "native_text_chat", "")))
+                    # Audio transcription, image fetch/decode/resize and helper OCR all run here: before a
+                    # replica is counted and before any GPU image lock is held.
+                    messages = _transcribe_chat_audio(messages, audio_helper)
+                    messages, image_urls = _mark_chat_images(messages, primary_eng, vision_helper)
+                    images = _decode_images(image_urls)
+                    if images and not _vision_enabled(primary_eng):
+                        messages = vision_helper.splice(messages, image_urls, images)
+                        images = {}
                 replica = pool.acquire()
                 eng = replica.engine
                 sampling = None
@@ -4585,7 +5440,6 @@ def make_http_handler(
                 if is_chat:
                     if tool_prompt.parse_calls:
                         tool_parser = ToolCallParser(active_dialect, chat_template, req.get("tools"))
-                    messages, images = _mark_chat_images(messages, eng)
                     if images:
                         image_request.enter_context(replica.image_lock)
                     if eng.arch in LFM_NATIVE_ARCHS and not native_chat:
@@ -4609,7 +5463,7 @@ def make_http_handler(
                         if images:
                             prompt_ids = _splice_native_markers(
                                 tok, prompt_ids, eng, images,
-                                lambda url: _wrap_vision_ids(tok, eng, _register_image(eng, url)))
+                                lambda image: _wrap_vision_ids(tok, eng, _register_image(eng, image)))
                         stop_strs = []
                     elif eng.arch in INKLING2_ARCHS:
                         segs, stop_strs, started_in_think = _format_inkling2_segments(
@@ -4677,7 +5531,8 @@ def make_http_handler(
                         ids = encode_chat_segments(tok, [(marker, True)], worker=eng)
                         if len(ids) == 1 and not tok.piece_bytes(ids[0]):
                             marker_ids[ids[0]] = marker
-                cid = f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}"
+                cid = (f"msg_{uuid.uuid4().hex[:24]}" if anthropic
+                       else f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}")
                 created = int(time.time())
 
                 cached_tokens: int | None = 0
@@ -4760,11 +5615,17 @@ def make_http_handler(
                         self.send_header(name, value)
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    anth = _AnthropicStream(self.wfile.write, cid, model_name, len(prompt_ids)) if anthropic else None
+                    if anth is not None:
+                        anth.start()
+                        self.wfile.flush()
                     utf8_dec = Utf8StreamDecoder()
                     think_split: Any = (
                         InklingStreamSplitter(tool_parser is not None) if inkling_chat else ThinkStreamSplitter(started_in_think)
                     )
                     frame_buf: list[bytes] = []
+                    if anth is not None:
+                        anth.write = frame_buf.append
                     ollama_calls: list[dict] = []
                     piece_json_tbl = getattr(tok, "piece_json_bytes", None)
                     piece_json_len = len(piece_json_tbl) if piece_json_tbl is not None else 0
@@ -4796,11 +5657,18 @@ def make_http_handler(
                             frame_buf.clear()
 
                     def _emit_tool_delta(delta: dict) -> None:
+                        if anth is not None:
+                            if "tool_calls" in delta:
+                                anth.tool_calls(delta["tool_calls"])
+                            else:
+                                anth.thinking(delta.get("reasoning_content") or "")
+                                anth.text(delta.get("content") or "")
+                            return
                         if ollama:
                             if "tool_calls" in delta:
                                 ollama_calls.extend(delta["tool_calls"])
                             else:
-                                frame_buf.append((json.dumps(_ollama_event(model_name, delta)) + "\n").encode())
+                                frame_buf.append((json.dumps(ollama_event(model_name, delta)) + "\n").encode())
                             return
                         event = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
                                  "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
@@ -4813,7 +5681,7 @@ def make_http_handler(
                             for delta in tool_parser.feed(txt):
                                 _emit_tool_delta(delta)
                             return
-                        if ollama:
+                        if ollama or anth is not None:
                             if rc or txt:
                                 _emit_tool_delta({"reasoning_content": rc, "content": txt})
                             return
@@ -4845,6 +5713,7 @@ def make_http_handler(
                             return
                         if (
                             not ollama
+                            and anth is None
                             and think_split.can_emit_plain_piece()
                             and utf8_dec.is_clean()
                             and piece_json_tbl is not None
@@ -4875,9 +5744,14 @@ def make_http_handler(
                             stream_warning = tool_parser.warning()
                         _flush_frames()
                         usage_obj = usage_for(gen_n)
+                        if anth is not None:
+                            anth.write = self.wfile.write
+                            anth.finish(finish_reason, gen_n, stream_warning)
+                            self.wfile.flush()
+                            return
                         if ollama:
-                            event = _ollama_event(model_name, {"tool_calls": ollama_calls}, finish_reason, usage_obj,
-                                                  ollama_timings(gen_n))
+                            event = ollama_event(model_name, {"tool_calls": ollama_calls}, finish_reason, usage_obj,
+                                                 ollama_timings(gen_n))
                             if stream_warning:
                                 event["x_arcane_warning"] = stream_warning
                             self.wfile.write((json.dumps(event) + "\n").encode())
@@ -4907,7 +5781,10 @@ def make_http_handler(
                         cancel_ev.set()
                         error = {"error": {"message": str(exc), "type": "server_error"}}
                         try:
-                            if ollama:
+                            if anth is not None:
+                                anth.write = self.wfile.write
+                                anth.event("error", error_body(str(exc), "api_error"))
+                            elif ollama:
                                 self.wfile.write((json.dumps({"error": str(exc)}) + "\n").encode())
                             else:
                                 self.wfile.write(("data: " + json.dumps(error) + "\n\ndata: [DONE]\n\n").encode())
@@ -4954,8 +5831,12 @@ def make_http_handler(
                                 warning = extra_hdrs.get("X-Arcane-Warning")
                                 extra_hdrs["X-Arcane-Warning"] = f"{warning}; {issue}" if warning else issue
                         if ollama:
-                            self._json(200, _ollama_event(model_name, msg, finish_reason, usage_obj,
-                                                                  ollama_timings(gen_n)), extra_hdrs)
+                            self._json(200, ollama_event(model_name, msg, finish_reason, usage_obj,
+                                                         ollama_timings(gen_n)), extra_hdrs)
+                            return
+                        if anthropic:
+                            self._json(200, _anthropic_message(cid, model_name, msg, finish_reason, usage_obj),
+                                       extra_headers=extra_hdrs)
                             return
                         self._json(200, {
                             "id": cid,
@@ -4984,13 +5865,13 @@ def make_http_handler(
                         }, extra_headers=extra_hdrs)
             except ChatRequestError as exc:
                 try:
-                    error = str(exc) if ollama else {"message": str(exc), "type": "invalid_request_error"}
-                    self._json(400, {"error": error}, extra_headers=extra_hdrs)
+                    self._json(400, error_body(str(exc)), extra_headers=extra_hdrs)
                 except Exception:
                     pass
             except Exception as exc:
                 try:
-                    self._json(500, {"error": str(exc) if ollama else {"message": str(exc)}})
+                    self._json(500, error_body(str(exc), "api_error") if anthropic
+                               else {"error": str(exc) if ollama else {"message": str(exc)}})
                 except Exception:
                     pass
             finally:
@@ -5029,6 +5910,17 @@ def main(argv: list[str] | None = None) -> int:
         validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
     except ValueError as exc:
         ap.error(str(exc))
+    for flag, value in (("--vision-helper", args.vision_helper), ("--audio-helper", args.audio_helper)):
+        scheme = urlsplit(value).scheme if value else ""
+        if flag == "--audio-helper" and value and scheme not in ("http", "https"):
+            ap.error("--audio-helper must be an http(s) URL of an OpenAI-compatible transcription server")
+        if flag == "--vision-helper" and value and scheme not in ("http", "https") and "::" in value:
+            try:
+                resolve_helper_spec(value)
+            except ValueError as exc:
+                ap.error(str(exc))
+    if args.vision_helper_card is not None and args.vision_helper_card < 0:
+        ap.error("--vision-helper-card must be a nonnegative card index")
 
     card_groups = parse_replica_card_groups(
         card=args.card,
@@ -5113,6 +6005,24 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, EOFError, ValueError):
                 print("[universal_server] native CPU tokenizer unavailable; using worker tokenizer",
                       file=sys.stderr, flush=True)
+        vision_helper = None
+        if args.vision_helper:
+            if _vision_enabled(eng):
+                print("[universal_server] primary worker has vision=1: images use the native encoder; "
+                      "--vision-helper not started", file=sys.stderr, flush=True)
+            elif urlsplit(args.vision_helper).scheme in ("http", "https"):
+                vision_helper = VisionHelper(args.vision_helper, mode=args.vision_helper_mode)
+            else:
+                helper_card = (args.vision_helper_card if args.vision_helper_card is not None
+                               else default_helper_card(card_groups))
+                print(f"[universal_server] starting managed vision helper on card {helper_card}",
+                      file=sys.stderr, flush=True)
+                vision_helper = VisionHelper.managed(
+                    args.vision_helper, helper_card, args.vision_helper_mode, engine_bin=args.engine_bin,
+                    on_card=args.on_card, tokhelper=args.tokhelper,
+                    native_tokenizer_helper=args.native_tokenizer_helper)
+            if vision_helper is not None:
+                _register_close(resources, "vision helper", vision_helper.close)
         handler_cls = make_http_handler(
             pool=pool,
             tok=tok,
@@ -5123,6 +6033,8 @@ def main(argv: list[str] | None = None) -> int:
             strict_params=args.strict_params,
             tool_dialect=args.tool_dialect,
             chat_template=read_model_chat_template(args.model),
+            vision_helper=vision_helper,
+            audio_helper=args.audio_helper or None,
         )
         srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
         _register_close(resources, "HTTP listener", srv.server_close)

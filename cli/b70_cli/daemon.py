@@ -461,6 +461,10 @@ class DaemonController:
             replicas=int(replicas_raw) if replicas_raw is not None else 1,
             replica_cards=str(replica_cards_raw) if replica_cards_raw else None,
             p2p=p2p_val,
+            vision_helper=payload.get("vision_helper"),
+            vision_helper_card=payload.get("vision_helper_card"),
+            vision_helper_mode=str(payload.get("vision_helper_mode") or "auto"),
+            audio_helper=payload.get("audio_helper"),
         )
         if opts.ctxkeeper and (opts.ctxkeeper_budget < 1 or opts.ctxkeeper_recipe not in ("agent", "qwen")):
             raise ValueError("ctxkeeper requires a positive budget and an agent or qwen recipe")
@@ -653,9 +657,12 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
 
         def _proxy(self, method: str, body: bytes | None = None, slot_override: ManagedSlot | None = None,
                    upstream_path: str | None = None) -> None:
-            is_completion = method == "POST" and self.path in ("/v1/chat/completions", "/v1/completions", "/api/chat")
-            ollama = self.path.startswith("/api/")
-            model_route = is_completion or (method == "POST" and self.path == "/api/show")
+            path_only = urlsplit(self.path).path
+            is_completion = method == "POST" and path_only in (
+                "/v1/chat/completions", "/v1/completions", "/v1/messages", "/api/chat", "/api/generate",
+            )
+            ollama = path_only.startswith("/api/")
+            model_route = is_completion or (method == "POST" and path_only == "/api/show")
             want_ck, body, req_model = (
                 _parse_ctxkeeper_intent(body, self.headers.get("X-B70-CtxKeeper"), ollama=ollama)
                 if model_route

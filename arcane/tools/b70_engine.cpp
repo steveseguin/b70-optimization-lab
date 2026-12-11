@@ -1299,6 +1299,8 @@ int main(int argc, char** argv) {
     // Wave-8E mode <-> KV resolution. No --kv: lossless -> f16, balanced/speed -> q8_0. An explicit --kv always
     // wins; --kv q8_0 without --mode keeps the old meaning (balanced). Explicit lossless + --kv q8_0 cannot be
     // lossless (compressed KV), so it is reported as balanced rather than mislabelled.
+    // Note: ViT image encoding defaults to Xe2 XMX DPAS (B70_VIT_XMX=1; B70_VIT_XMX=0 or INK_VISION_MM=exact selects
+    // scalar SIMT reference arithmetic).
     const b70::QualityMode mode_requested = quality;   // --mode / B70_MODE before the KV rule (Inkling: FP16 KV only)
     if (kv_explicit) {
         if (q8_kv && !mode_explicit) quality = b70::QualityMode::Balanced;
@@ -1726,8 +1728,8 @@ int main(int argc, char** argv) {
 
     // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
     if (!vision_path.empty()) {
-        if (detected_arch != "qwen35" && detected_arch != "gemma4") {
-            std::fprintf(stderr, "ERROR: --vision requires Inkling-2, qwen35 or gemma4 (got %s)\n",
+        if (detected_arch != "qwen35" && detected_arch != "qwen35moe" && detected_arch != "gemma4") {
+            std::fprintf(stderr, "ERROR: --vision requires Inkling-2, qwen35, qwen35moe or gemma4 (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
         }

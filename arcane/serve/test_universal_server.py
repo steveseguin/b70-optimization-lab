@@ -400,7 +400,10 @@ class WideMtpServingTest(unittest.TestCase):
         body = {"messages": [{"role": "user", "content": [image]}], "max_tokens": 1}
         for arch, native, expected in (("qwen35", False, wrapped), ("qwen35moe", True, wrapped),
                                        ("inkling2", False, pic_ids)):
+            decoded = (2, 1, b"\x00" * 6)
+            # Wave-16N: images are fetched/decoded before the image lock; I receives the decoded RGB.
             with (self.subTest(arch=arch, native=native),
+                  patch.object(server, "_read_image", return_value=decoded) as read,
                   patch.object(server, "_register_image", return_value=pic_ids) as register,
                   patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as generate):
                 self.worker.arch = arch
@@ -408,7 +411,8 @@ class WideMtpServingTest(unittest.TestCase):
                 self.worker.encode_native_text_chat = lambda messages, _: (
                     list(messages[0]["content"][0]["text"].encode()), [])
                 self.http("/v1/chat/completions", body, tokenizer=tokenizer)
-                register.assert_called_once_with(self.worker, "test-picture")
+                read.assert_called_once_with("test-picture")
+                register.assert_called_once_with(self.worker, decoded)
                 prompt = generate.call_args.args[0]
                 start = prompt.index(expected[0])
                 self.assertEqual(prompt[start:start + len(expected)], expected)
@@ -483,12 +487,15 @@ class WideMtpServingTest(unittest.TestCase):
               "options": {"num_predict": 1}, "stream": False},
              [*a, *b, ord("X")]),
         ):
+            pixels = [(1, 1, b"\x01\x02\x03")] * 2
             with (self.subTest(path=path),
+                  patch.object(server, "_read_image", return_value=pixels[0]) as read,
                   patch.object(server, "_register_image", side_effect=[first, second]) as register,
                   patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")) as generate):
                 self.http(path, body, tokenizer=tokenizer)
+                self.assertEqual([call.args for call in read.call_args_list], [(data,), (data,)])
                 self.assertEqual([call.args for call in register.call_args_list],
-                                 [(self.worker, data), (self.worker, data)])
+                                 [(self.worker, pixels[0]), (self.worker, pixels[1])])
                 prompt = generate.call_args.args[0]
                 start = prompt.index(a[0])
                 self.assertEqual(prompt[start:start + len(expected)], expected)
@@ -1147,6 +1154,48 @@ class PromptLookupWorkerTest(unittest.TestCase):
         self.assertEqual(ap.parse_args([*base, "--prompt-lookup", "5"]).lookup, 5)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             server.main([*base, "--lookup", "3", "--slots", "2"])
+
+
+
+class MultimodalServingTest(unittest.TestCase):
+    """Wave-16N Track B: health advertisement, CLI flags and the wide-worker API shapes."""
+
+    setUp = WideMtpServingTest.setUp
+    http = WideMtpServingTest.http
+
+    def test_health_reports_multimodal_apis_and_helper_state(self):
+        health = json.loads(self.http("/health"))
+        self.assertIs(health["vision_helper"], False)
+        self.assertEqual(health["multimodal_apis"], ["openai", "anthropic", "ollama"])
+
+    def test_anthropic_and_ollama_generate_on_wide_worker(self):
+        self.worker.ctx = 8192
+        body = {"model": "x", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}
+        with patch.object(self.sched, "generate_with_reason", return_value=(0, "stop")):
+            reply = json.loads(self.http("/v1/messages", body))
+            self.assertEqual((reply["type"], reply["stop_reason"]), ("message", "end_turn"))
+            reply = json.loads(self.http("/api/generate", {"model": "fake-model", "prompt": "hi", "stream": False}))
+            self.assertEqual((reply["response"], reply["done"], reply["done_reason"]), ("", True, "stop"))
+        self.http("/api/generate", {"model": "other", "prompt": "hi"}, status=404)
+
+    def test_helper_flags_parse_and_validate(self):
+        ap = server.build_arg_parser()
+        base = ["--engine-bin", "b", "--model", "m.gguf"]
+        args = ap.parse_args([*base, "--vision-helper", "http://127.0.0.1:8012/v1", "--vision-helper-card", "5",
+                              "--vision-helper-mode", "ocr", "--audio-helper", "http://127.0.0.1:9000"])
+        self.assertEqual((args.vision_helper, args.vision_helper_card, args.vision_helper_mode, args.audio_helper),
+                         ("http://127.0.0.1:8012/v1", 5, "ocr", "http://127.0.0.1:9000"))
+        self.assertEqual(ap.parse_args(base).vision_helper_mode, "auto")
+        for bad in (["--audio-helper", "whisper-cli"], ["--vision-helper", "missing.gguf::missing-mmproj.gguf"],
+                    ["--vision-helper-card", "-1"], ["--vision-helper-mode", "fast"]):
+            with (self.subTest(bad=bad), patch.object(server, "_spawn_replicas") as spawn,
+                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                server.main([*base, *bad])
+            spawn.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "mode"):
+            server.VisionHelper("http://127.0.0.1:1", mode="fast")
+        with self.assertRaisesRegex(ValueError, "URL"):
+            server.VisionHelper("ftp://127.0.0.1:1")
 
 
 if __name__ == "__main__":
