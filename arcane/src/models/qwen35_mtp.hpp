@@ -19,7 +19,7 @@
 //     Q4_K -> *_P; B70_QWEN35_MTP_PLANAR=0 keeps the raw GGUF layout;
 //   - ffn_gate + ffn_up -> ONE [2 * n_ff, E] weight (rows [0, n_ff) gate, [n_ff, 2 n_ff) up), one GEMV per draft
 //     row instead of two (B70_QWEN35_MTP_FUSE_GU=0 keeps two weights);
-//   - B70_QWEN35_MTP_SHORTLIST=N (default 81920 when vocab > 81920, 0 = full vocab): the draft argmax scores only
+//   - B70_QWEN35_MTP_SHORTLIST=N (default 32768 when vocab > 32768, 0 = full vocab): the draft argmax scores only
 //     the target lm_head's rows [0, N) (row-major, so no extra VRAM; only for row-major lm_head types);
 //   - resync_after_draft(): the decode resync skips drafter row P, which draft() already wrote from the identical
 //     (cur_tok, d_h) input, so a step that accepts no draft launches no drafter block at all.
@@ -277,15 +277,14 @@ private:
         // Draft shortlist over the target lm_head's leading rows (row-major only; the 256-row alignment keeps every
         // GEMV tiling of the full head valid).
         draft_vocab = t.vocab;
-        const int def_short = t.vocab > 81920 ? 81920 : 0;
+        const int def_short = t.vocab > 32768 ? 32768 : 0;
         const int shortlist = env_int("B70_QWEN35_MTP_SHORTLIST", def_short);
         if (shortlist > 0 && shortlist < t.vocab && row_major_type(t.lm_head_type)) {
             const int rows = shortlist & ~255;
             if (rows >= 256) draft_vocab = rows;
         }
         // Wave-13B: with the target lm_head vocab-sharded over TP ranks, rank 0 holds rows [0, lm_head_rows) only.
-        // The default shortlist (81920) fits inside it; a longer one (or B70_QWEN35_MTP_SHORTLIST=0) is clamped to
-        // the shard. Drafts only change the acceptance rate, never a committed token.
+        // Clamp the shortlist to that shard. The target verifies every draft against the full vocabulary.
         const int head_rows = t.lm_head_rows > 0 ? t.lm_head_rows : t.vocab;
         if (head_rows > t.vocab) fail("lm_head rows exceed the vocabulary");
         if (draft_vocab > head_rows) {

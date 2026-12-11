@@ -25,6 +25,10 @@ struct Args {
     const uint8_t *w_alpha{}, *w_beta{};
     const float* x{};
     int width{};
+
+    // Fused verify reads the committed state and writes its alternate buffers.
+    // A null input selects the corresponding in-place state.
+    const float *conv_state_in{}, *ssm_state_in{};
 };
 
 inline bool eligible(const sycl::queue& q, int S, int hk, int hv, int hv_total, int hv_offset, int M) {
@@ -79,17 +83,21 @@ struct Qwen35GdnFusedKernel {
         const int key = static_cast<int>((static_cast<unsigned>(a.hv_offset) + h) % a.hk);
         const int conv_dim = (2 * a.hk + a.hv) * S;
         const int qk_channel = ((tid < S ? 0 : a.hk) + key) * S + tid % S;
+        const float* conv_src = a.conv_state_in ? a.conv_state_in : a.conv_state;
 
         // V sharding can leave some replicated Q/K heads without a local V
         // reader. Their history is still part of snapshots and prefix restores.
         if (h >= a.hv) {
             if (tid < 2 * S) {
-                float* st = a.conv_state + size_t(qk_channel) * 3;
+                const float* st_src = conv_src + size_t(qk_channel) * 3;
+                float s0 = st_src[0], s1 = st_src[1], s2 = st_src[2];
                 for (int m = 0; m < M; ++m) {
-                    st[0] = st[1];
-                    st[1] = st[2];
-                    st[2] = a.qkv[size_t(m) * conv_dim + qk_channel];
+                    s0 = s1;
+                    s1 = s2;
+                    s2 = a.qkv[size_t(m) * conv_dim + qk_channel];
                 }
+                float* st_dst = a.conv_state + size_t(qk_channel) * 3;
+                st_dst[0] = s0; st_dst[1] = s1; st_dst[2] = s2;
             }
             return;
         }
@@ -98,9 +106,9 @@ struct Qwen35GdnFusedKernel {
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
         if (tid < 3 * S) {
             const int c = tid < 2 * S ? qk_channel : (2 * a.hk + h) * S + tid % S;
-            float* st = a.conv_state + size_t(c) * 3;
+            const float* st_src = conv_src + size_t(c) * 3;
             const float* w = a.conv_w + size_t(c) * 4;
-            s0 = st[0]; s1 = st[1]; s2 = st[2];
+            s0 = st_src[0]; s1 = st_src[1]; s2 = st_src[2];
             for (int m = 0; m < M; ++m) {
                 const float cur = a.qkv[size_t(m) * conv_dim + c];
                 const float y = s0 * w[0] + s1 * w[1] + s2 * w[2] + cur * w[3];
@@ -114,7 +122,10 @@ struct Qwen35GdnFusedKernel {
                 }
                 s0 = s1; s1 = s2; s2 = cur;
             }
-            if (tid >= 2 * S) { st[0] = s0; st[1] = s1; st[2] = s2; }
+            if (tid >= 2 * S) {
+                float* st_dst = a.conv_state + size_t(c) * 3;
+                st_dst[0] = s0; st_dst[1] = s1; st_dst[2] = s2;
+            }
         } else if constexpr (!Replay) {
             if (a.w_alpha && sg_id < 56) {
                 // SG 24..39 and 40..55 use the baseline's strided block
@@ -192,10 +203,12 @@ struct Qwen35GdnFusedKernel {
             if (tid == 0 && readers > 1)
                 Counter(a.qk_arrive[key]).store(0u, sycl::memory_order::relaxed);
         }
+        const float* ssm_src = a.ssm_state_in ? a.ssm_state_in : a.ssm_state;
         for (int j = sg_id; j < S; j += WG / SG) {
-            float* row = a.ssm_state + (size_t(h) * S + j) * S;
+            const size_t offset = (size_t(h) * S + j) * S;
+            const float* row_src = ssm_src + offset;
             float state[S / SG];
-            for (int p = 0; p < S / SG; ++p) state[p] = row[lane + p * SG];
+            for (int p = 0; p < S / SG; ++p) state[p] = row_src[lane + p * SG];
             for (int m = 0; m < M; ++m) {
                 float dot_k = 0.0f;
                 for (int p = 0; p < S / SG; ++p) {
@@ -214,7 +227,8 @@ struct Qwen35GdnFusedKernel {
                     if (lane == 0) s.output[m][j] = o;
                 }
             }
-            for (int p = 0; p < S / SG; ++p) row[lane + p * SG] = state[p];
+            float* row_dst = a.ssm_state + offset;
+            for (int p = 0; p < S / SG; ++p) row_dst[lane + p * SG] = state[p];
         }
         if constexpr (!Replay) {
             it.barrier(sycl::access::fence_space::local_space);

@@ -103,8 +103,8 @@ public:
         float* conv_state  = nullptr;
         float* ssm_state   = nullptr;
 
-        // DC-GDN (Wave-13B, allocated by attach_mtp): verify runs the recurrence on the *_alt copies of the
-        // pre-verify state; a full accept swaps the pointers, a partial one replays rows from the rp_* inputs.
+        // Verify writes the recurrence to *_alt. Full acceptance swaps the pointers;
+        // partial acceptance replays the committed rows from the rp_* inputs.
         float* conv_alt = nullptr;
         float* ssm_alt  = nullptr;
         float* rp_qkv   = nullptr;   // [MAX_DRAFT + 1, conv_dim_loc] verify conv1d input rows
@@ -134,6 +134,7 @@ public:
     struct RankState {
         DevWeight tok_embd;
         DenseWeight lm_head;
+        bool uses_quality_dpas = false;
         float* output_norm = nullptr;
         std::vector<LayerShard> layers;
 
@@ -216,12 +217,16 @@ public:
     int v_local = 0;          // lm_head rows per rank (vocab_size unless lm_shard)
 
     const bool dense_dpas_enabled = env_flag("B70_QWEN35_DENSE_DPAS", true);
+    const bool trunk_dense_dpas_enabled = dense_dpas_enabled &&
+        (!has_moe || cfg.n_embd > 2048 || env_flag("B70_QWEN35_MOE_DENSE_DPAS", false));
+    const bool kquant_moe_dpas_enabled =
+        !has_moe || cfg.n_embd > 2048 || env_flag("B70_QWEN35_MOE_KQUANT_DPAS", false);
     const bool moe_dpas_enabled = env_flag("B70_QWEN35_MOE_DPAS", true);
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_M8", true);
+    const bool gdn_zerocopy_verify = env_flag("B70_QWEN35_GDN_ZEROCOPY_VERIFY", true);
     QualityMode quality_mode = QualityMode::Lossless;
     int gate_ff = 0;          // allocated width of d_gate (may hold stacked gate/up)
     bool wo_layout_pending = false;  // first quality selection, or first inference for direct graph callers
-    bool dense_dpas_active = false;
     bool dense_dpas_valid = true;
 
     bool prism_active = false;
@@ -397,8 +402,7 @@ public:
     bool tp_p2p_on = false;    // ... and every card pair mapped (TPAllReduce::init_p2p succeeded)
 
     Qwen35Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv)
-        : cfg(gguf.cfg), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())) {
-        has_moe = (cfg.expert_count > 0);
+        : cfg(gguf.cfg), q8_kv(use_q8_kv), has_moe(cfg.expert_count > 0), tp(static_cast<int>(cards.size())) {
         const bool has_prism = gguf.meta_i.count("prism.hadamard.version") != 0;
         if (has_prism && tp != 1) throw std::runtime_error("prism.hadamard is only supported with TP=1");
         n_trunk = cfg.n_trunk_layers();
@@ -492,7 +496,7 @@ public:
         // reproduce its exact lossless layout at the first mode selection.
         auto prepare_planar_down = [&](int r, DenseWeight& w, bool allow_dpas) {
             const size_t scratch = 2u * size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff) * sizeof(float);
-            if (allow_dpas && dense_dpas_enabled && planar_on && devs[r].q.is_in_order() &&
+            if (allow_dpas && trunk_dense_dpas_enabled && planar_on && devs[r].q.is_in_order() &&
                 w.type == GGML_Q6_K && w.N > 512 && is_dense_dpas_eligible(w) &&
                 w.nbytes <= rp_cap[r] && w.nbytes <= scratch) {
                 wo_layout_pending = true;
@@ -903,6 +907,7 @@ public:
         last_prefill_had_picture_ = false;
         mrope_.reset();
         mtp_h_valid_ = false;
+        reset_mtp_adaptation();
         // Wave-13A: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
         // apart). Drain first so no reduce still reads the buffers whose phase is being reset.
         if (tp_p2p_req) {
@@ -930,7 +935,7 @@ public:
     }
 
     static bool is_dense_dpas_eligible(const DevWeight& w) {
-        return dense_kquant_iq4xs_dpas::is_dense_dpas_eligible(w.type, w.ptr, w.N, w.K) &&
+        return w.N > 128 && dense_kquant_iq4xs_dpas::is_dense_dpas_eligible(w.type, w.ptr, w.N, w.K) &&
                w.n_experts == 1 && w.row_bytes == ggml_row_bytes(w.type, w.K) &&
                w.nbytes == static_cast<size_t>(w.N) * w.row_bytes;
     }
@@ -1012,7 +1017,7 @@ public:
         const auto& down = lw.w_down_exps;
         const float* dst = tp == 1 ? rk.d_x : rk.d_partial;
         if (!lw.fused_moe_gu && !iq3_moe_dpas::aligned16(lw.w_up_exps.ptr)) return {};
-        if (kquant_moe_dpas::can_launch_kquant_moe_dpas_m8(
+        if (kquant_moe_dpas_enabled && kquant_moe_dpas::can_launch_kquant_moe_dpas_m8(
                 q, gate.type, down.type, 1, top, e, ff, e, lo, hi, gate.ptr, down.ptr, rk.d_norm, dst))
             return {MoeReader::Kquant, MoeReader::Kquant};
 
@@ -1092,8 +1097,7 @@ public:
         if (!dense_dpas_valid) throw std::runtime_error("Interrupted weight conversion; reload Qwen35");
         const bool pack = next != QualityMode::Lossless;
         const bool use_moe = has_moe && moe_dpas_enabled;
-        if ((!dense_dpas_enabled && !use_moe) ||
-            (!wo_layout_pending && pack == (quality_mode != QualityMode::Lossless))) return;
+        if (!wo_layout_pending && pack == (quality_mode != QualityMode::Lossless)) return;
         if (use_moe && pack) prepare_iq_grids();
 
         dense_dpas_valid = false;
@@ -1102,8 +1106,14 @@ public:
                 auto& rk = ranks[r];
                 auto& q = devs[r].q;
                 bool staged = false;
+                // Q8 planar weights can use DPAS without a mode-switch repack.
+                auto uses_dpas = [&](const DenseWeight& w) {
+                    return w.dense_dpas_repacked || (pack && q8p_dpas_enabled &&
+                        q8p_dpas::can_launch_q8p_dpas_m8(q, w.type, w.ptr, rk.d_norm, rk.d_x, w.N, w.K, 1));
+                };
                 // A tied output head aliases the raw embedding lookup table.
                 if (dense_dpas_enabled && rk.lm_head.ptr != rk.tok_embd.ptr) set_dense_layout(q, rk.lm_head, pack);
+                rk.uses_quality_dpas = uses_dpas(rk.lm_head);
                 for (auto& lw : rk.layers) {
                     if (use_moe) {
                         const auto layout = pack ? eligible_moe_layout(r, lw) : lw.moe_layout;
@@ -1112,20 +1122,23 @@ public:
                             if (!lw.fused_moe_gu) convert_moe_bank(q, lw.w_up_exps, layout.gu, pack);
                             convert_moe_bank(q, lw.w_down_exps, layout.down, pack);
                             lw.moe_layout = pack ? layout : MoeLayout{};
+                            rk.uses_quality_dpas |= lw.moe_layout.down != MoeReader::Raw;
                         }
                     }
-                    if (!dense_dpas_enabled) continue;
                     // Routed expert banks are indexed by the MoE kernel. Only
                     // the router and the shared expert use dense GEMM.
                     for (auto* w : {&lw.wq, &lw.wk, &lw.wv, &lw.wo, &lw.wqkv, &lw.wgate_attn,
                                     &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out, &lw.wgu,
                                     &lw.wgate, &lw.wup, &lw.wdown, &lw.w_router,
                                     &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp}) {
-                        if ((w == &lw.wo && q8p_dpas_enabled && lw.wo_lossless_planar) ||
-                            (w == &lw.w_down_shexp && lw.shexp_down_lossless_planar))
-                            staged |= set_planar_wo_layout(q, rk, *w, pack);
-                        else
-                            set_dense_layout(q, *w, pack);
+                        if (trunk_dense_dpas_enabled) {
+                            if ((w == &lw.wo && q8p_dpas_enabled && lw.wo_lossless_planar) ||
+                                (w == &lw.w_down_shexp && lw.shexp_down_lossless_planar))
+                                staged |= set_planar_wo_layout(q, rk, *w, pack);
+                            else
+                                set_dense_layout(q, *w, pack);
+                        }
+                        rk.uses_quality_dpas |= uses_dpas(*w);
                     }
                 }
                 if (staged) q.wait_and_throw();
@@ -1138,7 +1151,6 @@ public:
         }
         if (!pack && use_moe)
             for (int r = 0; r < tp; ++r) release_iq_grids(r);
-        dense_dpas_active = pack && dense_dpas_enabled;
         wo_layout_pending = false;
         dense_dpas_valid = true;
     }
@@ -1199,13 +1211,14 @@ public:
                          static_cast<double>(mtp_req_tokens_) / static_cast<double>(mtp_req_steps_));
         }
         mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
+        reset_mtp_adaptation();
     }
     int hc_wide_slots() const noexcept { return 1; }
     int hc_max_ctx() const noexcept { return max_ctx; }
     HostCacheKey hc_key() const noexcept {
         auto key = hc_glue::make_key(q8_kv);
-        const bool moe_dpas = has_moe && moe_dpas_enabled && quality_mode != QualityMode::Lossless;
-        key.quality_mode = static_cast<int>(moe_dpas || dense_dpas_active || q8p_dpas_active() ? QualityMode::Balanced : QualityMode::Lossless);
+        const bool uses_dpas = std::any_of(ranks.begin(), ranks.end(), [](const RankState& rk) { return rk.uses_quality_dpas; });
+        key.quality_mode = static_cast<int>(uses_dpas ? QualityMode::Balanced : QualityMode::Lossless);
         return key;
     }
     int hc_ranks() const noexcept { return tp; }
@@ -1801,9 +1814,30 @@ public:
     bool supports_mtp() const override { return mtp_ && mtp_k_ > 0; }
     int mtp_draft_count() const override { return mtp_ ? mtp_k_ : 0; }
     void set_spec_stats(bool on) override { spec_stats_ = on; }
+    void reset_mtp_adaptation() {
+        mtp_ewma_acc_ = 0.65;
+        mtp_probe_cd_ = 0;
+    }
+
+    int mtp_step_depth(int max_k) {
+        if (!mtp_adaptive_ || mtp_ewma_acc_ >= 0.42) return max_k;
+        if (mtp_ewma_acc_ >= 0.25) return 1;
+        if (mtp_probe_cd_ > 0) {
+            --mtp_probe_cd_;
+            return 0;
+        }
+        mtp_probe_cd_ = 12;
+        return 1;
+    }
+
     bool set_runtime_option(const std::string& key, int val) override {
+        if (key == "mtp_adaptive" && (val == 0 || val == 1)) {
+            mtp_adaptive_ = val != 0;
+            return true;
+        }
         // DC-GDN buffers hold MAX_DRAFT + 1 rows, so any depth 0 .. MAX_DRAFT is valid after attach.
         if ((key == "mtp" || key == "spec") && mtp_ && dc_ready_ && val >= 0 && val <= Qwen35Mtp::MAX_DRAFT) {
+            if (mtp_k_ != val) reset_mtp_adaptation();
             mtp_k_ = val;
             return true;
         }
@@ -1838,8 +1872,9 @@ public:
         out_tokens.clear();
         if (max_new <= 0) return;
         const int P = cur_pos;
-        const int k = std::min({mtp_ ? mtp_k_ : 0, dc_ready_ ? Qwen35Mtp::MAX_DRAFT : 0, max_new - 1, max_ctx - P - 1});
-        if (!mtp_h_valid_ || P <= 0 || k <= 0) {
+        const int max_k = std::min({mtp_ ? mtp_k_ : 0, dc_ready_ ? Qwen35Mtp::MAX_DRAFT : 0, max_new - 1, max_ctx - P - 1});
+        const int k = mtp_h_valid_ && P > 0 && max_k > 0 ? mtp_step_depth(max_k) : 0;
+        if (k == 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             if (mtp_) { ++mtp_req_steps_; ++mtp_req_tokens_; }
             return;
@@ -1903,6 +1938,15 @@ public:
         pick_span.end();
         int acc = 0;
         while (acc < k && toks[1 + acc] == tgt[acc]) ++acc;
+        if (mtp_adaptive_) {
+            if (k == 1 && mtp_ewma_acc_ < 0.25 && acc == 1) {
+                mtp_ewma_acc_ = 0.45;
+                mtp_probe_cd_ = 0;
+            } else {
+                const double step_rate = static_cast<double>(acc) / static_cast<double>(k);
+                mtp_ewma_acc_ = 0.80 * mtp_ewma_acc_ + 0.20 * step_rate;
+            }
+        }
         int commit = acc + 1;
         if (stop_ids && !stop_ids->empty()) {
             for (int j = 0; j < commit; ++j) {
@@ -1911,7 +1955,7 @@ public:
         }
         out_tokens.assign(tgt, tgt + commit);
         {
-            // DC-GDN commit. Full accept: the *_alt copies hold the state after all M rows -> swap pointers (0 bytes).
+            // DC-GDN commit. Full accept: the *_alt buffers hold the state after all M rows -> swap pointers (0 bytes).
             // Partial accept: conv_state / ssm_state still hold the pre-verify state -> replay rows [0, commit) with
             // the saved QKV, g and beta rows. Replay needs only the resulting conv and SSM states.
             Qwen35ProfSpan ps(q0, active_prof_, "mtp_gdn_commit");
@@ -2206,7 +2250,8 @@ private:
         }
         float* conv_st = verify ? lw.conv_alt : lw.conv_state;
         float* ssm_st = verify ? lw.ssm_alt : lw.ssm_state;
-        if (verify) {
+        const bool separate_input = verify && fused && gdn_zerocopy_verify;
+        if (verify && !separate_input) {
             q.memcpy(conv_st, lw.conv_state, gdn_conv_bytes());
             q.memcpy(ssm_st, lw.ssm_state, gdn_ssm_bytes());
         }
@@ -2222,6 +2267,10 @@ private:
             args.conv_w = lw.ssm_conv1d;
             args.conv_state = conv_st;
             args.ssm_state = ssm_st;
+            if (separate_input) {
+                args.conv_state_in = lw.conv_state;
+                args.ssm_state_in = lw.ssm_state;
+            }
             args.qk_arrive = rk.qk_arrive;
             args.qk_arrive_count = static_cast<size_t>(H_k);
             args.alpha = replay ? g_rows : rk.d_alpha_raw;
@@ -2322,6 +2371,9 @@ private:
 
     std::unique_ptr<Qwen35Mtp> mtp_;   // device buffers belong to devs[0] (declared earlier, destroyed later)
     int mtp_k_ = 0;
+    bool mtp_adaptive_ = env_flag("B70_QWEN35_MTP_ADAPTIVE", true);
+    double mtp_ewma_acc_ = 0.65;
+    int mtp_probe_cd_ = 0;
     bool mtp_h_valid_ = false;
     bool spec_stats_ = false;
     float* d_vnorm = nullptr;          // rank 0 [MAX_PREFILL_CHUNK, E] post-output_norm rows
