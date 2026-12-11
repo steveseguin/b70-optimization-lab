@@ -985,6 +985,12 @@ class B70UniversalAdapter:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         draft_path = _checked_draft(opts)
         arch_draft = (entry.architecture or "").lower()
+        if opts.slots is not None and (opts.slots < 1 or opts.slots > 32):
+            raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
+        if arch_draft in B70_UNIVERSAL_LFM_ARCHS and opts.slots not in (None, 1):
+            raise ValueError(
+                f"Architecture '{arch_draft}' requires --slots 1; use --replicas for concurrent requests."
+            )
         if draft_path is not None:
             if arch_draft not in DRAFT_UNIVERSAL_ARCHS:
                 raise ValueError(
@@ -1110,8 +1116,6 @@ class B70UniversalAdapter:
         if eff_mtp is None and not opts.use_drafter and arch_low == "qwen4exp":
             eff_mtp = 0
 
-        if opts.slots is not None and (opts.slots < 1 or opts.slots > 32):
-            raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
         if opts.slots is not None:
             eff_slots = opts.slots
         elif opts.profile == "concurrent" and arch_low not in B70_UNIVERSAL_LFM_ARCHS:

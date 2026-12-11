@@ -119,3 +119,20 @@ class Wave16cLfm2Tests(unittest.TestCase):
                         planner.build_launch_plan(entry, planner.LaunchOptions(profile="concurrent",
                                                                                replica_cards="1,2"),
                                                   free_cards=free_cards)
+
+    def test_lfm_family_rejects_wide_slots_before_runtime_lookup(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for arch, experts in (("lfm3", 0), ("lfm2", 0), ("lfm2moe", 64)):
+                model = _make_synthetic_gguf(root / f"{arch}.gguf", arch, arch, expert_count=experts)
+                entry = catalog.resolve_model(str(model))
+                for profile in ("single", "concurrent"):
+                    for slots in (2, 32):
+                        with (self.subTest(arch=arch, profile=profile, slots=slots),
+                              mock.patch.object(planner, "find_installed_universal_engine", return_value=root) as find,
+                              mock.patch.object(planner, "install_universal_release") as install):
+                            opts = planner.LaunchOptions(profile=profile, gpus=1, slots=slots)
+                            with self.assertRaisesRegex(ValueError, r"--slots 1.*--replicas"):
+                                planner.build_launch_plan(entry, opts, free_cards=[0, 1])
+                            find.assert_not_called()
+                            install.assert_not_called()
