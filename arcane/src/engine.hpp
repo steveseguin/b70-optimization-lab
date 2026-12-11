@@ -306,6 +306,10 @@ public:
         if (!graph) throw NoVisionError();
         graph->add_picture(key, w, h, path, reply);
     }
+    void add_video(int key, int n_frames, int w, int h, const std::string& path, std::string& reply) {
+        if (!graph) throw NoVisionError();
+        graph->add_video(key, n_frames, w, h, path, reply);
+    }
     bool is_picture(int32_t id) const noexcept { return graph && graph->is_picture(id); }
 
     int32_t prefill(const std::vector<int32_t>& toks) {

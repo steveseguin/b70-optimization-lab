@@ -18,7 +18,7 @@
 //   - merger: post LayerNorm over 1152, reshape to 4608, mm.0 (+bias) -> GELU (erf, nn.GELU) -> mm.2 (+bias).
 // No deepstack (every clip.vision.is_deepstack_layers entry must be false; no v.deepstack.* tensors).
 // Kernels request 128 GRFs. Scalar kernels use SIMD16 subgroups. Host staging uses ordinary pageable vectors.
-// Encoder buffers are sized once at attach for the largest picture allowed.
+// Attention and projection scratch are sized for one spatial grid, including during video encoding.
 
 #include "device.hpp"
 #include "gguf.hpp"
@@ -105,7 +105,8 @@ inline Geometry plan_geometry(int64_t w, int64_t h, int min_tokens, int max_toke
 }
 
 // Exactly `bytes` bytes of an RGB file (regular, opened without blocking). std::invalid_argument otherwise.
-inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes) {
+inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes, uint64_t projector, int n_frames,
+                                     int w, int h, std::string& digest) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) throw std::invalid_argument("cannot open " + path + ": " + std::strerror(errno));
     struct Closer { int fd; ~Closer() { ::close(fd); } } closer{fd};
@@ -115,7 +116,11 @@ inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes) {
     if (st.st_size < 0 || uint64_t(st.st_size) != uint64_t(bytes))
         throw std::invalid_argument(path + " holds " + std::to_string(int64_t(st.st_size)) + " bytes, not the " +
                                     std::to_string(bytes) + " RGB bytes of the picture");
-    std::vector<uint8_t> out(bytes);
+    // Hash in place with a fixed-width footer so a long clip needs just one RGB allocation.
+    const std::array<uint64_t, 4> metadata{projector, uint64_t(n_frames), uint64_t(w), uint64_t(h)};
+    if (bytes > std::numeric_limits<size_t>::max() - sizeof(metadata))
+        throw std::invalid_argument("qwen35 vision: RGB file too large");
+    std::vector<uint8_t> out(bytes + sizeof(metadata));
     for (size_t off = 0; off < bytes;) {
         const ssize_t r = ::pread(fd, out.data() + off, std::min<size_t>(bytes - off, size_t(64) << 20), off_t(off));
         if (r < 0 && errno == EINTR) continue;
@@ -123,6 +128,9 @@ inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes) {
         if (r == 0) throw std::invalid_argument(path + " became shorter while being read");
         off += size_t(r);
     }
+    std::memcpy(out.data() + bytes, metadata.data(), sizeof(metadata));
+    digest = sha256_hex(out.data(), out.size());
+    out.resize(bytes);
     return out;
 }
 
@@ -366,7 +374,8 @@ public:
 
     // Loads and validates the mmproj; all weights and the largest picture's buffers go on dc's card (dc.alloc_dev:
     // freed with the card context). target_embd: the text model's n_embd (must equal clip.vision.projection_dim).
-    Encoder(const std::string& path, DeviceContext& dc, int target_embd) : q(dc.q) {
+    Encoder(const std::string& path, DeviceContext& dc, int target_embd, DeviceContext* scratch_owner = nullptr)
+        : device(scratch_owner ? *scratch_owner : dc), q(dc.q) {
         if (!dc.q.is_in_order()) throw std::invalid_argument("qwen35 vision: queue must be in-order");
         GGUFFile g(path, GGUFFile::SingleFileOnly{});
         auto si = [&](const char* k) -> int64_t {
@@ -406,6 +415,7 @@ public:
         const int align = product(PS, MERGE);
         KP = product(product(3, PS), PS);
         MC = product(product(C, MERGE), MERGE);
+        product(2, KP);   // temporal pair patch width
         product(KP, C);  // patch dequantization count
         product(3, C);   // packed QKV width
         const int image_size = dim("clip.vision.image_size", product(q35_vision::GRID, PS));
@@ -469,13 +479,24 @@ public:
             const auto& t = check(name, weight_types, {cols, rows});
             return Matrix{put(t.host_ptr, t.nbytes), t.type};
         };
-        // Patch conv: ggml (16, 16, 3, 1152) = row-major [1152][3][16][16]; both temporal slices summed (a still picture).
+        // Keep separate temporal kernels for video and the original pre-summed kernel for still pictures.
         {
             const auto& t0 = check("v.patch_embd.weight", weight_types, {uint64_t(PS), uint64_t(PS), 3, uint64_t(C)});
-            const auto& t1 = check("v.patch_embd.weight.1", weight_types, {uint64_t(PS), uint64_t(PS), 3, uint64_t(C)});
             std::vector<float> a(size_t(C) * KP), b(size_t(C) * KP);
             dequant_row(t0.type, t0.host_ptr, a.data(), C * KP);
-            dequant_row(t1.type, t1.host_ptr, b.data(), C * KP);
+            if (g.find("v.patch_embd.weight.1")) {
+                const auto& t1 = check("v.patch_embd.weight.1", weight_types, {uint64_t(PS), uint64_t(PS), 3, uint64_t(C)});
+                dequant_row(t1.type, t1.host_ptr, b.data(), C * KP);
+            } else {
+                b = a;
+            }
+            std::vector<float> pairs(a.size() * 2);
+            for (int c = 0; c < C; ++c) {
+                const size_t row = size_t(c) * KP;
+                std::copy_n(a.data() + row, KP, pairs.data() + 2 * row);
+                std::copy_n(b.data() + row, KP, pairs.data() + 2 * row + KP);
+            }
+            patch_w2 = static_cast<const float*>(put(pairs.data(), pairs.size() * sizeof(float)));
             for (size_t i = 0; i < a.size(); ++i) a[i] = a[i] + b[i];
             patch_w = static_cast<const float*>(put(a.data(), a.size() * sizeof(float)));
         }
@@ -553,64 +574,8 @@ public:
         const auto t_start = std::chrono::steady_clock::now();
         const Geometry geo = geometry(w, h);
         if (!rgb || rgb_len != geo.rgb_bytes) throw std::invalid_argument("qwen35 vision: RGB data of the wrong size");
-        const int n = geo.patches, gw2 = geo.gw / MERGE;
-        // Patch order: MERGE x MERGE block-major. pyx[p] = (row, column) of patch p in the patch grid.
-        std::vector<int> py(static_cast<size_t>(n)), px(static_cast<size_t>(n));
-        for (int by = 0, p = 0; by < geo.gh / MERGE; ++by)
-            for (int bx = 0; bx < gw2; ++bx)
-                for (int dy = 0; dy < MERGE; ++dy)
-                    for (int dx = 0; dx < MERGE; ++dx, ++p) {
-                        py[size_t(p)] = by * MERGE + dy;
-                        px[size_t(p)] = bx * MERGE + dx;
-                    }
-        // Resized, normalized picture -> pix [n][3][PS][PS].
-        std::vector<float> plane(size_t(geo.rw) * geo.rh * 3);
-        resize_bicubic(rgb, w, h, geo.rw, geo.rh, plane.data());
-        std::vector<float> pix(size_t(n) * KP);
-        for (int p = 0; p < n; ++p) {
-            float* dst = pix.data() + size_t(p) * KP;
-            for (int c = 0; c < 3; ++c)
-                for (int ky = 0; ky < PS; ++ky)
-                    for (int kx = 0; kx < PS; ++kx) {
-                        const size_t yy = size_t(py[size_t(p)] * PS + ky), xx = size_t(px[size_t(p)] * PS + kx);
-                        const float v = plane[(yy * size_t(geo.rw) + xx) * 3 + size_t(c)];
-                        dst[c * PS * PS + ky * PS + kx] = (v / 255.0f - 0.5f) / 0.5f;
-                    }
-        }
-        if (geo.gh != cached_gh_ || geo.gw != cached_gw_) {
-            upload_geometry_and_pixels(geo, py, px, pix);
-        } else {
-            q.memcpy(d_pix, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
-        }
-        q.memcpy(d_x, d_pos_cache, size_t(n) * C * sizeof(float));
-
-        // x = pos + (patch conv + bias).
-        matmul<detail::EPI_RESIDUAL>(patch_w, d_pix, d_x, patch_b, C, KP, n);
-        const float scale = 1.0f / std::sqrt(float(HD));
-        const int qgroups = (n + detail::Attention::NQ - 1) / detail::Attention::NQ;
-        for (const Blk& b : blocks) {
-            layer_norm(d_x, b.ln1w, b.ln1b, d_xn, n, C);
-            matmul<detail::EPI_BIAS>(b.qkv, d_xn, d_qkv, b.qkvb, 3 * C, C, n);
-            q.parallel_for(detail::flat_range(size_t(n) * NH * HALF), detail::Rope{{}, d_qkv, d_cs, d_sn, n, C, NH, HD, HALF});
-            if (use_xmx && (HD == 64 || HD == 72)) {
-                vit_xe2::attention(q, d_qkv, d_qkv + C, d_qkv + 2 * C, d_att, n, NH, HD, 3 * C, scale);
-            } else {
-                const int tile = detail::Attention::ND * SG;
-                const int dim_tiles = 1 + (HD - 1) / tile;
-                const size_t sgs = size_t(qgroups) * NH * dim_tiles;
-                q.parallel_for(sycl::nd_range<1>((sgs + 3) / 4 * 4 * SG, 4 * SG),
-                               detail::Attention{{}, d_qkv, d_att, n, qgroups, C, NH, HD, dim_tiles, scale});
-            }
-            matmul<detail::EPI_RESIDUAL>(b.o, d_att, d_x, b.ob, C, C, n);
-            layer_norm(d_x, b.ln2w, b.ln2b, d_xn, n, C);
-            matmul<detail::EPI_GELU_TANH>(b.up, d_xn, d_ff, b.upb, FF, C, n);
-            matmul<detail::EPI_RESIDUAL>(b.down, d_ff, d_x, b.downb, C, FF, n);
-        }
-        // Merger: normalize patches, group adjacent MERGE x MERGE patches, then project.
-        layer_norm(d_x, post_w, post_b, d_xn, n, C);
+        project_pair(geo, rgb, nullptr, device_out ? device_out : d_out);
         const int rows = geo.rows;
-        matmul<detail::EPI_GELU_ERF>(mm0, d_xn, d_ff, mm0b, MC, MC, rows);
-        matmul<detail::EPI_BIAS>(mm2, d_ff, device_out ? device_out : d_out, mm2b, proj, MC, rows);
         if (device_out) {
             q.wait_and_throw();
             out.clear();
@@ -637,7 +602,47 @@ public:
         return rows;
     }
 
+    int encode_video(const uint8_t* rgb, size_t rgb_len, int n_frames, int w, int h,
+                     std::vector<float>& out, float* device_out = nullptr) {
+        if (n_frames == 1) return encode(rgb, rgb_len, w, h, out, device_out);
+        if (n_frames < 2 || n_frames > 128) throw std::invalid_argument("qwen35 vision: expected 1..128 frames");
+        const auto t_start = std::chrono::steady_clock::now();
+        const Geometry geo = geometry(w, h);
+        if (!rgb || rgb_len != size_t(n_frames) * geo.rgb_bytes)
+            throw std::invalid_argument("qwen35 vision: video RGB data of the wrong size");
+        // QKV is dead until the patch projection finishes on our in-order queue.
+        if (!d_pix2) {
+            if (3 * C >= 2 * KP) {
+                d_pix2 = d_qkv;
+            } else {
+                const size_t count = size_t(max_tokens) * MERGE * MERGE * 2 * KP;
+                d_pix2 = device.alloc_dev<float>(count);
+                dev_bytes += count * sizeof(float);
+            }
+        }
+        const int grid_t = (n_frames + 1) / 2;
+        const size_t elements = size_t(geo.rows) * proj;
+        if (device_out) out.clear();
+        else out.resize(size_t(grid_t) * elements);
+        try {
+            for (int ti = 0; ti < grid_t; ++ti) {
+                const int f0 = 2 * ti, f1 = std::min(f0 + 1, n_frames - 1);
+                const size_t offset = size_t(ti) * elements;
+                project_pair(geo, rgb + size_t(f0) * geo.rgb_bytes, rgb + size_t(f1) * geo.rgb_bytes,
+                             device_out ? device_out + offset : d_out);
+                if (!device_out) q.memcpy(out.data() + offset, d_out, elements * sizeof(float)).wait_and_throw();
+            }
+        } catch (...) {
+            q.wait();
+            throw;
+        }
+        q.wait_and_throw();
+        last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        return grid_t * geo.rows;
+    }
+
 private:
+    DeviceContext& device;
     sycl::queue& q;
     int C, NH, HD, HALF, FF, NL, PS, MERGE, GRID, KP, MC;
     int cached_gh_ = 0, cached_gw_ = 0;
@@ -647,16 +652,85 @@ private:
     size_t dev_bytes = 0;
     double last_s = 0.0;
     uint64_t identity = 0;
-    const float *patch_w = nullptr, *patch_b = nullptr, *post_w = nullptr, *post_b = nullptr;
+    const float *patch_w = nullptr, *patch_w2 = nullptr, *patch_b = nullptr, *post_w = nullptr, *post_b = nullptr;
     const float *mm0b = nullptr, *mm2b = nullptr;
     Matrix mm0{}, mm2{};
     std::vector<float> pos_host;   // [GRID * GRID][C], ordinary pageable RAM
     std::vector<Blk> blocks;
     float *d_pix = nullptr, *d_x = nullptr, *d_xn = nullptr, *d_qkv = nullptr, *d_att = nullptr, *d_ff = nullptr;
+    float* d_pix2 = nullptr;
     float *d_cs = nullptr, *d_sn = nullptr, *d_out = nullptr;
 
+    // One temporal patch projection followed by the spatial ViT and merger. Every pair uses the same 2D RoPE grid.
+    void project_pair(const Geometry& geo, const uint8_t* frame0, const uint8_t* frame1, float* output) {
+        const int n = geo.patches, gw2 = geo.gw / MERGE;
+        // Patch order: MERGE x MERGE block-major. pyx[p] = (row, column) of patch p in the patch grid.
+        std::vector<int> py(static_cast<size_t>(n)), px(static_cast<size_t>(n));
+        for (int by = 0, p = 0; by < geo.gh / MERGE; ++by)
+            for (int bx = 0; bx < gw2; ++bx)
+                for (int dy = 0; dy < MERGE; ++dy)
+                    for (int dx = 0; dx < MERGE; ++dx, ++p) {
+                        py[size_t(p)] = by * MERGE + dy;
+                        px[size_t(p)] = bx * MERGE + dx;
+                    }
+        // Resized, normalized patches: [n][temporal slice][channel][ky][kx].
+        const int cols = frame1 ? 2 * KP : KP;
+        std::vector<float> pix(size_t(n) * cols);
+        std::vector<float> plane(size_t(geo.rw) * geo.rh * 3);
+        auto patchify = [&](const uint8_t* frame, int offset) {
+            resize_bicubic(frame, geo.w, geo.h, geo.rw, geo.rh, plane.data());
+            for (int p = 0; p < n; ++p) {
+                float* dst = pix.data() + size_t(p) * cols + offset;
+                for (int c = 0; c < 3; ++c)
+                    for (int ky = 0; ky < PS; ++ky)
+                        for (int kx = 0; kx < PS; ++kx) {
+                            const size_t yy = size_t(py[size_t(p)] * PS + ky), xx = size_t(px[size_t(p)] * PS + kx);
+                            const float v = plane[(yy * size_t(geo.rw) + xx) * 3 + size_t(c)];
+                            dst[c * PS * PS + ky * PS + kx] = (v / 255.0f - 0.5f) / 0.5f;
+                        }
+            }
+        };
+        patchify(frame0, 0);
+        if (frame1) patchify(frame1, KP);
+        float* pixels = frame1 ? d_pix2 : d_pix;
+        if (geo.gh != cached_gh_ || geo.gw != cached_gw_) {
+            upload_geometry_and_pixels(geo, py, px, pix, pixels);
+        } else {
+            q.memcpy(pixels, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
+        }
+        q.memcpy(d_x, d_pos_cache, size_t(n) * C * sizeof(float));
+
+        // x = pos + (patch conv + bias).
+        matmul<detail::EPI_RESIDUAL>(frame1 ? patch_w2 : patch_w, pixels, d_x, patch_b, C, cols, n);
+        const float scale = 1.0f / std::sqrt(float(HD));
+        const int qgroups = (n + detail::Attention::NQ - 1) / detail::Attention::NQ;
+        for (const Blk& b : blocks) {
+            layer_norm(d_x, b.ln1w, b.ln1b, d_xn, n, C);
+            matmul<detail::EPI_BIAS>(b.qkv, d_xn, d_qkv, b.qkvb, 3 * C, C, n);
+            q.parallel_for(detail::flat_range(size_t(n) * NH * HALF), detail::Rope{{}, d_qkv, d_cs, d_sn, n, C, NH, HD, HALF});
+            if (use_xmx && (HD == 64 || HD == 72)) {
+                vit_xe2::attention(q, d_qkv, d_qkv + C, d_qkv + 2 * C, d_att, n, NH, HD, 3 * C, scale);
+            } else {
+                const int tile = detail::Attention::ND * SG;
+                const int dim_tiles = 1 + (HD - 1) / tile;
+                const size_t sgs = size_t(qgroups) * NH * dim_tiles;
+                q.parallel_for(sycl::nd_range<1>((sgs + 3) / 4 * 4 * SG, 4 * SG),
+                               detail::Attention{{}, d_qkv, d_att, n, qgroups, C, NH, HD, dim_tiles, scale});
+            }
+            matmul<detail::EPI_RESIDUAL>(b.o, d_att, d_x, b.ob, C, C, n);
+            layer_norm(d_x, b.ln2w, b.ln2b, d_xn, n, C);
+            matmul<detail::EPI_GELU_TANH>(b.up, d_xn, d_ff, b.upb, FF, C, n);
+            matmul<detail::EPI_RESIDUAL>(b.down, d_ff, d_x, b.downb, C, FF, n);
+        }
+        // Merger: normalize patches, group adjacent MERGE x MERGE patches, then project.
+        layer_norm(d_x, post_w, post_b, d_xn, n, C);
+        const int rows = geo.rows;
+        matmul<detail::EPI_GELU_ERF>(mm0, d_xn, d_ff, mm0b, MC, MC, rows);
+        matmul<detail::EPI_BIAS>(mm2, d_ff, output, mm2b, proj, MC, rows);
+    }
+
     void upload_geometry_and_pixels(const Geometry& geo, const std::vector<int>& py, const std::vector<int>& px,
-                                    const std::vector<float>& pix) {
+                                    const std::vector<float>& pix, float* d_pixels) {
         const int n = geo.patches;
         cached_gh_ = cached_gw_ = 0;  // a partial upload must never match the previous entry
         // Position table, bilinear with aligned corners (HF fast_pos_embed_interpolate), in patch order.
@@ -707,7 +781,7 @@ private:
                 cs[off + HALF / 2] = col[0];
                 sn[off + HALF / 2] = col[1];
             }
-        q.memcpy(d_pix, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
+        q.memcpy(d_pixels, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
         try {
             q.memcpy(d_pos_cache, posv.data(), posv.size() * sizeof(float));
             q.memcpy(d_cs, cs.data(), cs.size() * sizeof(float));

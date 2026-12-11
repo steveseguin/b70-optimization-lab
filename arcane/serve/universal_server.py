@@ -2556,8 +2556,31 @@ class _ImageSource(str):
 # OpenAI image_url.detail caps on the longest side. auto/high keep 1080p browser screenshots crisp.
 _DETAIL_MAX_SIDE = {"low": 512, "high": 1920, "auto": 1920}
 _VIDEO_EXTENSIONS = (".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v")
-_AUDIO_FORMATS = ("wav", "mp3", "ogg", "flac")
+_VIDEO_SUBTYPES = {"mp4": ".mp4", "webm": ".webm", "x-matroska": ".mkv", "mkv": ".mkv",
+                   "quicktime": ".mov", "mov": ".mov", "x-msvideo": ".avi", "avi": ".avi",
+                   "x-m4v": ".m4v", "m4v": ".m4v"}
+# Restrict ffmpeg/ffprobe strictly to self-contained container demuxers (blocks hls/m3u8/concat/dash/sdp playlist LFI).
+_FFMPEG_VIDEO_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
+_AUDIO_FORMATS = ("wav", "mp3", "ogg", "flac", "m4a", "webm", "aac")
 _AUDIO_BYTES = 32 * 1024 * 1024
+# data:audio/<subtype> and URL suffixes -> the input_audio format name the helper receives.
+_AUDIO_SUBTYPES = {"wav": "wav", "x-wav": "wav", "wave": "wav", "vnd.wave": "wav", "mpeg": "mp3", "mp3": "mp3",
+                   "ogg": "ogg", "opus": "ogg", "flac": "flac", "x-flac": "flac", "mp4": "m4a", "m4a": "m4a",
+                   "x-m4a": "m4a", "aac": "aac", "webm": "webm"}
+_AUDIO_MIME = {"mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav"}
+_AUDIO_CACHE_SIZE = 128
+_WAV_RATE = 16000
+
+
+class _VideoSource(list):
+    """Frame image URLs of one video that the worker encodes as a single native V temporal block."""
+
+
+class _DecodedVideo(tuple):
+    """(n_frames, width, height, concatenated RGB8 frames) for one V command."""
+
+    def __new__(cls, n_frames: int, width: int, height: int, pixels: bytes) -> "_DecodedVideo":
+        return super().__new__(cls, (n_frames, width, height, pixels))
 
 
 def _vision_enabled(engine: Any) -> bool:
@@ -2565,6 +2588,13 @@ def _vision_enabled(engine: Any) -> bool:
     # explicit capability always takes precedence over the launch argument.
     caps = getattr(engine, "capabilities", {})
     return caps["vision"] == "1" if "vision" in caps else bool(getattr(engine, "vision", ""))
+
+
+def _native_video_enabled(engine: Any) -> bool:
+    """@@CAP video=1 (Track A: qwen4exp, qwen35, qwen35moe) on a vision worker; ARCANE_VIDEO_NATIVE=0 opts out."""
+    caps = getattr(engine, "capabilities", {}) or {}
+    return (caps.get("video") == "1" and _vision_enabled(engine)
+            and os.environ.get("ARCANE_VIDEO_NATIVE", "1") != "0")
 
 
 def _image_detail(part: dict) -> str:
@@ -2600,12 +2630,19 @@ def _read_video_bytes(url: str) -> tuple[bytes, str]:
         if not comma or not low.startswith("data:video/") or not low.endswith(";base64") \
                 or len(body) > 4 * ((_IMAGE_BYTES + 2) // 3):
             raise ChatRequestError("Expected a base64 video data URL of at most 32 MiB")
+        subtype = low[len("data:video/"):-len(";base64")].split(";")[0]
+        suffix = _VIDEO_SUBTYPES.get(subtype) if subtype else ".mp4"
+        if suffix is None:
+            raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
         try:
             data = base64.b64decode(body, validate=True)
         except ValueError as exc:
             raise ChatRequestError("Video data URL is not valid base64") from exc
-        return data, "." + (low[len("data:video/"):-len(";base64")].split(";")[0] or "mp4")
+        return data, suffix
     parsed = urlsplit(url)
+    suffix = Path(parsed.path).suffix.lower() or ".mp4"
+    if suffix not in _VIDEO_EXTENSIONS:
+        raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
     try:
         if parsed.scheme in ("http", "https"):
             data = _fetch_image(url)
@@ -2613,14 +2650,17 @@ def _read_video_bytes(url: str) -> tuple[bytes, str]:
             data = _read_local_image(url2pathname(parsed.path) if parsed.scheme else url)
         else:
             raise ChatRequestError("Expected a video data URL, HTTP(S) URL or local video file")
+    except ChatRequestError:
+        raise
     except (OSError, ValueError, OverflowError, http.client.HTTPException) as exc:
         raise ChatRequestError("Could not read video") from exc
     if len(data) > _IMAGE_BYTES:
         raise ChatRequestError("Video exceeds 32 MiB")
-    return data, Path(parsed.path).suffix.lower() or ".mp4"
+    return data, suffix
 
 
-def _extract_video_frames(url: str, limit: int) -> list[tuple[str, float]]:
+def _extract_video_frames(url: str, limit: int,
+                          clip: tuple[bytes, str] | None = None) -> list[tuple[str, float]]:
     """Uniformly sample up to ``limit`` PNG frames with ffmpeg; returns (data URL, seconds)."""
     import shutil
 
@@ -2628,15 +2668,17 @@ def _extract_video_frames(url: str, limit: int) -> list[tuple[str, float]]:
     if not ffmpeg or not ffprobe:
         raise ChatRequestError("Video input requires ffmpeg/ffprobe on the server; "
                                "or send the video as a list of frame images")
-    data, suffix = _read_video_bytes(url)
-    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
-        suffix = ".mp4"
-    with tempfile.NamedTemporaryFile(suffix=suffix, dir=_rgb_staging_dir()) as clip:
-        clip.write(data)
-        clip.flush()
+    data, suffix = clip if clip is not None else _read_video_bytes(url)
+    if suffix not in _VIDEO_EXTENSIONS:
+        raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
+    with tempfile.NamedTemporaryFile(suffix=suffix, dir=_rgb_staging_dir()) as clip_file:
+        clip_file.write(data)
+        clip_file.flush()
         try:
-            probe = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
-                                    clip.name], capture_output=True, timeout=30, check=True)
+            probe = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file,pipe",
+                                    "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST,
+                                    "-show_entries", "format=duration", "-of", "csv=p=0",
+                                    clip_file.name], capture_output=True, timeout=30, check=True)
             duration = float(probe.stdout.decode().strip() or "0")
         except (subprocess.SubprocessError, ValueError, OSError) as exc:
             raise ChatRequestError("Unsupported or unreadable video format") from exc
@@ -2646,7 +2688,9 @@ def _extract_video_frames(url: str, limit: int) -> list[tuple[str, float]]:
         for i in range(limit):
             at = duration * (2 * i + 1) / (2 * limit)
             try:
-                out = subprocess.run([ffmpeg, "-v", "error", "-ss", f"{at:.3f}", "-i", clip.name, "-frames:v", "1",
+                out = subprocess.run([ffmpeg, "-v", "error", "-protocol_whitelist", "file,pipe",
+                                      "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST,
+                                      "-ss", f"{at:.3f}", "-i", clip_file.name, "-frames:v", "1",
                                       "-f", "image2pipe", "-vcodec", "png", "-"],
                                      capture_output=True, timeout=30, check=True).stdout
             except (subprocess.SubprocessError, OSError) as exc:
@@ -2656,6 +2700,63 @@ def _extract_video_frames(url: str, limit: int) -> list[tuple[str, float]]:
         if not frames:
             raise ChatRequestError("Could not extract frames from the video")
         return frames
+
+
+def _fix_wav_sizes(wav: bytes) -> bytes:
+    """ffmpeg cannot seek a pipe, so its RIFF/data sizes are placeholders; write the real ones."""
+    if wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+        return wav
+    out = bytearray(wav)
+    out[4:8] = (len(out) - 8).to_bytes(4, "little")
+    pos = 12
+    while pos + 8 <= len(out):
+        size = int.from_bytes(out[pos + 4:pos + 8], "little")
+        if out[pos:pos + 4] == b"data":
+            out[pos + 4:pos + 8] = (len(out) - pos - 8).to_bytes(4, "little")
+            break
+        pos += 8 + size + (size & 1)
+    return bytes(out)
+
+
+def _extract_video_audio(data: bytes, suffix: str) -> bytes | None:
+    """The clip's soundtrack as 16 kHz mono PCM16 WAV, or None when it has no audio track."""
+    import shutil
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ChatRequestError("--video-audio requires ffmpeg on the server")
+    if suffix not in _VIDEO_EXTENSIONS:
+        raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
+    with tempfile.NamedTemporaryFile(suffix=suffix, dir=_rgb_staging_dir()) as clip_file:
+        clip_file.write(data)
+        clip_file.flush()
+        try:
+            out = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+                                  "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST,
+                                  "-i", clip_file.name, "-vn", "-ar", str(_WAV_RATE),
+                                  "-ac", "1", "-f", "wav", "pipe:1"],
+                                 capture_output=True, timeout=120, check=True).stdout
+        except (subprocess.SubprocessError, OSError):
+            return None  # ffmpeg exits nonzero when the clip has no audio stream to map
+    wav = _fix_wav_sizes(out)
+    # A 44-byte header with no samples is a silent/empty track.
+    return wav if len(wav) > 64 and wav[:4] == b"RIFF" else None
+
+
+def _video_frames_and_audio(part: dict, want_audio: bool = False
+                            ) -> tuple[list[tuple[str, float | None]], bytes | None]:
+    """Sampled frames of a video part, plus its 16 kHz WAV soundtrack when ``want_audio`` (video files only)."""
+    video = part.get("video_url", part.get("video"))
+    if isinstance(video, dict):
+        video = video.get("frames", video.get("url"))
+    if not want_audio or not isinstance(video, str) or not video or video.lower().startswith("data:image/"):
+        return _video_frames(part), None
+    low = video.lower()
+    if not (low.startswith("data:video/") or Path(urlsplit(video).path).suffix.lower() in _VIDEO_EXTENSIONS):
+        return _video_frames(part), None
+    clip = _read_video_bytes(video)
+    frames = [(frame, at) for frame, at in _extract_video_frames(video, _video_max_frames(), clip=clip)]
+    return frames, _extract_video_audio(*clip)
 
 
 def _video_frames(part: dict) -> list[tuple[str, float | None]]:
@@ -2678,45 +2779,64 @@ def _video_frames(part: dict) -> list[tuple[str, float | None]]:
     return [(frame, at) for frame, at in _extract_video_frames(video, limit)]
 
 
-def _mark_chat_images(messages: list[dict], engine: Any,
-                      vision_helper: Any = None) -> tuple[list[dict], dict[str, str]]:
+def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = None,
+                      audio_helper: Any = None, video_audio: bool = False) -> tuple[list[dict], dict[str, str]]:
     images = {}
     marked = []
-    for message in messages:
-        content = message.get("content")
-        if not isinstance(content, list):
-            marked.append(message)
-            continue
-        parts = []
-        for part in content:
-            kind = part.get("type") if isinstance(part, dict) else None
-            if kind in ("input_audio", "audio_url", "audio"):
-                raise ChatRequestError("Audio input requires --audio-helper (an OpenAI-compatible "
-                                       "/v1/audio/transcriptions endpoint)")
-            if kind not in ("image_url", "input_image", "image", "video_url", "video"):
-                parts.append(part)
+    # One native V block per video only when the worker encodes video itself; a --vision-helper or a
+    # video=0 worker keeps the per-frame [Frame i/N] I-burst.
+    native_video = vision_helper is None and _native_video_enabled(engine)
+    owned_audio_helper = None
+    if isinstance(audio_helper, str):
+        audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
+        owned_audio_helper = audio_helper
+    try:
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list):
+                marked.append(message)
                 continue
-            if not _vision_enabled(engine) and vision_helper is None:
-                raise ChatRequestError("Image input requires a worker with vision=1 or --vision-helper")
-            if kind in ("video_url", "video"):
-                frames = _video_frames(part)
-                for index, (url, at) in enumerate(frames, 1):
-                    label = f"[Frame {index}/{len(frames)}" + (f" t={at:.2f}s]" if at is not None else "]")
-                    parts.append({"type": "text", "text": label})
-                    marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
-                    images[marker] = _ImageSource(url, "auto")
-                    parts.append({"type": "text", "text": marker})
-                continue
-            url = part.get("image_url", part.get("url"))
-            if isinstance(url, dict):
-                url = url.get("url")
-            if not isinstance(url, str) or not url:
-                raise ChatRequestError("image_url must contain an image URL or local path")
-            marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
-            images[marker] = _ImageSource(url, _image_detail(part))
-            parts.append({"type": "text", "text": marker})
-        marked.append({**message, "content": parts})
-    return marked, images
+            parts = []
+            for part in content:
+                kind = part.get("type") if isinstance(part, dict) else None
+                if kind in ("input_audio", "audio_url", "audio"):
+                    raise ChatRequestError("Audio input requires --audio-helper (an OpenAI-compatible "
+                                           "/v1/audio/transcriptions endpoint)")
+                if kind not in ("image_url", "input_image", "image", "video_url", "video"):
+                    parts.append(part)
+                    continue
+                if not _vision_enabled(engine) and vision_helper is None:
+                    raise ChatRequestError("Image input requires a worker with vision=1 or --vision-helper")
+                if kind in ("video_url", "video"):
+                    frames, soundtrack = _video_frames_and_audio(part, want_audio=bool(video_audio and audio_helper))
+                    if soundtrack is not None:
+                        parts.append({"type": "text",
+                                      "text": f"[Video Audio]: {audio_helper.transcribe(soundtrack, 'wav')}\n"})
+                    if native_video:
+                        marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
+                        images[marker] = _VideoSource(_ImageSource(url, "auto") for url, _ in frames)
+                        parts.append({"type": "text", "text": marker})
+                        continue
+                    for index, (url, at) in enumerate(frames, 1):
+                        label = f"[Frame {index}/{len(frames)}" + (f" t={at:.2f}s]" if at is not None else "]")
+                        parts.append({"type": "text", "text": label})
+                        marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
+                        images[marker] = _ImageSource(url, "auto")
+                        parts.append({"type": "text", "text": marker})
+                    continue
+                url = part.get("image_url", part.get("url"))
+                if isinstance(url, dict):
+                    url = url.get("url")
+                if not isinstance(url, str) or not url:
+                    raise ChatRequestError("image_url must contain an image URL or local path")
+                marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
+                images[marker] = _ImageSource(url, _image_detail(part))
+                parts.append({"type": "text", "text": marker})
+            marked.append({**message, "content": parts})
+        return marked, images
+    finally:
+        if owned_audio_helper is not None:
+            owned_audio_helper.close()
 
 
 def _audio_magic_ok(data: bytes, fmt: str) -> bool:
@@ -2726,48 +2846,138 @@ def _audio_magic_ok(data: bytes, fmt: str) -> bool:
         return data[:4] == b"fLaC"
     if fmt == "ogg":
         return data[:4] == b"OggS"
+    if fmt == "m4a":
+        return data[4:8] == b"ftyp"
+    if fmt == "webm":
+        return data[:4] == b"\x1aE\xdf\xa3"
+    if fmt == "aac":
+        return data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xF6 == 0xF0)
     return data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0)
 
 
-def _transcribe_chat_audio(messages: list[dict], audio_helper: str | None) -> list[dict]:
-    """Replace input_audio parts with [Audio Transcript] text via --audio-helper; never drop audio silently."""
+def _sniff_audio_format(data: bytes) -> str | None:
+    for fmt in ("wav", "flac", "ogg", "m4a", "webm", "aac", "mp3"):
+        if _audio_magic_ok(data, fmt):
+            return fmt
+    return None
+
+
+def _is_wav_16k_mono_pcm16(data: bytes) -> bool:
+    import wave
+
+    try:
+        with wave.open(io.BytesIO(data)) as wav:
+            return wav.getframerate() == _WAV_RATE and wav.getnchannels() == 1 and wav.getsampwidth() == 2
+    except (wave.Error, EOFError, ValueError, OSError):
+        return False
+
+
+def _normalize_audio_wav(data: bytes, fmt: str) -> tuple[bytes, str]:
+    """16 kHz mono PCM16 WAV via ffmpeg; valid 16 kHz PCM16 WAV (or no ffmpeg) passes through unchanged."""
+    import shutil
+
+    if fmt == "wav" and _is_wav_16k_mono_pcm16(data):
+        return data, "wav"
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return data, fmt
+    try:
+        out = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
+                              "-i", "pipe:0", "-ar", str(_WAV_RATE), "-ac", "1",
+                              "-f", "wav", "pipe:1"], input=data, capture_output=True, timeout=120, check=True).stdout
+    except (subprocess.SubprocessError, OSError):
+        # The helper may still understand a stream ffmpeg could not; it decides, the bytes are never dropped.
+        return data, fmt
+    wav = _fix_wav_sizes(out)
+    return (wav, "wav") if wav[:4] == b"RIFF" and wav[8:12] == b"WAVE" else (data, fmt)
+
+
+def _read_audio_part(part: dict) -> tuple[bytes, str]:
+    """Decode an OpenAI input_audio part or an audio_url (data:audio/... or public HTTP(S)) part."""
+    if part.get("type") == "input_audio":
+        audio = part.get("input_audio")
+        if not isinstance(audio, dict) or not isinstance(audio.get("data"), str):
+            raise ChatRequestError("input_audio must contain base64 data and a format")
+        fmt = str(audio.get("format") or "").lower()
+        if fmt not in _AUDIO_FORMATS:
+            raise ChatRequestError("input_audio.format must be one of " + ", ".join(_AUDIO_FORMATS))
+        if len(audio["data"]) > 4 * ((_AUDIO_BYTES + 2) // 3):
+            raise ChatRequestError("Audio exceeds 32 MiB")
+        try:
+            data = base64.b64decode(audio["data"], validate=True)
+        except ValueError as exc:
+            raise ChatRequestError("input_audio.data is not valid base64") from exc
+        if not _audio_magic_ok(data, fmt):
+            raise ChatRequestError(f"input_audio data is not a valid {fmt} stream")
+        return data, fmt
+    url = part.get("audio_url", part.get("audio"))
+    if isinstance(url, dict):
+        url = url.get("url")
+    if not isinstance(url, str) or not url:
+        raise ChatRequestError("audio_url must contain a base64 audio data URL or a public HTTP(S) URL")
+    fmt = None
+    if url.startswith("data:"):
+        header, comma, body = url.partition(",")
+        low = header.lower()
+        if (not comma or not low.startswith("data:audio/") or not low.endswith(";base64")
+                or len(body) > 4 * ((_AUDIO_BYTES + 2) // 3)):
+            raise ChatRequestError("Expected a base64 audio data URL of at most 32 MiB")
+        fmt = _AUDIO_SUBTYPES.get(low[len("data:audio/"):-len(";base64")].split(";")[0])
+        try:
+            data = base64.b64decode(body, validate=True)
+        except ValueError as exc:
+            raise ChatRequestError("Audio data URL is not valid base64") from exc
+    elif urlsplit(url).scheme in ("http", "https"):
+        try:
+            # Same SSRF policy as images: public addresses only, DNS pinned per redirect hop.
+            data = _fetch_image(url)
+        except ChatRequestError:
+            raise
+        except (OSError, ValueError, OverflowError, http.client.HTTPException) as exc:
+            raise ChatRequestError("Could not read audio") from exc
+        fmt = _AUDIO_SUBTYPES.get(Path(urlsplit(url).path).suffix.lower().lstrip("."))
+    else:
+        raise ChatRequestError("audio_url must be a base64 audio data URL or a public HTTP(S) URL")
+    if len(data) > _AUDIO_BYTES:
+        raise ChatRequestError("Audio exceeds 32 MiB")
+    sniffed = _sniff_audio_format(data)
+    if fmt is None or not _audio_magic_ok(data, fmt):
+        fmt = sniffed
+    if fmt is None:
+        raise ChatRequestError("audio_url is not a recognized " + "/".join(_AUDIO_FORMATS) + " stream")
+    return data, fmt
+
+
+def _transcribe_chat_audio(messages: list[dict], audio_helper: Any) -> list[dict]:
+    """Replace input_audio/audio_url parts with [Audio Transcript] text via --audio-helper; never drop audio silently."""
     out = []
-    for message in messages:
-        content = message.get("content")
-        if not isinstance(content, list) or not any(
-                isinstance(p, dict) and p.get("type") in ("input_audio", "audio_url", "audio") for p in content):
-            out.append(message)
-            continue
-        parts = []
-        for part in content:
-            kind = part.get("type") if isinstance(part, dict) else None
-            if kind not in ("input_audio", "audio_url", "audio"):
-                parts.append(part)
+    owned_audio_helper = None
+    try:
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list) or not any(
+                    isinstance(p, dict) and p.get("type") in ("input_audio", "audio_url", "audio") for p in content):
+                out.append(message)
                 continue
-            if not audio_helper:
-                raise ChatRequestError("Audio input requires --audio-helper (an OpenAI-compatible "
-                                       "/v1/audio/transcriptions endpoint)")
-            if kind != "input_audio":
-                raise ChatRequestError("Send audio as {\"type\": \"input_audio\", \"input_audio\": "
-                                       "{\"data\": \"<base64>\", \"format\": \"wav|mp3|ogg|flac\"}}")
-            audio = part.get("input_audio")
-            if not isinstance(audio, dict) or not isinstance(audio.get("data"), str):
-                raise ChatRequestError("input_audio must contain base64 data and a format")
-            fmt = str(audio.get("format") or "").lower()
-            if fmt not in _AUDIO_FORMATS:
-                raise ChatRequestError("input_audio.format must be one of wav, mp3, ogg or flac")
-            if len(audio["data"]) > 4 * ((_AUDIO_BYTES + 2) // 3):
-                raise ChatRequestError("Audio exceeds 32 MiB")
-            try:
-                data = base64.b64decode(audio["data"], validate=True)
-            except ValueError as exc:
-                raise ChatRequestError("input_audio.data is not valid base64") from exc
-            if not _audio_magic_ok(data, fmt):
-                raise ChatRequestError(f"input_audio data is not a valid {fmt} stream")
-            text = _audio_helper_transcribe(audio_helper, data, fmt)
-            parts.append({"type": "text", "text": f"[Audio Transcript]: {text}"})
-        out.append({**message, "content": parts})
-    return out
+            if isinstance(audio_helper, str):
+                audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
+                owned_audio_helper = audio_helper
+            parts = []
+            for part in content:
+                kind = part.get("type") if isinstance(part, dict) else None
+                if kind not in ("input_audio", "audio_url", "audio"):
+                    parts.append(part)
+                    continue
+                if not audio_helper:
+                    raise ChatRequestError("Audio input requires --audio-helper (an OpenAI-compatible "
+                                           "/v1/audio/transcriptions endpoint, whisper:<model.bin> or cmd:<template>)")
+                data, fmt = _read_audio_part(part)
+                parts.append({"type": "text", "text": f"[Audio Transcript]: {audio_helper.transcribe(data, fmt)}"})
+            out.append({**message, "content": parts})
+        return out
+    finally:
+        if owned_audio_helper is not None:
+            owned_audio_helper.close()
 
 
 def _helper_base(url: str) -> str:
@@ -2782,24 +2992,19 @@ def _helper_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _audio_helper_transcribe(helper: str, data: bytes, fmt: str) -> str:
-    import urllib.request
-
+def _audio_multipart(fields: tuple[tuple[str, str], ...], data: bytes, fmt: str) -> tuple[bytes, str]:
     boundary = "arcane-" + uuid.uuid4().hex
     body = io.BytesIO()
-    for name, value in (("model", "whisper-1"), ("response_format", "json")):
+    for name, value in fields:
         body.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
     body.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.{fmt}\"\r\n"
-               f"Content-Type: audio/{'mpeg' if fmt == 'mp3' else fmt}\r\n\r\n".encode())
+               f"Content-Type: {_AUDIO_MIME.get(fmt, 'audio/' + fmt)}\r\n\r\n".encode())
     body.write(data)
     body.write(f"\r\n--{boundary}--\r\n".encode())
-    request = urllib.request.Request(_helper_base(helper) + "/audio/transcriptions", data=body.getvalue(),
-                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    try:
-        with _helper_opener().open(request, timeout=300) as response:
-            raw = response.read(_AUDIO_BYTES)
-    except Exception as exc:
-        raise ChatRequestError(f"Audio helper request failed: {exc}") from exc
+    return body.getvalue(), f"multipart/form-data; boundary={boundary}"
+
+
+def _transcript_text(raw: bytes) -> str:
     try:
         reply = json.loads(raw.decode("utf-8"))
         text = reply["text"] if isinstance(reply, dict) else None
@@ -2808,6 +3013,42 @@ def _audio_helper_transcribe(helper: str, data: bytes, fmt: str) -> str:
     if not isinstance(text, str):
         raise ChatRequestError("Audio helper returned no transcript")
     return text.strip()
+
+
+def _whisper_inference(helper: str, data: bytes, fmt: str, timeout: float = 300.0) -> str:
+    """whisper.cpp ``whisper-server``: POST /inference (multipart file) -> {"text": "..."}."""
+    import urllib.request
+
+    base = helper.rstrip("/")
+    base = base[:-len("/v1")] if base.endswith("/v1") else base
+    body, ctype = _audio_multipart((("temperature", "0.0"), ("response_format", "json")), data, fmt)
+    request = urllib.request.Request(base + "/inference", data=body, headers={"Content-Type": ctype})
+    try:
+        with _helper_opener().open(request, timeout=timeout) as response:
+            raw = response.read(_AUDIO_BYTES)
+    except Exception as exc:
+        raise ChatRequestError(f"Audio helper request failed: {exc}") from exc
+    return _transcript_text(raw)
+
+
+def _audio_helper_transcribe(helper: str, data: bytes, fmt: str, timeout: float = 300.0) -> str:
+    """OpenAI /v1/audio/transcriptions; a 404/405 there falls back to whisper-server's /inference."""
+    import urllib.error
+    import urllib.request
+
+    body, ctype = _audio_multipart((("model", "whisper-1"), ("response_format", "json")), data, fmt)
+    request = urllib.request.Request(_helper_base(helper) + "/audio/transcriptions", data=body,
+                                     headers={"Content-Type": ctype})
+    try:
+        with _helper_opener().open(request, timeout=timeout) as response:
+            raw = response.read(_AUDIO_BYTES)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 405):
+            return _whisper_inference(helper, data, fmt, timeout=timeout)
+        raise ChatRequestError(f"Audio helper request failed: {exc}") from exc
+    except Exception as exc:
+        raise ChatRequestError(f"Audio helper request failed: {exc}") from exc
+    return _transcript_text(raw)
 
 
 _IMAGE_BYTES = 32 * 1024 * 1024
@@ -2965,45 +3206,93 @@ def _rgb_staging_dir() -> str:
 _DECODE_WORKERS = 4
 
 
+def _resize_rgb(width: int, height: int, pixels: bytes, new_w: int, new_h: int) -> bytes:
+    try:
+        from PIL import Image
+    except ImportError:
+        return _resize_rgb_nearest(width, height, pixels, new_w, new_h)
+    image = Image.frombytes("RGB", (width, height), pixels)
+    return image.resize((new_w, new_h), getattr(Image, "Resampling", Image).BICUBIC).tobytes()
+
+
+def _uniform_video(frames: list[tuple[int, int, bytes]]) -> _DecodedVideo:
+    """Resize every frame to the first frame's (w, h) and concatenate RGB8 (n * w * h * 3 bytes)."""
+    if not frames:
+        raise ChatRequestError("A video needs at least one frame")
+    width, height = frames[0][0], frames[0][1]
+    out = bytearray()
+    for w, h, pixels in frames:
+        out += pixels if (w, h) == (width, height) else _resize_rgb(w, h, pixels, width, height)
+    return _DecodedVideo(len(frames), width, height, bytes(out))
+
+
+def _decode_source(source: Any) -> tuple[int, int, bytes] | _DecodedVideo:
+    if isinstance(source, _VideoSource):
+        return _uniform_video([_read_image(frame) for frame in source])
+    return _read_image(source)
+
+
 def _decode_images(images: dict[str, str]) -> dict[str, tuple[int, int, bytes]]:
-    """Fetch, decode and resize every request image concurrently, before any GPU lock is taken."""
+    """Fetch, decode and resize every request image (and video frame) concurrently, before any GPU lock is taken."""
     if not images:
         return {}
     keys = list(images)
     if len(keys) == 1:
-        return {keys[0]: _read_image(images[keys[0]])}
+        return {keys[0]: _decode_source(images[keys[0]])}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(_DECODE_WORKERS, len(keys))) as pool:
-        decoded = list(pool.map(lambda k: _read_image(images[k]), keys))
+        decoded = list(pool.map(lambda k: _decode_source(images[k]), keys))
     return dict(zip(keys, decoded))
 
 
-def _register_image(engine: Any, source: str | tuple[int, int, bytes]) -> list[int]:
-    width, height, pixels = _read_image(source) if isinstance(source, str) else source
-    digest = hashlib.sha256(f"{width}x{height}:".encode())
-    digest.update(pixels)
-    key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
+def _stage_rgb_command(engine: Any, pixels: bytes, prefix: str, wire: Callable[[str], str]) -> list[bytes]:
     # The engine opens this file itself. Keep its private pathname alive
     # through @@IMG and unlink it even if the command or reply fails.
-    fd, name = tempfile.mkstemp(suffix=".rgb", prefix="arcane-img-", dir=_rgb_staging_dir())
+    fd, name = tempfile.mkstemp(suffix=".rgb", prefix=prefix, dir=_rgb_staging_dir())
     try:
         with os.fdopen(fd, "wb") as rgb:
             rgb.write(pixels)
-        wire = f"I {key} {width} {height} {name}\n".encode()
-        reply = _exchange_line(engine, wire).split()
+        return _exchange_line(engine, wire(name).encode()).split()
     finally:
         try:
             os.unlink(name)
         except FileNotFoundError:
             pass
+
+
+def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[int]:
+    """One native V temporal block: ``V <key> <n_frames> <w> <h> <concat_rgb_path>`` -> @@IMG rows."""
+    n_frames, width, height, pixels = video if isinstance(video, _DecodedVideo) else _decode_source(video)
+    digest = hashlib.sha256(f"video:{n_frames}:{width}x{height}:".encode())
+    digest.update(pixels)
+    key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
+    reply = _stage_rgb_command(engine, pixels, "arcane-vid-",
+                               lambda name: f"V {key} {n_frames} {width} {height} {name}\n")
+    if reply[:1] == [b"@@ERR"]:
+        raise ChatRequestError("Video encoder rejected the clip: " + b" ".join(reply[1:]).decode(errors="replace"))
+    return _picture_ids(engine, reply, key, "video")
+
+
+def _register_image(engine: Any, source: str | tuple[int, int, bytes]) -> list[int]:
+    if isinstance(source, (_DecodedVideo, _VideoSource)):
+        return _register_video(engine, source)
+    width, height, pixels = _read_image(source) if isinstance(source, str) else source
+    digest = hashlib.sha256(f"{width}x{height}:".encode())
+    digest.update(pixels)
+    key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
+    reply = _stage_rgb_command(engine, pixels, "arcane-img-", lambda name: f"I {key} {width} {height} {name}\n")
     if reply[:1] == [b"@@ERR"]:
         raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
+    return _picture_ids(engine, reply, key, "picture")
+
+
+def _picture_ids(engine: Any, reply: list[bytes], key: int, what: str) -> list[int]:
     if len(reply) < 4 or reply[0] != b"@@IMG" or int(reply[1]) != key:
-        raise RuntimeError("Unexpected image encoder reply")
+        raise RuntimeError(f"Unexpected {what} encoder reply")
     rows, first = map(int, reply[2:4])
     if rows <= 0 or first < 0 or first + rows > 1 << 31:
-        raise RuntimeError("Invalid picture token range")
+        raise RuntimeError(f"Invalid {what} token range")
     if rows > engine.ctx:
-        raise ChatRequestError("Encoded picture exceeds the worker context")
+        raise ChatRequestError(f"Encoded {what} exceeds the worker context")
     return list(range(first, first + rows))
 
 
@@ -3123,7 +3412,7 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
-_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup",)
+_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video")
 
 
 def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
@@ -4693,6 +4982,192 @@ class VisionHelper:
         return out
 
 
+def parse_audio_helper_spec(spec: str) -> tuple[str, Any]:
+    """Classify --audio-helper: ('http', url) | ('whisper', (server_bin, model)) | ('cmd', argv template)."""
+    import shlex
+    import shutil
+
+    spec = (spec or "").strip()
+    if not spec:
+        raise ValueError("--audio-helper must not be empty")
+    parsed = urlsplit(spec)
+    if parsed.scheme in ("http", "https"):
+        if not parsed.hostname:
+            raise ValueError("--audio-helper URL must be http(s)://host:port[/v1]")
+        return "http", spec
+    if spec.startswith("whisper:"):
+        rest = spec[len("whisper:"):].strip()
+        server_bin, sep, model = rest.partition("::")
+        if not sep:
+            server_bin, model = os.environ.get("ARCANE_WHISPER_SERVER", "") or shutil.which("whisper-server") or "", rest
+        server_bin = shutil.which(server_bin) or server_bin if server_bin else ""
+        if not model or not Path(model).expanduser().is_file():
+            raise ValueError(f"--audio-helper whisper model file not found: {model or '(empty)'}")
+        if not server_bin or not Path(server_bin).is_file() or not os.access(server_bin, os.X_OK):
+            raise ValueError("--audio-helper whisper: needs whisper.cpp 'whisper-server' on PATH, "
+                             "ARCANE_WHISPER_SERVER, or whisper:<server-bin>::<model.bin>")
+        return "whisper", (server_bin, str(Path(model).expanduser().resolve()))
+    template = spec[len("cmd:"):].strip() if spec.startswith("cmd:") else spec
+    if spec.startswith("cmd:") or "{wav}" in template:
+        try:
+            argv = shlex.split(template)
+        except ValueError as exc:
+            raise ValueError(f"--audio-helper command template does not parse: {exc}") from exc
+        if not argv:
+            raise ValueError("--audio-helper cmd: template is empty")
+        if not any("{wav}" in arg for arg in argv):
+            argv.append("{wav}")
+        return "cmd", argv
+    path = Path(spec).expanduser()
+    if path.is_file() and os.access(path, os.X_OK):
+        return "cmd", [str(path.resolve()), "{wav}"]
+    raise ValueError("--audio-helper must be an http(s) transcription URL, whisper:<model.bin>, "
+                     "cmd:<template with {wav}> or an executable taking a WAV path")
+
+
+class AudioHelper:
+    """Transcribes audio for every Arcane model: 16 kHz mono WAV normalization + SHA-256 LRU transcript cache.
+
+    Kinds: ``http`` (OpenAI /v1/audio/transcriptions, falling back to whisper-server /inference), ``whisper``
+    (a managed loopback whisper.cpp ``whisper-server`` child this object owns) and ``cmd`` (an argv template
+    run once per clip with ``{wav}`` replaced by a private 16 kHz WAV path; stdout is the transcript).
+    """
+
+    def __init__(self, kind: str, target: Any, *, process: Any = None, cache_size: int = _AUDIO_CACHE_SIZE,
+                 timeout: float = 300.0, popen: Callable[..., Any] = subprocess.Popen) -> None:
+        if kind not in ("http", "whisper", "cmd"):
+            raise ValueError(f"unknown audio helper kind {kind!r}")
+        self.kind, self.target, self.process = kind, target, process
+        self.cache_size, self.timeout, self._popen = cache_size, timeout, popen
+        self._cache: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._cache_lock = threading.Lock()
+        self.hits = self.misses = 0
+
+    @classmethod
+    def from_spec(cls, spec: str, *, popen: Callable[..., Any] = subprocess.Popen,
+                  start_timeout: float | None = None) -> "AudioHelper":
+        kind, target = parse_audio_helper_spec(spec)
+        if kind != "whisper":
+            return cls(kind, target, popen=popen)
+        server_bin, model = target
+        port = _free_local_port()
+        process = popen([server_bin, "-m", model, "--host", "127.0.0.1", "--port", str(port)],
+                        stdin=subprocess.DEVNULL)
+        helper = cls("whisper", f"http://127.0.0.1:{port}", process=process, popen=popen)
+        try:
+            helper.wait_ready(start_timeout if start_timeout is not None
+                              else float(os.environ.get("ARCANE_AUDIO_HELPER_START_TIMEOUT", "300")))
+        except BaseException:
+            helper.close()
+            raise
+        return helper
+
+    def wait_ready(self, timeout: float) -> None:
+        port = urlsplit(self.target).port
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process is not None and self.process.poll() is not None:
+                raise RuntimeError(f"audio helper exited during startup (code {self.process.returncode})")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    return
+            except OSError:
+                time.sleep(0.25)
+        raise RuntimeError("audio helper did not become ready before the startup timeout")
+
+    def close(self) -> None:
+        process, self.process = self.process, None
+        VisionHelper._reap(process)
+
+    def __bool__(self) -> bool:
+        return True
+
+    def transcribe(self, data: bytes, fmt: str) -> str:
+        """Transcript for raw audio bytes; a repeat of the same bytes is a 0 ms SHA-256 cache hit."""
+        key = hashlib.sha256(data).hexdigest()
+        with self._cache_lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                self.hits += 1
+                return self._cache[key]
+            self.misses += 1
+        wav, wav_fmt = _normalize_audio_wav(data, fmt)
+        text = self._run(wav, wav_fmt)
+        with self._cache_lock:
+            self._cache[key] = text
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        return text
+
+    def _run(self, data: bytes, fmt: str) -> str:
+        if self.kind == "http":
+            if self.timeout == 300.0:
+                return _audio_helper_transcribe(self.target, data, fmt)
+            return _audio_helper_transcribe(self.target, data, fmt, timeout=self.timeout)
+        if self.kind == "whisper":
+            return _whisper_inference(self.target, data, fmt, timeout=self.timeout)
+        return self._run_command(data, fmt)
+
+    @staticmethod
+    def _reap_command(process: Any, owns_pg: bool = False) -> None:
+        if process is None or process.poll() is not None:
+            return
+        if owns_pg and isinstance(process, subprocess.Popen):
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except OSError:
+                process.terminate()
+        else:
+            process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            if owns_pg and isinstance(process, subprocess.Popen):
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    process.kill()
+            else:
+                process.kill()
+            process.wait(timeout=2)
+
+    def _run_command(self, data: bytes, fmt: str) -> str:
+        fd, name = tempfile.mkstemp(suffix="." + fmt, prefix="arcane-audio-", dir=_rgb_staging_dir())
+        try:
+            with os.fdopen(fd, "wb") as clip:
+                clip.write(data)
+            argv = [arg.replace("{wav}", name) for arg in self.target]
+            owns_pg = self._popen is subprocess.Popen
+            popen_kw = {"start_new_session": True} if owns_pg else {}
+            try:
+                process = self._popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, **popen_kw)
+            except OSError as exc:
+                raise ChatRequestError(f"Audio helper command failed to start: {exc}") from exc
+            try:
+                out, err = process.communicate(timeout=self.timeout)
+            except subprocess.TimeoutExpired as exc:
+                self._reap_command(process, owns_pg=owns_pg)
+                try:
+                    process.communicate(timeout=2)
+                except Exception:
+                    pass
+                raise ChatRequestError("Audio helper command timed out") from exc
+            except BaseException:
+                self._reap_command(process, owns_pg=owns_pg)
+                raise
+            if process.returncode != 0:
+                detail = (err or b"").decode("utf-8", errors="replace").strip()[-200:]
+                raise ChatRequestError(f"Audio helper command exited {process.returncode}: {detail}")
+            return (out or b"").decode("utf-8", errors="replace").strip()
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
@@ -4753,8 +5228,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Card for a managed --vision-helper (default: the lowest card no replica uses)")
     ap.add_argument("--vision-helper-mode", choices=VISION_HELPER_MODES, default="auto",
                     help="Helper prompt: auto/ui (OCR + UI elements with [x, y]), ocr, or describe")
-    ap.add_argument("--audio-helper", default="", metavar="URL",
-                    help="OpenAI-compatible /v1/audio/transcriptions endpoint for input_audio parts")
+    ap.add_argument("--audio-helper", default="", metavar="URL_OR_SPEC",
+                    help="Transcriber for input_audio/audio_url parts: an OpenAI-compatible "
+                         "/v1/audio/transcriptions URL (whisper-server /inference fallback), a managed "
+                         "'whisper:[<server-bin>::]<model.bin>', or 'cmd:<template with {wav}>'")
+    ap.add_argument("--video-audio", action="store_true",
+                    help="Transcribe each video_url soundtrack via --audio-helper and prepend [Video Audio]")
     return ap
 
 
@@ -5219,9 +5698,15 @@ def make_http_handler(
     tool_dialect: str | None = "auto",
     chat_template: str = "",
     vision_helper: Any = None,
-    audio_helper: str | None = None,
+    audio_helper: Any = None,
+    video_audio: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     primary_eng = pool.primary.engine
+    if isinstance(audio_helper, str):
+        audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
+        if audio_helper is not None and audio_helper.process is not None:
+            import atexit
+            atexit.register(audio_helper.close)
     active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else (tool_dialect or "none")
     try:
         modified_at = datetime.fromtimestamp(os.path.getmtime(primary_eng.model_path), timezone.utc)
@@ -5301,6 +5786,8 @@ def make_http_handler(
                     "tool_dialect": active_dialect,
                     "vision_helper": vision_helper is not None,
                     "audio_helper": bool(audio_helper),
+                    "video_audio": bool(video_audio and audio_helper),
+                    "native_video": vision_helper is None and _native_video_enabled(primary_eng),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
                 })
@@ -5400,7 +5887,8 @@ def make_http_handler(
                     # Audio transcription, image fetch/decode/resize and helper OCR all run here: before a
                     # replica is counted and before any GPU image lock is held.
                     messages = _transcribe_chat_audio(messages, audio_helper)
-                    messages, image_urls = _mark_chat_images(messages, primary_eng, vision_helper)
+                    messages, image_urls = _mark_chat_images(messages, primary_eng, vision_helper,
+                                                             audio_helper=audio_helper, video_audio=video_audio)
                     images = _decode_images(image_urls)
                     if images and not _vision_enabled(primary_eng):
                         messages = vision_helper.splice(messages, image_urls, images)
@@ -5918,10 +6406,15 @@ def main(argv: list[str] | None = None) -> int:
         validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
     except ValueError as exc:
         ap.error(str(exc))
-    for flag, value in (("--vision-helper", args.vision_helper), ("--audio-helper", args.audio_helper)):
+    if args.audio_helper:
+        try:
+            parse_audio_helper_spec(args.audio_helper)
+        except ValueError as exc:
+            ap.error(str(exc))
+    if args.video_audio and not args.audio_helper:
+        ap.error("--video-audio requires --audio-helper")
+    for flag, value in (("--vision-helper", args.vision_helper),):
         scheme = urlsplit(value).scheme if value else ""
-        if flag == "--audio-helper" and value and scheme not in ("http", "https"):
-            ap.error("--audio-helper must be an http(s) URL of an OpenAI-compatible transcription server")
         if flag == "--vision-helper" and value and scheme not in ("http", "https") and "::" in value:
             try:
                 resolve_helper_spec(value)
@@ -6031,6 +6524,10 @@ def main(argv: list[str] | None = None) -> int:
                     native_tokenizer_helper=args.native_tokenizer_helper)
             if vision_helper is not None:
                 _register_close(resources, "vision helper", vision_helper.close)
+        audio_helper = None
+        if args.audio_helper:
+            audio_helper = AudioHelper.from_spec(args.audio_helper)
+            _register_close(resources, "audio helper", audio_helper.close)
         handler_cls = make_http_handler(
             pool=pool,
             tok=tok,
@@ -6042,7 +6539,8 @@ def main(argv: list[str] | None = None) -> int:
             tool_dialect=args.tool_dialect,
             chat_template=read_model_chat_template(args.model),
             vision_helper=vision_helper,
-            audio_helper=args.audio_helper or None,
+            audio_helper=audio_helper,
+            video_audio=args.video_audio,
         )
         srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
         _register_close(resources, "HTTP listener", srv.server_close)

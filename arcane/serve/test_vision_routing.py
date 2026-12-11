@@ -580,3 +580,385 @@ class MultimodalApiTest(unittest.TestCase):
         status, body = self.chat(engine, [{"type": "video_url", "video_url": {"url": "clip.txt"}}])
         self.assertEqual(status, 400)
         self.assertIn("Unsupported video format", body["error"]["message"])
+
+
+# -- Wave-16Q Track B: native V video, audio_url, WAV normalization, audio cache, managed helpers -------------
+VSTART, VEND = 1000, 1001
+
+
+class SpecialTokenizer(ByteTokenizer):
+    """Byte tokenizer with single-ID Qwen vision delimiters."""
+
+    def encode(self, text, parse_special=True):
+        if parse_special and text == "<|vision_start|>":
+            return [VSTART]
+        if parse_special and text == "<|vision_end|>":
+            return [VEND]
+        return list(text.encode())
+
+
+class VideoPipe(ImagePipe):
+    arch = "qwen35"
+    # Health-only fields of a ready single-slot worker.
+    slots, tp, ready, kv, mode, mtp, mtp_adaptive, mtp_tau, mtp_tau_cum = 1, 1, True, "f16", "lossless", 0, False, None, None
+    spec_kind = dflash_spec = observed_spec_kind = observed_spec_depth = None
+    draft = ""
+
+    def __init__(self, caps, **kwargs):
+        super().__init__(caps, **kwargs)
+        self.videos = []
+
+    def _write_all(self, wire):
+        if wire.startswith(b"V "):
+            _, key, n, w, h, filename = wire.decode().split()
+            path = Path(filename)
+            self.videos.append((int(n), int(w), int(h), path, path.read_bytes()))
+            reply = b"@@ERR video_rejected" if self.reject else f"@@IMG {key} 3 9100 0.002".encode()
+            self.pending.append(reply)
+            return
+        super()._write_all(wire)
+
+
+def wav_bytes(rate=16000, channels=1, width=2, frames=160):
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(channels)
+        wav.setsampwidth(width)
+        wav.setframerate(rate)
+        wav.writeframes(bytes(range(256)) * (frames * channels * width // 256) + b"\0" * (frames * channels * width % 256))
+    return buf.getvalue()
+
+
+def has_ffmpeg():
+    import shutil
+
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+class NativeVideoAudioTest(unittest.TestCase):
+    def handler(self, engine, tok=None, **kwargs):
+        pool = server.ReplicaPool([server.ReplicaWorker(0, "0", engine, None)])
+        return server.make_http_handler(pool, tok or SpecialTokenizer(), "test", "renamed-model", ["0"], 0, **kwargs)
+
+    def chat(self, engine, parts, **kwargs):
+        handler = self.handler(engine, **kwargs)
+        request = handler.__new__(handler)
+        raw = json.dumps({"max_tokens": 1, "messages": [{"role": "user", "content": parts}]}).encode()
+        request.path, request.rfile, request.wfile = "/v1/chat/completions", io.BytesIO(raw), io.BytesIO()
+        request.headers = {"Content-Length": str(len(raw))}
+        request.send_response, request.send_header, request.end_headers = Mock(), Mock(), Mock()
+        request.do_POST()
+        return request.send_response.call_args.args[0], json.loads(request.wfile.getvalue())
+
+    def health(self, engine, **kwargs):
+        handler = self.handler(engine, **kwargs)
+        request = handler.__new__(handler)
+        request.path, request.rfile, request.wfile = "/health", io.BytesIO(), io.BytesIO()
+        request.headers = {}
+        request.send_response, request.send_header, request.end_headers = Mock(), Mock(), Mock()
+        request.do_GET()
+        return json.loads(request.wfile.getvalue())
+
+    @staticmethod
+    def text(engine):
+        return bytes(t for t in engine.prompts[0] if t < 256).decode("utf-8", errors="replace")
+
+    def frames(self):
+        return [ppm_url(2, 2, (10, 20, 30)), ppm_url(2, 2, (40, 50, 60)), ppm_url(4, 4, (70, 80, 90))]
+
+    # -- native V routing -------------------------------------------------------------------------------
+    def test_video_cap_routes_one_native_V_block_with_uniform_frames(self):
+        engine = VideoPipe({"vision": "1", "video": "1"})
+        status, body = self.chat(engine, [{"type": "text", "text": "what moves?"},
+                                          {"type": "video_url", "video_url": {"frames": self.frames()}}])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(engine.images, [], "a native video must not fall back to per-frame I commands")
+        self.assertEqual(len(engine.videos), 1)
+        n, w, h, path, rgb = engine.videos[0]
+        self.assertEqual((n, w, h), (3, 2, 2))
+        self.assertEqual(len(rgb), n * w * h * 3)
+        self.assertEqual(rgb[:12], bytes((10, 20, 30)) * 4)
+        self.assertEqual(rgb[24:], bytes((70, 80, 90)) * 4, "a 4x4 frame is resized to the first frame's 2x2")
+        self.assertFalse(path.exists(), "the concatenated RGB staging file is unlinked")
+        prompt = engine.prompts[0]
+        block = [VSTART, 9100, 9101, 9102, VEND]
+        hits = [i for i in range(len(prompt)) if prompt[i:i + 5] == block]
+        self.assertEqual(len(hits), 1, "exactly one <|vision_start|> ... <|vision_end|> block")
+        self.assertEqual(prompt.count(VSTART), 1)
+        self.assertNotIn("[Frame", self.text(engine))
+
+    def test_video0_and_env_opt_out_keep_the_frame_burst(self):
+        for caps, env in (({"vision": "1", "video": "0"}, {}), ({"vision": "1"}, {}),
+                          ({"vision": "1", "video": "1"}, {"ARCANE_VIDEO_NATIVE": "0"})):
+            with self.subTest(caps=caps, env=env), patch.dict(os.environ, env):
+                engine = VideoPipe(caps)
+                status, body = self.chat(engine, [{"type": "video", "video": self.frames()}])
+                self.assertEqual(status, 200, body)
+                self.assertEqual(engine.videos, [])
+                self.assertEqual(len(engine.images), 3)
+                self.assertEqual(engine.prompts[0].count(VSTART), 3)
+                text = self.text(engine)
+                self.assertLess(text.index("[Frame 1/3]"), text.index("[Frame 3/3]"))
+
+    def test_native_video_rejection_is_a_400_and_cleans_up(self):
+        engine = VideoPipe({"vision": "1", "video": "1"}, reject=True)
+        status, body = self.chat(engine, [{"type": "video", "video": self.frames()}])
+        self.assertEqual(status, 400)
+        self.assertIn("Video encoder rejected", body["error"]["message"])
+        self.assertFalse(engine.videos[0][3].exists())
+        self.assertEqual(engine.prompts, [])
+
+    def test_health_reports_native_video_and_capability(self):
+        self.assertTrue(self.health(VideoPipe({"vision": "1", "video": "1"}))["native_video"])
+        self.assertFalse(self.health(VideoPipe({"vision": "1", "video": "0"}))["native_video"])
+        self.assertFalse(self.health(VideoPipe({"vision": "1"}))["native_video"])
+        with patch.dict(os.environ, {"ARCANE_VIDEO_NATIVE": "0"}):
+            self.assertFalse(self.health(VideoPipe({"vision": "1", "video": "1"}))["native_video"])
+        self.assertEqual(server._health_capabilities({"video": "1"})["video"], True)
+        self.assertNotIn("video", server._health_capabilities({"vision": "1"}))
+
+    def test_uniform_video_resize_without_pillow(self):
+        red, blue = bytes((255, 0, 0)), bytes((0, 0, 255))
+        with patch.dict(sys.modules, {"PIL": None}):
+            video = server._uniform_video([(2, 1, red * 2), (4, 2, blue * 8)])
+        self.assertEqual(tuple(video[:3]), (2, 2, 1))
+        self.assertEqual(video[3], red * 2 + blue * 2)
+        with self.assertRaises(server.ChatRequestError):
+            server._uniform_video([])
+
+    def test_video_audio_prepends_soundtrack_transcript_before_the_visual_block(self):
+        helper = server.AudioHelper("http", "http://127.0.0.1:9")
+        part = {"type": "video_url", "video_url": {"url": "clip.mp4"}}
+        frames = [(ppm_url(2, 2), 0.25), (ppm_url(2, 2, (1, 2, 3)), 0.75)]
+        with patch.object(server, "_read_video_bytes", return_value=(b"mp4", ".mp4")), \
+                patch.object(server, "_extract_video_frames", return_value=frames), \
+                patch.object(server, "_extract_video_audio", return_value=wav_bytes()) as soundtrack, \
+                patch.object(server, "_audio_helper_transcribe", return_value="beep at step two") as transcribe:
+            engine = VideoPipe({"vision": "1", "video": "1"})
+            status, body = self.chat(engine, [part], audio_helper=helper, video_audio=True)
+            self.assertEqual(status, 200, body)
+            prompt = engine.prompts[0]
+            text = bytes(t for t in prompt[:prompt.index(VSTART)] if t < 256).decode()
+            self.assertTrue(text.endswith("[Video Audio]: beep at step two\n"), text)
+            self.assertEqual(len(engine.videos), 1)
+            # Without --video-audio the soundtrack is never extracted.
+            engine = VideoPipe({"vision": "1", "video": "1"})
+            status, body = self.chat(engine, [part], audio_helper=helper, video_audio=False)
+            self.assertEqual(status, 200, body)
+            self.assertNotIn("[Video Audio]", self.text(engine))
+        self.assertEqual(soundtrack.call_count, 1)
+        self.assertEqual(transcribe.call_count, 1)
+
+    @unittest.skipUnless(has_ffmpeg(), "ffmpeg not installed")
+    def test_extract_video_audio_with_ffmpeg(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "beep.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=64x64:d=1:r=4",
+                            "-f", "lavfi", "-i", "sine=f=440:d=1", "-shortest", "-pix_fmt", "yuv420p", str(clip)],
+                           check=True, timeout=60)
+            wav = server._extract_video_audio(clip.read_bytes(), ".mp4")
+            self.assertTrue(server._is_wav_16k_mono_pcm16(wav))
+            silent = Path(tmp) / "silent.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=64x64:d=1:r=4",
+                            "-pix_fmt", "yuv420p", str(silent)], check=True, timeout=60)
+            self.assertIsNone(server._extract_video_audio(silent.read_bytes(), ".mp4"))
+
+    # -- audio_url + normalization + cache ----------------------------------------------------------------
+    def test_audio_url_data_routes_and_private_http_is_rejected(self):
+        helper = server.AudioHelper("http", "http://127.0.0.1:9")
+        data_url = "data:audio/wav;base64," + base64.b64encode(wav_bytes()).decode()
+        with patch.object(server, "_audio_helper_transcribe", return_value="voice note") as transcribe:
+            engine = VideoPipe({"vision": "0"})
+            status, body = self.chat(engine, [{"type": "audio_url", "audio_url": {"url": data_url}}],
+                                     audio_helper=helper)
+            self.assertEqual(status, 200, body)
+            self.assertIn("[Audio Transcript]: voice note", self.text(engine))
+            self.assertEqual(transcribe.call_args.args[2], "wav")
+            for url in ("http://127.0.0.1/a.wav", "file:///etc/passwd", "data:text/plain;base64,AAAA"):
+                with self.subTest(url=url):
+                    status, body = self.chat(VideoPipe({"vision": "0"}),
+                                             [{"type": "audio_url", "audio_url": {"url": url}}], audio_helper=helper)
+                    self.assertEqual(status, 400, body)
+        self.assertEqual(transcribe.call_count, 1)
+
+    def test_audio_url_sniffs_format_and_accepts_new_input_audio_formats(self):
+        m4a = b"\0\0\0\x18ftypM4A " + b"\0" * 32
+        self.assertEqual(server._read_audio_part({"type": "audio_url", "audio_url": {
+            "url": "data:audio/mp4;base64," + base64.b64encode(m4a).decode()}}), (m4a, "m4a"))
+        self.assertEqual(server._sniff_audio_format(b"\x1aE\xdf\xa3rest"), "webm")
+        self.assertEqual(server._sniff_audio_format(b"\xff\xf1\x50\x80"), "aac")
+        part = {"type": "input_audio", "input_audio": {"data": base64.b64encode(m4a).decode(), "format": "m4a"}}
+        self.assertEqual(server._read_audio_part(part)[1], "m4a")
+
+    def test_wav_normalization_passthrough_and_ffmpeg(self):
+        ready = wav_bytes()
+        self.assertIs(server._normalize_audio_wav(ready, "wav")[0], ready)
+        stereo_8k = wav_bytes(rate=8000, channels=2)
+        with patch("shutil.which", return_value=None):
+            self.assertEqual(server._normalize_audio_wav(stereo_8k, "wav"), (stereo_8k, "wav"))
+        if has_ffmpeg():
+            wav, fmt = server._normalize_audio_wav(stereo_8k, "wav")
+            self.assertEqual(fmt, "wav")
+            self.assertTrue(server._is_wav_16k_mono_pcm16(wav))
+            self.assertEqual(int.from_bytes(wav[4:8], "little"), len(wav) - 8, "RIFF size is rewritten")
+            garbage = b"RIFF\0\0\0\0WAVEfmt "
+            self.assertEqual(server._normalize_audio_wav(garbage, "wav"), (garbage, "wav"))
+
+    def test_audio_helper_sha256_lru_cache(self):
+        helper = server.AudioHelper("http", "http://127.0.0.1:9", cache_size=2)
+        a, b, c = wav_bytes(frames=160), wav_bytes(frames=320), wav_bytes(frames=480)
+        with patch.object(server, "_audio_helper_transcribe", side_effect=lambda h, d, f: f"{len(d)}") as run:
+            first = helper.transcribe(a, "wav")
+            self.assertEqual(helper.transcribe(a, "wav"), first)
+            self.assertEqual((run.call_count, helper.hits, helper.misses), (1, 1, 1))
+            helper.transcribe(b, "wav")
+            helper.transcribe(c, "wav")  # evicts a (capacity 2)
+            helper.transcribe(a, "wav")
+            self.assertEqual(run.call_count, 4)
+        self.assertEqual(server.AudioHelper("http", "http://x").cache_size, 128)
+
+    def test_follow_up_turn_on_same_voice_message_is_not_retranscribed(self):
+        helper = server.AudioHelper("http", "http://127.0.0.1:9")
+        part = {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav_bytes()).decode(),
+                                                       "format": "wav"}}
+        with patch.object(server, "_audio_helper_transcribe", return_value="call me at five") as run:
+            for _ in range(3):
+                status, body = self.chat(VideoPipe({"vision": "0"}), [part], audio_helper=helper)
+                self.assertEqual(status, 200, body)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(helper.hits, 2)
+
+    def test_whisper_server_inference_fallback(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen = []
+
+        class Whisper(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, body))
+                if self.path != "/inference":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                reply = json.dumps({"text": " hello from whisper.cpp\n"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Whisper)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            self.assertEqual(server._audio_helper_transcribe(url, wav_bytes(), "wav"), "hello from whisper.cpp")
+            self.assertEqual([path for path, _ in seen], ["/v1/audio/transcriptions", "/inference"])
+            self.assertIn(b'name="file"; filename="audio.wav"', seen[1][1])
+            self.assertEqual(server._whisper_inference(url + "/v1", wav_bytes(), "wav"), "hello from whisper.cpp")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_audio_helper_spec_parsing(self):
+        self.assertEqual(server.parse_audio_helper_spec("http://127.0.0.1:8080"), ("http", "http://127.0.0.1:8080"))
+        self.assertEqual(server.parse_audio_helper_spec("cmd:whisper-cli -nt -f {wav}"),
+                         ("cmd", ["whisper-cli", "-nt", "-f", "{wav}"]))
+        self.assertEqual(server.parse_audio_helper_spec("cmd:transcribe")[1], ["transcribe", "{wav}"])
+        for bad in ("ftp://host/x", "", "whisper:/nonexistent/model.bin", "/nonexistent/helper"):
+            with self.subTest(spec=bad), self.assertRaises(ValueError):
+                server.parse_audio_helper_spec(bad)
+        ap = server.build_arg_parser()
+        args = ap.parse_args(["--engine-bin", "e", "--model", "m", "--audio-helper", "cmd:x {wav}", "--video-audio"])
+        self.assertTrue(args.video_audio)
+        self.assertEqual(args.audio_helper, "cmd:x {wav}")
+
+    def test_cmd_audio_helper_runs_template_and_reaps_on_timeout(self):
+        import time
+
+        started = time.time() - 1
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "transcribe.sh"
+            script.write_text('#!/bin/sh\nprintf "heard %s bytes from %s" "$(wc -c < "$2")" "$1"\n')
+            script.chmod(0o755)
+            helper = server.AudioHelper.from_spec(f"cmd:{script} tag {{wav}}")
+            clip = wav_bytes()
+            self.assertEqual(helper.transcribe(clip, "wav"), f"heard {len(clip)} bytes from tag")
+            failing = Path(tmp) / "fail.sh"
+            failing.write_text("#!/bin/sh\necho broken >&2\nexit 3\n")
+            failing.chmod(0o755)
+            with self.assertRaises(server.ChatRequestError) as ctx:
+                server.AudioHelper.from_spec(str(failing)).transcribe(clip, "wav")
+            self.assertIn("exited 3", str(ctx.exception))
+            slow = Path(tmp) / "slow.sh"
+            slow.write_text("#!/bin/sh\nexec sleep 30\n")
+            slow.chmod(0o755)
+            launched = []
+
+            def popen(*args, **kwargs):
+                launched.append(server.subprocess.Popen(*args, **kwargs))
+                return launched[-1]
+
+            helper = server.AudioHelper("cmd", [str(slow), "{wav}"], timeout=0.3, popen=popen)
+            with self.assertRaises(server.ChatRequestError) as ctx:
+                helper.transcribe(clip, "wav")
+            self.assertIn("timed out", str(ctx.exception))
+            self.assertIsNotNone(launched[0].poll(), "the timed-out child is reaped")
+            stage = server._rgb_staging_dir()
+            self.assertFalse(any(p.endswith(".wav") and p.startswith("arcane-audio-") and
+                                 Path(stage, p).stat().st_mtime >= started for p in os.listdir(stage)),
+                             "the private WAV is unlinked even after a timeout")
+
+    def test_managed_whisper_server_is_spawned_and_reaped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, model = Path(tmp) / "whisper-server", Path(tmp) / "ggml-base.en.bin"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+            model.write_bytes(b"ggml")
+            listeners, calls = [], []
+
+            def popen(argv, **kwargs):
+                calls.append(argv)
+                sock = socket.socket()
+                sock.bind(("127.0.0.1", int(argv[argv.index("--port") + 1])))
+                sock.listen(1)
+                listeners.append(sock)
+                return Mock(poll=Mock(return_value=None), returncode=None)
+
+            try:
+                helper = server.AudioHelper.from_spec(f"whisper:{binary}::{model}", popen=popen, start_timeout=5)
+                self.assertEqual(calls[0][:3], [str(binary), "-m", str(model.resolve())])
+                process = helper.process
+                with patch.object(server, "_whisper_inference", return_value="managed") as run:
+                    self.assertEqual(helper.transcribe(wav_bytes(), "wav"), "managed")
+                self.assertTrue(run.call_args.args[0].startswith("http://127.0.0.1:"))
+                helper.close()
+                process.terminate.assert_called_once()
+                self.assertIsNone(helper.process)
+            finally:
+                for sock in listeners:
+                    sock.close()
+
+    def test_video_rejects_m3u8_and_playlist_demuxer_smuggling(self):
+        import shutil
+
+        playlist = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1.0,\n/etc/passwd\n#EXT-X-ENDLIST\n"
+        b64 = base64.b64encode(playlist).decode()
+        with self.assertRaisesRegex(server.ChatRequestError, "Unsupported video format"):
+            server._read_video_bytes("data:video/m3u8;base64," + b64)
+        with self.assertRaisesRegex(server.ChatRequestError, "Unsupported video format"):
+            server._read_video_bytes("data:video/x-mpegurl;base64," + b64)
+        # Even if disguised as data:video/mp4, ffmpeg -format_whitelist rejects non-container playlists.
+        if shutil.which("ffprobe") and shutil.which("ffmpeg"):
+            with self.assertRaisesRegex(server.ChatRequestError, "Unsupported or unreadable video format"):
+                server._extract_video_frames("data:video/mp4;base64," + b64, 2)
+

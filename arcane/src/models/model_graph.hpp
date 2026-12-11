@@ -35,10 +35,15 @@ public:
     // A graph returns true only once its logits paths honour sampling_active(); others refuse non-greedy S.
     virtual bool supports_sampling() const { return false; }
     virtual bool supports_vision() const { return false; }
+    virtual bool supports_video() const { return false; }
     // Wave-10C model-agnostic pictures (serve `I <key> <w> <h> <rgb file>`): encode an 8-bit RGB file (w x h, rows
     // top first) with the graph's image encoder and register its rows; `reply` gets the "@@IMG ..." line. A graph
     // with an encoder overrides both; prompt ids >= vocab are accepted only where is_picture() says so.
     virtual void add_picture(int /*key*/, int /*w*/, int /*h*/, const std::string& /*rgb_path*/, std::string& /*reply*/) {
+        throw NoVisionError();
+    }
+    virtual void add_video(int /*key*/, int /*n_frames*/, int /*w*/, int /*h*/,
+                           const std::string& /*rgb_path*/, std::string& /*reply*/) {
         throw NoVisionError();
     }
     virtual bool is_picture(int32_t /*tok*/) const noexcept { return false; }

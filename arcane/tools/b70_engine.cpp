@@ -66,7 +66,7 @@ using b70::tokenizer_pipe::one_line;
 // "@@ERR bad_request <reason>" (W: "@@ERR bad_wide_args <reason>") and changes nothing. A failure inside the engine
 // (an exception from a forward, prefill or reset) is answered "@@ERR failed <command>: <message>" (G after its @@TOK
 // lines, instead of @@DONE) and leaves the sequence state unknown, so F, W, WM and G answer "@@ERR needs_reset" until an R
-// succeeds. Tokenizer commands (V, E, D) never touch the engine.
+// succeeds. Tokenizer commands (bare V, E, D) never touch the engine.
 // Wave-10B sampling: strict full-string number parsing for the S command and the CLI flags.
 static bool parse_sampling_float(std::string_view s, float& out) {
     if (s.empty() || s.find('\0') != s.npos) return false;
@@ -135,11 +135,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
     // Wave-14A (#128): wide_mask=1 -> WN accepted (any wide graph; the default ignores the mask), slot_chunk=1 ->
     // WC accepted. Older parsers ignore unknown k=v tokens.
     const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
-    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d\n",
+    const bool video_ok = eng.graph->supports_video();
+    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d video=%d\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0,
-                (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0);
+                (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0);
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -176,6 +177,36 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             try { eng.reset(); } catch (...) {}
             reply("@@BYE");
             break;
+        } else if (cmd == "V" && fields.size() > 1) {
+            // Bare V is the existing tokenizer vocabulary request.
+            if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
+                if (!video_ok) {
+                    reply("@@ERR no_vision");
+                    continue;
+                }
+            }
+            int key = 0, n_frames = 0, w = 0, h = 0;
+            if (fields.size() != 6 || !b70::cli::parse_int(fields[1], key) || key < 0 || key > (1 << 30) - 2 ||
+                !b70::cli::parse_int(fields[2], n_frames) || n_frames < 1 || n_frames > 128 ||
+                !b70::cli::parse_int(fields[3], w) || w < 1 || !b70::cli::parse_int(fields[4], h) || h < 1) {
+                reply("@@ERR bad_request V: V <key> <n_frames> <width> <height> <concat_rgb_file>");
+                continue;
+            }
+            try {
+                std::string out;
+                if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
+                    eng.add_video(key, n_frames, w, h, std::string(fields[5]), out);
+                } else {
+                    eng.graph->add_video(key, n_frames, w, h, std::string(fields[5]), out);
+                }
+                reply(out);
+            } catch (const b70::NoVisionError&) {
+                reply("@@ERR no_vision");
+            } catch (const std::invalid_argument& e) {
+                reply("@@ERR bad_request V: " + one_line(e.what()));
+            } catch (const std::exception& e) {
+                reply("@@ERR failed V: " + one_line(e.what()));
+            }
         } else if (b70::tokenizer_pipe::handle(fields, tok, reply)) {
             // V/E/E0/TC/D only touch the tokenizer, never the decode graph (shared with arcane_tokenizer).
         } else if (cmd == "O") {

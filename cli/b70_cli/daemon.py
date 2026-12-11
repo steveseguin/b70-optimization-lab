@@ -39,6 +39,15 @@ from .planner import (
 )
 
 
+def _payload_bool(value: Any, field: str) -> bool:
+    """A JSON boolean (or absent/null) admin-load field; strings such as "false" are rejected, not coerced."""
+    if value is None:
+        return False
+    if type(value) is not bool:
+        raise ValueError(f"{field} must be a boolean")
+    return value
+
+
 def daemon_state_path() -> Path:
     d = get_b70_home() / "run"
     d.mkdir(parents=True, exist_ok=True)
@@ -465,7 +474,10 @@ class DaemonController:
             vision_helper_card=payload.get("vision_helper_card"),
             vision_helper_mode=str(payload.get("vision_helper_mode") or "auto"),
             audio_helper=payload.get("audio_helper"),
+            video_audio=_payload_bool(payload.get("video_audio", False), "video_audio"),
         )
+        if opts.audio_helper is not None and not isinstance(opts.audio_helper, str):
+            raise ValueError("audio_helper must be a string")
         if opts.ctxkeeper and (opts.ctxkeeper_budget < 1 or opts.ctxkeeper_recipe not in ("agent", "qwen")):
             raise ValueError("ctxkeeper requires a positive budget and an agent or qwen recipe")
         # With an explicit --draft, --mtp is the external MTP drafter's depth (Gemma-4 / Qwen3.5-3.8).

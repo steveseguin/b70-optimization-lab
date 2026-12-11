@@ -747,6 +747,88 @@ def generate_test_suite(workdir: Path | None = None, cases: tuple[str, ...] = ("
 
 # --------------------------------------------------------------------------- quality scoring
 
+VIDEO_STEP_LABELS = ("STEP-1: INIT", "STEP-2: LOAD", "STEP-3: DPAS", "STEP-4: DONE")
+VIDEO_PROMPT = ("These are consecutive frames of one video. List the step label shown in each frame, in order, "
+                "and say which way the ball moves.")
+
+
+@dataclass
+class TestVideo:
+    """Deterministic synthetic clip: per-frame step label + counter + a ball moving left to right."""
+
+    n_frames: int
+    width: int
+    height: int
+    labels: tuple[str, ...]
+    frame_rgb_paths: list[Path]
+    concat_rgb_path: Path
+    prompt: str = VIDEO_PROMPT
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {
+            "n_frames": self.n_frames,
+            "width": self.width,
+            "height": self.height,
+            "labels": list(self.labels),
+            "concat_rgb_path": str(self.concat_rgb_path),
+            "concat_rgb_bytes": self.n_frames * self.width * self.height * 3,
+        }
+
+
+def video_step_label(index: int) -> str:
+    return VIDEO_STEP_LABELS[index] if index < len(VIDEO_STEP_LABELS) else f"STEP-{index + 1}: RUN"
+
+
+def render_video_frame(index: int, n_frames: int, width: int = 512, height: int = 512) -> bytes:
+    """One RGB8 frame: label text, big step counter, progress bar and a moving ball (pure Python, deterministic)."""
+    canvas = _PureRgbCanvas(width, height, bg=(248, 248, 244))
+    scale = max(2, min(5, (width - 48) // (6 * 13)))
+    # Stagger per-frame label rows by >= 2 patches (32+ px) so kT=2 temporal pairs don't superimpose text at (24, 24).
+    label_y = 24 + (index % 4) * max(36, scale * 9 + 16)
+    canvas.draw_text(24, label_y, video_step_label(index), (12, 12, 16), scale=scale)
+    canvas.draw_text(width - 24 - 6 * 8, label_y, str(index + 1), (200, 30, 30), scale=min(8, scale + 2))
+    bar_y = height - 48
+    canvas.stroke_rect(24, bar_y, width - 24, bar_y + 20, (40, 40, 40), width=2)
+    canvas.fill_rect(26, bar_y + 2, 26 + (width - 52) * (index + 1) // max(1, n_frames), bar_y + 18, (30, 140, 60))
+    radius = max(6, min(width, height) // 16)
+    travel = width - 2 * radius - 96
+    cx = radius + 24 + (travel * index // max(1, n_frames - 1) if n_frames > 1 else 0)
+    cy = max(label_y + 48, height - 112)
+    for dy in range(-radius, radius + 1):
+        half = int((radius * radius - dy * dy) ** 0.5)
+        canvas.fill_rect(cx - half, cy + dy, cx + half + 1, cy + dy + 1, (20, 70, 200))
+    return canvas.to_rgb_bytes()
+
+
+def generate_test_video(n_frames: int = 4, width: int = 512, height: int = 512,
+                        workdir: Path | None = None, tag: str = "video") -> TestVideo:
+    if n_frames < 1 or width < 64 or height < 64:
+        raise ValueError("--video-frames needs >= 1 frame of at least 64x64")
+    root = resolve_image_workdir(workdir)
+    frames = [render_video_frame(i, n_frames, width, height) for i in range(n_frames)]
+    paths = []
+    for i, rgb in enumerate(frames):
+        path = root / f"{tag}_{n_frames}f_{width}x{height}_frame{i + 1}.rgb"
+        path.write_bytes(rgb)
+        paths.append(path)
+    concat = root / f"{tag}_{n_frames}f_{width}x{height}.rgb"
+    concat.write_bytes(b"".join(frames))
+    return TestVideo(n_frames, width, height, tuple(video_step_label(i) for i in range(n_frames)), paths, concat)
+
+
+def score_video_temporal(text: str, labels: tuple[str, ...] | list[str]) -> dict[str, Any]:
+    """Recall of the per-frame step labels and whether they appear in temporal order."""
+    norm = _norm_ws(text).upper()
+    positions = [norm.find(_norm_ws(label).upper()) for label in labels]
+    found = [pos for pos in positions if pos >= 0]
+    recall = len(found) / len(labels) if labels else 0.0
+    return {
+        "temporal_recall": round(recall, 4),
+        "temporal_order_ok": len(found) == len(labels) and found == sorted(found),
+        "temporal_hits": sum(1 for pos in positions if pos >= 0),
+    }
+
+
 def levenshtein_distance(a: str, b: str) -> int:
     """Compute exact Levenshtein edit distance in O(min(len(a), len(b))) space."""
     if a == b:
@@ -1193,6 +1275,31 @@ class EnginePipeClient:
             "cached": cached,
         }
 
+    def register_video(self, key: int, n_frames: int, width: int, height: int,
+                       concat_rgb_path: Path) -> dict[str, Any]:
+        """Native temporal video: ``V <key> <n_frames> <w> <h> <concat_rgb_path>`` -> ``@@IMG`` (one block)."""
+        t0 = time.perf_counter()
+        self._write_all(f"V {key} {n_frames} {width} {height} {concat_rgb_path}\n".encode("utf-8"))
+        line = self._readline_str()
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        parts = line.split()
+        if parts[:1] == ["@@ERR"]:
+            raise RuntimeError(f"V rejected: {line!r}")
+        if len(parts) < 5 or parts[0] != "@@IMG":
+            raise RuntimeError(f"Unexpected V reply: {line!r}")
+        rkey, rows, first_id = int(parts[1]), int(parts[2]), int(parts[3])
+        if rkey != key:
+            raise RuntimeError(f"Mismatched @@IMG key {rkey} != {key}")
+        return {
+            "key": rkey,
+            "rows": rows,
+            "first_id": first_id,
+            "ids": list(range(first_id, first_id + rows)),
+            "engine_encode_ms": round(float(parts[4]) * 1000.0, 3),
+            "wall_encode_ms": round(wall_ms, 3),
+            "cached": "cached" in parts[5:],
+        }
+
     def encode_text(self, text: str, parse_special: bool = True) -> list[int]:
         if not self.has_tok:
             if self._hf_tok is not None:
@@ -1401,6 +1508,62 @@ def _eval_case_quality(case: TestCaseImage, text: str) -> dict[str, Any]:
     return {}
 
 
+def run_video_case(client: "EnginePipeClient", model_label: str, video: TestVideo,
+                   max_tokens: int = 128, variant: str = "xmx") -> dict[str, Any]:
+    """Frame-by-frame I burst vs one native V block: encode ms, frames/s, vision KV tokens, TTFT, decode, recall."""
+    burst_rows = burst_tokens = 0
+    burst_ms = 0.0
+    for i, path in enumerate(video.frame_rgb_paths):
+        reg = client.register_image(_make_key(f"video-frame-{video.width}x{video.height}", 5000 + i),
+                                    video.width, video.height, path)
+        burst_rows += reg["rows"]
+        burst_tokens += len(client.wrap_vision_ids(reg["ids"]))
+        burst_ms += reg["engine_encode_ms"]
+    record: dict[str, Any] = {
+        "model_label": model_label,
+        "arch": client.arch,
+        "variant": variant,
+        "case": f"video_{video.n_frames}f_{video.width}x{video.height}",
+        "n_frames": video.n_frames,
+        "width": video.width,
+        "height": video.height,
+        "burst_vision_rows": burst_rows,
+        "burst_vision_kv_tokens": burst_tokens,
+        "burst_encode_ms": round(burst_ms, 3),
+        "native_video": client.capabilities.get("video") == "1",
+    }
+    if not record["native_video"]:
+        print(f"SKIPPED native V video for {model_label}: worker lacks @@CAP video=1 (I-burst numbers only)",
+              file=sys.stderr, flush=True)
+        record["skipped"] = "worker lacks @@CAP video=1"
+        return record
+    key = _make_key(f"video-{video.n_frames}x{video.width}x{video.height}", 7000)
+    cold = client.register_video(key, video.n_frames, video.width, video.height, video.concat_rgb_path)
+    warm = client.register_video(key, video.n_frames, video.width, video.height, video.concat_rgb_path)
+    video_ids = client.wrap_vision_ids(cold["ids"])
+    turn = client.prefill_and_generate(client.build_chat_prompt_ids(cold["ids"], video.prompt), max_tokens=max_tokens)
+    text = client.decode_tokens(turn["generated_ids"])
+    encode_ms = cold["engine_encode_ms"]
+    record.update({
+        "video_rows": cold["rows"],
+        "video_vision_kv_tokens": len(video_ids),
+        # Rows: encoder output only; KV tokens include each block's vision delimiters.
+        "vision_row_reduction": round(burst_rows / cold["rows"], 3) if cold["rows"] else None,
+        "kv_token_reduction": round(burst_tokens / len(video_ids), 3) if video_ids else None,
+        "encode_cold_ms": encode_ms,
+        "encode_warm_ms": warm["engine_encode_ms"],
+        "encode_warm_cached": warm["cached"],
+        "frames_per_s": round(video.n_frames * 1000.0 / encode_ms, 2) if encode_ms > 0 else 0.0,
+        "prefill_ttft_ms": turn["prefill_ttft_ms"],
+        "decode_ms": turn["decode_ms"],
+        "decode_tok_s": turn["decode_tok_s"],
+        "generated_ids": turn["generated_ids"],
+        "generated_text": text,
+        **score_video_temporal(text, video.labels),
+    })
+    return record
+
+
 def run_pipe_suite(
     cmd: list[str],
     model_label: str,
@@ -1411,9 +1574,12 @@ def run_pipe_suite(
     seq_burst: int = 4,
     timeout_s: float = 180.0,
     workdir: Path | None = None,
+    video_frames: int = 0,
+    video_size: int = 512,
 ) -> dict[str, Any]:
-    """Run cold/warm encode, prefill/decode, and seq4 burst via `b70_engine --serve`."""
+    """Run cold/warm encode, prefill/decode, and seq4 burst via `b70_engine --serve` (+ opt-in native V video)."""
     results: list[dict[str, Any]] = []
+    video_runs: list[dict[str, Any]] = []
     client = EnginePipeClient(cmd, env=env, timeout_s=timeout_s)
     try:
         for idx, case in enumerate(cases):
@@ -1483,11 +1649,21 @@ def run_pipe_suite(
                 "generated_text": text,
                 **qual,
             })
+        if video_frames > 0:
+            video = generate_test_video(video_frames, video_size, video_size, workdir=workdir)
+            try:
+                video_runs.append(run_video_case(client, model_label, video, max_tokens=max_tokens, variant=variant))
+            finally:
+                for path in (*video.frame_rgb_paths, video.concat_rgb_path):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
     finally:
         client.close()
     prof = parse_b70_prof(client.stderr_text())
 
-    return {
+    out = {
         "model_label": model_label,
         "arch": client.arch,
         "variant": variant,
@@ -1496,6 +1672,9 @@ def run_pipe_suite(
         "prof_stages": prof,
         "runs": results,
     }
+    if video_frames > 0:
+        out["video_runs"] = video_runs
+    return out
 
 
 def compare_xmx_vs_simt(simt_res: dict[str, Any], xmx_res: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1716,6 +1895,24 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
                 f"{_fmt(c['simt_encode_cold_ms'])} | {_fmt(c['xmx_encode_cold_ms'])} | "
                 f"{_fmt(c['vit_speedup'], 'x')} | {_fmt(c['ttft_speedup'], 'x')} |"
             )
+    videos = report.get("video_runs") or []
+    if videos:
+        lines.extend(["", "### Native V Video vs Frame-by-Frame I Burst", "",
+                      "| Model | Clip | V encode (ms) | frames/s | KV tokens V / I-burst | Reduction | TTFT (ms) | "
+                      "Decode tok/s | Temporal recall |",
+                      "|---|---|---:|---:|---:|---:|---:|---:|---:|"])
+        for v in videos:
+            if v.get("skipped"):
+                lines.append(f"| {v['model_label']} | {v['case']} | SKIPPED: {v['skipped']} | - | "
+                             f"- / {v['burst_vision_kv_tokens']} | - | - | - | - |")
+                continue
+            recall = v.get("temporal_recall")
+            lines.append(
+                f"| {v['model_label']} | {v['case']} | {_fmt(v.get('encode_cold_ms'))} | {_fmt(v.get('frames_per_s'))} | "
+                f"{v.get('video_vision_kv_tokens')} / {v.get('burst_vision_kv_tokens')} | "
+                f"{_fmt(v.get('kv_token_reduction'), 'x')} | {_fmt(v.get('prefill_ttft_ms'))} | "
+                f"{_fmt(v.get('decode_tok_s'))} | {f'{recall * 100:.0f}%' if isinstance(recall, (int, float)) else '-'} |"
+            )
     return "\n".join(lines)
 
 
@@ -1723,10 +1920,11 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
 
 _MOCK_ENGINE_CODE = r"""
 import sys, time
-print("@@CAP g2=1 sampling=1 host_cache=0 vision=1 wide_mask=0 slot_chunk=0 lookup=0", flush=True)
+print("@@CAP g2=1 sampling=1 host_cache=0 vision=1 video=1 wide_mask=0 slot_chunk=0 lookup=0", flush=True)
 print("@@READY arch=qwen35 ctx=8192 kv=f16 vocab=151936 eos=151645 tp=1 slots=1 mtp=0 tok=1", flush=True)
 seen = set()
 last_ids = []
+last_visual = "I"
 for raw in sys.stdin:
     line = raw.strip()
     if not line:
@@ -1745,7 +1943,20 @@ for raw in sys.stdin:
         seen.add(key)
         rows = max(4, (w * h) // (32 * 32))
         sec = 0.002 if cached else (0.015 if w <= 512 else (0.032 if w <= 1024 else 0.055))
+        last_visual = "I"
         print(f"@@IMG {key} {rows} 160000 {sec:.4f}{' cached' if cached else ''}", flush=True)
+    elif cmd == "V":
+        key, n, w, h, path = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]), parts[5]
+        with open(path, "rb") as f:
+            data = f.read()
+        assert len(data) == n * w * h * 3, f"bad video rgb size {len(data)}"
+        cached = key in seen
+        seen.add(key)
+        # Temporal patch 2: two frames share one set of merged rows.
+        rows = max(4, (w * h) // (32 * 32)) * ((n + 1) // 2)
+        sec = 0.002 if cached else 0.012 * n
+        last_visual = "V"
+        print(f"@@IMG {key} {rows} 170000 {sec:.4f}{' cached' if cached else ''}", flush=True)
     elif cmd == "E" or cmd == "E0":
         hx = parts[1] if len(parts) > 1 else ""
         txt = bytes.fromhex(hx).decode("utf-8", errors="replace")
@@ -1753,6 +1964,9 @@ for raw in sys.stdin:
             print("@@IDS 151652", flush=True)
         else:
             print("@@IDS 10 11 12", flush=True)
+    elif cmd == "D" and last_visual == "V":
+        out = "Frame 1 STEP-1: INIT, frame 2 STEP-2: LOAD, frame 3 STEP-3: DPAS, frame 4 STEP-4: DONE; the ball moves right."
+        print("@@TEXT " + out.encode("utf-8").hex(), flush=True)
     elif cmd == "D":
         out = 'INV-2026-8472 $1,391.50 compute_dpas_tile(M=64, K=4304) 473.4 592.3 4833.0 107.4 {"url":"https://neural.download/arcane","x":1340,"y":740} Deploy Model'
         print("@@TEXT " + out.encode("utf-8").hex(), flush=True)
@@ -1800,8 +2014,13 @@ def run_self_test(workdir: Path | None = None) -> int:
         # Mock --serve pipe run (tests I cold/warm, F/G, seq4 burst, B70_PROF parsing, and clean Q -> @@BYE exit)
         mock_py = tmp_dir / "mock_engine.py"
         mock_py.write_text(_MOCK_ENGINE_CODE, encoding="utf-8")
-        pipe_res = run_pipe_suite([sys.executable, str(mock_py)], "Mock-Vision-Engine", cases, workdir=tmp_dir)
+        pipe_res = run_pipe_suite([sys.executable, str(mock_py)], "Mock-Vision-Engine", cases, workdir=tmp_dir,
+                                  video_frames=4)
         assert len(pipe_res["runs"]) == 3
+        video_run = pipe_res["video_runs"][0]
+        assert video_run["n_frames"] == 4 and video_run["vision_row_reduction"] == 2.0, video_run
+        assert video_run["kv_token_reduction"] >= 1.99, video_run
+        assert video_run["temporal_recall"] == 1.0 and video_run["temporal_order_ok"], video_run
         assert all(r["encode_warm_cached"] for r in pipe_res["runs"])
         assert pipe_res["prof_stages"]["image_d2h_ms"] == 1.25
 
@@ -1854,9 +2073,10 @@ def run_self_test(workdir: Path | None = None) -> int:
             "cases": [c.to_metadata() for c in cases],
             "runs": pipe_res["runs"] + http_res["runs"],
             "comparisons": [],
+            "video_runs": pipe_res["video_runs"],
         }
         md = format_markdown_summary(report)
-        assert "Mock-Vision-Engine" in md and "Mock-HTTP-Helper" in md
+        assert "Mock-Vision-Engine" in md and "Mock-HTTP-Helper" in md and "Native V Video" in md
         print(md)
         print("\nself-test PASS")
         return 0
@@ -1921,6 +2141,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cases", default="ocr_512,table_1024,browser_1080p", help="comma-separated resolution cases")
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--seq-burst", type=int, default=4, help="sequential distinct frames for burst test")
+    ap.add_argument("--video-frames", type=int, default=0,
+                    help="opt-in native V video case: N synthetic STEP-n frames vs an N-frame I burst (0 = off)")
+    ap.add_argument("--video-size", type=int, default=512, help="square side of the synthetic video frames")
     ap.add_argument("--compare-xmx", action="store_true", help="compare B70_VIT_XMX=0 vs B70_VIT_XMX=1 parity & speedup")
     ap.add_argument("--prof", action="store_true", help="enable B70_PROF=1 stage breakdown")
     ap.add_argument("--server-url", default="http://127.0.0.1:8000", help="HTTP mode base URL")
@@ -1951,6 +2174,8 @@ def main(argv: list[str] | None = None) -> int:
     all_runs: list[dict[str, Any]] = []
     all_comps: list[dict[str, Any]] = []
     suites: list[dict[str, Any]] = []
+    if args.video_frames < 0:
+        raise SystemExit("--video-frames must be >= 0")
 
     if args.mode == "pipe":
         targets: list[dict[str, Any]] = []
@@ -1993,11 +2218,13 @@ def main(argv: list[str] | None = None) -> int:
                     cmd, cfg["label"], cases, env={**base_env, "B70_VIT_XMX": "0"},
                     variant="simt", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
                     timeout_s=args.timeout, workdir=args.workdir,
+                    video_frames=args.video_frames, video_size=args.video_size,
                 )
                 xmx_res = run_pipe_suite(
                     cmd, cfg["label"], cases, env={**base_env, "B70_VIT_XMX": "1"},
                     variant="xmx", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
                     timeout_s=args.timeout, workdir=args.workdir,
+                    video_frames=args.video_frames, video_size=args.video_size,
                 )
                 comps = compare_xmx_vs_simt(simt_res, xmx_res)
                 suites.extend([simt_res, xmx_res])
@@ -2008,6 +2235,7 @@ def main(argv: list[str] | None = None) -> int:
                     cmd, cfg["label"], cases, env=base_env,
                     variant="xmx", max_tokens=args.max_tokens, seq_burst=args.seq_burst,
                     timeout_s=args.timeout, workdir=args.workdir,
+                    video_frames=args.video_frames, video_size=args.video_size,
                 )
                 suites.append(res)
                 all_runs.extend(res["runs"])
@@ -2031,6 +2259,8 @@ def main(argv: list[str] | None = None) -> int:
         "runs": all_runs,
         "comparisons": all_comps,
     }
+    if args.video_frames > 0:
+        report["video_runs"] = [v for suite in suites for v in suite.get("video_runs", [])]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     md = format_markdown_summary(report)

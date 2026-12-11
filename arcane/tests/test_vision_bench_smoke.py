@@ -6,8 +6,10 @@ Run:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
+import io
 import importlib.util
 import json
 import os
@@ -339,6 +341,98 @@ class VisionBenchPipeAndHttpTests(unittest.TestCase):
             w2, h2 = chart.check_png(out_png, min_dpi=300)
             self.assertGreater(w2, 2000)
             self.assertGreater(h2, 1000)
+
+
+class VisionBenchVideoTests(unittest.TestCase):
+    """Wave-16Q Track B: --video-frames native V temporal block vs frame-by-frame I burst."""
+
+    def test_synthetic_video_is_deterministic_and_concatenated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = bench.generate_test_video(4, 512, 512, workdir=Path(tmp), tag="a")
+            b = bench.generate_test_video(4, 512, 512, workdir=Path(tmp), tag="b")
+            self.assertEqual(a.labels, ("STEP-1: INIT", "STEP-2: LOAD", "STEP-3: DPAS", "STEP-4: DONE"))
+            self.assertEqual(a.concat_rgb_path.stat().st_size, 4 * 512 * 512 * 3)
+            self.assertEqual(a.concat_rgb_path.read_bytes(), b.concat_rgb_path.read_bytes())
+            frames = [p.read_bytes() for p in a.frame_rgb_paths]
+            self.assertEqual(b"".join(frames), a.concat_rgb_path.read_bytes())
+            self.assertEqual(len(set(frames)), 4, "every frame differs (label, counter, moving ball)")
+            self.assertEqual(a.to_metadata()["concat_rgb_bytes"], 4 * 512 * 512 * 3)
+        self.assertEqual(bench.video_step_label(5), "STEP-6: RUN")
+        with self.assertRaises(ValueError):
+            bench.generate_test_video(0)
+
+    def test_temporal_scoring(self):
+        labels = bench.VIDEO_STEP_LABELS
+        good = bench.score_video_temporal("step-1: init then STEP-2:  LOAD, STEP-3: DPAS, STEP-4: DONE", labels)
+        self.assertEqual((good["temporal_recall"], good["temporal_order_ok"]), (1.0, True))
+        shuffled = bench.score_video_temporal("STEP-2: LOAD STEP-1: INIT STEP-3: DPAS", labels)
+        self.assertEqual((shuffled["temporal_recall"], shuffled["temporal_order_ok"]), (0.75, False))
+
+    def test_video_frames_4_mock_pipe_measures_V_against_I_burst(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            mock_py = tmp_dir / "mock_engine.py"
+            mock_py.write_text(bench._MOCK_ENGINE_CODE, encoding="utf-8")
+            cases = bench.generate_test_suite(workdir=tmp_dir, cases=("ocr_512",))
+            res = bench.run_pipe_suite([sys.executable, str(mock_py)], "Mock-Video", cases, workdir=tmp_dir,
+                                       video_frames=4)
+            self.assertEqual(len(res["runs"]), 1)
+            (video,) = res["video_runs"]
+            self.assertTrue(video["native_video"])
+            self.assertEqual(video["n_frames"], 4)
+            self.assertEqual(video["vision_row_reduction"], 2.0)
+            self.assertGreaterEqual(video["kv_token_reduction"], 1.99)
+            self.assertLess(video["video_vision_kv_tokens"], video["burst_vision_kv_tokens"])
+            self.assertTrue(video["encode_warm_cached"])
+            self.assertGreater(video["frames_per_s"], 0.0)
+            self.assertGreater(video["decode_tok_s"], 0.0)
+            self.assertGreater(video["prefill_ttft_ms"], 0.0)
+            self.assertEqual(video["temporal_recall"], 1.0)
+            self.assertTrue(video["temporal_order_ok"])
+            self.assertEqual([p for p in tmp_dir.iterdir() if p.name.startswith("video_")], [],
+                             "synthetic clip files are removed after the case")
+            md = bench.format_markdown_summary({"mode": "pipe", "runs": res["runs"], "video_runs": res["video_runs"]})
+            self.assertIn("Native V Video", md)
+            self.assertIn("2.0x", md)
+
+    def test_video_frames_default_off_and_video0_worker_is_an_explicit_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            mock_py = tmp_dir / "mock_serve.py"
+            mock_py.write_text(MOCK_SERVE_PY, encoding="utf-8")
+            cases = bench.generate_test_suite(workdir=tmp_dir, cases=("ocr_512",))
+            cmd = [sys.executable, str(mock_py)]
+            default = bench.run_pipe_suite(cmd, "NoVideo", cases, workdir=tmp_dir)
+            self.assertNotIn("video_runs", default, "default receipts keep their exact shape")
+            self.assertNotIn("Native V Video", bench.format_markdown_summary({"runs": default["runs"]}))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                res = bench.run_pipe_suite(cmd, "NoVideo", cases, workdir=tmp_dir, video_frames=4)
+            (video,) = res["video_runs"]
+            self.assertFalse(video["native_video"])
+            self.assertEqual(video["skipped"], "worker lacks @@CAP video=1")
+            self.assertGreater(video["burst_vision_kv_tokens"], 0)
+            self.assertIn("SKIPPED native V video", stderr.getvalue())
+            self.assertIn("SKIPPED", bench.format_markdown_summary({"runs": [], "video_runs": res["video_runs"]}))
+
+    def test_parse_args_video_flags(self):
+        self.assertEqual(bench.parse_args([]).video_frames, 0)
+        args = bench.parse_args(["--video-frames", "4", "--video-size", "256"])
+        self.assertEqual((args.video_frames, args.video_size), (4, 256))
+
+    def test_register_video_wire_and_errors(self):
+        client = bench.EnginePipeClient.__new__(bench.EnginePipeClient)
+        sent = []
+        replies = ["@@IMG 7 514 170000 0.0480", "@@IMG 9 1 0 0.001", "@@ERR video_not_supported"]
+        client._write_all = sent.append
+        client._readline_str = lambda timeout_s=None: replies.pop(0)
+        reg = client.register_video(7, 4, 512, 512, Path("/dev/shm/clip.rgb"))
+        self.assertEqual(sent[0], b"V 7 4 512 512 /dev/shm/clip.rgb\n")
+        self.assertEqual((reg["rows"], reg["first_id"], reg["engine_encode_ms"]), (514, 170000, 48.0))
+        with self.assertRaisesRegex(RuntimeError, "Mismatched"):
+            client.register_video(8, 4, 512, 512, Path("/dev/shm/clip.rgb"))
+        with self.assertRaisesRegex(RuntimeError, "V rejected"):
+            client.register_video(9, 4, 512, 512, Path("/dev/shm/clip.rgb"))
 
 
 if __name__ == "__main__":

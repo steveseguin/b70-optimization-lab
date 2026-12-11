@@ -4598,7 +4598,7 @@ public:
             const size_t original = d0.total_vram_bytes;
             // Charge other users' allocations and the reserve while the encoder allocates its tensors.
             encoder_dev.total_vram_bytes = d0.vram_limit() - available(d0);
-            vision_ = std::make_unique<q35_vision::Encoder>(mmproj, encoder_dev, cfg.n_embd);
+            vision_ = std::make_unique<q35_vision::Encoder>(mmproj, encoder_dev, cfg.n_embd, &d0);
             if (vision_device_) {
                 d0.allocs.insert(d0.allocs.end(), encoder_dev.allocs.begin(), encoder_dev.allocs.end());
                 encoder_dev.allocs.clear();
@@ -4645,25 +4645,32 @@ public:
     }
 
     bool supports_vision() const override { return bool(vision_); }
+    bool supports_video() const override { return static_cast<bool>(vision_); }
     bool is_picture(int32_t id) const noexcept override { return id >= picture_id0 && picture_rows.count(id) != 0; }
 
     void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
+        add_video(key, 1, w, h, path, reply);
+    }
+    void add_video(int key, int n_frames, int w, int h, const std::string& path, std::string& reply) override {
         if (!vision_) throw NoVisionError();
         if (key < 0 || uint64_t(key) >= picture_span)
             throw std::invalid_argument("picture key must be 0.." + std::to_string(picture_span - 1));
-        const auto geo = vision_->geometry(w, h);   // std::invalid_argument for a bad size
-        const auto rgb = q35_vision::read_rgb(path, geo.rgb_bytes);
-        uint64_t content = vision_->projector_identity() ^ (uint64_t(uint32_t(w)) << 32 | uint32_t(h));
-        {
-            size_t i = 0;
-            for (; i + 8 <= rgb.size(); i += 8) {
-                uint64_t v;
-                std::memcpy(&v, rgb.data() + i, 8);
-                content = (content ^ v) * 0x100000001b3ull;
-                content ^= content >> 29;
-            }
-            for (; i < rgb.size(); ++i) content = (content ^ rgb[i]) * 0x100000001b3ull;
-        }
+        if (n_frames < 1 || n_frames > 128)
+            throw std::invalid_argument("video frame count must be 1..128");
+        const auto geo = vision_->geometry(w, h);
+        Pic pic;
+        pic.grid_t = (n_frames + 1) / 2;
+        pic.count = pic.grid_t * geo.rows;
+        pic.grid_w = geo.gw / vision_->merge_size();
+        pic.grid_h = geo.gh / vision_->merge_size();
+        if (pic.count != pic.grid_t * pic.grid_h * pic.grid_w)
+            throw std::logic_error("Qwen4Graph: picture rows do not match its merged grid");
+        const size_t elements = size_t(pic.count) * cfg.n_embd;
+        const size_t bytes = elements * sizeof(float);
+        if (bytes > picture_host_cap_)
+            throw std::invalid_argument("picture rows exceed B70_QWEN4_VISION_HOST_MB");
+        const auto rgb = q35_vision::read_rgb(path, size_t(n_frames) * geo.rgb_bytes,
+                                              vision_->projector_identity(), n_frames, w, h, pic.content);
         const uint32_t ukey = uint32_t(key);
         auto format_reply = [&](const Pic& pic, bool cached) {
             char b[160];
@@ -4672,33 +4679,24 @@ public:
             return std::string(b);
         };
         if (const auto it = pics_.find(ukey); it != pics_.end()) {
-            if (it->second.content != content || it->second.w != w || it->second.h != h)
+            if (it->second.content != pic.content)
                 throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
             reply = format_reply(it->second, true);
             it->second.used = ++picture_clock_;
             return;
         }
-        Pic pic;
-        pic.count = geo.rows;
-        pic.grid_w = geo.gw / vision_->merge_size();
-        pic.grid_h = geo.gh / vision_->merge_size();
-        if (pic.count != pic.grid_w * pic.grid_h)
-            throw std::logic_error("Qwen4Graph: picture rows do not match its merged grid");
-        const size_t elements = size_t(pic.count) * cfg.n_embd;
-        const size_t bytes = elements * sizeof(float);
-        if (bytes > picture_host_cap_)
-            throw std::invalid_argument("picture rows exceed B70_QWEN4_VISION_HOST_MB");
         if (int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max()))
             throw std::runtime_error("Qwen4Graph: picture ID space exhausted");
         std::vector<Pic*> victims;
         pic.d_rows = plan_picture_rows(elements, victims);
-        float* encoded = victims.empty() ? pic.d_rows : vision_->device_output_scratch();
-        if (vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows, encoded) != pic.count)
+        float* encoded = pic.d_rows;
+        // Stage occupied slab replacements before demoting their owners. A long clip may exceed
+        // the encoder's single-plane device scratch, in which case encode_video stages in pic.rows.
+        if (!victims.empty())
+            encoded = pic.count <= vision_->max_picture_rows() ? vision_->device_output_scratch() : nullptr;
+        if (vision_->encode_video(rgb.data(), rgb.size(), n_frames, w, h, pic.rows, encoded) != pic.count)
             throw std::logic_error("Qwen4Graph: encoder row count changed");
         pic.first_id = next_picture_id_;
-        pic.w = w;
-        pic.h = h;
-        pic.content = content;
         auto result = format_reply(pic, false);
         for (auto& dv : devs) dv.q.wait_and_throw();
 
@@ -4706,13 +4704,13 @@ public:
         const auto entry = pics_.emplace(ukey, std::move(pic)).first;
         auto& held = entry->second;
         const int32_t end_id = held.first_id + held.count;
+        const q35_vision::MropePicture grid{held.first_id, held.grid_t, held.grid_h, held.grid_w};
+        const float* base = held.d_rows ? held.d_rows : held.rows.data();
         int32_t id = held.first_id;
         try {
             for (; id < end_id; ++id) {
                 const size_t offset = size_t(id - held.first_id) * size_t(cfg.n_embd);
-                const float* base = held.d_rows ? held.d_rows : held.rows.data();
-                picture_rows.emplace(id, PictureRow{base + offset, end_id,
-                                                    q35_vision::MropePicture{held.first_id, 1, held.grid_h, held.grid_w}, ukey});
+                picture_rows.emplace(id, PictureRow{base + offset, end_id, grid, ukey});
             }
             if (!victims.empty()) {
                 // Keep every original slab slice usable while allocations and host copies can still fail.
@@ -4724,8 +4722,9 @@ public:
                     old->d_rows = nullptr;
                     if (tp == 1) picture_bytes_ += old->rows.size() * sizeof(float);
                 }
-                devs[0].q.memcpy(held.d_rows, encoded, bytes);
+                devs[0].q.memcpy(held.d_rows, encoded ? encoded : held.rows.data(), bytes);
                 devs[0].q.wait_and_throw();
+                if (!encoded && tp == 1) std::vector<float>().swap(held.rows);
             }
         } catch (...) {
             // A failed staging copy can have populated shadows without demoting their owners.
@@ -4750,9 +4749,10 @@ private:
         std::vector<float> rows;   // pageable fallback or lazy TP shadow
         float* d_rows = nullptr;   // owned by rank zero's slab
         int32_t first_id = 0;
-        int count = 0, w = 0, h = 0;
-        int grid_h = 0, grid_w = 0;   // merged rows per column / per row (count = grid_h * grid_w)
-        uint64_t content = 0, used = 0;
+        int count = 0;
+        int grid_t = 1, grid_h = 0, grid_w = 0;   // merged rows in (t, h, w) raster order
+        std::string content;
+        uint64_t used = 0;
     };
     std::unique_ptr<DeviceContext> vision_device_;  // optional event-producing queue in devs[0].ctx
     std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]

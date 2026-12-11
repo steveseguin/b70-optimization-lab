@@ -114,7 +114,8 @@ class LaunchOptions:
     vision_helper: str | None = None
     vision_helper_card: int | None = None
     vision_helper_mode: str = "auto"
-    audio_helper: str | None = None
+    audio_helper: str | None = None  # URL, whisper:[<server-bin>::]<model.bin>, or cmd:<template with {wav}>
+    video_audio: bool = False         # Transcribe video_url soundtracks via --audio-helper ([Video Audio])
 
 
 def normalize_mtp_weights(raw: str | None) -> str | None:
@@ -417,10 +418,20 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
         check_flags.append("--vision-helper-mode")
     ahelper = (opts.audio_helper or "").strip()
     if opts.audio_helper is not None and not ahelper:
-        raise ValueError("--audio-helper must be a non-empty endpoint URL")
+        raise ValueError("--audio-helper must be a non-empty endpoint URL, whisper:<model.bin> or cmd:<template>")
     if ahelper:
         flags.extend(["--audio-helper", ahelper])
         check_flags.append("--audio-helper")
+        if not ahelper.lower().startswith(("http://", "https://")):
+            # Managed whisper: and cmd: audio helpers landed in Wave-16Q alongside --video-audio.
+            check_flags.append("--video-audio")
+    if type(opts.video_audio) is not bool:
+        raise ValueError("Invalid video_audio setting")
+    if opts.video_audio:
+        if not ahelper:
+            raise ValueError("--video-audio requires --audio-helper")
+        flags.append("--video-audio")
+        check_flags.append("--video-audio")
     if not flags:
         return []
     backend = _select_adapter(entry).name

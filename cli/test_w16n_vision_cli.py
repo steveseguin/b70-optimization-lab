@@ -177,6 +177,58 @@ class Wave16NVisionCliTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "supply a model for serve"):
             cli_main.cmd_serve(no_model_args)
 
+    def test_wave16q_audio_helper_specs_and_video_audio_forwarded(self) -> None:
+        """Wave-16Q Track B: managed whisper:/cmd: --audio-helper specs and --video-audio reach the server."""
+        self.server.write_text(FULL_W16N_SERVER + 'ap.add_argument("--video-audio")\n', encoding="utf-8")
+        qwen35 = _write_gguf(self.models / "qwen35.gguf", "qwen35")
+        entry = catalog.ModelEntry(
+            id="test-qwen35", name="qwen35", tier=1, engine="b70-universal",
+            architecture="qwen35", local_path=str(qwen35),
+        )
+        parser = cli_main.build_parser()
+        for spec in ("http://127.0.0.1:8178", "whisper:/models/ggml-base.en.bin", "cmd:whisper-cli -nt -f {wav}"):
+            with self.subTest(spec=spec):
+                args = parser.parse_args(["serve", "qwen35", "--audio-helper", spec, "--video-audio"])
+                opts = cli_main._opts_from_args(args)
+                self.assertTrue(opts.video_audio)
+                plan = planner.build_launch_plan(entry, opts, free_cards=[0])
+                self.assertEqual(plan.command[plan.command.index("--audio-helper") + 1], spec)
+                self.assertIn("--video-audio", plan.command)
+
+        # Default: no --video-audio flag on the command line.
+        args = parser.parse_args(["serve", "qwen35", "--audio-helper", "http://127.0.0.1:8178"])
+        self.assertFalse(cli_main._opts_from_args(args).video_audio)
+        plan = planner.build_launch_plan(entry, cli_main._opts_from_args(args), free_cards=[0])
+        self.assertNotIn("--video-audio", plan.command)
+
+        with self.assertRaisesRegex(ValueError, "--video-audio requires --audio-helper"):
+            planner.build_launch_plan(entry, planner.LaunchOptions(video_audio=True), free_cards=[0])
+        with self.assertRaisesRegex(ValueError, "video_audio"):
+            planner.build_launch_plan(entry, planner.LaunchOptions(audio_helper="http://x", video_audio="yes"),
+                                      free_cards=[0])
+
+        # An older bundle without --video-audio is rejected instead of silently dropping the soundtrack
+        # or crashing on managed whisper:/cmd: audio helper specs.
+        self.server.write_text(FULL_W16N_SERVER, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "does not support --video-audio"):
+            planner.build_launch_plan(
+                entry, planner.LaunchOptions(audio_helper="http://127.0.0.1:8178", video_audio=True), free_cards=[0])
+        with self.assertRaisesRegex(ValueError, "does not support --video-audio"):
+            planner.build_launch_plan(
+                entry, planner.LaunchOptions(audio_helper="whisper:/models/ggml-base.en.bin"), free_cards=[0])
+
+        # serve without a model rejects --video-audio like the other helper flags.
+        with self.assertRaisesRegex(ValueError, "supply a model for serve"):
+            cli_main.cmd_serve(parser.parse_args(["serve", "--video-audio"]))
+
+    def test_wave16q_daemon_video_audio_payload_is_a_strict_boolean(self) -> None:
+        from b70_cli import daemon
+
+        self.assertFalse(daemon._payload_bool(None, "video_audio"))
+        self.assertTrue(daemon._payload_bool(True, "video_audio"))
+        with self.assertRaisesRegex(ValueError, "video_audio must be a boolean"):
+            daemon._payload_bool("false", "video_audio")
+
 
 if __name__ == "__main__":
     unittest.main()

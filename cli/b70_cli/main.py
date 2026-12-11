@@ -192,8 +192,15 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     p.add_argument(
         "--audio-helper",
         default=None,
-        metavar="URL",
-        help="Optional OpenAI-compatible /v1/audio/transcriptions endpoint URL for input_audio parts.",
+        metavar="URL_OR_SPEC",
+        help="Optional transcriber for input_audio/audio_url parts: an OpenAI-compatible "
+             "/v1/audio/transcriptions URL (whisper-server /inference fallback), a managed "
+             "'whisper:[<server-bin>::]<model.bin>', or 'cmd:<template with {wav}>'.",
+    )
+    p.add_argument(
+        "--video-audio",
+        action="store_true",
+        help="Transcribe each video_url soundtrack via --audio-helper and prepend it as [Video Audio].",
     )
     p.add_argument("--tool-dialect", choices=TOOL_DIALECTS, default="auto",
                    help="Tool call format for the Arcane worker (default: derive from the model template)")
@@ -245,6 +252,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         vision_helper_card=getattr(args, "vision_helper_card", None),
         vision_helper_mode=getattr(args, "vision_helper_mode", "auto") or "auto",
         audio_helper=getattr(args, "audio_helper", None),
+        video_audio=bool(getattr(args, "video_audio", False)),
     )
 
 
@@ -527,6 +535,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         or getattr(args, "vision_helper_card", None) is not None
         or getattr(args, "vision_helper_mode", "auto") != "auto"
         or getattr(args, "audio_helper", None) is not None
+        or bool(getattr(args, "video_audio", False))
     ):
         raise ValueError("--tool-dialect, --strict-params, and multimodal helper flags apply to a model load; supply a model for serve")
     initial_load = None
@@ -565,6 +574,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "vision_helper_card": getattr(args, "vision_helper_card", None),
             "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
             "audio_helper": getattr(args, "audio_helper", None),
+            "video_audio": bool(getattr(args, "video_audio", False)),
         }
 
     if args.daemon:
@@ -625,6 +635,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--vision-helper-mode", args.vision_helper_mode])
         if getattr(args, "audio_helper", None) is not None:
             cmd.extend(["--audio-helper", args.audio_helper])
+        if getattr(args, "video_audio", False):
+            cmd.append("--video-audio")
         if args.ctxkeeper:
             cmd.append("--ctxkeeper")
             if args.ctxkeeper_port is not None:
@@ -715,6 +727,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "vision_helper_card": getattr(args, "vision_helper_card", None),
         "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
         "audio_helper": getattr(args, "audio_helper", None),
+        "video_audio": bool(getattr(args, "video_audio", False)),
     }
     res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
     slots = res.get("slots") or ([res["active"]] if res.get("active") else [])
