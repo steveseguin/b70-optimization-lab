@@ -27,6 +27,10 @@ jobs:
         working-directory: arcane/serve
         timeout-minutes: 2
         run: python3 -B -m unittest discover -v -p 'test_*.py'
+      - name: Test native vision and managed helper planning
+        working-directory: cli
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v test_w16n_vision_cli
       - name: Test LFM3 inline embedding on CPU
         working-directory: arcane
         timeout-minutes: 2
