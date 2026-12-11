@@ -70,6 +70,8 @@ struct Graph : Base {
     int vmm_slots, cur_pos = 17, vmm_committed_pos = 23;
     int d_conv() const noexcept { return 6; }
     struct { void on_reset() {} } hc;
+    std::vector<int32_t> lookup_hist_;
+    struct { void clear() {} } lookup_;
     Graph(Device& d, Pool* p, int n) : dev(&d), vmm_kv(p), vmm_slots(n) {}
 RESET
 };

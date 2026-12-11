@@ -27,13 +27,18 @@ cpp = r"""
 #include <string>
 #include <vector>
 constexpr int MAX_PREFILL_CHUNK = 256;
+constexpr int kVerifyChunkMax = 8;
+enum class QualityMode { Lossless, Balanced };
+struct VerifyScope { explicit VerifyScope(bool) {} };
+bool verify_mode_on() { return false; }
 struct Queue {
     std::vector<std::function<void()>> pending;
     int uploads = 0, reads = 0, waits = 0, error_at = 0;
-    void memcpy(int32_t* dst, const int32_t* src, size_t bytes) {
+    Queue& memcpy(int32_t* dst, const int32_t* src, size_t bytes) {
         if (dst == device_tokens) ++uploads;
         else ++reads;
         pending.emplace_back([=] { std::memcpy(dst, src, bytes); });
+        return *this;
     }
     void wait_and_throw() {
         if (++waits == error_at) {
@@ -75,14 +80,19 @@ struct Graph : Base {
     int32_t *d_tokens = backing, *d_argmax = &argmax;
     Device d, *dev = &d;
     struct { void on_tokens(int, const int32_t*, int) {} } hc;
+    bool in_prefill_ = false;
+    QualityMode quality_mode_ = QualityMode::Lossless;
+    std::vector<int32_t> lookup_hist_;
+    static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
     Graph() { d.q.device_tokens = d_tokens; }
     void ensure_vmm_kv(int end_pos) { grown_to = end_pos; }
     bool sampling_active() const { return false; }
     int32_t sample_last_row_1rank(Queue&, float*, int, int) { return 0; }
-    void run_layers(const int32_t* tokens, int m, bool inline_tokens) {
+    void run_layers(const int32_t* tokens, int m, bool inline_tokens, bool = false) {
         submit_embedding(tokens, m, inline_tokens);
     }
 """ + source[flag_start:flag_end] + "\n" + method("    void submit_embedding(") + \
+    "\n" + method("    void commit_tokens(") + "\n" + method("    void forward_rows(") + \
     "\n" + method("    int32_t forward_chunk(") + r"""
 };
 int main(int argc, char** argv) {

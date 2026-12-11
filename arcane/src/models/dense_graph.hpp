@@ -7,6 +7,7 @@
 //   - Native Qwen3 MoE (qwen3moe) routed experts (fused or separate gate/up)
 
 #include "model_graph.hpp"
+#include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_gemv.hpp"
@@ -390,6 +391,11 @@ public:
     int ff_local = 0;
     int exp_local = 0;
     int cur_pos = 0;
+    QualityMode quality_mode_ = QualityMode::Lossless;
+    RuntimePromptLookup lookup_;
+    int lookup_draft_k_ = 0;
+    std::vector<int32_t> lookup_hist_;
+    bool in_prefill_ = false;
 
     std::vector<DeviceContext> devs;
     std::vector<RankState> ranks;
@@ -397,6 +403,8 @@ public:
 
     DenseGraph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots = 1)
         : cfg(gguf.cfg), wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())) {
+        lookup_draft_k_ = wide_slots == 1 ? std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1) : 0;
+        lookup_.configure(lookup_draft_k_);
         has_moe = (cfg.expert_count > 0);
         if (tp != 1 && tp != 2 && tp != 4) {
             throw std::runtime_error("DenseGraph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
@@ -607,13 +615,32 @@ public:
             }
             if (r == 0) {
                 rk.d_argmax = devs[0].alloc_dev<int32_t>(MAX_WIDE_BATCH);
-                rk.d_logits = devs[0].alloc_dev<float>(static_cast<size_t>(wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
+                rk.d_logits = devs[0].alloc_dev<float>(std::max<size_t>(kVerifyChunkMax, wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
             }
             devs[r].q.wait();
         }
     }
 
-    void reset() override { cur_pos = 0; hc.on_reset(); }
+    void reset() override {
+        cur_pos = 0;
+        lookup_hist_.clear();
+        lookup_.clear();
+        hc.on_reset();
+    }
+    bool set_runtime_option(const std::string& key, int val) override {
+        if (key != "prompt_lookup" || wide_slots != 1 || cur_pos != 0 || val < 0 || val >= kVerifyChunkMax)
+            return false;
+        lookup_draft_k_ = val;
+        lookup_.configure(val);
+        return true;
+    }
+    bool set_quality_mode(int mode, int topk, float delta) override {
+        if (!ModelGraph::set_quality_mode(mode, topk, delta)) return false;
+        quality_mode_ = static_cast<QualityMode>(mode);
+        return true;
+    }
+    int mtp_draft_count() const override { return lookup_draft_k_; }
+    const char* spec_kind() const override { return lookup_draft_k_ > 0 ? "lookup" : "none"; }
     int current_pos() const override { return cur_pos; }
 
     // ---- Wave-10A host prefix cache: every layer's K/V rows [0..pos) on every TP rank (FP16 or Q8_0).
@@ -622,6 +649,22 @@ public:
     bool supports_host_prefill() const override { return hc.active(wide_slots); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        if (lookup_draft_k_ == 0) return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+        const int start = cur_pos;
+        if (tokens && n <= size_t(slot_ctx - start)) lookup_hist_.reserve(size_t(start) + n);
+        // A restored prefix bypasses forward_chunk. Include it exactly once, even on partial prefill.
+        struct PrefillGuard {
+            DenseGraph& g;
+            int start;
+            const int32_t* tokens;
+            ~PrefillGuard() {
+                g.in_prefill_ = false;
+                const int committed = g.cur_pos - start;
+                if (committed > 0)
+                    g.lookup_hist_.insert(g.lookup_hist_.end(), tokens, tokens + committed);
+            }
+        } guard{*this, start, tokens};
+        in_prefill_ = true;
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
@@ -659,24 +702,95 @@ public:
     int max_wide_slots() const override { return wide_slots; }
     int slot_ctx_limit() const override { return slot_ctx; }
 
-    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+private:
+    void forward_rows(const int32_t* tokens, int M, int logits_rows) {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
-        if (cur_pos + M > slot_ctx) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
+        if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
+        // Single-sequence verify uses decode-family arithmetic through the final projection.
+        // Regular multi-row prefill retains its existing dispatch.
+        VerifyScope scope(verify_mode_on() || (logits_rows > 1 && quality_mode_ == QualityMode::Lossless) || M == 1);
         run_layers(tokens, nullptr, nullptr, M, false);
-        cur_pos += M;
-        hc.on_tokens(wide_slots, tokens, M);
-        if (!compute_logits) return -1;
+        if (!logits_rows) return;
+        auto& q = devs[0].q;
+        auto& r = ranks[0];
+        const float* x = r.d_x + size_t(M - logits_rows) * cfg.n_embd;
+        launch_rmsnorm(q, x, r.output_norm, r.d_norm, logits_rows, cfg.n_embd, cfg.rms_eps);
+        launch_gemm(q, r.lm_head.type, r.lm_head.ptr, r.d_norm, r.d_logits, cfg.vocab_size, cfg.n_embd, logits_rows);
+    }
 
-        auto& q0 = devs[0].q;
-        auto& r0 = ranks[0];
-        const float* last_x = r0.d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
-        launch_rmsnorm(q0, last_x, r0.output_norm, r0.d_norm, 1, cfg.n_embd, cfg.rms_eps);
-        launch_gemm(q0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, 1);
-        if (sampling_active()) return sample_last_row_1rank(q0, r0.d_logits, cfg.vocab_size, cur_pos);
-        launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
-        int32_t next_tok = 0;
-        q0.memcpy(&next_tok, r0.d_argmax, sizeof(int32_t)).wait();
+    static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
+        return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
+    }
+
+    void forward_verify_batch(const int32_t* tokens, int M, int32_t* sampled, const std::vector<int32_t>* stops) {
+        if (M < 1 || M > kVerifyChunkMax) throw std::invalid_argument("Dense: invalid verify width");
+        forward_rows(tokens, M, M);
+        auto& q = devs[0].q;
+        auto& r = ranks[0];
+        if (!sampling_active()) {
+            launch_argmax_batched(q, r.d_logits, M, cfg.vocab_size, r.d_argmax);
+            q.memcpy(sampled, r.d_argmax, size_t(M) * sizeof(*sampled)).wait_and_throw();
+            return;
+        }
+        struct RestoreHistory {
+            std::vector<int32_t>& hist;
+            size_t size;
+            ~RestoreHistory() { hist.resize(size); }
+        } restore{sampling_history, sampling_history.size()};
+        for (int m = 0; m < M; ++m) {
+            sampled[m] = sample_last_row_1rank(q, r.d_logits + size_t(m) * cfg.vocab_size,
+                                               cfg.vocab_size, cur_pos + m + 1);
+            if (m + 1 == M || sampled[m] != tokens[m + 1] || is_stop(sampled[m], stops)) break;
+            sampling_history.push_back(tokens[m + 1]);
+        }
+    }
+
+    void commit_tokens(const int32_t* tokens, int n) {
+        if (lookup_draft_k_ > 0 && !in_prefill_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
+        cur_pos += n;
+        hc.on_tokens(wide_slots, tokens, n);
+    }
+
+public:
+    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        forward_rows(tokens, M, compute_logits ? 1 : 0);
+        int32_t next_tok = -1;
+        if (compute_logits) {
+            auto& q = devs[0].q;
+            auto& r = ranks[0];
+            if (sampling_active()) next_tok = sample_last_row_1rank(q, r.d_logits, cfg.vocab_size, cur_pos + M);
+            else {
+                launch_argmax(q, r.d_logits, cfg.vocab_size, r.d_argmax);
+                q.memcpy(&next_tok, r.d_argmax, sizeof(next_tok)).wait_and_throw();
+            }
+        }
+        commit_tokens(tokens, M);
         return next_tok;
+    }
+
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                         int* out_drafted, int* out_accepted, const std::vector<int32_t>* stops) override {
+        out_tokens.clear();
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        if (max_new <= 0) return;
+        const int cap = std::min({lookup_draft_k_, max_new - 1, slot_ctx - cur_pos - 1});
+        int32_t batch[kVerifyChunkMax] = {cur_tok};
+        const int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
+                                                 cur_tok, cap, batch + 1) : 0;
+        if (nd == 0) {
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            return;
+        }
+        int32_t sampled[kVerifyChunkMax];
+        forward_verify_batch(batch, nd + 1, sampled, stops);
+        int accepted = 0;
+        while (accepted < nd && !is_stop(sampled[accepted], stops) && sampled[accepted] == batch[accepted + 1])
+            ++accepted;
+        out_tokens.assign(sampled, sampled + accepted + 1);
+        commit_tokens(batch, accepted + 1);
+        if (out_drafted) *out_drafted = nd;
+        if (out_accepted) *out_accepted = accepted;
     }
 
     // Wide-batch concurrent decode: B <= wide_slots sequences in ONE pass (XMX DPAS active for B >= 8!)
@@ -754,12 +868,20 @@ private:
                     launch_rope(q, rk.d_k, M, kv_local, cfg.head_dim, cfg.rope_dim, cur_pos, cfg.rope_theta, cfg.rope_neox, rk.rope_factors);
                     if (!q8_kv) {
                         launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
-                        launch_gqa_attn_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                    rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     } else {
                         launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, kv_local, cfg.head_dim);
-                        launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                                   rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
+                    }
+                    // Flash decode and split-K choose a reduction tree using both width and position.
+                    // Dispatch each verify query at its serial width and absolute position.
+                    const int rows = verify_mode_on() ? 1 : M;
+                    for (int m = 0; m < M; m += rows) {
+                        const size_t off = size_t(m) * q_dim_loc;
+                        if (!q8_kv)
+                            launch_gqa_attn_impl<false>(q, rk.d_q + off, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                                       rk.d_attn + off, rows, cur_pos + m, h_local, kv_local, cfg.head_dim, attn_scale, 0);
+                        else
+                            launch_gqa_attn_impl<true>(q, rk.d_q + off, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                      rk.d_attn + off, rows, cur_pos + m, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     }
                 }
 

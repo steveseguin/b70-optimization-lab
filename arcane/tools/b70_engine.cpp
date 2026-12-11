@@ -1180,7 +1180,9 @@ int main(int argc, char** argv) {
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
-                "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (deepseek2/glm4moelite prompt lookup)\n"
+                "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1)\n"
+                "                    Supported GGUF architectures: deepseek2, glm4moelite, llama, qwen2, qwen3, qwen3moe,\n"
+                "                    phi3, lfm3, lfm2 and lfm2moe.\n"
                 "                    B70_PROMPT_LOOKUP sets the default depth (0 disables). With --serve, use\n"
                 "                    O prompt_lookup <0..7> or O lookup <0..7> on an empty sequence.\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
@@ -1565,8 +1567,15 @@ int main(int argc, char** argv) {
         return 0;
     };
 
-    const bool mla_moe = detected_arch == "deepseek2" || detected_arch == "glm4moelite";
-    if (lookup_explicit && lookup_k > 0 && !mla_moe && !detected_arch.empty()) {
+    const bool lfm = detected_arch == "lfm3" || detected_arch == "lfm2" || detected_arch == "lfm2moe";
+    const bool arch_supports_prompt_lookup = lfm || detected_arch == "deepseek2" || detected_arch == "glm4moelite" ||
+        detected_arch == "llama" || detected_arch == "qwen2" || detected_arch == "qwen3" ||
+        detected_arch == "qwen3moe" || detected_arch == "phi3" || detected_arch == "minicpm5";
+    if (lookup_k > 0 && arch_supports_prompt_lookup && slots > 1) {
+        std::fprintf(stderr, "ERROR: --lookup requires --slots 1 for architecture '%s'\n", detected_arch.c_str());
+        return 2;
+    }
+    if (lookup_explicit && lookup_k > 0 && !arch_supports_prompt_lookup && !detected_arch.empty()) {
         std::fprintf(stderr, "ERROR: --lookup is unsupported for architecture '%s'\n", detected_arch.c_str());
         return 2;
     }
@@ -1748,7 +1757,7 @@ int main(int argc, char** argv) {
 
     // LFM3's graph (also LFM2.5 lfm2 / lfm2moe, Wave-16C) supports only one GPU and one sequence, with no wide
     // benchmark. Reject the known-incompatible topology before reporting dispatch or loading weights.
-    if (detected_arch == "lfm3" || detected_arch == "lfm2" || detected_arch == "lfm2moe") {
+    if (lfm) {
         if (cards.size() != 1 || slots != 1) {
             std::fprintf(stderr, "ERROR: %s requires exactly one GPU and one sequence slot\n", detected_arch.c_str());
             return 2;
@@ -1827,7 +1836,8 @@ int main(int argc, char** argv) {
                     dflash_dir.empty() ? "none" : dflash_dir.c_str(), disp_spec,
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
-                    vision_path.empty() ? "none" : vision_path.c_str(), mla_moe ? lookup_k : 0);
+                    vision_path.empty() ? "none" : vision_path.c_str(),
+                    arch_supports_prompt_lookup && slots == 1 ? lookup_k : 0);
         return 0;
     }
 #if defined(__linux__)

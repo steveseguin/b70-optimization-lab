@@ -690,28 +690,38 @@ template<int TP, bool Tail> struct WoFold : Props {
     float *out;
     inkling_ops::ProjectionTail tail;
     int m;
+    bool r0_prefolded;
     void operator()(sycl::nd_item<1> it) const {
         constexpr int segs = 12 / TP;
         const int i = int(it.get_global_linear_id()), t = i / (width / 4), c = i % (width / 4) * 4;
         if (t >= m) return;
         f4 v{0.0f};
+        const size_t at = size_t(t) * width + size_t(c);
+        const size_t stride = size_t(m) * width;
+        if (r0_prefolded) {
+            v = load4(s0 + at);
+        } else {
 #pragma unroll
-        for (int g = 0; g < 12; ++g)
-            v += load4(pick<TP>(s0, s1, s2, s3, g / segs) + (size_t(g % segs) * size_t(m) + size_t(t)) * width + size_t(c));
+            for (int g = 0; g < segs; ++g) v += load4(s0 + size_t(g) * stride + at);
+        }
+#pragma unroll
+        for (int g = segs; g < 12; ++g)
+            v += load4(pick<TP>(s0, s1, s2, s3, g / segs) + size_t(g % segs) * stride + at);
         if constexpr (Tail) {
             tail.store(c, v[0]);
             tail.store(c + 1, v[1]);
             tail.store(c + 2, v[2]);
             tail.store(c + 3, v[3]);
         } else {
-            *reinterpret_cast<f4 *>(out + size_t(t) * width + size_t(c)) = v;
+            *reinterpret_cast<f4 *>(out + at) = v;
         }
     }
 };
-// src[k]: rank k's WoSegs rows [12 / TP][m][2304]. tail (one-token steps): the ProjectionTail of the one-card M = 1
+// src[k]: rank k's WoSegs rows [12 / TP][m][2304]. With r0_prefolded, src[0] holds WoSegsLocal's exact
+// left-to-right prefix in [m][2304]. tail (one-token steps): the ProjectionTail of the one-card M = 1
 // path (out unused); otherwise out[m][2304] (the caller then runs the post-convolution as one card does).
 inline void wo_fold(sycl::queue &q, int tp, const float *const *src, int m, float *out,
-                    const inkling_ops::ProjectionTail *tail) {
+                    const inkling_ops::ProjectionTail *tail, bool r0_prefolded = false) {
     check_src(tp, src, "Inkling TP head-split fold");
     if (m < 1 || (tail && (m != 1 || !tail->w || !tail->in || !tail->state)) || (!tail && !out))
         throw std::invalid_argument("Inkling TP head-split fold");
@@ -721,19 +731,19 @@ inline void wo_fold(sycl::queue &q, int tp, const float *const *src, int m, floa
     const inkling_ops::ProjectionTail t = tail ? *tail : inkling_ops::ProjectionTail{};
     auto go = [&]<int TP, bool T>() {
         prof_emit(q.parallel_for(range, WoFold<TP, T>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr,
-                                                    TP == 4 ? src[3] : nullptr, out, t, m}));
+                                                    TP == 4 ? src[3] : nullptr, out, t, m, r0_prefolded}));
     };
     if (tp == 2) { if (tail) go.template operator()<2, true>(); else go.template operator()<2, false>(); }
     else { if (tail) go.template operator()<4, true>(); else go.template operator()<4, false>(); }
 }
 
-// ---- Head-split output projection with partial sums (Wave-15E, INK_TP_EXACT=0 only) --------------------------------
-// Lossy (FP32 association, as the partial MoE sums it runs beside): each rank adds its own segments' sums locally,
+// ---- Head-split output projection with local segment sums ----------------------------------------------------------
+// In partial-sum mode (INK_TP_EXACT=0, lossy FP32 association), each rank adds its own segments' sums locally,
 // v_r = 0 + s_g0 + s_g0+1 + .. (ascending g, rank r's segments; rank 0's partial is the one-card prefix), and exchanges
 // ONE row per token instead of 12 / TP; the ranks' partials are then joined in the fixed tree of reduce_rows
 // (TP=2 p0 + p1, TP=4 (p0 + p1) + (p2 + p3)), so every rank holds the same bits. Peer bytes of the fold: (TP - 1) rows
-// per token instead of 12 (TP - 1) / TP (TP=4: 3 instead of 9, TP=2: 1 instead of 6). WoSegs and WoFold (exact sums,
-// the lossless default) are separate kernels and stay unchanged.
+// per token instead of 12 (TP - 1) / TP (TP=4: 3 instead of 9, TP=2: 1 instead of 6). In exact mode only rank 0
+// can supply its local sum to WoFold, since that prefix starts at zero in the one-card fold.
 // WoSegsLocal: WoSegs's per-segment arithmetic (CompactProjectionRows::segment, the same DPAS chains and block-scale
 // FMAs, the same dispatch per row count), then the segments of a (row tile, token tile) group, one per sub-group, are
 // added through local memory: [segs][RC NG][16] floats (TP=2 prompt steps: 6 x 32 x 16 x 4 B = 12 KiB).

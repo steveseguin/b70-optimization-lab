@@ -5,6 +5,7 @@
 // ModelOpt NVFP4 FFN scales are applied after dequantization; activation input_scale tensors are not used.
 
 #include "model_graph.hpp"
+#include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
@@ -52,6 +53,7 @@ struct ShortconvKernel {
     static constexpr int DConv = LCache - 1;
     const float *bcx, *conv_w;
     float* conv_state;
+    float* verify_window; // [DConv prior bx rows | M new bx rows], time-major like conv_state
     float* out;
     int M, E;
 
@@ -62,10 +64,14 @@ struct ShortconvKernel {
         if (e >= width) return;
         float history[DConv];
         #pragma unroll
-        for (int j = 0; j < DConv; ++j) history[j] = conv_state[e * DConv + j];
+        for (int j = 0; j < DConv; ++j) {
+            history[j] = conv_state[j * width + e];
+            if (verify_window) verify_window[j * width + e] = history[j];
+        }
         for (int m = 0; m < M; ++m) {
             const size_t row = static_cast<size_t>(m) * 3 * width + e;
             const float bx = bcx[row] * bcx[row + 2 * width];
+            if (verify_window) verify_window[(DConv + m) * width + e] = bx;
             float sum = 0.0f;
             #pragma unroll
             for (int j = 0; j < DConv; ++j) sum += history[j] * conv_w[e * LCache + j];
@@ -75,14 +81,17 @@ struct ShortconvKernel {
             for (int j = 0; j + 1 < DConv; ++j) history[j] = history[j + 1];
             history[DConv - 1] = bx;
         }
-        #pragma unroll
-        for (int j = 0; j < DConv; ++j) conv_state[e * DConv + j] = history[j];
+        // During verification the live state remains the committed prefix until sampling succeeds.
+        if (!verify_window) {
+            #pragma unroll
+            for (int j = 0; j < DConv; ++j) conv_state[j * width + e] = history[j];
+        }
     }
 };
 
 inline void launch_shortconv(
     sycl::queue& q, const float* bcx, const float* conv_w, float* conv_state,
-    float* out, int M, int E, int l_cache
+    float* out, int M, int E, int l_cache, float* verify_window = nullptr
 ) {
     require_in_order(q);
     constexpr int WG = 128;
@@ -90,8 +99,8 @@ inline void launch_shortconv(
     const size_t glob = ((count + WG - 1) / WG) * WG;
     const sycl::nd_range<1> range(glob, WG);
     switch (l_cache) {
-        case 3: prof_emit(q.parallel_for(range, ShortconvKernel<3>{bcx, conv_w, conv_state, out, M, E})); break;
-        case 7: prof_emit(q.parallel_for(range, ShortconvKernel<7>{bcx, conv_w, conv_state, out, M, E})); break;
+        case 3: prof_emit(q.parallel_for(range, ShortconvKernel<3>{bcx, conv_w, conv_state, verify_window, out, M, E})); break;
+        case 7: prof_emit(q.parallel_for(range, ShortconvKernel<7>{bcx, conv_w, conv_state, verify_window, out, M, E})); break;
         default: throw std::invalid_argument("Unsupported LFM short-convolution cache length");
     }
 }
@@ -389,6 +398,7 @@ public:
         float* conv_w = nullptr;
         float* rope_freqs = nullptr;
         float* conv_state = nullptr;
+        float* verify_window = nullptr;
         float* exp_probs_b = nullptr;
         DevWeight wq, wk, wv, wo, w_head_gate;
         DevWeight wconv_in, wconv_out;
@@ -411,6 +421,7 @@ public:
         // Wave-16C: the same hybrid short-conv / GQA graph runs LFM2.5 (lfm2) and LFM2.5 MoE (lfm2moe).
         if (cfg.arch != "lfm3" && cfg.arch != "lfm2" && cfg.arch != "lfm2moe")
             throw std::invalid_argument("Lfm3Graph requires the lfm3, lfm2 or lfm2moe architecture");
+        set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
         is_lfm3 = cfg.arch == "lfm3";
         validate_geometry(gguf);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
@@ -536,7 +547,8 @@ public:
                 lw.conv_w = floats(pre + "shortconv.conv.weight", l_cache, E);
                 lw.sconv_in = tensor_scale(gguf, pre + "shortconv.in_proj.weight");
                 lw.sconv_out = tensor_scale(gguf, pre + "shortconv.out_proj.weight");
-                lw.conv_state = dev->alloc_dev<float>(static_cast<size_t>(d_conv()) * cfg.n_embd);
+                lw.conv_state = dev->alloc_dev<float>(elems(d_conv(), E));
+                lw.verify_window = dev->alloc_dev<float>(elems(d_conv() + kVerifyChunkMax, E));
             } else {
                 lw.wq = matrix(pre + "attn_q.weight", E, E);
                 lw.wk = matrix(pre + "attn_k.weight", E, kv_dim);
@@ -578,7 +590,7 @@ public:
         repack_planar_weights();
 
         d_tokens = dev->alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
-        d_argmax = dev->alloc_dev<int32_t>(1);
+        d_argmax = dev->alloc_dev<int32_t>(kVerifyChunkMax);
         d_x = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_embd));
         d_norm = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_embd));
         d_op = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_embd));
@@ -592,7 +604,7 @@ public:
         d_gate = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_ff));
         d_up = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_ff));
         d_act = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_ff));
-        d_logits = dev->alloc_dev<float>(cfg.vocab_size);
+        d_logits = dev->alloc_dev<float>(elems(kVerifyChunkMax, cfg.vocab_size));
         if (leading_dense < cfg.n_layers) {
             d_router_logits = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, n_experts));
             d_exp_ids = dev->alloc_dev<int32_t>(elems(MAX_PREFILL_CHUNK, top_k));
@@ -604,6 +616,8 @@ public:
 
     void reset() override {
         cur_pos = 0;
+        lookup_.clear();
+        lookup_hist_.clear();
         hc.on_reset();
         for (const Layer& lw : layers) {
             if (lw.conv_state)
@@ -633,6 +647,15 @@ public:
 
     int current_pos() const override { return cur_pos; }
 
+    int mtp_draft_count() const override { return lookup_draft_k_; }
+    const char* spec_kind() const override { return lookup_draft_k_ > 0 ? "lookup" : "none"; }
+    bool set_runtime_option(const std::string& key, int val) override {
+        if (key != "prompt_lookup" || cur_pos != 0 || val < 0 || val >= kVerifyChunkMax) return false;
+        lookup_draft_k_ = val;
+        lookup_.configure(val);
+        return true;
+    }
+
     // Lossless keeps launch_moe_ffn on its exact-FP32 expert paths (lfm2moe); balanced allows the XMX paths.
     bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
         if (mode != int(QualityMode::Lossless) && mode != int(QualityMode::Balanced)) return false;
@@ -648,6 +671,19 @@ public:
     bool supports_host_prefill() const override { return hc.active(1); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        const int start = cur_pos;
+        if (tokens && n <= size_t(max_ctx - start)) lookup_hist_.reserve(size_t(start) + n);
+        struct PrefillGuard {
+            Lfm3Graph& g;
+            int start;
+            const int32_t* tokens;
+            ~PrefillGuard() {
+                g.in_prefill_ = false;
+                const int committed = g.cur_pos - start;
+                if (committed > 0) g.lookup_hist_.insert(g.lookup_hist_.end(), tokens, tokens + committed);
+            }
+        } guard{*this, start, tokens};
+        in_prefill_ = true;
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
@@ -707,36 +743,100 @@ public:
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        forward_rows(tokens, M, compute_logits ? 1 : 0, false);
+        int32_t next = -1;
+        if (compute_logits) {
+            if (sampling_active()) {
+                next = sample_last_row_1rank(dev->q, d_logits, cfg.vocab_size, cur_pos + M);
+            } else {
+                launch_argmax(dev->q, d_logits, cfg.vocab_size, d_argmax);
+                dev->q.memcpy(&next, d_argmax, sizeof(next)).wait_and_throw();
+            }
+        }
+        commit_tokens(tokens, M);
+        return next;
+    }
+
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                         int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids) override {
+        out_tokens.clear();
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        if (max_new <= 0) return;
+        const int cap = std::min({lookup_draft_k_, max_new - 1, max_ctx - cur_pos - 1});
+        int32_t batch[kVerifyChunkMax] = {cur_tok};
+        const int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
+                                                 cur_tok, cap, batch + 1) : 0;
+        if (nd == 0) {
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            return;
+        }
+        int32_t sampled[kVerifyChunkMax];
+        forward_verify_batch(batch, 1 + nd, sampled, stop_ids);
+        int accepted = 0;
+        while (accepted < nd && !is_stop(sampled[accepted], stop_ids) &&
+               sampled[accepted] == batch[accepted + 1]) ++accepted;
+        const int committed = accepted + 1;
+        out_tokens.assign(sampled, sampled + committed);
+        // At commit C the last DConv inputs occupy window[C .. C+DConv), even when C < DConv.
+        for (const Layer& lw : layers) {
+            if (lw.is_conv) dev->q.memcpy(lw.conv_state, lw.verify_window + elems(committed, cfg.n_embd),
+                                          sizeof(float) * elems(d_conv(), cfg.n_embd));
+        }
+        commit_tokens(batch, committed);
+        if (out_drafted) *out_drafted = nd;
+        if (out_accepted) *out_accepted = accepted;
+    }
+
+private:
+    static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
+        return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
+    }
+
+    void commit_tokens(const int32_t* tokens, int n) {
+        if (!in_prefill_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
+        cur_pos += n;
+        hc.on_tokens(1, tokens, n);
+    }
+
+    void forward_rows(const int32_t* tokens, int M, int logits_rows, bool verifying) {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::invalid_argument("Invalid LFM3 chunk size");
         if (M > max_ctx - cur_pos) throw std::out_of_range("LFM3 context limit exceeded");
         validate_token_ids(tokens, M, cfg.vocab_size);
         ensure_vmm_kv(cur_pos + M);
-        const bool inline_tokens = inline_logits_embedding && compute_logits && M <= 8;
-        run_layers(tokens, M, inline_tokens);
-        if (!inline_tokens) cur_pos += M;
-        if (!inline_tokens) hc.on_tokens(1, tokens, M);
-        if (!compute_logits) return -1;
-
-        const float* last_x = d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
-        launch_rmsnorm(dev->q, last_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
-        launch_gemm(dev->q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
-        lfm3_detail::launch_scale(dev->q, d_logits, static_cast<size_t>(cfg.vocab_size), lm_head_scale);
-        int32_t next = 0;
-        if (sampling_active()) {
-            next = sample_last_row_1rank(dev->q, d_logits, cfg.vocab_size, inline_tokens ? cur_pos + M : cur_pos);
-        } else {
-            launch_argmax(dev->q, d_logits, cfg.vocab_size, d_argmax);
-            dev->q.memcpy(&next, d_argmax, sizeof(next));
-            dev->q.wait_and_throw();
-        }
-        if (inline_tokens) {
-            cur_pos += M;
-            hc.on_tokens(1, tokens, M);
-        }
-        return next;
+        // Ordinary multi-row prompt chunks retain their prefill GEMM dispatch.
+        VerifyScope scope(verify_mode_on() || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1);
+        const bool inline_tokens = verifying || (inline_logits_embedding && logits_rows && M <= kVerifyChunkMax);
+        run_layers(tokens, M, inline_tokens, verifying);
+        if (!logits_rows) return;
+        const float* x = d_x + elems(M - logits_rows, cfg.n_embd);
+        launch_rmsnorm(dev->q, x, output_norm, d_norm, logits_rows, cfg.n_embd, cfg.rms_eps);
+        launch_gemm(dev->q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, logits_rows);
+        lfm3_detail::launch_scale(dev->q, d_logits, elems(logits_rows, cfg.vocab_size), lm_head_scale);
     }
 
-private:
+    void forward_verify_batch(const int32_t* tokens, int M, int32_t* sampled,
+                              const std::vector<int32_t>* stops) {
+        if (M < 1 || M > kVerifyChunkMax) throw std::invalid_argument("Invalid LFM3 verify width");
+        forward_rows(tokens, M, M, true);
+        if (!sampling_active()) {
+            launch_argmax_batched(dev->q, d_logits, M, cfg.vocab_size, d_argmax);
+            dev->q.memcpy(sampled, d_argmax, sizeof(*sampled) * M).wait_and_throw();
+            return;
+        }
+        struct RestoreHistory {
+            std::vector<int32_t>& hist;
+            size_t size;
+            ~RestoreHistory() { hist.resize(size); }
+        } restore{sampling_history, sampling_history.size()};
+        for (int m = 0; m < M; ++m) {
+            sampled[m] = sample_last_row_1rank(dev->q, d_logits + elems(m, cfg.vocab_size), cfg.vocab_size,
+                                               cur_pos + m + 1);
+            if (m + 1 == M || sampled[m] != tokens[m + 1] || is_stop(sampled[m], stops)) break;
+            sampling_history.push_back(tokens[m + 1]);
+        }
+    }
+
     static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
 
     void init_vmm_kv() {
@@ -967,7 +1067,7 @@ private:
         launch_embed_lookup(dev->q, tok_embd.type, tok_embd.ptr, d_tokens, d_x, M, cfg.n_embd, 1.0f);
     }
 
-    void run_layers(const int32_t* tokens, int M, bool inline_tokens) {
+    void run_layers(const int32_t* tokens, int M, bool inline_tokens, bool verifying) {
         submit_embedding(tokens, M, inline_tokens);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
 
@@ -977,7 +1077,8 @@ private:
             if (lw.is_conv) {
                 launch_gemm(dev->q, lw.wconv_in.type, lw.wconv_in.ptr, d_norm, d_bcx, 3 * cfg.n_embd, cfg.n_embd, M);
                 lfm3_detail::launch_scale(dev->q, d_bcx, elems(M, 3 * cfg.n_embd), lw.sconv_in);
-                lfm3_detail::launch_shortconv(dev->q, d_bcx, lw.conv_w, lw.conv_state, d_y, M, cfg.n_embd, l_cache);
+                lfm3_detail::launch_shortconv(dev->q, d_bcx, lw.conv_w, lw.conv_state, d_y, M, cfg.n_embd, l_cache,
+                                              verifying ? lw.verify_window : nullptr);
                 launch_gemm(dev->q, lw.wconv_out.type, lw.wconv_out.ptr, d_y, d_op, cfg.n_embd, cfg.n_embd, M);
                 lfm3_detail::launch_scale(dev->q, d_op, elems(M, cfg.n_embd), lw.sconv_out);
             } else {
@@ -998,13 +1099,25 @@ private:
                 const int swa = lw.is_swa ? cfg.swa_window : 0;
                 if (!q8_kv) {
                     launch_kv_write_f16(dev->q, d_k, d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_heads, cfg.head_dim);
-                    launch_gqa_attn_impl<false>(dev->q, d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                d_attn, M, cur_pos, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
                 } else {
                     launch_kv_write_q8(dev->q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                        M, cur_pos, kv_heads, cfg.head_dim);
-                    launch_gqa_attn_impl<true>(dev->q, d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                               d_attn, M, cur_pos, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
+                }
+                // GQA dispatch (including split-K) depends on both M and position. Verify each row
+                // with serial decode geometry; all new KV rows are already written on this in-order queue.
+                const int rows = verifying ? 1 : M;
+                for (int m = 0; m < M; m += rows) {
+                    const float* q = d_q + elems(m, cfg.n_embd);
+                    float* out = d_attn + elems(m, cfg.n_embd);
+                    if (!q8_kv) {
+                        launch_gqa_attn_impl<false>(dev->q, q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                                   out, rows, cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim,
+                                                   attn_scale, swa);
+                    } else {
+                        launch_gqa_attn_impl<true>(dev->q, q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                  out, rows, cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim,
+                                                  attn_scale, swa);
+                    }
                 }
                 if (lw.w_head_gate.ptr) {
                     launch_gemm(dev->q, lw.w_head_gate.type, lw.w_head_gate.ptr, d_norm, d_head_gate,
@@ -1127,6 +1240,10 @@ private:
     int kv_heads = 0;
     int kv_dim = 0;
     int cur_pos = 0;
+    RuntimePromptLookup lookup_;
+    int lookup_draft_k_ = 0;
+    std::vector<int32_t> lookup_hist_;
+    bool in_prefill_ = false;
     const bool inline_logits_embedding = [] {
         const char* env = std::getenv("B70_LFM3_INLINE_LOGITS_EMBED");
         return env && env[0] == '1' && env[1] == '\0';

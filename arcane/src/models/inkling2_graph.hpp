@@ -40,6 +40,31 @@
 
 namespace b70 {
 
+namespace inkling_ops {
+// Rank-local compact verify steps. assign_step has already translated sharded route IDs
+// into the same local order used by both the packed weights and their optional RAW8 scales.
+inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int gt, const uint8_t *dn, int dt,
+                    const float *gs, const float *ds, const float *x, const int32_t *ids, const float *weights,
+                    float *hidden, float *out, int m, int width, int ff, float beta, float lb,
+                    nvfp4::WeightFormat format, int32_t *group_offsets, bool write_y, int local_experts,
+                    const uint32_t *raw_gu = nullptr, const uint32_t *raw_dn = nullptr) {
+    if (format != nvfp4::WeightFormat::COMPACT || gt != GGML_NVFP4 || dt != GGML_NVFP4 || m < 2 || m > 8) {
+        experts(q, ws, gu, gt, dn, dt, gs, ds, x, ids, weights, hidden, out, m, width, ff, beta, lb,
+                format, group_offsets, write_y);
+        return;
+    }
+    if (!gu || !dn || !x || !ids || !weights || !hidden || !out || width != 2304 || ff != 1152 ||
+        m > ws.max_tokens || width > ws.max_k || width > ws.max_n || ws.top_k != 8 ||
+        local_experts < 1 || local_experts > ws.n_exp || !ws.y || !ws.xparts || !ws.hparts || !ws.lead ||
+        !q.is_in_order())
+        throw std::invalid_argument("Inkling compact expert inputs");
+    nvfp4::launch_nvfp4_moe_gate_up_act(q, &ws, reinterpret_cast<const uint32_t*>(gu), x, ids, gs, hidden,
+        m, 8, ff, width, {nvfp4::Act::SITU, beta, lb}, 0, local_experts, false, format, raw_gu);
+    nvfp4::launch_nvfp4_moe_down_reduce(q, &ws, reinterpret_cast<const uint32_t*>(dn), hidden, ids, weights, ds,
+        out, m, 8, width, ff, false, 0, local_experts, true, format, write_y, raw_dn);
+}
+} // namespace inkling_ops
+
 // ---- Tensor parallelism (TP = 1, 2 or 4 cards) -----------------------------------------------------------------
 // Every rank runs the whole graph on its own card and context. Default (Wave-8V): the experts are sharded.
 //   - experts: each rank holds 128 / TP experts of all 24 MoE layers (64 per card at TP = 2, 32 at TP = 4) and
@@ -368,6 +393,8 @@ class Inkling2Rank {
     uint16_t *grouped_hidden = nullptr;
     struct RawScales { const uint32_t *gu = nullptr, *dn = nullptr; };
     std::array<RawScales,20> raw_scales{};
+    // Keep COMPACT scales as default on M=2..8 (measured +1.26% faster than RAW8 due to 4x lower DRAM scale bytes).
+    const bool m8_raw_scales = env_flag("B70_INK_M8_RAW_SCALES", false);
     float *embedding = nullptr, *router_logits = nullptr, *route_weights = nullptr;
     float *expert_hidden = nullptr, *logits_buf = nullptr;
     int32_t* head_part_ids = nullptr;
@@ -389,6 +416,7 @@ class Inkling2Rank {
     // launchers (local_gs / local_ds).
     bool shard = false;
     bool exact_sums = false;                 // INK_TP_EXACT (default 1): one-card slot-order sums (exchanged slot rows)
+    const bool wo_r0_prefold = env_flag("INK_TP_WO_R0_PREFOLD", true);
     int expert_count = experts_per_layer;
     ink_p2p::Placement place;
     int place_mode = 0;                      // ink_p2p::SlotPlace mode of place (0 contiguous, 1 table, 2 shared)
@@ -581,8 +609,9 @@ class Inkling2Rank {
             return false;
         }
         const auto fmt = physical < 20 && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
+        const RawScales raw = fmt == nvfp4::WeightFormat::COMPACT && m8_raw_scales ? raw_scales[physical] : RawScales{};
         inkling_ops::experts(dc.q, nv_ws, g, gt, d, dt, gs, ds, x, route_ids, route_weights, expert_hidden, combined, m,
-                             width, expert_width, 4.0f, 25.0f, fmt, group_offsets);
+                             width, expert_width, 4.0f, 25.0f, fmt, group_offsets, false, expert_count, raw.gu, raw.dn);
         return false;
     }
 
@@ -598,6 +627,7 @@ class Inkling2Rank {
         const ink_p2p::SlotPlace slots{table, world, rank, place_mode, world == 2 ? 6 : 5};   // 64 / 32 per rank
         const bool nv = physical < 20;
         const RawScales raw = nv ? raw_scales[size_t(physical)] : RawScales{};
+        const RawScales verify_raw = compact_nv && m8_raw_scales ? raw : RawScales{};
         const float* src[ink_p2p::max_ranks]{};
         if (exact_sums) {
             // This step's slot rows: the expert kernels write this rank's slots there, the peers read them after the
@@ -622,7 +652,7 @@ class Inkling2Rank {
                 const auto fmt = nv && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
                 inkling_ops::experts(dc.q, nv_ws, g, gt, d, dt, gsl, dsl, x, local_route_ids, route_weights,
                                      expert_hidden, combined, m, width, expert_width, 4.0f, 25.0f, fmt, group_offsets,
-                                     true);
+                                     true, expert_count, verify_raw.gu, verify_raw.dn);
             }
             // One-token steps and checks: every rank sums every token. (Splitting the checks too measured no gain:
             // the second exchange costs what the fewer peer reads save at 2..8 rows.)
@@ -665,7 +695,8 @@ class Inkling2Rank {
         } else {
             const auto fmt = nv && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
             inkling_ops::experts(dc.q, nv_ws, g, gt, d, dt, gsl, dsl, x, local_route_ids, route_weights, expert_hidden,
-                                 part, m, width, expert_width, 4.0f, 25.0f, fmt, group_offsets);
+                                 part, m, width, expert_width, 4.0f, 25.0f, fmt, group_offsets, false, expert_count,
+                                 verify_raw.gu, verify_raw.dn);
         }
         exchange(m, m, src, [&] {
             if (m == 1) ink_p2p::reduce_tail(dc.q, world, src, tail);
@@ -2187,9 +2218,17 @@ class Inkling2Rank {
                 return m == 1;
             }
             const int rows = wo_segs * m;
-            ink_p2p::wo_segments(q, reinterpret_cast<const uint32_t*>(weights.at(key)), bs.att, bs.proj_parts,
-                                 partial_rows(rows), m, wo_segs);
-            exchange(m, rows, src, [&] { ink_p2p::wo_fold(q, world, src, m, bs.projected, m == 1 ? &tail : nullptr); });
+            // Host staging gathers equal row counts. Direct peers share phase bases and can read
+            // rank zero's prefix there while the rendezvous shape stays identical on every rank.
+            const bool prefold = peers && wo_r0_prefold && (world == 2 || world == 4);
+            const auto *weight = reinterpret_cast<const uint32_t*>(weights.at(key));
+            if (prefold && rank == 0)
+                ink_p2p::wo_partial(q, weight, bs.att, bs.proj_parts, partial_rows(rows), m, wo_segs);
+            else
+                ink_p2p::wo_segments(q, weight, bs.att, bs.proj_parts, partial_rows(rows), m, wo_segs);
+            exchange(m, rows, src, [&] {
+                ink_p2p::wo_fold(q, world, src, m, bs.projected, m == 1 ? &tail : nullptr, prefold);
+            });
             return m == 1;
         }
         const auto& t = gg.require(key);
