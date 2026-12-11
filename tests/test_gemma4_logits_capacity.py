@@ -118,8 +118,17 @@ def main():
     source = parser.parse_args().source.read_text(encoding="utf-8")
     # The two projection callers currently write one row and B rows; fail
     # closed if that source contract changes, rather than modeling stale bounds.
-    assert re.findall(r"launch_gemm\(q, lm_head\.type, lm_head\.ptr, d_norm, d_logits, "
-                      r"cfg\.vocab_size, cfg\.n_embd, ([^)]+)\);", source) == ["1", "B"]
+    # Wave-15S routes these same buffers through project(); recognize both
+    # forms while still checking the row count and destination at each caller.
+    projected_rows = re.findall(
+        r"\b(?:launch_gemm\s*\(\s*q\s*,\s*lm_head\.type\s*,\s*lm_head\.ptr"
+        r"|project\s*\(\s*q\s*,\s*lm_head)\s*,\s*d_norm\s*,\s*d_logits\s*,\s*"
+        r"cfg\.vocab_size\s*,\s*cfg\.n_embd\s*,\s*([^)]*)\)\s*;",
+        source,
+    )
+    assert [rows.strip() for rows in projected_rows] == ["1", "B"], (
+        f"Unexpected Gemma4 d_logits projection row counts: {projected_rows}"
+    )
     shard = re.search(
         r"(if \(lm_shard\)) \{\s*(d_logits = dev\.alloc_dev<float>\([^;]+\);)"
         r"[^{}]*(for \(int r = 1; r < tp; \+\+r\)) \{\s*auto& pr = peer\(r\);\s*"
