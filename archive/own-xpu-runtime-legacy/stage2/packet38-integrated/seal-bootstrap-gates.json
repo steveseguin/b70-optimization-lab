@@ -1,0 +1,22 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "native_ranks_executed": false,
+  "mocked_only": true,
+  "checks": [
+    "current distinct two-output warmup accepted",
+    "measured warmup refused",
+    "early EOS completion refused",
+    "old suite prompt warmup refused",
+    "missing EOS warmup rule refused",
+    "missing reset assertion refused",
+    "bootstrap writes candidate only and preserves prior final artifacts"
+  ],
+  "dynamic_final_admission_pending": true,
+  "source_sha256": {
+    "seal.py": "831346232991f2e8d4fc137dd17a0239ed28fc3ad91ef165503a1785813aae4d",
+    "suite.py": "ff60b3900a5b0210f0e5d9fcd6e0a29316b3fe6338246413bfc833efca453cad",
+    "test_window_seal_admission.py": "0314333ff27ef80005f67e8afd2b4e96cf76d6ca3a5a7c845a4755b4fab6db9f",
+    "test_seal_bootstrap.py": "514a7192d35fe4015a45a23484acc8772809d30a4abf884588ef199ea5c7042c"
+  }
+}

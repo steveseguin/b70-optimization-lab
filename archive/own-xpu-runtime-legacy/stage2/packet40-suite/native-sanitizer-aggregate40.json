@@ -1,0 +1,40 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "rows": [
+    {
+      "receipt": "native-controller-cpu.json",
+      "sha256": "c36f4ba8e0293e6f7d48adfea460221e6ed95940ded193a7f8f4aeb26cd3c80c",
+      "binary_sha256": "bfe76af842228aacea9612c4a7bddc382fb7a45a3a33b3350b56396723c2141b"
+    },
+    {
+      "receipt": "native-mailbox-faults.json",
+      "sha256": "b601888a3cea4159a4ceeddaa1cc2aefd0a85953b906b1776cdb3f2a7a96a88d",
+      "binary_sha256": "4d0c20536ec2a70e7c76c30e173948ab474a4c8f61679d45504e345f9fd7f719"
+    },
+    {
+      "receipt": "native-controller-asan.json",
+      "sha256": "76900beb0e7307e8e9a1d3096ca35cc6e5d0180347434ab2cf54b7cd2ab1bb40",
+      "binary_sha256": "399dfe916cc810cb7639a77a91d9f807896814b086f408d33b35993955dd42a1"
+    },
+    {
+      "receipt": "native-mailbox-faults-asan.json",
+      "sha256": "f70cab93944b613c05e03dd0b3e2858c3ecc6072ce4250af4473fb3fca5fe754",
+      "binary_sha256": "d6cfc2c4220a25875bce52cc04b209caf9277aaa6edecfe1f27126257149148c"
+    },
+    {
+      "receipt": "native-controller-tsan.json",
+      "sha256": "989efd452bfdb7ce628228c3fb423395034c6fa043d762afa3b3d077f8365904",
+      "binary_sha256": "6e0f3bd37ee40ec41b693a1b9c8d551fb77473d77bbef9895a12a82fe798c84c"
+    },
+    {
+      "receipt": "native-mailbox-faults-tsan.json",
+      "sha256": "ea023db0e725d281dc8ce5b80e99fd793b3d1d6f97c05e19e30c0bfdc379378b",
+      "binary_sha256": "789e0348fd0b97422189e25e538e5ad0e6e9e683421cda8cc0fbdaa35ffc64ec"
+    }
+  ],
+  "tests": 6,
+  "source_sha256": {
+    "qualification_extra40.py": "677612e7bf76caceefe0a3981567dcbda0a640078d5bd435a92c906da95319ae"
+  }
+}

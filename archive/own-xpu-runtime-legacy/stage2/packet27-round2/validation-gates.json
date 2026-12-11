@@ -1,0 +1,778 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "scope": "K1 and K2 argument validation, every registered class and linked candidate; exact production K2 extents; no arithmetic in validate-only mode",
+  "checks": [
+    {
+      "compiler": "host",
+      "entry": "nongemv-fixtures",
+      "poison": false,
+      "returncode": 0,
+      "binary_sha256": "82afda6b36e247b38f3bb64f019b27b54e890b9ac17c3f94dc3444dd27491255",
+      "evidence": "validation-1791760182041020384/host-nongemv-fixtures",
+      "gemv_entry_calls": 712,
+      "small_entry_calls": 56,
+      "small_workloads": [
+        "small.ffn.q6",
+        "small.ffn.q8",
+        "small.gdn.ab",
+        "small.hc",
+        "small.mini.ffn",
+        "small.mini.gdn.ab",
+        "small.mini.hc"
+      ],
+      "workloads": [
+        "attention.gdn",
+        "attention.qsa",
+        "expsdown",
+        "expsgate.iq2",
+        "expsgate.iq3",
+        "gdn.qkv.q6",
+        "gdn.qkv.q8",
+        "gdn.z.q6",
+        "gdn.z.q8",
+        "hc.gate",
+        "hc.low",
+        "logits",
+        "ple.key",
+        "ple.value",
+        "qsa.k",
+        "qsa.qgate",
+        "qsa.v"
+      ],
+      "candidate_coverage": {
+        "attention.gdn": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "attention.qsa": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "expsdown": [
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "p27.rows2sg",
+          "r5"
+        ],
+        "expsgate.iq2": [
+          "p25.half_table",
+          "p25.paired_input",
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p27.fp32_input",
+          "r5"
+        ],
+        "expsgate.iq3": [
+          "p25.half_table",
+          "p25.paired_input",
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p27.fp32_input",
+          "r5"
+        ],
+        "gdn.qkv.q6": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.qkv.q8": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.z.q6": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.z.q8": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "hc.gate": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "hc.low": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "logits": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "ple.key": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "ple.value": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.k": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.qgate": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.v": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ]
+      },
+      "entry_trace_sha256": "1a99026408f489d686ee5f674a33fd0fb7bf934b67596ef974db5bc4fb1b6fb1",
+      "receipt_sha256": "662e9d98c577582fa9940439f8c7c479b5f04e9c33f3a773f89f92c50f57ca57"
+    },
+    {
+      "compiler": "host",
+      "entry": "nongemv-fixtures",
+      "poison": true,
+      "returncode": 1,
+      "binary_sha256": "82afda6b36e247b38f3bb64f019b27b54e890b9ac17c3f94dc3444dd27491255",
+      "evidence": "validation-1791760182041020384/host-nongemv-fixtures-poison"
+    },
+    {
+      "compiler": "host",
+      "entry": "k2-fixtures",
+      "poison": false,
+      "returncode": 0,
+      "binary_sha256": "decb06c5ce54a9b83ffed0a0a0ae22a3eafd01c34ff781e35942394f7821d6aa",
+      "evidence": "validation-1791760182041020384/host-k2-fixtures",
+      "gemv_entry_calls": 178,
+      "small_entry_calls": 8,
+      "small_workloads": [
+        "small.ffn.q6",
+        "small.ffn.q8",
+        "small.gdn.ab",
+        "small.hc"
+      ],
+      "workloads": [
+        "attention.gdn",
+        "attention.qsa",
+        "expsdown",
+        "expsgate.iq2",
+        "expsgate.iq3",
+        "gdn.qkv.q6",
+        "gdn.qkv.q8",
+        "gdn.z.q6",
+        "gdn.z.q8",
+        "hc.gate",
+        "hc.low",
+        "logits",
+        "ple.key",
+        "ple.value",
+        "qsa.k",
+        "qsa.qgate",
+        "qsa.v"
+      ],
+      "candidate_coverage": {
+        "attention.gdn": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "attention.qsa": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "expsdown": [
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "p27.rows2sg",
+          "r5"
+        ],
+        "expsgate.iq2": [
+          "p25.half_table",
+          "p25.paired_input",
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p27.fp32_input",
+          "r5"
+        ],
+        "expsgate.iq3": [
+          "p25.half_table",
+          "p25.paired_input",
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p27.fp32_input",
+          "r5"
+        ],
+        "gdn.qkv.q6": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.qkv.q8": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.z.q6": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.z.q8": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "hc.gate": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "hc.low": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "logits": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "ple.key": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "ple.value": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.k": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.qgate": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.v": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ]
+      },
+      "entry_trace_sha256": "268ffb0e101eb102fca4528e02e9ec71f2adb05b202e7427287ebe6a4f8a49a9",
+      "receipt_sha256": "c68650eeb955d0220a43988bb93732698f9b39bf0751eab7ba55c1042fb86fd2"
+    },
+    {
+      "compiler": "host",
+      "entry": "k2-fixtures",
+      "poison": true,
+      "returncode": 1,
+      "binary_sha256": "decb06c5ce54a9b83ffed0a0a0ae22a3eafd01c34ff781e35942394f7821d6aa",
+      "evidence": "validation-1791760182041020384/host-k2-fixtures-poison"
+    },
+    {
+      "compiler": "host",
+      "continued_after_failures": [
+        "gemv:gdn.qkv",
+        "norm",
+        "streams"
+      ]
+    },
+    {
+      "compiler": "icpx-host",
+      "entry": "nongemv-fixtures",
+      "poison": false,
+      "returncode": 0,
+      "binary_sha256": "749900218f60d7d0e33e193c8c6f3469bd9b9f641ac0432f9dd90f99869103b4",
+      "evidence": "validation-1791760182041020384/icpx-host-nongemv-fixtures",
+      "gemv_entry_calls": 712,
+      "small_entry_calls": 56,
+      "small_workloads": [
+        "small.ffn.q6",
+        "small.ffn.q8",
+        "small.gdn.ab",
+        "small.hc",
+        "small.mini.ffn",
+        "small.mini.gdn.ab",
+        "small.mini.hc"
+      ],
+      "workloads": [
+        "attention.gdn",
+        "attention.qsa",
+        "expsdown",
+        "expsgate.iq2",
+        "expsgate.iq3",
+        "gdn.qkv.q6",
+        "gdn.qkv.q8",
+        "gdn.z.q6",
+        "gdn.z.q8",
+        "hc.gate",
+        "hc.low",
+        "logits",
+        "ple.key",
+        "ple.value",
+        "qsa.k",
+        "qsa.qgate",
+        "qsa.v"
+      ],
+      "candidate_coverage": {
+        "attention.gdn": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "attention.qsa": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "expsdown": [
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "p27.rows2sg",
+          "r5"
+        ],
+        "expsgate.iq2": [
+          "p25.half_table",
+          "p25.paired_input",
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p27.fp32_input",
+          "r5"
+        ],
+        "expsgate.iq3": [
+          "p25.half_table",
+          "p25.paired_input",
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p27.fp32_input",
+          "r5"
+        ],
+        "gdn.qkv.q6": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.qkv.q8": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.z.q6": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.z.q8": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "hc.gate": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "hc.low": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "logits": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "ple.key": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "ple.value": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.k": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.qgate": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.v": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ]
+      },
+      "entry_trace_sha256": "1a99026408f489d686ee5f674a33fd0fb7bf934b67596ef974db5bc4fb1b6fb1",
+      "receipt_sha256": "001de4d2913a6a85e5902d395d9b580a694e32e5c86a0315988223c1fe174d47"
+    },
+    {
+      "compiler": "icpx-host",
+      "entry": "nongemv-fixtures",
+      "poison": true,
+      "returncode": 1,
+      "binary_sha256": "749900218f60d7d0e33e193c8c6f3469bd9b9f641ac0432f9dd90f99869103b4",
+      "evidence": "validation-1791760182041020384/icpx-host-nongemv-fixtures-poison"
+    },
+    {
+      "compiler": "icpx-host",
+      "entry": "k2-fixtures",
+      "poison": false,
+      "returncode": 0,
+      "binary_sha256": "4f3d22c6133da10299c4bc7107837ff1d07d5a293b5c278f9478f05b74d67222",
+      "evidence": "validation-1791760182041020384/icpx-host-k2-fixtures",
+      "gemv_entry_calls": 178,
+      "small_entry_calls": 8,
+      "small_workloads": [
+        "small.ffn.q6",
+        "small.ffn.q8",
+        "small.gdn.ab",
+        "small.hc"
+      ],
+      "workloads": [
+        "attention.gdn",
+        "attention.qsa",
+        "expsdown",
+        "expsgate.iq2",
+        "expsgate.iq3",
+        "gdn.qkv.q6",
+        "gdn.qkv.q8",
+        "gdn.z.q6",
+        "gdn.z.q8",
+        "hc.gate",
+        "hc.low",
+        "logits",
+        "ple.key",
+        "ple.value",
+        "qsa.k",
+        "qsa.qgate",
+        "qsa.v"
+      ],
+      "candidate_coverage": {
+        "attention.gdn": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "attention.qsa": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "expsdown": [
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "p27.rows2sg",
+          "r5"
+        ],
+        "expsgate.iq2": [
+          "p25.half_table",
+          "p25.paired_input",
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p27.fp32_input",
+          "r5"
+        ],
+        "expsgate.iq3": [
+          "p25.half_table",
+          "p25.paired_input",
+          "p25.private_decode",
+          "p25.rows4",
+          "p25.wg32",
+          "p27.fp32_input",
+          "r5"
+        ],
+        "gdn.qkv.q6": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.qkv.q8": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.z.q6": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "gdn.z.q8": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "hc.gate": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "hc.low": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "logits": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "ple.key": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "ple.value": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.k": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.qgate": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ],
+        "qsa.v": [
+          "p25.rows4",
+          "p25.scale8",
+          "p25.wide8",
+          "p27.fp32_input",
+          "p27.packed64",
+          "r5"
+        ]
+      },
+      "entry_trace_sha256": "268ffb0e101eb102fca4528e02e9ec71f2adb05b202e7427287ebe6a4f8a49a9",
+      "receipt_sha256": "c68650eeb955d0220a43988bb93732698f9b39bf0751eab7ba55c1042fb86fd2"
+    },
+    {
+      "compiler": "icpx-host",
+      "entry": "k2-fixtures",
+      "poison": true,
+      "returncode": 1,
+      "binary_sha256": "4f3d22c6133da10299c4bc7107837ff1d07d5a293b5c278f9478f05b74d67222",
+      "evidence": "validation-1791760182041020384/icpx-host-k2-fixtures-poison"
+    },
+    {
+      "compiler": "icpx-host",
+      "continued_after_failures": [
+        "gemv:gdn.qkv",
+        "norm",
+        "streams"
+      ]
+    }
+  ],
+  "maxrss_kib": 496296
+}

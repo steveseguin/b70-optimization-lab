@@ -1,0 +1,1773 @@
+{
+  "passed": true,
+  "runs": [
+    {
+      "seed": 0,
+      "mode": "core",
+      "result": {
+        "schema": "own-runtime.iq3.packet18.cpu-tests.v1",
+        "passed": true,
+        "device_executed": false,
+        "tests": [
+          {
+            "name": "mini-1-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1291,
+              "executed": 1291,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-1-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1739,
+              "executed": 1739,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-1-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 2041,
+              "executed": 2041,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "mini-2-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 671,
+              "executed": 671,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-2-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 811,
+              "executed": 811,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-2-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 917,
+              "executed": 917,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "repeat",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1291,
+              "executed": 1291,
+              "max_ready": 1,
+              "violations": []
+            }
+          },
+          {
+            "name": "context-rejection",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-memory-mode",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-cards",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "host-native-refusal",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "real-plan-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              52629189120
+            ],
+            "dispatch_sites": 1821
+          },
+          {
+            "name": "real-plan-2",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              26165134080,
+              26464055040
+            ],
+            "dispatch_sites": 1825
+          }
+        ],
+        "binary_sha256": "276c38f12a14e335fb9af0b414b28f3266633fe1d87fbae32291ddd408530726"
+      }
+    },
+    {
+      "seed": 0,
+      "mode": "parallel",
+      "result": {
+        "schema": "own-runtime.iq3.packet18.cpu-tests.v1",
+        "passed": true,
+        "device_executed": false,
+        "tests": [
+          {
+            "name": "mini-1-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1293,
+              "executed": 1293,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-1-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1741,
+              "executed": 1741,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-1-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 2041,
+              "executed": 2041,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "mini-2-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 671,
+              "executed": 671,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-2-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 811,
+              "executed": 811,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-2-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 917,
+              "executed": 917,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "repeat",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1292,
+              "executed": 1292,
+              "max_ready": 1,
+              "violations": []
+            }
+          },
+          {
+            "name": "context-rejection",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-memory-mode",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-cards",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "host-native-refusal",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "real-plan-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              52629189120
+            ],
+            "dispatch_sites": 1821
+          },
+          {
+            "name": "real-plan-2",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              26165134080,
+              26464055040
+            ],
+            "dispatch_sites": 1825
+          }
+        ],
+        "binary_sha256": "276c38f12a14e335fb9af0b414b28f3266633fe1d87fbae32291ddd408530726"
+      }
+    },
+    {
+      "seed": 1,
+      "mode": "core",
+      "result": {
+        "schema": "own-runtime.iq3.packet18.cpu-tests.v1",
+        "passed": true,
+        "device_executed": false,
+        "tests": [
+          {
+            "name": "mini-1-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1291,
+              "executed": 1291,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-1-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1739,
+              "executed": 1739,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-1-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 2041,
+              "executed": 2041,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "mini-2-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 671,
+              "executed": 671,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-2-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 811,
+              "executed": 811,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-2-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 917,
+              "executed": 917,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "repeat",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1291,
+              "executed": 1291,
+              "max_ready": 1,
+              "violations": []
+            }
+          },
+          {
+            "name": "context-rejection",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-memory-mode",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-cards",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "host-native-refusal",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "real-plan-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              52629189120
+            ],
+            "dispatch_sites": 1821
+          },
+          {
+            "name": "real-plan-2",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              26165134080,
+              26464055040
+            ],
+            "dispatch_sites": 1825
+          }
+        ],
+        "binary_sha256": "276c38f12a14e335fb9af0b414b28f3266633fe1d87fbae32291ddd408530726"
+      }
+    },
+    {
+      "seed": 1,
+      "mode": "parallel",
+      "result": {
+        "schema": "own-runtime.iq3.packet18.cpu-tests.v1",
+        "passed": true,
+        "device_executed": false,
+        "tests": [
+          {
+            "name": "mini-1-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1293,
+              "executed": 1293,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-1-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1741,
+              "executed": 1741,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-1-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 2041,
+              "executed": 2041,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "mini-2-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 671,
+              "executed": 671,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-2-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 811,
+              "executed": 811,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-2-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 917,
+              "executed": 917,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "repeat",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1292,
+              "executed": 1292,
+              "max_ready": 1,
+              "violations": []
+            }
+          },
+          {
+            "name": "context-rejection",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-memory-mode",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-cards",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "host-native-refusal",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "real-plan-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              52629189120
+            ],
+            "dispatch_sites": 1821
+          },
+          {
+            "name": "real-plan-2",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              26165134080,
+              26464055040
+            ],
+            "dispatch_sites": 1825
+          }
+        ],
+        "binary_sha256": "276c38f12a14e335fb9af0b414b28f3266633fe1d87fbae32291ddd408530726"
+      }
+    },
+    {
+      "seed": 17,
+      "mode": "core",
+      "result": {
+        "schema": "own-runtime.iq3.packet18.cpu-tests.v1",
+        "passed": true,
+        "device_executed": false,
+        "tests": [
+          {
+            "name": "mini-1-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1291,
+              "executed": 1291,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-1-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1739,
+              "executed": 1739,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-1-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 2041,
+              "executed": 2041,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "mini-2-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 671,
+              "executed": 671,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-2-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 811,
+              "executed": 811,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-2-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 917,
+              "executed": 917,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "repeat",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1291,
+              "executed": 1291,
+              "max_ready": 1,
+              "violations": []
+            }
+          },
+          {
+            "name": "context-rejection",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-memory-mode",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-cards",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "host-native-refusal",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "real-plan-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              52629189120
+            ],
+            "dispatch_sites": 1821
+          },
+          {
+            "name": "real-plan-2",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              26165134080,
+              26464055040
+            ],
+            "dispatch_sites": 1825
+          }
+        ],
+        "binary_sha256": "276c38f12a14e335fb9af0b414b28f3266633fe1d87fbae32291ddd408530726"
+      }
+    },
+    {
+      "seed": 17,
+      "mode": "parallel",
+      "result": {
+        "schema": "own-runtime.iq3.packet18.cpu-tests.v1",
+        "passed": true,
+        "device_executed": false,
+        "tests": [
+          {
+            "name": "mini-1-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1293,
+              "executed": 1293,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-1-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1741,
+              "executed": 1741,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-1-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 2041,
+              "executed": 2041,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "mini-2-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 671,
+              "executed": 671,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-2-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 811,
+              "executed": 811,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-2-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 917,
+              "executed": 917,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "repeat",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1292,
+              "executed": 1292,
+              "max_ready": 1,
+              "violations": []
+            }
+          },
+          {
+            "name": "context-rejection",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-memory-mode",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-cards",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "host-native-refusal",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "real-plan-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              52629189120
+            ],
+            "dispatch_sites": 1821
+          },
+          {
+            "name": "real-plan-2",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              26165134080,
+              26464055040
+            ],
+            "dispatch_sites": 1825
+          }
+        ],
+        "binary_sha256": "276c38f12a14e335fb9af0b414b28f3266633fe1d87fbae32291ddd408530726"
+      }
+    },
+    {
+      "seed": 73,
+      "mode": "core",
+      "result": {
+        "schema": "own-runtime.iq3.packet18.cpu-tests.v1",
+        "passed": true,
+        "device_executed": false,
+        "tests": [
+          {
+            "name": "mini-1-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1291,
+              "executed": 1291,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-1-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1739,
+              "executed": 1739,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-1-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 2041,
+              "executed": 2041,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "mini-2-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 671,
+              "executed": 671,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-2-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 811,
+              "executed": 811,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-2-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 917,
+              "executed": 917,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "repeat",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1291,
+              "executed": 1291,
+              "max_ready": 1,
+              "violations": []
+            }
+          },
+          {
+            "name": "context-rejection",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-memory-mode",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-cards",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "host-native-refusal",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "real-plan-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              52629189120
+            ],
+            "dispatch_sites": 1821
+          },
+          {
+            "name": "real-plan-2",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              26165134080,
+              26464055040
+            ],
+            "dispatch_sites": 1825
+          }
+        ],
+        "binary_sha256": "276c38f12a14e335fb9af0b414b28f3266633fe1d87fbae32291ddd408530726"
+      }
+    },
+    {
+      "seed": 73,
+      "mode": "parallel",
+      "result": {
+        "schema": "own-runtime.iq3.packet18.cpu-tests.v1",
+        "passed": true,
+        "device_executed": false,
+        "tests": [
+          {
+            "name": "mini-1-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1293,
+              "executed": 1293,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-1-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1741,
+              "executed": 1741,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-1-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 2041,
+              "executed": 2041,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "mini-2-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 671,
+              "executed": 671,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1
+            ]
+          },
+          {
+            "name": "mini-2-3",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 811,
+              "executed": 811,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "name": "mini-2-8",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 917,
+              "executed": 917,
+              "max_ready": 1,
+              "violations": []
+            },
+            "exact": true,
+            "buffers": 111,
+            "values": 3553,
+            "tokens": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ]
+          },
+          {
+            "name": "repeat",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 1292,
+              "executed": 1292,
+              "max_ready": 1,
+              "violations": []
+            }
+          },
+          {
+            "name": "context-rejection",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-memory-mode",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "bad-cards",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "host-native-refusal",
+            "returncode": 1,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            }
+          },
+          {
+            "name": "real-plan-1",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              52629189120
+            ],
+            "dispatch_sites": 1821
+          },
+          {
+            "name": "real-plan-2",
+            "returncode": 0,
+            "sanitizer": {
+              "device_executed": false,
+              "submissions": 0,
+              "executed": 0,
+              "max_ready": 0,
+              "violations": []
+            },
+            "tensors": 1224,
+            "owned_weight_bytes": [
+              26165134080,
+              26464055040
+            ],
+            "dispatch_sites": 1825
+          }
+        ],
+        "binary_sha256": "276c38f12a14e335fb9af0b414b28f3266633fe1d87fbae32291ddd408530726"
+      }
+    }
+  ],
+  "cases_per_mode": 13,
+  "seeds": [
+    0,
+    1,
+    17,
+    73
+  ],
+  "device_executed": false
+}

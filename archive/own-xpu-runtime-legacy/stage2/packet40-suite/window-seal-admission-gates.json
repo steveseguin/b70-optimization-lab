@@ -1,0 +1,298 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "gates": 31,
+  "rehearsed_seal": "build-admission-candidate.json",
+  "seal_fields": [
+    "passed",
+    "sources",
+    "artifacts_sha256",
+    "official_manifest_sha256",
+    "memory_plan",
+    "input_sha256",
+    "p33_linked_fixture_host_sha256",
+    "nongemv_fixture_host_sha256",
+    "draft_capture_fixture_sha256",
+    "draft_capture_input_sha256"
+  ],
+  "consumed_seal_sha256": "24db36d2a3c314646b5524e2dbceeb503d4b7dc19142eb401fa05fdb5b8fba41",
+  "source_sha256": {
+    "window.py": "309946dba1c0fc6cbcbfd21bbe31a5b061b1dcd78010e2dbb02d34baf6c33a32",
+    "fixture_support.py": "aee4ae5d167291c52e466380239775898308c589eb08bbaba4b01df1af42c684",
+    "draft_window.py": "69f11152d91f653dd24b8a5dec28494e166e830a334aed926b5ae9b059ccb771",
+    "test_window_seal_admission.py": "cd5ac01252fa54ce3ee6604f2ec8945d483bb2a40a491e404ccd8447af7cf00c"
+  },
+  "rows": [
+    {
+      "window": "K0",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "K1a",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "K1b",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "K2",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W0p",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2s",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2s",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2n",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2n",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2x",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2x",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2d",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2d",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2c",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2c",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "KD",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": true
+    },
+    {
+      "window": "W2m",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2m",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2mc",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2mc",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "WS",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "WSs",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2m-speed",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2m-speed",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2m-exact",
+      "controller": "python",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "W2m-exact",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "WS64",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "WS64x",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "WS128",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    },
+    {
+      "window": "WS128x",
+      "controller": "native",
+      "admission_reached_blocked_launcher": true,
+      "device_executed": false,
+      "window_passed": false,
+      "prerequisite_and_host_health_inputs": "explicit CPU mocks",
+      "retained_capture_admission_exercised": false
+    }
+  ],
+  "meaning": "CPU admission/field-contract test passed; every window remained failed and no launch executed"
+}

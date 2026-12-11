@@ -1,0 +1,13 @@
+{
+  "schema": "packet58y.batch.v2",
+  "same_hold_required": true,
+  "standalone_hold_allowed": false,
+  "coordinator_instruction": "Run only inside an existing continuous coordinator one-card whole-host hold. Coordinator owns ordering. Keep PAUSE-B unchanged until this job drains.",
+  "hold_identity": [
+    "regular non-symlink PAUSE-B",
+    "text names one-card whole-host hold",
+    "device/inode/mtime/ctime/content hash",
+    "mtime and ctime strictly before this job latest lane-A START in events-A.jsonl"
+  ],
+  "whole_host_admission": "unchanged"
+}

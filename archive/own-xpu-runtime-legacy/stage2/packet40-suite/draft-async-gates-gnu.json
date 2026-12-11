@@ -1,0 +1,408 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "cases": 28,
+  "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+  "rows": [
+    {
+      "controller": "python",
+      "fault": "none",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 146.42643302795477
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "none",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 143.2181689888239
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "wrong",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 148.3816649997607
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "wrong",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 142.01007803785615
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "suppress",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "suppress",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "garbage",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "garbage",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "error",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "error",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "late-error",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "late-error",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "stall",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "python",
+      "fault": "stall",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "none",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 130.21877995925024
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "none",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 144.62795498548076
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "wrong",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 140.95062905107625
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "wrong",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 148.49001704715192
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "suppress",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "suppress",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "garbage",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "garbage",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "error",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "error",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "late-error",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "late-error",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "stall",
+      "retain_steps": "none",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    },
+    {
+      "controller": "native",
+      "fault": "stall",
+      "retain_steps": "1-8",
+      "target_state_files": 210,
+      "tokens": 8,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0
+      }
+    }
+  ],
+  "comparison": [
+    "every emitted token",
+    "both ranks complete target state hashes including alternate banks",
+    "standalone target mutable allocations (logical launch counter excluded)",
+    "draft mutable allocation isolation"
+  ],
+  "python_mode": "synchronous reference",
+  "native_mode": "asynchronous publication"
+}

@@ -137,6 +137,42 @@ class MeasurementCoverageTests(unittest.TestCase):
             self.assertIsNone(missing["inkling_published_measurement_rows"])
             self.assertEqual(missing["inkling_measurement_coverage"]["status"], "ledger_unavailable")
 
+    def test_legacy_ledger_path_and_arcane_tree_both_count(self):
+        # Wave-16A: the ledger moved under archive/ and the source under arcane/; a pre-move checkout (ledger at the
+        # old path) still reads its rows, and a post-move arcane/include edit still counts as Arcane source work.
+        today = dt.datetime.now(dt.timezone.utc).date()
+        row_day = today - dt.timedelta(days=2)
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+
+            def commit(path, contents, stamp, subject):
+                env = dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+                f = repo / path
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(contents)
+                subprocess.run(["git", "-C", temp, "add", path], check=True, capture_output=True)
+                subprocess.run(["git", "-C", temp, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                                "commit", "-qm", subject], check=True, capture_output=True, env=env)
+
+            subprocess.run(["git", "-C", temp, "init", "-q"], check=True, capture_output=True)
+            commit(METRICS.LEGACY_INKLING_SCOREBOARD, HEADER + "\n" + row(str(row_day)) + "\n",
+                   f"{row_day}T12:00:00+00:00", "Inkling win (pre-move path)")
+            commit("arcane/include/kernels/dpas/fixture.hpp", "edit", f"{today}T00:30:00+00:00", "Arcane edit")
+            # The index has the archive path, but the committed row is still at the legacy path.
+            (repo / METRICS.INKLING_SCOREBOARD).parent.mkdir(parents=True)
+            subprocess.run(["git", "-C", temp, "mv", METRICS.LEGACY_INKLING_SCOREBOARD, METRICS.INKLING_SCOREBOARD],
+                           check=True, capture_output=True)
+            result = json.loads(subprocess.check_output(
+                [sys.executable, str(SCRIPT), "--repo", temp, "--days", "7", "--markdown", str(repo / "r.md")]))
+            self.assertEqual(result["inkling_published_measurement_rows"]["source"],
+                             METRICS.LEGACY_INKLING_SCOREBOARD)
+            self.assertEqual(result["inkling_published_measurement_rows"]["total"], 1)
+            signal = result["inkling_measurement_coverage"]
+            self.assertEqual(signal["status"], "arcane_source_changes_after_latest_row")
+            self.assertEqual(signal["later_arcane_source_commits"], 1)
+            for path in ("arcane/src", "arcane/tools", "arcane/include", "experiments/own-xpu-runtime/shared"):
+                self.assertIn(path, signal["arcane_source_paths"])
+
 
 if __name__ == "__main__":
     unittest.main()

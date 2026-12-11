@@ -192,8 +192,17 @@ def discover_campaigns(repo: Path, since: dt.datetime, tracked: list[str]) -> li
 
 
 
-INKLING_SCOREBOARD = "experiments/own-xpu-runtime/inkling2/data/scoreboard.csv"
+# Wave-16A moved the Inkling-2 lane under archive/ (the old path is now a symlink); the pre-move path stays a
+# fallback so a checkout from before the move still reads its ledger.
+INKLING_SCOREBOARD = "archive/own-xpu-runtime-legacy/inkling2/data/scoreboard.csv"
+LEGACY_INKLING_SCOREBOARD = "experiments/own-xpu-runtime/inkling2/data/scoreboard.csv"
+INKLING_SCOREBOARD_PATHS = (INKLING_SCOREBOARD, LEGACY_INKLING_SCOREBOARD)
+# Arcane source, before (experiments/own-xpu-runtime/...) and after (arcane/...) the Wave-16A move, so history checks
+# cover both sides of the rename.
 ARCANE_SOURCE_PATHS = (
+    "arcane/src",
+    "arcane/tools",
+    "arcane/include",
     "experiments/own-xpu-runtime/b70-engine/src",
     "experiments/own-xpu-runtime/b70-engine/tools",
     "experiments/own-xpu-runtime/shared",
@@ -206,7 +215,8 @@ SCOREBOARD_COLUMNS = (
 )
 
 
-def summarize_inkling_scoreboard(source: str, today: dt.date, days: int) -> dict:
+def summarize_inkling_scoreboard(source: str, today: dt.date, days: int,
+                                 path: str = INKLING_SCOREBOARD) -> dict:
     """Count committed measurements, not campaign starts, retries or outcomes."""
     lines = source.splitlines()
     if not lines or tuple(lines[0].split(",")) != SCOREBOARD_COLUMNS:
@@ -240,7 +250,7 @@ def summarize_inkling_scoreboard(source: str, today: dt.date, days: int) -> dict
         if first_day <= day <= today:
             by_day[date] += 1
     return {
-        "source": INKLING_SCOREBOARD,
+        "source": path,
         "start_utc_date": first_day.isoformat(), "end_utc_date": today.isoformat(),
         "total": sum(by_day.values()), "by_utc_date": dict(sorted(by_day.items())),
         "malformed_rows_in_source": malformed,
@@ -343,14 +353,18 @@ def main() -> int:
     # Use the committed snapshot, not local edits. This day-level count cannot
     # fill campaign latency or distinguish attempts from repeated measurements.
     scoreboard = None
-    if INKLING_SCOREBOARD in tracked:
+    for ledger in INKLING_SCOREBOARD_PATHS:
         try:
-            scoreboard = summarize_inkling_scoreboard(
-                git(repo, "show", f"HEAD:{INKLING_SCOREBOARD}"), now.date(), a.days)
-        except (subprocess.CalledProcessError, ValueError) as error:
+            source = git(repo, "show", f"HEAD:{ledger}")
+        except subprocess.CalledProcessError:
+            continue
+        try:
+            scoreboard = summarize_inkling_scoreboard(source, now.date(), a.days, ledger)
+        except ValueError as error:
             message = f"Inkling scoreboard unavailable: {error}"
             warnings.append(message)
             print(f"warning: {message}", file=sys.stderr)
+        break
 
     coverage = measurement_coverage(repo, scoreboard, shallow)
 

@@ -24,11 +24,11 @@ jobs:
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_b70_local_engine
       - name: Test Arcane serving regressions
-        working-directory: experiments/own-xpu-runtime/b70-engine/serve
+        working-directory: arcane/serve
         timeout-minutes: 2
         run: python3 -B -m unittest discover -v -p 'test_*.py'
       - name: Test LFM3 inline embedding on CPU
-        working-directory: experiments/own-xpu-runtime/b70-engine
+        working-directory: arcane
         timeout-minutes: 2
         run: python3 -B tests/test_lfm3_inline_embedding.py
       - name: Test Gemma4 logits capacity on CPU
@@ -47,40 +47,40 @@ jobs:
         run: python3 -B -m unittest discover -s tests -p 'test_bench_openai_long_context_suite.py' -v
       - name: Flag large artifacts and reject generated caches or incomplete closeouts
         run: python3 -B tools/check-repository-hygiene.py --event-json "$GITHUB_EVENT_PATH"
-      - name: Lint Inkling2 DO-NOT-REPEAT schema
-        run: python3 -B experiments/own-xpu-runtime/inkling2/scripts/lint-do-not-repeat.py
+      - name: Lint Arcane / Inkling2 DO-NOT-REPEAT schema
+        run: python3 -B arcane/scripts/lint-do-not-repeat.py
       - name: Test LFM3 paged-KV growth on CPU
-        working-directory: experiments/own-xpu-runtime/b70-engine
+        working-directory: arcane
         timeout-minutes: 2
         run: python3 -B tests/test_lfm3_vmm_growth_clear.py
       - name: Test Inkling verifier cost override on CPU
-        working-directory: experiments/own-xpu-runtime/b70-engine
+        working-directory: arcane
         run: |
-          c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_inkling2_spec_cost.cpp -o "$RUNNER_TEMP/test-inkling-spec-cost"
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iinclude/runtime -Iinclude/loaders -Iinclude/kernels/dpas -Iinclude/kernels/moe -Iinclude/kernels/attention -Iinclude/kernels/ssm -Iinclude/kernels/norm_hc -Iinclude/kernels/quant -Iinclude/kernels/sampling tests/test_inkling2_spec_cost.cpp -o "$RUNNER_TEMP/test-inkling-spec-cost"
           "$RUNNER_TEMP/test-inkling-spec-cost"
       - name: Test Inkling snapshot and cache behavior on CPU
-        working-directory: experiments/own-xpu-runtime/b70-engine
+        working-directory: arcane
         timeout-minutes: 2
         run: |
           python3 -B tests/test_inkling2_short_context_ring.py
           python3 -B tests/test_inkling2_snapshot_capture.py
           python3 -B tests/test_inkling_cache_prefix.py
       - name: Test Qwen4 PLE owner and shard behavior on CPU
-        working-directory: experiments/own-xpu-runtime/b70-engine
+        working-directory: arcane
         timeout-minutes: 2
         run: |
           python3 -B tests/test_ple_owner_classification.py
           for test in test_ple_shard_order test_ple_cached_sort; do
-            c++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY "tests/$test.cpp" -o "$RUNNER_TEMP/$test"
+            c++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY -Iinclude -Iinclude/runtime -Iinclude/loaders -Iinclude/kernels/dpas -Iinclude/kernels/moe -Iinclude/kernels/attention -Iinclude/kernels/ssm -Iinclude/kernels/norm_hc -Iinclude/kernels/quant -Iinclude/kernels/sampling "tests/$test.cpp" -o "$RUNNER_TEMP/$test"
             "$RUNNER_TEMP/$test"
           done
       - name: Test LFM3 paged-KV reset on CPU
-        working-directory: experiments/own-xpu-runtime/b70-engine
+        working-directory: arcane
         timeout-minutes: 2
         run: python3 -B tests/test_lfm3_vmm_reset.py
       - name: Test Qwen4 host snapshot copy cleanup on CPU
-        working-directory: experiments/own-xpu-runtime/b70-engine
+        working-directory: arcane
         timeout-minutes: 2
         run: |
-          c++ -std=c++20 -O2 -Wall -Wextra -Werror -I ../shared tests/test_qwen4_host_cache_copy.cpp -o "$RUNNER_TEMP/test-qwen4-host-cache-copy"
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iinclude/runtime -Iinclude/loaders -Iinclude/kernels/dpas -Iinclude/kernels/moe -Iinclude/kernels/attention -Iinclude/kernels/ssm -Iinclude/kernels/norm_hc -Iinclude/kernels/quant -Iinclude/kernels/sampling tests/test_qwen4_host_cache_copy.cpp -o "$RUNNER_TEMP/test-qwen4-host-cache-copy"
           "$RUNNER_TEMP/test-qwen4-host-cache-copy"

@@ -1,0 +1,9 @@
+{
+  "status": "PENDING OWNER APPROVAL of this exact sentence for the third reseal (local scratch caches + 1800 s load budget); approved stays false until recorded",
+  "calibration_memory_exception": {
+    "approved": false,
+    "approved_by": "owner",
+    "minimum_mem_available_kib": 114000000,
+    "owner_approval_text": "I authorize one A367 calibrate-load measurement on steve-b70s with a calibration-only MemAvailable start floor of 114000000 KiB, a 0.5-second watchdog and the 12000000 KiB live reserve, under preregistration SHA256 d5959d82956482f1bc0e73a16df75bd49b1ecbd65a1da89fa713cafbd5dc314d and seal SHA256 b75d9f86ace2bbeaa7cde7b94a91a15230ed1676823446c238e25edf502514b0. This accepts the unmatched loading-memory risk, does not lower the packet-4 fixture floor, and does not resolve the halt or authorize another launch."
+  }
+}

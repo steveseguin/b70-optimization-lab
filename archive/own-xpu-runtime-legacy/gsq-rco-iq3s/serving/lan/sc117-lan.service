@@ -1,0 +1,123 @@
+# SC117 Qwen3.8 Flash-Next IQ3_S on the corrected own-runtime engine, LAN chat API.
+# Installed copy: ~/.config/systemd/user/sc117-lan.service (not enabled: never starts at boot).
+# Start: systemctl --user start sc117-lan   Stop: systemctl --user stop sc117-lan
+[Unit]
+Description=SC117 Flash-Next IQ3_S own-runtime LAN chat API (cards 23:00.0 + 47:00.0)
+
+[Service]
+Type=simple
+WorkingDirectory=/home/steve/llm-optimizations/experiments/own-xpu-runtime/gsq-rco-iq3s/serving/lan
+ExecStart=/usr/bin/python3 -B -u /home/steve/llm-optimizations/experiments/own-xpu-runtime/gsq-rco-iq3s/serving/lan/service.py --bind 192.168.2.44 --port 18160
+# No restart policy, no SIGKILL: on stop the coordinator FINISHes both ranks and waits for drain.
+Environment=SC117_ACTIVATIONS=f32
+# Context (prompt + output): 32768 since 2026-10-26 (engine 1ccb7712cc7a; card-27 lab: 4096 vs 32768 bitwise on rank 1,
+# 8K batched == token-by-token, 30K without fault). The F32 state oracle and the gate markers are keyed by context.
+# 65536 since 2026-10-26 (engine with rope-65536.bf16; needs split 24: at 23/25 rank 1's KV passes the 30 GiB cap;
+# card-27 lab: 4096 vs 65536 bitwise on rank 1). Each start also checks the state against the 4096 oracle as prefixes.
+Environment=SC117_CONTEXT=65536
+# Rank output directories on local RAM disk, not the ntfs-3g USB mount: FUSE stalls on per-token stream appends cost up
+# to 30% decode (49.5 -> 40 tok/s under USB write load, 2026-10-25). About 6 MB per run; per-request dirs are pruned.
+Environment=SC117_EVIDENCE_PARENT=/dev/shm/sc117-lan-evidence
+Environment=SC117_ADAPTER=adapter6.py
+Environment=SC117_ENGINE_RECEIPT=/home/steve/llm-optimizations/experiments/own-xpu-runtime/engine/receipts/6280724f7c75.json
+Environment=SC117_PREFILL_ROWS=256
+Environment=SC117_DISPATCH=/home/steve/llm-optimizations/experiments/own-xpu-runtime/gsq-rco-iq3s/serving/lan/dispatch-f32-select-gdn2.json
+# Draft-only head prefix (first 91392 token ids; target head unchanged). Suite 2026-10-25: full 38.17 tok/s (hits 4568),
+# 80128 39.13 (4489), 91392 39.42 (4527), 122880 39.22 (4556); outputs byte-identical in every case.
+Environment=OWNRT_DRAFT_PREFIX_ROWS=91392
+# Layer split (rank 0 holds layers 0..split-1 and the draft). It follows the stage balance: 2026-10-25 suite on
+# 0f478d44: 23/25 40.60, 22/26 41.26 tok/s; after the GDN/route/argmax kernels (2145dea2): 22/26 43.46, 23/25 44.13.
+# Outputs identical in every case; 21/27 exceeds the 30 GiB per-card plan cap.
+# 23/25 at the 65536 context since 2026-10-26 12:50 (research/split23): with the qsa.raw ring and packed prefill shadows
+# rank 1 measures 32.19 GB of the 32.21 GB plan cap at 256-row chunks; without them use 24 at 65536.
+Environment=SC117_TARGET_SPLIT=23
+# Speculation-miss machinery from the BF16 record line, admitted for F32 state (redo-bank proof): rotate recurrent banks,
+# batch the snapshot copies, capture only written KV rows. Suite 2026-10-25: control 41.56 tok/s (102 MB copied per
+# speculative step, rollback 3.3-4 ms), banks-batch+static 42.26 (46 MB in one submission, rollback 2.4 ms),
+# banks-batch-overlap 42.18; outputs identical, oracle zero differences, prefill gate with misses 13/13.
+Environment=OWNRT_MISS=banks-batch
+Environment=OWNRT_SNAPSHOT_HOST=static
+# Draft-only kernels from the BF16 record line (packet59) where faster per the draft device profile (2026-10-25: draft
+# span 1758 -> ~1450 us, qsa.attention 217 -> 46 us); excluded: experts (no FP8 kernel), route, qgate, hc gates (slower).
+# Suite 45.51 -> 46.53 tok/s, hits 4527 -> 4533, outputs identical.
+Environment=OWNRT_DRAFT_KERNELS=qsa_attention,attention_output,fuse_attention_combine,hc_a_low,hc_f_low,hc_final_low,fuse_hc_a_low,fuse_hc_f_low,fuse_hc_final_low,hc_final_gate,fuse_hc_final_mix,hc_a_inject,hc_f_inject,embedding_norm,hidden_norm,hc_a_norm,hc_f_norm,final_norm,hidden_projection,embedding_projection,fuse_hidden_merge,qsa_k,qsa_v,qsa_iq,qsa_ik,router,shared_gate,shared_up,shared_down,shared_router,fuse_shared_activation
+# One expert status check per layer over the gate/up/down statuses (sets the error exactly when a separate check would):
+# two fewer launches per layer. Suite 46.53 -> 46.85 tok/s, outputs identical.
+Environment=OWNRT_MERGE_CHECKS=1
+# Exact O(n) QSA select (scores in a register tree, radix threshold, chunked compaction; same ids as the all-pairs
+# rank). Card-27 rank-1 lab 2026-10-26: 30K prefill + decode bitwise on 1,079 buffers; decode half at 30K 20.52 -> 18.35 ms.
+Environment=OWNRT_SELECT_TOPK=1
+# Exact faster QSA select (2026-10-26, research/qsa-select-2): coalesced indexer scores per subgroup, register-held
+# radix select with 4 histogram copies, one packed compaction scan, all-lane integer rank count; same ids and order.
+Environment=OWNRT_SELECT_FAST=1
+# RESET zeroes the same allocations with one device store kernel each instead of 4 MiB host uploads (2026-10-26;
+# card-27 session test at 32K: restored state equal to the uninterrupted run, bitwise).
+Environment=OWNRT_RESET_DEVICE_ZERO=1
+# Exact QSA decode attention (2026-10-26, research/qsa-attention): one 512-lane group per (row, KV head, tile) so the
+# 12 query heads sharing a KV head load each K/V row together, a blocked combine, and the error/active guard read once
+# per group (a per-lane device-scope atomic load serialized the old passes). Same trees; card-27 lab bitwise.
+Environment=OWNRT_ATTN_HEADS=1
+Environment=OWNRT_ATTN_COMBINE2=1
+# Exact dense prefill weight reuse (2026-10-26, research/prefill-reuse): each weight decoded once per step for a
+# register tile of weight rows x tokens, per-output arithmetic unchanged; rank-1 dense prefill 3.52 -> 1.10 ms per row.
+Environment=OWNRT_PREFILL_REUSE2=1
+# Exact decode experts, dense decode GEMVs and expert-grouped prefill (2026-10-26, research/decode-experts,
+# research/dense-decode, research/prefill-experts, merged in research/merge-b13): same per-output arithmetic.
+# The grouped prefill gains with chunk size, hence 256-row chunks (card 1 about 31.7 GB, card 2 31.8 GB, under the
+# 32.2 GB cap).
+Environment=OWNRT_EXPERTS_V2=1
+Environment=OWNRT_DENSE_DECODE_V2=1
+Environment=OWNRT_PREFILL_EXPERTS=1
+# Raw-size dense Q6_K/Q8_0 weights (2026-10-26, research/dense-raw): head, qkv, gdn.z, qgate and attention decode
+# raw GGUF blocks to the identical values; every element is checked against the expanded rows at load.
+Environment=OWNRT_DENSE_RAW=1
+# Rank-1 storage for split 23 at 64K (research/split23): qsa.raw keys in a 512-row ring (only 3 rows are ever read back),
+# prefill row shadows with disjoint live ranges share memory. Storage only; outputs bitwise equal.
+Environment=OWNRT_QSA_RAW_RING=1
+Environment=OWNRT_PREFILL_SHADOW_PACK=1
+# Exact decode-next (2026-10-26, research/decode-next): packed Q8_0 shexpdown and Q6_K block rows for the last kopt
+# Multiply decode rows, four-lane HC mix with the same h order.
+Environment=OWNRT_DECODE_NEXT=1
+# Exact decode-next2 (2026-10-26, research/decode-next2): IQ3_XXS gate/up four elements per item on 32-lane subgroups,
+# HC gate 2 rows per subgroup, mid-size BF16 rows split across two subgroups; same values and order.
+Environment=OWNRT_DECODE_NEXT2=1
+# Exact rank-0 draft work (2026-10-26, research/rank0-lab): raw Q6_K draft-head rows, BF16 QSA head sharing,
+# packed FP8 expert loads and four-stream hidden merge. Lab: 1,029 target + 71 draft buffers and all guesses bitwise;
+# draft 2.19 -> 1.73 ms, 4096-row replay 6.03 -> 5.08 s. Normal service startup gates still required.
+Environment=OWNRT_DRAFT_HEAD_RAW=1
+Environment=OWNRT_DRAFT_ATTN=1
+Environment=OWNRT_DRAFT_EXPERTS_V2=1
+Environment=OWNRT_DRAFT_MERGE=1
+# Exact token-one GDN producer/consumer schedule (card-43 lab): 16 subgroups prepare normalized Q/K and 48 gate
+# values once for the incumbent 6144 recurrent-state subgroups. Three full comparisons: 1029 target +71 draft buffers
+# bitwise, identical guesses; interleaved rank-0 half 10.875 -> 10.673 ms. Multi-token calls retain the incumbent.
+Environment=OWNRT_GDN_PREP=1
+# Engine sessions (2026-10-26): a conversation of >= 256 tokens is parked (rank ops 17-19, both ranks + the draft's
+# reverse row, sealed manifest) before a RESET would evict it, and restored when a later prompt extends it.
+Environment=SC117_SESSIONS=1
+Environment=SC117_SESSION_DIR=/dev/shm/sc117-sessions
+Environment=SC117_SESSION_BUDGET_GB=16
+Environment=SC117_SESSION_READBACK=1
+# 64K sessions (2026-10-26): a parked 65536-token conversation is about 4.2 GB over both ranks; VERIFY holds it in
+# rank anonymous memory, inside the 8 GiB aggregate bound (about 0.7 GB used besides rank 0's lookup copy).
+Environment=SC117_SESSION_MAX_TOKENS=65536
+# Disk copies of parked sessions on the RAID (ntfs-3g; no renames or locks there): they outlive reboots and RAM eviction
+# and come back to RAM when a prompt extends them. Copies run only while the engine is idle.
+Environment=SC117_SESSION_ARCHIVE=/mnt/raid-models/sc117-session-archive
+Environment=SC117_SESSION_ARCHIVE_GB=200
+# Keeper model (lab 2026-10-26, opt-in): a second model id sc117-qwen3.8-flash-next-iq3s-ownrt-keeper runs ctxkeeper's
+# long-context policy in process (keeper.py): bounded view, NOTES, archive, hidden recall; a pinned head checkpoint per
+# conversation is restored after each cut. Requests for the plain model id are unchanged. Needs SC117_SESSIONS=1 for
+# the checkpoints. CPU tests: test_service.py (KeeperTests); device test: keeper_device_test.py.
+Environment=SC117_KEEPER=1
+Environment=SC117_KEEPER_DIR=/dev/shm/sc117-keeper
+Environment=SC117_KEEPER_LIB=/home/steve/llm-optimizations/tools/ctxkeeper
+Restart=no
+KillMode=process
+KillSignal=SIGTERM
+SendSIGKILL=no
+TimeoutStopSec=infinity
+LimitAS=infinity
+LimitCORE=0
+Nice=19
+CPUAffinity=0-3 16-19

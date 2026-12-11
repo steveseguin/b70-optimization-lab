@@ -18,6 +18,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tracked_path import resolve_tracked_links
+
+
 FORMAT = "b70-reproduction-guide-catalog-v1"
 CLASSIFICATIONS = {
     "starter-guide",
@@ -787,7 +791,9 @@ def _validate_internal_dependency(repo: Path, owner: str, value: object) -> list
         return [f"{owner}: dependency resolves outside this repository: {value}"]
     tracked = _tracked_paths(resolved_repo)
     if tracked is not None:
-        relative = internal.as_posix().rstrip("/")
+        relative = resolve_tracked_links(resolved_repo, internal, tracked.__contains__)
+        if relative is None:
+            return [f"{owner}: dependency contains a non-portable or untracked symlink: {value}"]
         if path.is_dir():
             prefix = f"{relative}/"
             if not any(candidate.startswith(prefix) for candidate in tracked):

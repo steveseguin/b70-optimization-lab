@@ -1,0 +1,234 @@
+{
+  "schema": "packet38.window-cpu-rehearsal.v1",
+  "passed": true,
+  "device_executed": false,
+  "no_speed_claim": true,
+  "phase": "fixtures",
+  "rows": [
+    {
+      "window": "K0",
+      "passed": true,
+      "device_executed": false,
+      "cpu_receipt_contract": true,
+      "scope": "source/argument contract only; SYCL bundle build remains coordinator-only",
+      "kernel_execution": false,
+      "host_authorization_refused": true
+    },
+    {
+      "window": "K1a",
+      "passed": true,
+      "device_executed": false,
+      "cpu_receipt_contract": true,
+      "artifacts_sha256": {
+        "gnu-host/nongemv-fixtures": "b85f1c642d64cad0d283cd5bf27f191260e7b8a12969bd5adfaa093f3eaaf774",
+        "gnu-host/p33-linked-fixtures": "185e9bd51bd38f7fadad9189a656f1a3c1ae7281525510ce4b11dc3b7059e907",
+        "gnu-host/k2-fixtures": "4a1e208c68cd11621c1c8c2c3c8209664c0bf86c6f94cebb8fb0ab1176f263a8"
+      },
+      "retained_artifacts": {
+        "fixture.log": {
+          "path": "fixture.log.gz",
+          "sha256": "53d17be4c4ea11fe4113cc33aaac7ebaee8f25367e375186d321a535694659eb",
+          "uncompressed_sha256": "f03b36b1c8f33e1794e75a0003ef5d3623ea21a42eb32010eb318321d4a85ee1",
+          "uncompressed_bytes": 24
+        },
+        "linked.log": {
+          "path": "linked.log.gz",
+          "sha256": "d326e97c615cf3bfabfae9cf2a41bec41c3946aeaa70da346d571c1e5ac25ad6",
+          "uncompressed_sha256": "e9d3cbdfbd5547f1ede43efaf0408ef7c96ece0757c346fb0c296176de67a378",
+          "uncompressed_bytes": 35
+        },
+        "run0/events.jsonl": {
+          "path": "run0/events.jsonl.gz",
+          "sha256": "1660ff73c8a3ae661343747f60f3894b69b86b7cd324a4a32018bb763c123c08",
+          "uncompressed_sha256": "a8fc0f1e40fc6321ed93921f649b7fb13d9af1b37ecada9fe6924e64f4200ae5",
+          "uncompressed_bytes": 1588290
+        },
+        "run0/output.bin": {
+          "disposition": "sha256-only",
+          "uncompressed_sha256": "70e203b9ccb4abb5f08cd669579dad03d3fcefe03704b2b032660a1ad2145a1b",
+          "uncompressed_bytes": 23175840,
+          "native_receipt_path": "run0/receipt.json",
+          "native_receipt_sha256": "db1fc52b0fc55f04d7f81dd66bcc7763d134b7aa056f632a35f4bf4578259430",
+          "children_path": "children.json",
+          "children_sha256": "771a2eaa2c5dbfca38cc16b4fdec169e6684d1e54e6e4184db0db143093ff689",
+          "launch_entry": {
+            "binary": "nongemv-fixtures",
+            "binary_sha256": "b85f1c642d64cad0d283cd5bf27f191260e7b8a12969bd5adfaa093f3eaaf774",
+            "directory": "run0",
+            "pid": 763359,
+            "argv": [
+              "nice",
+              "-n",
+              "19",
+              "ionice",
+              "-c",
+              "3",
+              "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/build/gnu-host/nongemv-fixtures",
+              "--validate-only",
+              "--dispatch",
+              "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/dispatch-p38.json",
+              "--fixtures",
+              "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/build/fusion-fixtures",
+              "--output",
+              "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/build/window-cpu-fixtures-current/K1a/run0"
+            ]
+          },
+          "restoration": "Rerun the sealed fixture binary with children.json argv, a fresh output and newly allocated stop descriptor; same binary, dispatch and inputs. Device execution requires coordinator authorization.",
+          "restoration_dispatch": {
+            "path": "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/dispatch-p38.json",
+            "sha256": "2c7783ae00f9bbaee355a285b56fe46fc2178e483274c5e03c8e0e1bcbf335a5"
+          }
+        }
+      },
+      "fixture_binary_sha256": "b85f1c642d64cad0d283cd5bf27f191260e7b8a12969bd5adfaa093f3eaaf774",
+      "linked_binary_sha256": "185e9bd51bd38f7fadad9189a656f1a3c1ae7281525510ce4b11dc3b7059e907",
+      "pids": [
+        763359,
+        763372
+      ],
+      "fixture_entry_checks": 446,
+      "linked_checks": 216,
+      "validation_only": true,
+      "receipts": {
+        "run0/receipt.json": "db1fc52b0fc55f04d7f81dd66bcc7763d134b7aa056f632a35f4bf4578259430",
+        "linked/receipt.json": "c7d173cd5e2e631958fac331522332f33a3b512bafdb66d77fffe335eacd55ec"
+      }
+    },
+    {
+      "window": "K1b",
+      "passed": true,
+      "device_executed": false,
+      "cpu_receipt_contract": true,
+      "artifacts_sha256": {
+        "gnu-host/nongemv-fixtures": "b85f1c642d64cad0d283cd5bf27f191260e7b8a12969bd5adfaa093f3eaaf774",
+        "gnu-host/p33-linked-fixtures": "185e9bd51bd38f7fadad9189a656f1a3c1ae7281525510ce4b11dc3b7059e907",
+        "gnu-host/k2-fixtures": "4a1e208c68cd11621c1c8c2c3c8209664c0bf86c6f94cebb8fb0ab1176f263a8"
+      },
+      "retained_artifacts": {
+        "fixture.log": {
+          "path": "fixture.log.gz",
+          "sha256": "53d17be4c4ea11fe4113cc33aaac7ebaee8f25367e375186d321a535694659eb",
+          "uncompressed_sha256": "f03b36b1c8f33e1794e75a0003ef5d3623ea21a42eb32010eb318321d4a85ee1",
+          "uncompressed_bytes": 24
+        },
+        "linked.log": {
+          "path": "linked.log.gz",
+          "sha256": "d326e97c615cf3bfabfae9cf2a41bec41c3946aeaa70da346d571c1e5ac25ad6",
+          "uncompressed_sha256": "e9d3cbdfbd5547f1ede43efaf0408ef7c96ece0757c346fb0c296176de67a378",
+          "uncompressed_bytes": 35
+        },
+        "run0/events.jsonl": {
+          "path": "run0/events.jsonl.gz",
+          "sha256": "1660ff73c8a3ae661343747f60f3894b69b86b7cd324a4a32018bb763c123c08",
+          "uncompressed_sha256": "a8fc0f1e40fc6321ed93921f649b7fb13d9af1b37ecada9fe6924e64f4200ae5",
+          "uncompressed_bytes": 1588290
+        },
+        "run0/output.bin": {
+          "disposition": "sha256-only",
+          "uncompressed_sha256": "12d42b87427ba794ad1a5037285a63861de638d2fafc32bd44f7adc7209d5c66",
+          "uncompressed_bytes": 23175840,
+          "native_receipt_path": "run0/receipt.json",
+          "native_receipt_sha256": "f9653bc4ba35df6bc16f1ae0c5223e1ee43d10f2529d30be6ef109c6fd487e71",
+          "children_path": "children.json",
+          "children_sha256": "c9a3a4e9f7c7011f25480d72f513d80cdeb70285dba5c974524d991c0993d810",
+          "launch_entry": {
+            "binary": "nongemv-fixtures",
+            "binary_sha256": "b85f1c642d64cad0d283cd5bf27f191260e7b8a12969bd5adfaa093f3eaaf774",
+            "directory": "run0",
+            "pid": 763377,
+            "argv": [
+              "nice",
+              "-n",
+              "19",
+              "ionice",
+              "-c",
+              "3",
+              "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/build/gnu-host/nongemv-fixtures",
+              "--validate-only",
+              "--dispatch",
+              "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/dispatch-p38.json",
+              "--fixtures",
+              "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/build/fusion-fixtures",
+              "--output",
+              "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/build/window-cpu-fixtures-current/K1b/run0"
+            ]
+          },
+          "restoration": "Rerun the sealed fixture binary with children.json argv, a fresh output and newly allocated stop descriptor; same binary, dispatch and inputs. Device execution requires coordinator authorization.",
+          "restoration_dispatch": {
+            "path": "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/dispatch-p38.json",
+            "sha256": "2c7783ae00f9bbaee355a285b56fe46fc2178e483274c5e03c8e0e1bcbf335a5"
+          }
+        }
+      },
+      "fixture_binary_sha256": "b85f1c642d64cad0d283cd5bf27f191260e7b8a12969bd5adfaa093f3eaaf774",
+      "linked_binary_sha256": "185e9bd51bd38f7fadad9189a656f1a3c1ae7281525510ce4b11dc3b7059e907",
+      "pids": [
+        763377,
+        763381
+      ],
+      "fixture_entry_checks": 446,
+      "linked_checks": 216,
+      "validation_only": true,
+      "receipts": {
+        "run0/receipt.json": "f9653bc4ba35df6bc16f1ae0c5223e1ee43d10f2529d30be6ef109c6fd487e71",
+        "linked/receipt.json": "c7d173cd5e2e631958fac331522332f33a3b512bafdb66d77fffe335eacd55ec"
+      }
+    },
+    {
+      "window": "K2",
+      "passed": true,
+      "device_executed": false,
+      "cpu_receipt_contract": true,
+      "artifacts_sha256": {
+        "gnu-host/nongemv-fixtures": "b85f1c642d64cad0d283cd5bf27f191260e7b8a12969bd5adfaa093f3eaaf774",
+        "gnu-host/p33-linked-fixtures": "185e9bd51bd38f7fadad9189a656f1a3c1ae7281525510ce4b11dc3b7059e907",
+        "gnu-host/k2-fixtures": "4a1e208c68cd11621c1c8c2c3c8209664c0bf86c6f94cebb8fb0ab1176f263a8"
+      },
+      "retained_artifacts": {
+        "fixture.log": {
+          "path": "fixture.log.gz",
+          "sha256": "548f595b70a938b1e45bed77e980e2ac98ba978b659a3af3c7afe0f3f576a175",
+          "uncompressed_sha256": "12d1bb5efea39cac146a5626acd95fc7dd40edf5a1dda4251dbae8eedb0102a7",
+          "uncompressed_bytes": 24
+        },
+        "run0/events.jsonl": {
+          "path": "run0/events.jsonl.gz",
+          "sha256": "0d3750101b07f28833991e76632d752e970e6ae27f972b6f87c53f7c4c5c4792",
+          "uncompressed_sha256": "2f19f35031792ef1eeda1f7ec6b82e92476d4852478105dcd9b1063e2aaab98e",
+          "uncompressed_bytes": 897541
+        },
+        "summary.log": {
+          "path": "summary.log.gz",
+          "sha256": "ce1b26ebf378ffc831140e35daf308b203809e45f2796a4c6ee7032170ca57a9",
+          "uncompressed_sha256": "d8e06ed45699d4d90c8fd727d7be3fd8785b543a6b9965c5f6b0e0bf7152c19e",
+          "uncompressed_bytes": 35078
+        }
+      },
+      "summary_archive": "evidence/window-cpu-k2-summary.json.gz",
+      "summary_archive_sha256": "f9b7a62224f24bdc533a997e29166d88f0cbdebc8141e8d27c511bd9d4a1ff92",
+      "summary_sha256": "102ba556d1faa22e99ca65619d22ce9cb26d137f140a1a7620460137fbb00f35",
+      "fixture_binary_sha256": "4a1e208c68cd11621c1c8c2c3c8209664c0bf86c6f94cebb8fb0ab1176f263a8",
+      "entry_checks": 552,
+      "summary_exercised": true,
+      "device_timing_rejected": true,
+      "summary_failure_count": 4050,
+      "summary_failure_examples": [
+        "activation/specialised: ffn-routed-act-1.fixture: missing repetitions: activation/packet18",
+        "activation/specialised: ffn-routed-act-1.fixture: missing repetitions: activation/specialised",
+        "activation/specialised: ffn-routed-act-1.fixture: no valid repetitions: activation/packet18",
+        "activation/specialised: ffn-routed-act-1.fixture: no valid repetitions: activation/specialised"
+      ],
+      "validation_only": true
+    }
+  ],
+  "wrapper_tests": 36,
+  "wrapper_tests_deferred_to": null,
+  "new_latch_regressions": 3,
+  "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+  "limitations": [
+    "K0 SYCL bundle build has no host equivalent and remains coordinator-only",
+    "K1 registration dryrun uses validation-only mode; full arithmetic gate is separate",
+    "CPU K2 emits zero GPU timestamps and is required to fail device timing admission",
+    "mini requests exercise receipts/controller/reset; real-model oracle windows remain pending"
+  ]
+}

@@ -132,6 +132,26 @@ hidden += up[layer, position](silu(down[layer, position](hidden)))
         self.assertEqual(report["known_broken_total"], 1)
         self.assertEqual(report["baseline_errors"], [])
 
+    def test_baseline_follows_tracked_directory_move_for_notes_and_host_symlinks(self):
+        self.git("init", "-q", "-b", "main")
+        document = self.write("archive/note.md", "[old](missing.md)")
+        host = "/mnt/historical/source.md"
+        (self.root / "archive/host.md").symlink_to(host)
+        (self.root / "legacy").symlink_to("archive")
+        self.write("data/doc-link-baseline.json", json.dumps({
+            "known_broken": [{"document": "legacy/note.md", "link": "missing.md",
+                              "document_sha256": hashlib.sha256(document.read_bytes()).hexdigest()}],
+            "known_host_symlink_documents": [{"document": "legacy/host.md", "symlink_target": host,
+                "symlink_sha256": hashlib.sha256(host.encode()).hexdigest()}],
+        }))
+        self.git("add", "archive", "legacy")
+        result = self.run_check("--all-tracked")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1 known-broken", result.stdout)
+        self.assertIn("known-host-bound document archive/host.md", result.stdout)
+        self.git("rm", "--cached", "legacy")
+        self.assertEqual(self.run_check("--all-tracked").returncode, 1)
+
     def test_pinned_baseline_rejects_changed_or_removed_evidence(self):
         for change, message in (("document", "document_sha256 mismatch"),
                                 ("source", "resolved_source_sha256 mismatch"),
@@ -212,6 +232,20 @@ hidden += up[layer, position](silu(down[layer, position](hidden)))
         self.assertEqual(self.run_check("--all-tracked").returncode, 1)
         self.git("add", "actual.txt")
         self.assertEqual(self.run_check("--all-tracked").returncode, 0)
+
+    def test_directory_alias_chain_requires_every_link_and_destination(self):
+        self.git("init", "-q", "-b", "main")
+        self.write("README.md", "[file](legacy/evidence/run.txt) [directory](legacy/evidence/)")
+        self.write("archive/evidence/run.txt", "result")
+        (self.root / "legacy").symlink_to("moved")
+        (self.root / "moved").symlink_to("archive")
+        self.git("add", "README.md", "legacy")
+        for staged, expected in (((), 1), (("archive",), 1), (("moved",), 0)):
+            with self.subTest(staged=staged):
+                if staged:
+                    self.git("add", *staged)
+                result = self.run_check("--all-tracked")
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
     def test_relative_symlink_document_cannot_read_untracked_source(self):
         self.git("init", "-q", "-b", "main")
