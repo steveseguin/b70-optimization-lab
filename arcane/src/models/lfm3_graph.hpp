@@ -1,5 +1,7 @@
 #pragma once
 // models/lfm3_graph.hpp — Native LFM3 hybrid short-convolution / GQA graph.
+// Wave-16C: also runs LFM2 / LFM2.5 (lfm2: 3-tap short conv, head_dim 64, no attention gate, no RoPE factors,
+// token_embd_norm final norm) and LFM2.5 MoE (lfm2moe: dense leading blocks, then sigmoid/softmax-routed experts).
 // ModelOpt NVFP4 FFN scales are applied after dequantization; activation input_scale tensors are not used.
 
 #include "model_graph.hpp"
@@ -42,7 +44,12 @@ inline void require_in_order(const sycl::queue& q) {
     if (!q.is_in_order()) throw std::invalid_argument("LFM3 requires an in-order SYCL queue");
 }
 
+// Causal depthwise short convolution over the B*x gate. LCache is the GGUF shortconv.l_cache
+// (7 on lfm3, 3 on lfm2 / lfm2moe); the per-channel state holds the previous DConv = LCache - 1 inputs.
+template <int LCache>
 struct ShortconvKernel {
+    static_assert(LCache >= 2 && LCache <= 8, "unsupported short-convolution cache length");
+    static constexpr int DConv = LCache - 1;
     const float *bcx, *conv_w;
     float* conv_state;
     float* out;
@@ -53,36 +60,144 @@ struct ShortconvKernel {
         const size_t e = it.get_global_id(0);
         const size_t width = static_cast<size_t>(E);
         if (e >= width) return;
-        float history[6];
+        float history[DConv];
         #pragma unroll
-        for (int j = 0; j < 6; ++j) history[j] = conv_state[e * 6 + j];
+        for (int j = 0; j < DConv; ++j) history[j] = conv_state[e * DConv + j];
         for (int m = 0; m < M; ++m) {
             const size_t row = static_cast<size_t>(m) * 3 * width + e;
             const float bx = bcx[row] * bcx[row + 2 * width];
             float sum = 0.0f;
             #pragma unroll
-            for (int j = 0; j < 6; ++j) sum += history[j] * conv_w[e * 7 + j];
-            sum += bx * conv_w[e * 7 + 6];
+            for (int j = 0; j < DConv; ++j) sum += history[j] * conv_w[e * LCache + j];
+            sum += bx * conv_w[e * LCache + DConv];
             out[static_cast<size_t>(m) * width + e] = bcx[row + width] * sum;
             #pragma unroll
-            for (int j = 0; j < 5; ++j) history[j] = history[j + 1];
-            history[5] = bx;
+            for (int j = 0; j + 1 < DConv; ++j) history[j] = history[j + 1];
+            history[DConv - 1] = bx;
         }
         #pragma unroll
-        for (int j = 0; j < 6; ++j) conv_state[e * 6 + j] = history[j];
+        for (int j = 0; j < DConv; ++j) conv_state[e * DConv + j] = history[j];
     }
 };
 
 inline void launch_shortconv(
     sycl::queue& q, const float* bcx, const float* conv_w, float* conv_state,
-    float* out, int M, int E
+    float* out, int M, int E, int l_cache
 ) {
     require_in_order(q);
     constexpr int WG = 128;
     const size_t count = static_cast<size_t>(E);
     const size_t glob = ((count + WG - 1) / WG) * WG;
-    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG),
-                             ShortconvKernel{bcx, conv_w, conv_state, out, M, E}));
+    const sycl::nd_range<1> range(glob, WG);
+    switch (l_cache) {
+        case 3: prof_emit(q.parallel_for(range, ShortconvKernel<3>{bcx, conv_w, conv_state, out, M, E})); break;
+        case 7: prof_emit(q.parallel_for(range, ShortconvKernel<7>{bcx, conv_w, conv_state, out, M, E})); break;
+        default: throw std::invalid_argument("Unsupported LFM short-convolution cache length");
+    }
+}
+
+// lfm2moe router (llama.cpp build_moe_ffn with norm_w): probs = sigmoid (gating 2) or softmax (gating 1) of the
+// router logits; experts are selected on probs + exp_probs_b (ties -> lower expert id) and weighted by the
+// unbiased probs, normalised by max(sum, 2^-14) and then scaled. One sub-group per token, at most
+// 16 * MaxPerLane experts and 16 selected experts, everything in registers.
+template <int MaxPerLane>
+struct Lfm2MoeRouteKernel {
+    static constexpr int SG = 16;
+    const float* logits;   // [M, n_experts]
+    const float* bias;     // optional [n_experts]
+    int32_t* out_ids;      // [M, top_k]
+    float* out_wts;        // [M, top_k]
+    int n_experts, top_k;
+    bool use_softmax;
+    float w_scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return kernel_properties(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const size_t m = it.get_group(0);
+        const float* lm = logits + m * static_cast<size_t>(n_experts);
+        constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+        float prob[MaxPerLane];
+        float sel[MaxPerLane];
+        #pragma unroll
+        for (int j = 0; j < MaxPerLane; ++j) {
+            const int e = j * SG + lane;
+            prob[j] = e < n_experts ? lm[e] : neg_inf;
+        }
+        if (use_softmax) {
+            float mx = neg_inf;
+            #pragma unroll
+            for (int j = 0; j < MaxPerLane; ++j) mx = sycl::fmax(mx, prob[j]);
+            mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+            float sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < MaxPerLane; ++j) {
+                prob[j] = j * SG + lane < n_experts ? sycl::exp(prob[j] - mx) : 0.0f;
+                sum += prob[j];
+            }
+            sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+            const float inv = 1.0f / sum;
+            #pragma unroll
+            for (int j = 0; j < MaxPerLane; ++j) prob[j] *= inv;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < MaxPerLane; ++j)
+                prob[j] = j * SG + lane < n_experts ? 1.0f / (1.0f + sycl::exp(-prob[j])) : 0.0f;
+        }
+        #pragma unroll
+        for (int j = 0; j < MaxPerLane; ++j) {
+            const int e = j * SG + lane;
+            sel[j] = e < n_experts ? prob[j] + (bias ? bias[e] : 0.0f) : neg_inf;
+        }
+
+        int my_id = 0;
+        float my_w = 0.0f, wsum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            float best = neg_inf;
+            int best_e = std::numeric_limits<int>::max();
+            #pragma unroll
+            for (int j = 0; j < MaxPerLane; ++j) {
+                if (sel[j] > best) { best = sel[j]; best_e = j * SG + lane; }
+            }
+            const float top = sycl::reduce_over_group(sg, best, sycl::maximum<float>());
+            int win = sycl::reduce_over_group(sg, best == top ? best_e : std::numeric_limits<int>::max(),
+                                              sycl::minimum<int>());
+            if (win >= n_experts) win = 0;   // non-finite logits: keep the expert index in range
+            float w = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < MaxPerLane; ++j) {
+                if (j * SG + lane == win) { w = prob[j]; sel[j] = neg_inf; }
+            }
+            w = sycl::reduce_over_group(sg, w, sycl::plus<float>());
+            if (lane == k) { my_id = win; my_w = w; }
+            wsum += w;
+        }
+        if (lane < top_k) {
+            float w = my_w / sycl::fmax(wsum, 6.103515625e-5f);
+            if (w_scale != 0.0f && w_scale != 1.0f) w *= w_scale;
+            out_ids[m * static_cast<size_t>(top_k) + lane] = my_id;
+            out_wts[m * static_cast<size_t>(top_k) + lane] = w;
+        }
+    }
+};
+
+inline void launch_lfm2moe_route(
+    sycl::queue& q, const float* logits, const float* bias, int32_t* out_ids, float* out_wts,
+    int M, int n_experts, int top_k, bool use_softmax, float w_scale
+) {
+    require_in_order(q);
+    if (n_experts <= 0 || n_experts > 256 || top_k <= 0 || top_k > 16 || top_k > n_experts)
+        throw std::invalid_argument("Unsupported lfm2moe router geometry");
+    constexpr int SG = 16;
+    const sycl::nd_range<1> range(static_cast<size_t>(M) * SG, SG);
+    if (n_experts <= 4 * SG) {
+        prof_emit(q.parallel_for(range, Lfm2MoeRouteKernel<4>{logits, bias, out_ids, out_wts, n_experts, top_k,
+                                                              use_softmax, w_scale}));
+    } else {
+        prof_emit(q.parallel_for(range, Lfm2MoeRouteKernel<16>{logits, bias, out_ids, out_wts, n_experts, top_k,
+                                                               use_softmax, w_scale}));
+    }
 }
 
 struct RopeKernel {
@@ -264,6 +379,7 @@ public:
     struct Layer {
         bool is_conv = false;
         bool is_swa = false;
+        bool is_moe = false;   // lfm2moe layers l >= leading_dense_block_count
         float* attn_norm = nullptr;
         float* ffn_norm = nullptr;
         float* post_attn_norm = nullptr;
@@ -273,9 +389,12 @@ public:
         float* conv_w = nullptr;
         float* rope_freqs = nullptr;
         float* conv_state = nullptr;
+        float* exp_probs_b = nullptr;
         DevWeight wq, wk, wv, wo, w_head_gate;
         DevWeight wconv_in, wconv_out;
         DevWeight wgate, wup, wdown;
+        DevWeight w_router, w_gate_exps, w_up_exps, w_down_exps;
+        float s_router = 1.0f;
         float sq = 1.0f, sk = 1.0f, sv = 1.0f, swo = 1.0f, s_head_gate = 1.0f;
         float sconv_in = 1.0f, sconv_out = 1.0f;
         float sgate = 1.0f, sup = 1.0f, sdown = 1.0f;
@@ -289,7 +408,10 @@ public:
 
     Lfm3Graph(const GGUFFile& gguf, int card, int ctx_limit, bool use_q8_kv)
         : cfg(gguf.cfg), q8_kv(use_q8_kv) {
-        if (cfg.arch != "lfm3") throw std::invalid_argument("Lfm3Graph requires lfm3 architecture");
+        // Wave-16C: the same hybrid short-conv / GQA graph runs LFM2.5 (lfm2) and LFM2.5 MoE (lfm2moe).
+        if (cfg.arch != "lfm3" && cfg.arch != "lfm2" && cfg.arch != "lfm2moe")
+            throw std::invalid_argument("Lfm3Graph requires the lfm3, lfm2 or lfm2moe architecture");
+        is_lfm3 = cfg.arch == "lfm3";
         validate_geometry(gguf);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         // Shared GQA iterates int positions in strides of 16, including its final increment.
@@ -329,9 +451,33 @@ public:
             return dev->upload_f32(ti);
         };
 
+        // lfm2moe expert banks [n_experts][rows][cols], consumed directly by launch_moe_ffn (never repacked).
+        auto experts = [&](const std::string& name, int cols, int rows) {
+            const auto& ti = gguf.require(name);
+            const size_t ne = static_cast<size_t>(n_experts);
+            if (!ti.host_ptr || ti.n_dims != 3 || ti.ne[0] != static_cast<size_t>(cols) ||
+                ti.ne[1] != static_cast<size_t>(rows) || ti.ne[2] != ne || ti.ne[3] != 1)
+                throw std::runtime_error("Invalid LFM2 expert tensor shape: " + name);
+            const size_t stride = ggml_row_bytes(ti.type, ti.ne[0]);
+            const size_t nrows = static_cast<size_t>(rows) * ne;
+            if (stride > std::numeric_limits<size_t>::max() / nrows || ti.nbytes != stride * nrows)
+                throw std::runtime_error("Invalid LFM2 expert tensor size: " + name);
+            switch (ti.type) {
+                case GGML_Q8_0: case GGML_Q4_0: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+                case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_F16: case GGML_BF16: case GGML_F32:
+                    break;
+                default: throw std::runtime_error("Unsupported LFM2 expert weight type: " + name);
+            }
+            if (gguf.find(name.substr(0, name.size() - 7) + ".scale"))
+                throw std::runtime_error("Unsupported scaled LFM2 expert tensor: " + name);
+            return dev->upload_weight(ti, stage, ti.file_ptr);
+        };
+
         const int E = cfg.n_embd, FF = cfg.n_ff;
         tok_embd = matrix("token_embd.weight", E, cfg.vocab_size, true);
-        output_norm = floats("output_norm.weight", E);
+        // LFM2 / LFM2.5 GGUFs name the final norm token_embd_norm.weight (llama.cpp LLM_TENSOR_OUTPUT_NORM_LFM2).
+        output_norm = floats(gguf.find("output_norm.weight") || is_lfm3 ? "output_norm.weight"
+                                                                      : "token_embd_norm.weight", E);
         if (gguf.find("output.weight")) {
             lm_head = matrix("output.weight", E, cfg.vocab_size);
             lm_head_scale = tensor_scale(gguf, "output.weight");
@@ -345,11 +491,14 @@ public:
         init_vmm_kv();
         const size_t kv_elems = static_cast<size_t>(max_ctx) * kv_dim;
         const size_t kv_sc_elems = static_cast<size_t>(max_ctx) * (kv_dim / 32);
+        const bool has_swa_pattern = gguf.meta_ia.count(cfg.arch + ".attention.sliding_window_pattern") != 0;
         for (int l = 0; l < cfg.n_layers; ++l) {
             Layer& lw = layers[l];
             const std::string pre = "blk." + std::to_string(l) + ".";
             lw.is_conv = cfg.layer_kv_heads[l] == 0;
-            lw.is_swa = cfg.layer_is_swa[l];
+            // lfm2 / lfm2moe: without a per-layer pattern, a positive sliding_window makes every attention layer SWA.
+            lw.is_swa = (is_lfm3 || has_swa_pattern) ? bool(cfg.layer_is_swa[l]) : (!lw.is_conv && cfg.swa_window > 0);
+            lw.is_moe = l >= leading_dense;
             lw.attn_norm = floats(pre + "attn_norm.weight", E);
             lw.ffn_norm = floats(pre + "ffn_norm.weight", E);
             const auto* post_attn = gguf.find(pre + "post_attention_norm.weight");
@@ -361,38 +510,55 @@ public:
                 lw.post_ffn_norm = floats(post_ffn->name, E);
             }
 
-            lw.wgate = matrix(pre + "ffn_gate.weight", E, FF);
-            lw.wup = matrix(pre + "ffn_up.weight", E, FF);
-            lw.wdown = matrix(pre + "ffn_down.weight", FF, E);
-            lw.sgate = tensor_scale(gguf, pre + "ffn_gate.weight");
-            lw.sup = tensor_scale(gguf, pre + "ffn_up.weight");
-            lw.sdown = tensor_scale(gguf, pre + "ffn_down.weight");
+            if (lw.is_moe) {
+                lw.w_router = matrix(pre + "ffn_gate_inp.weight", E, n_experts);
+                lw.s_router = tensor_scale(gguf, pre + "ffn_gate_inp.weight");
+                lw.w_gate_exps = experts(pre + "ffn_gate_exps.weight", E, ff_exp);
+                lw.w_up_exps = experts(pre + "ffn_up_exps.weight", E, ff_exp);
+                if (lw.w_up_exps.type != lw.w_gate_exps.type)
+                    throw std::runtime_error("Unsupported mixed LFM2 gate/up expert types at layer " + std::to_string(l));
+                lw.w_down_exps = experts(pre + "ffn_down_exps.weight", ff_exp, E);
+                if (const auto* bias = gguf.find(pre + "ffn_exp_probs_b.bias")) {
+                    lw.exp_probs_b = floats(bias->name, n_experts);
+                }
+            } else {
+                lw.wgate = matrix(pre + "ffn_gate.weight", E, FF);
+                lw.wup = matrix(pre + "ffn_up.weight", E, FF);
+                lw.wdown = matrix(pre + "ffn_down.weight", FF, E);
+                lw.sgate = tensor_scale(gguf, pre + "ffn_gate.weight");
+                lw.sup = tensor_scale(gguf, pre + "ffn_up.weight");
+                lw.sdown = tensor_scale(gguf, pre + "ffn_down.weight");
+            }
 
             if (lw.is_conv) {
                 lw.wconv_in = matrix(pre + "shortconv.in_proj.weight", E, 3 * E);
                 lw.wconv_out = matrix(pre + "shortconv.out_proj.weight", E, E);
-                lw.conv_w = floats(pre + "shortconv.conv.weight", 7, E);
+                lw.conv_w = floats(pre + "shortconv.conv.weight", l_cache, E);
                 lw.sconv_in = tensor_scale(gguf, pre + "shortconv.in_proj.weight");
                 lw.sconv_out = tensor_scale(gguf, pre + "shortconv.out_proj.weight");
-                lw.conv_state = dev->alloc_dev<float>(static_cast<size_t>(6) * cfg.n_embd);
+                lw.conv_state = dev->alloc_dev<float>(static_cast<size_t>(d_conv()) * cfg.n_embd);
             } else {
                 lw.wq = matrix(pre + "attn_q.weight", E, E);
                 lw.wk = matrix(pre + "attn_k.weight", E, kv_dim);
                 lw.wv = matrix(pre + "attn_v.weight", E, kv_dim);
                 lw.wo = matrix(pre + "attn_output.weight", E, E);
-                lw.w_head_gate = matrix(pre + "attn_gate.weight", E, cfg.n_heads);
+                // LFM3 per-head output gate; absent on lfm2 / lfm2moe (attention output feeds attn_output).
+                if (is_lfm3 || gguf.find(pre + "attn_gate.weight")) {
+                    lw.w_head_gate = matrix(pre + "attn_gate.weight", E, cfg.n_heads);
+                    lw.s_head_gate = tensor_scale(gguf, pre + "attn_gate.weight");
+                }
                 lw.q_norm = floats(pre + "attn_q_norm.weight", cfg.head_dim);
                 lw.k_norm = floats(pre + "attn_k_norm.weight", cfg.head_dim);
-                if (!lw.is_swa) {
+                if (!lw.is_swa || !is_lfm3) {
                     const auto* local = gguf.find(pre + "rope_freqs.weight");
                     lw.rope_freqs = local ? upload_rope(*local) : shared_rope;
-                    if (!lw.rope_freqs) throw std::runtime_error("Missing LFM3 full-attention rope_freqs.weight");
+                    if (!lw.rope_freqs && is_lfm3)
+                        throw std::runtime_error("Missing LFM3 full-attention rope_freqs.weight");
                 }
                 lw.sq = tensor_scale(gguf, pre + "attn_q.weight");
                 lw.sk = tensor_scale(gguf, pre + "attn_k.weight");
                 lw.sv = tensor_scale(gguf, pre + "attn_v.weight");
                 lw.swo = tensor_scale(gguf, pre + "attn_output.weight");
-                lw.s_head_gate = tensor_scale(gguf, pre + "attn_gate.weight");
                 if (!q8_kv) {
                     if (!lw.k_f16) {
                         lw.k_f16 = dev->alloc_dev<sycl::half>(kv_elems);
@@ -427,6 +593,12 @@ public:
         d_up = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_ff));
         d_act = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_ff));
         d_logits = dev->alloc_dev<float>(cfg.vocab_size);
+        if (leading_dense < cfg.n_layers) {
+            d_router_logits = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, n_experts));
+            d_exp_ids = dev->alloc_dev<int32_t>(elems(MAX_PREFILL_CHUNK, top_k));
+            d_exp_wts = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, top_k));
+            d_moe_act = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, top_k) * static_cast<size_t>(ff_exp));
+        }
         reset();
     }
 
@@ -434,7 +606,8 @@ public:
         cur_pos = 0;
         hc.on_reset();
         for (const Layer& lw : layers) {
-            if (lw.conv_state) dev->q.memset(lw.conv_state, 0, sizeof(float) * 6 * cfg.n_embd);
+            if (lw.conv_state)
+                dev->q.memset(lw.conv_state, 0, sizeof(float) * static_cast<size_t>(d_conv()) * cfg.n_embd);
         }
 #if defined(B70_HAS_L0_BCS_INTEROP)
         // Experimental: the pool retains a copy of dev->q. Both convolution
@@ -460,9 +633,16 @@ public:
 
     int current_pos() const override { return cur_pos; }
 
+    // Lossless keeps launch_moe_ffn on its exact-FP32 expert paths (lfm2moe); balanced allows the XMX paths.
+    bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
+        if (mode != int(QualityMode::Lossless) && mode != int(QualityMode::Balanced)) return false;
+        quality_mode_ = static_cast<QualityMode>(mode);
+        return true;
+    }
+
     // ---- Wave-10A host prefix cache: every attention layer's K/V rows [0..pos) (full-attention AND SWA layers;
     // both index the linear max_ctx buffer, so the whole prefix is the exact state; FP16 or Q8_0, VMM rows bounce
-    // through d_up), then every short-conv layer's 6 x n_embd conv_state window (it IS the recurrent state).
+    // through d_up), then every short-conv layer's (l_cache - 1) x n_embd conv_state window (it IS the recurrent state).
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("LFM3", 1); }
     bool supports_host_prefill() const override { return hc.active(1); }
@@ -475,7 +655,12 @@ public:
     }
     int hc_wide_slots() const noexcept { return 1; }
     int hc_max_ctx() const noexcept { return max_ctx; }
-    HostCacheKey hc_key() const noexcept { return hc_glue::make_key(q8_kv); }
+    HostCacheKey hc_key() const noexcept {
+        HostCacheKey key = hc_glue::make_key(q8_kv);
+        // lfm2moe: lossless (exact FP32) and balanced expert paths give different states; dense graphs are unaffected.
+        if (leading_dense < cfg.n_layers) key.quality_mode = int(quality_mode_);
+        return key;
+    }
     int hc_ranks() const noexcept { return 1; }
     sycl::queue& hc_queue(int /*r*/) { return dev->q; }
     template <class Fn>
@@ -486,7 +671,7 @@ public:
             fn(p, off, bytes, vmm);
             off += bytes;
         };
-        const size_t conv_bytes = static_cast<size_t>(6) * static_cast<size_t>(cfg.n_embd) * sizeof(float);
+        const size_t conv_bytes = static_cast<size_t>(d_conv()) * static_cast<size_t>(cfg.n_embd) * sizeof(float);
         for (Layer& lw : layers) {
             if (lw.is_conv) {
                 emit(lw.conv_state, conv_bytes, false);
@@ -630,53 +815,108 @@ private:
     }
 
     void validate_geometry(const GGUFFile& gguf) {
+        const std::string p = cfg.arch + ".";
         // The shared launchers round 32-bit batch extents up to a work group.
         constexpr int max_batch_dim = (std::numeric_limits<int>::max() - 255) / MAX_PREFILL_CHUNK;
+        // Shared GQA kernels take any head size up to 256 in multiples of 32 (LFM3 128, LFM2.5 64);
+        // the Q8_0 KV scale rows also need kv_dim % 32 == 0, which head_dim % 32 == 0 gives.
+        const bool head_ok = cfg.head_dim > 0 && cfg.head_dim <= 256 && cfg.head_dim % 32 == 0 &&
+                             (!is_lfm3 || cfg.head_dim == 128);
         if (cfg.n_embd <= 0 || cfg.n_embd > max_batch_dim / 3 || cfg.n_ff <= 0 || cfg.n_ff > max_batch_dim ||
-            cfg.n_layers <= 0 || cfg.n_heads <= 0 || cfg.head_dim != 128 ||
+            cfg.n_layers <= 0 || cfg.n_heads <= 0 || !head_ok ||
             static_cast<int64_t>(cfg.n_heads) * cfg.head_dim != cfg.n_embd || cfg.rope_dim != cfg.head_dim ||
-            cfg.max_ctx_train <= 0 || cfg.swa_window <= 0 || cfg.vocab_size <= 0 ||
-            cfg.vocab_size > std::numeric_limits<int>::max() - 255 ||
+            cfg.max_ctx_train <= 0 || cfg.swa_window < 0 || (is_lfm3 && cfg.swa_window == 0) ||
+            cfg.vocab_size <= 0 || cfg.vocab_size > std::numeric_limits<int>::max() - 255 ||
             !(std::isfinite(cfg.rms_eps) && cfg.rms_eps > 0.0f) ||
             !(std::isfinite(cfg.rope_theta) && cfg.rope_theta > 0.0f) ||
-            !(std::isfinite(cfg.rope_theta_swa) && cfg.rope_theta_swa > 0.0f))
-            throw std::runtime_error("Unsupported LFM3 geometry");
+            (is_lfm3 && !(std::isfinite(cfg.rope_theta_swa) && cfg.rope_theta_swa > 0.0f)))
+            throw std::runtime_error("Unsupported " + cfg.arch + " geometry");
         auto integer = [&](const char* key, int expected, bool required = true) {
-            const auto it = gguf.meta_i.find(std::string("lfm3.") + key);
+            const auto it = gguf.meta_i.find(p + key);
             if ((it == gguf.meta_i.end() && required) || (it != gguf.meta_i.end() && it->second != expected))
-                throw std::runtime_error(std::string("Invalid LFM3 metadata: ") + key);
+                throw std::runtime_error("Invalid " + cfg.arch + " metadata: " + key);
         };
-        integer("shortconv.l_cache", 7);
+        auto optional_int = [&](const char* key, int64_t fallback) {
+            const auto it = gguf.meta_i.find(p + key);
+            return it == gguf.meta_i.end() ? fallback : it->second;
+        };
+        // llama.cpp LLM_KV_SHORTCONV_L_CACHE: LFM3 uses 7 taps, LFM2 / LFM2.5 (dense and MoE) use 3.
+        const int64_t lc = optional_int("shortconv.l_cache", -1);
+        if (lc != 7 && (is_lfm3 || lc != 3))
+            throw std::runtime_error("Unsupported " + cfg.arch + " shortconv.l_cache");
+        l_cache = static_cast<int>(lc);
         integer("block_count", cfg.n_layers);
         integer("embedding_length", cfg.n_embd);
         integer("feed_forward_length", cfg.n_ff);
         integer("attention.head_count", cfg.n_heads);
         integer("context_length", cfg.max_ctx_train);
-        integer("attention.sliding_window", cfg.swa_window);
+        integer("attention.sliding_window", cfg.swa_window, is_lfm3);
         integer("attention.key_length", cfg.head_dim, false);
         integer("attention.value_length", cfg.head_dim, false);
         integer("rope.dimension_count", cfg.head_dim, false);
         integer("attention.causal", 1, false);
-        auto layer_array = [&](const char* key) -> const std::vector<int64_t>& {
-            const auto it = gguf.meta_ia.find(std::string("lfm3.") + key);
+        auto layer_array = [&](const char* key, bool required) -> const std::vector<int64_t>* {
+            const auto it = gguf.meta_ia.find(p + key);
+            if (it == gguf.meta_ia.end() && !required) return nullptr;
             if (it == gguf.meta_ia.end() || it->second.size() != static_cast<size_t>(cfg.n_layers))
-                throw std::runtime_error(std::string("Invalid LFM3 per-layer metadata: ") + key);
-            return it->second;
+                throw std::runtime_error("Invalid " + cfg.arch + " per-layer metadata: " + key);
+            return &it->second;
         };
-        const auto& heads = layer_array("attention.head_count_kv");
-        const auto& pattern = layer_array("attention.sliding_window_pattern");
+        const auto& heads = *layer_array("attention.head_count_kv", true);
+        // LFM3 marks SWA layers explicitly; lfm2 / lfm2moe derive them from sliding_window (see the constructor).
+        const auto* pattern = layer_array("attention.sliding_window_pattern", is_lfm3);
         bool any_swa = false;
         for (size_t l = 0; l < heads.size(); ++l) {
             if (heads[l] < 0 || heads[l] > cfg.n_heads ||
                 (heads[l] && (cfg.n_heads % heads[l] != 0 || (kv_heads && heads[l] != kv_heads))))
-                throw std::runtime_error("Invalid or nonuniform LFM3 KV-head count");
-            if ((pattern[l] != 0 && pattern[l] != 1) || (pattern[l] && !heads[l]))
-                throw std::runtime_error("Invalid LFM3 sliding-window pattern");
+                throw std::runtime_error("Invalid or nonuniform " + cfg.arch + " KV-head count");
+            if (pattern) {
+                const int64_t swa = (*pattern)[l];
+                if ((swa != 0 && swa != 1) || (swa && !heads[l]))
+                    throw std::runtime_error("Invalid " + cfg.arch + " sliding-window pattern");
+                any_swa |= swa != 0;
+            }
             if (heads[l]) kv_heads = static_cast<int>(heads[l]);
-            any_swa |= pattern[l] != 0;
         }
-        if (!any_swa) throw std::runtime_error("LFM3 requires sliding-window attention");
+        if (is_lfm3 && !any_swa) throw std::runtime_error("LFM3 requires sliding-window attention");
+        if (kv_heads <= 0) throw std::runtime_error(cfg.arch + " requires at least one attention layer");
         kv_dim = kv_heads * cfg.head_dim;
+
+        leading_dense = cfg.n_layers;
+        if (cfg.arch != "lfm2moe") return;
+        // lfm2moe (llama.cpp lfm2moe.cpp + build_moe_ffn): blk.[0, leading_dense) dense, the rest routed.
+        const int64_t lead = optional_int("leading_dense_block_count", 0);
+        const int64_t gating = optional_int("expert_gating_func", 2);   // 1 softmax, 2 sigmoid
+        if (lead < 0 || lead > cfg.n_layers) throw std::runtime_error("Invalid lfm2moe leading_dense_block_count");
+        if (gating != 1 && gating != 2) throw std::runtime_error("Unsupported lfm2moe expert_gating_func");
+        leading_dense = static_cast<int>(lead);
+        if (leading_dense == cfg.n_layers) return;
+        gating_softmax = gating == 1;
+        n_experts = cfg.expert_count;
+        top_k = cfg.expert_used_count;
+        integer("expert_count", n_experts);
+        integer("expert_used_count", top_k);
+        expert_w_scale = cfg.expert_weights_scale > 0.0f ? cfg.expert_weights_scale : 1.0f;
+        if (!std::isfinite(expert_w_scale)) throw std::runtime_error("Invalid lfm2moe expert_weights_scale");
+        if (n_experts <= 0 || n_experts > 256 || top_k <= 0 || top_k > 16 || top_k > n_experts)
+            throw std::runtime_error("Unsupported lfm2moe expert geometry");
+        // expert_feed_forward_length is a scalar or a per-layer array (llama.cpp get_key_or_arr); the array
+        // must be uniform over the routed layers. Without either, take it from the first routed bank.
+        int64_t ff = 0;
+        if (const auto it = gguf.meta_i.find(p + "expert_feed_forward_length"); it != gguf.meta_i.end()) {
+            ff = it->second;
+        } else if (const auto* arr = layer_array("expert_feed_forward_length", false)) {
+            for (int l = leading_dense; l < cfg.n_layers; ++l) {
+                if (l > leading_dense && (*arr)[l] != ff)
+                    throw std::runtime_error("Nonuniform lfm2moe expert_feed_forward_length");
+                ff = (*arr)[l];
+            }
+        } else {
+            const auto& bank = gguf.require("blk." + std::to_string(leading_dense) + ".ffn_gate_exps.weight");
+            ff = bank.n_dims == 3 ? static_cast<int64_t>(bank.ne[1]) : 0;
+        }
+        if (ff <= 0 || ff > max_batch_dim) throw std::runtime_error("Invalid lfm2moe expert_feed_forward_length");
+        ff_exp = static_cast<int>(ff);
     }
 
     // rows == 0 denotes a rank-one vector. All consumers index using model geometry.
@@ -737,7 +977,7 @@ private:
             if (lw.is_conv) {
                 launch_gemm(dev->q, lw.wconv_in.type, lw.wconv_in.ptr, d_norm, d_bcx, 3 * cfg.n_embd, cfg.n_embd, M);
                 lfm3_detail::launch_scale(dev->q, d_bcx, elems(M, 3 * cfg.n_embd), lw.sconv_in);
-                lfm3_detail::launch_shortconv(dev->q, d_bcx, lw.conv_w, lw.conv_state, d_y, M, cfg.n_embd);
+                lfm3_detail::launch_shortconv(dev->q, d_bcx, lw.conv_w, lw.conv_state, d_y, M, cfg.n_embd, l_cache);
                 launch_gemm(dev->q, lw.wconv_out.type, lw.wconv_out.ptr, d_y, d_op, cfg.n_embd, cfg.n_embd, M);
                 lfm3_detail::launch_scale(dev->q, d_op, elems(M, cfg.n_embd), lw.sconv_out);
             } else {
@@ -749,7 +989,8 @@ private:
                 lfm3_detail::launch_scale(dev->q, d_v, elems(M, kv_dim), lw.sv);
                 launch_head_rmsnorm(dev->q, d_q, lw.q_norm, M, cfg.n_heads, cfg.head_dim, cfg.rms_eps);
                 launch_head_rmsnorm(dev->q, d_k, lw.k_norm, M, kv_heads, cfg.head_dim, cfg.rms_eps);
-                const float theta = lw.is_swa ? cfg.rope_theta_swa : cfg.rope_theta;
+                // lfm2 / lfm2moe SWA layers keep the global RoPE base (llama.cpp lfm2 get_rope_params).
+                const float theta = (is_lfm3 && lw.is_swa) ? cfg.rope_theta_swa : cfg.rope_theta;
                 lfm3_detail::launch_rope(dev->q, d_q, M, cfg.n_heads, cfg.head_dim, cur_pos,
                                          theta, lw.rope_freqs);
                 lfm3_detail::launch_rope(dev->q, d_k, M, kv_heads, cfg.head_dim, cur_pos,
@@ -765,10 +1006,12 @@ private:
                     launch_gqa_attn_impl<true>(dev->q, d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                d_attn, M, cur_pos, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
                 }
-                launch_gemm(dev->q, lw.w_head_gate.type, lw.w_head_gate.ptr, d_norm, d_head_gate,
-                            cfg.n_heads, cfg.n_embd, M);
-                lfm3_detail::launch_scale(dev->q, d_head_gate, elems(M, cfg.n_heads), lw.s_head_gate);
-                lfm3_detail::launch_attention_gate(dev->q, d_attn, d_head_gate, M, cfg.n_heads, cfg.head_dim);
+                if (lw.w_head_gate.ptr) {
+                    launch_gemm(dev->q, lw.w_head_gate.type, lw.w_head_gate.ptr, d_norm, d_head_gate,
+                                cfg.n_heads, cfg.n_embd, M);
+                    lfm3_detail::launch_scale(dev->q, d_head_gate, elems(M, cfg.n_heads), lw.s_head_gate);
+                    lfm3_detail::launch_attention_gate(dev->q, d_attn, d_head_gate, M, cfg.n_heads, cfg.head_dim);
+                }
                 launch_gemm(dev->q, lw.wo.type, lw.wo.ptr, d_attn, d_op, cfg.n_embd, cfg.n_embd, M);
                 lfm3_detail::launch_scale(dev->q, d_op, elems(M, cfg.n_embd), lw.swo);
             }
@@ -776,12 +1019,27 @@ private:
                                                    d_x, M, cfg.n_embd, cfg.rms_eps);
 
             launch_rmsnorm(dev->q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
-            launch_gemm(dev->q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, cfg.n_ff, cfg.n_embd, M);
-            launch_gemm(dev->q, lw.wup.type, lw.wup.ptr, d_norm, d_up, cfg.n_ff, cfg.n_embd, M);
-            lfm3_detail::launch_scaled_swiglu(dev->q, d_gate, d_up, d_act, M, cfg.n_ff, lw.sgate, lw.sup);
-            launch_gemm(dev->q, lw.wdown.type, lw.wdown.ptr, d_act, d_op, cfg.n_embd, cfg.n_ff, M);
-            lfm3_detail::launch_post_norm_residual(dev->q, d_op, lw.sdown, lw.post_ffn_norm,
-                                                   d_x, M, cfg.n_embd, cfg.rms_eps);
+            if (lw.is_moe) {
+                launch_gemm(dev->q, lw.w_router.type, lw.w_router.ptr, d_norm, d_router_logits,
+                            n_experts, cfg.n_embd, M);
+                lfm3_detail::launch_scale(dev->q, d_router_logits, elems(M, n_experts), lw.s_router);
+                lfm3_detail::launch_lfm2moe_route(dev->q, d_router_logits, lw.exp_probs_b, d_exp_ids, d_exp_wts,
+                                                  M, n_experts, top_k, gating_softmax, expert_w_scale);
+                launch_moe_ffn(dev->q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
+                               lw.w_gate_exps.ptr, lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                               d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_op,
+                               M, top_k, ff_exp, cfg.n_embd, false, 0, n_experts, n_experts,
+                               quality_mode_ == QualityMode::Lossless);
+                lfm3_detail::launch_post_norm_residual(dev->q, d_op, 1.0f, lw.post_ffn_norm,
+                                                       d_x, M, cfg.n_embd, cfg.rms_eps);
+            } else {
+                launch_gemm(dev->q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, cfg.n_ff, cfg.n_embd, M);
+                launch_gemm(dev->q, lw.wup.type, lw.wup.ptr, d_norm, d_up, cfg.n_ff, cfg.n_embd, M);
+                lfm3_detail::launch_scaled_swiglu(dev->q, d_gate, d_up, d_act, M, cfg.n_ff, lw.sgate, lw.sup);
+                launch_gemm(dev->q, lw.wdown.type, lw.wdown.ptr, d_act, d_op, cfg.n_embd, cfg.n_ff, M);
+                lfm3_detail::launch_post_norm_residual(dev->q, d_op, lw.sdown, lw.post_ffn_norm,
+                                                       d_x, M, cfg.n_embd, cfg.rms_eps);
+            }
         }
     }
 
@@ -813,7 +1071,7 @@ private:
                     fn(lw.wk);
                     fn(lw.wv);
                     fn(lw.wo);
-                    fn(lw.w_head_gate);
+                    fn(lw.w_head_gate);   // null on lfm2 / lfm2moe; both repack passes skip null weights
                 }
             }
         };
@@ -855,6 +1113,17 @@ private:
     ModelConfig cfg;
     int max_ctx = 0;
     bool q8_kv = false;
+    bool is_lfm3 = false;
+    QualityMode quality_mode_ = QualityMode::Lossless;
+    int l_cache = 7;                 // shortconv.l_cache: 7 (lfm3) or 3 (lfm2 / lfm2moe)
+    int d_conv() const noexcept { return l_cache - 1; }
+    // lfm2moe routed FFN (leading_dense == n_layers on lfm3 / lfm2: every layer dense).
+    int leading_dense = 0;
+    int n_experts = 0;
+    int top_k = 0;
+    int ff_exp = 0;
+    bool gating_softmax = false;
+    float expert_w_scale = 1.0f;
     int kv_heads = 0;
     int kv_dim = 0;
     int cur_pos = 0;
@@ -880,6 +1149,8 @@ private:
     float *d_x = nullptr, *d_norm = nullptr, *d_op = nullptr, *d_bcx = nullptr, *d_y = nullptr;
     float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr, *d_head_gate = nullptr;
     float *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_logits = nullptr;
+    float *d_router_logits = nullptr, *d_exp_wts = nullptr, *d_moe_act = nullptr;
+    int32_t* d_exp_ids = nullptr;
 };
 
 } // namespace b70

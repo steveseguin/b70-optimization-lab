@@ -357,7 +357,7 @@ class WideMtpServingTest(unittest.TestCase):
             tokens.append(value)
 
     def http(self, path, body=None, *, pieces=None, tokenizer=None, status=200,
-             strict_params=False, response_headers=None):
+             strict_params=False, response_headers=None, chat_template=""):
         class Tokenizer:
             def encode(self, text, parse_special=True):
                 return [999] if text.startswith("<|") else list(text.encode())
@@ -367,7 +367,7 @@ class WideMtpServingTest(unittest.TestCase):
 
         pool = server.ReplicaPool([server.ReplicaWorker(0, "0", self.worker, self.sched)])
         handler = server.make_http_handler(pool, tokenizer or Tokenizer(), "mock", "fake-model", ["0"], 0,
-                                           strict_params=strict_params)
+                                           strict_params=strict_params, chat_template=chat_template)
         h = handler.__new__(handler)
         h.path = path
         h.wfile = io.BytesIO()
@@ -415,6 +415,48 @@ class WideMtpServingTest(unittest.TestCase):
                 if arch == "inkling2":
                     self.assertNotIn(248053, prompt)
                     self.assertNotIn(248054, prompt)
+
+    def test_lfm2_native_chat_follows_template_think(self):
+        # Wave-16C: lfm2 / lfm2moe use the engine's native LFM chat encoder; the LFM2.5 template
+        # always opens <think>, so the request starts inside the reasoning block either way.
+        forced = '{{- "<|im_start|>assistant\\n<think>" -}}'
+        plain = '{{- "<|im_start|>assistant\\n" -}}'
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
+        for arch, template, req_extra, expected in (
+            ("lfm2", forced, {}, True),
+            ("lfm2moe", forced, {"chat_template_kwargs": {"enable_thinking": False}}, True),
+            ("lfm2", plain, {}, False),
+            ("lfm2moe", plain, {"chat_template_kwargs": {"enable_thinking": True}}, True),
+        ):
+            seen = []
+
+            def encode(messages, thinking):
+                seen.append(thinking)
+                return [1, 2, 3], []
+
+            with (self.subTest(arch=arch, template=template, req=req_extra),
+                  patch.object(self.sched, "generate_with_reason", return_value=(0, "stop"))):
+                self.worker.arch = arch
+                self.worker.native_text_chat = "lfm2"
+                self.worker.encode_native_text_chat = encode
+                self.http("/v1/chat/completions", {**body, **req_extra}, chat_template=template)
+                self.assertEqual(seen, [expected])
+
+    def test_lfm2_chat_requires_native_encoder(self):
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
+        for arch, family in (("lfm2", b"LFM2"), ("lfm2moe", b"LFM2"), ("lfm3", b"LFM3")):
+            with self.subTest(arch=arch):
+                self.worker.arch = arch
+                self.worker.native_text_chat = ""
+                self.assertIn(b"native " + family + b" chat encoding",
+                              self.http("/v1/chat/completions", body, status=400))
+
+    def test_lfm2_template_detection_and_ready_family(self):
+        self.assertTrue(server.lfm2_template_opens_think('"<|im_start|>assistant\\n<think>"'))
+        self.assertTrue(server.lfm2_template_opens_think("<|im_start|>assistant\n<think>"))
+        self.assertFalse(server.lfm2_template_opens_think('"<|im_start|>assistant\\n"'))
+        self.assertIn("lfm2", server.NATIVE_TEXT_CHAT_FAMILIES)
+        self.assertEqual(set(server.LFM_NATIVE_ARCHS), {"lfm3", "lfm2", "lfm2moe"})
 
     def test_gemma4_image_spans_openai_and_ollama(self):
         self.worker.arch = "gemma4"

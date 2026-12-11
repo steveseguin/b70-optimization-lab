@@ -20,9 +20,10 @@ namespace b70 {
 
 std::unique_ptr<ModelGraph> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots) {
-    if (gguf.cfg.arch == "lfm3") {
+    // Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) share the native LFM3 hybrid graph.
+    if (gguf.cfg.arch == "lfm3" || gguf.cfg.arch == "lfm2" || gguf.cfg.arch == "lfm2moe") {
         if (cards.size() != 1 || num_slots != 1)
-            throw std::invalid_argument("LFM3 requires exactly one GPU and one sequence slot");
+            throw std::invalid_argument(gguf.cfg.arch + " requires exactly one GPU and one sequence slot");
         return std::make_unique<Lfm3Graph>(gguf, cards.front(), ctx_limit, use_q8_kv);
     }
     return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
@@ -82,7 +83,7 @@ std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::v
     unsetenv("B70_QWEN35_VISION_PATH");
 #endif
     int k = 3;
-    if (!draft.empty() && !ks.empty()) {
+    if (!ks.empty()) {
         char* end = nullptr;
         const long v = std::strtol(ks.c_str(), &end, 10);
         if (!end || *end != '\0' || v < 0 || v > Qwen35Mtp::MAX_DRAFT)
@@ -90,7 +91,13 @@ std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::v
         k = static_cast<int>(v);
     }
     auto g = std::make_unique<Qwen35Graph>(gguf, cards, ctx_limit, use_q8_kv);
-    if (!draft.empty()) g->attach_mtp(draft, k);
+    if (!draft.empty()) {
+        g->attach_mtp(draft, k);
+    } else if (!ks.empty() && k > 0) {
+        if (gguf.cfg.nextn_predict_layers <= 0)
+            throw std::invalid_argument("Qwen35 embedded MTP requested (--mtp / --spec > 0), but model has no embedded nextn block (pass --draft <mtp.gguf>)");
+        g->attach_embedded_mtp(gguf, k);
+    }
     if (!vis_path.empty()) {
         g->attach_vision(vis_path);
         std::fprintf(stderr, "[b70_engine] Qwen3-VL image encoder %s on card %d (%.0f MiB, up to %d rows per picture)\n",

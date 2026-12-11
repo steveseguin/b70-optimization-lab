@@ -69,3 +69,53 @@ class MigratedModelTests(unittest.TestCase):
                             self.assertEqual(plan.command[plan.command.index(flag) + 1], ",".join(map(str, selected)))
                             if arch == "qwen35moe":
                                 self.assertEqual(plan.command[plan.command.index("--draft") + 1], str(draft))
+
+
+class Wave16cLfm2Tests(unittest.TestCase):
+    """Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) on the native LFM3 graph (one card, one slot)."""
+
+    def test_lfm2_family_routes_native(self):
+        self.assertIn("lfm2moe", catalog.B70_UNIVERSAL_MOE_ARCHS)
+        self.assertTrue({"lfm2", "lfm2moe", "lfm3"} <= catalog.B70_UNIVERSAL_ARCHS)
+        self.assertFalse({"lfm2", "lfm2moe", "lfm3"} & catalog.B70_UNIVERSAL_TP_ARCHS)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for arch, experts in (("lfm2", 0), ("lfm2moe", 64)):
+                _make_synthetic_gguf(root / f"local-{arch}.gguf", arch, arch, expert_count=experts)
+            with mock.patch.object(catalog, "get_model_search_dirs", return_value=[root]):
+                entries = {e.id: e for e in catalog.discover_models()}
+            for arch in ("lfm2", "lfm2moe"):
+                with self.subTest(arch=arch):
+                    path = root / f"local-{arch}.gguf"
+                    for entry in (entries[f"local-{arch}"], catalog.resolve_model(str(path))):
+                        self.assertEqual((entry.tier, entry.engine, entry.architecture), (1, "b70-universal", arch))
+                        self.assertEqual(planner._select_adapter(entry).name, "b70-universal")
+
+    def test_lfm2_plans_one_card_one_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "serve").mkdir()
+            (root / "serve" / "universal_server.py").write_text("# fake\n")
+            free_cards = [1, 2, 4, 5]
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=root):
+                for arch, experts in (("lfm2", 0), ("lfm2moe", 64)):
+                    path = _make_synthetic_gguf(root / f"{arch}.gguf", arch, arch, expert_count=experts)
+                    entry = catalog.resolve_model(str(path))
+                    for opts in (planner.LaunchOptions(gpus=1), planner.LaunchOptions(gpus=2),
+                                 planner.LaunchOptions(gpus=4), planner.LaunchOptions(profile="concurrent")):
+                        with self.subTest(arch=arch, opts=opts):
+                            plan = planner.build_launch_plan(entry, opts, free_cards=free_cards)
+                            self.assertEqual((plan.tier, plan.backend, plan.cards), (1, "b70-universal", [1]))
+                            self.assertEqual(plan.command[plan.command.index("--card") + 1], "1")
+                            self.assertNotIn("--cards", plan.command)
+                            self.assertNotIn("--slots", plan.command)
+                            self.assertEqual(plan.concurrency, 1)
+                    with self.subTest(arch=arch, replicas=2):
+                        opts = planner.LaunchOptions(profile="concurrent", replicas=2)
+                        plan = planner.build_launch_plan(entry, opts, free_cards=free_cards)
+                        self.assertEqual((plan.cards, plan.concurrency), ([1, 2], 2))
+                        self.assertNotIn("--slots", plan.command)
+                    with self.subTest(arch=arch, replica_cards="1,2"), self.assertRaisesRegex(ValueError, "1 card"):
+                        planner.build_launch_plan(entry, planner.LaunchOptions(profile="concurrent",
+                                                                               replica_cards="1,2"),
+                                                  free_cards=free_cards)

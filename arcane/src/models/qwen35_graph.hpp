@@ -49,24 +49,6 @@
 
 namespace b70 {
 
-namespace kquant_moe_dpas {
-// Borrow the rank's GDN QKV scratch during the FFN. All slices and layers
-// share one in-order queue. The reversible weight permutations use local memory.
-struct alignas(16) KquantMoeStorage {
-    static constexpr int rows = 8, slots = rows * 8, emb = 2048, max_ff = 512;
-    float down_slot[slots * emb];
-    sycl::half px[rows * emb];
-    float sx[rows * (emb / 32)];
-    sycl::half act[slots * max_ff];
-    int32_t experts[slots], counts[slots], tokens[slots * rows], slot_ids[slots * rows], unique;
-
-    static MoeDpasScratchM8 view(KquantMoeStorage* s) {
-        return {&s->unique, s->experts, s->counts, s->tokens, s->slot_ids,
-                s->px, s->sx, s->act, s->down_slot};
-    }
-};
-} // namespace kquant_moe_dpas
-
 class Qwen35Graph final : public ModelGraph {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
@@ -1020,7 +1002,8 @@ public:
     MoeLayout eligible_moe_layout(int r, const LayerShard& lw) const {
         using Storage = kquant_moe_dpas::KquantMoeStorage;
         const int ff = cfg.expert_ff_len, e = cfg.n_embd, top = cfg.expert_used_count;
-        if (!lw.is_moe || e != Storage::emb || (ff != 256 && ff != Storage::max_ff) ||
+        // The FFN borrows the GDN QKV allocation on this rank's in-order queue.
+        if (!lw.is_moe || e != Storage::emb || ff > Storage::max_ff ||
             size_t(MAX_PREFILL_CHUNK) * conv_dim_loc * sizeof(float) < sizeof(Storage)) return {};
         const int lo = r * exp_local, hi = lo + exp_local;
         const auto& rk = ranks[r];
@@ -1565,13 +1548,8 @@ public:
                 launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
                                  false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
                 const float scale = cfg.expert_weights_scale;
-                if (scale > 0.0f && scale != 1.0f) {
-                    float* weights = rk.d_exp_wts;
-                    const size_t count = static_cast<size_t>(M) * cfg.expert_used_count;
-                    prof_emit(q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) {
-                        weights[i[0]] *= scale;
-                    }));
-                }
+                if (scale > 0.0f && scale != 1.0f)
+                    launch_scale_inplace(q, rk.d_exp_wts, size_t(M) * cfg.expert_used_count, scale);
                 float* dst_moe = (tp == 1) ? rk.d_x : rk.d_partial;
                 launch_routed_ffn(r, lw, dst_moe, M);
 
@@ -1665,6 +1643,15 @@ public:
     // 1 + k rows under VerifyScope with DC-GDN (Wave-13B, see run_trunk), so rejecting drafts leaves the recurrent
     // state of the last committed row exactly. Full-attention K/V rows past cur_pos are simply stale.
     void attach_mtp(const std::string& path, int k) {
+        GGUFFile src(path, GGUFFile::SingleFileOnly{});
+        attach_mtp_source(src, path, k);
+    }
+
+    void attach_embedded_mtp(const GGUFFile& src, int k) {
+        attach_mtp_source(src, src.file.path, k);
+    }
+
+    void attach_mtp_source(const GGUFFile& src, const std::string& label, int k) {
         if (k < 0 || k > Qwen35Mtp::MAX_DRAFT)
             throw std::invalid_argument("Qwen35 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
         if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type) || ptq10::is_prism_quant(ranks[0].lm_head.type))
@@ -1677,50 +1664,109 @@ public:
         ti.n_trunk = n_trunk; ti.rope_theta = cfg.rope_theta; ti.rms_eps = cfg.rms_eps;
         ti.lm_head_type = ranks[0].lm_head.type;
         ti.lm_head_rows = v_local;
-        if (has_moe) {
-            // A routed target need not declare feed_forward_length. The dense
-            // nextn drafter owns its FFN and scratch independently of the trunk.
-            GGUFFile draft(path, GGUFFile::SingleFileOnly{});
-            const std::string pre = "blk." + std::to_string(n_trunk) + ".";
-            if (draft.find(pre + "ffn_gate_inp.weight"))
-                throw std::invalid_argument("Qwen35 MTP: routed nextn heads are unsupported; a dense nextn head is required");
-            const auto& gate = draft.require(pre + "ffn_gate.weight");
+        auto width = [](uint64_t dim) {
+            if (dim == 0 || dim > std::numeric_limits<int>::max() / 2)
+                throw std::invalid_argument("Qwen35 MTP: invalid routed nextn dimension");
+            return static_cast<int>(dim);
+        };
+        const std::string pre = "blk." + std::to_string(n_trunk) + ".";
+        if (const auto* router = src.find(pre + "ffn_gate_inp.weight")) {
+            ti.is_moe = true;
+            const auto* shared = src.find(pre + "ffn_gate_shexp.weight");
+            ti.shexp_ff = shared ? width(shared->ne[1]) : 0;
+            if (!src.cfg.arch.empty()) {
+                ti.expert_count = src.cfg.expert_count;
+                ti.expert_used_count = src.cfg.expert_used_count;
+                ti.expert_ff_len = src.cfg.expert_ff_len;
+                ti.expert_weights_scale = src.cfg.expert_weights_scale;
+            } else {
+                // A standalone nextn file has no finalized model config. The banks
+                // give its widths; top-k and routing scale may live only on the target.
+                ti.expert_count = width(router->ne[1]);
+                ti.expert_ff_len = width(src.require(pre + "ffn_down_exps.weight").ne[0]);
+                const auto arch = src.meta_s.find("general.architecture");
+                const auto prefix = (arch == src.meta_s.end() ? cfg.arch : arch->second) + ".";
+                const auto top = src.meta_i.find(prefix + "expert_used_count");
+                ti.expert_used_count = top == src.meta_i.end() ? cfg.expert_used_count : width(top->second);
+                const auto scale = src.meta_f.find(prefix + "expert_weights_scale");
+                ti.expert_weights_scale = scale == src.meta_f.end() ? cfg.expert_weights_scale : static_cast<float>(scale->second);
+            }
+        } else if (has_moe) {
+            const auto& gate = src.require(pre + "ffn_gate.weight");
             if (gate.n_dims != 2 || !gate.ne[1] || gate.ne[1] > std::numeric_limits<int>::max() / 2)
                 throw std::invalid_argument("Qwen35 MTP: invalid dense nextn gate shape");
             ti.n_ff = static_cast<int>(gate.ne[1]);
         }
-        mtp_ = std::make_unique<Qwen35Mtp>(devs[0], path, ti);
+        std::vector<size_t> prev_allocs(devs.size()), prev_vram(devs.size());
+        for (size_t r = 0; r < devs.size(); ++r) {
+            prev_allocs[r] = devs[r].allocs.size();
+            prev_vram[r] = devs[r].total_vram_bytes;
+        }
+        const int prev_n_rec = n_rec_;
         const size_t VR = static_cast<size_t>(Qwen35Mtp::MAX_DRAFT + 1);
-        d_vnorm = devs[0].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
-        d_vlogits = devs[0].alloc_dev<float>(VR * static_cast<size_t>(v_local));
-        d_vids = devs[0].alloc_dev<int32_t>(Qwen35Mtp::MAX_DRAFT + 1);
-        if (lm_shard) {
-            for (int r = 0; r < tp; ++r) {
-                auto& rk = ranks[r];
-                rk.d_vnorm = (r == 0) ? d_vnorm : devs[r].alloc_dev<float>(VR * static_cast<size_t>(cfg.n_embd));
-                rk.d_vlogits = (r == 0) ? d_vlogits : devs[r].alloc_dev<float>(VR * static_cast<size_t>(v_local));
+        std::unique_ptr<Qwen35Mtp> drafter;
+        try {
+            drafter = std::make_unique<Qwen35Mtp>(devs[0], src, ti);
+            d_vnorm = devs[0].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+            d_vlogits = devs[0].alloc_dev<float>(VR * static_cast<size_t>(v_local));
+            d_vids = devs[0].alloc_dev<int32_t>(Qwen35Mtp::MAX_DRAFT + 1);
+            if (lm_shard) {
+                for (int r = 0; r < tp; ++r) {
+                    auto& rk = ranks[r];
+                    rk.d_vnorm = (r == 0) ? d_vnorm : devs[r].alloc_dev<float>(VR * static_cast<size_t>(cfg.n_embd));
+                    rk.d_vlogits = (r == 0) ? d_vlogits : devs[r].alloc_dev<float>(VR * static_cast<size_t>(v_local));
+                }
             }
-        }
-        // DC-GDN: one state copy + the verify input rows per GDN layer (replaces k per-row state slabs).
-        if (!dc_ready_) n_rec_ = 0;
-        for (int r = 0; r < tp && !dc_ready_; ++r) {
-            for (auto& lw : ranks[r].layers) {
-                if (!lw.is_recurrent) continue;
-                if (r == 0) ++n_rec_;
-                lw.conv_alt = devs[r].alloc_dev<float>(gdn_conv_elems());
-                lw.ssm_alt  = devs[r].alloc_dev<float>(gdn_ssm_elems());
-                lw.rp_qkv   = devs[r].alloc_dev<float>(VR * static_cast<size_t>(conv_dim_loc));
-                lw.rp_g     = devs[r].alloc_dev<float>(VR * static_cast<size_t>(hv_local));
-                lw.rp_beta  = devs[r].alloc_dev<float>(VR * static_cast<size_t>(hv_local));
+            // DC-GDN: one state copy + the verify input rows per GDN layer (replaces k per-row state slabs).
+            if (!dc_ready_) n_rec_ = 0;
+            for (int r = 0; r < tp && !dc_ready_; ++r) {
+                for (auto& lw : ranks[r].layers) {
+                    if (!lw.is_recurrent) continue;
+                    if (r == 0) ++n_rec_;
+                    lw.conv_alt = devs[r].alloc_dev<float>(gdn_conv_elems());
+                    lw.ssm_alt  = devs[r].alloc_dev<float>(gdn_ssm_elems());
+                    lw.rp_qkv   = devs[r].alloc_dev<float>(VR * static_cast<size_t>(conv_dim_loc));
+                    lw.rp_g     = devs[r].alloc_dev<float>(VR * static_cast<size_t>(hv_local));
+                    lw.rp_beta  = devs[r].alloc_dev<float>(VR * static_cast<size_t>(hv_local));
+                }
             }
+            for (auto& d : devs) d.q.wait_and_throw();
+            constexpr size_t reserve = size_t{512} << 20;
+            for (const auto& d : devs) {
+                if (!d.dev.has(sycl::aspect::ext_intel_free_memory) ||
+                    d.dev.get_info<sycl::ext::intel::info::device::free_memory>() < reserve)
+                    throw std::runtime_error("Qwen35 MTP: less than 512 MiB free on card " + std::to_string(d.card_idx));
+            }
+        } catch (...) {
+            drafter.reset();
+            d_vnorm = nullptr; d_vlogits = nullptr; d_vids = nullptr;
+            n_rec_ = prev_n_rec;
+            for (size_t r = 0; r < devs.size(); ++r) {
+                auto& dr = devs[r];
+                try { dr.q.wait(); } catch (...) {}
+                ranks[r].d_vnorm = nullptr;
+                ranks[r].d_vlogits = nullptr;
+                if (!dc_ready_) {
+                    for (auto& lw : ranks[r].layers) {
+                        lw.conv_alt = nullptr; lw.ssm_alt = nullptr;
+                        lw.rp_qkv = nullptr; lw.rp_g = nullptr; lw.rp_beta = nullptr;
+                    }
+                }
+                while (dr.allocs.size() > prev_allocs[r]) {
+                    sycl::free(dr.allocs.back(), dr.ctx);
+                    dr.allocs.pop_back();
+                }
+                dr.total_vram_bytes = prev_vram[r];
+            }
+            throw;
         }
+        mtp_ = std::move(drafter);
         dc_ready_ = true;
-        for (auto& d : devs) d.q.wait_and_throw();
         mtp_k_ = k;
         mtp_h_valid_ = false;
         std::fprintf(stderr, "[Qwen35] spec=qwen35-mtp(k=%d) drafter=%s (blk.%d nextn, reuses target tok_embd + lm_head; "
                              "%s; drafter %.0f MiB, DC-GDN %d layers x %.1f MiB per card, VRAM total %.2f GiB)\n",
-                     mtp_k_, path.c_str(), n_trunk, mtp_->layout_summary().c_str(),
+                     mtp_k_, label.c_str(), n_trunk, mtp_->layout_summary().c_str(),
                      static_cast<double>(mtp_->vram_bytes) / (1024.0 * 1024.0), n_rec_,
                      static_cast<double>(gdn_conv_bytes() + gdn_ssm_bytes() +
                                          VR * (static_cast<size_t>(conv_dim_loc) + 2u * static_cast<size_t>(hv_local)) * sizeof(float)) /

@@ -36,8 +36,12 @@ B70_RUNTIME_RELEASE = {
 
 # All native B70 models share the single unified zero-oneAPI B70 runtime release
 INKLING2_RELEASE = B70_RUNTIME_RELEASE
-B70_UNIVERSAL_MOE_ARCHS = frozenset({"qwen4exp", "qwen35moe", "gemma4", "deepseek2", "glm4moelite", "qwen3moe"})
-B70_UNIVERSAL_ARCHS = B70_UNIVERSAL_MOE_ARCHS | {"llama", "qwen2", "qwen3", "phi3", "lfm3", "qwen35"}
+B70_UNIVERSAL_MOE_ARCHS = frozenset({
+    "qwen4exp", "qwen35moe", "gemma4", "deepseek2", "glm4moelite", "qwen3moe", "lfm2moe",
+})
+# Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) run on the native LFM3 graph: one card, one slot.
+B70_UNIVERSAL_LFM_ARCHS = frozenset({"lfm3", "lfm2", "lfm2moe"})
+B70_UNIVERSAL_ARCHS = B70_UNIVERSAL_MOE_ARCHS | B70_UNIVERSAL_LFM_ARCHS | {"llama", "qwen2", "qwen3", "phi3", "qwen35"}
 B70_UNIVERSAL_TP_ARCHS = frozenset({
     "llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp", "qwen35moe", "deepseek2", "glm4moelite",
 })

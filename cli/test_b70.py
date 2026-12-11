@@ -126,10 +126,15 @@ class TestCatalogAndDiscovery(unittest.TestCase):
     def test_liquid_models_route_by_runtime_architecture(self):
         with tempfile.TemporaryDirectory() as td:
             models = Path(td)
-            for arch in ("lfm2", "lfm3"):
+            for arch in ("lfm1", "lfm2", "lfm2moe", "lfm3"):
                 _make_synthetic_gguf(models / f"example-{arch}.gguf", arch, f"Example {arch}")
             discovered = {entry.id: entry for entry in catalog.discover_models(extra_dirs=[models])}
-            for arch, tier, engine in (("lfm2", 2, "llama-server"), ("lfm3", 1, "b70-universal")):
+            for arch, tier, engine in (
+                ("lfm1", 2, "llama-server"),
+                ("lfm2", 1, "b70-universal"),
+                ("lfm2moe", 1, "b70-universal"),
+                ("lfm3", 1, "b70-universal"),
+            ):
                 model_id = f"example-{arch}"
                 with self.subTest(arch=arch):
                     for entry in (discovered[model_id], catalog.resolve_model(str(models / f"{model_id}.gguf"))):

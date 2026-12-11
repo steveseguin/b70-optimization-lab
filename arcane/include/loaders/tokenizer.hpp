@@ -512,7 +512,7 @@ public:
         };
         add_id(eos_id);
         add_id(eot_id);
-        if (is_qwen_chat_arch() || is_minicpm5_chat() || is_lfm3_chat()) {
+        if (is_qwen_chat_arch() || is_minicpm5_chat() || is_lfm3_chat() || is_lfm2_chat()) {
             add_id(token_id("<|im_end|>"));
             add_id(token_id("<|endoftext|>"));
         } else if (arch == "gemma4") {
@@ -535,8 +535,16 @@ public:
     // Inkling-2 (inkling2 / inkling2_loop GGUFs): the official chat_template.jinja (the GGUF's tokenizer.chat_template).
     bool is_inkling_arch() const { return arch == "inkling2" || arch == "inkling2_loop"; }
     bool is_lfm3_chat() const { return arch == "lfm3"; }
+    // Wave-16C: LFM2 / LFM2.5 dense (lfm2) and MoE (lfm2moe) GGUF chat template.
+    bool is_lfm2_chat() const { return arch == "lfm2" || arch == "lfm2moe"; }
+    // The LFM2.5 template's generation prompt is "<|im_start|>assistant\n<think>" unconditionally; older LFM2
+    // templates stop at "assistant\n". Read from the GGUF's own tokenizer.chat_template (Jinja source escapes).
+    bool lfm2_template_opens_think() const {
+        return chat_template.find("<|im_start|>assistant\\n<think>") != std::string::npos ||
+               chat_template.find("<|im_start|>assistant\n<think>") != std::string::npos;
+    }
     const char* native_text_chat_family() const {
-        return is_lfm3_chat() ? "lfm3" : is_minicpm5_chat() ? "minicpm5" : nullptr;
+        return is_lfm3_chat() ? "lfm3" : is_lfm2_chat() ? "lfm2" : is_minicpm5_chat() ? "minicpm5" : nullptr;
     }
     // Pre-tokenizer types that the reference splits with the GPT-4o expression (gpt4o::split_collapsed).
     bool uses_gpt4o_pre() const {
@@ -611,6 +619,10 @@ public:
         std::string s;
         if (is_lfm3_chat()) {
             lfm3_chat_parts(msgs, enable_thinking, [&](std::string_view piece, bool) { s += piece; });
+            return s;
+        }
+        if (is_lfm2_chat()) {
+            lfm2_chat_parts(msgs, enable_thinking, [&](std::string_view piece, bool) { s += piece; });
             return s;
         }
         if (is_qwen_chat_arch() || is_minicpm5_chat()) {
@@ -690,6 +702,10 @@ public:
         };
         if (is_lfm3_chat()) {
             lfm3_chat_parts(msgs, enable_thinking, append);
+            return out;
+        }
+        if (is_lfm2_chat()) {
+            lfm2_chat_parts(msgs, enable_thinking, append);
             return out;
         }
         if (is_qwen_chat_arch() || is_minicpm5_chat()) {
@@ -875,6 +891,60 @@ private:
         append("<|im_start|>", true);
         append("assistant\n", false);
         append(thinking ? "<think>" : "<think></think>", true);
+    }
+
+    // Text-only branches of the LFM2.5 GGUF chat template (tokenizer.chat_template of LFM2.5-2.6B):
+    //   {bos}[<|im_start|>system\n{system}<|im_end|>\n]{<|im_start|>{role}\n{content}<|im_end|>\n}*
+    //   <|im_start|>assistant\n[<think>]
+    // An empty leading system turn is dropped. Assistant turns before the last user turn keep only the text after
+    // their final </think> (trimmed); later ones keep their <think>...</think> block. No empty <think></think> pair
+    // is ever emitted: the generation prompt opens <think> when the template does or thinking is requested.
+    template<class Append>
+    void lfm2_chat_parts(const std::vector<ChatMessage>& msgs, bool thinking, Append append) const {
+        if (bos_id < 0 || bos_id >= vocab_size()) throw std::runtime_error("LFM2 BOS outside vocabulary");
+        append(tokens[static_cast<size_t>(bos_id)], true);
+        size_t first = 0;
+        if (!msgs.empty() && msgs[0].role == "system") {
+            first = 1;
+            if (!msgs[0].content.empty()) {
+                append("<|im_start|>", true);
+                append("system\n" + msgs[0].content, false);
+                append("<|im_end|>", true);
+                append("\n", false);
+            }
+        }
+        size_t last_user = msgs.size();
+        for (size_t i = first; i < msgs.size(); ++i) if (msgs[i].role == "user") last_user = i;
+        constexpr std::string_view ws = " \n\r\t\v\f";
+        constexpr std::string_view open = "<think>", close = "</think>";
+        for (size_t i = first; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            append("<|im_start|>", true);
+            if (m.role != "assistant") {
+                append(m.role + "\n" + m.content, false);
+            } else {
+                append("assistant\n", false);
+                std::string_view body = m.content;
+                const size_t end = body.rfind(close);
+                const bool keep_thinking = last_user == msgs.size() || i > last_user;
+                if (!keep_thinking && end != body.npos) {
+                    body.remove_prefix(end + close.size());
+                    const auto lo = body.find_first_not_of(ws);
+                    body = lo == body.npos ? std::string_view{} : body.substr(lo, body.find_last_not_of(ws) - lo + 1);
+                } else if (end != body.npos && body.starts_with(open)) {
+                    append(open, true);
+                    append(body.substr(open.size(), end - open.size()), false);
+                    append(close, true);
+                    body.remove_prefix(end + close.size());
+                }
+                append(body, false);
+            }
+            append("<|im_end|>", true);
+            append("\n", false);
+        }
+        append("<|im_start|>", true);
+        append("assistant\n", false);
+        if (thinking || lfm2_template_opens_think()) append(open, true);
     }
 
     static const char* require_effort(std::string_view effort) {

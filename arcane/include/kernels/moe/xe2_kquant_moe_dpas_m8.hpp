@@ -1,6 +1,8 @@
 #pragma once
 // Qwen4 balanced/speed grouped MoE. Gate/up and down use Carbon Pro's Wave-15I
 // FP16 DPAS kernels (source SHA256 9c788da7c900eacfa28ff9d8d99ca731abd6f75dd923901f396ed18cc2321fda).
+// Wave-16B (Carbon Pro) extends expert widths and reads GGML_Q8_0 down weights in place
+// (source SHA256 768a33fb2fa9af5b1e88c21bacd96ebc05b5212d8e974c54c781886631b3a485).
 // Each 16-row tile occupies exactly the same storage as the original GGUF blocks.
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -21,6 +23,7 @@ namespace xmx = sycl::ext::intel::esimd::xmx;
 
 using hf = sycl::half;
 
+inline constexpr uint32_t GGML_Q8_0 = 8u;
 inline constexpr uint32_t GGML_Q4_K = 12u;
 inline constexpr uint32_t GGML_Q5_K = 13u;
 inline constexpr uint32_t GGML_Q6_K = 14u;
@@ -95,8 +98,10 @@ template <bool Inverse>
 inline bool convert_kquant_gpu_inplace(sycl::queue& q, uint32_t type, uint8_t* weights,
                                        int n_experts, int N, int K) {
     if (!q.is_in_order() || !weights || reinterpret_cast<uintptr_t>(weights) % 2 ||
-        !ggml_kquant_block_bytes(type) || n_experts <= 0 || N <= 0 || N % 16 ||
-        K <= 0 || K > 2048 || K % 256) return false;
+        n_experts <= 0 || N <= 0 || N % 16 || K <= 0 || K > 2048) return false;
+    // Q8_0 down uses the same raw blocks in both modes.
+    if (type == GGML_Q8_0) return K % 64 == 0;
+    if (!ggml_kquant_block_bytes(type) || K % 256) return false;
     const size_t nb = static_cast<size_t>(K) / 256;
     const size_t band = nb * xmx_tile_bytes(type) / sizeof(uint16_t);
     const size_t groups = static_cast<size_t>(n_experts) * (N / 16);
@@ -139,6 +144,27 @@ struct MoeDpasScratchM8 {
     hf*      d_act_hf   = nullptr;  // [64 * FF_exp] FP16 SwiGLU intermediate
     float*   d_down_slot = nullptr; // [64 * E] per-slot Down output before weighted reduce
 };
+
+// The Qwen35 trunk borrows its QKV scratch, sized for the 512-wide specialization.
+template <int MaxFF = 512>
+struct KquantMoeStorageT {
+    static_assert(MaxFF >= 128 && MaxFF <= 2048 && MaxFF % 128 == 0);
+    static constexpr int rows = 8, slots = rows * 8, emb = 2048, max_ff = MaxFF;
+    alignas(16) float slot_out[slots * emb];
+    alignas(16) hf    px[rows * emb];
+    alignas(16) float sx[rows * (emb / 32)];
+    alignas(16) hf    act[slots * max_ff];
+    int32_t experts[slots], counts[slots], tokens[slots * rows], slot_ids[slots * rows], unique;
+
+    static MoeDpasScratchM8 view(KquantMoeStorageT* s, hf* external_act = nullptr) {
+        return MoeDpasScratchM8{
+            &s->unique, s->experts, s->counts, s->tokens, s->slot_ids,
+            s->px, s->sx, external_act ? external_act : s->act, s->slot_out};
+    }
+};
+
+using KquantMoeStorage = KquantMoeStorageT<512>;
+using KquantMoeStorage2048 = KquantMoeStorageT<2048>;
 
 // -----------------------------------------------------------------------------
 // 1. Single-Launch Fused Parallel Dedup + Transposed PackX (~3.9 us)
@@ -887,6 +913,204 @@ struct EsimdMoeDownQ6KDpasKernel {
 };
 
 // -----------------------------------------------------------------------------
+// 5b. Zero-Repack Down Projection for Raw GGML_Q8_0 (34 B/block, K_down % 64 == 0)
+//     Reads raw block_q8_0 [d_fp16, qs[32]] directly via LSC vectorized gathers;
+//     0 B permanent VRAM overhead, 0 ms repack, arbitrary FF_exp % 64 == 0.
+// -----------------------------------------------------------------------------
+ESIMD_INLINE void unpack_q8_vnni_16(
+    es::simd<uint32_t, 64> w4, es::simd<hf, 256>& bw
+) SYCL_ESIMD_FUNCTION {
+    const es::simd<hf, 32> neg1152(hf(-1152.0f));
+    auto bw_u32 = bw.template bit_cast_view<uint32_t>();
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const es::simd<uint32_t, 16> u = w4.template select<16, 1>(w * 16) ^ 0x80808080u;
+        bw_u32.template select<16, 1>(w * 32 + 0)  = ((u & 0x00FFu) | ((u & 0xFF00u) << 8u)) | 0x64006400u;
+        bw_u32.template select<16, 1>(w * 32 + 16) = (((u & 0x00FF0000u) >> 16u) | ((u & 0xFF000000u) >> 8u)) | 0x64006400u;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        bw.template select<32, 1>(i * 32) += neg1152;
+    }
+}
+
+ESIMD_INLINE void unpack_q8_shifted_vnni_16(
+    es::simd<uint32_t, 16> v0, es::simd<uint32_t, 16> v1,
+    es::simd<uint32_t, 16> v2, es::simd<uint32_t, 16> v3,
+    es::simd<uint32_t, 16> v4, es::simd<hf, 256>& bw
+) SYCL_ESIMD_FUNCTION {
+    const es::simd<hf, 32> neg1152(hf(-1152.0f));
+    auto bw_u32 = bw.template bit_cast_view<uint32_t>();
+    auto emit_pair = [&](int kd, es::simd<uint32_t, 16> ahi, es::simd<uint32_t, 16> blo) SYCL_ESIMD_FUNCTION {
+        bw_u32.template select<16, 1>(kd * 32 + 0)  = (((ahi & 0x00FF0000u) >> 16u) | ((ahi & 0xFF000000u) >> 8u)) | 0x64006400u;
+        bw_u32.template select<16, 1>(kd * 32 + 16) = ((blo & 0x000000FFu) | ((blo & 0x0000FF00u) << 8u)) | 0x64006400u;
+    };
+    emit_pair(0, v0, v1);
+    emit_pair(1, v1, v2);
+    emit_pair(2, v2, v3);
+    emit_pair(3, v3, v4);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        bw.template select<32, 1>(i * 32) += neg1152;
+    }
+}
+
+ESIMD_INLINE void scale_acc_8(
+    es::simd<float, 128>& acc, es::simd<float, 128> sub_acc,
+    const es::simd<float, 16>& d_s
+) SYCL_ESIMD_FUNCTION {
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const es::simd<float, 16> a_m = acc.template select<16, 1>(m * 16);
+        const es::simd<float, 16> s_m = sub_acc.template select<16, 1>(m * 16);
+        acc.template select<16, 1>(m * 16) = esx::fma(d_s, s_m, a_m);
+    }
+}
+
+template <bool ACT_IS_FP32 = false, int N_TILES = 1, int WG_TH = 1,
+          esx::cache_hint L1H = esx::cache_hint::cached>
+struct EsimdMoeDownQ80DpasKernel {
+    static_assert(N_TILES == 1 || N_TILES == 2);
+    static_assert(WG_TH >= 1 && WG_TH <= 4);
+
+    const uint8_t* W_down;
+    const void* act_in;
+    const int32_t* d_n_unique;
+    const int32_t* d_u_exp;
+    const int32_t* d_u_cnt;
+    const int32_t* d_u_slot;
+    float* down_slot;
+    size_t exp_bytes;
+    int E, FF;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int u = static_cast<int>(it.get_group(0));
+        if (u >= d_n_unique[0]) return;
+        if constexpr (WG_TH > 1) es::slm_init<static_cast<uint32_t>(WG_TH * N_TILES * 512)>();
+
+        const int wg_n = static_cast<int>(it.get_group(1));
+        const int tid  = static_cast<int>(it.get_local_id(1));
+        const int le   = d_u_exp[u];
+        const int cnt  = d_u_cnt[u];
+
+        int slots[8];
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) slots[c] = (c < cnt) ? d_u_slot[u * 8 + c] : 0;
+
+        const int nb64 = FF / 64;
+        const size_t rb = static_cast<size_t>(FF / 32) * 34u;
+        const uint8_t* w_exp = W_down + static_cast<size_t>(le) * exp_bytes;
+        const es::simd<uint32_t, 16> row_offs(0u, static_cast<uint32_t>(rb));
+
+        es::simd<float, 128> acc[N_TILES];
+        #pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) acc[nt] = 0.0f;
+
+        #pragma nounroll
+        for (int p = tid; p < nb64; p += WG_TH) {
+            const int k_pair = p * 64;
+            es::simd<hf, 128> a0 = hf(0.0f), a1 = hf(0.0f), a2 = hf(0.0f), a3 = hf(0.0f);
+            for (int c = 0; c < cnt; ++c) {
+                es::simd<hf, 64> xc;
+                if constexpr (ACT_IS_FP32) {
+                    const float* ap = static_cast<const float*>(act_in) + static_cast<size_t>(slots[c]) * FF + k_pair;
+                    es::simd<float, 64> xf = es::block_load<float, 64>(ap);
+                    xc = es::simd<hf, 64>(es::min(es::max(xf, -65504.0f), 65504.0f));
+                } else {
+                    const hf* ap = static_cast<const hf*>(act_in) + static_cast<size_t>(slots[c]) * FF + k_pair;
+                    xc = es::block_load<hf, 64>(ap);
+                }
+                a0.template select<16, 1>(c * 16) = xc.template select<16, 1>(0);
+                a1.template select<16, 1>(c * 16) = xc.template select<16, 1>(16);
+                a2.template select<16, 1>(c * 16) = xc.template select<16, 1>(32);
+                a3.template select<16, 1>(c * 16) = xc.template select<16, 1>(48);
+            }
+
+            const size_t p_byte = static_cast<size_t>(p) * 68u;
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const int n0 = (wg_n * N_TILES + nt) * 16;
+                const uint32_t* tile_u32 = reinterpret_cast<const uint32_t*>(
+                    w_exp + static_cast<size_t>(n0) * rb + p_byte);
+
+                es::simd<uint32_t, 128> g0 = esx::lsc_gather<uint32_t, 8, esx::lsc_data_size::default_size,
+                    L1H, esx::cache_hint::cached>(tile_u32, row_offs);
+                es::simd<uint32_t, 16> g1 = esx::lsc_gather<uint32_t, 1, esx::lsc_data_size::default_size,
+                    L1H, esx::cache_hint::cached>(tile_u32 + 8, row_offs);
+                es::simd<uint32_t, 128> g2 = esx::lsc_gather<uint32_t, 8, esx::lsc_data_size::default_size,
+                    L1H, esx::cache_hint::cached>(tile_u32 + 9, row_offs);
+
+                es::simd<uint16_t, 16> d0_u = g0.template select<16, 1>(0) & 0xFFFFu;
+                es::simd<uint16_t, 16> d1_u = g1 >> 16u;
+                const es::simd<float, 16> d0_f = es::simd<float, 16>(d0_u.template bit_cast_view<hf>());
+                const es::simd<float, 16> d1_f = es::simd<float, 16>(d1_u.template bit_cast_view<hf>());
+
+                g0 ^= 0x80808080u;
+                g1 ^= 0x80808080u;
+
+                es::simd<hf, 256> bw;
+                unpack_q8_shifted_vnni_16(
+                    g0.template select<16, 1>(0),  g0.template select<16, 1>(16),
+                    g0.template select<16, 1>(32), g0.template select<16, 1>(48),
+                    g0.template select<16, 1>(64), bw);
+                es::simd<float, 128> sub0 = xmx::dpas<8, 8, float>(es::simd<float, 128>(0.0f), bw, a0);
+                unpack_q8_shifted_vnni_16(
+                    g0.template select<16, 1>(64), g0.template select<16, 1>(80),
+                    g0.template select<16, 1>(96), g0.template select<16, 1>(112),
+                    g1, bw);
+                sub0 = xmx::dpas<8, 8, float>(sub0, bw, a1);
+                scale_acc_8(acc[nt], sub0, d0_f);
+
+                unpack_q8_vnni_16(g2.template select<64, 1>(0), bw);
+                es::simd<float, 128> sub1 = xmx::dpas<8, 8, float>(es::simd<float, 128>(0.0f), bw, a2);
+                unpack_q8_vnni_16(g2.template select<64, 1>(64), bw);
+                sub1 = xmx::dpas<8, 8, float>(sub1, bw, a3);
+                scale_acc_8(acc[nt], sub1, d1_f);
+            }
+        }
+
+        if constexpr (WG_TH == 1) {
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const int n0 = (wg_n * N_TILES + nt) * 16;
+                for (int c = 0; c < cnt; ++c) {
+                    es::block_store<float, 16>(
+                        down_slot + static_cast<size_t>(slots[c]) * E + n0,
+                        acc[nt].template select<16, 1>(c * 16));
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const uint32_t rbase = static_cast<uint32_t>((nt * WG_TH + tid) * 512);
+                es::slm_block_store<float, 64>(rbase + 0u,   acc[nt].template select<64, 1>(0));
+                es::slm_block_store<float, 64>(rbase + 256u, acc[nt].template select<64, 1>(64));
+            }
+            es::barrier();
+            const int total_tasks = cnt * N_TILES;
+            for (int task = tid; task < total_tasks; task += WG_TH) {
+                const int c = task / N_TILES, nt = task % N_TILES;
+                const int n0 = (wg_n * N_TILES + nt) * 16;
+                es::simd<float, 16> sum = es::slm_block_load<float, 16>(
+                    static_cast<uint32_t>((nt * WG_TH) * 512 + c * 64));
+                #pragma unroll
+                for (int t = 1; t < WG_TH; ++t) {
+                    sum += es::slm_block_load<float, 16>(
+                        static_cast<uint32_t>((nt * WG_TH + t) * 512 + c * 64));
+                }
+                es::block_store<float, 16>(down_slot + static_cast<size_t>(slots[c]) * E + n0, sum);
+            }
+        }
+    }
+};
+
+// -----------------------------------------------------------------------------
 // 6. Vectorized ESIMD Slot-Weighted Reduction into out[M, E]
 // -----------------------------------------------------------------------------
 struct EsimdMoeSlotReduceKernel {
@@ -936,6 +1160,24 @@ inline sycl::event launch_moe_slot_reduce(
 // -----------------------------------------------------------------------------
 // 7. Unified Guard + Layer Launcher (Gate+Up+SwiGLU + Down + Weighted Reduce)
 // -----------------------------------------------------------------------------
+inline bool can_launch_q80_moe_down_dpas_m8(
+    const sycl::queue& q,
+    uint32_t dn_wtype,
+    int M, int top_k, int E, int FF_exp, int exp_lo, int exp_hi,
+    const void* W_down, const void* act_in, const float* out
+) {
+    const int ne = exp_hi - exp_lo;
+    auto al16 = [](const void* p) { return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    return q.is_in_order()
+        && dn_wtype == GGML_Q8_0
+        && M >= 1 && M <= 8
+        && top_k >= 1 && top_k <= 8 && (M * top_k) <= 64
+        && exp_lo >= 0 && ne > 0 && ne <= 512
+        && (FF_exp % 64) == 0 && FF_exp >= 64 && FF_exp <= 2048
+        && (E % 32) == 0 && E >= 32
+        && al16(W_down) && al16(act_in) && al16(out);
+}
+
 inline bool can_launch_kquant_moe_dpas_m8(
     const sycl::queue& q,
     uint32_t gu_wtype, uint32_t dn_wtype,
@@ -944,21 +1186,59 @@ inline bool can_launch_kquant_moe_dpas_m8(
 ) {
     const int ne = exp_hi - exp_lo;
     auto al16 = [](const void* p) { return p != nullptr && (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+    const bool dn_ok = (dn_wtype == GGML_Q8_0)
+        ? ((FF_exp % 64) == 0)
+        : (((FF_exp % 256) == 0) && (dn_wtype == GGML_Q4_K || dn_wtype == GGML_Q5_K || dn_wtype == GGML_Q6_K));
     return q.is_in_order()
         && M >= 1 && M <= 8
         && top_k >= 1 && top_k <= 8 && (M * top_k) <= 64
         && exp_lo >= 0 && ne > 0 && ne <= 512
-        && (FF_exp % 256) == 0 && FF_exp >= 256
+        && (FF_exp % 128) == 0 && FF_exp >= 128 && FF_exp <= 2048
         && (K % 256) == 0 && K >= 256
         && (E % 32) == 0 && E >= 32
         && (gu_wtype == GGML_Q4_K || gu_wtype == GGML_Q5_K)
-        && (dn_wtype == GGML_Q4_K || dn_wtype == GGML_Q5_K || dn_wtype == GGML_Q6_K)
+        && dn_ok
         && al16(W_gate) && al16(W_down) && al16(X) && al16(out);
 }
 
 struct DpasEvents {
     sycl::event pack, gate_up, down, reduce;
 };
+
+template <bool ACT_IS_FP32 = false, int N_TILES = 1, int WG_TH = 1,
+          esx::cache_hint L1H = esx::cache_hint::cached>
+inline sycl::event launch_q80_moe_down_stage_dpas_m8(
+    sycl::queue& q,
+    const void* W_down, const void* act_in,
+    const MoeDpasScratchM8& ws,
+    size_t max_u, int E, int FF_exp
+) {
+    const size_t eb_dn_b = static_cast<size_t>(FF_exp / 32) * 34u * static_cast<size_t>(E);
+    return q.parallel_for(
+        sycl::nd_range<2>({max_u, static_cast<size_t>(E / (16 * N_TILES)) * WG_TH}, {1, WG_TH}),
+        EsimdMoeDownQ80DpasKernel<ACT_IS_FP32, N_TILES, WG_TH, L1H>{
+            static_cast<const uint8_t*>(W_down), act_in,
+            ws.d_n_unique, ws.d_u_exp, ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot,
+            eb_dn_b, E, FF_exp});
+}
+
+template <bool ACT_IS_FP32 = false, int N_TILES = 1, int WG_TH = 1,
+          esx::cache_hint L1H = esx::cache_hint::cached>
+inline DpasEvents launch_q80_moe_down_dpas_m8(
+    sycl::queue& q,
+    const void* W_down, const void* act_in,
+    const int32_t* exp_ids, const float* exp_wts, float* out,
+    const MoeDpasScratchM8& ws,
+    int M, int top_k, int E, int FF_exp,
+    bool add_to_out = false, int exp_lo = 0, int exp_hi = 256
+) {
+    auto pack = launch_fused_dedup_packx_m8(q, exp_ids, nullptr, M, top_k, 0, exp_lo, exp_hi, ws);
+    auto down = launch_q80_moe_down_stage_dpas_m8<ACT_IS_FP32, N_TILES, WG_TH, L1H>(
+        q, W_down, act_in, ws, static_cast<size_t>(M) * top_k, E, FF_exp);
+    auto reduce = launch_moe_slot_reduce(q, ws.d_down_slot, exp_ids, exp_wts, out,
+                                         M, top_k, E, add_to_out, exp_lo, exp_hi);
+    return {pack, sycl::event{}, down, reduce};
+}
 
 inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
     sycl::queue& q,
@@ -972,7 +1252,6 @@ inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
     const size_t max_u = static_cast<size_t>(M * top_k);
     const size_t eb_gu_dw = static_cast<size_t>(K / 256) * ggml_kquant_block_bytes(gu_wtype) * static_cast<size_t>(FF_exp) / 4u;
     const size_t exp_dw_g = (W_up == nullptr) ? (2u * eb_gu_dw) : eb_gu_dw;
-    const size_t eb_dn_b  = static_cast<size_t>(FF_exp / 256) * ggml_kquant_block_bytes(dn_wtype) * static_cast<size_t>(E);
 
     auto pack = launch_fused_dedup_packx_m8(q, exp_ids, X, M, top_k, K, exp_lo, exp_hi, ws);
     auto gate = [&]<uint32_t WT, int Threads>() {
@@ -984,34 +1263,39 @@ inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
                 ws.d_act_hf, exp_dw_g, eb_gu_dw, FF_exp, K});
     };
     auto gate_by_width = [&]<uint32_t WT>() {
-        if (FF_exp == 256 || FF_exp == 512) return gate.template operator()<WT, 4>();
+        if (FF_exp <= 512) return gate.template operator()<WT, 4>();
         return gate.template operator()<WT, 2>();
     };
     auto gu = gu_wtype == GGML_Q4_K ? gate_by_width.template operator()<GGML_Q4_K>()
                                     : gate_by_width.template operator()<GGML_Q5_K>();
 
-    auto down45 = [&]<uint32_t WT, int Threads>() {
-        return q.parallel_for(
-            sycl::nd_range<2>({max_u, static_cast<size_t>(E / 16) * Threads}, {1, Threads}),
-            EsimdMoeDownK45DpasKernel<WT, 1, Threads>{
-                static_cast<const uint32_t*>(W_down), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
-                ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, eb_dn_b / 4u, E, FF_exp});
-    };
-    auto down_by_width = [&]<uint32_t WT>() {
-        if (FF_exp == 256) return down45.template operator()<WT, 1>();
-        return down45.template operator()<WT, 2>();
-    };
-    auto down6 = [&]<int Threads>() {
-        return q.parallel_for(
-            sycl::nd_range<2>({max_u, static_cast<size_t>(E / 16) * Threads}, {1, Threads}),
-            EsimdMoeDownQ6KDpasKernel<1, Threads>{
-                static_cast<const uint8_t*>(W_down), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
-                ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, eb_dn_b, E, FF_exp});
-    };
     auto down = [&]() {
+        if (dn_wtype == GGML_Q8_0) {
+            return launch_q80_moe_down_stage_dpas_m8<false, 1, 1>(
+                q, W_down, ws.d_act_hf, ws, max_u, E, FF_exp);
+        }
+        const size_t eb_dn_b = static_cast<size_t>(FF_exp / 256) * ggml_kquant_block_bytes(dn_wtype) * static_cast<size_t>(E);
+        auto down45 = [&]<uint32_t WT, int Threads>() {
+            return q.parallel_for(
+                sycl::nd_range<2>({max_u, static_cast<size_t>(E / 16) * Threads}, {1, Threads}),
+                EsimdMoeDownK45DpasKernel<WT, 1, Threads>{
+                    static_cast<const uint32_t*>(W_down), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
+                    ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, eb_dn_b / 4u, E, FF_exp});
+        };
+        auto down_by_width = [&]<uint32_t WT>() {
+            if (FF_exp == 256) return down45.template operator()<WT, 1>();
+            return down45.template operator()<WT, 2>();
+        };
+        auto down6 = [&]<int Threads>() {
+            return q.parallel_for(
+                sycl::nd_range<2>({max_u, static_cast<size_t>(E / 16) * Threads}, {1, Threads}),
+                EsimdMoeDownQ6KDpasKernel<1, Threads>{
+                    static_cast<const uint8_t*>(W_down), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
+                    ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, eb_dn_b, E, FF_exp});
+        };
         if (dn_wtype == GGML_Q4_K) return down_by_width.template operator()<GGML_Q4_K>();
         if (dn_wtype == GGML_Q5_K) return down_by_width.template operator()<GGML_Q5_K>();
-        return FF_exp == 512 ? down6.template operator()<2>() : down6.template operator()<1>();
+        return (FF_exp >= 512) ? down6.template operator()<2>() : down6.template operator()<1>();
     }();
     auto reduce = launch_moe_slot_reduce(q, ws.d_down_slot, exp_ids, exp_wts, out,
                                          M, top_k, E, add_to_out, exp_lo, exp_hi);

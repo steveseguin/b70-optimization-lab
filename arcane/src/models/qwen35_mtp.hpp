@@ -5,11 +5,11 @@
 //   x   = eh_proj( [ enorm(emb(tok)) , hnorm(h) ] )          concat order: embedding first, hidden second
 //   x  += attn_output( sigmoid(gate) * attn(q, k, v) )         gated full attention, Q+gate merged (2 * H * HD rows),
 //                                                              q/k head RMSNorm, the target's partial RoPE, own KV
-//   x  += ffn_down( silu(ffn_gate(n)) * ffn_up(n) ),  n = post_attention_norm(x)
+//   x  += FFN(post_attention_norm(x))  (dense SwiGLU, or routed SwiGLU with an optional shared expert)
 //   h'  = shared_head_norm(x);  draft = argmax(lm_head(h'))  (the TARGET's lm_head; h' feeds the next draft)
 // h for the first draft is the target's post-output_norm row (vLLM passes the target model's normed hidden states).
-// The drafter lives on TP rank 0 only and reuses the target's token embedding and lm_head (rank 0 holds both in full
-// for TP = 1 and TP = 2), so only blk.N is uploaded. Its 1-layer KV cache is FP16 and indexed like Qwen4Graph's
+// The drafter lives on TP rank 0 and reuses its target token embedding and lm_head shard, so only blk.N is uploaded.
+// Its 1-layer KV cache is FP16 and indexed like Qwen4Graph's
 // blk.40: position p holds (tok[p], h[p-1]) with h[-1] = 0. Drafts never change the target's output: every committed
 // token is the target's own argmax / Philox draw, so the drafter only sets the acceptance rate.
 //
@@ -28,16 +28,22 @@
 #include "device.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
+#include "xe2_kquant_moe_dpas_m8.hpp"
 #include "gemma4_mtp.hpp"   // Gemma4Mtp::q40p_eligible / upload_q40p (Wave-12B Q4_0 -> Q4_0_P host repack)
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace b70 {
+
+inline void launch_scale_inplace(sycl::queue& q, float* weights, size_t count, float scale) {
+    prof_emit(q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) { weights[i[0]] *= scale; }));
+}
 
 // Wave-13A B70_PROF=1 bucket: the GPU span between two in-order barriers on one queue (Gemma4ProfSpan's pattern).
 // Inert (no barrier, no event) when acc is null or off, so B70_PROF unset costs one pointer test per span.
@@ -68,6 +74,9 @@ struct Qwen35ProfSpan {
 
 struct Qwen35MtpTargetInfo {
     int n_embd = 0, n_ff = 0, n_heads = 0, n_kv_heads = 0, head_dim = 0, rope_dim = 0, vocab = 0, max_ctx = 0;
+    bool is_moe = false;
+    int expert_count = 0, expert_used_count = 0, expert_ff_len = 0, shexp_ff = 0;
+    float expert_weights_scale = 1.0f;
     int n_trunk = 0;           // the nextn block is blk.<n_trunk>
     float rope_theta = 0.0f, rms_eps = 0.0f;
     uint32_t lm_head_type = 0; // the target's lm_head layout (the draft shortlist needs a row-major type)
@@ -92,6 +101,11 @@ public:
     DevWeight eh_proj, wq, wk, wv, wo, wgate, wup, wdown;
     DevWeight wgu;             // fused [gate; up] (fused_gu) — wgate / wup stay empty then
     bool fused_gu = false;
+    DevWeight w_router, w_gate_exps, w_up_exps, w_down_exps;
+    DevWeight w_gate_shexp, w_up_shexp, w_down_shexp;
+    float* w_gate_inp_shexp = nullptr;
+    using MoeStorage = kquant_moe_dpas::KquantMoeStorage2048;
+    MoeStorage* moe_storage = nullptr;  // allocated only for the packed DPAS path
     int draft_vocab = 0;       // lm_head rows the draft argmax scores (t.vocab = full; B70_QWEN35_MTP_SHORTLIST)
     sycl::half* k_f16 = nullptr;
     sycl::half* v_f16 = nullptr;
@@ -102,6 +116,8 @@ public:
     float *d_emb = nullptr, *d_cat = nullptr, *d_x = nullptr, *d_norm = nullptr;
     float *d_qfull = nullptr, *d_q = nullptr, *d_qgate = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr;
     float *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_logits = nullptr;
+    float *d_router_logits = nullptr, *d_exp_wts = nullptr, *d_moe_act = nullptr, *d_shexp_out = nullptr;
+    int32_t* d_exp_ids = nullptr;
     float* d_h = nullptr;
     float* d_hin = nullptr;    // [MAX_ROWS, E] shifted h input for a resync
     size_t vram_bytes = 0;
@@ -132,7 +148,7 @@ public:
 
     // Rows of several same-type, same-K 2D tensors stacked into one row-major device weight (ordinary pageable stage).
     static DevWeight upload_stacked(DeviceContext& dev, const std::vector<const TensorInfo*>& parts,
-                                    std::vector<uint8_t>& stage, const MappedFile* mf) {
+                                    std::vector<uint8_t>& stage) {
         DevWeight w;
         w.type = parts.front()->type;
         w.K = static_cast<int>(parts.front()->ne[0]);
@@ -149,23 +165,31 @@ public:
         w.ptr = dev.alloc_dev<uint8_t>(w.nbytes);
         size_t off = 0;
         for (const TensorInfo* p : parts) {
-            dev.upload_bytes_staged(w.ptr + off, p->host_ptr, p->nbytes, stage, mf);
+            dev.upload_bytes_staged(w.ptr + off, p->host_ptr, p->nbytes, stage, p->file_ptr);
             off += p->nbytes;
         }
         dev.q.wait_and_throw();
         return w;
     }
 
-    Qwen35Mtp(DeviceContext& dev, const std::string& gguf_path, const Qwen35MtpTargetInfo& tgt) : t(tgt), path(gguf_path) {
-        GGUFFile g(gguf_path, GGUFFile::SingleFileOnly{});
+    Qwen35Mtp(DeviceContext& dev, const std::string& gguf_path, const Qwen35MtpTargetInfo& tgt)
+        : Qwen35Mtp(dev, GGUFFile(gguf_path, GGUFFile::SingleFileOnly{}), tgt) {}
+
+    Qwen35Mtp(DeviceContext& dev, const GGUFFile& g, const Qwen35MtpTargetInfo& tgt)
+        : t(tgt), path(g.file.path) { init(dev, g); }
+
+private:
+    void init(DeviceContext& dev, const GGUFFile& g) {
         const std::string pre = "blk." + std::to_string(t.n_trunk) + ".";
         const int E = t.n_embd, qd = t.n_heads * t.head_dim, kvd = t.n_kv_heads * t.head_dim;
-        auto need = [&](const std::string& name, int ne0, int ne1) -> const TensorInfo& {
+        auto need = [&](const std::string& name, int ne0, int ne1, int ne2 = 0) -> const TensorInfo& {
             const TensorInfo* ti = g.find(pre + name);
             if (!ti) fail("missing tensor " + pre + name + " (is this the MTP GGUF for this target?)");
-            const bool ok = ne1 ? (ti->n_dims == 2 && ti->ne[0] == static_cast<uint64_t>(ne0) && ti->ne[1] == static_cast<uint64_t>(ne1))
-                                : (ti->n_dims == 1 && ti->ne[0] == static_cast<uint64_t>(ne0));
-            if (!ok) fail("tensor " + pre + name + " has unexpected shape");
+            const unsigned dims = ne2 ? 3 : ne1 ? 2 : 1;
+            if (ti->n_dims != dims || ti->ne[0] != static_cast<uint64_t>(ne0) ||
+                (ne1 && ti->ne[1] != static_cast<uint64_t>(ne1)) ||
+                (ne2 && ti->ne[2] != static_cast<uint64_t>(ne2)))
+                fail("tensor " + pre + name + " has unexpected shape");
             return *ti;
         };
         const TensorInfo& en = need("nextn.enorm.weight", E, 0);
@@ -178,9 +202,6 @@ public:
         const TensorInfo& k = need("attn_k.weight", E, kvd);
         const TensorInfo& v = need("attn_v.weight", E, kvd);
         const TensorInfo& o = need("attn_output.weight", qd, E);
-        const TensorInfo& gt = need("ffn_gate.weight", E, t.n_ff);
-        const TensorInfo& up = need("ffn_up.weight", E, t.n_ff);
-        const TensorInfo& dn = need("ffn_down.weight", t.n_ff, E);
         const TensorInfo* qn = g.find(pre + "attn_q_norm.weight");
         const TensorInfo* kn = g.find(pre + "attn_k_norm.weight");
         if (qn && (qn->n_dims != 1 || qn->ne[0] != static_cast<uint64_t>(t.head_dim))) fail("attn_q_norm shape");
@@ -188,7 +209,7 @@ public:
 
         const size_t before = dev.total_vram_bytes;
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
-        const MappedFile* mf = &g.file;
+        auto upload_raw = [&](const TensorInfo& ti) { return dev.upload_weight(ti, stage, ti.file_ptr); };
         // Skipped on purpose: token_embd.weight / output.weight / output_norm.weight (the target's copies are used).
         enorm = dev.upload_f32(en);
         hnorm = dev.upload_f32(hn);
@@ -201,7 +222,7 @@ public:
         std::vector<uint8_t> pstage;   // Q4_0_P staging (pageable)
         auto up2d = [&](const TensorInfo& ti) {
             if (planar && Gemma4Mtp::q40p_eligible(ti)) return Gemma4Mtp::upload_q40p(dev, {&ti}, pstage);
-            DevWeight w = dev.upload_weight(ti, stage, mf);
+            DevWeight w = upload_raw(ti);
             if (planar) repack_planar(dev, w);
             return w;
         };
@@ -210,19 +231,48 @@ public:
         wk = up2d(k);
         wv = up2d(v);
         wo = up2d(o);
-        fused_gu = env_flag("B70_QWEN35_MTP_FUSE_GU", true) && gt.type == up.type && row_major_type(gt.type);
-        if (fused_gu) {
-            if (planar && Gemma4Mtp::q40p_eligible(gt) && Gemma4Mtp::q40p_eligible(up)) {
-                wgu = Gemma4Mtp::upload_q40p(dev, {&gt, &up}, pstage);
-            } else {
-                wgu = upload_stacked(dev, {&gt, &up}, stage, mf);
-                if (planar) repack_planar(dev, wgu);
+        if (t.is_moe) {
+            const int ff = t.expert_ff_len, ne = t.expert_count;
+            if (ne <= 0 || ne > 512 || t.expert_used_count <= 0 || t.expert_used_count > std::min(ne, 16) ||
+                ff <= 0 || ff > std::numeric_limits<int>::max() / 2 || t.shexp_ff < 0)
+                fail("invalid routed expert dimensions");
+            const bool fused = g.find(pre + "ffn_gate_up_exps.weight") != nullptr;
+            const auto& gate = fused ? need("ffn_gate_up_exps.weight", E, 2 * ff, ne)
+                                     : need("ffn_gate_exps.weight", E, ff, ne);
+            const auto* up = fused ? nullptr : &need("ffn_up_exps.weight", E, ff, ne);
+            const auto& down = need("ffn_down_exps.weight", ff, E, ne);
+            if (up && up->type != gate.type) fail("split expert gate and up types differ");
+            w_router = upload_raw(need("ffn_gate_inp.weight", E, ne));
+            w_gate_exps = upload_raw(gate);
+            if (up) w_up_exps = upload_raw(*up);
+            w_down_exps = upload_raw(down);
+
+            if (t.shexp_ff > 0) {
+                w_gate_shexp = up2d(need("ffn_gate_shexp.weight", E, t.shexp_ff));
+                w_up_shexp = up2d(need("ffn_up_shexp.weight", E, t.shexp_ff));
+                w_down_shexp = up2d(need("ffn_down_shexp.weight", t.shexp_ff, E));
+                if (g.find(pre + "ffn_gate_inp_shexp.weight"))
+                    w_gate_inp_shexp = dev.upload_f32(need("ffn_gate_inp_shexp.weight", E, 0));
             }
         } else {
-            wgate = up2d(gt);
-            wup = up2d(up);
+            if (t.n_ff <= 0 || t.n_ff > std::numeric_limits<int>::max() / 2) fail("invalid dense FFN width");
+            const auto& gt = need("ffn_gate.weight", E, t.n_ff);
+            const auto& up = need("ffn_up.weight", E, t.n_ff);
+            const auto& dn = need("ffn_down.weight", t.n_ff, E);
+            fused_gu = env_flag("B70_QWEN35_MTP_FUSE_GU", true) && gt.type == up.type && row_major_type(gt.type);
+            if (fused_gu) {
+                if (planar && Gemma4Mtp::q40p_eligible(gt) && Gemma4Mtp::q40p_eligible(up)) {
+                    wgu = Gemma4Mtp::upload_q40p(dev, {&gt, &up}, pstage);
+                } else {
+                    wgu = upload_stacked(dev, {&gt, &up}, stage);
+                    if (planar) repack_planar(dev, wgu);
+                }
+            } else {
+                wgate = up2d(gt);
+                wup = up2d(up);
+            }
+            wdown = up2d(dn);
         }
-        wdown = up2d(dn);
 
         // Draft shortlist over the target lm_head's leading rows (row-major only; the 256-row alignment keeps every
         // GEMV tiling of the full head valid).
@@ -261,9 +311,21 @@ public:
         d_k = dev.alloc_dev<float>(R * kvd);
         d_v = dev.alloc_dev<float>(R * kvd);
         d_attn = dev.alloc_dev<float>(R * qd);
-        d_gate = dev.alloc_dev<float>(R * 2 * t.n_ff);   // [gate | up] per row when fused_gu
-        d_up = dev.alloc_dev<float>(R * t.n_ff);
-        d_act = dev.alloc_dev<float>(R * t.n_ff);
+        const int dense_ff = std::max(t.n_ff, t.shexp_ff);
+        if (dense_ff > 0) {
+            d_gate = dev.alloc_dev<float>(R * (fused_gu ? 2 : 1) * dense_ff);
+            d_up = dev.alloc_dev<float>(R * dense_ff);
+            d_act = dev.alloc_dev<float>(R * dense_ff);
+        }
+        if (t.is_moe) {
+            const size_t pairs = R * t.expert_used_count;
+            d_router_logits = dev.alloc_dev<float>(R * t.expert_count);
+            d_exp_ids = dev.alloc_dev<int32_t>(pairs);
+            d_exp_wts = dev.alloc_dev<float>(pairs);
+            d_moe_act = dev.alloc_dev<float>(pairs * t.expert_ff_len);
+            if (w_gate_shexp.ptr) d_shexp_out = dev.alloc_dev<float>(R * E);
+            prepare_moe_dpas(dev);
+        }
         d_logits = dev.alloc_dev<float>(static_cast<size_t>(t.vocab));
         d_h = dev.alloc_dev<float>(static_cast<size_t>(E));
         d_hin = dev.alloc_dev<float>(R * E);
@@ -272,17 +334,72 @@ public:
         vram_bytes = dev.total_vram_bytes - before;
     }
 
+    // This layout belongs exclusively to the proposal model. VerifyScope checks proposals on the target trunk.
+    void prepare_moe_dpas(DeviceContext& dev) {
+        const int e = t.n_embd, ff = t.expert_ff_len;
+        if (!env_flag("B70_QWEN35_MTP_MOE_DPAS", true) || e > MoeStorage::emb || ff > MoeStorage::max_ff ||
+            (reinterpret_cast<uintptr_t>(w_up_exps.ptr) & 15u) != 0 ||
+            !kquant_moe_dpas::can_launch_kquant_moe_dpas_m8(
+                dev.q, w_gate_exps.type, w_down_exps.type, MoeStorage::rows, t.expert_used_count, e, ff, e,
+                0, t.expert_count, w_gate_exps.ptr, w_down_exps.ptr, d_norm, d_x)) return;
+
+        moe_storage = dev.alloc_dev<MoeStorage>(1);
+        for (const auto* w : {&w_gate_exps, &w_up_exps, &w_down_exps}) {
+            if (w->ptr && w->type != GGML_Q8_0 && !kquant_moe_dpas::repack_kquant_to_xmx_gpu_inplace(
+                    dev.q, w->type, w->ptr, w->n_experts, w->N, w->K))
+                fail("unable to repack expert bank for DPAS");
+        }
+    }
+
+public:
     void reset(sycl::queue& q) { q.memset(d_h, 0, static_cast<size_t>(t.n_embd) * sizeof(float)); }
 
     // Load summary for the [Qwen35] spec line.
     std::string layout_summary() const {
         std::string s = std::string("eh/q/o=") + ggml_type_name(eh_proj.type) + "/" + ggml_type_name(wq.type) + "/" +
                         ggml_type_name(wo.type);
-        s += fused_gu ? std::string(" gate+up=fused-") + ggml_type_name(wgu.type)
-                      : std::string(" gate/up=") + ggml_type_name(wgate.type) + "/" + ggml_type_name(wup.type);
-        s += std::string(" down=") + ggml_type_name(wdown.type);
+        if (t.is_moe) {
+            s += std::string(" routed gate/up=") + ggml_type_name(w_gate_exps.type) + (w_up_exps.ptr ? " split" : " fused");
+            s += std::string(" down=") + ggml_type_name(w_down_exps.type) + (moe_storage ? " MoE DPAS" : " raw MoE");
+        } else {
+            s += fused_gu ? std::string(" gate+up=fused-") + ggml_type_name(wgu.type)
+                          : std::string(" gate/up=") + ggml_type_name(wgate.type) + "/" + ggml_type_name(wup.type);
+            s += std::string(" down=") + ggml_type_name(wdown.type);
+        }
         s += " draft_vocab=" + std::to_string(draft_vocab) + "/" + std::to_string(t.vocab);
         return s;
+    }
+
+    void run_moe_ffn(sycl::queue& q, int M) {
+        const int e = t.n_embd, top = t.expert_used_count, ff = t.expert_ff_len;
+        launch_gemm(q, w_router.type, w_router.ptr, d_norm, d_router_logits, t.expert_count, e, M);
+        launch_moe_route(q, d_router_logits, M, t.expert_count, top, false, true, nullptr, d_exp_ids, d_exp_wts);
+        const float scale = t.expert_weights_scale;
+        if (scale > 0.0f && scale != 1.0f) launch_scale_inplace(q, d_exp_wts, size_t(M) * top, scale);
+        if (moe_storage) {
+            const auto ws = MoeStorage::view(moe_storage);
+            for (int m = 0; m < M; m += MoeStorage::rows) {
+                const int rows = std::min(MoeStorage::rows, M - m);
+                const size_t row = size_t(m) * e, pair = size_t(m) * top;
+                kquant_moe_dpas::launch_kquant_moe_ffn_dpas_m8(
+                    q, w_gate_exps.type, w_down_exps.type, w_gate_exps.ptr, w_up_exps.ptr, w_down_exps.ptr,
+                    d_norm + row, d_exp_ids + pair, d_exp_wts + pair, d_x + row, ws, rows, top, e, ff, e,
+                    /*add_to_out=*/true, 0, t.expert_count);
+            }
+        } else {
+            launch_moe_ffn(q, w_gate_exps.type, w_down_exps.type, false, w_gate_exps.ptr, w_up_exps.ptr,
+                           w_down_exps.ptr, d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_x, M, top, ff, e,
+                           /*add_to_out=*/true, 0, t.expert_count);
+        }
+        if (w_gate_shexp.ptr) {
+            const int sff = t.shexp_ff;
+            launch_gemm(q, w_gate_shexp.type, w_gate_shexp.ptr, d_norm, d_gate, sff, e, M);
+            launch_gemm(q, w_up_shexp.type, w_up_shexp.ptr, d_norm, d_up, sff, e, M);
+            launch_swiglu(q, d_gate, d_up, d_act, M, sff, false);
+            launch_gemm(q, w_down_shexp.type, w_down_shexp.ptr, d_act, d_shexp_out, e, sff, M);
+            if (w_gate_inp_shexp) launch_add_sigmoid_gated_shexp(q, d_norm, w_gate_inp_shexp, d_shexp_out, d_x, M, e);
+            else launch_add_inplace(q, d_x, d_shexp_out, size_t(M) * e);
+        }
     }
 
     // The nextn block on M <= MAX_ROWS rows at drafter positions [pos0, pos0 + M): tokens are already in d_tok,
@@ -316,6 +433,10 @@ public:
         launch_gemm(q, wo.type, wo.ptr, d_attn, d_x, E, qd, M, nullptr, true);
 
         launch_rmsnorm(q, d_x, ffn_norm, d_norm, M, E, t.rms_eps);
+        if (t.is_moe) {
+            run_moe_ffn(q, M);
+            return;
+        }
         if (fused_gu) {
             // One [2 n_ff, E] GEMV: row m = [gate_m | up_m]; launch_swiglu's fused_gate_up mode reads both halves.
             launch_gemm(q, wgu.type, wgu.ptr, d_norm, d_gate, 2 * t.n_ff, E, M);

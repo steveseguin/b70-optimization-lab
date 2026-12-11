@@ -1413,9 +1413,20 @@ def parse_replica_card_groups(
     return groups
 
 
+# Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) GGUFs run the native LFM3 graph (one card, one slot)
+# and the engine's native text-chat encoder (@@READY native_text_chat=lfm2).
+LFM_NATIVE_ARCHS = ("lfm3", "lfm2", "lfm2moe")
+NATIVE_TEXT_CHAT_FAMILIES = ("lfm3", "lfm2", "minicpm5")
+
+
+def lfm2_template_opens_think(template: str) -> bool:
+    """True when the LFM2 template's generation prompt always opens <think> (LFM2.5); mirrors tokenizer.hpp."""
+    return "<|im_start|>assistant\\n<think>" in template or "<|im_start|>assistant\n<think>" in template
+
+
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
     """Determine whether the optional thinking template should be active."""
-    native = arch in ("lfm3", "minicpm5")
+    native = arch in NATIVE_TEXT_CHAT_FAMILIES
     if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
         return False
     ctk = req.get("chat_template_kwargs")
@@ -2817,7 +2828,7 @@ class EngineWorker:
                                 self.dflash_spec = self.mtp
                         elif k == "mtp_adaptive":
                             self.mtp_adaptive = v in ("1", "true", "True")
-                        elif k == "native_text_chat" and v in ("lfm3", "minicpm5"):
+                        elif k == "native_text_chat" and v in NATIVE_TEXT_CHAT_FAMILIES:
                             self.native_text_chat = v
                         elif k == "wide_mtp":
                             reported_wide_mtp = v in ("1", "true", "True")
@@ -4325,10 +4336,14 @@ def make_http_handler(
                     messages, images = _mark_chat_images(messages, eng)
                     if images:
                         image_request.enter_context(replica.image_lock)
-                    if eng.arch == "lfm3" and not native_chat:
-                        raise ChatRequestError("LFM3 chat requires an Arcane bundle with native LFM3 chat encoding")
+                    if eng.arch in LFM_NATIVE_ARCHS and not native_chat:
+                        family = "LFM3" if eng.arch == "lfm3" else "LFM2"
+                        raise ChatRequestError(f"{family} chat requires an Arcane bundle with native {family} chat encoding")
                     if native_chat:
                         started_in_think = _resolve_thinking(native_chat, req, model_name)
+                        # The LFM2.5 template opens <think> on every generation prompt; the engine follows it.
+                        if native_chat == "lfm2" and lfm2_template_opens_think(chat_template or ""):
+                            started_in_think = True
                         prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think)
                         if tool_prompt.markers:
                             prompt_ids = _splice_native_markers(

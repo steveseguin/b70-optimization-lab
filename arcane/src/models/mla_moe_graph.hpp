@@ -232,8 +232,10 @@ public:
         if (!layouts_valid) throw std::runtime_error("MLA: dense weight layout is invalid");
         if (cur_pos || mode < 0 || mode > 2 || (q8_kv && mode == int(QualityMode::Lossless))) return false;
         const auto next = static_cast<QualityMode>(mode);
+        // Raw weights use GemvMR for single-token decode and still support XMX prefill.
+        static const bool dense_dpas = env_flag("B70_MLA_DENSE_DPAS", false);
         const bool pack = next != QualityMode::Lossless;
-        if (pack != (quality_mode_ != QualityMode::Lossless)) {
+        if (dense_dpas && pack != (quality_mode_ != QualityMode::Lossless)) {
             // An asynchronous conversion failure leaves the affected allocation unreadable in either layout.
             layouts_valid = false;
             for (int r = 0; r < tp; ++r) {

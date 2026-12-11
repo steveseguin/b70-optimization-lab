@@ -52,6 +52,7 @@ void launch_kv_write_f16(sycl::queue&, float*, float*, sycl::half*, sycl::half*,
 struct Qwen35Mtp {
     static constexpr int MAX_ROWS = 64, MAX_DRAFT = 4;
     struct {
+        bool is_moe = false;
         int n_embd=2, n_heads=2, n_kv_heads=1, head_dim=2, rope_dim=2,
             vocab=8, n_ff=4, max_ctx=256;
         float rope_theta=1, rms_eps=1;
@@ -67,6 +68,7 @@ struct Qwen35Mtp {
           *d_k{}, *d_v{}, *d_attn{}, *d_gate{}, *d_up{}, *d_act{}, *d_logits{};
     sycl::half *k_f16{}, *v_f16{};
     DevWeight eh_proj, wq, wk, wv, wo, wgate, wup, wdown, wgu;
+    void run_moe_ffn(sycl::queue&, int) { assert(false && "dense resync dispatched a routed FFN"); }
 """ + methods + r"""
 int main(int argc, char** argv) {
     assert(argc == 2);
