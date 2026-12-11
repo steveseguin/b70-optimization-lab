@@ -742,6 +742,7 @@ public:
         float* d_hc_xn = nullptr;         // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_hc_lo_inj = nullptr;     // [MAX_PREFILL_CHUNK, hc_lr + hc]
         float* d_hc_lo = nullptr;         // [MAX_PREFILL_CHUNK, hc_lr]
+        bool hc_dpas_ready = false;       // rank queue and model match the M=5..8 kernels
         uint32_t* d_hc_dpas_cnt = nullptr; // one arrival counter per 16 output columns
         float* d_hc_dpas_part = nullptr;   // [column tile, K split, 8 rows, 16 columns]
         float* d_hc_inject = nullptr;     // [MAX_PREFILL_CHUNK, hc]
@@ -1154,6 +1155,8 @@ public:
     bool dense_dpas_valid = true;
     const bool hc_dpas_enabled = env_flag("B70_HC_DPAS_NONLOSSLESS", true);
     const bool hc_dpas_bf16 = env_flag("B70_HC_DPAS_BF16", false);
+    const bool hc_down_noatomic = !hc_dpas_bf16 && env_flag("B70_HC_DOWN_NOATOMIC", true);
+    const bool hc_up_fwht_dpas = !hc_dpas_bf16 && env_flag("B70_HC_UP_FWHT_DPAS", true);
     const bool q8p_shexp_dpas_enabled = env_flag("B70_Q8P_SHEXP_DPAS_NONLOSSLESS", true);
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_NONLOSSLESS", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
@@ -1212,6 +1215,7 @@ public:
     int conv_dim_loc = 8192;
     bool gdn_shard_qk = false;
     bool gdn_fuse_ba = true;
+    const bool gdn_fused_v2 = env_flag("B70_GDN_FUSED_V2", true);
     bool gdn_fused_on = false;   // Wave-8X: B70_GDN_FUSED (default 1), read once at init
 
     int idx_n_head = 4;
@@ -4146,8 +4150,9 @@ private:
             rk.d_hc_xn      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * hc_dim);
             rk.d_hc_lo_inj  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * (hc_lr + hc));
             rk.d_hc_lo      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * hc_lr);
-            if (hc_dpas_enabled && devs[r].q.is_in_order() && hc == hc_dpas_m8::streams &&
-                hc_lr == hc_dpas_m8::low_rank && cfg.n_embd == hc_dpas_m8::embedding && hc_dim == hc_dpas_m8::dimension) {
+            rk.hc_dpas_ready = hc_dpas_enabled && devs[r].q.is_in_order() && hc == hc_dpas_m8::streams &&
+                hc_lr == hc_dpas_m8::low_rank && cfg.n_embd == hc_dpas_m8::embedding && hc_dim == hc_dpas_m8::dimension;
+            if (rk.hc_dpas_ready && !hc_down_noatomic) {
                 rk.d_hc_dpas_cnt = devs[r].alloc_dev<uint32_t>(hc_dpas_m8::counter_count);
                 rk.d_hc_dpas_part = devs[r].alloc_dev<float>(hc_dpas_m8::partial_count(hc_dpas_bf16));
                 clear_hc_dpas_counters(r);
@@ -5671,35 +5676,44 @@ private:
             reuse_xn_p = false;
         }
         const bool want_xe_rot = emit_cur_fp16 && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
-        // Scratch exists only for in-order ranks with the kernel's HC geometry.
         // Test the live quality mode and the actual row count, including inside VerifyScope.
         const DevWeight& down = hw.fused_down_inject ? hw.down_inject : hw.down;
         const auto surface_aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
         if (quality_mode != QualityMode::Lossless && !wide && !wide_mtp && M >= 5 && M <= 8 &&
-            rk.d_hc_dpas_cnt && (!want_inject || hw.fused_down_inject) &&
+            rk.hc_dpas_ready && (!want_inject || hw.fused_down_inject) &&
             down.type == GGML_Q8_0_P && down.K == hc_dim && down.N == hc_lr + (hw.fused_down_inject ? hc : 0) &&
             hw.up.type == GGML_Q8_0_P && hw.up.N == hc_dim && hw.up.K == hc_lr &&
             surface_aligned(down.ptr) && surface_aligned(hc_xn) && surface_aligned(hw.up.ptr) && surface_aligned(rk.d_hc_lo)) {
             {
                 ScopedProfSink _(pr, l_di, static_cast<double>(down.nbytes));
-                prof_emit(hc_dpas_m8::launch_down(q, down.ptr, hc_xn, rk.d_hc_lo, want_inject ? hc_inj : nullptr,
-                                                  rk.d_hc_dpas_part, rk.d_hc_dpas_cnt, down.N, M, hc_dpas_bf16));
+                float* inject = want_inject ? hc_inj : nullptr;
+                if (hc_down_noatomic) {
+                    ::b70::prof_emit(hc_dpas_m8::launch_down_noatomic(q, down.ptr, hc_xn, rk.d_hc_lo, inject, down.N, M));
+                } else {
+                    ::b70::prof_emit(hc_dpas_m8::launch_down(q, down.ptr, hc_xn, rk.d_hc_lo, inject,
+                        rk.d_hc_dpas_part, rk.d_hc_dpas_cnt, down.N, M, hc_dpas_bf16));
+                }
             }
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
-            prof_emit(hc_dpas_m8::launch_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, M, hc_dpas_bf16));
             // Match the existing decode FWHT policy. At Md=8 an XMX consumer can need FP16
             // rotation, so leave packing to it. A rotated return here always denotes ready FP32.
+            float* rot = nullptr;
             if (want_xe_rot && Md <= 6) {
                 static const int fuse_hc = env_int("B70_XEBIT4_FUSE_HC_FWHT", -1);
                 const int fuse = fuse_hc >= 0 ? fuse_hc : (xebit4_is_multi_gpu() ? 0 : 2);
-                if (fuse >= (Md == 1 ? 2 : 1)) {
-                    float* rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * cfg.n_embd);
+                if (fuse >= (Md == 1 ? 2 : 1))
+                    rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * cfg.n_embd);
+            }
+            if (rot && hc_up_fwht_dpas) {
+                const int8_t* signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
+                ::b70::prof_emit(hc_dpas_m8::launch_up_fwht(q, hw.up.ptr, rk.d_hc_lo, hc_xn, signs, rk.d_cur, rot, M));
+            } else {
+                ::b70::prof_emit(hc_dpas_m8::launch_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, M, hc_dpas_bf16));
+                if (rot)
                     launch_xebit4_fwht_f32(q, rk.d_cur, rot, M, cfg.n_embd,
                                            XeBit4PtrMeta{cfg.had_seed, cfg.n_embd, 0, cfg.had_block});
-                    return CurPack::xebit_rotated;
-                }
             }
-            return CurPack::none;
+            return rot ? CurPack::xebit_rotated : CurPack::none;
         }
         if (want_inject && hw.fused_down_inject) {
             const bool di_bf16_ok = (hw.down_inject.type == GGML_BF16 && (hc_dim % 512 == 0));
@@ -6917,7 +6931,8 @@ private:
             // DC (including DDTree) replays these per-layer rows on partial acceptance.
             launch_gdn_fused_ba_step(q, plan, a, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a, cfg.n_embd,
                                      use_dc ? beta_buf : nullptr, use_dc ? g_buf : nullptr,
-                                     rk.tree_active ? rk.d_gdn_tree_S : nullptr, rk.tree);
+                                     rk.tree_active ? rk.d_gdn_tree_S : nullptr, rk.tree,
+                                     quality_mode != QualityMode::Lossless && gdn_fused_v2);
         } else if (rk.tree_active) {
             if (S == 128) ::b70::gdn_fused::launch_step_tree<128>(q, plan, a, rk.d_gdn_tree_S, rk.tree);
             else          ::b70::gdn_fused::launch_step_tree<64>(q, plan, a, rk.d_gdn_tree_S, rk.tree);

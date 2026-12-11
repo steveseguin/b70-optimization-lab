@@ -3,14 +3,43 @@
 // The two 16-subgroup GEMVs retain the reduction order of GdnBetaAlphaFusedKernel.
 #include "gguf.hpp"
 #include "xe2_gdn_fused.hpp"
+#include <type_traits>
 
 #ifndef B70_SHARED_HOST_ONLY
 namespace b70 {
 
-template <int S_CONST, int M_CONST, bool TREE = false>
-struct GdnFusedBaStepKernel {
+template <int S_CONST, int M_CONST, bool TREE = false> class GdnFusedBaStepKernel;
+template <int S_CONST, int M_CONST, bool TREE = false> class GdnFusedBaStepSyclV2Kernel;
+
+namespace detail {
+
+// Carbon Pro's single-WG V2 assigns two groups of four contiguous elements
+// to each lane. Its pair sums and lane ownership change the FP32 dot products.
+struct GdnBaVecRow {
+    sycl::float4 lo, hi;
+
+    static GdnBaVecRow load(const float* row, int lane) {
+        const auto* v = reinterpret_cast<const sycl::float4*>(row);
+        return {v[lane], v[16 + lane]};
+    }
+
+    void store(float* row, int lane) const {
+        auto* v = reinterpret_cast<sycl::float4*>(row);
+        v[lane] = lo;
+        v[16 + lane] = hi;
+    }
+
+    float dot(const GdnBaVecRow& b) const {
+        return (lo.x() * b.lo.x() + lo.y() * b.lo.y()) + (lo.z() * b.lo.z() + lo.w() * b.lo.w())
+             + (hi.x() * b.hi.x() + hi.y() * b.hi.y()) + (hi.z() * b.hi.z() + hi.w() * b.hi.w());
+    }
+};
+
+template <int S_CONST, int M_CONST, bool TREE, bool V2>
+struct GdnFusedBaStepBody {
     static_assert(S_CONST == 128);
     static_assert(M_CONST >= 1 && M_CONST <= gdn_fused::kMaxRows);
+    static_assert(!V2 || M_CONST <= 8);
     static_assert(!TREE || (M_CONST >= 2 && M_CONST <= kDdTreeRows));
     static constexpr int SG     = 16;
     static constexpr int WG_SG  = S_CONST / 2;   // 64 SGs
@@ -53,10 +82,39 @@ struct GdnFusedBaStepKernel {
     float eps, q_scale;
     uint32_t* qk_arrive;
     int readers_per_k;
-    sycl::local_accessor<float, 1> slm;
+    using SlmWord = std::conditional_t<V2, sycl::float4, float>;
+    sycl::local_accessor<SlmWord, 1> slm;
     sycl::local_accessor<int, 1> s_last;
     float* tree_S = nullptr;
     b70::DdTreePlan tree{};
+
+    using Row = std::conditional_t<V2, GdnBaVecRow, float[N_P]>;
+
+    static void load_rows(Row& m0, Row& m1, const float* src0, const float* src1, int lane) {
+        if constexpr (V2) {
+            m0 = GdnBaVecRow::load(src0, lane);
+            m1 = GdnBaVecRow::load(src1, lane);
+        } else {
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p) {
+                m0[p] = src0[lane + p * SG];
+                m1[p] = src1[lane + p * SG];
+            }
+        }
+    }
+
+    static void store_rows(float* dst0, float* dst1, const Row& m0, const Row& m1, int lane) {
+        if constexpr (V2) {
+            m0.store(dst0, lane);
+            m1.store(dst1, lane);
+        } else {
+            #pragma unroll
+            for (int p = 0; p < N_P; ++p) {
+                dst0[lane + p * SG] = m0[p];
+                dst1[lane + p * SG] = m1[p];
+            }
+        }
+    }
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -83,7 +141,7 @@ struct GdnFusedBaStepKernel {
         const int h_k   = b70::gdn_fused::k_head_of(h_v, H_k, hv_offset, hf_v_per_k);
 
         constexpr size_t MS = static_cast<size_t>(M_CONST) * S_CONST;
-        float* s_q    = &slm[0];
+        float* s_q    = reinterpret_cast<float*>(&slm[0]);
         float* s_k    = s_q + MS;
         float* s_v    = s_k + MS;
         float* s_o    = s_v + MS;
@@ -106,11 +164,9 @@ struct GdnFusedBaStepKernel {
         const size_t base_off = ring_mode ? (static_cast<size_t>(ssm_ring_active) * ssm_snap_stride) : 0u;
         float* mptr0 = ssm_state + base_off + static_cast<size_t>(row0) * S_CONST;
         float* mptr1 = ssm_state + base_off + static_cast<size_t>(row1) * S_CONST;
-        float m0[N_P], m1[N_P];
-        #pragma unroll
-        for (int p = 0; p < N_P; ++p) {
-            m0[p] = mptr0[lane + p * SG];
-            m1[p] = mptr1[lane + p * SG];
+        Row m0, m1;
+        if constexpr (!V2) {
+            load_rows(m0, m1, mptr0, mptr1, lane);
         }
 
         const bool conv_ring = (conv_ring_n > 1);
@@ -268,6 +324,9 @@ struct GdnFusedBaStepKernel {
         it.barrier(sycl::access::fence_space::local_space);
 
         // ---- Phase 3: recurrence ----
+        if constexpr (V2) {
+            load_rows(m0, m1, mptr0, mptr1, lane);
+        }
         [[maybe_unused]] const size_t tree_slot_stride = static_cast<size_t>(H_v) * S_CONST * S_CONST;
         for (int m = 0; m < M_CONST; ++m) {
             if constexpr (TREE) {
@@ -275,32 +334,48 @@ struct GdnFusedBaStepKernel {
                 if (rs >= 0) {
                     const float* rp0 = tree_S + static_cast<size_t>(rs) * tree_slot_stride + static_cast<size_t>(row0) * S_CONST;
                     const float* rp1 = tree_S + static_cast<size_t>(rs) * tree_slot_stride + static_cast<size_t>(row1) * S_CONST;
-                    #pragma unroll
-                    for (int p = 0; p < N_P; ++p) { m0[p] = rp0[lane + p * SG]; m1[p] = rp1[lane + p * SG]; }
+                    load_rows(m0, m1, rp0, rp1, lane);
                 }
             }
             const float decay = s_dec[m], bv = s_beta[m];
             const float vv0 = s_v[m * S_CONST + j0], vv1 = s_v[m * S_CONST + j1];
             const float* kp = s_k + m * S_CONST;
             const float* qp = s_q + m * S_CONST;
-            float k_reg[N_P], dot_mk0 = 0.0f, dot_mk1 = 0.0f;
-            #pragma unroll
-            for (int p = 0; p < N_P; ++p) {
-                const int d = lane + p * SG;
-                const float kv = kp[d];
-                k_reg[p] = kv;
-                m0[p] *= decay; m1[p] *= decay;
-                dot_mk0 += m0[p] * kv; dot_mk1 += m1[p] * kv;
+            Row k_reg;
+            float dot_mk0 = 0.0f, dot_mk1 = 0.0f;
+            if constexpr (V2) {
+                k_reg = GdnBaVecRow::load(kp, lane);
+                m0.lo *= decay; m0.hi *= decay;
+                m1.lo *= decay; m1.hi *= decay;
+                dot_mk0 = m0.dot(k_reg);
+                dot_mk1 = m1.dot(k_reg);
+            } else {
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) {
+                    const int d = lane + p * SG;
+                    const float kv = kp[d];
+                    k_reg[p] = kv;
+                    m0[p] *= decay; m1[p] *= decay;
+                    dot_mk0 += m0[p] * kv; dot_mk1 += m1[p] * kv;
+                }
             }
             const float delta0 = (vv0 - sycl::reduce_over_group(sg, dot_mk0, sycl::plus<float>())) * bv;
             const float delta1 = (vv1 - sycl::reduce_over_group(sg, dot_mk1, sycl::plus<float>())) * bv;
             float dot_mq0 = 0.0f, dot_mq1 = 0.0f;
-            #pragma unroll
-            for (int p = 0; p < N_P; ++p) {
-                const int d = lane + p * SG;
-                const float qv = qp[d];
-                m0[p] += delta0 * k_reg[p]; m1[p] += delta1 * k_reg[p];
-                dot_mq0 += m0[p] * qv; dot_mq1 += m1[p] * qv;
+            if constexpr (V2) {
+                m0.lo += delta0 * k_reg.lo; m0.hi += delta0 * k_reg.hi;
+                m1.lo += delta1 * k_reg.lo; m1.hi += delta1 * k_reg.hi;
+                const GdnBaVecRow q_reg = GdnBaVecRow::load(qp, lane);
+                dot_mq0 = m0.dot(q_reg);
+                dot_mq1 = m1.dot(q_reg);
+            } else {
+                #pragma unroll
+                for (int p = 0; p < N_P; ++p) {
+                    const int d = lane + p * SG;
+                    const float qv = qp[d];
+                    m0[p] += delta0 * k_reg[p]; m1[p] += delta1 * k_reg[p];
+                    dot_mq0 += m0[p] * qv; dot_mq1 += m1[p] * qv;
+                }
             }
             const float oo0 = sycl::reduce_over_group(sg, dot_mq0, sycl::plus<float>()) * q_scale;
             const float oo1 = sycl::reduce_over_group(sg, dot_mq1, sycl::plus<float>()) * q_scale;
@@ -310,29 +385,25 @@ struct GdnFusedBaStepKernel {
                 if (ss >= 0) {
                     float* wp0 = tree_S + static_cast<size_t>(ss) * tree_slot_stride + static_cast<size_t>(row0) * S_CONST;
                     float* wp1 = tree_S + static_cast<size_t>(ss) * tree_slot_stride + static_cast<size_t>(row1) * S_CONST;
-                    #pragma unroll
-                    for (int p = 0; p < N_P; ++p) { wp0[lane + p * SG] = m0[p]; wp1[lane + p * SG] = m1[p]; }
+                    store_rows(wp0, wp1, m0, m1, lane);
                 }
                 if (m == tree.final_row) {
                     float* wp0 = final_only_dst + static_cast<size_t>(row0) * S_CONST;
                     float* wp1 = final_only_dst + static_cast<size_t>(row1) * S_CONST;
-                    #pragma unroll
-                    for (int p = 0; p < N_P; ++p) { wp0[lane + p * SG] = m0[p]; wp1[lane + p * SG] = m1[p]; }
+                    store_rows(wp0, wp1, m0, m1, lane);
                 }
             } else if (ring_mode) {
                 const int dst_slot = (ssm_ring_active + m) % ssm_ring_n;
                 const size_t dst_off = static_cast<size_t>(dst_slot) * ssm_snap_stride;
                 float* sptr0 = ssm_state + dst_off + static_cast<size_t>(row0) * S_CONST;
                 float* sptr1 = ssm_state + dst_off + static_cast<size_t>(row1) * S_CONST;
-                #pragma unroll
-                for (int p = 0; p < N_P; ++p) { sptr0[lane + p * SG] = m0[p]; sptr1[lane + p * SG] = m1[p]; }
+                store_rows(sptr0, sptr1, m0, m1, lane);
             }
         }
         if (!TREE && !ring_mode) {
             float* wptr0 = final_only_dst ? (final_only_dst + static_cast<size_t>(row0) * S_CONST) : mptr0;
             float* wptr1 = final_only_dst ? (final_only_dst + static_cast<size_t>(row1) * S_CONST) : mptr1;
-            #pragma unroll
-            for (int p = 0; p < N_P; ++p) { wptr0[lane + p * SG] = m0[p]; wptr1[lane + p * SG] = m1[p]; }
+            store_rows(wptr0, wptr1, m0, m1, lane);
         }
         if (tid == 0) {
             s_last[0] = (readers_per_k <= 1 || arrived_before + 1u == static_cast<uint32_t>(readers_per_k)) ? 1 : 0;
@@ -405,26 +476,28 @@ struct GdnFusedBaStepKernel {
     }
 };
 
-namespace detail {
-
-template <int S_CONST, int M_CONST, bool TREE>
+template <int S_CONST, int M_CONST, bool TREE, bool V2>
 inline void submit_gdn_fused_ba_step(
     sycl::queue& q, const b70::gdn_fused::Plan& plan, const b70::gdn_fused::StepArgs& a,
     const uint8_t* W_ba, const float* X_ba, const float* dt_bias, const float* ssm_a, int K_ba,
     float* beta_store, float* g_store,
     float* tree_S, const DdTreePlan& tree
 ) {
-    using KT = GdnFusedBaStepKernel<S_CONST, M_CONST, TREE>;
+    using KernelName = std::conditional_t<V2, GdnFusedBaStepSyclV2Kernel<S_CONST, M_CONST, TREE>,
+                                             GdnFusedBaStepKernel<S_CONST, M_CONST, TREE>>;
+    using KT = GdnFusedBaStepBody<S_CONST, M_CONST, TREE, V2>;
+    using SlmWord = typename KT::SlmWord;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(S_CONST));
     const int qk_dim = plan.qk_dim(), v_dim = plan.v_dim();
     const size_t conv_stride = a.conv_snap_stride ? a.conv_snap_stride : (static_cast<size_t>(plan.conv_dim()) * 3);
     const size_t ssm_stride  = a.ssm_snap_stride ? a.ssm_snap_stride : (static_cast<size_t>(plan.H_v()) * S_CONST * S_CONST);
     // Two extra banks of 16 subgroup partials per row, one for beta and one for alpha.
     const size_t n_slm = gdn_fused::slm_floats(S_CONST, M_CONST) + 32 * M_CONST;
-    prof_emit(q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> slm(n_slm, h);
+    constexpr size_t floats_per_word = sizeof(SlmWord) / sizeof(float);
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<SlmWord, 1> slm((n_slm + floats_per_word - 1) / floats_per_word, h);
         sycl::local_accessor<int, 1> s_last(1, h);
-        h.parallel_for(
+        h.parallel_for<KernelName>(
             sycl::nd_range<1>(static_cast<size_t>(plan.H_v()) * KT::WG, KT::WG),
             KT{a.qkvz_in, a.in_row_stride, a.conv_w, a.conv_state, conv_stride, a.conv_ring_n, a.conv_ring_active,
                W_ba, X_ba, dt_bias, ssm_a, K_ba, beta_store, g_store,
@@ -434,7 +507,8 @@ inline void submit_gdn_fused_ba_step(
                plan.H_k(), plan.H_v(), plan.hv_offset(), plan.hf_v_per_k(), qk_dim, v_dim,
                a.eps, q_scale, a.qk_arrive, plan.readers_per_k(), slm, s_last, tree_S, tree}
         );
-    }));
+    });
+    ::b70::prof_emit(ev);
 }
 
 } // namespace detail
@@ -442,7 +516,7 @@ inline void submit_gdn_fused_ba_step(
 inline void launch_gdn_fused_ba_step(
     sycl::queue& q, const gdn_fused::Plan& plan, const gdn_fused::StepArgs& a,
     const uint8_t* w_ba, const float* d_cur, const float* dt_bias, const float* ssm_a, int K,
-    float* beta_store, float* g_store, float* tree_S = nullptr, const DdTreePlan& tree = {}
+    float* beta_store, float* g_store, float* tree_S = nullptr, const DdTreePlan& tree = {}, bool use_v2 = false
 ) {
     gdn_fused::require_in_order(q);
     gdn_fused::check_step_args(plan, a, 128);
@@ -454,14 +528,28 @@ inline void launch_gdn_fused_ba_step(
         gdn_fused::check_tree_plan(tree, a.M);
     }
 
-    auto launch = [&]<int Rows>() {
+    // V2 uses aligned float4 loads/stores. The scalar API also accepts
+    // subviews and padded ring strides that need only float alignment.
+    const auto aligned = [](const float* ptr) {
+        return reinterpret_cast<uintptr_t>(ptr) % alignof(sycl::float4) == 0;
+    };
+    use_v2 = use_v2 && aligned(a.ssm_state) && aligned(a.final_only_dst) && aligned(tree_S)
+             && (a.final_only_dst || a.ssm_ring_n <= 1 || a.ssm_snap_stride % 4 == 0);
+
+    auto submit = [&]<int Rows, bool V2>() {
         if constexpr (Rows >= 2 && Rows <= kDdTreeRows) {
             if (tree_S)
-                return detail::submit_gdn_fused_ba_step<128, Rows, true>(
+                return detail::submit_gdn_fused_ba_step<128, Rows, true, V2>(
                     q, plan, a, w_ba, d_cur, dt_bias, ssm_a, K, beta_store, g_store, tree_S, tree);
         }
-        detail::submit_gdn_fused_ba_step<128, Rows, false>(
+        detail::submit_gdn_fused_ba_step<128, Rows, false, V2>(
             q, plan, a, w_ba, d_cur, dt_bias, ssm_a, K, beta_store, g_store, nullptr, {});
+    };
+    auto launch = [&]<int Rows>() {
+        if constexpr (Rows <= 8) {
+            if (use_v2) return submit.template operator()<Rows, true>();
+        }
+        submit.template operator()<Rows, false>();
     };
     switch (a.M) {
         case 1: return launch.template operator()<1>();
