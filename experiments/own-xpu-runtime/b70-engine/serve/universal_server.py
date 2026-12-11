@@ -4156,7 +4156,14 @@ def make_http_handler(
                                          "modified_at": modified_at.isoformat().replace("+00:00", "Z"),
                                          "capabilities": caps})
                         return
+                    fmt = req.get("format")
+                    if fmt is not None and fmt != "":
+                        raise ChatRequestError("Structured Ollama output is not supported; omit format for text output")
                     req = _ollama_chat_request(req)
+                else:
+                    fmt = req.get("response_format")
+                    if fmt is not None and fmt != {"type": "text"}:
+                        raise ChatRequestError("Structured response_format is not supported; use type text or omit it")
                 max_tokens = int(512 if req.get("max_tokens") is None else req["max_tokens"])
             except (ValueError, TypeError, OverflowError) as exc:
                 self._json(400, {"error": str(exc) if ollama else {"message": str(exc)}})

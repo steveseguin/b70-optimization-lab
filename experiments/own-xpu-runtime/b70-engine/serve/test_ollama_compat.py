@@ -150,6 +150,58 @@ class OllamaCompatTests(unittest.TestCase):
                 self.assertEqual(rest[-1]["eval_count"], 2)
                 self.assertGreater(rest[-1]["prompt_eval_count"], 0)
 
+    def test_structured_output_requests_are_rejected_before_generation(self):
+        engine = self.start()
+
+        def generate(ids, limit, stops, on_token, on_flush=None, **kwargs):
+            for value in b"Plain answer":
+                on_token(value)
+                if on_flush:
+                    on_flush()
+            return 12, "stop"
+
+        engine.generate_with_reason = generate
+        schema = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
+        cases = [
+            ("/api/chat", "messages", QUESTION, {"format": "json"}, "format"),
+            ("/api/chat", "messages", QUESTION, {"format": schema}, "format"),
+            ("/v1/chat/completions", "messages", QUESTION, {"response_format": {"type": "json_object"}}, "response_format"),
+            ("/v1/chat/completions", "messages", QUESTION, {"response_format": {
+                "type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}, "response_format"),
+            ("/v1/completions", "prompt", "Answer", {"response_format": {"type": "json_object"}}, "response_format"),
+        ]
+        for path, key, value, setting, field in cases:
+            for stream in (False, True):
+                with self.subTest(path=path, setting=setting, stream=stream):
+                    status, headers, raw = self.request("POST", path, {
+                        "model": "fixture", key: value, "stream": stream, **setting})
+                    self.assertEqual(status, 400, raw)
+                    self.assertEqual(headers.get_content_type(), "application/json")
+                    err = json.loads(raw)["error"]
+                    self.assertIn(field, err if isinstance(err, str) else err["message"])
+        self.assertEqual(self.pool.primary.requests_total, 0)
+
+    def test_text_output_controls_keep_existing_behavior(self):
+        engine = self.start()
+
+        def generate(ids, limit, stops, on_token, on_flush=None, **kwargs):
+            on_token(ord("A"))
+            if on_flush:
+                on_flush()
+            return 1, "stop"
+
+        engine.generate_with_reason = generate
+        for path, key, setting in (("/api/chat", "format", None), ("/api/chat", "format", ""),
+                                   ("/v1/chat/completions", "response_format", None),
+                                   ("/v1/chat/completions", "response_format", {"type": "text"})):
+            with self.subTest(path=path, setting=setting):
+                status, _, raw = self.request("POST", path, {
+                    "model": "fixture", "messages": QUESTION, "stream": False, key: setting})
+                self.assertEqual(status, 200, raw)
+                doc = json.loads(raw)
+                msg = doc["message"] if path == "/api/chat" else doc["choices"][0]["message"]
+                self.assertEqual(msg["content"], "A")
+
     def test_tool_calls_stream_and_nonstream_use_object_arguments(self):
         engine = self.start(dialect="auto", template="<tool_call>")
         output = 'Checking.<tool_call>{"name":"weather","arguments":{"city":"Montréal"}}</tool_call>'.encode()
