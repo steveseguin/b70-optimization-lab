@@ -3954,6 +3954,10 @@ def _ollama_chat_request(body: dict) -> dict:
     if not isinstance(stream, bool):
         raise ChatRequestError("stream must be a boolean")
     req = {"stream": stream}
+    # Boolean Ollama thinking controls use the existing architecture-specific templates.
+    # Null/omitted and named levels keep the existing model default.
+    if isinstance(body.get("think"), bool):
+        req["enable_thinking"] = body["think"]
     for name in ("temperature", "top_p", "top_k", "min_p", "seed", "stop"):
         if name in options:
             req[name] = options[name]

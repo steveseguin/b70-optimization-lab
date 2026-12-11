@@ -118,6 +118,47 @@ class OllamaCompatTests(unittest.TestCase):
                                  "S temp=0.7 top_p=0.8 top_k=20 min_p=0.2 rep=1.1 rep_n=16 seed=0")
                 self.assertEqual(pipe.commands[-1].split()[:2], ["G2", "1"])
 
+    def test_boolean_thinking_reaches_qwen35_prompt_and_wire(self):
+        engine = self.start()
+        engine.arch = "qwen35"
+        captured = []
+
+        def generate(ids, limit, stops, on_token, on_flush=None, **kwargs):
+            closed = self.tokenizer.special.get("</think>") in ids
+            captured.append((list(ids), closed))
+            output = b"Reason</think>Answer" if not closed else b"Answer"
+            for value in output:
+                on_token(value)
+                if on_flush:
+                    on_flush()
+            return len(output), "stop"
+
+        engine.generate_with_reason = generate
+        for stream in (False, True):
+            for think in (None, False, True, "medium"):
+                with self.subTest(stream=stream, think=think):
+                    status, _, raw = self.request("POST", "/api/chat", {
+                        "model": "fixture", "messages": QUESTION, "stream": stream, "think": think})
+                    self.assertEqual(status, 200, raw)
+                    rows = [json.loads(line) for line in raw.splitlines()]
+                    self.assertEqual("".join(r["message"]["content"] for r in rows), "Answer")
+                    self.assertEqual("".join(r["message"].get("thinking", "") for r in rows),
+                                     "Reason" if think is True else "")
+                    self.assertEqual(captured[-1][1], think is not True)
+                    self.assertTrue(rows[-1]["done"])
+
+    def test_boolean_thinking_preserves_omitted_defaults_and_existing_resolvers(self):
+        omitted = server._ollama_chat_request({"messages": QUESTION})
+        self.assertEqual(omitted, server._ollama_chat_request({"messages": QUESTION, "think": None}))
+        self.assertNotIn("enable_thinking", omitted)
+        for val, qwen4, inkling in ((False, "off", 0.0), (True, "high", 0.9)):
+            with self.subTest(think=val):
+                req = server._ollama_chat_request({"messages": QUESTION, "think": val})
+                self.assertEqual(server._resolve_reasoning_effort(req), qwen4)
+                self.assertEqual(server._resolve_inkling_effort(req), inkling)
+                self.assertEqual(server._resolve_thinking("lfm3", req, "fixture"), val)
+                self.assertFalse(server._resolve_thinking("llama", req, "fixture"))
+
     def test_chat_default_stream_delivers_ndjson_before_generation_finishes(self):
         engine = self.start()
         resume = threading.Event()
