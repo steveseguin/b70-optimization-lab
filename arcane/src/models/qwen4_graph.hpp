@@ -674,6 +674,7 @@ public:
         union {
             alignas(16) float slot_out[slots * emb];
             sycl::half iq3_px[rows * emb];
+            int32_t grouped_meta[slots * emb];
         };
         struct Iq3Grids {
             uint32_t s[iq3_moe_dpas::iq3s_hf.size()];
@@ -699,6 +700,27 @@ public:
         };
         static_assert(sizeof(Iq12Grids) <= sizeof(act));
         int32_t experts[slots], counts[slots], tokens[slots * rows], slot_ids[slots * rows], unique;
+
+        // Grouped prefill and M8 slot reduction run at different times on the rank's
+        // in-order queue. Leave IQ lookup tables resident when banks differ by layer.
+        static MoeGroupPlan grouped_plan(KquantMoeStorage* s, int pairs, int lo, int hi) {
+            MoeGroupPlan plan;
+            plan.m_tile = rows;
+            plan.total_pairs = pairs;
+            plan.max_tiles = moe_max_tiles_bound(pairs, rows, lo, hi);
+            const size_t ts = (size_t(plan.max_tiles) + 15) & ~size_t(15);
+            const size_t ps = (size_t(pairs) + 15) & ~size_t(15);
+            if (16 + 3 * (ts + ps) > slots * emb)
+                throw std::length_error("Qwen4 grouped MoE plan exceeds rank scratch");
+            plan.d_num_tiles = s->grouped_meta;
+            plan.d_tile_exp = plan.d_num_tiles + 16;
+            plan.d_tile_start = plan.d_tile_exp + ts;
+            plan.d_tile_len = plan.d_tile_start + ts;
+            plan.d_sorted_tok = plan.d_tile_len + ts;
+            plan.d_sorted_slot = plan.d_sorted_tok + ps;
+            plan.d_slot_to_pos = plan.d_sorted_slot + ps;
+            return plan;
+        }
 
         static iq3_moe_dpas::MoeIq3ScratchM8 view(KquantMoeStorage* s, bool iq3, sycl::half* external_act) {
             kquant_moe_dpas::MoeDpasScratchM8 ws{
@@ -1149,6 +1171,7 @@ public:
     // quality_mode is the label: any active pruning / relaxed acceptance makes it Speed.
     QualityMode quality_mode = QualityMode::Lossless;
     const bool kquant_moe_enabled = env_flag("B70_KQUANT_MOE_DPAS", true);
+    const bool kquant_grouped_prefill = env_flag("B70_KQUANT_MOE_GROUPED_PREFILL", true);
     const bool iq3_moe_enabled = env_flag("B70_IQ3_MOE_DPAS", true);
     const bool iq12_moe_enabled = env_flag("B70_IQ12_MOE_DPAS", true);
     bool moe_layout_valid = true;
@@ -7381,12 +7404,45 @@ private:
                 auto* storage = rk.kquant_moe_storage;
                 const auto ws = KquantMoeStorage::view(storage, rk.has_iq3_moe_grids,
                     rk.has_iq12_moe_grids ? reinterpret_cast<sycl::half*>(rk.d_moe_act) : nullptr);
-                for (int m0 = 0; m0 < M; m0 += KquantMoeStorage::rows) {
-                    const int rows = std::min(KquantMoeStorage::rows, M - m0);
+                const bool grouped = M > KquantMoeStorage::rows && kquant_grouped_prefill &&
+                    layout.gu == MoeReader::Kquant && layout.down == MoeReader::Kquant &&
+                    lw.w_down_exps.type != GGML_Q8_0;
+                const int batch = grouped ? M : KquantMoeStorage::rows;
+                for (int m0 = 0; m0 < M; m0 += batch) {
+                    const int rows = std::min(batch, M - m0);
                     const size_t row = size_t(m0) * cfg.n_embd, pair = size_t(m0) * eff_top_k;
                     const auto* ids = rk.d_exp_ids + pair;
                     const auto* wts = rk.d_exp_wts + pair;
                     const auto ev = [&] {
+                        if (grouped) {
+                            if (!q.is_in_order() || M > prefill_mb_cap)
+                                throw std::logic_error("Qwen4 grouped MoE needs ordered rank scratch");
+                            const auto plan = KquantMoeStorage::grouped_plan(storage, M * eff_top_k, e_lo, e_hi);
+                            {
+                                ScopedProfSink _(pr, l_gu, 0);
+                                launch_moe_group_plan(q, ids, M, eff_top_k, e_lo, e_hi, plan.m_tile, plan);
+                            }
+                            // Shared-expert down has not yet written d_shexp_out. Its M*E floats fit
+                            // FP16 X plus FP32 sums for every 32 elements. HC pre has consumed d_hc_gate.
+                            const size_t x_elems = size_t(M) * cfg.n_embd;
+                            const kquant_moe_dpas::MoeDpasScratchM8 grouped_ws{
+                                .d_n_unique = plan.d_num_tiles, .d_u_exp = plan.d_tile_exp,
+                                .d_u_cnt = plan.d_tile_len, .d_u_tok = plan.d_sorted_tok,
+                                .d_u_slot = plan.d_sorted_slot, .d_px = reinterpret_cast<sycl::half*>(rk.d_shexp_out),
+                                .d_sx_t = rk.d_shexp_out + x_elems / 2,
+                                .d_act_hf = reinterpret_cast<sycl::half*>(rk.d_moe_act), .d_down_slot = rk.d_hc_gate};
+                            return kquant_moe_dpas::launch_kquant_moe_grouped_prefill(
+                                q, lw.w_gate_exps.type, lw.w_down_exps.type, lw.w_gate_exps.ptr, up,
+                                lw.w_down_exps.ptr, rk.d_cur, ids, wts, p_out, grouped_ws, plan.d_tile_start,
+                                plan.max_tiles, size_t(prefill_mb_cap) * hc_dim, M, eff_top_k, cfg.n_embd,
+                                l_ff, cfg.n_embd, e_lo, e_hi,
+                                [&](const sycl::event& down, const sycl::event& reduce, int width) {
+                                    if (pr) {
+                                        pr->add_event(l_dn, down, exp_active_est * dn_exp_bytes * width / cfg.n_embd);
+                                        pr->add_event(l_dn, reduce, 0);
+                                    }
+                                });
+                        }
                         if (layout.uses(MoeReader::Iq12)) {
                             const iq12_moe_dpas::MoeIq12ScratchM8 ws12{
                                 ws, storage->iq12.s, storage->iq12.xs, storage->iq12.xxs, storage->iq12.m};
@@ -7415,8 +7471,10 @@ private:
                         const double experts = std::min<double>(l_exp, double(rows * eff_top_k) / l_ep_w);
                         pr->add_event(down_only ? l_dn : l_gu, ev.pack, 0);
                         if (!down_only) pr->add_event(l_gu, ev.gate_up, experts * gu_exp_bytes);
-                        pr->add_event(l_dn, ev.down, experts * dn_exp_bytes);
-                        pr->add_event(l_dn, ev.reduce, 0);
+                        if (!grouped) {
+                            pr->add_event(l_dn, ev.down, experts * dn_exp_bytes);
+                            pr->add_event(l_dn, ev.reduce, 0);
+                        }
                     }
                 }
             } else if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {

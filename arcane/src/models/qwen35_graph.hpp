@@ -29,6 +29,7 @@
 #include "xe2_ops.hpp"
 #include "xe2_qwen35_gdn_fused.hpp"
 #include "ptq10_ops.hpp"
+#include "xe2_ptq1.hpp"   // Wave-16M: register-tiled PTQ1_0 projection (B70_PTQ1_FAST, default on)
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
 #include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
@@ -389,8 +390,10 @@ public:
                            const float* X, float* Y, int N, int K, int M,
                            const float* bias = nullptr, bool add_to_y = false, bool gdn_grouped = false) {
         const float* input = prism_active && rk.prism_forward.count(w.ptr) ? rotated_input(q, rk, X, M, K, gdn_grouped) : X;
-        if (ptq10::is_prism_quant(w.type))
-            ptq10::launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type);
+        if (ptq10::is_prism_quant(w.type)) {
+            if (!ptq1::try_launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type))
+                ptq10::launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type);
+        }
         else
             launch_dense_gemm(q, w, input, Y, N, K, M, bias, add_to_y);
     }

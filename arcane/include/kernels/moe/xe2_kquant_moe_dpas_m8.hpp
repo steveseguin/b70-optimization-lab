@@ -11,9 +11,11 @@
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 
 namespace b70::kquant_moe_dpas {
 
@@ -300,6 +302,45 @@ inline sycl::event launch_fused_dedup_packx_m8(
     });
 }
 
+// One subgroup converts one row-major block of 32 input elements. All routed
+// experts read the same rounded token and the same Q4_K/Q5_K minimum correction.
+struct GroupedPackX {
+    const float* x;
+    hf* px;
+    float* sx;
+    size_t blocks;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t block = it.get_group_linear_id() * sg.get_group_linear_range() + sg.get_group_linear_id();
+        if (block >= blocks) return;
+        const unsigned lane = sg.get_local_linear_id();
+        const size_t off = block * 32 + lane;
+        const hf h0 = static_cast<hf>(sycl::clamp(x[off], -65504.0f, 65504.0f));
+        const hf h1 = static_cast<hf>(sycl::clamp(x[off + 16], -65504.0f, 65504.0f));
+        px[off] = h0;
+        px[off + 16] = h1;
+        const float sum = sycl::reduce_over_group(sg, float(h0) + float(h1), sycl::plus<float>());
+        if (lane == 0) sx[block] = sum;
+    }
+};
+
+inline sycl::event launch_grouped_pack_x(sycl::queue& q, const float* x, int M, int K, hf* px, float* sx) {
+    if (!q.is_in_order() || M <= 0 || K <= 0 || K % 32)
+        throw std::invalid_argument("grouped K-quant PackX requires an in-order queue and complete 32-element blocks");
+    constexpr size_t wg = 128, subgroups = wg / 16;
+    const size_t blocks = size_t(M) * (K / 32);
+    return q.parallel_for(sycl::nd_range<1>(((blocks + subgroups - 1) / subgroups) * wg, wg),
+                          GroupedPackX{x, px, sx, blocks});
+}
+
 // -----------------------------------------------------------------------------
 // ESIMD Helpers
 // -----------------------------------------------------------------------------
@@ -422,7 +463,7 @@ ESIMD_INLINE void unpack_q6k_vnni_16(
 //    N-first grid: (FF / 16, max_u * WG_TH) x (1, WG_TH), default WG_TH = 2.
 //    0 B register spill at grf_size<128>, hits 508-516 GB/s on Card 5.
 // -----------------------------------------------------------------------------
-template <uint32_t WType, int WG_TH = 2>
+template <uint32_t WType, int WG_TH = 2, bool Grouped = false>
 struct EsimdMoeGateUpK45DpasKernel {
     static_assert(WType == GGML_Q4_K || WType == GGML_Q5_K);
     static_assert(WG_TH >= 1 && WG_TH <= 8);
@@ -442,6 +483,7 @@ struct EsimdMoeGateUpK45DpasKernel {
     hf* act_hf;                 // [64 * FF] FP16 output
     size_t exp_dw_g, exp_dw_u;
     int FF, K;
+    const int32_t* tile_starts = nullptr;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -459,6 +501,15 @@ struct EsimdMoeGateUpK45DpasKernel {
         const int tid  = static_cast<int>(it.get_local_id(1));
         const int le   = d_u_exp[u];
         const int n0   = wg_n * 16;
+        const int pair_start = Grouped ? tile_starts[u] : u * 8;
+        const int cnt = d_u_cnt[u];
+        es::simd<uint32_t, 8> token_rows;
+        if constexpr (Grouped) {
+            // Inactive DPAS lanes read row zero. Only the first cnt lanes are stored.
+            const es::simd<uint32_t, 8> offsets(0, sizeof(int32_t));
+            token_rows = es::gather<int32_t, 8>(d_u_tok + pair_start, offsets,
+                es::simd<int, 8>(0, 1) < cnt, es::simd<int32_t, 8>(0));
+        }
 
         const int nb = K / 256;
         const uint32_t* wg_tile_base = W_gate + static_cast<size_t>(le) * exp_dw_g + static_cast<size_t>(wg_n) * nb * TILE_DW;
@@ -494,9 +545,21 @@ struct EsimdMoeGateUpK45DpasKernel {
                 for (int sub = 0; sub < 2; ++sub) {
                     const int sb = grp * 2 + sub;
                     const int blk32 = b * 8 + sb;
-                    const es::simd<hf, 128> a0 = es::block_load<hf, 128>(P_x + static_cast<size_t>(blk32 * 2 + 0) * 128u);
-                    const es::simd<hf, 128> a1 = es::block_load<hf, 128>(P_x + static_cast<size_t>(blk32 * 2 + 1) * 128u);
-                    const es::simd<float, 8> sx = es::block_load<float, 8>(SX_T + static_cast<size_t>(blk32) * 8u);
+                    es::simd<hf, 128> a0, a1;
+                    es::simd<float, 8> sx;
+                    if constexpr (Grouped) {
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) {
+                            auto x = es::block_load<hf, 32>(P_x + size_t(token_rows[c]) * K + blk32 * 32);
+                            a0.template select<16, 1>(16 * c) = x.template select<16, 1>(0);
+                            a1.template select<16, 1>(16 * c) = x.template select<16, 1>(16);
+                        }
+                        sx = es::gather<float, 8>(SX_T + blk32, token_rows * uint32_t(K / 32 * sizeof(float)));
+                    } else {
+                        a0 = es::block_load<hf, 128>(P_x + static_cast<size_t>(blk32 * 2 + 0) * 128u);
+                        a1 = es::block_load<hf, 128>(P_x + static_cast<size_t>(blk32 * 2 + 1) * 128u);
+                        sx = es::block_load<float, 8>(SX_T + static_cast<size_t>(blk32) * 8u);
+                    }
 
                     const int nsh = sub * 4;
                     es::simd<hf, 256> bw;
@@ -537,11 +600,10 @@ struct EsimdMoeGateUpK45DpasKernel {
             }
         }
 
-        const int cnt = d_u_cnt[u];
         if constexpr (WG_TH == 1) {
             for (int c = 0; c < cnt; ++c) {
-                const int m    = d_u_tok[u * 8 + c];
-                const int slot = d_u_slot[u * 8 + c];
+                const int m    = Grouped ? c : d_u_tok[pair_start + c];
+                const int slot = d_u_slot[pair_start + c];
                 const es::simd<float, 16> sg = acc_g.template select<16, 1>(m * 16);
                 const es::simd<float, 16> su = acc_u.template select<16, 1>(m * 16);
                 const es::simd<float, 16> sw = (sg / (1.0f + es::exp(-sg))) * su;
@@ -558,8 +620,8 @@ struct EsimdMoeGateUpK45DpasKernel {
             es::barrier();
 
             for (int c = tid; c < cnt; c += WG_TH) {
-                const int m    = d_u_tok[u * 8 + c];
-                const int slot = d_u_slot[u * 8 + c];
+                const int m    = Grouped ? c : d_u_tok[pair_start + c];
+                const int slot = d_u_slot[pair_start + c];
                 es::simd<float, 16> sg = es::slm_block_load<float, 16>(static_cast<uint32_t>(m * 64));
                 es::simd<float, 16> su = es::slm_block_load<float, 16>(SLM_HALF + static_cast<uint32_t>(m * 64));
                 #pragma unroll
@@ -580,7 +642,7 @@ struct EsimdMoeGateUpK45DpasKernel {
 // 4. Down Projection for Q4_K_XMX / Q5_K_XMX (U-first grid, 0 B spill)
 //    Activation sums are computed directly from the registers loaded for DPAS.
 // -----------------------------------------------------------------------------
-template <uint32_t WType, int N_TILES = 1, int WG_TH = 1>
+template <uint32_t WType, int N_TILES = 1, int WG_TH = 1, bool Grouped = false>
 struct EsimdMoeDownK45DpasKernel {
     static_assert(WType == GGML_Q4_K || WType == GGML_Q5_K);
     static_assert(N_TILES == 1 || N_TILES == 2);
@@ -597,7 +659,8 @@ struct EsimdMoeDownK45DpasKernel {
     const int32_t* d_u_slot;
     float* down_slot;
     size_t exp_dw;
-    int E, FF;
+    int E, FF;  // E is the slot output stride (stripe width for grouped prefill).
+    const int32_t* tile_starts = nullptr;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -615,9 +678,10 @@ struct EsimdMoeDownK45DpasKernel {
         const int le   = d_u_exp[u];
         const int cnt  = d_u_cnt[u];
 
+        const int start = Grouped ? tile_starts[u] : u * 8;
         int slots[8];
         #pragma unroll
-        for (int c = 0; c < 8; ++c) slots[c] = (c < cnt) ? d_u_slot[u * 8 + c] : 0;
+        for (int c = 0; c < 8; ++c) slots[c] = (c < cnt) ? d_u_slot[start + c] : 0;
 
         const int nb = FF / 256;
         const uint32_t* w_exp = W_down + static_cast<size_t>(le) * exp_dw;
@@ -725,7 +789,7 @@ struct EsimdMoeDownK45DpasKernel {
 // 5. Down Projection for Q6_K_XMX (3360 B/tile, U-first grid, 0 B spill!)
 //    WG_TH=1, N_TILES=1 hits 515.5 GB/s with ZERO SLM, ZERO barrier!
 // -----------------------------------------------------------------------------
-template <int N_TILES = 1, int WG_TH = 1>
+template <int N_TILES = 1, int WG_TH = 1, bool Grouped = false>
 struct EsimdMoeDownQ6KDpasKernel {
     static_assert(N_TILES == 1 || N_TILES == 2);
     static_assert(WG_TH == 1 || WG_TH == 2);
@@ -739,7 +803,8 @@ struct EsimdMoeDownQ6KDpasKernel {
     const int32_t* d_u_slot;
     float* down_slot;
     size_t exp_bytes;
-    int E, FF;
+    int E, FF;  // E is the slot output stride (stripe width for grouped prefill).
+    const int32_t* tile_starts = nullptr;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -757,9 +822,10 @@ struct EsimdMoeDownQ6KDpasKernel {
         const int le   = d_u_exp[u];
         const int cnt  = d_u_cnt[u];
 
+        const int start = Grouped ? tile_starts[u] : u * 8;
         int slots[8];
         #pragma unroll
-        for (int c = 0; c < 8; ++c) slots[c] = (c < cnt) ? d_u_slot[u * 8 + c] : 0;
+        for (int c = 0; c < 8; ++c) slots[c] = (c < cnt) ? d_u_slot[start + c] : 0;
 
         const int nb = FF / 256;
         const uint8_t* w_exp = W_down + static_cast<size_t>(le) * exp_bytes;
@@ -1128,6 +1194,10 @@ struct EsimdMoeSlotReduceKernel {
     }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        reduce(it, E);
+    }
+
+    ESIMD_INLINE void reduce(sycl::nd_item<2> it, int output_stride) const SYCL_ESIMD_FUNCTION {
         const int m  = static_cast<int>(it.get_group(0));
         const int e0 = static_cast<int>(it.get_global_id(1)) * 32;
         if (m >= M || e0 >= E) return;
@@ -1142,7 +1212,7 @@ struct EsimdMoeSlotReduceKernel {
                 sum = esx::fma(es::simd<float, 32>(wt), v, sum);
             }
         }
-        float* op = out + static_cast<size_t>(m) * E + e0;
+        float* op = out + static_cast<size_t>(m) * output_stride + e0;
         if (add_to_out) sum += es::block_load<float, 32>(op);
         es::block_store<float, 32>(op, sum);
     }
@@ -1240,6 +1310,67 @@ inline DpasEvents launch_q80_moe_down_dpas_m8(
     return {pack, sycl::event{}, down, reduce};
 }
 
+// The weight base is advanced by complete 16-row bands. Each local expert
+// still occupies a full E rows, while the slot buffer only holds this stripe.
+inline sycl::event launch_grouped_down_stripe(
+    sycl::queue& q, uint32_t type, const void* weights, const MoeDpasScratchM8& ws,
+    const int32_t* tile_starts, size_t max_tiles, int E, int FF, int first_col, int width
+) {
+    if (!q.is_in_order() || width <= 0 || width % 32 || first_col < 0 ||
+        first_col % 32 || first_col > E - width || !ggml_kquant_block_bytes(type))
+        throw std::invalid_argument("Invalid grouped K-quant down stripe");
+    const size_t row_bytes = static_cast<size_t>(FF / 256) * ggml_kquant_block_bytes(type);
+    const size_t exp_bytes = row_bytes * E;
+    const auto* stripe = static_cast<const uint8_t*>(weights) + first_col * row_bytes;
+    auto launch = [&]<uint32_t WT, int Threads>() {
+        const sycl::nd_range<2> grid({max_tiles, static_cast<size_t>(width / 16) * Threads}, {1, Threads});
+        if constexpr (WT == GGML_Q6_K) {
+            return q.parallel_for(grid, EsimdMoeDownQ6KDpasKernel<1, Threads, true>{
+                stripe, ws.d_act_hf, ws.d_n_unique, ws.d_u_exp, ws.d_u_cnt, ws.d_u_slot,
+                ws.d_down_slot, exp_bytes, width, FF, tile_starts});
+        } else {
+            return q.parallel_for(grid, EsimdMoeDownK45DpasKernel<WT, 1, Threads, true>{
+                reinterpret_cast<const uint32_t*>(stripe), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
+                ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, exp_bytes / 4, width, FF, tile_starts});
+        }
+    };
+    auto by_width = [&]<uint32_t WT>() {
+        if (FF == 256) return launch.template operator()<WT, 1>();
+        return launch.template operator()<WT, 2>();
+    };
+    if (type == GGML_Q4_K) return by_width.template operator()<GGML_Q4_K>();
+    if (type == GGML_Q5_K) return by_width.template operator()<GGML_Q5_K>();
+    return by_width.template operator()<GGML_Q6_K>();
+}
+
+struct EsimdGroupedSlotReduceKernel {
+    EsimdMoeSlotReduceKernel slots;
+    int output_stride;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        slots.reduce(it, output_stride);
+    }
+};
+
+inline sycl::event launch_grouped_reduce_stripe(
+    sycl::queue& q, const float* down_slot, const int32_t* exp_ids, const float* exp_wts,
+    float* out, int M, int top_k, int E, int exp_lo, int exp_hi, int first_col, int width
+) {
+    if (!q.is_in_order() || width <= 0 || width % 32 || first_col < 0 ||
+        first_col % 32 || first_col > E - width)
+        throw std::invalid_argument("Invalid grouped K-quant reduce stripe");
+    return q.parallel_for(
+        sycl::nd_range<2>({static_cast<size_t>(M), static_cast<size_t>(width / 32)}, {1, 1}),
+        EsimdGroupedSlotReduceKernel{
+            {down_slot, exp_ids, exp_wts, out + first_col, M, top_k, width, exp_lo, exp_hi, false}, E});
+}
+
 inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
     sycl::queue& q,
     uint32_t gu_wtype, uint32_t dn_wtype,
@@ -1299,6 +1430,47 @@ inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
     }();
     auto reduce = launch_moe_slot_reduce(q, ws.d_down_slot, exp_ids, exp_wts, out,
                                          M, top_k, E, add_to_out, exp_lo, exp_hi);
+    return {pack, gu, down, reduce};
+}
+
+// The plan covers the whole microbatch. A stripe bounds temporary FP32 slot
+// outputs without splitting an expert's token list or reading a weight band twice.
+template <typename ReportStripe>
+inline DpasEvents launch_kquant_moe_grouped_prefill(
+    sycl::queue& q, uint32_t gu_type, uint32_t dn_type,
+    const void* W_gate, const void* W_up, const void* W_down, const float* X,
+    const int32_t* ids, const float* weights, float* out, const MoeDpasScratchM8& ws,
+    const int32_t* tile_starts, size_t max_tiles, size_t down_scratch_floats,
+    int M, int top_k, int E, int FF, int K, int lo, int hi,
+    ReportStripe report_stripe
+) {
+    if (M <= 8 || !q.is_in_order() || (FF != 256 && FF != 512) ||
+        !ggml_kquant_block_bytes(dn_type) || !can_launch_kquant_moe_dpas_m8(
+            q, gu_type, dn_type, 1, top_k, E, FF, K, lo, hi, W_gate, W_down, X, out))
+        throw std::invalid_argument("Unsupported grouped K-quant MoE shape or queue");
+    const size_t pairs = size_t(M) * top_k;
+    const int stripe = int(std::min<size_t>(E, down_scratch_floats / pairs)) / 32 * 32;
+    if (!stripe) throw std::length_error("Grouped K-quant down needs 32 floats per route");
+
+    auto pack = launch_grouped_pack_x(q, X, M, K, ws.d_px, ws.d_sx_t);
+    const size_t up_dw = size_t(K / 256) * ggml_kquant_block_bytes(gu_type) * FF / 4;
+    auto gate = [&]<uint32_t WT>() {
+        constexpr int threads = 4; // same K partition and partial-sum order as the M8 reader
+        return q.parallel_for(sycl::nd_range<2>({size_t(FF / 16), max_tiles * threads}, {1, threads}),
+            EsimdMoeGateUpK45DpasKernel<WT, threads, true>{
+                static_cast<const uint32_t*>(W_gate), static_cast<const uint32_t*>(W_up),
+                ws.d_px, ws.d_sx_t, ws.d_n_unique, ws.d_u_exp, ws.d_u_cnt, ws.d_u_tok, ws.d_u_slot,
+                ws.d_act_hf, W_up ? up_dw : 2 * up_dw, up_dw, FF, K, tile_starts});
+    };
+    auto gu = gu_type == GGML_Q4_K ? gate.template operator()<GGML_Q4_K>()
+                                   : gate.template operator()<GGML_Q5_K>();
+    sycl::event down, reduce;
+    for (int first = 0; first < E; first += stripe) {
+        const int width = std::min(stripe, E - first);
+        down = launch_grouped_down_stripe(q, dn_type, W_down, ws, tile_starts, max_tiles, E, FF, first, width);
+        reduce = launch_grouped_reduce_stripe(q, ws.d_down_slot, ids, weights, out, M, top_k, E, lo, hi, first, width);
+        report_stripe(down, reduce, width);
+    }
     return {pack, gu, down, reduce};
 }
 
