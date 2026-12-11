@@ -623,7 +623,10 @@ public:
     int projection_dim() const { return proj; }
     size_t device_bytes() const { return dev_bytes + d_preproc_extra.capacity_bytes() + taps.capacity_bytes(); }
     double last_seconds() const { return last_s; }
-    uint64_t projector_identity() const { return identity; }
+    // Wave-16U: tagged while the XMX GEMMs run 1-pass (balanced / speed), so a mode switch never reuses rows.
+    uint64_t projector_identity() const {
+        return (use_xmx && ::b70::vit_fast_fp16_enabled()) ? ::b70::vit_fast_fp16_identity(identity) : identity;
+    }
     Geometry geometry(int w, int h) const { return plan_geometry(w, h, min_tokens, max_tokens, PS, MERGE); }
 
     // device_out is an optional caller-owned [rows][proj] allocation in this queue's context.

@@ -738,13 +738,17 @@ public:
         sh.update(&g.file.size, sizeof(g.file.size));
         sh.update(pos_host.data(), std::min<size_t>(pos_host.size() * sizeof(float), 1u << 16));
         identity = sh.digest();
+        identity_fast = ::b70::vit_fast_fp16_identity(identity);
     }
 
     int max_picture_rows() const { return max_tokens; }
     int projection_dim() const { return proj; }
     size_t device_bytes() const { return dev_bytes + d_rgb_extra.capacity_bytes() + taps.capacity_bytes(); }
     double last_seconds() const { return last_s; }
-    const std::array<uint8_t, 32>& projector_identity() const { return identity; }
+    // Wave-16U: tagged while the XMX GEMMs run 1-pass (balanced / speed), so a mode switch never reuses rows.
+    const std::array<uint8_t, 32>& projector_identity() const {
+        return (use_xmx && ::b70::vit_fast_fp16_enabled()) ? identity_fast : identity;
+    }
     Geometry geometry(int w, int h) const { return plan_geometry(w, h, PS, MERGE, min_tokens, max_tokens); }
 
     // Encode an RGB8 picture (w x h, rows top first) into [rows][proj] at device_out (this queue's context).
@@ -855,7 +859,7 @@ private:
     const bool use_xmx = vit_xe2::enabled();
     size_t dev_bytes = 0;
     double last_s = 0.0;
-    std::array<uint8_t, 32> identity{};
+    std::array<uint8_t, 32> identity{}, identity_fast{};   // identity_fast: 1-pass ViT GEMM (Wave-16U)
     Matrix patch_w{}, mm1{}, mm2{};
     const float *patch_b = nullptr, *post_w = nullptr, *post_b = nullptr, *in_w = nullptr, *in_b = nullptr;
     const float *mm1b = nullptr, *mm2b = nullptr;

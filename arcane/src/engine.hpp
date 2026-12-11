@@ -257,6 +257,12 @@ public:
         if (!graph || !graph->set_quality_mode(static_cast<int>(m), speed_topk_cfg, speed_delta_cfg)) return false;
         ::b70::set_esimd_hc_up_enabled(esimd_hc_up_for_mode(m));
         ::b70::engine_apply_xebit4_int8_prefill(m);   // other_models_tu.cpp (xe2_xebit4.hpp stays out of this TU)
+        // Wave-16U: 1-pass BF16/FP16 ViT XMX GEMM in balanced / speed; lossless keeps the exact 2-pass split.
+        // The vision encoders tag their picture-cache identity with it, so a mode switch never reuses rows.
+        ::b70::set_vit_fast_fp16(m != QualityMode::Lossless);
+        if (m == QualityMode::Lossless && ::b70::vit_fast_fp16_enabled())
+            std::fprintf(stderr, "[b70_engine] WARN: B70_VIT_FAST_FP16 forces the 1-pass ViT GEMM under --mode "
+                                 "lossless; picture rows are not bit-exact\n");
         mode = m;
         return true;
     }

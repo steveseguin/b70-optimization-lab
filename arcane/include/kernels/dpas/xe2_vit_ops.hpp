@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dispatch_m.hpp"   // ::b70::vit_fast_fp16_enabled() (host-only switch read by the launcher)
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -38,9 +39,15 @@ struct EsimdProps {
 
 // Reuse each 8-token A tile and each 16-channel B tile across two DPAS
 // outputs. F32 weights need a residual B tile and retain their 8x16 shape.
-template<class WT>
+// Exact (FAST_FP16 false): each FP32 activation tile is split into hi + lo
+// 16-bit halves and every sub-tile runs two DPAS (b * hi, b * lo).
+// FAST_FP16 (balanced / speed, 16-bit weights only): the tile is rounded
+// once (RNE, the same conversion as hi) and every sub-tile runs one DPAS.
+// F32 weights always take the exact path.
+template<class WT, bool FAST_FP16 = false>
 struct Gemm : EsimdProps {
     static constexpr int blocks = std::is_same_v<WT, float> ? 1 : 2;
+    static constexpr bool one_pass = FAST_FP16 && !std::is_same_v<WT, float>;
     const WT* w;
     const float* x;
     float* y;
@@ -62,14 +69,16 @@ struct Gemm : EsimdProps {
 #pragma unroll
             for (int r = 0; r < blocks; ++r) acc[m][r] = 0.f;
         for (int k = 0; k < cols; k += 16) {
-            es::simd<operand, 128> ah[blocks], al[blocks];
+            es::simd<operand, 128> ah[blocks];
+            [[maybe_unused]] es::simd<operand, 128> al[blocks];   // dead (eliminated) when one_pass
 #pragma unroll
             for (int m = 0; m < blocks; ++m) {
                 auto a = esx::lsc_load_2d<float, 16, 8>(x, xp, n - 1, xp, k, m0 + 8 * m);
                 if constexpr (std::is_same_v<operand, hf>)
                     a = es::min<float>(es::max<float>(a, -65504.0f), 65504.0f);
                 ah[m] = es::convert<operand>(a);
-                al[m] = es::convert<operand>(a - es::convert<float>(ah[m]));
+                if constexpr (!one_pass)
+                    al[m] = es::convert<operand>(a - es::convert<float>(ah[m]));
             }
             if constexpr (std::is_same_v<WT, float>) {
                 // Transpose the two halves of the F32 tile, then interleave
@@ -101,7 +110,8 @@ struct Gemm : EsimdProps {
 #pragma unroll
                     for (int m = 0; m < blocks; ++m) {
                         acc[m][r] = xmx::dpas<8, 8, float>(acc[m][r], b, ah[m]);
-                        acc[m][r] = xmx::dpas<8, 8, float>(acc[m][r], b, al[m]);
+                        if constexpr (!one_pass)
+                            acc[m][r] = xmx::dpas<8, 8, float>(acc[m][r], b, al[m]);
                     }
                 }
             }
@@ -162,7 +172,17 @@ inline sycl::event matmul(sycl::queue& q, const WT* w, const float* x, float* y,
     constexpr size_t group_channels = 16 * blocks * wg_c, group_tokens = 8 * blocks * wg_m;
     const sycl::nd_range<2> range({(size_t(rows) + group_channels - 1) / group_channels * wg_c,
                                    (size_t(n) + group_tokens - 1) / group_tokens * wg_m}, {wg_c, wg_m});
-    auto event = q.parallel_for(range, Gemm<WT>{{}, w, x, y, bias, scale, rows, cols, n, add_to_y});
+    // Balanced / speed (::b70::vit_fast_fp16_enabled()) run 16-bit weights 1-pass; F32 weights and
+    // lossless keep the exact 2-pass kernel (no Gemm<float, true> is ever instantiated).
+    sycl::event event;
+    if constexpr (!std::is_same_v<WT, float>) {
+        if (::b70::vit_fast_fp16_enabled())
+            event = q.parallel_for(range, Gemm<WT, true>{{}, w, x, y, bias, scale, rows, cols, n, add_to_y});
+        else
+            event = q.parallel_for(range, Gemm<WT, false>{{}, w, x, y, bias, scale, rows, cols, n, add_to_y});
+    } else {
+        event = q.parallel_for(range, Gemm<WT, false>{{}, w, x, y, bias, scale, rows, cols, n, add_to_y});
+    }
     if (activation == Activation::none) return event;
     const size_t count = size_t(n) * rows;
     return q.parallel_for(sycl::nd_range<1>((count + 127) / 128 * 128, 128),

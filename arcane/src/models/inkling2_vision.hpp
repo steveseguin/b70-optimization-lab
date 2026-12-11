@@ -664,7 +664,10 @@ public:
     bool uses_xmx() const { return xmx; }
     int max_picture_rows() const { return max_rows; }
     // XXH64 of every projector tensor (name, type, shape, bytes): the encoder's identity in picture digests.
-    uint64_t projector_identity() const { return projector_id; }
+    // Wave-16U: tagged while the XMX GEMMs run 1-pass (balanced / speed), so a mode switch never reuses rows.
+    uint64_t projector_identity() const {
+        return (xmx && ::b70::vit_fast_fp16_enabled()) ? ::b70::vit_fast_fp16_identity(projector_id) : projector_id;
+    }
     double last_seconds() const { return last_s; }
 
     // Rows (M x 2304 floats) for an 8-bit RGB picture (w x h, rows top first; rgb_len: exactly w x h x 3) into out.

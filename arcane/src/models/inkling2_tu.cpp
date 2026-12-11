@@ -160,10 +160,16 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
         }
         if (!vision_path.empty()) {
             g->attach_vision(vision_path);
+            const char* mm = std::getenv("INK_VISION_MM");
+            if (vit_xe2::enabled() && (!mm || !*mm || std::strcmp(mm, "xmx") == 0)) mode = requested;
             std::fprintf(stderr, "[b70_engine] Inkling-2 image encoder %s on card %d (%.0f MiB, up to %d rows per picture)\n",
                          vision_path.c_str(), cards[0], double(g->vision_vram_bytes()) / double(1u << 20),
                          g->max_picture_rows());
         }
+        ::b70::set_vit_fast_fp16(mode != QualityMode::Lossless);
+        if (!vision_path.empty() && mode == QualityMode::Lossless && ::b70::vit_fast_fp16_enabled())
+            std::fprintf(stderr, "[b70_engine] WARN: B70_VIT_FAST_FP16 forces the 1-pass ViT GEMM under --mode "
+                                 "lossless; picture rows are not bit-exact\n");
         impl->cache_save_path = cache_save;
         impl->snapshots = serve_mode && impl->snap.on;
         // A saved or snapshotted state carries the drafter's context (its taps), kept from position 0. (A restore

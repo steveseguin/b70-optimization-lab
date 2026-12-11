@@ -37,7 +37,9 @@
 // GRF repartition drains (+1.7% 1x / +2.3% 4x Qwen4 XeBit4 DF2, 0-ULP exact);
 // pass -DB70_VERIFY_WIDE_GRF=256 to restore the wide register file if needed.
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -152,7 +154,8 @@ private:
 //
 //   lossless (default): FP16 KV, every expert, exact greedy speculative acceptance. Output is the
 //                       unchanged model's greedy output (MTP=0 == MTP == DFlash-2), bit for bit.
-//   balanced          : Q8_0 KV (block-32) + ESIMD XMX hc_up prefill. Near-lossless, not bit-exact.
+//   balanced          : Q8_0 KV (block-32) + ESIMD XMX hc_up prefill + 1-pass 16-bit ViT XMX GEMM
+//                       (B70_VIT_FAST_FP16). Near-lossless, not bit-exact.
 //   speed             : balanced + MoE expert pruning (top-k < expert_used_count) + relaxed
 //                       speculative acceptance (accept a draft whose target logit is within
 //                       `delta` nats of the target argmax). Lossy by design; never a default.
@@ -255,6 +258,70 @@ inline void set_esimd_hc_up_enabled(bool on) noexcept {
 inline bool esimd_hc_up_for_mode(QualityMode m) noexcept {
     if (m == QualityMode::Lossless || esimd_hc_up_env_explicit()) return esimd_hc_up_env_default();
     return true;
+}
+
+// Wave-16U B70_VIT_FAST_FP16: 1-pass BF16/FP16 ViT XMX GEMM (vit_xe2::Gemm<WT, true>) for 16-bit ViT
+// weights. The exact path rounds each FP32 activation tile to hi + lo 16-bit halves and runs two DPAS per
+// sub-tile; the fast path rounds once (RNE) and runs one, so it can change the picture rows (never lossless).
+// apply_quality_mode switches it at runtime: lossless off, balanced / speed on (`O mode 0 -> 1 -> 0` follows).
+// Environment override, parsed once (only the override is cached; auto always reads the live switch):
+//   unset / "" / auto      -> the runtime switch (off until a mode turns it on)
+//   1 / true / on / yes    -> always on        0 / false / off / no -> always off
+//   anything else          -> always off (fails closed to the exact path)
+inline constexpr int kVitFastFp16Auto = -1;
+
+inline int vit_fast_fp16_env_override() noexcept {
+    static const int v = [] {
+        const char* s = std::getenv("B70_VIT_FAST_FP16");
+        if (!s || !*s) return kVitFastFp16Auto;
+        char low[8] = {};
+        size_t i = 0;
+        for (; s[i] && i + 1 < sizeof(low); ++i) {
+            const char c = s[i];
+            low[i] = (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
+        }
+        if (s[i]) return 0;   // longer than any accepted spelling
+        if (std::strcmp(low, "auto") == 0) return kVitFastFp16Auto;
+        if (std::strcmp(low, "1") == 0 || std::strcmp(low, "true") == 0 || std::strcmp(low, "on") == 0 ||
+            std::strcmp(low, "yes") == 0)
+            return 1;
+        return 0;
+    }();
+    return v;
+}
+
+namespace detail {
+inline std::atomic<bool>& vit_fast_fp16_storage() noexcept {
+    static std::atomic<bool> v{false};
+    return v;
+}
+} // namespace detail
+
+inline void set_vit_fast_fp16(bool on) noexcept {
+    detail::vit_fast_fp16_storage().store(on, std::memory_order_relaxed);
+}
+
+inline bool vit_fast_fp16_enabled() noexcept {
+    const int forced = vit_fast_fp16_env_override();
+    if (forced != kVitFastFp16Auto) return forced != 0;
+    return detail::vit_fast_fp16_storage().load(std::memory_order_relaxed);
+}
+
+// Picture-cache isolation: an encoder whose XMX GEMMs run 1-pass reports its projector identity XORed with
+// this tag ("VIT_FP16"), so rows cached in one precision are never served to a turn in the other.
+inline constexpr uint64_t kVitFastFp16IdentityTag = 0x5649545f46503136ull;
+
+inline constexpr uint64_t vit_fast_fp16_identity(uint64_t base) noexcept {
+    return base ^ kVitFastFp16IdentityTag;
+}
+
+// Byte-digest form (SHA-256 identities): the tag goes into the first eight bytes, little-endian.
+template <size_t N>
+inline std::array<uint8_t, N> vit_fast_fp16_identity(const std::array<uint8_t, N>& base) noexcept {
+    static_assert(N >= 8, "identity digest shorter than the tag");
+    std::array<uint8_t, N> out = base;
+    for (size_t i = 0; i < 8; ++i) out[i] = uint8_t(out[i] ^ uint8_t(kVitFastFp16IdentityTag >> (8 * i)));
+    return out;
 }
 
 // Speculative acceptance shared by MTP and DFlash-2 verify (identical inputs on every TP rank give

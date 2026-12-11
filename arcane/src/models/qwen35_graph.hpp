@@ -125,6 +125,8 @@ public:
         DevWeight w_up_exps;
         DevWeight w_down_exps;
         bool has_shexp = false;
+        int shexp_ff_local = 0;
+        bool fused_shexp_gu = false;
         DenseWeight w_gate_shexp;
         DenseWeight w_up_shexp;
         DenseWeight w_down_shexp;
@@ -203,7 +205,7 @@ public:
     int kv_local = 0;
     int ff_local = 0;
     int exp_local = 0;
-    int shexp_ff = 0;
+    int shexp_ff_loc_max = 0;
     int H_k = 16;
     int H_v = 32;
     int hv_local = 32;
@@ -410,6 +412,22 @@ public:
     bool tp_p2p_req = false;   // Wave-13A: tp > 1 && B70_TP_P2P (default 1): two-phase d_partial allocated
     bool tp_p2p_on = false;    // ... and every card pair mapped (TPAllReduce::init_p2p succeeded)
 
+    static int shared_expert_ways(int tp, int sff_full, int down_block, bool shard_shexp_on) {
+        if (shard_shexp_on) {
+            for (int sw = tp; sw >= 2; --sw) {
+                if (tp % sw == 0 && sff_full % sw == 0 && (sff_full / sw) % down_block == 0)
+                    return sw;
+            }
+        }
+        return 1;
+    }
+
+    static int shared_expert_index(int r, int tp, int shexp_ways) {
+        const bool spread_ep = tp == 4 && shexp_ways == 2;
+        if (spread_ep) return r % 2 == 0 ? r / 2 : -1;
+        return r < shexp_ways ? r : -1;
+    }
+
     Qwen35Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv)
         : cfg(gguf.cfg), q8_kv(use_q8_kv), has_moe(cfg.expert_count > 0), tp(static_cast<int>(cards.size())) {
         const bool has_prism = gguf.meta_i.count("prism.hadamard.version") != 0;
@@ -457,7 +475,6 @@ public:
         kv_local     = std::max(1, cfg.n_kv_heads / tp);
         ff_local     = has_moe ? cfg.expert_ff_len : (cfg.n_ff / tp);
         exp_local    = has_moe ? (cfg.expert_count / tp) : 0;
-        shexp_ff     = has_moe ? cfg.expert_shared_ff_len : 0;
         hv_local     = H_v / tp;
         qk_dim       = H_k * S;
         v_dim_loc    = hv_local * S;
@@ -465,6 +482,8 @@ public:
         load_prism_metadata(gguf);
         planar_on  = !has_prism && env_flag("B70_QWEN35_PLANAR", true);
         fuse_gu_on = !has_prism && env_flag("B70_QWEN35_FUSE_GU", true);
+        const bool shard_shexp_on = env_flag("B70_QWEN35_SHEXP_SHARD", true);
+        const bool fuse_shexp_gu_on = !has_prism && env_flag("B70_QWEN35_FUSE_SHEXP_GU", true);
 
         auto gpus = enumerate_intel_gpus();
         devs.reserve(tp);
@@ -504,7 +523,7 @@ public:
         // the old loader already had room for it and the idle FFN buffers can
         // reproduce its exact lossless layout at the first mode selection.
         auto prepare_planar_down = [&](int r, DenseWeight& w, bool allow_dpas) {
-            const size_t scratch = 2u * size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff) * sizeof(float);
+            const size_t scratch = 2u * size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff_loc_max) * sizeof(float);
             if (allow_dpas && trunk_dense_dpas_enabled && planar_on && devs[r].q.is_in_order() &&
                 w.type == GGML_Q6_K && w.N > 512 && is_dense_dpas_eligible(w) &&
                 w.nbytes <= rp_cap[r] && w.nbytes <= scratch) {
@@ -519,6 +538,23 @@ public:
         auto upload_projection = [&](int r, const TensorInfo& ti, const MappedFile* mapped) {
             DevWeight w = devs[r].upload_weight(ti, stage, mapped);
             if (prism_active && prism_weight_names.count(ti.name)) ranks[r].prism_forward.insert(w.ptr);
+            return w;
+        };
+
+        auto upload_stacked_gu = [&](int r, const TensorInfo& gate, const TensorInfo& up,
+                                     int row0, int rows, bool last_owner) {
+            DevWeight w;
+            w.type = gate.type;
+            w.K = static_cast<int>(gate.ne[0]);
+            w.N = 2 * rows;
+            w.n_experts = 1;
+            w.row_bytes = ggml_row_bytes(w.type, w.K);
+            const size_t half = size_t(rows) * w.row_bytes;
+            const size_t offset = size_t(row0) * w.row_bytes;
+            w.expert_bytes = w.nbytes = 2 * half;
+            w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
+            devs[r].upload_bytes_staged(w.ptr, gate.host_ptr + offset, half, stage, last_owner ? gate.file_ptr : nullptr);
+            devs[r].upload_bytes_staged(w.ptr + half, up.host_ptr + offset, half, stage, last_owner ? up.file_ptr : nullptr);
             return w;
         };
 
@@ -714,7 +750,22 @@ public:
                 const TensorInfo* us_ti  = gguf.find(pre + "ffn_up_shexp.weight");
                 const TensorInfo* ds_ti  = gguf.find(pre + "ffn_down_shexp.weight");
                 const TensorInfo* gis_ti = gguf.find(pre + "ffn_gate_inp_shexp.weight");
-                if (gs_ti && shexp_ff == 0) shexp_ff = static_cast<int>(gs_ti->ne[1]);
+                if ((gs_ti || us_ti || ds_ti) && !(gs_ti && us_ti && ds_ti))
+                    throw std::runtime_error("Incomplete Qwen35 shared expert on layer " + std::to_string(l));
+                int shexp_ways = 1, sff_loc = 0;
+                if (gs_ti) {
+                    const uint64_t width = gs_ti->ne[1];
+                    if (width == 0 || width > std::numeric_limits<int>::max() / 2 ||
+                        gs_ti->n_dims != 2 || us_ti->n_dims != 2 || ds_ti->n_dims != 2 ||
+                        gs_ti->ne[0] != uint64_t(cfg.n_embd) || us_ti->ne[0] != gs_ti->ne[0] ||
+                        us_ti->ne[1] != width || ds_ti->ne[0] != width || ds_ti->ne[1] != gs_ti->ne[0] ||
+                        gs_ti->ne[0] % ggml_block_elems(gs_ti->type) || us_ti->ne[0] % ggml_block_elems(us_ti->type))
+                        throw std::runtime_error("Invalid Qwen35 shared expert dimensions on layer " + std::to_string(l));
+                    const int sff_full = static_cast<int>(width);
+                    shexp_ways = shared_expert_ways(tp, sff_full, ggml_block_elems(ds_ti->type), shard_shexp_on);
+                    sff_loc = sff_full / shexp_ways;
+                    shexp_ff_loc_max = std::max(shexp_ff_loc_max, sff_loc);
+                }
 
                 for (int r = 0; r < tp; ++r) {
                     auto& lw = ranks[r].layers[l];
@@ -739,17 +790,31 @@ public:
                         ? devs[r].upload_weight(de_ti, stage, mf_r)
                         : devs[r].upload_weight_expert_slice(de_ti, r * exp_local, exp_local, stage, mf_r);
 
-                    // Shared expert runs on rank 0 (added into rank 0 partial before AllReduce when TP > 1)
-                    if (gs_ti && us_ti && ds_ti && r == 0) {
+                    const int s_idx = shared_expert_index(r, tp, shexp_ways);
+                    if (gs_ti && s_idx >= 0) {
+                        const int row0 = s_idx * sff_loc;
+                        const bool last_owner = s_idx == shexp_ways - 1;
                         lw.has_shexp = true;
-                        lw.w_gate_shexp = devs[0].upload_weight(*gs_ti, stage, mf);
-                        lw.w_up_shexp   = devs[0].upload_weight(*us_ti, stage, mf);
-                        lw.w_down_shexp = devs[0].upload_weight(*ds_ti, stage, mf);
-                        if (gis_ti) lw.w_gate_inp_shexp = devs[0].upload_f32(*gis_ti);
-                        to_planar(0, lw.w_gate_shexp); to_planar(0, lw.w_up_shexp);
-                        lw.shexp_down_lossless_planar = prepare_planar_down(0, lw.w_down_shexp, true);
+                        lw.shexp_ff_local = sff_loc;
+                        lw.fused_shexp_gu = fuse_shexp_gu_on && gs_ti->type == us_ti->type &&
+                                            !ptq10::is_prism_quant(gs_ti->type);
+                        if (lw.fused_shexp_gu) {
+                            lw.w_gate_shexp = upload_stacked_gu(r, *gs_ti, *us_ti, row0, sff_loc, last_owner);
+                            // Apply the planar threshold to one projection, except stacked Q8_0 (N=1024 > 512 leaves kpar).
+                            if (sff_loc > 512 || lw.w_gate_shexp.type == GGML_Q8_0) to_planar(r, lw.w_gate_shexp);
+                        } else {
+                            lw.w_gate_shexp = devs[r].upload_weight_row_slice(*gs_ti, row0, sff_loc, stage, last_owner ? gs_ti->file_ptr : nullptr);
+                            lw.w_up_shexp = devs[r].upload_weight_row_slice(*us_ti, row0, sff_loc, stage, last_owner ? us_ti->file_ptr : nullptr);
+                            to_planar(r, lw.w_gate_shexp);
+                            to_planar(r, lw.w_up_shexp);
+                        }
+                        lw.w_down_shexp = shexp_ways == 1
+                            ? devs[r].upload_weight(*ds_ti, stage, ds_ti->file_ptr)
+                            : devs[r].upload_weight_col_slice(*ds_ti, row0, sff_loc, stage, last_owner ? ds_ti->file_ptr : nullptr);
+                        lw.shexp_down_lossless_planar = prepare_planar_down(r, lw.w_down_shexp, true);
+                        if (gis_ti) lw.w_gate_inp_shexp = devs[r].upload_f32(*gis_ti);
                     }
-                    devs[r].q.wait();
+                    devs[r].q.wait_and_throw();
                 }
             } else {
                 const TensorInfo& wg_ti = gguf.require(pre + "ffn_gate.weight");
@@ -764,21 +829,8 @@ public:
                     auto& lw = ranks[r].layers[l];
                     const MappedFile* mf_r = (r == tp - 1) ? mf : nullptr;
                     if (fuse) {
-                        DevWeight w;
-                        w.type = wg_ti.type;
-                        w.K = static_cast<int>(wg_ti.ne[0]);
-                        w.N = 2 * ff_local;
-                        w.n_experts = 1;
-                        w.row_bytes = ggml_row_bytes(wg_ti.type, wg_ti.ne[0]);
-                        w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
-                        w.nbytes = w.expert_bytes;
-                        w.ptr = devs[r].alloc_dev<uint8_t>(w.nbytes);
-                        const size_t half = w.row_bytes * static_cast<size_t>(ff_local);
-                        const size_t src_off = static_cast<size_t>(r) * half;   // rows [r * ff_local, (r + 1) * ff_local)
-                        devs[r].upload_bytes_staged(w.ptr, wg_ti.host_ptr + src_off, half, stage, mf_r);
-                        devs[r].upload_bytes_staged(w.ptr + half, wu_ti.host_ptr + src_off, half, stage, mf_r);
-                        to_planar(r, w);
-                        lw.wgu = w;
+                        lw.wgu = upload_stacked_gu(r, wg_ti, wu_ti, r * ff_local, ff_local, r == tp - 1);
+                        to_planar(r, lw.wgu);
                         lw.fused_gu = true;
                         lw.wdown = (tp == 1) ? upload_projection(r, wd_ti, mf_r)
                                              : devs[r].upload_weight_col_slice(wd_ti, r * ff_local, ff_local, stage, mf_r);
@@ -804,14 +856,19 @@ public:
             sycl::free(rp_tmp[static_cast<size_t>(r)], devs[r].ctx);
             rp_tmp[static_cast<size_t>(r)] = nullptr;
         }
-        bool any_fused_gu = false;
-        for (const auto& lw : ranks[0].layers) any_fused_gu = any_fused_gu || lw.fused_gu;
+        // Rank 0 owns a shard of every shared expert. Fusion is chosen per layer.
+        bool any_fused_gu = false, any_fused_shexp_gu = false;
+        for (const auto& lw : ranks[0].layers) {
+            any_fused_gu |= lw.fused_gu;
+            any_fused_shexp_gu |= lw.fused_shexp_gu;
+        }
         std::fprintf(stderr, "[Qwen35] Wave-13B trunk: planar=%s (%zu repacked, %zu kept raw) fuse_gu=%s lm_head=%s\n",
                      planar_on ? "on" : "off", n_planar, n_planar_raw, any_fused_gu ? "on" : "off",
                      lm_shard ? "vocab-sharded" : "rank 0");
 
-        const int scratch_ff = std::max(ff_local, shexp_ff);
-        gate_ff = std::max(scratch_ff, any_fused_gu ? 2 * ff_local : 0);   // d_gate holds [gate | up] rows
+        const int scratch_ff = std::max(ff_local, shexp_ff_loc_max);
+        gate_ff = std::max({scratch_ff, any_fused_gu ? 2 * ff_local : 0,
+                            any_fused_shexp_gu ? 2 * shexp_ff_loc_max : 0});
         // Wave-13A: the direct GPU P2P allreduce double-buffers d_partial: +MAX_PREFILL_CHUNK * E * 4 B per card
         // (5 MiB at 256 x 5120), and the exported 2-phase buffer holds as much host RAM (10 MiB per card; see
         // TPAllReduce::init_p2p). B70_TP_P2P=0 / --p2p off keeps the single buffer and the host path.
@@ -866,7 +923,12 @@ public:
                 rk.d_exp_ids       = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
                 rk.d_exp_wts       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
                 rk.d_moe_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count * cfg.expert_ff_len);
-                if (r == 0) rk.d_shexp_out = devs[0].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+                const bool needs_expert_out = std::any_of(rk.layers.begin(), rk.layers.end(), [&](const LayerShard& lw) {
+                    return lw.has_shexp || (tp == 1 && lw.is_moe &&
+                        (iq12_moe_dpas::is_iq12_dpas_type(lw.w_gate_exps.type) ||
+                         iq12_moe_dpas::is_iq12_dpas_type(lw.w_down_exps.type)));
+                });
+                if (needs_expert_out) rk.d_shexp_out = devs[r].alloc_dev<float>(partial_elems);
             }
             if (r == 0) {
                 rk.d_argmax = devs[0].alloc_dev<int32_t>(1);
@@ -973,7 +1035,7 @@ public:
         raw.type = GGML_Q6_K;
         if (!is_dense_dpas_eligible(raw)) return false;
         const size_t gate_bytes = size_t(MAX_PREFILL_CHUNK) * gate_ff * sizeof(float);
-        const size_t up_bytes = size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff) * sizeof(float);
+        const size_t up_bytes = size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff_loc_max) * sizeof(float);
         if (w.nbytes > gate_bytes + up_bytes) return false;
 
         const size_t nb = size_t(w.K) / 256;
@@ -1141,6 +1203,7 @@ public:
                                     &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out, &lw.wgu,
                                     &lw.wgate, &lw.wup, &lw.wdown, &lw.w_router,
                                     &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp}) {
+                        if (!w->ptr) continue;
                         if (trunk_dense_dpas_enabled) {
                             if ((w == &lw.wo && q8p_dpas_enabled && lw.wo_lossless_planar) ||
                                 (w == &lw.w_down_shexp && lw.shexp_down_lossless_planar))
@@ -1581,13 +1644,23 @@ public:
                 float* dst_moe = (tp == 1) ? rk.d_x : rk.d_partial;
                 launch_routed_ffn(r, lw, dst_moe, M);
 
-                if (lw.has_shexp && r == 0) {
-                    int sff = lw.w_gate_shexp.N;
-                    launch_prism_gemm(q, rk, lw.w_gate_shexp, rk.d_norm, rk.d_gate, sff, cfg.n_embd, M);
-                    launch_prism_gemm(q, rk, lw.w_up_shexp,   rk.d_norm, rk.d_up,   sff, cfg.n_embd, M);
-                    launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, false);
+                // The in-order rank queue has consumed any IQ12 residual temporary
+                // before shared down reuses d_shexp_out. TP sums the gated partials.
+                if (lw.has_shexp) {
+                    const int sff = lw.shexp_ff_local;
+                    if (lw.fused_shexp_gu) {
+                        launch_dense_gemm(q, lw.w_gate_shexp, rk.d_norm, rk.d_gate, 2 * sff, cfg.n_embd, M);
+                        launch_swiglu(q, rk.d_gate, nullptr, rk.d_act, M, sff, /*fused_gate_up=*/true);
+                    } else {
+                        launch_prism_gemm(q, rk, lw.w_gate_shexp, rk.d_norm, rk.d_gate, sff, cfg.n_embd, M);
+                        launch_prism_gemm(q, rk, lw.w_up_shexp, rk.d_norm, rk.d_up, sff, cfg.n_embd, M);
+                        launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, /*fused_gate_up=*/false);
+                    }
                     launch_prism_gemm(q, rk, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
-                    launch_add_sigmoid_gated_shexp(q, rk.d_norm, lw.w_gate_inp_shexp, rk.d_shexp_out, dst_moe, M, cfg.n_embd);
+                    if (lw.w_gate_inp_shexp)
+                        launch_add_sigmoid_gated_shexp(q, rk.d_norm, lw.w_gate_inp_shexp, rk.d_shexp_out, dst_moe, M, cfg.n_embd);
+                    else
+                        launch_add_inplace(q, dst_moe, rk.d_shexp_out, x_elems);
                 }
             } else if (lw.fused_gu) {
                 launch_dense_gemm(q, lw.wgu, rk.d_norm, rk.d_gate, 2 * ff_local, cfg.n_embd, M);
