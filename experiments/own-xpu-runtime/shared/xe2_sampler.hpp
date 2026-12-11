@@ -27,6 +27,9 @@
 //    fast math. sycl::log / std::log are not guaranteed to agree to the ULP.
 //  * The fallback bisection runs over the 64-bit composite key (<= 64 rounds of a 12-byte
 //    (mass u64, count u32) reduction) so exact logit ties are cut by global id.
+//
+// Wave-15M: optional allowed-token bitset hook (apply_allowed_mask_cpu / launch_apply_allowed_mask);
+// conformance suite: b70-engine/tests/test_xe2_sampler.cpp (CPU + live single-card, TP=1/2/4, spec).
 #pragma once
 
 #include <algorithm>
@@ -221,6 +224,9 @@ inline float gumbel_score(float L, uint32_t id, float gmax, float inv_temp, uint
 // ---------------------------------------------------------------- repetition penalty + bans (host reference)
 // Same semantics as ApplyRepPenaltyAndBanKernel: last_n window of history (last_n < 0 = all),
 // plus the per-verify-row ancestor chain; every distinct token penalized exactly once.
+// Note (Wave-15M): the window applies to `hist` only and every ancestor is added on top. That equals
+// sequential (spec=0) decoding only when last_n < 0 or hist_n + anc_n <= last_n; for a finite window
+// pass the concatenation history+ancestors as `hist` with anc_n = 0 (what sample_rows_tp does).
 inline float apply_rep(float L, float rep) noexcept { return L > 0.0f ? L / rep : L * rep; }
 
 inline void apply_rep_penalty_and_ban_cpu(float* row, uint32_t local_V, uint32_t vocab_offset,
@@ -251,6 +257,30 @@ inline void apply_rep_penalty_and_ban_cpu(float* row, uint32_t local_V, uint32_t
         const int64_t li = int64_t(banned[j]) - int64_t(vocab_offset);
         if (banned[j] >= 0 && li >= 0 && li < int64_t(local_V)) row[li] = -std::numeric_limits<float>::infinity();
     }
+}
+
+// ---------------------------------------------------------------- allowed-token mask (Wave-15M Phase-1 hook)
+// Optional constrained-decoding hook. `mask` is a bitset of 32-bit words: global token id g is allowed iff
+// mask_base <= g < mask_base + mask_bits and bit (g - mask_base) is set (outside the range = disallowed).
+// A disallowed logit becomes -inf, i.e. exactly a ban, so every path (greedy, Gumbel, min_p, top-k/top-p,
+// bisection, TP=1/2/4, spec rows) honours it with no other change and the law stays TP-invariant.
+// Apply it before sampling; with no mask nothing is called (zero overhead). TP: give every rank the same
+// global bitset with mask_base = 0, or a rank-local one with mask_base = vocab_offset, mask_bits = local_V.
+inline uint32_t mask_words(uint32_t mask_bits) noexcept { return mask_bits / 32u + (mask_bits % 32u != 0); }
+
+inline bool mask_allows(const uint32_t* mask, uint32_t mask_base, uint32_t mask_bits, uint32_t gid) noexcept {
+    if (gid < mask_base) return false;
+    const uint32_t b = gid - mask_base;
+    return b < mask_bits && ((mask[b >> 5] >> (b & 31u)) & 1u) != 0;
+}
+
+inline void apply_allowed_mask_cpu(float* row, uint32_t local_V, uint32_t vocab_offset,
+                                   const uint32_t* mask, uint32_t mask_base, uint32_t mask_bits) {
+    if (!mask) return;
+    if ((local_V && !row) || uint64_t(vocab_offset) + local_V > kNoToken)
+        throw std::invalid_argument("invalid sampler mask arguments");
+    for (uint32_t i = 0; i < local_V; ++i)
+        if (!mask_allows(mask, mask_base, mask_bits, vocab_offset + i)) row[i] = -std::numeric_limits<float>::infinity();
 }
 
 // ---------------------------------------------------------------- per-rank (shard) host reference
@@ -582,6 +612,22 @@ struct ApplyRepPenaltyAndBanKernel {
     }
 };
 
+// Wave-15M: allowed-token mask, in place on logits[M, local_V]. One work-item per logit; `tiles`
+// work-groups per row. mask_stride_words = 0 broadcasts one mask to every row.
+struct ApplyAllowedMaskKernel {
+    float* logits; uint32_t local_V; uint32_t vocab_offset; uint32_t tiles;
+    const uint32_t* mask; uint32_t mask_stride_words; uint32_t mask_base; uint32_t mask_bits;
+    B70_SAMPLER_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t block = it.get_group(0);
+        const size_t m = block / tiles;
+        const size_t i = (block % tiles) * kSamplerWG + it.get_local_id(0);
+        if (i >= local_V) return;
+        if (!mask_allows(mask + m * mask_stride_words, mask_base, mask_bits, vocab_offset + uint32_t(i)))
+            logits[m * local_V + i] = -std::numeric_limits<float>::infinity();
+    }
+};
+
 // Stage A0: per-row local max / argmax / live count (one WG per row).
 struct RowMaxKernel {
     const float* logits; uint32_t local_V; uint32_t vocab_offset; RowMax* out;
@@ -861,6 +907,19 @@ inline sycl::event launch_apply_rep_penalty_and_ban(sycl::queue& q, float* logit
     return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(size_t(M) * kSamplerSG), sycl::range<1>(kSamplerSG)),
         ApplyRepPenaltyAndBanKernel{logits, local_V, vocab_offset, hist, hist_stride, hist_n, last_n,
                                     anc, anc_stride, anc_n, banned, n_banned, rep});
+}
+// Wave-15M: device-resident mask (row m uses mask + m * mask_stride_words). Call before sample_rows_tp.
+inline sycl::event launch_apply_allowed_mask(sycl::queue& q, float* logits, uint32_t M, uint32_t local_V,
+                                             uint32_t vocab_offset, const uint32_t* mask, uint32_t mask_stride_words,
+                                             uint32_t mask_base, uint32_t mask_bits) {
+    validate_sampler_launch(q, logits, M, local_V, vocab_offset);
+    if (!mask || (mask_stride_words && mask_stride_words < mask_words(mask_bits)))
+        throw std::invalid_argument("invalid sampler mask arguments");
+    validate_sampler_extent(M, mask_stride_words, sizeof(uint32_t));
+    const uint32_t tiles = local_V ? 1u + (local_V - 1u) / kSamplerWG : 1u;
+    validate_sampler_extent(M, tiles, size_t(kSamplerWG));
+    return q.parallel_for(sycl::nd_range<1>(sycl::range<1>(size_t(M) * tiles * kSamplerWG), sycl::range<1>(kSamplerWG)),
+        ApplyAllowedMaskKernel{logits, local_V, vocab_offset, tiles, mask, mask_stride_words, mask_base, mask_bits});
 }
 inline sycl::event launch_row_max(sycl::queue& q, const float* logits, uint32_t M, uint32_t local_V, uint32_t vocab_offset, RowMax* out) {
     validate_sampler_launch(q, logits, M, local_V, vocab_offset);

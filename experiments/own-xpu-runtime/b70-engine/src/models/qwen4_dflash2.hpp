@@ -25,6 +25,7 @@
 #include "../../../shared/device.hpp"
 #include "../../../shared/safetensors.hpp"
 #include "../../../shared/xe2_df2_attn.hpp"
+#include "../../../shared/xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_q40p_dpas_m8.hpp"
@@ -1616,6 +1617,7 @@ public:
         int prefix_n = 0;
         int tail_start = 0;
         int tail_n = 0;
+        bool dense_dpas_repacked = false;
     };
 
     struct LayerW {
@@ -2241,19 +2243,7 @@ public:
             const double lm_bytes = (lm.w->nbytes > 0)
                 ? static_cast<double>(lm.w->nbytes) * static_cast<double>(rows) / static_cast<double>(lm.v_cnt) : 0.0;
             ::b70::ScopedProfSink lm_sink(pr, "df2_lm_head", lm_bytes);
-            if (!use_sl) {
-                project_draft(q, lm.w->type, lm.w->ptr, y1, b.logits, lm.v_cnt, E, n);
-            } else if (planar) {
-                launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, 0, sl.prefix_n, y1, b.logits + lay.pre_off, n);
-                if (sl.tail_n > 0)
-                    launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, sl.tail_start, sl.tail_n, y1, b.logits + lay.tail_off, n);
-            } else {
-                const size_t rbytes = ::b70::ggml_row_bytes(lm.w->type, static_cast<uint64_t>(E));
-                project_draft(q, lm.w->type, lm.w->ptr, y1, b.logits + lay.pre_off, sl.prefix_n, E, n);
-                if (sl.tail_n > 0)
-                    project_draft(q, lm.w->type, lm.w->ptr + static_cast<size_t>(sl.tail_start) * rbytes, y1,
-                                       b.logits + lay.tail_off, sl.tail_n, E, n);
-            }
+            project_lm_head(q, lm, use_sl, lay, y1, b.logits, n);
         }
         {
             ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
@@ -3110,10 +3100,50 @@ private:
         }
     }
 
+    // A compact head already contains its selected rows. Its id_map is consumed by top-k only.
+    // The optional shortlist of a full head instead projects two contiguous row ranges.
+    void project_lm_head(sycl::queue& q, const LmSlice& lm, bool use_sl, const Df2ShortlistLayout& lay,
+                         const float* x, float* logits, int m, const int* counts = nullptr, int n_items = 0) const {
+        const auto& w = *lm.w;
+        auto project_rows = [&](int first, int rows, float* y) {
+            if (use_sl && !lm.dense_dpas_repacked && w.type == ::b70::GGML_Q8_0_P) {
+                launch_q8p_rows(q, w.ptr, lm.v_cnt, E, first, rows, x, y, m, counts != nullptr);
+                return;
+            }
+            // The DPAS conversion permutes within each 16-row band, preserving each band's
+            // byte offset. The full-head shortlist has a 64-row prefix alignment and a
+            // 32-row tail-start alignment. Check these views before forming the pointer.
+            if (lm.dense_dpas_repacked &&
+                (w.N != lm.v_cnt || w.K != E || first < 0 || first > w.N || rows <= 0 ||
+                 rows > w.N - first || (first % 16) != 0 || (rows % 16) != 0))
+                throw std::logic_error("qdf2: invalid dense DPAS LM-head row range");
+            const uint8_t* weights = w.ptr;
+            if (first != 0)
+                weights += static_cast<size_t>(first) * ::b70::ggml_row_bytes(w.type, E);
+            if (lm.dense_dpas_repacked) {
+                // Keep the full head's K reduction order for both shortlist views.
+                if (!::b70::dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(
+                        q, w.type, weights, x, y, rows, E, m, nullptr, false, nullptr, w.N))
+                    throw std::logic_error("qdf2: invalid dense DPAS LM-head launch");
+            } else if (counts) {
+                project_draft_batch(q, w.type, weights, x, y, rows, E, counts, n_items, m);
+            } else {
+                project_draft(q, w.type, weights, x, y, rows, E, m);
+            }
+        };
+        if (!use_sl) {
+            project_rows(0, lm.v_cnt, logits);
+        } else {
+            project_rows(0, lm.prefix_n, logits + lay.pre_off);
+            if (lm.tail_n > 0) project_rows(lm.tail_start, lm.tail_n, logits + lay.tail_off);
+        }
+    }
+
     static bool same_lm_slice(const LmSlice& a, const LmSlice& b) noexcept {
         return a.w == b.w && a.v_cnt == b.v_cnt && a.v_off == b.v_off &&
                a.id_map == b.id_map && a.prefix_n == b.prefix_n &&
-               a.tail_start == b.tail_start && a.tail_n == b.tail_n;
+               a.tail_start == b.tail_start && a.tail_n == b.tail_n &&
+               a.dense_dpas_repacked == b.dense_dpas_repacked;
     }
 
     void run_lm_head_topk_group(sycl::queue& q, RankBufs& b, const LmSlice& lm, const float* y1_base,
@@ -3149,7 +3179,6 @@ private:
         }
 
         const int eff_rows = use_sl ? sl.rows() : lm.v_cnt;
-        const size_t rbytes = (!planar && use_sl) ? ::b70::ggml_row_bytes(lm.w->type, static_cast<uint64_t>(E)) : 0u;
         for (int jc = j0; jc < j1;) {
             int j_end = jc + 1;
             int cn = ns[jc];
@@ -3180,21 +3209,7 @@ private:
                 const double lm_bytes = (lm.w->nbytes > 0)
                     ? static_cast<double>(lm.w->nbytes) * static_cast<double>(eff_rows) / static_cast<double>(lm.v_cnt) : 0.0;
                 ::b70::ScopedProfSink lm_sink(pr, "df2_lm_head", lm_bytes);
-                if (!use_sl) {
-                    project_draft_batch(q, lm.w->type, lm.w->ptr, y_ptr, b.logits, lm.v_cnt, E,
-                                        ns + jc, j_end - jc, cn);
-                } else if (planar) {
-                    launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, 0, sl.prefix_n, y_ptr, b.logits + lay.pre_off, cn, true);
-                    if (sl.tail_n > 0)
-                        launch_q8p_rows(q, lm.w->ptr, lm.v_cnt, E, sl.tail_start, sl.tail_n, y_ptr,
-                                        b.logits + lay.tail_off, cn, true);
-                } else {
-                    project_draft_batch(q, lm.w->type, lm.w->ptr, y_ptr, b.logits + lay.pre_off,
-                                        sl.prefix_n, E, ns + jc, j_end - jc, cn);
-                    if (sl.tail_n > 0)
-                        project_draft_batch(q, lm.w->type, lm.w->ptr + static_cast<size_t>(sl.tail_start) * rbytes,
-                                            y_ptr, b.logits + lay.tail_off, sl.tail_n, E, ns + jc, j_end - jc, cn);
-                }
+                project_lm_head(q, lm, use_sl, lay, y_ptr, b.logits, cn, ns + jc, j_end - jc);
             }
 
             {

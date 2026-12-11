@@ -18,6 +18,7 @@
 #include "../../../shared/safetensors.hpp"
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/tp_p2p_hc_fused.hpp"
+#include "../../../shared/xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_gdn_fused.hpp"
@@ -543,13 +544,27 @@ public:
     static_assert(MAX_WIDE_SLOTS <= MAX_PREFILL_CHUNK && MAX_WIDE_SLOTS <= w8y_route_stats::max_rows);
     static constexpr int RAW_RING = 1024; // minimum raw ring; dynamically sized to raw_ring_cap >= prefill_chunk_cap + kpool + MAX_MTP_DRAFT
 
+    // The layout belongs to this rank-local allocation. Keep the original GGML type
+    // for the inverse permutation; generic GEMM callers must pass the whole weight.
+    struct DenseWeight : DevWeight {
+        using DevWeight::operator=;
+        bool dense_dpas_repacked = false;
+
+        bool raw_q5_k() const { return type == GGML_Q5_K && !dense_dpas_repacked; }
+
+        // Packed DPAS reads FP32 directly and never produces XMX activation scratch.
+        bool leaves_reusable_input_for(const DenseWeight& next) const {
+            return type == next.type && !dense_dpas_repacked;
+        }
+    };
+
     struct HCWeights {
         float* norm = nullptr;            // [hc * E]
         bool fused_down_inject = false;
-        DevWeight down_inject;            // [hc*E, hc_lr + hc] when fused
-        DevWeight down;                   // [hc*E, hc_lr] when split or head mixer
-        DevWeight inject;                 // [hc*E, hc] when split (null for head mixer)
-        DevWeight up;                     // [hc_lr, hc*E]
+        DenseWeight down_inject;            // [hc*E, hc_lr + hc] when fused
+        DenseWeight down;                   // [hc*E, hc_lr] when split or head mixer
+        DenseWeight inject;                 // [hc*E, hc] when split (null for head mixer)
+        DenseWeight up;                     // [hc_lr, hc*E]
     };
 
     struct LayerShard {
@@ -568,8 +583,8 @@ public:
         HCWeights hc_ffn;
 
         // PLE weights & persistent dilated conv state (blk.1)
-        DevWeight ple_key;                // [E, hc*E]
-        DevWeight ple_value;              // [E, E]
+        DenseWeight ple_key;                // [E, hc*E]
+        DenseWeight ple_value;              // [E, E]
         float* ple_norm_key = nullptr;    // [hc*E]
         float* ple_norm_query = nullptr;  // [hc*E]
         float* ple_norm_conv = nullptr;   // [hc*E]
@@ -577,7 +592,7 @@ public:
         float* ple_conv_state = nullptr;  // [n_state_slabs, hc*E, 9] (zero-copy ring pool!)
 
         // QSA Full-Attention weights & caches (!is_recurrent)
-        DevWeight wq, wk, wv, wo;
+        DenseWeight wq, wk, wv, wo;
         float* q_norm = nullptr;
         float* k_norm = nullptr;
         sycl::half* k_f16 = nullptr;
@@ -588,8 +603,8 @@ public:
         sycl::half* v_sc  = nullptr;
 
         // QSA MQA Indexer weights & caches
-        DevWeight idx_q_proj;             // [E, idx_n_head * idx_dim]
-        DevWeight idx_k_proj;             // [E, idx_dim]
+        DenseWeight idx_q_proj;             // [E, idx_n_head * idx_dim]
+        DenseWeight idx_k_proj;             // [E, idx_dim]
         float* idx_q_norm = nullptr;      // [idx_dim]
         float* idx_k_norm = nullptr;      // [idx_dim]
         float* idx_k_raw_ring = nullptr;  // [RAW_RING, idx_dim]
@@ -597,14 +612,14 @@ public:
 
         // Gated DeltaNet weights & persistent states (is_recurrent)
         bool fused_qkv_z = false;
-        DevWeight wqkv_z;                 // [E, conv_dim_loc + v_dim_loc] when fused
-        DevWeight wqkv;                   // [E, conv_dim_loc] when split
-        DevWeight wgate_z;                // [E, v_dim_loc] when split
+        DenseWeight wqkv_z;                 // [E, conv_dim_loc + v_dim_loc] when fused
+        DenseWeight wqkv;                   // [E, conv_dim_loc] when split
+        DenseWeight wgate_z;                // [E, v_dim_loc] when split
         bool fused_ba = false;
-        DevWeight w_ba;                   // [E, 2 * hv_local] (beta then alpha) when fused
-        DevWeight w_beta;                 // [E, hv_local] when split
-        DevWeight w_alpha;                // [E, hv_local] when split
-        DevWeight ssm_out;                // [v_dim_loc, E]
+        DenseWeight w_ba;                   // [E, 2 * hv_local] (beta then alpha) when fused
+        DenseWeight w_beta;                 // [E, hv_local] when split
+        DenseWeight w_alpha;                // [E, hv_local] when split
+        DenseWeight ssm_out;                // [v_dim_loc, E]
         float* ssm_conv1d  = nullptr;     // [conv_dim_loc, 4]
         float* ssm_a       = nullptr;     // [hv_local]
         float* ssm_dt_bias = nullptr;     // [hv_local]
@@ -614,10 +629,10 @@ public:
         float* ssm_state   = nullptr;     // layer slice base inside d_ssm_state_slab  (slab 0)
 
         // Dense SwiGLU FFN fallback (when !is_moe)
-        DevWeight wgate, wup, wdown;
+        DenseWeight wgate, wup, wdown;
 
         // MoE FFN (256x8 routed + sigmoid-gated shared expert)
-        DevWeight w_router;
+        DenseWeight w_router;
         bool fused_moe_gu = false;
         bool moe_xmx_repacked = false;  // K-quant gate/up and down are converted together
         bool iq3_gu_xmx_repacked = false;
@@ -627,16 +642,16 @@ public:
         DevWeight w_down_exps;
         bool has_shexp = false;
         bool fused_shexp_gu = false;
-        DevWeight w_gate_shexp;
-        DevWeight w_up_shexp;
-        DevWeight w_down_shexp;
+        DenseWeight w_gate_shexp;
+        DenseWeight w_up_shexp;
+        DenseWeight w_down_shexp;
         float* w_gate_inp_shexp = nullptr;
 
         // MTP extra weights (blk.40 only)
         bool mtp_split_eh = false;
-        DevWeight mtp_eh_proj;            // [2*E, E] (GGUF fused)
-        DevWeight mtp_fc_emb;             // [E, E] (HF split)
-        DevWeight mtp_fc_hid;             // [E, E] (HF split)
+        DenseWeight mtp_eh_proj;            // [2*E, E] (GGUF fused)
+        DenseWeight mtp_fc_emb;             // [E, E] (HF split)
+        DenseWeight mtp_fc_hid;             // [E, E] (HF split)
         float* mtp_enorm = nullptr;       // [E]
         float* mtp_hnorm = nullptr;       // [hc*E]
         HCWeights mtp_hc_head;
@@ -683,10 +698,10 @@ public:
 #endif
         unsigned reducer_phase = 0; // Both host reducers rendezvous before a phase can be used again.
         DevWeight tok_embd;
-        DevWeight lm_head;                // vocab-sharded [E, v_count]
+        DenseWeight lm_head;                // vocab-sharded [E, v_count]
         int v_start = 0;
         int v_count = 0;
-        DevWeight mtp_lm_head_short;      // compact MTP draft shortlist [E, mtp_v_count] (when enabled)
+        DenseWeight mtp_lm_head_short;      // compact MTP draft shortlist [E, mtp_v_count] (when enabled)
         int32_t* d_shortlist_map = nullptr; // [mtp_v_count] local shortlist idx -> global vocab token ID
         int mtp_v_start = 0;
         int mtp_v_count = 0;
@@ -1112,6 +1127,10 @@ public:
     const bool kquant_moe_enabled = env_flag("B70_KQUANT_MOE_DPAS", true);
     const bool iq3_moe_enabled = env_flag("B70_IQ3_MOE_DPAS", true);
     bool moe_layout_valid = true;
+    const bool dense_dpas_enabled = env_flag("B70_DENSE_KQUANT_DPAS", true);
+    const bool df2_head_dpas_enabled = env_flag("B70_DF2_LM_KQUANT_DPAS", true);
+    bool dense_dpas_active = false;
+    bool dense_dpas_valid = true;
     const bool hc_dpas_enabled = env_flag("B70_HC_DPAS_NONLOSSLESS", true);
     const bool hc_dpas_bf16 = env_flag("B70_HC_DPAS_BF16", false);
     const bool q8p_shexp_dpas_enabled = env_flag("B70_Q8P_SHEXP_DPAS_NONLOSSLESS", true);
@@ -2165,10 +2184,12 @@ public:
                     if (lw.w_up_exps.K   >= min_moe_k) rpk(lw.w_up_exps);
                     if (lw.w_down_exps.K >= min_moe_k) rpk(lw.w_down_exps);
                 }
-                if (allow_lm) {
+                // Planar K-quant overwrites the allocation and tags it _P. Keep the full
+                // target head in original GGML order for lossless, even when DPAS is off.
+                // An independent draft head can use planar if it will never use dense DPAS.
+                if (allow_lm && !(dense_dpas_enabled && df2_head_dpas_enabled && !dflash_dir.empty() &&
+                                  is_dense_dpas_eligible(ranks[r].mtp_lm_head_short)))
                     rpk(ranks[r].mtp_lm_head_short);
-                    rpk(ranks[r].lm_head);
-                }
                 if (tmp_repack) {
                     devs[r].q.wait();
                     sycl::free(tmp_repack, devs[r].ctx);
@@ -3873,7 +3894,9 @@ private:
         // Wave-8I: a widened request drafts on the full target head (rk.lm_head, this rank's vocab slice).
         const bool use_short = use_mtp_shortlist && (rk.mtp_v_count > 0) &&
                                !(df2_mtp_widenable() && df2_slots[slot].widened);
-        s.w = use_short ? &rk.mtp_lm_head_short : &rk.lm_head;
+        const auto& head = use_short ? rk.mtp_lm_head_short : rk.lm_head;
+        s.w = &head;
+        s.dense_dpas_repacked = head.dense_dpas_repacked;
         s.v_cnt = use_short ? rk.mtp_v_count : rk.v_count;
         s.id_map = use_short ? rk.d_shortlist_map : nullptr;
         s.v_off = s.id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
@@ -4295,6 +4318,7 @@ public:
     }
 
     void reset() override {
+        require_valid_weight_layout();
         ple_pool.wait_async();
         ple_uring.drain_discard();
         cur_pos = 0;
@@ -4403,6 +4427,65 @@ public:
     void set_spec_stats(bool on) override { df2_stats = df2_stats || on; }
 
 private:
+    static bool is_dense_dpas_eligible(const DevWeight& w) {
+        return dense_kquant_iq4xs_dpas::is_dense_dpas_eligible(w.type, w.ptr, w.N, w.K) &&
+               w.n_experts == 1 && w.row_bytes == ggml_row_bytes(w.type, w.K) &&
+               w.nbytes == size_t(w.N) * w.row_bytes;
+    }
+
+    void require_valid_weight_layout() const {
+        if (!dense_dpas_valid || !moe_layout_valid)
+            throw std::runtime_error("Interrupted weight conversion; reload Qwen4");
+    }
+
+    void set_weight_quality_layout(QualityMode next) {
+        require_valid_weight_layout();
+        set_moe_quality_layout(next);
+        const bool pack = next != QualityMode::Lossless;
+        if (!dense_dpas_enabled || cfg.is_xebit4_hf || pack == dense_dpas_active) return;
+
+        // Mode changes are serialized. An interrupted GPU write has unknown contents
+        // even if the converter never returned. Only a fully completed pass clears this guard.
+        dense_dpas_valid = false;
+        try {
+            allreduce.run_parallel([&](int r) {
+                auto& q = devs[r].q;
+                auto& rk = ranks[r];
+                auto convert = [&](DenseWeight& w) {
+                    if (pack ? !is_dense_dpas_eligible(w) : !w.dense_dpas_repacked) return;
+                    const auto fn = pack ? dense_kquant_iq4xs_dpas::repack_dense_to_xmx_gpu_inplace
+                                         : dense_kquant_iq4xs_dpas::unrepack_dense_from_xmx_gpu_inplace;
+                    if (!fn(q, w.type, w.ptr, w.N, w.K))
+                        throw std::runtime_error("Qwen4 dense DPAS weight conversion failed");
+                    w.dense_dpas_repacked = pack;
+                };
+                auto convert_hc = [&](HCWeights& hw) {
+                    convert(hw.down_inject); convert(hw.down); convert(hw.inject); convert(hw.up);
+                };
+                convert(rk.lm_head);
+                // DFlash attachment is requested at construction. Its loaded head also
+                // survives the runtime dflash toggle; dispatch always reads the live flag.
+                if (!dflash_dir.empty() && df2_head_dpas_enabled) convert(rk.mtp_lm_head_short);
+                convert_hc(rk.hc_head);
+                for (auto& lw : rk.layers) {
+                    convert_hc(lw.hc_attn); convert_hc(lw.hc_ffn); convert_hc(lw.mtp_hc_head);
+                    for (auto* w : {&lw.wq, &lw.wk, &lw.wv, &lw.wo, &lw.idx_q_proj, &lw.idx_k_proj,
+                                    &lw.wqkv_z, &lw.wqkv, &lw.wgate_z, &lw.ssm_out,
+                                    &lw.w_ba, &lw.w_beta, &lw.w_alpha, &lw.ple_key, &lw.ple_value,
+                                    &lw.wgate, &lw.wup, &lw.wdown, &lw.w_router,
+                                    &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp,
+                                    &lw.mtp_eh_proj, &lw.mtp_fc_emb, &lw.mtp_fc_hid})
+                        convert(*w);
+                }
+            });
+        } catch (...) {
+            for (auto& d : devs) { try { d.q.wait(); } catch (...) {} }
+            throw;
+        }
+        dense_dpas_active = pack;
+        dense_dpas_valid = true;
+    }
+
     enum class MoeDpasLayout { Raw, Kquant, Iq3Paired, Iq3Down };
 
     MoeDpasLayout eligible_moe_layout(int r, const LayerShard& lw) const {
@@ -4610,7 +4693,7 @@ public:
             if (cur_pos > 0 || wide_state_dirty) return false;
             if (!has_moe) return val <= 0;
             if (val > cfg.expert_used_count) return false;
-            if (val > 0 && val < cfg.expert_used_count) set_moe_quality_layout(QualityMode::Speed);
+            if (val > 0 && val < cfg.expert_used_count) set_weight_quality_layout(QualityMode::Speed);
             if (val < 0) {
                 speed_topk_cfg = kSpeedTopKDefault;
                 speed_topk_explicit = false;
@@ -4626,7 +4709,7 @@ public:
         if (key == "speed_delta_milli") {
             if (cur_pos > 0 || wide_state_dirty) return false;
             if (val < 0 || val > kSpeedDeltaMilliMax) return false;
-            if (val > 0) set_moe_quality_layout(QualityMode::Speed);
+            if (val > 0) set_weight_quality_layout(QualityMode::Speed);
             speed_delta = static_cast<float>(val) / 1000.0f;
             speed_delta_cfg = speed_delta;
             if (val > 0) quality_mode = QualityMode::Speed;
@@ -4642,7 +4725,7 @@ public:
         if (!decode_wire_allowed(decode_wire_req, static_cast<QualityMode>(mode))) return false;
         if (cur_pos > 0 || wide_state_dirty) return false;
         const QualityMode qm = static_cast<QualityMode>(mode);
-        set_moe_quality_layout(qm);
+        set_weight_quality_layout(qm);
         // topk_cfg < 0 keeps the stored setting AND whether it was explicit (the CLI passes -1 when
         // --speed-topk is absent; `O mode N` always does).
         if (topk_cfg == 0) {
@@ -4702,6 +4785,7 @@ public:
     PrefillCacheStats last_prefill_stats() const override { return last_prefill; }
 
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        require_valid_weight_layout();
         last_prefill = {};
         if (!tokens || n == 0) return -1;
         if (n > static_cast<size_t>(std::max(0, max_ctx - cur_pos))) {
@@ -5420,33 +5504,46 @@ private:
         return type == GGML_Q6_K && rows > ::b70::kVerifyChunkMax && ::b70::verify_mode_on();
     }
 
-    static void launch_gemm(sycl::queue& q, uint32_t type, const uint8_t* weight, const float* x, float* y,
+    static void launch_packed_dense(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
+                                    int n, int k, int rows, const float* bias, bool add) {
+        if (n != w.N || k != w.K ||
+            !dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(q, w.type, w.ptr, x, y, n, k, rows, bias, add))
+            throw std::logic_error("Qwen4: invalid surface or shape for packed dense weight");
+    }
+
+    static void launch_gemm(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
                             int n, int k, int rows, const float* bias = nullptr, bool add = false,
                             bool reuse = false, bool wide = false, bool allow_fp16 = true) {
-        if (!tile_q6_verify(type, rows)) {
-            ::b70::launch_gemm(q, type, weight, x, y, n, k, rows, bias, add, reuse, wide, allow_fp16);
+        if (w.dense_dpas_repacked) {
+            launch_packed_dense(q, w, x, y, n, k, rows, bias, add);
+            return;
+        }
+        if (!tile_q6_verify(w.type, rows)) {
+            ::b70::launch_gemm(q, w.type, w.ptr, x, y, n, k, rows, bias, add, reuse, wide, allow_fp16);
             return;
         }
         for (int off = 0; off < rows; off += ::b70::kVerifyChunkMax) {
             const int count = std::min(rows - off, ::b70::kVerifyChunkMax);
-            ::b70::launch_gemm(q, type, weight, x + size_t(off) * k, y + size_t(off) * n,
+            ::b70::launch_gemm(q, w.type, w.ptr, x + size_t(off) * k, y + size_t(off) * n,
                                n, k, count, bias, add, false, wide, allow_fp16);
         }
     }
 
-    static void launch_gemm_normed_xmx(sycl::queue& q, uint32_t type, const uint8_t* weight,
+    static void launch_gemm_normed_xmx(sycl::queue& q, const DenseWeight& w,
                                        const float* x, float* y, int n, int k, int rows, bool reuse = false,
                                        const float* bias = nullptr, bool add = false, bool allow_fp16 = true) {
-        if (tile_q6_verify(type, rows)) {
-            launch_gemm(q, type, weight, x, y, n, k, rows, bias, add);
+        if (w.dense_dpas_repacked) {
+            launch_packed_dense(q, w, x, y, n, k, rows, bias, add);
+        } else if (tile_q6_verify(w.type, rows)) {
+            launch_gemm(q, w, x, y, n, k, rows, bias, add);
         } else {
-            ::b70::launch_gemm_normed_xmx(q, type, weight, x, y, n, k, rows, reuse, bias, add, allow_fp16);
+            ::b70::launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, n, k, rows, reuse, bias, add, allow_fp16);
         }
     }
 
     // Both output projections receive plain FP32 rows after gating. launch_q80p
     // checks its queue, surface and alignment contract before submitting any work.
-    void launch_output_projection(sycl::queue& q, const DevWeight& w, const float* x, float* y,
+    void launch_output_projection(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
                                   int n, int k, int M, bool wide, const float* bias, bool add) const {
         if (w.type == GGML_Q8_0_P && quality_mode != QualityMode::Lossless && q8p_dpas_enabled &&
             !cfg.is_xebit4_hf && !wide && M >= 5 && M <= 8 && !bias && !add && w.N == n && w.K == k) {
@@ -5455,7 +5552,7 @@ private:
                 return;
             }
         }
-        launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, n, k, M, false, bias, add, !wide);
+        launch_gemm_normed_xmx(q, w, x, y, n, k, M, false, bias, add, !wide);
     }
 
     struct DpasProjection { const DevWeight& weight; int n; };
@@ -5479,11 +5576,11 @@ private:
 
     // Input projections read d_cur. A decode HC producer may have filled FP32 rotation
     // scratch already. Otherwise the first sibling fills it for the whole group.
-    static void launch_cur_projection(sycl::queue& q, const DevWeight& w, const float* cur, float* out,
+    static void launch_cur_projection(sycl::queue& q, const DenseWeight& w, const float* cur, float* out,
                                       int n, int k, int M, bool wide, bool reuse,
                                       float* rot, bool& rot_ready) {
         if (!rot) {
-            launch_gemm_normed_xmx(q, w.type, w.ptr, cur, out, n, k, M, reuse, nullptr, false, !wide);
+            launch_gemm_normed_xmx(q, w, cur, out, n, k, M, reuse, nullptr, false, !wide);
             return;
         }
         if (!rot_ready) {
@@ -5565,7 +5662,7 @@ private:
             const bool di_type_ok =
                 (hw.down_inject.type == GGML_Q8_0_P && (hc_dim % 64 == 0)) ||
                 (hw.down_inject.type == GGML_Q8_0   && (hc_dim % 32 == 0)) ||
-                (hw.down_inject.type == GGML_Q5_K   && (hc_dim % 256 == 0)) ||
+                (hw.down_inject.raw_q5_k() && (hc_dim % 256 == 0)) ||
                 di_bf16_ok;
             const bool can_fuse_di = (Md <= 7) && di_type_ok && (!di_bf16_ok || esimd_decode_on);
             const bool can_fuse_di_xmx = (Md >= 8) && di_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0);
@@ -5581,7 +5678,7 @@ private:
             } else {
                 {
                     ScopedProfSink _(pr, l_di, static_cast<double>(hw.down_inject.nbytes));
-                    launch_gemm_normed_xmx(q, hw.down_inject.type, hw.down_inject.ptr, hc_xn, rk.d_hc_lo_inj, hc_lr + hc, hc_dim, M, false, nullptr, false, !wide);
+                    launch_gemm_normed_xmx(q, hw.down_inject, hc_xn, rk.d_hc_lo_inj, hc_lr + hc, hc_dim, M, false, nullptr, false, !wide);
                 }
                 {
                     ScopedProfSink _(pr, l_silu, static_cast<double>(M) * (hc_lr + hc) * 8.0);
@@ -5593,7 +5690,7 @@ private:
             const bool d_type_ok =
                 (hw.down.type == GGML_Q8_0_P && (hc_dim % 64 == 0)) ||
                 (hw.down.type == GGML_Q8_0   && (hc_dim % 32 == 0)) ||
-                (hw.down.type == GGML_Q5_K   && (hc_dim % 256 == 0)) ||
+                (hw.down.raw_q5_k() && (hc_dim % 256 == 0)) ||
                 d_bf16_ok;
             const bool can_fuse_d = (Md <= 7) && d_type_ok && (!d_bf16_ok || esimd_decode_on);
             const bool can_fuse_d_xmx = (Md >= 8) && d_type_ok && (hc_dim >= 4096) && ((hc_dim % 2048) == 0);
@@ -5610,7 +5707,7 @@ private:
             } else {
                 {
                     ScopedProfSink _(pr, l_di, static_cast<double>(hw.down.nbytes));
-                    launch_gemm(q, hw.down.type, hw.down.ptr, hc_xn, rk.d_hc_lo, hc_lr, hc_dim, M);
+                    launch_gemm(q, hw.down, hc_xn, rk.d_hc_lo, hc_lr, hc_dim, M);
                 }
                 {
                     ScopedProfSink _(pr, l_silu, static_cast<double>(M) * hc_lr * 8.0);
@@ -5620,7 +5717,7 @@ private:
             if (want_inject) {
                 {
                     ScopedProfSink _(pr, l_di, static_cast<double>(hw.inject.nbytes));
-                    launch_gemm(q, hw.inject.type, hw.inject.ptr, hc_xn, hc_inj, hc, hc_dim, M);
+                    launch_gemm(q, hw.inject, hc_xn, hc_inj, hc, hc_dim, M);
                 }
                 const float inv_hc = 1.0f / static_cast<float>(hc);
                 const size_t cnt = static_cast<size_t>(M) * hc;
@@ -5635,7 +5732,7 @@ private:
             }
         }
         const bool can_fuse_up = (Md <= 8) && (hc == 4) &&
-            (up_q8_ok || (hw.up.type == GGML_Q5_K && (hc_lr % 256 == 0)) ||
+            (up_q8_ok || (hw.up.raw_q5_k() && (hc_lr % 256 == 0)) ||
              (hw.up.type == GGML_BF16 && hc_lr == 256 && esimd_decode_on));
         if (can_fuse_up) {
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
@@ -5684,9 +5781,9 @@ private:
                 ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
                 if (!wide && Md >= 33) {
                     const bool reuse_lo_p = up_p1_ready && (hw.up.type != GGML_BF16);
-                    launch_gemm_normed_xmx(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, reuse_lo_p, nullptr, false, true);
+                    launch_gemm_normed_xmx(q, hw.up, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, reuse_lo_p, nullptr, false, true);
                 } else {
-                    launch_gemm(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, nullptr, false, false, wide);
+                    launch_gemm(q, hw.up, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, nullptr, false, false, wide);
                 }
             }
             if (want_xe_rot && (hc == 4) && xmx_prefill_on && Md >= 8) {
@@ -5739,7 +5836,7 @@ private:
         if (run_indexer) {
             {
                 ScopedProfSink _(pr, l_idx, static_cast<double>(lw.idx_k_proj.nbytes));
-                launch_gemm(q, lw.idx_k_proj.type, lw.idx_k_proj.ptr, rk.d_cur, rk.d_idx_k_raw, idx_dim, cfg.n_embd, M);
+                launch_gemm(q, lw.idx_k_proj, rk.d_cur, rk.d_idx_k_raw, idx_dim, cfg.n_embd, M);
             }
             {
                 ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_dim * 8.0);
@@ -5762,7 +5859,7 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_idx, static_cast<double>(lw.idx_q_proj.nbytes));
-                    launch_gemm(q, lw.idx_q_proj.type, lw.idx_q_proj.ptr, rk.d_cur, rk.d_idx_q, idx_n_head * idx_dim, cfg.n_embd, M);
+                    launch_gemm(q, lw.idx_q_proj, rk.d_cur, rk.d_idx_q, idx_n_head * idx_dim, cfg.n_embd, M);
                 }
                 {
                     ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
@@ -5842,7 +5939,7 @@ private:
             ((lw.wq.type == GGML_Q8_0_P && (cfg.n_embd % 64 == 0)) ||
              (lw.wq.type == GGML_Q8_0   && (cfg.n_embd % 32 == 0)) ||
              (lw.wq.type == GGML_BF16   && (cfg.n_embd % 32 == 0)) ||
-             (lw.wq.type == GGML_Q5_K   && (cfg.n_embd % 256 == 0)));
+             (lw.wq.raw_q5_k() && lw.wk.raw_q5_k() && lw.wv.raw_q5_k() && cfg.n_embd % 256 == 0));
         if (can_fuse_qkv_bf16_esimd) {
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             launch_qkv_bf16_esimd(q, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
@@ -5883,15 +5980,17 @@ private:
         } else {
             if (!kv_only) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
-                launch_gemm_normed_xmx(q, lw.wq.type, lw.wq.ptr, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, q_reuse, nullptr, false, !wide);
+                launch_gemm_normed_xmx(q, lw.wq, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, q_reuse, nullptr, false, !wide);
             }
             {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wk.nbytes));
-                launch_gemm_normed_xmx(q, lw.wk.type, lw.wk.ptr, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, (lw.wq.type == lw.wk.type) && (!kv_only || q_reuse), nullptr, false, !wide);
+                const bool reuse = kv_only ? (q_reuse && lw.wq.type == lw.wk.type)
+                                           : lw.wq.leaves_reusable_input_for(lw.wk);
+                launch_gemm_normed_xmx(q, lw.wk, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, reuse, nullptr, false, !wide);
             }
             {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wv.nbytes));
-                launch_gemm_normed_xmx(q, lw.wv.type, lw.wv.ptr, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, lw.wk.type == lw.wv.type, nullptr, false, !wide);
+                launch_gemm_normed_xmx(q, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, lw.wk.leaves_reusable_input_for(lw.wv), nullptr, false, !wide);
             }
         }
 
@@ -6427,7 +6526,7 @@ private:
             {
                 ScopedProfSink _(pr, "gdn_qkv_gate", static_cast<double>(lw.wgate_z.nbytes));
                 launch_cur_projection(q, lw.wgate_z, rk.d_cur, z_sep, v_dim_loc, cfg.n_embd, M, wide,
-                                      lw.wgate_z.type == lw.wqkv.type, rot, cur_rot_ready);
+                                      lw.wqkv.leaves_reusable_input_for(lw.wgate_z), rot, cur_rot_ready);
             }
             z_ptr = z_sep;
             z_stride = v_dim_loc;
@@ -6475,7 +6574,7 @@ private:
                     ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
                     if (!(!wide && Md >= 33 && lw.w_ba.type == GGML_Q8_0_P &&
                           try_launch_gdn_beta_alpha_xmx_esimd(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M))) {
-                        launch_gemm(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M);
+                        launch_gemm(q, lw.w_ba, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M);
                     }
                 }
                 {
@@ -6488,11 +6587,11 @@ private:
             float* a_raw = rk.d_ba_raw + static_cast<size_t>(M) * hv_local;
             {
                 ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_beta.nbytes));
-                launch_gemm(q, lw.w_beta.type, lw.w_beta.ptr, rk.d_cur, b_raw, hv_local, cfg.n_embd, M);
+                launch_gemm(q, lw.w_beta, rk.d_cur, b_raw, hv_local, cfg.n_embd, M);
             }
             {
                 ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_alpha.nbytes));
-                launch_gemm(q, lw.w_alpha.type, lw.w_alpha.ptr, rk.d_cur, a_raw, hv_local, cfg.n_embd, M);
+                launch_gemm(q, lw.w_alpha, rk.d_cur, a_raw, hv_local, cfg.n_embd, M);
             }
             {
                 ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(M) * hv_local * 16.0);
@@ -7027,7 +7126,7 @@ private:
                 } else if (lw.fused_shexp_gu) {
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
-                        launch_gemm_normed_xmx(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, true);
+                        launch_gemm_normed_xmx(q, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, true);
                     }
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(M) * sff * 12.0);
@@ -7036,11 +7135,11 @@ private:
                 } else {
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
-                        launch_gemm_normed_xmx(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_gate, sff, cfg.n_embd, M, true);
+                        launch_gemm_normed_xmx(q, lw.w_gate_shexp, rk.d_cur, rk.d_gate, sff, cfg.n_embd, M, true);
                     }
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_up_shexp.nbytes));
-                        launch_gemm_normed_xmx(q, lw.w_up_shexp.type, lw.w_up_shexp.ptr, rk.d_cur, rk.d_up, sff, cfg.n_embd, M, lw.w_up_shexp.type == lw.w_gate_shexp.type);
+                        launch_gemm_normed_xmx(q, lw.w_up_shexp, rk.d_cur, rk.d_up, sff, cfg.n_embd, M, lw.w_gate_shexp.leaves_reusable_input_for(lw.w_up_shexp));
                     }
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(M) * sff * 12.0);
@@ -7087,10 +7186,10 @@ private:
                 {
                     ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes));
                     if (!wide && Md >= 33 && lw.w_router.type == GGML_BF16 && (cfg.n_embd % 32) == 0) {
-                        launch_gemm_normed_xmx(q, lw.w_router.type, lw.w_router.ptr, rk.d_cur, rk.d_router_logits,
+                        launch_gemm_normed_xmx(q, lw.w_router, rk.d_cur, rk.d_router_logits,
                                                cfg.expert_count, cfg.n_embd, M, /*reuse_p=*/false, nullptr, false, true);
                     } else {
-                        launch_gemm(q, lw.w_router.type, lw.w_router.ptr, rk.d_cur, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M, nullptr, false, false, wide);
+                        launch_gemm(q, lw.w_router, rk.d_cur, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M, nullptr, false, false, wide);
                     }
                 }
                 {
@@ -7255,7 +7354,8 @@ private:
                     (lw.fused_shexp_gu || (lw.w_gate_shexp.type == lw.w_up_shexp.type)) &&
                     ((lw.w_gate_shexp.type == GGML_Q8_0_P && (cfg.n_embd % 64 == 0)) ||
                      (lw.w_gate_shexp.type == GGML_Q8_0   && (cfg.n_embd % 32 == 0)) ||
-                     (lw.w_gate_shexp.type == GGML_Q5_K   && (cfg.n_embd % 256 == 0)) ||
+                     (lw.w_gate_shexp.raw_q5_k() && (lw.fused_shexp_gu || lw.w_up_shexp.raw_q5_k()) &&
+                      cfg.n_embd % 256 == 0) ||
                      sgu_bf16_ok);
                 const bool can_fuse_sgu = (Md <= 7) && sgu_type_ok && (!sgu_bf16_ok || esimd_decode_on);
                 const bool can_fuse_sgu_xmx = (Md >= 8) && sgu_type_ok && (cfg.n_embd >= 1024) && ((cfg.n_embd % 1024) == 0);
@@ -7275,7 +7375,7 @@ private:
                 } else if (!shexp_gu_done && lw.fused_shexp_gu) {
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
-                        launch_gemm_normed_xmx(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, /*reuse_p=*/false, nullptr, false, !wide);
+                        launch_gemm_normed_xmx(q, lw.w_gate_shexp, rk.d_cur, rk.d_gate, 2 * sff, cfg.n_embd, M, /*reuse_p=*/false, nullptr, false, !wide);
                     }
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(M) * sff * 12.0);
@@ -7284,11 +7384,11 @@ private:
                 } else if (!shexp_gu_done) {
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
-                        launch_gemm_normed_xmx(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_gate, sff, cfg.n_embd, M, false, nullptr, false, !wide);
+                        launch_gemm_normed_xmx(q, lw.w_gate_shexp, rk.d_cur, rk.d_gate, sff, cfg.n_embd, M, false, nullptr, false, !wide);
                     }
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_up_shexp.nbytes));
-                        launch_gemm_normed_xmx(q, lw.w_up_shexp.type, lw.w_up_shexp.ptr, rk.d_cur, rk.d_up, sff, cfg.n_embd, M, lw.w_up_shexp.type == lw.w_gate_shexp.type, nullptr, false, !wide);
+                        launch_gemm_normed_xmx(q, lw.w_up_shexp, rk.d_cur, rk.d_up, sff, cfg.n_embd, M, lw.w_gate_shexp.leaves_reusable_input_for(lw.w_up_shexp), nullptr, false, !wide);
                     }
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(M) * sff * 12.0);
@@ -7314,9 +7414,9 @@ private:
                     {
                         ScopedProfSink _(pr, l_sdn, static_cast<double>(lw.w_down_shexp.nbytes));
                         if (!wide && Md >= 64) {
-                            launch_gemm_normed_xmx(q, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, false, nullptr, false, true);
+                            launch_gemm_normed_xmx(q, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, false, nullptr, false, true);
                         } else {
-                            launch_gemm(q, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, nullptr, false, false, wide);
+                            launch_gemm(q, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M, nullptr, false, false, wide);
                         }
                     }
                     {
@@ -7327,10 +7427,10 @@ private:
             }
         } else {
             const int d_ff = lw.wgate.N;
-            launch_gemm(q, lw.wgate.type, lw.wgate.ptr, rk.d_cur, rk.d_gate, d_ff, cfg.n_embd, M);
-            launch_gemm(q, lw.wup.type,   lw.wup.ptr,   rk.d_cur, rk.d_up,   d_ff, cfg.n_embd, M);
+            launch_gemm(q, lw.wgate, rk.d_cur, rk.d_gate, d_ff, cfg.n_embd, M);
+            launch_gemm(q, lw.wup,   rk.d_cur, rk.d_up,   d_ff, cfg.n_embd, M);
             launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, d_ff, false);
-            launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, p_out, cfg.n_embd, d_ff, M, nullptr, false);
+            launch_gemm(q, lw.wdown, rk.d_act, p_out, cfg.n_embd, d_ff, M, nullptr, false);
         }
     }
 
@@ -7367,7 +7467,7 @@ private:
         const char* l_d2h = (tp > 1) ? "tp_argmax" : "argmax";
 
         const bool use_short = use_mtp_res && use_mtp_shortlist && (rk.mtp_v_count > 0);
-        const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
+        const DenseWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
         const int v_cnt       = use_short ? rk.mtp_v_count       : rk.v_count;
         const int32_t* id_map = use_short ? rk.d_shortlist_map   : nullptr;
         const int v_off       = id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
@@ -7385,7 +7485,7 @@ private:
             if (lm_w.type == GGML_XEBIT4) {
                 launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
             } else {
-                launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
+                launch_gemm(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
             }
         }
         {
@@ -7554,7 +7654,7 @@ private:
         const char* l_d2h = (tp > 1) ? "tp_argmax" : "mtp_draft_d2h";
 
         const bool use_short = use_mtp_res && use_mtp_shortlist && (rk.mtp_v_count > 0);
-        const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
+        const DenseWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
         const int v_cnt       = use_short ? rk.mtp_v_count       : rk.v_count;
         const int32_t* id_map = use_short ? rk.d_shortlist_map   : nullptr;
         const int v_off       = id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
@@ -7567,7 +7667,7 @@ private:
             if (lm_w.type == GGML_XEBIT4) {
                 launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
             } else {
-                launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
+                launch_gemm(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
             }
         }
         {
@@ -8132,11 +8232,11 @@ private:
             }
             {
                 ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_emb.nbytes));
-                launch_gemm(q, lw.mtp_fc_emb.type, lw.mtp_fc_emb.ptr, rk.d_cur, rk.d_partial, cfg.n_embd, cfg.n_embd, 1);
+                launch_gemm(q, lw.mtp_fc_emb, rk.d_cur, rk.d_partial, cfg.n_embd, cfg.n_embd, 1);
             }
             {
                 ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_hid.nbytes));
-                launch_gemm(q, lw.mtp_fc_hid.type, lw.mtp_fc_hid.ptr, rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, cfg.n_embd, hc);
+                launch_gemm(q, lw.mtp_fc_hid, rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, cfg.n_embd, hc);
             }
             {
                 ScopedProfSink _(pr, "mtp_eh", static_cast<double>(hc_dim) * 8.0);
@@ -8150,7 +8250,7 @@ private:
             }
             {
                 ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
-                launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
+                launch_gemm(q, lw.mtp_eh_proj,
                             rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, hc);
             }
         }
@@ -8172,7 +8272,7 @@ private:
 
         {
             const bool use_short  = use_mtp_shortlist && (rk.mtp_v_count > 0);
-            const DevWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
+            const DenseWeight& lm_w = use_short ? rk.mtp_lm_head_short : rk.lm_head;
             const int v_cnt       = use_short ? rk.mtp_v_count       : rk.v_count;
             const int32_t* id_map = use_short ? rk.d_shortlist_map   : nullptr;
             const int v_off       = id_map ? 0 : (use_short ? rk.mtp_v_start : rk.v_start);
@@ -8183,7 +8283,7 @@ private:
                 if (lm_w.type == GGML_XEBIT4) {
                     launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
                 } else {
-                    launch_gemm(q, lm_w.type, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
+                    launch_gemm(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
                 }
             }
             {
@@ -8286,11 +8386,11 @@ private:
             }
             {
                 ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_emb.nbytes));
-                launch_gemm(q, lw.mtp_fc_emb.type, lw.mtp_fc_emb.ptr, rk.d_cur, rk.d_partial, cfg.n_embd, cfg.n_embd, M);
+                launch_gemm(q, lw.mtp_fc_emb, rk.d_cur, rk.d_partial, cfg.n_embd, cfg.n_embd, M);
             }
             {
                 ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_fc_hid.nbytes));
-                launch_gemm(q, lw.mtp_fc_hid.type, lw.mtp_fc_hid.ptr, rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, cfg.n_embd, M * hc);
+                launch_gemm(q, lw.mtp_fc_hid, rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, cfg.n_embd, M * hc);
             }
             {
                 ScopedProfSink _(pr, "mtp_eh", static_cast<double>(M) * hc_dim * 8.0);
@@ -8304,7 +8404,7 @@ private:
             }
             {
                 ScopedProfSink _(pr, "mtp_eh", static_cast<double>(lw.mtp_eh_proj.nbytes));
-                launch_gemm(q, lw.mtp_eh_proj.type, lw.mtp_eh_proj.ptr,
+                launch_gemm(q, lw.mtp_eh_proj,
                             rk.d_mtp_eh_cat, rk.d_mtp_res_hc, cfg.n_embd, 2 * cfg.n_embd, M * hc);
             }
         }
@@ -8471,11 +8571,11 @@ private:
             const int mh = M_mb[s];
             {
                 ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes));
-                launch_gemm(q, lw.ple_key.type, lw.ple_key.ptr, ple_emb_mb(s), rk.d_ple_key, hc_dim, ple_emb_dim, mh);
+                launch_gemm(q, lw.ple_key, ple_emb_mb(s), rk.d_ple_key, hc_dim, ple_emb_dim, mh);
             }
             {
                 ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_value.nbytes));
-                launch_gemm(q, lw.ple_value.type, lw.ple_value.ptr, ple_emb_mb(s), rk.d_ple_val, cfg.n_embd, ple_emb_dim, mh);
+                launch_gemm(q, lw.ple_value, ple_emb_mb(s), rk.d_ple_val, cfg.n_embd, ple_emb_dim, mh);
             }
             {
                 ScopedProfSink _(pr, "ple_gate_norm", static_cast<double>(mh) * hc_dim * 16.0);
@@ -8878,11 +8978,11 @@ private:
             if (lw.is_ple) {
                 {
                     ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes));
-                    launch_gemm(q, lw.ple_key.type, lw.ple_key.ptr, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M, nullptr, false, false, wide);
+                    launch_gemm(q, lw.ple_key, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M, nullptr, false, false, wide);
                 }
                 {
                     ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_value.nbytes));
-                    launch_gemm(q, lw.ple_value.type, lw.ple_value.ptr, rk.d_ple_emb, rk.d_ple_val, cfg.n_embd, ple_emb_dim, M, nullptr, false, false, wide);
+                    launch_gemm(q, lw.ple_value, rk.d_ple_emb, rk.d_ple_val, cfg.n_embd, ple_emb_dim, M, nullptr, false, false, wide);
                 }
                 {
                     ScopedProfSink _(pr, "ple_gate_norm", static_cast<double>(M) * hc_dim * 16.0);
@@ -9131,6 +9231,7 @@ private:
 
 public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        require_valid_weight_layout();
         if (M <= 0 || M > prefill_chunk_cap) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         validate_token_ids(tokens, M, cfg.vocab_size);
@@ -9650,6 +9751,7 @@ public:
         return wide_slots > 1 && wide_spec_layout() && slot_chunk_rows() >= 2;
     }
     int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
+        require_valid_weight_layout();
         if (!supports_slot_prefill()) throw std::runtime_error("slot prefill unsupported");
         if (!tokens || M <= 0) throw std::invalid_argument("Qwen4 slot prefill: empty chunk");
         if (slot < 0 || slot >= wide_slots)
@@ -9704,6 +9806,7 @@ private:
 
     void forward_wide_batch_impl(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr,
                                  int B, int32_t* out_next_tokens, bool skip_head) {
+        require_valid_weight_layout();
         if (!out_next_tokens) throw std::invalid_argument("Missing wide output buffer");
         validate_wide_rows(tokens, slots, pos_arr, B);
         if (df2 && wide_slots > 1)
@@ -9741,6 +9844,7 @@ public:
     void forward_wide_batch_mtp(const int32_t* cur_tokens, const int32_t* slots, const int32_t* positions,
                                 const int32_t* max_new, int B, std::vector<std::vector<int32_t>>& out_tokens,
                                 int* out_drafted = nullptr, int* out_accepted = nullptr) override {
+        require_valid_weight_layout();
         WideStepProfile profile(active_prof, prof_wide_mtp);
         if (!wide_spec_loaded()) throw std::logic_error("Qwen4 wide speculation is unavailable");
         if (!max_new) throw std::invalid_argument("Missing wide MTP output budgets");
@@ -9883,6 +9987,7 @@ public:
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                          int* out_drafted = nullptr, int* out_accepted = nullptr,
                          const std::vector<int32_t>* stop_ids = nullptr) override {
+        require_valid_weight_layout();
         if (max_new <= 0) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;

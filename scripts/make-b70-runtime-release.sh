@@ -258,6 +258,29 @@ def finfo(rel):
     return {"path": rel, "bytes": p.stat().st_size, "sha256": h.hexdigest()}
 
 engine_info = finfo("bin/arcane")
+engine_blob = (stage / "bin" / "arcane").read_bytes()
+ink_has_tp_sums = (b"tp_sums=partial" in engine_blob and b"INK_TP_EXACT" in engine_blob)
+ink_has_one_card_dpas = (b"INK_NVFP4_DPAS_NONLOSSLESS" in engine_blob)
+ink_has_nonlossless = (ink_has_tp_sums and ink_has_one_card_dpas)
+
+ink_qualities = {
+    "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
+    "balanced": (
+        {
+            "supported": True, "lossless": False, "kv_cache": "FP16",
+            "tp_2_4": "auto partial TP sums (Wave-15F; INK_TP_EXACT=1 keeps exact sums)",
+            "one_card": "NVFP4 FP16 ESIMD DPAS at 4..8 rows (Wave-15L; INK_NVFP4_DPAS_NONLOSSLESS=0 disables)",
+            "exact_paths": "wide/concurrent decoding, replicated experts, non-default TP placement",
+        }
+        if ink_has_nonlossless
+        else {"supported": False, "fallback": "lossless", "kv_cache": "FP16"}
+    ),
+    "speed": (
+        {"supported": True, "lossless": False, "kv_cache": "FP16", "same_as": "balanced"}
+        if ink_has_nonlossless
+        else {"supported": False, "fallback": "lossless", "kv_cache": "FP16"}
+    ),
+}
 
 manifest = {
     "format": "b70-runtime-release-v1",
@@ -289,11 +312,9 @@ manifest = {
             "server": "serve/universal_server.py",
             "legacy_server": "server.py",
             "draft_vocab": finfo("share/dsp-vocab-freq.txt"),
-            "qualities": {
-                "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
-                "balanced": {"supported": False, "fallback": "lossless"},
-                "speed": {"supported": False, "fallback": "lossless"},
-            },
+            # Wave-15F/15L: --mode balanced|speed are opt-in non-lossless arithmetic (can change tokens);
+            # KV stays FP16 and lossless stays the default. Probed from the packaged bin/arcane binary.
+            "qualities": ink_qualities,
         },
         "arcane-universal": {
             "version": univ_ver,
@@ -322,10 +343,11 @@ manifest = {
             },
         },
     },
+    # Legacy server.py path (and pre-Wave-15L CLIs) only; native Inkling-2 modes: backends.inkling2.qualities.
     "qualities": {
         "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
-        "balanced": {"supported": False, "fallback": "lossless"},
-        "speed": {"supported": False, "fallback": "lossless"},
+        "balanced": {"supported": False, "fallback": "lossless", "native": "backends.inkling2.qualities.balanced"},
+        "speed": {"supported": False, "fallback": "lossless", "native": "backends.inkling2.qualities.speed"},
     },
     "binaries": {
         "engine": engine_info,
