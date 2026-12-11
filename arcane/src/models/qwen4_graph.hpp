@@ -23,6 +23,7 @@
 #include "xe2_ops.hpp"
 #include "xe2_gdn_fused.hpp"
 #include "xe2_gdn_ba_fused.hpp"
+#include "xe2_gdn_replay_esimd.hpp"
 #include "xe2_gdn_xmx.hpp"
 #include "xe2_hc_dpas_m8.hpp"
 #include "xe2_kquant_moe_dpas_m8.hpp"
@@ -7011,12 +7012,13 @@ private:
 
     // DC-GDN partial-accept replay (Wave-8B; generalises the MTP=1 M=1 replay): the active SSM slab still
     // holds S_0, untouched by the verify (which wrote only S_M to the other slab). Feed the first k stored
-    // verify rows (q/k/v/g/beta, MV_MAX-strided slices) through the same per-token register recurrence
-    // in place, which yields exactly the S_k the verify computed. k <= MV_MAX < 16, so the chunked
-    // prefill GDN kernel is never selected.
+    // verify rows (q/k/v/g/beta, MV_MAX-strided slices) through the recurrence in place. Lossless mode
+    // uses the verify reduction order. Balanced and Speed can use the ESIMD reduction.
     // Wave-8I: row_map4 != 0 replays the verify rows of a DDTree path (step j reads stored row nibble j).
     void replay_gdn_rank(int r, int k, uint32_t row_map4 = 0u) {
         if (k <= 0) return;
+        static const bool use_replay_esimd = env_flag("B70_GDN_REPLAY_ESIMD", true);
+        const bool lossless_mode = quality_mode == QualityMode::Lossless;
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -7034,6 +7036,9 @@ private:
             float* beta_buf = g_buf + static_cast<size_t>(MV_MAX) * hv_local;
             float* ssm_ptr  = lw.ssm_state + static_cast<size_t>(rk.active_ssm_slab) * ssm_snap_stride;
             ScopedProfSink _(pr, "mtp_gdn_replay", 2.0 * ssm_state_bytes);
+            if (!lossless_mode && use_replay_esimd &&
+                launch_gdn_replay_esimd(q, q_buf, k_buf, v_buf, g_buf, beta_buf, ssm_ptr, rk.d_gdn_out,
+                                        k, S, hk_local, hv_local, hv_off, hf_v_per_k, row_map4)) continue;
             if (S == 128) {
                 launch_gdn_step_qwen4_impl<128>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                 ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,

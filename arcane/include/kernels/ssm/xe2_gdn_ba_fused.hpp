@@ -527,6 +527,8 @@ inline void launch_gdn_fused_ba_step(
             throw std::invalid_argument("gdn_fused_ba: tree verify needs a conv ring and a final-state slab");
         gdn_fused::check_tree_plan(tree, a.M);
     }
+    const bool nontrivial_tree = (tree_S != nullptr) &&
+        (tree.save4 != 0xFFFFFFFFu || tree.restore4 != 0xFFFFFFFFu || tree.final_row != a.M - 1);
 
     // V2 uses aligned float4 loads/stores. The scalar API also accepts
     // subviews and padded ring strides that need only float alignment.
@@ -538,7 +540,7 @@ inline void launch_gdn_fused_ba_step(
 
     auto submit = [&]<int Rows, bool V2>() {
         if constexpr (Rows >= 2 && Rows <= kDdTreeRows) {
-            if (tree_S)
+            if (nontrivial_tree)
                 return detail::submit_gdn_fused_ba_step<128, Rows, true, V2>(
                     q, plan, a, w_ba, d_cur, dt_bias, ssm_a, K, beta_store, g_store, tree_S, tree);
         }

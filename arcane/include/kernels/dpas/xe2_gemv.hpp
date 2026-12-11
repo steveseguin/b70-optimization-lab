@@ -7524,6 +7524,124 @@ struct HcDownInjectQ8PEsimdKernel {
     }
 };
 
+// Each of the eight threads owns 32 Q8 blocks and loads their scales once.
+// Paired activation loads preserve the original accumulation and reduction order.
+template <int M_CONST>
+struct HcDownInjectQ8PFastKernel {
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "HcDownInjectQ8PFastKernel: M_CONST 1..8");
+    static constexpr int WG_TH = 8;
+    static constexpr int PW    = (M_CONST <= 4) ? 4 : 8;
+    static constexpr int SLOT  = 2 * PW * 4;
+
+    const uint8_t* W;
+    const float* X;
+    float* lo_out;
+    float* inject_out;
+    int N;
+    int hc_lr;
+    int hc;
+    int K;
+    int n_blocks;
+    float inv_hc;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        constexpr auto al = es::properties{es::alignment<16>};
+        es::slm_init<WG_TH * SLOT>();
+
+        const int row0 = static_cast<int>(it.get_group(0)) * 2;
+        const int row1 = (row0 + 1 < N) ? (row0 + 1) : row0;
+        const int tid  = static_cast<int>(it.get_local_id(0));
+        const int b_start = tid * 32;
+
+        const uint8_t* qr0 = W + static_cast<size_t>(row0) * static_cast<size_t>(K);
+        const uint8_t* qr1 = W + static_cast<size_t>(row1) * static_cast<size_t>(K);
+        const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(
+            W + static_cast<size_t>(N) * static_cast<size_t>(K));
+        es::simd<uint16_t, 32> du0 = es::block_load<uint16_t, 32>(
+            ds_base + static_cast<size_t>(row0) * static_cast<size_t>(n_blocks) + b_start, al);
+        es::simd<uint16_t, 32> du1 = es::block_load<uint16_t, 32>(
+            ds_base + static_cast<size_t>(row1) * static_cast<size_t>(n_blocks) + b_start, al);
+        const es::simd<float, 32> df0 = es::simd<sycl::half, 32>(du0.bit_cast_view<sycl::half>());
+        const es::simd<float, 32> df1 = es::simd<sycl::half, 32>(du1.bit_cast_view<sycl::half>());
+
+        es::simd<float, 32> acc0[M_CONST], acc1[M_CONST];
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) {
+            acc0[m] = 0.0f;
+            acc1[m] = 0.0f;
+        }
+
+        for (int c = 0; c < 8; ++c) {
+            const int b_base = b_start + c * 4;
+            es::simd<uint32_t, 32> qw0 = es::block_load<uint32_t, 32>(
+                reinterpret_cast<const uint32_t*>(qr0 + static_cast<size_t>(b_base) * 32u), al);
+            es::simd<uint32_t, 32> qw1 = es::block_load<uint32_t, 32>(
+                reinterpret_cast<const uint32_t*>(qr1 + static_cast<size_t>(b_base) * 32u), al);
+            auto cb0 = qw0.bit_cast_view<int8_t>();
+            auto cb1 = qw1.bit_cast_view<int8_t>();
+
+            #pragma unroll
+            for (int j2 = 0; j2 < 2; ++j2) {
+                const int j0 = j2 * 2;
+                const int k_off = (b_base + j0) * 32;
+                es::simd<float, 64> xf[M_CONST];
+                #pragma unroll
+                for (int m = 0; m < M_CONST; ++m) {
+                    xf[m] = es::block_load<float, 64>(X + static_cast<size_t>(m) * static_cast<size_t>(K) + k_off, al);
+                }
+                const es::simd<float, 32> w0a = es::simd<float, 32>(cb0.template select<32, 1>((j0 + 0) * 32)) * float(df0[c * 4 + j0 + 0]);
+                const es::simd<float, 32> w1a = es::simd<float, 32>(cb1.template select<32, 1>((j0 + 0) * 32)) * float(df1[c * 4 + j0 + 0]);
+                const es::simd<float, 32> w0b = es::simd<float, 32>(cb0.template select<32, 1>((j0 + 1) * 32)) * float(df0[c * 4 + j0 + 1]);
+                const es::simd<float, 32> w1b = es::simd<float, 32>(cb1.template select<32, 1>((j0 + 1) * 32)) * float(df1[c * 4 + j0 + 1]);
+                #pragma unroll
+                for (int m = 0; m < M_CONST; ++m) {
+                    acc0[m] += w0a * xf[m].template select<32, 1>(0);
+                    acc1[m] += w1a * xf[m].template select<32, 1>(0);
+                    acc0[m] += w0b * xf[m].template select<32, 1>(32);
+                    acc1[m] += w1b * xf[m].template select<32, 1>(32);
+                }
+            }
+        }
+
+        es::simd<float, PW> p0 = 0.0f, p1 = 0.0f;
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) {
+            p0[m] = es::reduce<float>(acc0[m], std::plus<>{});
+            p1[m] = es::reduce<float>(acc1[m], std::plus<>{});
+        }
+        es::slm_block_store<float, PW>(static_cast<uint32_t>(tid * SLOT),          p0);
+        es::slm_block_store<float, PW>(static_cast<uint32_t>(tid * SLOT + PW * 4), p1);
+        es::barrier();
+
+        if (tid < 2) {
+            const int row = row0 + tid;
+            if (row < N) {
+                es::simd<float, PW> tv = es::slm_block_load<float, PW>(static_cast<uint32_t>(tid * PW * 4));
+                #pragma unroll
+                for (int t = 1; t < WG_TH; ++t) {
+                    tv += es::slm_block_load<float, PW>(static_cast<uint32_t>(t * SLOT + tid * PW * 4));
+                }
+                #pragma unroll
+                for (int m = 0; m < M_CONST; ++m) {
+                    const float sv = tv[m] * inv_hc;
+                    if (row < hc_lr) {
+                        lo_out[static_cast<size_t>(m) * static_cast<size_t>(hc_lr) + row] = sv / (1.0f + es::exp(-sv));
+                    } else if (inject_out != nullptr) {
+                        inject_out[static_cast<size_t>(m) * static_cast<size_t>(hc) + (row - hc_lr)] = sv;
+                    }
+                }
+            }
+        }
+    }
+};
+
 template <int WG_TH, int M_CONST>
 inline void launch_hc_down_inject_q8p_esimd(
     sycl::queue& q, const uint8_t* W, const float* X,
@@ -7534,6 +7652,17 @@ inline void launch_hc_down_inject_q8p_esimd(
     const int n_blocks = K / 32;
     const float inv_hc = 1.0f / static_cast<float>(hc);
     const int num_wgs = (N + 1) / 2;
+    if constexpr (WG_TH == 8 && M_CONST >= 4) {
+        static const bool use_fast = env_flag("B70_HC_DOWN_Q8P_FAST", true);
+        if (use_fast && K == 8192 && n_blocks == 256 && q.is_in_order() &&
+            ((reinterpret_cast<uintptr_t>(W) | reinterpret_cast<uintptr_t>(X)) & 15u) == 0u) {
+            prof_emit(q.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_TH, WG_TH),
+                HcDownInjectQ8PFastKernel<M_CONST>{W, X, lo_out, inject_out, N, hc_lr, hc, K, n_blocks, inv_hc}
+            ));
+            return;
+        }
+    }
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(num_wgs) * WG_TH, WG_TH),
         HcDownInjectQ8PEsimdKernel<WG_TH, M_CONST>{W, X, lo_out, inject_out, N, hc_lr, hc, K, n_blocks, inv_hc}
