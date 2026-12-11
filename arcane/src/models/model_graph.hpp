@@ -96,7 +96,8 @@ public:
     virtual bool mtp_is_adaptive() const { return false; }
     virtual float mtp_tau_step() const { return 0.0f; }
     virtual float mtp_tau_cum() const { return 0.0f; }
-    // Speculative-decode kind ("mtp", "dflash2", "none") and per-request acceptance stats on stderr (Wave-8B).
+    virtual bool supports_prompt_lookup() const { return false; }
+    // Speculative-decode kind ("mtp", "dflash2", "lookup", "none") and per-request acceptance stats on stderr.
     virtual const char* spec_kind() const { return supports_mtp() ? "mtp" : "none"; }
     virtual void set_spec_stats(bool /*on*/) {}
     virtual bool set_runtime_option(const std::string& /*key*/, int /*val*/) { return false; }

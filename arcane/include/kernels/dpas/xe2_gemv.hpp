@@ -1158,6 +1158,49 @@ struct GemvMRKernel {
                     }
                 }
             }
+        } else if constexpr (WType == GGML_NVFP4) {
+            // Match the lane mapping and both scaled MACs of the single-row R=4 kernel.
+            const int s0 = lane >> 3;
+            const int j = lane & 7;
+            for (int b = 0; b < n_blocks; ++b) {
+                const size_t boff = static_cast<size_t>(b) * 36;
+                const int k0 = b * 64 + s0 * 16 + j;
+                const int k1 = k0 + 32;
+                if constexpr (R == 1 && M_BATCH >= 5) {
+                    const uint8_t* blk = wr[0] + boff;
+                    const float d0 = ue4m3_to_f32(blk[s0]), d1 = ue4m3_to_f32(blk[s0 + 2]);
+                    const uint8_t q0 = blk[4 + s0 * 8 + j], q1 = blk[4 + (s0 + 2) * 8 + j];
+                    const float wa0 = nvfp4_val(q0 & 0x0F), wb0 = nvfp4_val(q0 >> 4);
+                    const float wa1 = nvfp4_val(q1 & 0x0F), wb1 = nvfp4_val(q1 >> 4);
+                    #pragma unroll
+                    for (int m = 0; m < M_BATCH; ++m) {
+                        const float* xm = X + static_cast<size_t>(m) * K;
+                        acc[0][m] = mac(acc[0][m], d0, wa0 * xm[k0] + wb0 * xm[k0 + 8]);
+                        acc[0][m] = mac(acc[0][m], d1, wa1 * xm[k1] + wb1 * xm[k1 + 8]);
+                    }
+                } else {
+                    float xa0[M_BATCH], xb0[M_BATCH], xa1[M_BATCH], xb1[M_BATCH];
+                    #pragma unroll
+                    for (int m = 0; m < M_BATCH; ++m) {
+                        const float* xm = X + static_cast<size_t>(m) * K;
+                        xa0[m] = xm[k0]; xb0[m] = xm[k0 + 8];
+                        xa1[m] = xm[k1]; xb1[m] = xm[k1 + 8];
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* blk = wr[r] + boff;
+                        const float d0 = ue4m3_to_f32(blk[s0]), d1 = ue4m3_to_f32(blk[s0 + 2]);
+                        const uint8_t q0 = blk[4 + s0 * 8 + j], q1 = blk[4 + (s0 + 2) * 8 + j];
+                        const float wa0 = nvfp4_val(q0 & 0x0F), wb0 = nvfp4_val(q0 >> 4);
+                        const float wa1 = nvfp4_val(q1 & 0x0F), wb1 = nvfp4_val(q1 >> 4);
+                        #pragma unroll
+                        for (int m = 0; m < M_BATCH; ++m) {
+                            acc[r][m] = mac(acc[r][m], d0, wa0 * xa0[m] + wb0 * xb0[m]);
+                            acc[r][m] = mac(acc[r][m], d1, wa1 * xa1[m] + wb1 * xb1[m]);
+                        }
+                    }
+                }
+            }
         }
 
         #pragma unroll
@@ -1202,7 +1245,7 @@ template <uint32_t WType>
 constexpr bool gemv_mr_supported() {
     return WType == GGML_Q8_0_P || WType == GGML_Q8_0 || WType == GGML_Q4_K || WType == GGML_Q5_K ||
            WType == GGML_Q6_K || WType == GGML_Q4_K_P || WType == GGML_Q5_K_P || WType == GGML_Q6_K_P ||
-           WType == GGML_BF16 || WType == GGML_F16 || WType == GGML_F32;
+           WType == GGML_BF16 || WType == GGML_F16 || WType == GGML_F32 || WType == GGML_NVFP4;
 }
 
 // High-BW ESIMD Planar Q8_0_P Decode GEMV (1 thread/row, grf_size<128>, 0 B spill, 128B LSC bursts!)
@@ -1989,6 +2032,10 @@ inline void launch_qkv_bf16_esimd(
     }
 }
 
+template <uint32_t WType>
+inline void launch_gemv_m1_r4(sycl::queue& q, const uint8_t* W, const float* X, float* Y,
+                              int N, int K, const float* bias = nullptr, bool add_to_y = false);
+
 template <uint32_t WType, int M_BATCH>
 inline void dispatch_gemv_mr(
     sycl::queue& q,
@@ -1997,6 +2044,10 @@ inline void dispatch_gemv_mr(
     const float* bias = nullptr,
     bool add_to_y = false
 ) {
+    if constexpr (WType == GGML_NVFP4 && M_BATCH == 1) {
+        launch_gemv_m1_r4<GGML_NVFP4>(q, W, X, Y, N, K, bias, add_to_y);
+        return;
+    }
     // Wave-8C verify mode (M_BATCH = 1..8 rows of one DFlash-2 verify block):
     // the ESIMD and SIMT families differ in reduction order, so the family
     // follows the M=1 rule; inside a family the per-row arithmetic does not
@@ -2070,8 +2121,8 @@ inline void launch_gemv_m1_r4(
     const float* X,
     float* Y,
     int N, int K,
-    const float* bias = nullptr,
-    bool add_to_y = false
+    const float* bias,
+    bool add_to_y
 ) {
     constexpr int R = 4;
     constexpr int WG_SG = 8;
@@ -9690,18 +9741,20 @@ inline void launch_gemm(
                 const float* x_p = X + static_cast<size_t>(off) * K;
                 const bool x_ok = ((reinterpret_cast<uintptr_t>(x_p) & 15u) == 0u);
                 if (w_ok && x_ok) {
-                    const int max_mr = (T == GGML_Q4_K || T == GGML_Q5_K) ? 16 : 32;
+                    constexpr int max_mr = (T == GGML_NVFP4) ? 8 : (T == GGML_Q4_K || T == GGML_Q5_K) ? 16 : 32;
                     // Wave-8C: dispatch_gemv_mr keeps every row on M=1's family with
                     // M-independent per-row arithmetic for all gemv_mr types -> vmax 8.
                     const int chunk = ::b70::verify_chunk_cap((rem >= 32 && max_mr >= 32) ? 32 :
-                                      ((rem >= 16) ? 16 :
+                                      ((rem >= 16 && max_mr >= 16) ? 16 :
                                       ((rem >= 8)  ? 8  : rem)), ::b70::kVerifyChunkMax);
                     float* y_p = Y + static_cast<size_t>(off) * N;
-                    if constexpr (T != GGML_Q4_K && T != GGML_Q5_K) {
+                    if constexpr (max_mr >= 32) {
                         if (chunk == 32) { dispatch_gemv_mr<T, 32>(q, W, x_p, y_p, N, K, bias, add_to_y); off += 32; continue; }
                     }
-                    if (chunk == 16)      dispatch_gemv_mr<T, 16>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 8)  dispatch_gemv_mr<T, 8>(q, W, x_p, y_p, N, K, bias, add_to_y);
+                    if constexpr (T != GGML_NVFP4) {
+                        if (chunk == 16) { dispatch_gemv_mr<T, 16>(q, W, x_p, y_p, N, K, bias, add_to_y); off += 16; continue; }
+                    }
+                    if (chunk == 8)       dispatch_gemv_mr<T, 8>(q, W, x_p, y_p, N, K, bias, add_to_y);
                     else if (chunk == 7)  dispatch_gemv_mr<T, 7>(q, W, x_p, y_p, N, K, bias, add_to_y);
                     else if (chunk == 6)  dispatch_gemv_mr<T, 6>(q, W, x_p, y_p, N, K, bias, add_to_y);
                     else if (chunk == 5)  dispatch_gemv_mr<T, 5>(q, W, x_p, y_p, N, K, bias, add_to_y);

@@ -1,6 +1,11 @@
 #pragma once
 
-#include "dense_graph.hpp"  // hc_glue, TPAllReduce and the shared projection kernels
+#include "model_graph.hpp"
+#include "device.hpp"
+#include "hc_glue.hpp"
+#include "tp_allreduce.hpp"
+#include "xe2_gemv.hpp"
+#include "xe2_ops.hpp"
 #include "prompt_lookup.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_mla_attn.hpp"
@@ -23,6 +28,7 @@ namespace b70 {
 
 class MlaMoeGraph final : public ModelGraph {
     static constexpr int latent = 512, rope = 64, kv_width = latent + rope, scale_width = kv_width / 32;
+    static constexpr int wide_slots = 1;
     static constexpr int chunk_limit = 256;
 
     struct DenseWeight : DevWeight {
@@ -167,7 +173,7 @@ public:
     MlaMoeGraph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots)
         : cfg(gguf.cfg), tp(static_cast<int>(cards.size())),
           max_ctx(std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train)), q8_kv(use_q8_kv) {
-        if (num_slots != 1 || (tp != 1 && tp != 2 && tp != 4))
+        if (num_slots != wide_slots || (tp != 1 && tp != 2 && tp != 4))
             throw std::invalid_argument("MLA requires one slot and TP 1, 2 or 4");
         validate_config();
         set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
@@ -230,7 +236,7 @@ public:
             }
         }
         if (q8_kv) set_quality_mode(int(QualityMode::Balanced), -1, 0);
-        hc.init("MLA-MoE", 1);
+        hc.init("MLA-MoE", wide_slots);
     }
 
     ~MlaMoeGraph() override {
@@ -456,6 +462,7 @@ private:
 public:
     int mtp_draft_count() const override { return lookup_draft_k_; }
     const char* spec_kind() const override { return lookup_draft_k_ > 0 ? "lookup" : "none"; }
+    bool supports_prompt_lookup() const override { return wide_slots == 1; }
     bool supports_sampling() const override { return true; }
     int current_pos() const override { return cur_pos; }
     int slot_ctx_limit() const override { return max_ctx; }
@@ -565,7 +572,7 @@ private:
     void commit_tokens(const int32_t* tokens, int n) {
         if (!in_prefill) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
         cur_pos += n;
-        hc.on_tokens(1, tokens, n);
+        hc.on_tokens(wide_slots, tokens, n);
     }
 
 public:
@@ -606,8 +613,8 @@ public:
 
     // Only one copy of the replicated latent cache goes into the host LRU.
     hc_glue::GraphHostCache hc;
-    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("MLA-MoE", 1); }
-    bool supports_host_prefill() const override { return tp > 1 || hc.active(1); }
+    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("MLA-MoE", wide_slots); }
+    bool supports_host_prefill() const override { return tp > 1 || hc.active(wide_slots); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         // The final one-row prefill chunk has the same shape as decode, but uses FP32.
@@ -630,9 +637,9 @@ public:
         return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_limit);
     }
     void finish_request() override {
-        if (hc.active(1)) (void)hc_glue::save_snapshot(*this, -1);
+        if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, -1);
     }
-    int hc_wide_slots() const { return 1; }
+    int hc_wide_slots() const { return wide_slots; }
     int hc_max_ctx() const { return max_ctx; }
     int hc_ranks() const { return 1; }
     sycl::queue& hc_queue(int r) { return devs[r].q; }

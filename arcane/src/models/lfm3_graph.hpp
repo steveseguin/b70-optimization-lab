@@ -9,7 +9,7 @@
 #include "device.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
-#include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
+#include "hc_glue.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
 #endif
@@ -382,6 +382,7 @@ inline void launch_scale(sycl::queue& q, float* x, size_t count, float scale) {
 
 class Lfm3Graph final : public ModelGraph {
 public:
+    bool supports_prompt_lookup() const override { return true; }
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     static constexpr int MAX_PREFILL_CHUNK = 256;
 

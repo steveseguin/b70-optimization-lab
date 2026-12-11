@@ -135,10 +135,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
     // Wave-14A (#128): wide_mask=1 -> WN accepted (any wide graph; the default ignores the mask), slot_chunk=1 ->
     // WC accepted. Older parsers ignore unknown k=v tokens.
     const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
-    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d\n",
+    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
-                (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0);
+                (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0,
+                (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0);
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -1182,7 +1183,7 @@ int main(int argc, char** argv) {
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1)\n"
                 "                    Supported GGUF architectures: deepseek2, glm4moelite, llama, qwen2, qwen3, qwen3moe,\n"
-                "                    phi3, lfm3, lfm2 and lfm2moe.\n"
+                "                    phi3, minicpm5, lfm3, lfm2 and lfm2moe.\n"
                 "                    B70_PROMPT_LOOKUP sets the default depth (0 disables). With --serve, use\n"
                 "                    O prompt_lookup <0..7> or O lookup <0..7> on an empty sequence.\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
@@ -1339,7 +1340,7 @@ int main(int argc, char** argv) {
         if (!mtp_weights.empty() && mtp_weights.front() == '-')
             throw std::invalid_argument("--mtp-weights needs a path that does not start with '-'");
         if (b70::is_safetensors_dir(model_path)) {
-            if (!mtp_weights.empty() || print_dispatch)
+            if (!mtp_weights.empty() || print_dispatch || lookup_explicit)
                 detected_arch = b70::safetensors_target_arch(model_path);
         } else if (!tokenize_only || !mtp_weights.empty()) {
             detected_arch = peek_gguf_architecture(model_path);
