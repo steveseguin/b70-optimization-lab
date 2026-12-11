@@ -980,13 +980,13 @@
       "project_patches": {
         "required": false,
         "items": [],
-        "note": "Standalone C++/SYCL/ESIMD runtime in experiments/own-xpu-runtime/inkling2/; no external runtime patch overlay required."
+        "note": "Standalone C++/SYCL/ESIMD runtime in archive/own-xpu-runtime-legacy/inkling2/; no external runtime patch overlay required."
       },
       "commands": {
         "benchmark": "python3 scripts/bench-openai-realistic-suite.py --base-url http://127.0.0.1:8001 --model inkling-2-mini-chat --api-mode chat --suite repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json --max-tokens 512 --return-token-ids --require-natural-eos",
         "health": "curl -sf http://127.0.0.1:8001/health",
-        "launch": "python3 experiments/own-xpu-runtime/inkling2/serve/server.py",
-        "preflight": "experiments/own-xpu-runtime/inkling2/scripts/check-fast.sh \"$INK_BIN\" 0",
+        "launch": "python3 archive/own-xpu-runtime-legacy/inkling2/serve/server.py",
+        "preflight": "archive/own-xpu-runtime-legacy/inkling2/scripts/check-fast.sh \"$INK_BIN\" 0",
         "stop": "pkill -f 'inkling2/serve/server.py'"
       },
       "dependencies": [
