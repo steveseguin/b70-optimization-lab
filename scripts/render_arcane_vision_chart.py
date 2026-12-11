@@ -98,14 +98,24 @@ def _normalize_chart_spec(raw: dict[str, Any]) -> dict[str, Any]:
 
 def _match_model_group(label: str) -> str | None:
     low = label.lower()
-    if "qwen4" in low or "helper" in low:
-        return "Qwen4-35B-A3B + Qwen3.5-4B Helper"
+    if "helper" in low:
+        return "2× Qwen4-35B-A3B + Qwen3.5-4B Helper"
+    if "qwen4" in low:
+        if "2×" in low or "2x" in low:
+            return "2× Qwen4-35B-A3B XeBit4 + DFlash-2"
+        if "1×" in low or "1x" in low:
+            return "1× Qwen4-35B-A3B UD-Q4_K_XL + DFlash-2"
+        return "Qwen4-35B-A3B + DFlash-2"
+    if "ornith" in low:
+        return "2× Ornith-1.5-35B-A3B + MTP" if "2×" in low or "2x" in low else "Ornith-1.5-35B-A3B + MTP"
+    if "lfm2" in low or "lfm3" in low:
+        return "LFM2-VL-1.6B"
     if "3.5-4b" in low or "3.5 4b" in low:
         return "Qwen3.5-4B"
     if "inkling" in low:
-        return "Inkling-2-Mini"
+        return "Inkling-2-Mini + DFlash-2"
     if "3.8-27b" in low or "27b" in low:
-        return "Qwen3.8-27B"
+        return "Qwen3.8-27B + MTP"
     if "gemma" in low:
         return "Gemma-4-12B"
     return None
@@ -160,7 +170,18 @@ def receipt_to_chart_spec(receipt: dict[str, Any]) -> dict[str, Any]:
                     cell["seq4"] = seq4
 
     p1_sections: list[dict[str, Any]] = []
-    preferred_p1 = ("Qwen3.5-4B", "Inkling-2-Mini", "Qwen3.8-27B", "Gemma-4-12B")
+    preferred_p1 = (
+        "2× Qwen4-35B-A3B XeBit4 + DFlash-2",
+        "1× Qwen4-35B-A3B UD-Q4_K_XL + DFlash-2",
+        "Qwen4-35B-A3B + DFlash-2",
+        "2× Ornith-1.5-35B-A3B + MTP",
+        "Ornith-1.5-35B-A3B + MTP",
+        "Inkling-2-Mini + DFlash-2",
+        "Qwen3.5-4B",
+        "LFM2-VL-1.6B",
+        "Qwen3.8-27B + MTP",
+        "Gemma-4-12B",
+    )
     seen_groups = [g for g in preferred_p1 if any(k[0] == g for k in p1_data)]
     for k_group, _ in p1_data:
         if k_group not in seen_groups:

@@ -203,6 +203,38 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "ctx": 8192,
         "env": {},
     },
+    "qwen4-35b-a3b-xebit4-tp2": {
+        "label": "2× Qwen4-35B-A3B XeBit4 + DFlash-2",
+        "arch": "qwen4exp",
+        "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+        "vision": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/mmproj-BF16.gguf",
+        "dflash": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-Dflash2",
+        "spec": 7,
+        "cards": "0,1",
+        "ctx": 8192,
+        "env": {"B70_QWEN35_VISION_MAX_TOKENS": "2048"},
+    },
+    "qwen4-35b-a3b-ud4-tp2": {
+        "label": "2× Qwen4-35B-A3B UD-Q4_K_XL + DFlash-2",
+        "arch": "qwen4exp",
+        "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "vision": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/mmproj-BF16.gguf",
+        "dflash": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-Dflash2",
+        "spec": 7,
+        "cards": "0,1",
+        "ctx": 8192,
+        "env": {"B70_QWEN35_VISION_MAX_TOKENS": "2048"},
+    },
+    "ornith-1.5-35b-a3b-tp2": {
+        "label": "2× Ornith-1.5-35B-A3B Q4_K_M + MTP",
+        "arch": "qwen35moe",
+        "model": "/media/steve/extended-ssd/llm-models/migrated-bench/Ornith-1.5-35B-Q4_K_M.gguf",
+        "vision": "/media/steve/extended-ssd/llm-models/migrated-bench/mmproj-Ornith-1.5-35B-BF16.gguf",
+        "mtp": 2,
+        "cards": "0,1",
+        "ctx": 8192,
+        "env": {"B70_QWEN35_VISION_MAX_TOKENS": "2048"},
+    },
     "qwen4-35b-a3b-helper": {
         "label": "Qwen4-35B-A3B + Qwen3.5-4B Vision Helper",
         "arch": "qwen4exp",
@@ -993,6 +1025,17 @@ class EnginePipeClient:
         self.eos_id = -1
         self.has_tok = False
         self.has_g2 = False
+        self._hf_tok: Any = None
+        if "--model" in cmd:
+            m_idx = cmd.index("--model")
+            if m_idx + 1 < len(cmd):
+                tok_json = Path(cmd[m_idx + 1]) / "tokenizer.json"
+                if tok_json.is_file():
+                    try:
+                        from tokenizers import Tokenizer
+                        self._hf_tok = Tokenizer.from_file(str(tok_json))
+                    except Exception:
+                        self._hf_tok = None
         self._rx_buf = bytearray()
         self._stderr_lines: deque[str] = deque(maxlen=4096)
         self._closed = False
@@ -1134,6 +1177,8 @@ class EnginePipeClient:
 
     def encode_text(self, text: str, parse_special: bool = True) -> list[int]:
         if not self.has_tok:
+            if self._hf_tok is not None:
+                return [int(x) for x in self._hf_tok.encode(text, add_special_tokens=False).ids]
             return [int(b) + 10 for b in text.encode("utf-8")[:64]] or [1]
         cmd = "E" if parse_special else "E0"
         hx = text.encode("utf-8").hex()
@@ -1145,13 +1190,17 @@ class EnginePipeClient:
         return [int(x) for x in parts[1:]]
 
     def decode_tokens(self, ids: list[int]) -> str:
-        if not ids or not self.has_tok:
+        if not ids:
+            return ""
+        if not self.has_tok:
+            if self._hf_tok is not None:
+                return str(self._hf_tok.decode([int(x) for x in ids if int(x) >= 0], skip_special_tokens=False))
             return ""
         spaced = " ".join(str(t) for t in ids)
         self._write_all(f"D {spaced}\n".encode("ascii"))
         line = self._readline_str()
         parts = line.split(maxsplit=1)
-        if not parts or parts[0] != "@@TEXT":
+        if not parts or parts[0] not in ("@@HEX", "@@TEXT"):
             return ""
         if len(parts) == 1:
             return ""
@@ -1164,7 +1213,7 @@ class EnginePipeClient:
             raise RuntimeError(f"Unexpected R reply: {line!r}")
 
     def wrap_vision_ids(self, pic_ids: list[int]) -> list[int]:
-        if self.arch in ("qwen35", "qwen35moe"):
+        if self.arch in ("qwen35", "qwen35moe", "qwen4exp"):
             start = self.encode_text("<|vision_start|>", parse_special=True)
             end = self.encode_text("<|vision_end|>", parse_special=True)
             if len(start) == 1 and len(end) == 1:
@@ -1282,6 +1331,8 @@ def build_engine_serve_cmd(
     mode: str = "lossless",
     draft_path: str = "",
     spec_depth: int | None = None,
+    dflash_path: str = "",
+    mtp_depth: int | None = None,
 ) -> list[str]:
     cmd = [str(engine_bin), "--model", model_path, "--ctx", str(ctx), "--slots", "1", "--mode", mode, "--serve"]
     if vision_path:
@@ -1290,8 +1341,12 @@ def build_engine_serve_cmd(
         cmd.extend(["--cards", cards])
     else:
         cmd.extend(["--card", cards])
+    if dflash_path:
+        cmd.extend(["--dflash", dflash_path])
     if draft_path:
         cmd.extend(["--draft", draft_path])
+    if mtp_depth is not None:
+        cmd.extend(["--mtp", str(mtp_depth)])
     if spec_depth is not None:
         cmd.extend(["--spec", str(spec_depth)])
     return cmd
@@ -1787,6 +1842,7 @@ def run_dry_run(presets: list[str], engine_bin: Path, out_json: Path, workdir: P
             engine_bin, cfg["model"], cfg.get("vision", ""),
             cards=cfg["cards"], ctx=cfg["ctx"],
             draft_path=cfg.get("draft", ""), spec_depth=cfg.get("spec"),
+            dflash_path=cfg.get("dflash", ""), mtp_depth=cfg.get("mtp"),
         )
         plan.append({
             "preset": name,
@@ -1826,6 +1882,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--model", default="", help="custom GGUF path (overrides --preset)")
     ap.add_argument("--vision", default="", help="custom mmproj GGUF path")
     ap.add_argument("--draft", default="", help="optional draft GGUF path")
+    ap.add_argument("--dflash", default="", help="optional DFlash-2 directory path")
+    ap.add_argument("--mtp", type=int, default=None, help="embedded MTP depth")
     ap.add_argument("--spec", type=int, default=None, help="speculative depth")
     ap.add_argument("--cards", default="4", help="card or comma-separated cards (e.g. 4 or 4,5)")
     ap.add_argument("--ctx", type=int, default=8192)
@@ -1873,6 +1931,8 @@ def main(argv: list[str] | None = None) -> int:
                 "model": args.model,
                 "vision": args.vision,
                 "draft": args.draft,
+                "dflash": args.dflash,
+                "mtp": args.mtp,
                 "spec": args.spec,
                 "cards": args.cards,
                 "ctx": args.ctx,
@@ -1894,6 +1954,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.engine_bin, cfg["model"], cfg["vision"],
                 cards=cfg["cards"], ctx=cfg["ctx"], mode=args.engine_mode,
                 draft_path=cfg.get("draft", ""), spec_depth=cfg.get("spec"),
+                dflash_path=cfg.get("dflash", ""), mtp_depth=cfg.get("mtp"),
             )
             base_env = dict(cfg.get("env", {}))
             if args.prof:

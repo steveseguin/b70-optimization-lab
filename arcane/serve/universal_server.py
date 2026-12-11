@@ -3011,7 +3011,7 @@ def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int]) -> list[int]:
     arch = getattr(engine, "arch", "")
     if arch == "gemma4":
         begin, finish = "<|image>", "<image|>"
-    elif arch in ("qwen35", "qwen35moe"):
+    elif arch in ("qwen35", "qwen35moe", "qwen4exp"):
         begin, finish = "<|vision_start|>", "<|vision_end|>"
     else:
         return pic_ids

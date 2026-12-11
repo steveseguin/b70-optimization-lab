@@ -24,7 +24,7 @@ class MigratedModelTests(unittest.TestCase):
                 entry = entries[model_id]
                 self.assertEqual((entry.tier, entry.engine, entry.architecture), (1, "b70-universal", arch))
                 self.assertEqual(entry.hf_repo, repo)
-                spec, = entry.files
+                spec, = [f for f in entry.files if f.role == "main"]
                 self.assertEqual((spec.filename, spec.hf_repo, spec.role), (filename, repo, "main"))
                 self.assertEqual(round(entry.size_bytes / 1e9, 1), size_gb)
 

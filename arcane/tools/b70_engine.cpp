@@ -895,6 +895,7 @@ int main(int argc, char** argv) {
     // These are private CLI-to-factory handoffs. An inherited path must never attach an encoder.
     unsetenv("B70_QWEN35_VISION_PATH");
     unsetenv("B70_GEMMA4_VISION_PATH");
+    unsetenv("B70_QWEN4_VISION_PATH");
 #endif
     // 1) M9: the retired Mega-Win #62 entry points (ink_run / ink_run_multi names, explicit submodes, positional
     //    `<gguf> <card> <tokens> ...` invocation) exit 2 with an explanation instead of running anything.
@@ -1218,7 +1219,7 @@ int main(int argc, char** argv) {
                 "                   --tokens/--prompt-ids 1,2,3 --gen 64 |\n"
                 "                   --tokenize-only (--prompt \"...\" | --chat \"...\" | --decode 1,2,3)]\n"
                 "                  (--inkling2-legacy and INK_SPLIT_PIPE: the Mega-Win #62 backend was retired in M9; exit 2)\n"
-                "                  --vision <mmproj.gguf>: Inkling-2, Qwen3.5 or Gemma-4 12B (gemma4uv), one sequence.\n"
+                "                  --vision <mmproj.gguf>: Inkling-2, Qwen3.5, Qwen4 (qwen4exp) or Gemma-4 12B (gemma4uv), one sequence.\n"
                 "                    The image encoder runs on the first card. In serve mode,\n"
                 "                    I <key> <w> <h> <rgb file> registers a picture and F prompts take its ids.\n"
                 "                  Inkling-2 only: INK_IMAGE_TEST=<rgb>:<w>:<h>:<out> encodes one and stops.\n"
@@ -1343,7 +1344,7 @@ int main(int argc, char** argv) {
         if (!mtp_weights.empty() && mtp_weights.front() == '-')
             throw std::invalid_argument("--mtp-weights needs a path that does not start with '-'");
         if (b70::is_safetensors_dir(model_path)) {
-            if (!mtp_weights.empty() || print_dispatch || lookup_explicit)
+            if (!mtp_weights.empty() || !vision_path.empty() || print_dispatch || lookup_explicit)
                 detected_arch = b70::safetensors_target_arch(model_path);
         } else if (!tokenize_only || !mtp_weights.empty()) {
             detected_arch = peek_gguf_architecture(model_path);
@@ -1728,8 +1729,9 @@ int main(int argc, char** argv) {
 
     // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
     if (!vision_path.empty()) {
-        if (detected_arch != "qwen35" && detected_arch != "qwen35moe" && detected_arch != "gemma4") {
-            std::fprintf(stderr, "ERROR: --vision requires Inkling-2, qwen35, qwen35moe or gemma4 (got %s)\n",
+        if (detected_arch != "qwen35" && detected_arch != "qwen35moe" && detected_arch != "gemma4" &&
+            detected_arch != "qwen4exp") {
+            std::fprintf(stderr, "ERROR: --vision requires Inkling-2, qwen35, qwen35moe, qwen4exp or gemma4 (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
         }
@@ -1907,8 +1909,9 @@ int main(int argc, char** argv) {
         struct VisionPath {
             const char* key;
             ~VisionPath() { if (key) unsetenv(key); }
-        } handoff{vision_path.empty() ? nullptr : (detected_arch == "gemma4" ? "B70_GEMMA4_VISION_PATH"
-                                                                             : "B70_QWEN35_VISION_PATH")};
+        } handoff{vision_path.empty() ? nullptr : (detected_arch == "gemma4"     ? "B70_GEMMA4_VISION_PATH"
+                                                   : detected_arch == "qwen4exp" ? "B70_QWEN4_VISION_PATH"
+                                                                                 : "B70_QWEN35_VISION_PATH")};
         if (handoff.key && setenv(handoff.key, vision_path.c_str(), 1) != 0)
             throw std::runtime_error("failed to pass --vision path to model factory");
 #endif

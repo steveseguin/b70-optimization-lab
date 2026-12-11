@@ -13,6 +13,7 @@
 
 #include "model_graph.hpp"
 #include "qwen4_dflash2.hpp"
+#include "qwen35_vision.hpp"
 #include "device.hpp"
 #include "dispatch_m.hpp"
 #include "safetensors.hpp"
@@ -53,6 +54,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #if defined(__linux__)
 #include <fcntl.h>
@@ -63,6 +65,59 @@
 #endif
 
 namespace b70 {
+
+namespace q35_vision {
+
+struct MropeTrig : detail::Props {
+    const int32_t* pos;
+    sycl::float2* table;
+    int rows, rope_dim;
+    float theta;
+    MropeLayout layout;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int g = int(it.get_global_linear_id());
+        const int half = rope_dim / 2;
+        if (g >= rows * half) return;
+        const int i = g % half, row = g / half;
+        const int axis = mrope_axis(i, layout.s[0], layout.s[1], layout.s[2], layout.s[3], layout.interleaved);
+        const float freq = sycl::pow(theta, -2.0f * float(i) / float(rope_dim));
+        const float angle = float(pos[axis * rows + row]) * freq;
+        table[g] = sycl::float2(sycl::cos(angle), sycl::sin(angle));
+    }
+};
+inline void build_mrope_trig_table(sycl::queue& q, const int32_t* positions, sycl::float2* table,
+                                   int rows, int rope_dim, float theta, MropeLayout layout) {
+    if (!q.is_in_order()) throw std::logic_error("Qwen4 M-RoPE table needs an in-order queue");
+    q.parallel_for(detail::flat_range(size_t(rows) * (rope_dim / 2)),
+                   MropeTrig{{}, positions, table, rows, rope_dim, theta, layout});
+}
+
+struct MropeRotate : detail::Props {
+    float* x;
+    const sycl::float2* table;
+    int rows, heads, head_dim, half;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t g = it.get_global_linear_id();
+        const size_t head = g / half;
+        if (head >= size_t(rows) * heads) return;
+        const int i = int(g % half);
+        const auto cs = table[(head / heads) * half + i];
+        float* pair = x + head * head_dim + i;
+        const float a = pair[0], b = pair[half];
+        pair[0] = a * cs.x() - b * cs.y();
+        pair[half] = a * cs.y() + b * cs.x();
+    }
+};
+inline void apply_mrope_table(sycl::queue& q, float* x, const sycl::float2* table, int rows, int heads,
+                              int head_dim, int rope_dim) {
+    if (!q.is_in_order()) throw std::logic_error("Qwen4 M-RoPE rotation needs an in-order queue");
+    const int half = rope_dim / 2;
+    q.parallel_for(detail::flat_range(size_t(rows) * heads * half),
+                   MropeRotate{{}, x, table, rows, heads, head_dim, half});
+}
+
+} // namespace q35_vision
 
 inline bool qwen4_shexp_dpas_eligible(QualityMode mode, bool enabled, bool wide, int m, int e,
                                       bool has_shexp, bool fused, const DevWeight& gu, const DevWeight& down) {
@@ -785,6 +840,11 @@ public:
         float* d_ple_val = nullptr;       // [MAX_PREFILL_CHUNK, E]
         float* d_ple_gated = nullptr;     // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_ple_norm = nullptr;      // [MAX_PREFILL_CHUNK, hc_dim]
+
+        // Vision-only position scratch. Block starts survive chunk boundaries for indexer pooling.
+        int32_t* d_mrope_pos = nullptr;       // [4][prefill_chunk_cap]
+        sycl::float2* d_mrope_cs_sn = nullptr; // [prefill_chunk_cap][rope_dim/2]
+        int32_t* d_mrope_block_pos = nullptr; // [ceil(max_ctx/kpool)][4]
 
         // QSA & Indexer scratch
         float* d_qfull = nullptr;
@@ -4376,6 +4436,7 @@ public:
         ple_uring.drain_discard();
         cur_pos = 0;
         mtp_pos = 0;
+        reset_picture_sequence();
         prefill_future_tokens = 0;
         last_prefill = {};
         for (auto& h : slot_token_history) h.clear();
@@ -4474,6 +4535,324 @@ public:
     }
     int max_prefill_chunk() const override { return prefill_chunk_cap; }
 
+    static constexpr int32_t picture_id0 = int32_t(1) << 30;
+    static constexpr uint32_t picture_span = (uint32_t(1) << 30) - 1;
+
+    void attach_vision(const std::string& mmproj) {
+        if (vision_) throw std::logic_error("Qwen4Graph: an image encoder is already attached");
+        if (wide_slots != 1) throw std::invalid_argument("Qwen4Graph: --vision requires one slot");
+        if (cfg.rope_dim != 64 || cfg.head_dim < cfg.rope_dim)
+            throw std::invalid_argument("Qwen4Graph: vision requires 64 rotary dimensions per head");
+        q35_vision::MropeLayout layout;
+        if (std::all_of(cfg.rope_sections.begin(), cfg.rope_sections.end(), [](int v) { return v == 0; })) {
+            layout = {{11, 11, 10, 0}, true};
+        } else {
+            for (size_t a = 0; a < cfg.rope_sections.size(); ++a) {
+                if (a < q35_vision::MROPE_AXES) layout.s[a] = cfg.rope_sections[a];
+                else if (cfg.rope_sections[a]) throw std::invalid_argument("Qwen4Graph: too many M-RoPE axes");
+            }
+        }
+        if (auto why = layout.check(cfg.rope_dim); !why.empty())
+            throw std::invalid_argument("Qwen4Graph: invalid M-RoPE layout: " + why);
+        const int host_mb = env_int("B70_QWEN4_VISION_HOST_MB", 256);
+        const int device_mb = env_int("B70_VISION_DEV_MB", 256);
+        if (host_mb < 16 || host_mb > 65536) throw std::invalid_argument("B70_QWEN4_VISION_HOST_MB must be 16..65536");
+        if (device_mb < 0 || device_mb > 65536) throw std::invalid_argument("B70_VISION_DEV_MB must be 0..65536");
+        const auto available = [](const DeviceContext& d) {
+            constexpr size_t reserve = size_t(512) << 20;
+            const size_t total = d.total_mem();
+            const size_t limit = std::min(d.vram_limit(), total - std::min(total, reserve));
+            size_t avail = limit - std::min(limit, d.total_vram_bytes);
+            if (d.dev.has(sycl::aspect::ext_intel_free_memory)) {
+                const size_t free = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+                avail = std::min(avail, free - std::min(free, reserve));
+            }
+            return avail;
+        };
+        const size_t chunk = prefill_chunk_cap;
+        const size_t trig_count = chunk * size_t(cfg.rope_dim / 2);
+        const size_t block_count = (size_t(max_ctx) + kpool - 1) / kpool;
+        const size_t scratch = (chunk + block_count) * q35_vision::MROPE_AXES * sizeof(int32_t)
+                               + trig_count * sizeof(sycl::float2);
+        std::vector<size_t> alloc_before, vram_before;
+        for (const auto& d : devs) {
+            if (!d.q.is_in_order()) throw std::invalid_argument("Qwen4Graph vision requires in-order queues");
+            if (available(d) < scratch) throw std::length_error("Qwen4Graph: insufficient VRAM for M-RoPE buffers");
+            alloc_before.push_back(d.allocs.size());
+            vram_before.push_back(d.total_vram_bytes);
+        }
+        auto& d0 = devs[0];
+        try {
+            for (int r = 0; r < tp; ++r) {
+                auto& d = devs[r];
+                auto& rk = ranks[r];
+                rk.d_mrope_pos = d.alloc_dev<int32_t>(q35_vision::MROPE_AXES * chunk);
+                rk.d_mrope_cs_sn = d.alloc_dev<sycl::float2>(trig_count);
+                rk.d_mrope_block_pos = d.alloc_dev<int32_t>(q35_vision::MROPE_AXES * block_count);
+            }
+            // The projector waits on individual uploads and keeps a reference to its queue for encoding.
+            // Use an event-producing queue in the very same rank-zero context when compute discards events.
+            if (d0.discard_events)
+                vision_device_ = std::make_unique<DeviceContext>(d0.dev, d0.ctx, d0.card_idx);
+            auto& encoder_dev = vision_device_ ? *vision_device_ : d0;
+            const size_t original = d0.total_vram_bytes;
+            // Charge other users' allocations and the reserve while the encoder allocates its tensors.
+            encoder_dev.total_vram_bytes = d0.vram_limit() - available(d0);
+            vision_ = std::make_unique<q35_vision::Encoder>(mmproj, encoder_dev, cfg.n_embd);
+            if (vision_device_) {
+                d0.allocs.insert(d0.allocs.end(), encoder_dev.allocs.begin(), encoder_dev.allocs.end());
+                encoder_dev.allocs.clear();
+                encoder_dev.total_vram_bytes = 0;
+            }
+            d0.total_vram_bytes = original + vision_->device_bytes();
+            const size_t slab_count = std::min(size_t(device_mb) << 20, available(d0)) / sizeof(float);
+            if (slab_count) {
+                try {
+                    picture_slab_ = sycl::malloc_device<float>(slab_count, d0.q);
+                } catch (const sycl::exception& e) {
+                    if (e.code() != sycl::errc::memory_allocation) throw;
+                }
+                if (picture_slab_) {
+                    try { d0.allocs.push_back(picture_slab_); }
+                    catch (...) { sycl::free(picture_slab_, d0.ctx); throw; }
+                    picture_slab_count_ = slab_count;
+                    d0.total_vram_bytes += slab_count * sizeof(float);
+                }
+            }
+        } catch (...) {
+            vision_.reset();
+            vision_device_.reset();
+            picture_slab_ = nullptr;
+            picture_slab_count_ = 0;
+            for (size_t r = 0; r < devs.size(); ++r) {
+                auto& d = devs[r];
+                try { d.q.wait(); } catch (...) {}
+                ranks[r].d_mrope_pos = nullptr;
+                ranks[r].d_mrope_cs_sn = nullptr;
+                ranks[r].d_mrope_block_pos = nullptr;
+                while (d.allocs.size() > alloc_before[r]) {
+                    sycl::free(d.allocs.back(), d.ctx);
+                    d.allocs.pop_back();
+                }
+                d.total_vram_bytes = vram_before[r];
+            }
+            throw;
+        }
+        picture_host_cap_ = size_t(host_mb) << 20;
+        mrope_layout_ = layout;
+        mrope_on_ = true;
+        mrope_.reset();
+    }
+
+    bool supports_vision() const override { return bool(vision_); }
+    bool is_picture(int32_t id) const noexcept override { return id >= picture_id0 && picture_rows.count(id) != 0; }
+
+    void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
+        if (!vision_) throw NoVisionError();
+        if (key < 0 || uint64_t(key) >= picture_span)
+            throw std::invalid_argument("picture key must be 0.." + std::to_string(picture_span - 1));
+        const auto geo = vision_->geometry(w, h);   // std::invalid_argument for a bad size
+        const auto rgb = q35_vision::read_rgb(path, geo.rgb_bytes);
+        uint64_t content = vision_->projector_identity() ^ (uint64_t(uint32_t(w)) << 32 | uint32_t(h));
+        {
+            size_t i = 0;
+            for (; i + 8 <= rgb.size(); i += 8) {
+                uint64_t v;
+                std::memcpy(&v, rgb.data() + i, 8);
+                content = (content ^ v) * 0x100000001b3ull;
+                content ^= content >> 29;
+            }
+            for (; i < rgb.size(); ++i) content = (content ^ rgb[i]) * 0x100000001b3ull;
+        }
+        const uint32_t ukey = uint32_t(key);
+        auto format_reply = [&](const Pic& pic, bool cached) {
+            char b[160];
+            std::snprintf(b, sizeof(b), "@@IMG %d %d %d %.3f%s", key, pic.count, pic.first_id,
+                          cached ? 0.0 : vision_->last_seconds(), cached ? " cached" : "");
+            return std::string(b);
+        };
+        if (const auto it = pics_.find(ukey); it != pics_.end()) {
+            if (it->second.content != content || it->second.w != w || it->second.h != h)
+                throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
+            reply = format_reply(it->second, true);
+            it->second.used = ++picture_clock_;
+            return;
+        }
+        Pic pic;
+        pic.count = geo.rows;
+        pic.grid_w = geo.gw / vision_->merge_size();
+        pic.grid_h = geo.gh / vision_->merge_size();
+        if (pic.count != pic.grid_w * pic.grid_h)
+            throw std::logic_error("Qwen4Graph: picture rows do not match its merged grid");
+        const size_t elements = size_t(pic.count) * cfg.n_embd;
+        const size_t bytes = elements * sizeof(float);
+        if (bytes > picture_host_cap_)
+            throw std::invalid_argument("picture rows exceed B70_QWEN4_VISION_HOST_MB");
+        if (int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max()))
+            throw std::runtime_error("Qwen4Graph: picture ID space exhausted");
+        std::vector<Pic*> victims;
+        pic.d_rows = plan_picture_rows(elements, victims);
+        float* encoded = victims.empty() ? pic.d_rows : vision_->device_output_scratch();
+        if (vision_->encode(rgb.data(), rgb.size(), w, h, pic.rows, encoded) != pic.count)
+            throw std::logic_error("Qwen4Graph: encoder row count changed");
+        pic.first_id = next_picture_id_;
+        pic.w = w;
+        pic.h = h;
+        pic.content = content;
+        auto result = format_reply(pic, false);
+        for (auto& dv : devs) dv.q.wait_and_throw();
+
+        // Publish the whole row range or roll back. Eviction and accounting only follow a successful insertion.
+        const auto entry = pics_.emplace(ukey, std::move(pic)).first;
+        auto& held = entry->second;
+        const int32_t end_id = held.first_id + held.count;
+        int32_t id = held.first_id;
+        try {
+            for (; id < end_id; ++id) {
+                const size_t offset = size_t(id - held.first_id) * size_t(cfg.n_embd);
+                const float* base = held.d_rows ? held.d_rows : held.rows.data();
+                picture_rows.emplace(id, PictureRow{base + offset, end_id,
+                                                    q35_vision::MropePicture{held.first_id, 1, held.grid_h, held.grid_w}, ukey});
+            }
+            if (!victims.empty()) {
+                // Keep every original slab slice usable while allocations and host copies can still fail.
+                // All victims have a shadow before the overwrite. ID publication and trimming follow it.
+                for (Pic* old : victims) materialize_picture(*old);
+                for (Pic* old : victims) {
+                    for (int i = 0; i < old->count; ++i)
+                        picture_rows.at(old->first_id + i).data = old->rows.data() + size_t(i) * cfg.n_embd;
+                    old->d_rows = nullptr;
+                    if (tp == 1) picture_bytes_ += old->rows.size() * sizeof(float);
+                }
+                devs[0].q.memcpy(held.d_rows, encoded, bytes);
+                devs[0].q.wait_and_throw();
+            }
+        } catch (...) {
+            // A failed staging copy can have populated shadows without demoting their owners.
+            if (tp == 1)
+                for (Pic* old : victims)
+                    if (old->d_rows) std::vector<float>().swap(old->rows);
+            while (id > held.first_id) picture_rows.erase(--id);
+            pics_.erase(entry);
+            throw;
+        }
+        held.used = ++picture_clock_;
+        next_picture_id_ = end_id;
+        // Reserve space for a lazy TP host shadow before the key becomes visible to prefill.
+        if (!held.d_rows || tp > 1) picture_bytes_ += bytes;
+        trim_picture_host_cache();
+        reply = std::move(result);
+    }
+
+private:
+    // Row addresses track rank zero's source, either a slab slice or a pageable allocation.
+    struct Pic {
+        std::vector<float> rows;   // pageable fallback or lazy TP shadow
+        float* d_rows = nullptr;   // owned by rank zero's slab
+        int32_t first_id = 0;
+        int count = 0, w = 0, h = 0;
+        int grid_h = 0, grid_w = 0;   // merged rows per column / per row (count = grid_h * grid_w)
+        uint64_t content = 0, used = 0;
+    };
+    std::unique_ptr<DeviceContext> vision_device_;  // optional event-producing queue in devs[0].ctx
+    std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]
+    std::unordered_map<uint32_t, Pic> pics_;
+    struct PictureRow { const float* data; int32_t end_id; q35_vision::MropePicture pic; uint32_t key = 0; };
+    struct PictureSpan {
+        int row, count;
+        const q35_vision::MropePicture* pic;
+        const float* rank0_data;
+        const float* peer_data;
+    };
+    std::unordered_map<int32_t, PictureRow> picture_rows;
+    int32_t next_picture_id_ = picture_id0;
+    bool prompt_had_picture_ = false;
+    // Wave-15G M-RoPE (attach_vision): layout from the GGUF, the committed planner state of this sequence and the host
+    // staging of one chunk's [4][M] positions (ordinary pageable memory).
+    bool mrope_on_ = false;
+    q35_vision::MropeLayout mrope_layout_;
+    q35_vision::MropePlanner mrope_;
+    std::vector<int32_t> mrope_host_;
+    float* picture_slab_ = nullptr;
+    size_t picture_slab_count_ = 0;
+    size_t picture_bytes_ = 0;
+    size_t picture_host_cap_ = size_t(256) << 20;
+    uint64_t picture_clock_ = 0;
+
+    void materialize_picture(Pic& pic) {
+        if (!pic.rows.empty()) return;
+        std::vector<float> shadow(size_t(pic.count) * cfg.n_embd);
+        devs[0].q.memcpy(shadow.data(), pic.d_rows, shadow.size() * sizeof(float));
+        devs[0].q.wait_and_throw();
+        pic.rows.swap(shadow);
+    }
+
+    void trim_picture_host_cache() {
+        while (picture_bytes_ > picture_host_cap_) {
+            auto oldest = pics_.end();
+            for (auto it = pics_.begin(); it != pics_.end(); ++it) {
+                if (it->second.d_rows && tp == 1) continue;
+                if (oldest == pics_.end() || it->second.used < oldest->second.used) oldest = it;
+            }
+            const auto& old = oldest->second;
+            for (int i = 0; i < old.count; ++i) picture_rows.erase(old.first_id + i);
+            picture_bytes_ -= size_t(old.count) * cfg.n_embd * sizeof(float);
+            pics_.erase(oldest);
+        }
+    }
+
+    float* plan_picture_rows(size_t elements, std::vector<Pic*>& victims) {
+        if (elements > picture_slab_count_) return nullptr;
+        std::vector<Pic*> residents;
+        for (auto& entry : pics_) if (entry.second.d_rows) residents.push_back(&entry.second);
+        std::sort(residents.begin(), residents.end(), [](const Pic* a, const Pic* b) { return a->d_rows < b->d_rows; });
+        // Simulate LRU demotion until a contiguous slice fits. The caller commits after successful encoding.
+        for (;;) {
+            size_t offset = 0;
+            for (const Pic* pic : residents) {
+                const size_t start = size_t(pic->d_rows - picture_slab_);
+                if (start - offset >= elements) return picture_slab_ + offset;
+                offset = start + size_t(pic->count) * cfg.n_embd;
+            }
+            if (picture_slab_count_ - offset >= elements) return picture_slab_ + offset;
+            const auto oldest = std::min_element(residents.begin(), residents.end(),
+                                                 [](const Pic* a, const Pic* b) { return a->used < b->used; });
+            victims.push_back(*oldest);
+            residents.erase(oldest);
+        }
+    }
+
+    // Resolve row offsets and create at most one pageable shadow per picture on the caller thread.
+    // TP workers receive immutable spans and never race to populate the shadow or advance its LRU.
+    void scan_picture_tokens(const int32_t* tokens, int M, std::vector<int32_t>& pic_clean,
+                             std::vector<PictureSpan>& spans) {
+        if (!tokens) throw std::invalid_argument("Qwen4Graph: missing prompt tokens");
+        const int32_t ple_img_id = cfg.ple_image_token_id >= 0 && cfg.ple_image_token_id < cfg.vocab_size
+            ? cfg.ple_image_token_id : 0;
+        for (int row = 0; row < M;) {
+            const int32_t id = tokens[row];
+            if (id >= 0 && id < cfg.vocab_size) {
+                ++row;
+                continue;
+            }
+            const auto found = picture_rows.find(id);
+            if (found == picture_rows.end()) throw std::out_of_range("Qwen4Graph: invalid prompt token " + std::to_string(id));
+            const auto& entry = found->second;
+            int count = 1;
+            while (count < M - row && count < entry.end_id - id && tokens[row + count] == id + count) ++count;
+            auto& picture = pics_.at(entry.key);
+            picture.used = ++picture_clock_;
+            if (tp > 1 && picture.d_rows) materialize_picture(picture);
+            const size_t offset = size_t(id - picture.first_id) * cfg.n_embd;
+            const float* peer = tp > 1 ? picture.rows.data() + offset : nullptr;
+            spans.push_back({row, count, &entry.pic, entry.data, peer});
+            if (pic_clean.empty()) pic_clean.assign(tokens, tokens + M);
+            std::fill_n(pic_clean.data() + row, count, ple_img_id);
+            row += count;
+        }
+    }
+
+public:
     // DFlash-2 drives the same speculative decode entry point (decode_step_mtp dispatches to decode_step_dflash).
     bool supports_mtp() const override { return mtp_draft > 0 || spec_max > 0; }
     int mtp_draft_count() const override { return (spec_max > 0) ? spec_max : mtp_draft; }
@@ -4867,7 +5246,7 @@ public:
         if (n > static_cast<size_t>(std::max(0, max_ctx - cur_pos))) {
             throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         }
-        validate_token_ids(tokens, static_cast<int>(n), cfg.vocab_size);
+        const bool has_picture = validate_prompt_tokens(tokens, static_cast<int>(n));
         const int eff_chunk = std::max(1, std::min(max_chunk, prefill_chunk_cap));
 
         size_t restored = 0;
@@ -4876,7 +5255,7 @@ public:
         // at abs_pos n - 1; a cached greedy next_tok is never reused) and never store a sampled next_tok.
         const bool sampling = sampling_active();
         const size_t lookup_n = sampling ? n - 1 : n;
-        if (host_cache_active() && cur_pos == 0 && lookup_n > 0) {
+        if (!has_picture && host_cache_active() && cur_pos == 0 && lookup_n > 0) {
             const HostCacheKey key = current_host_cache_key();
             if (const HostCacheEntry* hit = host_cache.find_longest_prefix(key, tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/sampling)) {
                 const double rt0 = now_s();
@@ -4930,8 +5309,84 @@ public:
     }
 
 private:
+    int mrope_history_end_ = 0;  // exclusive physical end of the last staged mixed chunk
+
+    void reset_picture_sequence() noexcept {
+        mrope_.reset();
+        prompt_had_picture_ = false;
+        mrope_history_end_ = 0;
+    }
+
+    // Speculative branches can inspect the next text position without closing a picture run in the
+    // committed sequence. The run may still continue if another image chunk arrives instead.
+    int mrope_text_rope_delta() const noexcept {
+        if (!mrope_on_) return 0;
+        auto planner = mrope_;
+        return planner.plan_text(0);
+    }
+
+    bool validate_prompt_tokens(const int32_t* tokens, int count) const {
+        if (!vision_) {
+            validate_token_ids(tokens, count, cfg.vocab_size);
+            return false;
+        }
+        if (!tokens) throw std::invalid_argument("Null Qwen4 prompt token buffer");
+        bool has_picture = false;
+        for (int i = 0; i < count; ++i) {
+            if (tokens[i] >= 0 && tokens[i] < cfg.vocab_size) continue;
+            if (!is_picture(tokens[i])) throw std::out_of_range("Unregistered Qwen4 prompt ID " + std::to_string(tokens[i]));
+            has_picture = true;
+        }
+        return has_picture;
+    }
+
+    // The QSA pool rotates each key at its first row. Cache just those rows' four coordinates.
+    // Between mixed chunks text positions are affine, including restored prefixes and committed drafts.
+    q35_vision::MropePlanner stage_picture_positions(const int32_t* tokens, int M,
+                                                      const std::vector<PictureSpan>& spans) {
+        auto planner = mrope_;
+        size_t next_span = 0;
+        auto picture_at = [&](int row) -> const q35_vision::MropePicture* {
+            while (next_span < spans.size() && row >= spans[next_span].row + spans[next_span].count) ++next_span;
+            return next_span < spans.size() && row >= spans[next_span].row ? spans[next_span].pic : nullptr;
+        };
+        int unused_scalar_base;
+        planner.plan(cur_pos, M, tokens, picture_at, mrope_host_, unused_scalar_base);
+
+        const auto block_count = [&](int end) { return end / kpool + (end % kpool != 0); };
+        const int first = qsa_can_trigger ? block_count(mrope_history_end_) : 0;
+        const int end = qsa_can_trigger ? block_count(cur_pos + M) : 0;
+        constexpr int axes = q35_vision::MROPE_AXES;
+        std::vector<int32_t> block_positions(size_t(end - first) * axes);
+        const int previous_delta = mrope_text_rope_delta();
+        for (int block = first; block < end; ++block) {
+            const int pos = block * kpool;
+            for (int a = 0; a < axes; ++a) {
+                block_positions[size_t(block - first) * axes + a] = pos < cur_pos
+                    ? pos + previous_delta : mrope_host_[size_t(a) * M + (pos - cur_pos)];
+            }
+        }
+        for (int r = 0; r < tp; ++r) {
+            auto& q = devs[r].q;
+            auto& rk = ranks[r];
+            try {
+                if (!block_positions.empty())
+                    q.memcpy(rk.d_mrope_block_pos + size_t(first) * axes, block_positions.data(),
+                             block_positions.size() * sizeof(int32_t));
+                q.memcpy(rk.d_mrope_pos, mrope_host_.data(), mrope_host_.size() * sizeof(int32_t));
+                q35_vision::build_mrope_trig_table(q, rk.d_mrope_pos, rk.d_mrope_cs_sn, M, cfg.rope_dim,
+                                                   cfg.rope_theta, mrope_layout_);
+                q.wait_and_throw();  // the pageable sources may be reused by the next chunk
+            } catch (...) {
+                q.wait();
+                throw;
+            }
+        }
+        return planner;
+    }
+
     bool host_cache_active() const noexcept {
-        return wide_slots == 1 && host_cache.enabled();
+        return wide_slots == 1 && host_cache.enabled() && !prompt_had_picture_;
     }
 
     void init_host_cache() {
@@ -5174,6 +5629,7 @@ private:
             });
         });
 
+        reset_picture_sequence();
         cur_pos = pos;
         mtp_pos = entry.key.has_mtp ? pos : 0;
         slot_token_history[0] = entry.tokens;
@@ -5950,10 +6406,67 @@ private:
         }
     }
 
+    // Keep the chain indexer's pooling and normalization order. The first physical row of a block
+    // selects its rotary coordinates, even when a later chunk supplies the last raw key of the block.
+    struct QsaPoolBlocks128MropeKernel : q35_vision::detail::Props {
+        const float* raw_ring;
+        const float* norm;
+        sycl::half* pooled;
+        const int32_t* block_pos;  // [block][t, h, w, e] for staged block starts
+        int ring_size, first_block, blocks, pool_size, history_end, rope_delta;
+        float inv_pool_size, eps, theta;
+        q35_vision::MropeLayout layout;
+
+        void operator()(sycl::nd_item<1> it) const {
+            constexpr int dim = 128, lanes = 16;
+            const auto sg = it.get_sub_group();
+            const int i = int(it.get_group_linear_id() * (it.get_local_range(0) / lanes) + sg.get_group_linear_id());
+            if (i >= blocks) return;
+            const int lane = int(sg.get_local_linear_id());
+            const int b = first_block + i;
+            const int first = b * pool_size;
+            float val[dim / lanes] = {};
+            for (int j = 0; j < pool_size; ++j) {
+                const float* row = raw_ring + size_t((first + j) % ring_size) * dim;
+                #pragma unroll
+                for (int p = 0; p < dim / lanes; ++p) val[p] += row[lane + p * lanes];
+            }
+            float ss = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < dim / lanes; ++p) {
+                val[p] *= inv_pool_size;
+                ss += val[p] * val[p];
+            }
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            const float inv_rms = sycl::rsqrt(ss / float(dim) + eps);
+            #pragma unroll
+            for (int p = 0; p < dim / lanes; ++p) val[p] = val[p] * inv_rms * norm[lane + p * lanes];
+
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int pair = lane + p * lanes;
+                int pos = first + rope_delta;
+                if (first < history_end) {
+                    const int axis = q35_vision::mrope_axis(pair, layout.s[0], layout.s[1], layout.s[2],
+                                                            layout.s[3], layout.interleaved);
+                    pos = block_pos[size_t(b) * 4 + axis];
+                }
+                const float angle = float(pos) * sycl::pow(theta, -2.0f * float(pair) / 64.0f);
+                const float c = sycl::cos(angle), s = sycl::sin(angle);
+                const float x = val[p], y = val[p + 2];
+                val[p] = x * c - y * s;
+                val[p + 2] = x * s + y * c;
+            }
+            #pragma unroll
+            for (int p = 0; p < dim / lanes; ++p) pooled[size_t(b) * dim + lane + p * lanes] = sycl::half(val[p]);
+        }
+    };
+
     void run_qsa_block_rank(int r, const LayerShard& lw, int M, int pos0,
                             const char* prof_override = nullptr, bool wide = false,
                             bool kv_only = false, CurPack cur_pack = CurPack::none,
-                            float* partial_override = nullptr, int mtp_draft_j = -1) {
+                            float* partial_override = nullptr, int mtp_draft_j = -1,
+                            int rope_delta = 0, const sycl::float2* mrope_cs_sn = nullptr) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -5974,6 +6487,12 @@ private:
         const bool tree = rk.tree_active && !wide;
         if (tree && kv_only) throw std::logic_error("Qwen4: DDTree verify never runs kv_only QSA layers");
         const uint32_t rope_map = tree ? rk.tree.depth4 : 0u;
+        const bool rope3d = mrope_cs_sn != nullptr;
+        auto rotate = [&](float* rows, int heads, int head_dim) {
+            if (rope3d) q35_vision::apply_mrope_table(q, rows, mrope_cs_sn, M, heads, head_dim, cfg.rope_dim);
+            else launch_rope(q, rows, M, heads, head_dim, cfg.rope_dim, pos0 + rope_delta,
+                             cfg.rope_theta, true, nullptr, rope_map);
+        };
         bool do_sparse = false;
         // Wave-16L: MTP draft steps j >= 1 reuse step 0's blk.40 top-k block selection while the visible
         // complete-block count is unchanged (the tail block is always attended densely; a newly completed block
@@ -5995,8 +6514,19 @@ private:
             int n_new = pl.b_last_excl - pl.b_first;
             if (n_new > 0 && !tree) {
                 ScopedProfSink _(pr, l_idx, static_cast<double>(n_new) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
-                launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, lw.idx_k_pooled,
-                                           pl.b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
+                if (mrope_on_ && (rope3d || rope_delta != 0 || pl.b_first * kpool < mrope_history_end_)) {
+                    if (!q.is_in_order()) throw std::logic_error("Qwen4 M-RoPE indexer requires an in-order queue");
+                    constexpr size_t wg = 256;
+                    const size_t global = (size_t(n_new) * 16 + wg - 1) / wg * wg;
+                    const int history_end = rope3d ? pos0 + M : mrope_history_end_;
+                    prof_emit(q.parallel_for(sycl::nd_range<1>(global, wg),
+                        QsaPoolBlocks128MropeKernel{{}, lw.idx_k_raw_ring, lw.idx_k_norm, lw.idx_k_pooled,
+                            rk.d_mrope_block_pos, raw_ring_cap, pl.b_first, n_new, kpool, history_end, rope_delta,
+                            1.0f / float(kpool), cfg.rms_eps, cfg.rope_theta, mrope_layout_}));
+                } else {
+                    launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, lw.idx_k_pooled,
+                                               pl.b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
+                }
             }
             const bool sel_track = mtp_share_qsa_idx && mtp_draft_j >= 0 && M == 1 && !tree;
             if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks && sel_track &&
@@ -6022,7 +6552,7 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
-                    launch_rope(q, rk.d_idx_q, M, idx_n_head, idx_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
+                    rotate(rk.d_idx_q, idx_n_head, idx_dim);
                 }
                 const int n_pool_stride = pl.nv_blocks;
                 // Wave-9F (#6432): host allgather costs ~34 ms/step on 4x PCIe; auto-enable above 6144 pooled blocks (~24.5K ctx)
@@ -6159,7 +6689,7 @@ private:
             }
         }
 
-        const bool fuse_qsa_pre = (!wide) && (cfg.head_dim == 256 && cfg.rope_dim == 64);
+        const bool fuse_qsa_pre = !wide && !rope3d && rope_delta == 0 && cfg.head_dim == 256 && cfg.rope_dim == 64;
         // Wave-8E: Q8_0 KV gets the same single-launch fused prep as FP16 (B70_QSA_Q8_FUSE=0 -> 4-launch path).
         static const bool qsa_q8_fuse_on = env_flag("B70_QSA_Q8_FUSE", true);
         const bool fuse_qsa_pre_q8 = fuse_qsa_pre && q8_kv && qsa_q8_fuse_on;
@@ -6223,7 +6753,7 @@ private:
                     }
                     {
                         ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
-                        launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr);
+                        rotate(rk.d_k, kv_loc, cfg.head_dim);
                     }
                     {
                         ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 12.0);
@@ -6241,7 +6771,7 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
-                    launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr);
+                    rotate(rk.d_k, kv_loc, cfg.head_dim);
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
@@ -6288,7 +6818,7 @@ private:
             } else {
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * q_dim_loc * 8.0);
-                    launch_rope(q, rk.d_q, M, h_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
+                    rotate(rk.d_q, h_loc, cfg.head_dim);
                 }
             }
         }
@@ -6365,7 +6895,7 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
-                    launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
+                    rotate(rk.d_k, kv_loc, cfg.head_dim);
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 12.0);
@@ -6409,7 +6939,7 @@ private:
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 8.0);
-                    launch_rope(q, rk.d_k, M, kv_loc, cfg.head_dim, cfg.rope_dim, pos0, cfg.rope_theta, true, nullptr, rope_map);
+                    rotate(rk.d_k, kv_loc, cfg.head_dim);
                 }
                 {
                     ScopedProfSink _(pr, l_rope, static_cast<double>(M) * kv_dim_loc * 10.0);
@@ -8484,7 +9014,8 @@ private:
         }
 
         const CurPack mtp_attn_rot = run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.hc_attn, 1, true, "mtp_layer", false, false, true);
-        run_qsa_block_rank(0, lw, 1, mtp_pos0, "mtp_layer", false, false, mtp_attn_rot, nullptr, draft_j);
+        run_qsa_block_rank(0, lw, 1, mtp_pos0, "mtp_layer", false, false, mtp_attn_rot, nullptr, draft_j,
+                           mrope_text_rope_delta());
         {
             ScopedProfSink _(pr, "mtp_layer", (3.0 * hc_dim + cfg.n_embd) * 4.0);
             launch_hc_post_combine_and_norm(q, rk.d_mtp_res_hc, rk.d_partial, rk.d_hc_inject,
@@ -8584,7 +9115,8 @@ private:
     template <class PreAttnArFn>
     void run_mtp_layers_rank_impl(int r, const int32_t* tokens, const float* h_in_dev, int M, int mtp_pos0,
                                   bool compute_last_logit, int32_t* out_draft_tok, PreAttnArFn&& pre_attn_ar,
-                                  ArgmaxProbResult* out_prob = nullptr, bool wide = false, int draft_j = -1) {
+                                  ArgmaxProbResult* out_prob = nullptr, bool wide = false, int draft_j = -1,
+                                  const sycl::float2* mrope_cs_sn = nullptr) {
         validate_token_ids(tokens, M, cfg.vocab_size);
         if (!wide) ensure_vmm_kv_rank(r, 0, mtp_pos0 + M); // wide draft/resync already staged by slot
         auto& q = devs[r].q;
@@ -8647,11 +9179,14 @@ private:
         // down_inject weights compute inject in the same kernel (hw.down is not even loaded), so only the split
         // inject GEMM + scale is dropped.
         run_mtp_hc(lw.hc_attn, false, /*inject_dead=*/!compute_last_logit);
+        const int rope_delta = mrope_text_rope_delta();
         if (!compute_last_logit) {
-            run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer", wide, /*kv_only=*/true);
+            run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer", wide, /*kv_only=*/true, CurPack::none,
+                               nullptr, -1, rope_delta, mrope_cs_sn);
             return;
         }
-        run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer", wide, false, CurPack::none, nullptr, draft_j);
+        run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer", wide, false, CurPack::none, nullptr, draft_j,
+                           rope_delta, mrope_cs_sn);
         if (tp > 1 && !tp_local_mtp) {
             prof_allreduce_rank_overlap(r, "tp_allreduce_attn", rk.d_partial, x_elems,
                                         std::forward<PreAttnArFn>(pre_attn_ar));
@@ -8697,8 +9232,10 @@ private:
     }
 
     void run_mtp_layers_rank(int r, const int32_t* tokens, const float* h_in_dev, int M, int mtp_pos0,
-                             bool compute_last_logit, int32_t* out_draft_tok) {
-        run_mtp_layers_rank_impl(r, tokens, h_in_dev, M, mtp_pos0, compute_last_logit, out_draft_tok, []() noexcept {});
+                             bool compute_last_logit, int32_t* out_draft_tok,
+                             const sycl::float2* mrope_cs_sn = nullptr) {
+        run_mtp_layers_rank_impl(r, tokens, h_in_dev, M, mtp_pos0, compute_last_logit, out_draft_tok,
+                                 []() noexcept {}, nullptr, false, -1, mrope_cs_sn);
     }
 
     // S-Stage Compute || Dedicated Hardware-BCS AllReduce Prefill Pipeline (TP > 1, M >= 256, !wide, !save_snaps).
@@ -8721,7 +9258,8 @@ private:
 
     void run_trunk_layers_pipelined_rank(int r, int M, int pos0, bool defer_ple_to_l0, bool async_ple_inflight,
                                          const int32_t* ple_rows, bool ple_already_prefetched, int ple_row_start,
-                                         bool skip_df2_tap, bool retain_ple_upload) {
+                                         bool skip_df2_tap, bool retain_ple_upload, int rope_delta,
+                                         const sycl::float2* mrope_cs_sn) {
         if (n_trunk <= 0) return;
         auto& q = devs[r].q;
         auto& qc = q_copy[r];
@@ -8840,7 +9378,9 @@ private:
             if (lw.is_recurrent) {
                 run_gdn_block_rank(r, lw, mh, /*save_snaps=*/false, /*wide=*/false, attn_cur_p_ready, partial_mb(s));
             } else {
-                run_qsa_block_rank(r, lw, mh, pos0 + off_mb[s], nullptr, /*wide=*/false, /*kv_only=*/false, attn_cur_p_ready, partial_mb(s));
+                run_qsa_block_rank(r, lw, mh, pos0 + off_mb[s], nullptr, /*wide=*/false, /*kv_only=*/false, attn_cur_p_ready,
+                                   partial_mb(s), -1, rope_delta,
+                                   mrope_cs_sn ? mrope_cs_sn + size_t(off_mb[s]) * (cfg.rope_dim / 2) : nullptr);
             }
         };
 
@@ -9200,7 +9740,8 @@ private:
                                     bool async_ple_inflight, AfterL0Fn&& after_l0_hook,
                                     const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
                                     bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false,
-                                    bool retain_ple_upload = false, AfterInitFn after_init_hook = nullptr) {
+                                    bool retain_ple_upload = false, AfterInitFn after_init_hook = nullptr,
+                                    const std::vector<PictureSpan>* picture_spans = nullptr) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -9246,6 +9787,20 @@ private:
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr,
                                 inline_tok ? nullptr : rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f, it8);
         }
+        const sycl::float2* mrope_cs_sn = picture_spans ? rk.d_mrope_cs_sn : nullptr;
+        const int rope_delta = mrope_text_rope_delta();
+        if (picture_spans) {
+            // Install the full embedding before HC broadcasts it, including on the sharded and pipelined paths.
+            try {
+                for (const auto& span : *picture_spans)
+                    q.memcpy(rk.d_emb + size_t(span.row) * cfg.n_embd, r == 0 ? span.rank0_data : span.peer_data,
+                             size_t(span.count) * cfg.n_embd * sizeof(float));
+                q.wait_and_throw();
+            } catch (...) {
+                q.wait();
+                throw;
+            }
+        }
         static const int pipe_min_m = env_int("B70_TP_PIPE_MIN_M", 256);
         const bool pipeline = M >= 2 && !wide && !save_snaps &&
             (M > prefill_mb_cap || M >= pipe_min_m) && prefill_pipeline_available();
@@ -9272,7 +9827,8 @@ private:
 
         if (pipeline) {
             run_trunk_layers_pipelined_rank(r, M, pos0, defer_ple_to_l0, async_ple_inflight,
-                                            ple_rows, ple_already_prefetched, ple_row_start, skip_df2_tap, retain_ple_upload);
+                                            ple_rows, ple_already_prefetched, ple_row_start, skip_df2_tap, retain_ple_upload,
+                                            rope_delta, mrope_cs_sn);
             return;
         }
 
@@ -9397,7 +9953,8 @@ private:
             if (lw.is_recurrent) {
                 run_gdn_block_rank(r, lw, M, save_snaps, wide, attn_cur_p_ready, nullptr, slots, pos_arr);
             } else {
-                run_qsa_block_rank(r, lw, M, pos0, nullptr, wide, false, attn_cur_p_ready);
+                run_qsa_block_rank(r, lw, M, pos0, nullptr, wide, false, attn_cur_p_ready, nullptr, -1,
+                                   rope_delta, mrope_cs_sn);
             }
 
             bool ffn_xn_p_ready = false;
@@ -9535,10 +10092,10 @@ private:
                                bool async_ple_inflight = false,
                                const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
                                bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false,
-                               bool retain_ple_upload = false) {
+                               bool retain_ple_upload = false, const std::vector<PictureSpan>* picture_spans = nullptr) {
         run_trunk_layers_rank_impl(r, tokens, M, pos0, save_snaps, ple_rows, ple_already_prefetched,
                                    async_ple_inflight, []() noexcept {}, slots, pos_arr, wide, ple_row_start,
-                                   skip_df2_tap, retain_ple_upload);
+                                   skip_df2_tap, retain_ple_upload, nullptr, picture_spans);
     }
 
     // Zero-copy commit/rollback of GDN + PLE recurrent states on rank r after MTP verify (M_ver tokens, k_accept kept).
@@ -9578,7 +10135,7 @@ public:
         require_valid_weight_layout();
         if (M <= 0 || M > prefill_chunk_cap) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
-        validate_token_ids(tokens, M, cfg.vocab_size);
+        const bool has_picture = validate_prompt_tokens(tokens, M);
 
         const bool own_prof = prof_on && (active_prof == nullptr);
         double step_t0 = 0.0;
@@ -9620,6 +10177,19 @@ public:
             return last;
         }
 
+        struct MixedChunk {
+            std::vector<PictureSpan> spans;
+            std::vector<int32_t> pic_clean;
+            q35_vision::MropePlanner next;
+        };
+        std::optional<MixedChunk> mixed;
+        if (has_picture) {
+            mixed.emplace();
+            scan_picture_tokens(tokens, M, mixed->pic_clean, mixed->spans);
+            mixed->next = stage_picture_positions(tokens, M, mixed->spans);
+            tokens = mixed->pic_clean.data();
+        }
+        const auto* picture_spans = mixed ? &mixed->spans : nullptr;
         // Wave-8Q (#134): DFlash-2 only attends the newest qdf2::WIN (2048) context positions.
         // When prefill() / sub-chunking guarantees `prefill_future_tokens` more prompt tokens follow
         // immediately before decode, skip tap capture (if the whole chunk is outside WIN) and K/V
@@ -9693,13 +10263,14 @@ public:
                 run_trunk_layers_rank_impl(r, tokens, M, pos0, /*save_snaps=*/false,
                                            nullptr, /*ple_already_prefetched=*/true,
                                            /*async_ple_inflight=*/false, finish_ple_uring_l0,
-                                           nullptr, nullptr, false, 0, skip_df2_tap, !compute_logits || (tp > 1));
+                                           nullptr, nullptr, false, 0, skip_df2_tap, !compute_logits || (tp > 1),
+                                           nullptr, picture_spans);
             } else {
                 run_trunk_layers_rank(r, tokens, M, pos0, /*save_snaps=*/false,
                                       has_ple ? ple_rows_buf.data() : nullptr,
                                       /*ple_already_prefetched=*/!async_ple_started,
                                       /*async_ple_inflight=*/async_ple_started,
-                                      nullptr, nullptr, false, 0, skip_df2_tap, !compute_logits);
+                                      nullptr, nullptr, false, 0, skip_df2_tap, !compute_logits, picture_spans);
             }
 
             // Keep Layer-40 MTP KV cache synchronized (exact llama.cpp/common/speculative.cpp:2036, 2155 alignment):
@@ -9729,7 +10300,8 @@ public:
                     } else {
                         h_in_ptr = rk.d_res_hc + static_cast<size_t>(done - 1) * hc_dim;
                     }
-                    run_mtp_layers_rank(r, tokens + done, h_in_ptr, sub, pos0 + done, /*compute_last_logit=*/false, nullptr);
+                    const auto* table = mixed ? rk.d_mrope_cs_sn + size_t(done) * (cfg.rope_dim / 2) : nullptr;
+                    run_mtp_layers_rank(r, tokens + done, h_in_ptr, sub, pos0 + done, false, nullptr, table);
                     done += sub;
                 }
                 auto e3 = q.memcpy(rk.d_last_h,
@@ -9750,10 +10322,10 @@ public:
                     next_tok = tok_r;
                 }
             }
-            // DFlash-2 context: committed rows within WIN of prefill end -> drafter K/V ring.
+            // DFlash-2 context: committed rows within WIN of prefill end -> drafter K/V ring (including image trunk taps).
             if (df2 && df2_skip_rows < M) {
                 df2->inject_rows_rank(r, devs[r].q, pos0 + df2_skip_rows, df2_skip_rows, M - df2_skip_rows,
-                                      prof_for_rank(r));
+                                      prof_for_rank(r), 0);
             }
         });
         uring_guard.disarm();
@@ -9762,6 +10334,13 @@ public:
         for (int i = 0; i < M; ++i) slot_token_history[0][static_cast<size_t>(pos0 + i)] = tokens[i];
         if (df2 && df2_skip_rows > 0) {
             df2_slots[0].valid_from = std::max(df2_slots[0].valid_from, pos0 + df2_skip_rows);
+        }
+        if (mixed) {
+            mrope_ = mixed->next;
+            mrope_history_end_ = pos0 + M;
+            prompt_had_picture_ = true;
+        } else if (prompt_had_picture_) {
+            mrope_.plan_text(pos0);
         }
         cur_pos = pos0 + M;
         if (wide_mtp_loaded()) slot_has_mtp_h[0] = mtp_draft > 0;
@@ -10381,7 +10960,7 @@ public:
         int final_k_accept = 1;
         // Wave-8E speed mode: relaxed acceptance margin, read once so every rank uses the same value.
         // Wave-10B: sampling accepts a draft only on an exact match with the sampled target pick.
-        const float delta = sampling_active() ? 0.0f : speed_delta;
+        const float delta = (sampling_active() || prompt_had_picture_) ? 0.0f : speed_delta;
         int final_relaxed = 0;
 
         if (tp == 1) {
@@ -10817,6 +11396,7 @@ public:
             slot_has_mtp_h[0] = true;
             slot_active_slab[0] = ranks[0].active_conv_slab;
         }
+        if (prompt_had_picture_) mrope_.plan_text(pos0);
         cur_pos = pos0 + final_k_accept;
         mtp_pos = cur_pos;
         slot_token_history[0].resize(static_cast<size_t>(cur_pos));
@@ -11150,7 +11730,8 @@ private:
         // Wave-8I DDTree: the walk builds a best-first draft tree within the adaptive n_req budget (up to n_req
         // drafted nodes, depth <= n_req) so low-acceptance prose keeps its lean M = 1 + n_req verify cost while
         // high-acceptance code/maths/CJK scale up to full 7-node trees. Needs the full committed history for PLE.
-        const bool tree_walk = ddtree_on && !use_lookup &&
+        // Image sequences use chain verification. DDTree has its own depth-indexed block pool.
+        const bool tree_walk = ddtree_on && !use_lookup && !prompt_had_picture_ &&
                                slot_token_history[0].size() >= static_cast<size_t>(pos0);
         if (tree_walk) {
             wp.use_tree = true;
@@ -11183,7 +11764,7 @@ private:
         bool final_tree = false;
         // Wave-8E speed mode: relaxed acceptance margin, read once so every rank uses the same value.
         // Wave-10B: sampling accepts a draft only on an exact match with the sampled target pick.
-        const float delta = sampling_active() ? 0.0f : speed_delta;
+        const float delta = (sampling_active() || prompt_had_picture_) ? 0.0f : speed_delta;
 
         allreduce.run_parallel([&](int r) {
             auto& q = devs[r].q;
@@ -11334,7 +11915,7 @@ private:
             } else if (nd > 0) {
                 commit_or_rollback_recurrent_states_rank(r, M, k);
             }
-            df2->inject_rows_rank(r, q, pos0, 0, k, pr);
+            df2->inject_rows_rank(r, q, pos0, 0, k, pr, 0);
 
             if (r == 0) {
                 for (int j = 0; j < M; ++j) final_ver[j] = ver_toks[j];
@@ -11381,6 +11962,7 @@ private:
         }
 
         if (wide_spec_layout()) slot_active_slab[0] = ranks[0].active_conv_slab;
+        if (prompt_had_picture_) mrope_.plan_text(pos0);
         cur_pos = pos0 + final_k;
         mtp_pos = cur_pos;
         slot_token_history[0].resize(static_cast<size_t>(cur_pos));

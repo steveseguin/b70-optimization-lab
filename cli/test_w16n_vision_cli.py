@@ -96,13 +96,27 @@ class Wave16NVisionCliTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "--slots 1"):
                 planner.build_launch_plan(entry, planner.LaunchOptions(use_vision=True, slots=4), free_cards=[0])
 
+        # Wave-16O Track B: qwen4exp forwards --vision to the native Qwen4Graph (one sequence).
         qwen4 = _write_gguf(self.models / "qwen4.gguf", "qwen4exp")
         q4_entry = catalog.ModelEntry(
             id="test-qwen4", name="qwen4", tier=1, engine="b70-universal",
             architecture="qwen4exp", local_path=str(qwen4), vision_path=str(mmproj),
         )
+        self.assertIn("qwen4exp", planner.NATIVE_VISION_UNIVERSAL_ARCHS)
+        plan = planner.build_launch_plan(q4_entry, planner.LaunchOptions(use_vision=True, use_drafter=False),
+                                         free_cards=[0])
+        self.assertEqual(plan.command[plan.command.index("--vision") + 1], str(mmproj.resolve()))
+        with self.assertRaisesRegex(ValueError, "--slots 1"):
+            planner.build_launch_plan(q4_entry, planner.LaunchOptions(use_vision=True, slots=4), free_cards=[0])
+
+        # A text-only architecture still points at --vision-helper.
+        lfm = _write_gguf(self.models / "lfm3.gguf", "lfm3")
+        lfm_entry = catalog.ModelEntry(
+            id="test-lfm3", name="lfm3", tier=1, engine="b70-universal",
+            architecture="lfm3", local_path=str(lfm), vision_path=str(mmproj),
+        )
         with self.assertRaisesRegex(ValueError, "--vision-helper"):
-            planner.build_launch_plan(q4_entry, planner.LaunchOptions(use_vision=True), free_cards=[0])
+            planner.build_launch_plan(lfm_entry, planner.LaunchOptions(use_vision=True), free_cards=[0])
 
     def test_vision_and_audio_helper_flags_forwarded_and_validated(self) -> None:
         qwen4 = _write_gguf(self.models / "qwen4.gguf", "qwen4exp")

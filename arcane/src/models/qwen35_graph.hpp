@@ -538,7 +538,8 @@ public:
         // Wave-13B: TP > 1 shards output.weight rows evenly (rank r: rows [r * v_local, (r + 1) * v_local)), halving
         // rank 0's lm_head VRAM and the lm_head / verify GEMV time. Rows are computed by the same GEMV as the whole
         // head (row-local arithmetic), and the greedy merge keeps the lowest global id among equal maxima.
-        lm_shard = tp > 1 && out_w_ti && !has_prism && (cfg.vocab_size % tp) == 0 &&
+        lm_shard = tp > 1 && out_w_ti && !has_prism && !ptq10::is_prism_quant(out_w_ti->type) &&
+                   (cfg.vocab_size % tp) == 0 &&
                    env_flag("B70_QWEN35_LM_SHARD", true);
         v_local = lm_shard ? cfg.vocab_size / tp : cfg.vocab_size;
         if (lm_shard) {
@@ -1675,8 +1676,6 @@ public:
     void attach_mtp_source(const GGUFFile& src, const std::string& label, int k) {
         if (k < 0 || k > Qwen35Mtp::MAX_DRAFT)
             throw std::invalid_argument("Qwen35 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
-        if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type) || ptq10::is_prism_quant(ranks[0].lm_head.type))
-            throw std::invalid_argument("Qwen35 MTP: prism.hadamard targets are not supported");
         for (auto& d : devs)
             if (!d.q.is_in_order()) throw std::runtime_error("Qwen35 MTP needs in-order queues");
         Qwen35MtpTargetInfo ti;
@@ -1685,6 +1684,14 @@ public:
         ti.n_trunk = n_trunk; ti.rope_theta = cfg.rope_theta; ti.rms_eps = cfg.rms_eps;
         ti.lm_head_type = ranks[0].lm_head.type;
         ti.lm_head_rows = v_local;
+        ti.prism_inverse_embedding = prism_inverse_embedding;
+        ti.prism_explicit_signs = !prism_sign_host.empty();
+        ti.prism_block_size = prism_block_size;
+        if (prism_inverse_embedding && ti.prism_explicit_signs) {
+            if (!ranks[0].prism_signs.count(cfg.n_embd))
+                throw std::invalid_argument("Qwen35 MTP: missing rank 0 Prism signs for inverse token embedding");
+            ti.prism_embd_signs = ranks[0].prism_signs.at(cfg.n_embd);
+        }
         auto width = [](uint64_t dim) {
             if (dim == 0 || dim > std::numeric_limits<int>::max() / 2)
                 throw std::invalid_argument("Qwen35 MTP: invalid routed nextn dimension");
@@ -1854,14 +1861,17 @@ public:
 
     // Qwen35Mtp::draft consumes a row-major head. Its nextn block and
     // scratch are shared here too; only the shortlist projection changes.
-    void draft_with_graph_head(sycl::queue& q, const RankState& rk, int32_t* tokens, int pos, int k, int rope_delta) {
+    void draft_with_graph_head(sycl::queue& q, RankState& rk, int32_t* tokens, int pos, int k, int rope_delta) {
         auto& mtp = *mtp_;
         q.memcpy(mtp.d_hin, mtp.d_h, static_cast<size_t>(cfg.n_embd) * sizeof(float));
         for (int i = 0; i < k; ++i) {
             q.fill(mtp.d_tok, tokens[i], 1);
             mtp.run_block(q, rk.tok_embd, mtp.d_hin, 1, pos + i, rope_delta);
             launch_rmsnorm(q, mtp.d_x, mtp.head_norm, mtp.d_hin, 1, cfg.n_embd, cfg.rms_eps);
-            launch_dense_gemm(q, rk.lm_head, mtp.d_hin, mtp.d_logits, mtp.draft_vocab, cfg.n_embd, 1);
+            // Each draft overwrites d_hin at the same address.
+            invalidate_rotation(rk);
+            launch_prism_gemm(q, rk, rk.lm_head, mtp.d_hin, mtp.d_logits, mtp.draft_vocab, cfg.n_embd, 1);
+            invalidate_rotation(rk);
             launch_argmax(q, mtp.d_logits, mtp.draft_vocab, mtp.d_argmax);
             q.memcpy(tokens + i + 1, mtp.d_argmax, sizeof(int32_t));
             q.wait_and_throw();
@@ -1898,7 +1908,8 @@ public:
         const int mrope_delta = mtp_text_rope_delta();
         {
             Qwen35ProfSpan ps(q0, active_prof_, "mtp_draft");
-            if (r0.lm_head.dense_dpas_repacked || (r0.lm_head.type == GGML_Q8_0_P && q8p_dpas_active()))
+            if (prism_active || ptq10::is_prism_quant(r0.lm_head.type) || r0.lm_head.dense_dpas_repacked ||
+                (r0.lm_head.type == GGML_Q8_0_P && q8p_dpas_active()))
                 draft_with_graph_head(q0, r0, toks, P, k, mrope_delta);
             else
                 mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1, mrope_delta);
@@ -1916,7 +1927,9 @@ public:
                 }
             } else {
                 launch_rmsnorm(q0, r0.d_x, r0.output_norm, d_vnorm, M, cfg.n_embd, cfg.rms_eps);
-                launch_dense_gemm(q0, r0.lm_head, d_vnorm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
+                invalidate_rotation(r0);
+                launch_prism_gemm(q0, r0, r0.lm_head, d_vnorm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
+                invalidate_rotation(r0);
             }
         }
         Qwen35ProfSpan pick_span(q0, active_prof_, "mtp_verify");

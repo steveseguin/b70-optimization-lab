@@ -819,6 +819,14 @@ public:
         if (const JsonVal* rp = tc.find("rope_parameters")) {
             if (const JsonVal* v = rp->find("rope_theta")) rtheta = v->as_double(rtheta);
             if (const JsonVal* v = rp->find("partial_rotary_factor")) prf = v->as_double(prf);
+            // Wave-16O Track B: Qwen4 3D M-RoPE sections (HF text_config.rope_parameters.mrope_section, [11, 11, 10]),
+            // padded to ggml's four sections like gguf.hpp's <arch>.rope.dimension_sections ([11, 11, 10, 0]).
+            if (const JsonVal* v = rp->find("mrope_section"); v && v->is_arr() && !v->arr.empty()) {
+                cfg.rope_sections.clear();
+                cfg.rope_sections.reserve(std::max<size_t>(v->arr.size(), 4));
+                for (const JsonVal& s : v->arr) cfg.rope_sections.push_back(static_cast<int>(s.as_int(0)));
+                while (cfg.rope_sections.size() < 4) cfg.rope_sections.push_back(0);
+            }
         }
         cfg.rope_theta = static_cast<float>(rtheta);
         cfg.rope_dim = static_cast<int>(std::lround(static_cast<double>(cfg.head_dim) * prf));

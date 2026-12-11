@@ -486,7 +486,7 @@ class TestDownloaderAndReleaseInstall(unittest.TestCase):
             late.mkdir()
             real_catalog = catalog.built_in_catalog
             qwen4 = next(e for e in real_catalog() if e.id == "qwen4-35b-a3b")
-            primary, second = qwen4.files
+            primary, second = [f for f in qwen4.files if f.role in ("main", "shard")]
             first = _make_synthetic_gguf(early / primary.filename, "qwen4exp", "Synthetic Qwen4")
             later_first = late / primary.filename
             later_first.write_bytes(first.read_bytes())
@@ -2487,7 +2487,7 @@ int main() {
                 with self.subTest("missing value", args=args):
                     refused(*args, msg="needs a file path")
             with self.subTest("non-VLM model --vision", args=["--vision", mmproj]):
-                refused("--vision", mmproj, model=other, msg="--vision requires Inkling-2, qwen35, qwen35moe or gemma4")
+                refused("--vision", mmproj, model=other, msg="--vision requires Inkling-2, qwen35, qwen35moe, qwen4exp or gemma4")
             for args in (["--cache-load", state], ["--cache-save", state]):
                 with self.subTest("non-Inkling model", args=args):
                     refused(*args, model=other, msg="Inkling-2 options")

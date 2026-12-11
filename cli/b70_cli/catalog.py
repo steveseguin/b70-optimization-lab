@@ -243,6 +243,11 @@ def built_in_catalog() -> list[ModelEntry]:
                     role="shard",
                     hf_subdir="UD-Q4_K_XL",
                 ),
+                ModelFileSpec(
+                    filename="mmproj-BF16.gguf",
+                    hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                    role="vision",
+                ),
             ],
             release=B70_RUNTIME_RELEASE,
         ),
@@ -291,13 +296,20 @@ def built_in_catalog() -> list[ModelEntry]:
             verified_tps="Wave-16C, embedded MTP --mtp 2, lossless FP16 KV (256/256 bit-exact): 161.42 tok/s (1x) | "
                          "210.68 tok/s (4x TP=4)",
             hf_repo="ornith-ai/Ornith-1.5-35B-A3B-GGUF",
-            files=[ModelFileSpec(
-                filename="Ornith-1.5-35B-Q4_K_M.gguf",
-                hf_repo="ornith-ai/Ornith-1.5-35B-A3B-GGUF",
-                revision="fbbaed45c2f0e200276ffa51701a24d45dc7f57e",
-                bytes_size=21713462848,
-                sha256="ca6ea26329c88b78ffd90a85163be2e746c2fafd1024f56db47e499f117f9a7f",
-            )],
+            files=[
+                ModelFileSpec(
+                    filename="Ornith-1.5-35B-Q4_K_M.gguf",
+                    hf_repo="ornith-ai/Ornith-1.5-35B-A3B-GGUF",
+                    revision="fbbaed45c2f0e200276ffa51701a24d45dc7f57e",
+                    bytes_size=21713462848,
+                    sha256="ca6ea26329c88b78ffd90a85163be2e746c2fafd1024f56db47e499f117f9a7f",
+                ),
+                ModelFileSpec(
+                    filename="mmproj-Ornith-1.5-35B-BF16.gguf",
+                    hf_repo="ornith-ai/Ornith-1.5-35B-A3B-GGUF",
+                    role="vision",
+                ),
+            ],
             size_bytes=21713462848,
             release=B70_UNIVERSAL_RELEASE,
         ),

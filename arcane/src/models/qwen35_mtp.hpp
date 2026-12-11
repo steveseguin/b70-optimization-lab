@@ -26,6 +26,7 @@
 
 #include "model_graph.hpp"
 #include "device.hpp"
+#include "ptq10_ops.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "xe2_kquant_moe_dpas_m8.hpp"
@@ -82,6 +83,10 @@ struct Qwen35MtpTargetInfo {
     uint32_t lm_head_type = 0; // the target's lm_head layout (the draft shortlist needs a row-major type)
     int lm_head_rows = 0;      // Wave-13B: rows of the lm_head passed to draft() (0 = vocab; TP > 1 vocab shard of
                                // rank 0 = rows [0, vocab / tp)): the draft argmax never reads past them
+    bool prism_inverse_embedding = false;
+    bool prism_explicit_signs = false;
+    int prism_block_size = 1024;
+    const float* prism_embd_signs = nullptr;
 };
 
 class Qwen35Mtp {
@@ -130,7 +135,8 @@ public:
     // planes start at N * row bytes, so a shorter N would read the wrong scales).
     static bool row_major_type(uint32_t type) noexcept {
         return type == GGML_F32 || type == GGML_F16 || type == GGML_BF16 || type == GGML_Q8_0 || type == GGML_Q4_0 ||
-               type == GGML_Q4_K || type == GGML_Q5_K || type == GGML_Q6_K;
+               type == GGML_Q4_K || type == GGML_Q5_K || type == GGML_Q6_K ||
+               type == GGML_PTQ1_0 || type == GGML_PQ2_0;
     }
 
     // In-place exact planar repack of one 2D weight (same quantized values and scales, planar layout). Types without
@@ -181,6 +187,10 @@ public:
 private:
     void init(DeviceContext& dev, const GGUFFile& g) {
         const std::string pre = "blk." + std::to_string(t.n_trunk) + ".";
+        for (const auto& [name, tensor] : g.tensors) {
+            if (name.starts_with(pre) && ptq10::is_prism_quant(tensor.type))
+                fail("unsupported Prism-quantized nextn tensor " + name);
+        }
         const int E = t.n_embd, qd = t.n_heads * t.head_dim, kvd = t.n_kv_heads * t.head_dim;
         auto need = [&](const std::string& name, int ne0, int ne1, int ne2 = 0) -> const TensorInfo& {
             const TensorInfo* ti = g.find(pre + name);
@@ -401,6 +411,18 @@ public:
         }
     }
 
+    void lookup_tok_embd(sycl::queue& q, const DevWeight& tok_embd, int M) {
+        const int E = t.n_embd;
+        if (t.prism_inverse_embedding && t.prism_explicit_signs && !t.prism_embd_signs)
+            fail("missing Prism signs for inverse token embedding");
+        if (ptq10::is_prism_quant(tok_embd.type))
+            ptq10::launch_embed_lookup(q, tok_embd.ptr, d_tok, d_emb, M, E, t.vocab, tok_embd.type);
+        else
+            launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tok, d_emb, M, E, 1.0f);
+        if (t.prism_inverse_embedding)
+            ptq10::launch_fwht(q, d_emb, t.prism_embd_signs, d_emb, M, E, /*inverse=*/true, 0, 0, 0, t.prism_block_size);
+    }
+
     // The nextn block on M <= MAX_ROWS rows at drafter positions [pos0, pos0 + M): tokens are already in d_tok,
     // h rows at h_in ([M, E]). Leaves the block output in d_x and writes K/V rows [pos0, pos0 + M).
     // Wave-15I: rope_delta is the target's M-RoPE text offset (MropePlanner::delta(), rope position - sequence index)
@@ -412,7 +434,7 @@ public:
         if (pos0 < 0 || pos0 + M > t.max_ctx) throw std::runtime_error("qwen35 MTP: position outside the KV cache");
         const int E = t.n_embd, qd = t.n_heads * t.head_dim, kvd = t.n_kv_heads * t.head_dim;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(t.head_dim));
-        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tok, d_emb, M, E, 1.0f);
+        lookup_tok_embd(q, tok_embd, M);
         launch_mtp_eh_concat(q, d_emb, h_in, enorm, hnorm, d_cat, M, 1, E, t.rms_eps);
         launch_gemm(q, eh_proj.type, eh_proj.ptr, d_cat, d_x, E, 2 * E, M);
 
@@ -456,7 +478,7 @@ public:
         if (M <= 0 || M > MAX_ROWS) throw std::runtime_error("qwen35 MTP: bad row count");
         if (pos0 < 0 || pos0 + M > t.max_ctx) throw std::runtime_error("qwen35 MTP: position outside the KV cache");
         const int E = t.n_embd, kvd = t.n_kv_heads * t.head_dim;
-        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tok, d_emb, M, E, 1.0f);
+        lookup_tok_embd(q, tok_embd, M);
         launch_mtp_eh_concat(q, d_emb, h_in, enorm, hnorm, d_cat, M, 1, E, t.rms_eps);
         launch_gemm(q, eh_proj.type, eh_proj.ptr, d_cat, d_x, E, 2 * E, M);
         launch_rmsnorm(q, d_x, attn_norm, d_norm, M, E, t.rms_eps);
@@ -528,6 +550,7 @@ public:
     // rope_delta: the target's M-RoPE offset for the text rows P.. (0 without a picture since reset).
     void draft(sycl::queue& q, const DevWeight& tok_embd, const DevWeight& lm_head, int32_t cur_tok, int P, int k,
                int32_t* out, int rope_delta = 0) {
+        if (ptq10::is_prism_quant(lm_head.type)) fail("Prism-quantized lm_head requires graph projection");
         const size_t E = static_cast<size_t>(t.n_embd);
         int32_t tok = cur_tok;
         q.memcpy(d_hin, d_h, E * sizeof(float));

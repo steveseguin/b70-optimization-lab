@@ -3,7 +3,9 @@
 
 #include "model_factories.hpp"
 #include "qwen4_graph.hpp"
+#include "tokenizer.hpp"
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -88,20 +90,54 @@ void validate_qwen4_mtp_layer(const Qwen4MtpWeights& weights, const ModelConfig&
     expect("ffn_down_shexp", sff, emb);
 }
 
+namespace {
+// Wave-16O Track B: b70_engine sets B70_QWEN4_VISION_PATH from --vision <mmproj.gguf> on qwen4exp. Consumed (and
+// cleared) before the weights load so a failed launch never leaks the path into a later factory.
+std::string take_qwen4_vision_path() {
+    const char* env = std::getenv("B70_QWEN4_VISION_PATH");
+    std::string path = (env && *env) ? std::string(env) : std::string();
+#if defined(__linux__)
+    unsetenv("B70_QWEN4_VISION_PATH");
+#endif
+    return path;
+}
+} // namespace
+
 std::unique_ptr<ModelGraph> make_qwen4_graph_safetensors(const SafetensorsSet& sf, const std::vector<int>& cards,
                                                          int ctx_limit, bool use_q8_kv, int mtp_draft, int num_slots,
                                                          const AdaptiveMtpConfig& mtp_adaptive,
                                                          const std::string& dflash_dir, int spec_k) {
-    return std::make_unique<Qwen4Graph>(sf, cards, ctx_limit, use_q8_kv, mtp_draft, num_slots, mtp_adaptive, dflash_dir,
-                                        spec_k);
+    const std::string vis_path = take_qwen4_vision_path();
+    auto g = std::make_unique<Qwen4Graph>(sf, cards, ctx_limit, use_q8_kv, mtp_draft, num_slots, mtp_adaptive,
+                                          dflash_dir, spec_k);
+    if (!vis_path.empty()) g->attach_vision(vis_path);
+    return g;
 }
 
 std::unique_ptr<ModelGraph> make_qwen4_graph_gguf(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                                   bool use_q8_kv, int mtp_draft, int num_slots,
                                                   const AdaptiveMtpConfig& mtp_adaptive, const std::string& dflash_dir,
                                                   int spec_k) {
-    return std::make_unique<Qwen4Graph>(gguf, cards, ctx_limit, use_q8_kv, mtp_draft, num_slots, mtp_adaptive,
-                                        dflash_dir, spec_k);
+    const std::string vis_path = take_qwen4_vision_path();
+    auto g = std::make_unique<Qwen4Graph>(gguf, cards, ctx_limit, use_q8_kv, mtp_draft, num_slots, mtp_adaptive,
+                                          dflash_dir, spec_k);
+    if (!vis_path.empty()) {
+        // Some GGUFs put <|image_pad|> only in the vocabulary. Resolve it once at attach.
+        const auto ple_id = gguf.meta_i.find(gguf.cfg.arch + ".ple.image_token_id");
+        if (ple_id == gguf.meta_i.end() || ple_id->second <= 0 || ple_id->second >= g->cfg.vocab_size) {
+            int32_t id = -1;
+            try {
+                id = GGUFTokenizer::from_gguf(gguf.file.path).token_id("<|image_pad|>");
+            } catch (const std::runtime_error& e) {
+                if (!std::string_view(e.what()).starts_with("GGUFTokenizer: missing tokenizer.ggml.tokens in ")) throw;
+            }
+            g->cfg.ple_image_token_id = id >= 0 && id < g->cfg.vocab_size ? id : 0;
+        } else {
+            g->cfg.ple_image_token_id = static_cast<int32_t>(ple_id->second);
+        }
+        g->attach_vision(vis_path);
+    }
+    return g;
 }
 
 bool qwen4_ple_vram_requested() { return ple_vram_mode_from_env() != PleVramMode::Off; }
