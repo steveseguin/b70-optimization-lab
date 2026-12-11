@@ -3216,6 +3216,364 @@ inline bool try_launch_xebit4_esimd_xmx(
     return true;
 }
 
+// Wave-16D: double-buffered SLM shares unpacked weights across four M tiles.
+// With one K split, each output follows the incumbent ascending-K DPAS order.
+namespace xebit4_coop {
+namespace es  = sycl::ext::intel::esimd;
+namespace esx = sycl::ext::intel::experimental::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
+using hf = sycl::half;
+
+ESIMD_INLINE es::simd<hf, 256> unpack_xebit4_b_fma(
+    es::simd<uint32_t, 16> w0, es::simd<uint32_t, 16> w1,
+    es::simd<uint16_t, 16> uw, int g
+) SYCL_ESIMD_FUNCTION {
+    const es::simd<hf, 16> ug =
+        es::simd<hf, 16>((uw >> static_cast<uint16_t>(4 * g)) &
+                         static_cast<uint16_t>(0xFu)) + hf(1.0f);
+    es::simd<hf, 32> ug2;
+    ug2.template select<16, 2>(0) = ug;
+    ug2.template select<16, 2>(1) = ug;
+    const es::simd<hf, 32> bias = ug2 * hf(-1032.0f);
+    const es::simd<uint32_t, 16> w0_lo = w0 & 0x0F0F0F0Fu;
+    const es::simd<uint32_t, 16> w0_hi = (w0 >> 4u) & 0x0F0F0F0Fu;
+    const es::simd<uint32_t, 16> w1_lo = w1 & 0x0F0F0F0Fu;
+    const es::simd<uint32_t, 16> w1_hi = (w1 >> 4u) & 0x0F0F0F0Fu;
+    es::simd<hf, 256> b;
+    auto emit = [&](int pair, es::simd<uint32_t, 16> bits) SYCL_ESIMD_FUNCTION {
+        bits |= 0x64006400u;
+        const es::simd<hf, 32> h2 = bits.template bit_cast_view<hf>();
+        b.template select<32, 1>(pair * 32) = esx::fma(h2, ug2, bias);
+    };
+    emit(0, (w0_lo & 0x00FFu) | ((w0_lo & 0xFF00u) << 8u));
+    emit(1, ((w0_lo & 0x00FF0000u) >> 16u) | ((w0_lo & 0xFF000000u) >> 8u));
+    emit(2, (w0_hi & 0x00FFu) | ((w0_hi & 0xFF00u) << 8u));
+    emit(3, ((w0_hi & 0x00FF0000u) >> 16u) | ((w0_hi & 0xFF000000u) >> 8u));
+    emit(4, (w1_lo & 0x00FFu) | ((w1_lo & 0xFF00u) << 8u));
+    emit(5, ((w1_lo & 0x00FF0000u) >> 16u) | ((w1_lo & 0xFF000000u) >> 8u));
+    emit(6, (w1_hi & 0x00FFu) | ((w1_hi & 0xFF00u) << 8u));
+    emit(7, ((w1_hi & 0x00FF0000u) >> 16u) | ((w1_hi & 0xFF000000u) >> 8u));
+    return b;
+}
+
+template <int TM, int TN>
+ESIMD_INLINE void store_xmx_tiles(
+    es::simd<float, 128> acc[TM][TN],
+    const float* d_row, float* Y_out,
+    int n0, int m0, int N, int M, bool apply_d_row
+) SYCL_ESIMD_FUNCTION {
+    const size_t N_sz = static_cast<size_t>(N);
+    const unsigned y_surf_w = static_cast<unsigned>(N * 4) - 1u;
+    const unsigned y_surf_h = static_cast<unsigned>(M) - 1u;
+    es::simd<float, 16> dr[TN];
+    if (apply_d_row) {
+        #pragma unroll
+        for (int ni = 0; ni < TN; ++ni) {
+            dr[ni] = es::block_load<float, 16>(d_row + n0 + ni * 16);
+        }
+    }
+    #pragma unroll
+    for (int mi = 0; mi < TM; ++mi) {
+        const int mt = m0 + mi * 8;
+        if (mt >= M) break;
+        if (apply_d_row) {
+            #pragma unroll
+            for (int ni = 0; ni < TN; ++ni) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    acc[mi][ni].template select<16, 1>(r * 16) *= dr[ni];
+                }
+            }
+        }
+        if (mt + 8 <= M) {
+            #pragma unroll
+            for (int ni = 0; ni < TN; ++ni) {
+                esx::lsc_store_2d<float, 16, 8>(Y_out, y_surf_w, y_surf_h, y_surf_w, n0 + ni * 16, mt, acc[mi][ni]);
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int m_row = mt + r;
+                if (m_row < M) {
+                    float* yrow = Y_out + static_cast<size_t>(m_row) * N_sz + n0;
+                    #pragma unroll
+                    for (int ni = 0; ni < TN; ++ni) {
+                        es::block_store<float, 16>(yrow + ni * 16, acc[mi][ni].template select<16, 1>(r * 16));
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int TM, int TN, bool DOUBLE_BUFFER, bool KSPLIT_ON>
+struct EsimdXeBit4XmxCoopKernel {
+    static_assert(TM >= 1 && TM <= 4, "TM in 1..4 keeps <= 128 GRFs");
+    static_assert(TN == 1 || TN == 2, "TN must be 1 or 2");
+    static constexpr int WG_N = 2;
+    static constexpr int WG_M = 4;
+    static_assert(WG_N * WG_M <= 8, "ESIMD WG must stay <= 8 threads");
+    static constexpr int M_TILE = TM * 8;
+    static constexpr int N_TILE = TN * 16;
+    static constexpr int BM_WG  = M_TILE * WG_M;
+    static constexpr int BN_WG  = N_TILE * WG_N;
+    static constexpr uint32_t BUF_BYTES = 4u * WG_N * TN * 512u;
+    static constexpr uint32_t SLM_BYTES = DOUBLE_BUFFER ? (2u * BUF_BYTES) : BUF_BYTES;
+
+    const uint32_t* q_pack;
+    const uint16_t* u_pack;
+    const float* d_row;
+    const sycl::half* P_rot;
+    float* Y;
+    int N, K, M, Mpad, k_splits;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM_BYTES>();
+        const int ln = static_cast<int>(it.get_local_id(0));
+        const int lm = static_cast<int>(it.get_local_id(1));
+        const int g0 = static_cast<int>(it.get_group(0));
+        const int gn = KSPLIT_ON ? (g0 / k_splits) : g0;
+        const int ks = KSPLIT_ON ? (g0 % k_splits) : 0;
+        const int n0 = (gn * WG_N + ln) * N_TILE;
+        const int m0 = (static_cast<int>(it.get_group(1)) * WG_M + lm) * M_TILE;
+
+        const size_t N_sz = static_cast<size_t>(N);
+        const unsigned q_surf_w = static_cast<unsigned>(N * 4) - 1u;
+        const unsigned q_surf_h = static_cast<unsigned>(K / 8) - 1u;
+        const unsigned p_surf_w = static_cast<unsigned>(K * 2) - 1u;
+        const unsigned p_surf_h = static_cast<unsigned>(Mpad) - 1u;
+
+        const int ur_tot   = K / 64;
+        const int ur_chunk = KSPLIT_ON ? (ur_tot / k_splits) : ur_tot;
+        const int ur_begin = KSPLIT_ON ? (ks * ur_chunk) : 0;
+        const int ur_end   = KSPLIT_ON ? (ur_begin + ur_chunk) : ur_tot;
+        float* Y_out = KSPLIT_ON ? (Y + static_cast<size_t>(ks) * static_cast<size_t>(M) * N_sz) : Y;
+
+        es::simd<float, 128> acc[TM][TN];
+        #pragma unroll
+        for (int mi = 0; mi < TM; ++mi) {
+            #pragma unroll
+            for (int ni = 0; ni < TN; ++ni) acc[mi][ni] = 0.0f;
+        }
+
+        auto store_b = [](uint32_t off, es::simd<hf, 256> b) SYCL_ESIMD_FUNCTION {
+            es::slm_block_store<hf, 128>(off, b.template select<128, 1>(0));
+            es::slm_block_store<hf, 128>(off + 256u, b.template select<128, 1>(128));
+        };
+        auto load_b = [](uint32_t off) SYCL_ESIMD_FUNCTION -> es::simd<hf, 256> {
+            es::simd<hf, 256> b;
+            b.template select<128, 1>(0) = es::slm_block_load<hf, 128>(off);
+            b.template select<128, 1>(128) = es::slm_block_load<hf, 128>(off + 256u);
+            return b;
+        };
+
+        const int tid = lm * WG_N + ln;
+        for (int ur = ur_begin; ur < ur_end; ++ur) {
+            const uint32_t buf = DOUBLE_BUFFER ? static_cast<uint32_t>((ur - ur_begin) & 1) * BUF_BYTES : 0u;
+            if constexpr (TN == 2) {
+                const int nt = tid & 3;
+                const int g_base = (tid >> 2) * 2;
+                const int pn = gn * BN_WG + nt * 16;
+                const int pr = ur * 8 + (tid >> 2) * 4;
+                const auto uw = es::block_load<uint16_t, 16>(u_pack + static_cast<size_t>(ur) * N_sz + pn);
+                auto w = esx::lsc_load_2d<uint32_t, 16, 4, 1, false, false>(
+                    q_pack, q_surf_w, q_surf_h, q_surf_w, pn, pr);
+                const uint32_t dst = buf + static_cast<uint32_t>(g_base * 4 + nt) * 512u;
+                store_b(dst, unpack_xebit4_b_fma(w.template select<16, 1>(0), w.template select<16, 1>(16), uw, g_base));
+                store_b(dst + 4u * 512u, unpack_xebit4_b_fma(w.template select<16, 1>(32), w.template select<16, 1>(48), uw, g_base + 1));
+            } else {
+                const int nt = tid & 1;
+                const int g_val = tid >> 1;
+                const int pn = gn * BN_WG + nt * 16;
+                const int pr = ur * 8 + g_val * 2;
+                const auto uw = es::block_load<uint16_t, 16>(u_pack + static_cast<size_t>(ur) * N_sz + pn);
+                auto w = esx::lsc_load_2d<uint32_t, 16, 2, 1, false, false>(
+                    q_pack, q_surf_w, q_surf_h, q_surf_w, pn, pr);
+                const uint32_t dst = buf + static_cast<uint32_t>(g_val * 2 + nt) * 512u;
+                store_b(dst, unpack_xebit4_b_fma(w.template select<16, 1>(0), w.template select<16, 1>(16), uw, g_val));
+            }
+            es::barrier();
+
+            if (m0 < M) {
+                #pragma unroll 1
+                for (int g = 0; g < 4; ++g) {
+                    const int k_off = (ur * 8 + g * 2) * 8;
+                    es::simd<hf, 128> a[TM];
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi) {
+                        if (m0 + mi * 8 < M) {
+                            a[mi] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(
+                                P_rot, p_surf_w, p_surf_h, p_surf_w, k_off, m0 + mi * 8);
+                        }
+                    }
+                    const uint32_t src = buf + static_cast<uint32_t>((g * WG_N + ln) * TN) * 512u;
+                    es::simd<hf, 256> b = load_b(src);
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi) {
+                        if (m0 + mi * 8 < M) {
+                            acc[mi][0] = xmx::dpas<8, 8, float>(acc[mi][0], b, a[mi]);
+                        }
+                    }
+                    if constexpr (TN == 2) {
+                        b = load_b(src + 512u);
+                        #pragma unroll
+                        for (int mi = 0; mi < TM; ++mi) {
+                            if (m0 + mi * 8 < M) {
+                                acc[mi][1] = xmx::dpas<8, 8, float>(acc[mi][1], b, a[mi]);
+                            }
+                        }
+                    }
+                }
+            }
+            if constexpr (!DOUBLE_BUFFER) es::barrier();
+        }
+
+        if (m0 < M) {
+            store_xmx_tiles<TM, TN>(acc, d_row, Y_out, n0, m0, N, M, !KSPLIT_ON);
+        }
+    }
+};
+
+template <int KS, bool APPLY_DROW>
+struct EsimdKsplitReduceScaleKernel {
+    const float* Y_part;
+    const float* d_row;
+    float* Y;
+    int M, N;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int V = 64;
+        const int n0 = static_cast<int>(it.get_global_id(0)) * V;
+        const int m  = static_cast<int>(it.get_global_id(1));
+        if (n0 >= N || m >= M) return;
+
+        const size_t plane = static_cast<size_t>(M) * static_cast<size_t>(N);
+        const size_t off   = static_cast<size_t>(m) * static_cast<size_t>(N) + n0;
+
+        es::simd<float, V> sum = es::block_load<float, V>(Y_part + off);
+        #pragma unroll
+        for (int k = 1; k < KS; ++k) {
+            sum += es::block_load<float, V>(Y_part + static_cast<size_t>(k) * plane + off);
+        }
+        if constexpr (APPLY_DROW) {
+            sum *= es::block_load<float, V>(d_row + n0);
+        }
+        es::block_store<float, V>(Y + off, sum);
+    }
+};
+
+template <int TM, int KS>
+inline void launch_coop(
+    sycl::queue& q, const uint32_t* qp, const uint16_t* up, const float* dr,
+    const sycl::half* P_rot, float* Y,
+    int N, int K, int M, int Mpad
+) {
+    using Kern = EsimdXeBit4XmxCoopKernel<TM, 2, true, (KS > 1)>;
+    const int gn = N / Kern::BN_WG;
+    const int gm = (M + Kern::BM_WG - 1) / Kern::BM_WG;
+    float* dst = Y;
+    if constexpr (KS > 1) {
+        const size_t need = static_cast<size_t>(KS) * M * N;
+        dst = xebit4_scratch_pool().acquire_ks(q, need);
+    }
+    prof_emit(q.parallel_for(
+        sycl::nd_range<2>({static_cast<size_t>(gn * KS) * Kern::WG_N, static_cast<size_t>(gm) * Kern::WG_M},
+                          {Kern::WG_N, Kern::WG_M}),
+        Kern{qp, up, dr, P_rot, dst, N, K, M, Mpad, KS}));
+    if constexpr (KS > 1) {
+        const int chunks_n = N / 64;
+        const int wg_n = (chunks_n >= 8) ? 8 : chunks_n;
+        prof_emit(q.parallel_for(
+            sycl::nd_range<2>({static_cast<size_t>((chunks_n + wg_n - 1) / wg_n * wg_n), static_cast<size_t>(M)},
+                              {static_cast<size_t>(wg_n), 1}),
+            EsimdKsplitReduceScaleKernel<KS, true>{dst, dr, Y, M, N}));
+    }
+}
+
+} // namespace xebit4_coop
+
+inline bool try_launch_xebit4_esimd_coop(
+    sycl::queue& q, const uint8_t* W, const sycl::half* P_rot, float* Y,
+    int N, int K, int M, int Mpad, const float* bias, bool add_to_y
+) {
+    static const bool use_coop = env_flag("B70_XEBIT4_COOP_XMX", true);
+    static const bool use_esimd_xmx = env_flag("B70_XEBIT4_ESIMD_XMX", true);
+    static const bool coop_ks_lossless = env_flag("B70_XEBIT4_COOP_KS_LOSSLESS", false);
+    if (!use_coop || !use_esimd_xmx || verify_mode_on() || M < 17 || !q.is_in_order() || bias != nullptr || add_to_y)
+        return false;
+    if (N < 64 || (N % 64) != 0 || K < 64 || (K % 64) != 0) return false;
+    constexpr long long SURF_MAX = 1LL << 24;
+    if (2LL * K > SURF_MAX || 4LL * N > SURF_MAX || Mpad > SURF_MAX) return false;
+
+    const bool int8_on = xebit4_int8_prefill_enabled();
+    using Int8 = EsimdXeBit4Int8XmxKernel<true>;
+    using Fp16 = EsimdXeBit4XmxKernel<4, 4, 2, true>;
+    const int gm_int8 = (M + Int8::BM_WG - 1) / Int8::BM_WG;
+    const int gm_fp16 = (M + Fp16::BM_WG - 1) / Fp16::BM_WG;
+    const bool int8_would_run = int8_on && M >= 64 && K <= 65536 && K % 128 == 0 &&
+        Mpad >= gm_int8 * Int8::BM_WG && static_cast<long long>(N / Int8::BN_WG) * gm_int8 >= 32;
+    const bool fp16_would_run = M >= 64 && N % Fp16::BN_WG == 0 && Mpad >= gm_fp16 * Fp16::BM_WG &&
+        static_cast<long long>(N / Fp16::BN_WG) * gm_fp16 >= 32;
+    if (int8_would_run || fp16_would_run) {
+        if (M >= 256 || N > 2048) return false;
+        if (int8_would_run && N == 2048 && K == 512 && M >= 128) return false;
+    }
+
+    const auto* qp = reinterpret_cast<const uint32_t*>(W);
+    const auto* up = reinterpret_cast<const uint16_t*>(W + xebit4_u_offset(N, K));
+    const auto* dr = reinterpret_cast<const float*>(W + xebit4_d_offset(N, K));
+    auto off64 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) != 0u; };
+    if (off64(qp) || off64(up) || off64(dr) || off64(P_rot) || off64(Y)) return false;
+
+    // Split reductions change FP32 addition order. Keep large lossless projections
+    // unsplit unless the operator explicitly enables the alternative reduction.
+    const bool allow_ksplit = int8_on || coop_ks_lossless || M <= 32 || N <= 512;
+    const int ur_tot = K / 64;
+    int tm = 2;
+    int ks = 1;
+    if (!allow_ksplit) {
+        if (N <= 2048 && M <= 64) tm = 1;
+    } else if (M <= 32 || (N <= 1024 && M <= 64 && ur_tot >= 16 && ur_tot % 8 == 0)) {
+        tm = 1;
+        if (N <= 1024 && ur_tot >= 16 && ur_tot % 8 == 0) ks = 8;
+        else if (ur_tot % 4 == 0) ks = 4;
+        else if (ur_tot % 2 == 0) ks = 2;
+    } else {
+        const bool prefer_four = (M <= 128 && N <= 2048) || (M <= 64 && N >= 12288) ||
+                                 (M > 128 && N <= 1024);
+        if (prefer_four && ur_tot % 4 == 0) ks = 4;
+        else if (ur_tot % 2 == 0) ks = 2;
+    }
+    const int bm_wg = tm * 32;
+    if (Mpad < ((M + bm_wg - 1) / bm_wg) * bm_wg) return false;
+
+    using xebit4_coop::launch_coop;
+    if (tm == 1) {
+        if (ks == 8)      launch_coop<1, 8>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else if (ks == 4) launch_coop<1, 4>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else if (ks == 2) launch_coop<1, 2>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else              launch_coop<1, 1>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+    } else {
+        if (ks == 4)      launch_coop<2, 4>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else if (ks == 2) launch_coop<2, 2>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else              launch_coop<2, 1>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+    }
+    return true;
+}
+
+
 inline void launch_xebit4_gemm(
     sycl::queue& q, const uint8_t* W, const float* X, float* Y,
     int N, int K, int M, const float* bias = nullptr, bool add_to_y = false,
@@ -3232,6 +3590,8 @@ inline void launch_xebit4_gemm(
         if (!reuse_rot) {
             launch_xebit4_fwht_f16(q, X, P_rot, M, Mpad, K, meta);
         }
+        if (M >= 17 && !verify_mode_on() &&
+            try_launch_xebit4_esimd_coop(q, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;
         const int ur_tot = K / 64;
         if (M <= 32) {
             int ks = 1;

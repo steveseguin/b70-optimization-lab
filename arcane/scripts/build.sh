@@ -246,5 +246,25 @@ if [ "$(basename "$OUT")" = "b70_engine" ]; then
 elif [ "$(basename "$OUT")" = "arcane" ]; then
   ln -sf arcane "$(dirname "$OUT")/b70_engine"
 fi
+
+# Wave-16D (PR #281): the GPU-free arcane_tokenizer CPU sidecar (V/E/E0 pipe, shared tokenizer_pipe.hpp) beside the
+# engine. Pure host C++20 (no SYCL, no oneAPI): one g++ call, not a sixth SYCL TU. Skipped explicitly when the source
+# is absent (trimmed trees) or no host compiler exists; universal_server.py only uses it with
+# --native-tokenizer-helper and falls back to the worker tokenizer otherwise.
+TOK_SRC="$HERE/tools/arcane_tokenizer.cpp"
+TOK_OUT="$(dirname "$OUT")/arcane_tokenizer"
+CXX_HOST_BIN="${CXX_HOST:-g++}"
+if [ ! -f "$TOK_SRC" ]; then
+  rm -f "$TOK_OUT"
+  echo "==> SKIPPED arcane_tokenizer ($TOK_SRC not present)"
+elif ! command -v "$CXX_HOST_BIN" > /dev/null 2>&1; then
+  rm -f "$TOK_OUT"
+  echo "==> SKIPPED arcane_tokenizer (host compiler '$CXX_HOST_BIN' not found; set CXX_HOST)"
+else
+  echo "==> Compiling host-only arcane_tokenizer -> $TOK_OUT ($CXX_HOST_BIN -O2 -std=c++20)..."
+  "$CXX_HOST_BIN" -O2 -std=c++20 -Wall -Wextra -DB70_SHARED_HOST_ONLY "-I$HERE/include" "-I$HERE/include/runtime" "-I$HERE/include/loaders" \
+    "$TOK_SRC" -o "$TOK_OUT" || { echo "ERROR: arcane_tokenizer compilation failed" >&2; exit 1; }
+  ls -lh "$TOK_OUT"
+fi
 ls -lh "$OUT"
 echo "Built unified Arcane ($OUT) successfully."

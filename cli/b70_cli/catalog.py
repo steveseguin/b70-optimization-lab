@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .config import load_config
+from . import gguf as _gguf
 from .gguf import is_auxiliary_gguf, read_gguf_meta, split_shard_total_bytes
 from .hardware import get_b70_home
 
@@ -46,6 +48,59 @@ B70_UNIVERSAL_TP_ARCHS = frozenset({
     "llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp", "qwen35moe", "deepseek2", "glm4moelite",
 })
 B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
+
+# Wave-16D: Qwen3.5-family GGUFs (dense qwen35, MoE qwen35moe) carrying their own nextn MTP block (e.g. Ornith-1.5's
+# blk.40) self-speculate with no --draft file. Wave-16C measured Ornith-1.5-35B-A3B Q4_K_M at depth 2: 161.42 tok/s 1x
+# and 210.68 tok/s 4x, lossless (FP16 KV, 256/256 bit-exact vs plain decode), +21-28%. The CLI defaults to this depth
+# on one-sequence launches; an explicit --mtp N (including 0), --draft or --no-drafter always wins.
+QWEN35_EMBEDDED_MTP_ARCHS = frozenset({"qwen35", "qwen35moe"})
+QWEN35_EMBEDDED_MTP_DEFAULT = 2
+
+
+def _gguf_has_tensor(path: Path, name: str) -> bool:
+    """True when the GGUF's tensor table names ``name`` (header scan only; no tensor data is read)."""
+    want = name.encode("utf-8")
+    with path.open("rb") as fh:
+        if _gguf._read_exact(fh, 4) != _gguf.GGUF_MAGIC:
+            return False
+        _version, tensor_count, kv_count = struct.unpack("<IQQ", _gguf._read_exact(fh, 20))
+        for _ in range(kv_count):
+            _gguf._read_str(fh)
+            (vtype,) = struct.unpack("<I", _gguf._read_exact(fh, 4))
+            _gguf._skip_value(fh, vtype)
+        for _ in range(tensor_count):
+            tname = _gguf._read_str(fh)
+            (n_dims,) = struct.unpack("<I", _gguf._read_exact(fh, 4))
+            fh.seek(8 * n_dims + 4 + 8, 1)  # dims, ggml type, data offset
+            if tname == want:
+                return True
+    return False
+
+
+def embedded_mtp_layers(entry: "ModelEntry") -> int:
+    """Number of nextn MTP layers embedded in a local Qwen3.5-family GGUF (0 when none or unreadable).
+
+    Mirrors arcane/include/loaders/gguf.hpp: ``<arch>.nextn_predict_layers`` when present; otherwise a file whose last
+    block holds ``nextn.eh_proj.weight`` and no ``attn_norm.weight`` (41-block Ornith files without the key) has one."""
+    arch = (entry.architecture or "").lower()
+    if arch not in QWEN35_EMBEDDED_MTP_ARCHS or not entry.local_path:
+        return 0
+    path = Path(entry.local_path)
+    if not path.is_file() or path.suffix.lower() != ".gguf":
+        return 0
+    try:
+        meta = read_gguf_meta(path)
+        layers = int(meta.get("nextn_predict_layers") or 0)
+        if layers > 0:
+            return layers
+        n_blocks = int(meta.get("block_count") or 0)
+        if n_blocks > 1:
+            last = f"blk.{n_blocks - 1}."
+            if _gguf_has_tensor(path, last + "nextn.eh_proj.weight") and not _gguf_has_tensor(path, last + "attn_norm.weight"):
+                return 1
+    except (OSError, ValueError, KeyError, struct.error):
+        return 0
+    return 0
 
 
 def is_native_universal_meta(meta: dict[str, Any]) -> bool:
@@ -231,7 +286,10 @@ def built_in_catalog() -> list[ModelEntry]:
             tier=1,
             engine="b70-universal",
             architecture="qwen35moe",
-            summary="21.7 GB GGUF. Arcane Qwen3.5 MoE on 1, 2 or 4 B70s.",
+            summary="21.7 GB GGUF. Arcane Qwen3.5 MoE on 1, 2 or 4 B70s. Embedded blk.40 MoE MTP is on by default "
+                    "(--mtp 2, no --draft file; --mtp 0 turns it off).",
+            verified_tps="Wave-16C, embedded MTP --mtp 2, lossless FP16 KV (256/256 bit-exact): 161.42 tok/s (1x) | "
+                         "210.68 tok/s (4x TP=4)",
             hf_repo="ornith-ai/Ornith-1.5-35B-A3B-GGUF",
             files=[ModelFileSpec(
                 filename="Ornith-1.5-35B-Q4_K_M.gguf",

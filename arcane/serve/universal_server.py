@@ -32,6 +32,7 @@ import os
 import queue
 import re
 import secrets
+import selectors
 import signal
 import socket
 import ssl
@@ -1260,11 +1261,175 @@ class TokHelper:
                     pipe.close()
 
 
+class NativeTokenizerSidecar:
+    """Optional local Arcane tokenizer process; a failed helper is retired for this server lifetime."""
+
+    def __init__(self, binary: str, model: str, pieces: list[bytes], timeout: float = 15.0):
+        # This experiment uses nonblocking Unix pipes. Never start a child on an unsupported host.
+        if os.name != "posix":
+            raise OSError("native tokenizer helper requires POSIX pipes")
+        self.timeout = timeout
+        self.pieces_count = len(pieces)
+        self.lock = threading.Lock()
+        self.buf = bytearray()
+        self.proc = subprocess.Popen([str(Path(binary).resolve()), model], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        try:
+            self.in_fd = self.proc.stdin.fileno()
+            self.out_fd = self.proc.stdout.fileno()
+            os.set_blocking(self.in_fd, False)
+            os.set_blocking(self.out_fd, False)
+            deadline = time.monotonic() + self.timeout
+            with selectors.DefaultSelector() as sel:
+                if self._readline(sel, deadline) != b"@@READY tokenizer":
+                    raise ValueError("unexpected tokenizer readiness marker")
+                self._write(sel, b"V\n", deadline)
+                if self._readline(sel, deadline) != f"@@VOCAB {len(pieces)}".encode():
+                    raise ValueError("different tokenizer vocabulary size")
+                for piece in pieces:
+                    if bytes.fromhex(self._readline(sel, deadline).decode("ascii")) != piece:
+                        raise ValueError("different tokenizer vocabulary piece")
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def active(self):
+        if self.proc is None:
+            return False
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is not None:
+                self._close_locked()
+                return False
+            return self.proc is not None
+
+    @staticmethod
+    def _wait(sel, fd, event, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("tokenizer pipe timed out")
+        sel.register(fd, event)
+        try:
+            if not sel.select(remaining):
+                raise TimeoutError("tokenizer pipe timed out")
+        finally:
+            sel.unregister(fd)
+
+    def _write(self, sel, wire, deadline):
+        data = memoryview(wire)
+        while data:
+            self._wait(sel, self.in_fd, selectors.EVENT_WRITE, deadline)
+            try:
+                n = os.write(self.in_fd, data)
+            except BlockingIOError:
+                continue
+            if not n:
+                raise EOFError("tokenizer input closed")
+            data = data[n:]
+
+    def _readline(self, sel, deadline):
+        scanned = 0
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("tokenizer reply timed out")
+            nl = self.buf.find(b"\n", scanned)
+            if nl >= 0:
+                out = bytes(self.buf[:nl])
+                del self.buf[:nl + 1]
+                return out
+            if len(self.buf) >= 16 * 1024 * 1024:
+                raise ValueError("tokenizer reply is too long")
+            self._wait(sel, self.out_fd, selectors.EVENT_READ, deadline)
+            try:
+                c = os.read(self.out_fd, 65536)
+            except BlockingIOError:
+                continue
+            if not c:
+                raise EOFError("tokenizer reply ended early")
+            scanned = len(self.buf)
+            self.buf.extend(c)
+
+    def encode_texts(self, items: list[tuple[str, bool]]) -> list[list[int]] | None:
+        wires = [((b"E " if special else b"E0 ") + text.encode("utf-8").hex().encode("ascii") + b"\n")
+                 for text, special in items]
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                if self.proc is not None:
+                    self._close_locked()
+                return None
+            deadline = time.monotonic() + self.timeout
+            try:
+                with selectors.DefaultSelector() as sel:
+                    out = []
+                    for wire in wires:
+                        self._write(sel, wire, deadline)
+                        row = self._readline(sel, deadline).split()
+                        if not row or row[0] != b"@@IDS":
+                            raise ValueError("unexpected tokenizer reply")
+                        ids = [int(i) for i in row[1:]]
+                        if any(i < 0 or i >= self.pieces_count for i in ids):
+                            raise ValueError("unexpected tokenizer ID")
+                        out.append(ids)
+                    return out
+            except (OSError, EOFError, ValueError):
+                self._close_locked()
+                print("[universal_server] native CPU tokenizer stopped; reverting to worker tokenizer",
+                      file=sys.stderr, flush=True)
+                return None
+
+    def encode_chat_wire(self, command: bytes) -> tuple[list[int], list[int]] | None:
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                if self.proc is not None:
+                    self._close_locked()
+                return None
+            deadline = time.monotonic() + self.timeout
+            try:
+                with selectors.DefaultSelector() as sel:
+                    self._write(sel, command, deadline)
+                    parts = self._readline(sel, deadline).split()
+                    if len(parts) < 2 or parts[0] != b"@@CHAT":
+                        raise ValueError("unexpected tokenizer chat reply")
+                    stops = [] if parts[1] == b"-" else [int(t) for t in parts[1].split(b",")]
+                    ids = [int(t) for t in parts[2:]]
+                    if any(i < 0 or i >= self.pieces_count for i in ids) or any(
+                            s < 0 or s >= self.pieces_count for s in stops):
+                        raise ValueError("unexpected tokenizer chat ID")
+                    return ids, stops
+            except (OSError, EOFError, ValueError):
+                self._close_locked()
+                print("[universal_server] native CPU tokenizer stopped; reverting to worker tokenizer",
+                      file=sys.stderr, flush=True)
+                return None
+
+    def _close_locked(self):
+        proc, self.proc = self.proc, None
+        self.buf.clear()
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+
+    def close(self):
+        with self.lock:
+            self._close_locked()
+
+
 class NativeEngineTokenizer:
     """Zero-dependency tokenizer backed directly by b70_engine --serve (V / E / E0 commands)."""
 
     def __init__(self, worker: "EngineWorker"):
         self.worker = worker
+        self.cpu_helper: NativeTokenizerSidecar | None = None
         self.pieces: list[bytes] = worker.load_vocab_pieces()
         self._short_cache: dict[tuple[str, bool], tuple[int, ...]] = {}
         self._short_cache_lock = threading.Lock()
@@ -1296,13 +1461,23 @@ class NativeEngineTokenizer:
             if cached is not None:
                 return list(cached)
             target = worker if worker is not None else self.worker
-            ids = target.encode_text(text, parse_special=parse_special)
+            ids = self._encode_one(target, text, parse_special)
             with self._short_cache_lock:
                 if len(self._short_cache) < 4096:
                     self._short_cache[key] = tuple(ids)
             return ids
         target = worker if worker is not None else self.worker
-        return target.encode_text(text, parse_special=parse_special)
+        return self._encode_one(target, text, parse_special)
+
+    def _encode_one(self, target, text: str, parse_special: bool) -> list[int]:
+        helper = getattr(self, "cpu_helper", None)
+        rows = helper.encode_texts([(text, parse_special)]) if helper is not None else None
+        return rows[0] if rows is not None else target.encode_text(text, parse_special=parse_special)
+
+    @property
+    def on_cpu_helper(self) -> bool:
+        helper = getattr(self, "cpu_helper", None)
+        return helper is not None and helper.active
 
     def encode_many(
         self,
@@ -1327,7 +1502,12 @@ class NativeEngineTokenizer:
                 misses.append(i)
         if misses:
             target = worker if worker is not None else self.worker
-            encoded = target.encode_texts([items[i] for i in misses])
+            batch = [items[i] for i in misses]
+            helper = getattr(self, "cpu_helper", None)
+            encoded = helper.encode_texts(batch) if helper is not None else None
+            if encoded is None:
+                # Retry the whole batch before publishing any IDs or caching any short piece.
+                encoded = target.encode_texts(batch)
             new_short = {}
             for i, ids in zip(misses, encoded):
                 out[i] = ids
@@ -1345,7 +1525,9 @@ class NativeEngineTokenizer:
         return self.pieces[tid] if 0 <= tid < len(self.pieces) else b""
 
     def close(self) -> None:
-        pass
+        helper = getattr(self, "cpu_helper", None)
+        if helper is not None:
+            helper.close()
 
 
 def parse_replica_card_groups(
@@ -2951,7 +3133,9 @@ class EngineWorker:
             out.append([int(x) for x in parts[1:]])
         return out
 
-    def encode_native_text_chat(self, messages: list[dict[str, Any]], thinking: bool) -> tuple[list[int], list[int]]:
+    def encode_native_text_chat(
+        self, messages: list[dict[str, Any]], thinking: bool, helper: Any = None
+    ) -> tuple[list[int], list[int]]:
         fields = ["TC", str(int(thinking))]
         roles = ("system", "user", "assistant", "developer") if self.native_text_chat == "minicpm5" else ("system", "user", "assistant")
         for message in messages:
@@ -2981,6 +3165,10 @@ class EngineWorker:
                     content = "<think>" + reasoning + "</think>" + content
             fields.append(role + ":" + content.encode("utf-8").hex())
         command = (" ".join(fields) + "\n").encode("ascii")
+        if helper is not None and callable(getattr(helper, "encode_chat_wire", None)):
+            via_helper = helper.encode_chat_wire(command)
+            if via_helper is not None:
+                return via_helper
         reply = _exchange_line(self, command)
         parts = reply.split()
         if len(parts) < 3 or parts[0] != b"@@CHAT":
@@ -3911,6 +4099,8 @@ def _spawn_replicas(
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
+    ap.add_argument("--native-tokenizer-helper", default="", metavar="PATH",
+                    help="Opt in to the local arcane_tokenizer CPU helper; falls back to worker tokenizer")
     ap.add_argument("--tokhelper", default="", help="Optional legacy tokhelper path; omit or pass 'native' for built-in GGUF tokenizer")
     ap.add_argument("--on-card", default="")
     ap.add_argument("--model", required=True, help="Path to GGUF file")
@@ -4208,7 +4398,7 @@ def make_http_handler(
                     "observed_spec_kind": primary_eng.observed_spec_kind,
                     "observed_spec_depth": primary_eng.observed_spec_depth,
                     "slots": primary_eng.slots,
-                    "tokenizer": tok_mode,
+                    "tokenizer": "native-cpu" if tok_mode == "native" and getattr(tok, "on_cpu_helper", False) is True else tok_mode,
                     "tool_dialect": active_dialect,
                     **phealth,
                 })
@@ -4344,7 +4534,12 @@ def make_http_handler(
                         # The LFM2.5 template opens <think> on every generation prompt; the engine follows it.
                         if native_chat == "lfm2" and lfm2_template_opens_think(chat_template or ""):
                             started_in_think = True
-                        prompt_ids, native_stops = eng.encode_native_text_chat(messages, started_in_think)
+                        cpu_helper = getattr(tok, "cpu_helper", None)
+                        prompt_ids, native_stops = (
+                            eng.encode_native_text_chat(messages, started_in_think, helper=cpu_helper)
+                            if cpu_helper is not None
+                            else eng.encode_native_text_chat(messages, started_in_think)
+                        )
                         if tool_prompt.markers:
                             prompt_ids = _splice_native_markers(
                                 tok, prompt_ids, eng, tool_prompt.markers,
@@ -4759,6 +4954,8 @@ def _register_close(stack: ExitStack, label: str, close: Callable[[], None]) -> 
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    if args.native_tokenizer_helper and args.tokhelper and args.tokhelper.lower() != "native":
+        ap.error("--native-tokenizer-helper cannot be combined with a legacy --tokhelper")
 
     if args.mtp < -1 or args.mtp > 7:
         ap.error(f"--mtp must be -1 (auto) or 0..7 (got {args.mtp})")
@@ -4845,6 +5042,13 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
 
         _register_close(resources, "tokenizer", tok.close)
+        if args.native_tokenizer_helper and isinstance(tok, NativeEngineTokenizer):
+            try:
+                tok.cpu_helper = NativeTokenizerSidecar(args.native_tokenizer_helper, args.model, tok.pieces)
+                print("[universal_server] native CPU tokenizer helper enabled", file=sys.stderr, flush=True)
+            except (OSError, EOFError, ValueError):
+                print("[universal_server] native CPU tokenizer unavailable; using worker tokenizer",
+                      file=sys.stderr, flush=True)
         handler_cls = make_http_handler(
             pool=pool,
             tok=tok,

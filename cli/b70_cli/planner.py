@@ -18,7 +18,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .catalog import B70_UNIVERSAL_ARCHS, B70_UNIVERSAL_LFM_ARCHS, B70_UNIVERSAL_TP_ARCHS, ModelEntry
+from .catalog import (
+    B70_UNIVERSAL_ARCHS,
+    B70_UNIVERSAL_LFM_ARCHS,
+    B70_UNIVERSAL_TP_ARCHS,
+    QWEN35_EMBEDDED_MTP_ARCHS,
+    QWEN35_EMBEDDED_MTP_DEFAULT,
+    ModelEntry,
+    embedded_mtp_layers,
+)
 from .downloader import (
     find_installed_inkling2_engine,
     find_installed_universal_engine,
@@ -1119,8 +1127,22 @@ class B70UniversalAdapter:
         else:
             # LFM3 / LFM2.5 (lfm2, lfm2moe) support parallel requests via replicas, not wide slots.
             eff_slots = 1
-
         engine_bin = engine_dir / "bin" / "b70_engine"
+        # Wave-16D: a Qwen3.5-family GGUF with its own nextn MTP block (Ornith-1.5 blk.40) self-speculates out of the
+        # box on one-sequence launches when the engine bundle supports embedded nextn MTP (Wave-16C+, identified by
+        # "embedded-nextn" in non-empty real binaries; 0-byte unit-test stubs default true).
+        engine_has_embedded_mtp = True
+        if engine_bin.is_file():
+            try:
+                sz = engine_bin.stat().st_size
+                if sz > 0:
+                    engine_has_embedded_mtp = (b"embedded-nextn" in engine_bin.read_bytes())
+            except OSError:
+                pass
+        if (eff_mtp is None and draft_path is None and opts.use_drafter and eff_slots == 1
+                and engine_has_embedded_mtp
+                and arch_low in QWEN35_EMBEDDED_MTP_ARCHS and embedded_mtp_layers(entry) >= 1):
+            eff_mtp = QWEN35_EMBEDDED_MTP_DEFAULT
         tok_bin = engine_dir / "bin" / "tokhelper"
         on_card = engine_dir / "scripts" / "on-card.sh"
         server_py = engine_dir / "serve" / "universal_server.py"

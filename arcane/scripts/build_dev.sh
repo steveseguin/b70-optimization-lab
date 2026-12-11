@@ -69,6 +69,15 @@ for obj in "${OBJS[@]}"; do
 done
 # B70_CFLAGS also reaches the link so e.g. -fsanitize=address links its runtime.
 icpx "${DEV_FLAGS[@]}" ${B70_CFLAGS:-} -fsycl-device-code-split=per_source "${OBJS[@]}" -o "$OUT"
+TOK_SRC="$HERE/tools/arcane_tokenizer.cpp"
+TOK_OUT="$(dirname "$OUT")/arcane_tokenizer"
+CXX_HOST_BIN="${CXX_HOST:-g++}"
+if [ -f "$TOK_SRC" ] && command -v "$CXX_HOST_BIN" > /dev/null 2>&1; then
+  "$CXX_HOST_BIN" -O2 -std=c++20 -Wall -Wextra -DB70_SHARED_HOST_ONLY "-I$HERE/include" "-I$HERE/include/runtime" "-I$HERE/include/loaders" \
+    "$TOK_SRC" -o "$TOK_OUT"
+else
+  rm -f "$TOK_OUT"
+fi
 t1=$(date +%s)
 ls -lh "$OUT"
 echo "Built Arcane dev JIT ($OUT) in $((t1 - t0))s."

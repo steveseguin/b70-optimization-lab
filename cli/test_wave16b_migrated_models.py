@@ -1,5 +1,6 @@
 """CLI routing and tensor-parallel launch plans for migrated GGUF models."""
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -119,3 +120,112 @@ class Wave16cLfm2Tests(unittest.TestCase):
                         planner.build_launch_plan(entry, planner.LaunchOptions(profile="concurrent",
                                                                                replica_cards="1,2"),
                                                   free_cards=free_cards)
+
+
+def _write_qwen35_gguf(path: Path, arch: str, *, nextn: int | None, blocks: int = 41,
+                       tensors: tuple[str, ...] = (), experts: int = 256) -> Path:
+    """Header-only GGUF (no tensor data) with an optional <arch>.nextn_predict_layers key and named tensor infos."""
+    def pack_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    kvs = [
+        ("general.architecture", 8, pack_str(arch)),
+        ("general.name", 8, pack_str("Ornith-1.5-35B-A3B")),
+        ("general.file_type", 4, struct.pack("<I", 15)),
+        (f"{arch}.context_length", 4, struct.pack("<I", 262144)),
+        (f"{arch}.block_count", 4, struct.pack("<I", blocks)),
+    ]
+    if experts:
+        kvs.append((f"{arch}.expert_count", 4, struct.pack("<I", experts)))
+    if nextn is not None:
+        kvs.append((f"{arch}.nextn_predict_layers", 4, struct.pack("<I", nextn)))
+    with path.open("wb") as f:
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kvs)))
+        for key, vtype, value in kvs:
+            f.write(pack_str(key) + struct.pack("<I", vtype) + value)
+        for name in tensors:
+            f.write(pack_str(name) + struct.pack("<I", 2) + struct.pack("<QQ", 2048, 512) + struct.pack("<IQ", 0, 0))
+    return path
+
+
+class Wave16dOrnithEmbeddedMtpTests(unittest.TestCase):
+    """Wave-16D: Ornith-1.5 (qwen35moe, embedded blk.40 nextn MTP) plans --mtp 2 by default on one-sequence launches."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        (self.root / "serve").mkdir()
+        (self.root / "serve" / "universal_server.py").write_text('ap.add_argument("--draft")\n')
+        patcher = mock.patch.object(planner, "find_installed_universal_engine", return_value=self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.ornith = _write_qwen35_gguf(self.root / "Ornith-1.5-35B-Q4_K_M.gguf", "qwen35moe", nextn=1)
+
+    @staticmethod
+    def mtp_of(plan):
+        return plan.command[plan.command.index("--mtp") + 1] if "--mtp" in plan.command else None
+
+    def plan_cli(self, *argv, path=None):
+        from b70_cli import main as cli_main
+        args = cli_main.build_parser().parse_args([argv[0], str(path or self.ornith), *argv[1:]])
+        entry = catalog.resolve_model(str(path or self.ornith))
+        return planner.build_launch_plan(entry, cli_main._opts_from_args(args, port=8123), free_cards=[0, 1, 2, 3])
+
+    def test_ornith_header_detection(self):
+        entry = catalog.resolve_model(str(self.ornith))
+        self.assertEqual((entry.engine, entry.architecture), ("b70-universal", "qwen35moe"))
+        self.assertEqual(catalog.embedded_mtp_layers(entry), 1)
+        plain = _write_qwen35_gguf(self.root / "plain.gguf", "qwen35moe", nextn=0, blocks=40)
+        self.assertEqual(catalog.embedded_mtp_layers(catalog.resolve_model(str(plain))), 0)
+
+    def test_run_and_serve_default_to_mtp_2_on_one_slot(self):
+        for command in ("run", "serve"):
+            for gpus in ("1", "2", "4"):
+                with self.subTest(command=command, gpus=gpus):
+                    plan = self.plan_cli(command, "--gpus", gpus)
+                    self.assertEqual(plan.backend, "b70-universal")
+                    self.assertEqual(self.mtp_of(plan), str(catalog.QWEN35_EMBEDDED_MTP_DEFAULT))
+                    self.assertEqual(self.mtp_of(plan), "2")
+                    self.assertNotIn("--draft", plan.command)
+                    self.assertNotIn("--slots", plan.command)
+                    self.assertEqual(plan.command[plan.command.index("--kv") + 1], "f16")
+
+    def test_explicit_mtp_wins(self):
+        for command in ("run", "serve"):
+            for depth in ("0", "1", "4"):
+                with self.subTest(command=command, mtp=depth):
+                    self.assertEqual(self.mtp_of(self.plan_cli(command, "--mtp", depth)), depth)
+
+    def test_no_default_without_embedded_block_or_on_opt_outs(self):
+        no_mtp = _write_qwen35_gguf(self.root / "no-mtp.gguf", "qwen35moe", nextn=0, blocks=40)
+        with self.subTest("nextn_predict_layers=0"):
+            self.assertIsNone(self.mtp_of(self.plan_cli("run", path=no_mtp)))
+        with self.subTest("--no-drafter"):
+            self.assertIsNone(self.mtp_of(self.plan_cli("run", "--no-drafter")))
+        with self.subTest("--draft"):
+            draft = self.root / "mtp-qwen.gguf"
+            draft.touch()
+            plan = self.plan_cli("serve", "--draft", str(draft))
+            self.assertIsNone(self.mtp_of(plan))
+            self.assertEqual(plan.command[plan.command.index("--draft") + 1], str(draft))
+        with self.subTest("wide slots"):
+            plan = self.plan_cli("serve", "--slots", "4")
+            self.assertIsNone(self.mtp_of(plan))
+            self.assertEqual(plan.command[plan.command.index("--slots") + 1], "4")
+
+    def test_41_block_file_without_nextn_key(self):
+        # Mirrors gguf.hpp: blk.40 carries nextn.eh_proj but no attn_norm -> one embedded MTP layer.
+        embedded = _write_qwen35_gguf(self.root / "ornith-nokey.gguf", "qwen35moe", nextn=None,
+                                      tensors=("blk.39.attn_norm.weight", "blk.40.nextn.eh_proj.weight"))
+        trunk = _write_qwen35_gguf(self.root / "trunk41.gguf", "qwen35moe", nextn=None,
+                                   tensors=("blk.40.attn_norm.weight", "blk.40.nextn.eh_proj.weight"))
+        self.assertEqual(catalog.embedded_mtp_layers(catalog.resolve_model(str(embedded))), 1)
+        self.assertEqual(self.mtp_of(self.plan_cli("run", path=embedded)), "2")
+        self.assertEqual(catalog.embedded_mtp_layers(catalog.resolve_model(str(trunk))), 0)
+        self.assertIsNone(self.mtp_of(self.plan_cli("run", path=trunk)))
+
+    def test_dense_qwen35_with_embedded_nextn(self):
+        dense = _write_qwen35_gguf(self.root / "dense.gguf", "qwen35", nextn=1, blocks=65, experts=0)
+        self.assertEqual(self.mtp_of(self.plan_cli("run", path=dense)), "2")

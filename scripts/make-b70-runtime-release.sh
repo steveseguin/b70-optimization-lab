@@ -73,6 +73,14 @@ ln -sf arcane "$STAGE/bin/b70_engine"
 ln -sf arcane "$STAGE/bin/ink_run"
 ln -sf arcane "$STAGE/bin/ink_run_multi"
 ln -sf arcane "$STAGE/bin/inkling2"
+# Wave-16D (PR #281): the GPU-free arcane_tokenizer CPU sidecar that arcane/scripts/build.sh writes beside the engine.
+UNIV_TOK="$(dirname "$UNIV_BIN")/arcane_tokenizer"
+if [[ -f "$UNIV_TOK" ]]; then
+  cp -p "$UNIV_TOK" "$STAGE/bin/arcane_tokenizer"
+  chmod 0755 "$STAGE/bin/arcane_tokenizer"
+else
+  echo "==> SKIPPED bin/arcane_tokenizer ($UNIV_TOK not present)"
+fi
 if [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/bin/tokhelper" ]]; then
   cp -p "$INK_SRC_DIR/bin/tokhelper" "$STAGE/bin/tokhelper"
   chmod 0755 "$STAGE/bin/tokhelper"
@@ -359,6 +367,7 @@ manifest = {
         "single": engine_info,
         "wide": engine_info,
         **({"tokenizer": finfo("bin/tokhelper")} if (stage / "bin" / "tokhelper").is_file() else {}),
+        **({"native_tokenizer": finfo("bin/arcane_tokenizer")} if (stage / "bin" / "arcane_tokenizer").is_file() else {}),
     },
     "server": {
         "inkling_entrypoint": finfo("server.py"),
@@ -390,6 +399,7 @@ for link in b70_engine ink_run ink_run_multi inkling2; do
 done
 check_bins=("$UNP/bin/arcane" "$UNP/lib/libur_adapter_level_zero.so.0")
 [[ -f "$UNP/bin/tokhelper" ]] && check_bins+=("$UNP/bin/tokhelper")
+[[ -f "$UNP/bin/arcane_tokenizer" ]] && check_bins+=("$UNP/bin/arcane_tokenizer")
 for b in "${check_bins[@]}"; do
   if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd "$b" | grep -q "not found"; then
     echo "ERROR: unresolved shared lib in $b" >&2

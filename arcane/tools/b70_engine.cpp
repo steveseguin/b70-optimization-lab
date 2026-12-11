@@ -14,10 +14,10 @@
 #include "../src/engine.hpp"
 #include "../src/models/model_factories.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
-#include "tokenizer.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
 #include "b70_cli_args.hpp"
+#include "tokenizer_pipe.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -41,36 +41,8 @@
 #include <unistd.h>
 #endif
 
-static std::string hex_encode(std::string_view raw) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.resize(raw.size() * 2u);
-    for (size_t i = 0; i < raw.size(); ++i) {
-        uint8_t b = static_cast<uint8_t>(raw[i]);
-        out[i * 2u]      = kHex[b >> 4];
-        out[i * 2u + 1u] = kHex[b & 0xFu];
-    }
-    return out;
-}
-
-static bool hex_decode(std::string_view hx, std::string& out) {
-    out.clear();
-    if (hx.size() % 2u != 0u) return false;
-    auto nib = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    out.reserve(hx.size() / 2u);
-    for (size_t i = 0; i < hx.size(); i += 2u) {
-        int hi = nib(hx[i]);
-        int lo = nib(hx[i + 1u]);
-        if (hi < 0 || lo < 0) return false;
-        out.push_back(static_cast<char>((hi << 4) | lo));
-    }
-    return true;
-}
+using b70::tokenizer_pipe::hex_decode;
+using b70::tokenizer_pipe::hex_encode;
 
 // "1,2,3" (empty items skipped): every item a decimal integer >= 0. Returns "" or the reason.
 static std::string parse_csv_tokens(const std::string& s, std::vector<int32_t>& out) {
@@ -87,11 +59,7 @@ static std::string parse_csv_tokens(const std::string& s, std::vector<int32_t>& 
 }
 
 // A serve reply never spans lines: newlines in an exception message become spaces.
-static std::string one_line(std::string s) {
-    for (char& c : s)
-        if (c == '\n' || c == '\r') c = ' ';
-    return s;
-}
+using b70::tokenizer_pipe::one_line;
 
 // Engine: b70::UniversalEngine or b70::NativeInklingEngine (same members and methods).
 // Requests are checked completely before anything changes: a malformed or out-of-range request is answered
@@ -206,99 +174,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
         if (cmd == "Q") {
             reply("@@BYE");
             break;
-        } else if (cmd == "V") {
-            try {
-                if (!tok) {
-                    reply("@@ERR no_tokenizer");
-                } else {
-                    const int32_t nv = tok->vocab_size();
-                    std::printf("@@VOCAB %d\n", nv);
-                    for (int32_t i = 0; i < nv; ++i) {
-                        std::string hx = hex_encode(tok->piece_bytes(i, false));
-                        std::printf("%s\n", hx.c_str());
-                    }
-                    std::fflush(stdout);
-                }
-            } catch (const std::exception& e) {
-                reply("@@ERR failed V: " + one_line(e.what()));
-            }
-        } else if (cmd == "E" || cmd == "E0") {
-            try {
-                if (!tok) {
-                    reply("@@ERR no_tokenizer");
-                } else {
-                    const std::string hx = fields.size() > 1 ? std::string(fields[1]) : std::string();
-                    std::string raw;
-                    if (fields.size() > 2 || (!hx.empty() && !hex_decode(hx, raw))) {
-                        reply("@@ERR bad_hex");
-                    } else {
-                        const bool parse_special = (cmd == "E");
-                        auto ids = tok->encode(raw, false, parse_special);
-                        std::string out = "@@IDS";
-                        for (int32_t id : ids) out += " " + std::to_string(id);
-                        reply(out);
-                    }
-                }
-            } catch (const std::exception& e) {
-                reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
-            }
-        } else if (cmd == "TC") {
-            // Tokenizer-only: the native text template owns BOS, framing and stop IDs.
-            if (!native_chat) {
-                reply("@@ERR no_native_text_chat");
-                continue;
-            }
-            if (fields.size() < 2 || (fields[1] != "0" && fields[1] != "1")) {
-                reply("@@ERR bad_native_text_chat");
-                continue;
-            }
-            try {
-                std::vector<b70::ChatMessage> messages;
-                messages.reserve(fields.size() - 2);
-                bool valid = true;
-                for (size_t i = 2; i < fields.size(); ++i) {
-                    const auto field = fields[i];
-                    const auto colon = field.find(':');
-                    const auto role = field.substr(0, colon);
-                    std::string body;
-                    if (colon == field.npos || (role != "system" && role != "user" && role != "assistant"
-                            && !(role == "developer" && std::string_view(native_chat) == "minicpm5"))
-                            || !hex_decode(field.substr(colon + 1), body)) {
-                        valid = false;
-                        break;
-                    }
-                    messages.push_back({std::string(role), std::move(body)});
-                }
-                if (!valid) {
-                    reply("@@ERR bad_native_text_chat");
-                    continue;
-                }
-                std::vector<int32_t> stops;
-                const auto ids = tok->encode_chat(messages, fields[1] == "1", &stops);
-                std::string out = "@@CHAT ";
-                if (stops.empty()) out += "-";
-                for (size_t i = 0; i < stops.size(); ++i) {
-                    if (i) out += ",";
-                    out += std::to_string(stops[i]);
-                }
-                for (int32_t id : ids) out += " " + std::to_string(id);
-                reply(out);
-            } catch (const std::exception& e) {
-                reply("@@ERR failed TC: " + one_line(e.what()));
-            }
-        } else if (cmd == "D") {
-            try {
-                if (!tok) {
-                    reply("@@ERR no_tokenizer");
-                } else {
-                    std::vector<int32_t> ids;
-                    const std::string err = b70::cli::parse_token_fields(fields, 1, tok->vocab_size(), ids);
-                    if (!err.empty()) reply("@@ERR bad_request " + err);
-                    else reply("@@HEX " + hex_encode(tok->decode(ids, false)));
-                }
-            } catch (const std::exception& e) {
-                reply("@@ERR failed D: " + one_line(e.what()));
-            }
+        } else if (b70::tokenizer_pipe::handle(fields, tok, reply)) {
+            // V/E/E0/TC/D only touch the tokenizer, never the decode graph (shared with arcane_tokenizer).
         } else if (cmd == "O") {
             int val = 0;
             if (fields.size() != 3 || !b70::cli::parse_int(fields[2], val)) {

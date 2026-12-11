@@ -53,6 +53,7 @@ class ToolCallingTest(unittest.TestCase):
                   patch.object(server.signal, "signal"), patch.object(pool, "close")):
                 self.assertEqual(server.main(["--model", tmp, "--engine-bin", "fixture"]), 0)
             self.assertEqual(health["tool_dialect"], "mistral_deepseek")
+            self.assertEqual(health["tokenizer"], "native")
 
     def start(self, template="", dialect="auto", arch="qwen3"):
         engine = worker_with_handshake(b"@@CAP sampling=0 vision=0\n")

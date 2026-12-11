@@ -3,6 +3,7 @@ import contextlib
 import datetime
 import http.client
 import json
+import queue
 import threading
 import unittest
 
@@ -14,7 +15,7 @@ from test_worker_capabilities import worker_with_handshake
 
 
 class OllamaCompatTests(unittest.TestCase):
-    def start(self, engine=None, dialect="off", template="", model="fixture"):
+    def start(self, engine=None, dialect="off", template="", model="fixture", *, track_post=False):
         if engine is None:
             engine = worker_with_handshake(b"@@CAP vision=1 sampling=1 g2=1\n")
         engine.arch = "llama"
@@ -22,6 +23,17 @@ class OllamaCompatTests(unittest.TestCase):
         self.pool = server.ReplicaPool([server.ReplicaWorker(0, "0", engine, None)])
         handler = server.make_http_handler(self.pool, self.tokenizer, "test", model, ["0"], 0,
                                            tool_dialect=dialect, chat_template=template)
+        if track_post:
+            self.posts_finished = finished = queue.Queue()
+
+            class TrackedHandler(handler):
+                def do_POST(self):
+                    try:
+                        super().do_POST()
+                    finally:
+                        finished.put(None)
+
+            handler = TrackedHandler
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.port = httpd.server_port
         thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": .01})
@@ -208,7 +220,7 @@ class OllamaCompatTests(unittest.TestCase):
         self.assertLess(prompts[1].index("noon"), prompts[1].index("sunny"))
 
     def test_invalid_options_return_json_before_generation(self):
-        pipe = self.start(SamplingPipe())
+        pipe = self.start(SamplingPipe(), track_post=True)
         for options in ([], {"top_p": 2}, {"stop": [1]}):
             with self.subTest(options=options):
                 status, headers, raw = self.request("POST", "/api/chat", {
@@ -217,4 +229,6 @@ class OllamaCompatTests(unittest.TestCase):
                 self.assertEqual(headers.get_content_type(), "application/json")
                 self.assertIsInstance(json.loads(raw)["error"], str)
                 self.assertEqual(pipe.commands, [])
+                # The HTTP body may arrive before the handler releases its replica.
+                self.posts_finished.get(timeout=3)
                 self.assertEqual(self.pool.primary.in_flight, 0)
