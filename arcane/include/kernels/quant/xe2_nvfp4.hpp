@@ -1934,6 +1934,7 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
 // exp_wts [M][top_k]; escale (nullable) per local expert; out [M][E] (= the combine, or out + combine when add_to_out).
 // Always needs ws: max_tokens >= M, max_n >= E, max_k >= FF. M=1 fuses the ordered combine;
 // write_y controls whether that kernel also stores per-slot products in ws->y (the other paths always store them).
+// skip_combine lets exact TP consume the compact list's slot rows directly when it will overwrite out.
 // from_gate_up: H is exactly what the preceding gate_up call on this ws wrote (same exp_ids, M, top_k, shard, with a
 // workspace): its grouping (M > 8) and its bf16 parts of H (M <= 8) are reused instead of recomputed from H.
 inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const uint32_t *Wt, const float *H,
@@ -1941,7 +1942,7 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
                                          int M, int top_k, int E, int FF, bool add_to_out = false, int exp_lo = 0,
                                          int exp_hi = 1 << 30, bool from_gate_up = false,
                                          WeightFormat format = WeightFormat::NVT, bool write_y = false,
-                                         const uint32_t *raw_dn = nullptr) {
+                                         const uint32_t *raw_dn = nullptr, bool skip_combine = false) {
     using namespace detail;
     const bool pre = (M > 8) || (M > 0 && top_k > 0 && (size_t)M * (size_t)top_k > (size_t)SMALL_SLOTS);
     if (pre && format != WeightFormat::NVT) throw std::runtime_error("nvfp4 compact: prefill requires the NVT layout");
@@ -2033,6 +2034,7 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
         // two 16-row blocks per sub-group for M >= 2 (measured faster; M = 1: one)
         if (M >= 2 && E % 32 == 0) go(std::integral_constant<int, 2>{});
         else go(std::integral_constant<int, 1>{});
+        if (skip_combine && write_y && !add_to_out && use_list_hp && format == WeightFormat::COMPACT) return;
     } else {
         const int nexp = eff_exp_hi - exp_lo;
         const bool reuse_grp = gu_match && ws->has_prefill_group;

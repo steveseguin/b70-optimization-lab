@@ -4257,7 +4257,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
                                 const float *gs, const float *ds, const float *X, const int32_t *ids, const float *wt,
                                 float *H, float *out, int M, int E, int FF, float beta, float lb,
                                 nvfp4::WeightFormat format = nvfp4::WeightFormat::NVT, int32_t* group_offsets = nullptr,
-                                bool write_y = false) {
+                                bool write_y = false, bool skip_combine = false) {
     if (!gu || !dn || !X || !ids || !wt || !H || !out || E != 2304 || FF != 1152 ||
         M < 1 || M > ws.max_tokens || M > std::numeric_limits<int>::max() / 8 || ws.max_k < E ||
         ws.max_n < E || ws.n_exp != 128 || ws.top_k != 8 || !ws.y || !ws.ntiles || !ws.tile_n ||
@@ -4269,7 +4269,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
         nvfp4::launch_nvfp4_moe_gate_up_act(q, &ws, reinterpret_cast<const uint32_t*>(gu), X,
             ids, gs, H, M, 8, FF, E, {nvfp4::Act::SITU, beta, lb}, 0, 128, false, format);
         nvfp4::launch_nvfp4_moe_down_reduce(q, &ws, reinterpret_cast<const uint32_t*>(dn), H,
-            ids, wt, ds, out, M, 8, E, FF, false, 0, 128, true, format, write_y);
+            ids, wt, ds, out, M, 8, E, FF, false, 0, 128, true, format, write_y, nullptr, skip_combine);
         return;
     }
     if (!(gt == GGML_Q4_K || gt == GGML_Q5_K || gt == GGML_IQ4_XS) || !(dt == GGML_Q5_0 || dt == GGML_IQ4_NL))

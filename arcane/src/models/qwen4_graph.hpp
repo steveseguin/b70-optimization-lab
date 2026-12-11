@@ -776,6 +776,7 @@ public:
         float* d_idx_k_raw = nullptr;     // [MAX_PREFILL_CHUNK, idx_dim]
         float* d_idx_scores = nullptr;    // [MAX_PREFILL_CHUNK, max_blocks] (only when max_ctx > top_k)
         int32_t* d_top_blocks = nullptr;  // [MAX_PREFILL_CHUNK, n_top_pool]
+        int qsa_sel_reuse_nv = -1;  // Wave-16L: visible blocks of the MTP draft selection in d_top_blocks row 0 (-1 = none)
 
         // GDN scratch
         float* d_qkvz = nullptr;          // [MAX_PREFILL_CHUNK, conv_dim_loc + v_dim_loc]
@@ -5681,7 +5682,7 @@ private:
                          bool reuse_xn_p = false, bool emit_cur_fp16 = false,
                          float* xn_override = nullptr, float* inj_override = nullptr,
                          bool wide = false, bool wide_mtp = false, float* cur_override = nullptr,
-                         int full_rows = 0) {
+                         int full_rows = 0, bool skip_split_inject = false) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         float* cur_out = cur_override ? cur_override : rk.d_cur;
@@ -5830,7 +5831,9 @@ private:
                     launch_hc_silu_scale_split(q, rk.d_hc_lo, rk.d_hc_lo, nullptr, M, hc_lr, hc);
                 }
             }
-            if (want_inject) {
+            // skip_split_inject: caller never reads d_hc_inject. want_inject still drives kernel selection
+            // above (emit_p1, DPAS gate), so d_hc_lo / d_cur stay bit-identical; only the dead split GEMM goes.
+            if (want_inject && !skip_split_inject) {
                 {
                     ScopedProfSink _(pr, l_di, static_cast<double>(hw.inject.nbytes));
                     launch_gemm(q, hw.inject, hc_xn, hc_inj, hc, hc_dim, M);
@@ -5927,7 +5930,7 @@ private:
     void run_qsa_block_rank(int r, const LayerShard& lw, int M, int pos0,
                             const char* prof_override = nullptr, bool wide = false,
                             bool kv_only = false, CurPack cur_pack = CurPack::none,
-                            float* partial_override = nullptr) {
+                            float* partial_override = nullptr, int mtp_draft_j = -1) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -5949,6 +5952,13 @@ private:
         if (tree && kv_only) throw std::logic_error("Qwen4: DDTree verify never runs kv_only QSA layers");
         const uint32_t rope_map = tree ? rk.tree.depth4 : 0u;
         bool do_sparse = false;
+        // Wave-16L: MTP draft steps j >= 1 reuse step 0's blk.40 top-k block selection while the visible
+        // complete-block count is unchanged (the tail block is always attended densely; a newly completed block
+        // forces a fresh selection). Drafts only: trunk layers never pass mtp_draft_j and stay exact top-k, the
+        // target verifies every draft. Any other call clears the record, so a stale d_top_blocks is never reused.
+        static const bool mtp_share_qsa_idx = env_flag("B70_MTP_SHARE_QSA_INDEX", true);
+        const int sel_nv_prev = rk.qsa_sel_reuse_nv;
+        rk.qsa_sel_reuse_nv = -1;
         if (run_indexer) {
             {
                 ScopedProfSink _(pr, l_idx, static_cast<double>(lw.idx_k_proj.nbytes));
@@ -5965,8 +5975,14 @@ private:
                 launch_qsa_pool_blocks_128(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, lw.idx_k_pooled,
                                            pl.b_first, n_new, kpool, cfg.rms_eps, cfg.rope_theta);
             }
-            if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks) {
+            const bool sel_track = mtp_share_qsa_idx && mtp_draft_j >= 0 && M == 1 && !tree;
+            if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks && sel_track &&
+                mtp_draft_j > 0 && sel_nv_prev == pl.nv_blocks) {
                 do_sparse = true;
+                rk.qsa_sel_reuse_nv = pl.nv_blocks;
+            } else if (!kv_only && pl.needs_sparse && rk.d_idx_scores && rk.d_top_blocks) {
+                do_sparse = true;
+                if (sel_track) rk.qsa_sel_reuse_nv = pl.nv_blocks;
                 if (tree) {
                     if (!rk.d_idx_tree_pooled) throw std::logic_error("Qwen4: DDTree verify needs the pooled-row scratch");
                     ScopedProfSink _(pr, l_idx, static_cast<double>(M) * (kpool * idx_dim * 4.0 + idx_dim * 2.0));
@@ -7630,15 +7646,18 @@ private:
                 launch_gemm(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
             }
         }
-        {
+        // Full-vocab rows only (the MTP shortlist maps indices, so it never gathers draft logits).
+        const int n_gather = (draft_toks != nullptr && id_map == nullptr && !wide)
+            ? std::min(std::min(n_draft, B_out), MV_MAX) : 0;
+        // Wave-16L: with a sampling request and no logit consumer, sample_target_rows_rank overwrites every
+        // out_ids[b], so the greedy argmax (B_out * v_cnt floats) and its D2H are dead. Rank-uniform condition.
+        const bool need_greedy_argmax = (sreq == nullptr || out_best_vals != nullptr || n_gather > 0);
+        if (need_greedy_argmax) {
             ScopedProfSink _(pr, l_arg, static_cast<double>(B_out) * v_cnt * 4.0);
             launch_argmax_val_batched(q, rk.d_logits, B_out, v_cnt, v_off,
                                       rk.d_argmax_ids, rk.d_argmax_vals,
                                       rk.d_argmax_tmp_vals, rk.d_argmax_tmp_ids, id_map);
         }
-        // Full-vocab rows only (the MTP shortlist maps indices, so it never gathers draft logits).
-        const int n_gather = (draft_toks != nullptr && id_map == nullptr && !wide)
-            ? std::min(std::min(n_draft, B_out), MV_MAX) : 0;
         if (n_gather > 0 && draft_tree != nullptr) {
             // Wave-8I: draft j is tree node j + 1, scored on its parent's row.
             DdTreeToks8 dt{};
@@ -7661,6 +7680,15 @@ private:
 
         const unsigned phase = rk.reducer_phase;
         rk.reducer_phase ^= 1u;
+        if (!need_greedy_argmax) {
+            // Same ordering as the D2H path: every rank's lm_head is complete before rank 0 samples its logits.
+            q.wait_and_throw();
+            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at argmax");
+            if (out_draft_vals)
+                for (int j = 0; j < n_draft; ++j) out_draft_vals[j] = -1e38f;
+            sample_target_rows_rank(r, use_mtp_res, B_out, *sreq, out_ids);
+            return;
+        }
         uint32_t* records = argmax_pair_host.data() + phase * tp * ARGMAX_STRIDE;
         uint32_t* dst_pair = records + static_cast<size_t>(r) * ARGMAX_STRIDE;
         const size_t pair_bytes = sizeof(uint32_t) * static_cast<size_t>(2 * logit_batch_cap + (n_gather > 0 ? MV_MAX : 0));
@@ -8353,7 +8381,7 @@ private:
 
     // 1x Inline-token Layer-40 MTP block: passes tok in register (InlineTokens8, ZERO H2D memcpy!)
     // and writes (best_id [, max_logit, sum_exp]) into rk.d_draft_prob[0..2] (12B packed D2H when want_prob!).
-    void run_mtp_layers_inline_rank0(int32_t tok, const float* h_in_dev, int mtp_pos0, bool want_prob) {
+    void run_mtp_layers_inline_rank0(int32_t tok, const float* h_in_dev, int mtp_pos0, bool want_prob, int draft_j = -1) {
         ensure_vmm_kv_rank(0, 0, mtp_pos0 + 1);
         auto& q = devs[0].q;
         auto& rk = ranks[0];
@@ -8398,7 +8426,7 @@ private:
         }
 
         const CurPack mtp_attn_rot = run_hc_mix_rank(0, rk.d_mtp_res_hc, lw.hc_attn, 1, true, "mtp_layer", false, false, true);
-        run_qsa_block_rank(0, lw, 1, mtp_pos0, "mtp_layer", false, false, mtp_attn_rot);
+        run_qsa_block_rank(0, lw, 1, mtp_pos0, "mtp_layer", false, false, mtp_attn_rot, nullptr, draft_j);
         {
             ScopedProfSink _(pr, "mtp_layer", (3.0 * hc_dim + cfg.n_embd) * 4.0);
             launch_hc_post_combine_and_norm(q, rk.d_mtp_res_hc, rk.d_partial, rk.d_hc_inject,
@@ -8498,7 +8526,7 @@ private:
     template <class PreAttnArFn>
     void run_mtp_layers_rank_impl(int r, const int32_t* tokens, const float* h_in_dev, int M, int mtp_pos0,
                                   bool compute_last_logit, int32_t* out_draft_tok, PreAttnArFn&& pre_attn_ar,
-                                  ArgmaxProbResult* out_prob = nullptr, bool wide = false) {
+                                  ArgmaxProbResult* out_prob = nullptr, bool wide = false, int draft_j = -1) {
         validate_token_ids(tokens, M, cfg.vocab_size);
         if (!wide) ensure_vmm_kv_rank(r, 0, mtp_pos0 + M); // wide draft/resync already staged by slot
         auto& q = devs[r].q;
@@ -8552,16 +8580,20 @@ private:
         }
 
         // Wide MTP uses the serial HC fallback policy. Exclude these rows from nonlossless DPAS.
-        auto run_mtp_hc = [&](const HCWeights& hw, bool skip_norm) {
+        auto run_mtp_hc = [&](const HCWeights& hw, bool skip_norm, bool inject_dead = false) {
             run_hc_mix_rank(r, rk.d_mtp_res_hc, hw, M, true, "mtp_layer", skip_norm,
-                            false, false, nullptr, nullptr, /*wide=*/false, /*wide_mtp=*/wide);
+                            false, false, nullptr, nullptr, /*wide=*/false, /*wide_mtp=*/wide,
+                            nullptr, 0, inject_dead);
         };
-        run_mtp_hc(lw.hc_attn, false);
+        // KV-only resync returns before launch_hc_post_combine_and_norm (the sole d_hc_inject reader). Fused
+        // down_inject weights compute inject in the same kernel (hw.down is not even loaded), so only the split
+        // inject GEMM + scale is dropped.
+        run_mtp_hc(lw.hc_attn, false, /*inject_dead=*/!compute_last_logit);
         if (!compute_last_logit) {
             run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer", wide, /*kv_only=*/true);
             return;
         }
-        run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer", wide);
+        run_qsa_block_rank(r, lw, M, mtp_pos0, "mtp_layer", wide, false, CurPack::none, nullptr, draft_j);
         if (tp > 1 && !tp_local_mtp) {
             prof_allreduce_rank_overlap(r, "tp_allreduce_attn", rk.d_partial, x_elems,
                                         std::forward<PreAttnArFn>(pre_attn_ar));
@@ -10333,10 +10365,16 @@ public:
             int cur_nd = 0;
             float cum_prob = 1.0f;
             const bool want_prob = mtp_adaptive.enabled;
-            const size_t d2h_bytes = want_prob ? (3u * sizeof(uint32_t)) : sizeof(int32_t);
             for (int j = 0; j < nd; ++j) {
+                // Wave-16L: on the last draft p_max only feeds keep_draft (continue_next/cum_prob die with the
+                // loop). TP=1 has no min_d override, so skip the softmax only where adaptive_mtp_step_decision
+                // keeps unconditionally: d == 0 without tau_skip, or d > 0 without drop_tail. Same picks.
+                const bool last_keep_only = (j + 1 == nd) &&
+                    (j > 0 ? !mtp_adaptive.drop_tail : !(mtp_adaptive.tau_skip > 0.0f));
+                const bool step_want_prob = want_prob && !last_keep_only;
+                const size_t d2h_bytes = step_want_prob ? (3u * sizeof(uint32_t)) : sizeof(int32_t);
                 const float* h_src = (j == 0) ? rk.d_last_h : rk.d_mtp_res_hc;
-                run_mtp_layers_inline_rank0(ver_toks[j], h_src, saved_mtp_pos + j, want_prob);
+                run_mtp_layers_inline_rank0(ver_toks[j], h_src, saved_mtp_pos + j, step_want_prob, j);
 
                 // While GPU executes Draft j (~0.53 ms), submit ver_toks[j] PLE (j >= 1) without blocking!
                 if (j > 0 && use_uring_mtp) {
@@ -10371,7 +10409,7 @@ public:
 
                 int32_t draft_tok = 0;
                 std::memcpy(&draft_tok, dst_p + 0, sizeof(int32_t));
-                if (want_prob) {
+                if (step_want_prob) {
                     float local_se = 1.0f;
                     std::memcpy(&local_se, dst_p + 2, sizeof(float));
                     const float p_max = (local_se > 0.0f) ? (1.0f / local_se) : 0.0f;
@@ -10608,7 +10646,7 @@ public:
                                                      /*compute_last_logit=*/true, &draft_tok, [&]() {
                                 compute_ple_rows_window(pos0, ver_toks, 1, local_ple_ptr);
                                 dequant_ple_slice_rank(r, local_ple_ptr, cfg.ple_n_heads, /*do_prefetch=*/ple_use_pread ? ple_fadvise : true, 0);
-                            }, prob_ptr);
+                            }, prob_ptr, false, j);
                         } else {
                             const int row_lo = j * cfg.ple_n_heads;
                             const int row_hi = (j + 1) * cfg.ple_n_heads;
@@ -10616,12 +10654,12 @@ public:
                                                      /*compute_last_logit=*/true, &draft_tok, [&]() {
                                 compute_ple_rows_window(pos0, ver_toks, j + 1, local_ple_ptr);
                                 dequant_ple_slice_rank(r, local_ple_ptr, row_hi, /*do_prefetch=*/ple_use_pread ? ple_fadvise : true, row_lo);
-                            }, prob_ptr);
+                            }, prob_ptr, false, j);
                         }
                         ple_done_tok = j;
                     } else {
                         run_mtp_layers_rank_impl(r, &ver_toks[j], h_src, 1, saved_mtp_pos + j,
-                                                 /*compute_last_logit=*/true, &draft_tok, []() noexcept {}, prob_ptr);
+                                                 /*compute_last_logit=*/true, &draft_tok, []() noexcept {}, prob_ptr, false, j);
                     }
                     if (mtp_adaptive.enabled && !last_keep_only) {
                         auto dec = adaptive_mtp_step_decision(mtp_adaptive, j, nd, prob_res.p_max, cum_prob);

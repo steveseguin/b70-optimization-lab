@@ -47,7 +47,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
                     const float *gs, const float *ds, const float *x, const int32_t *ids, const float *weights,
                     float *hidden, float *out, int m, int width, int ff, float beta, float lb,
                     nvfp4::WeightFormat format, int32_t *group_offsets, bool write_y, int local_experts,
-                    const uint32_t *raw_gu = nullptr, const uint32_t *raw_dn = nullptr) {
+                    const uint32_t *raw_gu = nullptr, const uint32_t *raw_dn = nullptr, bool skip_combine = false) {
     if (format != nvfp4::WeightFormat::COMPACT || gt != GGML_NVFP4 || dt != GGML_NVFP4 || m < 2 || m > 8) {
         experts(q, ws, gu, gt, dn, dt, gs, ds, x, ids, weights, hidden, out, m, width, ff, beta, lb,
                 format, group_offsets, write_y);
@@ -61,7 +61,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
     nvfp4::launch_nvfp4_moe_gate_up_act(q, &ws, reinterpret_cast<const uint32_t*>(gu), x, ids, gs, hidden,
         m, 8, ff, width, {nvfp4::Act::SITU, beta, lb}, 0, local_experts, false, format, raw_gu);
     nvfp4::launch_nvfp4_moe_down_reduce(q, &ws, reinterpret_cast<const uint32_t*>(dn), hidden, ids, weights, ds,
-        out, m, 8, width, ff, false, 0, local_experts, true, format, write_y, raw_dn);
+        out, m, 8, width, ff, false, 0, local_experts, true, format, write_y, raw_dn, skip_combine);
 }
 } // namespace inkling_ops
 
@@ -644,7 +644,6 @@ class Inkling2Rank {
             }
             ink_p2p::assign_step(dc.q, route_ids, table, step_map, local_route_ids, rows, rank, world, m > 8,
                                  place.shared > 0);
-            // `combined` takes the launchers' local combine here and the exact sum after the exchange.
             if (nv && compact_nv && m > 8) {
                 inkling_ops::compact_prefill(dc.q, nv_ws, g, d, gsl, dsl, x, local_route_ids, route_weights,
                                              grouped_hidden, combined, m, raw.gu, raw.dn, group_offsets);
@@ -652,9 +651,13 @@ class Inkling2Rank {
                 // write_y: the exact sums read this step's slot rows (the fused one-token NVT down kernel skips them
                 // otherwise, B70_INKLING_NV_COMPACT=0).
                 const auto fmt = nv && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
+                static const bool skip_tp_local_combine = env_flag("B70_INK_TP_SKIP_LOCAL_COMBINE", true);
+                // The exchange reads only slot rows and exact_combine overwrites every element of combined.
+                const bool skip_combine = skip_tp_local_combine && m >= 2 && m <= 8 &&
+                                          fmt == nvfp4::WeightFormat::COMPACT && gt == GGML_NVFP4 && dt == GGML_NVFP4;
                 inkling_ops::experts(dc.q, nv_ws, g, gt, d, dt, gsl, dsl, x, local_route_ids, route_weights,
                                      expert_hidden, combined, m, width, expert_width, 4.0f, 25.0f, fmt, group_offsets,
-                                     true, expert_count, verify_raw.gu, verify_raw.dn);
+                                     true, expert_count, verify_raw.gu, verify_raw.dn, skip_combine);
             }
             // One-token steps and checks: every rank sums every token. (Splitting the checks too measured no gain:
             // the second exchange costs what the fewer peer reads save at 2..8 rows.)
