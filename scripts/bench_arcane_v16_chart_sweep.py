@@ -991,6 +991,9 @@ def main(argv=None) -> int:
     if libs_missing:
         print(f"error: {args.bin} cannot load {', '.join(libs_missing)}", file=sys.stderr)
         return 2
+    if not plan:
+        print("error: no runnable lane-modes; see the skip reasons above", file=sys.stderr)
+        return 2
     if not args.out_json:
         print("error: --out-json is required for a real sweep", file=sys.stderr)
         return 2
