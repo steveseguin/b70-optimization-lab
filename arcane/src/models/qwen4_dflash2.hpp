@@ -33,6 +33,14 @@
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
+#if !defined(__SYCL_DEVICE_ONLY__) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+// The normal x86 build has a baseline ISA. Compile only the selector for AVX-512F.
+#if defined(__AVX512F__) || __has_attribute(target)
+#define B70_QDF2_HOST_AVX512 1
+#endif
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1672,6 +1680,7 @@ public:
         float* tk_sv = nullptr;              // [cand_rows][TOPK_AG][TOPK]
         int32_t* tk_si = nullptr;
         Cand* cands = nullptr;               // [cand_rows][TOPK] packed {val, id} for 1-transfer D2H/H2D
+        size_t cands_bytes_stride = 0;       // rank 0: byte offset from cands to gate
         float* gate = nullptr;               // rank 0: [cand_rows][R]
         float* scores = nullptr;             // rank 0: [cand_rows][TOPK][TOPK]
         int batch_cap = 0;                   // num_slots * B when num_slots > 1, else 0
@@ -1857,8 +1866,21 @@ public:
             b.tk_si = d.alloc_dev<int32_t>(static_cast<size_t>(cand_rows) * TOPK_AG * TOPK);
             static_assert(std::is_trivially_copyable_v<Cand> && sizeof(Cand) == sizeof(float) + sizeof(int32_t),
                           "qdf2::Cand must be a packed 8-byte struct");
-            b.cands = d.alloc_dev<Cand>(static_cast<size_t>(cand_rows) * TOPK);
-            d.q.memset(b.cands, 0, static_cast<size_t>(cand_rows) * TOPK * sizeof(Cand));
+            const size_t cand_count = static_cast<size_t>(cand_rows) * TOPK;
+            if (r == 0) {
+                constexpr size_t alignment = 64;
+                b.cands_bytes_stride = (cand_count * sizeof(Cand) + alignment - 1) & ~(alignment - 1);
+                const size_t bytes = b.cands_bytes_stride + static_cast<size_t>(cand_rows) * R * sizeof(float);
+                // DeviceContext owns the raw allocation. Both views stay within it.
+                auto* raw = d.alloc_dev<uint8_t>(bytes + alignment - 1);
+                auto* base = raw + ((-reinterpret_cast<uintptr_t>(raw)) & (alignment - 1));
+                b.cands = reinterpret_cast<Cand*>(base);
+                b.gate = reinterpret_cast<float*>(base + b.cands_bytes_stride);
+                d.q.memset(base, 0, bytes);
+            } else {
+                b.cands = d.alloc_dev<Cand>(cand_count);
+                d.q.memset(b.cands, 0, cand_count * sizeof(Cand));
+            }
             if (num_slots > 1) {
                 b.batch_cap = act_rows;
                 b.batch_toks = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
@@ -1880,9 +1902,22 @@ public:
                                                fast_select_ ? &h_cb_prev_ : nullptr);
                 b.cb_next = upload_codebook_q8(d, st.require("candidate_selector.successor_codebook"),
                                                fast_select_ ? &h_cb_next_ : nullptr);
-                if (fast_select_) h_gate_.assign(static_cast<size_t>(cand_rows) * R, 0.0f);
-                b.gate = zalloc(static_cast<size_t>(cand_rows) * R);
+                if (fast_select_) {
+                    h_gate_.resize(static_cast<size_t>(cand_rows) * R);
+                    if (fused_d2h_) h_topk_gate_stage_.resize(b.cands_bytes_stride + MAX_DRAFT * R * sizeof(float));
+                }
                 b.scores = zalloc(static_cast<size_t>(cand_rows) * TOPK * TOPK);
+            }
+            constexpr int warm_rows = 64;
+            if (fcat_rows >= warm_rows) {
+                inject_rows_rank(r, d.q, 0, 0, warm_rows, nullptr, 0);
+                // The in-order queue restores every written byte before initialization returns.
+                d.q.memset(b.hfc, 0, warm_rows * E * sizeof(float));
+                d.q.memset(b.kvc, 0, warm_rows * KVS * sizeof(float));
+                for (const auto& layer : b.L) {
+                    d.q.memset(layer.ring_k, 0, warm_rows * KVD * sizeof(sycl::half));
+                    d.q.memset(layer.ring_v, 0, warm_rows * KVD * sizeof(sycl::half));
+                }
             }
             d.q.wait_and_throw();
             vram_bytes += d.total_vram_bytes - vram0;
@@ -2279,16 +2314,25 @@ public:
     // D2H of this rank's top-16 rows (blocking; single packed Cand transfer into caller's host buffer).
     void read_topk_rank(int r, sycl::queue& q, int n, Cand* out, ::b70::ProfAccum* pr = nullptr, int slot = 0) {
         if (!out) throw std::invalid_argument("qdf2: null topk output buffer");
-        auto& b = rb[static_cast<size_t>(r)];
+        if (n < 1 || n > MAX_DRAFT) throw std::out_of_range("qdf2: topk row count out of range");
+        auto& b = rb.at(static_cast<size_t>(r));
         check_proposal_slot(b, slot);
         const size_t cnt = static_cast<size_t>(n) * TOPK;
         ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
-        ::b70::prof_emit(q.memcpy(out, b.cands, cnt * sizeof(Cand)));
-        // Wave-11C: rank 0 brings its hoisted selector gate home in the same wait (n x R floats, ~7 KiB).
         const bool gate_home = (r == 0) && fast_select_ && b.gate_n == n;
         if (r == 0) h_gate_n_ = 0;
-        if (gate_home) ::b70::prof_emit(q.memcpy(h_gate_.data(), b.gate, static_cast<size_t>(n) * R * sizeof(float)));
+        const size_t gate_bytes = static_cast<size_t>(n) * R * sizeof(float);
+        if (gate_home && fused_d2h_) {
+            ::b70::prof_emit(q.memcpy(h_topk_gate_stage_.data(), b.cands, b.cands_bytes_stride + gate_bytes));
+        } else {
+            ::b70::prof_emit(q.memcpy(out, b.cands, cnt * sizeof(Cand)));
+            if (gate_home) ::b70::prof_emit(q.memcpy(h_gate_.data(), b.gate, gate_bytes));
+        }
         q.wait_and_throw();
+        if (gate_home && fused_d2h_) {
+            std::memcpy(out, h_topk_gate_stage_.data(), cnt * sizeof(Cand));
+            std::memcpy(h_gate_.data(), h_topk_gate_stage_.data() + b.cands_bytes_stride, gate_bytes);
+        }
         if (r == 0) h_gate_n_ = gate_home ? n : 0;
     }
 
@@ -2723,15 +2767,93 @@ private:
     std::vector<uint8_t> h_cb_prev_;
     std::vector<uint8_t> h_cb_next_;
     std::vector<float> h_gate_;
+    const bool fused_d2h_ = ::b70::env_flag("B70_DF2_FUSED_D2H", true);
+    std::vector<uint8_t> h_topk_gate_stage_;  // ordinary pageable storage, rank 0 only
     int h_gate_n_ = 0;
+
+    static float q8_scale_host(const uint8_t* blk) noexcept {
+        const uint16_t bits = static_cast<uint16_t>(blk[0] | (static_cast<uint16_t>(blk[1]) << 8));
+        return static_cast<float>(sycl::bit_cast<sycl::half>(bits));
+    }
 
     static float read_q8_0_host(const uint8_t* base, int row, int col) noexcept {
         constexpr size_t nblk = static_cast<size_t>(R / GGUF_Q8_BLK);
         const uint8_t* blk = base + (static_cast<size_t>(row) * nblk + static_cast<size_t>(col / GGUF_Q8_BLK)) * GGUF_Q8_BYTES;
-        const uint16_t d_bits = static_cast<uint16_t>(static_cast<uint16_t>(blk[0]) | static_cast<uint16_t>(static_cast<uint16_t>(blk[1]) << 8));
-        const float d = static_cast<float>(sycl::bit_cast<sycl::half>(d_bits));
+        const float d = q8_scale_host(blk);
         return static_cast<float>(static_cast<int8_t>(blk[2 + (col % GGUF_Q8_BLK)])) * d;
     }
+
+#ifdef B70_QDF2_HOST_AVX512
+    __attribute__((target("avx512f")))
+    static void unpack_selector_row(const uint8_t* base, int32_t id, float (&dst)[R]) noexcept {
+        static_assert(GGUF_Q8_BLK == 32 && GGUF_Q8_BYTES == 34 && R % GGUF_Q8_BLK == 0);
+        if (id < 0 || id >= VOCAB) {
+            std::fill_n(dst, R, 0.0f);
+            return;
+        }
+        const uint8_t* blk = base + static_cast<size_t>(id) * (R / GGUF_Q8_BLK) * GGUF_Q8_BYTES;
+        for (int rr = 0; rr < R; rr += GGUF_Q8_BLK, blk += GGUF_Q8_BYTES) {
+            const __m512 scale = _mm512_set1_ps(q8_scale_host(blk));
+            for (int j = 0; j < GGUF_Q8_BLK; j += 16) {
+                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2 + j));
+                const __m512 quants = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(bytes));
+                _mm512_store_ps(dst + rr + j, _mm512_mul_ps(quants, scale));
+            }
+        }
+    }
+
+    __attribute__((target("avx512f")))
+#if defined(__GNUC__) && !defined(__clang__)
+    __attribute__((optimize("fp-contract=off")))
+#endif
+    void host_selector_scores_avx512(int n, int32_t anchor) {
+#if defined(__clang__)
+#pragma clang fp contract(off) reassociate(off)
+#endif
+        static_assert(TOPK == 16);
+        alignas(64) float succ[R][TOPK];
+        alignas(64) float pred[R];
+        for (int s = 0; s < n; ++s) {
+            const Cand* row = h_cands_.data() + static_cast<size_t>(s) * TOPK;
+            const float* gs = h_gate_.data() + static_cast<size_t>(s) * R;
+            for (int k = 0; k < TOPK; ++k) {
+                unpack_selector_row(h_cb_next_.data(), row[k].id, pred);
+                for (int rr = 0; rr < R; ++rr) succ[rr][k] = pred[rr];
+            }
+            float* scores = h_scores_.data() + static_cast<size_t>(s) * TOPK * TOPK;
+            const int predecessors = (s == 0) ? 1 : TOPK;
+            for (int p = 0; p < predecessors; ++p) {
+                const int32_t pid = (s == 0) ? anchor : (row - TOPK)[p].id;
+                unpack_selector_row(h_cb_prev_.data(), pid, pred);
+                for (int rr = 0; rr < R; rr += 16) {
+                    const __m512 pv = _mm512_load_ps(pred + rr);
+                    _mm512_store_ps(pred + rr, _mm512_mul_ps(pv, _mm512_loadu_ps(gs + rr)));
+                }
+                // One successor per lane. Each lane accumulates in scalar rr order.
+                __m512 vacc = _mm512_setzero_ps();
+                for (int rr = 0; rr < R; ++rr) {
+                    const __m512 prod = _mm512_mul_ps(_mm512_set1_ps(pred[rr]), _mm512_load_ps(succ[rr]));
+                    vacc = _mm512_add_ps(vacc, prod);
+                }
+                alignas(64) float acc[TOPK];
+                _mm512_store_ps(acc, vacc);
+                for (int k = 0; k < TOPK; ++k) {
+                    const bool ids_ok = pid >= 0 && pid < VOCAB && row[k].id >= 0 && row[k].id < VOCAB;
+                    const float u = row[k].val;
+                    float v = -std::numeric_limits<float>::infinity();
+                    if (ids_ok && is_finite_f32(u) && is_finite_f32(acc[k])) {
+                        const float sum = u + acc[k];
+                        if (is_finite_f32(sum)) v = sum;
+                    }
+                    scores[p * TOPK + k] = v;
+                }
+            }
+            // All first-step predecessors are the same anchor, including invalid anchors.
+            if (s == 0)
+                for (int p = 1; p < TOPK; ++p) std::copy_n(scores, TOPK, scores + p * TOPK);
+        }
+    }
+#endif
 
     // SelectorScoreK on the host, same FP32 operations in the same order per output (pred = cb_prev * gate rounded
     // first, then acc = acc + pred * succ over r = 0..R-1, then u + acc with the same finiteness rules), so the
@@ -2739,6 +2861,14 @@ private:
     void host_selector_scores(int n, int32_t anchor) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
+#endif
+#ifdef B70_QDF2_HOST_AVX512
+        static const bool use_avx512 = ::b70::env_flag("B70_DF2_AVX512_SELECT", true);
+        if (use_avx512 && __builtin_cpu_supports("avx512f")) {
+            host_selector_scores_avx512(n, anchor);
+            return;
+        }
+#undef B70_QDF2_HOST_AVX512
 #endif
         const uint8_t* cp = h_cb_prev_.data();
         const uint8_t* cn = h_cb_next_.data();

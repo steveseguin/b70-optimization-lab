@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dense_graph.hpp"  // hc_glue, TPAllReduce and the shared projection kernels
+#include "prompt_lookup.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_mla_attn.hpp"
 
@@ -62,6 +63,9 @@ class MlaMoeGraph final : public ModelGraph {
     QualityMode quality_mode_ = QualityMode::Lossless;
     DecodeWire decode_wire_ = DecodeWire::Auto;
     bool in_prefill = false;
+    RuntimePromptLookup lookup_;
+    int lookup_draft_k_ = 0;
+    std::vector<int32_t> lookup_hist_;
     int speed_topk_ = kSpeedTopKDefault;
     bool layouts_valid = true;
     mla::YarnRopeConfig yarn;
@@ -139,7 +143,7 @@ class MlaMoeGraph final : public ModelGraph {
         rk.ids = d.alloc_dev<int32_t>(rows * cfg.expert_used_count);
         rk.wts = floats(cfg.expert_used_count);
         rk.moe_act = floats(size_t(cfg.expert_used_count) * cfg.expert_ff_len);
-        rk.logits = d.alloc_dev<float>(rk.lm_head.N);
+        rk.logits = d.alloc_dev<float>(size_t(kVerifyChunkMax) * rk.lm_head.N);
         for (auto& l : rk.layers) {
             const size_t n = size_t(max_ctx) * kv_width;
             if (q8_kv) {
@@ -166,6 +170,7 @@ public:
         if (num_slots != 1 || (tp != 1 && tp != 2 && tp != 4))
             throw std::invalid_argument("MLA requires one slot and TP 1, 2 or 4");
         validate_config();
+        set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
         heads = cfg.n_heads / tp;
         scratch_floats = mla::mla_absorbed_decode_scratch_floats_max(heads, latent);
         yarn = {cfg.rope_theta, cfg.rope_freq_scale, cfg.yarn_ext_factor, cfg.yarn_attn_factor,
@@ -302,6 +307,12 @@ public:
             ? std::min(speed_topk_, cfg.expert_used_count) : cfg.expert_used_count;
     }
     bool set_runtime_option(const std::string& key, int val) override {
+        if (key == "prompt_lookup") {
+            if (cur_pos || val < 0 || val >= kVerifyChunkMax) return false;
+            lookup_.configure(val);
+            lookup_draft_k_ = val;
+            return true;
+        }
         if (key == "decode_wire") {
             if (cur_pos || val < 0 || val > 2) return false;
             const auto wire = static_cast<DecodeWire>(val);
@@ -443,6 +454,8 @@ private:
     }
 
 public:
+    int mtp_draft_count() const override { return lookup_draft_k_; }
+    const char* spec_kind() const override { return lookup_draft_k_ > 0 ? "lookup" : "none"; }
     bool supports_sampling() const override { return true; }
     int current_pos() const override { return cur_pos; }
     int slot_ctx_limit() const override { return max_ctx; }
@@ -461,18 +474,23 @@ public:
             }
         }
         cur_pos = 0;
+        lookup_hist_.clear();
+        lookup_.clear();
         restore_blob = nullptr;
         hc.on_reset();
     }
-    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+
+private:
+    // The head projects either the last row for prefill/decode or every row for verification.
+    void forward_rows(const int32_t* tokens, int M, int logits_rows) {
         if (!tokens || M <= 0 || M > chunk_limit || M > max_ctx - cur_pos)
             throw std::invalid_argument("MLA: invalid chunk or context limit exceeded");
         if (!layouts_valid) throw std::runtime_error("MLA: dense weight layout is invalid");
         for (int m = 0; m < M; ++m)
             if (tokens[m] < 0 || tokens[m] >= cfg.vocab_size) throw std::out_of_range("MLA token outside vocabulary");
-        const bool verify = verify_mode_on() || quality_mode_ == QualityMode::Lossless;
+        const bool verify = (M == 1) || verify_mode_on() || quality_mode_ == QualityMode::Lossless;
         const size_t count = size_t(M) * cfg.n_embd;
-        const bool bf16 = !in_prefill && M == 1 && compute_logits && cur_pos > 0 && decode_uses_bf16();
+        const bool bf16 = !in_prefill && M == 1 && logits_rows && cur_pos > 0 && decode_uses_bf16();
         tp_comm.run_parallel([&](int r) {
             VerifyScope scope(verify);
             auto& q = devs[r].q;
@@ -490,30 +508,100 @@ public:
                 if (tp > 1) sum_and_add_residual_rank(r, count, bf16);
                 ffn(r, l, M, bf16);
             }
-            if (compute_logits) {
-                launch_rmsnorm(q, rk.x + size_t(M - 1) * cfg.n_embd, rk.output_norm, rk.norm, 1, cfg.n_embd, cfg.rms_eps);
-                project(q, rk.lm_head, rk.norm, rk.logits, 1);
+            if (logits_rows > 0) {
+                const float* x = rk.x + size_t(M - logits_rows) * cfg.n_embd;
+                launch_rmsnorm(q, x, rk.output_norm, rk.norm, logits_rows, cfg.n_embd, cfg.rms_eps);
+                project(q, rk.lm_head, rk.norm, rk.logits, logits_rows);
             } else {
                 q.wait_and_throw();
             }
         });
-        int32_t next = -1;
-        if (compute_logits) {
-            std::vector<sampler::RankLogits> shards;
-            uint32_t start = 0;
-            for (int r = 0; r < tp; ++r) {
-                const auto n = static_cast<uint32_t>(ranks[r].lm_head.N);
-                shards.push_back({&devs[r].q, ranks[r].logits, n, start});
-                start += n;
-            }
-            const uint64_t pos = uint64_t(cur_pos + M - 1);
-            uint32_t token = sampler::kNoToken;
-            sampler::sample_rows_tp(shards, 1, sampling_, &pos, {sampling_row_history()}, &token, &sampler_scratch_);
-            next = token == sampler::kNoToken ? 0 : static_cast<int32_t>(token);
+    }
+
+    void sample_logits(int first_row, int rows, int pos, int32_t* out) {
+        std::vector<sampler::RankLogits> shards;
+        uint32_t start = 0;
+        for (int r = 0; r < tp; ++r) {
+            const auto n = static_cast<uint32_t>(ranks[r].lm_head.N);
+            shards.push_back({&devs[r].q, ranks[r].logits + size_t(first_row) * n, n, start});
+            start += n;
         }
-        cur_pos += M;
-        hc.on_tokens(1, tokens, M);
+        uint64_t positions[kVerifyChunkMax];
+        uint32_t picks[kVerifyChunkMax];
+        for (int m = 0; m < rows; ++m) positions[m] = uint64_t(pos + m);
+        // Only greedy rows are sampled in bulk. Sampled rows use their own committed history.
+        std::vector<std::vector<int32_t>> histories(rows);
+        if (sampling_active()) histories.front() = sampling_row_history();
+        sampler::sample_rows_tp(shards, rows, sampling_, positions, histories, picks, &sampler_scratch_);
+        for (int m = 0; m < rows; ++m)
+            out[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
+    }
+
+    static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
+        return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
+    }
+
+    void forward_verify_batch(const int32_t* tokens, int M, int32_t* out_sampled,
+                              const std::vector<int32_t>* stops) {
+        if (M < 1 || M > kVerifyChunkMax) throw std::invalid_argument("MLA: invalid verify width");
+        forward_rows(tokens, M, M);
+        if (!sampling_active()) {
+            sample_logits(0, M, cur_pos, out_sampled);
+            return;
+        }
+        // UniversalEngine already recorded tokens[0] and will append the accepted drafts on return.
+        struct RestoreHistory {
+            std::vector<int32_t>& hist;
+            size_t size;
+            ~RestoreHistory() { hist.resize(size); }
+        } restore{sampling_history, sampling_history.size()};
+        for (int m = 0; m < M; ++m) {
+            sample_logits(m, 1, cur_pos + m, out_sampled + m);
+            if (m + 1 == M || out_sampled[m] != tokens[m + 1] || is_stop(out_sampled[m], stops)) break;
+            sampling_history.push_back(tokens[m + 1]);
+        }
+    }
+
+    void commit_tokens(const int32_t* tokens, int n) {
+        if (!in_prefill) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
+        cur_pos += n;
+        hc.on_tokens(1, tokens, n);
+    }
+
+public:
+    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        forward_rows(tokens, M, compute_logits ? 1 : 0);
+        int32_t next = -1;
+        if (compute_logits) sample_logits(0, 1, cur_pos + M - 1, &next);
+        commit_tokens(tokens, M);
         return next;
+    }
+
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
+                         int* out_drafted, int* out_accepted, const std::vector<int32_t>* stop_ids) override {
+        out_tokens.clear();
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        if (max_new <= 0) return;
+        const int cap = std::min({lookup_draft_k_, max_new - 1, std::max(0, max_ctx - cur_pos - 1),
+                                  kVerifyChunkMax - 1});
+        int32_t batch[kVerifyChunkMax] = {cur_tok};
+        const int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
+                                                 cur_tok, cap, batch + 1) : 0;
+        if (nd == 0) {
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            return;
+        }
+        int32_t sampled[kVerifyChunkMax];
+        forward_verify_batch(batch, 1 + nd, sampled, stop_ids);
+        int accepted = 0;
+        while (accepted < nd && !is_stop(sampled[accepted], stop_ids) &&
+               sampled[accepted] == batch[accepted + 1]) ++accepted;
+        // The last emitted token is the next anchor. KV beyond the committed prefix is overwritten.
+        out_tokens.assign(sampled, sampled + accepted + 1);
+        commit_tokens(batch, accepted + 1);
+        if (out_drafted) *out_drafted = nd;
+        if (out_accepted) *out_accepted = accepted;
     }
 
     // Only one copy of the replicated latent cache goes into the host LRU.
@@ -523,11 +611,22 @@ public:
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         // The final one-row prefill chunk has the same shape as decode, but uses FP32.
-        struct RestoreFlag {
-            bool& flag;
-            bool previous;
-            ~RestoreFlag() { flag = previous; }
-        } restore{in_prefill, std::exchange(in_prefill, true)};
+        const int start = cur_pos;
+        if (tokens && n <= size_t(max_ctx - start)) lookup_hist_.reserve(size_t(start) + n);
+        // A prefix hit advances cur_pos without forward_chunk. Record the whole committed span,
+        // including a restored prefix or successful earlier chunks if a later chunk throws.
+        struct PrefillGuard {
+            MlaMoeGraph& g;
+            int start;
+            const int32_t* tokens;
+            ~PrefillGuard() {
+                g.in_prefill = false;
+                const int committed = g.cur_pos - start;
+                if (committed > 0)
+                    g.lookup_hist_.insert(g.lookup_hist_.end(), tokens, tokens + committed);
+            }
+        } guard{*this, start, tokens};
+        in_prefill = true;
         return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_limit);
     }
     void finish_request() override {
