@@ -1090,6 +1090,80 @@ class HttpTokenizerLockTest(unittest.TestCase):
 
 
 
+class HttpRequestFailureTraceTest(unittest.TestCase):
+    def _post(self, *, stream=False, prefill=False, fail=True, encode_fail=False, invalid=False):
+        worker = server.EngineWorker.__new__(server.EngineWorker)
+        worker.arch, worker.eos_id = "phi3", -1
+        replica = server.ReplicaWorker(0, "0", worker, None)
+        pool = server.ReplicaPool([replica])
+        helper = server.TokHelper.__new__(server.TokHelper)
+        helper.lock = threading.Lock()
+        helper.p = Mock()
+        helper.p.stdout.readline.return_value = b"I 11\n"
+        if encode_fail:
+            helper.p.stdout.readline.side_effect = RuntimeError("private encoder detail")
+        handler = server.make_http_handler(pool, helper, "tokhelper", "mock", ["0"], 0)
+
+        def generate(prompt_ids, *_args, on_prefill, **_kwargs):
+            self.assertEqual(prompt_ids, [11])
+            if prefill:
+                on_prefill(0)
+            if fail:
+                raise RuntimeError("private worker detail")
+            return 0, "stop"
+
+        worker.generate_with_reason = generate
+        h = handler.__new__(handler)
+        req = {"prompt": "private prompt", "max_tokens": 42, "stream": stream}
+        if invalid:
+            req["stop"] = [0]
+        raw = json.dumps(req).encode()
+        h.path, h.rfile, h.wfile = "/v1/completions", io.BytesIO(raw), io.BytesIO()
+        h.headers = {"Content-Length": str(len(raw)), "X-Request-Id": "private header"}
+        h.send_response = Mock()
+        h.send_header, h.end_headers = Mock(), Mock()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            h.do_POST()
+        self.assertEqual(replica.in_flight, 0)
+        return h, stderr.getvalue()
+
+    def _assert_trace(self, h, log, phase, prompt, output):
+        headers = dict(call.args for call in h.send_header.call_args_list)
+        trace_id = headers["X-Arcane-Trace-Id"]
+        self.assertIn(f"id={trace_id} api=openai", log)
+        self.assertIn(f"phase={phase} replica=0 prompt_tokens={prompt} max_tokens={output}", log)
+        self.assertIn("error=RuntimeError", log)
+        self.assertEqual(len(log.splitlines()), 1)
+        self.assertEqual(headers["X-Request-Id"], "private header")
+        self.assertNotIn("private", log)
+
+    def test_nonstream_failure_before_prefill_marker_has_trace_and_keeps_body(self):
+        h, log = self._post()
+        h.send_response.assert_called_once_with(500)
+        self.assertEqual(json.loads(h.wfile.getvalue()), {"error": {"message": "private worker detail"}})
+        self._assert_trace(h, log, "generate-before-prefill-marker", 1, 42)
+
+    def test_stream_failure_after_prefill_marker_keeps_single_http_response(self):
+        h, log = self._post(stream=True, prefill=True)
+        h.send_response.assert_called_once_with(200)
+        self.assertIn(b'"type": "server_error"', h.wfile.getvalue())
+        self.assertTrue(h.wfile.getvalue().endswith(b"data: [DONE]\n\n"))
+        self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42)
+
+    def test_preparation_failure_has_trace_without_inventing_token_counts(self):
+        h, log = self._post(encode_fail=True, stream=True)
+        h.send_response.assert_called_once_with(500)
+        self._assert_trace(h, log, "prepare", None, None)
+
+    def test_success_and_invalid_request_are_not_logged_as_server_failures(self):
+        for invalid, status in ((False, 200), (True, 400)):
+            with self.subTest(status=status):
+                h, log = self._post(fail=False, invalid=invalid)
+                h.send_response.assert_called_once_with(status)
+                self.assertEqual(log, "")
+
+
 class PromptLookupWorkerTest(unittest.TestCase):
     """Wave-16K: --lookup K forwarding, validation and the older-binary fail-closed handshake."""
 

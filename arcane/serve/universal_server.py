@@ -5928,7 +5928,24 @@ def make_http_handler(
 
             replica = None
             gen_n = 0
+            cid = None
+            prompt_count = None
+            requested_output = None
+            phase = "prepare"
             image_request = ExitStack()
+
+            def log_request_failure(exc: Exception) -> str:
+                # Do not log prompts, request headers, token IDs, or raw exception text.
+                trace_id = cid or f"req-{uuid.uuid4().hex[:12]}"
+                api = "ollama" if ollama else "anthropic" if anthropic else "openai"
+                replica_index = replica.index if replica is not None else None
+                elapsed_ms = (time.perf_counter_ns() - clock.request_start) // 1_000_000
+                print(f"[universal_server] request_failure id={trace_id} api={api} stream={int(stream)} "
+                      f"phase={phase} replica={replica_index} prompt_tokens={prompt_count} "
+                      f"max_tokens={requested_output} elapsed_ms={elapsed_ms} error={type(exc).__name__}",
+                      file=sys.stderr, flush=True)
+                return trace_id
+
             try:
                 is_chat = ollama or anthropic or self.path == "/v1/chat/completions"
                 images: dict[str, Any] = {}
@@ -6058,6 +6075,8 @@ def make_http_handler(
                         f"effective context of {eng.ctx} tokens."
                     )
 
+                prompt_count = len(prompt_ids)
+                requested_output = max_tokens
                 stop_ids = [*extra_ids, *native_stops]
                 if eng.eos_id >= 0:
                     stop_ids.append(eng.eos_id)
@@ -6091,8 +6110,9 @@ def make_http_handler(
                 cached_tokens: int | None = 0
 
                 def note_prefill(restored: int | None) -> None:
-                    nonlocal cached_tokens
+                    nonlocal cached_tokens, phase
                     clock.prefill()
+                    phase = "generate-after-prefill-marker"
                     cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
 
                 cancel_ev = threading.Event()
@@ -6103,6 +6123,8 @@ def make_http_handler(
 
                 def generate(on_token: Callable[[int], None], emit_bytes: Callable[[bytes], None],
                              on_flush: Callable[[], None] | None = None) -> tuple[int, str]:
+                    nonlocal phase
+                    phase = "generate-before-prefill-marker"
                     # Match decoded pieces so a stop can begin inside one token and end in a later WM reply.
                     matcher = _StopStrings(text_stops)
                     consumed = 0
@@ -6136,9 +6158,11 @@ def make_http_handler(
                     except concurrent.futures.CancelledError:
                         clock.finish()
                         if matcher.matched:
+                            phase = "respond"
                             return consumed, "stop"
                         raise
                     clock.finish()
+                    phase = "respond"
                     if matcher.matched:
                         return consumed, "stop"
                     if matcher.pending:
@@ -6164,6 +6188,7 @@ def make_http_handler(
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-ndjson" if ollama else "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Arcane-Trace-Id", cid)
                     for name, value in extra_hdrs.items():
                         self.send_header(name, value)
                     self.send_header("Connection", "close")
@@ -6332,6 +6357,7 @@ def make_http_handler(
                         cancel_ev.set()
                     except Exception as exc:
                         cancel_ev.set()
+                        log_request_failure(exc)
                         error = {"error": {"message": str(exc), "type": "server_error"}}
                         try:
                             if anth is not None:
@@ -6423,8 +6449,10 @@ def make_http_handler(
                     pass
             except Exception as exc:
                 try:
+                    trace_id = log_request_failure(exc)
                     self._json(500, error_body(str(exc), "api_error") if anthropic
-                               else {"error": str(exc) if ollama else {"message": str(exc)}})
+                               else {"error": str(exc) if ollama else {"message": str(exc)}},
+                               extra_headers={**extra_hdrs, "X-Arcane-Trace-Id": trace_id})
                 except Exception:
                     pass
             finally:
