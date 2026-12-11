@@ -82,6 +82,7 @@ struct Graph : Base {
     struct { void on_tokens(int, const int32_t*, int) {} } hc;
     bool in_prefill_ = false;
     QualityMode quality_mode_ = QualityMode::Lossless;
+    int lookup_draft_k_ = 0;
     std::vector<int32_t> lookup_hist_;
     static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
     Graph() { d.q.device_tokens = d_tokens; }
@@ -107,6 +108,7 @@ int main(int argc, char** argv) {
         const auto expected = tokens;
         assert(g.forward_chunk(tokens.data(), m, logits) == (logits ? 17 : -1));
         assert(g.cur_pos == m && g.grown_to == m);
+        assert(g.lookup_hist_.empty());
         assert(g.d.q.uploads == !inlined && g.d.q.reads == logits);
         assert(g.d.q.waits == (!inlined + logits));
         if (!logits) {
