@@ -40,6 +40,9 @@ struct Queue {
         pending.emplace_back([=] { std::memcpy(dst, src, bytes); });
         return *this;
     }
+    Queue& memcpy(float*, const float*, size_t) {
+        throw std::logic_error("unexpected picture copy in text-only inline embedding test");
+    }
     void wait_and_throw() {
         if (++waits == error_at) {
             pending.clear();
@@ -83,6 +86,13 @@ struct Graph : Base {
     bool in_prefill_ = false;
     QualityMode quality_mode_ = QualityMode::Lossless;
     std::vector<int32_t> lookup_hist_;
+    // This fixture exercises the text path, not the vision encoder or slabs.
+    bool vision_ = false, seq_had_picture_ = false;
+    struct Pic { int first_id, count; size_t offset; };
+    std::vector<Pic> picture_index_;
+    float* picture_slab_ = nullptr;
+    const Pic* find_picture(int32_t) const { return nullptr; }
+    bool is_picture(int32_t id) const { return find_picture(id) != nullptr; }
     static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
     Graph() { d.q.device_tokens = d_tokens; }
     void ensure_vmm_kv(int end_pos) { grown_to = end_pos; }
@@ -92,6 +102,7 @@ struct Graph : Base {
         submit_embedding(tokens, m, inline_tokens);
     }
 """ + source[flag_start:flag_end] + "\n" + method("    void submit_embedding(") + \
+    "\n" + method("    void submit_token_embedding(") + "\n" + method("    void append_lookup_history(") + \
     "\n" + method("    void commit_tokens(") + "\n" + method("    void forward_rows(") + \
     "\n" + method("    int32_t forward_chunk(") + r"""
 };
@@ -113,7 +124,7 @@ int main(int argc, char** argv) {
             std::fill(tokens.begin(), tokens.end(), -1);
             g.d.q.wait_and_throw();
         }
-        assert(g.d.q.seen == expected);
+        assert(g.d.q.seen == expected && g.lookup_hist_ == expected);
         ++cases;
     }
     // Simulate no-logits prefill pending when the next eligible drain throws:
@@ -125,12 +136,13 @@ int main(int argc, char** argv) {
     try { (void)g.forward_chunk(&token, 1, true); assert(false); }
     catch (const std::runtime_error&) {}
     assert(g.cur_pos == 1 && g.d.q.reads == enabled);
+    assert(g.lookup_hist_ == std::vector<int32_t>{8});
     ++cases;
     Graph invalid;
     token = -1;
     try { (void)invalid.forward_chunk(&token, 1, true); assert(false); }
     catch (const std::invalid_argument&) {}
-    assert(invalid.grown_to == 0 && invalid.d.q.waits == 0);
+    assert(invalid.grown_to == 0 && invalid.d.q.waits == 0 && invalid.lookup_hist_.empty());
     ++cases;
     if (enabled) {
         Graph detached;
