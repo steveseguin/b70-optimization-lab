@@ -470,15 +470,18 @@ struct Graph {
     std::vector<int32_t> mtp_row_delta_;
 @GRAPH@
     // run_trunk's planning step: plan + commit (rope3d chunks fill mrope_host_ for this chunk).
-    void plan_chunk(const std::vector<int32_t>& ids, int seq0, const q35_vision::MropePicture& pic) {
+    void plan_chunk(const std::vector<int32_t>& ids, int seq0, const q35_vision::MropePicture& pic,
+                    const q35_vision::MropePicture* second = nullptr) {
         bool has_pic = false;
         for (int32_t t : ids) has_pic |= t >= cfg.vocab_size;
         if (!(mrope_on_ && (has_pic || !mrope_.idle()))) return;
         auto next = mrope_;
         int pos0 = 0;
         next.plan(seq0, int(ids.size()), ids.data(),
-                  [&](int m) -> const q35_vision::MropePicture* { return ids[size_t(m)] >= cfg.vocab_size ? &pic : nullptr; },
-                  mrope_host_, pos0);
+                  [&](int m) -> const q35_vision::MropePicture* {
+                      const auto id = ids[size_t(m)];
+                      return id < cfg.vocab_size ? nullptr : (second && id >= second->first_id ? second : &pic);
+                  }, mrope_host_, pos0, has_pic ? &mtp_row_delta_ : nullptr);
         mrope_ = next;
     }
 };
@@ -550,14 +553,13 @@ int main() {
     const q35_vision::MropePicture pic{1000, 1, 4, 4};
     std::vector<int32_t> c1{1, 2, 3, 4, 5};
     gr.plan_chunk(c1, 0, pic);
-    expect(gr.mtp_rope_delta_rows(c1.data(), 5, 0, 0, false) == nullptr, "text-only chunk: null offsets");
+    expect(gr.mtp_rope_delta_rows(5, false) == nullptr, "text-only chunk: null offsets");
     expect(gr.mtp_text_rope_delta() == 0, "text-only: zero draft offset");
     std::vector<int32_t> c2{6};
     for (int i = 0; i < 16; ++i) c2.push_back(1000 + i);
     c2.insert(c2.end(), {7, 8, 9});
-    const int before = gr.mrope_.delta();
     gr.plan_chunk(c2, 5, pic);
-    const int32_t* rd = gr.mtp_rope_delta_rows(c2.data(), int(c2.size()), 5, before, true);
+    const int32_t* rd = gr.mtp_rope_delta_rows(int(c2.size()), true);
     expect(rd != nullptr, "picture chunk: offsets");
     for (int m = 0; m < int(c2.size()); ++m) {
         const int want = m < 17 ? 0 : -12;   // text before / picture rows keep 0; text after: base(6) + 4 - s
@@ -581,7 +583,7 @@ int main() {
     // Decode after the picture: text rows share one offset.
     std::vector<int32_t> c3{11};
     gr.plan_chunk(c3, 25, pic);
-    const int32_t* rd3 = gr.mtp_rope_delta_rows(c3.data(), 1, 25, -12, false);
+    const int32_t* rd3 = gr.mtp_rope_delta_rows(1, false);
     expect(rd3 && rd3[0] == -12 && 25 + rd3[0] == gr.mrope_host_[0], "text chunk after a picture");
     // A picture that ends its chunk leaves the run open: the next text row closes it, so drafts take -12 already.
     Graph open;
@@ -601,9 +603,40 @@ int main() {
     expect(open.mrope_.run_open(), "the probe leaves the planner untouched");
     Graph off;
     off.mrope_on_ = false;
-    expect(off.mtp_text_rope_delta() == 0 && off.mtp_rope_delta_rows(c2.data(), 20, 5, 0, true) == nullptr,
+    expect(off.mtp_text_rope_delta() == 0 && off.mtp_rope_delta_rows(20, true) == nullptr,
            "B70_QWEN35_MROPE=0: zero offsets");
     checks += 4;
+
+    // Adjacent picture runs have no text to signal a delta change, and repeated IDs can start a new run.
+    {
+        const q35_vision::MropePicture second{2000, 1, 3, 5};
+        for (const bool repeat : {false, true}) {
+            std::vector<int32_t> seq{1, 2};
+            for (int i = 0; i < 16; ++i) seq.push_back(1000 + i);
+            const int n2 = repeat ? 16 : 15;
+            for (int i = 0; i < n2; ++i) seq.push_back((repeat ? 1000 : 2000) + i);
+            seq.insert(seq.end(), {3, 4});
+            for (const int chunk : {1, 2, 3, 7, 16, 17, 18, 19, 25, 31, 32, 64, 255, 256}) {
+                Graph adjacent;
+                for (int start = 0; start < int(seq.size()); start += chunk) {
+                    const int end = std::min(start + chunk, int(seq.size()));
+                    const std::vector<int32_t> ids(seq.begin() + start, seq.begin() + end);
+                    const bool has_pic = std::any_of(ids.begin(), ids.end(), [](int32_t id) { return id >= 100; });
+                    adjacent.plan_chunk(ids, start, pic, &second);
+                    const int32_t* offsets = adjacent.mtp_rope_delta_rows(end - start, has_pic);
+                    for (int row = start; row < end; ++row) {
+                        const int want = row < 18 ? 0 : row < 18 + n2 ? -12 : repeat ? -24 : -22;
+                        if ((offsets ? offsets[row - start] : 0) != want) {
+                            std::cerr << "chunk=" << chunk << " row=" << row << " expected=" << want
+                                      << " got=" << (offsets ? offsets[row - start] : 0) << "\n";
+                            expect(false, "adjacent picture offset across chunks");
+                        }
+                        ++checks;
+                    }
+                }
+            }
+        }
+    }
 
     // draft(): each step at P + i; offset 0 is the previous launch sequence, -12 moves only RoPE.
     for (const int delta : {0, -12}) {

@@ -34,7 +34,10 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
         (self.eng / "bin").mkdir(parents=True)
         (self.eng / "serve").mkdir(parents=True)
         self.write_server(SERVER_ARGS)
-        # The release script still writes the pre-Wave-15F Inkling qualities (balanced/speed unsupported).
+        # A bundle with only the legacy top-level qualities block (balanced/speed unsupported, as
+        # make-b70-runtime-release.sh still writes for server.py) and no probed
+        # backends.inkling2.qualities, as in pre-Wave-15M releases: the planner must then decide
+        # from the engine binary's Wave-15F/15L markers.
         self.write_manifest({
             "format": "b70-runtime-release-v1",
             "inkling_native_serve": True,
@@ -51,7 +54,9 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
         self.entry = catalog.ModelEntry(id="inkling-2-mini", name="Inkling-2-Mini", tier=1, engine="inkling2",
                                         architecture="inkling2", local_path=str(gguf))
         patches = (
-            mock.patch.dict(os.environ, {"B70_HOME": str(self.home), "B70_ENGINE_DIR": str(self.eng)}),
+            mock.patch.dict(os.environ, {"B70_HOME": str(self.home), "B70_ENGINE_DIR": str(self.eng),
+                                         "INK_TP_EXACT": "", "INK_TP_PLACE": "", "INK_TP_REPLICATED": "",
+                                         "INK_NVFP4_DPAS_NONLOSSLESS": "", "B70_INKLING_NV_COMPACT": ""}),
             mock.patch.object(planner, "find_server_python", side_effect=AssertionError("legacy server.py only")),
         )
         for p in patches:
@@ -147,6 +152,116 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
             "lossless": {"supported": True}, "balanced": {"supported": True}, "speed": {"supported": False}}}}})
         self.assertEqual(arg(self.plan(quality="balanced", gpus=1).command, "--mode"), "balanced")
         self.assert_lossless(self.plan(quality="speed", gpus=1))
+
+    def test_nonlossless_path_disabled_by_native_overrides(self):
+        for override, value, gpus in (("INK_TP_EXACT", "1", 2), ("INK_TP_EXACT", "1", 4),
+                                      ("INK_TP_REPLICATED", "1", 2), ("INK_TP_REPLICATED", "1", 4),
+                                      ("INK_TP_PLACE", "2", 2),
+                                      ("B70_INKLING_NV_COMPACT", "0", 1)):
+            for quality in ("balanced", "speed"):
+                with self.subTest(override=override, quality=quality, gpus=gpus), \
+                     mock.patch.dict(os.environ, {override: value}):
+                    plan = self.plan(quality=quality, gpus=gpus)
+                    self.assert_lossless(plan)
+                    self.assertEqual(plan.requested_quality, quality)
+                    self.assertIn(override, plan.quality_warning)
+                    self.assertEqual(plan.env[override], value)
+                    with self.assertRaisesRegex(ValueError, "strict-quality"):
+                        self.plan(quality=quality, gpus=gpus, strict_quality=True)
+
+    def test_tp_mode_does_not_require_dpas_and_exact_override_is_tp_only(self):
+        with mock.patch.dict(os.environ, {"INK_TP_EXACT": "0", "INK_TP_PLACE": "1",
+                                          "INK_NVFP4_DPAS_NONLOSSLESS": "0", "B70_INKLING_NV_COMPACT": "0"}):
+            self.assertEqual(self.plan(quality="speed", gpus=2, strict_quality=True).effective_quality, "speed")
+        with mock.patch.dict(os.environ, {"INK_TP_EXACT": "1"}):
+            self.assertEqual(self.plan(quality="speed", gpus=1, strict_quality=True).effective_quality, "speed")
+
+    def test_forced_dpas_cannot_be_carried_into_lossless_fallback(self):
+        with mock.patch.dict(os.environ, {"INK_TP_EXACT": "1", "INK_NVFP4_DPAS_NONLOSSLESS": "1"}):
+            with self.assertRaisesRegex(ValueError, "unset INK_NVFP4_DPAS_NONLOSSLESS"):
+                self.plan(quality="speed", gpus=2)
+            self.assertEqual(self.plan(quality="speed", gpus=1).effective_quality, "speed")
+
+    def test_single_slot_concurrent_plan_keeps_one_card_dpas(self):
+        # --slots 1 starts the one-sequence worker even under --profile concurrent: DPAS applies (audit P2).
+        with mock.patch.dict(os.environ, {"INK_NVFP4_DPAS_NONLOSSLESS": "1"}):
+            plan = self.plan(quality="speed", profile="concurrent", slots=1, free_cards=(0,), strict_quality=True)
+        self.assertEqual((plan.effective_quality, arg(plan.command, "--mode"), arg(plan.command, "--slots")),
+                         ("speed", "speed", "1"))
+        self.assertTrue(plan.fidelity_badge.startswith("SPEED | FP16 KV | NVFP4 FP16 DPAS"))
+        self.assertTrue(plan.fidelity_badge.endswith("| 1xB70"))
+        self.assertIn("single-slot", plan.topology_label)
+        # One-card replicas are not a TP group: no partial-sum badge, no TP environment checks.
+        with mock.patch.dict(os.environ, {"INK_TP_EXACT": "1", "INK_TP_PLACE": "2"}):
+            plan = self.plan(quality="balanced", profile="concurrent", slots=1, replicas=2, free_cards=(0, 1))
+        self.assertEqual(plan.effective_quality, "balanced")
+        self.assertIn("NVFP4 FP16 DPAS", plan.fidelity_badge)
+        self.assertIn("2xB70 DP (1xB70 each)", plan.fidelity_badge)
+        # Two slots is the wide worker: still lossless, and a forced DPAS override cannot ride along.
+        self.assert_lossless(self.plan(quality="speed", profile="concurrent", slots=2, free_cards=(0,)))
+        with mock.patch.dict(os.environ, {"INK_NVFP4_DPAS_NONLOSSLESS": "1"}):
+            with self.assertRaisesRegex(ValueError, "wide decoding"):
+                self.plan(quality="speed", profile="concurrent", slots=2, free_cards=(0,))
+
+    def test_ink_tp_exact_parsed_like_native_atoi(self):
+        for raw, value in (("0", 0), ("1", 1), ("01", 1), ("00", 0), (" 1", 1), ("\t-2x", -2), ("+3", 3),
+                           ("abc", 0), ("0x1", 0), ("", 0), ("-", 0), ("+", 0), (" ", 0)):
+            with self.subTest(raw=raw):
+                self.assertEqual(planner._c_atoi(raw), value)
+        for raw in ("01", " 1", "2"):   # nonzero: exact sums, no partial-sum speed path
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"INK_TP_EXACT": raw}):
+                plan = self.plan(quality="speed", gpus=2)
+                self.assert_lossless(plan)
+                self.assertIn(f"INK_TP_EXACT={raw} keeps exact", plan.quality_warning)
+                with self.assertRaisesRegex(ValueError, "strict-quality"):
+                    self.plan(quality="speed", gpus=2, strict_quality=True)
+        for raw in ("00", "abc", "-0"):  # atoi == 0: explicit partial sums
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"INK_TP_EXACT": raw}):
+                self.assertEqual(self.plan(quality="speed", gpus=2, strict_quality=True).effective_quality, "speed")
+                with self.assertRaisesRegex(ValueError, "cannot run --mode lossless"):
+                    self.plan(gpus=2)   # native refuses explicit partial sums under lossless
+
+    def test_ink_tp_place_matches_native_placement(self):
+        refused = (
+            ({"INK_TP_EXACT": "0", "INK_TP_PLACE": "2"}, 2, "INK_TP_PLACE=2 needs exact sums"),
+            ({"INK_TP_EXACT": "0", "INK_TP_PLACE": "/x/table.txt"}, 2, "needs exact sums"),
+            ({"INK_TP_PLACE": "2"}, 4, "for TP = 2 only"),
+            ({"INK_TP_EXACT": "1", "INK_TP_PLACE": "2"}, 4, "for TP = 2 only"),
+        )
+        for env, gpus, message in refused:
+            for quality in ("lossless", "balanced", "speed"):
+                expected = message
+                if quality == "lossless" and env.get("INK_TP_EXACT") == "0":
+                    expected = "cannot run --mode lossless"   # native checks the sum mode before the placement
+                with self.subTest(env=env, gpus=gpus, quality=quality), mock.patch.dict(os.environ, env):
+                    with self.assertRaisesRegex(ValueError, expected):
+                        self.plan(quality=quality, gpus=gpus)
+                    if quality == "speed":
+                        with self.assertRaisesRegex(ValueError, expected):
+                            self.plan(quality=quality, gpus=gpus, strict_quality=True)
+        fallback = (({"INK_TP_PLACE": "2"}, 2, "INK_TP_PLACE"), ({"INK_TP_PLACE": "/x/table.txt"}, 2, "INK_TP_PLACE"),
+                    ({"INK_TP_PLACE": "/x/table.txt"}, 4, "INK_TP_PLACE"),
+                    ({"INK_TP_EXACT": "1", "INK_TP_PLACE": "2"}, 2, "INK_TP_EXACT=1"),
+                    ({"INK_TP_REPLICATED": "1", "INK_TP_PLACE": "2"}, 4, "INK_TP_REPLICATED"))
+        for env, gpus, word in fallback:   # exact sums with a usable placement: honest lossless fallback
+            with self.subTest(env=env, gpus=gpus), mock.patch.dict(os.environ, env):
+                plan = self.plan(quality="speed", gpus=gpus)
+                self.assert_lossless(plan)
+                self.assertIn(word, plan.quality_warning)
+                self.assert_lossless(self.plan(gpus=gpus))
+        for place in ("0", "1"):           # placements partial sums admit
+            with self.subTest(place=place), mock.patch.dict(os.environ, {"INK_TP_PLACE": place}):
+                for gpus in (2, 4):
+                    self.assertEqual(self.plan(quality="speed", gpus=gpus, strict_quality=True).effective_quality,
+                                     "speed")
+
+    def test_dpas_override_values_match_native(self):
+        with mock.patch.dict(os.environ, {"INK_NVFP4_DPAS_NONLOSSLESS": "yes"}):
+            with self.assertRaisesRegex(ValueError, "must be 0 or 1"):
+                self.plan(quality="speed", gpus=1)
+        with mock.patch.dict(os.environ, {"INK_NVFP4_DPAS_NONLOSSLESS": "1"}):
+            with self.assertRaisesRegex(ValueError, "requires --quality balanced"):
+                self.plan(gpus=1)
 
     def test_server_without_kv_flag_gets_mode_only(self):
         self.write_server(tuple(f for f in SERVER_ARGS if f != "--kv"))

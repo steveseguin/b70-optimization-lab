@@ -5,6 +5,7 @@ import ast
 import json
 import mmap
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -185,27 +186,98 @@ def _manifest_declares_inkling_quality(manifest: dict[str, Any], quality: str) -
     return False
 
 
+_C_ATOI = re.compile(r"[ \t\n\v\f\r]*([+-]?[0-9]+)")
+
+
+def _c_atoi(value: str) -> int:
+    """std::atoi as the native launcher applies it (shared/platform.hpp env_flag): leading C whitespace, an optional
+    sign, then decimal digits; anything else reads as 0. So INK_TP_EXACT=01 is nonzero (exact sums)."""
+    match = _C_ATOI.match(value)
+    return int(match[1]) if match else 0
+
+
+def _inkling_native_tp_env(n_cards: int, lossless: bool) -> tuple[bool, str | None]:
+    """The native one-sequence TP startup decision for this environment, mirrored from
+    experiments/own-xpu-runtime/shared/tp_p2p_ink_host.hpp (resolve_sum_plan, sum_mode_error, placement_for).
+
+    Returns (partial TP sums, the reason native startup refuses the run or None)."""
+    exact = os.environ.get("INK_TP_EXACT")
+    place = os.environ.get("INK_TP_PLACE") or "1"
+    replicated = os.environ.get("INK_TP_REPLICATED") == "1"
+    if exact:   # an explicit INK_TP_EXACT is honoured verbatim, whatever the mode
+        partial = not replicated and _c_atoi(exact) == 0
+    else:       # automatic: non-lossless on 2/4 sharded cards with a placement partial sums admit
+        partial = n_cards in (2, 4) and not lossless and not replicated and place in ("0", "1")
+    if partial and lossless:
+        return partial, (f"INK_TP_EXACT={exact} (partial TP sums, can change tokens) is lossy and cannot run "
+                         "--mode lossless; unset INK_TP_EXACT")
+    if replicated or place in ("0", "1"):   # a replicated trunk loads no expert placement
+        return partial, None
+    if partial:
+        return partial, f"INK_TP_PLACE={place} needs exact sums (INK_TP_EXACT=1), but partial sums were selected"
+    if place == "2" and n_cards != 2:
+        return partial, (f"INK_TP_PLACE=2: the built-in table with shared experts is for TP = 2 only; use "
+                         f"INK_TP_PLACE=1 or 0, or give a TP = {n_cards} table file")
+    return partial, None
+
+
 def _negotiate_inkling_native_quality(
     opts: "LaunchOptions", manifest: dict[str, Any], engine_bin: Path, *, wide: bool, n_cards: int,
 ) -> tuple[str, str | None]:
-    """Effective --mode for native Inkling-2 (universal_server.py) and an honest warning when it falls back."""
+    """Effective --mode for native Inkling-2 (universal_server.py) and an honest warning when it falls back.
+
+    wide: the engine decodes more than one slot (the native wide worker); n_cards: the cards of one engine
+    (a TP group; 1 for each one-card concurrent replica). Environments native startup would refuse raise."""
     quality = opts.quality
+    dpas = os.environ.get("INK_NVFP4_DPAS_NONLOSSLESS")
+    if dpas not in (None, "", "0", "1"):
+        raise ValueError("INK_NVFP4_DPAS_NONLOSSLESS must be 0 or 1 (native Inkling-2 startup refuses other values).")
+    tp = n_cards > 1 and not wide
+    partial = False
+    if tp:
+        partial, refusal = _inkling_native_tp_env(n_cards, quality == "lossless")
+        if refusal:
+            raise ValueError(f"Engine 'inkling2' cannot start TP={n_cards}: {refusal}.")
     if quality == "lossless":
+        if dpas == "1":
+            raise ValueError("INK_NVFP4_DPAS_NONLOSSLESS=1 changes NVFP4 arithmetic and requires --quality balanced "
+                             "or speed; unset it for lossless.")
         return quality, None
+    exact = os.environ.get("INK_TP_EXACT")
     if wide:
-        reason = "native Inkling-2 wide decoding (--profile concurrent) has no non-lossless path"
-    elif n_cards == 1 and os.environ.get("INK_NVFP4_DPAS_NONLOSSLESS") == "0":
+        reason = "native Inkling-2 wide decoding (--slots > 1) has no non-lossless path"
+    elif tp and os.environ.get("INK_TP_REPLICATED") == "1":
+        reason = "INK_TP_REPLICATED=1 disables sharded partial TP sums"
+    elif tp and not partial and exact:
+        reason = f"INK_TP_EXACT={exact} keeps exact TP sums and prevents TP NVFP4 DPAS"
+    elif tp and not partial and n_cards not in (2, 4):
+        reason = f"automatic partial TP sums run on 2 or 4 cards, not {n_cards}"
+    elif tp and not partial:
+        reason = "the requested INK_TP_PLACE needs exact TP sums and prevents TP NVFP4 DPAS"
+    elif not tp and dpas == "0":
         reason = "INK_NVFP4_DPAS_NONLOSSLESS=0 disables one-card non-lossless NVFP4 DPAS"
+    elif not tp and os.environ.get("B70_INKLING_NV_COMPACT") == "0":
+        reason = "B70_INKLING_NV_COMPACT=0 disables the compact NVFP4 path required by one-card DPAS"
     else:
-        need = "tp" if n_cards > 1 else "one_card"
+        need = "tp" if tp else "one_card"
         if _manifest_declares_inkling_quality(manifest, quality) or inkling_engine_mode_support(engine_bin)[need]:
             return quality, None
         reason = (
             f"the bundled engine ({engine_bin.name}) predates Inkling-2 --mode {quality} on "
-            + ("TP=%d (Wave-15F partial TP sums)" % n_cards if n_cards > 1 else "one card (Wave-15L NVFP4 DPAS)")
+            + ("TP=%d (Wave-15F partial TP sums)" % n_cards if tp else "one card (Wave-15L NVFP4 DPAS)")
         )
     if opts.strict_quality:
         raise ValueError(f"Engine 'inkling2' cannot run --quality {quality}: {reason} (--strict-quality set).")
+    if dpas == "1":
+        # The native worker refuses this override with --mode lossless. Do not
+        # quietly change a user's environment or emit a plan that cannot start.
+        raise ValueError(f"Engine 'inkling2' cannot run --quality {quality}: {reason}; "
+                         "unset INK_NVFP4_DPAS_NONLOSSLESS to allow lossless fallback.")
+    if tp:
+        _, refusal = _inkling_native_tp_env(n_cards, True)
+        if refusal:   # the lossless fallback must itself start
+            raise ValueError(f"Engine 'inkling2' cannot run --quality {quality} ({reason}) nor its lossless "
+                             f"fallback on TP={n_cards}: {refusal}.")
     return "lossless", f"inkling2: {reason}; falling back honestly to 'lossless' (FP16 KV)."
 
 
@@ -696,6 +768,7 @@ class Inkling2Adapter:
                 "(single/long-ctx run one sequence on 1x/TP2/TP4)."
             )
 
+        wide = False
         if opts.profile == "concurrent":
             # Native wide decoding runs on one card; more cards become one-card data-parallel replicas.
             cards = self._inkling_replica_cards(opts, free_cards)
@@ -706,11 +779,15 @@ class Inkling2Adapter:
                 slots = opts.slots
             else:
                 slots = max(2, min(32, (opts.concurrency + n_cards - 1) // n_cards))
+            # universal_server.py starts the wide worker only for more than one slot; --slots 1 is the one-sequence
+            # worker (with its one-card NVFP4 DPAS), whatever the profile.
+            wide = slots > 1
             eff_ctx = opts.ctx_per_session
             cmd += ["--card", str(cards[0]), "--ctx", str(eff_ctx), "--slots", str(slots)]
             if n_cards > 1:
                 cmd += ["--replicas", str(n_cards), "--replica-cards", ";".join(map(str, cards))]
-            topology = f"{n_cards}xB70 DP wide (c={slots * n_cards} @ {eff_ctx // 1024}K, {slots} slots/card)"
+            worker = "wide" if wide else "single-slot"
+            topology = f"{n_cards}xB70 DP {worker} (c={slots * n_cards} @ {eff_ctx // 1024}K, {slots} slots/card)"
             eff_conc = slots * n_cards
         else:
             cards = select_cards(opts, free_cards, opts.profile, opts.ctx)
@@ -742,11 +819,12 @@ class Inkling2Adapter:
             notes.append("vision mmproj not loaded: universal_server.py does not route image input yet (text-only)")
         # Native Inkling-2 always keeps FP16 KV. An explicit --quality balanced|speed is forwarded only where the
         # bundled engine implements it for this topology; otherwise the plan falls back honestly to lossless.
-        if opts.quality != "lossless":
-            effective_quality, mode_warning = _negotiate_inkling_native_quality(
-                opts, manifest, engine_bin, wide=opts.profile == "concurrent", n_cards=len(cards))
-            if mode_warning:
-                quality_warning = "; ".join(filter(None, (quality_warning, mode_warning)))
+        # Concurrent replicas are one card each. Run for lossless too: native TP environment refusals apply there.
+        tp_group = opts.profile != "concurrent" and len(cards) > 1
+        effective_quality, mode_warning = _negotiate_inkling_native_quality(
+            opts, manifest, engine_bin, wide=wide, n_cards=len(cards) if tp_group else 1)
+        if mode_warning:
+            quality_warning = "; ".join(filter(None, (quality_warning, mode_warning)))
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
             cmd += ["--p2p", p2p_opt]
@@ -771,7 +849,7 @@ class Inkling2Adapter:
                 f"LOSSLESS | FP16 KV | IEEE precise | {drafter_label} | "
                 f"{'bit-exact 1xB70' if len(cards) == 1 or opts.profile == 'concurrent' else '0-ULP TP'}"
             )
-        elif len(cards) > 1:
+        elif tp_group:
             fidelity_badge = (
                 f"{effective_quality.upper()} | FP16 KV | partial TP sums (can change tokens) | {drafter_label} | "
                 f"TP={len(cards)}"
@@ -779,7 +857,7 @@ class Inkling2Adapter:
         else:
             fidelity_badge = (
                 f"{effective_quality.upper()} | FP16 KV | NVFP4 FP16 DPAS at 4..8 rows (can change tokens) | "
-                f"{drafter_label} | 1xB70"
+                f"{drafter_label} | " + ("1xB70" if len(cards) == 1 else f"{len(cards)}xB70 DP (1xB70 each)")
             )
         if notes:
             quality_warning = "; ".join(([quality_warning] if quality_warning else []) + notes)

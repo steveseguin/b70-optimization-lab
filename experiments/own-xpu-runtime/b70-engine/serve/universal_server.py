@@ -164,23 +164,137 @@ def tool_markers(dialect: str, template: str = "") -> tuple[str, str]:
     return _TOOL_FRAMES.get(dialect, ("", ""))
 
 
-def _xml_function_call(body: str) -> dict:
-    match = re.fullmatch(r"<function=([^<>\s]+)>\s*(.*?)\s*</function>", body, re.S)
-    if not match:
-        raise ValueError("invalid function block")
-    args = {}
-    tail = match[2]
-    while tail:
-        param = re.match(r"<parameter=([^<>\s]+)>(.*?)</parameter>\s*", tail, re.S)
+_XML_FUNCTION = re.compile(r"<function=([^<>\s]+)>")
+_XML_PARAMETER = re.compile(r"<parameter=([^<>\s]+)>")
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _skip_space(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError("non-finite JSON constant " + name)
+
+
+def _schema_is_string(schema: Any, depth: int = 0) -> bool:
+    """True when a JSON schema admits a string: "type" "string" (alone or in a list), or an
+    anyOf/oneOf/allOf branch that does (e.g. a nullable string). Such a value stays literal text."""
+    if not isinstance(schema, dict) or depth > 8:
+        return False
+    kinds = schema.get("type")
+    if kinds == "string" or (isinstance(kinds, list) and "string" in kinds):
+        return True
+    return any(_schema_is_string(branch, depth + 1)
+               for key in ("anyOf", "oneOf", "allOf") if isinstance(schema.get(key), list)
+               for branch in schema[key])
+
+
+def _xml_parameter_value(raw: str, schema: Any = None) -> Any:
+    """Decode one <parameter=...> body.
+
+    Only the single framing newline on each side belongs to the markup, so code
+    indentation and inner blank lines survive. A parameter that its declared
+    schema types as a string stays the literal text; otherwise a complete,
+    finite JSON value is decoded and anything else stays a string.
+    """
+    for newline in ("\r\n", "\n"):
+        if raw.startswith(newline):
+            raw = raw[len(newline):]
+            break
+    for newline in ("\r\n", "\n"):
+        if raw.endswith(newline):
+            raw = raw[:-len(newline)]
+            break
+    if _schema_is_string(schema):
+        return raw
+    try:
+        value = json.loads(raw, parse_constant=_reject_json_constant)
+        json.dumps(value, allow_nan=False)  # 1e999 decodes to inf
+    except (ValueError, RecursionError):
+        return raw
+    return value
+
+
+def _xml_function_call(body: str, pos: int = 0, schemas: dict | None = None,
+                       closed: bool = True) -> tuple[dict, int]:
+    """Decode one <function=name> block starting at pos; return the call and the end offset.
+
+    Arguments are either <parameter=key>value</parameter> blocks or one JSON
+    object. When the enclosing frame was explicitly closed (closed=True), the
+    body end also ends a last block whose </function> or </parameter> was
+    omitted, and a </parameter> missing before the next <parameter= or
+    </function> is tolerated. A frame the model never closed (closed=False,
+    natural-stop recovery) needs every </parameter> and </function> written
+    out. Everything else is rejected.
+    """
+    head = _XML_FUNCTION.match(body, pos)
+    if not head:
+        raise ValueError("invalid function tag")
+    name, pos = head[1], head.end()
+    params = (schemas or {}).get(name) or {}
+    args: dict[str, Any] = {}
+    json_args = False
+    while True:
+        pos = _skip_space(body, pos)
+        if body.startswith("</function>", pos):
+            return {"name": name, "arguments": args}, pos + len("</function>")
+        if pos == len(body):
+            if closed:
+                return {"name": name, "arguments": args}, pos
+            raise ValueError("unterminated function block")
+        if json_args:
+            raise ValueError("text after JSON function arguments")
+        if not args and body[pos] == "{":
+            args, pos = _JSON_DECODER.raw_decode(body, pos)
+            if not isinstance(args, dict):
+                raise ValueError("function arguments must be an object")
+            json_args = True
+            continue
+        param = _XML_PARAMETER.match(body, pos)
         if not param:
             raise ValueError("invalid parameter block")
-        value = param[2].strip("\n")
-        try:
-            args[param[1]] = json.loads(value)
-        except ValueError:
-            args[param[1]] = value
-        tail = tail[param.end():]
-    return {"name": match[1], "arguments": args}
+        key, start = param[1], param.end()
+        if key in args:
+            raise ValueError("duplicate parameter " + key)
+        close = body.find("</parameter>", start)
+        following = _XML_PARAMETER.search(body, start)
+        if close >= 0 and (following is None or close < following.start()):
+            value, pos = body[start:close], close + len("</parameter>")
+        else:
+            if not closed:
+                raise ValueError("unterminated parameter block")
+            stops = [i for i in (following.start() if following else -1, body.find("</function>", start)) if i >= 0]
+            pos = min(stops) if stops else len(body)
+            value = body[start:pos]
+        args[key] = _xml_parameter_value(value, params.get(key) if isinstance(params, dict) else None)
+
+
+def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -> list:
+    """Decode a chatml_qwen <tool_call> body: any sequence of Hermes JSON payloads and
+    <function=name> blocks. A stray repeated <tool_call>/</tool_call> marker between
+    whole calls is markup, not content, and is skipped."""
+    items: list = []
+    pos = 0
+    while True:
+        pos = _skip_space(body, pos)
+        if pos == len(body):
+            return items
+        for marker in ("<tool_call>", "</tool_call>"):
+            if body.startswith(marker, pos):
+                pos += len(marker)
+                break
+        else:
+            if body.startswith("<function=", pos):
+                call, pos = _xml_function_call(body, pos, schemas, closed)
+                items.append(call)
+                continue
+            value, pos = _JSON_DECODER.raw_decode(body, pos)
+            if isinstance(value, dict) and "tool_calls" in value:
+                value = value["tool_calls"]
+            items.extend(value if isinstance(value, list) else [value])
 
 
 def _gemma_function_call(body: str) -> dict:
@@ -216,11 +330,14 @@ def _lfm_function_calls(body: str) -> list:
     return calls
 
 
-def _tool_call_functions(dialect: str, body: str) -> list[dict]:
+def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
+                        closed: bool = True) -> list[dict]:
     """Decode one complete native payload; reject the whole block if any call is invalid."""
-    body = body.strip()
-    if dialect == "chatml_qwen" and body.startswith("<function="):
-        payload = _xml_function_call(body)
+    raw, body = body, body.strip()
+    if dialect == "chatml_qwen":
+        # Unstripped: _chatml_calls skips the whitespace between items itself, and the
+        # trailing whitespace of a last, implicitly closed parameter is part of its value.
+        payload = _chatml_calls(raw, schemas, closed)
     elif dialect == "gemma4" and body.startswith("call:"):
         payload = _gemma_function_call(body)
     elif dialect == "mistral_deepseek" and body.startswith(_DEEPSEEK_FRAME[0]):
@@ -252,7 +369,8 @@ def _tool_call_functions(dialect: str, body: str) -> list[dict]:
         fn = item.get("function", item) if isinstance(item, dict) else None
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
             raise ValueError("tool call needs a function name")
-        args = fn.get("arguments", fn.get("args", {}))
+        # Hermes/Llama-style JSON calls name the object "arguments", "args" or "parameters".
+        args = next((fn[key] for key in ("arguments", "args", "parameters") if key in fn), {})
         if isinstance(args, str):
             args = json.loads(args)
         if not isinstance(args, dict):
@@ -264,12 +382,125 @@ def _tool_call_functions(dialect: str, body: str) -> list[dict]:
     return result
 
 
-class ToolCallParser:
-    """Incremental framing shared by both HTTP response modes. Invalid frames round-trip as text."""
+_BARE_FUNCTION = ("<function=", "</function>")
+_BARE_FUNCTION_NAME = re.compile(r"[\w.-]+>")
+_BARE_NAME_CHARS = re.compile(r"[\w.-]*")
+_BARE_NAME_LIMIT = 256
+# What may follow a bare <function=name> head (after whitespace) for it to be a call.
+_BARE_ARGS_STARTS = ("<parameter=", "</function>", "{")
+_BARE_ARGS_SPACE_LIMIT = 4096
+_MD_SPECIAL = re.compile(r"[`~\n]")
+_PARAMETER_BOUNDARIES = ("</parameter>", "</function>", "<tool_call>", "<function=")
+_PARAMETER_BOUNDARY = re.compile("|".join(map(re.escape, _PARAMETER_BOUNDARIES)))
 
-    def __init__(self, dialect: str, template: str = ""):
+
+class MarkdownCodeTracker:
+    """Incremental Markdown code-context tracker over emitted prose: O(1) state, O(n) total work.
+
+    Fenced blocks: a line that starts (after optional spaces/tabs) with a run of three or more
+    backticks or tildes opens one; a line holding a run of the same character at least as long,
+    and nothing else, closes it. Backticks inside a backtick fence's info string mean the line was
+    an inline span after all. Inline code spans: a backtick run of length n opens one and the next
+    run of exactly n closes it. A blank line or a fence line ends an open inline span (a paragraph
+    or block break, as in CommonMark). An unmatched span counts as code: a bare call is never
+    recognized inside ambiguous markup. Runs split across chunks are carried over.
+    """
+
+    def __init__(self) -> None:
+        self.bol = True          # only spaces/tabs so far on this line
+        self.run_char = ""       # pending run of ` or ~ (may continue in the next chunk)
+        self.run_len = 0
+        self.run_bol = False
+        self.fence: tuple[str, int] | None = None
+        self.fence_line = False  # still on the opening line (info string) of the open fence
+        self.closing = False     # a closing run was seen at line start; the fence closes at end of line
+        self.span = 0            # backtick length of the open inline span; 0 = none
+
+    def _span_run(self, n: int) -> None:
+        if not self.span:
+            self.span = n
+        elif self.span == n:
+            self.span = 0
+
+    def _end_run(self) -> None:
+        c, n, at_bol = self.run_char, self.run_len, self.run_bol
+        self.run_char, self.run_len = "", 0
+        if self.fence:
+            fc, fl = self.fence
+            if self.fence_line:
+                if fc == "`" and c == "`":
+                    self.fence, self.fence_line, self.span = None, False, fl
+                    self._span_run(n)
+            elif at_bol and c == fc and n >= fl:
+                self.closing = True
+        elif at_bol and n >= 3:
+            self.fence, self.fence_line, self.span = (c, n), True, 0
+        elif c == "`":
+            self._span_run(n)
+
+    def feed(self, text: str) -> None:
+        i, size = 0, len(text)
+        while i < size:
+            ch = text[i]
+            if self.run_char:
+                if ch == self.run_char:
+                    j = i + 1
+                    while j < size and text[j] == ch:
+                        j += 1
+                    self.run_len += j - i
+                    i = j
+                    continue
+                self._end_run()
+            if ch == "\n":
+                if self.closing:
+                    self.fence = None
+                elif self.bol and not self.fence:
+                    self.span = 0  # blank line
+                self.closing = self.fence_line = False
+                self.bol = True
+                i += 1
+            elif ch in "`~":
+                self.closing = False
+                self.run_char, self.run_len, self.run_bol = ch, 1, self.bol
+                self.bol = False
+                i += 1
+            elif ch in " \t\r":
+                i += 1
+            else:
+                self.bol = self.closing = False
+                match = _MD_SPECIAL.search(text, i + 1)
+                i = match.start() if match else size
+
+    def in_code(self) -> bool:
+        """Whether the next (non-backtick, non-tilde) character lands inside a code span or fence."""
+        if self.run_char:
+            self._end_run()
+        return self.fence is not None or self.span > 0
+
+
+class ToolCallParser:
+    """Incremental framing shared by both HTTP response modes. Invalid frames round-trip as text.
+
+    chatml_qwen also accepts a bare <function=name>...</function> block outside
+    <tool_call> markers. Such a block is a call only when it is not inside a
+    Markdown code span or fence, names a declared tool (when the tool list is
+    known), is followed by arguments or </function>, and decodes completely.
+    The name and the start of the arguments are checked as soon as they arrive,
+    so an opener that fails either is released as text at once and never
+    swallows a later call. A stray </tool_call> that follows a decoded call,
+    separated only by whitespace, is dropped as markup. Inside a name-tag
+    <tool_call>, a </tool_call> met while a <parameter=...> value is still open
+    is taken as value text when that value later closes (</parameter> or
+    </function>) before another call opens;
+    otherwise that </tool_call> was the close (at the natural end of the
+    turn, or when the next <tool_call> shows up), and the text after it is
+    parsed again.
+    """
+
+    def __init__(self, dialect: str, template: str = "", tools: list | None = None):
         self.dialect = dialect
         self.count = 0
+        self.rejected = 0
         self.frames = {}
         if dialect == "generic_json":
             self.frames = {"{": "", "[": ""}
@@ -279,8 +510,29 @@ class ToolCallParser:
             self.frames.update([_TOOL_FRAMES[dialect], _DEEPSEEK_FRAME, _DEEPSEEK_GROUP])
         if dialect == "gemma4":
             self.frames.update([_TOOL_FRAMES[dialect], ("<|call>", "<call|>")])
+        self.stray_close = ""
+        self.markdown: MarkdownCodeTracker | None = None
+        if dialect == "chatml_qwen":
+            self.frames.update([_BARE_FUNCTION])
+            self.stray_close = _TOOL_FRAMES[dialect][1]
+            self.markdown = MarkdownCodeTracker()
+        self.starts = [*self.frames, *filter(None, [self.stray_close])]
+        # Declared parameter schemas by tool name; used to keep string-typed
+        # name-tag parameters literal and to admit only declared bare calls.
+        self.schemas: dict[str, dict] = {}
+        for tool in tools or []:
+            fn = tool.get("function") if isinstance(tool, dict) else None
+            if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+                params = fn.get("parameters")
+                props = params.get("properties") if isinstance(params, dict) else None
+                self.schemas[fn["name"]] = props if isinstance(props, dict) else {}
+        # None before the first decoded call; afterwards True while only whitespace followed it.
+        self.after_call: bool | None = None
         self.pending = ""
         self.start = ""
+        self.bare = ""         # bare <function= frame phase: "name", "args" or "body"
+        self.deferred = None   # index in parts of an ambiguous </tool_call>
+        self.parameter_scan = 0  # skip text through the last resolved parameter boundary
         self.parts = []
         self.depth = 0
         self.quoted = self.escaped = False
@@ -296,6 +548,18 @@ class ToolCallParser:
                     size = n
                     break
         return size
+
+    def _content(self, text: str) -> dict:
+        if self.markdown is not None:
+            self.markdown.feed(text)
+        if self.after_call and text and not text.isspace():
+            self.after_call = False
+        return {"content": text}
+
+    def warning(self) -> str | None:
+        if not self.rejected:
+            return None
+        return f"{self.rejected} tool-call frame(s) could not be decoded and were returned as text"
 
     def _json_end(self, text: str) -> int | None:
         """Find the end of one untagged JSON object/list across arbitrary chunks."""
@@ -328,6 +592,7 @@ class ToolCallParser:
                 return False
             self.json_frame = first[0] in "{["
         if self.json_frame:
+            qwen_group = self.dialect == "chatml_qwen" and self.start == "<tool_call>"
             for char in fragment:
                 if self.escaped:
                     self.escaped = False
@@ -335,46 +600,157 @@ class ToolCallParser:
                     self.escaped = True
                 elif char == '"':
                     self.quoted = not self.quoted
+                elif qwen_group and not self.quoted:
+                    if char in "{[":
+                        self.depth += 1
+                    elif char in "}]":
+                        self.depth -= 1
+                    elif char == "<" and self.depth == 0:
+                        # A Qwen group can follow a complete Hermes object with an XML function.
+                        self.json_frame = False
+                        break
         return self.quoted
 
-    def _complete(self, end: str) -> dict:
+    @staticmethod
+    def _open_parameter(body: str) -> bool:
+        """True when a name-tag body ends inside a <parameter=...> value (no </parameter> or </function> since)."""
+        last = None
+        for last in _XML_PARAMETER.finditer(body):
+            pass
+        if last is None:
+            return False
+        return max(body.rfind("</parameter>"), body.rfind("</function>")) < last.start()
+
+    def _decode(self, prefix: str, body: str, end: str, closed: bool) -> list[dict]:
+        if self.dialect == "generic_json":
+            return _tool_call_functions(self.dialect, prefix + body)
+        if self.dialect == "chatml_qwen" and prefix == _BARE_FUNCTION[0]:
+            if not _BARE_FUNCTION_NAME.match(body):
+                raise ValueError("invalid bare function name")
+            functions = _tool_call_functions(self.dialect, prefix + body + end, self.schemas, True)
+            if self.schemas and any(fn["name"] not in self.schemas for fn in functions):
+                raise ValueError("bare function block names an undeclared tool")
+            return functions
+        return _tool_call_functions(self.dialect, body, self.schemas, closed)
+
+    def _complete(self, end: str, closed: bool = True) -> dict:
         prefix = self.start
         body = "".join(self.parts)
-        self.start = ""
+        self.start = self.bare = ""
+        self.deferred = None
         self.parts.clear()
         try:
-            functions = _tool_call_functions(self.dialect, body if self.dialect != "generic_json" else prefix + body)
+            functions = self._decode(prefix, body, end, closed)
         except (ValueError, TypeError, SyntaxError, RecursionError, OverflowError):
-            return {"content": prefix + body + end}
+            if prefix != _BARE_FUNCTION[0] or self.dialect != "chatml_qwen":
+                self.rejected += 1
+            return self._content(prefix + body + end)
         calls = []
         for fn in functions:
             calls.append({"index": self.count, "id": "call_" + uuid.uuid4().hex,
                           "type": "function", "function": fn})
             self.count += 1
+        self.after_call = True
         return {"tool_calls": calls}
+
+    def _release_bare(self, text: str) -> dict:
+        """A bare <function= opener that is not a call: return what was held as text."""
+        held = self.start + "".join(self.parts) + text
+        self.start = self.bare = ""
+        self.parts.clear()
+        return self._content(held)
 
     def feed(self, text: str) -> list[dict]:
         text, self.pending = self.pending + text, ""
         events = []
         while text:
             if not self.start:
-                matches = [(text.find(m), m) for m in self.frames]
+                matches = [(text.find(m), m) for m in self.starts]
                 pos, start = min(((i, m) for i, m in matches if i >= 0), default=(-1, ""))
                 if pos < 0:
-                    keep = self._suffix(text, self.frames)
+                    keep = self._suffix(text, self.starts)
                     if len(text) > keep:
-                        events.append({"content": text[:len(text) - keep]})
+                        events.append(self._content(text[:len(text) - keep]))
                     self.pending = text[len(text) - keep:]
                     break
                 if pos:
-                    events.append({"content": text[:pos]})
+                    events.append(self._content(text[:pos]))
+                text = text[pos + len(start):]
+                if start == self.stray_close:
+                    if not self.after_call:
+                        events.append(self._content(start))
+                    continue
+                if self.markdown is not None and self.markdown.in_code():
+                    events.append(self._content(start))
+                    continue
+                if self.dialect == "chatml_qwen" and start == _BARE_FUNCTION[0]:
+                    self.bare = "name"
                 self.start = start
                 self.depth = int(self.dialect == "generic_json")
                 self.quoted = self.escaped = False
                 self.json_frame = None
-                text = text[pos + len(start):]
+                self.deferred = None
+                self.parameter_scan = 0
                 continue
+            if self.bare == "name":
+                # Judge the name as soon as its terminator arrives; parts holds at most the name so far.
+                text = "".join(self.parts) + text
+                self.parts.clear()
+                size = _BARE_NAME_CHARS.match(text).end()
+                if size == len(text) and size <= _BARE_NAME_LIMIT:
+                    self.parts.append(text)
+                    break
+                name = text[:size]
+                if (0 < size <= _BARE_NAME_LIMIT and text[size:size + 1] == ">"
+                        and (not self.schemas or name in self.schemas)):
+                    self.parts.append(text[:size + 1])
+                    self.bare = "args"
+                    text = text[size + 1:]
+                    continue
+                size += size < len(text) and text[size] == ">"  # an undeclared <function=NAME> is text in full
+                events.append(self._release_bare(text[:size]))
+                text = text[size:]
+                continue
+            if self.bare == "args":
+                # The head must be followed by arguments or </function>; otherwise it is text.
+                text = "".join(self.parts[1:]) + text
+                del self.parts[1:]
+                rest = text.lstrip()
+                if len(text) - len(rest) > _BARE_ARGS_SPACE_LIMIT:
+                    events.append(self._release_bare(""))
+                    continue
+                if not rest and len(text) <= _BARE_ARGS_SPACE_LIMIT:
+                    self.parts.append(text)
+                    break
+                if rest.startswith(_BARE_ARGS_STARTS):
+                    self.bare = "body"
+                    continue
+                if rest and any(s.startswith(rest) for s in _BARE_ARGS_STARTS):
+                    self.parts.append(text)
+                    break
+                events.append(self._release_bare(""))
+                continue  # rescan what followed the head
             end = self.frames[self.start]
+            if self.deferred is not None:
+                # The preceding </tool_call> could be either data or an implicit parameter
+                # close. Inspect only new text until an inner closer or a new frame decides.
+                boundary = _PARAMETER_BOUNDARY.search(text)
+                if boundary is None:
+                    keep = self._suffix(text, _PARAMETER_BOUNDARIES)
+                    self.parts.append(text[:len(text) - keep])
+                    self.pending = text[len(text) - keep:]
+                    break
+                if boundary[0] in ("<tool_call>", "<function="):
+                    tail = "".join(self.parts[self.deferred + 1:])
+                    del self.parts[self.deferred:]
+                    events.append(self._complete(end))
+                    text = tail + text
+                    continue
+                self.parts.append(text[:boundary.end()])
+                self.parameter_scan = len(self.parts)
+                self.deferred = None
+                text = text[boundary.end():]
+                continue
             if end:
                 pos = text.find(end)
                 if pos < 0:
@@ -388,6 +764,15 @@ class ToolCallParser:
                     self.parts.append(text[:pos + len(end)])
                     text = text[pos + len(end):]
                     continue
+                if self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0] \
+                        and not self.json_frame:
+                    body = "".join(self.parts[self.parameter_scan:]) + text[:pos]
+                    if self._open_parameter(body):
+                        self.parts.append(text[:pos])
+                        self.deferred = len(self.parts)
+                        self.parts.append(end)
+                        text = text[pos + len(end):]
+                        continue
             else:
                 pos = self._json_end(text)
                 if pos is None:
@@ -398,11 +783,36 @@ class ToolCallParser:
             text = text[pos + len(end):]
         return events
 
-    def finish(self) -> list[dict]:
+    def finish(self, finish_reason: str | None = None) -> list[dict]:
+        """Flush at end of generation.
+
+        A chatml_qwen <tool_call> left open when the model stopped on its own
+        (not on the length limit) is decoded if its body is complete: every
+        function and parameter block explicitly closed. An ambiguous </tool_call>
+        still awaiting an inner closer ends the frame, and the following text is
+        parsed again. Anything else is returned as text.
+        """
+        events = []
+        close = _TOOL_FRAMES["chatml_qwen"][1]
+        while (self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0]
+               and finish_reason != "length"):
+            if self.deferred is None:
+                self.parts.append(self.pending)
+                self.pending = ""
+                events.append(self._complete("", closed=False))
+                return events
+            tail = "".join(self.parts[self.deferred + 1:]) + self.pending
+            del self.parts[self.deferred:]
+            self.pending = ""
+            events.append(self._complete(close))
+            events.extend(self.feed(tail))
         tail = self.start + "".join(self.parts) + self.pending
         self.parts.clear()
-        self.pending = self.start = ""
-        return [{"content": tail}] if tail else []
+        self.pending = self.start = self.bare = ""
+        self.deferred = None
+        if tail:
+            events.append(self._content(tail))
+        return events
 
 
 class Utf8StreamDecoder:
@@ -3635,7 +4045,7 @@ def make_http_handler(
                     raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
                 if is_chat:
                     if tool_prompt.parse_calls:
-                        tool_parser = ToolCallParser(active_dialect, chat_template)
+                        tool_parser = ToolCallParser(active_dialect, chat_template, req.get("tools"))
                     messages, images = _mark_chat_images(messages, eng)
                     if images:
                         image_request.enter_context(replica.image_lock)
@@ -3889,15 +4299,21 @@ def make_http_handler(
                             _emit(rc, txt)
                         rc, txt = think_split.flush()
                         _emit(rc, txt)
+                        stream_warning = None
                         if tool_parser is not None:
-                            for delta in tool_parser.finish():
+                            for delta in tool_parser.finish(finish_reason):
                                 _emit_tool_delta(delta)
-                            if tool_parser.count:
+                            # A length cut stays visible even after an earlier call decoded.
+                            if tool_parser.count and finish_reason != "length":
                                 finish_reason = "tool_calls"
+                            # Headers are already sent: the final event carries the warning instead.
+                            stream_warning = tool_parser.warning()
                         _flush_frames()
                         usage_obj = usage_for(gen_n)
                         if ollama:
                             event = _ollama_event(model_name, {"tool_calls": ollama_calls}, finish_reason, usage_obj)
+                            if stream_warning:
+                                event["x_arcane_warning"] = stream_warning
                             self.wfile.write((json.dumps(event) + "\n").encode())
                             self.wfile.flush()
                             return
@@ -3915,6 +4331,8 @@ def make_http_handler(
                             }
                         if include_usage:
                             end_ev["usage"] = usage_obj
+                        if stream_warning:
+                            end_ev["x_arcane_warning"] = stream_warning
                         self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, OSError):
@@ -3955,14 +4373,20 @@ def make_http_handler(
                                 msg["reasoning_content"] = full_text
                                 msg["content"] = ""
                         if tool_parser is not None:
-                            deltas = tool_parser.feed(msg["content"]) + tool_parser.finish()
+                            deltas = tool_parser.feed(msg["content"]) + tool_parser.finish(finish_reason)
                             calls = [{k: v for k, v in call.items() if k != "index"}
                                      for delta in deltas for call in delta.get("tool_calls", [])]
                             if calls:
                                 msg["tool_calls"] = calls
                                 prose = "".join(delta.get("content", "") for delta in deltas)
                                 msg["content"] = prose if prose.strip() else None
-                                finish_reason = "tool_calls"
+                                if finish_reason != "length":
+                                    finish_reason = "tool_calls"
+                            issue = tool_parser.warning()
+                            if issue:
+                                # Fail visible: the markup stays in content, and the client is told why.
+                                warning = extra_hdrs.get("X-Arcane-Warning")
+                                extra_hdrs["X-Arcane-Warning"] = f"{warning}; {issue}" if warning else issue
                         if ollama:
                             self._json(200, _ollama_event(model_name, msg, finish_reason, usage_obj), extra_hdrs)
                             return

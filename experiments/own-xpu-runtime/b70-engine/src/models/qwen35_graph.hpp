@@ -14,11 +14,14 @@
 //     TP > 1 lm_head (B70_QWEN35_LM_SHARD) with a lowest-global-id greedy merge / multi-rank Philox sampler
 //   - B70_QWEN35_GDN_FUSED (default 1): one GDN core launch for S=128 decode, short verify and replay;
 //     eligible raw Q8_0 alpha/beta projections share the forward launch.
+//   - B70_QWEN35_DENSE_DPAS (default 1): reversible in-place XMX layout for eligible raw
+//     Q4_K/Q5_K/Q6_K/IQ4_XS projections in balanced and speed modes.
 
 #include "model_graph.hpp"
 #include "../../../shared/device.hpp"
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
+#include "../../../shared/xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_qwen35_gdn_fused.hpp"
 #include "ptq10_ops.hpp"
@@ -49,6 +52,13 @@ public:
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
 
+    // The raw GGML type identifies the inverse permutation. Carry the layout with
+    // the rank-local allocation to every dense projection, including head prefixes.
+    struct DenseWeight : DevWeight {
+        using DevWeight::operator=;
+        bool dense_dpas_repacked = false;
+    };
+
     struct LayerShard {
         bool is_recurrent = true;
         bool is_moe = false;
@@ -56,7 +66,7 @@ public:
         float* ffn_norm = nullptr; // GGUF tensor: post_attention_norm.weight
 
         // Full-attention weights (when !is_recurrent)
-        DevWeight wq, wk, wv, wo;
+        DenseWeight wq, wk, wv, wo;
         float* q_norm = nullptr;
         float* k_norm = nullptr;
         sycl::half* k_f16 = nullptr;
@@ -67,11 +77,11 @@ public:
         sycl::half* v_sc  = nullptr;
 
         // Gated DeltaNet weights & persistent states (when is_recurrent)
-        DevWeight wqkv;
-        DevWeight wgate_attn;
-        DevWeight w_ssm_alpha;
-        DevWeight w_ssm_beta;
-        DevWeight ssm_out;
+        DenseWeight wqkv;
+        DenseWeight wgate_attn;
+        DenseWeight w_ssm_alpha;
+        DenseWeight w_ssm_beta;
+        DenseWeight ssm_out;
         float* ssm_conv1d  = nullptr;
         float* ssm_a       = nullptr;
         float* ssm_dt_bias = nullptr;
@@ -88,26 +98,26 @@ public:
         float* rp_beta  = nullptr;   // [MAX_DRAFT + 1, hv_local]
 
         // Dense SwiGLU FFN (when !is_moe)
-        DevWeight wgate, wup, wdown;
-        DevWeight wgu;               // Wave-13B: stacked [gate; up] rows [2 * ff_local, n_embd] (fused_gu)
+        DenseWeight wgate, wup, wdown;
+        DenseWeight wgu;               // Wave-13B: stacked [gate; up] rows [2 * ff_local, n_embd] (fused_gu)
         bool fused_gu = false;
 
         // MoE FFN (qwen35moe — e.g. Qwen3.6-35B-A3B)
-        DevWeight w_router;
+        DenseWeight w_router;
         bool fused_moe_gu = false;
         DevWeight w_gate_exps;
         DevWeight w_up_exps;
         DevWeight w_down_exps;
         bool has_shexp = false;
-        DevWeight w_gate_shexp;
-        DevWeight w_up_shexp;
-        DevWeight w_down_shexp;
+        DenseWeight w_gate_shexp;
+        DenseWeight w_up_shexp;
+        DenseWeight w_down_shexp;
         float* w_gate_inp_shexp = nullptr; // [E] sigmoid scalar gate on shared expert
     };
 
     struct RankState {
         DevWeight tok_embd;
-        DevWeight lm_head;
+        DenseWeight lm_head;
         float* output_norm = nullptr;
         std::vector<LayerShard> layers;
 
@@ -187,6 +197,10 @@ public:
     bool fuse_gu_on = false;  // Wave-13B B70_QWEN35_FUSE_GU (default 1)
     bool lm_shard = false;    // Wave-13B B70_QWEN35_LM_SHARD (default 1, TP > 1 with an untied output.weight)
     int v_local = 0;          // lm_head rows per rank (vocab_size unless lm_shard)
+
+    const bool dense_dpas_enabled = env_flag("B70_QWEN35_DENSE_DPAS", true);
+    bool dense_dpas_active = false;
+    bool dense_dpas_valid = true;
 
     bool prism_active = false;
     bool prism_gdn_v_grouped = false;
@@ -326,14 +340,27 @@ public:
         return rk.d_rot;
     }
 
-    void launch_prism_gemm(sycl::queue& q, RankState& rk, uint32_t wtype, const uint8_t* W,
+    static void launch_dense_gemm(sycl::queue& q, const DenseWeight& w, const float* X, float* Y,
+                                  int N, int K, int M, const float* bias = nullptr, bool add_to_y = false) {
+        if (w.dense_dpas_repacked) {
+            // An MTP shortlist is a prefix of whole 16-row bands. Retain the
+            // full shard's reduction geometry while writing only N logits.
+            if (N > w.N || K != w.K || !dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(
+                    q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, nullptr, w.N))
+                throw std::logic_error("Qwen35: invalid surface or shape for packed dense weight");
+        } else {
+            launch_gemm(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y);
+        }
+    }
+
+    void launch_prism_gemm(sycl::queue& q, RankState& rk, const DenseWeight& w,
                            const float* X, float* Y, int N, int K, int M,
                            const float* bias = nullptr, bool add_to_y = false, bool gdn_grouped = false) {
-        const float* input = prism_active && rk.prism_forward.count(W) ? rotated_input(q, rk, X, M, K, gdn_grouped) : X;
-        if (ptq10::is_prism_quant(wtype))
-            ptq10::launch_gemm(q, W, input, Y, N, K, M, bias, add_to_y, wtype);
+        const float* input = prism_active && rk.prism_forward.count(w.ptr) ? rotated_input(q, rk, X, M, K, gdn_grouped) : X;
+        if (ptq10::is_prism_quant(w.type))
+            ptq10::launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type);
         else
-            launch_gemm(q, wtype, W, input, Y, N, K, M, bias, add_to_y);
+            launch_dense_gemm(q, w, input, Y, N, K, M, bias, add_to_y);
     }
 
     std::vector<DeviceContext> devs;
@@ -414,7 +441,8 @@ public:
 
         // Wave-13B: lossless in-place planar repack of a trunk projection (same weights, new layout). Plain decode and
         // MTP verify read the same repacked weight, so VerifyScope keeps plain == MTP. N <= 512 shapes stay raw
-        // for the small-N K-parallel GEMV; tok_embd (embed lookup) and lm_head (draft shortlist) stay row-major.
+        // for the small-N K-parallel GEMV. Load tok_embd and lm_head row-major. A later mode switch can
+        // pack an untied head, but must preserve the loader's planar choices for lossless.
         std::vector<uint8_t*> rp_tmp(static_cast<size_t>(tp), nullptr);
         std::vector<size_t> rp_cap(static_cast<size_t>(tp), 0);
         size_t n_planar = 0, n_planar_raw = 0;
@@ -835,6 +863,62 @@ public:
         hc.on_reset();
     }
 
+    static bool is_dense_dpas_eligible(const DevWeight& w) {
+        return dense_kquant_iq4xs_dpas::is_dense_dpas_eligible(w.type, w.ptr, w.N, w.K) &&
+               w.n_experts == 1 && w.row_bytes == ggml_row_bytes(w.type, w.K) &&
+               w.nbytes == static_cast<size_t>(w.N) * w.row_bytes;
+    }
+
+    void require_valid_weight_layout() const {
+        if (!dense_dpas_valid) throw std::runtime_error("Interrupted weight conversion; reload Qwen35");
+    }
+
+    void set_weight_quality_layout(QualityMode next) {
+        require_valid_weight_layout();
+        const bool pack = next != QualityMode::Lossless;
+        if (!dense_dpas_enabled || pack == dense_dpas_active) return;
+
+        dense_dpas_valid = false;
+        try {
+            allreduce.run_parallel([&](int r) {
+                auto& rk = ranks[r];
+                auto& q = devs[r].q;
+                auto convert = [&](DenseWeight& w) {
+                    if (pack ? !is_dense_dpas_eligible(w) : !w.dense_dpas_repacked) return;
+                    const auto fn = pack ? dense_kquant_iq4xs_dpas::repack_dense_to_xmx_gpu_inplace
+                                         : dense_kquant_iq4xs_dpas::unrepack_dense_from_xmx_gpu_inplace;
+                    if (!fn(q, w.type, w.ptr, w.N, w.K))
+                        throw std::runtime_error("Qwen35 dense DPAS weight conversion failed");
+                    w.dense_dpas_repacked = pack;
+                };
+                // A tied output head aliases the raw embedding lookup table.
+                if (rk.lm_head.ptr != rk.tok_embd.ptr) convert(rk.lm_head);
+                for (auto& lw : rk.layers) {
+                    // Routed expert banks are indexed by the MoE kernel. Only
+                    // the router and the shared expert use dense GEMM.
+                    for (auto* w : {&lw.wq, &lw.wk, &lw.wv, &lw.wo, &lw.wqkv, &lw.wgate_attn,
+                                    &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out, &lw.wgu,
+                                    &lw.wgate, &lw.wup, &lw.wdown, &lw.w_router,
+                                    &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp})
+                        convert(*w);
+                }
+            });
+        } catch (...) {
+            // A partially written allocation has neither known layout. Join all
+            // rank queues even if another reports an asynchronous exception.
+            for (auto& d : devs) { try { d.q.wait_and_throw(); } catch (...) {} }
+            throw;
+        }
+        dense_dpas_active = pack;
+        dense_dpas_valid = true;
+    }
+
+    bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
+        if (cur_pos != 0 || mode < 0 || mode > 2 || (q8_kv && mode == int(QualityMode::Lossless))) return false;
+        set_weight_quality_layout(static_cast<QualityMode>(mode));
+        return true;
+    }
+
     int current_pos() const override { return cur_pos; }
 
     // ---- Wave-10A host prefix cache, per TP rank: full-attention K/V rows [0..pos) (FP16 or Q8_0), then every
@@ -845,6 +929,7 @@ public:
     bool supports_host_prefill() const override { return hc.active(1) || vision_; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        require_valid_weight_layout();
         // A full prefix hit returns the cached next token without a forward pass: the first generation step then
         // runs plain (forward_chunk refreshes the drafter's h row), like Gemma4Graph.
         mtp_h_valid_ = false;
@@ -886,7 +971,11 @@ public:
     }
     int hc_wide_slots() const noexcept { return 1; }
     int hc_max_ctx() const noexcept { return max_ctx; }
-    HostCacheKey hc_key() const noexcept { return hc_glue::make_key(q8_kv); }
+    HostCacheKey hc_key() const noexcept {
+        auto key = hc_glue::make_key(q8_kv);
+        key.quality_mode = static_cast<int>(dense_dpas_active ? QualityMode::Balanced : QualityMode::Lossless);
+        return key;
+    }
     int hc_ranks() const noexcept { return tp; }
     sycl::queue& hc_queue(int r) { return devs[static_cast<size_t>(r)].q; }
     template <class Fn>
@@ -936,7 +1025,6 @@ public:
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
-        const int mrope_delta_before = mrope_on_ ? mrope_.delta() : 0;   // run_trunk commits the planner
         const auto pic_clean = run_trunk(tokens, M, false);
         const int pos0 = cur_pos;
         cur_pos += M;
@@ -948,7 +1036,7 @@ public:
             launch_rmsnorm(devs[0].q, ranks[0].d_x, ranks[0].output_norm, d_vnorm, M, cfg.n_embd, cfg.rms_eps);
             // Wave-14B: picture rows reach the drafter as token 0 (drafts only; every committed token is verified).
             // Wave-15I: the drafter rotates each row at the target's M-RoPE offset (null = 0: text-only, unchanged).
-            const int32_t* row_delta = mtp_rope_delta_rows(tokens, M, pos0, mrope_delta_before, !pic_clean.empty());
+            const int32_t* row_delta = mtp_rope_delta_rows(M, !pic_clean.empty());
             try {
                 mtp_->resync(devs[0].q, ranks[0].tok_embd, pic_clean.empty() ? tokens : pic_clean.data(), d_vnorm, M, pos0,
                              row_delta);
@@ -971,7 +1059,7 @@ public:
                 const float* lx = rk.d_x + static_cast<size_t>(M - 1) * cfg.n_embd;
                 launch_rmsnorm(devs[r].q, lx, rk.output_norm, rk.d_norm, 1, cfg.n_embd, cfg.rms_eps);
                 invalidate_rotation(rk);
-                launch_gemm(devs[r].q, rk.lm_head.type, rk.lm_head.ptr, rk.d_norm, rk.d_logits, v_local, cfg.n_embd, 1);
+                launch_dense_gemm(devs[r].q, rk.lm_head, rk.d_norm, rk.d_logits, v_local, cfg.n_embd, 1);
             }
             int32_t next_tok = 0;
             if (sampling_active()) {
@@ -987,7 +1075,7 @@ public:
         }
         launch_rmsnorm(q0, last_x, r0.output_norm, r0.d_norm, 1, cfg.n_embd, cfg.rms_eps);
         invalidate_rotation(r0);
-        launch_prism_gemm(q0, r0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, 1);
+        launch_prism_gemm(q0, r0, r0.lm_head, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, 1);
         if (sampling_active()) return sample_last_row_1rank(q0, r0.d_logits, cfg.vocab_size, cur_pos);
         launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
         int32_t next_tok = 0;
@@ -1001,6 +1089,7 @@ public:
     // g and beta in rp_*. Full acceptance swaps the state pointers. Partial acceptance replays the committed
     // rows on the pre-verify state.
     std::vector<int32_t> run_trunk(const int32_t* tokens, int M, bool dc_gdn) {
+        require_valid_weight_layout();
         if (dc_gdn && (!dc_ready_ || M > Qwen35Mtp::MAX_DRAFT + 1)) throw std::runtime_error("Qwen35: bad DC-GDN verify rows");
         const int q_dim_loc = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
@@ -1047,7 +1136,8 @@ public:
                     if (t >= 0 && t < cfg.vocab_size) return nullptr;
                     return &picture_rows.at(t).pic;   // every out-of-vocabulary row was found above
                 };
-                rope3d = !mrope_next.plan(cur_pos, M, tokens, lookup, mrope_host_, rope_pos0);
+                auto* draft_delta = mtp_ && !spans.empty() ? &mtp_row_delta_ : nullptr;
+                rope3d = !mrope_next.plan(cur_pos, M, tokens, lookup, mrope_host_, rope_pos0, draft_delta);
                 mrope_planned = true;
                 if (rope3d && spans.empty()) throw std::logic_error("Qwen35: 3D M-RoPE rows without a picture");
             }
@@ -1102,10 +1192,10 @@ public:
             invalidate_rotation(rk);
 
             if (!lw.is_recurrent) {
-                launch_prism_gemm(q, rk, lw.wq.type, lw.wq.ptr, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wq, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
                 launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
-                launch_prism_gemm(q, rk, lw.wk.type, lw.wk.ptr, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M);
-                launch_prism_gemm(q, rk, lw.wv.type, lw.wv.ptr, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wk, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wv, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M);
 
                 if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
                 if (lw.k_norm) launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_local, cfg.head_dim, cfg.rms_eps);
@@ -1129,15 +1219,15 @@ public:
                 }
 
                 launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);
-                if (tp == 1) launch_prism_gemm(q, rk, lw.wo.type, lw.wo.ptr, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
-                else         launch_prism_gemm(q, rk, lw.wo.type, lw.wo.ptr, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
+                if (tp == 1) launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
+                else         launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
             } else {
                 float* qkv_rows  = dc_gdn ? lw.rp_qkv  : rk.d_qkv;
-                launch_prism_gemm(q, rk, lw.wqkv.type,        lw.wqkv.ptr,        rk.d_norm, qkv_rows,       conv_dim_loc, cfg.n_embd, M);
-                launch_prism_gemm(q, rk, lw.wgate_attn.type,  lw.wgate_attn.ptr,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wqkv,        rk.d_norm, qkv_rows,       conv_dim_loc, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wgate_attn,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M);
                 run_gdn(r, lw, qkv_rows, M, dc_gdn ? GdnPass::Verify : GdnPass::Forward);
-                if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
-                else         launch_prism_gemm(q, rk, lw.ssm_out.type, lw.ssm_out.ptr, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
+                if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
+                else         launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
             }
         };
 
@@ -1152,7 +1242,7 @@ public:
             if (lw.is_moe) {
                 int e_lo = r * exp_local;
                 int e_hi = e_lo + exp_local;
-                launch_prism_gemm(q, rk, lw.w_router.type, lw.w_router.ptr, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.w_router, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
                 launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
                                  false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
                 float* dst_moe = (tp == 1) ? rk.d_x : rk.d_partial;
@@ -1163,23 +1253,23 @@ public:
 
                 if (lw.has_shexp && r == 0) {
                     int sff = lw.w_gate_shexp.N;
-                    launch_prism_gemm(q, rk, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr, rk.d_norm, rk.d_gate, sff, cfg.n_embd, M);
-                    launch_prism_gemm(q, rk, lw.w_up_shexp.type,   lw.w_up_shexp.ptr,   rk.d_norm, rk.d_up,   sff, cfg.n_embd, M);
+                    launch_prism_gemm(q, rk, lw.w_gate_shexp, rk.d_norm, rk.d_gate, sff, cfg.n_embd, M);
+                    launch_prism_gemm(q, rk, lw.w_up_shexp,   rk.d_norm, rk.d_up,   sff, cfg.n_embd, M);
                     launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, false);
-                    launch_prism_gemm(q, rk, lw.w_down_shexp.type, lw.w_down_shexp.ptr, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
+                    launch_prism_gemm(q, rk, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
                     launch_add_sigmoid_gated_shexp(q, rk.d_norm, lw.w_gate_inp_shexp, rk.d_shexp_out, dst_moe, M, cfg.n_embd);
                 }
             } else if (lw.fused_gu) {
-                launch_gemm(q, lw.wgu.type, lw.wgu.ptr, rk.d_norm, rk.d_gate, 2 * ff_local, cfg.n_embd, M);
+                launch_dense_gemm(q, lw.wgu, rk.d_norm, rk.d_gate, 2 * ff_local, cfg.n_embd, M);
                 launch_swiglu(q, rk.d_gate, nullptr, rk.d_act, M, ff_local, /*fused_gate_up=*/true);
-                if (tp == 1) launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
-                else         launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
+                if (tp == 1) launch_dense_gemm(q, lw.wdown, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
+                else         launch_dense_gemm(q, lw.wdown, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
             } else {
-                launch_prism_gemm(q, rk, lw.wgate.type, lw.wgate.ptr, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
-                launch_prism_gemm(q, rk, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wgate, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
+                launch_prism_gemm(q, rk, lw.wup,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
                 launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
-                if (tp == 1) launch_prism_gemm(q, rk, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
-                else         launch_prism_gemm(q, rk, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
+                if (tp == 1) launch_prism_gemm(q, rk, lw.wdown, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
+                else         launch_prism_gemm(q, rk, lw.wdown, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
             }
         };
 
@@ -1314,21 +1404,14 @@ public:
         probe.plan(0, 1, &text_id, [](int) -> const q35_vision::MropePicture* { return nullptr; }, pos, pos0);
         return probe.delta();
     }
-    // Per-row drafter M-RoPE offsets of the chunk run_trunk just committed (rows [pos0, pos0 + M)), or null when every
-    // row's offset is 0. Text rows take the target's exact offset (mrope_host_ axis t minus the sequence index); a
-    // picture row keeps the offset in effect before its run closes (the drafter is 1D; picture rows draft as token 0).
-    const int32_t* mtp_rope_delta_rows(const int32_t* tokens, int M, int pos0, int delta_before, bool has_picture) {
-        if (!mrope_on_ || (!has_picture && mrope_.delta() == 0)) return nullptr;   // every text-only run
-        mtp_row_delta_.assign(static_cast<size_t>(M), mrope_.delta());   // all-text chunk: one offset after any close
-        if (has_picture) {
-            if (mrope_host_.size() != static_cast<size_t>(q35_vision::MROPE_AXES) * static_cast<size_t>(M))
-                throw std::logic_error("Qwen35: M-RoPE rows missing for the drafter");
-            int d = delta_before;
-            for (int m = 0; m < M; ++m) {
-                if (tokens[m] >= 0 && tokens[m] < cfg.vocab_size) d = mrope_host_[static_cast<size_t>(m)] - (pos0 + m);
-                mtp_row_delta_[static_cast<size_t>(m)] = d;
-            }
-        }
+    // Scalar offsets from the target's planner, including changes between adjacent picture runs.
+    // Text-only chunks use one uniform committed offset.
+    const int32_t* mtp_rope_delta_rows(int M, bool has_picture) {
+        if (!mrope_on_ || (!has_picture && mrope_.delta() == 0)) return nullptr;
+        if (!has_picture)
+            mtp_row_delta_.assign(static_cast<size_t>(M), mrope_.delta());
+        else if (mtp_row_delta_.size() != static_cast<size_t>(M))
+            throw std::logic_error("Qwen35: M-RoPE offsets missing for the drafter");
         for (const int32_t d : mtp_row_delta_)
             if (d != 0) return mtp_row_delta_.data();
         return nullptr;
@@ -1346,12 +1429,29 @@ public:
         return false;
     }
 
+    // Qwen35Mtp::draft consumes a row-major head. Its nextn block and
+    // scratch are shared here too; only the shortlist projection changes.
+    void draft_with_packed_head(sycl::queue& q, const RankState& rk, int32_t* tokens, int pos, int k, int rope_delta) {
+        auto& mtp = *mtp_;
+        q.memcpy(mtp.d_hin, mtp.d_h, static_cast<size_t>(cfg.n_embd) * sizeof(float));
+        for (int i = 0; i < k; ++i) {
+            q.fill(mtp.d_tok, tokens[i], 1);
+            mtp.run_block(q, rk.tok_embd, mtp.d_hin, 1, pos + i, rope_delta);
+            launch_rmsnorm(q, mtp.d_x, mtp.head_norm, mtp.d_hin, 1, cfg.n_embd, cfg.rms_eps);
+            launch_dense_gemm(q, rk.lm_head, mtp.d_hin, mtp.d_logits, mtp.draft_vocab, cfg.n_embd, 1);
+            launch_argmax(q, mtp.d_logits, mtp.draft_vocab, mtp.d_argmax);
+            q.memcpy(tokens + i + 1, mtp.d_argmax, sizeof(int32_t));
+            q.wait_and_throw();
+        }
+    }
+
     // One speculative step: cur_tok + k greedy drafts at cur_pos, commit the target's own tokens. Greedy: the same
     // exact argmax per verify row as forward_chunk. Sampled: Philox Gumbel-Max per row at abs_pos = P + m with
     // history + that row's draft ancestors, i.e. the same draw the plain step makes (Wave-10B sample_rows_1rank;
     // lm_head on rank 0, or vocab-sharded across ranks with sample_rows_tp's multi-rank merge when lm_shard).
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted = nullptr,
                          int* out_accepted = nullptr, const std::vector<int32_t>* stop_ids = nullptr) override {
+        require_valid_weight_layout();
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
         out_tokens.clear();
@@ -1374,7 +1474,10 @@ public:
         const int mrope_delta = mtp_text_rope_delta();
         {
             Qwen35ProfSpan ps(q0, active_prof_, "mtp_draft");
-            mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1, mrope_delta);
+            if (r0.lm_head.dense_dpas_repacked)
+                draft_with_packed_head(q0, r0, toks, P, k, mrope_delta);
+            else
+                mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1, mrope_delta);
         }
         const int M = 1 + k;
         {
@@ -1385,11 +1488,11 @@ public:
                 for (int r = 0; r < tp; ++r) {
                     auto& rk = ranks[r];
                     launch_rmsnorm(devs[r].q, rk.d_x, rk.output_norm, rk.d_vnorm, M, cfg.n_embd, cfg.rms_eps);
-                    launch_gemm(devs[r].q, rk.lm_head.type, rk.lm_head.ptr, rk.d_vnorm, rk.d_vlogits, v_local, cfg.n_embd, M);
+                    launch_dense_gemm(devs[r].q, rk.lm_head, rk.d_vnorm, rk.d_vlogits, v_local, cfg.n_embd, M);
                 }
             } else {
                 launch_rmsnorm(q0, r0.d_x, r0.output_norm, d_vnorm, M, cfg.n_embd, cfg.rms_eps);
-                launch_gemm(q0, r0.lm_head.type, r0.lm_head.ptr, d_vnorm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
+                launch_dense_gemm(q0, r0.lm_head, d_vnorm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
             }
         }
         Qwen35ProfSpan pick_span(q0, active_prof_, "mtp_verify");
@@ -1705,12 +1808,13 @@ private:
         const int offset = r * hv_local;
         const bool fused = rk.qk_arrive && qwen35_gdn::eligible(q, S, H_k, hv_local, H_v, offset, M);
         const bool project = fused && !replay && !prism_active &&
+            !lw.w_ssm_alpha.dense_dpas_repacked && !lw.w_ssm_beta.dense_dpas_repacked &&
             qwen35_gdn::can_project(lw.w_ssm_alpha.type, lw.w_ssm_beta.type, hv_local, cfg.n_embd);
         float* g_rows    = pass == GdnPass::Forward ? rk.d_g    : lw.rp_g;
         float* beta_rows = pass == GdnPass::Forward ? rk.d_beta : lw.rp_beta;
         if (!replay && !project) {
-            launch_prism_gemm(q, rk, lw.w_ssm_alpha.type, lw.w_ssm_alpha.ptr, rk.d_norm, rk.d_alpha_raw, hv_local, cfg.n_embd, M);
-            launch_prism_gemm(q, rk, lw.w_ssm_beta.type, lw.w_ssm_beta.ptr, rk.d_norm, rk.d_beta_raw, hv_local, cfg.n_embd, M);
+            launch_prism_gemm(q, rk, lw.w_ssm_alpha, rk.d_norm, rk.d_alpha_raw, hv_local, cfg.n_embd, M);
+            launch_prism_gemm(q, rk, lw.w_ssm_beta, rk.d_norm, rk.d_beta_raw, hv_local, cfg.n_embd, M);
             if (!fused)
                 launch_gdn_beta_g(q, rk.d_alpha_raw, rk.d_beta_raw, lw.ssm_dt_bias, lw.ssm_a, beta_rows, g_rows, M, hv_local);
         }
