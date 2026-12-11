@@ -23,6 +23,10 @@ jobs:
         working-directory: cli
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_b70_local_engine
+      - name: Test b70 native lookup and topology planning
+        working-directory: cli
+        timeout-minutes: 2
+        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting
       - name: Test Arcane serving regressions
         working-directory: arcane/serve
         timeout-minutes: 2
