@@ -96,6 +96,7 @@ def main():
 struct {graph} {{
     int lookup_draft_k_ = 0, cur_pos = 0, max_ctx = 64;
     static constexpr int chunk_limit = 32, MAX_PREFILL_CHUNK = 32;
+    static constexpr int wide_slots = 1;  // MLA forwards this value to its host cache.
     std::vector<int32_t> lookup_hist_;
     bool {prefill_flag} = false, use_cache = false, fail = false;
     bool prefilling() const {{ return {prefill_flag}; }}
