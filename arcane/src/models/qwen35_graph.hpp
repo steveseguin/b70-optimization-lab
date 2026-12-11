@@ -226,6 +226,11 @@ public:
     const bool moe_dpas_enabled = env_flag("B70_QWEN35_MOE_DPAS", true);
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_M8", true);
     const bool gdn_zerocopy_verify = env_flag("B70_QWEN35_GDN_ZEROCOPY_VERIFY", true);
+    // Wave-16S: B70_QWEN35_GDN_XMX (default 1) runs balanced / speed forward chunks of at least
+    // B70_QWEN35_GDN_XMX_MIN_M rows (default 32, Qwen4Graph's threshold; floor 16) through the chunkwise WY XMX
+    // GDN recurrence (launch_gdn_xmx_prefill). Lossless keeps the exact sequential launch_gdn_step.
+    const bool gdn_xmx_enabled = env_flag("B70_QWEN35_GDN_XMX", true);
+    const int gdn_xmx_min_m = std::max(16, env_int("B70_QWEN35_GDN_XMX_MIN_M", 32));
     QualityMode quality_mode = QualityMode::Lossless;
     int gate_ff = 0;          // allocated width of d_gate (may hold stacked gate/up)
     bool wo_layout_pending = false;  // first quality selection, or first inference for direct graph callers
@@ -1223,7 +1228,8 @@ public:
     HostCacheKey hc_key() const noexcept {
         auto key = hc_glue::make_key(q8_kv);
         const bool uses_dpas = std::any_of(ranks.begin(), ranks.end(), [](const RankState& rk) { return rk.uses_quality_dpas; });
-        key.quality_mode = static_cast<int>(uses_dpas ? QualityMode::Balanced : QualityMode::Lossless);
+        // A GDN state written by the XMX recurrence must never be restored into a lossless request.
+        key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() ? QualityMode::Balanced : QualityMode::Lossless);
         return key;
     }
     int hc_ranks() const noexcept { return tp; }
@@ -2481,9 +2487,62 @@ private:
         launch_conv1d_silu_split(q, qkv_rows, lw.ssm_conv1d, conv_st, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);
         launch_head_l2_norm(q, rk.d_gdn_q, M, H_k, S, cfg.rms_eps);
         launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
-        launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, g_rows, beta_rows, ssm_st, rk.d_gdn_out, M, H_k, hv_local, S, offset);
+        if (pass != GdnPass::Forward || !launch_gdn_xmx_prefill(r, g_rows, beta_rows, ssm_st, M))
+            launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, g_rows, beta_rows, ssm_st, rk.d_gdn_out, M, H_k, hv_local, S, offset);
         if (!replay)
             launch_gated_rmsnorm_silu(q, rk.d_gdn_out, rk.d_z, lw.ssm_norm, rk.d_gdn_norm, M, hv_local, S, cfg.rms_eps);
+    }
+
+    bool gdn_xmx_active() const noexcept {
+        return gdn_xmx_enabled && S == 128 && quality_mode != QualityMode::Lossless;
+    }
+
+    // Wave-16S: chunkwise WY XMX DPAS GDN recurrence for one forward chunk on rank r, the kernels of
+    // Qwen4Graph::run_gdn_prefill_rank_128 (xe2_gdn_xmx.hpp: FP32 chunk prep, fp16 hi/lo split DPAS products with FP32
+    // accumulation). Same contract as launch_gdn_step: in-place [hv_local][128 (v)][128 (k)] state, out rows
+    // [M][hv_local * 128], and K/Q head (offset + h_v) % H_k (hf_v_per_k = 0). The WY solve and the DPAS products change
+    // FP32 rounding, so Lossless, verify scopes, DC-GDN verify / replay and short chunks return false and keep the exact
+    // sequential launch_gdn_step; hc_key() files the resulting states under the non-lossless key.
+    // Scratch: the prep kernel writes ceil(M / 16) * hv_local records of ITEM_BYTES that the sequential kernel reads.
+    // They borrow d_gdn_norm (0 B extra VRAM), a [MAX_PREFILL_CHUNK][hv_local * 128] FP32 allocation of its own that
+    // nothing in the recurrence reads or writes: on this in-order queue its last reader (the previous GDN layer's
+    // ssm_out projection) has finished, and launch_gated_rmsnorm_silu overwrites it only after the sequential kernel.
+    bool launch_gdn_xmx_prefill(int r, const float* g_rows, const float* beta_rows, float* state, int M) {
+        static_assert(MAX_PREFILL_CHUNK <= 4096, "one XMX segment per forward chunk (launch_gdn_xmx_prefill_128 seg)");
+        static_assert(static_cast<size_t>((MAX_PREFILL_CHUNK + 15) / 16) * gdnx_detail::ITEM_BYTES <=
+                          static_cast<size_t>(MAX_PREFILL_CHUNK) * 128 * sizeof(float),
+                      "per-v-head chunk records fit in d_gdn_norm's per-v-head capacity");
+        if (!gdn_xmx_active() || M < gdn_xmx_min_m || M > MAX_PREFILL_CHUNK || ::b70::verify_mode_on()) return false;
+        auto& q = devs[r].q;
+        auto& rk = ranks[r];
+        auto a64 = [](const void* p) { return p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
+        if (!q.is_in_order() || H_k <= 0 || H_k > 32768 || hv_local <= 0 || hv_local > 32768 ||
+            v_dim_loc != hv_local * 128 || qk_dim != H_k * 128 || !g_rows || !beta_rows ||
+            !a64(rk.d_gdn_q) || !a64(rk.d_gdn_k) || !a64(rk.d_gdn_v) || !a64(state) || !a64(rk.d_gdn_out) ||
+            !a64(rk.d_gdn_norm))
+            return false;
+        constexpr int prec = GDN_XMX_F16X3;
+        const int offset = r * hv_local;
+        const float scale = 1.0f / std::sqrt(128.0f);
+        auto* scratch = reinterpret_cast<uint8_t*>(rk.d_gdn_norm);
+        const int items = ((M + 15) / 16) * hv_local;   // <= 16 * 32768
+        const size_t groups = (static_cast<size_t>(items) + 15) / 16;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(groups * 16, 16),
+            GdnXmxChunkPrepKernel<prec>{rk.d_gdn_q, rk.d_gdn_k, g_rows, beta_rows, scratch, M, H_k, hv_local,
+                                        offset, 0, items, scale}));
+        auto sequence = [&]<int pairs>() {
+            using Seq = GdnXmxSeqKernel<pairs, prec>;
+            const size_t threads = static_cast<size_t>(hv_local) * Seq::WPH * Seq::NT;
+            prof_emit(q.parallel_for(sycl::nd_range<1>(threads, Seq::NT),
+                Seq{rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, scratch, state, state, rk.d_gdn_out, M, H_k, hv_local,
+                    offset, 0, scale}));
+        };
+        switch (gdn_xmx_default_npair(hv_local)) {
+            case 16: sequence.template operator()<16>(); break;
+            case 8:  sequence.template operator()<8>(); break;
+            default: sequence.template operator()<4>(); break;
+        }
+        return true;
     }
 
     size_t gdn_conv_elems() const noexcept { return static_cast<size_t>(conv_dim_loc) * 3u; }

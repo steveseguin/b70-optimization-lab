@@ -808,7 +808,7 @@ public:
             matmul(b.wk, d_xn, d_k, b.kb, C, C, n, false, false);
             matmul(b.wv, d_xn, d_v, b.vb, C, C, n, false, false);
             if (use_xmx && (HD == 64 || HD == 72)) {
-                vit_xe2::attention(q, d_q, d_k, d_v, d_att, n, NH, HD, C, scale);
+                vit_xe2::attention(q, d_q, d_k, d_v, d_att, n, NH, HD, C, scale, d_ff, ff_bytes);
             } else {
                 q.parallel_for(detail::flat(size_t(n) * NH, 64),
                                detail::Attention{{}, d_q, d_k, d_v, d_att, n, NH, HD, C, scale});

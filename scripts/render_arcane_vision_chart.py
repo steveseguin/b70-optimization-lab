@@ -30,8 +30,8 @@ import sys
 import zlib
 from typing import Any
 
-DEFAULT_TITLE = "Intel Arc Pro B70 · Arcane Wave-16N Multimodal Vision"
-DEFAULT_SUBTITLE = "Xe2 XMX DPAS ViT + SLM FA2 + Zero-PCIe Residency · 512×512 / 1024×1024 / 1920×1080 Browser UI"
+DEFAULT_TITLE = "Intel Arc Pro B70 · Arcane v1.6 Multimodal Vision & Video"
+DEFAULT_SUBTITLE = "Xe2 Zero-SLM Pre-Packed ViT FA2 + 16×32 DPAS + GPU Preproc + Conv3D Video · 512×512 / 1024×1024 / 1920×1080 Browser UI"
 SELF_TEST_OUT = Path("/tmp/test_vision_chart.png")
 DEFAULT_MPL_VENV = Path("/tmp/arcane-mpl-venv/bin/python")
 
@@ -279,7 +279,7 @@ def receipt_to_chart_spec(receipt: dict[str, Any]) -> dict[str, Any]:
             "xlabel": "images / second (higher is better; ms & speedup annotated)",
             "series": [
                 {"key": "simt", "label": "Pre-16N Scalar SIMT", "color": COLOR_SIMT},
-                {"key": "xmx", "label": "Wave-16N Xe2 XMX DPAS + SLM FA2 + Zero-PCIe", "color": COLOR_XMX},
+                {"key": "xmx", "label": "Wave-16S Xe2 Zero-SLM FA2 + 16×32 DPAS + GPU Preproc", "color": COLOR_XMX},
             ],
             "sections": p1_sections,
         },
@@ -446,7 +446,7 @@ def render(spec: dict[str, Any], out: Path, dpi: int = 300) -> Path:
 
     legend_handles = [
         Patch(facecolor=COLOR_SIMT, label="Pre-16N Scalar SIMT"),
-        Patch(facecolor=COLOR_XMX, label="Wave-16N Xe2 XMX DPAS + SLM FA2 + Zero-PCIe"),
+        Patch(facecolor=COLOR_XMX, label="Wave-16S Xe2 Zero-SLM FA2 + 16×32 DPAS + GPU Preproc"),
         Patch(facecolor=COLOR_PARALLEL, label="2× Replica Parallel"),
         Patch(facecolor=COLOR_HELPER, label="Text Flagship + --vision-helper"),
     ]

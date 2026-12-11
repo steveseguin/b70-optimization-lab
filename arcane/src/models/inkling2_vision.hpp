@@ -618,14 +618,26 @@ public:
         max_np = 4 * max_rows + 1;
         max_side = 2 * max_rows;
         auto falloc = [&](size_t n) { return static_cast<float*>(alloc(n * sizeof(float))); };
-        X = falloc(size_t(max_np) * C);
-        H = falloc(size_t(max_np) * C);
-        A = falloc(size_t(max_np) * C);
-        QKV = falloc(size_t(max_np) * C * 3);
-        F = falloc(size_t(rb) * FF);
+        const size_t hidden_count = size_t(max_np) * C;
+        const size_t ff_count = size_t(rb) * FF;
+        // H and F are both dead between the V projection and the next layer norm.
+        // Allocate them together so packed attention can use the full interval.
+        X = falloc(hidden_count);
+        H = falloc(hidden_count + ff_count);
+        attention_scratch_bytes = (hidden_count + ff_count) * sizeof(float);
+        F = H + hidden_count;
+        A = falloc(hidden_count);
+        QKV = falloc(3 * hidden_count);
+        // After attention, QKV is dead until the next layer (or merger). Use
+        // its full FFN row capacity when it exceeds the text batch allocation.
+        const int qkv_ff_rows = int(3 * hidden_count / FF);
+        if (xmx && qkv_ff_rows > rb) {
+            F = QKV;
+            rb = qkv_ff_rows;
+        }
         rc = falloc(size_t(max_side + 1) * 16);
         rs = falloc(size_t(max_side + 1) * 16);
-        buffer_bytes = (size_t(max_np) * C * 6 + size_t(rb) * FF + size_t(2) * (max_side + 1) * 16) * sizeof(float);
+        buffer_bytes = (hidden_count * 6 + ff_count + size_t(2) * (max_side + 1) * 16) * sizeof(float);
         // The absolute row/column index is the only input to these tables. Keep every valid prefix resident.
         const size_t axis_count = size_t(max_side + 1) * 16;
         PageAlignedBuffer<float> trig;
@@ -760,7 +772,7 @@ private:
     Mat mm1, mm2;
     std::vector<Blk> blocks;
     float *X = nullptr, *H = nullptr, *A = nullptr, *QKV = nullptr, *F = nullptr, *rc = nullptr, *rs = nullptr;
-    size_t weight_bytes = 0, buffer_bytes = 0;
+    size_t weight_bytes = 0, buffer_bytes = 0, attention_scratch_bytes = 0;
     double last_s = 0.0;
 
     void note(const char* kind, sycl::event e) {
@@ -800,7 +812,8 @@ private:
     }
     void attention(const float* qp, const float* kp, const float* vp, int np) {
         if (xmx) {
-            note("attention", vit_xe2::attention(q, qp, kp, vp, A, np, NH, HD, C, 0.125f));
+            note("attention", vit_xe2::attention(q, qp, kp, vp, A, np, NH, HD, C, 0.125f,
+                                                H, attention_scratch_bytes));
             return;
         }
         using K = detail::Attention<attn_rows>;

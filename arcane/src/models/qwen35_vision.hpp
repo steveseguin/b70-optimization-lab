@@ -599,7 +599,9 @@ public:
         d_xn = buf(np * C);
         d_qkv = buf(np * 3 * C);
         d_att = buf(np * C);
-        d_ff = buf(np * std::max(FF, C));   // FFN hidden, then the merger's [rows][4608] (np / 4 x 4608 = np x 1152)
+        const size_t ff_count = np * std::max(FF, C);
+        ff_bytes = ff_count * sizeof(float);
+        d_ff = buf(ff_count);   // FFN hidden, then the merger's [rows][4608] (np / 4 x 4608 = np x 1152)
         d_cs = buf(np * HALF);
         d_sn = buf(np * HALF);
         d_out = buf(size_t(max_tokens) * size_t(proj));
@@ -714,7 +716,7 @@ private:
     vit_preproc::DeviceBytes d_preproc_extra;
     vit_preproc::TapCache taps;
     int proj = 0, max_tokens = 0, min_tokens = 1;
-    size_t dev_bytes = 0;
+    size_t dev_bytes = 0, ff_bytes = 0;
     double last_s = 0.0;
     uint64_t identity = 0;
     const float *patch_w = nullptr, *patch_w2 = nullptr, *patch_b = nullptr, *post_w = nullptr, *post_b = nullptr;
@@ -744,7 +746,6 @@ private:
         // each slice into its own patch columns before accepting the next copy.
         const size_t tmp_bytes = geo.w == geo.rw ? 0 : size_t(geo.h) * geo.rw * 3;
         const size_t needed = geo.rgb_bytes + tmp_bytes;
-        const size_t ff_bytes = size_t(max_tokens) * MERGE * MERGE * std::max(FF, C) * sizeof(float);
         uint8_t* d_rgb = needed <= ff_bytes ? reinterpret_cast<uint8_t*>(d_ff)
                                             : d_preproc_extra.reserve(device, needed);
         uint8_t* d_tmp = tmp_bytes ? d_rgb + geo.rgb_bytes : nullptr;
@@ -812,7 +813,8 @@ private:
             matmul<detail::EPI_BIAS>(b.qkv, d_xn, d_qkv, b.qkvb, 3 * C, C, n);
             q.parallel_for(detail::flat_range(size_t(n) * NH * HALF), detail::Rope{{}, d_qkv, d_cs, d_sn, n, C, NH, HD, HALF});
             if (use_xmx && (HD == 64 || HD == 72)) {
-                vit_xe2::attention(q, d_qkv, d_qkv + C, d_qkv + 2 * C, d_att, n, NH, HD, 3 * C, scale);
+                vit_xe2::attention(q, d_qkv, d_qkv + C, d_qkv + 2 * C, d_att, n, NH, HD, 3 * C, scale,
+                                   d_ff, ff_bytes);
             } else {
                 const int tile = detail::Attention::ND * SG;
                 const int dim_tiles = 1 + (HD - 1) / tile;
