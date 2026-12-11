@@ -1295,13 +1295,10 @@ class NativeTokenizerSidecar:
 
     @property
     def active(self):
-        if self.proc is None:
-            return False
-        with self.lock:
-            if self.proc is not None and self.proc.poll() is not None:
-                self._close_locked()
-                return False
-            return self.proc is not None
+        # Health reports a liveness snapshot, not tokenizer-pipe availability.
+        # Encoding or shutdown owns pipe cleanup and may hold the lock for seconds.
+        proc = self.proc
+        return proc is not None and proc.poll() is None
 
     @staticmethod
     def _wait(sel, fd, event, deadline):

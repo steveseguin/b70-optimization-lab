@@ -1,5 +1,6 @@
 """Offline integration of Wave-15L HTTP and the real CPU tokenizer subprocess."""
 import concurrent.futures
+import json
 import os
 from pathlib import Path
 import runpy
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 import universal_server as server
 from test_wave15l_serving import NativePipe, chat, make_request, native_tokenizer, run
+from test_worker_capabilities import worker_with_handshake
 
 HERE = Path(__file__).resolve().parent
 VOCAB = [bytes([i]) for i in range(256)] + [b"ab", b"<|control|>"]
@@ -98,6 +100,49 @@ class SidecarTest(unittest.TestCase):
             self.assertEqual(first.result(timeout=2)[0], 200)
             self.assertEqual(second.result(timeout=2)[0], 200)
         self.assertEqual(ids_seen[0], list(b"first"))
+
+    def test_health_does_not_wait_for_cpu_tokenization(self):
+        helper = self.sidecar()
+        worker = worker_with_handshake()
+        tok = native_tokenizer(worker)
+        tok.cpu_helper = helper
+        pool = server.ReplicaPool([server.ReplicaWorker(0, "0", worker, None)])
+        handler = server.make_http_handler(pool, tok, "native", "m", ["0"], 0)
+
+        def health():
+            req = make_request(handler, "/health", {})
+            req.do_GET()
+            self.assertEqual(req.send_response.call_args.args[0], 200)
+            return json.loads(req.wfile.getvalue())
+
+        entered, release = threading.Event(), threading.Event()
+        real_readline = helper._readline
+
+        def gated_readline(*args):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release tokenizer read")
+            return real_readline(*args)
+
+        with (patch.object(helper, "_readline", side_effect=gated_readline),
+              concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex):
+            encode = ex.submit(helper.encode_texts, [("cat", False)])
+            try:
+                self.assertTrue(entered.wait(2))
+                snapshot = ex.submit(health).result(timeout=1)
+                self.assertEqual(snapshot["tokenizer"], "native-cpu")
+                self.assertFalse(encode.done())
+            finally:
+                release.set()
+            self.assertEqual(encode.result(timeout=2), [list(b"cat")])
+
+        child = helper.proc
+        child.terminate()
+        child.wait(timeout=2)
+        self.assertEqual(health()["tokenizer"], "native")
+        self.assertIsNone(helper.encode_texts([("next", False)]))
+        self.assertTrue(child.stdin.closed)
+        self.assertTrue(child.stdout.closed)
 
     def fault_fixture(self, kind):
         f = self.base / ("fixture-" + kind)
