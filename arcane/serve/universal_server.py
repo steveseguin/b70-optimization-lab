@@ -3220,10 +3220,12 @@ def _uniform_video(frames: list[tuple[int, int, bytes]]) -> _DecodedVideo:
     if not frames:
         raise ChatRequestError("A video needs at least one frame")
     width, height = frames[0][0], frames[0][1]
-    out = bytearray()
-    for w, h, pixels in frames:
-        out += pixels if (w, h) == (width, height) else _resize_rgb(w, h, pixels, width, height)
-    return _DecodedVideo(len(frames), width, height, bytes(out))
+    # Join directly into immutable bytes instead of building a second full clip.
+    pixels = b"".join(
+        rgb if (w, h) == (width, height) else _resize_rgb(w, h, rgb, width, height)
+        for w, h, rgb in frames
+    )
+    return _DecodedVideo(len(frames), width, height, pixels)
 
 
 def _decode_source(source: Any) -> tuple[int, int, bytes] | _DecodedVideo:
