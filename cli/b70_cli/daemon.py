@@ -173,6 +173,7 @@ class DaemonController:
             "quality_warning": w.plan.quality_warning,
             "profile": w.plan.profile,
             "cards": w.plan.cards,
+            "vision_helper_card": w.plan.vision_helper_card,
             "topology": w.plan.topology_label,
             "ctx": w.plan.ctx,
             "concurrency": w.plan.concurrency,
@@ -481,15 +482,15 @@ class DaemonController:
             busy = [s.name for s in replacing if s.in_flight]
             if busy:
                 raise SlotBusyError(f"Wait for active requests to drain on: {', '.join(busy)}")
-            released_cards = {c for s in replacing for c in s.handle.plan.cards}
+            released_cards = {c for s in replacing for c in s.handle.plan.reserved_cards}
             retained_cards = {c for s in self.slots.values() if keep_existing and s.name != slot_name
-                              for c in s.handle.plan.cards}
+                              for c in s.handle.plan.reserved_cards}
             available = (set(run_doctor().free_b70_cards) | released_cards) - retained_cards
             plan = build_launch_plan(entry, opts, free_cards=sorted(available))
             try:
                 if opts.mtp not in (None, 0) and plan.backend != "b70-universal":
                     raise ValueError("MTP requires a native Arcane qwen4exp model (or --draft on Gemma-4 / Qwen3.5-3.8)")
-                if retained_cards.intersection(plan.cards):
+                if retained_cards.intersection(plan.reserved_cards):
                     raise ValueError("Selected cards are in use by another loaded slot")
                 _configure_dashboard_launch(plan, payload, entry.architecture or "")
             except ValueError:

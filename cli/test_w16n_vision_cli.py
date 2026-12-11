@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from b70_cli import catalog, main as cli_main, planner
+from b70_cli import catalog, daemon, main as cli_main, planner
 
 
 FULL_W16N_SERVER = (
@@ -93,6 +93,11 @@ class Wave16NVisionCliTests(unittest.TestCase):
             plan = planner.build_launch_plan(entry, planner.LaunchOptions(use_vision=True, use_drafter=False), free_cards=[0])
             idx = plan.command.index("--vision")
             self.assertEqual(plan.command[idx + 1], str(mmproj.resolve()))
+            native = planner.build_launch_plan(
+                entry, planner.LaunchOptions(use_vision=True, vision_helper="qwen3.5-4b"), free_cards=[0],
+            )
+            self.assertEqual(native.reserved_cards, {0})
+            self.assertNotIn("--vision-helper-card", native.command)
             with self.assertRaisesRegex(ValueError, "--slots 1"):
                 planner.build_launch_plan(entry, planner.LaunchOptions(use_vision=True, slots=4), free_cards=[0])
 
@@ -142,6 +147,68 @@ class Wave16NVisionCliTests(unittest.TestCase):
         no_model_args = parser.parse_args(["serve", "--vision-helper", "qwen3.5-4b"])
         with self.assertRaisesRegex(ValueError, "supply a model for serve"):
             cli_main.cmd_serve(no_model_args)
+
+    def test_managed_helper_uses_available_card_without_changing_primary_topology(self) -> None:
+        gguf = _write_gguf(self.models / "text.gguf", "llama")
+        entry = catalog.ModelEntry(
+            id="text", name="text", tier=1, engine="b70-universal",
+            architecture="llama", local_path=str(gguf),
+        )
+        plan = planner.build_launch_plan(
+            entry, planner.LaunchOptions(cards=[2], vision_helper="qwen3.5-4b"), free_cards=[3, 2],
+        )
+        self.assertIn("--vision-helper-card", plan.command)
+        self.assertEqual(plan.command[plan.command.index("--vision-helper-card") + 1], "3")
+        self.assertEqual(plan.cards, [2])
+        self.assertEqual(plan.reserved_cards, {2, 3})
+        with self.assertRaisesRegex(ValueError, "No free B70 card"):
+            planner.build_launch_plan(entry, planner.LaunchOptions(vision_helper="qwen3.5-4b"), free_cards=[2])
+        remote = planner.build_launch_plan(
+            entry, planner.LaunchOptions(vision_helper="http://127.0.0.1:9009/v1"), free_cards=[2],
+        )
+        self.assertNotIn("--vision-helper-card", remote.command)
+        self.assertEqual(remote.reserved_cards, {2})
+
+    def test_daemon_retains_and_releases_managed_helper_card(self) -> None:
+        def resolve(name):
+            gguf = _write_gguf(self.models / f"{name}.gguf", "llama")
+            return catalog.ModelEntry(
+                id=name, name=name, tier=1, engine="b70-universal",
+                architecture="llama", local_path=str(gguf),
+            )
+
+        state = daemon.DaemonController("127.0.0.1", 8001)
+
+        def start(plan, **kwargs):
+            handle = mock.Mock(plan=plan, alive=True)
+            handle.base_url.return_value = "http://127.0.0.1:9000"
+            handle.ctxkeeper_url.return_value = None
+            return handle
+
+        with (
+            mock.patch.object(daemon, "resolve_model", side_effect=resolve),
+            mock.patch.object(daemon, "pick_free_port", return_value=9000),
+            mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0, 1, 2, 3])),
+            mock.patch.object(daemon, "start_worker", side_effect=start) as launch,
+            mock.patch.object(daemon, "stop_worker"),
+            mock.patch.object(daemon.time, "sleep"),
+            mock.patch.object(state, "status", return_value={}),
+        ):
+            state.load_model({"model": "first", "cards": [0]})
+            state.load_model({"model": "with-helper", "cards": [2], "vision_helper": "qwen3.5-4b", "keep_existing": True})
+            with_helper = launch.call_args.args[0]
+            self.assertIn("--vision-helper-card", with_helper.command)
+            self.assertEqual(with_helper.command[with_helper.command.index("--vision-helper-card") + 1], "1")
+            self.assertEqual(with_helper.reserved_cards, {1, 2})
+            with self.assertRaisesRegex(ValueError, "cards are in use"):
+                state.load_model({"model": "second", "cards": [3], "vision_helper": "qwen3.5-4b",
+                                  "vision_helper_card": 0, "keep_existing": True})
+            with self.assertRaisesRegex(ValueError, "cards are in use"):
+                state.load_model({"model": "second", "cards": [1], "keep_existing": True})
+            self.assertEqual(launch.call_count, 2)
+            state.unload_model(slot="with-helper")
+            state.load_model({"model": "second", "cards": [1], "keep_existing": True})
+            self.assertEqual(launch.call_args.args[0].cards, [1])
 
 
 if __name__ == "__main__":

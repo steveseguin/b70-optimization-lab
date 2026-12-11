@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -431,6 +432,9 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
             raise ValueError("Tool, sampling, and multimodal helper flags require a native Arcane serving bundle")
     else:
         raise ValueError("Tool, sampling, and multimodal helper flags require an Arcane serving bundle")
+    if vhelper and not opts.use_vision and urlsplit(vhelper).scheme not in ("http", "https"):
+        if "--vision-helper-card" not in check_flags:
+            check_flags.append("--vision-helper-card")
     for flag in check_flags:
         if not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
             raise ValueError(f"Installed Arcane bundle does not support {flag}")
@@ -460,6 +464,14 @@ class LaunchPlan:
     temp_files: list[str] = field(default_factory=list)
     ctxkeeper_command: list[str] | None = None
     ctxkeeper_port: int | None = None
+    vision_helper_card: int | None = None
+
+    @property
+    def reserved_cards(self) -> set[int]:
+        cards = set(self.cards)
+        if self.vision_helper_card is not None:
+            cards.add(self.vision_helper_card)
+        return cards
 
 
 @dataclass
@@ -1561,6 +1573,24 @@ def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[i
         free_cards = [g.index for g in gpus if g.is_b70 and not g.busy]
     flags = serving_flags(entry, opts)
     plan = _select_adapter(entry).plan(entry, opts, free_cards)
+    try:
+        helper = (opts.vision_helper or "").strip()
+        if helper and "--vision" not in plan.command and urlsplit(helper).scheme not in ("http", "https"):
+            helper_card = opts.vision_helper_card
+            if helper_card is None:
+                choices = set(free_cards) - set(plan.cards)
+                if not choices:
+                    raise ValueError(
+                        "No free B70 card for the managed --vision-helper; "
+                        "supply a helper URL or an explicit --vision-helper-card"
+                    )
+                helper_card = min(choices)
+                flags.extend(["--vision-helper-card", str(helper_card)])
+            plan.vision_helper_card = helper_card
+    except ValueError:
+        for filename in plan.temp_files:
+            Path(filename).unlink(missing_ok=True)
+        raise
     plan.command.extend(flags)
     return plan
 

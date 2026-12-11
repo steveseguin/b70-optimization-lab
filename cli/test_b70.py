@@ -2816,6 +2816,7 @@ class TestMtpWeights(unittest.TestCase):
         ctrl = daemon.DaemonController(host="127.0.0.1", port=8001)
         old_slot = daemon.ManagedSlot(name=self.entry.id, handle=mock.Mock())
         old_slot.handle.plan.cards = [1]
+        old_slot.handle.plan.reserved_cards = {1}
         ctrl.slots[self.entry.id] = old_slot
         ctrl.primary_slot = self.entry.id
         invalid_file = self.root / "weights.txt"
