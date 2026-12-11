@@ -33,6 +33,8 @@ from .planner import (
     VALID_QUALITIES,
     LaunchOptions,
     build_launch_plan,
+    is_safetensors_model_dir,
+    normalize_draft,
     normalize_mtp_weights,
     parse_ctx_size,
     pick_free_port,
@@ -125,6 +127,15 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     p.add_argument("--no-drafter", action="store_true", help="Disable speculative drafter / MTP (run plain target).")
     p.add_argument("--mtp", type=int, choices=tuple(range(8)), default=None, help="MTP speculative draft depth 0..7 (native b70_engine, e.g. qwen4exp).")
     p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
+    p.add_argument(
+        "--draft",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="External drafter GGUF for speculative decoding on native Arcane: Gemma-4 / Qwen3.5-3.8 MTP drafters "
+             "(e.g. mtp-gemma-4-26B-A4B-Q4_0.gguf, mtp-Qwen3.8-27B-Q4_0.gguf; --mtp N sets depth 0..4) or the "
+             "Inkling-2 DFlash-2 drafter (dflash2-Inkling-2-Mini-Q8_0.gguf). One sequence (--slots 1).",
+    )
     p.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A).")
     p.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau.")
     p.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum.")
@@ -187,6 +198,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         ctxkeeper_recipe=args.ctxkeeper_recipe,
         mtp=getattr(args, "mtp", None),
         mtp_weights=getattr(args, "mtp_weights", None),
+        draft=normalize_draft(getattr(args, "draft", None)),
         mtp_adaptive=bool(getattr(args, "mtp_adaptive", False)),
         mtp_tau=getattr(args, "mtp_tau", None),
         mtp_tau_cum=getattr(args, "mtp_tau_cum", None),
@@ -195,6 +207,12 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         replica_cards=getattr(args, "replica_cards", None),
         p2p=getattr(args, "p2p", None),
     )
+
+
+def _is_local_model_path(query: str) -> bool:
+    """A GGUF file or a local safetensors checkpoint directory, as opposed to a catalog ID/alias."""
+    p = Path(query).expanduser()
+    return p.is_file() or is_safetensors_model_dir(p)
 
 
 def _ensure_model_present(model_query: str, yes: bool = False):
@@ -458,13 +476,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     mtp_weights = normalize_mtp_weights(getattr(args, "mtp_weights", None))
     if mtp_weights is not None and not args.model:
         raise ValueError("--mtp-weights requires an initial model for serve")
+    draft = normalize_draft(getattr(args, "draft", None))
+    if draft is not None and not args.model:
+        raise ValueError("--draft requires an initial model for serve")
     if not args.model and (args.tool_dialect != "auto" or args.strict_params):
         raise ValueError("--tool-dialect and --strict-params apply to a model load; supply a model for serve")
     initial_load = None
     if args.model:
         entry = _ensure_model_present(args.model, yes=args.yes)
         initial_load = {
-            "model": entry.local_path if Path(args.model).is_file() else entry.id,
+            "model": entry.local_path if _is_local_model_path(args.model) else entry.id,
             "quality": args.quality,
             "strict_quality": args.strict_quality,
             "tool_dialect": args.tool_dialect,
@@ -483,6 +504,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "ctxkeeper_recipe": args.ctxkeeper_recipe,
             "mtp": args.mtp,
             "mtp_weights": mtp_weights,
+            "draft": draft,
             "mtp_adaptive": args.mtp_adaptive,
             "mtp_tau": args.mtp_tau,
             "mtp_tau_cum": args.mtp_tau_cum,
@@ -522,6 +544,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--mtp", str(args.mtp)])
         if mtp_weights is not None:
             cmd.extend(["--mtp-weights", mtp_weights])
+        if draft is not None:
+            cmd.extend(["--draft", draft])
         if args.mtp_adaptive:
             cmd.append("--mtp-adaptive")
         if args.mtp_tau is not None:
@@ -589,8 +613,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_switch(args: argparse.Namespace) -> int:
     url = _daemon_url(args.port)
+    model_arg = args.model
+    _mp = Path(model_arg).expanduser()
+    if _mp.exists():
+        model_arg = str(_mp.resolve())
     payload = {
-        "model": args.model,
+        "model": model_arg,
         "slot": getattr(args, "alias", None),
         "keep_existing": bool(getattr(args, "keep_existing", False)),
         "quality": args.quality,
@@ -611,6 +639,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "ctxkeeper_recipe": args.ctxkeeper_recipe,
         "mtp": args.mtp,
         "mtp_weights": normalize_mtp_weights(getattr(args, "mtp_weights", None)),
+        "draft": normalize_draft(getattr(args, "draft", None)),
         "mtp_adaptive": args.mtp_adaptive,
         "mtp_tau": args.mtp_tau,
         "mtp_tau_cum": args.mtp_tau_cum,

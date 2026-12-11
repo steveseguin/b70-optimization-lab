@@ -138,12 +138,12 @@ def built_in_catalog() -> list[ModelEntry]:
         ModelEntry(
             id="gemma-4-26b-a4b",
             name="Gemma 4 26B-A4B-it (UD-Q8_K_XL)",
-            tier=2,
-            engine="llama-server",
+            tier=1,
+            engine="b70-universal",
             architecture="gemma4",
             aliases=["gemma4", "gemma4-26b", "gemma4-26b-a4b-q8-b70"],
-            summary="Universal GGUF runner (llama-server SYCL/CPU fallback) — verified on B70.",
-            verified_tps="125 tok/s (llama.cpp SYCL B70)",
+            summary="Native Xe2 Arcane runtime (128-expert MoE, Grouped MoE XMX DPAS prefill, 0-ULP ESIMD MoE decode, FP16 & Q8_0 KV). Pass the official gemma4-assistant MTP drafter with --draft (e.g. mtp-gemma-4-26B-A4B-Q4_0.gguf); gemma4 tool calls.",
+            verified_tps="62.2-68.3 tok/s (1x plain, 32/32 exact) | 115-126 tok/s (1x, MTP drafter)",
             min_b70_cards=1,
             hf_repo="unsloth/gemma-4-26B-A4B-it-GGUF",
             files=[
@@ -153,6 +153,7 @@ def built_in_catalog() -> list[ModelEntry]:
                     role="main",
                 )
             ],
+            release=B70_RUNTIME_RELEASE,
         ),
         ModelEntry(
             id="qwen4-35b-a3b",
@@ -420,9 +421,75 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
     return entries
 
 
+# config.json model_type values the native engine's HF safetensors reader accepts (engine.hpp safetensors_target_arch).
+SAFETENSORS_QWEN4_TYPES = frozenset({"qwen4exp", "qwen4_exp", "qwen4_moe", "qwen4_moe_text"})
+
+
+def safetensors_dir_arch(path: Path) -> str:
+    """Native architecture for a local HF checkpoint directory, mirroring the engine's own identity check.
+
+    Returns "qwen4exp" when every config section that names a model_type names a Qwen4 type, otherwise the
+    first unsupported model_type (or "unknown")."""
+    cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        return "unknown"
+    recognized = False
+    for section in (cfg, cfg.get("text_config")):
+        if not isinstance(section, dict) or "model_type" not in section:
+            continue
+        mtype = section.get("model_type")
+        if mtype not in SAFETENSORS_QWEN4_TYPES:
+            return str(mtype) if isinstance(mtype, str) and mtype else "unknown"
+        recognized = True
+    return "qwen4exp" if recognized else "unknown"
+
+
+def _safetensors_dir_entry(p: Path) -> ModelEntry:
+    rp = p.resolve()
+    shards = sorted(f for f in rp.iterdir() if f.is_file() and f.suffix.lower() == ".safetensors")
+    idx_file = rp / "model.safetensors.index.json"
+    if idx_file.is_file():
+        try:
+            idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise ValueError(f"Cannot read {idx_file}: {exc}") from None
+        weight_map = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
+        if isinstance(weight_map, dict):
+            missing = sorted({str(v) for v in weight_map.values() if isinstance(v, str) and not (rp / v).is_file()})
+            if missing:
+                raise ValueError(
+                    f"Incomplete safetensors checkpoint {rp}: missing {len(missing)} shard(s) from "
+                    f"model.safetensors.index.json (e.g. {missing[0]})"
+                )
+    try:
+        arch = safetensors_dir_arch(rp)
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ValueError(f"Cannot read {rp / 'config.json'}: {exc}") from None
+    if arch != "qwen4exp":
+        raise ValueError(
+            f"Local safetensors checkpoint {rp} has model_type {arch!r}; the native Arcane safetensors reader "
+            "serves Qwen4 checkpoints (e.g. Qwen4-35B-A3B-XeBit4). Use a GGUF for other architectures."
+        )
+    dir_name = rp.name or "safetensors-model"
+    return ModelEntry(
+        id=dir_name.lower().replace("_", "-"),
+        name=dir_name,
+        tier=1,
+        engine="b70-universal",
+        architecture=arch,
+        summary=f"Local safetensors checkpoint ({arch}, {len(shards)} shard(s))",
+        local_path=str(rp),
+        size_bytes=sum(f.stat().st_size for f in shards),
+        release=B70_UNIVERSAL_RELEASE,
+    )
+
+
 def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> ModelEntry:
-    """Resolve a catalog ID, alias, local GGUF path, or hf:org/repo:file reference."""
+    """Resolve a catalog ID, alias, local GGUF path, local safetensors checkpoint directory, or hf:org/repo:file."""
     p = Path(query).expanduser()
+    if p.is_dir() and (p / "config.json").is_file() and any(
+            f.is_file() and f.suffix.lower() == ".safetensors" for f in p.iterdir()):
+        return _safetensors_dir_entry(p)
     if p.is_file() and p.suffix.lower() == ".gguf":
         meta = read_gguf_meta(p)
         arch = (meta.get("architecture") or "unknown").lower()

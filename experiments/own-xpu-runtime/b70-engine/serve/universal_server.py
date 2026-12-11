@@ -3956,6 +3956,14 @@ def _ollama_chat_request(body: dict) -> dict:
     if not isinstance(stream, bool):
         raise ChatRequestError("stream must be a boolean")
     req = {"stream": stream}
+    # Ollama's boolean thinking switch (#290) maps onto the existing architecture-specific
+    # enable_thinking flag. Omitted/null and named levels ("low"/"medium"/"high") keep the
+    # model's default path; any other JSON type is a client error, not a silent drop.
+    think = body.get("think")
+    if isinstance(think, bool):
+        req["enable_thinking"] = think
+    elif think is not None and not isinstance(think, str):
+        raise ChatRequestError("think must be a boolean or a thinking level string")
     for name in ("temperature", "top_p", "top_k", "min_p", "seed", "stop"):
         if name in options:
             req[name] = options[name]
@@ -4001,7 +4009,83 @@ def _ollama_chat_request(body: dict) -> dict:
     return req
 
 
-def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict | None = None) -> dict:
+def _structured_output_error(req: dict, ollama: bool) -> str | None:
+    """Constrained JSON decoding is not implemented: refuse it instead of returning unconstrained prose (#292)."""
+    if ollama:
+        fmt = req.get("format")
+        if fmt is not None and fmt != "":
+            return ("Structured Ollama output (format) is not supported: JSON/JSON-schema constrained decoding "
+                    "is not implemented yet; omit format for text output")
+        return None
+    fmt = req.get("response_format")
+    if fmt is None or (isinstance(fmt, dict) and fmt.get("type") == "text"):
+        return None
+    kind = fmt.get("type") if isinstance(fmt, dict) else None
+    detail = f"type {kind!r}" if isinstance(kind, str) else "this value"
+    return (f"Structured response_format ({detail}) is not supported: JSON/JSON-schema constrained decoding "
+            "is not implemented yet; use {\"type\": \"text\"} or omit response_format")
+
+
+class _GenerationClock:
+    """Wall-clock receipts for Ollama's nanosecond timing fields (#291).
+
+    total_duration covers the whole HTTP request. The prefill boundary is the native single-slot @@FED reply when
+    one arrives, otherwise the first committed token (continuous-batching replicas announce no per-stream prefill
+    end). eval_duration runs from that boundary to the last token counted in eval_count and is reported only when
+    the timed tokens are exactly the counted ones. prompt_eval_duration is reported only for a fully evaluated
+    prompt: after a prefix restore prompt_eval_count still reports the whole prompt, and dividing it by the
+    shorter restore time would overstate the prompt rate. An unmeasurable duration is omitted, never invented.
+    """
+
+    def __init__(self, request_start_ns: int) -> None:
+        self.request_start = request_start_ns
+        self.gen_start: int | None = None
+        self.prefill_end: int | None = None
+        self.first_token: int | None = None
+        self.last_token: int | None = None
+        self.timed_tokens = 0
+        self.end: int | None = None
+
+    def start(self) -> None:
+        self.gen_start = time.perf_counter_ns()
+        self.prefill_end = self.first_token = self.last_token = self.end = None
+        self.timed_tokens = 0
+
+    def prefill(self) -> None:
+        self.prefill_end = time.perf_counter_ns()
+
+    def token(self, counted: bool) -> None:
+        now = time.perf_counter_ns()
+        if self.first_token is None:
+            self.first_token = now
+        if counted:
+            self.last_token = now
+            self.timed_tokens += 1
+
+    def finish(self) -> None:
+        self.end = time.perf_counter_ns()
+
+    def fields(self, prompt_tokens: int, eval_count: int, cached_tokens: int | None,
+               native_prefill: bool) -> dict[str, int]:
+        end = self.end if self.end is not None else time.perf_counter_ns()
+        out = {"total_duration": max(0, end - self.request_start), "load_duration": 0}
+        if self.gen_start is None:
+            return out
+        boundary = self.prefill_end if native_prefill and self.prefill_end is not None else self.first_token
+        if boundary is None or boundary < self.gen_start:
+            return out
+        prompt_ns = boundary - self.gen_start
+        if cached_tokens == 0 and prompt_tokens > 0 and prompt_ns > 0:
+            out["prompt_eval_duration"] = prompt_ns
+        if eval_count > 0 and self.timed_tokens == eval_count and self.last_token is not None:
+            eval_ns = self.last_token - boundary
+            if eval_ns > 0:
+                out["eval_duration"] = eval_ns
+        return out
+
+
+def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict | None = None,
+                  timings: dict[str, int] | None = None) -> dict:
     message = {"role": "assistant", "content": msg.get("content") or ""}
     if msg.get("reasoning_content"):
         message["thinking"] = msg["reasoning_content"]
@@ -4014,8 +4098,15 @@ def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict 
              "message": message, "done": finish is not None}
     if finish is not None:
         event["done_reason"] = "length" if finish == "length" else "stop"
+        if timings:
+            event["total_duration"] = timings["total_duration"]
+            event["load_duration"] = timings["load_duration"]
         event["prompt_eval_count"] = usage["prompt_tokens"]
+        if timings and "prompt_eval_duration" in timings:
+            event["prompt_eval_duration"] = timings["prompt_eval_duration"]
         event["eval_count"] = usage["completion_tokens"]
+        if timings and "eval_duration" in timings:
+            event["eval_duration"] = timings["eval_duration"]
     return event
 
 
@@ -4125,6 +4216,7 @@ def make_http_handler(
             self._json(404, {"error": {"message": "Not found"}})
 
         def do_POST(self) -> None:
+            clock = _GenerationClock(time.perf_counter_ns())
             ollama = self.path in ("/api/chat", "/api/show")
             if not ollama and self.path not in ("/v1/chat/completions", "/v1/completions"):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
@@ -4158,6 +4250,10 @@ def make_http_handler(
                                          "modified_at": modified_at.isoformat().replace("+00:00", "Z"),
                                          "capabilities": caps})
                         return
+                structured = _structured_output_error(req, ollama)
+                if structured:
+                    raise ChatRequestError(structured)
+                if ollama:
                     req = _ollama_chat_request(req)
                 max_tokens = int(512 if req.get("max_tokens") is None else req["max_tokens"])
             except (ValueError, TypeError, OverflowError) as exc:
@@ -4316,6 +4412,7 @@ def make_http_handler(
 
                 def note_prefill(restored: int | None) -> None:
                     nonlocal cached_tokens
+                    clock.prefill()
                     cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
 
                 cancel_ev = threading.Event()
@@ -4341,21 +4438,37 @@ def make_http_handler(
                         if matcher.matched:
                             cancel_ev.set()
 
+                    deliver = filter_token if text_stops else on_token
+
+                    def timed_token(tid: int) -> None:
+                        # A token counts unless an earlier one already completed a stop string.
+                        clock.token(not matcher.matched)
+                        deliver(tid)
+
+                    clock.start()
                     try:
+                        # Only Ollama reports per-token timings; OpenAI routes keep the direct callback.
                         count, reason = replica.generate_with_reason(
-                            prompt_ids, max_tokens, stop_ids, filter_token if text_stops else on_token,
+                            prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
                             cancel_event=cancel_ev, on_flush=on_flush, on_prefill=note_prefill,
                             sampling=sampling, requires_f=is_chat and bool(images),
                         )
                     except concurrent.futures.CancelledError:
+                        clock.finish()
                         if matcher.matched:
                             return consumed, "stop"
                         raise
+                    clock.finish()
                     if matcher.matched:
                         return consumed, "stop"
                     if matcher.pending:
                         emit_bytes(matcher.pending)
                     return count, reason
+
+                def ollama_timings(completed: int) -> dict[str, int]:
+                    # Only the single-slot worker's prefill callback marks a real per-stream prefill end.
+                    return clock.fields(len(prompt_ids), completed, cached_tokens,
+                                        native_prefill=getattr(replica, "scheduler", None) is None)
 
                 def usage_for(completed: int) -> dict[str, Any]:
                     usage: dict[str, Any] = {
@@ -4491,7 +4604,8 @@ def make_http_handler(
                         _flush_frames()
                         usage_obj = usage_for(gen_n)
                         if ollama:
-                            event = _ollama_event(model_name, {"tool_calls": ollama_calls}, finish_reason, usage_obj)
+                            event = _ollama_event(model_name, {"tool_calls": ollama_calls}, finish_reason, usage_obj,
+                                                  ollama_timings(gen_n))
                             if stream_warning:
                                 event["x_arcane_warning"] = stream_warning
                             self.wfile.write((json.dumps(event) + "\n").encode())
@@ -4568,7 +4682,8 @@ def make_http_handler(
                                 warning = extra_hdrs.get("X-Arcane-Warning")
                                 extra_hdrs["X-Arcane-Warning"] = f"{warning}; {issue}" if warning else issue
                         if ollama:
-                            self._json(200, _ollama_event(model_name, msg, finish_reason, usage_obj), extra_hdrs)
+                            self._json(200, _ollama_event(model_name, msg, finish_reason, usage_obj,
+                                                                  ollama_timings(gen_n)), extra_hdrs)
                             return
                         self._json(200, {
                             "id": cid,
