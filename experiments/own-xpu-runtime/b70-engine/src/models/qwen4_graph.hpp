@@ -29,6 +29,7 @@
 #include "../../../shared/xe2_iq3_moe_dpas_m8.hpp"
 #include "../../../shared/xe2_iq12_moe_dpas_m8.hpp"
 #include "../../../shared/xe2_q80p_shexp_dpas_m8.hpp"
+#include "../../../shared/xe2_q8p_dpas_m8.hpp"
 #include "../../../shared/xe2_shexp_dpas_m8.hpp"
 #include "../../../shared/xe2_xebit4_dpas_m8.hpp"
 #include "../../../shared/xe2_host_cache.hpp"
@@ -1158,6 +1159,7 @@ public:
     const bool hc_down_noatomic = !hc_dpas_bf16 && env_flag("B70_HC_DOWN_NOATOMIC", true);
     const bool hc_up_fwht_dpas = !hc_dpas_bf16 && env_flag("B70_HC_UP_FWHT_DPAS", true);
     const bool q8p_shexp_dpas_enabled = env_flag("B70_Q8P_SHEXP_DPAS_NONLOSSLESS", true);
+    const bool q8p_m8_enabled = env_flag("B70_Q8P_DPAS_M8", true);
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_NONLOSSLESS", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
@@ -5590,8 +5592,23 @@ private:
         }
     }
 
-    // Both output projections receive plain FP32 rows after gating. launch_q80p
-    // checks its queue, surface and alignment contract before submitting any work.
+    bool use_q8p_m8(int M, bool wide) const {
+        return q8p_m8_enabled && quality_mode != QualityMode::Lossless && !cfg.is_xebit4_hf &&
+               !wide && M >= 5 && M <= 8;
+    }
+
+    // Carbon consumes FP32 activations directly. The fallback owns its usual
+    // normalized-input scratch and decides whether it can reuse a prior pack.
+    void launch_q8p_or_normed(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
+                              int n, int k, int M, bool wide, bool reuse,
+                              const float* bias = nullptr, bool add = false) const {
+        if (w.type == GGML_Q8_0_P && use_q8p_m8(M, wide) && n == w.N && k == w.K &&
+            q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, n, k, M, bias, add)) return;
+        launch_gemm_normed_xmx(q, w, x, y, n, k, M, reuse, bias, add, !wide);
+    }
+
+    // Keep the measured Wave-15I output path first. Carbon's 10240x4096 input
+    // benchmark did not compare these output shapes against launch_q80p.
     void launch_output_projection(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
                                   int n, int k, int M, bool wide, const float* bias, bool add) const {
         if (w.type == GGML_Q8_0_P && quality_mode != QualityMode::Lossless && q8p_dpas_enabled &&
@@ -5601,7 +5618,7 @@ private:
                 return;
             }
         }
-        launch_gemm_normed_xmx(q, w, x, y, n, k, M, false, bias, add, !wide);
+        launch_q8p_or_normed(q, w, x, y, n, k, M, wide, false, bias, add);
     }
 
     struct DpasProjection { const DevWeight& weight; int n; };
@@ -5625,11 +5642,11 @@ private:
 
     // Input projections read d_cur. A decode HC producer may have filled FP32 rotation
     // scratch already. Otherwise the first sibling fills it for the whole group.
-    static void launch_cur_projection(sycl::queue& q, const DenseWeight& w, const float* cur, float* out,
-                                      int n, int k, int M, bool wide, bool reuse,
-                                      float* rot, bool& rot_ready) {
+    void launch_cur_projection(sycl::queue& q, const DenseWeight& w, const float* cur, float* out,
+                               int n, int k, int M, bool wide, bool reuse,
+                               float* rot, bool& rot_ready) const {
         if (!rot) {
-            launch_gemm_normed_xmx(q, w, cur, out, n, k, M, reuse, nullptr, false, !wide);
+            launch_q8p_or_normed(q, w, cur, out, n, k, M, wide, reuse);
             return;
         }
         if (!rot_ready) {
@@ -5998,12 +6015,21 @@ private:
              (lw.wq.type == GGML_Q8_0   && (cfg.n_embd % 32 == 0)) ||
              (lw.wq.type == GGML_BF16   && (cfg.n_embd % 32 == 0)) ||
              (lw.wq.raw_q5_k() && lw.wk.raw_q5_k() && lw.wv.raw_q5_k() && cfg.n_embd % 256 == 0));
+        // At M=8 the original path can fuse Q/K/V. Only split that launch
+        // when all three physical shards and destinations pass Carbon's checks.
+        auto q8p_surface = [&](const DenseWeight& w, float* out, int n) {
+            return w.N == n && w.K == cfg.n_embd && q8p_dpas::can_launch_q8p_dpas_m8(
+                q, w.type, w.ptr, rk.d_cur, out, n, cfg.n_embd, M);
+        };
+        const bool split_q8p = can_fuse_qkv_xmx && lw.wq.type == GGML_Q8_0_P && use_q8p_m8(M, wide) &&
+            q8p_surface(lw.wq, rk.d_qfull, 2 * q_dim_loc) && q8p_surface(lw.wk, rk.d_k, kv_dim_loc) &&
+            q8p_surface(lw.wv, rk.d_v, kv_dim_loc);
         if (can_fuse_qkv_bf16_esimd) {
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             launch_qkv_bf16_esimd(q, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
                                   2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M);
-        } else if (can_fuse_qkv_xmx) {
+        } else if (can_fuse_qkv_xmx && !split_q8p) {
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             launch_qkv_xmx_shared(q, lw.wq.type, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
@@ -6038,17 +6064,18 @@ private:
         } else {
             if (!kv_only) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
-                launch_gemm_normed_xmx(q, lw.wq, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, q_reuse, nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wq, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, wide, q_reuse);
             }
             {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wk.nbytes));
                 const bool reuse = kv_only ? (q_reuse && lw.wq.type == lw.wk.type)
                                            : lw.wq.leaves_reusable_input_for(lw.wk);
-                launch_gemm_normed_xmx(q, lw.wk, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, reuse, nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wk, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, wide, reuse);
             }
             {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wv.nbytes));
-                launch_gemm_normed_xmx(q, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, lw.wk.leaves_reusable_input_for(lw.wv), nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, wide,
+                                        lw.wk.leaves_reusable_input_for(lw.wv));
             }
         }
 

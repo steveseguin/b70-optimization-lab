@@ -1526,7 +1526,8 @@ class ToolPrompt:
         tools = req.get("tools")
         choice = req.get("tool_choice")
         if req.get("functions") not in (None, []) or req.get("function_call") not in (None, "none"):
-            raise ChatRequestError("Use tools and tool_choice for chat function calls")
+            raise ChatRequestError("Legacy functions/function_call is not supported; "
+                                   "use tools and tool_choice for chat function calls")
         history = False
         for m in messages:
             role = m.get("role")
@@ -1542,7 +1543,8 @@ class ToolPrompt:
         if tools in (None, []) and choice in (None, "none") and not history:
             return messages
         if self.dialect in ("none", "off"):
-            raise ChatRequestError("This model template has no recognized tool dialect or tool calling is off. "
+            raise ChatRequestError("Tool calling is not supported: this model template has no recognized "
+                                   "tool dialect or tool calling is off. "
                                    "Use --tool-dialect generic_json to enable JSON function calls.")
         if tools is not None and not isinstance(tools, list):
             raise ChatRequestError("tools must be a list of function definitions")
