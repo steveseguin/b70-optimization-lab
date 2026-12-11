@@ -261,12 +261,25 @@ class OllamaCompatTests(unittest.TestCase):
 
     def test_invalid_options_return_json_before_generation(self):
         pipe = self.start(SamplingPipe())
+        released = threading.Event()
+        original_release = self.pool.release
+
+        def release(replica, gen_tokens=0):
+            original_release(replica, gen_tokens)
+            released.set()
+
+        self.pool.release = release
         for options in ([], {"top_p": 2}, {"stop": [1]}):
             with self.subTest(options=options):
+                released.clear()
+                before = self.pool.primary.requests_total
                 status, headers, raw = self.request("POST", "/api/chat", {
                     "model": "fixture", "messages": QUESTION, "options": options})
                 self.assertEqual(status, 400, raw)
                 self.assertEqual(headers.get_content_type(), "application/json")
                 self.assertIsInstance(json.loads(raw)["error"], str)
                 self.assertEqual(pipe.commands, [])
+                # An HTTP error can arrive before the handler's finally block.
+                if self.pool.primary.requests_total != before:
+                    self.assertTrue(released.wait(2), "Replica was not released after the HTTP error")
                 self.assertEqual(self.pool.primary.in_flight, 0)
