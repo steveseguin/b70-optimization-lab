@@ -80,22 +80,35 @@ def detect_tool_dialect(template: str) -> str:
     return "none"
 
 
-def _gguf_chat_template(path: Path) -> str:
-    """Walk GGUF v2/v3 metadata. Skip all weight data and avoid copying the vocabulary."""
+ARCANE_API_VERSION = "0.5.0-arcane"  # reported by /api/version and /health
+
+_GGUF_INTEGER_KINDS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
+
+
+def _gguf_metadata(path: Path, keys: tuple[str, ...]) -> dict[str, str | int]:
+    """Walk GGUF v2/v3 metadata for scalar string/integer keys; stop once all are found.
+
+    Skips all weight data and avoids copying the vocabulary. A malformed or
+    oversized (>4 MiB) wanted string ends the walk with what was found so far.
+    """
     scalar_sizes = (1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)
     read_length = struct.Struct("<Q").unpack_from
     short_words = None
+    wanted_keys = {key.encode(): key for key in keys}
+    found: dict[str, str | int] = {}
     with path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
         if data[:4] != b"GGUF":
-            return ""
+            return found
         version, _, fields = struct.unpack_from("<IQQ", data, 4)
         if version not in (2, 3):
-            return ""
+            return found
         pos = 24
         for _ in range(fields):
+            if len(found) == len(wanted_keys):
+                return found
             size, = read_length(data, pos)
             pos += 8
-            wanted = size == 23 and data[pos:pos + size] == b"tokenizer.chat_template"
+            wanted = wanted_keys.get(data[pos:pos + size]) if size <= 64 else None
             pos += size
             kind, = struct.unpack_from("<I", data, pos)
             pos += 4
@@ -103,37 +116,193 @@ def _gguf_chat_template(path: Path) -> str:
             if kind == 9:  # array of a scalar type or variable-length strings
                 kind, count = struct.unpack_from("<IQ", data, pos)
                 pos += 12
-                wanted = False
+                wanted = None
+            if wanted is not None and kind in _GGUF_INTEGER_KINDS:
+                found[wanted], = struct.unpack_from(_GGUF_INTEGER_KINDS[kind], data, pos)
             if kind == 8:
-                if wanted:
+                if wanted is not None:
                     length, = read_length(data, pos)
                     pos += 8
                     if length > 4 * 1024 * 1024 or length > len(data) - pos:
-                        return ""
-                    return data[pos:pos + length].decode("utf-8")
+                        return found
+                    found[wanted] = data[pos:pos + length].decode("utf-8")
+                    pos += length
+                    continue
                 # Large vocabulary/merge arrays usually contain short words.
                 # Match 256 complete length-prefixed strings in C at a time.
-                # A long word takes the same exact scalar path as small arrays.
+                # Bound header scanning to 64 MiB and 2M entries so corrupt GGUF counts never walk tensor pages.
+                max_meta_end = min(len(data), 64 * 1024 * 1024)
+                if count > 2_000_000:
+                    return found
                 while count:
+                    if pos >= max_meta_end:
+                        return found
                     batch = min(count, 256)
                     if batch == 256:
                         if short_words is None:
                             forms = [re.escape(struct.pack("<Q", n)) + b".{%d}" % n for n in range(101)]
                             short_words = re.compile(b"(?:" + b"|".join(forms) + b"){256}", re.S)
                         block = short_words.match(data, pos)
-                        if block:
+                        if block and block.end() <= max_meta_end:
                             pos = block.end()
                             count -= batch
                             continue
                     for _ in range(batch):
+                        if pos + 8 > max_meta_end:
+                            return found
                         length, = read_length(data, pos)
+                        if length > max_meta_end - (pos + 8):
+                            return found
                         pos += 8 + length
                     count -= batch
             elif kind < len(scalar_sizes) and scalar_sizes[kind]:
                 pos += count * scalar_sizes[kind]
             else:
-                return ""
-    return ""
+                return found
+    return found
+
+
+def _gguf_chat_template(path: Path) -> str:
+    value = _gguf_metadata(path, ("tokenizer.chat_template",)).get("tokenizer.chat_template", "")
+    return value if isinstance(value, str) else ""
+
+
+# llama.cpp llama_ftype -> Ollama-style quantization label (general.file_type).
+_GGUF_FILE_TYPES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K",
+    11: "Q3_K_S", 12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S",
+    17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS", 20: "IQ2_XS", 21: "Q2_K_S", 22: "IQ3_XS",
+    23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL", 26: "IQ3_S", 27: "IQ3_M", 28: "IQ2_S",
+    29: "IQ2_M", 30: "IQ4_XS", 31: "IQ1_M", 32: "BF16", 36: "TQ1_0", 37: "TQ2_0", 38: "MXFP4",
+}
+# A quant tag in the file name is more specific than general.file_type
+# (Unsloth's UD-Q4_K_XL reports file_type Q4_K_M).
+_QUANT_NAME = re.compile(
+    r"(?<![A-Za-z0-9])((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32|FP8|MXFP4|NVFP4|INT[48]))(?![A-Za-z0-9])",
+    re.I)
+_PARAM_NAME = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?[BM])(?![A-Za-z0-9])", re.I)
+
+
+_GGUF_SHARD = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.I)
+
+
+def _checkpoint_weight_files(path: Path) -> tuple[list[Path], str]:
+    """Return the sorted weight files belonging to one checkpoint and its format label."""
+    if path.is_dir():
+        idx = path / "model.safetensors.index.json"
+        if idx.is_file():
+            try:
+                wmap = json.loads(idx.read_text(encoding="utf-8")).get("weight_map")
+                if isinstance(wmap, dict) and wmap:
+                    names = sorted({v for v in wmap.values() if isinstance(v, str)})
+                    files = [path / n for n in names if (path / n).is_file()]
+                    if files:
+                        return files, "safetensors"
+            except (OSError, ValueError, TypeError):
+                pass
+        st_files = sorted(f for f in path.iterdir() if f.is_file() and f.suffix.lower() == ".safetensors")
+        if st_files:
+            return st_files, "safetensors"
+        bin_files = sorted(f for f in path.iterdir() if f.is_file() and f.suffix.lower() in (".bin", ".gguf"))
+        if bin_files:
+            fmt = "gguf" if bin_files[0].suffix.lower() == ".gguf" else "bin"
+            return bin_files, fmt
+        return sorted(f for f in path.iterdir() if f.is_file()), "safetensors"
+    m = _GGUF_SHARD.match(path.name)
+    if m:
+        prefix, total = m.group(1), m.group(3)
+        pat = re.compile(r"^" + re.escape(prefix) + r"-(\d{5})-of-" + re.escape(total) + r"\.gguf$", re.I)
+        siblings = sorted(f for f in path.parent.iterdir() if f.is_file() and pat.match(f.name))
+        if siblings:
+            return siblings, "gguf"
+    fmt = "gguf" if path.suffix.lower() == ".gguf" else (path.suffix.lower().lstrip(".") or "gguf")
+    return [path], fmt
+
+
+def _model_native_context_length(model_path: str | Path, arch: str) -> int | None:
+    """Read the checkpoint's native context length without substituting runtime --ctx."""
+    if not model_path:
+        return None
+    path = Path(model_path)
+    try:
+        if path.is_file() and path.suffix.lower() == ".gguf":
+            keys = [f"{arch}.context_length", "general.architecture"]
+            meta = _gguf_metadata(path, tuple(keys))
+            val = meta.get(f"{arch}.context_length")
+            if isinstance(val, int) and val > 0:
+                return val
+            ga = meta.get("general.architecture")
+            if isinstance(ga, str) and ga and ga != arch:
+                val2 = _gguf_metadata(path, (f"{ga}.context_length",)).get(f"{ga}.context_length")
+                if isinstance(val2, int) and val2 > 0:
+                    return val2
+        elif path.is_dir():
+            cfg_p = path / "config.json"
+            if cfg_p.is_file():
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                for key in ("max_position_embeddings", "max_seq_len", "n_positions"):
+                    v = cfg.get(key)
+                    if isinstance(v, int) and v > 0:
+                        return v
+                tc = cfg.get("text_config")
+                if isinstance(tc, dict):
+                    v = tc.get("max_position_embeddings")
+                    if isinstance(v, int) and v > 0:
+                        return v
+    except (OSError, ValueError, TypeError, struct.error, OverflowError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def ollama_model_details(model_path: str | Path, arch: str) -> tuple[dict[str, Any], int, str]:
+    """Ollama /api/tags `details`, the on-disk size and a stable digest for one served model.
+
+    The digest is a SHA-256 of the resolved checkpoint file paths, byte sizes and mtimes:
+    a cheap identity that changes when any shard changes, not a content hash of the weights.
+    """
+    details: dict[str, Any] = {"format": "gguf", "family": arch, "families": [arch],
+                               "parameter_size": "", "quantization_level": ""}
+    path = Path(model_path) if model_path else None
+    size = 0
+    file_entries: list[tuple[Path, int, int]] = []
+    try:
+        if path is None or not path.exists():
+            raise OSError("no model path")
+        files, fmt = _checkpoint_weight_files(path)
+        details["format"] = fmt
+        for f in files:
+            st = f.stat()
+            size += st.st_size
+            file_entries.append((f.resolve(), st.st_size, st.st_mtime_ns))
+    except OSError:
+        path = None
+        size = 0
+        file_entries = []
+    meta: dict[str, str | int] = {}
+    if path is not None and path.suffix.lower() == ".gguf":
+        try:
+            meta = _gguf_metadata(path, ("general.size_label", "general.file_type"))
+        except (OSError, ValueError, struct.error, OverflowError, UnicodeDecodeError):
+            meta = {}
+    name = path.name if path is not None else ""
+    quant = _QUANT_NAME.search(name)
+    file_type = meta.get("general.file_type")
+    details["quantization_level"] = (quant.group(1).upper() if quant
+                                     else _GGUF_FILE_TYPES.get(file_type, "") if isinstance(file_type, int) else "")
+    label = meta.get("general.size_label")
+    params = _PARAM_NAME.search(name)
+    details["parameter_size"] = (label if isinstance(label, str) and label
+                                 else params.group(1).upper() if params else "")
+    digest = ""
+    if path is not None:
+        h = hashlib.sha256()
+        h.update(os.fsencode(path.resolve()))
+        for fpath, fsz, fmtime in file_entries:
+            h.update(b"\0")
+            h.update(os.fsencode(fpath))
+            h.update(f"\0{fsz}\0{fmtime}".encode("ascii"))
+        digest = h.hexdigest()
+    return details, size, digest
 
 
 def read_model_chat_template(model_path: str | Path) -> str:
@@ -3865,6 +4034,9 @@ def make_http_handler(
         modified_at = datetime.fromtimestamp(os.path.getmtime(primary_eng.model_path), timezone.utc)
     except (AttributeError, OSError):
         modified_at = datetime.now(timezone.utc)
+    tag_details, tag_size, tag_digest = ollama_model_details(getattr(primary_eng, "model_path", ""),
+                                                             primary_eng.arch)
+    native_ctx_len = _model_native_context_length(getattr(primary_eng, "model_path", ""), primary_eng.arch)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3897,13 +4069,13 @@ def make_http_handler(
 
         def do_GET(self) -> None:
             if self.path == "/api/version":
-                self._json(200, {"version": "0.5.0-arcane"})
+                self._json(200, {"version": ARCANE_API_VERSION})
                 return
             if self.path == "/api/tags":
                 self._json(200, {"models": [{
                     "name": model_name, "model": model_name,
-                    "modified_at": modified_at.isoformat().replace("+00:00", "Z"), "size": 0, "digest": "",
-                    "details": {"family": primary_eng.arch, "format": "gguf"},
+                    "modified_at": modified_at.isoformat().replace("+00:00", "Z"), "size": tag_size,
+                    "digest": tag_digest, "details": tag_details,
                 }]})
                 return
             if self.path == "/health":
@@ -3912,6 +4084,7 @@ def make_http_handler(
                 self._json(200, {
                     "status": "ready" if all(r.engine.ready for r in pool.replicas) else "loading",
                     "model": model_name,
+                    "version": ARCANE_API_VERSION,
                     "arch": primary_eng.arch,
                     "mode": primary_eng.mode,
                     "kv": primary_eng.kv,
@@ -3973,9 +4146,14 @@ def make_http_handler(
                         if pool.health_summary()["capabilities"]["vision"]:
                             caps.append("vision")
                         parameters = f"num_ctx {primary_eng.ctx}"
+                        model_info: dict[str, Any] = {"general.architecture": primary_eng.arch}
+                        if native_ctx_len is not None:
+                            model_info[f"{primary_eng.arch}.context_length"] = native_ctx_len
                         self._json(200, {"modelfile": f"FROM {model_name}\nPARAMETER {parameters}",
                                          "parameters": parameters, "template": chat_template,
-                                         "details": {"family": primary_eng.arch, "format": "gguf"},
+                                         "details": tag_details,
+                                         "model_info": model_info,
+                                         "modified_at": modified_at.isoformat().replace("+00:00", "Z"),
                                          "capabilities": caps})
                         return
                     req = _ollama_chat_request(req)

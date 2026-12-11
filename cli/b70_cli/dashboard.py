@@ -101,7 +101,8 @@ DASHBOARD_HTML = r"""<!doctype html>
         </label>
       </div>
       <details>
-        <summary>Engine settings</summary>
+        <summary>Engine settings (launch-time)</summary>
+        <p class="status-line" id="launch-note">Applied by Load / Switch, which restarts the slot's worker (refused while it still has requests in flight). Nothing here changes a running engine in place; a setting the selected backend cannot honor is rejected with an error instead of being ignored.</p>
         <div class="form-row">
           <label>KV precision
             <select id="f-kv"><option value="">Quality preset</option><option>f16</option><option>q8_0</option></select>
@@ -167,11 +168,11 @@ DASHBOARD_HTML = r"""<!doctype html>
           <input id="c-max" type="number" min="1" value="192" required>
         </label>
       </div>
-      <strong>Engine capabilities</strong>
+      <strong>Engine capabilities</strong> <span class="status-line">(reported by /health; change via Load / Switch)</span>
       <div class="capabilities" id="engine-capabilities" aria-live="polite">Waiting for engine health.</div>
       <div id="sampling-help" title="Load a model to check sampling support.">
         <fieldset id="sampling-controls" disabled aria-describedby="sampling-status">
-          <legend>Sampling</legend>
+          <legend>Sampling (per request, no reload)</legend>
           <div class="form-row">
             <label>Temperature<input id="c-temperature" name="temperature" type="number" min="0" step="any" value="0"></label>
             <label>Top P<input id="c-top_p" name="top_p" type="number" min="0" max="1" step="any" placeholder="1"></label>
@@ -209,6 +210,14 @@ let healthKey = null;
 let healthRequest;
 let nextHealthCheck = 0;
 
+function specLabel(health) {
+  const kind = health?.observed_spec_kind || health?.spec;
+  if (!kind || kind === 'none') return 'off';
+  const depth = health.observed_spec_depth ?? (kind === 'mtp' ? health.mtp : health.dflash_spec);
+  return kind + (depth ? ' ×' + depth : '') + (health.mtp_adaptive ? ' adaptive' : '')
+    + (health.draft ? ' (' + health.draft + ')' : '');
+}
+
 function showEngineHealth(health, status) {
   const caps = health?.capabilities || {};
   const badges = $('engine-capabilities');
@@ -218,6 +227,8 @@ function showEngineHealth(health, status) {
     ['G2', caps.g2], ['Tool dialect', health?.tool_dialect ?? caps.tool_dialect],
     ['Context', health?.max_context ?? health?.ctx ?? caps.ctx], ['Slots', health?.slots ?? caps.slots],
     ['KV', health?.kv ?? caps.kv], ['Mode', health?.mode ?? caps.mode], ['P2P', health?.p2p ?? caps.p2p],
+    ['Spec', health && specLabel(health)], ['TP', health?.tp], ['Replicas', health?.replicas],
+    ['Arch', health?.arch], ['Engine', health?.version],
   ];
   if (health) {
     for (const [label, value] of fields) {

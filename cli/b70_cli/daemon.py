@@ -57,6 +57,17 @@ class SlotBusyError(RuntimeError):
 
 def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch: str) -> None:
     """Apply explicit dashboard overrides to this worker's private launch plan."""
+    if plan.backend == "llama-server":
+        # The llama.cpp fallback has no Arcane P2P exchange or host prefix cache;
+        # refuse non-default overrides rather than silently ignoring them.
+        ignored = []
+        if payload.get("p2p") not in (None, "", "auto"):
+            ignored.append("p2p")
+        if payload.get("host_cache_mb") is not None:
+            ignored.append("host_cache_mb")
+        if ignored:
+            raise ValueError(f"{', '.join(ignored)} require a native Arcane engine; "
+                             f"this model runs on the llama-server fallback")
     kv = payload.get("kv")
     if kv is not None:
         if plan.backend == "inkling2":

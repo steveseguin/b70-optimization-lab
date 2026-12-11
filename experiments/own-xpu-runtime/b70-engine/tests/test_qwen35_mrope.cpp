@@ -148,8 +148,8 @@ static void run_case(const char* name, const std::vector<Seg>& segs, const std::
     const auto ref = hf_rope_index(full, pics);
     const Seq q = tokens_of(full, pics);
     const int n_prompt = int(q.ids.size()) - decode;
-    MropePlanner pl;
-    std::vector<int32_t> pos;
+    MropePlanner pl, fast;
+    std::vector<int32_t> pos, fast_pos;
     int mism = 0;
     auto check_rows = [&](int seq0, int M, bool all_text, int pos0) {
         for (int m = 0; m < M; ++m) {
@@ -180,6 +180,18 @@ static void run_case(const char* name, const std::vector<Seg>& segs, const std::
         for (int m = 0; m < M; ++m) any_pic |= q.pic_of[size_t(seq0 + m)] >= 0;
         CHECK(all_text == !any_pic, "%s: all_text flag wrong at %d", name, seq0);
         if (all_text) CHECK(pos0 == seq0 + pl.delta(), "%s: pos0 %d != seq %d + delta %d", name, pos0, seq0, pl.delta());
+        // Exercise the scalar continuation and ensure it does not touch staged positions.
+        const auto staged_before = fast_pos;
+        int fast_base = -1;
+        if (any_pic) {
+            CHECK(!fast.plan(seq0, M, q.ids.data() + seq0, lookup, fast_pos, fast_base), "%s: picture path", name);
+            CHECK(fast_pos == pos, "%s: picture axes differ at %d", name, seq0);
+        } else {
+            fast_base = fast.plan_text(seq0);
+            CHECK(fast_pos == staged_before, "%s: scalar path overwrote staging", name);
+        }
+        CHECK(fast_base == pos0 && fast.delta() == pl.delta() && fast.run_open() == pl.run_open(),
+              "%s: fast and reference planner disagree at %d", name, seq0);
         check_rows(seq0, M, all_text, pos0);
     };
     for (int off = 0; off < n_prompt; off += chunk) plan(off, std::min(chunk, n_prompt - off));

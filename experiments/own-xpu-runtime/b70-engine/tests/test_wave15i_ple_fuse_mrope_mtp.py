@@ -388,6 +388,7 @@ HOST_MAIN = r"""
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sycl {
@@ -464,25 +465,35 @@ struct Mtp {
 
 struct Graph {
     bool mrope_on_ = true;
+    bool mtp_ = true;
     struct { int vocab_size = 100; } cfg;
+    static constexpr int picture_id0 = 1000;
+    @PICTURE_ROWS@
+    std::unordered_map<int32_t, PictureRow> picture_rows;
     q35_vision::MropePlanner mrope_;
     std::vector<int32_t> mrope_host_;
     std::vector<int32_t> mtp_row_delta_;
 @GRAPH@
-    // run_trunk's planning step: plan + commit (rope3d chunks fill mrope_host_ for this chunk).
-    void plan_chunk(const std::vector<int32_t>& ids, int seq0, const q35_vision::MropePicture& pic,
-                    const q35_vision::MropePicture* second = nullptr) {
-        bool has_pic = false;
-        for (int32_t t : ids) has_pic |= t >= cfg.vocab_size;
-        if (!(mrope_on_ && (has_pic || !mrope_.idle()))) return;
-        auto next = mrope_;
-        int pos0 = 0;
-        next.plan(seq0, int(ids.size()), ids.data(),
-                  [&](int m) -> const q35_vision::MropePicture* {
-                      const auto id = ids[size_t(m)];
-                      return id < cfg.vocab_size ? nullptr : (second && id >= second->first_id ? second : &pic);
-                  }, mrope_host_, pos0, has_pic ? &mtp_row_delta_ : nullptr);
-        mrope_ = next;
+    int plan_chunk(const std::vector<int32_t>& ids, int cur_pos, const q35_vision::MropePicture& pic,
+                   const q35_vision::MropePicture* second = nullptr) {
+        for (const auto* image : {&pic, second}) {
+            if (!image) continue;
+            const int end = image->first_id + image->grid_t * image->grid_h * image->grid_w;
+            for (int id = image->first_id; id < end; ++id) picture_rows[id] = {nullptr, end, *image};
+        }
+        const int M = int(ids.size());
+        const auto* tokens = ids.data();
+        std::vector<int32_t> pic_clean;
+        int rope_pos0 = cur_pos;
+        bool rope3d = false, mrope_planned = false;
+        q35_vision::MropePlanner mrope_next;
+        @PLAN_CHUNK@
+        for (int m = 0; m < M; ++m)
+            if (lookup[m] != (tokens[m] >= picture_id0 ? 0 : tokens[m]))
+                throw std::runtime_error("picture token cleanup");
+        if (rope3d != (mrope_on_ && !spans.empty())) throw std::runtime_error("picture span dispatch");
+        if (mrope_planned) mrope_ = mrope_next;
+        return rope_pos0;
     }
 };
 } // namespace b70
@@ -582,9 +593,11 @@ int main() {
     }
     // Decode after the picture: text rows share one offset.
     std::vector<int32_t> c3{11};
-    gr.plan_chunk(c3, 25, pic);
+    const auto staged = gr.mrope_host_;
+    const int text_base = gr.plan_chunk(c3, 25, pic);
     const int32_t* rd3 = gr.mtp_rope_delta_rows(1, false);
-    expect(rd3 && rd3[0] == -12 && 25 + rd3[0] == gr.mrope_host_[0], "text chunk after a picture");
+    expect(rd3 && rd3[0] == -12 && 25 + rd3[0] == text_base && staged == gr.mrope_host_,
+           "text chunk after a picture uses scalar positions");
     // A picture that ends its chunk leaves the run open: the next text row closes it, so drafts take -12 already.
     Graph open;
     std::vector<int32_t> c4{1, 2};
@@ -721,7 +734,11 @@ class Qwen35MtpMropeDelta(unittest.TestCase):
         self.assertIn("mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1, mrope_delta);", graph)
         self.assertIn("mtp_->resync_after_draft(q0, r0.tok_embd, toks, d_vnorm, commit, P, mrope_delta);", graph)
         self.assertIn("row_delta);", graph[graph.index("mtp_->resync(devs[0].q"):][:200])
-        source = HOST_MAIN.replace("@VISION@", axes + planner).replace("@MTP@", mtp).replace("@GRAPH@", helpers)
+        rows = block(graph, "struct PictureRow {") + "\n" + block(graph, "struct PictureSpan {")
+        start = graph.index("std::vector<PictureSpan> spans;")
+        planning = graph[start:graph.index("Qwen35ProfSpan emb_span", start)]
+        source = (HOST_MAIN.replace("@VISION@", axes + planner).replace("@MTP@", mtp).replace("@GRAPH@", helpers)
+                  .replace("@PICTURE_ROWS@", rows).replace("@PLAN_CHUNK@", planning))
         cxx = shlex.split(os.environ.get("CXX", "c++"))
         with scratch_dir() as tmp:
             src, exe = Path(tmp) / "mtp_delta.cpp", Path(tmp) / "mtp_delta"

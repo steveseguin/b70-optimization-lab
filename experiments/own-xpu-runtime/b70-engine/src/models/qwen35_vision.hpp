@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -558,11 +559,29 @@ public:
         std::vector<float> cs(size_t(n) * HALF), sn(size_t(n) * HALF);
         float inv[HALF / 2];
         for (int j = 0; j < HALF / 2; ++j) inv[j] = 1.0f / std::pow(10000.0f, float(2 * j) / float(HALF));
+        // Each float angle depends on one axis coordinate, not on the patch.
+        // Keep the original conversion points and scatter in the same patch order.
+        const auto axis_trig = [&](int extent) {
+            std::vector<std::array<float, 2>> table(size_t(extent) * (HALF / 2));
+            for (int a = 0; a < extent; ++a)
+                for (int j = 0; j < HALF / 2; ++j) {
+                    const float ang = float(a) * inv[j];
+                    table[size_t(a) * (HALF / 2) + size_t(j)] = {
+                        float(std::cos(double(ang))), float(std::sin(double(ang)))
+                    };
+                }
+            return table;
+        };
+        const auto row_trig = axis_trig(geo.gh), col_trig = axis_trig(geo.gw);
         for (int p = 0; p < n; ++p)
-            for (int i = 0; i < HALF; ++i) {
-                const float ang = i < HALF / 2 ? float(py[size_t(p)]) * inv[i] : float(px[size_t(p)]) * inv[i - HALF / 2];
-                cs[size_t(p) * HALF + size_t(i)] = float(std::cos(double(ang)));
-                sn[size_t(p) * HALF + size_t(i)] = float(std::sin(double(ang)));
+            for (int j = 0; j < HALF / 2; ++j) {
+                const auto& row = row_trig[size_t(py[size_t(p)]) * (HALF / 2) + size_t(j)];
+                const auto& col = col_trig[size_t(px[size_t(p)]) * (HALF / 2) + size_t(j)];
+                const size_t off = size_t(p) * HALF + size_t(j);
+                cs[off] = row[0];
+                sn[off] = row[1];
+                cs[off + HALF / 2] = col[0];
+                sn[off + HALF / 2] = col[1];
             }
         q.memcpy(d_pix, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
         q.memcpy(d_x, posv.data(), posv.size() * sizeof(float)).wait_and_throw();
@@ -591,7 +610,21 @@ public:
         matmul<detail::EPI_GELU_ERF>(mm0, d_xn, d_ff, mm0b, MC, MC, rows);
         matmul<detail::EPI_BIAS>(mm2, d_ff, d_out, mm2b, proj, MC, rows);
         out.resize(size_t(rows) * size_t(proj));
-        q.memcpy(out.data(), d_out, out.size() * sizeof(float)).wait_and_throw();
+        const size_t output_bytes = out.size() * sizeof(float);
+        auto copy = q.memcpy(out.data(), d_out, output_bytes);
+        q.wait_and_throw();
+        if (b70_prof_enabled()) {
+            try {
+                const auto start = copy.get_profiling_info<sycl::info::event_profiling::command_start>();
+                const auto end = copy.get_profiling_info<sycl::info::event_profiling::command_end>();
+                if (end >= start) {
+                    std::fprintf(stderr, "[B70_PROF:qwen35_vision] image_d2h bytes=%zu gpu_us=%.3f\n",
+                                 output_bytes, static_cast<double>(end - start) * 1e-3);
+                }
+            } catch (...) {
+                // Timing unavailable; do not turn a successful copy into a failed image.
+            }
+        }
         last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         return rows;
     }
@@ -775,6 +808,13 @@ public:
     bool idle() const noexcept { return delta_ == 0 && !run_open_; }
     int delta() const noexcept { return delta_; }
     bool run_open() const noexcept { return run_open_; }
+
+    // For a nonempty chunk the caller already validated as all text.
+    // The scalar base suffices for 1D RoPE, with no axis-major staging buffer.
+    int plan_text(int seq0) noexcept {
+        close();
+        return seq0 + delta_;
+    }
 
     // Plans sequence rows [seq0, seq0 + M) with token ids ids[0, M). lookup(m) returns the MropePicture of row m or
     // nullptr for a text row. pos receives the axis-major positions pos[a * M + m] (a = t, h, w, e; e = t). Returns
