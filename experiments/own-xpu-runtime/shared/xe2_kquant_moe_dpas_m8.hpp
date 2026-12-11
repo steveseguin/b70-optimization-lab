@@ -984,7 +984,7 @@ inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
                 ws.d_act_hf, exp_dw_g, eb_gu_dw, FF_exp, K});
     };
     auto gate_by_width = [&]<uint32_t WT>() {
-        if (FF_exp == 256) return gate.template operator()<WT, 4>();
+        if (FF_exp == 256 || FF_exp == 512) return gate.template operator()<WT, 4>();
         return gate.template operator()<WT, 2>();
     };
     auto gu = gu_wtype == GGML_Q4_K ? gate_by_width.template operator()<GGML_Q4_K>()
@@ -1001,14 +1001,17 @@ inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
         if (FF_exp == 256) return down45.template operator()<WT, 1>();
         return down45.template operator()<WT, 2>();
     };
+    auto down6 = [&]<int Threads>() {
+        return q.parallel_for(
+            sycl::nd_range<2>({max_u, static_cast<size_t>(E / 16) * Threads}, {1, Threads}),
+            EsimdMoeDownQ6KDpasKernel<1, Threads>{
+                static_cast<const uint8_t*>(W_down), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
+                ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, eb_dn_b, E, FF_exp});
+    };
     auto down = [&]() {
         if (dn_wtype == GGML_Q4_K) return down_by_width.template operator()<GGML_Q4_K>();
         if (dn_wtype == GGML_Q5_K) return down_by_width.template operator()<GGML_Q5_K>();
-        return q.parallel_for(
-            sycl::nd_range<2>({max_u, static_cast<size_t>(E / 16)}, {1, 1}),
-            EsimdMoeDownQ6KDpasKernel<1, 1>{
-                static_cast<const uint8_t*>(W_down), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
-                ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, eb_dn_b, E, FF_exp});
+        return FF_exp == 512 ? down6.template operator()<2>() : down6.template operator()<1>();
     }();
     auto reduce = launch_moe_slot_reduce(q, ws.d_down_slot, exp_ids, exp_wts, out,
                                          M, top_k, E, add_to_out, exp_lo, exp_hi);
