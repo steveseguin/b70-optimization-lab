@@ -706,7 +706,8 @@ def cards_csv(lane: Lane, card_pool: list[int]) -> str:
 
 def build_command(lane: Lane, mode: str, prompt: str, args) -> list[str]:
     models = str(args.models_root)
-    cmd = ["timeout", "--signal=INT", "--kill-after=30", str(args.timeout), str(args.bin),
+    # Path strips a leading "./". Keep the filesystem-selected binary, not a PATH lookup.
+    cmd = ["timeout", "--signal=INT", "--kill-after=30", str(args.timeout), str(args.bin.absolute()),
            "--model", str(lane_model(lane, args)),
            "--cards", cards_csv(lane, args.card_pool),
            "--ctx", str(args.ctx), "--gen", str(args.gen),
@@ -1004,6 +1005,9 @@ def main(argv=None) -> int:
         return 2
     if libs_missing:
         print(f"error: {args.bin} cannot load {', '.join(libs_missing)}", file=sys.stderr)
+        return 2
+    if not plan:
+        print("error: no runnable lane-modes; see the skip reasons above", file=sys.stderr)
         return 2
     if not args.out_json:
         print("error: --out-json is required for a real sweep", file=sys.stderr)

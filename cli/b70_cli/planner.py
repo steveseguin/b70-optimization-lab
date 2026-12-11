@@ -197,6 +197,18 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
     return False
 
 
+def _maybe_native_tokenizer_helper(engine_bin: Path, server_py: Path, tok_arg: str = "native") -> list[str]:
+    """Auto-wire the zero-GPU arcane_tokenizer CPU sidecar when present beside b70_engine/arcane."""
+    if tok_arg != "native":
+        return []
+    helper = engine_bin.parent / "arcane_tokenizer"
+    if not (helper.is_file() and os.access(helper, os.X_OK)):
+        return []
+    if not _server_supports_flag(server_py, "--native-tokenizer-helper"):
+        return []
+    return ["--native-tokenizer-helper", str(helper)]
+
+
 # Diagnostics an engine binary carries once it implements Inkling-2 non-lossless arithmetic. Wave-15F: partial TP
 # sums for --mode balanced|speed on 2/4 cards. Wave-15L: NVFP4 FP16 DPAS for --mode balanced|speed on one sequence.
 # A binary without them runs Inkling-2 lossless whatever --mode says (it warns "--mode/--kv ignored").
@@ -473,6 +485,8 @@ class Inkling2Adapter:
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
+        if opts.mtp not in (None, 0):
+            raise ValueError("Inkling-2 does not support --mtp; use --draft for its DFlash-2 drafter")
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
@@ -802,6 +816,7 @@ class Inkling2Adapter:
             str(server_py),
             "--engine-bin", str(engine_bin),
             "--tokhelper", "native",
+            *_maybe_native_tokenizer_helper(engine_bin, server_py, "native"),
             "--model", model_path,
             "--model-name", entry.id,
         ]
@@ -993,6 +1008,12 @@ class B70UniversalAdapter:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         draft_path = _checked_draft(opts)
         arch_draft = (entry.architecture or "").lower()
+        if opts.slots is not None and (opts.slots < 1 or opts.slots > 32):
+            raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
+        if arch_draft in B70_UNIVERSAL_LFM_ARCHS and opts.slots not in (None, 1):
+            raise ValueError(
+                f"Architecture '{arch_draft}' requires --slots 1; use --replicas for concurrent requests."
+            )
         if draft_path is not None:
             if arch_draft not in DRAFT_UNIVERSAL_ARCHS:
                 raise ValueError(
@@ -1118,8 +1139,6 @@ class B70UniversalAdapter:
         if eff_mtp is None and not opts.use_drafter and arch_low == "qwen4exp":
             eff_mtp = 0
 
-        if opts.slots is not None and (opts.slots < 1 or opts.slots > 32):
-            raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
         if opts.slots is not None:
             eff_slots = opts.slots
         elif opts.profile == "concurrent" and arch_low not in B70_UNIVERSAL_LFM_ARCHS:
@@ -1153,6 +1172,7 @@ class B70UniversalAdapter:
             str(server_py),
             "--engine-bin", str(engine_bin),
             "--tokhelper", tok_arg,
+            *_maybe_native_tokenizer_helper(engine_bin, server_py, tok_arg),
             "--on-card", str(on_card) if on_card.is_file() else "",
             "--model", str(Path(entry.local_path).resolve()),
             "--model-name", entry.id,

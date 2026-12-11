@@ -121,6 +121,50 @@ class Wave16cLfm2Tests(unittest.TestCase):
                                                                                replica_cards="1,2"),
                                                   free_cards=free_cards)
 
+    def test_lfm_family_rejects_wide_slots_before_runtime_lookup(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for arch, experts in (("lfm3", 0), ("lfm2", 0), ("lfm2moe", 64)):
+                model = _make_synthetic_gguf(root / f"{arch}.gguf", arch, arch, expert_count=experts)
+                entry = catalog.resolve_model(str(model))
+                for profile in ("single", "concurrent"):
+                    for slots in (2, 32):
+                        with (self.subTest(arch=arch, profile=profile, slots=slots),
+                              mock.patch.object(planner, "find_installed_universal_engine", return_value=root) as find,
+                              mock.patch.object(planner, "install_universal_release") as install):
+                            opts = planner.LaunchOptions(profile=profile, gpus=1, slots=slots)
+                            with self.assertRaisesRegex(ValueError, r"--slots 1.*--replicas"):
+                                planner.build_launch_plan(entry, opts, free_cards=[0, 1])
+                            find.assert_not_called()
+                            install.assert_not_called()
+
+    def test_planner_autowires_arcane_tokenizer_sidecar_when_present(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bin").mkdir()
+            (root / "serve").mkdir()
+            (root / "bin" / "b70_engine").write_bytes(b"embedded-nextn")
+            (root / "bin" / "b70_engine").chmod(0o755)
+            sidecar = root / "bin" / "arcane_tokenizer"
+            sidecar.write_bytes(b"#!/bin/sh\n")
+            sidecar.chmod(0o755)
+            (root / "serve" / "universal_server.py").write_text(
+                "import argparse\nap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--native-tokenizer-helper')\n"
+                "ap.add_argument('--mode')\n"
+            )
+            model = _make_synthetic_gguf(root / "lfm2.gguf", "lfm2", "lfm2")
+            entry = catalog.resolve_model(str(model))
+            with mock.patch.object(planner, "find_installed_universal_engine", return_value=root):
+                plan = planner.build_launch_plan(entry, planner.LaunchOptions(gpus=1), free_cards=[0])
+                self.assertIn("--native-tokenizer-helper", plan.command)
+                idx = plan.command.index("--native-tokenizer-helper")
+                self.assertEqual(plan.command[idx + 1], str(sidecar))
+                # Missing executable bit or missing sidecar omits the flag cleanly
+                sidecar.chmod(0o644)
+                plan_noexec = planner.build_launch_plan(entry, planner.LaunchOptions(gpus=1), free_cards=[0])
+                self.assertNotIn("--native-tokenizer-helper", plan_noexec.command)
+
 
 def _write_qwen35_gguf(path: Path, arch: str, *, nextn: int | None, blocks: int = 41,
                        tensors: tuple[str, ...] = (), experts: int = 256) -> Path:

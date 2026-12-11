@@ -7,9 +7,11 @@ CPU only, no GPU, no real model files. Run:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
+import os
 import signal
 import stat
 import struct
@@ -346,6 +348,29 @@ echo "DECODE  256 tok in 2000.00 ms ($t tok/s) [kv=$kv, tp=1, slots=1, $draft, m
         self.assertEqual(rc, 0)
         self.assertEqual(out.count("SKIPPED gemma4-"), 2)
 
+    def test_empty_real_sweep_does_not_write_receipts_or_start_monitoring(self):
+        run_engine = self._patch("run_engine")
+        (self.models / "gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf").unlink()
+        cases = (
+            ("missing model", ("--lanes", "gemma4-1x"), "model files not on disk"),
+            ("insufficient cards", ("--lanes", "gemma4-2x", "--cards", "0"), "needs 2 cards"),
+            ("inapplicable mode", ("--lanes", "inkling-1x", "--modes", "speed"), "no requested mode applies"),
+        )
+        for reason, args, skipped in cases:
+            with self.subTest(reason=reason):
+                out_json = self.root / "receipts.json"
+                out_chart = self.root / "chart.png"
+                rc, out = self._main(*args, "--out-json", str(out_json), "--out-chart", str(out_chart))
+                self.assertEqual(rc, 2, out)
+                self.assertIn(skipped, out)
+                self.assertIn("no runnable lane-modes", out)
+                self.assertNotIn("TOTAL_NEW_GPU_FAULTS", out)
+                self.assertFalse(out_json.exists())
+                self.assertFalse(out_chart.exists())
+        self.log.assert_not_called()
+        self.memory.assert_not_called()
+        run_engine.assert_not_called()
+
     def test_xebit4_requires_bf16_sidecar(self):
         (self.models / "Qwen4-35B-A3B-XeBit4/ngram_bf16.gguf").unlink()
         rc, out = self._main("--dry-run", "--lanes", "qwen4-xebit4-1x")
@@ -399,6 +424,30 @@ echo "DECODE  256 tok in 2000.00 ms ($t tok/s) [kv=$kv, tp=1, slots=1, $draft, m
         for r in ok:
             self.assertEqual([p["class"] for p in r["prompts"]], ["code", "math", "prose"])
             self.assertTrue(all(p["prefill_tps"] == 5000.0 for p in r["prompts"]))
+
+    def test_relative_binary_runs_the_same_file_that_the_receipt_hashes(self):
+        local = self.root / "arcane"
+        local.symlink_to(self.bin)
+        decoys = self.root / "path-bin"
+        decoys.mkdir()
+        decoy = decoys / "arcane"
+        decoy.write_text(self.bin.read_text().replace("100.00", "999.00"))
+        decoy.chmod(self.bin.stat().st_mode)
+        out_json = self.root / "receipts.json"
+        cwd = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with patch.dict(os.environ, {"PATH": str(decoys) + os.pathsep + os.environ["PATH"]}):
+                rc, out = self._main("--bin", "./arcane", "--lanes", "gemma4-1x", "--modes", "lossless",
+                                     "--out-json", str(out_json))
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(rc, 0, out)
+        data = json.loads(out_json.read_text())
+        self.assertEqual(data["sweep"]["bin_realpath"], str(self.bin.resolve()))
+        self.assertEqual(data["sweep"]["bin_sha256"], hashlib.sha256(self.bin.read_bytes()).hexdigest())
+        self.assertEqual(data["receipts"][0]["mean_tps"], 100.0)
+        self.assertIn(str(local), Path(data["receipts"][0]["prompts"][0]["log"]).read_text().splitlines()[0])
 
     def test_fault_aborts_and_fails_closed(self):
         self.log.side_effect = [(self.log_boundary, []), (self.log_boundary, []),
