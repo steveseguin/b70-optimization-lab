@@ -2889,7 +2889,9 @@ def _normalize_audio_wav(data: bytes, fmt: str) -> tuple[bytes, str]:
         # The helper may still understand a stream ffmpeg could not; it decides, the bytes are never dropped.
         return data, fmt
     wav = _fix_wav_sizes(out)
-    return (wav, "wav") if wav[:4] == b"RIFF" and wav[8:12] == b"WAVE" else (data, fmt)
+    if len(wav) > _AUDIO_BYTES or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+        return data, fmt
+    return wav, "wav"
 
 
 def _read_audio_part(part: dict) -> tuple[bytes, str]:
@@ -4982,8 +4984,29 @@ class VisionHelper:
         return out
 
 
+_ASR_DEFAULT_MODEL = "whisper-tiny.en"
+_ASR_PYTHON_CANDIDATES = ("/mnt/fast-ai/venvs/minimax-h3/bin/python3", "/home/steve/.venvs/vllm-xpu/bin/python3")
+
+
+def _asr_python() -> str:
+    """Interpreter for the managed ASR helper: $ARCANE_ASR_PYTHON, then the XPU venvs, then this Python."""
+    import shutil
+
+    override = os.environ.get("ARCANE_ASR_PYTHON", "").strip()
+    if override:
+        resolved = shutil.which(override) or override
+        if not Path(resolved).is_file() or not os.access(resolved, os.X_OK):
+            raise ValueError(f"ARCANE_ASR_PYTHON is not an executable Python: {override}")
+        return resolved
+    for candidate in _ASR_PYTHON_CANDIDATES:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return sys.executable
+
+
 def parse_audio_helper_spec(spec: str) -> tuple[str, Any]:
-    """Classify --audio-helper: ('http', url) | ('whisper', (server_bin, model)) | ('cmd', argv template)."""
+    """Classify --audio-helper: ('http', url) | ('asr', (python, script, model, card)) |
+    ('whisper', (server_bin, model)) | ('cmd', argv template)."""
     import shlex
     import shutil
 
@@ -4995,6 +5018,20 @@ def parse_audio_helper_spec(spec: str) -> tuple[str, Any]:
         if not parsed.hostname:
             raise ValueError("--audio-helper URL must be http(s)://host:port[/v1]")
         return "http", spec
+    if spec.lower() == "asr" or spec[:4].lower() == "asr:":
+        model = spec[4:].strip() or _ASR_DEFAULT_MODEL
+        local = Path(model).expanduser()
+        if model.startswith(("/", "~", "./", "../")) or local.is_dir():
+            if not local.is_dir():
+                raise ValueError(f"--audio-helper asr model directory not found: {model}")
+            model = str(local.resolve())
+        script = Path(__file__).with_name("audio_helper_server.py")
+        if not script.is_file():
+            raise ValueError(f"--audio-helper asr needs {script.name} beside {Path(__file__).name}")
+        card = os.environ.get("ARCANE_AUDIO_HELPER_CARD", "").strip()
+        if card and not card.isdigit():
+            raise ValueError(f"ARCANE_AUDIO_HELPER_CARD must be a card index (got {card!r})")
+        return "asr", (_asr_python(), str(script), model, card)
     if spec.startswith("whisper:"):
         rest = spec[len("whisper:"):].strip()
         server_bin, sep, model = rest.partition("::")
@@ -5021,21 +5058,23 @@ def parse_audio_helper_spec(spec: str) -> tuple[str, Any]:
     path = Path(spec).expanduser()
     if path.is_file() and os.access(path, os.X_OK):
         return "cmd", [str(path.resolve()), "{wav}"]
-    raise ValueError("--audio-helper must be an http(s) transcription URL, whisper:<model.bin>, "
+    raise ValueError("--audio-helper must be an http(s) transcription URL, asr[:<model>], whisper:<model.bin>, "
                      "cmd:<template with {wav}> or an executable taking a WAV path")
 
 
 class AudioHelper:
     """Transcribes audio for every Arcane model: 16 kHz mono WAV normalization + SHA-256 LRU transcript cache.
 
-    Kinds: ``http`` (OpenAI /v1/audio/transcriptions, falling back to whisper-server /inference), ``whisper``
-    (a managed loopback whisper.cpp ``whisper-server`` child this object owns) and ``cmd`` (an argv template
-    run once per clip with ``{wav}`` replaced by a private 16 kHz WAV path; stdout is the transcript).
+    Kinds: ``http`` (OpenAI /v1/audio/transcriptions, falling back to whisper-server /inference), ``asr`` (a
+    managed loopback ``audio_helper_server.py`` child: Whisper / Qwen3-ASR on XPU/CPU, ready once ``/health``
+    says so), ``whisper`` (a managed loopback whisper.cpp ``whisper-server`` child) and ``cmd`` (an argv
+    template run once per clip with ``{wav}`` replaced by a private 16 kHz WAV path; stdout is the transcript).
+    Managed children are owned by this object: ``close()`` always reaps them.
     """
 
     def __init__(self, kind: str, target: Any, *, process: Any = None, cache_size: int = _AUDIO_CACHE_SIZE,
                  timeout: float = 300.0, popen: Callable[..., Any] = subprocess.Popen) -> None:
-        if kind not in ("http", "whisper", "cmd"):
+        if kind not in ("http", "asr", "whisper", "cmd"):
             raise ValueError(f"unknown audio helper kind {kind!r}")
         self.kind, self.target, self.process = kind, target, process
         self.cache_size, self.timeout, self._popen = cache_size, timeout, popen
@@ -5047,29 +5086,47 @@ class AudioHelper:
     def from_spec(cls, spec: str, *, popen: Callable[..., Any] = subprocess.Popen,
                   start_timeout: float | None = None) -> "AudioHelper":
         kind, target = parse_audio_helper_spec(spec)
-        if kind != "whisper":
+        if kind not in ("whisper", "asr"):
             return cls(kind, target, popen=popen)
-        server_bin, model = target
         port = _free_local_port()
-        process = popen([server_bin, "-m", model, "--host", "127.0.0.1", "--port", str(port)],
-                        stdin=subprocess.DEVNULL)
-        helper = cls("whisper", f"http://127.0.0.1:{port}", process=process, popen=popen)
+        if kind == "asr":
+            py_bin, script, model, card = target
+            cmd = [py_bin, script, "--host", "127.0.0.1", "--port", str(port), "--model", model]
+            if card:
+                cmd += ["--card", card]
+            default_timeout = "900"  # first use may download the checkpoint before the XPU warm-load
+        else:
+            server_bin, model = target
+            cmd = [server_bin, "-m", model, "--host", "127.0.0.1", "--port", str(port)]
+            default_timeout = "300"
+        process = popen(cmd, stdin=subprocess.DEVNULL)
+        helper = cls(kind, f"http://127.0.0.1:{port}", process=process, popen=popen)
         try:
             helper.wait_ready(start_timeout if start_timeout is not None
-                              else float(os.environ.get("ARCANE_AUDIO_HELPER_START_TIMEOUT", "300")))
+                              else float(os.environ.get("ARCANE_AUDIO_HELPER_START_TIMEOUT", default_timeout)))
         except BaseException:
             helper.close()
             raise
         return helper
 
     def wait_ready(self, timeout: float) -> None:
-        port = urlsplit(self.target).port
+        """whisper-server: the port accepts connections. asr: GET /health reports status "ready"."""
+        parsed = urlsplit(self.target)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.process is not None and self.process.poll() is not None:
                 raise RuntimeError(f"audio helper exited during startup (code {self.process.returncode})")
+            if self.kind == "asr":
+                try:
+                    with _helper_opener().open(f"http://127.0.0.1:{parsed.port}/health", timeout=5) as response:
+                        if json.loads(response.read().decode("utf-8")).get("status") == "ready":
+                            return
+                except Exception:
+                    pass
+                time.sleep(0.5)
+                continue
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                with socket.create_connection(("127.0.0.1", parsed.port), timeout=1):
                     return
             except OSError:
                 time.sleep(0.25)
@@ -5101,7 +5158,7 @@ class AudioHelper:
         return text
 
     def _run(self, data: bytes, fmt: str) -> str:
-        if self.kind == "http":
+        if self.kind in ("http", "asr"):
             if self.timeout == 300.0:
                 return _audio_helper_transcribe(self.target, data, fmt)
             return _audio_helper_transcribe(self.target, data, fmt, timeout=self.timeout)
@@ -5231,7 +5288,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--audio-helper", default="", metavar="URL_OR_SPEC",
                     help="Transcriber for input_audio/audio_url parts: an OpenAI-compatible "
                          "/v1/audio/transcriptions URL (whisper-server /inference fallback), a managed "
-                         "'whisper:[<server-bin>::]<model.bin>', or 'cmd:<template with {wav}>'")
+                         "'asr[:<model>]' XPU/CPU helper (Whisper / Qwen3-ASR; aliases whisper-tiny.en, "
+                         "whisper-base.en, whisper-small, qwen3-asr-0.6b; $ARCANE_ASR_PYTHON, "
+                         "$ARCANE_AUDIO_HELPER_CARD), a managed 'whisper:[<server-bin>::]<model.bin>', "
+                         "or 'cmd:<template with {wav}>'")
     ap.add_argument("--video-audio", action="store_true",
                     help="Transcribe each video_url soundtrack via --audio-helper and prepend [Video Audio]")
     return ap

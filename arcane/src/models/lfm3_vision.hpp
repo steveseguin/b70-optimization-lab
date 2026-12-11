@@ -20,12 +20,14 @@
 #include "device.hpp"
 #include "gguf.hpp"
 #include "kernels/dpas/xe2_vit_ops.hpp"
+#include "kernels/dpas/xe2_vit_preproc.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -250,6 +252,25 @@ inline std::vector<uint8_t> resize_bilinear_pillow(const uint8_t* src, int w, in
     return cur;
 }
 
+inline std::vector<float> patchify_cpu(const uint8_t* resized, const Geometry& geo, int PS,
+                                       const float* mean, const float* stdv) {
+    const int KP = 3 * PS * PS;
+    // Raster patch order (row py * gw + px), pixels [c][ky][kx], (v / 255 - mean) / std.
+    std::vector<float> pix(size_t(geo.patches) * KP);
+    for (int py = 0; py < geo.gh; ++py)
+        for (int px = 0; px < geo.gw; ++px) {
+            float* dst = pix.data() + (size_t(py) * geo.gw + px) * KP;
+            for (int c = 0; c < 3; ++c)
+                for (int ky = 0; ky < PS; ++ky)
+                    for (int kx = 0; kx < PS; ++kx) {
+                        const size_t yy = size_t(py) * PS + ky, xx = size_t(px) * PS + kx;
+                        const float v = float(resized[(yy * size_t(geo.rw) + xx) * 3 + size_t(c)]);
+                        dst[(c * PS + ky) * PS + kx] = (v / 255.0f - mean[c]) / stdv[c];
+                    }
+        }
+    return pix;
+}
+
 // Antialiased bilinear (triangle filter, half-pixel centres, support widened when shrinking, renormalised at the
 // borders): ggml_interpolate BILINEAR | ANTIALIAS = torch interpolate(bilinear, align_corners=False, antialias=True).
 inline std::vector<std::pair<int, std::vector<double>>> triangle_taps(int in, int out) {
@@ -283,6 +304,132 @@ struct Props {
         return sycl::ext::oneapi::experimental::properties{
             sycl::ext::intel::experimental::grf_size<128>,
             sycl::ext::oneapi::experimental::sub_group_size<SG>};
+    }
+};
+
+// The position oracle accumulates in binary64 and rounds to float *after* the last tap.
+// Reproduce its two rounding steps (multiply then add) with 32-bit integer registers.
+// GGUF inputs are finite binary32, and the nonzero triangle weights are normal binary64.
+// Products and sums therefore stay well inside the binary64 exponent range.
+struct Words {
+    uint32_t hi = 0, lo = 0;
+
+    Words left(int n) const {
+        if (!n) return *this;
+        if (n >= 32) return {lo << (n - 32), 0};
+        return {(hi << n) | (lo >> (32 - n)), lo << n};
+    }
+    // Shift right, folding all discarded bits into a sticky bit for nearest-even rounding.
+    Words right_jam(int n) const {
+        if (!n) return *this;
+        if (n >= 64) return {0, uint32_t((hi | lo) != 0)};
+        if (n == 32) return {0, hi | uint32_t(lo != 0)};
+        if (n > 32) return {0, (hi >> (n - 32)) | uint32_t(((hi << (64 - n)) | lo) != 0)};
+        return {hi >> n, (hi << (32 - n)) | (lo >> n) | uint32_t((lo << (32 - n)) != 0)};
+    }
+    Words plus(Words other) const {
+        const uint32_t low = lo + other.lo;
+        return {hi + other.hi + uint32_t(low < lo), low};
+    }
+    Words minus(Words other) const {
+        return {hi - other.hi - uint32_t(lo < other.lo), lo - other.lo};
+    }
+};
+
+// sig has its leading one at bit 52; a zero significand represents +0.
+struct PositionSum {
+    Words sig{};
+    int exp = 0;
+    uint32_t sign = 0;
+
+    void round_up(bool increment) {
+        if (increment) sig = sig.plus({0, 1});
+        if (sig.hi == (1u << 21)) {
+            sig = {1u << 20, 0};
+            ++exp;
+        }
+    }
+
+    static PositionSum product(uint32_t weight_lo, uint32_t weight_hi, float value) {
+        const uint32_t bits = sycl::bit_cast<uint32_t>(value);
+        uint32_t mant = bits & 0x7fffffu;
+        int exp32 = int((bits >> 23) & 0xffu) - 127;
+        if (exp32 == -127) {
+            if (!mant) return {};
+            const int left = int(sycl::clz(mant)) - 8;
+            mant <<= left;
+            exp32 = -126 - left;
+        } else {
+            mant |= 1u << 23;
+        }
+        const uint32_t upper = (weight_hi & 0xfffffu) | (1u << 20);
+        const uint32_t low = weight_lo * mant, carry = sycl::mul_hi(weight_lo, mant);
+        const uint32_t mid = upper * mant + carry;
+        const uint32_t high = sycl::mul_hi(upper, mant) + uint32_t(mid < carry);
+        const int shift = 23 + int(high >= (1u << 12));
+        const uint32_t halfway = 1u << (shift - 1);
+        const uint32_t rem = low & (2 * halfway - 1);
+        PositionSum result{{(high << (32 - shift)) | (mid >> shift),
+                            (mid << (32 - shift)) | (low >> shift)},
+                           int(weight_hi >> 20) - 1023 + exp32 + shift - 23, bits & 0x80000000u};
+        result.round_up(rem > halfway || (rem == halfway && (result.sig.lo & 1u)));
+        return result;
+    }
+
+    void add(PositionSum term) {
+        if (!term.sig.hi) return;
+        if (!sig.hi) {
+            *this = term;
+            return;
+        }
+        if (exp < term.exp || (exp == term.exp && (sig.hi < term.sig.hi ||
+            (sig.hi == term.sig.hi && sig.lo < term.sig.lo)))) {
+            const PositionSum smaller = *this;
+            *this = term;
+            term = smaller;
+        }
+        Words a = sig.left(3);
+        const Words b = term.sig.left(3).right_jam(exp - term.exp);
+        a = sign == term.sign ? a.plus(b) : a.minus(b);
+        if (!(a.hi | a.lo)) {
+            *this = {};
+            return;
+        }
+        // The normalized leading one belongs at bit 55, above the three rounding bits.
+        const int left = a.hi ? int(sycl::clz(a.hi)) - 8 : int(sycl::clz(a.lo)) + 24;
+        a = left < 0 ? a.right_jam(1) : a.left(left);
+        exp -= left;
+        const uint32_t rem = a.lo & 7u;
+        sig = {a.hi >> 3, (a.hi << 29) | (a.lo >> 3)};
+        round_up(rem > 4 || (rem == 4 && (sig.lo & 1u)));
+    }
+
+    float to_float() const {
+        if (!sig.hi) return 0.0f;
+        // Move the binary32 mantissa to bit 3, retaining guard/round/sticky for subnormals as well.
+        const uint32_t extended = sig.right_jam(26 + sycl::max(-126 - exp, 0)).lo;
+        uint32_t mant = extended >> 3;
+        const uint32_t rem = extended & 7u;
+        mant += uint32_t(rem > 4 || (rem == 4 && (mant & 1u)));
+        const uint32_t bias = uint32_t(sycl::max(exp + 126, 0)) << 23;
+        return sycl::bit_cast<float>(sign | (bias + mant));
+    }
+};
+
+struct BuildLfmPosKernel : Props {
+    const float* table;
+    const uint32_t* coeff;
+    float* out;
+    int width;
+    void operator()(sycl::nd_item<2> it) const {
+        const int patch = int(it.get_global_id(0)), ch = int(it.get_global_id(1));
+        if (ch >= width) return;
+        PositionSum sum;
+        for (uint32_t k = coeff[patch]; k < coeff[patch + 1]; k += 3) {
+            const float value = table[size_t(coeff[k]) * width + ch];
+            sum.add(PositionSum::product(coeff[k + 1], coeff[k + 2], value));
+        }
+        out[size_t(patch) * width + ch] = sum.to_float();
     }
 };
 
@@ -420,7 +567,7 @@ public:
 
     // Loads and validates the mmproj on dc's card (dc.alloc_dev: freed with the card context). target_embd is the
     // text model's n_embd and must equal clip.vision.projection_dim (the mm.2 output width).
-    Encoder(const std::string& path, DeviceContext& dc, int target_embd) : q(dc.q) {
+    Encoder(const std::string& path, DeviceContext& dc, int target_embd) : dc(dc), q(dc.q) {
         if (!q.is_in_order()) throw std::invalid_argument("lfm2 vision: queue must be in-order");
         GGUFFile g(path, GGUFFile::SingleFileOnly{});
         auto pt = g.meta_s.find("clip.projector_type");
@@ -522,6 +669,10 @@ public:
             check("v.position_embd.weight", {GGML_F32, GGML_F16, GGML_BF16}, {uint64_t(C), uint64_t(npos)});
             pos_host.resize(size_t(npos) * C);
             dequant_row(t->type, t->host_ptr, pos_host.data(), int(pos_host.size()));
+            if (gpu_preproc) {
+                d_pos_table = static_cast<const float*>(put(pos_host.data(), pos_host.size() * sizeof(float)));
+                finite_pos = std::all_of(pos_host.begin(), pos_host.end(), [](float v) { return std::isfinite(v); });
+            }
         }
         if (g.find("v.pre_ln.weight")) throw std::runtime_error("lfm2 vision: pre_ln is not implemented");
         if (g.find("v.post_ln.weight")) {
@@ -577,7 +728,9 @@ public:
         d_k = buf(np * C);
         d_v = buf(np * C);
         d_att = buf(np * C);
-        d_ff = buf(np * size_t(std::max({FF, C, PH})));
+        const size_t ff_count = np * size_t(std::max({FF, C, PH}));
+        ff_bytes = ff_count * sizeof(float);
+        d_ff = buf(ff_count);
         d_out = buf(size_t(max_tokens) * size_t(proj));
         q.wait_and_throw();
         // Projector identity: SHA-256 over the file's size and its metadata-defining tensor bytes sample.
@@ -589,34 +742,62 @@ public:
 
     int max_picture_rows() const { return max_tokens; }
     int projection_dim() const { return proj; }
-    size_t device_bytes() const { return dev_bytes; }
+    size_t device_bytes() const { return dev_bytes + d_rgb_extra.capacity_bytes() + taps.capacity_bytes(); }
     double last_seconds() const { return last_s; }
     const std::array<uint8_t, 32>& projector_identity() const { return identity; }
     Geometry geometry(int w, int h) const { return plan_geometry(w, h, PS, MERGE, min_tokens, max_tokens); }
 
     // Encode an RGB8 picture (w x h, rows top first) into [rows][proj] at device_out (this queue's context).
     int encode(const uint8_t* rgb, size_t rgb_len, int w, int h, float* device_out) {
+        vit_preproc::DrainOnThrow drain(q, taps);
         const auto t0 = std::chrono::steady_clock::now();
         const Geometry geo = geometry(w, h);
         if (!rgb || rgb_len != geo.rgb_bytes) throw std::invalid_argument("lfm2 vision: RGB data of the wrong size");
         if (!device_out) throw std::invalid_argument("lfm2 vision: no output rows");
         const int n = geo.patches;
-        const auto plane = resize_bilinear_pillow(rgb, w, h, geo.rw, geo.rh);
-        // Raster patch order (row py * gw + px), pixels [c][ky][kx], (v / 255 - mean) / std.
-        std::vector<float> pix(size_t(n) * KP);
-        for (int py = 0; py < geo.gh; ++py)
-            for (int px = 0; px < geo.gw; ++px) {
-                float* dst = pix.data() + (size_t(py) * geo.gw + px) * KP;
-                for (int c = 0; c < 3; ++c)
-                    for (int ky = 0; ky < PS; ++ky)
-                        for (int kx = 0; kx < PS; ++kx) {
-                            const size_t yy = size_t(py) * PS + ky, xx = size_t(px) * PS + kx;
-                            const float v = float(plane[(yy * size_t(geo.rw) + xx) * 3 + size_t(c)]);
-                            dst[(c * PS + ky) * PS + kx] = (v / 255.0f - mean[c]) / stdv[c];
-                        }
+        if (gpu_preproc) {
+            const bool cold = geo.gh != cached_gh_ || geo.gw != cached_gw_;
+            if (cold) cached_gw_ = cached_gh_ = 0;
+            const bool identity_grid = geo.gh == GRID && geo.gw == GRID;
+            size_t coeff_bytes = 0;
+            if (cold && finite_pos && !identity_grid) {
+                pack_position_taps(geo);
+                coeff_bytes = pos_coeff.size() * sizeof(uint32_t);
             }
-        if (geo.gw != cached_gw_ || geo.gh != cached_gh_) upload_positions(geo);
-        q.memcpy(d_pix, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
+            const size_t tmp_bytes = w != geo.rw ? size_t(h) * geo.rw * 3 : 0;
+            const size_t needed = std::max(coeff_bytes, rgb_len + tmp_bytes);
+            // In queue order the cold geometry and raw picture can both borrow the same dead FFN allocation.
+            uint8_t* scratch = needed <= ff_bytes ? reinterpret_cast<uint8_t*>(d_ff) : d_rgb_extra.reserve(dc, needed);
+            if (cold) {
+                if (identity_grid) {
+                    q.memcpy(d_pos, d_pos_table, size_t(n) * C * sizeof(float));
+                } else if (finite_pos) {
+                    auto* coeff = reinterpret_cast<uint32_t*>(scratch);
+                    q.memcpy(coeff, pos_coeff.data(), coeff_bytes);
+                    constexpr size_t wg = 128;
+                    const size_t channels = (size_t(C) + wg - 1) / wg * wg;
+                    q.parallel_for(sycl::nd_range<2>({size_t(n), channels}, {1, wg}),
+                                   detail::BuildLfmPosKernel{{}, d_pos_table, coeff, d_pos, C});
+                } else {
+                    // Preserve host NaN propagation and payloads for non-finite GGUF position tables.
+                    upload_positions(geo);
+                }
+            }
+            taps.prepare(dc, q, w, h, geo.rw, geo.rh, vit_preproc::Filter::Bilinear);
+            vit_preproc::PatchSpec spec{PS, 1, KP, 0};
+            for (int c = 0; c < 3; ++c) {
+                spec.mean[c] = mean[c];
+                spec.stdv[c] = stdv[c];
+            }
+            q.memcpy(scratch, rgb, rgb_len);
+            vit_preproc::patchify(q, scratch, tmp_bytes ? scratch + rgb_len : nullptr, d_pix,
+                                  w, h, geo.rw, geo.rh, spec, taps);
+        } else {
+            const auto plane = resize_bilinear_pillow(rgb, w, h, geo.rw, geo.rh);
+            const auto pix = patchify_cpu(plane.data(), geo, PS, mean, stdv);
+            if (geo.gw != cached_gw_ || geo.gh != cached_gh_) upload_positions(geo);
+            q.memcpy(d_pix, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
+        }
         q.memcpy(d_x, d_pos, size_t(n) * C * sizeof(float));
         // x = pos + patch conv + bias.
         matmul(patch_w, d_pix, d_x, patch_b, C, KP, n, true, false);
@@ -652,12 +833,22 @@ public:
         matmul(mm1, merged, d_ff, mm1b, PH, MC, geo.rows, false, true);
         matmul(mm2, d_ff, device_out, mm2b, proj, PH, geo.rows, false, false);
         q.wait_and_throw();
+        cached_gw_ = geo.gw;
+        cached_gh_ = geo.gh;
         last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return geo.rows;
     }
 
 private:
+    DeviceContext& dc;
     sycl::queue& q;
+    const bool gpu_preproc = vit_preproc::enabled();
+    vit_preproc::TapCache taps;
+    vit_preproc::DeviceBytes d_rgb_extra;
+    size_t ff_bytes = 0;
+    const float* d_pos_table = nullptr;
+    bool finite_pos = true;
+    std::vector<uint32_t> pos_coeff; // persistent pageable source for the asynchronous cold-geometry copy
     int C = 0, NH = 0, HD = 0, FF = 0, NL = 0, PS = 0, MERGE = 0, KP = 0, MC = 0, PH = 0, GRID = 0, proj = 0;
     int max_tokens = 0, min_tokens = 1, cached_gw_ = 0, cached_gh_ = 0;
     float eps = 1e-6f, mean[3] = {}, stdv[3] = {};
@@ -706,6 +897,30 @@ private:
                 break;
             default: throw std::logic_error("lfm2 vision: unsupported matrix type");
         }
+    }
+
+    // Word offsets per output patch followed by (base patch, low word, high word) triples.
+    // Multiplying the two small host-side axis weights here preserves the CPU binary64 rounding.
+    void pack_position_taps(const Geometry& geo) {
+        const auto tx = triangle_taps(GRID, geo.gw), ty = triangle_taps(GRID, geo.gh);
+        pos_coeff.resize(size_t(geo.patches) + 1);
+        for (int y = 0; y < geo.gh; ++y) {
+            const auto& [y0, wy] = ty[size_t(y)];
+            for (int x = 0; x < geo.gw; ++x) {
+                const auto& [x0, wx] = tx[size_t(x)];
+                pos_coeff[size_t(y) * geo.gw + x] = uint32_t(pos_coeff.size());
+                for (size_t j = 0; j < wy.size(); ++j)
+                    for (size_t i = 0; i < wx.size(); ++i) {
+                        const double weight = wy[j] * wx[i];
+                        if (weight == 0.0) continue;
+                        const uint64_t bits = std::bit_cast<uint64_t>(weight);
+                        pos_coeff.push_back(uint32_t((size_t(y0) + j) * GRID + size_t(x0) + i));
+                        pos_coeff.push_back(uint32_t(bits));
+                        pos_coeff.push_back(uint32_t(bits >> 32));
+                    }
+            }
+        }
+        pos_coeff[size_t(geo.patches)] = uint32_t(pos_coeff.size());
     }
 
     // resize_position_embeddings: the GRID x GRID table (row y * GRID + x) resampled to (gh, gw), raster order.

@@ -114,7 +114,7 @@ class LaunchOptions:
     vision_helper: str | None = None
     vision_helper_card: int | None = None
     vision_helper_mode: str = "auto"
-    audio_helper: str | None = None  # URL, whisper:[<server-bin>::]<model.bin>, or cmd:<template with {wav}>
+    audio_helper: str | None = None  # URL, asr[:<model>], whisper:[<server-bin>::]<model.bin>, or cmd:<template>
     video_audio: bool = False         # Transcribe video_url soundtracks via --audio-helper ([Video Audio])
 
 
@@ -418,13 +418,19 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
         check_flags.append("--vision-helper-mode")
     ahelper = (opts.audio_helper or "").strip()
     if opts.audio_helper is not None and not ahelper:
-        raise ValueError("--audio-helper must be a non-empty endpoint URL, whisper:<model.bin> or cmd:<template>")
+        raise ValueError("--audio-helper must be a non-empty endpoint URL, asr[:<model>], whisper:<model.bin> "
+                         "or cmd:<template>")
+    # Bundle files (beside serve/universal_server.py) a managed helper spec needs at launch.
+    check_files: list[str] = []
     if ahelper:
         flags.extend(["--audio-helper", ahelper])
         check_flags.append("--audio-helper")
         if not ahelper.lower().startswith(("http://", "https://")):
             # Managed whisper: and cmd: audio helpers landed in Wave-16Q alongside --video-audio.
             check_flags.append("--video-audio")
+        if ahelper.lower() == "asr" or ahelper[:4].lower() == "asr:":
+            # Wave-16R: the managed XPU/CPU speech-to-text helper ships as serve/audio_helper_server.py.
+            check_files.append("audio_helper_server.py")
     if type(opts.video_audio) is not bool:
         raise ValueError("Invalid video_audio setting")
     if opts.video_audio:
@@ -446,6 +452,9 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     for flag in check_flags:
         if not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
             raise ValueError(f"Installed Arcane bundle does not support {flag}")
+    for name in check_files:
+        if not (bundle / "serve" / name).is_file():
+            raise ValueError(f"Installed Arcane bundle does not include serve/{name} (needed for --audio-helper asr)")
     return flags
 
 

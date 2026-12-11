@@ -23,6 +23,7 @@
 #include "device.hpp"
 #include "gguf.hpp"
 #include "kernels/dpas/xe2_vit_ops.hpp"
+#include "kernels/dpas/xe2_vit_preproc.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
@@ -158,6 +159,42 @@ inline float wg_sum(sycl::nd_item<1> it, float v, float* slm) {
     return t;
 }
 inline sycl::nd_range<1> flat_range(size_t items) { return sycl::nd_range<1>((items + 255) / 256 * 256, 256); }
+
+// Interpolate aligned corners in the same order as upload_geometry_and_pixels. Each
+// patch also gathers its two axes from the exact, once-uploaded host-libm RoPE table.
+struct BuildQwenGeometryKernel : Props {
+    const float *table, *axis_trig;
+    float *pos, *cs, *sn;
+    int n, channels, grid, gh, gw, merge, half;
+    float y_scale, x_scale;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i >= size_t(n) * channels) return;
+        const int p = int(i / channels), c = int(i % channels);
+        const int block = p / (merge * merge);
+        const int y = block / (gw / merge) * merge + p / merge % merge;
+        const int x = block % (gw / merge) * merge + p % merge;
+        const float fy = gh > 1 && y == gh - 1 ? float(grid - 1) : float(y) * y_scale;
+        const float fx = gw > 1 && x == gw - 1 ? float(grid - 1) : float(x) * x_scale;
+        const int y0 = int(fy), x0 = int(fx);
+        const int y1 = sycl::min(y0 + 1, grid - 1), x1 = sycl::min(x0 + 1, grid - 1);
+        const float dy = fy - float(y0), dx = fx - float(x0);
+        const float w00 = (1.0f - dy) * (1.0f - dx), w01 = (1.0f - dy) * dx;
+        const float w10 = dy * (1.0f - dx), w11 = dy * dx;
+        const float e00 = table[(size_t(y0) * grid + x0) * channels + c];
+        const float e01 = table[(size_t(y0) * grid + x1) * channels + c];
+        const float e10 = table[(size_t(y1) * grid + x0) * channels + c];
+        const float e11 = table[(size_t(y1) * grid + x1) * channels + c];
+        pos[i] = ((e00 * w00 + e01 * w01) + e10 * w10) + e11 * w11;
+        if (c < half) {
+            const int axis = c < half / 2 ? y : x;
+            const size_t t = size_t(axis) * half + 2 * (c % (half / 2));
+            const size_t off = size_t(p) * half + c;
+            cs[off] = axis_trig[t];
+            sn[off] = axis_trig[t + 1];
+        }
+    }
+};
 
 inline float bf16_to_f32(uint16_t u) { return sycl::bit_cast<float>(uint32_t(u) << 16); }
 inline float load_w(const uint16_t* p, size_t i) { return bf16_to_f32(p[i]); }
@@ -506,6 +543,25 @@ public:
             const auto& t = check("v.position_embd.weight", weight_types, {uint64_t(C), uint64_t(GRID) * GRID});
             pos_host.resize(size_t(count));
             dequant_row(t.type, t.host_ptr, pos_host.data(), count);
+            if (use_gpu_preproc) {
+                d_pos_table = static_cast<const float*>(put(pos_host.data(), pos_host.size() * sizeof(float)));
+                std::vector<float>().swap(pos_host);
+                // One merged row spans MERGE patches per axis, so no accepted
+                // grid axis can exceed max_tokens * MERGE coordinates.
+                const int extent = max_tokens * MERGE;
+                std::vector<float> trig(size_t(extent) * HALF);
+                std::vector<float> inv(size_t(HALF / 2));
+                for (int j = 0; j < HALF / 2; ++j)
+                    inv[j] = 1.0f / std::pow(10000.0f, float(2 * j) / float(HALF));
+                for (int a = 0; a < extent; ++a)
+                    for (int j = 0; j < HALF / 2; ++j) {
+                        const float angle = float(a) * inv[j];
+                        const size_t t = size_t(a) * HALF + 2 * j;
+                        trig[t] = float(std::cos(double(angle)));
+                        trig[t + 1] = float(std::sin(double(angle)));
+                    }
+                d_axis_trig = static_cast<const float*>(put(trig.data(), trig.size() * sizeof(float)));
+            }
         }
         post_w = vec("v.post_ln.weight", C);
         post_b = vec("v.post_ln.bias", C);
@@ -563,7 +619,7 @@ public:
     int merge_size() const { return MERGE; }
     float* device_output_scratch() const { return d_out; }
     int projection_dim() const { return proj; }
-    size_t device_bytes() const { return dev_bytes; }
+    size_t device_bytes() const { return dev_bytes + d_preproc_extra.capacity_bytes() + taps.capacity_bytes(); }
     double last_seconds() const { return last_s; }
     uint64_t projector_identity() const { return identity; }
     Geometry geometry(int w, int h) const { return plan_geometry(w, h, min_tokens, max_tokens, PS, MERGE); }
@@ -571,15 +627,19 @@ public:
     // device_out is an optional caller-owned [rows][proj] allocation in this queue's context.
     // The final projection writes there directly. Otherwise return the rows in pageable host memory.
     int encode(const uint8_t* rgb, size_t rgb_len, int w, int h, std::vector<float>& out, float* device_out = nullptr) {
+        vit_preproc::DrainOnThrow drain(q, taps);
         const auto t_start = std::chrono::steady_clock::now();
         const Geometry geo = geometry(w, h);
         if (!rgb || rgb_len != geo.rgb_bytes) throw std::invalid_argument("qwen35 vision: RGB data of the wrong size");
+        if (use_gpu_preproc) prepare_gpu_geometry(geo);
         project_pair(geo, rgb, nullptr, device_out ? device_out : d_out);
         const int rows = geo.rows;
         if (device_out) {
             q.wait_and_throw();
             out.clear();
             last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            cached_gh_ = geo.gh;
+            cached_gw_ = geo.gw;
             return rows;
         }
         out.resize(size_t(rows) * size_t(proj));
@@ -599,11 +659,14 @@ public:
             }
         }
         last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        cached_gh_ = geo.gh;
+        cached_gw_ = geo.gw;
         return rows;
     }
 
     int encode_video(const uint8_t* rgb, size_t rgb_len, int n_frames, int w, int h,
                      std::vector<float>& out, float* device_out = nullptr) {
+        vit_preproc::DrainOnThrow drain(q, taps);
         if (n_frames == 1) return encode(rgb, rgb_len, w, h, out, device_out);
         if (n_frames < 2 || n_frames > 128) throw std::invalid_argument("qwen35 vision: expected 1..128 frames");
         const auto t_start = std::chrono::steady_clock::now();
@@ -624,19 +687,17 @@ public:
         const size_t elements = size_t(geo.rows) * proj;
         if (device_out) out.clear();
         else out.resize(size_t(grid_t) * elements);
-        try {
-            for (int ti = 0; ti < grid_t; ++ti) {
-                const int f0 = 2 * ti, f1 = std::min(f0 + 1, n_frames - 1);
-                const size_t offset = size_t(ti) * elements;
-                project_pair(geo, rgb + size_t(f0) * geo.rgb_bytes, rgb + size_t(f1) * geo.rgb_bytes,
-                             device_out ? device_out + offset : d_out);
-                if (!device_out) q.memcpy(out.data() + offset, d_out, elements * sizeof(float)).wait_and_throw();
-            }
-        } catch (...) {
-            q.wait();
-            throw;
+        if (use_gpu_preproc) prepare_gpu_geometry(geo);
+        for (int ti = 0; ti < grid_t; ++ti) {
+            const int f0 = 2 * ti, f1 = std::min(f0 + 1, n_frames - 1);
+            const size_t offset = size_t(ti) * elements;
+            project_pair(geo, rgb + size_t(f0) * geo.rgb_bytes, rgb + size_t(f1) * geo.rgb_bytes,
+                         device_out ? device_out + offset : d_out);
+            if (!device_out) q.memcpy(out.data() + offset, d_out, elements * sizeof(float));
         }
         q.wait_and_throw();
+        cached_gh_ = geo.gh;
+        cached_gw_ = geo.gw;
         last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         return grid_t * geo.rows;
     }
@@ -648,6 +709,10 @@ private:
     int cached_gh_ = 0, cached_gw_ = 0;
     float* d_pos_cache = nullptr;
     const bool use_xmx = vit_xe2::enabled();
+    const bool use_gpu_preproc = vit_preproc::enabled();
+    const float *d_pos_table = nullptr, *d_axis_trig = nullptr;
+    vit_preproc::DeviceBytes d_preproc_extra;
+    vit_preproc::TapCache taps;
     int proj = 0, max_tokens = 0, min_tokens = 1;
     size_t dev_bytes = 0;
     double last_s = 0.0;
@@ -661,8 +726,39 @@ private:
     float* d_pix2 = nullptr;
     float *d_cs = nullptr, *d_sn = nullptr, *d_out = nullptr;
 
-    // One temporal patch projection followed by the spatial ViT and merger. Every pair uses the same 2D RoPE grid.
-    void project_pair(const Geometry& geo, const uint8_t* frame0, const uint8_t* frame1, float* output) {
+    void prepare_gpu_geometry(const Geometry& geo) {
+        taps.prepare(device, q, geo.w, geo.h, geo.rw, geo.rh, vit_preproc::Filter::Bicubic);
+        if (geo.gh == cached_gh_ && geo.gw == cached_gw_) return;
+        // Mark the new geometry valid only after the encode's final queue wait.
+        cached_gh_ = cached_gw_ = 0;
+        const float y_scale = geo.gh > 1 ? float(GRID - 1) / float(geo.gh - 1) : 0.0f;
+        const float x_scale = geo.gw > 1 ? float(GRID - 1) / float(geo.gw - 1) : 0.0f;
+        q.parallel_for(detail::flat_range(size_t(geo.patches) * C),
+                       detail::BuildQwenGeometryKernel{{}, d_pos_table, d_axis_trig, d_pos_cache, d_cs, d_sn,
+                                                       geo.patches, C, GRID, geo.gh, geo.gw, MERGE, HALF,
+                                                       y_scale, x_scale});
+    }
+
+    void prepare_gpu_pixels(const Geometry& geo, const uint8_t* frame0, const uint8_t* frame1, float* pixels) {
+        // One staging slice suffices for both frames. The in-order queue consumes
+        // each slice into its own patch columns before accepting the next copy.
+        const size_t tmp_bytes = geo.w == geo.rw ? 0 : size_t(geo.h) * geo.rw * 3;
+        const size_t needed = geo.rgb_bytes + tmp_bytes;
+        const size_t ff_bytes = size_t(max_tokens) * MERGE * MERGE * std::max(FF, C) * sizeof(float);
+        uint8_t* d_rgb = needed <= ff_bytes ? reinterpret_cast<uint8_t*>(d_ff)
+                                            : d_preproc_extra.reserve(device, needed);
+        uint8_t* d_tmp = tmp_bytes ? d_rgb + geo.rgb_bytes : nullptr;
+        const int cols = frame1 ? 2 * KP : KP;
+        auto stage = [&](const uint8_t* frame, int offset) {
+            q.memcpy(d_rgb, frame, geo.rgb_bytes);
+            vit_preproc::PatchSpec spec{PS, MERGE, cols, offset};
+            vit_preproc::patchify(q, d_rgb, d_tmp, pixels, geo.w, geo.h, geo.rw, geo.rh, spec, taps);
+        };
+        stage(frame0, 0);
+        if (frame1) stage(frame1, KP);
+    }
+
+    void prepare_cpu_pixels(const Geometry& geo, const uint8_t* frame0, const uint8_t* frame1, float* pixels) {
         const int n = geo.patches, gw2 = geo.gw / MERGE;
         // Patch order: MERGE x MERGE block-major. pyx[p] = (row, column) of patch p in the patch grid.
         std::vector<int> py(static_cast<size_t>(n)), px(static_cast<size_t>(n));
@@ -692,12 +788,19 @@ private:
         };
         patchify(frame0, 0);
         if (frame1) patchify(frame1, KP);
-        float* pixels = frame1 ? d_pix2 : d_pix;
         if (geo.gh != cached_gh_ || geo.gw != cached_gw_) {
             upload_geometry_and_pixels(geo, py, px, pix, pixels);
         } else {
             q.memcpy(pixels, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
         }
+    }
+
+    // One temporal patch projection followed by the spatial ViT and merger. Every pair uses the same 2D RoPE grid.
+    void project_pair(const Geometry& geo, const uint8_t* frame0, const uint8_t* frame1, float* output) {
+        const int n = geo.patches, cols = frame1 ? 2 * KP : KP;
+        float* pixels = frame1 ? d_pix2 : d_pix;
+        if (use_gpu_preproc) prepare_gpu_pixels(geo, frame0, frame1, pixels);
+        else prepare_cpu_pixels(geo, frame0, frame1, pixels);
         q.memcpy(d_x, d_pos_cache, size_t(n) * C * sizeof(float));
 
         // x = pos + (patch conv + bias).

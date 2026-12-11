@@ -221,6 +221,31 @@ class Wave16NVisionCliTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "supply a model for serve"):
             cli_main.cmd_serve(parser.parse_args(["serve", "--video-audio"]))
 
+    def test_wave16r_managed_asr_audio_helper_needs_the_bundled_helper_script(self) -> None:
+        """Wave-16R Track B: 'asr[:<model>]' is forwarded verbatim only when serve/audio_helper_server.py ships."""
+        self.server.write_text(FULL_W16N_SERVER + 'ap.add_argument("--video-audio")\n', encoding="utf-8")
+        qwen35 = _write_gguf(self.models / "qwen35.gguf", "qwen35")
+        entry = catalog.ModelEntry(
+            id="test-qwen35", name="qwen35", tier=1, engine="b70-universal",
+            architecture="qwen35", local_path=str(qwen35),
+        )
+        parser = cli_main.build_parser()
+        # An older bundle without the helper script fails at plan time, not at server launch.
+        with self.assertRaisesRegex(ValueError, "does not include serve/audio_helper_server.py"):
+            planner.build_launch_plan(entry, planner.LaunchOptions(audio_helper="asr"), free_cards=[0])
+        (self.bundle / "serve" / "audio_helper_server.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        for spec in ("asr", "asr:whisper-tiny.en", "ASR:qwen3-asr-0.6b", "asr:/models/whisper-small"):
+            with self.subTest(spec=spec):
+                args = parser.parse_args(["serve", "qwen35", "--audio-helper", spec, "--video-audio"])
+                plan = planner.build_launch_plan(entry, cli_main._opts_from_args(args), free_cards=[0])
+                self.assertEqual(plan.command[plan.command.index("--audio-helper") + 1], spec)
+                self.assertIn("--video-audio", plan.command)
+        # A URL spec never needs the helper script.
+        (self.bundle / "serve" / "audio_helper_server.py").unlink()
+        plan = planner.build_launch_plan(entry, planner.LaunchOptions(audio_helper="http://127.0.0.1:8179"),
+                                         free_cards=[0])
+        self.assertIn("--audio-helper", plan.command)
+
     def test_wave16q_daemon_video_audio_payload_is_a_strict_boolean(self) -> None:
         from b70_cli import daemon
 

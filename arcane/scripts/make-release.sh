@@ -40,6 +40,10 @@ mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/serve" "$STAGE/scripts" "$OUT_DIR"
 cp -p "$ENGINE_BIN" "$STAGE/bin/b70_engine"
 cp -p "$ENG_ROOT/serve/universal_server.py" "$STAGE/serve/universal_server.py"
 chmod 0755 "$STAGE/bin/b70_engine" "$STAGE/serve/universal_server.py"
+if [[ -f "$ENG_ROOT/serve/audio_helper_server.py" ]]; then
+  cp -p "$ENG_ROOT/serve/audio_helper_server.py" "$STAGE/serve/audio_helper_server.py"
+  chmod 0755 "$STAGE/serve/audio_helper_server.py"
+fi
 if [[ -f "$TOKHELPER" ]]; then
   cp -p "$TOKHELPER" "$STAGE/bin/tokhelper"
   chmod 0755 "$STAGE/bin/tokhelper"

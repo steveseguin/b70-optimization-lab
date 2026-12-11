@@ -9,9 +9,11 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
+import audio_helper_server as asr_helper
 import universal_server as server
 
 
@@ -962,3 +964,152 @@ class NativeVideoAudioTest(unittest.TestCase):
             with self.assertRaisesRegex(server.ChatRequestError, "Unsupported or unreadable video format"):
                 server._extract_video_frames("data:video/mp4;base64," + b64, 2)
 
+
+# -- Wave-16R Track B: managed asr:[<model>] speech-to-text helper (audio_helper_server.py) -------------------
+def long_wav(seconds, silent_from=None, rate=16000):
+    """16 kHz mono PCM16 WAV of a +-3000 square wave, digitally silent from ``silent_from`` seconds on."""
+    import array
+    import wave
+
+    pcm = array.array("h", [3000, -3000]) * (rate * seconds // 2)
+    if silent_from is not None:
+        for k in range(int(silent_from * rate), len(pcm)):
+            pcm[k] = 0
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+class ManagedAsrHelperTest(unittest.TestCase):
+    SCRIPT = str(Path(server.__file__).with_name("audio_helper_server.py"))
+
+    def test_asr_spec_parsing_and_interpreter_resolution(self):
+        env = {"ARCANE_ASR_PYTHON": sys.executable, "ARCANE_AUDIO_HELPER_CARD": ""}
+        with patch.dict(os.environ, env):
+            self.assertEqual(server.parse_audio_helper_spec("asr"),
+                             ("asr", (sys.executable, self.SCRIPT, "whisper-tiny.en", "")))
+            self.assertEqual(server.parse_audio_helper_spec("asr:"),
+                             ("asr", (sys.executable, self.SCRIPT, "whisper-tiny.en", "")))
+            self.assertEqual(server.parse_audio_helper_spec("asr:qwen3-asr-0.6b"),
+                             ("asr", (sys.executable, self.SCRIPT, "qwen3-asr-0.6b", "")))
+            self.assertEqual(server.parse_audio_helper_spec("ASR:openai/whisper-small")[1][2], "openai/whisper-small")
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(server.parse_audio_helper_spec(f"asr:{tmp}")[1][2], str(Path(tmp).resolve()))
+            with self.assertRaisesRegex(ValueError, "model directory not found"):
+                server.parse_audio_helper_spec("asr:/nonexistent/whisper-dir")
+        with patch.dict(os.environ, {**env, "ARCANE_AUDIO_HELPER_CARD": "4"}):
+            self.assertEqual(server.parse_audio_helper_spec("asr:whisper-base.en")[1][3], "4")
+        with patch.dict(os.environ, {**env, "ARCANE_AUDIO_HELPER_CARD": "five"}), \
+                self.assertRaisesRegex(ValueError, "ARCANE_AUDIO_HELPER_CARD"):
+            server.parse_audio_helper_spec("asr")
+        with patch.dict(os.environ, {**env, "ARCANE_ASR_PYTHON": "/nonexistent/python3"}), \
+                self.assertRaisesRegex(ValueError, "ARCANE_ASR_PYTHON"):
+            server.parse_audio_helper_spec("asr")
+        # No override: the first executable venv candidate wins, else this interpreter.
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ARCANE_ASR_PYTHON", None)
+            venv_py = Path(tmp) / "python3"
+            venv_py.write_text("#!/bin/sh\n")
+            venv_py.chmod(0o755)
+            with patch.object(server, "_ASR_PYTHON_CANDIDATES", ("/nonexistent/a/python3", str(venv_py))):
+                self.assertEqual(server.parse_audio_helper_spec("asr")[1][0], str(venv_py))
+            with patch.object(server, "_ASR_PYTHON_CANDIDATES", ("/nonexistent/a/python3",)):
+                self.assertEqual(server.parse_audio_helper_spec("asr")[1][0], sys.executable)
+        args = server.build_arg_parser().parse_args(["--engine-bin", "e", "--model", "m", "--audio-helper", "asr"])
+        self.assertEqual(args.audio_helper, "asr")
+
+    def test_managed_asr_waits_for_health_ready_transcribes_long_audio_and_reaps(self):
+        backend = asr_helper.DummyTranscriber()
+        state = asr_helper.HelperState("openai/whisper-tiny.en", "xpu:4")   # starts "loading"
+        servers, calls = [], []
+
+        def popen(argv, **kwargs):
+            calls.append((argv, kwargs))
+            srv = asr_helper.make_server("127.0.0.1", int(argv[argv.index("--port") + 1]), state, quiet=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append(srv)
+
+            def finish_loading():
+                state.transcriber = backend
+                state.ready.set()
+            threading.Timer(0.6, finish_loading).start()
+            return Mock(poll=Mock(return_value=None), returncode=None)
+
+        try:
+            with patch.dict(os.environ, {"ARCANE_ASR_PYTHON": sys.executable, "ARCANE_AUDIO_HELPER_CARD": "4"}):
+                started = time.monotonic()
+                helper = server.AudioHelper.from_spec("asr:whisper-tiny.en", popen=popen, start_timeout=10)
+                waited = time.monotonic() - started
+            argv, kwargs = calls[0]
+            port = argv[argv.index("--port") + 1]
+            self.assertEqual(argv, [sys.executable, self.SCRIPT, "--host", "127.0.0.1", "--port", port,
+                                    "--model", "whisper-tiny.en", "--card", "4"])
+            self.assertIs(kwargs["stdin"], server.subprocess.DEVNULL)
+            # An open TCP port is not enough: from_spec returns only once /health says "ready".
+            self.assertGreaterEqual(waited, 0.55)
+            self.assertEqual((helper.kind, helper.target), ("asr", f"http://127.0.0.1:{port}"))
+            self.assertEqual(helper.transcribe(wav_bytes(), "wav"), "w1.0:160")
+            # 65 s -> three <=30 s windows over the real multipart wire; the silent tail never reaches the model.
+            text = helper.transcribe(long_wav(65, silent_from=44), "wav")
+            self.assertEqual(len(text.split()), 2, text)
+            self.assertEqual(len(backend.calls[-1][0]), 2)
+            self.assertTrue(all(n <= asr_helper.WINDOW_SAMPLES for n in backend.calls[-1][0]))
+            self.assertEqual(helper.transcribe(long_wav(65, silent_from=44), "wav"), text)   # SHA-256 cache hit
+            self.assertEqual((helper.hits, state.requests), (1, 2))
+            process = helper.process
+            helper.close()
+            process.terminate.assert_called_once()
+            self.assertIsNone(helper.process)
+            helper.close()   # idempotent
+        finally:
+            for srv in servers:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_managed_asr_exit_during_startup_fails_fast(self):
+        process = Mock(poll=Mock(return_value=1), returncode=1)
+        with patch.dict(os.environ, {"ARCANE_ASR_PYTHON": sys.executable}), \
+                self.assertRaisesRegex(RuntimeError, "exited during startup"):
+            server.AudioHelper.from_spec("asr:qwen3-asr-0.6b", popen=lambda argv, **kw: process, start_timeout=5)
+        process.terminate.assert_not_called()
+
+    def test_long_audio_is_split_into_contiguous_30s_windows(self):
+        import array
+
+        samples = array.array("f", [0.25, -0.25]) * (16000 * 95 // 2)
+        bounds = asr_helper.window_bounds(samples)
+        self.assertEqual(len(bounds), 4)
+        self.assertEqual((bounds[0][0], bounds[-1][1]), (0, len(samples)))
+        self.assertTrue(all(a < b and b - a <= asr_helper.WINDOW_SAMPLES for a, b in bounds))
+        self.assertTrue(all(bounds[i][1] == bounds[i + 1][0] for i in range(3)))
+        self.assertEqual(asr_helper.window_bounds(samples[:asr_helper.WINDOW_SAMPLES]),
+                         [(0, asr_helper.WINDOW_SAMPLES)])
+        # The cut moves into a nearby pause instead of slicing a word at the equal-split point.
+        paused = array.array("f", [0.25, -0.25]) * (16000 * 50 // 2)
+        for k in range(24 * 16000, 24 * 16000 + 1600):
+            paused[k] = 0.0
+        self.assertTrue(24 * 16000 <= asr_helper.window_bounds(paused)[0][1] < 24 * 16000 + 1600)
+        # Decoding + windowed transcription end to end: every window reaches the backend, text in order.
+        state = asr_helper.HelperState("dummy", "cpu", asr_helper.DummyTranscriber())
+        decoded = asr_helper.decode_audio(long_wav(95))
+        self.assertEqual(len(decoded), 95 * 16000)
+        text, segments = state.transcribe(decoded, "en")
+        self.assertEqual(len(text.split()), 4)
+        self.assertEqual([s["id"] for s in segments], [0, 1, 2, 3])
+        self.assertEqual((segments[0]["start"], segments[-1]["end"]), (0.0, 95.0))
+        self.assertEqual(state.transcriber.calls[-1][1], "en")
+
+    def test_audio_helper_server_self_test_and_aliases(self):
+        self.assertEqual(asr_helper.resolve_model("whisper-tiny.en"), "openai/whisper-tiny.en")
+        self.assertEqual(asr_helper.resolve_model("whisper-base.en"), "openai/whisper-base.en")
+        self.assertEqual(asr_helper.resolve_model("whisper-small"), "openai/whisper-small")
+        self.assertEqual(asr_helper.resolve_model("qwen3-asr-0.6b"), "Qwen/Qwen3-ASR-0.6B")
+        self.assertEqual(asr_helper.resolve_model(""), "openai/whisper-tiny.en")
+        result = server.subprocess.run([sys.executable, self.SCRIPT, "--self-test"], capture_output=True,
+                                       text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("self-test OK", result.stdout)

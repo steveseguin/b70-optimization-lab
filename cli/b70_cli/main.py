@@ -193,9 +193,9 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         "--audio-helper",
         default=None,
         metavar="URL_OR_SPEC",
-        help="Optional transcriber for input_audio/audio_url parts: an OpenAI-compatible "
-             "/v1/audio/transcriptions URL (whisper-server /inference fallback), a managed "
-             "'whisper:[<server-bin>::]<model.bin>', or 'cmd:<template with {wav}>'.",
+        help="Optional transcriber for input_audio/audio_url parts: 'asr[:<model>]' (managed XPU/CPU "
+             "Whisper/Qwen3-ASR helper), an OpenAI-compatible /v1/audio/transcriptions URL "
+             "(whisper-server /inference fallback), 'whisper:[<server-bin>::]<model.bin>', or 'cmd:<template with {wav}>'.",
     )
     p.add_argument(
         "--video-audio",

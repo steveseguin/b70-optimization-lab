@@ -1,0 +1,195 @@
+{
+  "wave": "Wave-16R (Z68)",
+  "timestamp_utc": "2026-12-11T20:41:15.698167+00:00",
+  "gpu_preproc_comparisons": [
+    {
+      "preset": "qwen3.5-4b",
+      "label": "Qwen3.5-4B (Q4_K_M)",
+      "cases": [
+        {
+          "resolution_id": "ocr_512",
+          "cpu_preproc_cold_ms": 88.0,
+          "gpu_preproc_cold_ms": 64.0,
+          "cold_saved_ms": 24.0,
+          "cpu_preproc_reuse_ms": 31.0,
+          "gpu_preproc_reuse_ms": 30.0,
+          "reuse_saved_ms": 1.0,
+          "decode_tok_s": 132.97,
+          "token_parity_exact": true,
+          "n_tokens": 48
+        },
+        {
+          "resolution_id": "table_1024",
+          "cpu_preproc_cold_ms": 225.0,
+          "gpu_preproc_cold_ms": 210.0,
+          "cold_saved_ms": 15.0,
+          "cpu_preproc_reuse_ms": 211.0,
+          "gpu_preproc_reuse_ms": 208.5,
+          "reuse_saved_ms": 2.5,
+          "decode_tok_s": 131.82,
+          "token_parity_exact": true,
+          "n_tokens": 48
+        },
+        {
+          "resolution_id": "browser_1080p",
+          "cpu_preproc_cold_ms": 701.0,
+          "gpu_preproc_cold_ms": 650.0,
+          "cold_saved_ms": 51.0,
+          "cpu_preproc_reuse_ms": 682.5,
+          "gpu_preproc_reuse_ms": 651.5,
+          "reuse_saved_ms": 31.0,
+          "decode_tok_s": 128.35,
+          "token_parity_exact": true,
+          "n_tokens": 42
+        }
+      ],
+      "video_8f_1080p": {
+        "cpu_preproc_ms": 2706.0,
+        "gpu_preproc_ms": 2647.0,
+        "saved_ms": 59.0
+      }
+    },
+    {
+      "preset": "inkling-2-mini",
+      "label": "Inkling-2-Mini + DFlash-2",
+      "cases": [
+        {
+          "resolution_id": "ocr_512",
+          "cpu_preproc_cold_ms": 34.0,
+          "gpu_preproc_cold_ms": 44.0,
+          "cold_saved_ms": -10.0,
+          "cpu_preproc_reuse_ms": 25.0,
+          "gpu_preproc_reuse_ms": 22.0,
+          "reuse_saved_ms": 3.0,
+          "decode_tok_s": 180.09,
+          "token_parity_exact": true,
+          "n_tokens": 48
+        },
+        {
+          "resolution_id": "table_1024",
+          "cpu_preproc_cold_ms": 120.0,
+          "gpu_preproc_cold_ms": 101.0,
+          "cold_saved_ms": 19.0,
+          "cpu_preproc_reuse_ms": 117.5,
+          "gpu_preproc_reuse_ms": 101.5,
+          "reuse_saved_ms": 16.0,
+          "decode_tok_s": 239.72,
+          "token_parity_exact": true,
+          "n_tokens": 48
+        },
+        {
+          "resolution_id": "browser_1080p",
+          "cpu_preproc_cold_ms": 309.0,
+          "gpu_preproc_cold_ms": 275.0,
+          "cold_saved_ms": 34.0,
+          "cpu_preproc_reuse_ms": 313.0,
+          "gpu_preproc_reuse_ms": 277.5,
+          "reuse_saved_ms": 35.5,
+          "decode_tok_s": 120.79,
+          "token_parity_exact": true,
+          "n_tokens": 38
+        }
+      ]
+    },
+    {
+      "preset": "lfm2-vl-1.6b-q8",
+      "label": "LFM2-VL-1.6B (Q8_0)",
+      "cases": [
+        {
+          "resolution_id": "ocr_512",
+          "cpu_preproc_cold_ms": 130.0,
+          "gpu_preproc_cold_ms": 113.0,
+          "cold_saved_ms": 17.0,
+          "cpu_preproc_reuse_ms": 60.0,
+          "gpu_preproc_reuse_ms": 60.0,
+          "reuse_saved_ms": 0.0,
+          "decode_tok_s": 296.86,
+          "token_parity_exact": true,
+          "n_tokens": 48
+        },
+        {
+          "resolution_id": "table_1024",
+          "cpu_preproc_cold_ms": 357.0,
+          "gpu_preproc_cold_ms": 342.0,
+          "cold_saved_ms": 15.0,
+          "cpu_preproc_reuse_ms": 341.5,
+          "gpu_preproc_reuse_ms": 340.5,
+          "reuse_saved_ms": 1.0,
+          "decode_tok_s": 223.4,
+          "token_parity_exact": true,
+          "n_tokens": 48
+        },
+        {
+          "resolution_id": "browser_1080p",
+          "cpu_preproc_cold_ms": 360.0,
+          "gpu_preproc_cold_ms": 337.0,
+          "cold_saved_ms": 23.0,
+          "cpu_preproc_reuse_ms": 354.5,
+          "gpu_preproc_reuse_ms": 335.0,
+          "reuse_saved_ms": 19.5,
+          "decode_tok_s": 221.16,
+          "token_parity_exact": true,
+          "n_tokens": 31
+        }
+      ]
+    },
+    {
+      "preset": "qwen4-35b-a3b-xebit4-tp2",
+      "label": "2\u00d7 Qwen4-35B-A3B XeBit4 + DFlash-2",
+      "cases": [
+        {
+          "resolution_id": "ocr_512",
+          "cpu_preproc_cold_ms": 63.0,
+          "gpu_preproc_cold_ms": 60.0,
+          "cold_saved_ms": 3.0,
+          "cpu_preproc_reuse_ms": 54.0,
+          "gpu_preproc_reuse_ms": 53.0,
+          "reuse_saved_ms": 1.0,
+          "decode_tok_s": 474.17,
+          "token_parity_exact": true,
+          "n_tokens": 48
+        },
+        {
+          "resolution_id": "table_1024",
+          "cpu_preproc_cold_ms": 336.0,
+          "gpu_preproc_cold_ms": 319.0,
+          "cold_saved_ms": 17.0,
+          "cpu_preproc_reuse_ms": 323.0,
+          "gpu_preproc_reuse_ms": 319.5,
+          "reuse_saved_ms": 3.5,
+          "decode_tok_s": 386.35,
+          "token_parity_exact": true,
+          "n_tokens": 48
+        },
+        {
+          "resolution_id": "browser_1080p",
+          "cpu_preproc_cold_ms": 1121.0,
+          "gpu_preproc_cold_ms": 1083.0,
+          "cold_saved_ms": 38.0,
+          "cpu_preproc_reuse_ms": 1114.0,
+          "gpu_preproc_reuse_ms": 1080.5,
+          "reuse_saved_ms": 33.5,
+          "decode_tok_s": 351.73,
+          "token_parity_exact": true,
+          "n_tokens": 48
+        }
+      ],
+      "video_8f_1080p": {
+        "cpu_preproc_ms": 4405.0,
+        "gpu_preproc_ms": 4304.0,
+        "saved_ms": 101.0
+      }
+    }
+  ],
+  "live_xpu_asr_to_qwen4": {
+    "asr_model": "openai/whisper-tiny.en",
+    "asr_device": "xpu:5",
+    "llm_model": "2x Qwen4-35B-A3B XeBit4 + DFlash-2 (cards 0,1)",
+    "clip_seconds": 12.0,
+    "cold_e2e_ms": 508.28,
+    "warm_cached_e2e_ms": 236.23,
+    "cold_reply": "**First sentence (verbatim):** \"Oh totally, it's a really common frustration.\"\n\n**Summary:** The speaker acknowledges that people's preferences are often vague and difficult to articulate, which makes it challenging for AI systems to accurately understand and act on them, and AI tends to impose its own way of thinking onto users.",
+    "warm_reply": "1. AI Struggles to Understand Preferences\n2. Fuzzy Preferences Challenge AI Systems\n3. Why AI Misreads Your Preferences\n4. Articulating Preferences for Machines Remains Hard\n5. AI Defaults to Its Own Thinking"
+  },
+  "wave16r_total_new_gpu_faults": 0
+}

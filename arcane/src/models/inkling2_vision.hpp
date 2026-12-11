@@ -21,7 +21,7 @@
 //     and their order are unchanged.
 // The scalar reference uses 128 GRFs and subgroups of 16. The default XMX path uses tiled DPAS
 // products and FP16 attention operands. INK_VISION_MM=exact selects the reference arithmetic.
-// Host memory is ordinary 4 KiB-aligned pageable RAM (PageAlignedBuffer); card copies are eager (copy, queue wait).
+// Host memory is ordinary pageable RAM. The in-order queue consumes raw RGB before block 0 reuses its staging area.
 // Host-safe under -DB70_SHARED_HOST_ONLY: the geometry check and the RGB file reader.
 
 #include "gguf.hpp"
@@ -30,6 +30,7 @@
 
 #ifndef B70_SHARED_HOST_ONLY
 #include "xe2_vit_ops.hpp"
+#include "kernels/dpas/xe2_vit_preproc.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
 #endif
@@ -537,7 +538,7 @@ public:
     // max_rows_: rows per picture at most, 1 .. max_rows_limit (std::invalid_argument otherwise).
     Encoder(const std::string& path, sycl::queue& queue, const std::function<void*(size_t)>& alloc, int max_rows_ = 4096,
             int row_block = 512)
-        : q(queue), max_rows(checked_max_rows(max_rows_)), rb(std::max(4, row_block)) {
+        : q(queue), alloc_rgb(alloc), max_rows(checked_max_rows(max_rows_)), rb(std::max(4, row_block)) {
         if (!q.is_in_order()) throw std::invalid_argument("Inkling vision requires an in-order queue");
         GGUFFile g(path);
         auto pt = g.meta_s.find("clip.vision.projector_type");
@@ -625,6 +626,22 @@ public:
         rc = falloc(size_t(max_side + 1) * 16);
         rs = falloc(size_t(max_side + 1) * 16);
         buffer_bytes = (size_t(max_np) * C * 6 + size_t(rb) * FF + size_t(2) * (max_side + 1) * 16) * sizeof(float);
+        // The absolute row/column index is the only input to these tables. Keep every valid prefix resident.
+        const size_t axis_count = size_t(max_side + 1) * 16;
+        PageAlignedBuffer<float> trig;
+        trig.resize(2 * axis_count);
+        ink_state::DrainOnThrow drain_trig(q);
+        const float sf = ::powf(10000.0f, -2.0f / 32.0f);
+        for (int p = 0; p <= max_side; ++p) {
+            float th = float(p);
+            for (int j = 0; j < 16; ++j) {
+                trig[p * 16 + j] = ::cosf(th);
+                trig[axis_count + p * 16 + j] = ::sinf(th);
+                th = th * sf;
+            }
+        }
+        q.memcpy(rc, trig.data(), axis_count * sizeof(float));
+        ink_state::copy_wait(q, rs, trig.data() + axis_count, axis_count * sizeof(float));
         projector_id = ident.digest();
     }
 
@@ -648,11 +665,24 @@ public:
         M = geo.rows;
         ink_state::DrainOnThrow drain_all(q);   // out (the caller's) and the card buffers stay valid until a drain
         const auto t0 = std::chrono::steady_clock::now();
-        {   // Pad right/bottom with -1 and pack FP16-rounded values in [patch][channel][y][x] order.
+        if (gpu_preproc) {
+            // H is dead until block 0's layer_norm. QKV holds [patch][channel][ky][kx] for the embedding.
+            uint8_t* d_rgb = reinterpret_cast<uint8_t*>(H);
+            if (rgb_len > size_t(max_np) * C * sizeof(float)) {
+                if (!d_rgb_extra) {
+                    // The caller owns arena allocations. A single overflow allocation covers every admissible image.
+                    const size_t max_rgb_bytes = size_t(max_np - 1) * KP;
+                    d_rgb_extra = static_cast<uint8_t*>(alloc_rgb(max_rgb_bytes));
+                    buffer_bytes += max_rgb_bytes;
+                }
+                d_rgb = d_rgb_extra;
+            }
+            q.memcpy(d_rgb, rgb, rgb_len);
+            vit_preproc::ink_patchify(q, d_rgb, QKV, w, h, nx, ny, PS);
+        } else {
             PageAlignedBuffer<float> pix;
             pix.resize(size_t(3) * nx * ny);
-            PageAlignedBuffer<float> co, si;
-            ink_state::DrainOnThrow drain(q);   // after pix / co / si: their copies finish before they are freed
+            ink_state::DrainOnThrow drain(q);   // drain before pix is freed
             const float padv = float(sycl::half((-1.0f - 127.5f) / 127.5f));
             for (int c = 0; c < 3; ++c)
                 for (int y = 0; y < ny; ++y)
@@ -664,21 +694,6 @@ public:
                         pix.data()[patch_index * KP + component] = v;
                     }
             ink_state::copy_wait(q, QKV, pix.data(), pix.count * sizeof(float));   // (free until the first block)
-            // cos / sin tables: theta multiplied by 10000^(-2/32) per pair, in float as the reference iterates it
-            const int npos = std::max(wp, hp) + 1;
-            co.resize(size_t(npos) * 16);
-            si.resize(size_t(npos) * 16);
-            const float sf = ::powf(10000.0f, -2.0f / 32.0f);
-            for (int p = 0; p < npos; ++p) {
-                float th = float(p);
-                for (int j = 0; j < 16; ++j) {
-                    co.data()[p * 16 + j] = ::cosf(th);
-                    si.data()[p * 16 + j] = ::sinf(th);
-                    th = th * sf;
-                }
-            }
-            ink_state::copy_wait(q, rc, co.data(), co.count * sizeof(float));
-            ink_state::copy_wait(q, rs, si.data(), si.count * sizeof(float));
         }
         const float* pixd = QKV;
         if (xmx)
@@ -727,6 +742,9 @@ private:
         return v;
     }
     sycl::queue& q;
+    const bool gpu_preproc = vit_preproc::enabled();
+    std::function<void*(size_t)> alloc_rgb;
+    uint8_t* d_rgb_extra = nullptr;
     // Both historical scalar layouts remain available. Exact also selects the original attention reduction.
     const bool xmx = [] {
         const char* v = std::getenv("INK_VISION_MM");
