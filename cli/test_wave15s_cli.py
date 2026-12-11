@@ -143,6 +143,27 @@ class DraftTests(_Bundle):
             planner.build_launch_plan(entry, planner.LaunchOptions(draft=str(custom), profile="concurrent"),
                                       free_cards=[0])
 
+    def test_inkling_run_rejects_nonzero_mtp_instead_of_discarding_it(self):
+        draft = self.gguf("dflash2-Inkling-2-Mini-Q8_0.gguf", "inkling2_draft")
+        entry = self.entry("inkling2", "Inkling-2-Mini.gguf", engine="inkling2")
+        parser = main.build_parser()
+        for extra in ([], ["--draft", str(draft)]):
+            with self.subTest(extra=extra), mock.patch.object(main, "_ensure_model_present", return_value=entry), \
+                 mock.patch.object(main, "start_worker") as start, \
+                 mock.patch.object(main, "_stream_chat", return_value=("", {"ttft_ms": 1, "total_s": 1, "chunks": 1})), \
+                 mock.patch.object(main, "build_launch_plan", side_effect=lambda e, o: planner.build_launch_plan(
+                     e, o, free_cards=[0])), \
+                 mock.patch.object(planner, "install_inkling2_release") as install:
+                args = parser.parse_args(["run", entry.id, "--port", "9999", "--mtp", "3", "--prompt", "hello", *extra])
+                with self.assertRaisesRegex(ValueError, "Inkling-2 does not support --mtp"):
+                    main.cmd_run(args)
+                start.assert_not_called()
+                install.assert_not_called()
+        plan = planner.build_launch_plan(entry, planner.LaunchOptions(draft=str(draft), mtp=0), free_cards=[0])
+        self.assertEqual(arg(plan.command, "--draft"), str(draft))
+        self.assertEqual(arg(plan.command, "--spec"), "7")
+        self.assertNotIn("--mtp", plan.command)
+
     def test_cli_run_serve_switch_and_daemon_forward_draft(self):
         draft = self.gguf("mtp-Qwen3.8-27B-Q4_0.gguf", "qwen35")
         entry = self.entry("qwen35", "qwen38.gguf")

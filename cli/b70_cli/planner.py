@@ -465,6 +465,8 @@ class Inkling2Adapter:
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
+        if opts.mtp not in (None, 0):
+            raise ValueError("Inkling-2 does not support --mtp; use --draft for its DFlash-2 drafter")
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
