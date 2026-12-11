@@ -8,6 +8,7 @@
 #include "platform.hpp"
 #include "safetensors.hpp"
 #include "tokenizer_unicode_classes.hpp"
+#include "tokenizer_nfc.hpp"
 
 #include <algorithm>
 #include <array>
@@ -395,9 +396,12 @@ public:
         return tok;
     }
 
-    static GGUFTokenizer from_hf_dir(const std::string& dir_path) {
+    enum class HfProfile { legacy, qwen35_unicode_15_1 };
+
+    static GGUFTokenizer from_hf_dir(const std::string& dir_path, HfProfile profile = HfProfile::legacy) {
         GGUFTokenizer tok;
         tok.init_gpt2_tables();
+        tok.qwen35_unicode_ = profile == HfProfile::qwen35_unicode_15_1;
         tok.load_from_hf_dir(dir_path);
         return tok;
     }
@@ -460,7 +464,7 @@ public:
             out.push_back(bos_id);
         }
 
-        if (!parse_special || special_count_ == 0) {
+        if ((!parse_special && !qwen35_unicode_) || special_count_ == 0) {
             encode_segment(text, out, true);
         } else {
             size_t pos = 0;
@@ -472,6 +476,9 @@ public:
                 int32_t matched_id = -1;
                 size_t matched_len = 0;
                 for (const SpecialTok& sp : bucket) {
+                    // The explicit HF profile follows the artifact: E0 makes special
+                    // markers literal but still recognizes ordinary added vocabulary.
+                    if (!parse_special && token_type(sp.id) == TOK_TYPE_CONTROL) continue;
                     if (pos + sp.text.size() <= n &&
                         std::memcmp(text.data() + pos, sp.text.data(), sp.text.size()) == 0) {
                         matched_id = sp.id;
@@ -806,6 +813,7 @@ private:
     std::unordered_map<uint64_t, MergeEntry> merges_;
     std::unordered_map<std::string, int32_t, SvHash, SvEq> tiktoken_bytes_to_id_;
     bool tiktoken_mode_ = false;
+    bool qwen35_unicode_ = false;
     std::array<std::vector<SpecialTok>, 256> special_by_first_;
     size_t special_count_ = 0;
 
@@ -1180,12 +1188,16 @@ private:
         const int max_digits = pre_max_digits();
         // lfm2 uses the Llama-3 expression: Unicode letters exclude combining marks.
         const bool lfm2 = pre_type == "lfm2";
-        const auto letter = [lfm2](uint32_t c) {
-            if (!lfm2) return is_unicode_letter_or_mark(c);
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || gpt4o::code_point_class(c) == 0xD2;
+        const bool qwen35 = qwen35_unicode_;
+        const auto letter = [lfm2, qwen35](uint32_t c) {
+            if (!lfm2 && !qwen35) return is_unicode_letter_or_mark(c);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
+            if (c < 0x80u) return false;
+            const auto cls = gpt4o::code_point_class(c);
+            return cls == 0xD2 || (qwen35 && cls == 0xD4);
         };
-        const auto number = [lfm2](uint32_t c) {
-            if (!lfm2) return is_unicode_number(c);
+        const auto number = [lfm2, qwen35](uint32_t c) {
+            if (!lfm2 && !qwen35) return is_unicode_number(c);
             return (c >= '0' && c <= '9') || gpt4o::code_point_class(c) == 0xD1;
         };
 
@@ -1195,7 +1207,8 @@ private:
 
             // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
             if (cp == '\'' && i + 1 < N) {
-                char c1 = ascii_lower(cps[i + 1]);
+                // The Qwen regex's case-insensitive 's also matches long s.
+                char c1 = qwen35 && cps[i + 1] == 0x017Fu ? 's' : ascii_lower(cps[i + 1]);
                 if (i + 2 < N) {
                     char c2 = ascii_lower(cps[i + 2]);
                     if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
@@ -1486,8 +1499,32 @@ private:
         }
     }
 
+    static std::string normalize_hf_segment(std::string_view seg) {
+        std::vector<uint32_t> cp;
+        cp.reserve(seg.size());
+        for (size_t pos = 0; pos < seg.size();) {
+            const size_t start = pos;
+            const auto c = decode_utf8_cp(seg.data(), seg.size(), pos);
+            const size_t width = pos - start;
+            const size_t expected = c < 0x80u ? 1u : c < 0x800u ? 2u : c < 0x10000u ? 3u : 4u;
+            if (width != expected || c > 0x10FFFFu || (c >= 0xD800u && c <= 0xDFFFu)) {
+                throw std::invalid_argument("Qwen3.5 Unicode profile expects valid UTF-8");
+            }
+            cp.push_back(c);
+        }
+        std::string normalized;
+        normalized.reserve(seg.size());
+        for (auto c : nfc::normalize(cp)) normalized += encode_utf8_cp(c);
+        return normalized;
+    }
+
     void encode_segment(std::string_view seg, std::vector<int32_t>& out, bool is_start) const {
         if (seg.empty()) return;
+        std::string normalized;
+        if (qwen35_unicode_ && std::any_of(seg.begin(), seg.end(), [](unsigned char c) { return c >= 0x80u; })) {
+            normalized = normalize_hf_segment(seg);
+            seg = normalized;
+        }
         if (model_type == "gpt2" && uses_gpt4o_pre() && !tiktoken_mode_) {
             std::vector<int32_t> piece_ids;
             for (const auto& word : gpt4o::words(seg)) {
@@ -1703,6 +1740,30 @@ private:
         finalize_tables(raw_merges);
     }
 
+    static bool hf_eq(const JsonVal& obj, const char* key, std::string_view value) {
+        const auto* v = obj.find(key);
+        return v && v->is_str() && v->as_str() == value;
+    }
+
+    static bool hf_false(const JsonVal& obj, const char* key) {
+        const auto* v = obj.find(key);
+        return v && v->is_bool() && !v->as_bool();
+    }
+
+    static bool qwen35_pre_tokenizer(const JsonVal& pre) {
+        const auto* seq = pre.find("pretokenizers");
+        if (!hf_eq(pre, "type", "Sequence") || !seq || !seq->is_arr() || seq->arr.size() != 2) return false;
+        const auto& split = seq->arr[0];
+        const auto& byte = seq->arr[1];
+        const auto* pat = split.find("pattern");
+        constexpr std::string_view pattern =
+            R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+        return hf_eq(split, "type", "Split") && hf_eq(split, "behavior", "Isolated") &&
+               hf_false(split, "invert") && pat && hf_eq(*pat, "Regex", pattern) &&
+               hf_eq(byte, "type", "ByteLevel") && hf_false(byte, "add_prefix_space") &&
+               hf_false(byte, "trim_offsets") && hf_false(byte, "use_regex");
+    }
+
     // Fast streaming JSON parser for HuggingFace tokenizer.json (ByteLevel BPE + added_tokens).
     // Avoids building a 250k-node generic DOM tree (~30 ms load time for 248K vocab).
     void load_from_hf_dir(const std::string& dir_path) {
@@ -1801,6 +1862,7 @@ private:
         std::vector<std::pair<int32_t, std::string>> vocab_entries;
         std::vector<std::pair<int32_t, std::pair<std::string, bool>>> added_entries;
         std::vector<std::string> raw_merges;
+        bool has_nfc = false, has_qwen35_split = false, has_bpe = false;
         vocab_entries.reserve(250000);
         raw_merges.reserve(250000);
 
@@ -1814,14 +1876,30 @@ private:
             if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json expected ':'");
             ++cur.p;
             cur.skip_ws();
-            if (key == "added_tokens") {
+            if (qwen35_unicode_ && key == "normalizer") {
+                const JsonVal val = cur.parse_value();
+                has_nfc = val.obj.size() == 1 && hf_eq(val, "type", "NFC");
+            } else if (qwen35_unicode_ && key == "pre_tokenizer") {
+                has_qwen35_split = qwen35_pre_tokenizer(cur.parse_value());
+            } else if (key == "added_tokens") {
                 JsonVal arr = cur.parse_value();
+                if (qwen35_unicode_ && !arr.is_arr()) throw std::runtime_error("expected added_tokens array");
+
                 if (arr.is_arr()) {
                     for (const auto& item : arr.arr) {
                         if (!item.is_obj()) continue;
                         const JsonVal* idv = item.find("id");
                         const JsonVal* cv  = item.find("content");
                         const JsonVal* spv = item.find("special");
+                        if (qwen35_unicode_ &&
+                            (!cv || !cv->is_str() || cv->as_str().empty() ||
+                             !idv || !idv->is_int() || idv->as_int() < 0 || idv->as_int() > INT32_MAX ||
+                             !spv || !spv->is_bool() ||
+                             !hf_false(item, "normalized") || !hf_false(item, "single_word") ||
+                             !hf_false(item, "lstrip") || !hf_false(item, "rstrip") ||
+                             std::any_of(cv->as_str().begin(), cv->as_str().end(), [](unsigned char c) { return c >= 0x80u; }))) {
+                            throw std::runtime_error("unsupported added-token metadata for Qwen3.5 Unicode profile");
+                        }
                         if (!idv || !cv) continue;
                         added_entries.emplace_back(
                             static_cast<int32_t>(idv->as_int()),
@@ -1839,7 +1917,19 @@ private:
                     if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json expected ':' in model");
                     ++cur.p;
                     cur.skip_ws();
-                    if (mkey == "vocab") {
+                    if (qwen35_unicode_ && mkey == "type") {
+                        const auto model = cur.parse_value();
+                        has_bpe = model.is_str() && model.as_str() == "BPE";
+                    } else if (qwen35_unicode_ && (mkey == "dropout" || mkey == "unk_token" ||
+                               mkey == "continuing_subword_prefix" || mkey == "end_of_word_suffix" ||
+                               mkey == "fuse_unk" || mkey == "byte_fallback" || mkey == "ignore_merges")) {
+                        const auto opt = cur.parse_value();
+                        const bool supported = (mkey == "dropout" || mkey == "unk_token") ? opt.is_null() :
+                            (mkey == "continuing_subword_prefix" || mkey == "end_of_word_suffix") ?
+                            (opt.is_null() || (opt.is_str() && opt.as_str().empty())) :
+                            (opt.is_bool() && !opt.as_bool());
+                        if (!supported) throw std::runtime_error("unsupported BPE option for Qwen3.5 Unicode profile");
+                    } else if (mkey == "vocab") {
                         if (cur.p >= cur.end || *cur.p != '{') throw std::runtime_error("tokenizer.json vocab not object");
                         ++cur.p;
                         cur.skip_ws();
@@ -1895,6 +1985,9 @@ private:
         }
 
         int32_t max_id = -1;
+        if (qwen35_unicode_ && !(has_nfc && has_qwen35_split && has_bpe)) {
+            throw std::runtime_error("unsupported tokenizer.json recipe for Qwen3.5 Unicode profile");
+        }
         for (const auto& [id, _] : vocab_entries) if (id > max_id) max_id = id;
         for (const auto& [id, _] : added_entries) if (id > max_id) max_id = id;
         if (max_id < 0) throw std::runtime_error("tokenizer.json empty vocab in " + tj_path.string());
