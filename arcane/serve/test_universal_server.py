@@ -1115,6 +1115,16 @@ class PromptLookupWorkerTest(unittest.TestCase):
                     self._worker(lines, lookup=4)
                 close.assert_called_once()
 
+    def test_cap_lookup_does_not_mask_ready_mismatch(self):
+        for ready in (b"@@READY arch=llama slots=1\n",
+                      b"@@READY arch=llama slots=1 mtp=0 spec=none\n",
+                      b"@@READY arch=llama slots=1 mtp=2 spec=lookup\n",
+                      b"@@READY arch=llama slots=1 mtp=4 spec=mtp\n"):
+            with self.subTest(ready=ready), patch.object(server.EngineWorker, "close") as close:
+                with self.assertRaisesRegex(RuntimeError, "did not confirm --lookup 4"):
+                    self._worker([b"@@CAP lookup=1\n", ready], lookup=4)
+                close.assert_called_once()
+
     def test_lookup_zero_and_omitted(self):
         worker, cmd = self._worker([b"@@READY arch=llama slots=1\n"], lookup=0)
         self.assertEqual(cmd[cmd.index("--lookup") + 1], "0")

@@ -3079,16 +3079,14 @@ class EngineWorker:
         """Fail closed when --lookup K>0 was asked for but the engine never confirmed it.
 
         Pre-Wave-16F b70_engine builds ignore an unknown --lookup and serve plain decode; the request must
-        not silently degrade. Accept either @@CAP lookup=1 or @@READY spec=lookup mtp=K."""
+        not silently degrade. @@CAP advertises support; @@READY confirms the active mode and depth."""
         want = getattr(self, "lookup", None)
         if not want or want <= 0:
-            return
-        if self.capabilities.get("lookup") == "1":
             return
         if self.observed_spec_kind == "lookup" and self.observed_spec_depth == want:
             return
         raise RuntimeError(
-            f"b70_engine did not confirm --lookup {want} (no @@CAP lookup=1 and @@READY reported "
+            f"b70_engine did not confirm --lookup {want} (@@READY reported "
             f"spec={self.observed_spec_kind!r} mtp={self.observed_spec_depth!r}); rebuild b70_engine with "
             "prompt-lookup support or drop --lookup")
 
