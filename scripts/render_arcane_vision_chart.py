@@ -4,7 +4,7 @@
 Reads a receipt JSON produced by `arcane/benchmarks/bench_vision.py` (or a direct
 chart spec JSON) and renders a publication-quality two-panel 300-DPI PNG chart
 matching `scripts/render_arcane_v16_chart.py`:
-  - Panel 1: ViT Image Encode + TTFT Speedup on Intel Arc Pro B70
+  - Panel 1: ViT Image Encode and Parallel Turn Throughput on Intel Arc Pro B70
              (Pre-16N Scalar SIMT vs Wave-16N Xe2 XMX DPAS + SLM FA2 + Zero-PCIe,
              across 512x512, 1024x1024, and 1920x1080 Browser UI for Qwen3.5-4B,
              Inkling-2-Mini, and Qwen3.8-27B, plus 2x Replica parallel img/s)
@@ -223,7 +223,13 @@ def receipt_to_chart_spec(receipt: dict[str, Any]) -> dict[str, Any]:
         xmx_pipe = [r for r in grp_runs if str(r.get("variant", "")).lower() == "xmx" and r.get("encode_cold_ms") is not None]
         cand = xmx_pipe or [r for r in grp_runs if str(r.get("variant", "")).lower() != "simt"] or grp_runs
         tok_vals = [float(r["decode_tok_s"]) for r in cand if r.get("decode_tok_s") is not None and float(r["decode_tok_s"]) > 0]
-        turn_vals = [float(r["total_turn_ms"]) for r in cand if r.get("total_turn_ms") is not None]
+        if any("cold_image_turn_wall_ms" in r for r in cand):
+            turn_key, turn_label = "cold_image_turn_wall_ms", "mean cold pipe wall"
+        elif any(r.get("encode_cold_ms") is not None for r in cand):
+            turn_key, turn_label = "total_turn_ms", "mean stage sum"
+        else:
+            turn_key, turn_label = "total_turn_ms", "mean HTTP turn"
+        turn_vals = [float(r[turn_key]) for r in cand if r.get(turn_key) is not None]
         ocr_512_vals = [float(r["ocr_recall"]) for r in grp_runs
                         if r.get("resolution_id") == "ocr_512" and r.get("ocr_recall") is not None]
         warm_helper_vals = [float(r["helper_warm_ms"]) for r in grp_runs if r.get("helper_warm_ms") is not None]
@@ -252,7 +258,7 @@ def receipt_to_chart_spec(receipt: dict[str, Any]) -> dict[str, Any]:
             if tok_s is not None:
                 parts.append(f"{tok_s:.1f} tok/s decode")
             if turn_ms is not None:
-                parts.append(f"{turn_ms:.0f} ms mean turn")
+                parts.append(f"{turn_ms:.0f} ms {turn_label}")
             if ocr_pct is not None:
                 parts.append(f"512px OCR {ocr_pct}%")
         p2_rows.append({
@@ -268,8 +274,8 @@ def receipt_to_chart_spec(receipt: dict[str, Any]) -> dict[str, Any]:
         "footnote": receipt.get("footnote") or f"Source: {receipt.get('schema_version', 'bench_vision')} ({receipt.get('host', 'local')})",
         "watermark": receipt.get("watermark") or "",
         "panel1": {
-            "title": "Panel 1 · ViT Image Encode + TTFT Throughput (img/s, higher is better)",
-            "xlabel": "images / second (higher is better; ms & speedup annotated)",
+            "title": "Panel 1 · ViT Encode (img/s) and Parallel Turns (turns/s)",
+            "xlabel": "Rate per second (see row units)",
             "series": [
                 {"key": "simt", "label": "Pre-16N Scalar SIMT", "color": COLOR_SIMT},
                 {"key": "xmx", "label": "Wave-16N Xe2 XMX DPAS + SLM FA2 + Zero-PCIe", "color": COLOR_XMX},
@@ -517,8 +523,8 @@ def self_test_spec() -> dict[str, Any]:
         "footnote": "SELF-TEST: synthetic layout values, not real B70 GPU measurements. Do not publish.",
         "watermark": "SELF-TEST · NOT DATA",
         "panel1": {
-            "title": "Panel 1 · ViT Image Encode + TTFT Throughput (img/s, higher is better)",
-            "xlabel": "images / second (higher is better; latency & speedup annotated)",
+            "title": "Panel 1 · ViT Encode (img/s) and Parallel Turns (turns/s)",
+            "xlabel": "Rate per second (see row units)",
             "sections": [
                 {
                     "title": "Qwen3.5-4B (Fast OCR / UI Helper)",
@@ -548,7 +554,7 @@ def self_test_spec() -> dict[str, Any]:
                     "title": "2× Replica Parallel Throughput",
                     "rows": [
                         {"label": "Qwen3.5-4B · 1080p 2× Replica", "simt": 24.5, "xmx": 47.6, "parallel": True,
-                         "note": "47.6 img/s (1.94× scaling)"},
+                         "note": "47.6 turns/s (1.94× scaling)"},
                     ],
                 },
             ],

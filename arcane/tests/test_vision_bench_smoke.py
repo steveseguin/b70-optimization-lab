@@ -189,6 +189,26 @@ class VisionBenchImageAndScoringTests(unittest.TestCase):
 
 
 class VisionBenchPipeAndHttpTests(unittest.TestCase):
+    def test_pipe_wall_latency_includes_stages_before_generate(self):
+        for emitted in (True, False):
+            with self.subTest(emitted=emitted):
+                client = object.__new__(bench.EnginePipeClient)
+                client.has_g2 = True
+                replies = ["@@OK", "@@FED 10 100 12.0"]
+                replies += ["@@TOK 100"] if emitted else ["@@EOS 151645"]
+                replies += ["@@DONE 1 8.0"]
+                clock = [1.100, 1.125, 1.130]
+                if emitted:
+                    clock.append(1.140)
+                clock.append(1.170)
+                with patch.object(client, "_write_all"), patch.object(
+                    client, "_readline_str", side_effect=replies
+                ), patch.object(bench.time, "perf_counter", side_effect=clock):
+                    turn = client.prefill_and_generate([1], image_start=1.0)
+                self.assertEqual(turn["prefill_ttft_ms"], 22.0 if emitted else None)
+                self.assertEqual(turn["cold_image_ttft_wall_ms"], 140.0 if emitted else None)
+                self.assertEqual(turn["cold_image_turn_wall_ms"], 170.0)
+
     def test_mock_pipe_protocol_clean_shutdown_prof_and_xmx_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -206,6 +226,8 @@ class VisionBenchPipeAndHttpTests(unittest.TestCase):
             self.assertTrue(log_path.exists())
             cmds = log_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(cmds[-1], "Q")
+            image_cmds = [i for i, cmd in enumerate(cmds) if cmd == "I"]
+            self.assertIn("G2", cmds[image_cmds[0] + 1:image_cmds[1]])
             self.assertEqual(simt["prof_stages"]["preprocess_ms"], 0.8)
             self.assertEqual(simt["prof_stages"]["vit_matmul_ms"], 4.2)
             self.assertEqual(simt["prof_stages"]["vit_attn_ms"], 1.9)
@@ -220,6 +242,8 @@ class VisionBenchPipeAndHttpTests(unittest.TestCase):
             self.assertEqual(len(xmx["runs"]), 3)
             for r in xmx["runs"]:
                 self.assertTrue(r["encode_warm_cached"])
+                self.assertGreaterEqual(r["cold_image_ttft_wall_ms"], 0)
+                self.assertGreaterEqual(r["cold_image_turn_wall_ms"], r["cold_image_ttft_wall_ms"])
                 self.assertGreater(r["seq4_img_per_s"], 0.0)
                 self.assertGreater(r["encode_img_per_s"], 0.0)
 
@@ -314,6 +338,12 @@ class VisionBenchPipeAndHttpTests(unittest.TestCase):
             spec = chart.receipt_to_chart_spec(receipt)
             self.assertIn("panel1", spec)
             self.assertIn("panel2", spec)
+            pipe_row = next(r for r in spec["panel2"]["sections"][0]["rows"] if r["label"] == "Qwen3.5-4B")
+            self.assertIn("mean cold pipe wall", pipe_row["note"])
+            legacy_runs = [{k: v for k, v in r.items() if not k.startswith("cold_image_")}
+                           for r in xmx["runs"]]
+            legacy_spec = chart.receipt_to_chart_spec({"runs": legacy_runs})
+            self.assertIn("mean stage sum", legacy_spec["panel2"]["sections"][0]["rows"][0]["note"])
             md = bench.format_markdown_summary(receipt)
             self.assertIn("Qwen3.5-4B", md)
             self.assertIn("Qwen4-35B-A3B + Qwen3.5-4B Helper", md)
