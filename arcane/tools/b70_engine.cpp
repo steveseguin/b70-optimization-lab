@@ -1239,7 +1239,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: %s: expected a decimal integer\n", bad_number.c_str());
         return 2;
     }
-    if (lookup_k > 0 && (mtp_draft > 0 || !dflash_dir.empty() || !draft_path.empty())) {
+    if (lookup_explicit && lookup_k > 0 && (mtp_draft > 0 || !dflash_dir.empty() || !draft_path.empty())) {
         std::fprintf(stderr, "ERROR: --lookup cannot be combined with --mtp > 0, --dflash, or --draft\n");
         return 2;
     }
@@ -1571,12 +1571,21 @@ int main(int argc, char** argv) {
     const bool arch_supports_prompt_lookup = lfm || detected_arch == "deepseek2" || detected_arch == "glm4moelite" ||
         detected_arch == "llama" || detected_arch == "qwen2" || detected_arch == "qwen3" ||
         detected_arch == "qwen3moe" || detected_arch == "phi3" || detected_arch == "minicpm5";
-    if (lookup_k > 0 && arch_supports_prompt_lookup && slots > 1) {
+    if (lookup_explicit && lookup_k > 0 && arch_supports_prompt_lookup && slots > 1) {
         std::fprintf(stderr, "ERROR: --lookup requires --slots 1 for architecture '%s'\n", detected_arch.c_str());
         return 2;
     }
     if (lookup_explicit && lookup_k > 0 && !arch_supports_prompt_lookup && !detected_arch.empty()) {
         std::fprintf(stderr, "ERROR: --lookup is unsupported for architecture '%s'\n", detected_arch.c_str());
+        return 2;
+    }
+
+    // Inherited lookup is a default, not a new request to enable it for every model.
+    // Dense wide serving already leaves lookup off; MLA/LFM enforce their own topology.
+    const int effective_lookup_k = arch_supports_prompt_lookup && slots == 1 ? lookup_k : 0;
+    if (!lookup_explicit && effective_lookup_k > 0 &&
+        (mtp_draft > 0 || !dflash_dir.empty() || !draft_path.empty())) {
+        std::fprintf(stderr, "ERROR: --lookup cannot be combined with --mtp > 0, --dflash, or --draft\n");
         return 2;
     }
 
@@ -1837,7 +1846,7 @@ int main(int argc, char** argv) {
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
                     vision_path.empty() ? "none" : vision_path.c_str(),
-                    arch_supports_prompt_lookup && slots == 1 ? lookup_k : 0);
+                    effective_lookup_k);
         return 0;
     }
 #if defined(__linux__)
