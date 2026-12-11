@@ -910,7 +910,7 @@
       "status": "candidate",
       "audience": "expert",
       "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-      "quickstart": "experiments/own-xpu-runtime/inkling2/QUICKSTART.md",
+      "quickstart": "archive/own-xpu-runtime-legacy/inkling2/QUICKSTART.md",
       "engine_page": "own-runtime.html",
       "clean_host_tested": false,
       "certification": {
@@ -972,7 +972,7 @@
         "kind": "native",
         "engine": "Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + ink_run_multi); strict IEEE -fp-model=precise -ffp-contract=off",
         "source_commit": "d2d1c7db82",
-        "build_entrypoint": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
+        "build_entrypoint": "archive/own-xpu-runtime-legacy/inkling2/scripts/build.sh",
         "compiler": "Intel oneAPI DPC++/C++ Compiler 2026.1 (intel_gpu_bmg_g31)",
         "kv_cache": "FP16",
         "note": "Bit-exact against baseline v8 on 1×B70 across 15/15 check-exact.sh gates, 15/15 SOLO ABBAAB wins BIT_EXACT, 12/12 1×/TP2/TP4 bit-exact vs Win #61, 6/6 wide widths (1,4,8,16,24,32) IDENTICAL vs frozen Win #19 oracle, 71/71 new Mega-Win #62 kernels 0 B priv / 0 B spill (0-ULP), Engine::step_local -2.7 KiB outlining, DO-NOT-REPEAT.md lint PASS, ZERO_GPU_FAULTS=PASS. Production ink_run (Mega-Win #62 finale d2d1c7db82, SHA-256 a99220f5356a32f10accfd3dd20d7e28260b9377d29c55834ee0e2076e7bdae1, 144.7 MiB) & ink_run_multi (Mega-Win #62 finale d2d1c7db82, SHA-256 e9b0ffa0da34fd7fd7c1c0b49fba15136e34103acaf7c6fefab788642385142f, 139.2 MiB; server.py Win #48 SHA-256 b7dd2a150567ed634578835474704fa172be72b282f1ae1e57272be0d837aeb7; unified zero-oneAPI release b70-runtime-v0.8-win62 SHA-256 67532bb4db4d153b71c79eb901db72fbb251f37dec21bf8ee42b46d17ed262a7, bundled with unified shared/ Xe2 b70_engine v0.8 17b7d83b2c SHA-256 2b3fd32553473c26ba5d4fbdd2a4b5a9fd3443e17af0ee7c0faf3475d8cef661 featuring 4.30x Gemma-4-26B-A4B Grouped MoE XMX prefill at 854.1 tok/s) combine 8 hardware-verified 0-ULP levers (#62A-1, #62B-1b/2a/3, #62C-1..4) on top of Wins #34–#61."
@@ -991,7 +991,7 @@
       },
       "dependencies": [
         "repro/inkling-2-mini-iq4xs-ownrt-b70",
-        "experiments/own-xpu-runtime/inkling2",
+        "archive/own-xpu-runtime-legacy/inkling2",
         "results/inkling-2-mini-iq4xs-ownrt-b70",
         "scripts/bench-openai-realistic-suite.py",
         "repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json"
@@ -1010,9 +1010,9 @@
         "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp4-c0123.json",
         "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-tp4-c0123.json",
         "results/inkling-2-mini-iq4xs-ownrt-b70/prefill-512-probe.json",
-        "experiments/own-xpu-runtime/inkling2/QUICKSTART.md",
-        "experiments/own-xpu-runtime/inkling2/SCOREBOARD.md",
-        "experiments/own-xpu-runtime/inkling2/data/scoreboard.csv"
+        "archive/own-xpu-runtime-legacy/inkling2/QUICKSTART.md",
+        "archive/own-xpu-runtime-legacy/inkling2/SCOREBOARD.md",
+        "archive/own-xpu-runtime-legacy/inkling2/data/scoreboard.csv"
       ],
       "contributors": [
         {
@@ -12776,7 +12776,7 @@
       },
       "dependencies": [
         "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70",
-        "experiments/own-xpu-runtime",
+        "archive/own-xpu-runtime-legacy",
         "experiments/qwen38-flash-next-ud-iq3xxs-b70",
         "results/qwen38-flash-next-ud-iq3xxs-b70",
         "notes/2026-10-19-own-runtime-packet165-one-card-result.md",
@@ -12784,16 +12784,16 @@
       ],
       "evidence": [
         "results/qwen38-flash-next-ud-iq3xxs-b70/ownrt-measurements-20261019.json",
-        "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/one-card/identity.json",
+        "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/one-card/identity.json",
         "notes/2026-10-19-own-runtime-packet165-one-card-result.md",
         "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70/manifests/build-validation.json",
         "results/qwen38-flash-next-ud-iq3xxs-b70/ownrt-measurements-20261022.json",
-        "experiments/own-xpu-runtime/stage2/packet178-onecard-portable/one-card/evidence",
-        "experiments/own-xpu-runtime/stage2/packet179-session-swap/one-card/evidence",
+        "archive/own-xpu-runtime-legacy/stage2/packet178-onecard-portable/one-card/evidence",
+        "archive/own-xpu-runtime-legacy/stage2/packet179-session-swap/one-card/evidence",
         "notes/2026-10-21-own-runtime-window-pin-guard-refusal.md",
         "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70/LATEST.md",
-        "experiments/own-xpu-runtime/stage2/packet196-onecard-diet-chain/RESULT.md",
-        "experiments/own-xpu-runtime/stage2/packet201-streaming-serving/RESULT.md"
+        "archive/own-xpu-runtime-legacy/stage2/packet196-onecard-diet-chain/RESULT.md",
+        "archive/own-xpu-runtime-legacy/stage2/packet201-streaming-serving/RESULT.md"
       ],
       "contributors": [
         {
@@ -12823,7 +12823,7 @@
           {
             "label": "Fresh load 1 (one-card)",
             "status": "lab observation; full-output quality pending",
-            "evidence": "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/one-card/evidence/device-p165c-warm512-A-a/bracket-summary.json",
+            "evidence": "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/one-card/evidence/device-p165c-warm512-A-a/bracket-summary.json",
             "decode_tok_s": 31.782374599713044,
             "prefill_tok_s": 32.75163308775883,
             "prefill_input_tokens": 512,
@@ -12834,7 +12834,7 @@
           {
             "label": "Fresh load 2 (one-card)",
             "status": "lab observation; full-output quality pending",
-            "evidence": "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/one-card/evidence/device-p165c-warm512-A-b/bracket-summary.json",
+            "evidence": "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/one-card/evidence/device-p165c-warm512-A-b/bracket-summary.json",
             "decode_tok_s": 31.509652472547543,
             "prefill_tok_s": 32.59467885386928,
             "prefill_input_tokens": 512,
@@ -12932,14 +12932,14 @@
       "dependencies": [
         "repro/qwen38-flash-next-iq3xxs-ownrt-tp2-b70",
         "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70",
-        "experiments/own-xpu-runtime",
+        "archive/own-xpu-runtime-legacy",
         "experiments/qwen38-flash-next-ud-iq3xxs-b70",
         "results/qwen38-flash-next-ud-iq3xxs-b70",
         "notes/2026-10-19-own-runtime-packet165-two-card-result.md"
       ],
       "evidence": [
         "results/qwen38-flash-next-ud-iq3xxs-b70/ownrt-measurements-20261019.json",
-        "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/two-card/identity.json",
+        "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/two-card/identity.json",
         "notes/2026-10-19-own-runtime-packet165-two-card-result.md",
         "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70/manifests/build-validation.json"
       ],
@@ -12971,7 +12971,7 @@
           {
             "label": "Fresh load 1 (two-card)",
             "status": "lab observation; full-output quality pending",
-            "evidence": "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/two-card/evidence/device-warm512-B-a/bracket-summary.json",
+            "evidence": "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/two-card/evidence/device-warm512-B-a/bracket-summary.json",
             "decode_tok_s": 58.631652925994246,
             "prefill_tok_s": 75.9725323173476,
             "prefill_input_tokens": 512,
@@ -12982,7 +12982,7 @@
           {
             "label": "Fresh load 2 (two-card)",
             "status": "lab observation; full-output quality pending",
-            "evidence": "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/two-card/evidence/device-warm512-B-b/bracket-summary.json",
+            "evidence": "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/two-card/evidence/device-warm512-B-b/bracket-summary.json",
             "decode_tok_s": 58.55650230474334,
             "prefill_tok_s": 75.88433122243367,
             "prefill_input_tokens": 512,
@@ -13061,7 +13061,7 @@
         "kind": "native",
         "engine": "Own Xe runtime; exact packed row decode, F32 target activations/recurrent arithmetic",
         "source_commit": "ba563d432dc616e11232fc90eec54338cc358b18",
-        "build_entrypoint": "experiments/own-xpu-runtime/engine/build.py",
+        "build_entrypoint": "archive/own-xpu-runtime-legacy/engine/build.py",
         "build_guide": "repro/sc117-iq3s-b70-research-draft-20261028/SETUP.md",
         "compiler": "Intel oneAPI compiler2026.0; published AOT build instructions, new-binding build/device qualification pending",
         "kv_cache": "F32 (32-bit attention keys and values)",
@@ -13081,7 +13081,7 @@
       },
       "dependencies": [
         "repro/sc117-iq3s-b70-research-draft-20261028",
-        "experiments/own-xpu-runtime/engine"
+        "archive/own-xpu-runtime-legacy/engine"
       ],
       "evidence": [
         "repro/sc117-iq3s-b70-research-draft-20261028/RESULTS.md",

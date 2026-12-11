@@ -5,7 +5,7 @@
   "status": "candidate",
   "audience": "expert",
   "guide": "repro/inkling-2-mini-iq4xs-ownrt-b70/README.md",
-  "quickstart": "experiments/own-xpu-runtime/inkling2/QUICKSTART.md",
+  "quickstart": "archive/own-xpu-runtime-legacy/inkling2/QUICKSTART.md",
   "engine_page": "own-runtime.html",
   "clean_host_tested": false,
   "certification": {
@@ -67,7 +67,7 @@
     "kind": "native",
     "engine": "Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + ink_run_multi); strict IEEE -fp-model=precise -ffp-contract=off",
     "source_commit": "d2d1c7db82",
-    "build_entrypoint": "experiments/own-xpu-runtime/inkling2/scripts/build.sh",
+    "build_entrypoint": "archive/own-xpu-runtime-legacy/inkling2/scripts/build.sh",
     "compiler": "Intel oneAPI DPC++/C++ Compiler 2026.1 (intel_gpu_bmg_g31)",
     "kv_cache": "FP16",
     "note": "Bit-exact against baseline v8 on 1×B70 across 15/15 check-exact.sh gates, 15/15 SOLO ABBAAB wins BIT_EXACT, 12/12 1×/TP2/TP4 bit-exact vs Win #61, 6/6 wide widths (1,4,8,16,24,32) IDENTICAL vs frozen Win #19 oracle, 71/71 new Mega-Win #62 kernels 0 B priv / 0 B spill (0-ULP), Engine::step_local -2.7 KiB outlining, DO-NOT-REPEAT.md lint PASS, ZERO_GPU_FAULTS=PASS. Production ink_run (Mega-Win #62 finale d2d1c7db82, SHA-256 a99220f5356a32f10accfd3dd20d7e28260b9377d29c55834ee0e2076e7bdae1, 144.7 MiB) & ink_run_multi (Mega-Win #62 finale d2d1c7db82, SHA-256 e9b0ffa0da34fd7fd7c1c0b49fba15136e34103acaf7c6fefab788642385142f, 139.2 MiB; server.py Win #48 SHA-256 b7dd2a150567ed634578835474704fa172be72b282f1ae1e57272be0d837aeb7; unified zero-oneAPI release b70-runtime-v0.8-win62 SHA-256 67532bb4db4d153b71c79eb901db72fbb251f37dec21bf8ee42b46d17ed262a7, bundled with unified shared/ Xe2 b70_engine v0.8 17b7d83b2c SHA-256 2b3fd32553473c26ba5d4fbdd2a4b5a9fd3443e17af0ee7c0faf3475d8cef661 featuring 4.30x Gemma-4-26B-A4B Grouped MoE XMX prefill at 854.1 tok/s) combine 8 hardware-verified 0-ULP levers (#62A-1, #62B-1b/2a/3, #62C-1..4) on top of Wins #34–#61."
@@ -86,7 +86,7 @@
   },
   "dependencies": [
     "repro/inkling-2-mini-iq4xs-ownrt-b70",
-    "experiments/own-xpu-runtime/inkling2",
+    "archive/own-xpu-runtime-legacy/inkling2",
     "results/inkling-2-mini-iq4xs-ownrt-b70",
     "scripts/bench-openai-realistic-suite.py",
     "repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json"
@@ -105,9 +105,9 @@
     "results/inkling-2-mini-iq4xs-ownrt-b70/realistic-dflash2-tp4-c0123.json",
     "results/inkling-2-mini-iq4xs-ownrt-b70/health-dflash2-tp4-c0123.json",
     "results/inkling-2-mini-iq4xs-ownrt-b70/prefill-512-probe.json",
-    "experiments/own-xpu-runtime/inkling2/QUICKSTART.md",
-    "experiments/own-xpu-runtime/inkling2/SCOREBOARD.md",
-    "experiments/own-xpu-runtime/inkling2/data/scoreboard.csv"
+    "archive/own-xpu-runtime-legacy/inkling2/QUICKSTART.md",
+    "archive/own-xpu-runtime-legacy/inkling2/SCOREBOARD.md",
+    "archive/own-xpu-runtime-legacy/inkling2/data/scoreboard.csv"
   ],
   "contributors": [
     {

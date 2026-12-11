@@ -83,7 +83,7 @@
   },
   "dependencies": [
     "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70",
-    "experiments/own-xpu-runtime",
+    "archive/own-xpu-runtime-legacy",
     "experiments/qwen38-flash-next-ud-iq3xxs-b70",
     "results/qwen38-flash-next-ud-iq3xxs-b70",
     "notes/2026-10-19-own-runtime-packet165-one-card-result.md",
@@ -91,16 +91,16 @@
   ],
   "evidence": [
     "results/qwen38-flash-next-ud-iq3xxs-b70/ownrt-measurements-20261019.json",
-    "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/one-card/identity.json",
+    "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/one-card/identity.json",
     "notes/2026-10-19-own-runtime-packet165-one-card-result.md",
     "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70/manifests/build-validation.json",
     "results/qwen38-flash-next-ud-iq3xxs-b70/ownrt-measurements-20261022.json",
-    "experiments/own-xpu-runtime/stage2/packet178-onecard-portable/one-card/evidence",
-    "experiments/own-xpu-runtime/stage2/packet179-session-swap/one-card/evidence",
+    "archive/own-xpu-runtime-legacy/stage2/packet178-onecard-portable/one-card/evidence",
+    "archive/own-xpu-runtime-legacy/stage2/packet179-session-swap/one-card/evidence",
     "notes/2026-10-21-own-runtime-window-pin-guard-refusal.md",
     "repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70/LATEST.md",
-    "experiments/own-xpu-runtime/stage2/packet196-onecard-diet-chain/RESULT.md",
-    "experiments/own-xpu-runtime/stage2/packet201-streaming-serving/RESULT.md"
+    "archive/own-xpu-runtime-legacy/stage2/packet196-onecard-diet-chain/RESULT.md",
+    "archive/own-xpu-runtime-legacy/stage2/packet201-streaming-serving/RESULT.md"
   ],
   "contributors": [
     {
@@ -130,7 +130,7 @@
       {
         "label": "Fresh load 1 (one-card)",
         "status": "lab observation; full-output quality pending",
-        "evidence": "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/one-card/evidence/device-p165c-warm512-A-a/bracket-summary.json",
+        "evidence": "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/one-card/evidence/device-p165c-warm512-A-a/bracket-summary.json",
         "decode_tok_s": 31.782374599713044,
         "prefill_tok_s": 32.75163308775883,
         "prefill_input_tokens": 512,
@@ -141,7 +141,7 @@
       {
         "label": "Fresh load 2 (one-card)",
         "status": "lab observation; full-output quality pending",
-        "evidence": "experiments/own-xpu-runtime/stage2/packet165-warm-prefill/one-card/evidence/device-p165c-warm512-A-b/bracket-summary.json",
+        "evidence": "archive/own-xpu-runtime-legacy/stage2/packet165-warm-prefill/one-card/evidence/device-p165c-warm512-A-b/bracket-summary.json",
         "decode_tok_s": 31.509652472547543,
         "prefill_tok_s": 32.59467885386928,
         "prefill_input_tokens": 512,
