@@ -15,22 +15,22 @@ from .hardware import get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v1.5-universal",
-    "version": "v1.5-universal",
-    "asset_name": "arcane-v1.5-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v1.6-universal",
+    "version": "v1.6-universal",
+    "asset_name": "arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.5-universal/arcane-v1.5-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v1.6-universal/arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "30ed1b7b676de11d4aea4421d682961747c77d5fe5031c318c6a17ffe466d1fc",
-    "asset_bytes": 47651999,
+    "asset_sha256": "c5159bd10aa5ab5805612b23eb2fb07b8941570e4b9eda45924a5e2577d464d5",
+    "asset_bytes": 50839754,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.5-universal/manifest.json"
+        "arcane-v1.6-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.5-universal/SHA256SUMS.txt"
+        "arcane-v1.6-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -95,7 +95,7 @@ def built_in_catalog() -> list[ModelEntry]:
             architecture="inkling2_loop",
             aliases=["inkling", "inkling2", "inkling-2-mini-iq4xs-ownrt-b70"],
             summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (zero-oneAPI bundle, NVFP4 ESIMD DPAS). Lossless FP16 KV by default; balanced/speed presets opt-in when the engine declares them. DFlash-2 drafter, direct-worker mmproj vision, inkling2 tool calls. 1x/2x/4x B70 + c=32 wide.",
-            verified_tps="195-250 tok/s (1x, 222.1 LMX) | 246-308 tok/s (2x TP=2, 278.5 LMX) | 262-337 tok/s (4x TP=4, 295.4 LMX) | 807 tok/s (wide)",
+            verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy): 165.4 lossless / 175.3 balanced tok/s (1x) | 244.2 / 275.7 (4x TP=4) | earlier LMX: 222.1 (1x), 278.5 (2x), 295.4 (4x), 807 (wide)",
             min_b70_cards=1,
             hf_repo="unsloth/Inkling-2-Mini-GGUF",
             files=[
@@ -143,7 +143,7 @@ def built_in_catalog() -> list[ModelEntry]:
             architecture="gemma4",
             aliases=["gemma4", "gemma4-26b", "gemma4-26b-a4b-q8-b70"],
             summary="Native Xe2 Arcane runtime (128-expert MoE, Grouped MoE XMX DPAS prefill, 0-ULP ESIMD MoE decode, FP16 & Q8_0 KV). Pass the official gemma4-assistant MTP drafter with --draft (e.g. mtp-gemma-4-26B-A4B-Q4_0.gguf); gemma4 tool calls.",
-            verified_tps="62.2-68.3 tok/s (1x plain, 32/32 exact) | 115-126 tok/s (1x, MTP drafter)",
+            verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), MTP drafter: 122.1 lossless / 122.3 balanced tok/s (1x) | 151.1 / 145.6 (2x TP=2) | 62.2-68.3 tok/s (1x plain, 32/32 exact)",
             min_b70_cards=1,
             hf_repo="unsloth/gemma-4-26B-A4B-it-GGUF",
             files=[
@@ -163,7 +163,7 @@ def built_in_catalog() -> list[ModelEntry]:
             architecture="qwen4exp",
             aliases=["qwen4", "qwen4-35b", "qwen4-35b-a3b-ud-q4-k-xl"],
             summary="UD-Q4_K_XL GGUF on the unified native Xe2 Arcane runtime (ESIMD XMX DPAS grouped-MoE; DFlash-2 or adaptive MTP; direct GPU P2P + fused HC on TP2/TP4). Local XeBit4 safetensors dirs and GSQ-RCO-IQ3_S GGUFs also run on the direct engine. Lossless FP16 KV by default; balanced/speed opt-in; chatml_qwen tool calls.",
-            verified_tps="LocalMaxxing v1.1 (4K ctx, FP16 KV): 165.13 tok/s (1x, DFlash-2) | 202.30 tok/s (2x, DFlash-2) | 262.27 tok/s (4x, adaptive MTP=5)",
+            verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), DFlash-2: 252.8 lossless / 274.0 balanced / 315.1 speed tok/s (1x) | 329.5 / 385.8 / 457.9 (2x) | LocalMaxxing v1.1 (4K ctx, FP16 KV): 165.13 (1x), 202.30 (2x), 262.27 (4x)",
             min_b70_cards=1,
             hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
             files=[
@@ -196,7 +196,7 @@ def built_in_catalog() -> list[ModelEntry]:
             architecture="qwen35",
             aliases=["qwen38-27b", "qwen3.8-27b", "qwen38-27b-q4km-tp1-b70"],
             summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, FP16 & Q8_0 KV, 1x/2x/4x TP). Direct b70_engine/universal_server.py supports nextn MTP (--draft, depth 1..4), Qwen3.x-VL mmproj with native 3D M-RoPE (v1.6+), and chatml_qwen tool calls.",
-            verified_tps="16.6 tok/s (1x) | 23.6 tok/s (2x TP=2)",
+            verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), nextn MTP --spec 3: 54.3 lossless / 73.2 balanced tok/s (1x) | 84.5 / 104.7 (2x TP=2) | no drafter: 16.6 (1x), 23.6 (2x)",
             min_b70_cards=1,
             hf_repo="",
             files=[

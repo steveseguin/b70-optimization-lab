@@ -1,0 +1,78 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "rows": [
+    {
+      "phase": "window-cpu-fixtures",
+      "returncode": 0,
+      "seconds": 9.703131712012691,
+      "command": [
+        "nice",
+        "-n",
+        "19",
+        "ionice",
+        "-c",
+        "3",
+        "/home/steve/.venvs/vllm-xpu/bin/python",
+        "-B",
+        "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/seal40.py",
+        "--record-phase",
+        "window-cpu-fixtures",
+        "--receipt",
+        "window-cpu-fixtures.json",
+        "--",
+        "/home/steve/.venvs/vllm-xpu/bin/python",
+        "-B",
+        "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/window_cpu_gate.py",
+        "--phase",
+        "fixtures",
+        "--output",
+        "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/build/window-cpu-fixtures-current"
+      ],
+      "scratch_archive": {
+        "path": "evidence/scratch-window-cpu-fixtures-current.jsonl.gz",
+        "sha256": "f4e07782c0eb7a61a64b3e3a2ad1e01f256be917d2c1c4873e05a2ba0b350c5c",
+        "format": "packet38.scratch-stream.v1 JSONL/gzip; text and nested gzip exact bytes, other scratch hashes",
+        "files": 37,
+        "retained_files": 34,
+        "retained_bytes": 5545159
+      }
+    },
+    {
+      "phase": "window-cpu-models",
+      "returncode": 0,
+      "seconds": 47.475360934011405,
+      "command": [
+        "nice",
+        "-n",
+        "19",
+        "ionice",
+        "-c",
+        "3",
+        "/home/steve/.venvs/vllm-xpu/bin/python",
+        "-B",
+        "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/seal40.py",
+        "--record-phase",
+        "window-cpu-models",
+        "--receipt",
+        "window-cpu-models.json",
+        "--",
+        "/home/steve/.venvs/vllm-xpu/bin/python",
+        "-B",
+        "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/window_cpu_gate.py",
+        "--phase",
+        "models",
+        "--output",
+        "/home/steve/llm-optimizations/experiments/own-xpu-runtime/stage2/packet40-suite/build/window-cpu-models-current"
+      ],
+      "scratch_archive": {
+        "path": "evidence/scratch-window-cpu-models-current.jsonl.gz",
+        "sha256": "e60f7e521ecfaad1eee940a5bc2f9265b25a9f4d2ccb8127bb84ce7d22147ca2",
+        "format": "packet38.scratch-stream.v1 JSONL/gzip; text and nested gzip exact bytes, other scratch hashes",
+        "files": 18668,
+        "retained_files": 1078,
+        "retained_bytes": 62613733
+      }
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "passed": true,
+  "review_kind": "independent source review",
+  "device_executed": false,
+  "reviewer": "cancellation-retention subagent",
+  "checks": 9,
+  "findings": [],
+  "sources_sha256": {
+    "mtp.hpp": "13c5dd22a6e9ec7225c7c3900a8a406a1a95b2315b8d10bb0597b8be3889d4a8",
+    "rank.hpp": "78ea575effa36de9622d2c9df8339367bf398a4287f3d01afc57978c1b91f9ea",
+    "native_controller.hpp": "2e183a51553f32422158d35d5ca7d0cae050157082f9728f6ef316e66b52f368",
+    "main.cpp": "93a9b7be9803decbb4929e28561b4972ebdcb204b5ce79713b6fcdbcdeea7de2",
+    "owner_api.hpp": "1c712169fca15d34319ab082701a054a4a1fc63caccdfd7515a00067f4843608",
+    "owner.cpp": "8e82affd2c119ef2ef13df14c11063f60ec8ba641ed643b7f2c652e7c256e94b"
+  },
+  "device_pending": [
+    "event completion on native backend",
+    "real overlap timing",
+    "KD host/device parity"
+  ],
+  "reviewed_followup": "Rereviewed applied strict rollback integration: rank1 image is allocation-free and does not alter provider begin/poll/publication or confirmed half input ordering; rank0 image restores only its producer slot, excludes publication/verification/mailbox regions, and runs on the existing owner thread. Standalone scratch initialization remains before request/draft timing.",
+  "gate_receipts_sha256": {
+    "draft-async-gates-gnu.json": "ec5130d59bab6a689d23dbe125ab91e85da23a4e7a3d280f73ea422fcf28b3bf"
+  },
+  "current_cpu_async_cases": 28
+}

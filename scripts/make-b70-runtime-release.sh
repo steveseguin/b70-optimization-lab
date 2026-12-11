@@ -42,13 +42,16 @@ done
 
 [[ -n "$UNIV_BIN" && -f "$UNIV_BIN" ]] || { echo "ERROR: --univ-bin <path/to/arcane-or-b70_engine> required" >&2; exit 1; }
 
-UNIV_SERVER="$REPO_ROOT/experiments/own-xpu-runtime/b70-engine/serve/universal_server.py"
+UNIV_SERVER="$REPO_ROOT/arcane/serve/universal_server.py"
+[[ -f "$UNIV_SERVER" ]] || UNIV_SERVER="$REPO_ROOT/experiments/own-xpu-runtime/b70-engine/serve/universal_server.py"
 [[ -f "$UNIV_SERVER" ]] || { echo "ERROR: missing $UNIV_SERVER" >&2; exit 1; }
 
-INK_SERVE_SRC="$REPO_ROOT/experiments/own-xpu-runtime/inkling2/serve"
+INK_SERVE_SRC="$REPO_ROOT/arcane/serve/legacy_inkling2"
+[[ -f "$INK_SERVE_SRC/server.py" ]] || INK_SERVE_SRC="$REPO_ROOT/experiments/own-xpu-runtime/inkling2/serve"
 # The DFlash-2 draft head's default token shortlist: b70_engine looks for it beside the drafter, beside the binary and
 # in <bin>/../share; without it a relocated binary drafts over the whole 200,058-token vocabulary (a larger head).
-INK_DRAFT_VOCAB="$REPO_ROOT/experiments/own-xpu-runtime/inkling2/data/dsp-vocab-freq.txt"
+INK_DRAFT_VOCAB="$REPO_ROOT/arcane/share/dsp-vocab-freq.txt"
+[[ -s "$INK_DRAFT_VOCAB" ]] || INK_DRAFT_VOCAB="$REPO_ROOT/experiments/own-xpu-runtime/inkling2/data/dsp-vocab-freq.txt"
 [[ -s "$INK_DRAFT_VOCAB" ]] || { echo "ERROR: missing $INK_DRAFT_VOCAB" >&2; exit 1; }
 if [[ -n "$INK_SRC_DIR" ]]; then
   [[ -d "$INK_SRC_DIR" ]] || { echo "ERROR: --ink-dir $INK_SRC_DIR not found" >&2; exit 1; }

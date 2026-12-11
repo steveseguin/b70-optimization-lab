@@ -1,0 +1,82 @@
+Dec 06 14:57:13.626530 steve-TURIND8-2L2T kernel: [UFW BLOCK] IN=wlxc87f54905b9d OUT= MAC=01:00:5e:00:00:fb:b2:ef:b1:3b:e8:88:08:00 SRC=192.168.2.140 DST=224.0.0.251 LEN=32 TOS=0x00 PREC=0x00 TTL=1 ID=13539 PROTO=2 
+Dec 06 14:59:21.832754 steve-TURIND8-2L2T kernel: [UFW BLOCK] IN=wlxc87f54905b9d OUT= MAC=01:00:5e:00:00:fb:b2:ef:b1:3b:e8:88:08:00 SRC=192.168.2.140 DST=224.0.0.251 LEN=32 TOS=0x00 PREC=0x00 TTL=1 ID=25178 PROTO=2 
+Dec 06 15:00:33.727798 steve-TURIND8-2L2T kernel: audit: type=1400 audit(1796587233.726:207): apparmor="DENIED" operation="open" class="file" profile="snap.firmware-updater.firmware-notifier" name="/proc/sys/vm/max_map_count" pid=1632854 comm="firmware-notifi" requested_mask="r" denied_mask="r" fsuid=1000 ouid=0
+Dec 06 15:01:21.641235 steve-TURIND8-2L2T kernel: [UFW BLOCK] IN=wlxc87f54905b9d OUT= MAC=01:00:5e:00:00:fb:b2:ef:b1:3b:e8:88:08:00 SRC=192.168.2.140 DST=224.0.0.251 LEN=32 TOS=0x00 PREC=0x00 TTL=1 ID=49244 PROTO=2 
+Dec 06 15:03:21.655152 steve-TURIND8-2L2T kernel: [UFW BLOCK] IN=wlxc87f54905b9d OUT= MAC=01:00:5e:00:00:fb:b2:ef:b1:3b:e8:88:08:00 SRC=192.168.2.140 DST=224.0.0.251 LEN=32 TOS=0x00 PREC=0x00 TTL=1 ID=52045 PROTO=2 
+Dec 06 15:05:52.593736 steve-TURIND8-2L2T kernel: [UFW BLOCK] IN=wlxc87f54905b9d OUT= MAC=01:00:5e:00:00:fb:b2:ef:b1:3b:e8:88:08:00 SRC=192.168.2.140 DST=224.0.0.251 LEN=32 TOS=0x00 PREC=0x00 TTL=1 ID=41471 PROTO=2 
+Dec 06 15:08:21.587797 steve-TURIND8-2L2T kernel: [UFW BLOCK] IN=wlxc87f54905b9d OUT= MAC=01:00:5e:00:00:fb:b2:ef:b1:3b:e8:88:08:00 SRC=192.168.2.140 DST=224.0.0.251 LEN=32 TOS=0x00 PREC=0x00 TTL=1 ID=8383 PROTO=2 
+Dec 06 15:10:23.959798 steve-TURIND8-2L2T kernel: [UFW BLOCK] IN=wlxc87f54905b9d OUT= MAC=01:00:5e:00:00:fb:b2:ef:b1:3b:e8:88:08:00 SRC=192.168.2.140 DST=224.0.0.251 LEN=32 TOS=0x00 PREC=0x00 TTL=1 ID=37526 PROTO=2 
+Dec 06 15:13:09.537906 steve-TURIND8-2L2T kernel: [UFW BLOCK] IN=wlxc87f54905b9d OUT= MAC=01:00:5e:00:00:fb:b2:ef:b1:3b:e8:88:08:00 SRC=192.168.2.140 DST=224.0.0.251 LEN=32 TOS=0x00 PREC=0x00 TTL=1 ID=57915 PROTO=2 
+Dec 06 15:14:22.651781 steve-TURIND8-2L2T kernel: [UFW BLOCK] IN=wlxc87f54905b9d OUT= MAC=01:00:5e:00:00:fb:b2:ef:b1:3b:e8:88:08:00 SRC=192.168.2.140 DST=224.0.0.251 LEN=32 TOS=0x00 PREC=0x00 TTL=1 ID=29206 PROTO=2 
+Dec 06 15:16:07.461799 steve-TURIND8-2L2T kernel: xe 0000:e3:00.0: [drm] Tile0: GT0: Engine reset: engine_class=ccs, logical_mask: 0x1, guc_id=2, state=0x29
+Dec 06 15:16:07.471514 steve-TURIND8-2L2T kernel: xe 0000:e3:00.0: [drm] Tile0: GT0: Timedout job: seqno=4294967169, lrc_seqno=4294967169, guc_id=2, flags=0x20 in abl8 [1640376]
+Dec 06 15:16:07.471686 steve-TURIND8-2L2T kernel: kworker/u32:9: page allocation failure: order:9, mode:0x40820(GFP_ATOMIC|__GFP_COMP), nodemask=(null),cpuset=/,mems_allowed=0
+Dec 06 15:16:07.471695 steve-TURIND8-2L2T kernel: CPU: 3 UID: 0 PID: 1651743 Comm: kworker/u32:9 Tainted: G        W  OE       7.0.0-38-generic #38~24.04.4-Ubuntu PREEMPT(lazy) 
+Dec 06 15:16:07.471705 steve-TURIND8-2L2T kernel: Tainted: [W]=WARN, [O]=OOT_MODULE, [E]=UNSIGNED_MODULE
+Dec 06 15:16:07.471711 steve-TURIND8-2L2T kernel: Hardware name:  TURIND8-2L2T/TURIND8-2L2T, BIOS 11.02 06/04/2026
+Dec 06 15:16:07.471720 steve-TURIND8-2L2T kernel: Workqueue: gt-ordered-wq drm_sched_job_timedout [gpu_sched]
+Dec 06 15:16:07.471731 steve-TURIND8-2L2T kernel: Call Trace:
+Dec 06 15:16:07.471738 steve-TURIND8-2L2T kernel:  <TASK>
+Dec 06 15:16:07.471745 steve-TURIND8-2L2T kernel:  dump_stack_lvl+0x76/0xa0
+Dec 06 15:16:07.471754 steve-TURIND8-2L2T kernel:  dump_stack+0x10/0x20
+Dec 06 15:16:07.471765 steve-TURIND8-2L2T kernel:  warn_alloc+0x171/0x1f0
+Dec 06 15:16:07.471774 steve-TURIND8-2L2T kernel:  __alloc_pages_slowpath.constprop.0+0x609/0xa00
+Dec 06 15:16:07.471786 steve-TURIND8-2L2T kernel:  __alloc_frozen_pages_noprof+0x34a/0x370
+Dec 06 15:16:07.471800 steve-TURIND8-2L2T kernel:  alloc_pages_mpol+0x7e/0x1a0
+Dec 06 15:16:07.471806 steve-TURIND8-2L2T kernel:  ? xe_guc_log_snapshot_alloc+0x10c/0x170 [xe]
+Dec 06 15:16:07.471815 steve-TURIND8-2L2T kernel:  alloc_frozen_pages_noprof+0x5c/0xd0
+Dec 06 15:16:07.471822 steve-TURIND8-2L2T kernel:  ___kmalloc_large_node+0xf8/0x120
+Dec 06 15:16:07.471828 steve-TURIND8-2L2T kernel:  __kmalloc_large_node_noprof+0x24/0xd0
+Dec 06 15:16:07.471842 steve-TURIND8-2L2T kernel:  ? xe_guc_log_snapshot_alloc+0x10c/0x170 [xe]
+Dec 06 15:16:07.472048 steve-TURIND8-2L2T kernel:  __kmalloc_noprof+0x3fe/0x5c0
+Dec 06 15:16:07.472059 steve-TURIND8-2L2T kernel:  xe_guc_log_snapshot_alloc+0x10c/0x170 [xe]
+Dec 06 15:16:07.472068 steve-TURIND8-2L2T kernel:  xe_guc_log_snapshot_capture+0x40/0x1a0 [xe]
+Dec 06 15:16:07.472077 steve-TURIND8-2L2T kernel:  devcoredump_snapshot+0x103/0x1c0 [xe]
+Dec 06 15:16:07.472088 steve-TURIND8-2L2T kernel:  xe_devcoredump+0x128/0x190 [xe]
+Dec 06 15:16:07.472099 steve-TURIND8-2L2T kernel:  ? _dev_notice+0x74/0xa0
+Dec 06 15:16:07.472109 steve-TURIND8-2L2T kernel:  ? schedule_timeout+0x8d/0x110
+Dec 06 15:16:07.472116 steve-TURIND8-2L2T kernel:  guc_exec_queue_timedout_job+0x459/0xd60 [xe]
+Dec 06 15:16:07.472125 steve-TURIND8-2L2T kernel:  ? __pfx_autoremove_wake_function+0x10/0x10
+Dec 06 15:16:07.472135 steve-TURIND8-2L2T kernel:  drm_sched_job_timedout+0x8b/0x1c0 [gpu_sched]
+Dec 06 15:16:07.472164 steve-TURIND8-2L2T kernel:  process_one_work+0x1af/0x430
+Dec 06 15:16:07.472172 steve-TURIND8-2L2T kernel:  worker_thread+0x1bf/0x350
+Dec 06 15:16:07.472178 steve-TURIND8-2L2T kernel:  ? __pfx_worker_thread+0x10/0x10
+Dec 06 15:16:07.472183 steve-TURIND8-2L2T kernel:  kthread+0xfb/0x140
+Dec 06 15:16:07.472391 steve-TURIND8-2L2T kernel:  ? __pfx_kthread+0x10/0x10
+Dec 06 15:16:07.472401 steve-TURIND8-2L2T kernel:  ret_from_fork+0x1f8/0x2b0
+Dec 06 15:16:07.472409 steve-TURIND8-2L2T kernel:  ? __pfx_kthread+0x10/0x10
+Dec 06 15:16:07.472414 steve-TURIND8-2L2T kernel:  ret_from_fork_asm+0x1a/0x30
+Dec 06 15:16:07.472421 steve-TURIND8-2L2T kernel:  </TASK>
+Dec 06 15:16:07.472430 steve-TURIND8-2L2T kernel: Mem-Info:
+Dec 06 15:16:07.472438 steve-TURIND8-2L2T kernel: active_anon:726412 inactive_anon:220468 isolated_anon:0
+                                                   active_file:892499 inactive_file:945170 isolated_file:0
+                                                   unevictable:1293 dirty:198 writeback:0
+                                                   slab_reclaimable:279399 slab_unreclaimable:153672
+                                                   mapped:109000 shmem:1707 pagetables:9897
+                                                   sec_pagetables:950 bounce:0
+                                                   kernel_misc_reclaimable:0
+                                                   free:623211 free_pcp:4301 free_cma:18822
+Dec 06 15:16:07.472473 steve-TURIND8-2L2T kernel: Node 0 active_anon:2905648kB inactive_anon:881872kB active_file:3569996kB inactive_file:3780680kB unevictable:5172kB isolated(anon):0kB isolated(file):0kB mapped:436000kB dirty:792kB writeback:0kB shmem:6828kB shmem_thp:0kB shmem_pmdmapped:0kB anon_thp:2048kB kernel_stack:14928kB pagetables:39588kB sec_pagetables:3800kB all_unreclaimable? no Balloon:0kB gpu_active:194116kB gpu_reclaim:0kB
+Dec 06 15:16:07.472482 steve-TURIND8-2L2T kernel: Node 0 DMA free:13312kB boost:0kB min:72kB low:88kB high:104kB reserved_highatomic:0KB free_highatomic:0KB active_anon:0kB inactive_anon:0kB active_file:0kB inactive_file:0kB unevictable:0kB writepending:0kB zspages:0kB present:15996kB managed:15360kB mlocked:0kB bounce:0kB free_pcp:0kB local_pcp:0kB free_cma:0kB
+Dec 06 15:16:07.472490 steve-TURIND8-2L2T kernel: lowmem_reserve[]: 0 2338 15533 15533 15533
+Dec 06 15:16:07.472501 steve-TURIND8-2L2T kernel: Node 0 DMA32 free:71392kB boost:0kB min:9716kB low:12144kB high:14572kB reserved_highatomic:0KB free_highatomic:0KB active_anon:84132kB inactive_anon:52352kB active_file:97096kB inactive_file:2015724kB unevictable:0kB writepending:16kB zspages:0kB present:2462368kB managed:2394380kB mlocked:0kB bounce:0kB free_pcp:508kB local_pcp:128kB free_cma:2368kB
+Dec 06 15:16:07.472506 steve-TURIND8-2L2T kernel: lowmem_reserve[]: 0 0 13195 13195 13195
+Dec 06 15:16:07.472513 steve-TURIND8-2L2T kernel: Node 0 Normal free:2407620kB boost:32768kB min:90560kB low:105008kB high:119456kB reserved_highatomic:0KB free_highatomic:0KB active_anon:2821516kB inactive_anon:829520kB active_file:3472900kB inactive_file:1764956kB unevictable:5172kB writepending:776kB zspages:0kB present:13848256kB managed:13511972kB mlocked:2100kB bounce:0kB free_pcp:16692kB local_pcp:3680kB free_cma:72920kB
+Dec 06 15:16:07.472521 steve-TURIND8-2L2T kernel: lowmem_reserve[]: 0 0 0 0 0
+Dec 06 15:16:07.472657 steve-TURIND8-2L2T kernel: Node 0 DMA: 0*4kB 0*8kB 0*16kB 0*32kB 0*64kB 0*128kB 0*256kB 0*512kB 1*1024kB (U) 2*2048kB (UM) 2*4096kB (M) = 13312kB
+Dec 06 15:16:07.472665 steve-TURIND8-2L2T kernel: Node 0 DMA32: 274*4kB (UMEC) 177*8kB (UMEC) 305*16kB (UMEC) 240*32kB (UMEC) 160*64kB (UMEC) 88*128kB (UME) 60*256kB (UM) 38*512kB (UM) 0*1024kB 0*2048kB 0*4096kB = 71392kB
+Dec 06 15:16:07.472676 steve-TURIND8-2L2T kernel: Node 0 Normal: 30660*4kB (UMEC) 19374*8kB (UMEC) 12459*16kB (UMEC) 13402*32kB (UMEC) 7794*64kB (UMEC) 3891*128kB (UME) 1370*256kB (UME) 240*512kB (UME) 28*1024kB (UM) 1*2048kB (U) 0*4096kB = 2407024kB
+Dec 06 15:16:07.472685 steve-TURIND8-2L2T kernel: Node 0 hugepages_total=0 hugepages_free=0 hugepages_surp=0 hugepages_size=1048576kB
+Dec 06 15:16:07.472693 steve-TURIND8-2L2T kernel: Node 0 hugepages_total=0 hugepages_free=0 hugepages_surp=0 hugepages_size=2048kB
+Dec 06 15:16:07.472701 steve-TURIND8-2L2T kernel: 1921864 total pagecache pages
+Dec 06 15:16:07.472709 steve-TURIND8-2L2T kernel: 82027 pages in swap cache
+Dec 06 15:16:07.472714 steve-TURIND8-2L2T kernel: Free swap  = 36731532kB
+Dec 06 15:16:07.472719 steve-TURIND8-2L2T kernel: Total swap = 37748728kB
+Dec 06 15:16:07.472726 steve-TURIND8-2L2T kernel: 4081655 pages RAM
+Dec 06 15:16:07.472732 steve-TURIND8-2L2T kernel: 0 pages HighMem/MovableOnly
+Dec 06 15:16:07.472742 steve-TURIND8-2L2T kernel: 101227 pages reserved
+Dec 06 15:16:07.472748 steve-TURIND8-2L2T kernel: 0 pages cma reserved
+Dec 06 15:16:07.472754 steve-TURIND8-2L2T kernel: 0 pages hwpoisoned
+Dec 06 15:16:07.472840 steve-TURIND8-2L2T kernel: Memory cgroup min protection 0kB -- low protection 0kB
+Dec 06 15:16:07.472915 steve-TURIND8-2L2T kernel: xe 0000:e3:00.0: [drm] Xe device coredump has been created
+Dec 06 15:16:07.473453 steve-TURIND8-2L2T kernel: xe 0000:e3:00.0: [drm] Check your /sys/class/drm/card2/device/devcoredump/data

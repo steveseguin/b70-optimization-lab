@@ -30,9 +30,13 @@ import urllib.parse
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tracked_path import resolve_tracked_links
+
+
 ROOT = Path(__file__).resolve().parents[1]
 TEXT_SUFFIXES = {".md", ".sh", ".py", ".json", ".txt", ".yml", ".yaml", ".toml", ".cfg", ".env"}
-PATH_RE = re.compile(r"(?<![\w/.$-])((?:repro|experiments|scripts|tools|packages|data|models|results|docs|families|audits)/[A-Za-z0-9_@+./=*{}$\[\]-]+)")
+PATH_RE = re.compile(r"(?<![\w/.$-])((?:repro|experiments|arcane|archive|scripts|tools|packages|data|models|results|docs|families|audits)/[A-Za-z0-9_@+./=*{}$\[\]-]+)")
 MD_LINK_RE = re.compile(r"\]\((\.{1,2}/[A-Za-z0-9_@+./-]+)\)")
 HOST_RE = re.compile(r"(?<![\w-])(/home/[A-Za-z0-9_-]+|/mnt/[A-Za-z0-9_-]+|/opt/[A-Za-z0-9_.-]+|~/\.[A-Za-z0-9_-]+|/root/[A-Za-z0-9_.-]+)(/[^\s\"'`)>;|,]*)?")
 IMAGE_RE = re.compile(r"(neural-download/[A-Za-z0-9._-]+:[A-Za-z0-9._-]+)")
@@ -166,6 +170,7 @@ def scan_package(pkg: dict, tracked: set[str], rel_cache: dict, container_script
         seeds += repo_paths(cmd)
     queue = [s for s in dict.fromkeys(seeds)]
     seen: set[str] = set()
+    aliases: set[str] = set()   # symlinked spellings already counted under their tracked target
     findings = defaultdict(list)
     images_used: dict[str, list[str]] = defaultdict(list)
     images_built: set[str] = set()
@@ -174,6 +179,18 @@ def scan_package(pkg: dict, tracked: set[str], rel_cache: dict, container_script
         if rel in seen or not rel:
             continue
         seen.add(rel)
+        real = resolve_tracked_links(ROOT, rel, tracked.__contains__)
+        if real is None:
+            findings["untracked_path"].append({"path": rel, "referenced_by": "seed"})
+            continue
+        if real != rel:
+            aliases.add(rel)
+            if real in seen:
+                continue
+            seen.add(real)
+            if rel in seeds or any(rel.startswith(d + "/") for d in lane_dirs):
+                seeds.append(real)
+            rel = real
         path = ROOT / rel
         if not path.exists():
             findings["missing_path"].append({"path": rel, "referenced_by": "seed"})
@@ -209,8 +226,13 @@ def scan_package(pkg: dict, tracked: set[str], rel_cache: dict, container_script
                 if not (ROOT / m).exists():
                     for anc in (path.parent, path.parent.parent, path.parent.parent.parent):
                         if anc != ROOT.parent and (anc / m).exists():
-                            m = str((anc / m).resolve().relative_to(ROOT))
+                            m = str((anc / m).relative_to(ROOT))
                             break
+                resolved = resolve_tracked_links(ROOT, m, tracked.__contains__)
+                if resolved is None:
+                    findings["untracked_path"].append({"path": m, "referenced_by": f"{rel}:{lineno}"})
+                    continue
+                m = resolved
                 target = ROOT / m
                 if not target.exists():
                     key = "missing_path" if kind == "recipe" else "evidence_missing_path"
@@ -225,11 +247,12 @@ def scan_package(pkg: dict, tracked: set[str], rel_cache: dict, container_script
                     queue.append(m)
             if rel.endswith(".md"):
                 for m in MD_LINK_RE.findall(line):
-                    target = (path.parent / m).resolve()
-                    try:
-                        r = str(target.relative_to(ROOT))
-                    except ValueError:
+                    relative = (path.parent / m).relative_to(ROOT)
+                    r = resolve_tracked_links(ROOT, relative, tracked.__contains__)
+                    if r is None:
+                        findings["untracked_path"].append({"path": str(relative), "referenced_by": f"{rel}:{lineno}"})
                         continue
+                    target = ROOT / r
                     if not target.exists():
                         findings["missing_path"].append({"path": r, "referenced_by": f"{rel}:{lineno}"})
                     elif target.is_file() and r not in tracked:
@@ -282,7 +305,7 @@ def scan_package(pkg: dict, tracked: set[str], rel_cache: dict, container_script
     for k, v in findings.items():
         uniq = {json.dumps(x, sort_keys=True): x for x in v}
         findings[k] = list(uniq.values())
-    return {"id": pkg["id"], "status": pkg.get("status"), "files_crawled": len(seen), "findings": dict(findings),
+    return {"id": pkg["id"], "status": pkg.get("status"), "files_crawled": len(seen - aliases), "findings": dict(findings),
             "release_assets_unavailable": bool(unavailable_tags),
             "warnings": [f"Release assets unavailable for {tag}; existence not checked" for tag in sorted(unavailable_tags)]}
 

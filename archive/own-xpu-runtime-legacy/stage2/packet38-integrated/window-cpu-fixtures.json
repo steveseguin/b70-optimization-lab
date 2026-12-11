@@ -1,0 +1,159 @@
+{
+  "schema": "packet38.window-cpu-rehearsal.v1",
+  "passed": true,
+  "device_executed": false,
+  "no_speed_claim": true,
+  "phase": "fixtures",
+  "rows": [
+    {
+      "window": "K0",
+      "passed": true,
+      "device_executed": false,
+      "cpu_receipt_contract": true,
+      "scope": "source/argument contract only; SYCL bundle build remains coordinator-only",
+      "kernel_execution": false,
+      "host_authorization_refused": true
+    },
+    {
+      "window": "K1a",
+      "passed": true,
+      "device_executed": false,
+      "cpu_receipt_contract": true,
+      "retained_artifacts": {
+        "fixture.log": {
+          "path": "fixture.log.gz",
+          "sha256": "53d17be4c4ea11fe4113cc33aaac7ebaee8f25367e375186d321a535694659eb",
+          "uncompressed_sha256": "f03b36b1c8f33e1794e75a0003ef5d3623ea21a42eb32010eb318321d4a85ee1",
+          "uncompressed_bytes": 24
+        },
+        "linked.log": {
+          "path": "linked.log.gz",
+          "sha256": "d326e97c615cf3bfabfae9cf2a41bec41c3946aeaa70da346d571c1e5ac25ad6",
+          "uncompressed_sha256": "e9d3cbdfbd5547f1ede43efaf0408ef7c96ece0757c346fb0c296176de67a378",
+          "uncompressed_bytes": 35
+        },
+        "run0/events.jsonl": {
+          "path": "run0/events.jsonl.gz",
+          "sha256": "1660ff73c8a3ae661343747f60f3894b69b86b7cd324a4a32018bb763c123c08",
+          "uncompressed_sha256": "a8fc0f1e40fc6321ed93921f649b7fb13d9af1b37ecada9fe6924e64f4200ae5",
+          "uncompressed_bytes": 1588290
+        },
+        "run0/output.bin": {
+          "path": "run0/output.bin.gz",
+          "sha256": "c07865ae96d10ede268bb8f50fb0d29f1e771027472c2549dd2f51bcf7966caa",
+          "uncompressed_sha256": "4a5b0c8e2d090eab6593f375470ad36685750766b43c39144fece2ae34ca5fb0",
+          "uncompressed_bytes": 23175840
+        }
+      },
+      "fixture_binary_sha256": "dfdcbb74668b2533ec7e2ddfb6af607c8521127bdcf8dec0c6f61b7825bb6d9c",
+      "linked_binary_sha256": "d8bccf56a714336614be6dd0680274cb3c74af519c1ba0d3a2915b8018ccc215",
+      "pids": [
+        655712,
+        655726
+      ],
+      "fixture_entry_checks": 446,
+      "linked_checks": 216,
+      "validation_only": true,
+      "receipts": {
+        "run0/receipt.json": "f6240f074314433508a3678549dbe14c0dcb45e1ad2dd8deaa68bbe6c9a93eff",
+        "linked/receipt.json": "c7d173cd5e2e631958fac331522332f33a3b512bafdb66d77fffe335eacd55ec"
+      }
+    },
+    {
+      "window": "K1b",
+      "passed": true,
+      "device_executed": false,
+      "cpu_receipt_contract": true,
+      "retained_artifacts": {
+        "fixture.log": {
+          "path": "fixture.log.gz",
+          "sha256": "53d17be4c4ea11fe4113cc33aaac7ebaee8f25367e375186d321a535694659eb",
+          "uncompressed_sha256": "f03b36b1c8f33e1794e75a0003ef5d3623ea21a42eb32010eb318321d4a85ee1",
+          "uncompressed_bytes": 24
+        },
+        "linked.log": {
+          "path": "linked.log.gz",
+          "sha256": "d326e97c615cf3bfabfae9cf2a41bec41c3946aeaa70da346d571c1e5ac25ad6",
+          "uncompressed_sha256": "e9d3cbdfbd5547f1ede43efaf0408ef7c96ece0757c346fb0c296176de67a378",
+          "uncompressed_bytes": 35
+        },
+        "run0/events.jsonl": {
+          "path": "run0/events.jsonl.gz",
+          "sha256": "1660ff73c8a3ae661343747f60f3894b69b86b7cd324a4a32018bb763c123c08",
+          "uncompressed_sha256": "a8fc0f1e40fc6321ed93921f649b7fb13d9af1b37ecada9fe6924e64f4200ae5",
+          "uncompressed_bytes": 1588290
+        },
+        "run0/output.bin": {
+          "path": "run0/output.bin.gz",
+          "sha256": "c865f2f7e16cc08cdc656ba0df5c450d1d6316df66dfb40fac55377666e41971",
+          "uncompressed_sha256": "9aee96b4077511599fd15db0decf21565c59702b1e3a22cfef81a289c35d3577",
+          "uncompressed_bytes": 23175840
+        }
+      },
+      "fixture_binary_sha256": "dfdcbb74668b2533ec7e2ddfb6af607c8521127bdcf8dec0c6f61b7825bb6d9c",
+      "linked_binary_sha256": "d8bccf56a714336614be6dd0680274cb3c74af519c1ba0d3a2915b8018ccc215",
+      "pids": [
+        655733,
+        655738
+      ],
+      "fixture_entry_checks": 446,
+      "linked_checks": 216,
+      "validation_only": true,
+      "receipts": {
+        "run0/receipt.json": "81a561aaee88355cce16e89d3edc6fb6798aefce10546ad892b8ebe1a711fa69",
+        "linked/receipt.json": "c7d173cd5e2e631958fac331522332f33a3b512bafdb66d77fffe335eacd55ec"
+      }
+    },
+    {
+      "window": "K2",
+      "passed": true,
+      "device_executed": false,
+      "cpu_receipt_contract": true,
+      "retained_artifacts": {
+        "fixture.log": {
+          "path": "fixture.log.gz",
+          "sha256": "2bdd62669524714e4d47f54b1814369d0636c45b73b9f18d2d550fe435dd9e45",
+          "uncompressed_sha256": "9eadbf48c2eea420ef37b5fc5a2d1cb0b8a731bf3d071e1b8ce8329374fbfd0d",
+          "uncompressed_bytes": 23
+        },
+        "run0/events.jsonl": {
+          "path": "run0/events.jsonl.gz",
+          "sha256": "a9d5590ddb13787d490e41c5545b76acbacdac6540c6aaaff55e7224e3ce0463",
+          "uncompressed_sha256": "f63790a436db4b778a6cfde1fa81e7a9540fbb48f232ca285d74b236b1ea51fc",
+          "uncompressed_bytes": 500632
+        },
+        "summary.log": {
+          "path": "summary.log.gz",
+          "sha256": "ce1b26ebf378ffc831140e35daf308b203809e45f2796a4c6ee7032170ca57a9",
+          "uncompressed_sha256": "d8e06ed45699d4d90c8fd727d7be3fd8785b543a6b9965c5f6b0e0bf7152c19e",
+          "uncompressed_bytes": 35078
+        }
+      },
+      "summary_archive": "evidence/window-cpu-k2-summary.json.gz",
+      "summary_archive_sha256": "361c4a735d2b17e2e9d9bd777ddd4814c8d2671d001ddfa0ebd13d53f10dde07",
+      "summary_sha256": "b1d3dc1b04eda7136bbf99c93f0adfb99e805dd0d7feb99437b446d2e5697a24",
+      "fixture_binary_sha256": "9a1377cb0f48ce3ff6b6b1c08d901ef924565f6c1495a56b1d68bea13825cb3c",
+      "entry_checks": 72,
+      "summary_exercised": true,
+      "device_timing_rejected": true,
+      "summary_failure_count": 3090,
+      "summary_failure_examples": [
+        "activation/specialised: ffn-routed-act-1.fixture: missing repetitions: activation/packet18",
+        "activation/specialised: ffn-routed-act-1.fixture: missing repetitions: activation/specialised",
+        "activation/specialised: ffn-routed-act-1.fixture: no valid repetitions: activation/packet18",
+        "activation/specialised: ffn-routed-act-1.fixture: no valid repetitions: activation/specialised"
+      ],
+      "validation_only": true
+    }
+  ],
+  "wrapper_tests": 0,
+  "wrapper_tests_deferred_to": "window-cpu-models.json",
+  "new_latch_regressions": 3,
+  "binary_sha256": "0b98e1ed834b92885052eb706b6cfee0e2a3068639396c991ab72bf2a19fb134",
+  "limitations": [
+    "K0 SYCL bundle build has no host equivalent and remains coordinator-only",
+    "K1 registration dryrun uses validation-only mode; full arithmetic gate is separate",
+    "CPU K2 emits zero GPU timestamps and is required to fail device timing admission",
+    "mini requests exercise receipts/controller/reset; real-model oracle windows remain pending"
+  ]
+}

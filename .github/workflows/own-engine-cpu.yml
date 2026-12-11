@@ -4,10 +4,14 @@ on:
   push:
     paths:
       - 'experiments/own-xpu-runtime/engine/**'
+      - 'archive/own-xpu-runtime-legacy/engine/**'
+      - 'archive/own-xpu-runtime-legacy/gsq-rco-iq3s/**'
       - '.github/workflows/own-engine-cpu.yml'
   pull_request:
     paths:
       - 'experiments/own-xpu-runtime/engine/**'
+      - 'archive/own-xpu-runtime-legacy/engine/**'
+      - 'archive/own-xpu-runtime-legacy/gsq-rco-iq3s/**'
       - '.github/workflows/own-engine-cpu.yml'
 
 permissions:

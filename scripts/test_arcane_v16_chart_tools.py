@@ -99,8 +99,9 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(sweep.count_faults(lines)), 2)
 
     def test_engine_metadata_matches_lane(self):
+        mock_mtp3 = MOCK_PLAIN.replace("mtp=0", "mtp=3, steps=80")
         for key, mode, output in (
-            ("gemma4-1x", "lossless", MOCK_PLAIN),
+            ("gemma4-1x", "lossless", mock_mtp3),
             ("qwen4-xebit4-1x", "lossless", MOCK_SPEC),
             ("qwen38-2x", "balanced", MOCK_ADAPT),
         ):
@@ -124,7 +125,7 @@ class ParseTests(unittest.TestCase):
     def test_inkling_balanced_has_fp16_kv(self):
         for key, tp in (("inkling-1x", 1), ("inkling-4x", 4)):
             lane, = sweep.select_lanes(key)
-            tail = f"[kv=f16, tp={tp}, slots=1, dflash2=7, steps=60, mode=balanced]"
+            tail = f"[kv=f16, tp={tp}, slots=1, mtp=7(adapt), steps=60, mode=balanced]"
             with self.subTest(lane=key):
                 self.assertEqual(sweep.validate_decode(lane, "balanced", tail), [])
                 self.assertTrue(sweep.validate_decode(lane, "balanced", tail.replace("f16", "q8_0")))
@@ -296,6 +297,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --mode) mode=$2 ;;
         --dflash) draft='dflash2=7, steps=60' ;;
+        --draft) draft='mtp=3, steps=80' ;;
     esac
     shift
 done
@@ -388,7 +390,7 @@ echo "DECODE  256 tok in 2000.00 ms ($t tok/s) [kv=$kv, tp=1, slots=1, $draft, m
         iq3 = rows["1× B70 · GSQ-RCO-IQ3_S (16.8 GiB)"]["values"]
         self.assertEqual((iq3["lossless"], iq3["balanced"], iq3["speed"]), (100.0, 110.0, 120.0))
         self.assertIsNone(rows["4× B70 · Full BF16 (unquantized)"]["values"]["lossless"])
-        self.assertEqual(rows["1× B70 · Gemma-4 26B-A4B (Q8_K_XL)"]["values"]["balanced"], 110.0)
+        self.assertEqual(rows["1× B70 · Gemma-4 26B-A4B + MTP"]["values"]["balanced"], 110.0)
         self.assertEqual(data["sweep"]["total_new_gpu_faults"], 0)
         self.assertEqual(data["sweep"]["device_used_vram_mib_at_start"], {"0": 0.0})
         self.assertEqual(len(data["sweep"]["prompts"]), 3)

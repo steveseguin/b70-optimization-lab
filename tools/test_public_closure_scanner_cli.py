@@ -18,7 +18,8 @@ class PackageSelectionTests(unittest.TestCase):
         self.repo = Path(temporary.name)
         for dirname in ("packages", "repro", "tools"):
             (self.repo / dirname).mkdir()
-        shutil.copyfile(SCANNER, self.repo / "tools" / SCANNER.name)
+        for source in (SCANNER, SCANNER.with_name("tracked_path.py")):
+            shutil.copyfile(source, self.repo / "tools" / source.name)
         packages = [
             {"id": "clean", "guide": "repro/clean.md", "manifest": "packages/clean.json", "status": "candidate"},
             {"id": "broken", "guide": "repro/missing.md", "manifest": "packages/broken.json", "status": "candidate"},
@@ -61,6 +62,21 @@ class PackageSelectionTests(unittest.TestCase):
         self.assertEqual([entry["id"] for entry in report], ["clean", "info"])
         self.assertTrue(report[1]["informational"])
         self.assertIn("missing_path", report[1]["findings"])
+
+    def test_every_link_and_target_must_be_tracked(self):
+        archive = self.repo / "archive"
+        archive.mkdir()
+        (archive / "target.txt").write_text("fixture")
+        (archive / "leaf.txt").symlink_to("target.txt")
+        (self.repo / "repro/old").symlink_to("../archive", target_is_directory=True)
+        (self.repo / "repro/clean.md").write_text("[file](./old/leaf.txt)\n")
+        for name in ("repro/old", "archive/leaf.txt", "archive/target.txt"):
+            result, report = self.scan("clean")
+            self.assertEqual(result.returncode, 1, name)
+            self.assertIn("untracked_path", report[0]["findings"])
+            subprocess.run(["git", "-C", str(self.repo), "add", "--", name], check=True)
+        result, report = self.scan("clean")
+        self.assertEqual(result.returncode, 0, report)
 
     def test_real_blocking_findings_still_fail(self):
         for selection in (("broken",), ()):

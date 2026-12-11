@@ -1,0 +1,1087 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "cases": 60,
+  "rows": [
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "none",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "ngram",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "hit",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "miss",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 135.20133995916694
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "mtp",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 147.6581829774659
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "none",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "ngram",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "hit",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "miss",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 132.49701997847296
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "mtp",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 135.61869697878137
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "none",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "ngram",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "hit",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "miss",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 143.85268394835293
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "gnu-host",
+      "mode": "mtp",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 139.96413600398228
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "none",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "ngram",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "hit",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "miss",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 138.81168997613713
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 2292,
+      "compiler": "gnu-host",
+      "mode": "mtp",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 144.81535396771505
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "none",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "ngram",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "hit",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "miss",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 118.1736979924608
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "mtp",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 118.71555700781755
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "none",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "ngram",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "hit",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "miss",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 112.24502700497396
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "mtp",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 125.9787579474505
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "none",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "ngram",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "hit",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "miss",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 116.1521709873341
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "mtp",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 113.17951499950141
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "none",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "ngram",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "hit",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "miss",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 126.01676001213491
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "icpx-host",
+      "mode": "mtp",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 110.897357983049
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "none",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "ngram",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "hit",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "miss",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 186.88400098471902
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "mtp",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 173.83644095389172
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "none",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "ngram",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "hit",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "miss",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 172.4665600049775
+      }
+    },
+    {
+      "timing": "token",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "mtp",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 175.3645179560408
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "none",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "ngram",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "hit",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "miss",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 176.04678295901977
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "legacy",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "mtp",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 202.46071100700647
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "none",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 0,
+        "hits": 0,
+        "misses": 0,
+        "no_guess": 7,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "ngram",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 6,
+        "hits": 6,
+        "misses": 0,
+        "no_guess": 1,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "hit",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 7,
+        "misses": 0,
+        "no_guess": 0,
+        "redo_ms": 0.0
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "miss",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 165.80262000206858
+      }
+    },
+    {
+      "timing": "class",
+      "host_path": "prepared",
+      "argument_blocks": 0,
+      "compiler": "asan",
+      "mode": "mtp",
+      "binary_sha256": "4b0ebbed323335216952e4bc6f7d55a826e2ac5e373bffeb2d8f7e655787482d",
+      "tokens": 8,
+      "fixtures": 32,
+      "state_files": 1296,
+      "stats": {
+        "guesses": 7,
+        "hits": 0,
+        "misses": 7,
+        "no_guess": 0,
+        "redo_ms": 182.9343779827468
+      }
+    }
+  ]
+}

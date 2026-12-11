@@ -596,18 +596,18 @@ Style genome (duotone-hixffp):
           <tbody>
             <tr>
               <td><strong>Qwen4-35B-A3B</strong> <small style="color:var(--muted);">(XeBit4 / UD-Q4_K_XL / IQ3_S / BF16)</small></td>
-              <td><strong>305.9</strong> (4&times; XeBit4 LMX) &middot; <strong>402.7</strong> (4&times; 1-user) &middot; <strong>614.6 agg tok/s</strong> (4&times; C=4 MTP)</td>
-              <td>Single 100 MiB <code>Arcane v1.5</code> &middot; 4&times; P2P M=2048 Prefill (5,293 tok/s) &middot; Universal Speculative Sampling &middot; Tool Calling &middot; Ollama/Open WebUI &middot; 0 B VRAM HostPrefixCache &middot; 2 MiB VMM KV</td>
+              <td><strong>306.1 / 395.9 / 473.4</strong> (1&times;/2&times;/4&times; XeBit4 + DFlash-2, lossless, v1.6 sweep) &middot; 305.9 (4&times; XeBit4 LMX) &middot; 614.6 agg tok/s (4&times; C=4 MTP)</td>
+              <td>Single 113 MiB <code>Arcane v1.6</code> &middot; lossy Balanced / Speed up to 510.2 / 592.3 tok/s (4&times;) &middot; 4&times; P2P M=2048 Prefill (5,293 tok/s) &middot; Universal Speculative Sampling &middot; Tool Calling &middot; Ollama/Open WebUI &middot; 0 B VRAM HostPrefixCache &middot; 2 MiB VMM KV</td>
             </tr>
             <tr>
               <td><strong>Inkling-2-Mini</strong> <small style="color:var(--muted);">(UD-IQ4_XS / IQ2_S)</small></td>
-              <td><strong>222</strong> (1&times;) &middot; <strong>279</strong> (2&times;) &middot; <strong>295&ndash;339</strong> (4&times;) &middot; <strong>807 tok/s</strong> (wide)</td>
+              <td><strong>165.4 / 244.2</strong> (1&times;/4&times; lossless, v1.6 sweep) &middot; 222 / 279 / 295 (1&times;/2&times;/4&times; LMX) &middot; 807 tok/s (wide)</td>
               <td>Unified native graph + HTTP &middot; <strong>512K ctx on 1&times; B70</strong> (16.1 GiB VMM) &middot; IQ2_S (9.18 GiB, 40.3 tok/s)</td>
             </tr>
             <tr>
               <td><strong>MiniCPM5-2B, LFM3-1.7B &amp; Gemma-4 E4B</strong></td>
               <td><strong>181.0</strong> &middot; <strong>113.8</strong> (<a href="https://github.com/steveseguin/b70-optimization-lab/issues/212">1.23 GiB reported with 256K configured; occupied context unreported</a>) &middot; <strong>86.3 tok/s</strong> (3.00 GiB)</td>
-              <td><code>Arcane v1.5</code> &middot; Gemma-4 26B TP=2 P2P+MTP (157.6 tok/s, 14.15 GiB/card; 1&times; 130.3) &middot; Qwen3.8-27B TP=2 P2P+MTP (78.1 tok/s, 2.45&times;) &middot; All-Graph HostPrefixCache &middot; 12.3&times; LFM3-NVFP4</td>
+              <td><code>Arcane v1.6</code> lossless sweep: Gemma-4 26B-A4B + MTP 122.1 / 151.1 tok/s (1&times;/2&times;) &middot; Qwen3.8-27B Q4_K_M + MTP 54.3 / 84.5 tok/s (1&times;/2&times;) &middot; All-Graph HostPrefixCache &middot; 12.3&times; LFM3-NVFP4</td>
             </tr>
             <tr>
               <td><strong>Qwen3.5-9B &amp; Phi-4-mini</strong> <small style="color:var(--muted);">(Q8_0)</small></td>
@@ -631,6 +631,8 @@ Style genome (duotone-hixffp):
             </tr>
           </tbody>
         </table>
+        <p style="margin:10px 0 0;font-size:.9em;color:var(--muted);">v1.6 numbers: single-user decode, mean of 3 fixed prompts, gen 256, ctx 8K, fresh process per prompt, 0 new GPU faults (<a href="docs/release-notes/arcane-v1.6-sweep-receipts.json">receipt</a> &middot; <a href="docs/release-notes/arcane-v1.6-universal.md">release notes</a>). <strong>Lossless</strong> is bit-exact with an FP16 KV cache; Balanced and Speed are lossy options and never the headline.</p>
+        <p style="margin:8px 0 0;"><img src="docs/assets/arcane-v1.6-b70-qwen4-chart.png" alt="Arcane v1.6 on Intel Arc Pro B70: single-user decode tok/s, Lossless vs Balanced vs Speed" style="max-width:100%;height:auto;" loading="lazy"></p>
       </div>
 
       <div class="install-box">

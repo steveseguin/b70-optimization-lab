@@ -25,6 +25,10 @@ from urllib.request import Request, urlopen
 import zipfile
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tracked_path import resolve_tracked_links
+
+
 FORMAT = "neural.download.recipe-publication.v2"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
@@ -55,13 +59,17 @@ def _sha256(path: Path) -> str:
 
 
 def _is_tracked(repo: Path, path: PurePosixPath) -> bool:
-    result = subprocess.run(
-        ["git", "-C", str(repo), "ls-files", "--error-unmatch", "--", path.as_posix()],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    return result.returncode == 0
+    def indexed(name: str) -> bool:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "--literal-pathspecs", "ls-files", "-z", "--", name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return result.returncode == 0 and result.stdout == name.encode() + b"\0"
+
+    target = resolve_tracked_links(repo, path, indexed)
+    return target is not None and indexed(target)
 
 
 def _git_blob(repo: Path, commit: str, path: str) -> bytes | None:
@@ -132,7 +140,7 @@ def _validate_build_script(repo: Path, script: Path, errors: list[str]) -> None:
             continue
         if not referenced.is_file():
             errors.append(f"{label}: referenced file does not exist: {relative.as_posix()}")
-        elif not _is_tracked(repo, PurePosixPath(relative.as_posix())):
+        elif not _is_tracked(repo, referenced.relative_to(repo)):
             errors.append(f"{label}: referenced file is not tracked: {relative.as_posix()}")
 
     # A digest beside a path in the same build script is an executable
@@ -786,7 +794,7 @@ def main() -> int:
     errors: list[str] = []
     for value in manifests:
         path = value if value.is_absolute() else repo / value
-        errors.extend(validate_manifest(repo, path.resolve(), args.check_remote))
+        errors.extend(validate_manifest(repo, path, args.check_remote))
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)

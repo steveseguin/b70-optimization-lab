@@ -1,0 +1,182 @@
+{
+  "passed": true,
+  "rows": [
+    {
+      "stage": "prepared_unit_gate.py",
+      "returncode": 0,
+      "seconds": 11.082010251993779,
+      "peak_packet_anonymous_bytes": 1933430784,
+      "log": "build/campaign-prepared_unit_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "prepared_host_benchmark.py",
+      "returncode": 0,
+      "seconds": 2.3622401840111706,
+      "peak_packet_anonymous_bytes": 1799528448,
+      "log": "build/campaign-prepared_host_benchmark.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "p33_candidate_gates.py",
+      "returncode": 0,
+      "seconds": 16.856904426997062,
+      "peak_packet_anonymous_bytes": 1909350400,
+      "log": "build/campaign-p33_candidate_gates.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "test_k2_selection.py",
+      "returncode": 0,
+      "seconds": 0.2161298059800174,
+      "peak_packet_anonymous_bytes": 1535352832,
+      "log": "build/campaign-test_k2_selection.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "test_k2_admission.py",
+      "returncode": 0,
+      "seconds": 0.6355788230139297,
+      "peak_packet_anonymous_bytes": 1569615872,
+      "log": "build/campaign-test_k2_admission.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "review_prepared_gate.py",
+      "returncode": 0,
+      "seconds": 0.2101117419952061,
+      "peak_packet_anonymous_bytes": 1521618944,
+      "log": "build/campaign-review_prepared_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "test_submission_overlay.py",
+      "returncode": 0,
+      "seconds": 0.21431410900549963,
+      "peak_packet_anonymous_bytes": 1557381120,
+      "log": "build/campaign-test_submission_overlay.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "argument_state_gate.py",
+      "returncode": 0,
+      "seconds": 0.21461485399049707,
+      "peak_packet_anonymous_bytes": 1557594112,
+      "log": "build/campaign-argument_state_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "cpu_gates.py",
+      "returncode": 0,
+      "seconds": 0.21005910300300457,
+      "peak_packet_anonymous_bytes": 1546772480,
+      "log": "build/campaign-cpu_gates.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "p33_linked_fixture_gate.py",
+      "returncode": 0,
+      "seconds": 1.480449763010256,
+      "peak_packet_anonymous_bytes": 1737879552,
+      "log": "build/campaign-p33_linked_fixture_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "fixture_gate.py",
+      "returncode": 0,
+      "seconds": 154.52926428001956,
+      "peak_packet_anonymous_bytes": 2890805248,
+      "log": "build/campaign-fixture_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "validation_gate.py",
+      "returncode": 0,
+      "seconds": 18.35861393099185,
+      "peak_packet_anonymous_bytes": 2155237376,
+      "log": "build/campaign-validation_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "entry_codes.py",
+      "returncode": 0,
+      "seconds": 0.21056016499642283,
+      "peak_packet_anonymous_bytes": 1561694208,
+      "log": "build/campaign-entry_codes.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "test_window.py",
+      "returncode": 0,
+      "seconds": 1.498924571002135,
+      "peak_packet_anonymous_bytes": 2705006592,
+      "log": "build/campaign-test_window.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "identity_tree_test.py",
+      "returncode": 0,
+      "seconds": 0.2106469180143904,
+      "peak_packet_anonymous_bytes": 1561620480,
+      "log": "build/campaign-identity_tree_test.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "capture_gate.py",
+      "returncode": 0,
+      "seconds": 1.9247808180225547,
+      "peak_packet_anonymous_bytes": 1773010944,
+      "log": "build/campaign-capture_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "expert_down_review_gate.py",
+      "returncode": 0,
+      "seconds": 3.183173272991553,
+      "peak_packet_anonymous_bytes": 1741893632,
+      "log": "build/campaign-expert_down_review_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "test_state_machine.py",
+      "returncode": 0,
+      "seconds": 0.6347092390060425,
+      "peak_packet_anonymous_bytes": 1578147840,
+      "log": "build/campaign-test_state_machine.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "test_mtp_controller.py",
+      "returncode": 0,
+      "seconds": 0.21475978498347104,
+      "peak_packet_anonymous_bytes": 1562710016,
+      "log": "build/campaign-test_mtp_controller.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "run_fault_gate.py",
+      "returncode": 0,
+      "seconds": 1.9157920999859925,
+      "peak_packet_anonymous_bytes": 2428551168,
+      "log": "build/campaign-run_fault_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "canary_host_gate.py",
+      "returncode": 0,
+      "seconds": 1.0609580329910386,
+      "peak_packet_anonymous_bytes": 1578020864,
+      "log": "build/campaign-canary_host_gate.py.log",
+      "device_executed": false
+    },
+    {
+      "stage": "controller-review",
+      "returncode": 0,
+      "seconds": 1.495489587978227,
+      "peak_packet_anonymous_bytes": 1588715520,
+      "log": "build/campaign-controller-review.log",
+      "device_executed": false
+    }
+  ],
+  "device_executed": false
+}

@@ -1,0 +1,3748 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "cases": [
+    {
+      "receipt": "cancellation-retention-mini-native.json",
+      "receipt_sha256": "f6f7fdf719103b6081d99ce7c8be21e50a5419afa88af1c32cc00ae77acfe4bf",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "controller": "native",
+      "real_model": false,
+      "reference_archive": "evidence/scratch-p40-cancellation-1791836052763747551-reference.jsonl.gz",
+      "reference_archive_sha256": "844f7aa14dd1b0ed35f395def37bb9ddd0fb2ba45b4d93a865776de013b6e405",
+      "reference_inventory": {
+        "rank0": {
+          "model": {
+            "standalone_target_mutable": {
+              "card0:parallel-controls:0": {
+                "bytes": 12,
+                "sha256": "15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b"
+              },
+              "card0:attention-scores:0": {
+                "bytes": 1056,
+                "sha256": "10e2103ee73921931a7828ebdf325d3a3a64c7a90cc1da5c0ca6fe17b1e3dd78"
+              },
+              "card0:attention-probabilities:0": {
+                "bytes": 1056,
+                "sha256": "10e2103ee73921931a7828ebdf325d3a3a64c7a90cc1da5c0ca6fe17b1e3dd78"
+              },
+              "card0:layer-snapshots:0": {
+                "bytes": 6144,
+                "sha256": "fd9243e1ba57263ed469c3bdbd7ade6ec5254e7ed924a9f5737fa44749933cc0"
+              },
+              "card0:prepared-fp32-input": {
+                "bytes": 696320,
+                "sha256": "4de4587a2d6c66b26de7180a2fb6fd357f2bdc3b8fbe097db00049a354b8cb1f"
+              },
+              "card0:gemv-workspace": {
+                "bytes": 8388608,
+                "sha256": "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
+              },
+              "card0:compact-routes": {
+                "bytes": 120,
+                "sha256": "6edd9f6f9cc92cded36e6c4a580933f9c9f1b90562b46903b806f21902a1a54f"
+              },
+              "card0:ordered-mixture": {
+                "bytes": 32,
+                "sha256": "5efb8586df4fa2bf47c44586ed8f5566f4de672f9f01de4c91eefe7a604e0957"
+              },
+              "card0:mixture-one": {
+                "bytes": 4,
+                "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c"
+              },
+              "card0:operator-scratch": {
+                "bytes": 268435456,
+                "sha256": "4eaee8c359d2f822c2441ceb175b4dd206d4bdaa5825c6d8c442c7cf4c518c22"
+              },
+              "card0:speculative-private-image": {
+                "bytes": 277542524,
+                "sha256": "7af71ea409c490f0ed0faf5b0e358796c201fd1afed038589e62fae3ba503e3d"
+              }
+            },
+            "lookup_ids_sha256": {
+              "blk.1.ple.lookup": "8a42780c8cd212235b8b6ac266e51eb8fb874ac54851ad239e527847aacdb6db",
+              "embedding": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450"
+            },
+            "selected": [
+              []
+            ],
+            "loaded_layer": [
+              -1
+            ],
+            "fp32_cache": [
+              {
+                "source": null,
+                "extent": 0
+              }
+            ],
+            "bank_parity": 0,
+            "history0": 1,
+            "history1": 1,
+            "poisoned": false
+          },
+          "logical_event": 1056,
+          "raw_sha256": "14674c4bef879b4fcb7f744a370add9313d74fc13f0e759bfe156b4f04fbf159"
+        },
+        "rank1": {
+          "model": {
+            "standalone_target_mutable": {
+              "card0:parallel-controls:0": {
+                "bytes": 12,
+                "sha256": "15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b"
+              },
+              "card0:attention-scores:0": {
+                "bytes": 1056,
+                "sha256": "10e2103ee73921931a7828ebdf325d3a3a64c7a90cc1da5c0ca6fe17b1e3dd78"
+              },
+              "card0:attention-probabilities:0": {
+                "bytes": 1056,
+                "sha256": "10e2103ee73921931a7828ebdf325d3a3a64c7a90cc1da5c0ca6fe17b1e3dd78"
+              },
+              "card0:layer-snapshots:0": {
+                "bytes": 6144,
+                "sha256": "fd9243e1ba57263ed469c3bdbd7ade6ec5254e7ed924a9f5737fa44749933cc0"
+              },
+              "card0:prepared-fp32-input": {
+                "bytes": 696320,
+                "sha256": "4de4587a2d6c66b26de7180a2fb6fd357f2bdc3b8fbe097db00049a354b8cb1f"
+              },
+              "card0:gemv-workspace": {
+                "bytes": 8388608,
+                "sha256": "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
+              },
+              "card0:compact-routes": {
+                "bytes": 120,
+                "sha256": "6edd9f6f9cc92cded36e6c4a580933f9c9f1b90562b46903b806f21902a1a54f"
+              },
+              "card0:ordered-mixture": {
+                "bytes": 32,
+                "sha256": "6fa44d86cbc7b32fe1809072c06ff3947f261f9c5e27ab98b8633018dd484be6"
+              },
+              "card0:mixture-one": {
+                "bytes": 4,
+                "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c"
+              },
+              "card0:operator-scratch": {
+                "bytes": 268435456,
+                "sha256": "2046b78a664c1e63d45cc22da91663550c9ebfbccf8c59f8700ff6362a758a86"
+              }
+            },
+            "lookup_ids_sha256": {},
+            "selected": [
+              []
+            ],
+            "loaded_layer": [
+              -1
+            ],
+            "fp32_cache": [
+              {
+                "source": null,
+                "extent": 0
+              }
+            ],
+            "bank_parity": 0,
+            "history0": 15,
+            "history1": 15,
+            "poisoned": false
+          },
+          "logical_event": 968,
+          "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+        }
+      },
+      "rows": [
+        {
+          "launch_boundary": 0,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-0.jsonl.gz",
+          "archive_sha256": "8895e845cb2e1044aa9737a3522e77f9fc373775c97818adcfd0703b5df9ef3b",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1056,
+              "raw_sha256": "14674c4bef879b4fcb7f744a370add9313d74fc13f0e759bfe156b4f04fbf159"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 1,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-1.jsonl.gz",
+          "archive_sha256": "dd5f3c75257a0e0de3edacf9133efc65c0e786de3387980f7b9b8e95b8234d74",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1063,
+              "raw_sha256": "1fbc3fbd889dbff1ea49cba728fbdc31f64a2387fa09c909548bdb0685d194cc"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 2,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-2.jsonl.gz",
+          "archive_sha256": "b5761a2f6982d182e30a761bc84197eb1a73d3911b0dd47967b9adddacf32d32",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1077,
+              "raw_sha256": "7a5552dc9a1face9e29804ca2d57a33d20581388c1008a18f3db58340d4d0a00"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 3,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-3.jsonl.gz",
+          "archive_sha256": "d55c0342a97ec038acb687a1a10badbbd60ac9564fdcf6ae9eb2b600af86272f",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1077,
+              "raw_sha256": "7a5552dc9a1face9e29804ca2d57a33d20581388c1008a18f3db58340d4d0a00"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 4,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-4.jsonl.gz",
+          "archive_sha256": "4e7ef0039ddfeade7e1d81d9c355c6a405fd29bd36d9d327760dd0a07c5eecb3",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1084,
+              "raw_sha256": "8776d74efc702ddb0a042d391cde6ea7c69bc50fd54fc88b7f623ae04e8e2ccc"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 5,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-5.jsonl.gz",
+          "archive_sha256": "0ac956793d067a03a597339a8f7c00b41d65f0b3642dee3941514aff46ca33d5",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1091,
+              "raw_sha256": "eeca2f6d0f0333cb0f4a5c37645eaba94387779b2e924dd78d9feb7f39388deb"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 6,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-6.jsonl.gz",
+          "archive_sha256": "c2330d2c641dedb0d375526af392a65ba09376b432132ab8d7aa683103985059",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1098,
+              "raw_sha256": "7441888e231adddaab49fd75f0ec707dee90d7003a6ba02484c00d0bcaae70ad"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 7,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-7.jsonl.gz",
+          "archive_sha256": "d7d1c3c6b700d064c35cd15fd02aef3092f637e315051106b42a82ae74650189",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1105,
+              "raw_sha256": "fc704cdad8b8d6b96669a18dff80d65c91baefec5c4369cd5fcd9e3a4cd4ff5e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 8,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-8.jsonl.gz",
+          "archive_sha256": "8afefb37cc9cfe22d27850b3b36d6bed59deebb77ee7a01e165635d3566ba8c9",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1112,
+              "raw_sha256": "1853e7993a8e10b4de0ba4966a6fcebc5ebf331effc5bab96b9c8286bbaeb422"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 9,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-9.jsonl.gz",
+          "archive_sha256": "1974df9ea6e8b0c042ab7f83758bcd806c5ff20cf61d102152e7b25b72e558b7",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1119,
+              "raw_sha256": "e453527d376e57a062cb3cb233a7dfa9a34172f1524affafbc6a7c56087cd2fb"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 10,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-10.jsonl.gz",
+          "archive_sha256": "a2865b314fab3ed408047645dd1ca6a44490b5e31c1405d1a0ad249914db9238",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1126,
+              "raw_sha256": "33b218873e6d572172d4f3fee3b3a931ac94b46b9d626e76df4542e4daac37e4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 11,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-11.jsonl.gz",
+          "archive_sha256": "25161947bc8147f7f8ad460860046a2bbefd82511ba54bb4ae8798a579d64dc8",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1133,
+              "raw_sha256": "67a57c0b027ec301dd0638475c9cb49883a14457e95778a4cba7075ff0f6c712"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 12,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-12.jsonl.gz",
+          "archive_sha256": "506b672ad4966694504a5a2007dae7ba4bab4f0b135b7dcf8a481d317d2e2944",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1140,
+              "raw_sha256": "782a28a326e8b881be5f6705b2a986ea483d942f0eeee36a7895abb914b5ad54"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 13,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-13.jsonl.gz",
+          "archive_sha256": "88a1b2b00252086a1cee38d09d7026340dc8b8284f379c56369343320137b54c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1147,
+              "raw_sha256": "91b870a34b9583799b6fae1eb4689c1603aed97d24162ef47c5cc78ccbec71d1"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 14,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-14.jsonl.gz",
+          "archive_sha256": "afd663866240792374855e7c503cf1d79fbd8d41b7529967c8e31effc6c2a10e",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1154,
+              "raw_sha256": "2ba74a82ca2060b5ee5c968990ddeb9df619d1b9c8dabecf114f651b4058163e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 15,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-15.jsonl.gz",
+          "archive_sha256": "9644f7ef942efd55ff93f52f75993d5c271ddeb7b4a784b0e4c6337309e68440",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1161,
+              "raw_sha256": "c209ff3a428857dc057abe3c37b6b698fa57959abe539c020dd1f3c10e5ed4c7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 16,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-16.jsonl.gz",
+          "archive_sha256": "de50fe107662857b6919ab81c00f719d4627f2cf5955cd3b180a796d0410489c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1168,
+              "raw_sha256": "fbe50ced0fb88d6e2127f8593ff4413984195ee0a1beb504c9b22580ff4c354e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 17,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-17.jsonl.gz",
+          "archive_sha256": "d4fc7c9d3c15f6d93309419a352a798f208b50f58e5a32b800e1fb3dccba3857",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1175,
+              "raw_sha256": "fd74c6d634747060b64d54abebc4b4310a68d65a245b6ae6cdb9b5183255bf39"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 18,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-18.jsonl.gz",
+          "archive_sha256": "f8ae1fd419be2f27556317c0e1690a50e5720636e7485e521748bb53e9a776ec",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1182,
+              "raw_sha256": "bb6302e02e39e8f99390364b6d436d0b5238a8ccb3a0c8a1d8bc524aba15e81e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 19,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-19.jsonl.gz",
+          "archive_sha256": "ea6a8ebb785e3710a66c7813548b6cd123388e24deb028576b85798a531be8b0",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1182,
+              "raw_sha256": "bb6302e02e39e8f99390364b6d436d0b5238a8ccb3a0c8a1d8bc524aba15e81e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 20,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-20.jsonl.gz",
+          "archive_sha256": "7c32090254b58198c800229c303377712dbabdc7d9d15ac5c3e5a4a6dc0b4173",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1189,
+              "raw_sha256": "d5e94d4e9299bf327a4a6dbc06d62630e41610d035e5579cca7f996662564c65"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 21,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-21.jsonl.gz",
+          "archive_sha256": "4c38ee35e5497a61ec5e20441c4a131ff056b2367dbe7868ed4f97500bb3d5b9",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1196,
+              "raw_sha256": "b85fc5c8fba5ba27d0984907c13e701c73c353d96e00192401302cb4a68c6e94"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 22,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-22.jsonl.gz",
+          "archive_sha256": "bec9d21ced565ffb4f5791828d08d9f5df3783863874ce8da71b8cf591402afd",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1203,
+              "raw_sha256": "fd8fc2b454059c176a09a45ffbbb81725e76b556c2f7b5080e4481e0923e31f2"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 23,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-23.jsonl.gz",
+          "archive_sha256": "15259e9dec0f35c0d6cc04f0ef780816cb1581d860cb3c80e1e209761e615bca",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1210,
+              "raw_sha256": "fc5e1cd8dd707eb4a522cd99424dfeaeb31e4db2bd019572cbeb34416d871224"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 24,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-24.jsonl.gz",
+          "archive_sha256": "2522bc01709fde255e9c33e2fb6fa4a646c55ed0ef5878cbddc0be30dffe31a9",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1217,
+              "raw_sha256": "a56ff74c81604d7621af816f9503ca867ce3e42951dcc6112cf6e57a7193e8e7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 25,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-25.jsonl.gz",
+          "archive_sha256": "78d3e749c1ae1e387f89fc08f3ea3dc4b9cf579a0bce54255c7b748dd3cdad7c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1224,
+              "raw_sha256": "b7d0e9f9d3a213d76b286fa81a93c33316caf53b7b07fdd07667c1ac81e9f580"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 26,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-26.jsonl.gz",
+          "archive_sha256": "87d573441e3850e858146d66096269498681b33845732de36c2c58ee4dd20207",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1231,
+              "raw_sha256": "1698ec9a9c185812cca9c42e17e196e081ab094ffbb59112cc35559896bef060"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 27,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-27.jsonl.gz",
+          "archive_sha256": "bfd905e533f0dbdd37dcba93deac57ec8f8e767f9c952e383cca85101605ed45",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1231,
+              "raw_sha256": "1698ec9a9c185812cca9c42e17e196e081ab094ffbb59112cc35559896bef060"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 28,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-28.jsonl.gz",
+          "archive_sha256": "5400f0cf3f872ca58d94c983a232d19b5b8579f2e74e6fc724217bb390b6c2b9",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1231,
+              "raw_sha256": "1698ec9a9c185812cca9c42e17e196e081ab094ffbb59112cc35559896bef060"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 29,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-29.jsonl.gz",
+          "archive_sha256": "5e8d5775da0a21b4b7594e9f1ff8f25afbe8c1638e076c6de318b8a179e38475",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1238,
+              "raw_sha256": "38752326ce97074f45ebf509ff23cbdd8cbf5a40dfe530196842a714702f8c0d"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 30,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-30.jsonl.gz",
+          "archive_sha256": "fa61a1d3d5671881437fb4c147ecd79d17a663827b83f32d8ee1980e3f97427b",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1245,
+              "raw_sha256": "e986827413d6274479064de43b6f0d535a7949d3d354bcf1d9e97811230f036d"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 31,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-31.jsonl.gz",
+          "archive_sha256": "be9f4f9b3c68bb28ec49e54f44506b4d7904861b7387e721b41d6643c5d2f072",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1252,
+              "raw_sha256": "ee64f99bb7edd5bb6b375c9fdf91e2fa69857ebc9830872b2003687d6c29697b"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 32,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-32.jsonl.gz",
+          "archive_sha256": "6371385f8527a78ab530cca585c11a9f4e72d9937f073c5337e93689ce0d56b5",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1259,
+              "raw_sha256": "ee6ac7477f30880cf1ac9902de27263f47394f6ec832dfc424cfdc9ce5553fb0"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 33,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-33.jsonl.gz",
+          "archive_sha256": "44c3e628b13bedb2829644bab9b618c150049659f8b868ffd3731dadec120a94",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1266,
+              "raw_sha256": "cab53403f8f67b09b321dd48b04123678a719b9c156db37da7b6d4fcd69524f1"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 34,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-34.jsonl.gz",
+          "archive_sha256": "8d17a3e0fe8a4d28955ea48c80becdf4ae39664eca5c5e3181af132210e673b5",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1273,
+              "raw_sha256": "f705bf9e984a7ea5862ce86fbf94583e663e738410ffaf6b429373af9223f8f5"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 35,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-35.jsonl.gz",
+          "archive_sha256": "b9a58405f0240a7dd51e1306c19d26484a9421e987b9f26e6d5dd0507701824c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1280,
+              "raw_sha256": "7d89748d8574415febdf03b847978821b44bb945d6151fc5cb1ed7340f512f61"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 36,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-36.jsonl.gz",
+          "archive_sha256": "8c00ab87decd4aca3b1abbbb8247b257fc39796203aee71421a7f793769cdd4e",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1287,
+              "raw_sha256": "83eb14d213b5c99a5c1bad28e4e873c083f2ac8a282aa3a7f297d87df7c3dd12"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 37,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-37.jsonl.gz",
+          "archive_sha256": "fc11e069dd5918f1a912ee357e8de8b5202bd9e3f208021c2ca472f00cd2b721",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1294,
+              "raw_sha256": "2c5668b3f5f9cffa406ade01a900e22785d2f85258352e0e9047db1e5eee645b"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 38,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-38.jsonl.gz",
+          "archive_sha256": "7f6bac1a31751e4c0b26b030cff6aaab24acc2d2ee900cf8b3120238fcb6f575",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1301,
+              "raw_sha256": "ff8305a0082fd5997695451ce982f91ae681331cafd3e78564f82e677449fdbb"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 39,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-39.jsonl.gz",
+          "archive_sha256": "ba950fb7627c515c2ba91756930c1f5f24904736ae3e04a20b1f256c07cab8be",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1308,
+              "raw_sha256": "e170f45508f312321eb40108b3bd176b100a0fa338415dd2b28867cf0444ca4e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 40,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-40.jsonl.gz",
+          "archive_sha256": "10ff40386159d499489b1b3206577d03bf60e1e1d4e412672b69afa462b1e1d0",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1315,
+              "raw_sha256": "e3dd0d3c573db44e1ddad34043dc395608ff3d333487ae8374a7f4a9d4271ec7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 41,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-41.jsonl.gz",
+          "archive_sha256": "95ab8ba387f9b601f3db4a2d2da467cf7cc8a1f6b1393ffeded9e3b22047c7e2",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1315,
+              "raw_sha256": "e3dd0d3c573db44e1ddad34043dc395608ff3d333487ae8374a7f4a9d4271ec7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 42,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-42.jsonl.gz",
+          "archive_sha256": "b9da12d84e2f1e9e47e553776fbb965706672320ba75d44f6a56139e8e5b2e57",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1322,
+              "raw_sha256": "9e6b7f52656d5f680b74f953d4882cfd49d9a2c63a9493bd0b4a1b95be802d4c"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 43,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-43.jsonl.gz",
+          "archive_sha256": "1af0dc8d089787b9ca993bdbc292f59bd3fbc1561950b5b3f039fb7ef882f1d6",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1329,
+              "raw_sha256": "63c5fbe12c0bc192705aa7e9c87c2826493080323097bbe1576fb936d4b3e617"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 44,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-44.jsonl.gz",
+          "archive_sha256": "221a3fae79f26e5c0019e49a9412c9d01b109831d09730d1c2142c3f3c668c59",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1336,
+              "raw_sha256": "882dc6ce9fd3aecbe44f409ff918113d9074cd05bc05ee39bff22c0fc5a11983"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 45,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-45.jsonl.gz",
+          "archive_sha256": "572441a68f3d11a4183458b7776f320eb5d644f4693da9371a7511522713d108",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1350,
+              "raw_sha256": "13a957d1caece32705899e55945a9c36686f96047b58a66968a156239431eaa0"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 46,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-46.jsonl.gz",
+          "archive_sha256": "93266e91c6a20740f4538fd3c8855350b0196775d6ae80a46a2d389d2995af5d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1357,
+              "raw_sha256": "ad879ca0011fc734c41d92086f380beb239b5764473f5f4c4ea35b5f6939cded"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 47,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-47.jsonl.gz",
+          "archive_sha256": "1a802919b7f1fd8358e61285a32cb55d0bd2368550eb6ca6c466a6b613e8813b",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1357,
+              "raw_sha256": "ad879ca0011fc734c41d92086f380beb239b5764473f5f4c4ea35b5f6939cded"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 48,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-48.jsonl.gz",
+          "archive_sha256": "025c3a0bc294a2de2523b67623a9b3d442c45232c9318ee7ebbae7b8d0e6b70e",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1364,
+              "raw_sha256": "e2c30e72b173ec9c66d41ae9bec3eb4f2370e989a74fd775281600b65f05c3ba"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 49,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-49.jsonl.gz",
+          "archive_sha256": "73644ead82616afe1547cb8c388f7a1e601963d1806f4aae84a9bc93b0fad8f3",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1364,
+              "raw_sha256": "e2c30e72b173ec9c66d41ae9bec3eb4f2370e989a74fd775281600b65f05c3ba"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 50,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-50.jsonl.gz",
+          "archive_sha256": "771ba33c7b331f3c6a92b824c056ec948326c029c489e96eb3e415af8ccb20f7",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1371,
+              "raw_sha256": "81151d391b63c464e1239bbb0c4d5de9cac64c77f5305e4ffb7a12e0133389e8"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 51,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-51.jsonl.gz",
+          "archive_sha256": "dc6e7b1f356a24153487c0f34331ced40a05327b1f5b3650a7dc4570eb96c082",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1378,
+              "raw_sha256": "952cf1ab617c3f629e07387db5fe4c50fd9089f9fe67239a31f04f615cd13af7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 52,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-52.jsonl.gz",
+          "archive_sha256": "26b4dae8e5315b179c1b862053a11990635afb5b6b09f547a4fb3b35841bbed5",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1378,
+              "raw_sha256": "952cf1ab617c3f629e07387db5fe4c50fd9089f9fe67239a31f04f615cd13af7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 53,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-53.jsonl.gz",
+          "archive_sha256": "69428a85ab7ab14cbd25368e641c2369f80a4481ba01aadc79c8343fa7c082cc",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1385,
+              "raw_sha256": "99828a58872b352eafb47259840854b5bdce50a82cacdcc033f7fd15c255cef3"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 54,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-54.jsonl.gz",
+          "archive_sha256": "040977f7dc7ad8c1a920cab7df86481394e0cec4c7993953ea5961c446539dee",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1392,
+              "raw_sha256": "394126228b6e1005418f7de8858c06559c59835c97656bce27913090501d9cbf"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 55,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-55.jsonl.gz",
+          "archive_sha256": "a649de683271216d90e87bf694c44cc863e74856893bb333e08037b49f782f66",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1399,
+              "raw_sha256": "5bce6ac33291fa239d6d0e4c9854eb3f7f1c45be8d649a9fa4f854387d296486"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 56,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-56.jsonl.gz",
+          "archive_sha256": "69bafa256c4b825866831531358ca9c5b1a23d0a3b9786b6963363f025825411",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1399,
+              "raw_sha256": "5bce6ac33291fa239d6d0e4c9854eb3f7f1c45be8d649a9fa4f854387d296486"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 57,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-57.jsonl.gz",
+          "archive_sha256": "35a4b9ffbda0e98ad1eff23f477890b1ed694dd5943e07d4918febe017834579",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1406,
+              "raw_sha256": "ffde01cf424b457e25bde480575d1e623679dc44618e8209960b7f967377655d"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 58,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-58.jsonl.gz",
+          "archive_sha256": "4410747e8728322afa97f83b014be7501c08b8d2f9e00422405a0b02ec1d6817",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1413,
+              "raw_sha256": "0d8e87db5f997dd5dec011b7d7aa2b8e6a9da7d7138562e76db1124623211f71"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 59,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-59.jsonl.gz",
+          "archive_sha256": "75b81bd5226044b574aa56f62c5ae85f5e07f483af7fc4e72fe9a28862e6c2d5",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1420,
+              "raw_sha256": "12d93a433d3ba21cec6c1680e65c92f411c2aadaf27014cbe51d2ffa13a24ebe"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 60,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-60.jsonl.gz",
+          "archive_sha256": "443c93d059a0d948597b7f9ab09b90e16ecbd3e6a949618212b8acd5f2ea17e8",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1427,
+              "raw_sha256": "078b3230b7e5d571326bf6bed41e2052f7e280e7fab614bfba3689905f062e5e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 61,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-61.jsonl.gz",
+          "archive_sha256": "0f06151754177e2766ec8c0048544ab9dadf8cec1033fdb109b0ff17e25e4383",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1434,
+              "raw_sha256": "e26668d2f194ee2498d390f8e39098bccae7881926d9519968910fceec331ed0"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 62,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-62.jsonl.gz",
+          "archive_sha256": "0ab9cdca4bf2d72cf432d7d875ab62578c29045b8d0e65488cb7250d5f84789d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1441,
+              "raw_sha256": "9fa83cdc1a98221373d1c7094070110e056c574adf4bfafa8fad1764f62f9f26"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 63,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-63.jsonl.gz",
+          "archive_sha256": "01848e4aa5b04947193561e48ca4d207f5db1329de6175a93907f0d82883126b",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1448,
+              "raw_sha256": "6494495597c22c569eb48d2241f8b824d80e158eeb7f1c3706d9463fd5b2ed63"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 64,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-64.jsonl.gz",
+          "archive_sha256": "10b7504a1b4aa7dbb94817552127b1ca48c523b7827968febe700778f1ed9c4d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1455,
+              "raw_sha256": "3cd8bab0a7e5e90c50b007871aa6580ffb9e07f297e946690f3138dcd5d2933c"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 65,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-65.jsonl.gz",
+          "archive_sha256": "d5932b4bf9abdd03c88842baaa1f4c41dadd05949355791e1a1023244d6949e1",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1462,
+              "raw_sha256": "e51737ce045feae4eaddc0508f4e68dc58caa3a4416aa780ac1ff56e68e34304"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 66,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-66.jsonl.gz",
+          "archive_sha256": "4bb91da0903caff3af47a79dcadf6108b162f31ce1b387dd626c0b947afaede7",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1469,
+              "raw_sha256": "38f8e84cac3c92ab517d7064f0bbe9bbc29ce3004869dc023a494147f083d0ce"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 67,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-67.jsonl.gz",
+          "archive_sha256": "39990bcd312d4cb5fc8264312cd07b7e90c168ef6e0c6504b22496f5e8d5edb9",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1476,
+              "raw_sha256": "2b1c5b51e5340810783055c95646e7f058e3014b24fad863b4f9f76cb67a2640"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 68,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-68.jsonl.gz",
+          "archive_sha256": "e97ebf0040516269fbd66c1eb377204f94c4f219a81271d97f156f707962d076",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1483,
+              "raw_sha256": "fc8f9f86cee3973fc0f55f4dc1d70fef8e143120861d96b6fd81434e753ac0c2"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 69,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-69.jsonl.gz",
+          "archive_sha256": "805a58d23cbbd20ae29b00182163c6335d3030a953ebd15fa7b40393640c85f2",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1490,
+              "raw_sha256": "4f0ad1b4eb749d9aecf0cc6a846c2ec12a4cfca6593266816fd205c935f80a66"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 70,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-70.jsonl.gz",
+          "archive_sha256": "5930eadf4c9bcd7545cf15853489ef6fa88752fa231edb9610e6d644374526e7",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1497,
+              "raw_sha256": "5a1fdcb5bb5dbec289d630bd4b3e4118521dd0d87d40f730c5791d89bd850e17"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 71,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-71.jsonl.gz",
+          "archive_sha256": "e0df6b6dc5d69efe3909a658ae628f273ce8b5e323abfdfe1162ec8bb5148d89",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1504,
+              "raw_sha256": "ef3cc9ae30c9c2ece1258f3ae3c79610ca1cdef3871642c646fb56c8f628611c"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 72,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-72.jsonl.gz",
+          "archive_sha256": "396b1cc1395d632ff94d88c1590339bf57e6e35af224107e23982eb02d93d9c8",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1511,
+              "raw_sha256": "85e2a59302768e1df318606ab32349c2039b9efc3b9c9332a47836d9245ac781"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 73,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-73.jsonl.gz",
+          "archive_sha256": "919faec5d190859571e7a023752d864a2c1fb4956ddbc4ba74389fea9252023d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1518,
+              "raw_sha256": "a45e06015bd41107a93add74f5ce2d101aab42aba17fa503a2e868487cc94fa4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 74,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-74.jsonl.gz",
+          "archive_sha256": "38bf05c877709f4ee983baf33f4200b1036ed2cd27a97c3679a460d9a9f5309e",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1518,
+              "raw_sha256": "a45e06015bd41107a93add74f5ce2d101aab42aba17fa503a2e868487cc94fa4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 75,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-75.jsonl.gz",
+          "archive_sha256": "4df32c761b410dbf00ab8b25af9431e81dfae776ebd10bd7c1b27701830574d1",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1525,
+              "raw_sha256": "dbb4efbcf7c66b6e0face9da037fa0edca84baf203b81441434ffffa0b2add79"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 76,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-76.jsonl.gz",
+          "archive_sha256": "d2567dddfe0fe9e08101a68ab125fff281e5fb9b1e74dfb511b8b719d7c53e7f",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1532,
+              "raw_sha256": "a9bf0fa40da52b665541df1b33077d2bc268a3fd3eed9628432f5cf62a1946e4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 77,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-77.jsonl.gz",
+          "archive_sha256": "5e21d2ad03861ca5b6bd5fe47a603a6d919e8fda1fd6660ee4a27a080f57b16f",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1539,
+              "raw_sha256": "1e6149a1014377d9a866474a0cd42cdbb0293db8541b2e2c565954607eacab53"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 78,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-78.jsonl.gz",
+          "archive_sha256": "532af35e3803203a365f8cdc4fc4cd09a0d1bfaf363dbbd8254d112d35f85d93",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1546,
+              "raw_sha256": "f1ddef44a27a73c0f9b8af6afb5ffd84b506d34707ebe240ae9851d3f74d258d"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 79,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-79.jsonl.gz",
+          "archive_sha256": "54ac7b9b3f666fd0d44513a9ca43b5fbb18fa969f464ade55e1114ae82b726c6",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1553,
+              "raw_sha256": "7ff6cd12f21ca02493d6f3bbde3c94091d1669b974ee1618023e6ecc48430de2"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 80,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-80.jsonl.gz",
+          "archive_sha256": "44ad6be5506670fcff4cde4f1e498f001c485b9dd24f2a409f2caddcd3210e88",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1560,
+              "raw_sha256": "a2f3ab234e62b56c72778723cebbf398be6e940748599430d79f1f9c8879589f"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 81,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-81.jsonl.gz",
+          "archive_sha256": "62b97fff5e3968336ae4b7556701fbcf8d7b6f8022a12a344b3d8f00e4e3e2c0",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1567,
+              "raw_sha256": "c74d4b5cefa082ea7c6b18f5609df3df48c556531f31e9eb7486f1e4c92102ab"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 82,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-82.jsonl.gz",
+          "archive_sha256": "9578f743aa6d0f535832b056bea3e71b9c58a1e71abe653e98463cec3b113986",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1567,
+              "raw_sha256": "c74d4b5cefa082ea7c6b18f5609df3df48c556531f31e9eb7486f1e4c92102ab"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 83,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-83.jsonl.gz",
+          "archive_sha256": "c260270b80c9af2b7aa4704ae94aed8aeb2e0593775cdcfb45c7be50193578e6",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1567,
+              "raw_sha256": "c74d4b5cefa082ea7c6b18f5609df3df48c556531f31e9eb7486f1e4c92102ab"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 84,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-84.jsonl.gz",
+          "archive_sha256": "4c562f5672b76e6aa02e56348f914ce60ad210500623be94ee67f88d425ab57d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1574,
+              "raw_sha256": "6db8d220fdff28df167b49328ee59c67d02ec8631caa83492ef89572915fcc78"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 85,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-85.jsonl.gz",
+          "archive_sha256": "b07de650a029230aff30b17bd8c95c2e9f934fe6fe91727b091734338841c7ed",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1581,
+              "raw_sha256": "f602196d38257994991a921f6913c577e68b5142257e5605b138aec9407f97cd"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 86,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-86.jsonl.gz",
+          "archive_sha256": "84aa5eb8346fa7a58c30d41600df804aae6358172e8858fa41e8e6425c6b9496",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1588,
+              "raw_sha256": "c30c17fd62646763495de24120f82fb4214ae1ec8e6e5aea6dbe4b71ff8d88d4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 87,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-87.jsonl.gz",
+          "archive_sha256": "12761139c7893558dd70d6ba8396ca5f573ac8b0bb1967196ede0195b916255d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1595,
+              "raw_sha256": "21c1feb3fe1f62ae06f6b77cb164362528101ee4f694f6a03ff52d88eaa7c239"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 88,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-88.jsonl.gz",
+          "archive_sha256": "0a080e6c903b9493344e91f6b7d0f1afbb502a62672928dfbd1bcd6d9b636987",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1602,
+              "raw_sha256": "9b0792b73b995d8fe358c4f35630e736328de621f4401bef5cf34ed53594d509"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 89,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-89.jsonl.gz",
+          "archive_sha256": "23187a59b21e2ec44c516fd8d30a2b33796462e2d0a58546f670f677b44b8f2c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1609,
+              "raw_sha256": "44f348921e5b12af368257a7b7d6aa0b1197c10ac83ef63595c338728fd36670"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 90,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-90.jsonl.gz",
+          "archive_sha256": "6d725b5fa55d6c95163909cfde105c652354e37147f93324b99c7ffeafaa58ad",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1616,
+              "raw_sha256": "91742ffb3f1af2de764477dbf8047eea6cae2d8ad20787d66ccd12350797d98c"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 91,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-91.jsonl.gz",
+          "archive_sha256": "964e4162c7f1f48ee6c564515514790e50f455ed99f14db36972c7172dbf7176",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1623,
+              "raw_sha256": "4261bf1772368cfe4925c1c5c1db279881a16772ace5436f7d6fc48cef81a59a"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 92,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-92.jsonl.gz",
+          "archive_sha256": "afac70adbf7f7a4618076225bde8358ede21039e395d2baab49a964103cd476b",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1630,
+              "raw_sha256": "ab5c66c04ddbc852b9ceac447dccc2ef6382533a74d6dbf84d2529af814558b0"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 93,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-93.jsonl.gz",
+          "archive_sha256": "30ab0b8861a8d3438895912396110337558c20f438596abda68b3a7707bbb913",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1637,
+              "raw_sha256": "f73fb00e7ec3e0fc1e2ff7b185f1cfda935e782c9a3bfd2c3386c4ed81842c92"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 94,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-94.jsonl.gz",
+          "archive_sha256": "c693f7a50a742b46e221f8a069038bc8ea60065f8a008c79c02b4b2a3f53be6e",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1644,
+              "raw_sha256": "805da242ba3fd84de8114d778509ee7977eca8c2d269eb98f8c605782da64fdd"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 95,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-95.jsonl.gz",
+          "archive_sha256": "c68f85c9d2a3ebf9f53f90e5f2646e9356771fed0c05c26593f5cfb466f15c95",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1651,
+              "raw_sha256": "65a57127242809c3a498dbc29e889fc2afdb35cabcdefd5cbd61d1342d61ac2f"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 96,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-96.jsonl.gz",
+          "archive_sha256": "25d22a2ba55775c662115f668da30540794af118694d3ffd0ee9e569fe84a397",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1651,
+              "raw_sha256": "65a57127242809c3a498dbc29e889fc2afdb35cabcdefd5cbd61d1342d61ac2f"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 97,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-97.jsonl.gz",
+          "archive_sha256": "3426ca6c4b294ce5b05bfa237f97c8030ce2bae758985c720f78fccb8c332057",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1658,
+              "raw_sha256": "0fa8c6a2bd1a5d721600a7d06946147255e91cee899599e91c7827ff894ca869"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 98,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-98.jsonl.gz",
+          "archive_sha256": "c8fd26bcb8ab9df6265ba3962744374f9c69f529928a21440bd7c310c7d51a29",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1665,
+              "raw_sha256": "b78806e730e259a00202bd72d6f328754d32cc782e688198faee6c84678e64d5"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 99,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836052763747551-cut-99.jsonl.gz",
+          "archive_sha256": "b31c9caebc8d4ba82a905b41bbf72a5c77cd3da563be792415c220fcead4da3c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1672,
+              "raw_sha256": "e060e4f7eedd531908068bfd8919f72b753e359f027611b1d4d7772833c2a4bf"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "receipt": "cancellation-retention-mini-python.json",
+      "receipt_sha256": "ebb5d04f9de99a2252045833dfc81c709bd2a824013628899a2414b8840e6fe0",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "controller": "python",
+      "real_model": false,
+      "reference_archive": "evidence/scratch-p40-cancellation-1791836232732543452-reference.jsonl.gz",
+      "reference_archive_sha256": "4f187b13e67ee1bf3ca33f7913dd85f1239943ec3417cf2d5d631bf607b9d1d9",
+      "reference_inventory": {
+        "rank0": {
+          "model": {
+            "standalone_target_mutable": {
+              "card0:parallel-controls:0": {
+                "bytes": 12,
+                "sha256": "15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b"
+              },
+              "card0:attention-scores:0": {
+                "bytes": 1056,
+                "sha256": "10e2103ee73921931a7828ebdf325d3a3a64c7a90cc1da5c0ca6fe17b1e3dd78"
+              },
+              "card0:attention-probabilities:0": {
+                "bytes": 1056,
+                "sha256": "10e2103ee73921931a7828ebdf325d3a3a64c7a90cc1da5c0ca6fe17b1e3dd78"
+              },
+              "card0:layer-snapshots:0": {
+                "bytes": 6144,
+                "sha256": "fd9243e1ba57263ed469c3bdbd7ade6ec5254e7ed924a9f5737fa44749933cc0"
+              },
+              "card0:prepared-fp32-input": {
+                "bytes": 696320,
+                "sha256": "4de4587a2d6c66b26de7180a2fb6fd357f2bdc3b8fbe097db00049a354b8cb1f"
+              },
+              "card0:gemv-workspace": {
+                "bytes": 8388608,
+                "sha256": "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
+              },
+              "card0:compact-routes": {
+                "bytes": 120,
+                "sha256": "6edd9f6f9cc92cded36e6c4a580933f9c9f1b90562b46903b806f21902a1a54f"
+              },
+              "card0:ordered-mixture": {
+                "bytes": 32,
+                "sha256": "5efb8586df4fa2bf47c44586ed8f5566f4de672f9f01de4c91eefe7a604e0957"
+              },
+              "card0:mixture-one": {
+                "bytes": 4,
+                "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c"
+              },
+              "card0:operator-scratch": {
+                "bytes": 268435456,
+                "sha256": "4eaee8c359d2f822c2441ceb175b4dd206d4bdaa5825c6d8c442c7cf4c518c22"
+              },
+              "card0:speculative-private-image": {
+                "bytes": 277542524,
+                "sha256": "7af71ea409c490f0ed0faf5b0e358796c201fd1afed038589e62fae3ba503e3d"
+              }
+            },
+            "lookup_ids_sha256": {
+              "blk.1.ple.lookup": "8a42780c8cd212235b8b6ac266e51eb8fb874ac54851ad239e527847aacdb6db",
+              "embedding": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450"
+            },
+            "selected": [
+              []
+            ],
+            "loaded_layer": [
+              -1
+            ],
+            "fp32_cache": [
+              {
+                "source": null,
+                "extent": 0
+              }
+            ],
+            "bank_parity": 0,
+            "history0": 1,
+            "history1": 1,
+            "poisoned": false
+          },
+          "logical_event": 1056,
+          "raw_sha256": "14674c4bef879b4fcb7f744a370add9313d74fc13f0e759bfe156b4f04fbf159"
+        },
+        "rank1": {
+          "model": {
+            "standalone_target_mutable": {
+              "card0:parallel-controls:0": {
+                "bytes": 12,
+                "sha256": "15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b"
+              },
+              "card0:attention-scores:0": {
+                "bytes": 1056,
+                "sha256": "10e2103ee73921931a7828ebdf325d3a3a64c7a90cc1da5c0ca6fe17b1e3dd78"
+              },
+              "card0:attention-probabilities:0": {
+                "bytes": 1056,
+                "sha256": "10e2103ee73921931a7828ebdf325d3a3a64c7a90cc1da5c0ca6fe17b1e3dd78"
+              },
+              "card0:layer-snapshots:0": {
+                "bytes": 6144,
+                "sha256": "fd9243e1ba57263ed469c3bdbd7ade6ec5254e7ed924a9f5737fa44749933cc0"
+              },
+              "card0:prepared-fp32-input": {
+                "bytes": 696320,
+                "sha256": "4de4587a2d6c66b26de7180a2fb6fd357f2bdc3b8fbe097db00049a354b8cb1f"
+              },
+              "card0:gemv-workspace": {
+                "bytes": 8388608,
+                "sha256": "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
+              },
+              "card0:compact-routes": {
+                "bytes": 120,
+                "sha256": "6edd9f6f9cc92cded36e6c4a580933f9c9f1b90562b46903b806f21902a1a54f"
+              },
+              "card0:ordered-mixture": {
+                "bytes": 32,
+                "sha256": "6fa44d86cbc7b32fe1809072c06ff3947f261f9c5e27ab98b8633018dd484be6"
+              },
+              "card0:mixture-one": {
+                "bytes": 4,
+                "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c"
+              },
+              "card0:operator-scratch": {
+                "bytes": 268435456,
+                "sha256": "2046b78a664c1e63d45cc22da91663550c9ebfbccf8c59f8700ff6362a758a86"
+              }
+            },
+            "lookup_ids_sha256": {},
+            "selected": [
+              []
+            ],
+            "loaded_layer": [
+              -1
+            ],
+            "fp32_cache": [
+              {
+                "source": null,
+                "extent": 0
+              }
+            ],
+            "bank_parity": 0,
+            "history0": 15,
+            "history1": 15,
+            "poisoned": false
+          },
+          "logical_event": 968,
+          "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+        }
+      },
+      "rows": [
+        {
+          "launch_boundary": 0,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-0.jsonl.gz",
+          "archive_sha256": "9c2f0f725e031c47204b877628d35fc0922f049dbc5049ee5a7518cd5523c2a6",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1056,
+              "raw_sha256": "14674c4bef879b4fcb7f744a370add9313d74fc13f0e759bfe156b4f04fbf159"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 1,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-1.jsonl.gz",
+          "archive_sha256": "4ad32311a75493af3da4c9d717ae6bd0e043ce6fa113e5e952787dc22a4bba49",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1063,
+              "raw_sha256": "1fbc3fbd889dbff1ea49cba728fbdc31f64a2387fa09c909548bdb0685d194cc"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 2,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-2.jsonl.gz",
+          "archive_sha256": "53642f401e9fe87aef7637e333f1f687a8447ab827c1c44f25c52f4a8301ca29",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1077,
+              "raw_sha256": "7a5552dc9a1face9e29804ca2d57a33d20581388c1008a18f3db58340d4d0a00"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 3,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-3.jsonl.gz",
+          "archive_sha256": "15cdc7d37405b7d3d5f7cc8b6a5177b9edd2b85d97e85e66f485e687533159c1",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1077,
+              "raw_sha256": "7a5552dc9a1face9e29804ca2d57a33d20581388c1008a18f3db58340d4d0a00"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 4,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-4.jsonl.gz",
+          "archive_sha256": "b6021e389f6fa82727d00973bb1388e6d6a6489c2eb63c48cd0475a495b35155",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1084,
+              "raw_sha256": "8776d74efc702ddb0a042d391cde6ea7c69bc50fd54fc88b7f623ae04e8e2ccc"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 5,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-5.jsonl.gz",
+          "archive_sha256": "4b393829a68ff99d4f031fe1fbe60c53e379a760a75ec40303c65095b2bc9052",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1091,
+              "raw_sha256": "eeca2f6d0f0333cb0f4a5c37645eaba94387779b2e924dd78d9feb7f39388deb"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 6,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-6.jsonl.gz",
+          "archive_sha256": "61ee9df3f4d1c3d1a769f607f3e5ec07a1590ab0303639a306a9a5c0b9f81090",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1098,
+              "raw_sha256": "7441888e231adddaab49fd75f0ec707dee90d7003a6ba02484c00d0bcaae70ad"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 7,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-7.jsonl.gz",
+          "archive_sha256": "d995baca1840e33a38782c67e6dd479ff07d937e1bde388a22b3861a51442bee",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1105,
+              "raw_sha256": "fc704cdad8b8d6b96669a18dff80d65c91baefec5c4369cd5fcd9e3a4cd4ff5e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 8,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-8.jsonl.gz",
+          "archive_sha256": "12f2c4acef6725504610ff4b53af2b76bae41b1080ff6fac4e853c7320523b9c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1112,
+              "raw_sha256": "1853e7993a8e10b4de0ba4966a6fcebc5ebf331effc5bab96b9c8286bbaeb422"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 9,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-9.jsonl.gz",
+          "archive_sha256": "c5adfffc06df9bd57a473b4aab3891b80983a1f54200832de7dbe41192b6b5bc",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1119,
+              "raw_sha256": "e453527d376e57a062cb3cb233a7dfa9a34172f1524affafbc6a7c56087cd2fb"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 10,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-10.jsonl.gz",
+          "archive_sha256": "e2f1e443ff6555e3684fd7e0498263572b8bac75e9c432e5bc308302405978de",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1126,
+              "raw_sha256": "33b218873e6d572172d4f3fee3b3a931ac94b46b9d626e76df4542e4daac37e4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 11,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-11.jsonl.gz",
+          "archive_sha256": "853c24016e639c02f9fd4856a8648a5da5cdb541a7c0cbf0cca1f3f57dc71c6a",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1133,
+              "raw_sha256": "67a57c0b027ec301dd0638475c9cb49883a14457e95778a4cba7075ff0f6c712"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 12,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-12.jsonl.gz",
+          "archive_sha256": "1bde3beb42b434250291f836c9e9ee4a89ea9b479891b1f9b7046935021afd9a",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1140,
+              "raw_sha256": "782a28a326e8b881be5f6705b2a986ea483d942f0eeee36a7895abb914b5ad54"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 13,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-13.jsonl.gz",
+          "archive_sha256": "7d82b9775116f569edb130e54c00115d1fbb02cc97a3b43e47c8053644ffbc2e",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1147,
+              "raw_sha256": "91b870a34b9583799b6fae1eb4689c1603aed97d24162ef47c5cc78ccbec71d1"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 14,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-14.jsonl.gz",
+          "archive_sha256": "40c8d4b43474096495a390a2b79dcb2c5d158465aff7e4529bcb1d835dabf47d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1154,
+              "raw_sha256": "2ba74a82ca2060b5ee5c968990ddeb9df619d1b9c8dabecf114f651b4058163e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 15,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-15.jsonl.gz",
+          "archive_sha256": "fec85c4fb4495094754453789074942ae9d306b02193dfaf7320e13a82eaaed6",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1161,
+              "raw_sha256": "c209ff3a428857dc057abe3c37b6b698fa57959abe539c020dd1f3c10e5ed4c7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 16,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-16.jsonl.gz",
+          "archive_sha256": "98e909c631f87e4bfa6ce21c38cd9915017b46e8fd870e1dc16d659bcdb7a5f1",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1168,
+              "raw_sha256": "fbe50ced0fb88d6e2127f8593ff4413984195ee0a1beb504c9b22580ff4c354e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 17,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-17.jsonl.gz",
+          "archive_sha256": "1e11161580d5ab83c66400a2d5a15358f9cb438cbe18b69794fef9feb420fd50",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1175,
+              "raw_sha256": "fd74c6d634747060b64d54abebc4b4310a68d65a245b6ae6cdb9b5183255bf39"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 18,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-18.jsonl.gz",
+          "archive_sha256": "cc420ce975f84004454622aa2b0c44596f69c3673124c372f37b53f225fcc844",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1182,
+              "raw_sha256": "bb6302e02e39e8f99390364b6d436d0b5238a8ccb3a0c8a1d8bc524aba15e81e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 19,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-19.jsonl.gz",
+          "archive_sha256": "3669756754b706c7ffa0d769239b44c21c940b986a3704a459be9e314d75451c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1182,
+              "raw_sha256": "bb6302e02e39e8f99390364b6d436d0b5238a8ccb3a0c8a1d8bc524aba15e81e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 20,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-20.jsonl.gz",
+          "archive_sha256": "302ad1aba41f688ad9b244b5426be0001fb388c11ab5d75cfe9fe84721463ca3",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1189,
+              "raw_sha256": "d5e94d4e9299bf327a4a6dbc06d62630e41610d035e5579cca7f996662564c65"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 21,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-21.jsonl.gz",
+          "archive_sha256": "c991d7e310327d75ed924b0eeefac386497f092ea576f7f71d992a651d85e1ab",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1196,
+              "raw_sha256": "b85fc5c8fba5ba27d0984907c13e701c73c353d96e00192401302cb4a68c6e94"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 22,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-22.jsonl.gz",
+          "archive_sha256": "4ec138f2cf340da3326821a4f928467860f967fbd5a0c49b939585209e184d99",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1203,
+              "raw_sha256": "fd8fc2b454059c176a09a45ffbbb81725e76b556c2f7b5080e4481e0923e31f2"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 23,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-23.jsonl.gz",
+          "archive_sha256": "3560f8f99645a53f44408bc2de7808818bf56e41c172f85f5eac88f591c6b52d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1210,
+              "raw_sha256": "fc5e1cd8dd707eb4a522cd99424dfeaeb31e4db2bd019572cbeb34416d871224"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 24,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-24.jsonl.gz",
+          "archive_sha256": "c1b5793afdf6513bb6f3815d8f8742df0bdd37e75fc66b52452496394ecbf48a",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1217,
+              "raw_sha256": "a56ff74c81604d7621af816f9503ca867ce3e42951dcc6112cf6e57a7193e8e7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 25,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-25.jsonl.gz",
+          "archive_sha256": "d39c14065c59ff73ddbf68c9cf96ebc0f15aaa0ced571a30f1229e7ac0ff4c9b",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1224,
+              "raw_sha256": "b7d0e9f9d3a213d76b286fa81a93c33316caf53b7b07fdd07667c1ac81e9f580"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 26,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-26.jsonl.gz",
+          "archive_sha256": "403229c5c430a7656c0b99058ddf3f43b937bf6c65faf6bea0f61902b511f7a7",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1231,
+              "raw_sha256": "1698ec9a9c185812cca9c42e17e196e081ab094ffbb59112cc35559896bef060"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 27,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-27.jsonl.gz",
+          "archive_sha256": "f96c6ac8d8fe4db1ffde40d42970a7201430af4a8c1eb0ebdd547afcc0dbbaad",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1231,
+              "raw_sha256": "1698ec9a9c185812cca9c42e17e196e081ab094ffbb59112cc35559896bef060"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 28,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-28.jsonl.gz",
+          "archive_sha256": "74683febdb09e3991e78d0422c982b748fee2f40aa3d98247bf8891d4a59f5c5",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1231,
+              "raw_sha256": "1698ec9a9c185812cca9c42e17e196e081ab094ffbb59112cc35559896bef060"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 29,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-29.jsonl.gz",
+          "archive_sha256": "653c1f42a9b3074f0796a19a2f284e1eac494075da488ea381623a06d0d0cd39",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1238,
+              "raw_sha256": "38752326ce97074f45ebf509ff23cbdd8cbf5a40dfe530196842a714702f8c0d"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 30,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-30.jsonl.gz",
+          "archive_sha256": "ac3ca6b7348159dc2dd25a4f1e06c8be8ae008d177c817eee77ec82d9674c864",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1245,
+              "raw_sha256": "e986827413d6274479064de43b6f0d535a7949d3d354bcf1d9e97811230f036d"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 31,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-31.jsonl.gz",
+          "archive_sha256": "6e8e368974342cf1c6860f9403fc6643be20db7de6486e360cbb18eb460cdc14",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1252,
+              "raw_sha256": "ee64f99bb7edd5bb6b375c9fdf91e2fa69857ebc9830872b2003687d6c29697b"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 32,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-32.jsonl.gz",
+          "archive_sha256": "6ab72c37092cbf03d176b88328f0f1bd6db997a52c852983f4b316a3d6f0b423",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1259,
+              "raw_sha256": "ee6ac7477f30880cf1ac9902de27263f47394f6ec832dfc424cfdc9ce5553fb0"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 33,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-33.jsonl.gz",
+          "archive_sha256": "ec3aaa255c4b4da95d8cb5cc3e8ce541e3bb792dbb0d4fc1b043ccb0268da407",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1266,
+              "raw_sha256": "cab53403f8f67b09b321dd48b04123678a719b9c156db37da7b6d4fcd69524f1"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 34,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-34.jsonl.gz",
+          "archive_sha256": "6bc17fce240522dc8d1a499abac422b9951fdff0fead60e715f3538b2df9ac51",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1273,
+              "raw_sha256": "f705bf9e984a7ea5862ce86fbf94583e663e738410ffaf6b429373af9223f8f5"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 35,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-35.jsonl.gz",
+          "archive_sha256": "c61e2f28b0c95f9bcd4544698dfaabfab1a8c5c8049c90a2a00e1458a0dfc7b7",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1280,
+              "raw_sha256": "7d89748d8574415febdf03b847978821b44bb945d6151fc5cb1ed7340f512f61"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 36,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-36.jsonl.gz",
+          "archive_sha256": "674df77018ce64ebcaccdeb9d958b69c10cfddcd345a0acd35bd260cad24d8d3",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1287,
+              "raw_sha256": "83eb14d213b5c99a5c1bad28e4e873c083f2ac8a282aa3a7f297d87df7c3dd12"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 37,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-37.jsonl.gz",
+          "archive_sha256": "522aaf5d831dba90e7c73948124a33e077596f2e0cb91b34556118a462035e2c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1294,
+              "raw_sha256": "2c5668b3f5f9cffa406ade01a900e22785d2f85258352e0e9047db1e5eee645b"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 38,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-38.jsonl.gz",
+          "archive_sha256": "843b991a96fefcb761828126e92b1e8a6b0cb9385535c24182c1cac44dca500b",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1301,
+              "raw_sha256": "ff8305a0082fd5997695451ce982f91ae681331cafd3e78564f82e677449fdbb"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 39,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-39.jsonl.gz",
+          "archive_sha256": "dc1759790a25ffce889c11ec348e3692e5a1fcd19bcc8b30ff1afc73c4f0e764",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1308,
+              "raw_sha256": "e170f45508f312321eb40108b3bd176b100a0fa338415dd2b28867cf0444ca4e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 40,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-40.jsonl.gz",
+          "archive_sha256": "7ec080a46a8d4823e8a853a6c379f3c3578908d150904ec98938590d2cd278a5",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1315,
+              "raw_sha256": "e3dd0d3c573db44e1ddad34043dc395608ff3d333487ae8374a7f4a9d4271ec7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 41,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-41.jsonl.gz",
+          "archive_sha256": "f6bd3331c4f11d72db2cab7b8143603baa0f3d72af5007a68fce307e4faff6e8",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1315,
+              "raw_sha256": "e3dd0d3c573db44e1ddad34043dc395608ff3d333487ae8374a7f4a9d4271ec7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 42,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-42.jsonl.gz",
+          "archive_sha256": "5cfc3bf8c001cd3c50e0f65c6243dde7fe422cbfdf4cc757f227a1fd7072e369",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1322,
+              "raw_sha256": "9e6b7f52656d5f680b74f953d4882cfd49d9a2c63a9493bd0b4a1b95be802d4c"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 43,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-43.jsonl.gz",
+          "archive_sha256": "7a31c135680a27ad164c84e3880551bdac40292f5f4bd13f920b9153f9ae4e4e",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1329,
+              "raw_sha256": "63c5fbe12c0bc192705aa7e9c87c2826493080323097bbe1576fb936d4b3e617"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 44,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-44.jsonl.gz",
+          "archive_sha256": "bd28131537e6b765525aa7d781b5a07bdc495fe0e07bed09121bfff7ba4f25b6",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1336,
+              "raw_sha256": "882dc6ce9fd3aecbe44f409ff918113d9074cd05bc05ee39bff22c0fc5a11983"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 45,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-45.jsonl.gz",
+          "archive_sha256": "ebc872531ee7ee95b12dc6c6207ad4341aa1a361de7ac30c4e03f27403a09fbf",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1350,
+              "raw_sha256": "13a957d1caece32705899e55945a9c36686f96047b58a66968a156239431eaa0"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 46,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-46.jsonl.gz",
+          "archive_sha256": "9c464eddcdcc8ca64a2cb1bf5f28750fcd810e2dc5e141211eb05f77fb4d67a2",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1357,
+              "raw_sha256": "ad879ca0011fc734c41d92086f380beb239b5764473f5f4c4ea35b5f6939cded"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 47,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-47.jsonl.gz",
+          "archive_sha256": "235a02c7f716f916503b585986506185201a1f62b077654a9000d4ea25ff1b26",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1357,
+              "raw_sha256": "ad879ca0011fc734c41d92086f380beb239b5764473f5f4c4ea35b5f6939cded"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 48,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-48.jsonl.gz",
+          "archive_sha256": "5f6294f239369976c06f257ad3966826a19b3b7bc5a9024cd4229841699f5277",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1364,
+              "raw_sha256": "e2c30e72b173ec9c66d41ae9bec3eb4f2370e989a74fd775281600b65f05c3ba"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 49,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-49.jsonl.gz",
+          "archive_sha256": "1feddc32b66eef5b980c49bab696a26d04512116c5596d5b9417e40bc298c93b",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1364,
+              "raw_sha256": "e2c30e72b173ec9c66d41ae9bec3eb4f2370e989a74fd775281600b65f05c3ba"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 50,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-50.jsonl.gz",
+          "archive_sha256": "8f91e1235cd2af32bc5f5e5f965c0b59406cdf78b50bb00fbe1760b862036590",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1371,
+              "raw_sha256": "81151d391b63c464e1239bbb0c4d5de9cac64c77f5305e4ffb7a12e0133389e8"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 51,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-51.jsonl.gz",
+          "archive_sha256": "40da82b40c60c723c132d090a9e6e99467d60185d36d47d1f50d7da696ceabdc",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1378,
+              "raw_sha256": "952cf1ab617c3f629e07387db5fe4c50fd9089f9fe67239a31f04f615cd13af7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 52,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-52.jsonl.gz",
+          "archive_sha256": "f75d7d9f77643b542f86fc1d91038fddf140e19f0c18a22e26396585f8d33844",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1378,
+              "raw_sha256": "952cf1ab617c3f629e07387db5fe4c50fd9089f9fe67239a31f04f615cd13af7"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 53,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-53.jsonl.gz",
+          "archive_sha256": "5631e529db683e99379dbdf2b2fd1aea0b8d4df855cca0bfe00cf0064d9971ca",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1385,
+              "raw_sha256": "99828a58872b352eafb47259840854b5bdce50a82cacdcc033f7fd15c255cef3"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 54,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-54.jsonl.gz",
+          "archive_sha256": "dfa9d236e4b4f9abdb7b1e7395880f9feb1a15adba3552b63717948970baa991",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1392,
+              "raw_sha256": "394126228b6e1005418f7de8858c06559c59835c97656bce27913090501d9cbf"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 55,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-55.jsonl.gz",
+          "archive_sha256": "6114ac4707d52017cbe9de46791a76e2e3dc3356eecd2f319c3525b043373819",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1399,
+              "raw_sha256": "5bce6ac33291fa239d6d0e4c9854eb3f7f1c45be8d649a9fa4f854387d296486"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 56,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-56.jsonl.gz",
+          "archive_sha256": "4416b25dc09c1a36dcbe04b0833accf5aa0343033b4663fdfa80eae3163a85ec",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1399,
+              "raw_sha256": "5bce6ac33291fa239d6d0e4c9854eb3f7f1c45be8d649a9fa4f854387d296486"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 57,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-57.jsonl.gz",
+          "archive_sha256": "eb9bfb53e51186e327e446f3c78aa718ab3cb09880ce23f3b04ddf4685758634",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1406,
+              "raw_sha256": "ffde01cf424b457e25bde480575d1e623679dc44618e8209960b7f967377655d"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 58,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-58.jsonl.gz",
+          "archive_sha256": "6252b7c08e5630d1138293808aa0ab04e45a2a59f1b1b8dd71cd98ba7a0af27d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1413,
+              "raw_sha256": "0d8e87db5f997dd5dec011b7d7aa2b8e6a9da7d7138562e76db1124623211f71"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 59,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-59.jsonl.gz",
+          "archive_sha256": "0759ba79e93b6ceb177d95e9986ab154825ff2254419154e59a7eb52246cc54a",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1420,
+              "raw_sha256": "12d93a433d3ba21cec6c1680e65c92f411c2aadaf27014cbe51d2ffa13a24ebe"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 60,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-60.jsonl.gz",
+          "archive_sha256": "136dafb7b90a42adf7e024597ec750a134a5a25cd4837ef69a6818315dc8b88a",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1427,
+              "raw_sha256": "078b3230b7e5d571326bf6bed41e2052f7e280e7fab614bfba3689905f062e5e"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 61,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-61.jsonl.gz",
+          "archive_sha256": "a28d61b3c9f0ebb1fe0c27fc872265dfe478891c7eb8d0e7649901d474b3746c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1434,
+              "raw_sha256": "e26668d2f194ee2498d390f8e39098bccae7881926d9519968910fceec331ed0"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 62,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-62.jsonl.gz",
+          "archive_sha256": "fa3fe9251a10b33f0b0e9187ea808b00cfef89c5105e2546ed5464b01a5729c8",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1441,
+              "raw_sha256": "9fa83cdc1a98221373d1c7094070110e056c574adf4bfafa8fad1764f62f9f26"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 63,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-63.jsonl.gz",
+          "archive_sha256": "46834a8a122617e0081115ffb6b3c12ab15c2cfa4476f8ed75e5b3ed36d5a5f4",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1448,
+              "raw_sha256": "6494495597c22c569eb48d2241f8b824d80e158eeb7f1c3706d9463fd5b2ed63"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 64,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-64.jsonl.gz",
+          "archive_sha256": "ea55bd01e55eb113b982bed886938944f1e666e75ce514a9e635101fd3f48a18",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1455,
+              "raw_sha256": "3cd8bab0a7e5e90c50b007871aa6580ffb9e07f297e946690f3138dcd5d2933c"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 65,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-65.jsonl.gz",
+          "archive_sha256": "c421c2d16dd3a496ebe94928bbbda6b054a524aab3cba0242f96a06a7f5f76f2",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1462,
+              "raw_sha256": "e51737ce045feae4eaddc0508f4e68dc58caa3a4416aa780ac1ff56e68e34304"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 66,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-66.jsonl.gz",
+          "archive_sha256": "acb520e6c0699d2bdfcb46f8fb8f404b9d25cd2f5fa3ad0d04b071154dd8014c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1469,
+              "raw_sha256": "38f8e84cac3c92ab517d7064f0bbe9bbc29ce3004869dc023a494147f083d0ce"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 67,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-67.jsonl.gz",
+          "archive_sha256": "4c998ac5697271276b8a7a3eb74dd9b84309eeea35831a3f16912f9a2a7c67d2",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1476,
+              "raw_sha256": "2b1c5b51e5340810783055c95646e7f058e3014b24fad863b4f9f76cb67a2640"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 68,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-68.jsonl.gz",
+          "archive_sha256": "a70b8b1aef6978610e1273ba90cfbbfecd1352f98b518eb743a06a5d72250e69",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1483,
+              "raw_sha256": "fc8f9f86cee3973fc0f55f4dc1d70fef8e143120861d96b6fd81434e753ac0c2"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 69,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-69.jsonl.gz",
+          "archive_sha256": "8ebfb72a2c6588c665d59590336a76fa12906a8183083fa8cb829e1d01180809",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1490,
+              "raw_sha256": "4f0ad1b4eb749d9aecf0cc6a846c2ec12a4cfca6593266816fd205c935f80a66"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 70,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-70.jsonl.gz",
+          "archive_sha256": "91374032a823dc9454c00ba64951adadd4e30f51e66b2c8a68178aa94d064338",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1497,
+              "raw_sha256": "5a1fdcb5bb5dbec289d630bd4b3e4118521dd0d87d40f730c5791d89bd850e17"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 71,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-71.jsonl.gz",
+          "archive_sha256": "70c23f5241662a96d698fec6ec046114c8fd9bc9f791d7a0ede3f0f86a50bfa2",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1504,
+              "raw_sha256": "ef3cc9ae30c9c2ece1258f3ae3c79610ca1cdef3871642c646fb56c8f628611c"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 72,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-72.jsonl.gz",
+          "archive_sha256": "59edbfebce7afd39b83845a92b96ea570de295e2ca643a81a6198b077db76edc",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1511,
+              "raw_sha256": "85e2a59302768e1df318606ab32349c2039b9efc3b9c9332a47836d9245ac781"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 73,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-73.jsonl.gz",
+          "archive_sha256": "691163092d2a7e9e52ab0193677e2a20aa76bebe1ab47464d3b9fed4b23bbfcc",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1518,
+              "raw_sha256": "a45e06015bd41107a93add74f5ce2d101aab42aba17fa503a2e868487cc94fa4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 74,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-74.jsonl.gz",
+          "archive_sha256": "f9b45227e0afa06f6ca7f1f781a2f97a7b50a49e11e65222faad7017969b58e0",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1518,
+              "raw_sha256": "a45e06015bd41107a93add74f5ce2d101aab42aba17fa503a2e868487cc94fa4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 75,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-75.jsonl.gz",
+          "archive_sha256": "6c6280c9ea4e82f246cdbcf6efdecf6dd4b6c8a1ba1ece2e402730f465a2c7c6",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1525,
+              "raw_sha256": "dbb4efbcf7c66b6e0face9da037fa0edca84baf203b81441434ffffa0b2add79"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 76,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-76.jsonl.gz",
+          "archive_sha256": "ee4c96e896d3b8070e2d77dde75ba305ff10b8158c504d980b9e586c4dcef9a2",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1532,
+              "raw_sha256": "a9bf0fa40da52b665541df1b33077d2bc268a3fd3eed9628432f5cf62a1946e4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 77,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-77.jsonl.gz",
+          "archive_sha256": "f9147f2cdc8c10267f8aa102422d8225e48d8da76c1251c9679f81bae4353e5c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1539,
+              "raw_sha256": "1e6149a1014377d9a866474a0cd42cdbb0293db8541b2e2c565954607eacab53"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 78,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-78.jsonl.gz",
+          "archive_sha256": "b3810790639318795d5493b934e3487bf585d266dccee20fe07c82b9875f2770",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1546,
+              "raw_sha256": "f1ddef44a27a73c0f9b8af6afb5ffd84b506d34707ebe240ae9851d3f74d258d"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 79,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-79.jsonl.gz",
+          "archive_sha256": "c13779f203e5c54e1645791248bed4772dceee9842dd583e24656ecc2244528c",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1553,
+              "raw_sha256": "7ff6cd12f21ca02493d6f3bbde3c94091d1669b974ee1618023e6ecc48430de2"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 80,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-80.jsonl.gz",
+          "archive_sha256": "1cf338a2ea04b8beaf665541b45115eab90ccd5a57a4c1e2c0d9fbc9b0fe960a",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1560,
+              "raw_sha256": "a2f3ab234e62b56c72778723cebbf398be6e940748599430d79f1f9c8879589f"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 81,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-81.jsonl.gz",
+          "archive_sha256": "5424ab25c09a09b53cf6fe985b07b706cf39aa133bf3ccf7a44bca3c08775811",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1567,
+              "raw_sha256": "c74d4b5cefa082ea7c6b18f5609df3df48c556531f31e9eb7486f1e4c92102ab"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 82,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-82.jsonl.gz",
+          "archive_sha256": "8e81d64b1e38ffacbffd154de466c1492b11f9a28a64f6819555b268dd23963e",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1567,
+              "raw_sha256": "c74d4b5cefa082ea7c6b18f5609df3df48c556531f31e9eb7486f1e4c92102ab"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 83,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-83.jsonl.gz",
+          "archive_sha256": "97e52e8539dc8cf062ff3fa7b2b2dfb278292bdb460d1049362c79b202c1ba81",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1567,
+              "raw_sha256": "c74d4b5cefa082ea7c6b18f5609df3df48c556531f31e9eb7486f1e4c92102ab"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 84,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-84.jsonl.gz",
+          "archive_sha256": "e09ab53e2670c4112cee3776ec65a8e8ef95d22e6f57475640e9bec72ad7848a",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1574,
+              "raw_sha256": "6db8d220fdff28df167b49328ee59c67d02ec8631caa83492ef89572915fcc78"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 85,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-85.jsonl.gz",
+          "archive_sha256": "e9e1f0c8284c8a12a676e6fde41e43b51cabb06ddff9b3f7a20bdca140dffe1e",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1581,
+              "raw_sha256": "f602196d38257994991a921f6913c577e68b5142257e5605b138aec9407f97cd"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 86,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-86.jsonl.gz",
+          "archive_sha256": "c268508368676663ef32da8744221e8994ebd30d9dbf5d5027f3c90b7a7a2adb",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1588,
+              "raw_sha256": "c30c17fd62646763495de24120f82fb4214ae1ec8e6e5aea6dbe4b71ff8d88d4"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 87,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-87.jsonl.gz",
+          "archive_sha256": "5f164ddd876e3b8053baac6ec9a5396959ff1497a64f21e0097d324383e257e8",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1595,
+              "raw_sha256": "21c1feb3fe1f62ae06f6b77cb164362528101ee4f694f6a03ff52d88eaa7c239"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 88,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-88.jsonl.gz",
+          "archive_sha256": "7da2d0367c660a85f686fb53f110b55b8d84a9568c81a0a17ca4da7b1f47b724",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1602,
+              "raw_sha256": "9b0792b73b995d8fe358c4f35630e736328de621f4401bef5cf34ed53594d509"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 89,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-89.jsonl.gz",
+          "archive_sha256": "e3b454bdc2ff57dc78876cb8d248d6027668a752ee0d7dbaad3901b75812665d",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1609,
+              "raw_sha256": "44f348921e5b12af368257a7b7d6aa0b1197c10ac83ef63595c338728fd36670"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 90,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-90.jsonl.gz",
+          "archive_sha256": "390479ceab193c2ee5e5d23689e053fa45f655434bf0d62b2eb907bbacf13fbf",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1616,
+              "raw_sha256": "91742ffb3f1af2de764477dbf8047eea6cae2d8ad20787d66ccd12350797d98c"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 91,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-91.jsonl.gz",
+          "archive_sha256": "1fb75b1b0e0064a661bf2f544aa28979a3f557b5a610c01404d6f761de97b928",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1623,
+              "raw_sha256": "4261bf1772368cfe4925c1c5c1db279881a16772ace5436f7d6fc48cef81a59a"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 92,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-92.jsonl.gz",
+          "archive_sha256": "48096655b98a61570a124695d6d345c832804f676888dc209186e8d227d70487",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1630,
+              "raw_sha256": "ab5c66c04ddbc852b9ceac447dccc2ef6382533a74d6dbf84d2529af814558b0"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 93,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-93.jsonl.gz",
+          "archive_sha256": "fa95cc363ee9ec7deb2a6158c6572e024d1dc1dc068daba0bfadd205ea0e2980",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1637,
+              "raw_sha256": "f73fb00e7ec3e0fc1e2ff7b185f1cfda935e782c9a3bfd2c3386c4ed81842c92"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 94,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-94.jsonl.gz",
+          "archive_sha256": "b3bc9887068f6e10987425f6a0a81ae29da1b2adc09132fd7956ee2b1ffd03b8",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1644,
+              "raw_sha256": "805da242ba3fd84de8114d778509ee7977eca8c2d269eb98f8c605782da64fdd"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 95,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-95.jsonl.gz",
+          "archive_sha256": "2e220cc3a98b80b2dde6c4fb8010e09dc3fef3709e4374e5408d878d5f3cd5a6",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1651,
+              "raw_sha256": "65a57127242809c3a498dbc29e889fc2afdb35cabcdefd5cbd61d1342d61ac2f"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 96,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-96.jsonl.gz",
+          "archive_sha256": "8bbb3ca66b64c749af12e2b82b47cfb9a1f98795dca4f2c5e8b55f70b2f2f555",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1651,
+              "raw_sha256": "65a57127242809c3a498dbc29e889fc2afdb35cabcdefd5cbd61d1342d61ac2f"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 97,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-97.jsonl.gz",
+          "archive_sha256": "fdffa3bbdc51c0e89a64e44d2b0ab5106085b4d577f95c81c0ed857d85cc8e66",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1658,
+              "raw_sha256": "0fa8c6a2bd1a5d721600a7d06946147255e91cee899599e91c7827ff894ca869"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 98,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-98.jsonl.gz",
+          "archive_sha256": "45946000d5c7b76757fd6fd1ebf3b47504c72f282ba9ed53ac2dca58d0bb6c36",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1665,
+              "raw_sha256": "b78806e730e259a00202bd72d6f328754d32cc782e688198faee6c84678e64d5"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        },
+        {
+          "launch_boundary": 99,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836232732543452-cut-99.jsonl.gz",
+          "archive_sha256": "f3cfeb4b791560a5dc826d691e7623319196038ab8d516dcf9566cae612c38ce",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 1672,
+              "raw_sha256": "e060e4f7eedd531908068bfd8919f72b753e359f027611b1d4d7772833c2a4bf"
+            },
+            "rank1": {
+              "logical_event": 968,
+              "raw_sha256": "30ca246e6125a27d943518ee1f05193291ed7269f4448ecbc21e2678fe4100f5"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "receipt": "cancellation-retention-real-native.json",
+      "receipt_sha256": "6c875901bf4ec528683856cb356a8f7e6c9bb580f28a42366f028ceb30e2e2c5",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "controller": "native",
+      "real_model": true,
+      "reference_archive": "evidence/scratch-p40-cancellation-1791836413302498463-reference.jsonl.gz",
+      "reference_archive_sha256": "e0565b152b639b06d28dcfd691e1874c50b7030b86cd9d5e20e466a959ab2954",
+      "reference_inventory": {
+        "rank0": {
+          "model": {
+            "standalone_target_mutable": {
+              "card0:parallel-controls:0": {
+                "bytes": 12,
+                "sha256": "15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b"
+              },
+              "card0:attention-scores:0": {
+                "bytes": 196896,
+                "sha256": "82961b44d2e95d355b7f25178e2b17565be7f6db33f37d652a4bb37a6e3cb9a7"
+              },
+              "card0:attention-probabilities:0": {
+                "bytes": 196896,
+                "sha256": "8bd4c88aa8935b8bcaf4b1c2ae74f7fc7f18495351d2aef345648278f67144e6"
+              },
+              "card0:layer-snapshots:0": {
+                "bytes": 983040,
+                "sha256": "ca02793076b8845454d3cc4d949bda5bc49fe16d063e310331f86318ed644ba7"
+              },
+              "card0:prepared-fp32-input": {
+                "bytes": 696320,
+                "sha256": "4de4587a2d6c66b26de7180a2fb6fd357f2bdc3b8fbe097db00049a354b8cb1f"
+              },
+              "card0:gemv-workspace": {
+                "bytes": 8388608,
+                "sha256": "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
+              },
+              "card0:compact-routes": {
+                "bytes": 120,
+                "sha256": "21cd8b72ba1dd8274aee85e9c675bbc722b13a0e85c8528d5843e7f891a60fbb"
+              },
+              "card0:ordered-mixture": {
+                "bytes": 5120,
+                "sha256": "e7faad0b01cf827d2c941ef804a0c6fbdebf4fdbc4c8732b304cbe8ba0665f80"
+              },
+              "card0:mixture-one": {
+                "bytes": 4,
+                "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c"
+              },
+              "card0:operator-scratch": {
+                "bytes": 268435456,
+                "sha256": "2e21c0281b0668a07ec82bb1b1c35ce3bf8a55173c88b3857c3d1882731701f7"
+              },
+              "card0:speculative-private-image": {
+                "bytes": 319074840,
+                "sha256": "d0445ec4392e322d5b0d0765da23fa376440d3e70b2896a6b59dea348aedf930"
+              }
+            },
+            "lookup_ids_sha256": {
+              "blk.1.ple.lookup": "86a1083f63b17fd839d842b372405ac2d823e71ec60c80ff5bc9202e10fae749",
+              "embedding": "303725fa269a586429937efb1a178f6b5faf619d5450861482eb9fe4a5ef9273"
+            },
+            "selected": [
+              [
+                73,
+                316,
+                354,
+                498,
+                82,
+                376,
+                440,
+                45,
+                202,
+                267
+              ]
+            ],
+            "loaded_layer": [
+              -1
+            ],
+            "fp32_cache": [
+              {
+                "source": null,
+                "extent": 0
+              }
+            ],
+            "bank_parity": 0,
+            "history0": 271,
+            "history1": 332,
+            "poisoned": false
+          },
+          "logical_event": 78320,
+          "raw_sha256": "d4fafeb241a25f1d73645766e42b164c43fc48d158b9f6137547476d20430fbf"
+        },
+        "rank1": {
+          "model": {
+            "standalone_target_mutable": {
+              "card0:parallel-controls:0": {
+                "bytes": 12,
+                "sha256": "15ec7bf0b50732b49f8228e07d24365338f9e3ab994b00af08e5a3bffe55fd8b"
+              },
+              "card0:attention-scores:0": {
+                "bytes": 196896,
+                "sha256": "4358d75ddec954f1b7e5b06d038149e9e756bffa77918f7d94a99e6c4bea7a3c"
+              },
+              "card0:attention-probabilities:0": {
+                "bytes": 196896,
+                "sha256": "4d93819e1f3a52d55ae763b219a2e227263994347ad5ebcae7bb2f3ada227de4"
+              },
+              "card0:layer-snapshots:0": {
+                "bytes": 983040,
+                "sha256": "ca02793076b8845454d3cc4d949bda5bc49fe16d063e310331f86318ed644ba7"
+              },
+              "card0:prepared-fp32-input": {
+                "bytes": 696320,
+                "sha256": "4de4587a2d6c66b26de7180a2fb6fd357f2bdc3b8fbe097db00049a354b8cb1f"
+              },
+              "card0:gemv-workspace": {
+                "bytes": 8388608,
+                "sha256": "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74"
+              },
+              "card0:compact-routes": {
+                "bytes": 120,
+                "sha256": "21cd8b72ba1dd8274aee85e9c675bbc722b13a0e85c8528d5843e7f891a60fbb"
+              },
+              "card0:ordered-mixture": {
+                "bytes": 5120,
+                "sha256": "a9d94fc2fbd72dff7e18dd4c43ffb1b463e87d5f048d77899f7aeade339c1073"
+              },
+              "card0:mixture-one": {
+                "bytes": 4,
+                "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c"
+              },
+              "card0:operator-scratch": {
+                "bytes": 268435456,
+                "sha256": "b8b407fa4726641223ca047137f86b479e5d177b117459d8ae95f47e5d9355d0"
+              }
+            },
+            "lookup_ids_sha256": {},
+            "selected": [
+              [
+                280,
+                272,
+                78,
+                11,
+                85,
+                183,
+                82,
+                157,
+                509,
+                333
+              ]
+            ],
+            "loaded_layer": [
+              -1
+            ],
+            "fp32_cache": [
+              {
+                "source": null,
+                "extent": 0
+              }
+            ],
+            "bank_parity": 0,
+            "history0": 248044,
+            "history1": 248044,
+            "poisoned": false
+          },
+          "logical_event": 77278,
+          "raw_sha256": "3f7b084abbb90568f1f363829ae4a81df4e3fbadb90b7bc770d179b2c5e03fff"
+        }
+      },
+      "rows": [
+        {
+          "launch_boundary": 140,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836413302498463-cut-140.jsonl.gz",
+          "archive_sha256": "6a65b4ae09cf6386fb86912759cc557f0b9d9e6f5028d5b0d9ea2ae5d4875831",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 78456,
+              "raw_sha256": "ae5b4600d7653b4a6dd8352e4429a5ac081206d741c8b97bbd483544974bcb63"
+            },
+            "rank1": {
+              "logical_event": 77278,
+              "raw_sha256": "3f7b084abbb90568f1f363829ae4a81df4e3fbadb90b7bc770d179b2c5e03fff"
+            }
+          }
+        },
+        {
+          "launch_boundary": 425,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836413302498463-cut-425.jsonl.gz",
+          "archive_sha256": "26d735f13d0ba77f2d3e7caeca8d40c0d777000ae1db1cfc5c685f4441614ea4",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 78737,
+              "raw_sha256": "cd170b7242eb1619dfe3cbcf038e720206f87492bdf280f9e8709a148a9502f5"
+            },
+            "rank1": {
+              "logical_event": 77278,
+              "raw_sha256": "3f7b084abbb90568f1f363829ae4a81df4e3fbadb90b7bc770d179b2c5e03fff"
+            }
+          }
+        },
+        {
+          "launch_boundary": 436,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836413302498463-cut-436.jsonl.gz",
+          "archive_sha256": "ee24ce250204073b7947ae504aa86b3a469195559e899f038b60e345fbe9551f",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 78747,
+              "raw_sha256": "25046fa20d12702ce617dce5ea1c3e9027fee5d4163be44bf5fe0d4e836bab05"
+            },
+            "rank1": {
+              "logical_event": 77278,
+              "raw_sha256": "3f7b084abbb90568f1f363829ae4a81df4e3fbadb90b7bc770d179b2c5e03fff"
+            }
+          }
+        },
+        {
+          "launch_boundary": 680,
+          "passed": true,
+          "archive": "evidence/scratch-p40-cancellation-1791836413302498463-cut-680.jsonl.gz",
+          "archive_sha256": "90031a7d57cb8e4539488924bbb86a632abd3bef04db8a4b6a22071309e66913",
+          "raw_inventory": {
+            "rank0": {
+              "logical_event": 78987,
+              "raw_sha256": "68de5f2f679cdd7e372f05d759a35af75598cc632f2cde4533a4faef98680250"
+            },
+            "rank1": {
+              "logical_event": 77278,
+              "raw_sha256": "3f7b084abbb90568f1f363829ae4a81df4e3fbadb90b7bc770d179b2c5e03fff"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "errors": [],
+  "gate_count": 204,
+  "normalization": "Only logical_event excluded; raw inventory hashes and counters retained; every other standalone mutable and host-state field must match",
+  "source_sha256": {
+    "cancellation_inventory_gate.py": "c08200628c2cfb2177297a35a5dd61c972bb777cb0fe2937028a7cad2be29f4f"
+  }
+}

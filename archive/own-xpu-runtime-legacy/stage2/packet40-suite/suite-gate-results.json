@@ -1,0 +1,658 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "reset_proofs": [
+    {
+      "host_memory": "resident",
+      "host_path": "prepared",
+      "argument_audit": true,
+      "prompt_evidence": [
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "617fba88f922c7bdca5b620b7eb258c8790ccde5d73f15c5d8bd0939ea6e2608",
+              "1": "a687847e1c4f03e7482f54f2967819e0b2ebbb2fbc149f0d171daf3a5d874f22"
+            },
+            {
+              "0": "617fba88f922c7bdca5b620b7eb258c8790ccde5d73f15c5d8bd0939ea6e2608",
+              "1": "a687847e1c4f03e7482f54f2967819e0b2ebbb2fbc149f0d171daf3a5d874f22"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "alpha",
+          "tokens": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "stats": {
+            "guesses": 0,
+            "hits": 0,
+            "misses": 0,
+            "no_guess": 7
+          },
+          "fixture_files": 32,
+          "state_files": 210,
+          "canonical_sha256_by_order": [
+            "cbc2edea3b6b02e514d6c44ce1ad93faf2b73cfd4b9c22365106c1072fb54022",
+            "cbc2edea3b6b02e514d6c44ce1ad93faf2b73cfd4b9c22365106c1072fb54022"
+          ]
+        },
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "60960829e948986a0344967d57b6ffccde4287dfd453a54eac57b3205d007dc6",
+              "1": "e9de3111a740a114e4af1b4350ac1d0a73c67e4d4ec05e1fbaa8cad1df86204f"
+            },
+            {
+              "0": "60960829e948986a0344967d57b6ffccde4287dfd453a54eac57b3205d007dc6",
+              "1": "e9de3111a740a114e4af1b4350ac1d0a73c67e4d4ec05e1fbaa8cad1df86204f"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "beta",
+          "tokens": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "stats": {
+            "guesses": 0,
+            "hits": 0,
+            "misses": 0,
+            "no_guess": 7
+          },
+          "fixture_files": 32,
+          "state_files": 210,
+          "canonical_sha256_by_order": [
+            "8cb0d9f9ca73d6a9fee3497b905b166689285fc93390266c2b35ccad67d5b570",
+            "8cb0d9f9ca73d6a9fee3497b905b166689285fc93390266c2b35ccad67d5b570"
+          ]
+        },
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "d74273ae54e71a9184617b00ae8f96738d6de43f914ccbe30e0399025256f628",
+              "1": "d328fe39b320f78cd87965a228a956608ccaa953e22bc2716ef671b1b5d1901d"
+            },
+            {
+              "0": "d74273ae54e71a9184617b00ae8f96738d6de43f914ccbe30e0399025256f628",
+              "1": "d328fe39b320f78cd87965a228a956608ccaa953e22bc2716ef671b1b5d1901d"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "gamma",
+          "tokens": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "stats": {
+            "guesses": 0,
+            "hits": 0,
+            "misses": 0,
+            "no_guess": 7
+          },
+          "fixture_files": 32,
+          "state_files": 210,
+          "canonical_sha256_by_order": [
+            "715584d982739e4abd6a50e54e68662d456d16c319323ecb6a848378a547cafa",
+            "715584d982739e4abd6a50e54e68662d456d16c319323ecb6a848378a547cafa"
+          ]
+        }
+      ],
+      "controller": "python",
+      "draft": "none",
+      "prompts": 3,
+      "orders": 2,
+      "exact": true,
+      "compared": "tokens, counters, every plan buffer and both banks, standalone target mutable allocation hashes, lookup/selected/loaded-layer/FP32 host metadata, all draft mutable allocation hashes and host position/disabled state, all 8x4 retained mini layer fixtures"
+    },
+    {
+      "host_memory": "resident",
+      "host_path": "prepared",
+      "argument_audit": true,
+      "prompt_evidence": [
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "617fba88f922c7bdca5b620b7eb258c8790ccde5d73f15c5d8bd0939ea6e2608",
+              "1": "a687847e1c4f03e7482f54f2967819e0b2ebbb2fbc149f0d171daf3a5d874f22"
+            },
+            {
+              "0": "617fba88f922c7bdca5b620b7eb258c8790ccde5d73f15c5d8bd0939ea6e2608",
+              "1": "a687847e1c4f03e7482f54f2967819e0b2ebbb2fbc149f0d171daf3a5d874f22"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "alpha",
+          "tokens": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "stats": {
+            "guesses": 7,
+            "hits": 0,
+            "misses": 7,
+            "no_guess": 0
+          },
+          "fixture_files": 32,
+          "state_files": 216,
+          "canonical_sha256_by_order": [
+            "ef7193bf60ce818d8ae03d15918b3a9e240c085761468cd60a7d15e222911761",
+            "ef7193bf60ce818d8ae03d15918b3a9e240c085761468cd60a7d15e222911761"
+          ]
+        },
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "60960829e948986a0344967d57b6ffccde4287dfd453a54eac57b3205d007dc6",
+              "1": "e9de3111a740a114e4af1b4350ac1d0a73c67e4d4ec05e1fbaa8cad1df86204f"
+            },
+            {
+              "0": "60960829e948986a0344967d57b6ffccde4287dfd453a54eac57b3205d007dc6",
+              "1": "e9de3111a740a114e4af1b4350ac1d0a73c67e4d4ec05e1fbaa8cad1df86204f"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "beta",
+          "tokens": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "stats": {
+            "guesses": 7,
+            "hits": 1,
+            "misses": 6,
+            "no_guess": 0
+          },
+          "fixture_files": 32,
+          "state_files": 216,
+          "canonical_sha256_by_order": [
+            "8e0c9ae5f4753963834c65d2c600f14e681e56d880f159affe9728db0bf2b3c0",
+            "8e0c9ae5f4753963834c65d2c600f14e681e56d880f159affe9728db0bf2b3c0"
+          ]
+        },
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "d74273ae54e71a9184617b00ae8f96738d6de43f914ccbe30e0399025256f628",
+              "1": "d328fe39b320f78cd87965a228a956608ccaa953e22bc2716ef671b1b5d1901d"
+            },
+            {
+              "0": "d74273ae54e71a9184617b00ae8f96738d6de43f914ccbe30e0399025256f628",
+              "1": "d328fe39b320f78cd87965a228a956608ccaa953e22bc2716ef671b1b5d1901d"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "gamma",
+          "tokens": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "stats": {
+            "guesses": 7,
+            "hits": 0,
+            "misses": 7,
+            "no_guess": 0
+          },
+          "fixture_files": 32,
+          "state_files": 216,
+          "canonical_sha256_by_order": [
+            "c87859d489fcf8d3cb929df68002538e2e5c3fcc160dc35f23f88a3f190883cf",
+            "c87859d489fcf8d3cb929df68002538e2e5c3fcc160dc35f23f88a3f190883cf"
+          ]
+        }
+      ],
+      "controller": "python",
+      "draft": "mtp",
+      "prompts": 3,
+      "orders": 2,
+      "exact": true,
+      "compared": "tokens, counters, every plan buffer and both banks, standalone target mutable allocation hashes, lookup/selected/loaded-layer/FP32 host metadata, all draft mutable allocation hashes and host position/disabled state, all 8x4 retained mini layer fixtures"
+    },
+    {
+      "host_memory": "resident",
+      "host_path": "prepared",
+      "argument_audit": true,
+      "prompt_evidence": [
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "617fba88f922c7bdca5b620b7eb258c8790ccde5d73f15c5d8bd0939ea6e2608",
+              "1": "a687847e1c4f03e7482f54f2967819e0b2ebbb2fbc149f0d171daf3a5d874f22"
+            },
+            {
+              "0": "617fba88f922c7bdca5b620b7eb258c8790ccde5d73f15c5d8bd0939ea6e2608",
+              "1": "a687847e1c4f03e7482f54f2967819e0b2ebbb2fbc149f0d171daf3a5d874f22"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "alpha",
+          "tokens": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "stats": {
+            "guesses": 0,
+            "hits": 0,
+            "misses": 0,
+            "no_guess": 7
+          },
+          "fixture_files": 32,
+          "state_files": 210,
+          "canonical_sha256_by_order": [
+            "cbc2edea3b6b02e514d6c44ce1ad93faf2b73cfd4b9c22365106c1072fb54022",
+            "cbc2edea3b6b02e514d6c44ce1ad93faf2b73cfd4b9c22365106c1072fb54022"
+          ]
+        },
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "60960829e948986a0344967d57b6ffccde4287dfd453a54eac57b3205d007dc6",
+              "1": "e9de3111a740a114e4af1b4350ac1d0a73c67e4d4ec05e1fbaa8cad1df86204f"
+            },
+            {
+              "0": "60960829e948986a0344967d57b6ffccde4287dfd453a54eac57b3205d007dc6",
+              "1": "e9de3111a740a114e4af1b4350ac1d0a73c67e4d4ec05e1fbaa8cad1df86204f"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "beta",
+          "tokens": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "stats": {
+            "guesses": 0,
+            "hits": 0,
+            "misses": 0,
+            "no_guess": 7
+          },
+          "fixture_files": 32,
+          "state_files": 210,
+          "canonical_sha256_by_order": [
+            "8cb0d9f9ca73d6a9fee3497b905b166689285fc93390266c2b35ccad67d5b570",
+            "8cb0d9f9ca73d6a9fee3497b905b166689285fc93390266c2b35ccad67d5b570"
+          ]
+        },
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "d74273ae54e71a9184617b00ae8f96738d6de43f914ccbe30e0399025256f628",
+              "1": "d328fe39b320f78cd87965a228a956608ccaa953e22bc2716ef671b1b5d1901d"
+            },
+            {
+              "0": "d74273ae54e71a9184617b00ae8f96738d6de43f914ccbe30e0399025256f628",
+              "1": "d328fe39b320f78cd87965a228a956608ccaa953e22bc2716ef671b1b5d1901d"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "gamma",
+          "tokens": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "stats": {
+            "guesses": 0,
+            "hits": 0,
+            "misses": 0,
+            "no_guess": 7
+          },
+          "fixture_files": 32,
+          "state_files": 210,
+          "canonical_sha256_by_order": [
+            "715584d982739e4abd6a50e54e68662d456d16c319323ecb6a848378a547cafa",
+            "715584d982739e4abd6a50e54e68662d456d16c319323ecb6a848378a547cafa"
+          ]
+        }
+      ],
+      "controller": "native",
+      "draft": "none",
+      "prompts": 3,
+      "orders": 2,
+      "exact": true,
+      "compared": "tokens, counters, every plan buffer and both banks, standalone target mutable allocation hashes, lookup/selected/loaded-layer/FP32 host metadata, all draft mutable allocation hashes and host position/disabled state, all 8x4 retained mini layer fixtures"
+    },
+    {
+      "host_memory": "resident",
+      "host_path": "prepared",
+      "argument_audit": true,
+      "prompt_evidence": [
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "617fba88f922c7bdca5b620b7eb258c8790ccde5d73f15c5d8bd0939ea6e2608",
+              "1": "a687847e1c4f03e7482f54f2967819e0b2ebbb2fbc149f0d171daf3a5d874f22"
+            },
+            {
+              "0": "617fba88f922c7bdca5b620b7eb258c8790ccde5d73f15c5d8bd0939ea6e2608",
+              "1": "a687847e1c4f03e7482f54f2967819e0b2ebbb2fbc149f0d171daf3a5d874f22"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "alpha",
+          "tokens": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "stats": {
+            "guesses": 7,
+            "hits": 0,
+            "misses": 7,
+            "no_guess": 0
+          },
+          "fixture_files": 32,
+          "state_files": 216,
+          "canonical_sha256_by_order": [
+            "ef7193bf60ce818d8ae03d15918b3a9e240c085761468cd60a7d15e222911761",
+            "ef7193bf60ce818d8ae03d15918b3a9e240c085761468cd60a7d15e222911761"
+          ]
+        },
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "60960829e948986a0344967d57b6ffccde4287dfd453a54eac57b3205d007dc6",
+              "1": "e9de3111a740a114e4af1b4350ac1d0a73c67e4d4ec05e1fbaa8cad1df86204f"
+            },
+            {
+              "0": "60960829e948986a0344967d57b6ffccde4287dfd453a54eac57b3205d007dc6",
+              "1": "e9de3111a740a114e4af1b4350ac1d0a73c67e4d4ec05e1fbaa8cad1df86204f"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "beta",
+          "tokens": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "stats": {
+            "guesses": 7,
+            "hits": 1,
+            "misses": 6,
+            "no_guess": 0
+          },
+          "fixture_files": 32,
+          "state_files": 216,
+          "canonical_sha256_by_order": [
+            "8e0c9ae5f4753963834c65d2c600f14e681e56d880f159affe9728db0bf2b3c0",
+            "8e0c9ae5f4753963834c65d2c600f14e681e56d880f159affe9728db0bf2b3c0"
+          ]
+        },
+        {
+          "raw_inventory_sha256_by_order": [
+            {
+              "0": "d74273ae54e71a9184617b00ae8f96738d6de43f914ccbe30e0399025256f628",
+              "1": "d328fe39b320f78cd87965a228a956608ccaa953e22bc2716ef671b1b5d1901d"
+            },
+            {
+              "0": "d74273ae54e71a9184617b00ae8f96738d6de43f914ccbe30e0399025256f628",
+              "1": "d328fe39b320f78cd87965a228a956608ccaa953e22bc2716ef671b1b5d1901d"
+            }
+          ],
+          "bookkeeping_excluded": [
+            "logical_event"
+          ],
+          "prompt_id": "gamma",
+          "tokens": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "stats": {
+            "guesses": 7,
+            "hits": 0,
+            "misses": 7,
+            "no_guess": 0
+          },
+          "fixture_files": 32,
+          "state_files": 216,
+          "canonical_sha256_by_order": [
+            "c87859d489fcf8d3cb929df68002538e2e5c3fcc160dc35f23f88a3f190883cf",
+            "c87859d489fcf8d3cb929df68002538e2e5c3fcc160dc35f23f88a3f190883cf"
+          ]
+        }
+      ],
+      "controller": "native",
+      "draft": "mtp",
+      "prompts": 3,
+      "orders": 2,
+      "exact": true,
+      "compared": "tokens, counters, every plan buffer and both banks, standalone target mutable allocation hashes, lookup/selected/loaded-layer/FP32 host metadata, all draft mutable allocation hashes and host position/disabled state, all 8x4 retained mini layer fixtures"
+    }
+  ],
+  "oracle_receipt_checks": [
+    {
+      "prompt_id": "incident-retrospective",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "code-review",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "customer-email",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "sql-debugging",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "release-plan",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "benchmark-analysis",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "architecture-tradeoff",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "bug-report-synthesis",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "technical-guide",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "risk-register",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "performance-hypotheses",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    },
+    {
+      "prompt_id": "decision-memo",
+      "tokens": 64,
+      "fixtures": 384,
+      "exact_schema_roundtrip": true,
+      "corrupt_token_rejected": true,
+      "checker_sha256": "c5574e59b58e0a410353bb6c47db09a89c6da20e2226ec155d17efaa3e8f77bc",
+      "evidence": "oracle-derived fixture receipt only; not a real-model runtime execution"
+    }
+  ],
+  "formula_test": true,
+  "receipt_metadata": {
+    "passed": true,
+    "device_executed": false,
+    "gates": 18,
+    "synthetic_clocks": true,
+    "covers": [
+      "both handover directions",
+      "speculative overlap",
+      "terminal rollback exclusion",
+      "all-command idle lower bound",
+      "interval union",
+      "profiled timing retained",
+      "CPU never labeled GPU timing",
+      "suite EOS-excluded events/numerator/endpoints/rate",
+      "suite decode rank clipping",
+      "suite per-output rank fields",
+      "immediate EOS empty decode span"
+    ]
+  },
+  "input_admission": {
+    "snapshot": true,
+    "mixed_plan_rejected": true,
+    "mixed_identity_rejected": true,
+    "mixed_model_directory_rejected": true
+  },
+  "checker_snapshot_binding": true,
+  "exactness_failure_continues": [
+    false,
+    true,
+    true
+  ],
+  "real_model_execution": false,
+  "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683"
+}

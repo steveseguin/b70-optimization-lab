@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 SOURCE = Path(__file__).resolve().parents[1] / (
-    "experiments/own-xpu-runtime/b70-engine/src/models/gemma4_graph.hpp"
+    "arcane/src/models/gemma4_graph.hpp"
 )
 
 

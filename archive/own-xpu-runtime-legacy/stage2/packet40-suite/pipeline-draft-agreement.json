@@ -1,0 +1,44 @@
+{
+  "passed": true,
+  "device_executed": false,
+  "capture_binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+  "capture_archive": {
+    "path": "evidence/scratch-draft40-incident-retrospective-gnu-host-1791841218421036334.jsonl.gz",
+    "sha256": "66429b29e6057849044f3bc04162337224404bbd2152b7490fa264bd54ccf97a",
+    "format": "packet38.scratch-stream.v1 JSONL/gzip; text and nested gzip exact bytes, other scratch hashes",
+    "files": 471,
+    "retained_files": 11,
+    "retained_bytes": 433676
+  },
+  "rows": [
+    {
+      "compiler": "gnu-host",
+      "binary_sha256": "e912aa65c6d276aeecfe574babc4945f31ee9477055052e804a60bd5c09a6683",
+      "draft_rows": 93,
+      "scored_rows": 8,
+      "cache_sha256": {
+        "blk.0.qsa.raw.bin": "c0d1b94519e211eccbe5b765019649a64fa650ad66bb29fdfcc6951f88f4b4f8",
+        "blk.0.qsa.values.bin": "f42b678d0bdebe26e792d7722c8b4fa0eac90af0a4067917bc500ddf1800b068",
+        "blk.0.qsa.keys.bin": "5f7f1d17c06b15f993f69565015551895ed22d3264350f8275903e62d72723d7",
+        "blk.0.qsa.pooled.bin": "e3b3f8e15a5f8dc4f371a589e4375ceb3e5b79b9b266dcffb460f03b5fd1feac",
+        "position.bin": "f16013a12cb22d3aaa68b7b619a02a8cb3571c2fc9a5a810b5c4784a68e70d3c"
+      },
+      "proposals_equal": true
+    },
+    {
+      "compiler": "icpx-host",
+      "binary_sha256": "1586d2f7a375d13023e6b666e7c0715c9e15ba4004a11837af49a6f86fc1116b",
+      "draft_rows": 93,
+      "scored_rows": 8,
+      "cache_sha256": {
+        "blk.0.qsa.raw.bin": "c0d1b94519e211eccbe5b765019649a64fa650ad66bb29fdfcc6951f88f4b4f8",
+        "blk.0.qsa.values.bin": "f42b678d0bdebe26e792d7722c8b4fa0eac90af0a4067917bc500ddf1800b068",
+        "blk.0.qsa.keys.bin": "5f7f1d17c06b15f993f69565015551895ed22d3264350f8275903e62d72723d7",
+        "blk.0.qsa.pooled.bin": "e3b3f8e15a5f8dc4f371a589e4375ceb3e5b79b9b266dcffb460f03b5fd1feac",
+        "position.bin": "f16013a12cb22d3aaa68b7b619a02a8cb3571c2fc9a5a810b5c4784a68e70d3c"
+      },
+      "proposals_equal": true
+    }
+  ],
+  "scope": "Every prompt and generated draft row agrees with the captured-input path; all five final cache/control files agree byte for byte."
+}

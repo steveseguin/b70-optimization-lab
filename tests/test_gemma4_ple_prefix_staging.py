@@ -5,10 +5,13 @@ import re
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-MODELS = ROOT / "experiments/own-xpu-runtime/b70-engine/src/models"
+MODELS = ROOT / "arcane/src/models"
+sys.path.insert(0, str(ROOT / "arcane/tests"))
+from arcane_include import include_flags
 
 STUB = r"""
 #include <algorithm>
@@ -128,8 +131,7 @@ def main():
     # TP moved the embedding output behind a rank alias. The projection output
     # must still use the full PLE row stride, regardless of token staging width.
     calls = re.findall(
-        r"\b(?:launch_gemm\s*\(\s*q\s*,\s*ple_model_proj\.type\s*,\s*ple_model_proj\.ptr"
-        r"|project\s*\(\s*q\s*,\s*ple_model_proj)\s*,([^;]*?)\)\s*;",
+        r"\bproject\s*\(\s*q\s*,\s*ple_model_proj\s*,([^;]*?)\)\s*;",
         graph,
     )
     assert len(calls) == 1, "expected one Gemma PLE model projection"
@@ -144,7 +146,7 @@ def main():
         command = shlex.split(os.environ.get("CXX", "c++"))
         flags = shlex.split(os.environ.get("CXXFLAGS", ""))
         subprocess.run(command + ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror"] +
-                       flags + ["-DB70_SHARED_HOST_ONLY", "-I", str(MODELS / "../../../shared"),
+                       flags + ["-DB70_SHARED_HOST_ONLY", *include_flags(),
                                 str(fixture), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 

@@ -1,0 +1,127 @@
+{
+  "passed": true,
+  "grep_argv": [
+    "rg",
+    "-n",
+    "(std::|sycl::(native::|half_precision::)?|__builtin_)(exp|log|pow|sin|cos)(2|10|1p|m1)?f?\\s*\\("
+  ],
+  "translation_units": 20,
+  "files": [
+    "experiments/own-xpu-runtime/stage1/packet3-prep/src/mock_device.hpp",
+    "experiments/own-xpu-runtime/stage1/packet3-prep/src/owner.hpp",
+    "experiments/own-xpu-runtime/stage1/packet3-prep/src/sycl_device.cpp",
+    "experiments/own-xpu-runtime/stage1/packet3-prep/src/sycl_operation.hpp",
+    "experiments/own-xpu-runtime/stage2/packet10-kopt5/expanded.hpp",
+    "experiments/own-xpu-runtime/stage2/packet10-kopt5/kernels.cpp",
+    "experiments/own-xpu-runtime/stage2/packet10-kopt5/kernels.hpp",
+    "experiments/own-xpu-runtime/stage2/packet17-detmath/detmath.hpp",
+    "experiments/own-xpu-runtime/stage2/packet2/kernels/device.cpp",
+    "experiments/own-xpu-runtime/stage2/packet2/kernels/device.hpp",
+    "experiments/own-xpu-runtime/stage2/packet2/kernels/grids.hpp",
+    "experiments/own-xpu-runtime/stage2/packet2/kernels/math.hpp",
+    "experiments/own-xpu-runtime/stage2/packet2/loader/gguf.cpp",
+    "experiments/own-xpu-runtime/stage2/packet2/loader/gguf.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/adapter.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/adapter.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/adapter_fixture.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/adapter_fixture.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/arithmetic.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/backend.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/build/fusion-rope.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/canary.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/core_v2.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/detmath.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/failure.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/gemv_batch.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/gemv_batch.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/gemv_fixture.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/jit_smoke.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/kernels.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/lifetime_mock.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/main.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/native.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/native.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/nongemv_fixture.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/owner.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/owner.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/owner_retire.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/performance.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/performance.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/prototype/fused.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/prototype/gate.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/prototype/snapshot/core_v2.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/prototype/snapshot/detmath.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/prototype/snapshot/kernels.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/prototype/snapshot/reference.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/prototype/snapshot/rope.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/rope.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/runtime_kernels.cpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/runtime_kernels.hpp",
+    "experiments/own-xpu-runtime/stage2/packet23-fast/synthetic.hpp",
+    "experiments/own-xpu-runtime/stage2/packet3/kernels/api.hpp",
+    "experiments/own-xpu-runtime/stage2/packet3/model/directory.hpp",
+    "experiments/own-xpu-runtime/stage2/packet3/step/plan.hpp",
+    "experiments/own-xpu-runtime/stage2/packet6-kopt/kernels.cpp",
+    "experiments/own-xpu-runtime/stage2/packet6-kopt/kernels.hpp",
+    "experiments/own-xpu-runtime/stage2/packet6-kopt/reference.hpp",
+    "experiments/own-xpu-runtime/stage2/packet7-kopt2/kernels.cpp",
+    "experiments/own-xpu-runtime/stage2/packet7-kopt2/kernels.hpp",
+    "experiments/own-xpu-runtime/stage2/packet7-kopt2/reference.hpp",
+    "experiments/own-xpu-runtime/stage2/packet8-kopt3/decode.hpp",
+    "experiments/own-xpu-runtime/stage2/packet8-kopt3/dispatch.hpp",
+    "experiments/own-xpu-runtime/stage2/packet8-kopt3/kernels.cpp",
+    "experiments/own-xpu-runtime/stage2/packet8-kopt3/kernels.hpp",
+    "experiments/own-xpu-runtime/stage2/packet8-kopt3/reference.hpp",
+    "experiments/own-xpu-runtime/stage2/packet9-kopt4/dispatch.hpp",
+    "experiments/own-xpu-runtime/stage2/packet9-kopt4/kernels.cpp",
+    "experiments/own-xpu-runtime/stage2/packet9-kopt4/kernels.hpp",
+    "experiments/own-xpu-runtime/stage2/packet9-kopt4/reference.hpp"
+  ]
+}
+{
+  "passed": true,
+  "checks": [
+    "one-card event ID follows parameter planning/submission",
+    "two-card event ID follows parameter planning/submission",
+    "cached native dependencies released before context",
+    "owner compute dependency assertion",
+    "owner queue rejection",
+    "peer requires drained queues",
+    "shutdown marker has no dependencies",
+    "every native entry checks target queue",
+    "native same-queue event filter",
+    "queue switches fence",
+    "all peer copies fence",
+    "final Q1 commit before Q0 readback fences",
+    "retirement drains queues before deleting IDs"
+  ],
+  "sources": {
+    "main.cpp": "7c6f6d4f182aae0c46edabbfb6ede50f93bdd3dce269a1001a9458cb95d27c59",
+    "owner.cpp": "582f1d4841e66e6293e7fe6608be38aafbffe2747fbecc161aa81b4c26f7c39b",
+    "backend.hpp": "2a5ae893a73663efb19f3abbf35b45ef44f9bc21d6062bc093bbe5196c8584bc",
+    "owner_retire.cpp": "e35c366f640d8909b519891fa814aa80228b01ce69bd19ccdf00a8d13cae0da2"
+  },
+  "limit": "Source structure guard plus owner runtime assertion; no native execution proof"
+}
+[  0%] Built target math-gate
+[  0%] Built target kernel-gate
+[  3%] Building CXX object CMakeFiles/packet23-programs.dir/build/jit-main.cpp.o
+[  7%] Building CXX object CMakeFiles/packet23-programs.dir/build/checked/experiments/own-xpu-runtime/stage2/packet23-fast/gemv_batch.cpp.o
+[ 11%] Building CXX object CMakeFiles/packet23-programs.dir/build/checked/experiments/own-xpu-runtime/stage2/packet23-fast/performance.cpp.o
+[ 14%] Building CXX object CMakeFiles/packet23-programs.dir/build/checked/experiments/own-xpu-runtime/stage2/packet23-fast/adapter.cpp.o
+[ 18%] Building CXX object CMakeFiles/packet23-programs.dir/build/checked/experiments/own-xpu-runtime/stage2/packet23-fast/runtime_kernels.cpp.o
+[ 22%] Building CXX object CMakeFiles/packet23-programs.dir/build/jit-gemv_fixture.cpp.o
+[ 25%] Building CXX object CMakeFiles/packet23-programs.dir/build/jit-nongemv_fixture.cpp.o
+[ 29%] Building CXX object CMakeFiles/packet23-programs.dir/build/checked/experiments/own-xpu-runtime/stage2/packet23-fast/adapter_fixture.cpp.o
+[ 70%] Built target packet23-programs
+[ 74%] Building CXX object CMakeFiles/own-rt-iq3.dir/build/own-rt-iq3-entry.cpp.o
+[ 77%] Building CXX object CMakeFiles/fused-fixtures.dir/build/fused-fixtures-entry.cpp.o
+[ 81%] Linking CXX executable own-rt-iq3
+[ 85%] Linking CXX executable fused-fixtures
+[ 85%] Built target own-rt-iq3
+[ 88%] Building CXX object CMakeFiles/nongemv-fixtures.dir/build/nongemv-fixtures-entry.cpp.o
+[ 88%] Built target fused-fixtures
+[ 92%] Linking CXX executable jit-smoke
+[ 96%] Linking CXX executable nongemv-fixtures
+[100%] Built target jit-smoke
+[100%] Built target nongemv-fixtures

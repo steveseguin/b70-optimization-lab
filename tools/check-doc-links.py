@@ -26,6 +26,9 @@ import argparse, glob, hashlib, json, os, re, subprocess, sys, urllib.parse
 from html.parser import HTMLParser
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tracked_path import resolve_tracked_links
+
 MD = re.compile(r"(?<!\\)\[[^\]]*\]\((?:<([^>\n]+)>|([^)\s]+))(?:\s+\"[^\"]*\")?\)")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
@@ -79,13 +82,9 @@ def portable_exists(path: str, root: str, tracked=None):
     if tracked is None:
         return True
     relative = os.path.relpath(os.path.abspath(path), root)
-    if relative not in tracked:
-        return False
-    candidate = Path(path)
-    if candidate.is_symlink() and os.path.isabs(os.readlink(candidate)):
-        return False
-    resolved = os.path.relpath(candidate.resolve(), root)
-    return resolved in tracked
+    files, directories = tracked
+    resolved = resolve_tracked_links(Path(root), relative, files.__contains__)
+    return resolved in (directories if os.path.isdir(path) else files)
 
 
 def check_file(path: str, root: str, unverified=None, tracked=None):
@@ -132,10 +131,10 @@ def tracked_inventory(root: str):
     files = {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
     directories = {str(parent) for name in files for parent in Path(name).parents}
     documents = sorted(p for p in files if p.lower().endswith((".md", ".html")))
-    return documents, files | directories
+    return documents, (files, directories)
 
 
-def load_baseline(filename: str, root: str):
+def load_baseline(filename: str, root: str, tracked=None):
     """Honor old link-only exceptions; verify any supplied evidence bindings."""
     try:
         with open(filename, encoding="utf-8") as stream:
@@ -156,6 +155,11 @@ def load_baseline(filename: str, root: str):
             errors.append(f"{label}: document and link must be nonempty strings")
             continue
         known.add((entry["document"], entry["link"]))
+        if tracked is not None:
+            files, _ = tracked
+            document = resolve_tracked_links(repo, entry["document"], files.__contains__)
+            if document in files:
+                known.add((document, entry["link"]))
         for field, hash_field in (("document", "document_sha256"),
                                   ("resolved_source", "resolved_source_sha256")):
             if hash_field not in entry and (field == "document" or field not in entry):
@@ -203,6 +207,14 @@ def load_baseline(filename: str, root: str):
             actual = os.readlink(path)
             if actual != expected or hashlib.sha256(os.fsencode(actual)).hexdigest() != digest:
                 raise ValueError("historical symlink identity changed")
+            if tracked is not None:
+                # Bind the exception to the tracked symlink itself. Its pinned
+                # absolute destination is host-local and must never be opened.
+                files, _ = tracked
+                parent = resolve_tracked_links(repo, Path(relative).parent, files.__contains__)
+                if parent is None or (Path(parent) / path.name).as_posix() not in files:
+                    raise ValueError("historical symlink is not present in the tracked checkout")
+                relative = (Path(parent) / path.name).as_posix()
             if relative in host_documents:
                 raise ValueError("duplicate historical host document")
             host_documents[relative] = expected
@@ -223,11 +235,11 @@ def main() -> int:
     if a.all_tracked and a.paths:
         ap.error("--all-tracked cannot be combined with explicit paths")
     root = os.getcwd()
-    known, host_documents, baseline_errors = load_baseline(a.baseline, root)
     try:
         paths, tracked = tracked_inventory(root) if a.all_tracked else (a.paths, None)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         ap.exit(2, f"cannot list tracked documents: {exc}\n")
+    known, host_documents, baseline_errors = load_baseline(a.baseline, root, tracked)
     paths = paths if a.all_tracked or paths else sorted(
         glob.glob("*.md") + glob.glob("*.html")
         + glob.glob("repro/**/*.md", recursive=True)
