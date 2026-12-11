@@ -7,6 +7,7 @@
 //   - Gemma4Graph : gemma4 dense (12B) & MoE (26B-A4B)   (1x, SWA+Global HD=512, XMX prefill, wide batch B<=32)
 //   - Qwen35Graph : qwen35 (9B/27B) & qwen35moe (35B-A3B)(1x/2x/4x TP/EP, 3:1 GDN+Full Attn, XMX prefill)
 //   - Qwen4Graph  : qwen4exp (Qwen4-35B-A3B)             (1x/2x/4x TP/EP, HC=4, PLE, GDN+QSA, MoE XMX, MTP)
+//   - MlaMoeGraph : deepseek2 / glm4moelite (DeepSeek-Coder-V2-Lite, GLM-4.7-Flash; 1x/2x/4x TP, absorbed MLA)
 
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
@@ -131,6 +132,8 @@ public:
                 graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
                 graph = make_qwen35_graph(gguf, cards, max_ctx, q8_kv);
+            } else if (cfg.arch == "deepseek2" || cfg.arch == "glm4moelite") {
+                graph = make_mla_moe_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "qwen4exp") {
                 graph = make_qwen4_graph_gguf(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
                                               dflash_dir, df2_spec);

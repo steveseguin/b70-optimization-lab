@@ -526,6 +526,10 @@ class WideMtpServingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
             server.validate_inkling_args("mtp-Qwen3.8-27B-Q8_0.gguf", "", "", None, 2, 2)
         server.validate_draft_arch("mtp-Qwen3.8-27B-Q8_0.gguf", "qwen35")
+        server.validate_draft_arch("dense-nextn.gguf", "qwen35moe")
+        for arch in ("deepseek2", "glm4moelite"):
+            with self.subTest(arch=arch), self.assertRaisesRegex(ValueError, "--draft"):
+                server.validate_draft_arch("dense-nextn.gguf", arch)
         server.validate_draft_arch("gemma-4-26B-A4B-it-Q4_0-MTP.gguf", "gemma4")
 
     def test_draft_mtp_and_spec_reach_the_engine_command(self):

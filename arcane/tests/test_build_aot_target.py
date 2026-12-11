@@ -10,6 +10,8 @@ import unittest
 ENGINE = Path(__file__).resolve().parents[1]
 G31 = "intel_gpu_bmg_g31"
 G21 = "intel_gpu_bmg_g21"
+# inkling2, qwen4, other_models, mla_moe (Wave-16B) and the host-only CLI main.
+N_TUS = 5
 
 MOCK = """#!/usr/bin/env python3
 import json, os, pathlib, shutil, sys
@@ -36,7 +38,8 @@ class BuildAotTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("B70_")}
         for path in (
             "scripts/build.sh", "src/models/inkling2_tu.cpp", "src/models/qwen4_tu.cpp",
-            "src/models/other_models_tu.cpp", "tools/b70_engine.cpp", "bin/icpx", "neo/bin/ocloc",
+            "src/models/other_models_tu.cpp", "src/models/mla_moe_tu.cpp", "tools/b70_engine.cpp",
+            "bin/icpx", "neo/bin/ocloc",
         ):
             dst = self.root / path
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -75,26 +78,27 @@ class BuildAotTests(unittest.TestCase):
 
     def test_default_g31_argv_and_staged_toolchain(self):
         data, p = self.build(B70_CFLAGS="-DUSER_DEV_TEST")
-        self.check_target(data, G31, 4)
+        self.check_target(data, G31, N_TUS)
         for args, ocloc in data:
             self.assertEqual("-DUSER_DEV_TEST" in args, "-c" in args)
             self.assertEqual(ocloc, str(self.root / "neo/bin/ocloc"))
         self.assertTrue((self.root / "output/obj/inkling2_tu.o").is_file())
+        self.assertTrue((self.root / "output/obj/mla_moe_tu.o").is_file())
         self.assertIn(G31, p.stdout)
 
     def test_g21_argv_objects_and_toolchain_opt_in(self):
         data, p = self.build(B70_AOT_TARGET=G21)
-        self.check_target(data, G21, 4)
+        self.check_target(data, G21, N_TUS)
         self.assertNotIn("Using userspace ocloc", p.stdout)
         self.assertTrue((self.root / "output/obj-g21/inkling2_tu.o").is_file())
         self.assertFalse((self.root / "output/obj").exists())
         data, p = self.build(B70_AOT_TARGET=G21, B70_USE_NEO2644_OCLOC="1")
-        self.check_target(data, G21, 4)
+        self.check_target(data, G21, N_TUS)
         self.assertIn("Using userspace ocloc", p.stdout)
 
     def test_reuse_stamp_never_crosses_targets_even_in_shared_dir(self):
         common = dict(B70_OBJ_DIR="shared", B70_REUSE_OBJ="1", B70_USE_NEO2644_OCLOC="0")
-        for target, count in [(G31, 4), (G31, 0), (G21, 4), (G21, 0), (G31, 4)]:
+        for target, count in [(G31, N_TUS), (G31, 0), (G21, N_TUS), (G21, 0), (G31, N_TUS)]:
             data, _ = self.build(B70_AOT_TARGET=target, **common)
             self.check_target(data, target, count)
 

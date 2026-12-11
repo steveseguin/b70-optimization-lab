@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# build.sh [out_path] — Compile ONE universal Xe2 SYCL/ESIMD binary (G31 default, G21 development target) from four TUs
+# build.sh [out_path] — Compile ONE universal Xe2 SYCL/ESIMD binary (G31 default, G21 development target) from five TUs
 # (Wave-8Z), compiled in parallel (B70_COMPILE_JOBS, default 2) and linked with a per_source device-code split:
 #   - inkling2_tu.o       : Inkling-2-Mini (Inkling2Graph 1x/TP2/TP4 + DFlash-2/Vision/prefix cache, Inkling2WideGraph B<=32)
 #   - qwen4_tu.o          : Qwen4 (qwen4exp; GGUF + safetensors)
 #   - other_models_tu.o   : Gemma4, Qwen3.5/3.6/3.8, Llama/Qwen2/Qwen3/Phi3 (+ shared XeBit4 runtime switches)
+#   - mla_moe_tu.o        : MLA + sparse MoE (deepseek2 / glm4moelite: DeepSeek-Coder-V2-Lite, GLM-4.7-Flash; Wave-16B)
 #   - b70_engine_main.o   : unified CLI / --serve loop / tokenizer / UniversalEngine dispatch (host only, no kernels)
 # B70_REUSE_OBJ=1 reuses an object whose source and every header it included (the compiler's own -MMD list, kept
 # beside the object as <obj>.d) are older than it AND whose <obj>.stamp (compiler + ocloc identity, flags incl.
@@ -195,6 +196,7 @@ TUS=(
   "inkling2|$HERE/src/models/inkling2_tu.cpp|$OBJ_DIR/inkling2_tu.o|Inkling-2 native graphs (Inkling2Graph + Inkling2WideGraph)"
   "qwen4|$HERE/src/models/qwen4_tu.cpp|$OBJ_DIR/qwen4_tu.o|Qwen4 (qwen4exp) graph"
   "other|$HERE/src/models/other_models_tu.cpp|$OBJ_DIR/other_models_tu.o|Dense / Gemma4 / Qwen35 graphs"
+  "mla_moe|$HERE/src/models/mla_moe_tu.cpp|$OBJ_DIR/mla_moe_tu.o|MLA + MoE (deepseek2 / glm4moelite) graph"
   "main|$HERE/tools/b70_engine.cpp|$OBJ_DIR/b70_engine_main.o|b70_engine.cpp CLI + UniversalEngine dispatch (host only)"
 )
 LOG_DIR="$OBJ_DIR/logs"

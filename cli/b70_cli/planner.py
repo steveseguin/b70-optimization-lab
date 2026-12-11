@@ -118,7 +118,7 @@ def normalize_mtp_weights(raw: str | None) -> str | None:
 
 
 # Architectures whose native Arcane worker accepts an external --draft GGUF (universal_server.py DRAFT_ARCHS).
-DRAFT_UNIVERSAL_ARCHS = frozenset({"gemma4", "qwen35"})
+DRAFT_UNIVERSAL_ARCHS = frozenset({"gemma4", "qwen35", "qwen35moe"})
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP drafter depth (universal_server.py --mtp 0..4 with --draft)
 
 
@@ -988,7 +988,7 @@ class B70UniversalAdapter:
         if draft_path is not None:
             if arch_draft not in DRAFT_UNIVERSAL_ARCHS:
                 raise ValueError(
-                    f"--draft takes an external MTP drafter GGUF for Gemma-4 or Qwen3.5/3.8 (or the Inkling-2 "
+                    f"--draft takes an external MTP drafter GGUF for Gemma-4 or Qwen3.5–3.8 (or the Inkling-2 "
                     f"DFlash-2 drafter); got arch={entry.architecture!r}. Qwen4 uses --mtp / --mtp-weights."
                 )
             if opts.mtp is not None and opts.mtp > DRAFT_MTP_MAX:

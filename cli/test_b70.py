@@ -144,6 +144,7 @@ class TestCatalogAndDiscovery(unittest.TestCase):
             _make_synthetic_gguf(d / "custom-llama-8b.gguf", "llama", "Custom Llama 8B")
             _make_synthetic_gguf(d / "custom-gemma4-12b.gguf", "gemma4", "Custom Gemma4 12B")
             _make_synthetic_gguf(d / "custom-gemma4-moe.gguf", "gemma4", "Custom Gemma4 MoE", expert_count=128)
+            _make_synthetic_gguf(d / "custom-llama-moe.gguf", "llama", "Custom Llama MoE", expert_count=8)
             _make_synthetic_gguf(d / "custom-qwen35-9b.gguf", "qwen35", "Custom Qwen3.5 9B")
 
             entries = catalog.discover_models(extra_dirs=[d])
@@ -152,14 +153,15 @@ class TestCatalogAndDiscovery(unittest.TestCase):
             self.assertTrue(entries[0].local_path and entries[0].local_path.endswith("Inkling-2-Mini-UD-IQ4_XS.gguf"))
             self.assertTrue(entries[0].drafter_path and entries[0].drafter_path.endswith("dflash2-Inkling-2-Mini-Q8_0.gguf"))
 
-            for cid, expected_arch in (("custom-llama-8b", "llama"), ("custom-gemma4-12b", "gemma4"), ("custom-qwen35-9b", "qwen35")):
+            for cid, expected_arch in (("custom-llama-8b", "llama"), ("custom-gemma4-12b", "gemma4"),
+                                       ("custom-gemma4-moe", "gemma4"), ("custom-qwen35-9b", "qwen35")):
                 custom = next((e for e in entries if e.id == cid), None)
                 self.assertIsNotNone(custom)
                 self.assertEqual(custom.tier, 1)
                 self.assertEqual(custom.engine, "b70-universal")
                 self.assertEqual(custom.architecture, expected_arch)
 
-            t2 = next((e for e in entries if e.id == "custom-gemma4-moe"), None)
+            t2 = next((e for e in entries if e.id == "custom-llama-moe"), None)
             self.assertIsNotNone(t2)
             self.assertEqual(t2.tier, 2)
             self.assertEqual(t2.engine, "llama-server")
@@ -169,7 +171,7 @@ class TestCatalogAndDiscovery(unittest.TestCase):
             self.assertEqual(direct.engine, "b70-universal")
             direct_g4 = catalog.resolve_model(str(d / "custom-gemma4-12b.gguf"))
             self.assertEqual(direct_g4.engine, "b70-universal")
-            direct_moe = catalog.resolve_model(str(d / "custom-gemma4-moe.gguf"))
+            direct_moe = catalog.resolve_model(str(d / "custom-llama-moe.gguf"))
             self.assertEqual(direct_moe.engine, "llama-server")
 
 
@@ -2568,17 +2570,18 @@ int main() {
 class TestM9LegacyInklingTUsRetired(unittest.TestCase):
     # Binary-free: the build no longer compiles or links the legacy wrapper TUs, and the engine source has no way
     # back into them.
-    ENG = Path(__file__).resolve().parent.parent / "experiments" / "own-xpu-runtime" / "b70-engine"
+    ENG = Path(__file__).resolve().parent.parent / "arcane"
 
-    def test_wrapper_tus_deleted_and_build_has_four_native_tus(self):
+    def test_wrapper_tus_deleted_and_core_native_tus_built(self):
         for name in ("inkling2_single_tu.cpp", "inkling2_wide_tu.cpp", "inkling2_backend.hpp"):
             self.assertFalse((self.ENG / "src" / name).exists(), name)
         build = (self.ENG / "scripts" / "build.sh").read_text(encoding="utf-8")
         for needle in ("inkling2_single_tu", "inkling2_wide_tu", "B70_NO_INKLING", "$HERE/../inkling2"):
             self.assertNotIn(needle, build)
-        for needle in ("B70_REUSE_OBJ", "B70_LINK_JOBS", "B70_USE_NEO2644_OCLOC", "per_source",
-                       "qwen4_tu.o", "inkling2_tu.o", "other_models_tu.o", "b70_engine_main.o"):
+        for needle in ("B70_REUSE_OBJ", "B70_LINK_JOBS", "B70_USE_NEO2644_OCLOC", "per_source"):
             self.assertIn(needle, build)
+        for obj in ("qwen4_tu.o", "inkling2_tu.o", "other_models_tu.o", "b70_engine_main.o"):
+            self.assertIn(f"|$OBJ_DIR/{obj}|", build)
 
     def test_engine_source_has_no_legacy_backend_calls(self):
         src = (self.ENG / "tools" / "b70_engine.cpp").read_text(encoding="utf-8")

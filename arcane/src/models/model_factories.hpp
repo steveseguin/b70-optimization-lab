@@ -6,6 +6,7 @@
 //   - qwen4_tu.cpp        : Qwen4Graph (qwen4exp; GGUF and safetensors)
 //   - inkling2_tu.cpp     : Inkling2Graph + Inkling2WideGraph behind NativeInklingEngine (inkling2 / inkling2_loop)
 //   - other_models_tu.cpp : DenseGraph, Gemma4Graph, Qwen35Graph + the shared XeBit4 runtime switches
+//   - mla_moe_tu.cpp      : MlaMoeGraph (deepseek2 / glm4moelite absorbed-latent MLA + sparse MoE, Wave-16B)
 // Editing one family's graph header recompiles only that family's object (scripts/build.sh B70_REUSE_OBJ=1).
 //
 // Do NOT include device.hpp, xe2_*.hpp, tp_*.hpp or any *_graph.hpp / inkling2_*.hpp here.
@@ -52,6 +53,13 @@ std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::v
 void engine_set_shared_multi_gpu(const std::vector<int>& cards);
 // set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m)): process-wide (function-local static) switch.
 void engine_apply_xebit4_int8_prefill(QualityMode m);
+
+// ---- mla_moe_tu.cpp (Wave-16B) ------------------------------------------------------------------------------------
+// DeepSeek-V2 / Coder-V2-Lite and GLM-4.7-Flash: absorbed-latent MLA (one [pos, kv_lora + rope] latent row per layer,
+// FP16 when lossless, Q8_0 with use_q8_kv) and leading-dense + shared-expert MoE. TP = cards.size() in {1, 2, 4}
+// (heads, routed experts, the dense FFN and the vocabulary split across ranks); one sequence slot.
+std::unique_ptr<ModelGraph> make_mla_moe_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                               bool use_q8_kv, int num_slots);
 
 // ---- inkling2_tu.cpp ----------------------------------------------------------------------------------------------
 // The clean-room Inkling graphs behind the part of b70::UniversalEngine's interface the CLI paths use, so --serve,

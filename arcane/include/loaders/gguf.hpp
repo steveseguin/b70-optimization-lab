@@ -698,6 +698,34 @@ struct ModelConfig {
     bool hf_gdn_grouped = false; // HF interleaved GDN V-head ordering: h_k = (hv_offset + h_v) / (H_v / H_k)
     int had_seed = 101;
     int had_block = 128;
+
+    // Wave-16B MLA + sparse MoE (deepseek2: DeepSeek-V2 / Coder-V2-Lite, GLM-4.7-Flash; glm4moelite). Semantics follow
+    // llama.cpp src/models/deepseek2.cpp + llama-context.cpp (YaRN) so the absorbed-latent graph reproduces it.
+    int head_dim_v = 0;                 // attention.value_length (as stored: 128 V2-Lite, 512 GLM absorbed width)
+    int q_lora_rank = 0;                // 0: plain attn_q (V2-Lite); > 0: attn_q_a -> attn_q_a_norm -> attn_q_b
+    int kv_lora_rank = 0;               // latent width (512)
+    int key_length_mla = 0;             // per-head q/k width (nope + rope): key_length_mla, else key_length
+    int value_length_mla = 0;           // per-head v width after W_vb: value_length_mla, else value_length
+    int leading_dense_block_count = 0;  // blk.[0, n) use the dense ffn_{gate,up,down}
+    int expert_shared_count = 0;
+    int expert_gating_func = 0;         // 1 softmax, 2 sigmoid, 3 softmax_weight, 4 sqrt_softplus
+    bool expert_weights_norm = false;
+    int expert_group_count = 0;
+    int expert_group_used_count = 0;
+    std::string rope_scaling_type = "linear";   // none | linear | yarn | longrope
+    float rope_freq_scale = 1.0f;       // 1 / rope.scaling.factor (1 when the type is none or no factor)
+    float yarn_factor = 1.0f;           // rope.scaling.factor (1 when absent)
+    int yarn_orig_ctx = 0;              // rope.scaling.original_context_length (else context_length)
+    float yarn_log_mul = 0.0f;          // llama.cpp hparams.rope_yarn_log_mul: GGUF value / 0.1 for deepseek2
+    float yarn_ext_factor = 0.0f;       // resolved: 1 for yarn, 0 otherwise (unless the file sets it)
+    float yarn_attn_factor = 1.0f;      // resolved llama.cpp cparams.yarn_attn_factor (passed to ggml_rope_ext)
+    float yarn_beta_fast = 32.0f;
+    float yarn_beta_slow = 1.0f;
+    // Derived deepseek2 constants (finalize_config): the RoPE cos/sin multiplier ggml applies, and the kq scale.
+    float mla_rope_mscale = 1.0f;       // attn_factor * (1 + 0.1 ln(1 / freq_scale)) when ext_factor != 0
+    float mla_attn_scale = 0.0f;        // mscale^2 / sqrt(key_length_mla)
+
+    bool is_mla_moe_arch() const { return arch == "deepseek2" || arch == "glm4moelite"; }
 };
 
 class GGUFFile {
@@ -1030,6 +1058,89 @@ private:
         }
     }
 
+    // Wave-16B: deepseek2 / glm4moelite MLA + MoE hyper-parameters, resolved exactly as llama.cpp does
+    // (llama_model_deepseek2::load_arch_hparams, llama_context YaRN setup, deepseek2 graph kq_scale).
+    void finalize_mla_moe_config(const std::string& p) {
+        auto gi = [&](const std::string& suffix, int def) -> int {
+            auto it = meta_i.find(p + suffix);
+            return it == meta_i.end() ? def : static_cast<int>(it->second);
+        };
+        auto gf = [&](const std::string& suffix, float def) -> float {
+            auto it = meta_f.find(p + suffix);
+            return it == meta_f.end() ? def : static_cast<float>(it->second);
+        };
+        auto has_f = [&](const std::string& suffix) { return meta_f.count(p + suffix) != 0; };
+
+        cfg.head_dim_v = gi("attention.value_length", cfg.head_dim);
+        cfg.q_lora_rank = gi("attention.q_lora_rank", 0);
+        cfg.kv_lora_rank = gi("attention.kv_lora_rank", 0);
+        // llama_hparams::is_mla(): both *_mla keys set; otherwise the MHA head sizes (key_length / value_length).
+        const int k_mla = gi("attention.key_length_mla", 0);
+        const int v_mla = gi("attention.value_length_mla", 0);
+        const bool is_mla = (k_mla != 0 && v_mla != 0);
+        cfg.key_length_mla = is_mla ? k_mla : cfg.head_dim;
+        cfg.value_length_mla = is_mla ? v_mla : cfg.head_dim_v;
+        cfg.leading_dense_block_count = gi("leading_dense_block_count", 0);
+        cfg.expert_shared_count = gi("expert_shared_count", 0);
+        cfg.expert_group_count = gi("expert_group_count", 0);
+        cfg.expert_group_used_count = gi("expert_group_used_count", 0);
+        cfg.expert_weights_norm = gi("expert_weights_norm", 0) != 0;
+        cfg.expert_gating_func = gi("expert_gating_func", 0);
+        int n_vocab = gi("vocab_size", 0);
+        if (n_vocab == 0) {
+            if (const TensorInfo* emb = find("token_embd.weight")) n_vocab = static_cast<int>(emb->ne[1]);
+        }
+        if (cfg.expert_gating_func == 0) {
+            // llama.cpp: older DeepSeek-V2 / V2.5 GGUFs carry no gating key (softmax); GLM 4.7 Lite uses sigmoid.
+            cfg.expert_gating_func = ((cfg.n_layers == 47 || cfg.n_layers == 48) && n_vocab == 154880) ? 2 : 1;
+        }
+        if (cfg.expert_shared_count > 0 && meta_i.count(p + "expert_shared_feed_forward_length") == 0)
+            cfg.expert_shared_ff_len = cfg.expert_ff_len * cfg.expert_shared_count;
+
+        // RoPE scaling (llama_model::load_hparams + llama_context): factor -> freq_scale, yarn -> ext_factor 1.
+        if (auto it = meta_s.find(p + "rope.scaling.type"); it != meta_s.end()) cfg.rope_scaling_type = it->second;
+        float factor = gf("rope.scaling.factor", 0.0f);
+        if (factor == 0.0f) factor = gf("rope.scale_linear", 0.0f);
+        cfg.yarn_factor = factor == 0.0f ? 1.0f : factor;
+        cfg.rope_freq_scale = factor == 0.0f ? 1.0f : 1.0f / factor;
+        if (cfg.rope_scaling_type == "none") cfg.rope_freq_scale = 1.0f;
+        cfg.yarn_orig_ctx = cfg.orig_ctx_len > 0 ? cfg.orig_ctx_len : cfg.max_ctx_train;
+        cfg.yarn_beta_fast = gf("rope.scaling.yarn_beta_fast", 32.0f);
+        cfg.yarn_beta_slow = gf("rope.scaling.yarn_beta_slow", 1.0f);
+        cfg.yarn_ext_factor = gf("rope.scaling.yarn_ext_factor", -1.0f);
+        if (cfg.yarn_ext_factor < 0.0f) cfg.yarn_ext_factor = (cfg.rope_scaling_type == "yarn") ? 1.0f : 0.0f;
+        // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]: the convert script stores 0.1 * mscale_all_dim; llama.cpp divides it out.
+        cfg.yarn_log_mul = has_f("rope.scaling.yarn_log_multiplier") ? gf("rope.scaling.yarn_log_multiplier", 0.0f) / 0.1f
+                                                                     : 0.0f;
+        float attn_factor = gf("rope.scaling.yarn_attn_factor", 1.0f);
+        if (cfg.yarn_ext_factor != 0.0f) {
+            auto get_mscale = [](float scale, float mscale) {
+                return scale <= 1.0f ? 1.0f : (0.1f * mscale * std::log(scale) + 1.0f);
+            };
+            const float f = 1.0f / cfg.rope_freq_scale;
+            if (cfg.yarn_log_mul != 0.0f) {
+                float mscale = 1.0f;
+                const float mscale_all_dims = cfg.yarn_log_mul;
+                if (mscale_all_dims != 1.0f) mscale = mscale_all_dims;   // special case for LLM_ARCH_DEEPSEEK2
+                attn_factor = get_mscale(f, mscale) / get_mscale(f, mscale_all_dims);
+            } else {
+                attn_factor = get_mscale(f, 1.0f);
+            }
+            attn_factor *= 1.0f / (1.0f + 0.1f * std::log(f));
+        }
+        attn_factor *= cfg.rope_attn_factor;
+        cfg.yarn_attn_factor = attn_factor;
+        // ggml rope_yarn: cos/sin carry attn_factor * (1 + 0.1 ln(1 / freq_scale)) when ext_factor != 0.
+        cfg.mla_rope_mscale = cfg.yarn_ext_factor != 0.0f
+            ? attn_factor * (1.0f + 0.1f * std::log(1.0f / cfg.rope_freq_scale)) : attn_factor;
+        // deepseek2 graph: undo the RoPE adjustment, then kq_scale = mscale^2 / sqrt(n_embd_head_k_mla).
+        const float attn_factor_org = attn_factor * (1.0f + 0.1f * std::log(1.0f / cfg.rope_freq_scale));
+        const float mscale = attn_factor_org * (1.0f + 0.1f * cfg.yarn_log_mul * std::log(1.0f / cfg.rope_freq_scale));
+        cfg.mla_attn_scale = cfg.key_length_mla > 0
+            ? 1.0f * mscale * mscale / std::sqrt(static_cast<float>(cfg.key_length_mla)) : 0.0f;
+        cfg.rope_neox = false;   // LLAMA_ROPE_TYPE_NORM: interleaved pairs
+    }
+
     void finalize_config() {
         cfg.arch = meta_s.count("general.architecture") ? meta_s["general.architecture"] : "llama";
         cfg.name = meta_s.count("general.name") ? meta_s["general.name"] : cfg.arch;
@@ -1063,6 +1174,12 @@ private:
 
         cfg.n_layers = gi("block_count", 0);
         cfg.nextn_predict_layers = gi("nextn_predict_layers", 0);
+        // Wave-16B: qwen35 / qwen35moe GGUFs with an embedded MTP block but no nextn_predict_layers key (41-layer files)
+        // would otherwise look for the trunk's blk.<n-1>.attn_norm.weight.
+        if ((cfg.arch == "qwen35" || cfg.arch == "qwen35moe") && cfg.nextn_predict_layers == 0 && cfg.n_layers > 1) {
+            const std::string last = "blk." + std::to_string(cfg.n_layers - 1) + ".";
+            if (find(last + "nextn.eh_proj.weight") && !find(last + "attn_norm.weight")) cfg.nextn_predict_layers = 1;
+        }
         if (has_prism_metadata_ && (cfg.n_layers <= 0 || static_cast<size_t>(cfg.n_layers) > tensors.size() ||
                                    cfg.nextn_predict_layers < 0 || cfg.nextn_predict_layers >= cfg.n_layers))
             throw std::runtime_error("invalid Prism model layer counts");
@@ -1199,6 +1316,8 @@ private:
         if (const TensorInfo* emb = find("token_embd.weight")) {
             cfg.vocab_size = static_cast<int>(emb->ne[1]);
         }
+
+        if (cfg.is_mla_moe_arch()) finalize_mla_moe_config(p);
 
         if (meta_i.count("tokenizer.ggml.bos_token_id")) cfg.bos_id = static_cast<int>(meta_i["tokenizer.ggml.bos_token_id"]);
         if (meta_i.count("tokenizer.ggml.eos_token_id")) cfg.eos_id = static_cast<int>(meta_i["tokenizer.ggml.eos_token_id"]);

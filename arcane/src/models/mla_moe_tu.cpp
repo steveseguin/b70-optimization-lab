@@ -1,0 +1,11 @@
+#include "model_factories.hpp"
+#include "mla_moe_graph.hpp"
+
+namespace b70 {
+
+std::unique_ptr<ModelGraph> make_mla_moe_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                               bool use_q8_kv, int num_slots) {
+    return std::make_unique<MlaMoeGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
+}
+
+} // namespace b70

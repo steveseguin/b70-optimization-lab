@@ -36,21 +36,20 @@ B70_RUNTIME_RELEASE = {
 
 # All native B70 models share the single unified zero-oneAPI B70 runtime release
 INKLING2_RELEASE = B70_RUNTIME_RELEASE
-B70_UNIVERSAL_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "gemma4", "lfm3", "qwen35", "qwen4exp"})
-B70_UNIVERSAL_TP_ARCHS = frozenset({"llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp"})
+B70_UNIVERSAL_MOE_ARCHS = frozenset({"qwen4exp", "qwen35moe", "gemma4", "deepseek2", "glm4moelite", "qwen3moe"})
+B70_UNIVERSAL_ARCHS = B70_UNIVERSAL_MOE_ARCHS | {"llama", "qwen2", "qwen3", "phi3", "lfm3", "qwen35"}
+B70_UNIVERSAL_TP_ARCHS = frozenset({
+    "llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp", "qwen35moe", "deepseek2", "glm4moelite",
+})
 B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
 
 
 def is_native_universal_meta(meta: dict[str, Any]) -> bool:
     """Return True if a GGUF is supported natively by the unified Xe2 runtime."""
     arch = (meta.get("architecture") or "").lower()
-    if arch == "qwen4exp":
-        return True
-    if arch not in B70_UNIVERSAL_ARCHS:
-        return False
     if int(meta.get("expert_count") or 0) > 0:
-        return False
-    return True
+        return arch in B70_UNIVERSAL_MOE_ARCHS
+    return arch in B70_UNIVERSAL_ARCHS
 
 
 @dataclass
@@ -189,6 +188,58 @@ def built_in_catalog() -> list[ModelEntry]:
             release=B70_RUNTIME_RELEASE,
         ),
         ModelEntry(
+            id="glm-4.7-flash-ud-q4-k-xl",
+            name="GLM-4.7-Flash (UD-Q4_K_XL)",
+            tier=1,
+            engine="b70-universal",
+            architecture="deepseek2",
+            summary="17.5 GB GGUF. Arcane MLA MoE on 1, 2 or 4 B70s.",
+            hf_repo="unsloth/GLM-4.7-Flash-GGUF",
+            files=[ModelFileSpec(
+                filename="GLM-4.7-Flash-UD-Q4_K_XL.gguf",
+                hf_repo="unsloth/GLM-4.7-Flash-GGUF",
+                revision="0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+                bytes_size=17520169312,
+            )],
+            size_bytes=17520169312,
+            release=B70_UNIVERSAL_RELEASE,
+        ),
+        ModelEntry(
+            id="deepseek-coder-v2-lite-q4-k-m",
+            name="DeepSeek-Coder-V2-Lite-Instruct (Q4_K_M)",
+            tier=1,
+            engine="b70-universal",
+            architecture="deepseek2",
+            summary="10.4 GB GGUF. Arcane MLA MoE on 1, 2 or 4 B70s.",
+            hf_repo="bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF",
+            files=[ModelFileSpec(
+                filename="DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+                hf_repo="bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF",
+                revision="8f248fa2072348f77a8bc37754e470de1f61866e",
+                bytes_size=10364416768,
+            )],
+            size_bytes=10364416768,
+            release=B70_UNIVERSAL_RELEASE,
+        ),
+        ModelEntry(
+            id="ornith-1.5-35b-a3b-q4-k-m",
+            name="Ornith-1.5-35B-A3B (Q4_K_M)",
+            tier=1,
+            engine="b70-universal",
+            architecture="qwen35moe",
+            summary="21.7 GB GGUF. Arcane Qwen3.5 MoE on 1, 2 or 4 B70s.",
+            hf_repo="ornith-ai/Ornith-1.5-35B-A3B-GGUF",
+            files=[ModelFileSpec(
+                filename="Ornith-1.5-35B-Q4_K_M.gguf",
+                hf_repo="ornith-ai/Ornith-1.5-35B-A3B-GGUF",
+                revision="fbbaed45c2f0e200276ffa51701a24d45dc7f57e",
+                bytes_size=21713462848,
+                sha256="ca6ea26329c88b78ffd90a85163be2e746c2fafd1024f56db47e499f117f9a7f",
+            )],
+            size_bytes=21713462848,
+            release=B70_UNIVERSAL_RELEASE,
+        ),
+        ModelEntry(
             id="qwen3.8-27b-q4km",
             name="Qwen3.8-27B (Q4_K_M)",
             tier=1,
@@ -271,6 +322,7 @@ def get_model_search_dirs(extra_dirs: list[str | Path] | None = None) -> list[Pa
     dirs.extend([
         get_b70_home() / "models",
         Path("/mnt/fast-ai/llm-models"),
+        Path("/media/steve/extended-ssd/llm-models/migrated-bench"),
         Path.home() / "llm-models",
         Path.home() / "models",
     ])

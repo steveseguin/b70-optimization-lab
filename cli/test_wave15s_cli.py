@@ -308,14 +308,16 @@ class GemmaNativeCatalogTests(_Bundle):
 
     def test_installed_26b_a4b_plans_native_with_mtp_drafter(self):
         self.gguf("gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf", "gemma4", expert_count=128)
-        generic_moe = self.gguf("other-gemma4-moe.gguf", "gemma4", expert_count=128)
+        generic_gemma_moe = self.gguf("other-gemma4-moe.gguf", "gemma4", expert_count=128)
+        unsupported_moe = self.gguf("other-mixtral-moe.gguf", "mixtral", expert_count=8)
         with mock.patch.object(catalog, "get_model_search_dirs", return_value=[self.models]):
             entry = catalog.resolve_model("gemma4-26b-a4b-q8-b70")
             self.assertEqual(entry.id, "gemma-4-26b-a4b")
             self.assertEqual(entry.engine, "b70-universal")
             self.assertTrue(entry.local_path.endswith("gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"))
-            # Unrecognized local MoE GGUFs keep the conservative llama-server fallback.
-            self.assertEqual(catalog.resolve_model(str(generic_moe)).engine, "llama-server")
+            self.assertEqual(catalog.resolve_model(str(generic_gemma_moe)).engine, "b70-universal")
+            # Unsupported local MoE GGUF architectures keep the conservative llama-server fallback.
+            self.assertEqual(catalog.resolve_model(str(unsupported_moe)).engine, "llama-server")
         drafter = self.gguf("mtp-gemma-4-26B-A4B-Q4_0.gguf", "gemma4")
         plan = planner.build_launch_plan(entry, planner.LaunchOptions(draft=str(drafter)), free_cards=[5])
         self.assertEqual(plan.backend, "b70-universal")

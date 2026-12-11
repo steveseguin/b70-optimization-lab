@@ -1288,7 +1288,7 @@ int main(int argc, char** argv) {
                 "b70_engine — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
-                "                 qwen4exp, gemma4, qwen35, qwen35moe, qwen3, qwen3moe, qwen2, llama, phi3\n"
+                "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, qwen3, qwen3moe, qwen2, llama, phi3\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
@@ -1879,7 +1879,7 @@ int main(int argc, char** argv) {
     // Wave-12C: qwen35 + --draft <mtp-Qwen3.8-*.gguf> (official blk.N nextn drafter), one sequence, TP 1/2/4.
     int gemma_mtp_k = 0;
     int qwen35_mtp_k = 0;
-    if (!draft_path.empty() && detected_arch == "qwen35") {
+    if (!draft_path.empty() && (detected_arch == "qwen35" || detected_arch == "qwen35moe")) {
         if (spec_explicit && (spec_k < 1 || spec_k > 4)) {
             std::fprintf(stderr, "ERROR: --spec must be 1..4 with a qwen35 MTP --draft (got %d)\n", spec_k);
             return 2;
@@ -1918,7 +1918,7 @@ int main(int argc, char** argv) {
     const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
         const int disp_spec = !dflash_dir.empty() ? spec_k
-                            : (!draft_path.empty() ? (detected_arch == "qwen35" ? qwen35_mtp_k : gemma_mtp_k) : 0);
+                            : (!draft_path.empty() ? ((detected_arch == "qwen35" || detected_arch == "qwen35moe") ? qwen35_mtp_k : gemma_mtp_k) : 0);
         std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
@@ -1968,7 +1968,7 @@ int main(int argc, char** argv) {
 #if defined(__linux__)
     unsetenv("B70_QWEN35_MTP_DRAFT");
     unsetenv("B70_QWEN35_MTP_K");
-    if (!draft_path.empty() && detected_arch == "qwen35") {
+    if (!draft_path.empty() && (detected_arch == "qwen35" || detected_arch == "qwen35moe")) {
         unsetenv("B70_GEMMA4_MTP_DRAFT");
         unsetenv("B70_GEMMA4_MTP_K");
         setenv("B70_QWEN35_MTP_DRAFT", draft_path.c_str(), 1);

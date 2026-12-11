@@ -16,12 +16,15 @@
 //     eligible raw Q8_0 alpha/beta projections share the forward launch.
 //   - B70_QWEN35_DENSE_DPAS (default 1): reversible in-place XMX layout for eligible raw
 //     Q4_K/Q5_K/Q6_K/IQ4_XS projections in balanced and speed modes.
+//   - B70_QWEN35_MOE_DPAS (default 1): reversible in-place K-quant and I-quant expert
+//     layouts in balanced and speed modes. Expert parallelism keeps the full FF width per rank.
 
 #include "model_graph.hpp"
 #include "device.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
+#include "xe2_iq12_moe_dpas_m8.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_ops.hpp"
 #include "xe2_qwen35_gdn_fused.hpp"
@@ -46,6 +49,24 @@
 
 namespace b70 {
 
+namespace kquant_moe_dpas {
+// Borrow the rank's GDN QKV scratch during the FFN. All slices and layers
+// share one in-order queue. The reversible weight permutations use local memory.
+struct alignas(16) KquantMoeStorage {
+    static constexpr int rows = 8, slots = rows * 8, emb = 2048, max_ff = 512;
+    float down_slot[slots * emb];
+    sycl::half px[rows * emb];
+    float sx[rows * (emb / 32)];
+    sycl::half act[slots * max_ff];
+    int32_t experts[slots], counts[slots], tokens[slots * rows], slot_ids[slots * rows], unique;
+
+    static MoeDpasScratchM8 view(KquantMoeStorage* s) {
+        return {&s->unique, s->experts, s->counts, s->tokens, s->slot_ids,
+                s->px, s->sx, s->act, s->down_slot};
+    }
+};
+} // namespace kquant_moe_dpas
+
 class Qwen35Graph final : public ModelGraph {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
@@ -60,6 +81,15 @@ public:
         bool dense_dpas_repacked = false;
     };
 
+    enum class MoeReader { Raw, Kquant, Iq3, Iq12 };
+    struct MoeLayout {
+        MoeReader gu = MoeReader::Raw, down = MoeReader::Raw;
+    };
+    struct IqGrids {
+        uint32_t iq3s[iq3_moe_dpas::iq3s_hf.size()], iq3xxs[iq3_moe_dpas::iq3xxs_hf.size()];
+        uint32_t iq2s[iq12_moe_dpas::iq2s_hf.size()], iq2xs[iq12_moe_dpas::iq2xs_hf.size()];
+        uint32_t iq2xxs[iq12_moe_dpas::iq2xxs_hf.size()], iq1m[iq12_moe_dpas::iq1m_hf.size()];
+    };
     struct LayerShard {
         bool is_recurrent = true;
         bool is_moe = false;
@@ -107,6 +137,7 @@ public:
         // MoE FFN (qwen35moe — e.g. Qwen3.6-35B-A3B)
         DenseWeight w_router;
         bool fused_moe_gu = false;
+        MoeLayout moe_layout;
         DevWeight w_gate_exps;
         DevWeight w_up_exps;
         DevWeight w_down_exps;
@@ -114,6 +145,7 @@ public:
         DenseWeight w_gate_shexp;
         DenseWeight w_up_shexp;
         DenseWeight w_down_shexp;
+        bool shexp_down_lossless_planar = false;
         float* w_gate_inp_shexp = nullptr; // [E] sigmoid scalar gate on shared expert
     };
 
@@ -166,6 +198,7 @@ public:
         int32_t* d_exp_ids = nullptr;
         float* d_exp_wts = nullptr;
         float* d_moe_act = nullptr;
+        IqGrids* iq_grids = nullptr;
         float* d_logits = nullptr;
         // Wave-13B vocab-sharded lm_head (lm_shard): per-rank verify rows + greedy pick (local id, logit) pairs
         float* d_vnorm = nullptr;          // ranks > 0 (rank 0 uses Qwen35Graph::d_vnorm)
@@ -201,6 +234,7 @@ public:
     int v_local = 0;          // lm_head rows per rank (vocab_size unless lm_shard)
 
     const bool dense_dpas_enabled = env_flag("B70_QWEN35_DENSE_DPAS", true);
+    const bool moe_dpas_enabled = env_flag("B70_QWEN35_MOE_DPAS", true);
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_M8", true);
     QualityMode quality_mode = QualityMode::Lossless;
     int gate_ff = 0;          // allocated width of d_gate (may hold stacked gate/up)
@@ -413,8 +447,9 @@ public:
                 (2 * int64_t(H_k) + H_v) * S > max_width)
                 throw std::runtime_error("invalid Prism attention/GDN dimensions");
         }
-        if (cfg.n_heads % tp != 0 || cfg.n_kv_heads % tp != 0 || H_v % tp != 0) {
-            throw std::runtime_error("Qwen35 attention/GDN dimensions not divisible by TP=" + std::to_string(tp));
+        if (cfg.n_kv_heads <= 0 || cfg.n_heads <= 0 || cfg.n_heads % cfg.n_kv_heads != 0 ||
+            cfg.n_heads % tp != 0 || (cfg.n_kv_heads % tp != 0 && tp % cfg.n_kv_heads != 0) || H_v % tp != 0) {
+            throw std::runtime_error("Qwen35 attention/GDN dimensions incompatible with TP=" + std::to_string(tp));
         }
         if (!has_moe && cfg.n_ff % tp != 0) {
             throw std::runtime_error("Qwen35 FFN dimension not divisible by TP=" + std::to_string(tp));
@@ -424,7 +459,7 @@ public:
         }
 
         h_local      = cfg.n_heads / tp;
-        kv_local     = cfg.n_kv_heads / tp;
+        kv_local     = std::max(1, cfg.n_kv_heads / tp);
         ff_local     = has_moe ? cfg.expert_ff_len : (cfg.n_ff / tp);
         exp_local    = has_moe ? (cfg.expert_count / tp) : 0;
         shexp_ff     = has_moe ? cfg.expert_shared_ff_len : 0;
@@ -468,6 +503,22 @@ public:
                 repack_kquant_dev_weight(devs[r], w, rp_tmp[ur], rp_cap[ur], true, planar_q5k, planar_q4k);
             else return;
             ++(w.type != t0 ? n_planar : n_planar_raw);
+        };
+
+        // Quality is chosen after load. Defer a planar Q6_K projection only if
+        // the old loader already had room for it and the idle FFN buffers can
+        // reproduce its exact lossless layout at the first mode selection.
+        auto prepare_planar_down = [&](int r, DenseWeight& w, bool allow_dpas) {
+            const size_t scratch = 2u * size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff) * sizeof(float);
+            if (allow_dpas && dense_dpas_enabled && planar_on && devs[r].q.is_in_order() &&
+                w.type == GGML_Q6_K && w.N > 512 && is_dense_dpas_eligible(w) &&
+                w.nbytes <= rp_cap[r] && w.nbytes <= scratch) {
+                wo_layout_pending = true;
+                ++n_planar_raw;
+                return true;
+            }
+            to_planar(r, w);
+            return w.type == GGML_Q6_K_P;
         };
 
         auto upload_projection = [&](int r, const TensorInfo& ti, const MappedFile* mapped) {
@@ -545,25 +596,17 @@ public:
                         lw.wv = upload_projection(r, wv_ti, mf_r);
                         lw.wo = upload_projection(r, wo_ti, mf_r);
                     } else {
+                        // A TP rank owns contiguous query heads. If TP exceeds the KV head count,
+                        // ranks with queries in the same GQA group load the same K/V projection rows.
+                        const int first_kv_head = (r * h_local) / (cfg.n_heads / cfg.n_kv_heads);
+                        const int kv_row = first_kv_head * cfg.head_dim;
                         lw.wq = devs[r].upload_weight_row_slice(wq_ti, r * 2 * q_dim_loc, 2 * q_dim_loc, stage, mf_r);
-                        lw.wk = devs[r].upload_weight_row_slice(wk_ti, r * kv_dim_loc, kv_dim_loc, stage, mf_r);
-                        lw.wv = devs[r].upload_weight_row_slice(wv_ti, r * kv_dim_loc, kv_dim_loc, stage, mf_r);
+                        lw.wk = devs[r].upload_weight_row_slice(wk_ti, kv_row, kv_dim_loc, stage, mf_r);
+                        lw.wv = devs[r].upload_weight_row_slice(wv_ti, kv_row, kv_dim_loc, stage, mf_r);
                         lw.wo = devs[r].upload_weight_col_slice(wo_ti, r * q_dim_loc, q_dim_loc, stage, mf_r);
                     }
                     to_planar(r, lw.wq); to_planar(r, lw.wk); to_planar(r, lw.wv);
-                    // Quality is selected after load. Defer only when the old loader already has
-                    // room for this planar wo and the rank can reproduce it using idle FFN buffers.
-                    const size_t min_ffn_bytes = 2u * size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff) * sizeof(float);
-                    const bool defer_wo = dense_dpas_enabled && q8p_dpas_enabled && planar_on &&
-                        lw.wo.type == GGML_Q6_K && lw.wo.N > 512 && is_dense_dpas_eligible(lw.wo) &&
-                        lw.wo.nbytes <= rp_cap[r] && lw.wo.nbytes <= min_ffn_bytes;
-                    if (defer_wo) {
-                        wo_layout_pending = true;
-                        ++n_planar_raw;
-                    } else {
-                        to_planar(r, lw.wo);
-                    }
-                    lw.wo_lossless_planar = defer_wo || lw.wo.type == GGML_Q6_K_P;
+                    lw.wo_lossless_planar = prepare_planar_down(r, lw.wo, q8p_dpas_enabled);
                     if (qn_ti) lw.q_norm = devs[r].upload_f32(*qn_ti);
                     if (kn_ti) lw.k_norm = devs[r].upload_f32(*kn_ti);
 
@@ -655,6 +698,22 @@ public:
                 const TensorInfo* ge_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_gate_exps.weight");
                 const TensorInfo* ue_ti  = gu_ti ? nullptr : &gguf.require(pre + "ffn_up_exps.weight");
                 const TensorInfo& de_ti  = gguf.require(pre + "ffn_down_exps.weight");
+                // Both the raw and DPAS readers take split pointers directly.
+                // A null up pointer selects [expert][gate; up] in a fused bank.
+                auto check_bank = [&](const TensorInfo& t, int k, int n) {
+                    if (t.n_dims != 3 || t.ne[0] != uint64_t(k) || t.ne[1] != uint64_t(n) ||
+                        t.ne[2] != uint64_t(cfg.expert_count))
+                        throw std::runtime_error("Invalid Qwen35 expert bank dimensions: " + t.name);
+                };
+                if (gu_ti) {
+                    check_bank(*gu_ti, cfg.n_embd, 2 * cfg.expert_ff_len);
+                } else {
+                    check_bank(*ge_ti, cfg.n_embd, cfg.expert_ff_len);
+                    check_bank(*ue_ti, cfg.n_embd, cfg.expert_ff_len);
+                    if (ge_ti->type != ue_ti->type)
+                        throw std::runtime_error("Qwen35 split expert gate and up require the same GGML type");
+                }
+                check_bank(de_ti, cfg.expert_ff_len, cfg.n_embd);
                 const TensorInfo* gs_ti  = gguf.find(pre + "ffn_gate_shexp.weight");
                 const TensorInfo* us_ti  = gguf.find(pre + "ffn_up_shexp.weight");
                 const TensorInfo* ds_ti  = gguf.find(pre + "ffn_down_shexp.weight");
@@ -691,7 +750,8 @@ public:
                         lw.w_up_shexp   = devs[0].upload_weight(*us_ti, stage, mf);
                         lw.w_down_shexp = devs[0].upload_weight(*ds_ti, stage, mf);
                         if (gis_ti) lw.w_gate_inp_shexp = devs[0].upload_f32(*gis_ti);
-                        to_planar(0, lw.w_gate_shexp); to_planar(0, lw.w_up_shexp); to_planar(0, lw.w_down_shexp);
+                        to_planar(0, lw.w_gate_shexp); to_planar(0, lw.w_up_shexp);
+                        lw.shexp_down_lossless_planar = prepare_planar_down(0, lw.w_down_shexp, true);
                     }
                     devs[r].q.wait();
                 }
@@ -957,10 +1017,101 @@ public:
         else if (!dense_dpas_valid) throw std::runtime_error("Interrupted weight conversion; reload Qwen35");
     }
 
+    MoeLayout eligible_moe_layout(int r, const LayerShard& lw) const {
+        using Storage = kquant_moe_dpas::KquantMoeStorage;
+        const int ff = cfg.expert_ff_len, e = cfg.n_embd, top = cfg.expert_used_count;
+        if (!lw.is_moe || e != Storage::emb || (ff != 256 && ff != Storage::max_ff) ||
+            size_t(MAX_PREFILL_CHUNK) * conv_dim_loc * sizeof(float) < sizeof(Storage)) return {};
+        const int lo = r * exp_local, hi = lo + exp_local;
+        const auto& rk = ranks[r];
+        const auto& q = devs[r].q;
+        const auto& gate = lw.w_gate_exps;
+        const auto& down = lw.w_down_exps;
+        const float* dst = tp == 1 ? rk.d_x : rk.d_partial;
+        if (!lw.fused_moe_gu && !iq3_moe_dpas::aligned16(lw.w_up_exps.ptr)) return {};
+        if (kquant_moe_dpas::can_launch_kquant_moe_dpas_m8(
+                q, gate.type, down.type, 1, top, e, ff, e, lo, hi, gate.ptr, down.ptr, rk.d_norm, dst))
+            return {MoeReader::Kquant, MoeReader::Kquant};
+
+        MoeLayout layout;
+        if (iq12_moe_dpas::can_launch_iq12_moe_down_dpas_m8(
+                q, down.type, 1, top, e, ff, lo, hi, down.ptr, rk.d_moe_act, dst))
+            layout.down = MoeReader::Iq12;
+        else if (iq3_moe_dpas::can_launch_iq3_moe_down_dpas_m8(
+                q, down.type, 1, top, e, ff, lo, hi, down.ptr, rk.d_moe_act, dst))
+            layout.down = MoeReader::Iq3;
+        else return {};
+
+        if (iq12_moe_dpas::can_launch_iq12_moe_gateup_dpas_m8(
+                q, gate.type, 1, top, e, ff, e, lo, hi, gate.ptr, rk.d_norm, rk.d_moe_act))
+            layout.gu = MoeReader::Iq12;
+        else if (iq3_moe_dpas::is_iq3_dpas_type(gate.type) &&
+                 iq3_moe_dpas::aligned16(gate.ptr) && iq3_moe_dpas::aligned16(rk.d_norm))
+            layout.gu = MoeReader::Iq3;
+        else if (!(moe_xmx_type_supported(gate.type, e, ff) || gate.type == GGML_F32 ||
+                   gate.type == GGML_Q4_0 || gate.type == GGML_IQ4_NL || gate.type == GGML_IQ4_XS))
+            return {};
+        return layout;
+    }
+
+    void release_iq_grids(int r) {
+        auto*& grids = ranks[r].iq_grids;
+        if (!grids) return;
+        auto& d = devs[r];
+        const auto allocation = std::find(d.allocs.begin(), d.allocs.end(), grids);
+        sycl::free(grids, d.ctx);
+        d.allocs.erase(allocation);
+        d.total_vram_bytes -= sizeof(IqGrids);
+        grids = nullptr;
+    }
+
+    void prepare_iq_grids() {
+        try {
+            for (int r = 0; r < tp; ++r) {
+                const auto& layers = ranks[r].layers;
+                if (std::none_of(layers.begin(), layers.end(), [&](const LayerShard& lw) {
+                        const auto down = eligible_moe_layout(r, lw).down;
+                        return down == MoeReader::Iq3 || down == MoeReader::Iq12;
+                    })) continue;
+                auto& d = devs[r];
+                d.allocs.reserve(d.allocs.size() + 1);
+                auto* g = ranks[r].iq_grids = d.alloc_dev<IqGrids>(1);
+                d.q.memcpy(g->iq3s, iq3_moe_dpas::iq3s_hf.data(), sizeof(g->iq3s));
+                d.q.memcpy(g->iq3xxs, iq3_moe_dpas::iq3xxs_hf.data(), sizeof(g->iq3xxs));
+                d.q.memcpy(g->iq2s, iq12_moe_dpas::iq2s_hf.data(), sizeof(g->iq2s));
+                d.q.memcpy(g->iq2xs, iq12_moe_dpas::iq2xs_hf.data(), sizeof(g->iq2xs));
+                d.q.memcpy(g->iq2xxs, iq12_moe_dpas::iq2xxs_hf.data(), sizeof(g->iq2xxs));
+                d.q.memcpy(g->iq1m, iq12_moe_dpas::iq1m_hf.data(), sizeof(g->iq1m));
+                d.q.wait_and_throw();
+            }
+        } catch (...) {
+            for (int r = 0; r < tp; ++r) {
+                try { devs[r].q.wait_and_throw(); } catch (...) {}
+                release_iq_grids(r);
+            }
+            throw;
+        }
+    }
+
+    static void convert_moe_bank(sycl::queue& q, DevWeight& w, MoeReader reader, bool pack) {
+        if (reader == MoeReader::Raw) return;
+        auto fn = pack ? kquant_moe_dpas::repack_kquant_to_xmx_gpu_inplace
+                       : kquant_moe_dpas::unrepack_kquant_from_xmx_gpu_inplace;
+        if (reader == MoeReader::Iq3)
+            fn = pack ? iq3_moe_dpas::repack_iq3_to_xmx_gpu_inplace : iq3_moe_dpas::unrepack_iq3_from_xmx_gpu_inplace;
+        if (reader == MoeReader::Iq12)
+            fn = pack ? iq12_moe_dpas::repack_iq12_to_xmx_gpu_inplace : iq12_moe_dpas::unrepack_iq12_from_xmx_gpu_inplace;
+        if (!fn(q, w.type, w.ptr, w.n_experts, w.N, w.K))
+            throw std::runtime_error("Qwen35 MoE weight conversion failed");
+    }
+
     void set_weight_quality_layout(QualityMode next) {
         if (!dense_dpas_valid) throw std::runtime_error("Interrupted weight conversion; reload Qwen35");
         const bool pack = next != QualityMode::Lossless;
-        if (!dense_dpas_enabled || (!wo_layout_pending && pack == dense_dpas_active)) return;
+        const bool use_moe = has_moe && moe_dpas_enabled;
+        if ((!dense_dpas_enabled && !use_moe) ||
+            (!wo_layout_pending && pack == (quality_mode != QualityMode::Lossless))) return;
+        if (use_moe && pack) prepare_iq_grids();
 
         dense_dpas_valid = false;
         try {
@@ -969,15 +1120,26 @@ public:
                 auto& q = devs[r].q;
                 bool staged = false;
                 // A tied output head aliases the raw embedding lookup table.
-                if (rk.lm_head.ptr != rk.tok_embd.ptr) set_dense_layout(q, rk.lm_head, pack);
+                if (dense_dpas_enabled && rk.lm_head.ptr != rk.tok_embd.ptr) set_dense_layout(q, rk.lm_head, pack);
                 for (auto& lw : rk.layers) {
+                    if (use_moe) {
+                        const auto layout = pack ? eligible_moe_layout(r, lw) : lw.moe_layout;
+                        if (layout.down != MoeReader::Raw) {
+                            convert_moe_bank(q, lw.w_gate_exps, layout.gu, pack);
+                            if (!lw.fused_moe_gu) convert_moe_bank(q, lw.w_up_exps, layout.gu, pack);
+                            convert_moe_bank(q, lw.w_down_exps, layout.down, pack);
+                            lw.moe_layout = pack ? layout : MoeLayout{};
+                        }
+                    }
+                    if (!dense_dpas_enabled) continue;
                     // Routed expert banks are indexed by the MoE kernel. Only
                     // the router and the shared expert use dense GEMM.
                     for (auto* w : {&lw.wq, &lw.wk, &lw.wv, &lw.wo, &lw.wqkv, &lw.wgate_attn,
                                     &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out, &lw.wgu,
                                     &lw.wgate, &lw.wup, &lw.wdown, &lw.w_router,
                                     &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp}) {
-                        if (w == &lw.wo && q8p_dpas_enabled && lw.wo_lossless_planar)
+                        if ((w == &lw.wo && q8p_dpas_enabled && lw.wo_lossless_planar) ||
+                            (w == &lw.w_down_shexp && lw.shexp_down_lossless_planar))
                             staged |= set_planar_wo_layout(q, rk, *w, pack);
                         else
                             set_dense_layout(q, *w, pack);
@@ -991,7 +1153,9 @@ public:
             for (auto& d : devs) { try { d.q.wait_and_throw(); } catch (...) {} }
             throw;
         }
-        dense_dpas_active = pack;
+        if (!pack && use_moe)
+            for (int r = 0; r < tp; ++r) release_iq_grids(r);
+        dense_dpas_active = pack && dense_dpas_enabled;
         wo_layout_pending = false;
         dense_dpas_valid = true;
     }
@@ -1057,7 +1221,8 @@ public:
     int hc_max_ctx() const noexcept { return max_ctx; }
     HostCacheKey hc_key() const noexcept {
         auto key = hc_glue::make_key(q8_kv);
-        key.quality_mode = static_cast<int>(dense_dpas_active || q8p_dpas_active() ? QualityMode::Balanced : QualityMode::Lossless);
+        const bool moe_dpas = has_moe && moe_dpas_enabled && quality_mode != QualityMode::Lossless;
+        key.quality_mode = static_cast<int>(moe_dpas || dense_dpas_active || q8p_dpas_active() ? QualityMode::Balanced : QualityMode::Lossless);
         return key;
     }
     int hc_ranks() const noexcept { return tp; }
@@ -1166,6 +1331,72 @@ public:
         q0.memcpy(&next_tok, r0.d_argmax, sizeof(int32_t));
         q0.wait_and_throw();
         return next_tok;
+    }
+
+    void launch_routed_ffn(int r, const LayerShard& lw, float* dst, int M) {
+        auto& rk = ranks[r];
+        auto& q = devs[r].q;
+        const auto& gu = lw.w_gate_exps;
+        const auto& dn = lw.w_down_exps;
+        const uint8_t* up = lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr;
+        const int top = cfg.expert_used_count, ff = cfg.expert_ff_len, e = cfg.n_embd;
+        const int lo = r * exp_local, hi = lo + exp_local;
+        const bool residual = tp == 1;
+        const auto layout = lw.moe_layout;
+        if (layout.down == MoeReader::Raw) {
+            launch_moe_ffn(q, gu.type, dn.type, false, gu.ptr, up, dn.ptr,
+                           rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, dst,
+                           M, top, ff, e, residual, lo, hi);
+            return;
+        }
+        if (!moe_dpas_enabled || quality_mode == QualityMode::Lossless)
+            throw std::logic_error("Qwen35 packed MoE bank in an incompatible mode");
+
+        using Storage = kquant_moe_dpas::KquantMoeStorage;
+        const auto ws = Storage::view(reinterpret_cast<Storage*>(rk.d_qkv));
+        const auto* grids = rk.iq_grids;
+        if (layout.down != MoeReader::Kquant && !grids)
+            throw std::logic_error("Qwen35 packed IQ bank is missing its lookup tables");
+        const bool iq12 = layout.gu == MoeReader::Iq12 || layout.down == MoeReader::Iq12;
+        // The mixed IQ12 launcher overwrites its output. Preserve the one-card
+        // residual in d_x until all routed rows are ready, before shared-expert work.
+        float* output = iq12 && residual ? rk.d_shexp_out : dst;
+        const int chunk = std::min(Storage::rows, dispatch_m(M));
+        for (int m = 0; m < M; m += chunk) {
+            const int rows = std::min(chunk, M - m);
+            const size_t row = size_t(m) * e, pair = size_t(m) * top;
+            const float* x = rk.d_norm + row;
+            const auto* ids = rk.d_exp_ids + pair;
+            const auto* wts = rk.d_exp_wts + pair;
+            if (layout.down == MoeReader::Kquant) {
+                kquant_moe_dpas::launch_kquant_moe_ffn_dpas_m8(
+                    q, gu.type, dn.type, gu.ptr, up, dn.ptr, x, ids, wts, output + row,
+                    ws, rows, top, e, ff, e, residual, lo, hi);
+                continue;
+            }
+            const iq3_moe_dpas::MoeIq3ScratchM8 ws3{ws, grids->iq3s, grids->iq3xxs};
+            float* raw_act = nullptr;
+            if (layout.gu == MoeReader::Raw) {
+                raw_act = rk.d_moe_act;
+                launch_moe_gate_up_act(q, gu.type, false, gu.ptr, up, x, ids, raw_act,
+                                       rows, top, ff, e, lo, hi);
+            }
+            if (iq12) {
+                const iq12_moe_dpas::MoeIq12ScratchM8 ws12{ws, grids->iq2s, grids->iq2xs, grids->iq2xxs, grids->iq1m};
+                iq12_moe_dpas::launch_iquant_moe_ffn_dpas_m8(
+                    q, gu.type, dn.type, gu.ptr, up, dn.ptr, x, raw_act, ids, wts,
+                    output + row, ws3, ws12, rows, top, e, ff, lo, hi);
+            } else if (raw_act) {
+                iq3_moe_dpas::launch_iq3_moe_down_dpas_m8_f32(
+                    q, dn.type, dn.ptr, raw_act, ids, wts, output + row,
+                    ws3, rows, top, e, ff, residual, lo, hi);
+            } else {
+                iq3_moe_dpas::launch_iq3_moe_ffn_dpas_m8(
+                    q, gu.type, dn.type, gu.ptr, up, dn.ptr, x, ids, wts, output + row,
+                    ws3, rows, top, e, ff, e, residual, lo, hi);
+            }
+        }
+        if (output != dst) launch_add_inplace(q, dst, output, size_t(M) * e);
     }
 
     // The 64-layer trunk on rows [cur_pos, cur_pos + M) (cur_pos is not advanced). dc_gdn (MTP verify only, Wave-13B
@@ -1330,16 +1561,19 @@ public:
             launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
             invalidate_rotation(rk);
             if (lw.is_moe) {
-                int e_lo = r * exp_local;
-                int e_hi = e_lo + exp_local;
                 launch_prism_gemm(q, rk, lw.w_router, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
                 launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
                                  false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
+                const float scale = cfg.expert_weights_scale;
+                if (scale > 0.0f && scale != 1.0f) {
+                    float* weights = rk.d_exp_wts;
+                    const size_t count = static_cast<size_t>(M) * cfg.expert_used_count;
+                    prof_emit(q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) {
+                        weights[i[0]] *= scale;
+                    }));
+                }
                 float* dst_moe = (tp == 1) ? rk.d_x : rk.d_partial;
-                launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
-                               lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
-                               rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, dst_moe,
-                               M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, (tp == 1), e_lo, e_hi);
+                launch_routed_ffn(r, lw, dst_moe, M);
 
                 if (lw.has_shexp && r == 0) {
                     int sff = lw.w_gate_shexp.N;
@@ -1433,7 +1667,6 @@ public:
     void attach_mtp(const std::string& path, int k) {
         if (k < 0 || k > Qwen35Mtp::MAX_DRAFT)
             throw std::invalid_argument("Qwen35 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
-        if (has_moe) throw std::invalid_argument("Qwen35 MTP: only the dense qwen35 target is supported (not qwen35moe)");
         if (prism_active || ptq10::is_prism_quant(ranks[0].tok_embd.type) || ptq10::is_prism_quant(ranks[0].lm_head.type))
             throw std::invalid_argument("Qwen35 MTP: prism.hadamard targets are not supported");
         for (auto& d : devs)
@@ -1444,6 +1677,18 @@ public:
         ti.n_trunk = n_trunk; ti.rope_theta = cfg.rope_theta; ti.rms_eps = cfg.rms_eps;
         ti.lm_head_type = ranks[0].lm_head.type;
         ti.lm_head_rows = v_local;
+        if (has_moe) {
+            // A routed target need not declare feed_forward_length. The dense
+            // nextn drafter owns its FFN and scratch independently of the trunk.
+            GGUFFile draft(path, GGUFFile::SingleFileOnly{});
+            const std::string pre = "blk." + std::to_string(n_trunk) + ".";
+            if (draft.find(pre + "ffn_gate_inp.weight"))
+                throw std::invalid_argument("Qwen35 MTP: routed nextn heads are unsupported; a dense nextn head is required");
+            const auto& gate = draft.require(pre + "ffn_gate.weight");
+            if (gate.n_dims != 2 || !gate.ne[1] || gate.ne[1] > std::numeric_limits<int>::max() / 2)
+                throw std::invalid_argument("Qwen35 MTP: invalid dense nextn gate shape");
+            ti.n_ff = static_cast<int>(gate.ne[1]);
+        }
         mtp_ = std::make_unique<Qwen35Mtp>(devs[0], path, ti);
         const size_t VR = static_cast<size_t>(Qwen35Mtp::MAX_DRAFT + 1);
         d_vnorm = devs[0].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);

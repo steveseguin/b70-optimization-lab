@@ -2560,7 +2560,7 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35")  # Wave-12C: qwen35 = official blk.N nextn MTP GGUF
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe")
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
@@ -3934,9 +3934,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
     ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1..8, no --mtp > 0)")
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
-                    help="Maximum drafts per step (1..7 for Qwen4 --dflash / Inkling-2 --draft; 1..4 for Gemma-4 --draft, default auto)")
-    ap.add_argument("--draft", default="", help="Inkling-2-Mini DFlash-2 drafter GGUF, or the Gemma-4 gemma4-assistant "
-                    "MTP GGUF with --spec 1..4 (--slots 1; not with --dflash)")
+                    help="Maximum drafts per step (1..7 for Qwen4 or Inkling-2 DFlash-2, 1..4 for Gemma-4 or Qwen3.5-family MTP)")
+    ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini DFlash-2 drafter, Gemma-4 assistant, "
+                    "or compatible Qwen3.5-family dense nextn drafter GGUF")
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
     ap.add_argument("--host", default="127.0.0.1")
