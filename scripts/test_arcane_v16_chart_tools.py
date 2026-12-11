@@ -7,9 +7,11 @@ CPU only, no GPU, no real model files. Run:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
+import os
 import signal
 import stat
 import struct
@@ -397,6 +399,30 @@ echo "DECODE  256 tok in 2000.00 ms ($t tok/s) [kv=$kv, tp=1, slots=1, $draft, m
         for r in ok:
             self.assertEqual([p["class"] for p in r["prompts"]], ["code", "math", "prose"])
             self.assertTrue(all(p["prefill_tps"] == 5000.0 for p in r["prompts"]))
+
+    def test_relative_binary_runs_the_same_file_that_the_receipt_hashes(self):
+        local = self.root / "arcane"
+        local.symlink_to(self.bin)
+        decoys = self.root / "path-bin"
+        decoys.mkdir()
+        decoy = decoys / "arcane"
+        decoy.write_text(self.bin.read_text().replace("100.00", "999.00"))
+        decoy.chmod(self.bin.stat().st_mode)
+        out_json = self.root / "receipts.json"
+        cwd = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with patch.dict(os.environ, {"PATH": str(decoys) + os.pathsep + os.environ["PATH"]}):
+                rc, out = self._main("--bin", "./arcane", "--lanes", "gemma4-1x", "--modes", "lossless",
+                                     "--out-json", str(out_json))
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(rc, 0, out)
+        data = json.loads(out_json.read_text())
+        self.assertEqual(data["sweep"]["bin_realpath"], str(self.bin.resolve()))
+        self.assertEqual(data["sweep"]["bin_sha256"], hashlib.sha256(self.bin.read_bytes()).hexdigest())
+        self.assertEqual(data["receipts"][0]["mean_tps"], 100.0)
+        self.assertIn(str(local), Path(data["receipts"][0]["prompts"][0]["log"]).read_text().splitlines()[0])
 
     def test_fault_aborts_and_fails_closed(self):
         self.log.side_effect = [(self.log_boundary, []), (self.log_boundary, []),
