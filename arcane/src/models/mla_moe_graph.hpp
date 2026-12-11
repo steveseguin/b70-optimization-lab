@@ -563,7 +563,7 @@ private:
     }
 
     void commit_tokens(const int32_t* tokens, int n) {
-        if (!in_prefill) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
+        if (lookup_draft_k_ > 0 && !in_prefill) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
         cur_pos += n;
         hc.on_tokens(1, tokens, n);
     }
@@ -612,7 +612,7 @@ public:
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         // The final one-row prefill chunk has the same shape as decode, but uses FP32.
         const int start = cur_pos;
-        if (tokens && n <= size_t(max_ctx - start)) lookup_hist_.reserve(size_t(start) + n);
+        if (lookup_draft_k_ > 0 && tokens && n <= size_t(max_ctx - start)) lookup_hist_.reserve(size_t(start) + n);
         // A prefix hit advances cur_pos without forward_chunk. Record the whole committed span,
         // including a restored prefix or successful earlier chunks if a later chunk throws.
         struct PrefillGuard {
@@ -622,7 +622,7 @@ public:
             ~PrefillGuard() {
                 g.in_prefill = false;
                 const int committed = g.cur_pos - start;
-                if (committed > 0)
+                if (g.lookup_draft_k_ > 0 && committed > 0)
                     g.lookup_hist_.insert(g.lookup_hist_.end(), tokens, tokens + committed);
             }
         } guard{*this, start, tokens};

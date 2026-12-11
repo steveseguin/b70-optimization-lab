@@ -672,7 +672,7 @@ public:
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         const int start = cur_pos;
-        if (tokens && n <= size_t(max_ctx - start)) lookup_hist_.reserve(size_t(start) + n);
+        if (lookup_draft_k_ > 0 && tokens && n <= size_t(max_ctx - start)) lookup_hist_.reserve(size_t(start) + n);
         struct PrefillGuard {
             Lfm3Graph& g;
             int start;
@@ -680,7 +680,7 @@ public:
             ~PrefillGuard() {
                 g.in_prefill_ = false;
                 const int committed = g.cur_pos - start;
-                if (committed > 0) g.lookup_hist_.insert(g.lookup_hist_.end(), tokens, tokens + committed);
+                if (g.lookup_draft_k_ > 0 && committed > 0) g.lookup_hist_.insert(g.lookup_hist_.end(), tokens, tokens + committed);
             }
         } guard{*this, start, tokens};
         in_prefill_ = true;
@@ -794,7 +794,7 @@ private:
     }
 
     void commit_tokens(const int32_t* tokens, int n) {
-        if (!in_prefill_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
+        if (lookup_draft_k_ > 0 && !in_prefill_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
         cur_pos += n;
         hc.on_tokens(1, tokens, n);
     }
