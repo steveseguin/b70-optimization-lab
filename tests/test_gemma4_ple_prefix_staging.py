@@ -128,7 +128,8 @@ def main():
     # TP moved the embedding output behind a rank alias. The projection output
     # must still use the full PLE row stride, regardless of token staging width.
     calls = re.findall(
-        r"\blaunch_gemm\s*\(\s*q\s*,\s*ple_model_proj\.type\s*,\s*ple_model_proj\.ptr\s*,([^;]*?)\)\s*;",
+        r"\b(?:launch_gemm\s*\(\s*q\s*,\s*ple_model_proj\.type\s*,\s*ple_model_proj\.ptr"
+        r"|project\s*\(\s*q\s*,\s*ple_model_proj)\s*,([^;]*?)\)\s*;",
         graph,
     )
     assert len(calls) == 1, "expected one Gemma PLE model projection"
