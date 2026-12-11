@@ -201,11 +201,11 @@ def render(spec: dict, out: Path, dpi: int = 300) -> Path:
     total = y
 
     vmax = max([b[1] for b in bars if b[1] is not None] or [1.0])
-    height = 1.55 + 0.42 * total
-    fig, ax = plt.subplots(figsize=(10, height))
-    top = 1 - 1.15 / height
-    bottom = 0.62 / height if spec["footnote"] else 0.35 / height
-    fig.subplots_adjust(left=0.27, right=0.95, top=top, bottom=bottom)
+    height = 2.05 + 0.42 * total
+    fig, ax = plt.subplots(figsize=(10.5, height))
+    top = 1 - 1.42 / height
+    bottom = 0.92 / height if spec["footnote"] else 0.45 / height
+    fig.subplots_adjust(left=0.305, right=0.955, top=top, bottom=bottom)
 
     for yy, v, color in bars:
         if v is None:
@@ -214,10 +214,10 @@ def render(spec: dict, out: Path, dpi: int = 300) -> Path:
             continue
         ax.barh(yy, v, height=bar_h * 0.92, color=color, edgecolor="none", zorder=3)
         ax.text(v + vmax * 0.008, yy, f"{v:.1f}", va="center", ha="left",
-                fontsize=8 if nser > 2 else 10, color=INK, fontweight="bold", zorder=4)
+                fontsize=8.5 if nser > 2 else 10, color=INK, fontweight="bold", zorder=4)
 
     ax.set_yticks(ypos)
-    ax.set_yticklabels(labels, fontsize=10.5)
+    ax.set_yticklabels(labels, fontsize=10.2)
     ax.tick_params(axis="y", length=0, pad=8)
     ax.set_ylim(total - 0.2, -0.6)
     ax.set_xlim(0, vmax * 1.12)
@@ -232,18 +232,18 @@ def render(spec: dict, out: Path, dpi: int = 300) -> Path:
     for yy, title in headers:
         ax.text(0.03, yy + 0.25, title, transform=trans, fontsize=12, fontweight="bold",
                 color=INK, va="center", ha="left")
-        ax.plot([0.03, 0.95], [yy + 0.6, yy + 0.6], transform=trans, color="#d0d0d0",
+        ax.plot([0.03, 0.955], [yy + 0.6, yy + 0.6], transform=trans, color="#d0d0d0",
                 linewidth=0.8, clip_on=False)
 
-    fig.text(0.03, 1 - 0.38 / height, spec["title"], fontsize=20, fontweight="bold",
+    fig.text(0.03, 1 - 0.36 / height, spec["title"], fontsize=20, fontweight="bold",
              color=INK, ha="left", va="center")
-    fig.text(0.03, 1 - 0.75 / height, spec["subtitle"], fontsize=11.5, color=MUTED,
+    fig.text(0.03, 1 - 0.74 / height, spec["subtitle"], fontsize=11.5, color=MUTED,
              ha="left", va="center")
     handles = [Patch(facecolor=s["color"], label=s["label"]) for s in series]
-    fig.legend(handles=handles, loc="center right", bbox_to_anchor=(0.95, 1 - 0.75 / height),
-               ncol=nser, frameon=False, fontsize=9.5, handlelength=1.2, columnspacing=1.2)
+    fig.legend(handles=handles, loc="center left", bbox_to_anchor=(0.025, 1 - 1.10 / height),
+               ncol=nser, frameon=False, fontsize=9.5, handlelength=1.3, columnspacing=1.4)
     if spec["footnote"]:
-        fig.text(0.03, 0.22 / height, spec["footnote"], fontsize=8, color=MUTED,
+        fig.text(0.03, 0.28 / height, spec["footnote"], fontsize=8, color=MUTED,
                  ha="left", va="center", wrap=True)
     if spec["watermark"]:
         fig.text(0.6, 0.5, spec["watermark"], fontsize=30, color="#cc0000", alpha=0.18,

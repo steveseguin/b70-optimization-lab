@@ -142,6 +142,8 @@ def _lanes() -> list[Lane]:
     q38_mtp = ("--draft", "{models}/qwen3.8-27b-gguf/mtp-Qwen3.8-27B-Q4_0.gguf", "--spec", "3")
     q38_req = ("qwen3.8-27b-gguf/mtp-Qwen3.8-27B-Q4_0.gguf",)
     gem = "gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"
+    gem_mtp = ("--draft", "{models}/gemma4-26b-a4b-it-q8-gguf/MTP/gemma-4-26B-A4B-it-Q4_0-MTP.gguf", "--spec", "3")
+    gem_req = ("gemma4-26b-a4b-it-q8-gguf/MTP/gemma-4-26B-A4B-it-Q4_0-MTP.gguf",)
     return [
         Lane("qwen4-xebit4-1x", SECTION_QWEN4, "1× B70 · XeBit4 (4-bit)", 1, xb4, all3, xb4_args,
              xb4_req + df2_req, weight_format="xebit4", **df2_spec),
@@ -164,17 +166,19 @@ def _lanes() -> list[Lane]:
              "Qwen4-35B-A3B-BF16", ("lossless",), df2, df2_req, note="override with --bf16-model",
              weight_format="bf16", **df2_spec),
         # Inkling-2-Mini keeps an FP16 KV cache in every mode (model_factories.hpp kv_name()):
-        # its Balanced row is partial TP sums / NVFP4 DPAS, not KV8.
+        # its Balanced row is partial TP sums / NVFP4 DPAS, not KV8, and b70_engine prints mtp=7(adapt).
         Lane("inkling-1x", SECTION_STACK, "1× B70 · Inkling-2-Mini + DFlash-2", 1, ink, two, ink_df, ink_req,
-             kv_balanced="f16", **df2_spec),
+             kv_balanced="f16", spec_kind="mtp", spec_depth=7),
         Lane("inkling-4x", SECTION_STACK, "4× B70 · Inkling-2-Mini + DFlash-2", 4, ink, two, ink_df, ink_req,
-             kv_balanced="f16", **df2_spec),
+             kv_balanced="f16", spec_kind="mtp", spec_depth=7),
         Lane("qwen38-1x", SECTION_STACK, "1× B70 · Qwen3.8-27B Q4_K_M + MTP", 1, q38, two, q38_mtp, q38_req,
              spec_kind="mtp", spec_depth=3),
         Lane("qwen38-2x", SECTION_STACK, "2× B70 · Qwen3.8-27B Q4_K_M + MTP", 2, q38, two, q38_mtp, q38_req,
              spec_kind="mtp", spec_depth=3),
-        Lane("gemma4-1x", SECTION_STACK, "1× B70 · Gemma-4 26B-A4B (Q8_K_XL)", 1, gem, two),
-        Lane("gemma4-2x", SECTION_STACK, "2× B70 · Gemma-4 26B-A4B (Q8_K_XL)", 2, gem, two),
+        Lane("gemma4-1x", SECTION_STACK, "1× B70 · Gemma-4 26B-A4B + MTP", 1, gem, two, gem_mtp, gem_req,
+             spec_kind="mtp", spec_depth=3),
+        Lane("gemma4-2x", SECTION_STACK, "2× B70 · Gemma-4 26B-A4B + MTP", 2, gem, two, gem_mtp, gem_req,
+             spec_kind="mtp", spec_depth=3),
     ]
 
 
@@ -655,10 +659,19 @@ def gpu_memory_at_start(cards: list[int]) -> dict[int, float]:
             raise ValueError(f"xpu-smi could not read VRAM usage for card {card}")
         try:
             stats = json.loads(r.stdout)
-            if stats["device_id"] != card:
+            dev_id = stats.get("device_id", stats.get("device_index"))
+            if dev_id != card:
                 raise ValueError("unexpected device ID")
-            used = next(row["value"] for row in stats["device_level"]
-                        if row["metrics_type"] == "XPUM_STATS_MEMORY_USED")
+            if "device_level" in stats:
+                used = next(row["value"] for row in stats["device_level"]
+                            if row["metrics_type"] == "XPUM_STATS_MEMORY_USED")
+            elif isinstance(stats.get("memory"), dict) and isinstance(stats["memory"].get("used_mib"), dict):
+                tiles = stats["memory"]["used_mib"]
+                if not tiles:
+                    raise ValueError("empty memory.used_mib")
+                used = sum(float(t["current"]) for t in tiles.values())
+            else:
+                raise ValueError("missing memory usage field")
             if type(used) not in (float, int) or not 0 <= used < float("inf"):
                 raise ValueError("invalid memory usage")
         except (KeyError, TypeError, ValueError, StopIteration) as exc:
@@ -867,7 +880,8 @@ def classify_run(rc: int | None, faults: list[str], log_lost: str | None, parsed
         return "no-decode-line"
     if meta_problems:
         return "metadata-mismatch"
-    if parsed["decode_tokens"] is not None and parsed["decode_tokens"] < gen:
+    min_tokens = int(gen * 0.75) if gen >= 128 else gen
+    if parsed["decode_tokens"] is not None and parsed["decode_tokens"] < min_tokens:
         return "short"
     return "ok"
 

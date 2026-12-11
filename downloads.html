@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI — neural.download</title>
-<meta name="description" content="Download zero-oneAPI Linux binaries for Intel Arc Pro B70: single-binary Arcane v1.5-universal (45.4 MiB tarball, 100 MiB unified binary, 0 spills) with 4x Qwen4 P2P M=2048 prefill (5,293 tok/s), Gemma-4 26B-A4B TP=2 P2P+MTP (157.6 tok/s), Qwen3.8-27B TP=2 P2P+MTP (78.1 tok/s), universal seeded Philox Gumbel-Max speculative sampling, OpenAI tool calling, Open WebUI/Ollama API compat, model-agnostic vision, capability-driven /ui dashboard, and b70 CLI.">
+<meta name="description" content="Download zero-oneAPI Linux binaries for Intel Arc Pro B70: single-binary Arcane v1.6-universal (48.5 MiB tarball, 113 MiB unified binary, 5,079 kernels, 0 spills). Verified single-user lossless decode: Qwen4-35B-A3B XeBit4 + DFlash-2 306.1 tok/s (1x) / 473.4 tok/s (4x), Inkling-2-Mini 165.4 / 244.2 tok/s, Gemma-4 26B-A4B + MTP 122.1 / 151.1 tok/s, Qwen3.8-27B + MTP 54.3 / 84.5 tok/s, plus the b70 CLI.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -30,9 +30,9 @@
   "name": "b70 CLI & Inkling-2-Mini Custom Xe2 Runtime",
   "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "arcane-v1.5-universal",
+  "softwareVersion": "arcane-v1.6-universal",
   "url": "https://neural.download/downloads.html",
-  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.5-universal/arcane-v1.5-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.6-universal/arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
@@ -185,19 +185,20 @@ b70 ui</pre>
   </section>
 
   <section id="inkling-release">
-    <h2 id="universal-release">2. Direct Prebuilt Binary Release — Arcane v1.5-universal</h2>
+    <h2 id="universal-release">2. Direct Prebuilt Binary Release — Arcane v1.6-universal</h2>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
-          <span class="dl-badge blue">arcane-v1.5-universal · Single-Binary Zero-oneAPI All-in-One</span>
+          <span class="dl-badge blue">arcane-v1.6-universal · Single-Binary Zero-oneAPI All-in-One</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
-          <h3 style="margin:10px 0 4px;">Arcane Engine (<code>arcane-v1.5-universal</code>)</h3>
-          <p style="margin:0;color:var(--muted);">One 45.4 MiB tarball · ONE single unified 100 MiB <code>bin/arcane</code> binary (0 spilling kernels · IGC 2.43.9 AOT · <code>b70_engine</code>/<code>ink_run</code> compat symlinks) · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI &amp; zero <code>llama.cpp</code></p>
+          <h3 style="margin:10px 0 4px;">Arcane Engine (<code>arcane-v1.6-universal</code>)</h3>
+          <p style="margin:0;color:var(--muted);">One 48.5 MiB tarball · ONE single unified 113 MiB <code>bin/arcane</code> binary (38 zebins / 5,079 kernels, 0 spilling · commit <code>ac6d3d9e0e</code> · <code>b70_engine</code>/<code>ink_run</code> compat symlinks) · Ubuntu 24.04+ (glibc ≥ 2.39) · Intel Arc Pro B70 32 GiB · Zero Intel oneAPI &amp; zero <code>llama.cpp</code></p>
         </div>
       </div>
 
       <p><strong>Included in one verified download (single unified <code>bin/arcane</code> + compat symlinks + bundled Intel SYCL/Level Zero/UMF runtime in <code>lib/</code>):</strong></p>
       <ul>
+        <li><strong>Arcane v1.6 verified single-user decode</strong> (idle-box sweep <code>arcane-v16-sweep-20261211T013343</code> + two follow-ups on the same binary; mean of 3 fixed prompts, gen 256, ctx 8K, temp 0, fresh process per prompt; 33/33 lane-modes OK, 0 new GPU faults; <a href="docs/release-notes/arcane-v1.6-sweep-receipts.json">receipt</a>). <strong>Lossless</strong> (bit-exact, FP16 KV) first, then <em>Balanced</em> and <em>Speed</em>, which are lossy: Qwen4-35B-A3B XeBit4 + DFlash-2 1×/2×/4× <strong>306.1 / 395.9 / 473.4</strong> (Balanced 333.2 / 416.3 / 510.2, Speed 387.1 / 525.1 / 592.3); UD-Q4_K_XL 1×/2× <strong>252.8 / 329.5</strong> (Balanced 274.0 / 385.8, Speed 315.1 / 457.9); GSQ-RCO-IQ3_S 1×/2× <strong>197.9 / 279.6</strong> (Balanced 341.2 / 423.2, Speed 333.1 / 426.0); Inkling-2-Mini 1×/4× <strong>165.4 / 244.2</strong> (Balanced 175.3 / 275.7); Qwen3.8-27B Q4_K_M + MTP 1×/2× <strong>54.3 / 84.5</strong> (Balanced 73.2 / 104.7); Gemma-4 26B-A4B + MTP 1×/2× <strong>122.1 / 151.1</strong> (Balanced 122.3 / 145.6) tok/s. 4× Full BF16 not measured (checkpoint on USB cold storage, skipped). <a href="docs/release-notes/arcane-v1.6-universal.md">Release notes</a>.<br><img src="docs/assets/arcane-v1.6-b70-qwen4-chart.png" alt="Arcane v1.6 on Intel Arc Pro B70: single-user decode tok/s, Lossless vs Balanced vs Speed" style="max-width:100%;height:auto;margin-top:8px;border:1px solid var(--ink);" loading="lazy"></li>
         <li><strong>Qwen4-35B-A3B (<code>qwen4exp</code>, Arcane v1.2 — Direct GPU P2P + Fused P2P-HC + 2 MiB VMM Paged KV + Batched MTP &amp; DFlash-2):</strong> Pure native Xe2 supporting all 4 variants — <strong>XeBit4 (4-bit)</strong>, <strong>UD-Q4_K_XL (GGUF)</strong>, <strong>GSQ-RCO-IQ3_S (16.8 GiB GGUF, +13.7% decode &amp; 8.65× XMX prefill)</strong>, and <strong>Full Unquantized BF16 (KL=0.000)</strong>. <strong>8K-ctx DFlash-2 lossless/speed means:</strong> XeBit4 1× <strong>263.6 / 307.8</strong>, 2× <strong>337.2 / 349.7</strong>, 4× <strong>402.7 tok/s</strong> (473–503 maths); UD-Q4_K_XL 1× <strong>221.1 / 230.4</strong>, 2× <strong>281.6 / 296.5</strong>, 4× <strong>292.4 / 305.2</strong>; GSQ-RCO-IQ3_S 1× <strong>174.8 / 184.0</strong>; Full BF16 4× <strong>271.9 / 302.8 tok/s</strong>. <strong>Multi-user lossless concurrent serving:</strong> Batched MTP (<code>--mtp-weights</code> 1207) 1× <strong>296.2</strong> (C=2) / <strong>378.1</strong> (C=4), 4× <strong>469.4</strong> (C=2) / <strong>614.6 agg tok/s</strong> (C=4); Batched DFlash-2 1× <strong>264.2</strong> (C=2), 4× <strong>420.7</strong> (C=2) / <strong>453.6 agg tok/s</strong> (C=4). <strong>2 MiB VMM KV:</strong> 1× 256K saves <strong>-5.45 GiB</strong> (20.17 GiB), 4× 128K saves <strong>-5.82 GiB</strong>. <strong>2.07–2.18×</strong> XMX GDN prefill, <strong>5.3–6.1×</strong> tiled QSA decode, <strong>25.9×</strong> faster short-turn HTTP TTFT preemption.</li>
         <li><strong>Inkling-2-Mini (Unified Native <code>Inkling2Graph</code> &amp; <code>Inkling2WideGraph</code> — Legacy Silos Retired!):</strong> Native <code>universal_server.py</code> HTTP serving (<code>inkling_native_serve: true</code>), <strong>512K context on 1× B70</strong> via 2 MiB VMM Paged KV (16.07 GiB VRAM), plus native <strong>GSQ-RCO-IQ2_S (9.18 GiB, 40.3 tok/s)</strong> fitting on 12 GB Arc GPUs.</li>
         <li><strong>6 Newly Verified Models + Full Universal GGUF Fleet (unified <code>shared/</code> Xe2 core):</strong> <strong>MiniCPM5-2B</strong> (<strong>181.0 tok/s</strong>), <strong>LFM3-1.7B-NVFP4</strong> (<strong>113.8 tok/s</strong>, <strong>1.23 GiB</strong> reported with 256K configured; occupied positions unreported), <strong>Qwen3.5-4B</strong> (<strong>108.0 tok/s</strong>), <strong>Gemma-4 E4B</strong> / Nemotron-3.5-Bolt-E4B (<strong>86.3 tok/s</strong>, fused 0-ULP PLE &amp; shared-KV, <strong>3.00 GiB</strong> at 64K VMM), <strong>Inkling-2-Mini IQ2_S</strong> (<strong>40.3 tok/s</strong>, 9.18 GiB), and <strong>Ternary-Bonsai-2.5-27B PTQ1_0</strong> (<strong>16.7 tok/s</strong>, <strong>5.99 GiB</strong> via native Prism FWHT) alongside Gemma 4 MoE (854.1 XMX pref), Qwen 3.5/3.6/3.8, Llama, Mistral, Qwen2/3/3-MoE, and Phi-3/4.</li>
@@ -205,20 +206,20 @@ b70 ui</pre>
       </ul>
 
       <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.5-universal/arcane-v1.5-universal-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Arcane v1.5-universal (.tar.gz · 45.4 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.5-universal">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.5-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.5-universal/manifest.json">manifest.json</a>
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.6-universal/arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Arcane v1.6-universal (.tar.gz · 48.5 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.6-universal">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.6-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v1.6-universal/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>30ed1b7b676de11d4aea4421d682961747c77d5fe5031c318c6a17ffe466d1fc</code></p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>c5159bd10aa5ab5805612b23eb2fb07b8941570e4b9eda45924a5e2577d464d5</code> (50,839,754 bytes)</p>
 
       <h4 style="margin:18px 0 6px;">Runtime Prerequisites (Only Your Linux Intel GPU Driver)</h4>
       <p style="margin:0 0 8px;">No Intel oneAPI compiler and no separate Intel SYCL runtime package needed — <code>lib/</code> is loaded automatically by <code>scripts/on-card.sh</code> and <code>b70</code>:</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
         <pre id="cmd-runtime"># Manual tarball unpack + verification (if not using b70 CLI)
-tar -xzf arcane-v1.5-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
-cd arcane-v1.5-universal-bmg_g31-ubuntu2404-x86_64
+tar -xzf arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
+cd arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64
 sha256sum -c SHA256SUMS.txt</pre>
       </div>
     </div>

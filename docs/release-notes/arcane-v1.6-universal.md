@@ -1,14 +1,30 @@
-# Arcane v1.6-universal — release notes (DRAFT)
-
-> **Release draft.** The throughput tables and chart await the idle-host run of
-> `scripts/bench_arcane_v16_chart_sweep.py --out-json <receipt> --out-chart <png>`.
-> The build and parity gate each need their own receipt for the same binary SHA256.
+# Arcane v1.6-universal — release notes
 
 Arcane is the lab's own inference runtime for Intel Xe2 (Arc Pro B70): one
 binary (`build/arcane`) and one shared kernel layer for every supported model
 family. v1.6 covers the work since the `arcane-v1.5-universal` tag at
-`fcfd381a4c`, mainly Waves 15F–15Q. Commit `d19b0c0d9b` packaged v1.5
+`fcfd381a4c`, mainly Waves 15F–15S, and is built from commit `ac6d3d9e0e`. Commit `d19b0c0d9b` packaged v1.5
 after the tagged commit.
+
+## Download
+
+| | |
+| --- | --- |
+| Tag | `arcane-v1.6-universal` (commit `ac6d3d9e0e`) |
+| Asset | `arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz` |
+| Size | 50,839,754 bytes (48.5 MiB) |
+| SHA-256 | `c5159bd10aa5ab5805612b23eb2fb07b8941570e4b9eda45924a5e2577d464d5` |
+| `manifest.json` SHA-256 | `fde206e2c6a96279a9ba3c88a2d0f2ea0609b03bc56a959d594929da109fe0ac` |
+| `bin/arcane` SHA-256 | `5dd504da19d63c29902ebf333fa5b66118f2c4f5ccce4f7797c9ee390bc921a8` (117,858,080 bytes, 113 MiB) |
+
+The bundle carries its own SYCL / Level Zero runtime: no Intel oneAPI install
+is needed. `bin/b70_engine`, `bin/ink_run`, `bin/ink_run_multi` and
+`bin/inkling2` are compatibility symlinks to `bin/arcane`.
+
+```bash
+sha256sum -c SHA256SUMS.txt   # from the release page
+tar xzf arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
+```
 
 ## How to read the numbers
 
@@ -29,45 +45,91 @@ after the tagged commit.
 
 ## Headline results (v1.6 sweep)
 
-Sweep identity and new GPU fault count come from
-`[TBD: populate from v1.6 sweep receipt]` (fields `sweep_id`, `git_rev`,
-`bin_sha256`, `prompts_sha256` and `total_new_gpu_faults` under `sweep`).
+The tables below come from the idle-box sweep receipt
+[`arcane-v1.6-sweep-receipts.json`](arcane-v1.6-sweep-receipts.json):
+
+- `sweep_id`: `arcane-v16-sweep-20261211T013343` (host `steve-TURIND8-2L2T`,
+  `git_rev` `ac6d3d9e0e`, no GPU holders at start). The GSQ-RCO-IQ3_S rows
+  come from the follow-up sweep `arcane-v16-sweep-20261211T020541` and the
+  Inkling-2-Mini rows from `arcane-v16-sweep-20261211T021321`, on the same
+  binary and prompt set; each row's `receipt` field names its run.
+- `bin_sha256`: `5dd504da19d63c29902ebf333fa5b66118f2c4f5ccce4f7797c9ee390bc921a8`,
+  identical to `bin/arcane` inside the release tarball.
+- `prompts_sha256`: `7c24a297650bdd3d22aa4d26bcb705e453e02ea3d9b4548fd6ebbd1847e2117c`.
+- 13 lanes, 33 lane-modes, every one `status: ok`;
+  `total_new_gpu_faults`: **0**.
 
 ### Qwen4-35B-A3B + DFlash-2 (`--spec 7`)
 
 | Configuration | Lossless (KV16) | Balanced (KV8) | Speed |
 | --- | --- | --- | --- |
-| 1× B70 · XeBit4 (4-bit) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 2× B70 · XeBit4 (4-bit) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 4× B70 · XeBit4 (4-bit) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 1× B70 · UD-Q4_K_XL (GGUF) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 2× B70 · UD-Q4_K_XL (GGUF) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 1× B70 · GSQ-RCO-IQ3_S (16.8 GiB) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 2× B70 · GSQ-RCO-IQ3_S (16.8 GiB) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 4× B70 · Full BF16 (unquantized) | not measured: no full-BF16 checkpoint on the sweep host as of 2026-12-11 | — | — |
+| 1× B70 · XeBit4 (4-bit) | **306.1** | 333.2 | 387.1 |
+| 2× B70 · XeBit4 (4-bit) | **395.9** | 416.3 | 525.1 |
+| 4× B70 · XeBit4 (4-bit) | **473.4** | 510.2 | 592.3 |
+| 1× B70 · UD-Q4_K_XL (GGUF) | **252.8** | 274.0 | 315.1 |
+| 2× B70 · UD-Q4_K_XL (GGUF) | **329.5** | 385.8 | 457.9 |
+| 1× B70 · GSQ-RCO-IQ3_S (16.8 GiB) | **197.9** | 341.2 | 333.1 |
+| 2× B70 · GSQ-RCO-IQ3_S (16.8 GiB) | **279.6** | 423.2 | 426.0 |
+| 4× B70 · Full BF16 (unquantized) | not measured: skipped (see below) | — | — |
 
 ### Flagship multi-model stack
 
 | Configuration | Lossless (KV16) | Balanced (FP16 KV for Inkling, KV8 for Qwen3.8 and Gemma-4) |
 | --- | --- | --- |
-| 1× B70 · Inkling-2-Mini + DFlash-2 | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 4× B70 · Inkling-2-Mini + DFlash-2 | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 1× B70 · Qwen3.8-27B Q4_K_M + MTP (`--spec 3`) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 2× B70 · Qwen3.8-27B Q4_K_M + MTP (`--spec 3`) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 1× B70 · Gemma-4 26B-A4B (Q8_K_XL) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
-| 2× B70 · Gemma-4 26B-A4B (Q8_K_XL) | [TBD: populate from v1.6 sweep receipt] | [TBD: populate from v1.6 sweep receipt] |
+| 1× B70 · Inkling-2-Mini + DFlash-2 | **165.4** | 175.3 |
+| 4× B70 · Inkling-2-Mini + DFlash-2 | **244.2** | 275.7 |
+| 1× B70 · Qwen3.8-27B Q4_K_M + MTP (`--spec 3`) | **54.3** | 73.2 |
+| 2× B70 · Qwen3.8-27B Q4_K_M + MTP (`--spec 3`) | **84.5** | 104.7 |
+| 1× B70 · Gemma-4 26B-A4B (Q8_K_XL) | **122.1** | 122.3 |
+| 2× B70 · Gemma-4 26B-A4B (Q8_K_XL) | **151.1** | 145.6 |
 
-Chart: `[TBD: populate from v1.6 sweep receipt]` (rendered by
-`scripts/render_arcane_v16_chart.py` from the same receipt).
+Values are mean decode tok/s, rounded to 0.1 from the receipt's
+`mean_tps`. Lossless is the headline column. In the IQ3_S rows Balanced is
+slightly above Speed on 1× (341.2 vs 333.1) because Speed's draft acceptance
+was lower on these three prompts; both are recorded as measured.
 
-Lossless parity for the release binary (`MTP=0 == MTP == DFlash-2`) and the
-lossless → balanced → lossless round trip await `[TBD: populate from v1.6 gate receipt]`.
+**4× B70 · Full BF16:** the sweep logged this lane as skipped
+(`skipped_lanes`: `qwen4-bf16-4x`, "missing files"). The 105 GiB BF16
+checkpoint lives on external USB cold storage, not on the sweep's model
+disk, and was deliberately not run from USB to avoid USB I/O timeouts
+during a fault-monitored sweep. No number is claimed for it.
+
+Charts, rendered by `scripts/render_arcane_v16_chart.py` from the same receipt:
+
+- [Full chart](../assets/arcane-v1.6-b70-qwen4-chart.png)
+- [Qwen4-35B-A3B + DFlash-2](../assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png)
+- [Flagship multi-model stack](../assets/arcane-v1.6-b70-qwen4-chart-flagship-multi-model-stack.png)
+
+![Arcane v1.6 on Intel Arc Pro B70](../assets/arcane-v1.6-b70-qwen4-chart.png)
+
+## Verification receipts
+
+- **Bundle integrity:** tarball SHA-256
+  `c5159bd10aa5ab5805612b23eb2fb07b8941570e4b9eda45924a5e2577d464d5`
+  (50,839,754 bytes) and `manifest.json` SHA-256
+  `fde206e2c6a96279a9ba3c88a2d0f2ea0609b03bc56a959d594929da109fe0ac`,
+  both listed in the release `SHA256SUMS.txt`. `bin/arcane` in the tarball
+  hashes to the sweep's `bin_sha256`.
+- **Zero-oneAPI run:** the extracted bundle ran under `env -i` (no oneAPI
+  environment) and decoded LFM3 1.7B NVFP4 at 115.41 tok/s with no new GPU
+  faults.
+- **Build:** 113 MiB binary (117,858,080 bytes), 38 zebins / 5,079 kernels,
+  `REAL_SPILL_FIELDS=0`; `TOTAL_NEW_GPU_FAULTS=0` across the build's live runs
+  and the sweep.
+- **Lossless parity and mode round trip** on the 5,079-kernel Wave-15S/15R
+  builds: 1×/2× Gemma-4 26B-A4B and 1×/2× Qwen3.8-27B lossless parity, 1×
+  UD-Q4_K_XL lossless, and live `--serve` `Lossless(0) → Balanced(1) →
+  Lossless(0)` (32/32) all `EXACT_PASS`; 4× XeBit4 and 1× IQ3_S lossless
+  `EXACT_PASS` in Wave-15Q (256/256). In-place DPAS repacks restore weights
+  exactly (`memcmp == 0`) when switching back to lossless. Details:
+  [master tracker](../../notes/2026-12-06-master-tracker-and-north-star.md)
+  sections Z47–Z49.
 
 ## What is new since v1.5
 
 Per-wave measurements (step-time savings, kernel speedups) are in the
 [master tracker](../../notes/2026-12-06-master-tracker-and-north-star.md),
-sections Z36–Z46. They were taken on the binary of that wave and are not
+sections Z36–Z49. They were taken on the binary of that wave and are not
 v1.6 release numbers.
 
 ### Qwen4-35B-A3B — XeBit4 (4-bit safetensors)
@@ -162,21 +224,40 @@ B70.
 - **Chart tooling:** `scripts/render_arcane_v16_chart.py` (Wave-15P) and the
   sweep that feeds it, `scripts/bench_arcane_v16_chart_sweep.py` (Wave-15Q).
 
-### Wave-15Q kernel work
+### Waves 15Q, 15R and 15S
 
-`[TBD: confirm what Wave-15Q Track A landed before release]` — the Wave-15P
-triage queued three Qwen4 kernels for promotion: `HcDownDpasNoAtomicKernel`
-(all Qwen4 formats), the lossless `GdnFusedBaStepSyclV2Kernel` (all Qwen4
-formats) and `HcUpDpasFwht16x64Kernel` (XeBit4). List only what ships in the
-release binary.
+- **Qwen4 (all formats), Wave-15Q:** cross-format no-atomic HC down
+  (`HcDownDpasNoAtomicKernel`), the fused FWHT HC up on DPAS for XeBit4
+  (`HcUpDpasFwht16x64Kernel`, 131,072/131,072 FWHT outputs exact), and the
+  vectorized GDN V2 step (`GdnFusedBaStepSyclV2Kernel`, gated to the
+  non-lossless modes so lossless keeps 0-ULP parity). Files:
+  `shared/xe2_hc_dpas_m8.hpp`, `shared/xe2_gdn_ba_fused.hpp`,
+  `qwen4_graph.hpp`.
+- **Qwen3.8-27B, Wave-15R:** zero-repack `Q8_0_P` ESIMD `xmx::dpas`
+  (`shared/xe2_q8p_dpas_m8.hpp`: no extra VRAM, no repack time) for `M<=8`
+  verify shapes, plus deferred `wo` `Q6_K_P → Q6_K` DPAS that is restored
+  exactly on return to lossless. Also used for Qwen4 GDN/QSA `Q8_0_P`
+  projections.
+- **Gemma-4 26B-A4B + MTP, Wave-15S:** the `Q8_0_P` DPAS kernel generalized
+  to any `K % 64 == 0` across all 17 projection sites, and an `F32` small-`N`
+  ESIMD GEMM (`shared/xe2_f32_smalln.hpp`) for the MoE router, which mainly
+  speeds up prefill.
+- **Serving and CLI, Waves 15R–15S:** Open WebUI / Ollama `#290` (`think`
+  toggle), `#291` (`eval_duration` / `prompt_eval_duration`, so Open WebUI
+  shows real tok/s) and `#292` (unsupported `response_format` / `format`
+  returns HTTP 400 instead of being ignored); PR `#202` (explicit
+  unsupported-tool capability guard, with a regression test that it does not
+  block the native `chatml_qwen` tool calls from issue `#278`); `b70` CLI `--draft <gguf>` on `run`/`serve`/`switch`/`load`,
+  safetensors checkpoint directories accepted (with an `index.json`
+  completeness check), Inkling `--vision` unblocked, and Gemma-4 26B-A4B
+  routed to native Arcane in the catalog.
 
 ## Build and stability
 
-- The Wave-15P binary held **38 zebins / 5,001 kernels with zero register spill**
-  (`REAL_SPILL_FIELDS=0`). Its live runs reported `TOTAL_NEW_GPU_FAULTS=0`.
-- Release binary size, kernel count and spill count await
-  `[TBD: populate from v1.6 build receipt]`. Match its binary SHA256 to the
-  sweep's `bin_sha256`.
+- The release binary is **113 MiB (117,858,080 bytes), 38 zebins / 5,079
+  kernels with zero register spill** (`REAL_SPILL_FIELDS=0`), SHA-256
+  `5dd504da19d63c29902ebf333fa5b66118f2c4f5ccce4f7797c9ee390bc921a8`, the
+  same binary the sweep measured. `TOTAL_NEW_GPU_FAULTS=0`.
 - Every new DPAS path that rewrites weights does so in place and restores
   them exactly (`memcmp == 0`) on a switch back to lossless; no extra
   permanent VRAM.
@@ -190,8 +271,10 @@ Qwen4 XMX DPAS HC and 4× Inkling partial `wo` P2P (15E).
 
 ## Known gaps
 
-- No full-BF16 Qwen4-35B-A3B checkpoint is on the sweep host, so the
-  "4× B70 · Full BF16" row stays unmeasured until one is downloaded from an
-  approved publisher.
+- The 105 GiB full-BF16 Qwen4-35B-A3B checkpoint is on external USB cold
+  storage, so the "4× B70 · Full BF16" row was skipped and stays unmeasured
+  until the checkpoint is staged on the fast model disk.
+- Qwen4 prefill still has a 16.5 ms cliff on XeBit4 (about 28% of
+  time-to-first-token), found in Wave-15S and queued for Wave-15T.
 - Balanced and Speed are lossy by design; they are labelled as such and are
   never the headline.
