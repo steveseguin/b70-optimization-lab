@@ -22,6 +22,7 @@
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
 #include "../../../shared/xe2_dense_kquant_iq4xs_dpas_m8.hpp"
+#include "../../../shared/xe2_q8p_dpas_m8.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #include "../../../shared/xe2_qwen35_gdn_fused.hpp"
 #include "ptq10_ops.hpp"
@@ -67,6 +68,7 @@ public:
 
         // Full-attention weights (when !is_recurrent)
         DenseWeight wq, wk, wv, wo;
+        bool wo_lossless_planar = false;
         float* q_norm = nullptr;
         float* k_norm = nullptr;
         sycl::half* k_f16 = nullptr;
@@ -199,6 +201,10 @@ public:
     int v_local = 0;          // lm_head rows per rank (vocab_size unless lm_shard)
 
     const bool dense_dpas_enabled = env_flag("B70_QWEN35_DENSE_DPAS", true);
+    const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_M8", true);
+    QualityMode quality_mode = QualityMode::Lossless;
+    int gate_ff = 0;          // allocated width of d_gate (may hold stacked gate/up)
+    bool wo_layout_pending = false;  // first quality selection, or first inference for direct graph callers
     bool dense_dpas_active = false;
     bool dense_dpas_valid = true;
 
@@ -340,17 +346,22 @@ public:
         return rk.d_rot;
     }
 
-    static void launch_dense_gemm(sycl::queue& q, const DenseWeight& w, const float* X, float* Y,
-                                  int N, int K, int M, const float* bias = nullptr, bool add_to_y = false) {
+    bool q8p_dpas_active() const { return q8p_dpas_enabled && quality_mode != QualityMode::Lossless; }
+
+    void launch_dense_gemm(sycl::queue& q, const DenseWeight& w, const float* X, float* Y,
+                           int N, int K, int M, const float* bias = nullptr, bool add_to_y = false) const {
         if (w.dense_dpas_repacked) {
             // An MTP shortlist is a prefix of whole 16-row bands. Retain the
             // full shard's reduction geometry while writing only N logits.
             if (N > w.N || K != w.K || !dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(
                     q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, nullptr, w.N))
                 throw std::logic_error("Qwen35: invalid surface or shape for packed dense weight");
-        } else {
-            launch_gemm(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y);
+            return;
         }
+        if (w.type == GGML_Q8_0_P && M <= 8 && q8p_dpas_active() &&
+            K == w.K && q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, w.N))
+            return;
+        launch_gemm(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y);
     }
 
     void launch_prism_gemm(sycl::queue& q, RankState& rk, const DenseWeight& w,
@@ -539,7 +550,20 @@ public:
                         lw.wv = devs[r].upload_weight_row_slice(wv_ti, r * kv_dim_loc, kv_dim_loc, stage, mf_r);
                         lw.wo = devs[r].upload_weight_col_slice(wo_ti, r * q_dim_loc, q_dim_loc, stage, mf_r);
                     }
-                    to_planar(r, lw.wq); to_planar(r, lw.wk); to_planar(r, lw.wv); to_planar(r, lw.wo);
+                    to_planar(r, lw.wq); to_planar(r, lw.wk); to_planar(r, lw.wv);
+                    // Quality is selected after load. Defer only when the old loader already has
+                    // room for this planar wo and the rank can reproduce it using idle FFN buffers.
+                    const size_t min_ffn_bytes = 2u * size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff) * sizeof(float);
+                    const bool defer_wo = dense_dpas_enabled && q8p_dpas_enabled && planar_on &&
+                        lw.wo.type == GGML_Q6_K && lw.wo.N > 512 && is_dense_dpas_eligible(lw.wo) &&
+                        lw.wo.nbytes <= rp_cap[r] && lw.wo.nbytes <= min_ffn_bytes;
+                    if (defer_wo) {
+                        wo_layout_pending = true;
+                        ++n_planar_raw;
+                    } else {
+                        to_planar(r, lw.wo);
+                    }
+                    lw.wo_lossless_planar = defer_wo || lw.wo.type == GGML_Q6_K_P;
                     if (qn_ti) lw.q_norm = devs[r].upload_f32(*qn_ti);
                     if (kn_ti) lw.k_norm = devs[r].upload_f32(*kn_ti);
 
@@ -731,7 +755,7 @@ public:
                      lm_shard ? "vocab-sharded" : "rank 0");
 
         const int scratch_ff = std::max(ff_local, shexp_ff);
-        const int gate_ff = std::max(scratch_ff, any_fused_gu ? 2 * ff_local : 0);   // d_gate holds [gate | up] rows
+        gate_ff = std::max(scratch_ff, any_fused_gu ? 2 * ff_local : 0);   // d_gate holds [gate | up] rows
         // Wave-13A: the direct GPU P2P allreduce double-buffers d_partial: +MAX_PREFILL_CHUNK * E * 4 B per card
         // (5 MiB at 256 x 5120), and the exported 2-phase buffer holds as much host RAM (10 MiB per card; see
         // TPAllReduce::init_p2p). B70_TP_P2P=0 / --p2p off keeps the single buffer and the host path.
@@ -869,39 +893,97 @@ public:
                w.nbytes == static_cast<size_t>(w.N) * w.row_bytes;
     }
 
-    void require_valid_weight_layout() const {
-        if (!dense_dpas_valid) throw std::runtime_error("Interrupted weight conversion; reload Qwen35");
+    static void set_dense_layout(sycl::queue& q, DenseWeight& w, bool pack) {
+        if (pack ? !is_dense_dpas_eligible(w) : !w.dense_dpas_repacked) return;
+        const auto fn = pack ? dense_kquant_iq4xs_dpas::repack_dense_to_xmx_gpu_inplace
+                             : dense_kquant_iq4xs_dpas::unrepack_dense_from_xmx_gpu_inplace;
+        if (!fn(q, w.type, w.ptr, w.N, w.K))
+            throw std::runtime_error("Qwen35 dense DPAS weight conversion failed");
+        w.dense_dpas_repacked = pack;
+    }
+
+    // Restore exactly the four planes the lossless GEMV reads. The other layout
+    // is the stock dense Q6_K DPAS permutation. d_gate and d_up are idle at a
+    // mode switch. Return true if the rank still needs to drain a staged copy.
+    bool set_planar_wo_layout(sycl::queue& q, RankState& rk, DenseWeight& w, bool pack) const {
+        const bool from_raw = w.type == GGML_Q6_K && !w.dense_dpas_repacked;
+        if ((!from_raw && w.dense_dpas_repacked == pack) || !q.is_in_order()) return false;
+        if (from_raw && pack) {
+            set_dense_layout(q, w, true);
+            return false;
+        }
+        DevWeight raw = w;
+        raw.type = GGML_Q6_K;
+        if (!is_dense_dpas_eligible(raw)) return false;
+        const size_t gate_bytes = size_t(MAX_PREFILL_CHUNK) * gate_ff * sizeof(float);
+        const size_t up_bytes = size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff) * sizeof(float);
+        if (w.nbytes > gate_bytes + up_bytes) return false;
+
+        const size_t nb = size_t(w.K) / 256;
+        const size_t blocks = size_t(w.N) * nb;
+        constexpr size_t block_hw = dense_kquant_iq4xs_dpas::block_bytes(GGML_Q6_K) / sizeof(uint16_t);
+        const size_t band_hw = 16 * nb * block_hw;
+        const size_t gate_hw = gate_bytes / sizeof(uint16_t);
+        auto* weights = reinterpret_cast<uint16_t*>(w.ptr);
+        auto* gate = reinterpret_cast<uint16_t*>(rk.d_gate);
+        auto* up = reinterpret_cast<uint16_t*>(rk.d_up);
+        q.parallel_for(sycl::range<1>(blocks * block_hw), [=](sycl::id<1> i) {
+            const size_t packed = i[0];
+            const size_t raw_hw = packed / band_hw * band_hw +
+                dense_kquant_iq4xs_dpas::raw_halfword_for_xmx<GGML_Q6_K>(packed % band_hw, nb);
+            const size_t block = raw_hw / block_hw;
+            const size_t field = raw_hw % block_hw;
+            // Halfwords per block in each global plane: 64 ql, 32 qh, 8 scales, 1 d.
+            size_t planar;
+            if (field < 64) planar = block * 64 + field;
+            else if (field < 96) planar = blocks * 64 + block * 32 + field - 64;
+            else if (field < 104) planar = blocks * 96 + block * 8 + field - 96;
+            else planar = blocks * 104 + block;
+            const size_t dst = pack ? packed : planar;
+            const uint16_t value = weights[from_raw ? raw_hw : (pack ? planar : packed)];
+            if (dst < gate_hw) gate[dst] = value;
+            else up[dst - gate_hw] = value;
+        });
+        const size_t first = std::min(w.nbytes, gate_bytes);
+        q.memcpy(w.ptr, gate, first);
+        if (first < w.nbytes) q.memcpy(w.ptr + first, up, w.nbytes - first);
+        w.type = pack ? GGML_Q6_K : GGML_Q6_K_P;
+        w.dense_dpas_repacked = pack;
+        return true;
+    }
+
+    void require_valid_weight_layout() {
+        if (wo_layout_pending) set_weight_quality_layout(quality_mode);
+        else if (!dense_dpas_valid) throw std::runtime_error("Interrupted weight conversion; reload Qwen35");
     }
 
     void set_weight_quality_layout(QualityMode next) {
-        require_valid_weight_layout();
+        if (!dense_dpas_valid) throw std::runtime_error("Interrupted weight conversion; reload Qwen35");
         const bool pack = next != QualityMode::Lossless;
-        if (!dense_dpas_enabled || pack == dense_dpas_active) return;
+        if (!dense_dpas_enabled || (!wo_layout_pending && pack == dense_dpas_active)) return;
 
         dense_dpas_valid = false;
         try {
             allreduce.run_parallel([&](int r) {
                 auto& rk = ranks[r];
                 auto& q = devs[r].q;
-                auto convert = [&](DenseWeight& w) {
-                    if (pack ? !is_dense_dpas_eligible(w) : !w.dense_dpas_repacked) return;
-                    const auto fn = pack ? dense_kquant_iq4xs_dpas::repack_dense_to_xmx_gpu_inplace
-                                         : dense_kquant_iq4xs_dpas::unrepack_dense_from_xmx_gpu_inplace;
-                    if (!fn(q, w.type, w.ptr, w.N, w.K))
-                        throw std::runtime_error("Qwen35 dense DPAS weight conversion failed");
-                    w.dense_dpas_repacked = pack;
-                };
+                bool staged = false;
                 // A tied output head aliases the raw embedding lookup table.
-                if (rk.lm_head.ptr != rk.tok_embd.ptr) convert(rk.lm_head);
+                if (rk.lm_head.ptr != rk.tok_embd.ptr) set_dense_layout(q, rk.lm_head, pack);
                 for (auto& lw : rk.layers) {
                     // Routed expert banks are indexed by the MoE kernel. Only
                     // the router and the shared expert use dense GEMM.
                     for (auto* w : {&lw.wq, &lw.wk, &lw.wv, &lw.wo, &lw.wqkv, &lw.wgate_attn,
                                     &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out, &lw.wgu,
                                     &lw.wgate, &lw.wup, &lw.wdown, &lw.w_router,
-                                    &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp})
-                        convert(*w);
+                                    &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp}) {
+                        if (w == &lw.wo && q8p_dpas_enabled && lw.wo_lossless_planar)
+                            staged |= set_planar_wo_layout(q, rk, *w, pack);
+                        else
+                            set_dense_layout(q, *w, pack);
+                    }
                 }
+                if (staged) q.wait_and_throw();
             });
         } catch (...) {
             // A partially written allocation has neither known layout. Join all
@@ -910,12 +992,14 @@ public:
             throw;
         }
         dense_dpas_active = pack;
+        wo_layout_pending = false;
         dense_dpas_valid = true;
     }
 
     bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
         if (cur_pos != 0 || mode < 0 || mode > 2 || (q8_kv && mode == int(QualityMode::Lossless))) return false;
         set_weight_quality_layout(static_cast<QualityMode>(mode));
+        quality_mode = static_cast<QualityMode>(mode);
         return true;
     }
 
@@ -973,7 +1057,7 @@ public:
     int hc_max_ctx() const noexcept { return max_ctx; }
     HostCacheKey hc_key() const noexcept {
         auto key = hc_glue::make_key(q8_kv);
-        key.quality_mode = static_cast<int>(dense_dpas_active ? QualityMode::Balanced : QualityMode::Lossless);
+        key.quality_mode = static_cast<int>(dense_dpas_active || q8p_dpas_active() ? QualityMode::Balanced : QualityMode::Lossless);
         return key;
     }
     int hc_ranks() const noexcept { return tp; }
@@ -1437,7 +1521,7 @@ public:
 
     // Qwen35Mtp::draft consumes a row-major head. Its nextn block and
     // scratch are shared here too; only the shortlist projection changes.
-    void draft_with_packed_head(sycl::queue& q, const RankState& rk, int32_t* tokens, int pos, int k, int rope_delta) {
+    void draft_with_graph_head(sycl::queue& q, const RankState& rk, int32_t* tokens, int pos, int k, int rope_delta) {
         auto& mtp = *mtp_;
         q.memcpy(mtp.d_hin, mtp.d_h, static_cast<size_t>(cfg.n_embd) * sizeof(float));
         for (int i = 0; i < k; ++i) {
@@ -1480,8 +1564,8 @@ public:
         const int mrope_delta = mtp_text_rope_delta();
         {
             Qwen35ProfSpan ps(q0, active_prof_, "mtp_draft");
-            if (r0.lm_head.dense_dpas_repacked)
-                draft_with_packed_head(q0, r0, toks, P, k, mrope_delta);
+            if (r0.lm_head.dense_dpas_repacked || (r0.lm_head.type == GGML_Q8_0_P && q8p_dpas_active()))
+                draft_with_graph_head(q0, r0, toks, P, k, mrope_delta);
             else
                 mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1, mrope_delta);
         }

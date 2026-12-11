@@ -96,6 +96,7 @@ class LaunchOptions:
     replica_cards: str | None = None # Explicit disjoint card groups e.g. '0;1;2;3' or '0,1;2,3'
     p2p: str | None = None           # TP>1 direct GPU P2P: None (default/env), "auto", or "off"
     mtp_weights: str | None = None   # Optional blk.40 MTP weights override path (GGUF / safetensors / HF dir)
+    draft: str | None = None         # Explicit external drafter GGUF (Inkling-2 DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP)
     tool_dialect: str = "auto"
     strict_params: bool = False
 
@@ -114,6 +115,45 @@ def normalize_mtp_weights(raw: str | None) -> str | None:
     if path.is_file() and path.suffix in (".gguf", ".safetensors"):
         return str(path.parent.resolve() / path.name)
     raise ValueError(f"--mtp-weights expects a .gguf file, .safetensors file, or shard directory: {path}")
+
+
+# Architectures whose native Arcane worker accepts an external --draft GGUF (universal_server.py DRAFT_ARCHS).
+DRAFT_UNIVERSAL_ARCHS = frozenset({"gemma4", "qwen35"})
+DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP drafter depth (universal_server.py --mtp 0..4 with --draft)
+
+
+def normalize_draft(raw: str | None) -> str | None:
+    """Return the absolute path of an explicit --draft GGUF, or None when no drafter was named."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--draft must be a non-empty path to a drafter .gguf file")
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"--draft drafter GGUF not found: {path}")
+    if path.suffix.lower() != ".gguf":
+        raise ValueError(f"--draft expects a drafter .gguf file (MTP / DFlash-2): {path}")
+    # Keep the user's filename (a symlink's name carries the drafter kind) under a resolved directory.
+    return str(path.parent.resolve() / path.name)
+
+
+def _checked_draft(opts: LaunchOptions) -> str | None:
+    draft = normalize_draft(opts.draft)
+    if draft is not None and not opts.use_drafter:
+        raise ValueError("--draft names a drafter but --no-drafter disables it; pass only one")
+    return draft
+
+
+def is_safetensors_model_dir(path: str | Path | None) -> bool:
+    """A local HF checkpoint directory (config.json + *.safetensors shards), e.g. Qwen4-35B-A3B-XeBit4."""
+    if not path:
+        return False
+    p = Path(path)
+    try:
+        return (p.is_dir() and (p / "config.json").is_file()
+                and any(f.suffix.lower() == ".safetensors" and f.is_file() for f in p.iterdir()))
+    except OSError:
+        return False
 
 
 def validate_mtp_weights(entry: ModelEntry, raw: str | None, *, backend: str | None = None) -> str | None:
@@ -431,6 +471,7 @@ class Inkling2Adapter:
             raise ValueError(f"Invalid --profile '{opts.profile}'. Choose from: {', '.join(VALID_PROFILES)}")
         if not entry.local_path or not Path(entry.local_path).is_file():
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
+        draft_override = _checked_draft(opts)
 
         engine_dir = find_installed_inkling2_engine()
         if not engine_dir:
@@ -490,7 +531,7 @@ class Inkling2Adapter:
         if native_serve and unified_bin is not None:
             return self._plan_universal(
                 entry, opts, free_cards, engine_dir, unified_bin, server_py, manifest,
-                effective_quality, quality_warning,
+                effective_quality, quality_warning, draft_override,
             )
         legacy_bin = unified_bin if unified_bin is not None else engine_dir / "bin" / "ink_run"
         if not legacy_bin.is_file() or not (engine_dir / "server.py").is_file():
@@ -550,6 +591,8 @@ class Inkling2Adapter:
         }
 
         if opts.profile == "concurrent":
+            if draft_override is not None:
+                raise ValueError("--draft runs one sequence; the Inkling-2 concurrent (wide) profile has no drafter")
             if not multi_bin.is_file():
                 raise RuntimeError(f"Profile 'concurrent' requires {multi_bin}, which is missing.")
             n_cards = len(cards)
@@ -566,7 +609,10 @@ class Inkling2Adapter:
             eff_conc = seqs_per_card * n_cards
         else:
             # single or long-ctx
-            if opts.use_drafter and entry.drafter_path and Path(entry.drafter_path).is_file():
+            if draft_override is not None:
+                engine_env["INK_DRAFT"] = draft_override
+                engine_env["INK_SPEC"] = "7"
+            elif opts.use_drafter and entry.drafter_path and Path(entry.drafter_path).is_file():
                 engine_env["INK_DRAFT"] = str(Path(entry.drafter_path).resolve())
                 engine_env["INK_SPEC"] = "7"
             if opts.use_vision and entry.vision_path and Path(entry.vision_path).is_file():
@@ -739,6 +785,7 @@ class Inkling2Adapter:
         manifest: dict[str, Any],
         effective_quality: str,
         quality_warning: str | None,
+        draft_override: str | None = None,
     ) -> LaunchPlan:
         """Post-M9 native Inkling-2-Mini: stdlib universal_server.py over `b70_engine --model ... --serve`."""
         model_path = str(Path(entry.local_path).resolve())
@@ -782,6 +829,11 @@ class Inkling2Adapter:
             # universal_server.py starts the wide worker only for more than one slot; --slots 1 is the one-sequence
             # worker (with its one-card NVFP4 DPAS), whatever the profile.
             wide = slots > 1
+            if wide and draft_override is not None:
+                raise ValueError(
+                    f"--draft runs one sequence (--slots 1); native Inkling-2 wide decoding ({slots} slots) has no "
+                    "drafter. Use --profile single, or --slots 1."
+                )
             eff_ctx = opts.ctx_per_session
             cmd += ["--card", str(cards[0]), "--ctx", str(eff_ctx), "--slots", str(slots)]
             if n_cards > 1:
@@ -809,14 +861,33 @@ class Inkling2Adapter:
             cmd += ["--card", str(cards[0]), "--ctx", str(eff_ctx)]
             if len(cards) > 1:
                 cmd += ["--cards", ",".join(map(str, cards))]
-            if opts.use_drafter and entry.drafter_path and Path(entry.drafter_path).is_file():
+            if draft_override is not None:
+                draft_path = draft_override
+            elif opts.use_drafter and entry.drafter_path and Path(entry.drafter_path).is_file():
                 draft_path = str(Path(entry.drafter_path).resolve())
+            if draft_path is not None:
                 cmd += ["--draft", draft_path, "--spec", "7"]
             eff_conc = 1
-        if opts.use_vision and entry.vision_path and Path(entry.vision_path).is_file():
-            # HTTP image routing is not wired in universal_server.py yet (it fails closed on --vision), so the
-            # projector is not loaded: no VRAM spent on it and no vision advertised in /health.
-            notes.append("vision mmproj not loaded: universal_server.py does not route image input yet (text-only)")
+        if draft_override is not None and draft_path is None:
+            # Concurrent profile on the one-sequence worker (--slots 1): the explicit drafter still applies.
+            draft_path = draft_override
+            cmd += ["--draft", draft_path, "--spec", "7"]
+        if opts.use_vision:
+            # Native Inkling-2 encodes images on the one-sequence worker (universal_server.py routes image parts
+            # when the worker reports vision=1); the wide worker protocol has no image command.
+            if not entry.vision_path or not Path(entry.vision_path).is_file():
+                raise FileNotFoundError(
+                    f"--vision needs the Inkling-2 vision projector (mmproj GGUF) next to the model for '{entry.id}'"
+                    + (f"; not found: {entry.vision_path}" if entry.vision_path else "")
+                    + f". Run 'b70 pull {entry.id} --vision' or place the mmproj beside the model."
+                )
+            if wide:
+                notes.append("vision mmproj not loaded: the native Inkling-2 wide worker has no image command "
+                             "(text-only); use --profile single/long-ctx or --slots 1 for images")
+            elif _server_supports_flag(server_py, "--vision"):
+                cmd += ["--vision", str(Path(entry.vision_path).resolve())]
+            else:
+                notes.append("vision mmproj not loaded: the installed universal_server.py predates --vision (text-only)")
         # Native Inkling-2 always keeps FP16 KV. An explicit --quality balanced|speed is forwarded only where the
         # bundled engine implements it for this topology; otherwise the plan falls back honestly to lossless.
         # Concurrent replicas are one card each. Run for lossless too: native TP environment refusals apply there.
@@ -896,7 +967,7 @@ class B70UniversalAdapter:
     def supports(entry: ModelEntry) -> int:
         if entry.engine == "b70-universal":
             return 80
-        # Do not steal Tier-2 MoE/PLE variants (e.g. gemma-4-26b-a4b) explicitly assigned to llama-server
+        # Do not steal entries explicitly assigned to llama-server (e.g. unrecognized local MoE GGUFs)
         if entry.engine == "llama-server":
             return 0
         if (entry.architecture or "").lower() in B70_UNIVERSAL_ARCHS:
@@ -909,8 +980,19 @@ class B70UniversalAdapter:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
             raise ValueError(f"Invalid --profile '{opts.profile}'. Choose from: {', '.join(VALID_PROFILES)}")
-        if not entry.local_path or not Path(entry.local_path).is_file():
+        # A GGUF file, or a local HF safetensors checkpoint directory (config.json + shards, e.g. Qwen4 XeBit4).
+        if not entry.local_path or not (Path(entry.local_path).is_file() or is_safetensors_model_dir(entry.local_path)):
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
+        draft_path = _checked_draft(opts)
+        arch_draft = (entry.architecture or "").lower()
+        if draft_path is not None:
+            if arch_draft not in DRAFT_UNIVERSAL_ARCHS:
+                raise ValueError(
+                    f"--draft takes an external MTP drafter GGUF for Gemma-4 or Qwen3.5/3.8 (or the Inkling-2 "
+                    f"DFlash-2 drafter); got arch={entry.architecture!r}. Qwen4 uses --mtp / --mtp-weights."
+                )
+            if opts.mtp is not None and opts.mtp > DRAFT_MTP_MAX:
+                raise ValueError(f"Invalid --mtp {opts.mtp} with --draft; the MTP drafter depth is 0..{DRAFT_MTP_MAX}")
 
         engine_dir = find_installed_universal_engine()
         if not engine_dir:
@@ -1102,6 +1184,15 @@ class B70UniversalAdapter:
             cmd.extend(["--mtp-tau-cum", str(opts.mtp_tau_cum)])
         if eff_slots > 1:
             cmd.extend(["--slots", str(eff_slots)])
+        if draft_path is not None:
+            if eff_slots != 1:
+                raise ValueError(
+                    f"--draft runs one sequence per replica (--slots 1); got {eff_slots} slots. "
+                    "Use --profile single/long-ctx, or --slots 1."
+                )
+            if not _server_supports_flag(server_py, "--draft"):
+                raise ValueError("Installed Arcane bundle does not support --draft; update the B70 runtime release.")
+            cmd.extend(["--draft", draft_path])
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
             cmd.extend(["--p2p", p2p_opt])
@@ -1126,6 +1217,8 @@ class B70UniversalAdapter:
             extra_lbl.append("mtp=auto")
         if eff_slots > 1:
             extra_lbl.append(f"slots={eff_slots}")
+        if draft_path is not None:
+            extra_lbl.append(f"draft={Path(draft_path).name}")
         extra_s = (", " + ", ".join(extra_lbl)) if extra_lbl else ""
 
         num_replicas = max(1, len(replica_groups))
@@ -1178,6 +1271,10 @@ class LlamaServerAdapter:
             raise ValueError(f"Invalid --profile '{opts.profile}'. Choose from: {', '.join(VALID_PROFILES)}")
         if not entry.local_path or not Path(entry.local_path).is_file():
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
+        if opts.draft is not None:
+            # Never drop an explicitly requested drafter silently.
+            raise ValueError("--draft requires a native Arcane backend (Inkling-2, Gemma-4 or Qwen3.5/3.8); "
+                             f"'{entry.id}' runs on the llama-server fallback")
 
         llama_bin = find_llama_server()
         if not llama_bin:

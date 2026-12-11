@@ -28,6 +28,7 @@ from .planner import (
     WorkerHandle,
     _server_supports_flag,
     build_launch_plan,
+    normalize_draft,
     parse_ctx_size,
     pick_free_port,
     preflight_mtp_weights_bundle,
@@ -416,6 +417,12 @@ class DaemonController:
         kv = payload.get("kv")
         if kv is not None and kv not in ("f16", "q8_0"):
             raise ValueError("kv must be f16 or q8_0")
+        raw_draft = normalize_draft(payload.get("draft"))
+        raw_dflash = payload.get("dflash")
+        if raw_draft is not None and raw_dflash and str(raw_dflash).strip():
+            dflash_resolved = str(Path(str(raw_dflash)).expanduser().resolve())
+            if dflash_resolved != raw_draft:
+                raise ValueError("Cannot specify conflicting 'draft' and 'dflash' paths in the same load request")
         opts = LaunchOptions(
             quality=str(payload.get("quality") or ("balanced" if kv == "q8_0" else "lossless")),
             strict_quality=bool(payload.get("strict_quality", False)),
@@ -438,6 +445,7 @@ class DaemonController:
             mtp=int(mtp_raw) if mtp_raw is not None else None,
             # Validate before a switch or same-name load stops the existing worker.
             mtp_weights=validate_mtp_weights(entry, payload.get("mtp_weights")),
+            draft=normalize_draft(payload.get("draft")),
             mtp_adaptive=bool(payload.get("mtp_adaptive", False)),
             mtp_tau=float(mtp_tau_raw) if mtp_tau_raw is not None else None,
             mtp_tau_cum=float(mtp_tau_cum_raw) if mtp_tau_cum_raw is not None else None,
@@ -448,7 +456,8 @@ class DaemonController:
         )
         if opts.ctxkeeper and (opts.ctxkeeper_budget < 1 or opts.ctxkeeper_recipe not in ("agent", "qwen")):
             raise ValueError("ctxkeeper requires a positive budget and an agent or qwen recipe")
-        if opts.mtp not in (None, 0) and (entry.architecture or "").lower() != "qwen4exp":
+        # With an explicit --draft, --mtp is the external MTP drafter's depth (Gemma-4 / Qwen3.5-3.8).
+        if opts.mtp not in (None, 0) and (entry.architecture or "").lower() != "qwen4exp" and opts.draft is None:
             raise ValueError("MTP requires a qwen4exp model")
 
         with self.lock:
@@ -467,7 +476,7 @@ class DaemonController:
             plan = build_launch_plan(entry, opts, free_cards=sorted(available))
             try:
                 if opts.mtp not in (None, 0) and plan.backend != "b70-universal":
-                    raise ValueError("MTP requires a native Arcane qwen4exp model")
+                    raise ValueError("MTP requires a native Arcane qwen4exp model (or --draft on Gemma-4 / Qwen3.5-3.8)")
                 if retained_cards.intersection(plan.cards):
                     raise ValueError("Selected cards are in use by another loaded slot")
                 _configure_dashboard_launch(plan, payload, entry.architecture or "")

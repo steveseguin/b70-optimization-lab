@@ -1807,8 +1807,8 @@ class TestUnifiedSingleBinaryInkling2(unittest.TestCase):
                     self.assertIn("TP=4", plan_tp4.topology_label)
                     self.assertIn(draft_gguf.name, plan_tp4.fidelity_badge)
 
-                    # 3. TP=2 long-ctx with vision requested: --cards 4,5, 1M ctx; no --vision until HTTP image
-                    #    routing is wired in universal_server.py (honest warning instead).
+                    # 3. TP=2 long-ctx with vision requested: --cards 4,5, 1M ctx; this fixture's universal_server.py
+                    #    stub predates --vision, so the projector is not loaded (honest warning instead).
                     mmproj = td_path / "mmproj-Inkling-2-Mini.gguf"
                     mmproj.write_bytes(b"fake")
                     vis_entry = dataclasses.replace(resolved, vision_path=str(mmproj))

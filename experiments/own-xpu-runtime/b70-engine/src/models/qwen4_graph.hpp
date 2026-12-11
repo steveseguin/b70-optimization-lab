@@ -27,7 +27,9 @@
 #include "../../../shared/xe2_hc_dpas_m8.hpp"
 #include "../../../shared/xe2_kquant_moe_dpas_m8.hpp"
 #include "../../../shared/xe2_iq3_moe_dpas_m8.hpp"
+#include "../../../shared/xe2_iq12_moe_dpas_m8.hpp"
 #include "../../../shared/xe2_q80p_shexp_dpas_m8.hpp"
+#include "../../../shared/xe2_q8p_dpas_m8.hpp"
 #include "../../../shared/xe2_shexp_dpas_m8.hpp"
 #include "../../../shared/xe2_xebit4_dpas_m8.hpp"
 #include "../../../shared/xe2_host_cache.hpp"
@@ -567,6 +569,13 @@ public:
         DenseWeight up;                     // [hc_lr, hc*E]
     };
 
+    enum class MoeReader { Raw, Kquant, Iq3, Iq12 };
+    struct MoeDpasLayout {
+        MoeReader gu = MoeReader::Raw;
+        MoeReader down = MoeReader::Raw;
+        bool uses(MoeReader reader) const { return gu == reader || down == reader; }
+    };
+
     struct LayerShard {
         bool is_recurrent = true;
         bool is_ple = false;
@@ -634,9 +643,7 @@ public:
         // MoE FFN (256x8 routed + sigmoid-gated shared expert)
         DenseWeight w_router;
         bool fused_moe_gu = false;
-        bool moe_xmx_repacked = false;  // K-quant gate/up and down are converted together
-        bool iq3_gu_xmx_repacked = false;
-        bool iq3_dn_xmx_repacked = false;
+        MoeDpasLayout moe_layout;
         DevWeight w_gate_exps;
         DevWeight w_up_exps;
         DevWeight w_down_exps;
@@ -677,14 +684,27 @@ public:
         };
         static_assert(sizeof(Iq3Grids) <= sizeof(px));
         float sx[rows * (emb / 32)];
-        sycl::half act[slots * max_ff];
+        struct Iq12Grids {
+            uint32_t s[iq12_moe_dpas::iq2s_hf.size()];
+            uint32_t xs[iq12_moe_dpas::iq2xs_hf.size()];
+            uint32_t xxs[iq12_moe_dpas::iq2xxs_hf.size()];
+            uint32_t m[iq12_moe_dpas::iq1m_hf.size()];
+        };
+        // With IQ12 tables resident, paired GU/Down share the ordinary MoE activation
+        // buffer as FP16. Down-only reads that buffer as FP32 and skips the FP16 writer.
+        union {
+            sycl::half act[slots * max_ff];
+            Iq12Grids iq12;
+        };
+        static_assert(sizeof(Iq12Grids) <= sizeof(act));
         int32_t experts[slots], counts[slots], tokens[slots * rows], slot_ids[slots * rows], unique;
 
-        static iq3_moe_dpas::MoeIq3ScratchM8 view(KquantMoeStorage* s, bool iq3) {
+        static iq3_moe_dpas::MoeIq3ScratchM8 view(KquantMoeStorage* s, bool iq3, sycl::half* external_act) {
             kquant_moe_dpas::MoeDpasScratchM8 ws{
                 .d_n_unique = &s->unique, .d_u_exp = s->experts, .d_u_cnt = s->counts,
                 .d_u_tok = s->tokens, .d_u_slot = s->slot_ids, .d_px = iq3 ? s->iq3_px : s->px,
-                .d_sx_t = s->sx, .d_act_hf = s->act, .d_down_slot = s->slot_out};
+                .d_sx_t = s->sx, .d_act_hf = external_act ? external_act : s->act,
+                .d_down_slot = s->slot_out};
             return {ws, iq3 ? s->grids.s : nullptr, iq3 ? s->grids.xxs : nullptr};
         }
     };
@@ -723,6 +743,7 @@ public:
         float* d_hc_xn = nullptr;         // [MAX_PREFILL_CHUNK, hc_dim]
         float* d_hc_lo_inj = nullptr;     // [MAX_PREFILL_CHUNK, hc_lr + hc]
         float* d_hc_lo = nullptr;         // [MAX_PREFILL_CHUNK, hc_lr]
+        bool hc_dpas_ready = false;       // rank queue and model match the M=5..8 kernels
         uint32_t* d_hc_dpas_cnt = nullptr; // one arrival counter per 16 output columns
         float* d_hc_dpas_part = nullptr;   // [column tile, K split, 8 rows, 16 columns]
         float* d_hc_inject = nullptr;     // [MAX_PREFILL_CHUNK, hc]
@@ -777,6 +798,7 @@ public:
         float* d_moe_act = nullptr;
         KquantMoeStorage* kquant_moe_storage = nullptr;
         bool has_iq3_moe_grids = false;
+        bool has_iq12_moe_grids = false;
 
         // LM head & MTP scratch
         float* d_logits = nullptr;        // [MAX_LOGIT_BATCH, v_count]
@@ -1126,6 +1148,7 @@ public:
     QualityMode quality_mode = QualityMode::Lossless;
     const bool kquant_moe_enabled = env_flag("B70_KQUANT_MOE_DPAS", true);
     const bool iq3_moe_enabled = env_flag("B70_IQ3_MOE_DPAS", true);
+    const bool iq12_moe_enabled = env_flag("B70_IQ12_MOE_DPAS", true);
     bool moe_layout_valid = true;
     const bool dense_dpas_enabled = env_flag("B70_DENSE_KQUANT_DPAS", true);
     const bool df2_head_dpas_enabled = env_flag("B70_DF2_LM_KQUANT_DPAS", true);
@@ -1133,7 +1156,10 @@ public:
     bool dense_dpas_valid = true;
     const bool hc_dpas_enabled = env_flag("B70_HC_DPAS_NONLOSSLESS", true);
     const bool hc_dpas_bf16 = env_flag("B70_HC_DPAS_BF16", false);
+    const bool hc_down_noatomic = !hc_dpas_bf16 && env_flag("B70_HC_DOWN_NOATOMIC", true);
+    const bool hc_up_fwht_dpas = !hc_dpas_bf16 && env_flag("B70_HC_UP_FWHT_DPAS", true);
     const bool q8p_shexp_dpas_enabled = env_flag("B70_Q8P_SHEXP_DPAS_NONLOSSLESS", true);
+    const bool q8p_m8_enabled = env_flag("B70_Q8P_DPAS_M8", true);
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_NONLOSSLESS", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
@@ -1191,6 +1217,7 @@ public:
     int conv_dim_loc = 8192;
     bool gdn_shard_qk = false;
     bool gdn_fuse_ba = true;
+    const bool gdn_fused_v2 = env_flag("B70_GDN_FUSED_V2", true);
     bool gdn_fused_on = false;   // Wave-8X: B70_GDN_FUSED (default 1), read once at init
 
     int idx_n_head = 4;
@@ -4125,8 +4152,9 @@ private:
             rk.d_hc_xn      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_chunk_cap) * hc_dim);
             rk.d_hc_lo_inj  = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * (hc_lr + hc));
             rk.d_hc_lo      = devs[r].alloc_dev<float>(static_cast<size_t>(prefill_mb_cap) * hc_lr);
-            if (hc_dpas_enabled && devs[r].q.is_in_order() && hc == hc_dpas_m8::streams &&
-                hc_lr == hc_dpas_m8::low_rank && cfg.n_embd == hc_dpas_m8::embedding && hc_dim == hc_dpas_m8::dimension) {
+            rk.hc_dpas_ready = hc_dpas_enabled && devs[r].q.is_in_order() && hc == hc_dpas_m8::streams &&
+                hc_lr == hc_dpas_m8::low_rank && cfg.n_embd == hc_dpas_m8::embedding && hc_dim == hc_dpas_m8::dimension;
+            if (rk.hc_dpas_ready && !hc_down_noatomic) {
                 rk.d_hc_dpas_cnt = devs[r].alloc_dev<uint32_t>(hc_dpas_m8::counter_count);
                 rk.d_hc_dpas_part = devs[r].alloc_dev<float>(hc_dpas_m8::partial_count(hc_dpas_bf16));
                 clear_hc_dpas_counters(r);
@@ -4486,33 +4514,43 @@ private:
         dense_dpas_valid = true;
     }
 
-    enum class MoeDpasLayout { Raw, Kquant, Iq3Paired, Iq3Down };
-
     MoeDpasLayout eligible_moe_layout(int r, const LayerShard& lw) const {
         const auto& gate = lw.w_gate_exps;
         const auto& down = lw.w_down_exps;
         const int ff = lw.moe_ff_loc, e = cfg.n_embd;
         const int lo = lw.moe_e_lo, hi = lw.moe_e_hi;
         if (!lw.is_moe || e != KquantMoeStorage::emb || (ff != 256 && ff != KquantMoeStorage::max_ff) ||
-            lo < 0 || hi <= lo || hi > cfg.expert_count) return MoeDpasLayout::Raw;
+            lo < 0 || hi <= lo || hi > cfg.expert_count) return {};
 
         const auto& q = devs[r].q;
         const auto& rk = ranks[r];
         const int top_k = cfg.expert_used_count;
-        MoeDpasLayout layout = MoeDpasLayout::Raw;
+        MoeDpasLayout layout;
         if (kquant_moe_enabled && kquant_moe_dpas::can_launch_kquant_moe_dpas_m8(
                 q, gate.type, down.type, 1, top_k, e, ff, e, lo, hi, gate.ptr, down.ptr, rk.d_cur, rk.d_partial)) {
-            layout = MoeDpasLayout::Kquant;
-        } else if (iq3_moe_enabled && iq3_moe_dpas::can_launch_iq3_moe_dpas_m8(
-                q, gate.type, down.type, 1, top_k, e, ff, e, lo, hi, gate.ptr, down.ptr, rk.d_cur, rk.d_partial)) {
-            layout = MoeDpasLayout::Iq3Paired;
-        } else if (iq3_moe_enabled && (gate.type == GGML_IQ1_M || gate.type == GGML_IQ2_XXS ||
-                   gate.type == GGML_IQ2_XS || gate.type == GGML_IQ2_S) &&
-                   iq3_moe_dpas::can_launch_iq3_moe_down_dpas_m8(
-                       q, down.type, 1, top_k, e, ff, lo, hi, down.ptr, rk.d_moe_act, rk.d_partial)) {
-            layout = MoeDpasLayout::Iq3Down;
+            layout = {MoeReader::Kquant, MoeReader::Kquant};
         } else {
-            return MoeDpasLayout::Raw;
+            if (iq12_moe_enabled && iq12_moe_dpas::can_launch_iq12_moe_down_dpas_m8(
+                    q, down.type, 1, top_k, e, ff, lo, hi, down.ptr, rk.d_moe_act, rk.d_partial)) {
+                layout.down = MoeReader::Iq12;
+            } else if (iq3_moe_enabled && moe_iquant_xmx_type_supported(gate.type) &&
+                       iq3_moe_dpas::can_launch_iq3_moe_down_dpas_m8(
+                           q, down.type, 1, top_k, e, ff, lo, hi, down.ptr, rk.d_moe_act, rk.d_partial)) {
+                layout.down = MoeReader::Iq3;
+            } else {
+                return {};
+            }
+            if (iq12_moe_enabled && iq12_moe_dpas::can_launch_iq12_moe_gateup_dpas_m8(
+                    q, gate.type, 1, top_k, e, ff, e, lo, hi, gate.ptr, rk.d_cur, rk.d_moe_act)) {
+                layout.gu = MoeReader::Iq12;
+            } else if (iq3_moe_enabled && iq3_moe_dpas::is_iq3_dpas_type(gate.type) &&
+                       iq3_moe_dpas::aligned16(rk.d_cur)) {
+                layout.gu = MoeReader::Iq3;
+            } else if (!(moe_xmx_type_supported(gate.type, e, ff) || gate.type == GGML_F32 ||
+                         gate.type == GGML_Q4_0 || gate.type == GGML_IQ4_NL || gate.type == GGML_IQ4_XS)) {
+                // Down-only requires a raw GU reader for both ordinary and wide serving.
+                return {};
+            }
         }
 
         auto has_layout = [ne = hi - lo](const DevWeight& w, uint32_t type, int n, int k) {
@@ -4523,7 +4561,7 @@ private:
         };
         if (!has_layout(gate, gate.type, lw.fused_moe_gu ? 2 * ff : ff, e) ||
             (!lw.fused_moe_gu && !has_layout(lw.w_up_exps, gate.type, ff, e)) ||
-            !has_layout(down, down.type, e, ff)) return MoeDpasLayout::Raw;
+            !has_layout(down, down.type, e, ff)) return {};
         return layout;
     }
 
@@ -4537,6 +4575,7 @@ private:
         d.total_vram_bytes -= sizeof(KquantMoeStorage);
         storage = nullptr;
         ranks[r].has_iq3_moe_grids = false;
+        ranks[r].has_iq12_moe_grids = false;
     }
 
     // Mode changes are serialized between requests. Complete all allocations
@@ -4544,7 +4583,7 @@ private:
     void set_moe_quality_layout(QualityMode next) {
         if (!moe_layout_valid) throw std::runtime_error("Interrupted MoE weight conversion; reload Qwen4");
         const bool pack = next != QualityMode::Lossless;
-        if ((!kquant_moe_enabled && !iq3_moe_enabled) || cfg.is_xebit4_hf || !has_moe ||
+        if ((!kquant_moe_enabled && !iq3_moe_enabled && !iq12_moe_enabled) || cfg.is_xebit4_hf || !has_moe ||
             pack == (quality_mode != QualityMode::Lossless))
             return;
         std::vector<std::vector<std::pair<LayerShard*, MoeDpasLayout>>> changed(tp);
@@ -4552,12 +4591,8 @@ private:
         for (int r = 0; r < tp; ++r) {
             for (auto& lw : ranks[r].layers) {
                 // Restore exactly the tensors converted at entry, including down-only layers.
-                auto layout = MoeDpasLayout::Raw;
-                if (pack) layout = eligible_moe_layout(r, lw);
-                else if (lw.moe_xmx_repacked) layout = MoeDpasLayout::Kquant;
-                else if (lw.iq3_gu_xmx_repacked) layout = MoeDpasLayout::Iq3Paired;
-                else if (lw.iq3_dn_xmx_repacked) layout = MoeDpasLayout::Iq3Down;
-                if (layout != MoeDpasLayout::Raw) {
+                const auto layout = pack ? eligible_moe_layout(r, lw) : lw.moe_layout;
+                if (layout.down != MoeReader::Raw) {
                     changed[r].emplace_back(&lw, layout);
                     any = true;
                 }
@@ -4571,18 +4606,27 @@ private:
                     auto& d = devs[r];
                     d.allocs.reserve(d.allocs.size() + 1);
                     auto* storage = ranks[r].kquant_moe_storage = d.alloc_dev<KquantMoeStorage>(1);
-                    ranks[r].has_iq3_moe_grids = std::any_of(
-                        changed[r].begin(), changed[r].end(),
-                        [](const auto& entry) { return entry.second != MoeDpasLayout::Kquant; });
+                    auto needs_grids = [&](MoeReader reader) {
+                        return std::any_of(changed[r].begin(), changed[r].end(),
+                                           [&](const auto& entry) { return entry.second.uses(reader); });
+                    };
+                    ranks[r].has_iq3_moe_grids = needs_grids(MoeReader::Iq3);
+                    ranks[r].has_iq12_moe_grids = needs_grids(MoeReader::Iq12);
                     if (ranks[r].has_iq3_moe_grids) {
                         d.q.memcpy(storage->grids.s, iq3_moe_dpas::iq3s_hf.data(), sizeof(storage->grids.s));
                         d.q.memcpy(storage->grids.xxs, iq3_moe_dpas::iq3xxs_hf.data(), sizeof(storage->grids.xxs));
-                        d.q.wait_and_throw();
                     }
+                    if (ranks[r].has_iq12_moe_grids) {
+                        d.q.memcpy(storage->iq12.s, iq12_moe_dpas::iq2s_hf.data(), sizeof(storage->iq12.s));
+                        d.q.memcpy(storage->iq12.xs, iq12_moe_dpas::iq2xs_hf.data(), sizeof(storage->iq12.xs));
+                        d.q.memcpy(storage->iq12.xxs, iq12_moe_dpas::iq2xxs_hf.data(), sizeof(storage->iq12.xxs));
+                        d.q.memcpy(storage->iq12.m, iq12_moe_dpas::iq1m_hf.data(), sizeof(storage->iq12.m));
+                    }
+                    if (ranks[r].has_iq3_moe_grids || ranks[r].has_iq12_moe_grids) d.q.wait_and_throw();
                 }
             } catch (...) {
                 for (int r = 0; r < tp; ++r) {
-                    try { devs[r].q.wait(); } catch (...) {}
+                    try { devs[r].q.wait_and_throw(); } catch (...) {}
                     release_kquant_moe_storage(r);
                 }
                 throw;
@@ -4591,29 +4635,36 @@ private:
         // A device failure in an in-place write can leave even one tensor in
         // an unknown layout. Never resume inference on those bytes after reset.
         moe_layout_valid = false;
-        allreduce.run_parallel([&](int r) {
-            auto convert = [&](DevWeight& w, bool iq3) {
-                auto& q = devs[r].q;
-                const auto fn = iq3
-                    ? (pack ? iq3_moe_dpas::repack_iq3_to_xmx_gpu_inplace : iq3_moe_dpas::unrepack_iq3_from_xmx_gpu_inplace)
-                    : (pack ? kquant_moe_dpas::repack_kquant_to_xmx_gpu_inplace : kquant_moe_dpas::unrepack_kquant_from_xmx_gpu_inplace);
-                if (!fn(q, w.type, w.ptr, w.n_experts, w.N, w.K))
-                    throw std::runtime_error("Qwen4 MoE weight conversion failed");
-            };
-            for (const auto& [lw, layout] : changed[r]) {
-                const bool iq3 = layout != MoeDpasLayout::Kquant;
-                if (layout != MoeDpasLayout::Iq3Down) {
-                    convert(lw->w_gate_exps, iq3);
-                    if (!lw->fused_moe_gu) convert(lw->w_up_exps, iq3);
-                    if (iq3) lw->iq3_gu_xmx_repacked = pack;
+        try {
+            allreduce.run_parallel([&](int r) {
+                auto convert = [&](DevWeight& w, MoeReader reader) {
+                    auto fn = pack ? kquant_moe_dpas::repack_kquant_to_xmx_gpu_inplace
+                                   : kquant_moe_dpas::unrepack_kquant_from_xmx_gpu_inplace;
+                    if (reader == MoeReader::Iq3) {
+                        fn = pack ? iq3_moe_dpas::repack_iq3_to_xmx_gpu_inplace
+                                  : iq3_moe_dpas::unrepack_iq3_from_xmx_gpu_inplace;
+                    } else if (reader == MoeReader::Iq12) {
+                        fn = pack ? iq12_moe_dpas::repack_iq12_to_xmx_gpu_inplace
+                                  : iq12_moe_dpas::unrepack_iq12_from_xmx_gpu_inplace;
+                    }
+                    if (!fn(devs[r].q, w.type, w.ptr, w.n_experts, w.N, w.K))
+                        throw std::runtime_error("Qwen4 MoE weight conversion failed");
+                };
+                for (const auto& [lw, layout] : changed[r]) {
+                    if (layout.gu != MoeReader::Raw) {
+                        convert(lw->w_gate_exps, layout.gu);
+                        if (!lw->fused_moe_gu) convert(lw->w_up_exps, layout.gu);
+                    }
+                    convert(lw->w_down_exps, layout.down);
+                    lw->moe_layout = pack ? layout : MoeDpasLayout{};
                 }
-                convert(lw->w_down_exps, iq3);
-                if (iq3) lw->iq3_dn_xmx_repacked = pack;
-                else lw->moe_xmx_repacked = pack;
+            });
+            if (!pack) {
+                for (int r = 0; r < tp; ++r) release_kquant_moe_storage(r);
             }
-        });
-        if (!pack) {
-            for (int r = 0; r < tp; ++r) release_kquant_moe_storage(r);
+        } catch (...) {
+            for (auto& d : devs) { try { d.q.wait_and_throw(); } catch (...) {} }
+            throw;
         }
         moe_layout_valid = true;
     }
@@ -5541,8 +5592,23 @@ private:
         }
     }
 
-    // Both output projections receive plain FP32 rows after gating. launch_q80p
-    // checks its queue, surface and alignment contract before submitting any work.
+    bool use_q8p_m8(int M, bool wide) const {
+        return q8p_m8_enabled && quality_mode != QualityMode::Lossless && !cfg.is_xebit4_hf &&
+               !wide && M >= 5 && M <= 8;
+    }
+
+    // Carbon consumes FP32 activations directly. The fallback owns its usual
+    // normalized-input scratch and decides whether it can reuse a prior pack.
+    void launch_q8p_or_normed(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
+                              int n, int k, int M, bool wide, bool reuse,
+                              const float* bias = nullptr, bool add = false) const {
+        if (w.type == GGML_Q8_0_P && use_q8p_m8(M, wide) && n == w.N && k == w.K &&
+            q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, n, k, M, bias, add)) return;
+        launch_gemm_normed_xmx(q, w, x, y, n, k, M, reuse, bias, add, !wide);
+    }
+
+    // Keep the measured Wave-15I output path first. Carbon's 10240x4096 input
+    // benchmark did not compare these output shapes against launch_q80p.
     void launch_output_projection(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
                                   int n, int k, int M, bool wide, const float* bias, bool add) const {
         if (w.type == GGML_Q8_0_P && quality_mode != QualityMode::Lossless && q8p_dpas_enabled &&
@@ -5552,7 +5618,7 @@ private:
                 return;
             }
         }
-        launch_gemm_normed_xmx(q, w, x, y, n, k, M, false, bias, add, !wide);
+        launch_q8p_or_normed(q, w, x, y, n, k, M, wide, false, bias, add);
     }
 
     struct DpasProjection { const DevWeight& weight; int n; };
@@ -5576,11 +5642,11 @@ private:
 
     // Input projections read d_cur. A decode HC producer may have filled FP32 rotation
     // scratch already. Otherwise the first sibling fills it for the whole group.
-    static void launch_cur_projection(sycl::queue& q, const DenseWeight& w, const float* cur, float* out,
-                                      int n, int k, int M, bool wide, bool reuse,
-                                      float* rot, bool& rot_ready) {
+    void launch_cur_projection(sycl::queue& q, const DenseWeight& w, const float* cur, float* out,
+                               int n, int k, int M, bool wide, bool reuse,
+                               float* rot, bool& rot_ready) const {
         if (!rot) {
-            launch_gemm_normed_xmx(q, w, cur, out, n, k, M, reuse, nullptr, false, !wide);
+            launch_q8p_or_normed(q, w, cur, out, n, k, M, wide, reuse);
             return;
         }
         if (!rot_ready) {
@@ -5627,35 +5693,44 @@ private:
             reuse_xn_p = false;
         }
         const bool want_xe_rot = emit_cur_fp16 && cfg.is_xebit4_hf && (cfg.had_block == 128) && ((cfg.n_embd % 128) == 0);
-        // Scratch exists only for in-order ranks with the kernel's HC geometry.
         // Test the live quality mode and the actual row count, including inside VerifyScope.
         const DevWeight& down = hw.fused_down_inject ? hw.down_inject : hw.down;
         const auto surface_aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
         if (quality_mode != QualityMode::Lossless && !wide && !wide_mtp && M >= 5 && M <= 8 &&
-            rk.d_hc_dpas_cnt && (!want_inject || hw.fused_down_inject) &&
+            rk.hc_dpas_ready && (!want_inject || hw.fused_down_inject) &&
             down.type == GGML_Q8_0_P && down.K == hc_dim && down.N == hc_lr + (hw.fused_down_inject ? hc : 0) &&
             hw.up.type == GGML_Q8_0_P && hw.up.N == hc_dim && hw.up.K == hc_lr &&
             surface_aligned(down.ptr) && surface_aligned(hc_xn) && surface_aligned(hw.up.ptr) && surface_aligned(rk.d_hc_lo)) {
             {
                 ScopedProfSink _(pr, l_di, static_cast<double>(down.nbytes));
-                prof_emit(hc_dpas_m8::launch_down(q, down.ptr, hc_xn, rk.d_hc_lo, want_inject ? hc_inj : nullptr,
-                                                  rk.d_hc_dpas_part, rk.d_hc_dpas_cnt, down.N, M, hc_dpas_bf16));
+                float* inject = want_inject ? hc_inj : nullptr;
+                if (hc_down_noatomic) {
+                    ::b70::prof_emit(hc_dpas_m8::launch_down_noatomic(q, down.ptr, hc_xn, rk.d_hc_lo, inject, down.N, M));
+                } else {
+                    ::b70::prof_emit(hc_dpas_m8::launch_down(q, down.ptr, hc_xn, rk.d_hc_lo, inject,
+                        rk.d_hc_dpas_part, rk.d_hc_dpas_cnt, down.N, M, hc_dpas_bf16));
+                }
             }
             ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes));
-            prof_emit(hc_dpas_m8::launch_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, M, hc_dpas_bf16));
             // Match the existing decode FWHT policy. At Md=8 an XMX consumer can need FP16
             // rotation, so leave packing to it. A rotated return here always denotes ready FP32.
+            float* rot = nullptr;
             if (want_xe_rot && Md <= 6) {
                 static const int fuse_hc = env_int("B70_XEBIT4_FUSE_HC_FWHT", -1);
                 const int fuse = fuse_hc >= 0 ? fuse_hc : (xebit4_is_multi_gpu() ? 0 : 2);
-                if (fuse >= (Md == 1 ? 2 : 1)) {
-                    float* rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * cfg.n_embd);
+                if (fuse >= (Md == 1 ? 2 : 1))
+                    rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * cfg.n_embd);
+            }
+            if (rot && hc_up_fwht_dpas) {
+                const int8_t* signs = xebit4_scratch_pool().get_signs(q, cfg.had_seed, cfg.n_embd);
+                ::b70::prof_emit(hc_dpas_m8::launch_up_fwht(q, hw.up.ptr, rk.d_hc_lo, hc_xn, signs, rk.d_cur, rot, M));
+            } else {
+                ::b70::prof_emit(hc_dpas_m8::launch_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, rk.d_cur, M, hc_dpas_bf16));
+                if (rot)
                     launch_xebit4_fwht_f32(q, rk.d_cur, rot, M, cfg.n_embd,
                                            XeBit4PtrMeta{cfg.had_seed, cfg.n_embd, 0, cfg.had_block});
-                    return CurPack::xebit_rotated;
-                }
             }
-            return CurPack::none;
+            return rot ? CurPack::xebit_rotated : CurPack::none;
         }
         if (want_inject && hw.fused_down_inject) {
             const bool di_bf16_ok = (hw.down_inject.type == GGML_BF16 && (hc_dim % 512 == 0));
@@ -5940,12 +6015,21 @@ private:
              (lw.wq.type == GGML_Q8_0   && (cfg.n_embd % 32 == 0)) ||
              (lw.wq.type == GGML_BF16   && (cfg.n_embd % 32 == 0)) ||
              (lw.wq.raw_q5_k() && lw.wk.raw_q5_k() && lw.wv.raw_q5_k() && cfg.n_embd % 256 == 0));
+        // At M=8 the original path can fuse Q/K/V. Only split that launch
+        // when all three physical shards and destinations pass Carbon's checks.
+        auto q8p_surface = [&](const DenseWeight& w, float* out, int n) {
+            return w.N == n && w.K == cfg.n_embd && q8p_dpas::can_launch_q8p_dpas_m8(
+                q, w.type, w.ptr, rk.d_cur, out, n, cfg.n_embd, M);
+        };
+        const bool split_q8p = can_fuse_qkv_xmx && lw.wq.type == GGML_Q8_0_P && use_q8p_m8(M, wide) &&
+            q8p_surface(lw.wq, rk.d_qfull, 2 * q_dim_loc) && q8p_surface(lw.wk, rk.d_k, kv_dim_loc) &&
+            q8p_surface(lw.wv, rk.d_v, kv_dim_loc);
         if (can_fuse_qkv_bf16_esimd) {
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             launch_qkv_bf16_esimd(q, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
                                   2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M);
-        } else if (can_fuse_qkv_xmx) {
+        } else if (can_fuse_qkv_xmx && !split_q8p) {
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             launch_qkv_xmx_shared(q, lw.wq.type, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
@@ -5980,17 +6064,18 @@ private:
         } else {
             if (!kv_only) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
-                launch_gemm_normed_xmx(q, lw.wq, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, q_reuse, nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wq, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, wide, q_reuse);
             }
             {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wk.nbytes));
                 const bool reuse = kv_only ? (q_reuse && lw.wq.type == lw.wk.type)
                                            : lw.wq.leaves_reusable_input_for(lw.wk);
-                launch_gemm_normed_xmx(q, lw.wk, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, reuse, nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wk, rk.d_cur, rk.d_k, kv_dim_loc, cfg.n_embd, M, wide, reuse);
             }
             {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wv.nbytes));
-                launch_gemm_normed_xmx(q, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, lw.wk.leaves_reusable_input_for(lw.wv), nullptr, false, !wide);
+                launch_q8p_or_normed(q, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, wide,
+                                        lw.wk.leaves_reusable_input_for(lw.wv));
             }
         }
 
@@ -6873,7 +6958,8 @@ private:
             // DC (including DDTree) replays these per-layer rows on partial acceptance.
             launch_gdn_fused_ba_step(q, plan, a, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a, cfg.n_embd,
                                      use_dc ? beta_buf : nullptr, use_dc ? g_buf : nullptr,
-                                     rk.tree_active ? rk.d_gdn_tree_S : nullptr, rk.tree);
+                                     rk.tree_active ? rk.d_gdn_tree_S : nullptr, rk.tree,
+                                     quality_mode != QualityMode::Lossless && gdn_fused_v2);
         } else if (rk.tree_active) {
             if (S == 128) ::b70::gdn_fused::launch_step_tree<128>(q, plan, a, rk.d_gdn_tree_S, rk.tree);
             else          ::b70::gdn_fused::launch_step_tree<64>(q, plan, a, rk.d_gdn_tree_S, rk.tree);
@@ -7212,15 +7298,16 @@ private:
             const double gu_exp_bytes = static_cast<double>(lw.w_gate_exps.expert_bytes) +
                                         (lw.fused_moe_gu ? 0.0 : static_cast<double>(lw.w_up_exps.expert_bytes));
             const double dn_exp_bytes = static_cast<double>(lw.w_down_exps.expert_bytes);
-            if (lw.moe_xmx_repacked || lw.iq3_dn_xmx_repacked || lw.iq3_gu_xmx_repacked) {
+            const auto layout = lw.moe_layout;
+            if (layout.down != MoeReader::Raw) {
                 // A repacked tensor must use its matching reader for every M, including wide prefill.
-                const bool iq3 = lw.iq3_dn_xmx_repacked;
                 if (quality_mode == QualityMode::Lossless || !rk.kquant_moe_storage ||
-                    (iq3 ? !iq3_moe_enabled : !kquant_moe_enabled) ||
-                    (lw.iq3_gu_xmx_repacked && !iq3) || (iq3 && lw.moe_xmx_repacked))
+                    (layout.uses(MoeReader::Kquant) && !kquant_moe_enabled) ||
+                    (layout.uses(MoeReader::Iq3) && (!iq3_moe_enabled || !rk.has_iq3_moe_grids)) ||
+                    (layout.uses(MoeReader::Iq12) && (!iq12_moe_enabled || !rk.has_iq12_moe_grids)))
                     throw std::logic_error("Qwen4 MoE layout does not match the active mode");
                 if (!shexp_gu_done) try_shexp_dpas_gu(nullptr);
-                const bool down_only = iq3 && !lw.iq3_gu_xmx_repacked;
+                const bool down_only = layout.gu == MoeReader::Raw;
                 const uint8_t* up = lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr;
                 if (down_only) {
                     // The fused prefill path also consumes down weights. Run only its gate/up stage
@@ -7230,19 +7317,29 @@ private:
                     gu(q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
                        rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
                 }
-                const auto ws = KquantMoeStorage::view(rk.kquant_moe_storage, rk.has_iq3_moe_grids);
+                auto* storage = rk.kquant_moe_storage;
+                const auto ws = KquantMoeStorage::view(storage, rk.has_iq3_moe_grids,
+                    rk.has_iq12_moe_grids ? reinterpret_cast<sycl::half*>(rk.d_moe_act) : nullptr);
                 for (int m0 = 0; m0 < M; m0 += KquantMoeStorage::rows) {
                     const int rows = std::min(KquantMoeStorage::rows, M - m0);
                     const size_t row = size_t(m0) * cfg.n_embd, pair = size_t(m0) * eff_top_k;
                     const auto* ids = rk.d_exp_ids + pair;
                     const auto* wts = rk.d_exp_wts + pair;
                     const auto ev = [&] {
+                        if (layout.uses(MoeReader::Iq12)) {
+                            const iq12_moe_dpas::MoeIq12ScratchM8 ws12{
+                                ws, storage->iq12.s, storage->iq12.xs, storage->iq12.xxs, storage->iq12.m};
+                            return iq12_moe_dpas::launch_iquant_moe_ffn_dpas_m8(
+                                q, lw.w_gate_exps.type, lw.w_down_exps.type, lw.w_gate_exps.ptr, up, lw.w_down_exps.ptr,
+                                rk.d_cur + row, down_only ? rk.d_moe_act + pair * l_ff : nullptr,
+                                ids, wts, p_out + row, ws, ws12, rows, eff_top_k, cfg.n_embd, l_ff, e_lo, e_hi);
+                        }
                         if (down_only) {
                             return iq3_moe_dpas::launch_iq3_moe_down_dpas_m8_f32(
                                 q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act + pair * l_ff,
                                 ids, wts, p_out + row, ws, rows, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
                         }
-                        if (iq3) {
+                        if (layout.down == MoeReader::Iq3) {
                             return iq3_moe_dpas::launch_iq3_moe_ffn_dpas_m8(
                                 q, lw.w_gate_exps.type, lw.w_down_exps.type, lw.w_gate_exps.ptr, up, lw.w_down_exps.ptr,
                                 rk.d_cur + row, ids, wts, p_out + row, ws,

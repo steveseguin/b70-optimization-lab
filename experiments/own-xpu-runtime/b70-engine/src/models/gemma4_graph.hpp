@@ -24,6 +24,8 @@
 #include "../../../shared/device.hpp"
 #include "../../../shared/tp_allreduce.hpp"
 #include "../../../shared/xe2_gemv.hpp"
+#include "../../../shared/xe2_q8p_dpas_m8.hpp"
+#include "../../../shared/xe2_f32_smalln.hpp"
 #include "../../../shared/xe2_gemma4_moe_esimd.hpp"
 #include "../../../shared/xe2_ops.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -319,6 +321,8 @@ public:
     int wide_slots = 1;
     int slot_ctx = 8192;
     bool q8_kv = false;
+    QualityMode quality_mode = QualityMode::Lossless;
+    const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_M8", true);
     bool fuse_shared_kv_norm = false;
     bool has_moe = false;
     bool has_ple = false;
@@ -935,6 +939,14 @@ public:
         }
 #endif
     }
+    bool set_quality_mode(int mode, int speed_topk, float speed_delta) override {
+        if (!ModelGraph::set_quality_mode(mode, speed_topk, speed_delta)) return false;
+        if (q8_kv && mode == static_cast<int>(QualityMode::Lossless)) return false;
+        // A wide batch can populate other KV slots while slot zero (cur_pos) is empty.
+        if (std::any_of(wide_slot_len.begin(), wide_slot_len.end(), [](int len) { return len != 0; })) return false;
+        quality_mode = static_cast<QualityMode>(mode);
+        return true;
+    }
     int current_pos() const override { return cur_pos; }
 
     // ---- Wave-10A host prefix cache: K/V rows [0..pos) of ONLY the KV-owning layers (has_kv; shared-KV layers read
@@ -974,7 +986,11 @@ public:
     }
     int hc_wide_slots() const noexcept { return wide_slots; }
     int hc_max_ctx() const noexcept { return slot_ctx; }
-    HostCacheKey hc_key() const noexcept { return hc_glue::make_key(q8_kv); }
+    HostCacheKey hc_key() const noexcept {
+        auto key = hc_glue::make_key(q8_kv);
+        key.quality_mode = static_cast<int>(quality_mode);
+        return key;
+    }
     int hc_ranks() const noexcept { return tp; }
     sycl::queue& hc_queue(int r) { return devs[static_cast<size_t>(r)].q; }
     // Rank r's own K/V slices (its kv heads; rank 0 also the whole drafter-shared layers; skipped layers emit none).
@@ -1086,7 +1102,7 @@ private:
         }
         {
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
-            launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
+            project(q, lm_head, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
             if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
         }
         Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
@@ -1126,7 +1142,7 @@ public:
         launch_rmsnorm(q, d_x, output_norm, d_norm, B, cfg.n_embd, cfg.rms_eps);
         {
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
-            launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, B);
+            project(q, lm_head, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, B);
             if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, B * cfg.vocab_size, cfg.final_logit_softcap);
         }
         Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
@@ -1336,7 +1352,7 @@ public:
                     shard_lm_head(r, true, M);
                 }
             } else {
-                launch_gemm(q, lm_head.type, lm_head.ptr, d_norm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
+                project(q, lm_head, d_norm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
                 if (cfg.final_logit_softcap > 0.0f)
                     launch_logit_softcap(q, d_vlogits, M * cfg.vocab_size, cfg.final_logit_softcap);
             }
@@ -1534,6 +1550,18 @@ private:
         }
     }
 
+    void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int N, int K, int M) const {
+        if (quality_mode != QualityMode::Lossless && w.N == N && w.K == K) {
+            // Gemma passes a complete rank-local weight at every M, including a fused gate/up or vocab shard.
+            if (w.type == GGML_Q8_0_P && q8p_dpas_enabled && M <= 8 &&
+                q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, N, K, M, nullptr, false, nullptr, N)) return;
+            // VerifyScope selects the same F32 reduction as serial decode. Prefill uses the actual batch size.
+            if (w.type == GGML_F32 && dispatch_m(M) >= 2 &&
+                f32_smalln::launch_f32_smalln(q, reinterpret_cast<const float*>(w.ptr), x, y, N, K, M)) return;
+        }
+        b70::launch_gemm(q, w.type, w.ptr, x, y, N, K, M);
+    }
+
     // ---- Wave-14A fused dense gate + up ----
     static constexpr bool fusable_gu_type(uint32_t t) noexcept {
         return t == GGML_Q8_0 || t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_BF16;
@@ -1577,12 +1605,12 @@ private:
     void dense_gate_up_geglu(sycl::queue& q, const Layer& lw, const float* x, float* gate, float* up, float* act,
                              int M) const {
         if (!lw.fused_gu) {
-            launch_gemm(q, lw.wgate.type, lw.wgate.ptr, x, gate, lw.n_ff, cfg.n_embd, M);
-            launch_gemm(q, lw.wup.type,   lw.wup.ptr,   x, up,   lw.n_ff, cfg.n_embd, M);
+            project(q, lw.wgate, x, gate, lw.n_ff, cfg.n_embd, M);
+            project(q, lw.wup, x, up,   lw.n_ff, cfg.n_embd, M);
             launch_geglu(q, gate, up, act, M, lw.n_ff);
             return;
         }
-        launch_gemm(q, lw.wgu.type, lw.wgu.ptr, x, gate, 2 * lw.n_ff, cfg.n_embd, M);
+        project(q, lw.wgu, x, gate, 2 * lw.n_ff, cfg.n_embd, M);
         if (M == 1) {   // one row: [gate | up] is exactly launch_geglu's two-pointer layout
             launch_geglu(q, gate, gate + lw.n_ff, act, 1, lw.n_ff);
             return;
@@ -1601,7 +1629,7 @@ private:
         const DevWeight& w = r == 0 ? lm_head : peer(r).lm_head;
         const float* xn = r == 0 ? d_norm : peer(r).d_norm;
         float* L = shard_logits_ptr(r, verify);
-        launch_gemm(rq, w.type, w.ptr, xn, L, v_local, cfg.n_embd, M);
+        project(rq, w, xn, L, v_local, cfg.n_embd, M);
         if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(rq, L, M * v_local, cfg.final_logit_softcap);
     }
     float* shard_logits_ptr(int r, bool verify) {
@@ -2037,7 +2065,7 @@ private:
                 launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_x, M, cfg.n_embd, emb_scale);
 
             if (has_ple) {   // TP = 1 only
-                launch_gemm(q, ple_model_proj.type, ple_model_proj.ptr, rk.d_x, d_ple_proj, ple_total_dim, cfg.n_embd, M);
+                project(q, ple_model_proj, rk.d_x, d_ple_proj, ple_total_dim, cfg.n_embd, M);
                 const float proj_eps  = cfg.rms_eps * static_cast<float>(cfg.n_embd);
                 const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
                 const float sqrt_e_ple = std::sqrt(static_cast<float>(cfg.n_embd_per_layer));
@@ -2088,17 +2116,17 @@ private:
                     if (!norm_ready)
                         launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
                     if (!last_write_only) {
-                        launch_gemm(q, lw.wq.type, lw.wq.ptr, rk.d_norm, rk.d_q, q_dim, cfg.n_embd, M);
+                        project(q, lw.wq, rk.d_norm, rk.d_q, q_dim, cfg.n_embd, M);
                         launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, n_heads, lw.head_dim, cfg.rms_eps);
                     }
 
                     if (write_kv) {
-                        launch_gemm(q, lw.wk.type, lw.wk.ptr, rk.d_norm, rk.d_k, kv_dim, cfg.n_embd, M);
+                        project(q, lw.wk, rk.d_norm, rk.d_k, kv_dim, cfg.n_embd, M);
                         if (fuse_shared_kv_norm && !lw.has_wv) {
                             prof_emit(launch_gemma4_shared_kv_rmsnorm(q, rk.d_k, rk.d_v, lw.k_norm,
                                                                      M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps));
                         } else {
-                            if (lw.has_wv) launch_gemm(q, lw.wv.type, lw.wv.ptr, rk.d_norm, rk.d_v, kv_dim, cfg.n_embd, M);
+                            if (lw.has_wv) project(q, lw.wv, rk.d_norm, rk.d_v, kv_dim, cfg.n_embd, M);
                             else           q.memcpy(rk.d_v, rk.d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
 
                             launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
@@ -2147,7 +2175,7 @@ private:
                     }
 
                     phase("attn_out");
-                    launch_gemm(q, lw.wo.type, lw.wo.ptr, rk.d_attn, attn_out, cfg.n_embd, q_dim, M);
+                    project(q, lw.wo, rk.d_attn, attn_out, cfg.n_embd, q_dim, M);
                 }
                 if (!tp1) {
                     phase("tp_allreduce");
@@ -2171,7 +2199,7 @@ private:
                     launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
                     dense_gate_up_geglu(q, lw, rk.d_norm, rk.d_gate, rk.d_up, rk.d_act, M);
                     float* ffn_out = tp1 ? rk.d_tmp : rk.d_partial;
-                    launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, ffn_out, cfg.n_embd, lw.n_ff, M);
+                    project(q, lw.wdown, rk.d_act, ffn_out, cfg.n_embd, lw.n_ff, M);
                     if (!tp1) {
                         phase("tp_allreduce");
                         allreduce_rank(rk, r, q, x_elems);
@@ -2191,7 +2219,7 @@ private:
                     // Parallel Branch 1: Dense shared FFN -> post_ffw_norm_1 (TP > 1: partial -> d_partial[0, M*E))
                     launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
                     dense_gate_up_geglu(q, lw, rk.d_norm, rk.d_gate, rk.d_up, rk.d_act, M);
-                    launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, tp1 ? rk.d_tmp : rk.d_partial, cfg.n_embd, lw.n_ff, M);
+                    project(q, lw.wdown, rk.d_act, tp1 ? rk.d_tmp : rk.d_partial, cfg.n_embd, lw.n_ff, M);
                     if (tp1) launch_rmsnorm(q, rk.d_tmp, lw.post_ffw_norm_1, rk.d_dense_out, M, cfg.n_embd, cfg.rms_eps);
 
                     // Parallel Branch 2: Gemma 4 MoE Router + 128-Expert Top-8 GeGLU -> post_ffw_norm_2. The router is
@@ -2199,7 +2227,7 @@ private:
                     // writes its partial to d_partial[M*E, 2*M*E) (TP > 1).
                     phase("moe_router");
                     launch_rmsnorm(q, rk.d_x, lw.router_scale, rk.d_norm, M, cfg.n_embd, cfg.rms_eps, inv_sqrt_e);
-                    launch_gemm(q, lw.w_router.type, lw.w_router.ptr, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
+                    project(q, lw.w_router, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
                     launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
                                      false, true, lw.down_exp_scale, rk.d_exp_ids, rk.d_exp_wts);
 
@@ -2264,9 +2292,9 @@ private:
                 if (has_ple) {   // TP = 1 only
                     phase("ple");
                     const float* ple_l = d_ple_all + static_cast<size_t>(l) * M * cfg.n_embd_per_layer;
-                    launch_gemm(q, lw.ple_inp_gate.type, lw.ple_inp_gate.ptr, rk.d_x, d_ple_act, cfg.n_embd_per_layer, cfg.n_embd, M);
+                    project(q, lw.ple_inp_gate, rk.d_x, d_ple_act, cfg.n_embd_per_layer, cfg.n_embd, M);
                     launch_geglu(q, d_ple_act, ple_l, d_ple_tmp, M, cfg.n_embd_per_layer);
-                    launch_gemm(q, lw.ple_proj.type, lw.ple_proj.ptr, d_ple_tmp, rk.d_tmp, cfg.n_embd, cfg.n_embd_per_layer, M);
+                    project(q, lw.ple_proj, d_ple_tmp, rk.d_tmp, cfg.n_embd, cfg.n_embd_per_layer, M);
                     // Wave-15I: also produce layer l + 1's attn_norm input when that layer runs next on this tile and
                     // starts with it (not for picture tiles, whose d_x is reloaded per tile and layer).
                     const bool fuse_next = ple_fused && !Image && l + 1 < layer_limit && !rk.layers[l + 1].attn_skip;

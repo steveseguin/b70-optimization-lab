@@ -94,7 +94,7 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="inkling2",
             architecture="inkling2_loop",
             aliases=["inkling", "inkling2", "inkling-2-mini-iq4xs-ownrt-b70"],
-            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (Mega-Win #62 finale, zero-oneAPI bundle). Lossless FP16 KV, 1x/2x/4x B70 + c=32 wide.",
+            summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (zero-oneAPI bundle, NVFP4 ESIMD DPAS). Lossless FP16 KV by default; balanced/speed presets opt-in when the engine declares them. DFlash-2 drafter, direct-worker mmproj vision, inkling2 tool calls. 1x/2x/4x B70 + c=32 wide.",
             verified_tps="195-250 tok/s (1x, 222.1 LMX) | 246-308 tok/s (2x TP=2, 278.5 LMX) | 262-337 tok/s (4x TP=4, 295.4 LMX) | 807 tok/s (wide)",
             min_b70_cards=1,
             hf_repo="unsloth/Inkling-2-Mini-GGUF",
@@ -138,12 +138,12 @@ def built_in_catalog() -> list[ModelEntry]:
         ModelEntry(
             id="gemma-4-26b-a4b",
             name="Gemma 4 26B-A4B-it (UD-Q8_K_XL)",
-            tier=2,
-            engine="llama-server",
+            tier=1,
+            engine="b70-universal",
             architecture="gemma4",
             aliases=["gemma4", "gemma4-26b", "gemma4-26b-a4b-q8-b70"],
-            summary="Universal GGUF runner (llama-server SYCL/CPU fallback) — verified on B70.",
-            verified_tps="125 tok/s (llama.cpp SYCL B70)",
+            summary="Native Xe2 Arcane runtime (128-expert MoE, Grouped MoE XMX DPAS prefill, 0-ULP ESIMD MoE decode, FP16 & Q8_0 KV). Pass the official gemma4-assistant MTP drafter with --draft (e.g. mtp-gemma-4-26B-A4B-Q4_0.gguf); gemma4 tool calls.",
+            verified_tps="62.2-68.3 tok/s (1x plain, 32/32 exact) | 115-126 tok/s (1x, MTP drafter)",
             min_b70_cards=1,
             hf_repo="unsloth/gemma-4-26B-A4B-it-GGUF",
             files=[
@@ -153,6 +153,7 @@ def built_in_catalog() -> list[ModelEntry]:
                     role="main",
                 )
             ],
+            release=B70_RUNTIME_RELEASE,
         ),
         ModelEntry(
             id="qwen4-35b-a3b",
@@ -161,7 +162,7 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture="qwen4exp",
             aliases=["qwen4", "qwen4-35b", "qwen4-35b-a3b-ud-q4-k-xl"],
-            summary="UD-Q4_K_XL GGUF on native Xe2 Arcane v1.1-universal (IGC 2.43.9 AOT; DFlash-2 or adaptive MTP; direct GPU P2P + fused HC on TP2/TP4).",
+            summary="UD-Q4_K_XL GGUF on the unified native Xe2 Arcane runtime (ESIMD XMX DPAS grouped-MoE; DFlash-2 or adaptive MTP; direct GPU P2P + fused HC on TP2/TP4). Local XeBit4 safetensors dirs and GSQ-RCO-IQ3_S GGUFs also run on the direct engine. Lossless FP16 KV by default; balanced/speed opt-in; chatml_qwen tool calls.",
             verified_tps="LocalMaxxing v1.1 (4K ctx, FP16 KV): 165.13 tok/s (1x, DFlash-2) | 202.30 tok/s (2x, DFlash-2) | 262.27 tok/s (4x, adaptive MTP=5)",
             min_b70_cards=1,
             hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
@@ -194,7 +195,7 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture="qwen35",
             aliases=["qwen38-27b", "qwen3.8-27b", "qwen38-27b-q4km-tp1-b70"],
-            summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, FP16 & Q8_0 KV, 1x/2x/4x TP).",
+            summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, FP16 & Q8_0 KV, 1x/2x/4x TP). Direct b70_engine/universal_server.py supports nextn MTP (--draft, depth 1..4), Qwen3.x-VL mmproj with native 3D M-RoPE (v1.6+), and chatml_qwen tool calls.",
             verified_tps="16.6 tok/s (1x) | 23.6 tok/s (2x TP=2)",
             min_b70_cards=1,
             hf_repo="",
@@ -210,7 +211,7 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture="qwen35",
             aliases=["qwen38-27b-q8", "qwen38-27b-q8-tp1-b70"],
-            summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, ~418 GB/s 1x, 1x/2x/4x TP).",
+            summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, ~418 GB/s 1x, 1x/2x/4x TP). Direct b70_engine/universal_server.py supports nextn MTP (--draft, depth 1..4), Qwen3.x-VL mmproj with native 3D M-RoPE (v1.6+), and chatml_qwen tool calls.",
             verified_tps="14.5 tok/s (1x) | 21.1 tok/s (2x TP=2)",
             min_b70_cards=1,
             hf_repo="",
@@ -226,7 +227,7 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture="gemma4",
             aliases=["gemma4-12b", "gemma-4-12b-it"],
-            summary="Native Xe2 B70 Runtime (dense Gemma 4 SWA + Global HD=512, FP16 & Q8_0 KV).",
+            summary="Native Xe2 B70 Runtime (dense Gemma 4 SWA + Global HD=512, FP16 & Q8_0 KV). Direct b70_engine/universal_server.py supports Gemma-4 MTP (--draft) and gemma4 tool calls.",
             verified_tps="30.7 tok/s (1x, ~389 GB/s)",
             min_b70_cards=1,
             hf_repo="",
@@ -242,7 +243,7 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture="qwen35",
             aliases=["qwen35-9b", "qwen3.5-9b-q8"],
-            summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet, FP16 & Q8_0 KV, 1x/2x/4x TP).",
+            summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet, FP16 & Q8_0 KV, 1x/2x/4x TP). Direct b70_engine/universal_server.py supports nextn MTP (--draft, depth 1..4), Qwen3.x-VL mmproj with native 3D M-RoPE (v1.6+), and chatml_qwen tool calls.",
             verified_tps="45.0 tok/s (1x, ~405 GB/s)",
             min_b70_cards=1,
             hf_repo="",
@@ -420,9 +421,75 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
     return entries
 
 
+# config.json model_type values the native engine's HF safetensors reader accepts (engine.hpp safetensors_target_arch).
+SAFETENSORS_QWEN4_TYPES = frozenset({"qwen4exp", "qwen4_exp", "qwen4_moe", "qwen4_moe_text"})
+
+
+def safetensors_dir_arch(path: Path) -> str:
+    """Native architecture for a local HF checkpoint directory, mirroring the engine's own identity check.
+
+    Returns "qwen4exp" when every config section that names a model_type names a Qwen4 type, otherwise the
+    first unsupported model_type (or "unknown")."""
+    cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        return "unknown"
+    recognized = False
+    for section in (cfg, cfg.get("text_config")):
+        if not isinstance(section, dict) or "model_type" not in section:
+            continue
+        mtype = section.get("model_type")
+        if mtype not in SAFETENSORS_QWEN4_TYPES:
+            return str(mtype) if isinstance(mtype, str) and mtype else "unknown"
+        recognized = True
+    return "qwen4exp" if recognized else "unknown"
+
+
+def _safetensors_dir_entry(p: Path) -> ModelEntry:
+    rp = p.resolve()
+    shards = sorted(f for f in rp.iterdir() if f.is_file() and f.suffix.lower() == ".safetensors")
+    idx_file = rp / "model.safetensors.index.json"
+    if idx_file.is_file():
+        try:
+            idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise ValueError(f"Cannot read {idx_file}: {exc}") from None
+        weight_map = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
+        if isinstance(weight_map, dict):
+            missing = sorted({str(v) for v in weight_map.values() if isinstance(v, str) and not (rp / v).is_file()})
+            if missing:
+                raise ValueError(
+                    f"Incomplete safetensors checkpoint {rp}: missing {len(missing)} shard(s) from "
+                    f"model.safetensors.index.json (e.g. {missing[0]})"
+                )
+    try:
+        arch = safetensors_dir_arch(rp)
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ValueError(f"Cannot read {rp / 'config.json'}: {exc}") from None
+    if arch != "qwen4exp":
+        raise ValueError(
+            f"Local safetensors checkpoint {rp} has model_type {arch!r}; the native Arcane safetensors reader "
+            "serves Qwen4 checkpoints (e.g. Qwen4-35B-A3B-XeBit4). Use a GGUF for other architectures."
+        )
+    dir_name = rp.name or "safetensors-model"
+    return ModelEntry(
+        id=dir_name.lower().replace("_", "-"),
+        name=dir_name,
+        tier=1,
+        engine="b70-universal",
+        architecture=arch,
+        summary=f"Local safetensors checkpoint ({arch}, {len(shards)} shard(s))",
+        local_path=str(rp),
+        size_bytes=sum(f.stat().st_size for f in shards),
+        release=B70_UNIVERSAL_RELEASE,
+    )
+
+
 def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> ModelEntry:
-    """Resolve a catalog ID, alias, local GGUF path, or hf:org/repo:file reference."""
+    """Resolve a catalog ID, alias, local GGUF path, local safetensors checkpoint directory, or hf:org/repo:file."""
     p = Path(query).expanduser()
+    if p.is_dir() and (p / "config.json").is_file() and any(
+            f.is_file() and f.suffix.lower() == ".safetensors" for f in p.iterdir()):
+        return _safetensors_dir_entry(p)
     if p.is_file() and p.suffix.lower() == ".gguf":
         meta = read_gguf_meta(p)
         arch = (meta.get("architecture") or "unknown").lower()

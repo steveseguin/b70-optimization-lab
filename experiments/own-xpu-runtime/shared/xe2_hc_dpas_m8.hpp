@@ -1,5 +1,7 @@
 #pragma once
 
+#include "xe2_xebit4.hpp"
+
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -249,8 +251,186 @@ struct EsDpasUpV3Kernel {
     }
 };
 
+// Wave-15P (Carbon Pro). Each workgroup finishes one 16-column tile of the
+// FP16 down projection in SLM, including the optional four inject rows.
+struct HcDownDpasNoAtomicKernel {
+    static constexpr int wg_threads = 64;
+    static constexpr int tile_bytes = tile_m * tile_n * sizeof(float);
+
+    const uint8_t* w;
+    const float* x;
+    float* lo;
+    float* inject;
+    int weight_rows, m_count;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int blocks = dimension / 32;
+        constexpr unsigned scale_pitch = blocks * sizeof(hf) - 1;
+        es::slm_init<wg_threads * tile_bytes>(); // 32 KiB
+
+        const int tile = static_cast<int>(it.get_group(0));
+        const int col = tile * tile_n;
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int start = tid * 4;
+
+        const auto* qs = reinterpret_cast<const uint32_t*>(w);
+        const auto* scales = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(weight_rows) * dimension);
+        const unsigned height = static_cast<unsigned>(weight_rows - 1);
+        const unsigned x_height = static_cast<unsigned>(m_count - 1);
+
+        auto scale_pairs = esx::lsc_load_2d<uint32_t, 4, 16, 1, true, false>(
+            scales, scale_pitch, height, scale_pitch, start / 2, col);
+        es::simd<float, 128> acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+            const int b = start + j;
+            auto w0 = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                qs, dimension - 1, height, dimension - 1, b * 8, col);
+            auto w1 = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                qs, dimension - 1, height, dimension - 1, (b + 1) * 8, col);
+            auto a0 = load_input<hf, dimension>(x, x_height, b * 32);
+            auto a1 = load_input<hf, dimension>(x, x_height, b * 32 + 16);
+            auto a2 = load_input<hf, dimension>(x, x_height, b * 32 + 32);
+            auto a3 = load_input<hf, dimension>(x, x_height, b * 32 + 48);
+            es::simd<uint32_t, 16> d = scale_pairs.template select<16, 1>((j / 2) * 16);
+            accumulate_block(acc, w0, es::simd<uint16_t, 16>(d & 0xffffu), a0, a1);
+            accumulate_block(acc, w1, es::simd<uint16_t, 16>(d >> 16), a2, a3);
+        }
+
+        es::slm_block_store<float, 64>(static_cast<uint32_t>(tid * tile_bytes), acc.template select<64, 1>(0));
+        es::slm_block_store<float, 64>(static_cast<uint32_t>(tid * tile_bytes + 256), acc.template select<64, 1>(64));
+        es::barrier();
+
+        // Keep V4's two-level FP32 sum order (eight adjacent threads per split).
+        constexpr int groups = 8;
+        constexpr int chunk = wg_threads / groups;
+        if (tid < m_count * groups) {
+            const int m = tid / groups;
+            const int g = tid % groups;
+            const int t0 = g * chunk;
+            es::simd<float, 16> s = es::slm_block_load<float, 16>(static_cast<uint32_t>(t0 * tile_bytes + m * 64));
+            #pragma unroll
+            for (int dt = 1; dt < chunk; ++dt) {
+                s += es::slm_block_load<float, 16>(static_cast<uint32_t>((t0 + dt) * tile_bytes + m * 64));
+            }
+            es::slm_block_store<float, 16>(static_cast<uint32_t>(t0 * tile_bytes + m * 64), s);
+        }
+        es::barrier();
+        if (tid < m_count) {
+            const int m = tid;
+            es::simd<float, 16> sum = es::slm_block_load<float, 16>(static_cast<uint32_t>(m * 64));
+            #pragma unroll
+            for (int g = 1; g < groups; ++g) {
+                sum += es::slm_block_load<float, 16>(static_cast<uint32_t>((g * chunk) * tile_bytes + m * 64));
+            }
+            es::simd<float, 16> v = sum * 0.25f;
+            if (col < low_rank) {
+                es::block_store<float, 16>(lo + m * low_rank + col, v / (1.0f + es::exp(-v)));
+            } else if (inject) {
+                es::block_store<float, 4>(inject + m * streams, v.template select<4, 1>(0));
+            }
+        }
+    }
+};
+
+// Wave-15P (Carbon Pro). One workgroup owns all 128 columns of a signed FWHT
+// block. Both the original and the rotated FP32 rows are available to consumers.
+struct HcUpDpasFwht16x64Kernel {
+    static constexpr int e_tiles = 8;
+    static constexpr int k_splits = 2;
+    static constexpr int wg_threads = e_tiles * streams * k_splits;
+    static constexpr int tile_bytes = tile_m * tile_n * sizeof(float);
+
+    const uint8_t* w;
+    const float* lo;
+    const float* xn;
+    const int8_t* signs;
+    float* cur_out;
+    float* cur_rot;
+    int m_count;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<wg_threads * tile_bytes>(); // 32 KiB
+        const int blk = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int et = tid / (streams * k_splits);
+        const int stream = (tid / k_splits) % streams;
+        const int split = tid % k_splits;
+        const int e_base = blk * 128;
+        const int e = e_base + et * 16;
+        const int col = stream * embedding + e;
+
+        const auto* qs = reinterpret_cast<const uint32_t*>(w);
+        const auto* scales = reinterpret_cast<const uint32_t*>(w + static_cast<size_t>(dimension) * low_rank);
+        es::simd<uint32_t, 64> scale_pairs = es::block_load<uint32_t, 64>(scales + col * 4);
+        const unsigned height = static_cast<unsigned>(m_count - 1);
+
+        es::simd<float, 128> acc = 0.0f;
+        const int b_start = split * 4;
+        #pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+            const int b = b_start + j;
+            auto w0 = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                qs, low_rank - 1, dimension - 1, low_rank - 1, b * 8, col);
+            auto w1 = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                qs, low_rank - 1, dimension - 1, low_rank - 1, (b + 1) * 8, col);
+            auto a0 = load_input<hf, low_rank>(lo, height, b * 32);
+            auto a1 = load_input<hf, low_rank>(lo, height, b * 32 + 16);
+            auto a2 = load_input<hf, low_rank>(lo, height, b * 32 + 32);
+            auto a3 = load_input<hf, low_rank>(lo, height, b * 32 + 48);
+            es::simd<uint32_t, 16> d = scale_pairs.template select<16, 4>(b >> 1);
+            accumulate_block(acc, w0, es::simd<uint16_t, 16>(d & 0xffffu), a0, a1);
+            accumulate_block(acc, w1, es::simd<uint16_t, 16>(d >> 16), a2, a3);
+        }
+
+        const uint32_t base = static_cast<uint32_t>(tid * tile_bytes);
+        es::slm_block_store<float, 64>(base,       acc.template select<64, 1>(0));
+        es::slm_block_store<float, 64>(base + 256, acc.template select<64, 1>(64));
+        es::barrier();
+
+        // Each thread writes 16 columns of one token's unrotated activation.
+        const int m = tid / e_tiles;
+        const int t_et = tid % e_tiles;
+        es::simd<float, 16> out16 = 0.0f;
+        if (m < m_count) {
+            const int te = e_base + t_et * 16;
+            #pragma unroll
+            for (int s = 0; s < streams; ++s) {
+                const uint32_t sb = static_cast<uint32_t>((t_et * 8 + s * k_splits) * tile_bytes + m * 64);
+                es::simd<float, 16> g = es::slm_block_load<float, 16>(sb)
+                                      + es::slm_block_load<float, 16>(sb + static_cast<uint32_t>(tile_bytes));
+                const es::simd<float, 16> v = es::block_load<float, 16>(xn + (static_cast<size_t>(m) * streams + s) * embedding + te);
+                const es::simd<float, 16> sig = 1.0f / (1.0f + es::exp(-g));
+                out16 = (s == 0) ? (v * sig) : esx::fma(v, sig, out16);
+            }
+            out16 *= 0.25f;
+            es::block_store<float, 16>(cur_out + static_cast<size_t>(m) * embedding + te, out16);
+        }
+        es::barrier(); // All DPAS partial reads must finish before SLM is reused for FWHT.
+        if (m < m_count) {
+            es::slm_block_store<float, 16>(static_cast<uint32_t>((m * 128 + t_et * 16) * 4), out16);
+        }
+        es::barrier();
+        if (tid < m_count) {
+            constexpr auto al = es::properties{es::alignment<16>};
+            es::simd<float, 128> v = es::slm_block_load<float, 128>(static_cast<uint32_t>(tid * 128 * 4));
+            es::simd<int8_t, 128> s8 = es::block_load<int8_t, 128>(signs + e_base);
+            ::b70::detail::fwht_inplace_esimd<128>(v, s8);
+            es::block_store<float, 128>(cur_rot + static_cast<size_t>(tid) * embedding + e_base, v, al);
+        }
+    }
+};
+
 // The graph checks the actual Q8_0_P shape, M in [5,8], and queue ordering
-// before either submission. weight_rows describes the stored scale-plane offset.
+// before submission. weight_rows describes the stored scale-plane offset.
 inline sycl::event launch_down(sycl::queue& q, const uint8_t* w, const float* x, float* lo,
                                float* inject, float* partial, uint32_t* count,
                                int weight_rows, int m, bool bf16) {
@@ -270,6 +450,22 @@ inline sycl::event launch_up(sycl::queue& q, const uint8_t* w, const float* lo, 
     if (bf16)
         return q.parallel_for(range, EsDpasUpV3Kernel<2, 4, true>{w, lo, xn, cur, m});
     return q.parallel_for(range, EsDpasUpV3Kernel<2, 4, false>{w, lo, xn, cur, m});
+}
+
+inline sycl::event launch_down_noatomic(sycl::queue& q, const uint8_t* w, const float* x, float* lo,
+                                        float* inject, int weight_rows, int m) {
+    const size_t tiles = (weight_rows + tile_n - 1) / tile_n;
+    constexpr int wg = HcDownDpasNoAtomicKernel::wg_threads;
+    return q.parallel_for(sycl::nd_range<1>(tiles * wg, wg),
+        HcDownDpasNoAtomicKernel{w, x, lo, inject, weight_rows, m});
+}
+
+inline sycl::event launch_up_fwht(sycl::queue& q, const uint8_t* w, const float* lo, const float* xn,
+                                  const int8_t* signs, float* cur, float* rot, int m) {
+    constexpr int blocks = embedding / (HcUpDpasFwht16x64Kernel::e_tiles * tile_n);
+    constexpr int wg = HcUpDpasFwht16x64Kernel::wg_threads;
+    return q.parallel_for(sycl::nd_range<1>(blocks * wg, wg),
+        HcUpDpasFwht16x64Kernel{w, lo, xn, signs, cur, rot, m});
 }
 
 } // namespace b70::hc_dpas_m8
