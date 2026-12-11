@@ -353,12 +353,23 @@ class Inkling2Rank {
     nvfp4::Workspace nv_ws;
     const int min_dpas_m = std::clamp(env_int("B70_INK_DPAS_MIN_M", 2), 2, 8);
     bool nvfp4_dpas_on = false;
+    const int dpas_down_2x5_mode = []() -> int {
+        const char* raw = std::getenv("B70_INK_DPAS_DOWN_2X5");
+        if (!raw || raw[0] == '\0') return -1;
+        const std::string_view v(raw);
+        if (v == "auto" || v == "AUTO") return -1;
+        return env_flag("B70_INK_DPAS_DOWN_2X5", true) ? 1 : 0;
+    }();
+    bool use_dpas_down_2x5() const {
+        return dpas_down_2x5_mode < 0 ? (expert_count == 128) : (dpas_down_2x5_mode != 0);
+    }
     bool verify_dense_esimd = false;
     // One allocation on the first eligible step, owned and drained by DeviceContext. Down reuses nv_ws.y.
     struct DpasStorage {
         static constexpr int rows = nvfp4_dpas_m8::max_tokens, slots = rows * top_k;
         alignas(16) sycl::half packed_x[rows * width], hidden[slots * expert_width];
         int32_t groups, expert[slots], count[slots], token[slots * rows], slot[slots * rows];
+        int32_t d_u_off[slots], d_slot_pos[slots];
     };
     DpasStorage* dpas_storage = nullptr;
     // NVT is retained as a diagnostic control. The compact path uses a single
@@ -559,9 +570,10 @@ class Inkling2Rank {
                       top_k == nvfp4_dpas_m8::top_k);
         if (!dpas_storage) dpas_storage = alloc<DpasStorage>(1);
         auto* s = dpas_storage;
-        const nvfp4_dpas_m8::Workspace ws{&s->groups, s->expert, s->count, s->token, s->slot, s->packed_x, s->hidden};
+        const nvfp4_dpas_m8::Workspace ws{&s->groups, s->expert, s->count, s->token, s->slot,
+                                          s->d_u_off, s->d_slot_pos, s->packed_x, s->hidden};
         nvfp4_dpas_m8::launch(dc.q, ws, reinterpret_cast<const uint32_t*>(gu), reinterpret_cast<const uint32_t*>(dn),
-                              gs, ds, x, ids, route_weights, nv_ws.y, out, m, expert_count, prof_emit);
+                              gs, ds, x, ids, route_weights, nv_ws.y, out, m, expert_count, prof_emit, use_dpas_down_2x5());
     }
 
     // The MoE block of one application. Returns true when it also applied the FFN post-convolution tail (one-token
@@ -2879,7 +2891,8 @@ class Inkling2Graph final : public ModelGraph {
         x.update(tag, sizeof(tag));
         if (r.nvfp4_dpas_on) {
             // A DPAS prefix may contain FP16 expert results. Keep the historical identity for all other states.
-            constexpr uint32_t dpas_version = 0x4d380002;  // RC4/RC8 with a configurable first FP16 row count
+            // The five-thread Down changes the FP32 sum tree only on the 128-expert path.
+            const uint32_t dpas_version = r.use_dpas_down_2x5() && r.expert_count == 128 ? 0x4d380003 : 0x4d380002;
             x.update(&dpas_version, sizeof(dpas_version));
             x.update(&r.min_dpas_m, sizeof(r.min_dpas_m));
         }

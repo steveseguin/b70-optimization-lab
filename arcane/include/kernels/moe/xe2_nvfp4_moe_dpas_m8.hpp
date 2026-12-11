@@ -7,6 +7,7 @@
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -27,7 +28,9 @@ struct Workspace {
     int32_t* d_u_exp    = nullptr;  // [64] local expert index 0..ne-1
     int32_t* d_u_cnt    = nullptr;  // [64] tokens routed to unique expert u (1..8)
     int32_t* d_u_tok    = nullptr;  // [64 * 8] token indices m (0..M-1)
-    int32_t* d_u_slot   = nullptr;  // [64 * 8] pair slot indices m*top_k + k
+    int32_t* d_u_slot   = nullptr;  // [64 * 8] original slots for an external combine
+    int32_t* d_u_off    = nullptr;  // [64] first compact row of each group
+    int32_t* d_slot_pos = nullptr;  // [64] original slot -> compact row, -1 for peers
     hf*      d_px_f16   = nullptr;  // [(E/16) * 8 * 16] FP16 X
     hf*      d_act_hf   = nullptr;  // [64 * FF] FP16 intermediate
 };
@@ -63,7 +66,7 @@ struct FusedDedupPackXNvf4 {
     int M, local_experts;
     Workspace ws;
     sycl::local_accessor<uint32_t, 1> mlo, mhi;
-    sycl::local_accessor<int32_t, 1> sg_uniq_sum;
+    sycl::local_accessor<int32_t, 1> sg_uniq_sum, sg_cnt_sum;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -111,6 +114,8 @@ struct FusedDedupPackXNvf4 {
                                      sycl::access::address_space::local_space> ref(mhi[eid]);
                     ref.fetch_or(1u << (tid - 32));
                 }
+            } else {
+                ws.d_slot_pos[tid] = -1;
             }
         }
         it.barrier(sycl::access::fence_space::local_space);
@@ -120,26 +125,37 @@ struct FusedDedupPackXNvf4 {
         const int e = tid;
         const uint32_t lo = (e < local_experts) ? mlo[e] : 0u;
         const uint32_t hi = (e < local_experts) ? mhi[e] : 0u;
-        const int groups = (sycl::popcount(lo) + sycl::popcount(hi) + RC - 1) / RC;
+        const int count = sycl::popcount(lo) + sycl::popcount(hi);
+        const int groups = (count + RC - 1) / RC;
         const int u_ex = sycl::exclusive_scan_over_group(sg, groups, sycl::plus<int32_t>());
-        if (lane == 15) sg_uniq_sum[sg_id] = u_ex + groups;
+        const int cnt_ex = sycl::exclusive_scan_over_group(sg, count, sycl::plus<int32_t>());
+        if (lane == 15) {
+            sg_uniq_sum[sg_id] = u_ex + groups;
+            sg_cnt_sum[sg_id] = cnt_ex + count;
+        }
         it.barrier(sycl::access::fence_space::local_space);
         if (sg_id == 0) {
             const int v = (lane < 8) ? sg_uniq_sum[lane] : 0;
             const int pfx = sycl::exclusive_scan_over_group(sg, v, sycl::plus<int32_t>());
+            const int rows = (lane < 8) ? sg_cnt_sum[lane] : 0;
+            const int row_pfx = sycl::exclusive_scan_over_group(sg, rows, sycl::plus<int32_t>());
+            if (lane < 8) sg_cnt_sum[lane] = row_pfx;
             if (lane < 8) sg_uniq_sum[lane] = pfx;
             if (lane == 7) sg_uniq_sum[8] = pfx + v;
         }
         it.barrier(sycl::access::fence_space::local_space);
         if (e < local_experts && groups) {
             const int u = sg_uniq_sum[sg_id] + u_ex;
+            // Only token metadata has RC padding. Expert activations occupy exactly count rows.
+            const int row_base = sg_cnt_sum[sg_id] + cnt_ex;
             int c = 0;
             uint32_t t0 = lo;
             while (t0) {
                 const int j = sycl::ctz(t0);
                 t0 &= (t0 - 1u);
                 ws.d_u_tok[size_t(u) * RC + c]  = j / top_k;
-                ws.d_u_slot[size_t(u) * RC + c] = j;
+                if (ws.d_u_slot) ws.d_u_slot[size_t(u) * RC + c] = j;
+                ws.d_slot_pos[j] = row_base + c;
                 ++c;
             }
             uint32_t t1 = hi;
@@ -147,11 +163,13 @@ struct FusedDedupPackXNvf4 {
                 const int j = 32 + sycl::ctz(t1);
                 t1 &= (t1 - 1u);
                 ws.d_u_tok[size_t(u) * RC + c]  = j / top_k;
-                ws.d_u_slot[size_t(u) * RC + c] = j;
+                if (ws.d_u_slot) ws.d_u_slot[size_t(u) * RC + c] = j;
+                ws.d_slot_pos[j] = row_base + c;
                 ++c;
             }
             for (int g = 0; g < groups; ++g) {
                 ws.d_u_exp[u + g] = e;
+                ws.d_u_off[u + g] = row_base + g * RC;
                 ws.d_u_cnt[u + g] = sycl::min(RC, c - g * RC);
             }
         }
@@ -315,7 +333,7 @@ struct EsimdNvf4GateUpDpasKernel {
     const int32_t* d_u_exp;
     const int32_t* d_u_cnt;
     const int32_t* d_u_tok;
-    const int32_t* d_u_slot;
+    const int32_t* d_u_off;
     hf* act_hf;
     size_t estride_dw;
     int FF, K;
@@ -390,9 +408,9 @@ struct EsimdNvf4GateUpDpasKernel {
             es::slm_block_store<float, 64>(SLM_HALF + base + 256u, tot_u.template select<64, 1>(64));
         }
         es::barrier();
+        const size_t u_off = d_u_off[u];
         for (int c = tid; c < cnt; c += WG_TH) {
             const int m    = d_u_tok[size_t(u) * RC + c];
-            const int slot = d_u_slot[size_t(u) * RC + c];
             es::simd<float, 16> sg = es::slm_block_load<float, 16>(static_cast<uint32_t>(m * 64));
             es::simd<float, 16> su = es::slm_block_load<float, 16>(SLM_HALF + static_cast<uint32_t>(m * 64));
             #pragma unroll
@@ -405,7 +423,7 @@ struct EsimdNvf4GateUpDpasKernel {
             su *= 256.0f;
             const es::simd<float, 16> val = situ_eval_16(sg, su, sv, has_sc, 4.0f, 25.0f);
             es::block_store<hf, 16>(
-                act_hf + static_cast<size_t>(slot) * FF + n0,
+                act_hf + (u_off + c) * FF + n0,
                 es::simd<hf, 16>(es::min(es::max(val, -65504.0f), 65504.0f)));
         }
     }
@@ -416,13 +434,14 @@ template <int N_TILES, int WG_TH, int RC>
 struct EsimdNvf4DownDpasKernel {
     static_assert(RC == 4 || RC == 8);
     static constexpr uint32_t tile_bytes = RC * 16 * sizeof(float);
-    static_assert((N_TILES == 2 && WG_TH == 1) || (N_TILES == 1 && WG_TH == 5));
+    static_assert((N_TILES == 2 && (WG_TH == 1 || WG_TH == 5)) || (N_TILES == 1 && WG_TH == 5));
     const uint32_t* W_dn;
     const hf* act_hf;
     const int32_t* d_n_unique;
     const int32_t* d_u_exp;
     const int32_t* d_u_cnt;
-    const int32_t* d_u_slot;
+    const int32_t* d_u_off;
+    const int32_t* external_slots;  // null for the fused slot reduction
     float* down_slot;
     size_t estride_dw;
     int E, FF;
@@ -447,9 +466,7 @@ struct EsimdNvf4DownDpasKernel {
         const int nseg  = (steps + 15) / 16;
         const int nblk  = E / 16;
 
-        int slots[RC];
-        #pragma unroll
-        for (int c = 0; c < RC; ++c) slots[c] = (c < cnt) ? d_u_slot[size_t(u) * RC + c] : 0;
+        const size_t u_off = d_u_off[u];
 
         const uint32_t* we = W_dn + static_cast<size_t>(le) * estride_dw;
         const size_t code_words = static_cast<size_t>(nblk) * steps * 32u;
@@ -471,7 +488,7 @@ struct EsimdNvf4DownDpasKernel {
                 const int kp = k0 + pass * 4;
                 es::simd<hf, RC * 16> a0 = hf(0.0f), a1 = hf(0.0f), a2 = hf(0.0f), a3 = hf(0.0f);
                 for (int c = 0; c < cnt; ++c) {
-                    es::simd<hf, 64> xc = es::block_load<hf, 64>(act_hf + static_cast<size_t>(slots[c]) * FF + size_t(kp) * 16);
+                    es::simd<hf, 64> xc = es::block_load<hf, 64>(act_hf + (u_off + c) * FF + size_t(kp) * 16);
                     a0.template select<16, 1>(c * 16) = xc.template select<16, 1>(0);
                     a1.template select<16, 1>(c * 16) = xc.template select<16, 1>(16);
                     a2.template select<16, 1>(c * 16) = xc.template select<16, 1>(32);
@@ -501,8 +518,9 @@ struct EsimdNvf4DownDpasKernel {
                 acc[nt] *= 256.0f;
                 const int n0 = (wg_n * N_TILES + nt) * 16;
                 for (int c = 0; c < cnt; ++c) {
+                    const size_t row = external_slots ? size_t(external_slots[size_t(u) * RC + c]) : u_off + c;
                     es::block_store<float, 16>(
-                        down_slot + static_cast<size_t>(slots[c]) * E + n0,
+                        down_slot + row * E + n0,
                         acc[nt].template select<16, 1>(c * 16));
                 }
             }
@@ -525,7 +543,8 @@ struct EsimdNvf4DownDpasKernel {
                     sum += es::slm_block_load<float, 16>(static_cast<uint32_t>((nt * WG_TH + t) * tile_bytes + c * 64));
                 }
                 sum *= 256.0f;
-                es::block_store<float, 16>(down_slot + static_cast<size_t>(slots[c]) * E + n0, sum);
+                const size_t row = external_slots ? size_t(external_slots[size_t(u) * RC + c]) : u_off + c;
+                es::block_store<float, 16>(down_slot + row * E + n0, sum);
             }
         }
     }
@@ -533,11 +552,11 @@ struct EsimdNvf4DownDpasKernel {
 
 struct EsimdNvf4SlotReduceKernel {
     const float* down_slot;
+    const int32_t* d_slot_pos;
     const int32_t* exp_ids;
     const float* exp_wts;
     const float* ds;
     float* out;
-    int local_experts;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -552,10 +571,11 @@ struct EsimdNvf4SlotReduceKernel {
         es::simd<float, 32> sum = 0.0f;
         bool first = true;
         for (int k = 0; k < top_k; ++k) {
-            const int eid = exp_ids[base + k];
-            if (eid >= 0 && eid < local_experts) {
+            const int pos = d_slot_pos[base + k];
+            if (pos >= 0) {
+                const int eid = exp_ids[base + k];
                 const float wt = exp_wts[base + k] * (ds ? ds[eid] : 1.0f);
-                const es::simd<float, 32> v = es::block_load<float, 32>(down_slot + (base + k) * width + e0);
+                const es::simd<float, 32> v = es::block_load<float, 32>(down_slot + size_t(pos) * width + e0);
                 const es::simd<float, 32> term = v * wt;
                 sum = first ? term : (sum + term);
                 first = false;
@@ -566,6 +586,12 @@ struct EsimdNvf4SlotReduceKernel {
     }
 };
 
+inline constexpr size_t max_groups_for_slots(size_t slots, size_t local_experts, int rc) {
+    const size_t active = std::min(slots, local_experts);
+    // One slot opens each active expert; each additional group costs rc more slots.
+    return active + (slots - active) / rc;
+}
+
 // A null out leaves unweighted per-slot products in down_slot for an external
 // combine. Otherwise sum only local slots, writing zero for an empty route.
 // Queue order provides all inter-kernel dependencies, including with discard_events.
@@ -573,38 +599,42 @@ template<class RecordEvent>
 inline void launch(sycl::queue& q, const Workspace& ws, const uint32_t* W_gu, const uint32_t* W_dn,
                    const float* gs, const float* ds, const float* x, const int32_t* ids,
                    const float* route_weights, float* down_slot, float* out, int m,
-                   int local_experts, RecordEvent record) {
+                   int local_experts, RecordEvent record, bool down_2x5 = true) {
     if (!q.is_in_order()) throw std::invalid_argument("Inkling NVFP4 DPAS requires an in-order queue");
     if (m < 1 || m > max_tokens || (local_experts != 32 && local_experts != 64 && local_experts != 128))
         throw std::invalid_argument("Inkling NVFP4 DPAS requires 1..8 tokens and 32/64/128 local experts");
     constexpr size_t gu_stride = size_t(2 * expert_width) * (width / 64) * 9;
     constexpr size_t dn_stride = size_t(width) * (expert_width / 64) * 9;
     const size_t slots = size_t(m) * top_k;
+    Workspace pack_ws = ws;
+    if (out) pack_ws.d_u_slot = nullptr;
     auto project = [&]<int RC>() {
+        const size_t max_groups = max_groups_for_slots(slots, local_experts, RC);
         constexpr size_t wg = FusedDedupPackXNvf4<RC>::WG;
         constexpr size_t gu_wg = EsimdNvf4GateUpDpasKernel<RC>::WG_TH;
         record(q.submit([&](sycl::handler& h) {
             h.parallel_for(sycl::nd_range<1>((width / 32 + 1) * wg, wg),
-                           FusedDedupPackXNvf4<RC>{ids, x, m, local_experts, ws, {wg, h}, {wg, h}, {9, h}});
+                           FusedDedupPackXNvf4<RC>{ids, x, m, local_experts, pack_ws, {wg, h}, {wg, h}, {9, h}, {8, h}});
         }));
-        record(q.parallel_for(sycl::nd_range<2>({expert_width / 16, slots * gu_wg}, {1, gu_wg}),
+        record(q.parallel_for(sycl::nd_range<2>({expert_width / 16, max_groups * gu_wg}, {1, gu_wg}),
                               EsimdNvf4GateUpDpasKernel<RC>{W_gu, ws.d_px_f16, gs, ws.d_n_unique, ws.d_u_exp,
-                                                           ws.d_u_cnt, ws.d_u_tok, ws.d_u_slot, ws.d_act_hf,
+                                                           ws.d_u_cnt, ws.d_u_tok, ws.d_u_off, ws.d_act_hf,
                                                            gu_stride, expert_width, width}));
         auto down = [&]<int nt, int wg_th>() {
-            record(q.parallel_for(sycl::nd_range<2>({slots, width / (16 * nt) * wg_th}, {1, wg_th}),
+            record(q.parallel_for(sycl::nd_range<2>({max_groups, width / (16 * nt) * wg_th}, {1, wg_th}),
                                   EsimdNvf4DownDpasKernel<nt, wg_th, RC>{W_dn, ws.d_act_hf, ws.d_n_unique,
-                                                                       ws.d_u_exp, ws.d_u_cnt, ws.d_u_slot,
+                                                                       ws.d_u_exp, ws.d_u_cnt, ws.d_u_off, pack_ws.d_u_slot,
                                                                        down_slot, dn_stride, width, expert_width}));
         };
-        if (local_experts == 128) down.template operator()<2, 1>();
+        if (down_2x5) down.template operator()<2, 5>();
+        else if (local_experts == 128) down.template operator()<2, 1>();
         else down.template operator()<1, 5>();
     };
     if (m <= 4) project.template operator()<4>();
     else project.template operator()<8>();
     if (out) {
         record(q.parallel_for(sycl::nd_range<2>({size_t(m), width / 32}, {1, 1}),
-                              EsimdNvf4SlotReduceKernel{down_slot, ids, route_weights, ds, out, local_experts}));
+                              EsimdNvf4SlotReduceKernel{down_slot, ws.d_slot_pos, ids, route_weights, ds, out}));
     }
 }
 
