@@ -50,6 +50,26 @@ TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
                  "mistral_deepseek", "generic_json", "off")
 
 
+def _engine_supports_embedded_mtp(engine_bin: Path) -> bool:
+    """Keep the Wave-16D marker probe bounded, even for large AOT engines."""
+    marker = b"embedded-nextn"
+    overlap = len(marker) - 1
+    try:
+        # Missing, unreadable, and empty test-stub behavior is unchanged.
+        if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
+            return True
+        with engine_bin.open("rb") as fh:
+            tail = b""
+            while chunk := fh.read(1024 * 1024):
+                data = tail + chunk
+                if marker in data:
+                    return True
+                tail = data[-overlap:]
+            return False
+    except OSError:
+        return True
+
+
 def parse_ctx_size(raw: str | int | None) -> int | None:
     """Parse human context sizes like '8k', '64k', '515k', '1m', '2m', or integer tokens."""
     if raw is None:
@@ -1131,17 +1151,9 @@ class B70UniversalAdapter:
         # Wave-16D: a Qwen3.5-family GGUF with its own nextn MTP block (Ornith-1.5 blk.40) self-speculates out of the
         # box on one-sequence launches when the engine bundle supports embedded nextn MTP (Wave-16C+, identified by
         # "embedded-nextn" in non-empty real binaries; 0-byte unit-test stubs default true).
-        engine_has_embedded_mtp = True
-        if engine_bin.is_file():
-            try:
-                sz = engine_bin.stat().st_size
-                if sz > 0:
-                    engine_has_embedded_mtp = (b"embedded-nextn" in engine_bin.read_bytes())
-            except OSError:
-                pass
         if (eff_mtp is None and draft_path is None and opts.use_drafter and eff_slots == 1
-                and engine_has_embedded_mtp
-                and arch_low in QWEN35_EMBEDDED_MTP_ARCHS and embedded_mtp_layers(entry) >= 1):
+                and arch_low in QWEN35_EMBEDDED_MTP_ARCHS and embedded_mtp_layers(entry) >= 1
+                and _engine_supports_embedded_mtp(engine_bin)):
             eff_mtp = QWEN35_EMBEDDED_MTP_DEFAULT
         tok_bin = engine_dir / "bin" / "tokhelper"
         on_card = engine_dir / "scripts" / "on-card.sh"
