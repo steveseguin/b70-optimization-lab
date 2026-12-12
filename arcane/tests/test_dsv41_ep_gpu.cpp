@@ -519,12 +519,33 @@ struct TestExpertKernel {
 
 float expert_bias(int rank, int local) { return float(rank) * 0.5f - float(local) * 0.03125f; }
 
+struct TestExpertGpuPlanKernel {
+    const float* x;
+    const Dsv41Ep6GpuRankPlan36* plan;
+    int rank;
+    float* out;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        const int nh = plan->n_hits;
+        const size_t total = static_cast<size_t>(nh) * kEmbd;
+        if (i >= total) return;
+        const size_t j = i / kEmbd, d = i - j * kEmbd;
+        const float bias = float(rank) * 0.5f - float(plan->hit_expert[j]) * 0.03125f;
+        out[i] = (x[static_cast<size_t>(plan->hit_tok[j]) * kEmbd + d] + bias) * plan->hit_weight[j];
+    }
+};
+
 struct Fixture {
     static constexpr int kMaxM = 16;
     static constexpr int kRows = 2600;
     static constexpr int kMaxCand = 512;
     std::array<sycl::queue*, kEpRanks> q{};
-    std::array<DevBuf, kEpRanks> st_src, st_dst, pre_src, pre_dst, x, sh, out, sc_tok, sc_bias, sc_w;
+    std::array<DevBuf, kEpRanks> st_src, st_dst, pre_src, pre_dst, x, sh, out, sc_tok, sc_bias, sc_w, gpu_ids, gpu_w;
     DevBuf embd_src, embd_dst, rows3, rows4, rows5, cand3, cand4, cand5;
     explicit Fixture(const std::array<sycl::queue*, kEpRanks>& qs) : q(qs) {
         const size_t sf = size_t(kMaxM) * kStreamFloats * 4, ef = size_t(kMaxM) * kEmbd * 4, pf = kMaxM * 16;
@@ -535,6 +556,8 @@ struct Fixture {
             x[r] = DevBuf(qq, ef); sh[r] = DevBuf(qq, ef); out[r] = DevBuf(qq, ef);
             sc_tok[r] = DevBuf(qq, kTopK * kMaxM * 4); sc_bias[r] = DevBuf(qq, kTopK * kMaxM * 4);
             sc_w[r] = DevBuf(qq, kTopK * kMaxM * 4);
+            gpu_ids[r] = DevBuf(qq, kGpuRouteMaxSlots * 4);
+            gpu_w[r] = DevBuf(qq, kGpuRouteMaxSlots * 4);
         }
         embd_src = DevBuf(*q[kEmbdOwnerRank], ef);
         embd_dst = DevBuf(*q[0], ef);
@@ -1024,6 +1047,251 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
         run_dc_case(kDsparkTopK, 256, true, false);
         run_dc_case(kDsparkTopK, 127, false, false);
     }
+    // 5. Device-resident GPU route plan + zero-host-wait mailbox (target M=1,2,6 + DSpark M=1,2,5,8 + 40-block pipeline + mixed GPU/host transitions).
+    if (comm.can_gpu_route_moe_ep6(1)) {
+        auto run_local_gpu = [&](int r, const Dsv41Ep6GpuRankPlan36* d_rp, const float* xr, float* outr, int max_hits) {
+            const size_t total = static_cast<size_t>(max_hits) * kEmbd;
+            comm.queue(r).parallel_for(
+                sycl::nd_range<1>{sycl::range<1>{(total + 255) / 256 * 256}, sycl::range<1>{256}},
+                TestExpertGpuPlanKernel{xr, d_rp, r, outr});
+        };
+        for (int owner_g : {0, 3, 5}) {
+            for (int M : {1, 2, 6}) {
+                for (int pat : {0, 1, 2, 3, 4, 5}) {
+                    const size_t n = size_t(M) * kEmbd;
+                    std::vector<int32_t> ids(size_t(M) * kTopK);
+                    std::vector<float> w(ids.size()), hx(n), hs(n), slots(n * kTopK), want(n), got(n), gat(n * kTopK);
+                    for (int m = 0; m < M; ++m)
+                        for (int k = 0; k < kTopK; ++k) {
+                            int32_t& id = ids[size_t(m) * kTopK + k];
+                            switch (pat) {
+                                case 0: id = rng.below(kTotalExperts); break;
+                                case 1: id = ((owner_g + 3) % kEpRanks) * 64 + k; break;
+                                case 2: id = (k < 5 ? 0 : 5) * 64 + rng.below(64); break;
+                                case 3: id = ((k & 1) ? 4 : 1) * 64 + rng.below(64); break;
+                                case 4: id = k * 64 + (m + k) % 64; break;
+                                default: id = 200; break;
+                            }
+                            w[size_t(m) * kTopK + k] = rng.uniform(0.0f, 1.5f);
+                        }
+                    for (auto& v : hx) v = rng.uniform(-2.0f, 2.0f);
+                    for (auto& v : hs) v = rng.uniform(-1.0f, 1.0f);
+                    for (int m = 0; m < M; ++m)
+                        for (int k = 0; k < kTopK; ++k) {
+                            const int id = ids[size_t(m) * kTopK + k];
+                            const float b = expert_bias(id / 64, id % 64), wk = w[size_t(m) * kTopK + k];
+                            for (int d = 0; d < kEmbd; ++d)
+                                slots[(size_t(m) * kTopK + k) * kEmbd + d] = (hx[size_t(m) * kEmbd + d] + b) * wk;
+                        }
+                    const bool with_sh = (pat + M) % 2 == 0;
+                    const bool group_hits = (pat % 2) == 0;
+                    combine_ep6_slots_cpu(slots.data(), with_sh ? hs.data() : nullptr, want.data(), M);
+                    fx.x[owner_g].upload(hx.data(), n * 4);
+                    fx.gpu_ids[owner_g].upload(ids.data(), ids.size() * 4);
+                    fx.gpu_w[owner_g].upload(w.data(), w.size() * 4);
+                    if (with_sh) {
+                        fx.st_src[owner_g].upload(hs.data(), n * 4);
+                        fx.sh[owner_g].poison();
+                    }
+                    fx.out[owner_g].poison();
+                    int owner_calls = 0;
+                    auto on_ready = [&] {
+                        ++owner_calls;
+                        comm.queue(owner_g).memcpy(fx.sh[owner_g].p, fx.st_src[owner_g].p, n * 4);
+                    };
+                    if (with_sh)
+                        comm.exchange_moe_ep6_gpu(owner_g, M, fx.x[owner_g].as<float>(),
+                                                  fx.gpu_ids[owner_g].as<int32_t>(), fx.gpu_w[owner_g].as<float>(),
+                                                  run_local_gpu, fx.sh[owner_g].as<float>(), fx.out[owner_g].as<float>(),
+                                                  group_hits, on_ready);
+                    else
+                        comm.exchange_moe_ep6_gpu(owner_g, M, fx.x[owner_g].as<float>(),
+                                                  fx.gpu_ids[owner_g].as<int32_t>(), fx.gpu_w[owner_g].as<float>(),
+                                                  run_local_gpu, nullptr, fx.out[owner_g].as<float>(), group_hits);
+                    CHECK(owner_calls == int(with_sh));
+                    comm.wait_gpu_route_pending();
+                    fx.out[owner_g].download(got.data(), n * 4);
+                    comm.queue(owner_g).memcpy(gat.data(), comm.last_gather_dev(owner_g), n * kTopK * 4);
+                    comm.queue(owner_g).wait_and_throw();
+                    CHECK(std::memcmp(want.data(), got.data(), n * 4) == 0);
+                    CHECK(std::memcmp(slots.data(), gat.data(), n * kTopK * 4) == 0);
+                }
+            }
+        }
+        // DSpark GPU-route sweep (M = 1, 2, 5, 8) including skewed zero-owner hits.
+        for (int M : {1, 2, 5, 8}) {
+            if (!comm.can_gpu_route_dspark_ep6(M)) continue;
+            for (bool skewed : {false, true}) {
+                const int cur_owner = skewed ? 1 : kHeadOwnerRank;
+                const size_t n = size_t(M) * kEmbd;
+                std::vector<int32_t> ids(size_t(M) * kDsparkTopK);
+                std::vector<float> w(ids.size()), hx(n), hs(n), slots(n * kDsparkTopK), want(n), got(n), gat(n * kDsparkTopK);
+                for (float& v : hx) v = rng.uniform(-2.0f, 2.0f);
+                for (float& v : hs) v = rng.uniform(-1.0f, 1.0f);
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    const int r = skewed ? 0 : int(i / 2 % kEpRanks);
+                    ids[i] = skewed ? int32_t(i % kDsparkRankExperts[0])
+                                    : ((i & 1) ? dspark_begin[r + 1] - 1 : dspark_begin[r]);
+                    w[i] = rng.uniform(0.0f, 1.5f);
+                    const float bias = expert_bias(r, ids[i] - dspark_begin[r]);
+                    for (int d = 0; d < kEmbd; ++d)
+                        slots[i * kEmbd + d] = (hx[(i / kDsparkTopK) * kEmbd + d] + bias) * w[i];
+                }
+                combine_dspark_ep6_slots_cpu(slots.data(), hs.data(), want.data(), M);
+                fx.x[cur_owner].upload(hx.data(), n * 4);
+                fx.st_src[cur_owner].upload(hs.data(), n * 4);
+                fx.gpu_ids[cur_owner].upload(ids.data(), ids.size() * 4);
+                fx.gpu_w[cur_owner].upload(w.data(), w.size() * 4);
+                fx.sh[cur_owner].poison();
+                fx.out[cur_owner].poison();
+                comm.exchange_dspark_ep6_gpu(
+                    cur_owner, M, fx.x[cur_owner].as<float>(), fx.gpu_ids[cur_owner].as<int32_t>(),
+                    fx.gpu_w[cur_owner].as<float>(), run_local_gpu, fx.sh[cur_owner].as<float>(),
+                    fx.out[cur_owner].as<float>(), [&] {
+                        comm.queue(cur_owner).memcpy(fx.sh[cur_owner].p, fx.st_src[cur_owner].p, n * 4);
+                    });
+                comm.wait_gpu_route_pending();
+                fx.out[cur_owner].download(got.data(), n * 4);
+                comm.queue(cur_owner).memcpy(gat.data(), comm.last_gather_dev(cur_owner), n * kDsparkTopK * 4);
+                comm.queue(cur_owner).wait_and_throw();
+                CHECK(std::memcmp(want.data(), got.data(), n * 4) == 0);
+                CHECK(std::memcmp(slots.data(), gat.data(), n * kDsparkTopK * 4) == 0);
+            }
+        }
+        // 40-block wait-free pipeline across block_owner(0..39) (zero intermediate host waits).
+        {
+            std::array<int, kNumBlocks> pipe_owner{}, pipe_M{};
+            std::array<std::vector<float>, kNumBlocks> pipe_want;
+            std::vector<DevBuf> pipe_x(kNumBlocks), pipe_sh(kNumBlocks), pipe_ids(kNumBlocks), pipe_w(kNumBlocks),
+                pipe_out(kNumBlocks);
+            for (int il = 0; il < kNumBlocks; ++il) {
+                const int own_r = block_owner(il);
+                const int M = (il % 3 == 0) ? 6 : ((il % 3 == 1) ? 2 : 1);
+                const size_t n = size_t(M) * kEmbd;
+                pipe_owner[size_t(il)] = own_r;
+                pipe_M[size_t(il)] = M;
+                pipe_want[size_t(il)].resize(n);
+                std::vector<int32_t> ids(size_t(M) * kTopK);
+                std::vector<float> w(ids.size()), hx(n), hs(n), slots(n * kTopK);
+                for (int m = 0; m < M; ++m)
+                    for (int k = 0; k < kTopK; ++k) {
+                        ids[size_t(m) * kTopK + k] = rng.below(kTotalExperts);
+                        w[size_t(m) * kTopK + k] = rng.uniform(0.0f, 1.5f);
+                    }
+                for (auto& v : hx) v = rng.uniform(-2.0f, 2.0f);
+                for (auto& v : hs) v = rng.uniform(-1.0f, 1.0f);
+                for (int m = 0; m < M; ++m)
+                    for (int k = 0; k < kTopK; ++k) {
+                        const int id = ids[size_t(m) * kTopK + k];
+                        const float b = expert_bias(id / 64, id % 64), wk = w[size_t(m) * kTopK + k];
+                        for (int d = 0; d < kEmbd; ++d)
+                            slots[(size_t(m) * kTopK + k) * kEmbd + d] = (hx[size_t(m) * kEmbd + d] + b) * wk;
+                    }
+                combine_ep6_slots_cpu(slots.data(), hs.data(), pipe_want[size_t(il)].data(), M);
+                auto& qo = *qs[size_t(own_r)];
+                pipe_x[size_t(il)] = DevBuf(qo, n * 4);
+                pipe_sh[size_t(il)] = DevBuf(qo, n * 4);
+                pipe_ids[size_t(il)] = DevBuf(qo, ids.size() * 4);
+                pipe_w[size_t(il)] = DevBuf(qo, w.size() * 4);
+                pipe_out[size_t(il)] = DevBuf(qo, n * 4);
+                pipe_x[size_t(il)].upload(hx.data(), n * 4);
+                pipe_sh[size_t(il)].upload(hs.data(), n * 4);
+                pipe_ids[size_t(il)].upload(ids.data(), ids.size() * 4);
+                pipe_w[size_t(il)].upload(w.data(), w.size() * 4);
+                pipe_out[size_t(il)].poison();
+            }
+            for (int r = 0; r < kEpRanks; ++r) qs[size_t(r)]->wait_and_throw();
+            for (int il = 0; il < kNumBlocks; ++il) {
+                comm.exchange_moe_ep6_gpu(pipe_owner[size_t(il)], pipe_M[size_t(il)], pipe_x[size_t(il)].as<float>(),
+                                          pipe_ids[size_t(il)].as<int32_t>(), pipe_w[size_t(il)].as<float>(),
+                                          run_local_gpu, pipe_sh[size_t(il)].as<float>(),
+                                          pipe_out[size_t(il)].as<float>(), true);
+            }
+            comm.wait_gpu_route_pending();
+            for (int il = 0; il < kNumBlocks; ++il) {
+                const size_t n = size_t(pipe_M[size_t(il)]) * kEmbd;
+                std::vector<float> got(n);
+                pipe_out[size_t(il)].download(got.data(), n * 4);
+                CHECK(std::memcmp(pipe_want[size_t(il)].data(), got.data(), n * 4) == 0);
+            }
+        }
+        // Mixed GPU-route -> host-route transition without explicit intermediate wait.
+        {
+            const int M = 2;
+            const size_t n = size_t(M) * kEmbd;
+            std::vector<int32_t> ids = {0, 64, 128, 192, 256, 320, 1, 65, 129, 193, 257, 321};
+            std::vector<float> w(ids.size(), 0.25f), hx(n, 1.0f), hs(n, 0.5f), slots(n * kTopK), want(n), got(n);
+            for (int m = 0; m < M; ++m)
+                for (int k = 0; k < kTopK; ++k) {
+                    const int id = ids[size_t(m) * kTopK + k];
+                    const float b = expert_bias(id / 64, id % 64), wk = w[size_t(m) * kTopK + k];
+                    for (int d = 0; d < kEmbd; ++d) slots[(size_t(m) * kTopK + k) * kEmbd + d] = (hx[size_t(m) * kEmbd + d] + b) * wk;
+                }
+            combine_ep6_slots_cpu(slots.data(), hs.data(), want.data(), M);
+            fx.x[2].upload(hx.data(), n * 4);
+            fx.sh[2].upload(hs.data(), n * 4);
+            fx.gpu_ids[2].upload(ids.data(), ids.size() * 4);
+            fx.gpu_w[2].upload(w.data(), w.size() * 4);
+            fx.out[2].poison();
+            comm.exchange_moe_ep6_gpu(2, M, fx.x[2].as<float>(), fx.gpu_ids[2].as<int32_t>(),
+                                      fx.gpu_w[2].as<float>(), run_local_gpu, fx.sh[2].as<float>(),
+                                      fx.out[2].as<float>(), true);
+            // Immediately invoke host-routed exchange_moe_ep6 on another owner without draining first.
+            fx.x[4].upload(hx.data(), n * 4);
+            fx.sh[4].upload(hs.data(), n * 4);
+            fx.out[4].poison();
+            comm.exchange_moe_ep6(4, M, fx.x[4].as<float>(), ids.data(), w.data(), run_local,
+                                  fx.sh[4].as<float>(), fx.out[4].as<float>());
+            comm.wait_pending_combines();
+            fx.out[2].download(got.data(), n * 4);
+            CHECK(std::memcmp(want.data(), got.data(), n * 4) == 0);
+            fx.out[4].download(got.data(), n * 4);
+            CHECK(std::memcmp(want.data(), got.data(), n * 4) == 0);
+        }
+        // Isolated bad-route rejection test (leaves shared comm healthy).
+        if (mode == EpP2pMode::On) {
+            Dsv41Ep6Comm neg_comm(qs, 2, 1, 1, EpP2pMode::On, false);
+            if (neg_comm.can_gpu_route_moe_ep6(1)) {
+                auto run_neg = [&](int r, const Dsv41Ep6GpuRankPlan36* d_rp, const float* xr, float* outr, int mh) {
+                    const size_t total = static_cast<size_t>(mh) * kEmbd;
+                    neg_comm.queue(r).parallel_for(
+                        sycl::nd_range<1>{sycl::range<1>{(total + 255) / 256 * 256}, sycl::range<1>{256}},
+                        TestExpertGpuPlanKernel{xr, d_rp, r, outr});
+                };
+                std::vector<int32_t> bad_ids = {-1, 0, 0, 0, 0, 0};
+                std::vector<float> bad_w(6, 1.0f), hx(kEmbd, 1.0f);
+                fx.x[0].upload(hx.data(), kEmbd * 4);
+                fx.gpu_ids[0].upload(bad_ids.data(), bad_ids.size() * 4);
+                fx.gpu_w[0].upload(bad_w.data(), bad_w.size() * 4);
+                neg_comm.exchange_moe_ep6_gpu(0, 1, fx.x[0].as<float>(), fx.gpu_ids[0].as<int32_t>(),
+                                              fx.gpu_w[0].as<float>(), run_neg, nullptr, fx.out[0].as<float>(), true);
+                CHECK(throws<std::runtime_error>([&] { neg_comm.wait_gpu_route_pending(); }));
+                // Sticky failed latch blocks subsequent calls until reset_gpu_route_state() clears it.
+                std::vector<int32_t> ok_ids = {0, 64, 128, 192, 256, 320};
+                std::vector<float> ok_w(6, 0.25f), slots(size_t(kTopK) * kEmbd), want(kEmbd), got(kEmbd);
+                for (int k = 0; k < kTopK; ++k) {
+                    const float b = expert_bias(k, 0);
+                    for (int d = 0; d < kEmbd; ++d) slots[size_t(k) * kEmbd + d] = (hx[d] + b) * 0.25f;
+                }
+                combine_ep6_slots_cpu(slots.data(), nullptr, want.data(), 1);
+                fx.gpu_ids[0].upload(ok_ids.data(), ok_ids.size() * 4);
+                fx.gpu_w[0].upload(ok_w.data(), ok_w.size() * 4);
+                CHECK(throws<std::runtime_error>([&] {
+                    neg_comm.exchange_moe_ep6_gpu(0, 1, fx.x[0].as<float>(), fx.gpu_ids[0].as<int32_t>(),
+                                                  fx.gpu_w[0].as<float>(), run_neg, nullptr, fx.out[0].as<float>(),
+                                                  true);
+                }));
+                neg_comm.reset_gpu_route_state();
+                fx.out[0].poison();
+                neg_comm.exchange_moe_ep6_gpu(0, 1, fx.x[0].as<float>(), fx.gpu_ids[0].as<int32_t>(),
+                                              fx.gpu_w[0].as<float>(), run_neg, nullptr, fx.out[0].as<float>(), true);
+                neg_comm.wait_gpu_route_pending();
+                fx.out[0].download(got.data(), kEmbd * 4);
+                CHECK(std::memcmp(want.data(), got.data(), kEmbd * 4) == 0);
+            }
+        }
+        std::printf("[%s] GPU-route EP6 suite PASS\n", label);
+    }
     res.failures = g_fail - fail0;
     return res;
 }
@@ -1170,6 +1438,9 @@ int main(int argc, char** argv) {
         }
     }
     try {
+#ifndef _WIN32
+        setenv("B70_DSV41_TARGET_EP_GPU_ROUTE", "1", 0);
+#endif
         const int rc = six ? run_six_cards(min_free_mib) : run_single_card(card);
         if (rc) ++g_fail;
     } catch (const std::exception& e) {

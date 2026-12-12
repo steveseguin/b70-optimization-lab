@@ -680,6 +680,116 @@ void gpu_mxfp4(sycl::queue& q, const std::vector<uint8_t>& w, int N, int K, cons
     }
 }
 
+void gpu_mxfp4_routed_hits_gpu_plan(sycl::queue& q) {
+    SplitMix64 rng{0x41D5A4B2ULL};
+    constexpr int kExperts = 22;
+    constexpr int kM = 8;
+    constexpr int kMaxHits = 24;
+    constexpr int K = ds::kHidden;
+    constexpr int FF = ds::kFfn;
+    constexpr int E = ds::kHidden;
+    constexpr float kClamp = 10.0f;
+
+    const auto gate_w = random_mxfp4(rng, size_t(kExperts) * FF, K, 112, 134);
+    const auto up_w = random_mxfp4(rng, size_t(kExperts) * FF, K, 113, 133);
+    const auto down_w = random_mxfp4(rng, size_t(kExperts) * E, FF, 114, 132);
+    const auto x_h = random_f32(rng, size_t(kM) * K, -1.0f, 1.0f);
+
+    Dev<uint8_t> d_gate(q, gate_w), d_up(q, up_w), d_down(q, down_w);
+    Dev<float> d_x(q, x_h);
+    Dev<float> d_act_ref(q, size_t(kMaxHits) * FF), d_act(q, size_t(kMaxHits) * FF);
+    Dev<float> d_out_ref(q, size_t(kMaxHits) * E), d_out(q, size_t(kMaxHits) * E);
+    Dev<float> d_g1(q, FF), d_u1(q, FF), d_d1(q, E);
+    Dev<b70::dsv41_ep::Dsv41Ep6GpuRankPlan36> d_plan(q, 1);
+
+    const size_t gate_stride = size_t(FF) * mx::row_bytes(K);
+    const size_t down_stride = size_t(E) * mx::row_bytes(FF);
+
+    // Negative argument rejections.
+    check(rejects_argument([&] {
+              mx::launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
+                  q, d_gate.p, gate_stride, d_up.p, gate_stride, d_x.p, d_act.p, nullptr,
+                  kMaxHits, kExperts, FF, K, kM, kClamp);
+          }) && rejects_argument([&] {
+              mx::launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
+                  q, d_gate.p, gate_stride, d_up.p, gate_stride, d_x.p, d_act.p, d_plan.p,
+                  37, kExperts, FF, K, kM, kClamp);
+          }) && rejects_argument([&] {
+              mx::launch_mxfp4_routed_hits_down_scale_gpu_plan(
+                  q, d_down.p, down_stride, d_act.p, d_out.p, nullptr, kMaxHits, kExperts, E, FF);
+          }),
+          "GPU mxfp4 routed gpu-plan rejects invalid args");
+
+    for (int nh : {0, 1, 7, 15, 24}) {
+        b70::dsv41_ep::Dsv41Ep6GpuRankPlan36 hp{};
+        hp.n_hits = nh;
+        hp.M = kM;
+        for (int h = 0; h < nh; ++h) {
+            hp.hit_tok[h] = static_cast<uint16_t>((h * 3) % kM);
+            hp.hit_expert[h] = static_cast<uint16_t>((h * 5 + 1) % kExperts);
+            hp.hit_weight[h] = (h % 5 == 0) ? -0.0f : float(1 + (h % 19)) / 13.0f;
+        }
+        q.memcpy(d_plan.p, &hp, sizeof(hp)).wait_and_throw();
+        d_act.poison();
+        d_out.poison();
+
+        const int max_h = std::max(nh, 1);
+        mx::launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
+            q, d_gate.p, gate_stride, d_up.p, gate_stride, d_x.p, d_act.p, d_plan.p,
+            max_h, kExperts, FF, K, kM, kClamp);
+        mx::launch_mxfp4_routed_hits_down_scale_gpu_plan(
+            q, d_down.p, down_stride, d_act.p, d_out.p, d_plan.p, max_h, kExperts, E, FF);
+        q.wait_and_throw();
+
+        const auto got_act = d_act.down();
+        const auto got_out = d_out.down();
+        if (nh == 0) {
+            bool clean = true;
+            for (int i = 0; i < FF; ++i)
+                if (std::bit_cast<uint32_t>(got_act[size_t(i)]) != UINT32_MAX) clean = false;
+            for (int i = 0; i < E; ++i)
+                if (std::bit_cast<uint32_t>(got_out[size_t(i)]) != UINT32_MAX) clean = false;
+            check(clean, "GPU mxfp4 routed gpu-plan nh=0 leaves buffers untouched");
+            continue;
+        }
+
+        std::vector<float> ref_act(size_t(nh) * FF), ref_out(size_t(nh) * E);
+        for (int h = 0; h < nh; ++h) {
+            const size_t le = size_t(hp.hit_expert[h]);
+            const float* x_tok = d_x.p + size_t(hp.hit_tok[h]) * K;
+            mx::launch_mxfp4_gemm(q, d_gate.p + le * gate_stride, x_tok, d_g1.p, FF, K, 1).wait_and_throw();
+            mx::launch_mxfp4_gemm(q, d_up.p + le * gate_stride, x_tok, d_u1.p, FF, K, 1).wait_and_throw();
+            q.parallel_for(sycl::nd_range<1>{size_t((FF + 127) / 128) * 128, 128},
+                           [g = d_g1.p, u = d_u1.p, a = d_act_ref.p + size_t(h) * FF](sycl::nd_item<1> it) {
+                               const int i = int(it.get_global_linear_id());
+                               if (i >= FF) return;
+                               const float gg = sycl::fmin(g[i], kClamp);
+                               const float uu = sycl::fmax(-kClamp, sycl::fmin(u[i], kClamp));
+                               a[i] = (gg / (1.0f + sycl::exp(-gg))) * uu;
+                           });
+            mx::launch_mxfp4_gemm(q, d_down.p + le * down_stride, d_act_ref.p + size_t(h) * FF, d_d1.p, E, FF, 1);
+            q.parallel_for(sycl::nd_range<1>{size_t((E + 127) / 128) * 128, 128},
+                           [src = d_d1.p, dst = d_out_ref.p + size_t(h) * E, wt = hp.hit_weight[h]](sycl::nd_item<1> it) {
+                               const int i = int(it.get_global_linear_id());
+                               if (i >= E) return;
+                               dst[i] = src[i] * wt;
+                           });
+        }
+        q.wait_and_throw();
+        const auto act_ref_h = d_act_ref.down();
+        const auto out_ref_h = d_out_ref.down();
+        std::copy_n(act_ref_h.begin(), ref_act.size(), ref_act.begin());
+        std::copy_n(out_ref_h.begin(), ref_out.size(), ref_out.begin());
+        std::vector<float> got_act_n(got_act.begin(), got_act.begin() + std::ptrdiff_t(ref_act.size()));
+        std::vector<float> got_out_n(got_out.begin(), got_out.begin() + std::ptrdiff_t(ref_out.size()));
+        const Diff da = diff(got_act_n, ref_act);
+        const Diff do_ = diff(got_out_n, ref_out);
+        check(da.max_abs == 0.0 && da.ulp_diff == 0 && do_.max_abs == 0.0 && do_.ulp_diff == 0,
+              ("GPU mxfp4 routed gpu-plan nh=" + std::to_string(nh) + " 0-ULP").c_str(),
+              fmt("act ulp %.0f, out ulp %.0f", double(da.ulp_diff), double(do_.ulp_diff)));
+    }
+}
+
 void gpu_attention(sycl::queue& q) {
     Dev<sycl::half> ring(q, kRingElems);
     for (int M : kInjections) {
@@ -1014,6 +1124,7 @@ int run_gpu(const RealData& rd) {
     } else {
         std::printf("SKIPPED GPU real-weight markov chain: checkpoint not present\n");
     }
+    gpu_mxfp4_routed_hits_gpu_plan(q);
     gpu_markov_nonfinite(q);
     q.wait_and_throw();
     return 0;

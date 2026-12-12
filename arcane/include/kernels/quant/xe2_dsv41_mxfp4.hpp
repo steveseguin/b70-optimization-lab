@@ -20,11 +20,18 @@
 // Host-only builds (-DB70_SHARED_HOST_ONLY) get the constants and CPU oracles.
 
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
+
+#if __has_include("runtime/dsv41_ep.hpp")
+#include "runtime/dsv41_ep.hpp"
+#else
+#include "dsv41_ep.hpp"
+#endif
 
 #ifndef B70_SHARED_HOST_ONLY
 #include <sycl/sycl.hpp>
@@ -229,6 +236,191 @@ inline sycl::event launch_mxfp4_gemm(sycl::queue& q, const uint8_t* w, const flo
     if (M == 2) return detail::launch_tiles<2>(q, w, x, y, N, K, M);
     if (M <= 4) return detail::launch_tiles<4>(q, w, x, y, N, K, M);
     return detail::launch_tiles<8>(q, w, x, y, N, K, M);
+}
+
+namespace detail {
+
+struct Mxfp4RoutedHitsGateUpClampGpuPlanKernel : Properties {
+    const uint8_t* w_gate;
+    size_t gate_expert_bytes;
+    const uint8_t* w_up;
+    size_t up_expert_bytes;
+    const float* x;
+    float* act_out;
+    const b70::dsv41_ep::Dsv41Ep6GpuRankPlan36* plan;
+    int FF;
+    int K;
+    size_t rb;
+    size_t row_groups;
+    float clamp_limit;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t wg = it.get_group(0);
+        const int hit = int(wg / row_groups);
+        if (hit < 0 || hit >= plan->n_hits) return;
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int n = int(wg % row_groups) * kRowsPerWg + int(sg.get_group_linear_id());
+        if (n >= FF) return;
+        const size_t le = size_t(plan->hit_expert[hit]);
+        const size_t tok = size_t(plan->hit_tok[hit]);
+        const int nb = K / kBlockElems;
+        const uint8_t* wg_row = w_gate + le * gate_expert_bytes + size_t(n) * rb;
+        const uint8_t* wu_row = w_up + le * up_expert_bytes + size_t(n) * rb;
+        const float* x_row = x + tok * size_t(K) + lane;
+        float ag = 0.0f;
+        float au = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blkg = wg_row + size_t(b) * kBlockBytes;
+            const uint8_t* blku = wu_row + size_t(b) * kBlockBytes;
+            const float dg = e8m0_to_fp32_half(blkg[0]);
+            const float du = e8m0_to_fp32_half(blku[0]);
+            const uint32_t qg = blkg[1 + lane];
+            const uint32_t qu = blku[1 + lane];
+            const float wlog = float(mxfp4_value(qg & 0x0Fu)) * dg;
+            const float whig = float(mxfp4_value(qg >> 4)) * dg;
+            const float wlou = float(mxfp4_value(qu & 0x0Fu)) * du;
+            const float whiu = float(mxfp4_value(qu >> 4)) * du;
+            const float xlo = x_row[size_t(b) * kBlockElems];
+            const float xhi = x_row[size_t(b) * kBlockElems + kSubGroup];
+            ag = ag + wlog * xlo;
+            ag = ag + whig * xhi;
+            au = au + wlou * xlo;
+            au = au + whiu * xhi;
+        }
+        ag = ag + sycl::permute_group_by_xor(sg, ag, 8u);
+        ag = ag + sycl::permute_group_by_xor(sg, ag, 4u);
+        ag = ag + sycl::permute_group_by_xor(sg, ag, 2u);
+        ag = ag + sycl::permute_group_by_xor(sg, ag, 1u);
+        au = au + sycl::permute_group_by_xor(sg, au, 8u);
+        au = au + sycl::permute_group_by_xor(sg, au, 4u);
+        au = au + sycl::permute_group_by_xor(sg, au, 2u);
+        au = au + sycl::permute_group_by_xor(sg, au, 1u);
+        if (lane == 0) {
+            const float gg = sycl::fmin(ag, clamp_limit);
+            const float uu = sycl::fmax(-clamp_limit, sycl::fmin(au, clamp_limit));
+            act_out[size_t(hit) * size_t(FF) + size_t(n)] = (gg / (1.0f + sycl::exp(-gg))) * uu;
+        }
+    }
+};
+
+struct Mxfp4RoutedHitsDownScaleGpuPlanKernel : Properties {
+    const uint8_t* w_down;
+    size_t down_expert_bytes;
+    const float* act_in;
+    float* out;
+    const b70::dsv41_ep::Dsv41Ep6GpuRankPlan36* plan;
+    int E;
+    int FF;
+    size_t rb;
+    size_t row_groups;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t wg = it.get_group(0);
+        const int hit = int(wg / row_groups);
+        if (hit < 0 || hit >= plan->n_hits) return;
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int n = int(wg % row_groups) * kRowsPerWg + int(sg.get_group_linear_id());
+        if (n >= E) return;
+        const size_t le = size_t(plan->hit_expert[hit]);
+        const float wt = plan->hit_weight[hit];
+        const int nb = FF / kBlockElems;
+        const uint8_t* wd_row = w_down + le * down_expert_bytes + size_t(n) * rb;
+        const float* a_row = act_in + size_t(hit) * size_t(FF) + lane;
+        float ad = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = wd_row + size_t(b) * kBlockBytes;
+            const float d = e8m0_to_fp32_half(blk[0]);
+            const uint32_t q = blk[1 + lane];
+            const float wlo = float(mxfp4_value(q & 0x0Fu)) * d;
+            const float whi = float(mxfp4_value(q >> 4)) * d;
+            ad = ad + wlo * a_row[size_t(b) * kBlockElems];
+            ad = ad + whi * a_row[size_t(b) * kBlockElems + kSubGroup];
+        }
+        ad = ad + sycl::permute_group_by_xor(sg, ad, 8u);
+        ad = ad + sycl::permute_group_by_xor(sg, ad, 4u);
+        ad = ad + sycl::permute_group_by_xor(sg, ad, 2u);
+        ad = ad + sycl::permute_group_by_xor(sg, ad, 1u);
+        if (lane == 0) {
+            out[size_t(hit) * size_t(E) + size_t(n)] = ad * wt;
+        }
+    }
+};
+
+inline size_t checked_mul_sz(size_t a, size_t b, const char* msg) {
+    if (a != 0 && b > (std::numeric_limits<size_t>::max)() / a) throw std::overflow_error(msg);
+    return a * b;
+}
+
+}  // namespace detail
+
+inline sycl::event launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
+    sycl::queue& q, const uint8_t* w_gate, size_t gate_expert_bytes, const uint8_t* w_up, size_t up_expert_bytes,
+    const float* x, float* act_out, const b70::dsv41_ep::Dsv41Ep6GpuRankPlan36* plan,
+    int max_hits, int n_local_experts, int FF, int K, int M, float clamp_limit) {
+    validate_shape(FF, K, M);
+    if (!q.is_in_order()) throw std::invalid_argument("mxfp4 gpu-plan gate_up: requires an in-order queue");
+    if (max_hits < 1 || max_hits > b70::dsv41_ep::kGpuRouteMaxSlots || n_local_experts <= 0)
+        throw std::invalid_argument("mxfp4 gpu-plan gate_up: invalid max_hits or n_local_experts");
+    if (!(clamp_limit > 0.0f) || !std::isfinite(clamp_limit))
+        throw std::invalid_argument("mxfp4 gpu-plan gate_up: invalid clamp_limit");
+    if (!w_gate || !w_up || !x || !act_out || !plan)
+        throw std::invalid_argument("mxfp4 gpu-plan gate_up: null device pointer");
+    const size_t rb = row_bytes(K);
+    if (gate_expert_bytes < detail::checked_mul_sz(size_t(FF), rb, "mxfp4 gpu-plan gate_up: stride overflow") ||
+        up_expert_bytes < detail::checked_mul_sz(size_t(FF), rb, "mxfp4 gpu-plan gate_up: stride overflow"))
+        throw std::invalid_argument("mxfp4 gpu-plan gate_up: invalid expert stride");
+    const size_t act_bytes = detail::checked_mul_sz(
+        detail::checked_mul_sz(size_t(max_hits), size_t(FF), "mxfp4 gpu-plan gate_up: act overflow"),
+        sizeof(float), "mxfp4 gpu-plan gate_up: act bytes overflow");
+    const size_t x_bytes = detail::checked_mul_sz(
+        detail::checked_mul_sz(size_t(M), size_t(K), "mxfp4 gpu-plan gate_up: x overflow"),
+        sizeof(float), "mxfp4 gpu-plan gate_up: x bytes overflow");
+    const size_t gate_bank_bytes =
+        detail::checked_mul_sz(size_t(n_local_experts), gate_expert_bytes, "mxfp4 gpu-plan gate_up: gate bank overflow");
+    const size_t up_bank_bytes =
+        detail::checked_mul_sz(size_t(n_local_experts), up_expert_bytes, "mxfp4 gpu-plan gate_up: up bank overflow");
+    if (!detail::ranges_disjoint(act_out, act_bytes, x, x_bytes) ||
+        !detail::ranges_disjoint(act_out, act_bytes, w_gate, gate_bank_bytes) ||
+        !detail::ranges_disjoint(act_out, act_bytes, w_up, up_bank_bytes))
+        throw std::invalid_argument("mxfp4 gpu-plan gate_up: act_out aliases input buffer");
+    const size_t row_groups = (size_t(FF) + detail::kRowsPerWg - 1) / detail::kRowsPerWg;
+    const size_t groups = size_t(max_hits) * row_groups;
+    return q.parallel_for(sycl::nd_range<1>{groups * detail::kWg, size_t(detail::kWg)},
+                          detail::Mxfp4RoutedHitsGateUpClampGpuPlanKernel{
+                              {}, w_gate, gate_expert_bytes, w_up, up_expert_bytes, x, act_out, plan,
+                              FF, K, rb, row_groups, clamp_limit});
+}
+
+inline sycl::event launch_mxfp4_routed_hits_down_scale_gpu_plan(
+    sycl::queue& q, const uint8_t* w_down, size_t down_expert_bytes, const float* act_in, float* out,
+    const b70::dsv41_ep::Dsv41Ep6GpuRankPlan36* plan, int max_hits, int n_local_experts, int E, int FF) {
+    validate_shape(E, FF, max_hits);
+    if (!q.is_in_order()) throw std::invalid_argument("mxfp4 gpu-plan down: requires an in-order queue");
+    if (max_hits < 1 || max_hits > b70::dsv41_ep::kGpuRouteMaxSlots || n_local_experts <= 0)
+        throw std::invalid_argument("mxfp4 gpu-plan down: invalid max_hits or n_local_experts");
+    if (!w_down || !act_in || !out || !plan)
+        throw std::invalid_argument("mxfp4 gpu-plan down: null device pointer");
+    const size_t rb = row_bytes(FF);
+    if (down_expert_bytes < detail::checked_mul_sz(size_t(E), rb, "mxfp4 gpu-plan down: stride overflow"))
+        throw std::invalid_argument("mxfp4 gpu-plan down: invalid expert stride");
+    const size_t out_bytes = detail::checked_mul_sz(
+        detail::checked_mul_sz(size_t(max_hits), size_t(E), "mxfp4 gpu-plan down: out overflow"),
+        sizeof(float), "mxfp4 gpu-plan down: out bytes overflow");
+    const size_t act_bytes = detail::checked_mul_sz(
+        detail::checked_mul_sz(size_t(max_hits), size_t(FF), "mxfp4 gpu-plan down: act overflow"),
+        sizeof(float), "mxfp4 gpu-plan down: act bytes overflow");
+    const size_t down_bank_bytes =
+        detail::checked_mul_sz(size_t(n_local_experts), down_expert_bytes, "mxfp4 gpu-plan down: bank overflow");
+    if (!detail::ranges_disjoint(out, out_bytes, act_in, act_bytes) ||
+        !detail::ranges_disjoint(out, out_bytes, w_down, down_bank_bytes))
+        throw std::invalid_argument("mxfp4 gpu-plan down: out aliases input buffer");
+    const size_t row_groups = (size_t(E) + detail::kRowsPerWg - 1) / detail::kRowsPerWg;
+    const size_t groups = size_t(max_hits) * row_groups;
+    return q.parallel_for(sycl::nd_range<1>{groups * detail::kWg, size_t(detail::kWg)},
+                          detail::Mxfp4RoutedHitsDownScaleGpuPlanKernel{
+                              {}, w_down, down_expert_bytes, act_in, out, plan, E, FF, rb, row_groups});
 }
 #endif  // B70_SHARED_HOST_ONLY
 

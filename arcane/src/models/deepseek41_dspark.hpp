@@ -265,6 +265,7 @@ public:
         dsv41_dspark::launch_markov_head(q, a);
         q.memcpy(&host_tc_, L_.tok_conf, sizeof(host_tc_));
         q.wait_and_throw();
+        comm_.wait_gpu_route_pending();
         if (test_reject_every_ > 0 && ((stats_.drafts + 1) % test_reject_every_) == 0)
             host_tc_.tok[1] = dsv41_dspark::kInvalidProposal;
         for (int i = 0; i < nd; ++i) {
@@ -308,6 +309,7 @@ private:
     struct RankBufs {
         std::array<ExpertSlice, kStages> experts{};
         float *ex_g = nullptr, *ex_u = nullptr, *ex_a = nullptr;   // one routed-expert row [2304]
+        float* ex_a_batch = nullptr;                              // GPU-plan routed activations [15, 2304]
         float* embd = nullptr;                                    // [5, 5120]: lookup on rank 4, received on rank 5
     };
     struct Layout {
@@ -486,6 +488,7 @@ private:
         rb.ex_g = a.take<float>(kFf);
         rb.ex_u = a.take<float>(kFf);
         rb.ex_a = a.take<float>(kFf);
+        rb.ex_a_batch = a.take<float>(size_t(kBlockMax * kTopK) * kFf);
         if (r == kEmbdRank || r == kOwner) rb.embd = a.take<float>(size_t(kBlockMax) * kEmbd);
         if (r != kOwner) return;
 
@@ -719,9 +722,6 @@ private:
         dsv41_attn::matmul_f32_f32acc(q, st.router, L_.cur, L_.router_logits, B_, dsv41_dspark::kExperts, kEmbd);
         dsv41::launch_dsv41_route_topk(q, L_.router_logits, st.exp_probs_b, ids, w, B_, dsv41_dspark::kExperts,
                                        kTopK, w_scale_, 1e-20f);
-        comm_.try_enqueue_preexport_x(kOwner, L_.cur, B_);
-        dsv41_ep::read_ep6_router_packet(q, L_.route_packet, host_packet_.data(), host_ids_.data(), host_w_.data(),
-                                         slots);
         const auto shared = [&] {
             project_rows(q, st.sh_gate, L_.cur, L_.sh_g, B_);
             project_rows(q, st.sh_up, L_.cur, L_.sh_u, B_);
@@ -729,6 +729,27 @@ private:
             project_rows(q, st.sh_down, L_.sh_a, L_.sh_out, B_);
         };
         const bool overlap = comm_.overlap_enabled();
+        if (comm_.can_gpu_route_dspark_ep6(B_)) {
+            comm_.exchange_dspark_ep6_gpu(
+                kOwner, B_, L_.cur, ids, w,
+                [&](int rank, const dsv41_ep::Dsv41Ep6GpuRankPlan36* d_plan, const float* xr, float* outr,
+                    int max_hits) {
+                    auto& qr = devs_[size_t(rank)].q;
+                    const RankBufs& rb = L_.rank[size_t(rank)];
+                    const ExpertSlice& e = rb.experts[size_t(s)];
+                    dsv41_mxfp4::launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
+                        qr, e.gate, e.gate_bytes, e.up, e.up_bytes, xr, rb.ex_a_batch, d_plan, max_hits, e.count,
+                        kFf, kEmbd, B_, kSwigluClamp);
+                    dsv41_mxfp4::launch_mxfp4_routed_hits_down_scale_gpu_plan(
+                        qr, e.down, e.down_bytes, rb.ex_a_batch, outr, d_plan, max_hits, e.count, kEmbd, kFf);
+                },
+                L_.sh_out, L_.moe_out, shared);
+            stats_.hits += size_t(B_) * kTopK;
+            return;
+        }
+        comm_.try_enqueue_preexport_x(kOwner, L_.cur, B_);
+        dsv41_ep::read_ep6_router_packet(q, L_.route_packet, host_packet_.data(), host_ids_.data(), host_w_.data(),
+                                         slots);
         if (!overlap) shared();
         const auto plan = comm_.exchange_dspark_ep6(
             kOwner, B_, L_.cur, host_ids_.data(), host_w_.data(),

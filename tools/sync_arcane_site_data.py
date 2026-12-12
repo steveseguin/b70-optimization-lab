@@ -160,12 +160,21 @@ FAMILIES = (
 )
 
 
-def lab_profiles(row, pointer, checks=None, model=None):
+def lab_profiles(row, pointer, checks=None, model=None, declared_cards=frozenset()):
     if row.get("verified") is False or row.get("status", "ok") not in ("ok", "pass", "passed"):
         raise ValueError(f"{pointer}: unverified or failed measurement")
     checks = {**(checks or {}), **{k: v for k, v in row.items()
                                   if type(v) is bool or k.endswith("_parity_tokens")}}
     model = row.get("model", model)
+    # A canonical card count explicitly scopes this subtree. A track name can
+    # describe multiple setups, and a device selector alone is not a count.
+    card_label = row.get("cards")
+    if isinstance(card_label, str):
+        if re.fullmatch(r"[1-9][0-9]*x", card_label):
+            declared_cards = declared_cards | {card_label}
+        elif declared_cards and re.fullmatch(r"[0-9]+(?:,[0-9]+)*", card_label):
+            devices = {int(device) for device in card_label.split(",")}
+            declared_cards = declared_cards | {f"{len(devices)}x"}
     name = pointer.split("#")[1].lower()
     metrics = {k: v for k, v in row.items()
                if k.endswith(("_tok_s", "_tps", "_ms")) or k == "tok_s"}
@@ -175,12 +184,12 @@ def lab_profiles(row, pointer, checks=None, model=None):
             if not all(positive(n) for n in values):
                 raise ValueError(f"{pointer}: invalid {key}")
         label = row.get("label", "")
-        # Track titles can name multiple experiments. Only a subtest or
-        # individual field can establish which card count belongs to a rate.
+        # Do not infer topology from track titles. Any contradictory evidence
+        # from declarations, subtest paths or metric names leaves it unknown.
         scope = name.split("/")[2:]
         topology = re.findall(r"(?:^|[-_ /])(\d+x|tp\d+)(?=$|[-_ /])",
                               " ".join(scope + list(metrics)))
-        cards = {t[2:] + "x" if t.startswith("tp") else t for t in topology}
+        cards = declared_cards | {t[2:] + "x" if t.startswith("tp") else t for t in topology}
         mode = row.get("mode") or next((m for m in ("lossless", "balanced", "speed")
                                        if m in name or m in label.lower()
                                        or all(k.startswith(m + "_") for k in metrics)), None)
@@ -196,7 +205,7 @@ def lab_profiles(row, pointer, checks=None, model=None):
         }
     for key, child in row.items():
         if isinstance(child, dict) and key not in ("prompts", "tok_s"):
-            yield from lab_profiles(child, f"{pointer}/{key}", checks, model)
+            yield from lab_profiles(child, f"{pointer}/{key}", checks, model, declared_cards)
 
 
 def add_media(media, vision, data, path):

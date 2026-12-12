@@ -292,6 +292,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
     bool fused_routed_hits = true, group_routed_hits = true, uniform_cnt_hits = true, fuse_k23_hits = true,
          hits_hist = false, ep_profile = false;
+    int gpu_plan_groups = 0;
     float rms_eps = 1e-20f, hc_eps = 1e-6f, weights_scale = 1.5f;
     int hc_iters = 20;
     std::vector<Block> blocks;
@@ -1101,12 +1102,15 @@ class DeepSeek41Graph final : public ModelGraph {
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
-                     "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d async_combine=%d\n",
+                     "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
+                     "async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
                      int(fused_routed_hits), int(group_routed_hits), int(uniform_cnt_hits), int(fuse_k23_hits),
-                     int(ep_comm->direct_combine_enabled()), int(ep_comm->async_combine_enabled()));
+                     int(ep_comm->direct_combine_enabled()), int(ep_comm->async_combine_enabled()),
+                     int(ep_comm->target_gpu_route_enabled()), int(ep_comm->draft_gpu_route_enabled()),
+                     int(ep_comm->gpu_mailbox_ready()));
     }
 
 public:
@@ -1125,6 +1129,7 @@ public:
         fuse_k23_hits = dsv41_hits_fuse_k23_enabled();
         hits_hist = env_flag("B70_DSV41_HITS_HIST", false);
         ep_profile = env_flag("B70_DSV41_EP_PROFILE", false);
+        gpu_plan_groups = std::max(0, env_int("B70_DSV41_GPU_PLAN_GROUPS", 0));
         trace = env_flag("B70_DSV41_TRACE", false);
         packed_router_readback = env_flag("B70_DSV41_PACKED_ROUTER_READBACK", true);
         // DSpark: validate the whole draft file before any target weight is read.
@@ -1557,6 +1562,45 @@ private:
         auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
         dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, route_ids, route_w, M, kExperts, kTopK,
                                        weights_scale, 1e-20f);
+        const auto shared = [&] {
+            project(q, b.sh_gate, rk.cur, rk.sh_g, M);
+            project(q, b.sh_up, rk.cur, rk.sh_u, M);
+            dsv41::launch_dsv41_swiglu_clamp(q, rk.sh_g, rk.sh_u, rk.sh_a, size_t(M) * kFf, b.clamp_shexp);
+            project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+        };
+        const bool independent = row_invariant || verify_rows_ > 0 || M == 1;
+        auto can_fuse_type = [&](uint32_t t) {
+            return dsv41_hits_iquant_supported(t) && (fuse_k23_hits || !dsv41_hits_k23_type(t));
+        };
+        bool all_ranks_fuse_down = independent && fused_routed_hits && !hits_hist &&
+                                   ep_comm->can_gpu_route_moe_ep6(M);
+        for (int r = 0; all_ranks_fuse_down && r < kRanks; ++r) {
+            const ExpertBank& er = experts[size_t(b.il)][size_t(r)];
+            if (er.gate.type != er.up.type || !can_fuse_type(er.gate.type) || !can_fuse_type(er.down.type)) {
+                all_ranks_fuse_down = false;
+            }
+        }
+        if (all_ranks_fuse_down) {
+            ep_comm->exchange_moe_ep6_gpu(
+                b.owner, M, rk.cur, route_ids, route_w,
+                [&](int rank, const dsv41_ep::Dsv41Ep6GpuRankPlan36* d_plan, const float* xr, float* outr,
+                    int max_hits) {
+                    auto& qr = devs[size_t(rank)].q;
+                    Rank& rr = ranks[size_t(rank)];
+                    const ExpertBank& e = experts[size_t(b.il)][size_t(rank)];
+                    launch_dsv41_routed_hits_gate_up_clamp_gpu_plan(
+                        qr, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
+                        xr, rr.ex_a_batch, d_plan, max_hits, M, kLocalExperts, kFf, kEmbd,
+                        b.clamp_exp, uniform_cnt_hits, gpu_plan_groups);
+                    launch_dsv41_routed_hits_down_scale_gpu_plan(
+                        qr, e.down.type, e.down.ptr, e.down.expert_bytes,
+                        rr.ex_a_batch, outr, d_plan, max_hits, kLocalExperts, kEmbd, kFf,
+                        uniform_cnt_hits, gpu_plan_groups);
+                },
+                rk.sh_out, rk.moe_out, group_routed_hits, shared);
+            n_hits += slots;
+            return;
+        }
         ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
         // Routes to pageable host memory: one waited copy of the packet, or (packed readback off) two waited copies.
         if (packed_router_readback) {
@@ -1569,12 +1613,6 @@ private:
             q.wait_and_throw();
         }
         if (ep_profile) router_d2h_s += now_s() - t_rt0;
-        const auto shared = [&] {
-            project(q, b.sh_gate, rk.cur, rk.sh_g, M);
-            project(q, b.sh_up, rk.cur, rk.sh_u, M);
-            dsv41::launch_dsv41_swiglu_clamp(q, rk.sh_g, rk.sh_u, rk.sh_a, size_t(M) * kFf, b.clamp_shexp);
-            project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
-        };
         const bool overlap = ep_comm->overlap_enabled();
         if (!overlap) shared();
         if (hits_hist) {
@@ -1747,6 +1785,7 @@ private:
             if (!verify && tap_rows_ > 0)
                 dspark->inject_taps(taps[0], taps[1], taps[2], pos0 + tap_first_, tap_rows_);
             for (auto& d : devs) d.q.wait_and_throw();
+            ep_comm->on_all_queues_synced_check_health();
         } catch (...) {
             fail_closed(hist0);
             throw;
@@ -1834,9 +1873,13 @@ public:
         try {
             nd = dspark->draft_block(cur_tok, cap, cur_pos, batch.data() + 1);
         } catch (...) {
-            // The drafter writes no ring and the target state is untouched: drain the queues and report.
+            // The drafter writes no ring and the target state is untouched: drain queues and clear any
+            // failed GPU-route state so subsequent calls or reset() remain unblocked.
             for (auto& d : devs) {
                 try { d.q.wait(); } catch (...) {}
+            }
+            if (ep_comm) {
+                try { ep_comm->reset_gpu_route_state(); } catch (...) {}
             }
             throw;
         }
@@ -1922,6 +1965,7 @@ public:
             mirrors[size_t(i)].reset(devs[size_t(dsv41_ep::kSource20MirrorRanks[size_t(i)])].q);
         if (dspark) dspark->reset(devs[size_t(dsv41_ep::kHeadOwnerRank)].q);
         for (auto& d : devs) d.q.wait_and_throw();
+        if (ep_comm) ep_comm->reset_gpu_route_state();
         cur_pos = 0;
         k_sel.fill(0);
         last_k_blk = 0;

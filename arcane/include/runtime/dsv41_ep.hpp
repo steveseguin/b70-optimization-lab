@@ -284,6 +284,17 @@ inline bool env_flag_on_default_true(const char* name) noexcept {
     return !v || std::strcmp(v, "0") != 0;
 }
 
+inline bool env_flag_with_fallback(const char* name, bool fallback) noexcept {
+    const char* v = std::getenv(name);
+    return v ? (std::strcmp(v, "0") != 0) : fallback;
+}
+
+inline bool target_gpu_route_from_env(bool gpu_route) noexcept {
+    if (const char* v = std::getenv("B70_DSV41_TARGET_EP_GPU_ROUTE")) return std::strcmp(v, "0") != 0;
+    if (const char* v = std::getenv("B70_DSV41_EP_GPU_ROUTE")) return gpu_route && std::strcmp(v, "1") == 0;
+    return false;
+}
+
 namespace detail {
 inline size_t check_combine(const float* slots, const float* shexp, float* dst, int M, int D, int top_k) {
     if (M < 1 || D < 1 || !slots || !dst)
@@ -345,6 +356,117 @@ inline EpP2pMode ep_p2p_mode_from_env() { return parse_ep_p2p_mode(std::getenv("
 inline const char* ep_p2p_mode_name(EpP2pMode m) noexcept {
     return m == EpP2pMode::Auto ? "auto" : m == EpP2pMode::On ? "1" : "0";
 }
+
+// Pure-scalar bit-packed slot table (zero C arrays -> private_size == 0) holding up to 96
+// (rank, hit_idx) entries encoded as (rank & 7u) | (hit_idx << 3).
+inline constexpr int kDirectCombineMaxSlots = 96;
+inline constexpr int kGpuRouteMaxSlots = 36;
+
+struct EpDirectSlotMap96 {
+    uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
+    uint64_t w8 = 0, w9 = 0, w10 = 0, w11 = 0, w12 = 0, w13 = 0, w14 = 0, w15 = 0;
+    uint64_t w16 = 0, w17 = 0, w18 = 0, w19 = 0, w20 = 0, w21 = 0, w22 = 0, w23 = 0;
+
+    void set(int idx, uint16_t v) noexcept {
+        if (idx < 0 || idx >= kDirectCombineMaxSlots) return;
+        const uint64_t bits = uint64_t(v) << ((idx & 3) * 16);
+        const uint64_t mask = uint64_t{0xFFFFu} << ((idx & 3) * 16);
+        const int word = idx >> 2;
+        if (word == 0) w0 = (w0 & ~mask) | bits;
+        else if (word == 1) w1 = (w1 & ~mask) | bits;
+        else if (word == 2) w2 = (w2 & ~mask) | bits;
+        else if (word == 3) w3 = (w3 & ~mask) | bits;
+        else if (word == 4) w4 = (w4 & ~mask) | bits;
+        else if (word == 5) w5 = (w5 & ~mask) | bits;
+        else if (word == 6) w6 = (w6 & ~mask) | bits;
+        else if (word == 7) w7 = (w7 & ~mask) | bits;
+        else if (word == 8) w8 = (w8 & ~mask) | bits;
+        else if (word == 9) w9 = (w9 & ~mask) | bits;
+        else if (word == 10) w10 = (w10 & ~mask) | bits;
+        else if (word == 11) w11 = (w11 & ~mask) | bits;
+        else if (word == 12) w12 = (w12 & ~mask) | bits;
+        else if (word == 13) w13 = (w13 & ~mask) | bits;
+        else if (word == 14) w14 = (w14 & ~mask) | bits;
+        else if (word == 15) w15 = (w15 & ~mask) | bits;
+        else if (word == 16) w16 = (w16 & ~mask) | bits;
+        else if (word == 17) w17 = (w17 & ~mask) | bits;
+        else if (word == 18) w18 = (w18 & ~mask) | bits;
+        else if (word == 19) w19 = (w19 & ~mask) | bits;
+        else if (word == 20) w20 = (w20 & ~mask) | bits;
+        else if (word == 21) w21 = (w21 & ~mask) | bits;
+        else if (word == 22) w22 = (w22 & ~mask) | bits;
+        else if (word == 23) w23 = (w23 & ~mask) | bits;
+    }
+
+    [[gnu::always_inline]] uint16_t get(int idx) const noexcept {
+        const int word = idx >> 2;
+        uint64_t v = w0;
+        if (word == 1) v = w1;
+        else if (word == 2) v = w2;
+        else if (word == 3) v = w3;
+        else if (word == 4) v = w4;
+        else if (word == 5) v = w5;
+        else if (word == 6) v = w6;
+        else if (word == 7) v = w7;
+        else if (word == 8) v = w8;
+        else if (word == 9) v = w9;
+        else if (word == 10) v = w10;
+        else if (word == 11) v = w11;
+        else if (word == 12) v = w12;
+        else if (word == 13) v = w13;
+        else if (word == 14) v = w14;
+        else if (word == 15) v = w15;
+        else if (word == 16) v = w16;
+        else if (word == 17) v = w17;
+        else if (word == 18) v = w18;
+        else if (word == 19) v = w19;
+        else if (word == 20) v = w20;
+        else if (word == 21) v = w21;
+        else if (word == 22) v = w22;
+        else if (word == 23) v = w23;
+        return uint16_t((v >> ((idx & 3) * 16)) & 0xFFFFu);
+    }
+};
+
+// Device-resident per-rank route plan for small-M EP6 exchanges (M * TopK <= 36).
+// Holds both the grouped plan (for deepseek41_moe_hits.hpp) and raw (m, k) ordered
+// hits (for DSpark MXFP4 and on-demand last_gather_dev reconstruction).
+struct alignas(64) Dsv41Ep6GpuRankPlan36 {
+    int32_t n_hits;
+    int32_t n_groups;
+    int32_t max_group_len;
+    int32_t span_first;
+    int32_t span_count;
+    int32_t M;
+    int32_t pad0;
+    int32_t pad1;
+    uint16_t group_expert[kGpuRouteMaxSlots];
+    uint8_t group_start[kGpuRouteMaxSlots];
+    uint8_t group_len[kGpuRouteMaxSlots];
+    uint16_t group_tok[kGpuRouteMaxSlots];
+    uint16_t group_slot[kGpuRouteMaxSlots];
+    float group_weight[kGpuRouteMaxSlots];
+    uint16_t hit_tok[kGpuRouteMaxSlots];
+    uint8_t hit_slot_k[kGpuRouteMaxSlots];
+    uint8_t pad_raw[kGpuRouteMaxSlots];
+    uint16_t hit_expert[kGpuRouteMaxSlots];
+    float hit_weight[kGpuRouteMaxSlots];
+    uint32_t pad_tail[2];
+};
+static_assert(sizeof(Dsv41Ep6GpuRankPlan36) == 832);
+static_assert((sizeof(Dsv41Ep6GpuRankPlan36) % 64) == 0);
+
+struct alignas(64) Dsv41Ep6GpuOwnerPlan36 {
+    EpDirectSlotMap96 slot_map;
+    int32_t M;
+    int32_t top_k;
+    int32_t bad_route;
+    int32_t pad0;
+    int32_t rank_n_hits[kEpRanks];
+    int32_t pad_tail[6];
+};
+static_assert(sizeof(Dsv41Ep6GpuOwnerPlan36) == 256);
+static_assert((sizeof(Dsv41Ep6GpuOwnerPlan36) % 64) == 0);
 
 // =====================================================================================================
 // Part B — SYCL + Level Zero transport
@@ -501,76 +623,6 @@ inline void launch_combine(sycl::queue& q, const float* gather, const float* she
 }
 }  // namespace detail
 
-inline constexpr int kDirectCombineMaxSlots = 96;
-
-// Pure-scalar bit-packed slot table (zero C arrays -> private_size == 0) holding up to 96
-// (rank, hit_idx) entries encoded as (rank & 7u) | (hit_idx << 3).
-struct EpDirectSlotMap96 {
-    uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
-    uint64_t w8 = 0, w9 = 0, w10 = 0, w11 = 0, w12 = 0, w13 = 0, w14 = 0, w15 = 0;
-    uint64_t w16 = 0, w17 = 0, w18 = 0, w19 = 0, w20 = 0, w21 = 0, w22 = 0, w23 = 0;
-
-    void set(int idx, uint16_t v) noexcept {
-        if (idx < 0 || idx >= kDirectCombineMaxSlots) return;
-        const uint64_t bits = uint64_t(v) << ((idx & 3) * 16);
-        const uint64_t mask = uint64_t{0xFFFFu} << ((idx & 3) * 16);
-        const int word = idx >> 2;
-        if (word == 0) w0 = (w0 & ~mask) | bits;
-        else if (word == 1) w1 = (w1 & ~mask) | bits;
-        else if (word == 2) w2 = (w2 & ~mask) | bits;
-        else if (word == 3) w3 = (w3 & ~mask) | bits;
-        else if (word == 4) w4 = (w4 & ~mask) | bits;
-        else if (word == 5) w5 = (w5 & ~mask) | bits;
-        else if (word == 6) w6 = (w6 & ~mask) | bits;
-        else if (word == 7) w7 = (w7 & ~mask) | bits;
-        else if (word == 8) w8 = (w8 & ~mask) | bits;
-        else if (word == 9) w9 = (w9 & ~mask) | bits;
-        else if (word == 10) w10 = (w10 & ~mask) | bits;
-        else if (word == 11) w11 = (w11 & ~mask) | bits;
-        else if (word == 12) w12 = (w12 & ~mask) | bits;
-        else if (word == 13) w13 = (w13 & ~mask) | bits;
-        else if (word == 14) w14 = (w14 & ~mask) | bits;
-        else if (word == 15) w15 = (w15 & ~mask) | bits;
-        else if (word == 16) w16 = (w16 & ~mask) | bits;
-        else if (word == 17) w17 = (w17 & ~mask) | bits;
-        else if (word == 18) w18 = (w18 & ~mask) | bits;
-        else if (word == 19) w19 = (w19 & ~mask) | bits;
-        else if (word == 20) w20 = (w20 & ~mask) | bits;
-        else if (word == 21) w21 = (w21 & ~mask) | bits;
-        else if (word == 22) w22 = (w22 & ~mask) | bits;
-        else if (word == 23) w23 = (w23 & ~mask) | bits;
-    }
-
-    [[gnu::always_inline]] uint16_t get(int idx) const noexcept {
-        const int word = idx >> 2;
-        uint64_t v = w0;
-        if (word == 1) v = w1;
-        else if (word == 2) v = w2;
-        else if (word == 3) v = w3;
-        else if (word == 4) v = w4;
-        else if (word == 5) v = w5;
-        else if (word == 6) v = w6;
-        else if (word == 7) v = w7;
-        else if (word == 8) v = w8;
-        else if (word == 9) v = w9;
-        else if (word == 10) v = w10;
-        else if (word == 11) v = w11;
-        else if (word == 12) v = w12;
-        else if (word == 13) v = w13;
-        else if (word == 14) v = w14;
-        else if (word == 15) v = w15;
-        else if (word == 16) v = w16;
-        else if (word == 17) v = w17;
-        else if (word == 18) v = w18;
-        else if (word == 19) v = w19;
-        else if (word == 20) v = w20;
-        else if (word == 21) v = w21;
-        else if (word == 22) v = w22;
-        else if (word == 23) v = w23;
-        return uint16_t((v >> ((idx & 3) * 16)) & 0xFFFFu);
-    }
-};
-
 // Direct P2P EP6 combine: reads pre-weighted hit rows straight from each rank's IPC import/local
 // hit buffer and reduces in exact left-to-right FP32 order, eliminating owner-queue gather memcpys.
 template <int TopK, bool HasShexp, bool Vec4>
@@ -688,6 +740,545 @@ inline void launch_dspark_ep6_combine(sycl::queue& q, const float* gather, const
     detail::launch_combine<Dsv41DsparkEpCombineKernel>(q, gather, shexp, out, M, D, kDsparkTopK);
 }
 
+namespace gpu_route_detail {
+
+inline constexpr size_t kMboxBytes = 4096;
+inline constexpr unsigned kMboxStride = 64u / sizeof(uint32_t);
+inline constexpr unsigned kMboxReadySeq = 0u * kMboxStride;
+inline constexpr unsigned kMboxDoneBase = 1u * kMboxStride;        // slots 1..6: rank 0..5 done
+inline constexpr unsigned kMboxCombineDoneSeq = 7u * kMboxStride;  // slot 7: combine done
+inline constexpr unsigned kMboxTimeout = 8u * kMboxStride;         // slot 8[0]: sticky timeout seq
+inline constexpr unsigned kMboxBadRoute = kMboxTimeout + 1u;       // slot 8[1]: sticky invalid route flag (8B total)
+inline constexpr unsigned kGpuPollLimit = 18000000u;
+inline constexpr int kBuildWg = 128;
+
+static_assert((kMboxBadRoute + 1u) * sizeof(uint32_t) <= kMboxBytes);
+
+[[gnu::always_inline]] inline void store_peer_seq(uint32_t* slot_ptr, uint32_t val) noexcept {
+    // Peer writes cross PCIe BARs where posted store writes are guaranteed even when peer atomics are unsupported;
+    // receiver spins with atomic_ref::load(acquire) on its own local VRAM mailbox.
+    *static_cast<volatile uint32_t*>(slot_ptr) = val;
+}
+
+[[gnu::always_inline]] inline void set_slot_map_word(EpDirectSlotMap96& map, int word, uint64_t val) noexcept {
+    switch (word) {
+        case 0: map.w0 = val; break;
+        case 1: map.w1 = val; break;
+        case 2: map.w2 = val; break;
+        case 3: map.w3 = val; break;
+        case 4: map.w4 = val; break;
+        case 5: map.w5 = val; break;
+        case 6: map.w6 = val; break;
+        case 7: map.w7 = val; break;
+        case 8: map.w8 = val; break;
+        case 9: map.w9 = val; break;
+        case 10: map.w10 = val; break;
+        case 11: map.w11 = val; break;
+        case 12: map.w12 = val; break;
+        case 13: map.w13 = val; break;
+        case 14: map.w14 = val; break;
+        case 15: map.w15 = val; break;
+        case 16: map.w16 = val; break;
+        case 17: map.w17 = val; break;
+        case 18: map.w18 = val; break;
+        case 19: map.w19 = val; break;
+        case 20: map.w20 = val; break;
+        case 21: map.w21 = val; break;
+        case 22: map.w22 = val; break;
+        case 23: map.w23 = val; break;
+        default: break;
+    }
+}
+
+struct RankPlanPtrs {
+    Dsv41Ep6GpuRankPlan36 *p0, *p1, *p2, *p3, *p4, *p5;
+    [[gnu::always_inline]] Dsv41Ep6GpuRankPlan36* ptr(int r) const noexcept {
+        if (r == 0) return p0;
+        if (r == 1) return p1;
+        if (r == 2) return p2;
+        if (r == 3) return p3;
+        if (r == 4) return p4;
+        return p5;
+    }
+};
+
+struct MboxPtrs {
+    uint32_t *p0, *p1, *p2, *p3, *p4, *p5;
+    [[gnu::always_inline]] uint32_t* ptr(int r) const noexcept {
+        if (r == 0) return p0;
+        if (r == 1) return p1;
+        if (r == 2) return p2;
+        if (r == 3) return p3;
+        if (r == 4) return p4;
+        return p5;
+    }
+};
+
+struct BuildSlm {
+    uint8_t slot_rank[kGpuRouteMaxSlots];
+    uint16_t slot_expert[kGpuRouteMaxSlots];
+    uint16_t slot_tok[kGpuRouteMaxSlots];
+    uint8_t slot_k[kGpuRouteMaxSlots];
+    float slot_wt[kGpuRouteMaxSlots];
+    uint16_t slot_entry[kGpuRouteMaxSlots];
+    int32_t rank_cnt[kEpRanks];
+    uint32_t abort_flag;
+    Dsv41Ep6GpuOwnerPlan36 owner;
+    Dsv41Ep6GpuRankPlan36 ranks[kEpRanks];
+};
+
+template <int TopK, bool IsDspark>
+struct Dsv41BuildGpuRoutePlanKernel {
+    const int32_t* route_ids;
+    const float* route_w;
+    const float* owner_norm_x_src;
+    float* own_norm_x_dst;
+    Dsv41Ep6GpuOwnerPlan36* owner_plan_dst;
+    RankPlanPtrs rank_plan_dst;
+    MboxPtrs peer_mbox;
+    uint32_t* own_mbox;
+    int owner_rank;
+    int M;
+    int D;
+    bool vec4_x;
+    bool group_hits;
+    bool trim_span;
+    bool use_mailbox;
+    bool need_wait_prev_combine;
+    uint32_t seq;
+    uint32_t prev_seq;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                                      sycl::access::address_space::global_space>;
+        auto& slm = *sycl::ext::oneapi::group_local_memory_for_overwrite<BuildSlm>(it.get_group());
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        if (tid == 0) slm.abort_flag = 0u;
+
+        if (use_mailbox) {
+            if (tid == 0) {
+                Slot timeout(own_mbox[kMboxTimeout]);
+                if (timeout.load(sycl::memory_order::relaxed) != 0u) {
+                    slm.abort_flag = 1u;
+                } else if (need_wait_prev_combine) {
+                    Slot cdone(own_mbox[kMboxCombineDoneSeq]);
+                    unsigned polls = 0;
+                    while (static_cast<int32_t>(cdone.load(sycl::memory_order::acquire) - prev_seq) < 0) {
+                        if (++polls == kGpuPollLimit) {
+                            timeout.store(seq, sycl::memory_order::relaxed);
+                            slm.abort_flag = 1u;
+                            break;
+                        }
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group(), sycl::memory_scope::system);
+            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+            if (slm.abort_flag != 0u) {
+                if (tid == 0) {
+                    owner_plan_dst->M = 0;
+                    Dsv41Ep6GpuRankPlan36* own_rp = rank_plan_dst.ptr(owner_rank);
+                    own_rp->n_hits = 0;
+                    own_rp->n_groups = 0;
+                    own_rp->span_count = 0;
+                }
+                return;
+            }
+        }
+
+        // Copy owner_norm_x_src -> own_norm_x_dst (local VRAM) across all 128 work-items.
+        const size_t total = static_cast<size_t>(M) * static_cast<size_t>(D);
+        if (vec4_x) {
+            const size_t n4 = total >> 2;
+            const auto* src4 = reinterpret_cast<const sycl::float4*>(owner_norm_x_src);
+            auto* dst4 = reinterpret_cast<sycl::float4*>(own_norm_x_dst);
+            for (size_t i = static_cast<size_t>(tid); i < n4; i += kBuildWg) dst4[i] = src4[i];
+        } else {
+            for (size_t i = static_cast<size_t>(tid); i < total; i += kBuildWg) {
+                own_norm_x_dst[i] = owner_norm_x_src[i];
+            }
+        }
+
+        const int slots = M * TopK;
+        if (tid == 0) {
+            constexpr int kMaxExp = IsDspark ? kDsparkTotalExperts : kTotalExperts;
+            for (int r = 0; r < kEpRanks; ++r) slm.rank_cnt[r] = 0;
+            for (int i = 0; i < kGpuRouteMaxSlots; ++i) slm.slot_entry[i] = 0u;
+            int32_t bad = 0;
+            for (int i = 0; i < slots; ++i) {
+                const int m = i / TopK;
+                const int k = i - m * TopK;
+                int32_t id = route_ids[i];
+                float w = route_w[i];
+                if (id < 0 || id >= kMaxExp || !sycl::isfinite(w)) {
+                    bad = 1;
+                    id = 0;
+                    w = 0.0f;
+                }
+                int r = 0;
+                int le = id;
+                if constexpr (IsDspark) {
+                    if (le >= 44) {
+                        const int rem = le - 44;
+                        r = 2 + rem / 21;
+                        le = rem - (r - 2) * 21;
+                    } else {
+                        r = le / 22;
+                        le = le - r * 22;
+                    }
+                } else {
+                    r = le / kExpertsPerRank;
+                    le = le - r * kExpertsPerRank;
+                }
+                const int j = slm.rank_cnt[r]++;
+                slm.slot_rank[i] = static_cast<uint8_t>(r);
+                slm.slot_expert[i] = static_cast<uint16_t>(le);
+                slm.slot_tok[i] = static_cast<uint16_t>(m);
+                slm.slot_k[i] = static_cast<uint8_t>(k);
+                slm.slot_wt[i] = w;
+                slm.slot_entry[i] = static_cast<uint16_t>((uint16_t(r) & 7u) | (uint16_t(j) << 3));
+            }
+            slm.owner.M = M;
+            slm.owner.top_k = TopK;
+            slm.owner.bad_route = bad;
+            slm.owner.pad0 = 0;
+            for (int r = 0; r < kEpRanks; ++r) slm.owner.rank_n_hits[r] = slm.rank_cnt[r];
+            for (int i = 0; i < 6; ++i) slm.owner.pad_tail[i] = 0;
+            if (bad && own_mbox) {
+                Slot(own_mbox[kMboxBadRoute]).store(1u, sycl::memory_order::relaxed);
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (tid < 24) {
+            uint64_t w = 0;
+            if (tid < 9) {
+                const int base = tid * 4;
+                w = uint64_t(slm.slot_entry[base + 0]) | (uint64_t(slm.slot_entry[base + 1]) << 16) |
+                    (uint64_t(slm.slot_entry[base + 2]) << 32) | (uint64_t(slm.slot_entry[base + 3]) << 48);
+            }
+            set_slot_map_word(slm.owner.slot_map, tid, w);
+        }
+        // Partition hits and build grouped metadata in parallel across all 6 ranks.
+        if (tid < kEpRanks) {
+            const int r = tid;
+            Dsv41Ep6GpuRankPlan36& rp = slm.ranks[r];
+            rp = Dsv41Ep6GpuRankPlan36{};
+            rp.M = M;
+            int nh = 0;
+            int first_tok = 0;
+            int last_tok = 0;
+            for (int i = 0; i < slots; ++i) {
+                if (static_cast<int>(slm.slot_rank[i]) != r) continue;
+                const uint16_t tok = slm.slot_tok[i];
+                if (nh == 0) first_tok = static_cast<int>(tok);
+                last_tok = static_cast<int>(tok);
+                rp.hit_tok[nh] = tok;
+                rp.hit_slot_k[nh] = slm.slot_k[i];
+                rp.pad_raw[nh] = 0;
+                rp.hit_expert[nh] = slm.slot_expert[i];
+                rp.hit_weight[nh] = slm.slot_wt[i];
+                ++nh;
+            }
+            rp.n_hits = nh;
+            if (nh == 0) {
+                rp.span_first = 0;
+                rp.span_count = 0;
+                rp.n_groups = 0;
+                rp.max_group_len = 0;
+            } else {
+                if (!trim_span || M < 2) {
+                    rp.span_first = 0;
+                    rp.span_count = M;
+                } else {
+                    rp.span_first = first_tok;
+                    rp.span_count = last_tok - first_tok + 1;
+                }
+                uint64_t used = 0;
+                int next = 0;
+                int max_len = 0;
+                int ng = 0;
+                for (int i = 0; i < nh; ++i) {
+                    if (used & (uint64_t{1} << i)) continue;
+                    const int g = ng++;
+                    const uint16_t exp = rp.hit_expert[i];
+                    rp.group_expert[g] = exp;
+                    rp.group_start[g] = static_cast<uint8_t>(next);
+                    int glen = 0;
+                    for (int j = i; j < nh; ++j) {
+                        if (rp.hit_expert[j] != exp || (used & (uint64_t{1} << j))) continue;
+                        used |= uint64_t{1} << j;
+                        rp.group_tok[next] = rp.hit_tok[j];
+                        rp.group_slot[next] = static_cast<uint16_t>(j);
+                        rp.group_weight[next] = rp.hit_weight[j];
+                        ++next;
+                        ++glen;
+                        if (!group_hits || glen == 4) break;
+                    }
+                    rp.group_len[g] = static_cast<uint8_t>(glen);
+                    if (glen > max_len) max_len = glen;
+                }
+                rp.n_groups = ng;
+                rp.max_group_len = max_len;
+            }
+        }
+        sycl::group_barrier(it.get_group());
+
+        // Publish owner plan locally and push rank plans to owner local VRAM + peer IPC imports.
+        constexpr int kOwnerWords = static_cast<int>(sizeof(Dsv41Ep6GpuOwnerPlan36) / sizeof(uint32_t));
+        constexpr int kRankWords = static_cast<int>(sizeof(Dsv41Ep6GpuRankPlan36) / sizeof(uint32_t));
+        const auto* own_src_b = reinterpret_cast<const unsigned char*>(&slm.owner);
+        auto* own_dst_b = reinterpret_cast<unsigned char*>(owner_plan_dst);
+        for (int w = tid; w < kOwnerWords; w += kBuildWg) {
+            uint32_t val = 0;
+            std::memcpy(&val, own_src_b + static_cast<size_t>(w) * sizeof(uint32_t), sizeof(uint32_t));
+            std::memcpy(own_dst_b + static_cast<size_t>(w) * sizeof(uint32_t), &val, sizeof(uint32_t));
+        }
+
+        #pragma unroll
+        for (int r = 0; r < kEpRanks; ++r) {
+            const auto* r_src_b = reinterpret_cast<const unsigned char*>(&slm.ranks[r]);
+            auto* r_dst_b = reinterpret_cast<unsigned char*>(rank_plan_dst.ptr(r));
+            for (int w = tid; w < kRankWords; w += kBuildWg) {
+                uint32_t val = 0;
+                std::memcpy(&val, r_src_b + static_cast<size_t>(w) * sizeof(uint32_t), sizeof(uint32_t));
+                std::memcpy(r_dst_b + static_cast<size_t>(w) * sizeof(uint32_t), &val, sizeof(uint32_t));
+            }
+        }
+
+        if (use_mailbox) {
+            sycl::group_barrier(it.get_group(), sycl::memory_scope::system);
+            if (tid == 0) {
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+                #pragma unroll
+                for (int r = 0; r < kEpRanks; ++r) {
+                    if (r != owner_rank) {
+                        store_peer_seq(&peer_mbox.ptr(r)[kMboxReadySeq], seq);
+                    }
+                }
+                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            }
+        }
+    }
+};
+
+struct Dsv41WaitAndPullSpanKernel {
+    Dsv41Ep6GpuRankPlan36* d_rank_plan;
+    const float* peer_owner_norm_x;
+    float* own_norm_x;
+    uint32_t* own_mbox;
+    int D;
+    bool use_mailbox;
+    uint32_t seq;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                                      sycl::access::address_space::global_space>;
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        if (use_mailbox) {
+            if (tid == 0) {
+                Slot timeout(own_mbox[kMboxTimeout]);
+                if (timeout.load(sycl::memory_order::relaxed) == 0u) {
+                    Slot ready(own_mbox[kMboxReadySeq]);
+                    unsigned polls = 0;
+                    while (static_cast<int32_t>(ready.load(sycl::memory_order::acquire) - seq) < 0) {
+                        if (++polls == kGpuPollLimit) {
+                            timeout.store(seq, sycl::memory_order::relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group(), sycl::memory_scope::system);
+            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+            if (Slot(own_mbox[kMboxTimeout]).load(sycl::memory_order::relaxed) != 0u) {
+                if (tid == 0) {
+                    d_rank_plan->n_hits = 0;
+                    d_rank_plan->n_groups = 0;
+                    d_rank_plan->span_count = 0;
+                }
+                return;
+            }
+        }
+        const int nh = d_rank_plan->n_hits;
+        const int span_count = d_rank_plan->span_count;
+        if (nh <= 0 || span_count <= 0) return;
+        const size_t first_elem = static_cast<size_t>(d_rank_plan->span_first) * static_cast<size_t>(D);
+        const size_t count_elems = static_cast<size_t>(span_count) * static_cast<size_t>(D);
+        if ((count_elems & 3u) == 0u && ((reinterpret_cast<uintptr_t>(peer_owner_norm_x + first_elem) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(own_norm_x + first_elem) & 15u) == 0u)) {
+            const size_t n4 = count_elems >> 2;
+            const auto* src4 = reinterpret_cast<const sycl::float4*>(peer_owner_norm_x + first_elem);
+            auto* dst4 = reinterpret_cast<sycl::float4*>(own_norm_x + first_elem);
+            for (size_t i = static_cast<size_t>(tid); i < n4; i += kBuildWg) dst4[i] = src4[i];
+        } else {
+            const float* src = peer_owner_norm_x + first_elem;
+            float* dst = own_norm_x + first_elem;
+            for (size_t i = static_cast<size_t>(tid); i < count_elems; i += kBuildWg) dst[i] = src[i];
+        }
+    }
+};
+
+struct Dsv41SignalPeerDoneKernel {
+    uint32_t* own_mbox;
+    uint32_t* owner_mbox_import;
+    int rank;
+    uint32_t seq;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()() const {
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                                      sycl::access::address_space::global_space>;
+        if (Slot(own_mbox[kMboxTimeout]).load(sycl::memory_order::relaxed) != 0u) return;
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+        store_peer_seq(&owner_mbox_import[kMboxDoneBase + static_cast<unsigned>(rank) * kMboxStride], seq);
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+    }
+};
+
+struct Dsv41WaitPeersDoneKernel {
+    uint32_t* own_mbox;
+    Dsv41Ep6GpuOwnerPlan36* owner_plan_dst;
+    int owner_rank;
+    uint32_t seq;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()() const {
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                                      sycl::access::address_space::global_space>;
+        Slot timeout(own_mbox[kMboxTimeout]);
+        if (timeout.load(sycl::memory_order::relaxed) != 0u) {
+            owner_plan_dst->M = 0;
+            return;
+        }
+        unsigned polls = 0;
+        #pragma unroll
+        for (int r = 0; r < kEpRanks; ++r) {
+            if (r == owner_rank) continue;
+            Slot done(own_mbox[kMboxDoneBase + static_cast<unsigned>(r) * kMboxStride]);
+            while (static_cast<int32_t>(done.load(sycl::memory_order::acquire) - seq) < 0) {
+                if (++polls == kGpuPollLimit) {
+                    timeout.store(seq, sycl::memory_order::relaxed);
+                    owner_plan_dst->M = 0;
+                    return;
+                }
+            }
+        }
+        sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+    }
+};
+
+struct Dsv41SignalCombineDoneKernel {
+    MboxPtrs peer_mbox;
+    uint32_t* own_mbox;
+    int owner_rank;
+    uint32_t seq;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()() const {
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                                      sycl::access::address_space::global_space>;
+        if (Slot(own_mbox[kMboxTimeout]).load(sycl::memory_order::relaxed) != 0u) return;
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+        #pragma unroll
+        for (int r = 0; r < kEpRanks; ++r) {
+            if (r == owner_rank) {
+                Slot(own_mbox[kMboxCombineDoneSeq]).store(seq, sycl::memory_order::release);
+            } else {
+                store_peer_seq(&peer_mbox.ptr(r)[kMboxCombineDoneSeq], seq);
+            }
+        }
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+    }
+};
+
+template <int TopK, bool HasShexp, bool Vec4>
+struct Dsv41EpGpuDirectCombineKernel {
+    const float *p0, *p1, *p2, *p3, *p4, *p5;
+    const float* shexp;
+    float* out;
+    const Dsv41Ep6GpuOwnerPlan36* owner_plan;
+    size_t n_items;
+    int D;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    [[gnu::always_inline]] const float* rank_ptr(int rank) const noexcept {
+        if (rank == 0) return p0;
+        if (rank == 1) return p1;
+        if (rank == 2) return p2;
+        if (rank == 3) return p3;
+        if (rank == 4) return p4;
+        return p5;
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        if (owner_plan->M <= 0) return;
+        const size_t i = it.get_global_id(0);
+        if (i >= n_items) return;
+        const size_t st = Vec4 ? static_cast<size_t>(D >> 2) : static_cast<size_t>(D);
+        const size_t m = i / st;
+        const size_t d = i - m * st;
+        const int base = static_cast<int>(m) * TopK;
+        if constexpr (Vec4) {
+            const auto load4 = [&](int slot_idx) -> sycl::float4 {
+                const uint16_t e = owner_plan->slot_map.get(slot_idx);
+                const float* pr = rank_ptr(int(e & 7u));
+                const size_t h = size_t(e >> 3);
+                return reinterpret_cast<const sycl::float4*>(pr)[h * st + d];
+            };
+            sycl::float4 acc = load4(base);
+            #pragma unroll
+            for (int k = 1; k < TopK; ++k) acc = acc + load4(base + k);
+            if constexpr (HasShexp) acc = acc + reinterpret_cast<const sycl::float4*>(shexp)[i];
+            else acc = acc + sycl::float4(0.0f);
+            reinterpret_cast<sycl::float4*>(out)[i] = acc;
+        } else {
+            const auto load1 = [&](int slot_idx) -> float {
+                const uint16_t e = owner_plan->slot_map.get(slot_idx);
+                const float* pr = rank_ptr(int(e & 7u));
+                const size_t h = size_t(e >> 3);
+                return pr[h * st + d];
+            };
+            float acc = load1(base);
+            #pragma unroll
+            for (int k = 1; k < TopK; ++k) acc = acc + load1(base + k);
+            if constexpr (HasShexp) acc = acc + shexp[i];
+            else acc = acc + 0.0f;
+            out[i] = acc;
+        }
+    }
+};
+
+}  // namespace gpu_route_detail
+
 struct EpPrimitiveStats {
     uint64_t calls = 0;
     double seconds = 0.0;
@@ -742,6 +1333,10 @@ public:
     bool async_combine_enabled() const noexcept { return async_combine_; }
     bool preexport_x_enabled() const noexcept { return preexport_x_; }
     bool profile_ep_enabled() const noexcept { return profile_ep_; }
+    bool gpu_route_enabled() const noexcept { return gpu_route_; }
+    bool target_gpu_route_enabled() const noexcept { return target_gpu_route_; }
+    bool draft_gpu_route_enabled() const noexcept { return draft_gpu_route_; }
+    bool gpu_mailbox_ready() const noexcept { return gpu_mailbox_supported_; }
     bool same_device() const noexcept { return same_device_; }
     EpP2pMode mode() const noexcept { return mode_; }
     bool edge_p2p(int src, int dst) const noexcept { return peer_ok_[dst][src]; }
@@ -750,6 +1345,12 @@ public:
         for (int d = 0; d < kEpRanks; ++d)
             for (int s = 0; s < kEpRanks; ++s) n += (s != d && peer_ok_[d][s]) ? 1 : 0;
         return n;
+    }
+    bool can_gpu_route_moe_ep6(int M) const noexcept {
+        return target_gpu_route_ && can_gpu_route_ep6(M) && static_cast<size_t>(M) * kTopK <= kGpuRouteMaxSlots;
+    }
+    bool can_gpu_route_dspark_ep6(int M) const noexcept {
+        return draft_gpu_route_ && can_gpu_route_ep6(M) && static_cast<size_t>(M) * kDsparkTopK <= kGpuRouteMaxSlots;
     }
     size_t total_exchange_bytes() const noexcept { return region_bytes_ * static_cast<size_t>(kEpRanks); }
     const EpPrimitiveStats& stats(int primitive) const { return stats_.at(static_cast<size_t>(primitive)); }
@@ -810,8 +1411,18 @@ public:
                         "handoff_owner_state: destination streams and pre overlap");
         const double t0 = now_s();
         const int ph = flip();
-        copy_edge(src_rank, dst_rank, src_streams_dev, dst_streams_dev, sb, off_streams_[ph], cap_streams_);
-        if (with_pre) copy_edge(src_rank, dst_rank, src_pre_dev, dst_pre_dev, pb, off_pre_[ph], cap_pre_);
+        if (src_rank != dst_rank && peer_ok_[dst_rank][src_rank] && with_pre &&
+            sb <= cap_streams_ && pb <= cap_pre_) {
+            q(src_rank).memcpy(own(src_rank) + off_streams_[ph], src_streams_dev, sb);
+            q(src_rank).memcpy(own(src_rank) + off_pre_[ph], src_pre_dev, pb);
+            q(src_rank).wait_and_throw();
+            q(dst_rank).memcpy(dst_streams_dev, peer(dst_rank, src_rank) + off_streams_[ph], sb);
+            q(dst_rank).memcpy(dst_pre_dev, peer(dst_rank, src_rank) + off_pre_[ph], pb);
+            q(dst_rank).wait_and_throw();
+        } else {
+            copy_edge(src_rank, dst_rank, src_streams_dev, dst_streams_dev, sb, off_streams_[ph], cap_streams_);
+            if (with_pre) copy_edge(src_rank, dst_rank, src_pre_dev, dst_pre_dev, pb, off_pre_[ph], cap_pre_);
+        }
         account(kOwnerState, t0, sb + (with_pre ? pb : 0));
     }
 
@@ -908,9 +1519,57 @@ public:
     // on_owner_ready may enqueue formation of owner_shexp_dev on the owner queue,
     // even if that rank has no routed hits. All callbacks finish before return.
     void wait_pending_combines() {
+        wait_gpu_route_pending();
         wait_phase_combine(0);
         wait_phase_combine(1);
     }
+
+    void reset_gpu_route_state() {
+        drain_pending_combines();
+        for (int r = 0; r < kEpRanks; ++r) q(r).wait_and_throw();
+        for (int r = 0; r < kEpRanks; ++r) {
+            q(r).memset(own(r) + off_mbox_, 0, gpu_route_detail::kMboxBytes);
+        }
+        for (int r = 0; r < kEpRanks; ++r) q(r).wait_and_throw();
+        gpu_seq_ = 0;
+        prev_gpu_owner_ = -1;
+        gpu_route_pending_ = false;
+        gpu_route_failed_ = false;
+        gpu_route_warmed_ = true;
+        last_exchange_was_gpu_ = false;
+        last_exchange_owner_ = -1;
+        last_gather_ready_ = true;
+    }
+
+    // Call after the caller has already synchronized all six queues (or at least all queues
+    // touched by GPU-routed EP6 steps); drains peers if needed when draining=true and
+    // raises immediately if any rank hit a mailbox timeout or invalid expert route.
+    void on_all_queues_synced_check_health() {
+        check_not_failed("on_all_queues_synced_check_health");
+        if (!gpu_route_pending_) return;
+        gpu_route_pending_ = false;
+        check_gpu_route_mailbox_flags();
+    }
+
+    void wait_gpu_route_pending() {
+        check_not_failed("wait_gpu_route_pending");
+        if (!gpu_route_pending_) return;
+        std::exception_ptr first_err;
+        for (int r = 0; r < kEpRanks; ++r) {
+            try {
+                q(r).wait_and_throw();
+            } catch (...) {
+                if (!first_err) first_err = std::current_exception();
+            }
+        }
+        gpu_route_pending_ = false;
+        if (first_err) {
+            gpu_route_failed_ = true;
+            std::rethrow_exception(first_err);
+        }
+        check_gpu_route_mailbox_flags();
+    }
+
     template <class Fn, class OnOwnerReady = void (*)()>
     Ep6RoutePlan exchange_moe_ep6(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                   const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
@@ -927,6 +1586,27 @@ public:
                                      float* owner_out_dev, OnOwnerReady&& on_owner_ready = []() {}) {
         return exchange_impl<kDsparkTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
                                           owner_shexp_dev, owner_out_dev, on_owner_ready);
+    }
+
+    // Device-resident EP6 routing + GPU mailbox dispatch + GPU direct combine (0 per-layer host waits).
+    // Callback signature:
+    //   void(int rank, const Dsv41Ep6GpuRankPlan36* d_rank_plan, const float* rank_norm_x_dev,
+    //        float* rank_hit_out_dev, int max_hits)
+    template <class Fn, class OnOwnerReady = void (*)()>
+    void exchange_moe_ep6_gpu(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* route_ids_dev,
+                              const float* route_w_dev, Fn&& run_local_gpu_plan, const float* owner_shexp_dev,
+                              float* owner_out_dev, bool group_hits = true,
+                              OnOwnerReady&& on_owner_ready = []() {}) {
+        exchange_gpu_impl<kTopK, false>(owner_rank, M, owner_norm_x_dev, route_ids_dev, route_w_dev,
+                                        run_local_gpu_plan, owner_shexp_dev, owner_out_dev, group_hits, on_owner_ready);
+    }
+
+    template <class Fn, class OnOwnerReady = void (*)()>
+    void exchange_dspark_ep6_gpu(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* route_ids_dev,
+                                 const float* route_w_dev, Fn&& run_local_gpu_plan, const float* owner_shexp_dev,
+                                 float* owner_out_dev, OnOwnerReady&& on_owner_ready = []() {}) {
+        exchange_gpu_impl<kDsparkTopK, true>(owner_rank, M, owner_norm_x_dev, route_ids_dev, route_w_dev,
+                                            run_local_gpu_plan, owner_shexp_dev, owner_out_dev, false, on_owner_ready);
     }
 
     // Pre-enqueue the owner's normalized input export before the router D2H wait completes
@@ -955,9 +1635,25 @@ public:
     // skipped building off_gather_, materialize it on demand for test inspection.
     const float* last_gather_dev(int owner_rank) {
         check_rank(owner_rank, "last_gather_dev");
+        wait_gpu_route_pending();
         wait_phase_combine(last_exchange_phase_);
         uint8_t* gather = own(owner_rank) + off_gather_[last_exchange_phase_];
         if (!last_gather_ready_ && owner_rank == last_exchange_owner_) {
+            if (last_exchange_was_gpu_) {
+                last_exchange_plan_ = {};
+                last_exchange_plan_.M = last_exchange_M_;
+                for (int r = 0; r < kEpRanks; ++r) {
+                    Dsv41Ep6GpuRankPlan36 rp{};
+                    q(r).memcpy(&rp, own(r) + off_gpu_rank_plan_[last_exchange_phase_], sizeof(rp));
+                    q(r).wait_and_throw();
+                    for (int j = 0; j < rp.n_hits; ++j) {
+                        last_exchange_plan_.rank_hits[r].push_back(
+                            EpRankHit{int(rp.hit_tok[j]), int(rp.hit_slot_k[j]), int(rp.hit_expert[j]),
+                                      rp.hit_weight[j]});
+                    }
+                }
+                last_exchange_was_gpu_ = false;
+            }
             const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
             auto& qo = q(owner_rank);
             for (int r = 0; r < kEpRanks; ++r) {
@@ -975,11 +1671,255 @@ public:
     }
 
 private:
+    bool can_gpu_route_ep6(int M) const noexcept {
+        return direct_combine_ && (same_device_ || gpu_mailbox_supported_) &&
+               p2p_edge_count() == kEpRanks * (kEpRanks - 1) && M >= 1 && M <= max_M_;
+    }
+
+    static bool device_supports_system_scope(const sycl::device& dev) noexcept {
+        try {
+            const auto mem_scopes = dev.get_info<sycl::info::device::atomic_memory_scope_capabilities>();
+            const auto fence_scopes = dev.get_info<sycl::info::device::atomic_fence_scope_capabilities>();
+            return std::find(mem_scopes.begin(), mem_scopes.end(), sycl::memory_scope::system) != mem_scopes.end() &&
+                   std::find(fence_scopes.begin(), fence_scopes.end(), sycl::memory_scope::system) != fence_scopes.end();
+        } catch (...) {
+            return false;
+        }
+    }
+
+    uint32_t* mbox_own_ptr(int r) const noexcept {
+        return reinterpret_cast<uint32_t*>(own(r) + off_mbox_);
+    }
+
+    uint32_t* mbox_peer_ptr(int src_ctx_rank, int dst_phys_rank) const noexcept {
+        const uint8_t* base = (src_ctx_rank == dst_phys_rank) ? own(dst_phys_rank) : peer(src_ctx_rank, dst_phys_rank);
+        return reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(base) + off_mbox_);
+    }
+
+    Dsv41Ep6GpuOwnerPlan36* gpu_owner_plan_ptr(int r, int ph) const noexcept {
+        return reinterpret_cast<Dsv41Ep6GpuOwnerPlan36*>(own(r) + off_gpu_owner_plan_[ph]);
+    }
+
+    Dsv41Ep6GpuRankPlan36* gpu_rank_plan_ptr(int r, int ph) const noexcept {
+        return reinterpret_cast<Dsv41Ep6GpuRankPlan36*>(own(r) + off_gpu_rank_plan_[ph]);
+    }
+
+    Dsv41Ep6GpuRankPlan36* gpu_rank_plan_peer_ptr(int src_ctx_rank, int dst_phys_rank, int ph) const noexcept {
+        const uint8_t* base = (src_ctx_rank == dst_phys_rank) ? own(dst_phys_rank) : peer(src_ctx_rank, dst_phys_rank);
+        return reinterpret_cast<Dsv41Ep6GpuRankPlan36*>(const_cast<uint8_t*>(base) + off_gpu_rank_plan_[ph]);
+    }
+
+    void check_not_failed(const char* who) const {
+        if (gpu_route_failed_) {
+            throw std::runtime_error(std::string(who) + ": GPU route is in failed state; call reset_gpu_route_state()");
+        }
+    }
+
+    void check_gpu_route_mailbox_flags() {
+        uint32_t bad_flags[kEpRanks][2]{};
+        std::exception_ptr first_err;
+        for (int r = 0; r < kEpRanks; ++r) {
+            try {
+                q(r).memcpy(&bad_flags[r][0], mbox_own_ptr(r) + gpu_route_detail::kMboxTimeout, 2u * sizeof(uint32_t));
+            } catch (...) {
+                if (!first_err) first_err = std::current_exception();
+            }
+        }
+        for (int r = 0; r < kEpRanks; ++r) {
+            try {
+                q(r).wait_and_throw();
+            } catch (...) {
+                if (!first_err) first_err = std::current_exception();
+            }
+        }
+        if (first_err) {
+            gpu_route_failed_ = true;
+            std::rethrow_exception(first_err);
+        }
+        for (int r = 0; r < kEpRanks; ++r) {
+            if (bad_flags[r][0] != 0u) {
+                gpu_route_failed_ = true;
+                throw std::runtime_error("Dsv41Ep6Comm: GPU route mailbox timed out on rank " + std::to_string(r) +
+                                         " at seq " + std::to_string(bad_flags[r][0]));
+            }
+            if (bad_flags[r][1] != 0u) {
+                gpu_route_failed_ = true;
+                throw std::runtime_error("Dsv41Ep6Comm: GPU router produced invalid expert id or non-finite weight on rank " +
+                                         std::to_string(r));
+            }
+        }
+    }
+
+    template <int TopK, bool IsDspark, class Fn, class OnOwnerReady>
+    void exchange_gpu_impl(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* route_ids_dev,
+                           const float* route_w_dev, Fn& run_local_gpu_plan, const float* owner_shexp_dev,
+                           float* owner_out_dev, bool group_hits, OnOwnerReady& on_owner_ready) {
+        static_assert(TopK == kTopK || TopK == kDsparkTopK);
+        const char* name = IsDspark ? "exchange_dspark_ep6_gpu" : "exchange_moe_ep6_gpu";
+        check_not_failed(name);
+        check_rank(owner_rank, name);
+        check_M(M, name);
+        detail::require(static_cast<size_t>(M) * TopK <= kGpuRouteMaxSlots, "EP6 GPU exchange: M * TopK > 36");
+        detail::require(IsDspark ? can_gpu_route_dspark_ep6(M) : can_gpu_route_moe_ep6(M),
+                        "EP6 GPU exchange: full P2P GPU routing unavailable");
+        detail::require(owner_norm_x_dev && route_ids_dev && route_w_dev && owner_out_dev,
+                        "EP6 GPU exchange: null pointer");
+        const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
+        const size_t nb = static_cast<size_t>(M) * row;
+        detail::require(!ranges_overlap_bytes(owner_out_dev, nb, owner_norm_x_dev, nb) &&
+                            !ranges_overlap_bytes(owner_out_dev, nb, owner_shexp_dev, owner_shexp_dev ? nb : 0),
+                        "EP6 GPU exchange: output overlaps norm_x or shexp");
+        preexported_phase_ = -1;
+        preexported_owner_ = -1;
+        preexported_src_ = nullptr;
+        preexported_M_ = 0;
+        preexported_ev_ = {};
+
+        const double t0 = now_s();
+        const int ph = flip_exchange();
+        // If a prior host-routed async combine is still running on this phase, wait on it before reusing phase buffers.
+        wait_phase_combine(ph);
+        last_exchange_owner_ = -1;
+        last_gather_ready_ = true;
+        last_exchange_was_gpu_ = false;
+
+        const bool use_mailbox = !same_device_ && gpu_mailbox_supported_;
+        if (use_mailbox && (!gpu_route_warmed_ || gpu_seq_ >= 0x7FFFFFFEu)) {
+            for (int r = 0; r < kEpRanks; ++r) q(r).wait_and_throw();
+            if (gpu_seq_ >= 0x7FFFFFFEu) {
+                for (int r = 0; r < kEpRanks; ++r) {
+                    q(r).memset(own(r) + off_mbox_, 0, gpu_route_detail::kMboxBytes);
+                }
+                for (int r = 0; r < kEpRanks; ++r) q(r).wait_and_throw();
+                gpu_seq_ = 0;
+                prev_gpu_owner_ = -1;
+            }
+            gpu_route_warmed_ = true;
+        }
+        const uint32_t prev_seq = gpu_seq_;
+        const uint32_t seq = gpu_seq_ + 1u;
+        const int prev_owner = prev_gpu_owner_;
+        const bool need_wait_prev_combine = use_mailbox && (prev_owner >= 0) && (prev_owner != owner_rank);
+
+        auto& qo = q(owner_rank);
+        const bool trim_span = IsDspark ? dspark_activation_span_ : target_activation_span_;
+        const bool vec4_x = (reinterpret_cast<uintptr_t>(owner_norm_x_dev) & 15u) == 0u;
+        const int max_hits = M * TopK;
+
+        gpu_route_detail::RankPlanPtrs rank_ptrs{
+            gpu_rank_plan_peer_ptr(owner_rank, 0, ph), gpu_rank_plan_peer_ptr(owner_rank, 1, ph),
+            gpu_rank_plan_peer_ptr(owner_rank, 2, ph), gpu_rank_plan_peer_ptr(owner_rank, 3, ph),
+            gpu_rank_plan_peer_ptr(owner_rank, 4, ph), gpu_rank_plan_peer_ptr(owner_rank, 5, ph)};
+        gpu_route_detail::MboxPtrs mbox_ptrs{
+            mbox_peer_ptr(owner_rank, 0), mbox_peer_ptr(owner_rank, 1), mbox_peer_ptr(owner_rank, 2),
+            mbox_peer_ptr(owner_rank, 3), mbox_peer_ptr(owner_rank, 4), mbox_peer_ptr(owner_rank, 5)};
+
+        try {
+            if (!use_mailbox && prev_owner >= 0 && prev_owner != owner_rank) {
+                q(prev_owner).wait_and_throw();
+            }
+            if (!overlap_) on_owner_ready();
+
+            float* own_norm_x = reinterpret_cast<float*>(own(owner_rank) + off_norm_x_[ph]);
+            Dsv41Ep6GpuOwnerPlan36* own_owner_plan = gpu_owner_plan_ptr(owner_rank, ph);
+            qo.parallel_for(
+                sycl::nd_range<1>{sycl::range<1>{gpu_route_detail::kBuildWg},
+                                  sycl::range<1>{gpu_route_detail::kBuildWg}},
+                gpu_route_detail::Dsv41BuildGpuRoutePlanKernel<TopK, IsDspark>{
+                    route_ids_dev, route_w_dev, owner_norm_x_dev, own_norm_x, own_owner_plan, rank_ptrs, mbox_ptrs,
+                    mbox_own_ptr(owner_rank), owner_rank, M, kEmbd, vec4_x, group_hits, trim_span, use_mailbox,
+                    need_wait_prev_combine, seq, prev_seq});
+
+            if (!use_mailbox) qo.wait_and_throw();
+            if (overlap_) on_owner_ready();
+
+            for (int r = 0; r < kEpRanks; ++r) {
+                if (r == owner_rank) continue;
+                float* r_norm_x = reinterpret_cast<float*>(own(r) + off_norm_x_[ph]);
+                const float* p_owner_norm_x = reinterpret_cast<const float*>(peer(r, owner_rank) + off_norm_x_[ph]);
+                Dsv41Ep6GpuRankPlan36* d_rp = gpu_rank_plan_ptr(r, ph);
+                q(r).parallel_for(
+                    sycl::nd_range<1>{sycl::range<1>{gpu_route_detail::kBuildWg},
+                                      sycl::range<1>{gpu_route_detail::kBuildWg}},
+                    gpu_route_detail::Dsv41WaitAndPullSpanKernel{
+                        d_rp, p_owner_norm_x, r_norm_x, mbox_own_ptr(r), kEmbd, use_mailbox, seq});
+                run_local_gpu_plan(r, d_rp, r_norm_x, reinterpret_cast<float*>(own(r) + off_hit_[ph]), max_hits);
+                if (use_mailbox) {
+                    q(r).single_task(gpu_route_detail::Dsv41SignalPeerDoneKernel{
+                        mbox_own_ptr(r), mbox_peer_ptr(r, owner_rank), r, seq});
+                }
+            }
+
+            run_local_gpu_plan(owner_rank, gpu_rank_plan_ptr(owner_rank, ph), own_norm_x,
+                               reinterpret_cast<float*>(own(owner_rank) + off_hit_[ph]), max_hits);
+
+            if (use_mailbox) {
+                qo.single_task(gpu_route_detail::Dsv41WaitPeersDoneKernel{
+                    mbox_own_ptr(owner_rank), own_owner_plan, owner_rank, seq});
+            } else {
+                for (int r = 0; r < kEpRanks; ++r) q(r).wait_and_throw();
+            }
+
+            auto aligned16 = [](const void* p) noexcept { return !p || (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+            const bool vec4 = ((kEmbd % 4) == 0) && aligned16(owner_shexp_dev) && aligned16(owner_out_dev);
+            const size_t total = static_cast<size_t>(M) * static_cast<size_t>(kEmbd);
+            const size_t n_items = vec4 ? (total >> 2) : total;
+            constexpr size_t wg = 256;
+            const sycl::nd_range<1> range{sycl::range<1>{(n_items + wg - 1) / wg * wg}, sycl::range<1>{wg}};
+            const auto ptr_for = [&](int r) -> const float* {
+                const uint8_t* base = (r == owner_rank) ? own(r) : peer(owner_rank, r);
+                return reinterpret_cast<const float*>(base + off_hit_[ph]);
+            };
+            auto launch_comb = [&]<bool HasShexp, bool Vec4>() -> sycl::event {
+                return qo.parallel_for(
+                    range, gpu_route_detail::Dsv41EpGpuDirectCombineKernel<TopK, HasShexp, Vec4>{
+                               ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
+                               owner_shexp_dev, owner_out_dev, own_owner_plan, n_items, kEmbd});
+            };
+            sycl::event cev;
+            if (owner_shexp_dev && vec4) cev = launch_comb.template operator()<true, true>();
+            else if (owner_shexp_dev) cev = launch_comb.template operator()<true, false>();
+            else if (vec4) cev = launch_comb.template operator()<false, true>();
+            else cev = launch_comb.template operator()<false, false>();
+
+            if (use_mailbox) {
+                qo.single_task(gpu_route_detail::Dsv41SignalCombineDoneKernel{
+                    mbox_ptrs, mbox_own_ptr(owner_rank), owner_rank, seq});
+            }
+            if (!async_combine_) {
+                qo.wait_and_throw();
+            }
+            gpu_seq_ = seq;
+            prev_gpu_owner_ = owner_rank;
+            gpu_route_pending_ = true;
+            last_exchange_phase_ = ph;
+            last_exchange_owner_ = owner_rank;
+            last_exchange_topk_ = TopK;
+            last_exchange_M_ = M;
+            last_exchange_was_gpu_ = true;
+            last_gather_ready_ = false;
+            if (profile_ep_) {
+                ++sub_prof_.calls;
+                sub_prof_.dispatch_enq_s += now_s() - t0;
+            }
+        } catch (...) {
+            gpu_route_pending_ = false;
+            prev_gpu_owner_ = -1;
+            gpu_route_failed_ = true;
+            for (int r = 0; r < kEpRanks; ++r) {
+                try { q(r).wait(); } catch (...) {}
+            }
+            throw;
+        }
+        account(kExchange, t0, static_cast<size_t>(M) * TopK * row);
+    }
+
     template <int TopK, class Fn, class OnOwnerReady>
     Ep6RoutePlan exchange_impl(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                               const float* host_weights, Fn& run_local_experts, const float* owner_shexp_dev,
                               float* owner_out_dev, OnOwnerReady& on_owner_ready) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
+        wait_gpu_route_pending();
         const bool was_preexported = overlap_ && preexport_x_ && (preexported_phase_ == (ex_phase_ ^ 1)) &&
                                      (preexported_owner_ == owner_rank) && (preexported_src_ == owner_norm_x_dev) &&
                                      (preexported_M_ == M);
@@ -1004,6 +1944,7 @@ private:
         const int ph = flip_exchange();
         last_exchange_owner_ = -1;
         last_gather_ready_ = true;
+        last_exchange_was_gpu_ = false;
         auto& qo = q(owner_rank);
         const size_t x_off = off_norm_x_[ph];
         uint8_t* host_x = stage(owner_rank);
@@ -1179,10 +2120,17 @@ private:
     const bool async_combine_ = env_flag_on_default_true("B70_DSV41_EP_ASYNC_COMBINE");
     const bool preexport_x_ = env_flag_on_default_true("B70_DSV41_EP_PREEXPORT_X");
     const bool profile_ep_ = env_flag("B70_DSV41_EP_PROFILE", false);
+    const bool gpu_route_ = env_flag_on_default_true("B70_DSV41_EP_GPU_ROUTE");
+    const bool target_gpu_route_ = target_gpu_route_from_env(gpu_route_);
+    const bool draft_gpu_route_ = env_flag_with_fallback("B70_DSV41_DRAFT_EP_GPU_ROUTE", gpu_route_);
     const bool target_activation_span_ = env_flag_on_default_true("B70_DSV41_EP_ACTIVATION_SPAN");
     const bool dspark_activation_span_ =
         ep6_dspark_activation_span_enabled(std::getenv("B70_DSV41_DRAFT_ACTIVATION_SPAN"));
     bool same_device_ = false;
+    bool gpu_mailbox_supported_ = false;
+    bool gpu_route_warmed_ = false;
+    bool gpu_route_pending_ = false;
+    bool gpu_route_failed_ = false;
     std::array<sycl::queue*, kEpRanks> q_{};
 #if defined(B70_DSV41_EP_HAS_L0)
     // Declared before the import tables: the loader must outlive every zeMemCloseIpcHandle / zeMemFree call.
@@ -1213,7 +2161,11 @@ private:
     Ep6RoutePlan last_exchange_plan_{};
     int last_exchange_owner_ = -1;
     int last_exchange_topk_ = kTopK;
+    int last_exchange_M_ = 0;
     bool last_gather_ready_ = true;
+    bool last_exchange_was_gpu_ = false;
+    uint32_t gpu_seq_ = 0;
+    int prev_gpu_owner_ = -1;
     int preexported_phase_ = -1;
     int preexported_owner_ = -1;
     const float* preexported_src_ = nullptr;
@@ -1226,8 +2178,9 @@ private:
 
     // Per-phase region offsets inside each rank's exchange allocation (blueprint names: d_recv_embd,
     // d_recv_streams, d_recv_pre, d_recv_norm_x, d_local_hit_out, d_gather_slots, mirror rows / candidates).
+    size_t off_mbox_ = 0;
     size_t off_embd_[2]{}, off_streams_[2]{}, off_pre_[2]{}, off_norm_x_[2]{}, off_hit_[2]{}, off_gather_[2]{},
-        off_recv_[2]{}, off_rows_[2]{}, off_cand_[2]{};
+        off_recv_[2]{}, off_rows_[2]{}, off_cand_[2]{}, off_gpu_owner_plan_[2]{}, off_gpu_rank_plan_[2]{};
     size_t cap_embd_ = 0, cap_streams_ = 0, cap_pre_ = 0, cap_rows_ = 0, cap_cand_ = 0;
     static constexpr size_t kTagBytes = 256;
     static constexpr size_t kMaxStageBytes = size_t{16} << 20;
@@ -1285,6 +2238,8 @@ private:
         cap_cand_ = std::max<size_t>(1, static_cast<size_t>(max_cand_)) * sizeof(int32_t);
         const size_t hit = static_cast<size_t>(kTopK) * M * kEmbd * sizeof(float);
         size_t o = kTagBytes;
+        off_mbox_ = o;
+        o = al(o + gpu_route_detail::kMboxBytes);
         for (int ph = 0; ph < 2; ++ph) {
             off_embd_[ph] = o; o = al(o + cap_embd_);
             off_streams_[ph] = o; o = al(o + cap_streams_);
@@ -1295,6 +2250,8 @@ private:
             off_recv_[ph] = o; o = al(o + hit);
             off_rows_[ph] = o; o = al(o + cap_rows_);
             off_cand_[ph] = o; o = al(o + cap_cand_);
+            off_gpu_owner_plan_[ph] = o; o = al(o + sizeof(Dsv41Ep6GpuOwnerPlan36));
+            off_gpu_rank_plan_[ph] = o; o = al(o + sizeof(Dsv41Ep6GpuRankPlan36));
         }
         region_bytes_ = o;
         stage_bytes_ = std::min(kMaxStageBytes, std::max({cap_streams_, cap_rows_, hit, cap_cand_}));
@@ -1393,6 +2350,13 @@ private:
                 }
             }
         }
+        gpu_mailbox_supported_ = !same_device_ && direct_combine_ && (p2p_edge_count() == kEpRanks * (kEpRanks - 1));
+        for (int r = 0; gpu_mailbox_supported_ && r < kEpRanks; ++r) {
+            if (!device_supports_system_scope(q(r).get_device()) ||
+                (reinterpret_cast<uintptr_t>(own(r)) & 255u) != 0u) {
+                gpu_mailbox_supported_ = false;
+            }
+        }
         if (verbose_) log_edges();
     }
 
@@ -1437,6 +2401,8 @@ private:
 #endif
 
     void release() noexcept {
+        gpu_route_pending_ = false;
+        gpu_mailbox_supported_ = false;
         drain_pending_combines();
         for (int r = 0; r < kEpRanks; ++r) {
             if (q_[static_cast<size_t>(r)]) {

@@ -114,6 +114,34 @@ void negative_tests(DeviceContext& dev) {
     reject("input overlap", [&](Args& a) { a.output = x + 511; });
     reject("bank overlap", [&](Args& a) { a.output = reinterpret_cast<float*>(g + 2 * stride - 4); });
     reject("up overlap", [&](Args& a) { a.output = reinterpret_cast<float*>(u + stride); }, true);
+    {
+        auto* d_plan = dev.alloc_dev<dsv41_ep::Dsv41Ep6GpuRankPlan36>(1);
+        const auto reject_gpu_plan = [&](const char* name, auto setup, bool gate_only = false) {
+            const dsv41_ep::Dsv41Ep6GpuRankPlan36* dp = d_plan;
+            int mg = 2;
+            float lim = 7.0f;
+            setup(dp, mg, lim);
+            for (bool gate : {true, false}) {
+                if (!gate && gate_only) break;
+                try {
+                    if (gate)
+                        launch_dsv41_routed_hits_gate_up_clamp_gpu_plan(
+                            q, GGML_IQ2_XS, g, stride, u, stride, x, y, dp, mg, 2, 2, 256, 256, lim);
+                    else
+                        launch_dsv41_routed_hits_down_scale_gpu_plan(
+                            q, GGML_IQ2_XS, g, stride, y, x, dp, mg, 2, 256, 256);
+                } catch (const std::invalid_argument&) {
+                    continue;
+                }
+                q.wait_and_throw();
+                throw std::runtime_error(std::string("gpu-plan accepted ") + name);
+            }
+        };
+        reject_gpu_plan("null plan", [](const dsv41_ep::Dsv41Ep6GpuRankPlan36*& dp, int&, float&) { dp = nullptr; });
+        reject_gpu_plan("zero max_groups", [](const dsv41_ep::Dsv41Ep6GpuRankPlan36*&, int& mg, float&) { mg = 0; });
+        reject_gpu_plan("37 max_groups", [](const dsv41_ep::Dsv41Ep6GpuRankPlan36*&, int& mg, float&) { mg = 37; });
+        reject_gpu_plan("zero clamp", [](const dsv41_ep::Dsv41Ep6GpuRankPlan36*&, int&, float& lim) { lim = 0.0f; }, true);
+    }
     std::puts("PASS invalid arguments");
 }
 
@@ -278,6 +306,7 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
     auto* act0 = dev.alloc_dev<float>(capacity * FF + 1);
     auto* out = dev.alloc_dev<float>(capacity * E + 1);
     auto* out0 = dev.alloc_dev<float>(capacity * E + 1);
+    auto* d_plan = dev.alloc_dev<dsv41_ep::Dsv41Ep6GpuRankPlan36>(1);
     q.memcpy(x, host.data(), host.size() * sizeof(float));
     q.memcpy(weights, pack.weight, capacity * sizeof(float));
     q.wait_and_throw();
@@ -336,8 +365,24 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
             return;
         }
         for (bool group_hits : {false, true}) {
-            if (make_grouped_hit_pack(pack, n, group_hits).n_groups != (group_hits ? groups : n))
+            const auto gp = make_grouped_hit_pack(pack, n, group_hits);
+            if (gp.n_groups != (group_hits ? groups : n))
                 throw std::runtime_error("incorrect routed group count");
+            dsv41_ep::Dsv41Ep6GpuRankPlan36 hp{};
+            hp.n_hits = n;
+            hp.n_groups = gp.n_groups;
+            hp.max_group_len = gp.max_group_len;
+            hp.M = tokens;
+            for (int g_idx = 0; g_idx < gp.n_groups; ++g_idx) {
+                hp.group_expert[g_idx] = gp.local_expert[g_idx];
+                hp.group_start[g_idx] = gp.group_start[g_idx];
+                hp.group_len[g_idx] = gp.group_len[g_idx];
+            }
+            for (int i = 0; i < n; ++i) {
+                hp.group_tok[i] = gp.token_idx[i];
+                hp.group_slot[i] = gp.hit_slot[i];
+                hp.group_weight[i] = gp.weight[i];
+            }
             for (bool uniform_cnt : {false, true}) {
                 std::printf("%s M=%d hits=%d unique_experts=%d group_hits=%d uniform=%d K=%d ff=%d E=%d clamp=%.0f\n",
                             ggml_type_name(type), tokens, n, unique, int(group_hits), int(uniform_cnt), K, ff, E, limit);
@@ -346,6 +391,61 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
                 run_fused(group_hits, uniform_cnt, act, out);
                 exact(q, "gate/up/clamp", act_ref, act, size_t(n) * ff);
                 if (full) exact(q, "down/scale", out_ref, out, size_t(n) * E);
+
+                q.memcpy(d_plan, &hp, sizeof(hp));
+                q.memset(act, 0xff, (n * ff + 1) * sizeof(float));
+                q.memset(out, 0xff, (n * E + 1) * sizeof(float));
+                launch_dsv41_routed_hits_gate_up_clamp_gpu_plan(
+                    q, type, gate.data, gate.stride, up.data, up.stride,
+                    x, act, d_plan, n, tokens, experts, ff, K, limit, uniform_cnt);
+                if (full) {
+                    launch_dsv41_routed_hits_down_scale_gpu_plan(
+                        q, type, down.data, down.stride, act, out, d_plan, n,
+                        experts, E, FF, uniform_cnt);
+                }
+                exact(q, "gpu-plan gate/up/clamp", act_ref, act, size_t(n) * ff);
+                if (full) exact(q, "gpu-plan down/scale", out_ref, out, size_t(n) * E);
+                if (gp.n_groups > 2) {
+                    q.memset(act, 0xff, (n * ff + 1) * sizeof(float));
+                    q.memset(out, 0xff, (n * E + 1) * sizeof(float));
+                    launch_dsv41_routed_hits_gate_up_clamp_gpu_plan(
+                        q, type, gate.data, gate.stride, up.data, up.stride,
+                        x, act, d_plan, n, tokens, experts, ff, K, limit, uniform_cnt, 2);
+                    if (full) {
+                        launch_dsv41_routed_hits_down_scale_gpu_plan(
+                            q, type, down.data, down.stride, act, out, d_plan, n,
+                            experts, E, FF, uniform_cnt, 2);
+                    }
+                    exact(q, "gpu-plan persist2 gate/up/clamp", act_ref, act, size_t(n) * ff);
+                    if (full) exact(q, "gpu-plan persist2 down/scale", out_ref, out, size_t(n) * E);
+                }
+            }
+        }
+        // Verify empty-rank GPU plan (n_groups=0) writes zero bytes.
+        {
+            dsv41_ep::Dsv41Ep6GpuRankPlan36 empty_hp{};
+            empty_hp.n_hits = 0;
+            empty_hp.n_groups = 0;
+            empty_hp.M = tokens;
+            q.memcpy(d_plan, &empty_hp, sizeof(empty_hp));
+            q.memset(act, 0xff, (n * ff + 1) * sizeof(float));
+            q.memset(out, 0xff, (n * E + 1) * sizeof(float));
+            launch_dsv41_routed_hits_gate_up_clamp_gpu_plan(
+                q, type, gate.data, gate.stride, up.data, up.stride,
+                x, act, d_plan, n, tokens, experts, ff, K, limit, true);
+            if (full) {
+                launch_dsv41_routed_hits_down_scale_gpu_plan(
+                    q, type, down.data, down.stride, act, out, d_plan, n, experts, E, FF, true);
+            }
+            q.wait_and_throw();
+            std::vector<uint32_t> sentinel(size_t(n) * std::max(ff, E) + 1);
+            q.memcpy(sentinel.data(), act, size_t(n * ff + 1) * sizeof(uint32_t)).wait_and_throw();
+            for (int i = 0; i < n * ff + 1; ++i)
+                if (sentinel[size_t(i)] != UINT32_MAX) throw std::runtime_error("empty gpu-plan modified act");
+            if (full) {
+                q.memcpy(sentinel.data(), out, size_t(n * E + 1) * sizeof(uint32_t)).wait_and_throw();
+                for (int i = 0; i < n * E + 1; ++i)
+                    if (sentinel[size_t(i)] != UINT32_MAX) throw std::runtime_error("empty gpu-plan modified out");
             }
         }
     };
