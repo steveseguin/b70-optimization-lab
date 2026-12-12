@@ -1,13 +1,13 @@
 {
-  "version": "v1.7d",
-  "wave": "Wave-17D",
-  "timestamp_utc": "2026-12-12T06:56:49.963267+00:00",
-  "commit": "9ef764aba89d5527d1c8384bbe80e463d1232c6a",
+  "version": "v1.7e",
+  "wave": "Wave-17E",
+  "timestamp_utc": "2026-12-12T08:58:35.744061+00:00",
+  "commit": "ad95a328a43ba0e9e293c2b35920a0875f706c62",
   "date": "2026-12-12",
-  "latest_receipt": "docs/release-notes/arcane-v1.7d-serving327-bdf-m7-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json",
   "latest_recorded_commit": {
-    "path": "docs/release-notes/arcane-v1.7d-serving327-bdf-m7-receipts.json",
-    "commit": "9ef764aba89d5527d1c8384bbe80e463d1232c6a"
+    "path": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json",
+    "commit": "ad95a328a43ba0e9e293c2b35920a0875f706c62"
   },
   "sources": [
     {
@@ -153,6 +153,14 @@
       "wave": "Wave-17D",
       "timestamp_utc": "2026-12-12T06:56:49.963267+00:00",
       "commit": "9ef764aba89d5527d1c8384bbe80e463d1232c6a"
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json",
+      "sha256": "fb2c60943b6a7a79914a1f3a73bfcc96e8e0a43e86abdf6ca5241fba3d6e9921",
+      "version": "v1.7e",
+      "wave": "Wave-17E",
+      "timestamp_utc": "2026-12-12T08:58:35.744061+00:00",
+      "commit": "ad95a328a43ba0e9e293c2b35920a0875f706c62"
     }
   ],
   "architectures": {
@@ -2276,6 +2284,906 @@
       "checks": {
         "exact_0ulp_lk0_vs_lk4": true
       }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_lossless/8k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Qwen4 XeBit4 (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4436.9,
+        "prefill_ms": 1846.33,
+        "decode_tps": 433.9,
+        "decode_ms": 442.5
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_lossless/32k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Qwen4 XeBit4 (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5158.1,
+        "prefill_ms": 6352.73,
+        "decode_tps": 491.93,
+        "decode_ms": 390.3
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_lossless/64k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Qwen4 XeBit4 (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5274.2,
+        "prefill_ms": 12425.82,
+        "decode_tps": 418.99,
+        "decode_ms": 458.24
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_lossless/128k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Qwen4 XeBit4 (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4884.4,
+        "prefill_ms": 26205.68,
+        "decode_tps": 412.48,
+        "decode_ms": 465.48
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_balanced/8k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Qwen4 XeBit4 (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4344.3,
+        "prefill_ms": 1885.7,
+        "decode_tps": 419.98,
+        "decode_ms": 457.16
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_balanced/32k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Qwen4 XeBit4 (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5143.8,
+        "prefill_ms": 6370.4,
+        "decode_tps": 488.2,
+        "decode_ms": 393.28
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_balanced/64k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Qwen4 XeBit4 (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5013.9,
+        "prefill_ms": 13070.89,
+        "decode_tps": 461.04,
+        "decode_ms": 416.45
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_balanced/128k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Qwen4 XeBit4 (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4875.2,
+        "prefill_ms": 26255.45,
+        "decode_tps": 475.45,
+        "decode_ms": 403.83
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_speed/8k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "speed",
+      "label": "4× B70 · Qwen4 XeBit4 (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5728.8,
+        "prefill_ms": 1429.97,
+        "decode_tps": 525.25,
+        "decode_ms": 365.54
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_speed/32k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "speed",
+      "label": "4× B70 · Qwen4 XeBit4 (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5618.5,
+        "prefill_ms": 5832.13,
+        "decode_tps": 447.81,
+        "decode_ms": 428.75
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_speed/64k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "speed",
+      "label": "4× B70 · Qwen4 XeBit4 (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5022.2,
+        "prefill_ms": 13049.26,
+        "decode_tps": 535.79,
+        "decode_ms": 358.35
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_speed/128k",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "speed",
+      "label": "4× B70 · Qwen4 XeBit4 (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4955.8,
+        "prefill_ms": 25828.24,
+        "decode_tps": 473.22,
+        "decode_ms": 405.73
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_lossless/8k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Inkling-2-Mini (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1912.6,
+        "prefill_ms": 4283.08,
+        "decode_tps": 281.49,
+        "decode_ms": 682.09
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_lossless/32k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Inkling-2-Mini (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1871.6,
+        "prefill_ms": 17507.7,
+        "decode_tps": 289.82,
+        "decode_ms": 662.47
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_lossless/64k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Inkling-2-Mini (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1755.6,
+        "prefill_ms": 37329.34,
+        "decode_tps": 262.24,
+        "decode_ms": 732.15
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_lossless/128k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Inkling-2-Mini (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1564.7,
+        "prefill_ms": 81805.82,
+        "decode_tps": 243.57,
+        "decode_ms": 788.27
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_balanced/8k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Inkling-2-Mini (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 2262.2,
+        "prefill_ms": 3621.21,
+        "decode_tps": 318.94,
+        "decode_ms": 601.99
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_balanced/32k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Inkling-2-Mini (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 2210.1,
+        "prefill_ms": 14826.64,
+        "decode_tps": 340.21,
+        "decode_ms": 564.35
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_balanced/64k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Inkling-2-Mini (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 2049.1,
+        "prefill_ms": 31983.02,
+        "decode_tps": 301.64,
+        "decode_ms": 636.52
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_balanced/128k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Inkling-2-Mini (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1792.4,
+        "prefill_ms": 71411.28,
+        "decode_tps": 272.66,
+        "decode_ms": 704.17
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_lossless/8k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Qwen4 XeBit4 (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5333.5,
+        "prefill_ms": 1535.96,
+        "decode_tps": 366.38,
+        "decode_ms": 524.04
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_lossless/32k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Qwen4 XeBit4 (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5154.7,
+        "prefill_ms": 6356.88,
+        "decode_tps": 355.86,
+        "decode_ms": 539.54
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_lossless/64k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Qwen4 XeBit4 (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4676.0,
+        "prefill_ms": 14015.3,
+        "decode_tps": 400.72,
+        "decode_ms": 479.14
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_lossless/128k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Qwen4 XeBit4 (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4607.0,
+        "prefill_ms": 27784.07,
+        "decode_tps": 363.11,
+        "decode_ms": 528.77
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_balanced/8k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 XeBit4 (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 5016.8,
+        "prefill_ms": 1632.9,
+        "decode_tps": 423.47,
+        "decode_ms": 453.4
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_balanced/32k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 XeBit4 (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4587.4,
+        "prefill_ms": 7143.07,
+        "decode_tps": 400.8,
+        "decode_ms": 479.04
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_balanced/64k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 XeBit4 (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4314.9,
+        "prefill_ms": 15188.16,
+        "decode_tps": 347.44,
+        "decode_ms": 552.62
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_balanced/128k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 XeBit4 (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3952.8,
+        "prefill_ms": 32382.06,
+        "decode_tps": 417.31,
+        "decode_ms": 460.09
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_speed/8k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "speed",
+      "label": "2× B70 · Qwen4 XeBit4 (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4996.4,
+        "prefill_ms": 1639.57,
+        "decode_tps": 474.05,
+        "decode_ms": 405.02
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_speed/32k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "speed",
+      "label": "2× B70 · Qwen4 XeBit4 (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4585.5,
+        "prefill_ms": 7146.08,
+        "decode_tps": 463.37,
+        "decode_ms": 414.36
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_speed/64k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "speed",
+      "label": "2× B70 · Qwen4 XeBit4 (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4167.1,
+        "prefill_ms": 15726.87,
+        "decode_tps": 396.53,
+        "decode_ms": 484.2
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_speed/128k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "speed",
+      "label": "2× B70 · Qwen4 XeBit4 (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4078.2,
+        "prefill_ms": 31386.31,
+        "decode_tps": 422.78,
+        "decode_ms": 454.14
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_lossless/8k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4374.8,
+        "prefill_ms": 1872.54,
+        "decode_tps": 269.67,
+        "decode_ms": 711.98
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_lossless/32k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4252.7,
+        "prefill_ms": 7705.14,
+        "decode_tps": 315.73,
+        "decode_ms": 608.11
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_lossless/64k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 4128.5,
+        "prefill_ms": 15874.03,
+        "decode_tps": 250.61,
+        "decode_ms": 766.14
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_lossless/128k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3871.2,
+        "prefill_ms": 33064.49,
+        "decode_tps": 245.18,
+        "decode_ms": 783.1
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/8k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3985.4,
+        "prefill_ms": 2055.48,
+        "decode_tps": 309.17,
+        "decode_ms": 621.01
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/32k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3754.4,
+        "prefill_ms": 8727.91,
+        "decode_tps": 299.73,
+        "decode_ms": 640.57
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/64k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3614.0,
+        "prefill_ms": 18133.96,
+        "decode_tps": 439.82,
+        "decode_ms": 436.54
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/128k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3403.8,
+        "prefill_ms": 37604.67,
+        "decode_tps": 281.28,
+        "decode_ms": 682.59
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/inkling_2x_lossless/8k",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Inkling-2-Mini (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1772.5,
+        "prefill_ms": 4621.67,
+        "decode_tps": 245.74,
+        "decode_ms": 781.32
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/inkling_2x_lossless/32k",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Inkling-2-Mini (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1699.0,
+        "prefill_ms": 19286.78,
+        "decode_tps": 236.73,
+        "decode_ms": 811.04
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/inkling_2x_lossless/64k",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Inkling-2-Mini (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1560.1,
+        "prefill_ms": 42006.77,
+        "decode_tps": 197.08,
+        "decode_ms": 974.2
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/inkling_2x_lossless/128k",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Inkling-2-Mini (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1335.3,
+        "prefill_ms": 95857.37,
+        "decode_tps": 145.46,
+        "decode_ms": 1319.97
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_lossless/8k",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "lossless",
+      "label": "1× B70 · Qwen4 XeBit4 (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3757.7,
+        "prefill_ms": 2180.04,
+        "decode_tps": 302.21,
+        "decode_ms": 635.33
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_lossless/32k",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "lossless",
+      "label": "1× B70 · Qwen4 XeBit4 (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3475.9,
+        "prefill_ms": 9427.27,
+        "decode_tps": 288.28,
+        "decode_ms": 666.01
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_lossless/64k",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "lossless",
+      "label": "1× B70 · Qwen4 XeBit4 (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3305.4,
+        "prefill_ms": 19826.82,
+        "decode_tps": 285.78,
+        "decode_ms": 671.85
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_lossless/128k",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "lossless",
+      "label": "1× B70 · Qwen4 XeBit4 (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3084.3,
+        "prefill_ms": 41500.11,
+        "decode_tps": 278.3,
+        "decode_ms": 689.91
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_balanced/8k",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "balanced",
+      "label": "1× B70 · Qwen4 XeBit4 (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3181.1,
+        "prefill_ms": 2575.2,
+        "decode_tps": 307.33,
+        "decode_ms": 624.73
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_balanced/32k",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "balanced",
+      "label": "1× B70 · Qwen4 XeBit4 (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 2808.1,
+        "prefill_ms": 11669.1,
+        "decode_tps": 287.24,
+        "decode_ms": 668.43
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_balanced/64k",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "balanced",
+      "label": "1× B70 · Qwen4 XeBit4 (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 2661.3,
+        "prefill_ms": 24625.55,
+        "decode_tps": 297.42,
+        "decode_ms": 645.56
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_balanced/128k",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "balanced",
+      "label": "1× B70 · Qwen4 XeBit4 (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 2505.3,
+        "prefill_ms": 51092.6,
+        "decode_tps": 303.08,
+        "decode_ms": 633.49
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/track_c_mla338_crossover/1x/balanced",
+      "model": "GLM-4.7-Flash",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "p8k_m16_before_ms": 95.72,
+        "p8k_m16_after_ms": 61.13,
+        "p8k_m31_after_ms": 108.31,
+        "p32k_m16_before_ms": 259.55,
+        "p32k_m16_after_ms": 115.28,
+        "p32k_m32_before_ms": 279.28,
+        "p32k_m32_after_ms": 207.43,
+        "p64k_m16_before_ms": 477.7,
+        "p64k_m16_after_ms": 194.98,
+        "p64k_m64_before_ms": 504.92,
+        "p64k_m64_after_ms": 504.6
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/track_c_mla338_crossover/1x/lossless",
+      "model": "GLM-4.7-Flash",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "p32k_m16_after_ms": 245.0,
+        "p64k_m16_after_ms": 448.49
+      },
+      "checks": {
+        "exact_token_parity": true,
+        "lossless_1x_parity_tokens": 25
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/track_c_mla338_crossover/2x/balanced",
+      "model": "GLM-4.7-Flash",
+      "cards": "2x",
+      "mode": "balanced",
+      "metrics": {
+        "p8k_m16_before_ms": 88.0,
+        "p8k_m16_after_ms": 45.51,
+        "p8k_m31_after_ms": 64.99,
+        "p32k_m16_before_ms": 246.73,
+        "p32k_m16_after_ms": 70.38,
+        "p32k_m32_before_ms": 258.49,
+        "p32k_m32_after_ms": 119.58,
+        "p64k_m16_before_ms": 466.08,
+        "p64k_m16_after_ms": 106.31,
+        "p64k_m64_before_ms": 488.01,
+        "p64k_m64_after_ms": 337.95
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/track_c_mla338_crossover/2x/lossless",
+      "model": "GLM-4.7-Flash",
+      "cards": "2x",
+      "mode": "lossless",
+      "metrics": {
+        "p32k_m16_after_ms": 239.3,
+        "p64k_m16_after_ms": 443.66
+      },
+      "checks": {
+        "exact_token_parity": true,
+        "lossless_2x_repeat_parity_tokens": 17
+      }
     }
   ],
   "multimodal": {
@@ -2766,8 +3674,22 @@
       "sources": []
     },
     "128k": {
-      "status": "pending receipt",
-      "sources": []
+      "status": "measured",
+      "sources": [
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_lossless/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_balanced/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/qwen4_xebit4_4x_speed/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_lossless/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/4x/inkling_4x_balanced/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_lossless/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_balanced/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_xebit4_2x_speed/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_lossless/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/inkling_2x_lossless/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_lossless/128k",
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_balanced/128k"
+      ]
     }
   }
 }

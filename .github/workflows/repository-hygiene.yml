@@ -45,6 +45,10 @@ jobs:
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off arcane/tests/test_pci_bdf.cpp -o "$RUNNER_TEMP/test_pci_bdf"
           "$RUNNER_TEMP/test_pci_bdf"
+      - name: Test DeepSeek-V4.1-Flash Engram layout and hashing on CPU
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off arcane/tests/test_deepseek41_engram_cpu.cpp -o "$RUNNER_TEMP/test_deepseek41_engram_cpu"
+          "$RUNNER_TEMP/test_deepseek41_engram_cpu"
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2
@@ -149,7 +153,8 @@ jobs:
         working-directory: arcane
         timeout-minutes: 5
         run: |
-          python3 -B tests/test_json_schema_mask_unit.py
+          # Shared runners are not a stable gate for sub-microsecond host timings.
+          python3 -B tests/test_json_schema_mask_unit.py --report-only-latency
           python3 -B tests/test_w17b_json_protocol.py
           python3 -B tests/test_w17b_qwen4_json_cpu.py
           python3 -B tests/test_w17b_moe_q6k_cpu.py
@@ -173,3 +178,34 @@ jobs:
           python3 -B tools/test_arcane_site_freshness.py
           python3 -B tools/test_analyze_arcane_tu_coupling.py
           python3 -B tools/check_site_freshness.py
+
+  windows-engine-pipe:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Extract the serving files from the checked-out commit
+        shell: pwsh
+        run: |
+          # Windows Git validates historical colon-containing paths even with a sparse checkout.
+          # Fetch commit metadata, then read just these blobs without materializing the tree.
+          git init --quiet
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch commit" }
+          @'
+          from pathlib import Path
+          import os
+          import subprocess
+
+          for name in ("universal_server.py", "test_windows_pipe_serving.py"):
+              path = Path("arcane/serve") / name
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(subprocess.check_output(
+                  ["git", "cat-file", "blob", os.environ["GITHUB_SHA"] + ":" + path.as_posix()]
+              ))
+          '@ | python -
+      - name: Test serving worker against real Windows subprocess pipes
+        working-directory: arcane/serve
+        run: python -B -m unittest -v test_windows_pipe_serving

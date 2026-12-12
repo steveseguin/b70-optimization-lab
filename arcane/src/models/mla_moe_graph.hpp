@@ -69,9 +69,11 @@ class MlaMoeGraph final : public ModelGraph {
     const bool lossless_prefill_xmx = env_flag("B70_MLA_LOSSLESS_PREFILL_XMX", true);
     const bool head_gemm_xmx = env_flag("B70_MLA_HEAD_GEMM_XMX", true);
     const bool prefill_dpas = env_flag("B70_MLA_PREFILL_DPAS", true);
+    const int prefill_dpas_min_wgs = env_int("B70_MLA_PREFILL_DPAS_MIN_WGS", 0);
     QualityMode quality_mode_ = QualityMode::Lossless;
     DecodeWire decode_wire_ = DecodeWire::Auto;
     bool in_prefill = false;
+    bool verify_p2p_warmed_ = false;
     RuntimePromptLookup lookup_;
     int lookup_draft_k_ = 0;
     std::vector<int32_t> lookup_hist_;
@@ -462,7 +464,8 @@ private:
         const int qk = cfg.key_length_mla, nope = qk - rope, value = cfg.value_length_mla;
         const auto fmt = q8_kv ? mla::MlaKvFormat::Q8_0 : mla::MlaKvFormat::FP16;
         const bool exact2 = quality_mode_ == QualityMode::Lossless;
-        const bool use_prefill_dpas = M >= 16 && !verify_mode_on() && prefill_dpas;
+        const bool use_prefill_dpas = !verify_mode_on() && prefill_dpas &&
+            mla::mla_prefill_dpas_profitable(M, pos0, heads, exact2, prefill_dpas_min_wgs);
         launch_rmsnorm(q, rk.x, l.attn_norm, rk.norm, M, cfg.n_embd, cfg.rms_eps);
         const float* q_input = rk.norm;
         if (cfg.q_lora_rank) {
@@ -557,7 +560,9 @@ public:
     }
     void reset() override {
         if (tp_comm.has_p2p()) {
+            for (int r = 0; r < tp; ++r) tp_comm.enqueue_p2p_timeout(r, devs[r].q);
             for (auto& d : devs) d.q.wait_and_throw();
+            tp_comm.reset_p2p_status();
             for (auto& rk : ranks) {
                 rk.p2p_partial.reset();
                 rk.partial = rk.p2p_partial.cur();
@@ -582,31 +587,51 @@ private:
                             (quality_mode_ == QualityMode::Lossless && (!lossless_prefill_xmx || logits_rows > 1));
         const size_t count = size_t(M) * cfg.n_embd;
         const bool bf16 = !in_prefill && M == 1 && logits_rows && cur_pos > 0 && decode_uses_bf16();
-        tp_comm.run_parallel([&](int r) {
-            VerifyScope scope(verify);
-            auto& q = devs[r].q;
-            auto& rk = ranks[r];
-            InlineTokens8 in{};
-            if (M <= 8) std::copy_n(tokens, M, in.ids);
-            else {
-                q.memcpy(rk.tokens, tokens, size_t(M) * sizeof(*tokens));
-                q.wait_and_throw();  // caller owns the host buffer
-            }
-            launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, M <= 8 ? nullptr : rk.tokens,
-                                rk.x, M, cfg.n_embd, 1.0f, in);
-            for (const auto& l : rk.layers) {
-                attention(q, rk, l, M, cur_pos);
-                if (tp > 1) sum_and_add_residual_rank(r, count, bf16);
-                ffn(r, l, M, bf16);
-            }
-            if (logits_rows > 0) {
-                const float* x = rk.x + size_t(M - logits_rows) * cfg.n_embd;
-                launch_rmsnorm(q, x, rk.output_norm, rk.norm, logits_rows, cfg.n_embd, cfg.rms_eps);
-                project(q, rk.lm_head, rk.norm, rk.logits, logits_rows);
-            } else {
-                q.wait_and_throw();
-            }
-        });
+        // Gate the 3.3s GPU spin mailbox strictly to warmed verify passes (M <= 8 decode / lookup);
+        // prefill chunks (M >= 9..32) and the cold first verify pass use host rendezvous + P2P read
+        // so lazy module loads cannot trip poll_limit.
+        const bool saved_gpu_bar = tp_comm.p2p_gpu_barrier_enabled;
+        const bool use_gpu_mailbox = tp > 1 && saved_gpu_bar && verify && verify_p2p_warmed_;
+        if (tp > 1) tp_comm.p2p_gpu_barrier_enabled = use_gpu_mailbox;
+        try {
+            tp_comm.run_parallel([&](int r) {
+                VerifyScope scope(verify);
+                auto& q = devs[r].q;
+                auto& rk = ranks[r];
+                InlineTokens8 in{};
+                if (M <= 8) std::copy_n(tokens, M, in.ids);
+                else {
+                    q.memcpy(rk.tokens, tokens, size_t(M) * sizeof(*tokens));
+                    q.wait_and_throw();  // caller owns the host buffer
+                }
+                launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, M <= 8 ? nullptr : rk.tokens,
+                                    rk.x, M, cfg.n_embd, 1.0f, in);
+                for (const auto& l : rk.layers) {
+                    attention(q, rk, l, M, cur_pos);
+                    if (tp > 1) sum_and_add_residual_rank(r, count, bf16);
+                    ffn(r, l, M, bf16);
+                }
+                if (logits_rows > 0) {
+                    const float* x = rk.x + size_t(M - logits_rows) * cfg.n_embd;
+                    launch_rmsnorm(q, x, rk.output_norm, rk.norm, logits_rows, cfg.n_embd, cfg.rms_eps);
+                    project(q, rk.lm_head, rk.norm, rk.logits, logits_rows);
+                }
+                if (tp > 1 && tp_comm.p2p_gpu_pending[r]) {
+                    tp_comm.enqueue_p2p_timeout(r, q);
+                    q.wait_and_throw();
+                    tp_comm.check_p2p_timeout(r);
+                } else if (logits_rows <= 0) {
+                    q.wait_and_throw();
+                }
+            });
+        } catch (...) {
+            tp_comm.p2p_gpu_barrier_enabled = false;
+            throw;
+        }
+        if (tp > 1) {
+            tp_comm.p2p_gpu_barrier_enabled = saved_gpu_bar;
+            if (verify && saved_gpu_bar) verify_p2p_warmed_ = true;
+        }
     }
 
     void sample_logits(int first_row, int rows, int pos, int32_t* out, const JsonVerifyPlan* plan = nullptr) {

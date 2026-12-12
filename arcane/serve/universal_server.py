@@ -19,7 +19,7 @@ import bisect
 import codecs
 import collections
 import concurrent.futures
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import datetime, timezone
 from fractions import Fraction
 import hashlib
@@ -53,6 +53,13 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+
+
+_FORCE_NON_SELECT_PIPES = False
+
+
+def _use_non_select_pipes() -> bool:
+    return os.name == "nt" or _FORCE_NON_SELECT_PIPES
 
 
 _TOOL_FRAMES = {
@@ -2949,37 +2956,105 @@ class _RGBFrame:
     pixels: memoryview
 
 
+class _PipeReaders:
+    """One blocking reader per subprocess pipe. Only the owner consumes the queue."""
+
+    def __init__(self):
+        self.chunks: queue.Queue[tuple[int, bytes | None | Exception]] = queue.Queue(maxsize=256)
+        self.stopping = threading.Event()
+        self.threads: list[threading.Thread] = []
+
+    def start(self, fd: int) -> None:
+        thread = threading.Thread(target=self._read, args=(fd,), daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+    def _read(self, fd: int) -> None:
+        while not self.stopping.is_set():
+            try:
+                chunk = os.read(fd, 65536) or None
+            except Exception as exc:
+                chunk = exc
+            # A consumer can abandon a full queue on cancellation or overflow.
+            while not self.stopping.is_set():
+                try:
+                    self.chunks.put((fd, chunk), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+            if not isinstance(chunk, bytes):
+                return
+
+    def close(self) -> None:
+        # The owner has reaped the child, releasing any outstanding os.read.
+        self.stopping.set()
+        for thread in self.threads:
+            thread.join()
+
+
 def _video_pipe(command: list[str], output: Any, limit: int) -> bytes:
     """Drain both pipes under one deadline, bounding the spool and the side channel."""
     meta = bytearray()
     deadline = time.monotonic() + _VIDEO_TIMEOUT
+
+    def consume(stderr: bool, chunk: bytes) -> None:
+        nonlocal limit
+        if stderr:
+            if len(meta) + len(chunk) > _VIDEO_METADATA_BYTES:
+                raise ValueError("Excess video metadata")
+            meta.extend(chunk)
+        else:
+            if len(chunk) > limit:
+                raise ValueError("Excess video data")
+            limit -= len(chunk)
+            output.write(chunk)
+
+    readers = _PipeReaders() if _use_non_select_pipes() else None
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, bufsize=0) as child, selectors.DefaultSelector() as sel:
+                          stderr=subprocess.PIPE, bufsize=0) as child:
         try:
-            sel.register(child.stdout, selectors.EVENT_READ)
-            sel.register(child.stderr, selectors.EVENT_READ)
-            while sel.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not (events := sel.select(remaining)):
-                    raise subprocess.TimeoutExpired(command, _VIDEO_TIMEOUT)
-                for key, _ in events:
-                    chunk = os.read(key.fd, 65536)
-                    if not chunk:
-                        sel.unregister(key.fd)
-                    elif key.fileobj is child.stderr:
-                        if len(meta) + len(chunk) > _VIDEO_METADATA_BYTES:
-                            raise ValueError("Excess video metadata")
-                        meta.extend(chunk)
+            if readers is not None:
+                stderr_fd = child.stderr.fileno()
+                readers.start(child.stdout.fileno())
+                readers.start(stderr_fd)
+                pending = 2
+                while pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, _VIDEO_TIMEOUT)
+                    try:
+                        fd, chunk = readers.chunks.get(timeout=remaining)
+                    except queue.Empty:
+                        raise subprocess.TimeoutExpired(command, _VIDEO_TIMEOUT) from None
+                    if chunk is None:
+                        pending -= 1
+                    elif isinstance(chunk, Exception):
+                        raise chunk
                     else:
-                        if len(chunk) > limit:
-                            raise ValueError("Excess video data")
-                        limit -= len(chunk)
-                        output.write(chunk)
+                        consume(fd == stderr_fd, chunk)
+            else:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(child.stdout, selectors.EVENT_READ)
+                    sel.register(child.stderr, selectors.EVENT_READ)
+                    while sel.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not (events := sel.select(remaining)):
+                            raise subprocess.TimeoutExpired(command, _VIDEO_TIMEOUT)
+                        for key, _ in events:
+                            chunk = os.read(key.fd, 65536)
+                            if not chunk:
+                                sel.unregister(key.fd)
+                            else:
+                                consume(key.fileobj is child.stderr, chunk)
             if child.wait(timeout=max(0, deadline - time.monotonic())):
                 raise ValueError("Video decoder failed")
         except BaseException:
             child.kill()
+            child.wait()
             raise
+        finally:
+            if readers is not None:
+                readers.close()
     return bytes(meta)
 
 
@@ -3058,6 +3133,15 @@ def _sample_rgb(ffmpeg: str, inputs: list[str], path: str, geometry: tuple[int, 
     return frames
 
 
+@contextmanager
+def _staged_video_clip(data: bytes, suffix: str):
+    """Keep a private path until the child exits, closing the writer before launch."""
+    with tempfile.TemporaryDirectory(prefix="arcane-clip-", dir=_rgb_staging_dir()) as directory:
+        clip_path = Path(directory) / ("input" + suffix)
+        clip_path.write_bytes(data)
+        yield str(clip_path)
+
+
 def _extract_video_frames(url: str, limit: int,
                           clip: tuple[bytes, str] | None = None) -> list[tuple[str | _RGBFrame, float]]:
     """Uniformly sample (image URL or private RGB frame, original midpoint in seconds)."""
@@ -3073,14 +3157,12 @@ def _extract_video_frames(url: str, limit: int,
     if len(data) > _IMAGE_BYTES or not 1 <= limit <= 64:
         raise ChatRequestError("Video exceeds 32 MiB or invalid frame count")
     inputs = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST]
-    with tempfile.NamedTemporaryFile(suffix=suffix, dir=_rgb_staging_dir()) as clip_file:
-        clip_file.write(data)
-        clip_file.flush()
+    with _staged_video_clip(data, suffix) as clip_path:
         try:
             info = io.BytesIO()
             _video_pipe([ffprobe, "-v", "error", *inputs, "-show_entries",
                          "format=duration,start_time:stream=codec_name,width,height,pix_fmt,time_base,start_pts"
-                         ":stream_side_data=rotation:stream_tags=rotate", "-of", "json", clip_file.name],
+                         ":stream_side_data=rotation:stream_tags=rotate", "-of", "json", clip_path],
                         info, _VIDEO_METADATA_BYTES)
             probe = json.loads(info.getvalue())
             duration = float(probe["format"]["duration"])
@@ -3093,14 +3175,14 @@ def _extract_video_frames(url: str, limit: int,
             geometry = _video_rgb_stream(probe)
             if geometry is not None:
                 try:
-                    return _sample_rgb(ffmpeg, inputs, clip_file.name, geometry, labels)
+                    return _sample_rgb(ffmpeg, inputs, clip_path, geometry, labels)
                 except (subprocess.SubprocessError, ValueError, OSError) as exc:
                     raise ChatRequestError("Could not extract frames from the video") from exc
         frames = []
         for at in labels:
             try:
                 out = subprocess.run([ffmpeg, "-v", "error", *inputs, "-ss", f"{at:.3f}",
-                                      "-i", clip_file.name, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                                      "-i", clip_path, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
                                      capture_output=True, timeout=30, check=True).stdout
             except (subprocess.SubprocessError, OSError) as exc:
                 raise ChatRequestError("Could not extract frames from the video") from exc
@@ -3136,13 +3218,11 @@ def _extract_video_audio(data: bytes, suffix: str) -> bytes | None:
         raise ChatRequestError("--video-audio requires ffmpeg on the server")
     if suffix not in _VIDEO_EXTENSIONS:
         raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
-    with tempfile.NamedTemporaryFile(suffix=suffix, dir=_rgb_staging_dir()) as clip_file:
-        clip_file.write(data)
-        clip_file.flush()
+    with _staged_video_clip(data, suffix) as clip_path:
         try:
             out = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
                                   "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST,
-                                  "-i", clip_file.name, "-vn", "-ar", str(_WAV_RATE),
+                                  "-i", clip_path, "-vn", "-ar", str(_WAV_RATE),
                                   "-ac", "1", "-f", "wav", "pipe:1"],
                                  capture_output=True, timeout=120, check=True).stdout
         except (subprocess.SubprocessError, OSError):
@@ -4051,6 +4131,8 @@ class EngineWorker:
     _drain_deadline: float | None = None
     _drain_timeout = 30.0
     _startup_cancel: threading.Event | None = None
+    _pipe_readers: _PipeReaders | None = None
+    _pipe_tail: bytes | None = b""
 
     def __init__(
         self,
@@ -4327,7 +4409,41 @@ class EngineWorker:
                 raise self._pipe_error("b70_engine stdin closed")
             total += written
 
-    def _read_pipe(self, size: int) -> bytes:
+    def _read_threaded_pipe(self, size: int) -> bytes:
+        # Start lazily under the transaction lock (or during construction).
+        # Keep the same reader across startup, generation and recovery.
+        if self._pipe_readers is None:
+            self._pipe_readers = _PipeReaders()
+            self._pipe_readers.start(self._out_fd)
+        while True:
+            _check_startup(self._startup_cancel)
+            timeout = None
+            if self._drain_deadline is not None:
+                timeout = self._drain_deadline - time.monotonic()
+                if timeout <= 0:
+                    raise TimeoutError("Engine drain timed out")
+            if self._pipe_tail != b"":
+                break
+            if self._startup_cancel is not None:
+                timeout = min(0.2, timeout) if timeout is not None else 0.2
+            try:
+                _, chunk = self._pipe_readers.chunks.get(timeout=timeout)
+            except queue.Empty:
+                if self._startup_cancel is not None:
+                    continue
+                raise TimeoutError("Engine drain timed out") from None
+            _check_startup(self._startup_cancel)
+            if isinstance(chunk, Exception):
+                raise self._pipe_error("b70_engine stdout read failed") from chunk
+            self._pipe_tail = chunk
+            break
+        # EOF is sticky, including after a partial final startup line.
+        if self._pipe_tail is None:
+            return b""
+        data, self._pipe_tail = self._pipe_tail[:size], self._pipe_tail[size:]
+        return data
+
+    def _read_direct_pipe(self, size: int) -> bytes:
         # A signal is delivered to the main thread, even when a replica is
         # waiting for @@READY in a ThreadPoolExecutor thread.
         if self._startup_cancel is not None:
@@ -4348,9 +4464,17 @@ class EngineWorker:
             if not readable:
                 raise TimeoutError("Engine drain timed out")
         try:
-            chunk = os.read(self._out_fd, size)
+            return os.read(self._out_fd, size)
         except OSError as exc:
             raise self._pipe_error("b70_engine stdout read failed") from exc
+
+    def _read_pipe(self, size: int) -> bytes:
+        # A process-free caller can supply synchronous reads until it needs a timed wait.
+        timed = self._startup_cancel is not None or self._drain_deadline is not None
+        if self._pipe_readers is not None or (_use_non_select_pipes() and (hasattr(self, "proc") or timed)):
+            chunk = self._read_threaded_pipe(size)
+        else:
+            chunk = self._read_direct_pipe(size)
         if not chunk:
             if self._drain_deadline is not None:
                 raise EOFError("Engine terminated during drain")
@@ -4572,6 +4696,8 @@ class EngineWorker:
             self.ready, self.broken = False, True
             print(f"[universal_server] ERROR engine drain failed ({type(exc).__name__}), worker needs restart",
                   file=sys.stderr, flush=True)
+            if isinstance(exc, TimeoutError) and self._pipe_readers is not None and hasattr(self, "proc"):
+                self._close_locked(abort=True)
         finally:
             self._drain_deadline = None
 
@@ -4769,7 +4895,9 @@ class EngineWorker:
                         on_flush()
             except BaseException:
                 if not self.broken:
-                    self._recover_request(g_pending=True, batch=lines)
+                    # Preserve the callback error even if the worker had to be retired.
+                    with suppress(TimeoutError):
+                        self._recover_request(g_pending=True, batch=lines)
                 raise
             truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
             return gen_n, "length" if truncated else "stop"
@@ -4791,20 +4919,27 @@ class EngineWorker:
             self.ready, self.broken = False, True
             self._close_locked()
 
-    def _close_locked(self) -> None:
+    def _close_locked(self, *, abort: bool = False) -> None:
         try:
             if self.proc.poll() is None:
-                try:
-                    self._write_all(b"Q\n")
-                    self.proc.wait(timeout=5)
-                except Exception:
-                    self.proc.terminate()
+                cancelled = (self._pipe_readers is not None and self._startup_cancel is not None
+                             and self._startup_cancel.is_set())
+                if not (abort or cancelled):
                     try:
-                        self.proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        self.proc.kill()
-                        self.proc.wait(timeout=3)
+                        self._write_all(b"Q\n")
+                        self.proc.wait(timeout=5)
+                        return
+                    except Exception:
+                        pass
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=3)
         finally:
+            if self._pipe_readers is not None:
+                self._pipe_readers.close()
             for pipe in (self.proc.stdin, self.proc.stdout):
                 if pipe is not None:
                     try:

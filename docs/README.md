@@ -34,7 +34,7 @@ alone does not tell you how many tokens the model read.
 | Question | Evidence | What to compare |
 | --- | --- | --- |
 | How fast did v1.6 generate text? | [Release table](../README.md#intel-arc-pro-b70-benchmarks) · [Per-prompt JSON](release-notes/arcane-v1.6-sweep-receipts.json) | One user, fresh process per prompt, three short inputs, 256-token output cap. Compare like weights and modes. |
-| What happened with long inputs? | [Experiment tracker, Z62](../notes/2026-12-06-master-tracker-and-north-star.md) · [Filled-context chart](assets/arcane-v1.6-b70-long-context-128k-chart.png) | A separate development test filled the KV cache with code before decoding. The tracker and chart summarize it. The release JSON lacks these per-run records. |
+| What happened with long inputs? | [128K filled-context JSON](release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json) · [Filled-context chart](assets/arcane-v1.6-b70-long-context-128k-chart.png) | Wave-17E measured `8,192 / 32,768 / 65,536 / 128,000` C++ code tokens cold (`B70_HOST_CACHE=0`, `INK_SNAP=0`, `restored=0`, `--ctx 131072`) across `192` decode steps on 13 lanes. |
 | How did image processing work? | [Vision and OCR](release-notes/arcane-v1.6s-vit-gdn-receipts.json) · [Chart calculations](../scripts/render_arcane_vision_chart.py) | Match image size, encoder, number of replicas and cold or cached state. |
 | What about video and speech? | [Frame-pair checks](release-notes/arcane-v1.6q-video-receipts.json) · [Preprocessing and ASR](release-notes/arcane-v1.6r-preproc-audio-receipts.json) | Video frame order, image preprocessing and speech transcription have separate tests. |
 
@@ -52,11 +52,15 @@ test. Blue denotes Lossless. Orange and green can change the output.
 </details>
 
 <details>
-<summary>Historical filled-context tests</summary>
+<summary>Filled-context 8K → 128K tests</summary>
 
-Wave 16L used four input lengths and a 192-token output cap. The first chart
-groups results by quality mode. The colors represent input length. In the
-second chart, colors instead represent quality mode at the longest input.
+Wave-17E measured 13 lanes across four cold input lengths (`8,192`, `32,768`,
+`65,536`, and `128,000` tokens, `B70_HOST_CACHE=0`, `INK_SNAP=0`, `restored=0`,
+`--ctx 131072`) and a 192-token pure decode cap in
+[arcane-v1.7e-128k-mla338-win344-receipts.json](release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json).
+The first chart groups Wave-17E results by quality mode, with bar colors representing
+input length. The second chart preserves the historical Wave-16L three-mode
+comparison at 128,000 prompt tokens.
 
 ![Decode after processing 8,192, 32,768, 65,536 or 128,000 tokens of code](assets/arcane-v1.6-b70-long-context-128k-chart.png)
 

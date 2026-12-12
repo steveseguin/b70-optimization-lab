@@ -4,6 +4,8 @@
 Run with python3 -B arcane/tests/test_json_schema_mask_unit.py. Set CXX to
 select a C++20 compiler. The standard suite generates its own 248,320 pieces.
 Optionally pass --gguf PATH for an additional Qwen4 tokenizer metadata test.
+Shared runners can pass --report-only-latency to print timings without enforcing
+wall-clock budgets. The default still enforces the original latency budgets.
 """
 import argparse
 from decimal import Decimal
@@ -735,7 +737,7 @@ struct SyntheticTokenizer {
     }
 };
 
-static void derivation(const shared_ptr<const VocabBase>& base) {
+static void derivation(const shared_ptr<const VocabBase>& base, bool enforce_latency) {
     constexpr int iterations = 10000;
     uint64_t checksum = 0;
     auto t = Clock::now();
@@ -747,7 +749,8 @@ static void derivation(const shared_ptr<const VocabBase>& base) {
     const double mean = micros(t) / iterations;
     cout << fixed << setprecision(3) << iterations << " Vocabulary derivations, mean "
          << mean << " us per request, checksum " << checksum << endl;
-    assert(mean < 100.0 && checksum >= uint64_t(iterations) * 7760);
+    if (enforce_latency) assert(mean < 100.0);
+    assert(checksum >= uint64_t(iterations) * 7760);
 
     for (int id : {259, 65536, n_vocab - 1}) {
         auto v = Vocabulary::from_base(base, n_vocab, {id}, 256, 257);
@@ -762,7 +765,7 @@ static void derivation(const shared_ptr<const VocabBase>& base) {
 }
 
 static void timing(const Vocabulary& vocab, const Schema& schema, string_view label,
-                   const vector<vector<int32_t>>& paths, int32_t stop) {
+                   const vector<vector<int32_t>>& paths, int32_t stop, bool enforce_latency) {
     Engine e(vocab, schema);
     assert(vocab.size() == n_vocab && vocab.words() == 7760);
     vector<double> times;
@@ -807,13 +810,14 @@ static void timing(const Vocabulary& vocab, const Schema& schema, string_view la
          << ", mean with host copy " << with_copy/times.size()
          << " us, with copy and step " << step << " us, hits " << e.hits()-hits << ", misses "
          << e.misses()-misses << ", checksum " << sink << endl;
-    assert(mean < 1.0 && with_copy / times.size() < 1.0);
+    if (enforce_latency) assert(mean < 1.0 && with_copy / times.size() < 1.0);
     assert(e.hits()-hits + e.misses()-misses == times.size());
     e.reset();
     assert(!allows(e.allowed_mask(), stop));
     sampler_check(e.allowed_mask(), vocab.size());
 }
-template<class Encode> static void bench(const Vocabulary& v, int32_t stop, Encode encode) {
+template<class Encode> static void bench(const Vocabulary& v, int32_t stop,
+                                         bool enforce_latency, Encode encode) {
     auto s = Schema::compile(R"({
         "type":"object","additionalProperties":false,
         "required":["name","ok","ids","note"],
@@ -829,11 +833,12 @@ template<class Encode> static void bench(const Vocabulary& v, int32_t stop, Enco
         paths.push_back(encode(doc));
         paths.back().push_back(stop);
     }
-    timing(v, Schema::json_object(), "json_object", paths, stop);
-    timing(v, s, "json_schema", paths, stop);
+    timing(v, Schema::json_object(), "json_object", paths, stop, enforce_latency);
+    timing(v, s, "json_schema", paths, stop, enforce_latency);
 }
 
-static void benchmark([[maybe_unused]] const char* file) {
+static void benchmark([[maybe_unused]] const char* file, bool enforce_latency) {
+    cout << "Latency budgets: " << (enforce_latency ? "enforced" : "report only") << endl;
 #ifdef ARCANE_GGUF
     if (file) {
         auto tok = b70::GGUFTokenizer::from_gguf(file);
@@ -843,7 +848,7 @@ static void benchmark([[maybe_unused]] const char* file) {
         assert(tok.vocab_size() == n_vocab);
         cout << "Arcane Qwen4 GGUF raw piece table, EOS " << tok.eos_id << ", EOT " << tok.eot_id
              << ", table build " << micros(t)/1000 << " ms" << endl;
-        bench(v, tok.eos_id, [&](const string& doc) {
+        bench(v, tok.eos_id, enforce_latency, [&](const string& doc) {
             auto ids = tok.encode(doc, false, false);
             string raw;
             for (int id : ids) raw += tok.piece_bytes(id, false);
@@ -860,8 +865,9 @@ static void benchmark([[maybe_unused]] const char* file) {
     assert(tok.calls == n_vocab && base->size() == n_vocab);
     cout << "One synthetic VocabBase build, " << tok.calls << " pieces, "
          << micros(t)/1000 << " ms" << endl;
-    derivation(base);
-    bench(Vocabulary::from_base(base, n_vocab, {}, 256, 257), 256, [](const string& doc) {
+    derivation(base, enforce_latency);
+    bench(Vocabulary::from_base(base, n_vocab, {}, 256, 257), 256, enforce_latency,
+          [](const string& doc) {
         vector<int32_t> ids;
         for (unsigned char c : doc) ids.push_back(c);
         return ids;
@@ -871,7 +877,8 @@ static void benchmark([[maybe_unused]] const char* file) {
 int main(int argc, char** argv) {
     ios::sync_with_stdio(false);
     if (argc > 1 && string_view(argv[1]) == "serve") serve();
-    else if (argc > 1 && string_view(argv[1]) == "benchmark") benchmark(argc > 2 ? argv[2] : nullptr);
+    else if (argc > 1 && (string_view(argv[1]) == "benchmark" || string_view(argv[1]) == "benchmark-report"))
+        benchmark(argc > 2 ? argv[2] : nullptr, string_view(argv[1]) == "benchmark");
     else unit();
 }
 '''
@@ -1043,6 +1050,8 @@ def main():
         raise RuntimeError("Run without -O so Python assertions are active")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gguf", type=Path, help="additional 248,320-token Qwen4 GGUF fixture")
+    parser.add_argument("--report-only-latency", action="store_true",
+                        help="report timings without asserting CPU latency budgets; keep correctness checks")
     args = parser.parse_args()
     gguf = args.gguf.resolve(strict=True) if args.gguf else None
     start = time.monotonic()
@@ -1058,9 +1067,10 @@ def main():
         finally:
             driver.close()
         print(f"All {len(suites)} oracle suites passed, {driver.calls:,} driver calls", flush=True)
-        subprocess.run([exe, "benchmark"], cwd=directory, check=True, timeout=180)
+        benchmark_mode = "benchmark-report" if args.report_only_latency else "benchmark"
+        subprocess.run([exe, benchmark_mode], cwd=directory, check=True, timeout=180)
         if gguf:
-            subprocess.run([exe, "benchmark", gguf], cwd=directory, check=True, timeout=180)
+            subprocess.run([exe, benchmark_mode, gguf], cwd=directory, check=True, timeout=180)
     print(f"PASS in {time.monotonic() - start:.2f}s, temporary build removed")
 
 

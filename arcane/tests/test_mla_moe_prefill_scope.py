@@ -27,8 +27,14 @@ def main():
     flag = extract(graph, r"const bool lossless_prefill_xmx\s*=[^;]+;")
     head_flag = extract(graph, r"const bool head_gemm_xmx\s*=[^;]+;")
     attn_flag = extract(graph, r"const bool prefill_dpas\s*=[^;]+;")
+    attn_min_wgs_flag = extract(graph, r"const int prefill_dpas_min_wgs\s*=[^;]+;")
     head_gate = extract(kernels, r"const bool use_head_xmx\s*=[^;]+;")
     attn_gate = extract(attention, r"const bool use_prefill_dpas\s*=[^;]+;")
+    profitable = (
+        "inline bool mla_prefill_dpas_profitable("
+        + kernels.split("inline bool mla_prefill_dpas_profitable(", 1)[1].split("\n}\n", 1)[0]
+        + "\n}"
+    )
     exact = extract(attention, r"const bool exact2\s*=[^;]+;")
     assert attention.count("exact2, head_gemm_xmx)") == 2
     assert attention.count("launch_mla_absorbed_prefill_dpas(") == 1
@@ -61,6 +67,9 @@ def main():
 #include <set>
 #include <vector>
 using namespace b70;
+namespace mla {{
+{profitable}
+}}
 
 void check_q8(int K, int pad) {{
     using hf = _Float16;
@@ -107,6 +116,33 @@ void check_q8(int K, int pad) {{
 
 int main() {{
     for (int K : {{32, 192, 512}}) for (int pad = 0; pad < 8; ++pad) check_q8(K, pad);
+    // Hardware-calibrated #338 crossover checks across (pos0, M, heads, exact2).
+    assert(!mla::mla_prefill_dpas_profitable(15, 0, 20, false));
+    assert(!mla::mla_prefill_dpas_profitable(16, 0, 0, true));
+    assert(!mla::mla_prefill_dpas_profitable(16, -1, 20, true));
+    assert(!mla::mla_prefill_dpas_profitable(16, -1, 20, false));
+    assert(mla::mla_prefill_dpas_profitable(16, 32768, 10, true));
+    assert(mla::mla_prefill_dpas_profitable(16, 65536, 20, true));
+    assert(mla::mla_prefill_dpas_profitable(16, 0, 10, false));
+    assert(mla::mla_prefill_dpas_profitable(16, 8191, 20, false));
+    assert(!mla::mla_prefill_dpas_profitable(16, 8192, 20, false));
+    assert(!mla::mla_prefill_dpas_profitable(24, 8192, 20, false));
+    assert(mla::mla_prefill_dpas_profitable(32, 8192, 20, false));
+    assert(!mla::mla_prefill_dpas_profitable(40, 8192, 10, false));
+    assert(mla::mla_prefill_dpas_profitable(48, 8192, 10, false));
+    assert(!mla::mla_prefill_dpas_profitable(16, 16384, 20, false));
+    assert(!mla::mla_prefill_dpas_profitable(32, 32768, 20, false));
+    assert(!mla::mla_prefill_dpas_profitable(33, 32768, 20, false));
+    assert(!mla::mla_prefill_dpas_profitable(48, 65536, 20, false));
+    assert(mla::mla_prefill_dpas_profitable(56, 32768, 20, false));
+    assert(mla::mla_prefill_dpas_profitable(64, 32768, 20, false));
+    assert(!mla::mla_prefill_dpas_profitable(16, 32768, 10, false));
+    assert(!mla::mla_prefill_dpas_profitable(64, 65536, 10, false));
+    assert(mla::mla_prefill_dpas_profitable(80, 65536, 10, false));
+    assert(mla::mla_prefill_dpas_profitable(256, 128000, 10, false));
+    assert(mla::mla_prefill_dpas_profitable(16, 65536, 10, false, 4));
+    assert(!mla::mla_prefill_dpas_profitable(32, 0, 10, false, 12));
+
     set_verify_chunk_width(kVerifyChunkMax);
     std::set<int> keys;
     for (QualityMode quality_mode_ : {{QualityMode::Lossless, QualityMode::Balanced, QualityMode::Speed}}) {{
@@ -115,10 +151,13 @@ int main() {{
             else setenv("B70_MLA_HEAD_GEMM_XMX", "0", 1);
             if (switches & 2) unsetenv("B70_MLA_PREFILL_DPAS");
             else setenv("B70_MLA_PREFILL_DPAS", "0", 1);
+            unsetenv("B70_MLA_PREFILL_DPAS_MIN_WGS");
             {head_flag}
             {attn_flag}
+            {attn_min_wgs_flag}
             assert(head_gemm_xmx == bool(switches & 1));
             assert(prefill_dpas == bool(switches & 2));
+            assert(prefill_dpas_min_wgs == 0);
             {exact}
             const bool lossless = quality_mode_ == QualityMode::Lossless;
             assert(exact2 == lossless);
@@ -139,13 +178,19 @@ int main() {{
                     assert(verify_mode_on() == expected);
                     assert(dispatch_m(M) == (expected ? 1 : M));
                     assert(verify_chunk_cap(M, kVerifyChunkMax) == (expected ? std::min(M, 8) : M));
-                    {attn_gate}
-                    assert(use_prefill_dpas == (prefill_dpas && !expected && M >= 16));
-                    for (int K : {{15, 16, 48, 128, 192, 512}}) {{
-                        {head_gate}
-                        assert(use_head_xmx == (head_gemm_xmx && !expected && M >= 9 && K % 16 == 0));
-                        // M=1 and --lookup 5 (one anchor + five drafts) stay on the original kernels.
-                        if (M <= 8 || expected) assert(!use_head_xmx && !use_prefill_dpas);
+                    for (int heads : {{10, 20}}) {{
+                        for (int pos0 : {{0, 8192, 32768}}) {{
+                            {attn_gate}
+                            const bool want_dpas = prefill_dpas && !expected &&
+                                mla::mla_prefill_dpas_profitable(M, pos0, heads, exact2, prefill_dpas_min_wgs);
+                            assert(use_prefill_dpas == want_dpas);
+                            for (int K : {{15, 16, 48, 128, 192, 512}}) {{
+                                {head_gate}
+                                assert(use_head_xmx == (head_gemm_xmx && !expected && M >= 9 && K % 16 == 0));
+                                // M=1 and --lookup 5 (one anchor + five drafts) stay on the original kernels.
+                                if (M <= 8 || expected) assert(!use_head_xmx && !use_prefill_dpas);
+                            }}
+                        }}
                     }}
                 }};
                 check(1, 1, true);
@@ -174,6 +219,8 @@ int main() {{
             "-x", "c++", "-", "-o", str(exe),
         ], input=fixture, text=True, check=True)
         subprocess.run([exe], check=True)
+    for token in ("reset_p2p_status()", "enqueue_p2p_timeout(", "check_p2p_timeout(", "verify_p2p_warmed_"):
+        assert token in graph, f"missing #228 / mailbox gate token {token} in mla_moe_graph.hpp"
     print("MLA prefill and lookup scope, cache identity, IQ1_S policy and Q8_0 VNNI parity passed")
 
 

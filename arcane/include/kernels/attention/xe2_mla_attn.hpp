@@ -1957,6 +1957,20 @@ inline bool launch_mla_absorbed_decode(
     return true;
 }
 
+// Route short-suffix / long-prefix Balanced (!exact2) calls to split-KV DPAS when
+// unsplit prefill DPAS would under-occupy the GPU compared to splitting across KV tiles.
+inline bool mla_prefill_dpas_profitable(
+    int M, int pos0, int H_local, bool exact2, int min_wgs_override = 0
+) {
+    if (M < 16 || H_local <= 0 || pos0 < 0) return false;
+    if (exact2) return true;
+    const int n_wgs = ((M + 7) / 8) * ((H_local + 7) / 8);
+    if (min_wgs_override > 0) return n_wgs >= min_wgs_override;
+    if (pos0 < 8192) return true;
+    const int min_wgs = (pos0 >= 16384) ? 20 : 12;
+    return n_wgs >= min_wgs;
+}
+
 // Dense [M, H_local, 576] queries and [M, H_local, 512] output. One
 // unsplit prefix per WG, with the last tile clipped to its last causal row.
 inline bool launch_mla_absorbed_prefill_dpas(
