@@ -1,5 +1,5 @@
 #pragma once
-// kernels/quant/xe2_ptq1.hpp — Wave-16M Track B: register-tiled PTQ1_0 dense-trit projection.
+// kernels/quant/xe2_ptq1.hpp — Wave-16M/16W Track B: register-tiled PTQ1_0 dense-trit projection.
 //
 // Same arithmetic as ptq10::Ptq1M1Kernel / Ptq1PrefillKernel, bit for bit, for every (row, token):
 //   lane L owns features j = 8L .. 8L+7 of each 128-feature block;
@@ -9,15 +9,27 @@
 //   * one subgroup owns an R-row x T-token tile: each 28-byte weight block is loaded and decoded once and
 //     reused across T tokens, and each activation vector is loaded once and reused across R rows
 //     (the old M > 1 path re-read every activation for every output row);
-//   * the weight block arrives as three aligned dword loads per lane (bytes [w0], [w1], and the scale word)
-//     instead of eight byte loads plus eight SLM LUT reads; the base-3 digit is extracted with the same
-//     integer formula as ptq10::trit_at, so the decoded trit (and the float weight) is identical;
-//   * activations arrive as two float4 loads per lane per token instead of eight scalar loads.
+//   * Wave-16W: eight subgroups (128 work-items) per work-group, each on its own row tile, instead of one;
+//   * Wave-16W: the 28-byte block arrives as ONE coalesced dword load (lane L reads dword min(L, 6)) and is
+//     distributed with select_from_group: lanes 0..14 receive their two byte-lane dwords, every lane the
+//     scale dword. The old path issued three scattered dword loads per lane per block;
+//   * Wave-16W: the base-3 digit is extracted two bytes per integer multiply (SWAR, decode8): the bytes of
+//     a dword are split into even/odd 16-bit halves, so byte * 3^digit (<= 255 * 81 < 2^16) never carries
+//     into the other half. q = (byte * 3^digit) mod 256 and trit = (3 q) >> 8 - 1 are the same integers as
+//     ptq10::trit_at and decode_trit below (CPU-proven over all 256 bytes x every lane by
+//     tests/test_ptq1_fast_cpu.py), so every float weight is identical. Lane 15 (features 120..127: bytes
+//     24/25, digits 0..3) uses per-lane multipliers 0x00030001 / 0x001b0009 that place 3^d and 3^(d+1) in
+//     the two halves of one product, so all 16 lanes run the same select-free instruction stream;
+//   * Wave-16W: M >= 8 outside verify mode uses an R = 2 x T = 8 tile (half the weight passes of T = 4);
+//   * Wave-16W: launch_ptq1_gate_up_swiglu computes a dense FFN's gate and up rows in one launch (2R weight
+//     rows per subgroup, same per-row reduction as above) and writes SwiGLU(g, u) with the exact
+//     xe2_ops.hpp launch_swiglu expression, removing two launches and the d_gate/d_up round trip.
 // The trit value, the multiply-add order and the subgroup reduction are unchanged, so M = 1 == M = 4 ==
-// M = 38 per row and B70_PTQ1_FAST=0 (the ptq10 path) is the bit-exact A/B control.
+// M = 38 per row and B70_PTQ1_FAST=0 (the ptq10 path, unfused) is the bit-exact A/B control.
 
 #include "gguf.hpp"
 #include "platform.hpp"
+#include "dispatch_m.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -31,6 +43,13 @@ namespace b70::ptq1 {
 
 inline bool fast_enabled() {
     static const bool on = env_flag("B70_PTQ1_FAST", true);
+    return on;
+}
+
+// Wave-16W: one gate + up + SwiGLU launch for PTQ1_0 dense FFNs (needs the fast path; B70_PTQ1_FAST=0 turns
+// it off with everything else, B70_PTQ1_FUSE_GU=0 alone restores the three-launch order).
+inline bool fuse_gu_enabled() {
+    static const bool on = fast_enabled() && env_flag("B70_PTQ1_FUSE_GU", true);
     return on;
 }
 
@@ -67,7 +86,8 @@ inline LaneGeom lane_geom(int lane) {
     return g;
 }
 
-// Feature t (0..7) of this lane: same integer result as ptq10::trit_at(blk, 8 * lane + t).
+// Reference decode (Wave-16M): feature t (0..7) of this lane, same integer result as
+// ptq10::trit_at(blk, 8 * lane + t). decode8 below must agree with it for every byte and lane.
 template <int t>
 [[gnu::always_inline]] inline float decode_trit(const LaneGeom& g, uint32_t w0, uint32_t w1) {
     constexpr uint32_t tail_pow = t / 2 == 0 ? 1u : (t / 2 == 1 ? 3u : (t / 2 == 2 ? 9u : 27u));
@@ -79,15 +99,78 @@ template <int t>
     return static_cast<float>(static_cast<int>((q * 3u) >> 8) - 1);
 }
 
-template <int R, int T>
+// Wave-16W per-lane decode constants (loop invariant).
+//   lanes 0..14: mask 0x00ff00ff, both multipliers 3^digit -> halves hold (b0, b2) * p and (b1, b3) * p;
+//   lane 15    : mask 0x000000ff, multipliers 0x00030001 (3^0 | 3^1 << 16) and 0x001b0009 (3^2 | 3^3 << 16)
+//                -> one byte times two powers, i.e. features (t, t + 2) of the tail lane.
+struct LaneDecode {
+    uint32_t src_lo, src_hi;  // subgroup lanes holding this lane's two dwords after the coalesced load
+    uint32_t mask;
+    uint32_t p_lo, p_hi;
+};
+
+inline LaneDecode lane_decode(int lane) {
+    const LaneGeom g = lane_geom(lane);
+    LaneDecode d{};
+    d.src_lo = g.w0;
+    d.src_hi = g.w1;
+    if (g.tail) {
+        d.mask = 0x000000ffu;
+        d.p_lo = 0x00030001u;
+        d.p_hi = 0x001b0009u;
+    } else {
+        d.mask = 0x00ff00ffu;
+        d.p_lo = g.pow3;
+        d.p_hi = g.pow3;
+    }
+    return d;
+}
+
+// 3 * q for two bytes at once: low half 3 * q(even byte), high half 3 * q(odd-pair byte), q = byte * p mod 256.
+[[gnu::always_inline]] inline uint32_t swar_q3(uint32_t bytes, uint32_t mask, uint32_t p) {
+    return (((bytes & mask) * p) & 0x00ff00ffu) * 3u;
+}
+
+// (3 q) >> 8 of each half, as the float weight trit - 1. High half: 3 q << 16 < 2^26, so >> 24 needs no mask.
+[[gnu::always_inline]] inline float trit_low(uint32_t q3) {
+    return static_cast<float>(static_cast<int>((q3 >> 8) & 3u) - 1);
+}
+[[gnu::always_inline]] inline float trit_high(uint32_t q3) {
+    return static_cast<float>(static_cast<int>(q3 >> 24) - 1);
+}
+
+// All eight weights of this lane for one block; w[t] == decode_trit<t>(lane_geom(lane), dword w0, dword w1).
+[[gnu::always_inline]] inline void decode8(const LaneDecode& d, uint32_t lo, uint32_t hi, float (&w)[8]) {
+    const uint32_t a = swar_q3(lo, d.mask, d.p_lo);        // t = 0 (low), 2 (high)
+    const uint32_t b = swar_q3(lo >> 8, d.mask, d.p_lo);   // t = 1, 3
+    const uint32_t c = swar_q3(hi, d.mask, d.p_hi);        // t = 4, 6
+    const uint32_t e = swar_q3(hi >> 8, d.mask, d.p_hi);   // t = 5, 7
+    w[0] = trit_low(a);
+    w[1] = trit_low(b);
+    w[2] = trit_high(a);
+    w[3] = trit_high(b);
+    w[4] = trit_low(c);
+    w[5] = trit_low(e);
+    w[6] = trit_high(c);
+    w[7] = trit_high(e);
+}
+
+// Subgroups per work-group (128 work-items). Tile choice never changes the arithmetic.
+inline constexpr int kWgSg = 8;
+
+// R rows x T tokens per subgroup. GU: W is ffn_gate, W2 is ffn_up; the subgroup carries 2R weight rows
+// (gate rows 0..R-1, up rows R..2R-1) and writes Y = SwiGLU(gate, up) for its R rows.
+template <int R, int T, bool GU>
 struct Ptq1TileKernel {
     const uint8_t* W;
+    const uint8_t* W2;
     const float* X;
     float* Y;
     const float* bias;
     int N, K, M;
     bool add_to_y;
     size_t row_tiles;
+    size_t row_groups;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -96,21 +179,27 @@ struct Ptq1TileKernel {
     }
 
     void operator()(sycl::nd_item<1> it) const {
-        const size_t job = static_cast<size_t>(it.get_group(0));
-        // Row tiles fastest: neighbouring work-groups share the same activation tile in L1/L2.
-        const size_t first_row = (job % row_tiles) * static_cast<size_t>(R);
-        const size_t first_tok = (job / row_tiles) * static_cast<size_t>(T);
+        constexpr int NW = GU ? 2 * R : R;
+        const size_t wg = static_cast<size_t>(it.get_group(0));
         auto sg = it.get_sub_group();
+        // Row groups fastest: neighbouring work-groups share the same activation tile in L1/L2.
+        const size_t tile = (wg % row_groups) * static_cast<size_t>(kWgSg) +
+                            static_cast<size_t>(sg.get_group_linear_id());
+        if (tile >= row_tiles) return;  // tail work-group; the kernel has no barrier
+        const size_t first_row = tile * static_cast<size_t>(R);
+        const size_t first_tok = (wg / row_groups) * static_cast<size_t>(T);
         const int lane = static_cast<int>(sg.get_local_linear_id());
-        const LaneGeom g = lane_geom(lane);
+        const LaneDecode ld = lane_decode(lane);
         const size_t blocks = static_cast<size_t>(K / 128);
         const size_t last_row = static_cast<size_t>(N - 1), last_tok = static_cast<size_t>(M - 1);
+        const size_t own = static_cast<size_t>(sycl::min(lane, 6));
 
-        const uint32_t* wrow[R];
+        const uint32_t* wrow[NW];
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const size_t row = sycl::min(first_row + static_cast<size_t>(r), last_row);
-            wrow[r] = reinterpret_cast<const uint32_t*>(W + row * blocks * 28u);
+        for (int r = 0; r < NW; ++r) {
+            const size_t row = sycl::min(first_row + static_cast<size_t>(r % R), last_row);
+            const uint8_t* base = (GU && r >= R) ? W2 : W;
+            wrow[r] = reinterpret_cast<const uint32_t*>(base + row * blocks * 28u) + own;
         }
         const float* xrow[T];
 #pragma unroll
@@ -119,28 +208,23 @@ struct Ptq1TileKernel {
             xrow[k] = X + tok * static_cast<size_t>(K) + static_cast<size_t>(lane) * 8u;
         }
 
-        float acc[R][T];
+        float acc[NW][T];
 #pragma unroll
-        for (int r = 0; r < R; ++r)
+        for (int r = 0; r < NW; ++r)
 #pragma unroll
             for (int k = 0; k < T; ++k) acc[r][k] = 0.0f;
 
         for (size_t b = 0; b < blocks; ++b) {
-            float w[R][8];
-            float scale[R];
+            float w[NW][8];
+            float scale[NW];
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                const uint32_t* blk = wrow[r] + b * 7u;
-                const uint32_t lo = blk[g.w0], hi = blk[g.w1], sw = blk[6];
+            for (int r = 0; r < NW; ++r) {
+                const uint32_t v = wrow[r][b * 7u];  // dword min(lane, 6) of the block: one coalesced load
+                const uint32_t lo = sycl::select_from_group(sg, v, ld.src_lo);
+                const uint32_t hi = sycl::select_from_group(sg, v, ld.src_hi);
+                const uint32_t sw = sycl::group_broadcast(sg, v, 6u);
                 scale[r] = f16_bits_to_f32(static_cast<uint16_t>(sw >> 16));
-                w[r][0] = decode_trit<0>(g, lo, hi);
-                w[r][1] = decode_trit<1>(g, lo, hi);
-                w[r][2] = decode_trit<2>(g, lo, hi);
-                w[r][3] = decode_trit<3>(g, lo, hi);
-                w[r][4] = decode_trit<4>(g, lo, hi);
-                w[r][5] = decode_trit<5>(g, lo, hi);
-                w[r][6] = decode_trit<6>(g, lo, hi);
-                w[r][7] = decode_trit<7>(g, lo, hi);
+                decode8(ld, lo, hi, w[r]);
             }
 #pragma unroll
             for (int k = 0; k < T; ++k) {
@@ -148,7 +232,7 @@ struct Ptq1TileKernel {
                 const sycl::float4 xa = xp[0], xb = xp[1];
                 const float x[8] = {xa[0], xa[1], xa[2], xa[3], xb[0], xb[1], xb[2], xb[3]};
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
+                for (int r = 0; r < NW; ++r) {
                     float partial = 0.0f;
 #pragma unroll
                     for (int t = 0; t < 8; ++t) partial = mac(partial, w[r][t], x[t]);
@@ -161,51 +245,83 @@ struct Ptq1TileKernel {
             const size_t row = first_row + static_cast<size_t>(r);
 #pragma unroll
             for (int k = 0; k < T; ++k) {
-                const float sum = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
                 const size_t tok = first_tok + static_cast<size_t>(k);
-                if (lane == 0 && row < static_cast<size_t>(N) && tok < static_cast<size_t>(M)) {
-                    const size_t out = tok * static_cast<size_t>(N) + row;
-                    float value = sum;
-                    if (bias) value += bias[row];
-                    if (add_to_y) value += Y[out];
-                    Y[out] = value;
+                const size_t out = tok * static_cast<size_t>(N) + row;
+                const bool store = lane == 0 && row < static_cast<size_t>(N) && tok < static_cast<size_t>(M);
+                if constexpr (GU) {
+                    // Same values the unfused gate / up launches store (no bias, no accumulate), then the
+                    // launch_swiglu expression unchanged.
+                    const float g = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
+                    const float u = sycl::reduce_over_group(sg, acc[R + r][k], sycl::plus<float>());
+                    if (store) Y[out] = (g / (1.0f + sycl::exp(-g))) * u;
+                } else {
+                    const float sum = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
+                    if (store) {
+                        float value = sum;
+                        if (bias) value += bias[row];
+                        if (add_to_y) value += Y[out];
+                        Y[out] = value;
+                    }
                 }
             }
         }
     }
 };
 
-template <int R, int T>
-inline void launch_tile(sycl::queue& q, const uint8_t* W, const float* X, float* Y,
+template <int R, int T, bool GU>
+inline void launch_tile(sycl::queue& q, const uint8_t* W, const uint8_t* W2, const float* X, float* Y,
                         int N, int K, int M, const float* bias, bool add_to_y) {
+    constexpr size_t wg_items = static_cast<size_t>(kWgSg) * 16u;
     const size_t row_tiles = (static_cast<size_t>(N) + R - 1) / R;
+    const size_t row_groups = (row_tiles + kWgSg - 1) / kWgSg;
     const size_t tok_tiles = (static_cast<size_t>(M) + T - 1) / T;
-    if (tok_tiles != 0 && row_tiles > std::numeric_limits<uint32_t>::max() / 16u / tok_tiles)
+    if (tok_tiles != 0 && row_groups > std::numeric_limits<uint32_t>::max() / wg_items / tok_tiles)
         throw std::overflow_error("PTQ1_0 tile count overflow");
-    const size_t groups = row_tiles * tok_tiles;
-    q.parallel_for(sycl::nd_range<1>(groups * 16u, 16u),
-                   Ptq1TileKernel<R, T>{W, X, Y, bias, N, K, M, add_to_y, row_tiles});
+    const size_t groups = row_groups * tok_tiles;
+    q.parallel_for(sycl::nd_range<1>(groups * wg_items, wg_items),
+                   Ptq1TileKernel<R, T, GU>{W, W2, X, Y, bias, N, K, M, add_to_y, row_tiles, row_groups});
 }
+
+inline bool shape_ok(const uint8_t* W, const float* X, const float* Y, int N, int K, int M) {
+    if (!W || !X || !Y || N <= 0 || M <= 0 || K <= 0 || K % 128 != 0) return false;
+    // Dword weight loads and float4 activation loads need natural alignment (device allocations give it).
+    return !(reinterpret_cast<uintptr_t>(W) & 3u) && !(reinterpret_cast<uintptr_t>(X) & 15u);
+}
+
+// Prefill-wide tile (R = 2 x T = 8) only outside verify mode: a verify block keeps the M = 2..7 tile family.
+inline bool wide_tokens(int M) { return M >= 8 && !::b70::verify_mode_on(); }
 
 // Returns false (nothing launched) when the fast path does not apply; the caller then runs ptq10::launch_gemm.
 inline bool try_launch_gemm(sycl::queue& q, const uint8_t* W, const float* X, float* Y,
                             int N, int K, int M, const float* bias, bool add_to_y, uint32_t type) {
     if (type != GGML_PTQ1_0 || !fast_enabled()) return false;
     if (!q.is_in_order()) throw std::invalid_argument("PTQ1_0 kernels require an in-order SYCL queue");
-    if (!W || !X || !Y || N <= 0 || M <= 0 || K <= 0 || K % 128 != 0) return false;
-    // Dword weight loads and float4 activation loads need natural alignment (device allocations give it).
-    if ((reinterpret_cast<uintptr_t>(W) & 3u) || (reinterpret_cast<uintptr_t>(X) & 15u)) return false;
-    // Tile choice only changes which subgroup computes a (row, token); never the arithmetic. B70 has
-    // 2048 hardware threads: keep at least ~4096 subgroups in flight before widening the row tile.
-    const size_t n = static_cast<size_t>(N);
+    if (!shape_ok(W, X, Y, N, K, M)) return false;
+    // Tile choice only changes which subgroup computes a (row, token); never the arithmetic.
+    const bool wide_n = N >= 4096;
     if (M == 1) {
-        if (n / 4u >= 4096u) launch_tile<4, 1>(q, W, X, Y, N, K, M, bias, add_to_y);
-        else launch_tile<2, 1>(q, W, X, Y, N, K, M, bias, add_to_y);
+        if (wide_n) launch_tile<4, 1, false>(q, W, nullptr, X, Y, N, K, M, bias, add_to_y);
+        else launch_tile<2, 1, false>(q, W, nullptr, X, Y, N, K, M, bias, add_to_y);
+    } else if (wide_tokens(M)) {
+        launch_tile<2, 8, false>(q, W, nullptr, X, Y, N, K, M, bias, add_to_y);
     } else {
-        const size_t tok_tiles = (static_cast<size_t>(M) + 3u) / 4u;
-        if ((n / 4u) * tok_tiles >= 4096u) launch_tile<4, 4>(q, W, X, Y, N, K, M, bias, add_to_y);
-        else launch_tile<2, 4>(q, W, X, Y, N, K, M, bias, add_to_y);
+        if (wide_n) launch_tile<4, 4, false>(q, W, nullptr, X, Y, N, K, M, bias, add_to_y);
+        else launch_tile<2, 4, false>(q, W, nullptr, X, Y, N, K, M, bias, add_to_y);
     }
+    return true;
+}
+
+// Wave-16W: act[m, i] = SwiGLU(gate[m, i], up[m, i]) for two [N, K] PTQ1_0 weights read with the same
+// activations X [M, K]; act is [M, N]. Returns false (nothing launched) when the fused path does not
+// apply; the caller then runs gate, up and launch_swiglu separately (bit-identical result).
+inline bool launch_ptq1_gate_up_swiglu(sycl::queue& q, const uint8_t* Wgate, const uint8_t* Wup,
+                                       const float* X, float* act, int N, int K, int M) {
+    if (!fuse_gu_enabled()) return false;
+    if (!q.is_in_order()) throw std::invalid_argument("PTQ1_0 kernels require an in-order SYCL queue");
+    if (!shape_ok(Wgate, X, act, N, K, M) || !shape_ok(Wup, X, act, N, K, M)) return false;
+    if (M == 1) launch_tile<2, 1, true>(q, Wgate, Wup, X, act, N, K, M, nullptr, false);
+    else if (wide_tokens(M)) launch_tile<1, 8, true>(q, Wgate, Wup, X, act, N, K, M, nullptr, false);
+    else launch_tile<2, 4, true>(q, Wgate, Wup, X, act, N, K, M, nullptr, false);
     return true;
 }
 

@@ -406,6 +406,20 @@ public:
             launch_dense_gemm(q, w, input, Y, N, K, M, bias, add_to_y);
     }
 
+    // Wave-16W (B70_PTQ1_FUSE_GU, default 1): PTQ1_0 dense FFN gate + up + SwiGLU in one launch writing d_act.
+    // Both weights must see the same input (both rotated or both raw); the per-row dot products and the
+    // SwiGLU expression are those of the three-launch path, so d_act is bit-identical. False: nothing ran.
+    bool launch_ptq1_gate_up_swiglu(sycl::queue& q, RankState& rk, const LayerShard& lw, int M) {
+        const DenseWeight& wg = lw.wgate;
+        const DenseWeight& wu = lw.wup;
+        if (wg.type != GGML_PTQ1_0 || wu.type != GGML_PTQ1_0 || !ptq1::fuse_gu_enabled()) return false;
+        if (wg.N != ff_local || wu.N != ff_local || wg.K != cfg.n_embd || wu.K != cfg.n_embd) return false;
+        const bool rotate = prism_active && rk.prism_forward.count(wg.ptr);
+        if (rotate != (prism_active && rk.prism_forward.count(wu.ptr) != 0)) return false;
+        const float* input = rotate ? rotated_input(q, rk, rk.d_norm, M, cfg.n_embd, false) : rk.d_norm;
+        return ptq1::launch_ptq1_gate_up_swiglu(q, wg.ptr, wu.ptr, input, rk.d_act, ff_local, cfg.n_embd, M);
+    }
+
     std::vector<DeviceContext> devs;
     std::vector<RankState> ranks;
     TPAllReduce allreduce;
@@ -1668,9 +1682,11 @@ public:
                 if (tp == 1) launch_dense_gemm(q, lw.wdown, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
                 else         launch_dense_gemm(q, lw.wdown, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
             } else {
-                launch_prism_gemm(q, rk, lw.wgate, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
-                launch_prism_gemm(q, rk, lw.wup,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
-                launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
+                if (!launch_ptq1_gate_up_swiglu(q, rk, lw, M)) {
+                    launch_prism_gemm(q, rk, lw.wgate, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
+                    launch_prism_gemm(q, rk, lw.wup,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
+                    launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
+                }
                 if (tp == 1) launch_prism_gemm(q, rk, lw.wdown, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
                 else         launch_prism_gemm(q, rk, lw.wdown, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
             }

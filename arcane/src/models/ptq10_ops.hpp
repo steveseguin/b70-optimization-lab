@@ -4,6 +4,7 @@
 // Codec and transform semantics: PrismML-Eng/llama.cpp PR #29077.
 
 #include "gguf.hpp"
+#include "platform.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -394,6 +395,92 @@ struct PrismFwhtKernel {
     }
 };
 
+// Wave-16W: B70_PTQ1_FAST_FWHT (default 1) runs block_size == 1024 through PrismFwht1024Kernel.
+inline bool fast_fwht_enabled() {
+    static const bool on = env_flag("B70_PTQ1_FAST_FWHT", true);
+    return on;
+}
+
+// Four XOR exchanges implement a 16-point FWHT across SG16. The lower
+// lane supplies the first operand for both outputs of each butterfly.
+inline float fwht_sg16(sycl::sub_group sg, int lane, float value) {
+#pragma unroll
+    for (int mask = 1; mask < 16; mask <<= 1) {
+        const float peer = sycl::permute_group_by_xor(sg, value, static_cast<uint32_t>(mask));
+        value = (lane & mask) ? peer - value : value + peer;
+    }
+    return value;
+}
+
+// Four subgroups share one block. SLM transfers the sixteen 64-point
+// transforms to the lanes that finish the sixty-four strided transforms.
+template <bool Perm>
+struct PrismFwht1024Kernel {
+    static constexpr size_t group_size = 64;
+    const float* X;
+    const float* signs;
+    float* Y;
+    int K;
+    float normalization;
+    bool inverse;
+    int perm_hd, perm_nk, perm_rep;
+    sycl::local_accessor<float, 1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const size_t job = it.get_group(0);
+        const size_t blocks_per_row = static_cast<size_t>(K / 1024);
+        const size_t row_base = (job / blocks_per_row) * static_cast<size_t>(K);
+        const size_t block_base = (job % blocks_per_row) * 1024u;
+
+        for (int c = 0; c < 4; ++c) {
+            const int base = (sg_id * 4 + c) * 64 + lane * 4;
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const size_t feature = block_base + static_cast<size_t>(base + j);
+                size_t source = feature;
+                if constexpr (Perm) {
+                    const uint32_t f = static_cast<uint32_t>(feature), hd = static_cast<uint32_t>(perm_hd);
+                    const uint32_t head = f / hd;
+                    const uint32_t nk = head / perm_rep, rep = head % perm_rep;
+                    source = (rep * static_cast<uint32_t>(perm_nk) + nk) * hd + f % hd;
+                }
+                float value = X[row_base + source];
+                if (!inverse && signs) value *= signs[feature];
+                v[j] = value;
+            }
+
+            const float a = v[0] + v[1], b = v[0] - v[1];
+            const float c0 = v[2] + v[3], d = v[2] - v[3];
+            v[0] = a + c0;
+            v[1] = b + d;
+            v[2] = a - c0;
+            v[3] = b - d;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                slm[base + j] = fwht_sg16(sg, lane, v[j]);
+        }
+        sycl::group_barrier(it.get_group());
+
+        for (int r = 0; r < 16; ++r) {
+            const int i = lane * 64 + sg_id * 16 + r;
+            const size_t feature = block_base + static_cast<size_t>(i);
+            float value = fwht_sg16(sg, lane, slm[i]) * normalization;
+            if (inverse && signs) value *= signs[feature];
+            Y[row_base + feature] = value;
+        }
+    }
+};
+
 // Forward: optional [hd,nk,rep] -> [hd,rep,nk] regroup, explicit signs, H/sqrt(block_size).
 // Inverse: H/sqrt(block_size), then explicit signs. The normalized transform is self-inverse.
 inline void launch_fwht(sycl::queue& q, const float* X, const float* signs, float* Y,
@@ -417,8 +504,26 @@ inline void launch_fwht(sycl::queue& q, const float* X, const float* signs, floa
         if (inverse || X == Y)
             throw std::invalid_argument("Prism GDN permutation requires an out-of-place forward transform");
     }
-    const auto range = subgroup_range(checked_elems(M, K / block_size, "Prism FWHT blocks"));
+    const size_t jobs = checked_elems(M, K / block_size, "Prism FWHT blocks");
     const float normalization = 1.0f / std::sqrt(static_cast<float>(block_size));
+    if (block_size == 1024 && fast_fwht_enabled()) {
+        constexpr size_t group_size = PrismFwht1024Kernel<false>::group_size;
+        if (jobs > std::numeric_limits<uint32_t>::max() ||
+            jobs > std::numeric_limits<size_t>::max() / group_size)
+            throw std::overflow_error("Prism FWHT work-group count overflow");
+        const sycl::nd_range<1> range(jobs * group_size, group_size);
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(1024), h);
+            if (perm_rep > 1)
+                h.parallel_for(range, PrismFwht1024Kernel<true>{X, signs, Y, K, normalization, inverse,
+                                                               perm_hd, perm_nk, perm_rep, slm});
+            else
+                h.parallel_for(range, PrismFwht1024Kernel<false>{X, signs, Y, K, normalization, inverse,
+                                                                perm_hd, perm_nk, perm_rep, slm});
+        });
+        return;
+    }
+    const auto range = subgroup_range(jobs);
     q.submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> tile(sycl::range<1>(static_cast<size_t>(block_size)), cgh);
         cgh.parallel_for(range, PrismFwhtKernel{X, signs, Y, K, block_size, normalization, inverse,
