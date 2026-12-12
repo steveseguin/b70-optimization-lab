@@ -17,11 +17,16 @@
 #include <mutex>
 #include <unordered_map>
 #include <sycl/sycl.hpp>
-#if defined(__linux__) && __has_include(<level_zero/ze_api.h>)
-#include <dlfcn.h>
+#include "pci_bdf.hpp"
+#if __has_include(<level_zero/ze_api.h>) && __has_include(<sycl/ext/oneapi/backend/level_zero.hpp>)
+#include "ze_dyn_loader.hpp"
 #include <level_zero/ze_api.h>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#define B70_HAS_L0_PCI_INTEROP 1
+#if defined(__linux__)
+#include <dlfcn.h>
 #define B70_HAS_L0_BCS_INTEROP 1
+#endif
 #endif
 #include <algorithm>
 #include <chrono>
@@ -445,11 +450,39 @@ inline const char* device_arch_name(const sycl::device& dev) noexcept {
     return "unknown";
 }
 
+// #332 / #340. Query the selected SYCL device, independent of PCI bus order.
+// zeDeviceGetProperties alone has no PCI address. Leave the BDF empty on
+// unsupported drivers or backends rather than guessing from an index.
+inline std::string l0_device_pci_bdf(const sycl::device& dev) noexcept {
+#if defined(B70_HAS_L0_PCI_INTEROP)
+    try {
+        if (dev.get_backend() != sycl::backend::ext_oneapi_level_zero) return {};
+        static const ZeDynLoader loader;
+#if defined(ZE_PCI_PROPERTIES_EXT_NAME)
+        using FnPciProps = decltype(&zeDevicePciGetPropertiesExt);
+        ze_pci_ext_properties_t props{};
+        props.stype = ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES;
+#else
+        using FnPciProps = ze_result_t (ZE_APICALL *)(ze_device_handle_t, PciExtProps*);
+        PciExtProps props{};
+#endif
+        static const auto get_pci = loader.symbol<FnPciProps>("zeDevicePciGetPropertiesExt");
+        if (!get_pci) return {};
+        const auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev);
+        if (get_pci(ze_dev, &props) == ZE_RESULT_SUCCESS) return format_pci_bdf(props);
+    } catch (...) {}
+#else
+    (void)dev;
+#endif
+    return {};
+}
+
 struct DeviceContext {
     int card_idx = 0;
     bool prof_enabled = false;
     bool discard_events = false;
     sycl::device dev;
+    std::string pci_bdf;
     sycl::context ctx;
     sycl::queue q;
     size_t total_vram_bytes = 0;
@@ -481,19 +514,19 @@ struct DeviceContext {
     DeviceContext() = default;
     explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
-          discard_events(!prof_enabled && discard_ev), dev(d), ctx(d),
+          discard_events(!prof_enabled && discard_ev), dev(d), pci_bdf(l0_device_pci_bdf(d)), ctx(d),
           q(ctx, d, make_queue_props(prof_enabled, discard_events)) { log_geometry(); }
     // The same in an existing context of d (e.g. a process-owned one shared with an exchange-buffer pool).
     DeviceContext(const sycl::device& d, const sycl::context& c, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
-          discard_events(!prof_enabled && discard_ev), dev(d), ctx(c),
+          discard_events(!prof_enabled && discard_ev), dev(d), pci_bdf(l0_device_pci_bdf(d)), ctx(c),
           q(ctx, d, make_queue_props(prof_enabled, discard_events)) { log_geometry(); }
 
     DeviceContext(const DeviceContext&) = delete;
     DeviceContext& operator=(const DeviceContext&) = delete;
     DeviceContext(DeviceContext&& o) noexcept
         : card_idx(o.card_idx), prof_enabled(o.prof_enabled), discard_events(o.discard_events),
-          dev(std::move(o.dev)), ctx(std::move(o.ctx)), q(std::move(o.q)),
+          dev(std::move(o.dev)), pci_bdf(std::move(o.pci_bdf)), ctx(std::move(o.ctx)), q(std::move(o.q)),
           total_vram_bytes(o.total_vram_bytes), allocs(std::move(o.allocs)) {
         o.allocs.clear();
         o.total_vram_bytes = 0;
@@ -508,6 +541,7 @@ struct DeviceContext {
             prof_enabled = o.prof_enabled;
             discard_events = o.discard_events;
             dev = std::move(o.dev);
+            pci_bdf = std::move(o.pci_bdf);
             ctx = std::move(o.ctx);
             q = std::move(o.q);
             total_vram_bytes = o.total_vram_bytes;
@@ -543,10 +577,11 @@ struct DeviceContext {
             }
             std::fprintf(stderr,
                          "[arcane] card=%d name=%s arch=%s max_compute_units=%u "
-                         "local_mem_size=%llu sub_group_sizes=[%s] global_mem_size=%zu\n",
+                         "local_mem_size=%llu sub_group_sizes=[%s] global_mem_size=%zu%s%s\n",
                          card_idx, dev.get_info<sycl::info::device::name>().c_str(), device_arch_name(dev),
                          static_cast<unsigned>(max_compute_units()),
-                         static_cast<unsigned long long>(local_mem_size()), sizes.c_str(), total_mem());
+                         static_cast<unsigned long long>(local_mem_size()), sizes.c_str(), total_mem(),
+                         pci_bdf.empty() ? "" : " pci_bdf=", pci_bdf.c_str());
         } catch (const sycl::exception& e) {
             std::fprintf(stderr, "[arcane] card=%d device geometry unavailable: %s\n", card_idx, e.what());
         }
@@ -2081,73 +2116,6 @@ inline bool l0_driver_at_least_neo_26_44(const sycl::device& dev) noexcept {
         }
     } catch (...) {}
     return false;
-}
-
-// Issue #332: the physical PCI address ("0000:bb:dd.f") of a Level Zero device, so startup logs name the slot each
-// card index maps to (card order follows the Level Zero driver, not the PCI bus). zeDevicePciGetPropertiesExt is
-// resolved at run time (RTLD_DEFAULT, then the already-loaded loader) and its struct is mirrored locally, so neither
-// the build nor the run needs a Level Zero release with the PCI properties extension. "" when unknown; never throws.
-inline std::string l0_device_pci_bdf(const sycl::device& dev) noexcept {
-#if defined(B70_HAS_L0_BCS_INTEROP)
-    // ze_pci_ext_properties_t: stype, pNext, ze_pci_address_ext_t {domain, bus, device, function},
-    // ze_pci_speed_ext_t {genVersion, width, maxBandwidth}.
-    struct PciExtProps {
-        uint32_t stype;
-        void* pNext;
-        uint32_t domain, bus, device, function;
-        int32_t gen_version, width;
-        int64_t max_bandwidth;
-    };
-#if defined(ZE_PCI_PROPERTIES_EXT_NAME)
-    static_assert(sizeof(PciExtProps) == sizeof(ze_pci_ext_properties_t) &&
-                      offsetof(PciExtProps, domain) == offsetof(ze_pci_ext_properties_t, address) &&
-                      offsetof(PciExtProps, gen_version) == offsetof(ze_pci_ext_properties_t, maxSpeed),
-                  "PciExtProps must mirror ze_pci_ext_properties_t");
-    static_assert(static_cast<uint32_t>(ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES) == 0x10008u);
-#endif
-    constexpr uint32_t kStypePciExtProperties = 0x10008u;   // ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES (ze_api.h)
-    using FnPciProps = ze_result_t (*)(ze_device_handle_t, PciExtProps*);
-    try {
-        if (dev.get_backend() != sycl::backend::ext_oneapi_level_zero) return {};
-        void* sym = dlsym(RTLD_DEFAULT, "zeDevicePciGetPropertiesExt");
-        if (!sym) {
-            void* h = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
-            if (!h) h = dlopen("libze_loader.so", RTLD_LAZY | RTLD_NOLOAD);
-            if (h) sym = dlsym(h, "zeDevicePciGetPropertiesExt");
-        }
-        if (!sym) return {};
-        const auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev);
-        PciExtProps props{};
-        props.stype = kStypePciExtProperties;
-        if (reinterpret_cast<FnPciProps>(sym)(ze_dev, &props) != ZE_RESULT_SUCCESS) return {};
-        char buf[48];
-        std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", props.domain, props.bus, props.device, props.function);
-        return buf;
-    } catch (...) {}
-#else
-    (void)dev;
-#endif
-    return {};
-}
-
-// Issue #332: " [pci=<bdf>,...]" for the cards (enumerate_intel_gpus() indices) a model loaded on, in card order;
-// "?" stands for a card whose address is unknown, and "" is returned when none is known. Never throws.
-inline std::string cards_pci_tag(const std::vector<int>& cards) noexcept {
-    try {
-        const auto gpus = enumerate_intel_gpus();
-        std::string list;
-        bool any = false;
-        for (size_t i = 0; i < cards.size(); ++i) {
-            const int c = cards[i];
-            std::string bdf;
-            if (c >= 0 && static_cast<size_t>(c) < gpus.size()) bdf = l0_device_pci_bdf(gpus[static_cast<size_t>(c)]);
-            any = any || !bdf.empty();
-            if (i) list += ",";
-            list += bdf.empty() ? std::string("?") : bdf;
-        }
-        return any ? " [pci=" + list + "]" : std::string();
-    } catch (...) {}
-    return {};
 }
 
 } // namespace b70

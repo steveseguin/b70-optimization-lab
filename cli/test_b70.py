@@ -2138,7 +2138,9 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                     self.assertEqual((gen_n, reason, toks), (3, "length", [1, 2, 3]))
                     self.assertEqual(log.read_text().split(), ["R" + ("!" if fail == "R:1" else ""),
                                                                "F" + ("!" if fail == "F:1" else ""),
-                                                               "G" + ("!" if fail == "G:1" else ""), "R", "F", "G"])
+                                                               "G" + ("!" if fail == "G:1" else ""),
+                                                               "R", "R", "F", "G"])
+                    self.assertEqual(w.recovery_resets, 1)
                 finally:
                     w.close()
 

@@ -82,9 +82,13 @@ class WidePromptCapacityTests(unittest.TestCase):
                     self.assertIn("effective context of 4 tokens", error["message"])
                     self.assertEqual(worker.positions, [])
 
-    def test_exact_fit_and_available_decode_keep_previous_behavior(self):
+    def test_full_prompt_rejected_and_decode_stays_within_slot_capacity(self):
         worker, base = self.set_up_server()
-        for prompt, expected, count in (("xxxx", 1, 4), ("xxx", 2, 4)):
+        status, _, raw = self.post(base, "xxxx")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw)["error"]["code"], "context_length_exceeded")
+        self.assertFalse(worker.positions)
+        for prompt, expected, count in (("xxx", 1, 3), ("xx", 2, 3)):
             before = len(worker.positions)
             status, _, raw = self.post(base, prompt)
             self.assertEqual(status, 200)
@@ -115,9 +119,13 @@ class WidePromptCapacityTests(unittest.TestCase):
                     self.assertIn("effective context of 4 tokens", error["message"])
         self.assertEqual(worker.single_calls, [])
         status, _, raw = self.post(base, "xxxx")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw)["error"]["code"], "context_length_exceeded")
+        self.assertEqual(worker.single_calls, [])
+        status, _, raw = self.post(base, "xxx")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["usage"]["completion_tokens"], 1)
-        self.assertEqual(worker.single_calls, [(4, 2)])
+        self.assertEqual(worker.single_calls, [(3, 1)])
 
 
 if __name__ == "__main__":

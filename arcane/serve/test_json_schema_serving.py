@@ -233,10 +233,11 @@ class JsonServingTest(unittest.TestCase):
                 self.reject = "@@ERR bad_request unsatisfiable schema"
                 raw = self.post(path, 400, stream=True, **fields)
                 self.assertIn(b"unsatisfiable schema", raw)
-                self.assertEqual([c.split()[0] for c in self.commands], ["R", "J"])
+                self.assertEqual([c.split()[0] for c in self.commands], ["R", "J", "R", "J"])
+                self.assertEqual(self.commands[-1], "J reset")
                 self.reject = None
                 self.post(COMPLETION)
-                self.assertEqual(self.commands[2:4], ["R", "J reset"])
+                self.assertEqual(self.commands[4], "R")
                 self.assertFalse(self.engine._rx_buf)
 
     def test_prefill_dead_end_drains_pipelined_generation(self):

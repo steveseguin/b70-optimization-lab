@@ -1,0 +1,83 @@
+{
+  "wave": "Wave-17D",
+  "version": "v1.7d",
+  "status": "ok",
+  "timestamp_utc": "2026-12-12T06:56:49.963267+00:00",
+  "git_rev": "9ef764aba89d5527d1c8384bbe80e463d1232c6a",
+  "total_new_gpu_faults": 0,
+  "pci_bdf_check": {
+    "status": "ok",
+    "unmasked_card0_cap": "@@CAP g2=1 sampling=1 host_cache=1 vision=0 wide_mask=0 slot_chunk=0 lookup=1 video=0 json_schema=1 pci_bdfs=0000:03:00.0",
+    "masked_selector1_card0_cap": "@@CAP g2=1 sampling=1 host_cache=1 vision=0 wide_mask=0 slot_chunk=0 lookup=1 video=0 json_schema=1 pci_bdfs=0000:23:00.0",
+    "doctor_gpu0_pci": "0000:03:00.0",
+    "doctor_gpu1_pci": "0000:23:00.0",
+    "doctor_masked_warning_present": true
+  },
+  "serving_327_check": {
+    "status": "ok",
+    "pci_bdfs": "0000:03:00.0",
+    "g2": true,
+    "concurrent_stream_status": 200,
+    "concurrent_json_status": 200,
+    "concurrent_json_finish_reason": "length",
+    "oversize_status": 400,
+    "oversize_code": "context_length_exceeded",
+    "followup_status": 200,
+    "error_counts_after": {
+      "http_400": 1,
+      "http_500": 0,
+      "http_502_503": 0,
+      "context_length_exceeded": 1,
+      "last_error": "HTTP 400 context_length_exceeded",
+      "worker_resets": 0
+    }
+  },
+  "qwen4_xebit4_lossless_df2_parity": {
+    "status": "ok",
+    "model": "Qwen4-35B-A3B-XeBit4",
+    "mode": "lossless",
+    "exact_match": true,
+    "tp1_1x": {
+      "status": "ok",
+      "cards": "0",
+      "tp": 1,
+      "cap": "@@CAP g2=1 sampling=1 host_cache=1 vision=0 wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=1 pci_bdfs=0000:03:00.0",
+      "ready": "@@READY arch=qwen4exp ctx=4096 kv=f16 vocab=248320 eos=248046 tp=1 slots=1 mtp=7 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 mode=lossless",
+      "prompt_tokens": 20,
+      "prefill_tps": 410.0,
+      "decode_tokens": 64,
+      "decode_tps": 284.81
+    },
+    "tp2_2x": {
+      "status": "ok",
+      "cards": "0,1",
+      "tp": 2,
+      "cap": "@@CAP g2=1 sampling=1 host_cache=1 vision=0 wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=1 pci_bdfs=0000:03:00.0,0000:23:00.0",
+      "ready": "@@READY arch=qwen4exp ctx=4096 kv=f16 vocab=248320 eos=248046 tp=2 slots=1 mtp=7 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 mode=lossless wire=p2p-f32",
+      "prompt_tokens": 20,
+      "prefill_tps": 380.45,
+      "decode_tokens": 64,
+      "decode_tps": 351.73
+    }
+  },
+  "m7_step1_opt_in_abba": {
+    "status": "ok",
+    "verified": true,
+    "default_off": true,
+    "exact_match": true,
+    "b70_m7_router_1x_p2048_ms": 325.26,
+    "b70_m7_router_1x_baseline_ms": 326.99,
+    "b70_m7_router_2x_p2048_ms": 260.74,
+    "b70_m7_router_2x_baseline_ms": 261.44,
+    "b70_m7_long_qsa_1x_36k_ms": 9972.58,
+    "b70_m7_long_qsa_1x_36k_baseline_ms": 9969.87
+  },
+  "track_a_inkling2_nvfp4_roofline": {
+    "status": "ok",
+    "outcome": "negative_proof_no_promote",
+    "exact_cases": 238,
+    "zeinfo_spills": 0,
+    "tp1_gb_s_range": "411.7-463.9",
+    "tp2_gb_s_range": "384.8-403.3"
+  }
+}

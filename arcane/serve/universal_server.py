@@ -1844,12 +1844,42 @@ class ChatRequestError(ValueError):
     """A malformed chat request (unknown reasoning effort or message role): answered with HTTP 400."""
 
 
+class ContextLengthExceeded(ChatRequestError):
+    """The encoded prompt leaves no room for a completion."""
+
+
+def _generation_room(engine: Any, prompt_tokens: int, *, wide: bool = False) -> int | None:
+    # Legacy READY lines can omit ctx. Their requested launch size is only a hint.
+    ctx = getattr(engine, "ctx", None)
+    if not isinstance(ctx, int) or ctx <= 0 or (not wide and not getattr(engine, "has_native_ctx", True)):
+        return None
+    # F substitutes a single seed for an empty raw prompt. G/G2 already bound
+    # MTP verification (including the draft rows) to the remaining output budget.
+    room = ctx - max(1, prompt_tokens)
+    if room <= 0:
+        raise ContextLengthExceeded(
+            f"Encoded prompt has {prompt_tokens} tokens, leaving no generation room "
+            f"in this replica's effective context of {ctx} tokens."
+        )
+    return room
+
+
 _MAX_GENERATION_TOKENS = (1 << 31) - 1
 
 
 def _check_request_error(reply: bytes) -> None:
     fields = reply.split(None, 2)
-    if len(fields) >= 2 and fields[0] == b"@@ERR" and fields[1] in (b"bad_request", b"bad_sampling", b"json_dead_end"):
+    if len(fields) < 2 or fields[0] != b"@@ERR":
+        return
+    # Older engines may reject a prompt in F, or hit a graph guard in G/G2.
+    lower = reply.lower()
+    if any(marker in lower for marker in (
+        b"context_length_exceeded", b"context limit exceeded", b"does not fit the context",
+        b"exceeds slot context", b"rows exceed the context", b"kv exceeds context",
+        b"context overflow", b"qwen35 kv context exceeded", b"is outside the context",
+    )):
+        raise ContextLengthExceeded("The request exceeds the worker's effective context length.")
+    if fields[1] in (b"bad_request", b"bad_sampling", b"json_dead_end"):
         raise ChatRequestError(reply.decode("utf-8", errors="replace").strip())
 
 
@@ -3829,7 +3859,7 @@ def _picture_ids(engine: Any, reply: list[bytes], key: int, what: str) -> list[i
     if rows <= 0 or first < 0 or first + rows > 1 << 31:
         raise RuntimeError(f"Invalid {what} token range")
     if rows > engine.ctx:
-        raise ChatRequestError(f"Encoded {what} exceeds the worker context")
+        raise ContextLengthExceeded(f"Encoded {what} exceeds the worker context")
     return list(range(first, first + rows))
 
 
@@ -3850,11 +3880,11 @@ def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int]) -> list[int]:
         if arch in ("lfm2", "lfm2moe", "lfm3"):
             # A future LFM3 vocab without single-ID image delimiters takes the bare picture rows.
             if len(pic_ids) > engine.ctx:
-                raise ChatRequestError("Encoded picture exceeds the worker context")
+                raise ContextLengthExceeded("Encoded picture exceeds the worker context")
             return pic_ids
         raise ChatRequestError(f"{arch} vision requires single-token {begin} and {finish} delimiters")
     if len(pic_ids) + 2 > engine.ctx:
-        raise ChatRequestError("Encoded picture with vision delimiters exceeds the worker context")
+        raise ContextLengthExceeded("Encoded picture with vision delimiters exceeds the worker context")
     return start + pic_ids + end
 
 
@@ -3982,10 +4012,21 @@ def _exchange_line(worker: "EngineWorker", command: bytes) -> bytes:
     """Own the shared engine pipes from the first command byte through its one-line reply."""
     with worker.lock:
         worker._write_all(command)
-        return worker._readline_bytes()
+        reply = worker._readline_bytes()
+        if reply.startswith(b"@@ERR"):
+            _check_request_error(reply)
+        return reply
 
 
-class WorkerPipeError(RuntimeError):
+class WorkerError(RuntimeError):
+    """The engine rejected or failed a command independently of request validation."""
+
+
+class WorkerUnavailable(WorkerError):
+    """No healthy replica can accept this request."""
+
+
+class WorkerPipeError(WorkerError):
     """A native engine pipe failed independently of the HTTP client socket."""
 
 
@@ -3999,6 +4040,7 @@ def _check_startup(cancel: threading.Event | None) -> None:
 
 
 class EngineWorker:
+    recovery_resets = 0
     has_g2 = False
     supports_sampling = False
     _sampling_active = False
@@ -4244,6 +4286,9 @@ class EngineWorker:
                 self.wide_mtp = self.slots > 1 and (self.mtp > 0 or bool(self.dflash)) and reported_wide_mtp
                 # Called via the class: duck-typed test pipes reuse this loop without the helper.
                 EngineWorker._require_lookup_support(self)
+                if bdfs := self.capabilities.get("pci_bdfs"):
+                    print(f"[universal_server] cards={self.card_spec} pci_bdfs={bdfs}",
+                          file=sys.stderr, flush=True)
                 self.ready = True
                 break
 
@@ -4373,7 +4418,10 @@ class EngineWorker:
             return pieces
 
     def encode_text(self, text: str, parse_special: bool = True) -> list[int]:
-        hx = text.encode("utf-8").hex()
+        try:
+            hx = text.encode("utf-8").hex()
+        except UnicodeEncodeError as exc:
+            raise ChatRequestError("Text contains invalid Unicode surrogates") from exc
         cmd = "E" if parse_special else "E0"
         command = f"{cmd} {hx}\n".encode("ascii")
         # Native tokenization shares R/F/G and W/WM stdin/stdout. Keep each
@@ -4381,7 +4429,7 @@ class EngineWorker:
         reply = _exchange_line(self, command)
         parts = reply.split()
         if not parts or parts[0] != b"@@IDS":
-            raise RuntimeError(f"b70_engine native encode failed: {reply!r}")
+            raise WorkerError(f"b70_engine native encode failed: {reply!r}")
         return [int(x) for x in parts[1:]]
 
     def encode_texts(self, items: list[tuple[str, bool]]) -> list[list[int]]:
@@ -4393,8 +4441,11 @@ class EngineWorker:
         if not items:
             return []
         # Hex wires are prepared and replies parsed off-lock; only the pipe exchange is serialized.
-        wires = [f"{'E' if special else 'E0'} {text.encode('utf-8').hex()}\n".encode("ascii")
-                 for text, special in items]
+        try:
+            wires = [f"{'E' if special else 'E0'} {text.encode('utf-8').hex()}\n".encode("ascii")
+                     for text, special in items]
+        except UnicodeEncodeError as exc:
+            raise ChatRequestError("Text contains invalid Unicode surrogates") from exc
         replies: list[bytes] = []
         with self.lock:
             for wire in wires:
@@ -4403,10 +4454,10 @@ class EngineWorker:
         out = []
         for reply in replies:
             if not reply.endswith(b"\n"):
-                raise RuntimeError(f"b70_engine native encode truncated: {reply!r}")
+                raise WorkerError(f"b70_engine native encode truncated: {reply!r}")
             parts = reply.split()
             if not parts or parts[0] != b"@@IDS":
-                raise RuntimeError(f"b70_engine native encode failed: {reply!r}")
+                raise WorkerError(f"b70_engine native encode failed: {reply!r}")
             out.append([int(x) for x in parts[1:]])
         return out
 
@@ -4440,7 +4491,11 @@ class EngineWorker:
                     raise ChatRequestError("reasoning_content must be text")
                 if not content.startswith("<think>"):
                     content = "<think>" + reasoning + "</think>" + content
-            fields.append(role + ":" + content.encode("utf-8").hex())
+            try:
+                encoded_content = content.encode("utf-8").hex()
+            except UnicodeEncodeError as exc:
+                raise ChatRequestError("Native chat text contains invalid Unicode surrogates") from exc
+            fields.append(role + ":" + encoded_content)
         command = (" ".join(fields) + "\n").encode("ascii")
         if helper is not None and callable(getattr(helper, "encode_chat_wire", None)):
             via_helper = helper.encode_chat_wire(command)
@@ -4449,19 +4504,22 @@ class EngineWorker:
         reply = _exchange_line(self, command)
         parts = reply.split()
         if len(parts) < 3 or parts[0] != b"@@CHAT":
-            raise RuntimeError(f"b70_engine native text chat encode failed: {reply!r}")
+            raise WorkerError(f"b70_engine native text chat encode failed: {reply!r}")
         stops = [] if parts[1] == b"-" else [int(t) for t in parts[1].split(b",")]
         return [int(t) for t in parts[2:]], stops
 
     def reset(self) -> None:
         """Clear all sequences and restore unconstrained greedy decoding for wide slots."""
         with self.lock:
-            self._write_all(b"R\n")
-            reply = self._readline_bytes().strip()
-            if reply != b"@@OK":
-                raise RuntimeError(f"b70_engine reset failed: {reply!r}")
-            self._set_json_locked(None)
-            self._set_sampling_locked(None)
+            self._reset_locked()
+
+    def _reset_locked(self) -> None:
+        self._write_all(b"R\n")
+        reply = self._readline_bytes().strip()
+        if reply != b"@@OK":
+            raise WorkerError(f"b70_engine reset failed: {reply!r}")
+        self._set_json_locked(None)
+        self._set_sampling_locked(None)
 
     def _set_json_locked(self, command: bytes | None) -> None:
         # R rewinds the JSON cursor but retains the compiled schema and its stop IDs.
@@ -4475,7 +4533,7 @@ class EngineWorker:
         if reply != b"@@OK":
             if command is not None and reply.startswith(b"@@ERR"):
                 raise ChatRequestError(reply.decode("utf-8", errors="replace"))
-            raise RuntimeError(f"b70_engine structured output configuration failed: {reply!r}")
+            raise WorkerError(f"b70_engine structured output configuration failed: {reply!r}")
         self._json_active, self._json_command = command is not None, command
 
     def _set_sampling_locked(self, command: bytes | None) -> None:
@@ -4487,26 +4545,32 @@ class EngineWorker:
             reply = self._readline_bytes().strip()
             if reply != b"@@OK":
                 _check_request_error(reply)
-                raise RuntimeError(f"b70_engine sampling configuration failed: {reply!r}")
+                raise WorkerError(f"b70_engine sampling configuration failed: {reply!r}")
             self._sampling_active = command is not None
 
-    def _drain_request(self, f_pending: bool, batch: list[bytes] | None = None) -> None:
-        """Still under lock, account for the whole failed R/F/G transaction, including buffered lines."""
+    def _recover_request(self, *, f_pending: bool = False, g_pending: bool = False,
+                         batch: list[bytes] | None = None) -> None:
+        """Drain outstanding replies and reset a failed single-slot transaction under lock."""
         self._drain_deadline = time.monotonic() + self._drain_timeout
         try:
             if f_pending and not self._readline_bytes():
                 raise EOFError("Missing prefill reply")
             # A callback can fail in a batch that already includes the terminal line.
-            while not any(line.startswith((b"@@DONE", b"@@ERR")) for line in batch or ()):
+            while g_pending and not any(line.startswith((b"@@DONE", b"@@ERR")) for line in batch or ()):
                 if time.monotonic() >= self._drain_deadline:
                     raise TimeoutError("Engine drain timed out")
                 batch = self._read_lines_batch()
                 if not batch:
                     raise EOFError("Missing generation reply")
+            # The wide scheduler owns its own reset. For one slot, finish R
+            # under the same lock and deadline, before even a queued E/TC.
+            if getattr(self, "slots", 1) == 1:
+                self._reset_locked()
+                self.recovery_resets += 1
         except Exception as exc:
             # Preserve the original callback/request error. Never hand a partial reply to another client.
             self.ready, self.broken = False, True
-            print(f"[universal_server] engine drain failed ({type(exc).__name__}), worker needs restart",
+            print(f"[universal_server] ERROR engine drain failed ({type(exc).__name__}), worker needs restart",
                   file=sys.stderr, flush=True)
         finally:
             self._drain_deadline = None
@@ -4515,7 +4579,7 @@ class EngineWorker:
         """Let the DFlash-2 graph skip prompt taps older than its attention window."""
         reply = _exchange_line(self, f"O wide_prefill_end_{slot} {end}\n".encode("ascii")).strip()
         if reply != b"@@OK":
-            raise RuntimeError(f"Unexpected wide prefill hint reply: {reply!r}")
+            raise WorkerError(f"Unexpected wide prefill hint reply: {reply!r}")
 
     def wide_step(self, slot_pos_toks: list[tuple[int, int, int]]) -> list[int]:
         if not slot_pos_toks:
@@ -4524,10 +4588,10 @@ class EngineWorker:
         reply = _exchange_line(self, f"W {len(slot_pos_toks)} {tup_s}\n".encode("ascii"))
         line = reply.decode("ascii", errors="replace").strip()
         if not line.startswith("@@WTOK"):
-            raise RuntimeError(f"Unexpected wide-batch reply: {line!r}")
+            raise WorkerError(f"Unexpected wide-batch reply: {line!r}")
         parts = line.split()[1:]
         if len(parts) < len(slot_pos_toks):
-            raise RuntimeError(f"Truncated wide-batch reply (expected {len(slot_pos_toks)} toks): {line!r}")
+            raise WorkerError(f"Truncated wide-batch reply (expected {len(slot_pos_toks)} toks): {line!r}")
         # Trailing field is elapsed ms
         return [int(x) for x in parts[: len(slot_pos_toks)]]
 
@@ -4540,15 +4604,15 @@ class EngineWorker:
         line = reply.decode("ascii", errors="replace").strip()
         fields = line.split()
         if len(fields) != 3 or fields[0] != "@@WOK":
-            raise RuntimeError(f"Unexpected masked wide-batch reply: {line!r}")
+            raise WorkerError(f"Unexpected masked wide-batch reply: {line!r}")
         try:
             float(fields[2])  # elapsed milliseconds
             tokens = [int(t) for t in fields[1].split(",")]
         except ValueError as exc:
-            raise RuntimeError(f"Malformed masked wide-batch reply: {line!r}") from exc
+            raise WorkerError(f"Malformed masked wide-batch reply: {line!r}") from exc
         if len(tokens) != len(entries) or any(
                 tok < -1 or (need and tok < 0) for tok, (_, _, _, need) in zip(tokens, entries)):
-            raise RuntimeError(f"Invalid masked wide-batch reply: {line!r}")
+            raise WorkerError(f"Invalid masked wide-batch reply: {line!r}")
         return tokens
 
     def wide_chunk_step(self, slot: int, pos0: int, tokens: list[int], need: bool) -> int:
@@ -4560,14 +4624,14 @@ class EngineWorker:
         line = reply.decode("ascii", errors="replace").strip()
         fields = line.split()
         if len(fields) != 3 or fields[0] != "@@WCOK":
-            raise RuntimeError(f"Unexpected slot-chunk reply: {line!r}")
+            raise WorkerError(f"Unexpected slot-chunk reply: {line!r}")
         try:
             next_tok = int(fields[1])
             float(fields[2])  # elapsed milliseconds
         except ValueError as exc:
-            raise RuntimeError(f"Malformed slot-chunk reply: {line!r}") from exc
+            raise WorkerError(f"Malformed slot-chunk reply: {line!r}") from exc
         if next_tok < -1 or (need and next_tok < 0):
-            raise RuntimeError(f"Invalid slot-chunk reply: {line!r}")
+            raise WorkerError(f"Invalid slot-chunk reply: {line!r}")
         return next_tok
 
     def wide_mtp_step(self, entries: list[tuple[int, int, int, int]]) -> list[list[int]]:
@@ -4581,14 +4645,14 @@ class EngineWorker:
             raise WideMtpUnavailable(line)
         fields = line.split()
         if len(fields) != len(entries) + 2 or fields[0] != "@@WMTOK":
-            raise RuntimeError(f"Unexpected wide MTP reply: {line!r}")
+            raise WorkerError(f"Unexpected wide MTP reply: {line!r}")
         try:
             float(fields[-1])  # elapsed milliseconds
             rows = [[int(t) for t in field.split(",")] for field in fields[1:-1]]
         except ValueError as exc:
-            raise RuntimeError(f"Malformed wide MTP reply: {line!r}") from exc
+            raise WorkerError(f"Malformed wide MTP reply: {line!r}") from exc
         if any(len(row) > cap or min(row) < 0 for row, (_, _, _, cap) in zip(rows, entries)):
-            raise RuntimeError(f"Invalid wide MTP token row: {line!r}")
+            raise WorkerError(f"Invalid wide MTP token row: {line!r}")
         return rows
 
     def generate_with_reason(
@@ -4601,9 +4665,13 @@ class EngineWorker:
         on_prefill: Callable[[int | None], None] | None = None,
         sampling: bytes | None = None,
         json_cmd: bytes | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[int, str]:
         if not 0 <= max_tokens <= _MAX_GENERATION_TOKENS:
             raise ChatRequestError(f"max_tokens must be between 0 and {_MAX_GENERATION_TOKENS}")
+        room = _generation_room(self, len(prompt_ids))
+        if room is not None:
+            max_tokens = min(max_tokens, room)
         if max_tokens == 0 and json_cmd is None:
             return 0, "length"
         if not prompt_ids:
@@ -4628,6 +4696,8 @@ class EngineWorker:
         # transaction together through DONE so another request's E or TC
         # cannot consume its replies.
         with self.lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise concurrent.futures.CancelledError()
             if self.broken:
                 raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
             # Acknowledge engine-wide changes after R and before submitting F/G.
@@ -4636,20 +4706,24 @@ class EngineWorker:
             self._write_all(b"R\n" if configure else req_wire)
             ok = self._readline_bytes().decode("ascii", errors="replace").strip()
             if ok != "@@OK":
-                if not configure:
-                    self._drain_request(f_pending=True)
-                raise RuntimeError(f"b70_engine reset failed: {ok!r}")
+                self._recover_request(f_pending=not configure, g_pending=not configure)
+                raise WorkerError(f"b70_engine reset failed: {ok!r}")
             if configure:
-                self._set_json_locked(json_cmd)
-                if max_tokens == 0:
-                    return 0, "length"  # Validate the schema even for a zero-token request.
-                self._set_sampling_locked(sampling)
+                try:
+                    self._set_json_locked(json_cmd)
+                    if max_tokens == 0:
+                        return 0, "length"  # Validate the schema even for a zero-token request.
+                    self._set_sampling_locked(sampling)
+                except Exception:
+                    if not self.broken:
+                        self._recover_request()
+                    raise
                 self._write_all(req_wire[2:])
             fed = self._readline_bytes().strip()
             if not fed.startswith(b"@@FED"):
-                self._drain_request(f_pending=False)
+                self._recover_request(g_pending=True)
                 _check_request_error(fed)
-                raise RuntimeError(f"Unexpected prefill reply: {fed!r}")
+                raise WorkerError(f"Unexpected prefill reply: {fed!r}")
 
             gen_n = 0
             first_id = None
@@ -4662,9 +4736,13 @@ class EngineWorker:
                 if on_prefill is not None:
                     on_prefill(fed_cached_tokens(fed.decode("ascii", errors="replace"), len(prompt_ids)))
                 while not done:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise concurrent.futures.CancelledError()
                     lines = self._read_lines_batch()
                     if not lines:
                         raise self._pipe_error("b70_engine stdout closed during generation")
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise concurrent.futures.CancelledError()
                     batch_emitted = False
                     for raw in lines:
                         if raw.startswith(b"@@TOK "):
@@ -4686,12 +4764,12 @@ class EngineWorker:
                             break
                         elif raw.startswith(b"@@ERR"):
                             _check_request_error(raw)
-                            raise RuntimeError(raw.decode("utf-8", errors="replace"))
+                            raise WorkerError(raw.decode("utf-8", errors="replace"))
                     if batch_emitted and on_flush is not None:
                         on_flush()
             except BaseException:
                 if not self.broken:
-                    self._drain_request(f_pending=False, batch=lines)
+                    self._recover_request(g_pending=True, batch=lines)
                 raise
             truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
             return gen_n, "length" if truncated else "stop"
@@ -4764,6 +4842,7 @@ class ContinuousBatchScheduler:
     def __init__(self, worker: EngineWorker) -> None:
         self.worker = worker
         self.max_slots = max(1, worker.slots)
+        self.recovery_resets = 0
         self._cond = threading.Condition()
         self._waiting: collections.deque[_BatchRequest] = collections.deque()
         self._admission_bypasses = 0
@@ -4830,7 +4909,7 @@ class ContinuousBatchScheduler:
             return req
         with self._cond:
             if self._stopped:
-                req.out_queue.put(("err", RuntimeError("Continuous batch scheduler is stopped")))
+                req.out_queue.put(("err", WorkerUnavailable("Continuous batch scheduler is stopped")))
                 return req
             self._waiting.append(req)
             self.waiting_count = len(self._waiting)
@@ -4944,9 +5023,9 @@ class ContinuousBatchScheduler:
                     # Fail any remaining requests cleanly
                     while self._waiting:
                         w = self._waiting.popleft()
-                        w.out_queue.put(("err", RuntimeError("Server shutting down")))
+                        w.out_queue.put(("err", WorkerUnavailable("Server shutting down")))
                     for req in self._active.values():
-                        req.out_queue.put(("err", RuntimeError("Server shutting down")))
+                        req.out_queue.put(("err", WorkerUnavailable("Server shutting down")))
                     self._active.clear()
                     self.active_count = 0
                     self.waiting_count = 0
@@ -5027,11 +5106,17 @@ class ContinuousBatchScheduler:
                 for slot, req in list(self._active.items()):
                     req.out_queue.put(("err", exc))
                     self._release_slot(slot)
-                try:
-                    self.worker.reset()
-                except Exception as reset_exc:
-                    print(f"[universal_server] wide reset after a failed step failed: {reset_exc}",
-                          file=sys.stderr, flush=True)
+                self._recover_worker()
+
+    def _recover_worker(self) -> None:
+        try:
+            self.worker.reset()
+            self.recovery_resets += 1
+        except Exception as exc:
+            self.worker.ready = False
+            self.worker.broken = True
+            print(f"[universal_server] ERROR wide worker reset failed ({type(exc).__name__})",
+                  file=sys.stderr, flush=True)
 
     def _run_single(self, req: _BatchRequest) -> None:
         if req.cancel_event.is_set():
@@ -5053,11 +5138,7 @@ class ContinuousBatchScheduler:
         except Exception as exc:
             # A failed native F/G marks the sequence unusable until R. Wide
             # peers have already drained, so recovery cannot erase their KV.
-            try:
-                self.worker.reset()
-            except Exception as reset_exc:
-                print(f"[universal_server] reset after single-sequence failure failed: {reset_exc}",
-                      file=sys.stderr, flush=True)
+            self._recover_worker()
             req.out_queue.put(("err", exc))
 
     def _step(self, batch: list[_BatchRequest], use_mtp: bool) -> None:
@@ -5266,6 +5347,7 @@ class ReplicaWorker:
         # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
         return self.engine.generate_with_reason(
             prompt_ids, max_tokens, stop_ids, on_token, on_flush=on_flush, on_prefill=on_prefill,
+            **({"cancel_event": cancel_event} if cancel_event is not None else {}),
             **({"sampling": sampling} if sampling is not None else {}),
             **({"json_cmd": json_cmd} if json_cmd is not None else {}),
         )
@@ -5358,7 +5440,7 @@ class ReplicaPool:
                 default=None,
             )
             if chosen is None:
-                raise RuntimeError("No usable replicas remain, restart the worker")
+                raise WorkerUnavailable("No usable replicas remain, restart the worker")
             if current is not None:
                 current.in_flight -= 1
                 current.requests_total -= 1
@@ -6804,6 +6886,23 @@ def make_http_handler(
     if getattr(primary_eng, "supports_json_schema", False) and getattr(primary_eng, "eot_id", -1) < 0:
         checkpoint_eot = _checkpoint_eot_id(getattr(primary_eng, "model_path", ""))
 
+    # One bounded snapshot per listener. Never retain prompts, exception text,
+    # client-supplied request IDs or paths in the public health endpoint.
+    errors_lock = threading.Lock()
+    errors = {"http_400": 0, "http_500": 0, "http_502_503": 0,
+              "context_length_exceeded": 0, "last_error": None}
+
+    def error_counts() -> dict:
+        with errors_lock:
+            snapshot = errors.copy()
+        # On wide replicas the scheduler owns recovery, including exclusive
+        # requests. Older single-worker adapters have no scheduler attribute.
+        snapshot["worker_resets"] = sum(
+            getattr(getattr(r, "scheduler", None) or r.engine, "recovery_resets", 0)
+            for r in getattr(pool, "replicas", (pool.primary,))
+        )
+        return snapshot
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
@@ -6823,7 +6922,14 @@ def make_http_handler(
             self.send_response(204)
             self.end_headers()
 
-        def _json(self, code: int, obj: Any, extra_headers: dict[str, str] | None = None) -> None:
+        def _json(self, code: int, obj: Any, extra_headers: dict[str, str] | None = None,
+                  *, failure: str | None = None) -> None:
+            if code in (400, 500, 502, 503) and self.path != "/health":
+                with errors_lock:
+                    errors["http_502_503" if code in (502, 503) else f"http_{code}"] += 1
+                    if failure == "context_length_exceeded":
+                        errors["context_length_exceeded"] += 1
+                    errors["last_error"] = f"HTTP {code} {failure or 'request_error'}"
             raw = (json.dumps(obj) + "\n").encode("utf-8")
             self._send_body(code, raw, "application/json", extra_headers)
 
@@ -6839,7 +6945,9 @@ def make_http_handler(
             try:
                 self.end_headers()
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError as exc:
+                print(f"[universal_server] ERROR client disconnected during response ({type(exc).__name__})",
+                      file=sys.stderr, flush=True)
                 self.close_connection = True
 
         def do_GET(self) -> None:
@@ -6863,6 +6971,7 @@ def make_http_handler(
                 cards_display = ";".join(card_groups) if len(card_groups) > 1 else card_groups[0]
                 self._json(200 if ready else 503, {
                     "status": status,
+                    "error_counts": error_counts(),
                     "model": model_name,
                     "version": ARCANE_API_VERSION,
                     "arch": primary_eng.arch,
@@ -7035,9 +7144,10 @@ def make_http_handler(
                 api = "ollama" if ollama else "anthropic" if anthropic else "openai"
                 replica_index = replica.index if replica is not None else None
                 elapsed_ms = (time.perf_counter_ns() - clock.request_start) // 1_000_000
-                print(f"[universal_server] request_failure id={trace_id} api={api} stream={int(stream)} "
+                print(f"[universal_server] ERROR request_failure id={trace_id} api={api} stream={int(stream)} "
                       f"phase={phase} replica={replica_index} prompt_tokens={prompt_count} "
-                      f"max_tokens={requested_output} elapsed_ms={elapsed_ms} error={type(exc).__name__}",
+                      f"max_tokens={requested_output} ctx={getattr(replica.engine, 'ctx', None) if replica else None} "
+                      f"elapsed_ms={elapsed_ms} error={type(exc).__name__}",
                       file=sys.stderr, flush=True)
                 return trace_id
 
@@ -7182,20 +7292,16 @@ def make_http_handler(
                     raise ChatRequestError("JSON constrained decoding is not supported by this replica (json_schema=0)")
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
 
-                # Refuse a prompt that cannot fit before committing a success/SSE response.
-                # Legacy single-slot workers may lack a native ctx field; do not
-                # enforce the requested launch value as an observed capacity.
-                known_context = replica.scheduler is not None or getattr(eng, "has_native_ctx", False)
-                if ollama and max_tokens == -1:
-                    max_tokens = min(_MAX_GENERATION_TOKENS, max(0, eng.ctx - len(prompt_ids)))
-                if known_context and len(prompt_ids) > eng.ctx:
-                    raise ChatRequestError(
-                        f"Encoded prompt has {len(prompt_ids)} tokens, exceeding this replica's "
-                        f"effective context of {eng.ctx} tokens."
-                    )
-
+                # Budget the final, expanded prompt on the actual destination
+                # before committing headers for any of the five generation APIs.
                 prompt_count = len(prompt_ids)
                 requested_output = max_tokens
+                room = _generation_room(eng, prompt_count, wide=replica.scheduler is not None)
+                if ollama and max_tokens == -1:
+                    max_tokens = min(_MAX_GENERATION_TOKENS, max(0, eng.ctx - prompt_count))
+                if room is not None:
+                    max_tokens = min(max_tokens, room)
+
                 stop_ids = [*extra_ids, *native_stops]
                 if eng.eos_id >= 0:
                     stop_ids.append(eng.eos_id)
@@ -7280,15 +7386,16 @@ def make_http_handler(
                         # Only Ollama reports per-token timings; OpenAI routes keep the direct callback.
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
-                            cancel_event=cancel_ev, on_flush=on_flush, on_prefill=observer if ollama else note_prefill,
+                            cancel_event=cancel_ev if replica.scheduler is not None else None,
+                            on_flush=on_flush, on_prefill=observer if ollama else note_prefill,
                             sampling=sampling, requires_f=is_chat and bool(images), json_cmd=json_cmd,
                         )
-                    except concurrent.futures.CancelledError:
+                    except concurrent.futures.CancelledError as exc:
                         clock.finish()
                         if matcher.matched:
                             phase = "respond"
                             return consumed, "stop"
-                        raise
+                        raise WorkerUnavailable("Generation cancelled") from exc
                     clock.finish()
                     phase = "respond"
                     if affinity and max_tokens > 0 and sampling is None:
@@ -7297,6 +7404,8 @@ def make_http_handler(
                         return consumed, "stop"
                     if matcher.pending:
                         emit_bytes(matcher.pending)
+                    if room is not None and count >= room:
+                        reason = "length"
                     return count, reason
 
                 def ollama_timings(completed: int) -> dict[str, Any]:
@@ -7490,16 +7599,18 @@ def make_http_handler(
                             end_ev["x_arcane_warning"] = stream_warning
                         self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                         self.wfile.flush()
-                    except OSError:
+                    except OSError as exc:
+                        if not stream_started:
+                            raise
+                        log_request_failure(exc)
                         self.close_connection = True
                         cancel_ev.set()
                     except Exception as exc:
                         cancel_ev.set()
                         invalid = isinstance(exc, ChatRequestError)
-                        if not stream_started and isinstance(exc, (ChatRequestError, WorkerPipeError)):
+                        if not stream_started:
                             raise
-                        if not invalid:
-                            log_request_failure(exc)
+                        log_request_failure(exc)
                         error = error_body(str(exc), "invalid_request_error" if invalid else "server_error")
                         try:
                             start_stream()
@@ -7587,23 +7698,27 @@ def make_http_handler(
                             "usage": usage_obj,
                         }, extra_headers=extra_hdrs)
             except ChatRequestError as exc:
-                try:
-                    self._json(400, error_body(str(exc)), extra_headers=extra_hdrs)
-                except Exception:
-                    pass
+                error = error_body(str(exc))
+                failure = "invalid_request_error"
+                if isinstance(exc, ContextLengthExceeded):
+                    failure = "context_length_exceeded"
+                    # Ollama expects a string in error. Keep its code alongside.
+                    (error if ollama else error["error"])["code"] = failure
+                    extra_hdrs["X-Arcane-Trace-Id"] = log_request_failure(exc)
+                elif phase.startswith("generate-"):
+                    extra_hdrs["X-Arcane-Trace-Id"] = log_request_failure(exc)
+                self._json(400, error, extra_headers=extra_hdrs, failure=failure)
             except Exception as exc:
-                try:
-                    trace_id = log_request_failure(exc)
-                    headers = {**extra_hdrs, "X-Arcane-Trace-Id": trace_id}
-                    if isinstance(exc, WorkerPipeError):
-                        self._json(502, error_body(str(exc), "api_error" if anthropic else "server_error"),
-                                   extra_headers=headers)
-                    else:
-                        self._json(500, error_body(str(exc), "api_error") if anthropic
-                                   else {"error": str(exc) if ollama else {"message": str(exc)}},
-                                   extra_headers=headers)
-                except Exception:
-                    pass
+                trace_id = log_request_failure(exc)
+                headers = {**extra_hdrs, "X-Arcane-Trace-Id": trace_id}
+                if isinstance(exc, WorkerError):
+                    status = 503 if isinstance(exc, WorkerUnavailable) else 502
+                    error = error_body(str(exc), "api_error" if anthropic else "server_error")
+                else:
+                    status = 500
+                    error = (error_body(str(exc), "api_error") if anthropic
+                             else {"error": str(exc) if ollama else {"message": str(exc)}})
+                self._json(status, error, extra_headers=headers, failure=f"{type(exc).__name__} id={trace_id}")
             finally:
                 image_request.close()
                 if replica is not None:

@@ -31,7 +31,7 @@ from .downloader import (
     pull_model,
 )
 from .hardware import (
-    PATH_SEPARATOR, WINDOWS, check_asr_helper, get_b70_home, process_group_options,
+    PATH_SEPARATOR, WINDOWS, check_asr_helper, get_b70_home, gpu_filter_warning, process_group_options,
     report_to_dict, run_doctor, sample_gpus_with_telemetry,
 )
 from .planner import (
@@ -407,6 +407,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"FFmpeg        : {rep.ffmpeg or 'not found'} | ffprobe {rep.ffprobe or 'not found'} (optional)")
     print(f"ASR helper    : {rep.asr_helper['detail']} (optional)")
     print(f"Intel GPUs    : {len(rep.gpus)} detected ({rep.b70_count} Arc Pro B70, {len(rep.free_b70_cards)} free)")
+    if rep.gpus and not rep.gpus[0].pci_slot.startswith("level_zero:"):
+        print("  PCI inventory IDs (not verified runtime ordinals):")
     for g in rep.gpus:
         state = f"BUSY ({g.owner})" if g.busy else "FREE"
         print(f"  [{g.index}] {g.pci_slot}  {g.name}  — {state}")
@@ -1141,6 +1143,10 @@ def cmd_info(args: argparse.Namespace) -> int:
     elif draft["kind"] == "PromptLookup":
         cmd.extend(["--lookup", "4"])
     info["launch_command"] = subprocess.list2cmdline(cmd) if WINDOWS else shlex.join(cmd)
+    if warning := gpu_filter_warning():
+        info["warnings"].append(
+            f"{warning} The suggested command has not been checked under these filters."
+        )
     if args.json:
         print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0

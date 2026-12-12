@@ -669,7 +669,23 @@ def build_sycl_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def gpu_filter_warning() -> str | None:
+    """Report inherited filters without probing or guessing native ordinals."""
+    active = [key for key in ("ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR", "SYCL_DEVICE_FILTER")
+              if key in os.environ]
+    if not active:
+        return None
+    return (
+        f"GPU filters are set ({', '.join(active)}). PCI inventory IDs and availability "
+        "do not describe filtered runtime card ordinals. Check the native startup PCI "
+        "addresses before relying on a card number."
+    )
+
+
 def run_doctor(repo_root: Path | None = None) -> DoctorReport:
+    warnings: list[str] = []
+    if warning := gpu_filter_warning():
+        warnings.append(warning)
     if WINDOWS:
         gpus = detect_intel_gpus()
         cards = [g for g in gpus if g.is_b70]
@@ -678,7 +694,7 @@ def run_doctor(repo_root: Path | None = None) -> DoctorReport:
         total, available = read_mem_gib()
         sycl = find_sycl_runtime()
         loader = _windows_dll("ze_loader.dll")
-        warnings = ["Verify Resizable BAR separately on Windows."]
+        warnings.append("Verify Resizable BAR separately on Windows.")
         if not gpus or not gpus[0].pci_slot.startswith("level_zero:"):
             warnings.append("No Level Zero GPU from sycl-ls. CIM indices are inventory only.")
         if msvcrt is None:
@@ -714,11 +730,10 @@ def run_doctor(repo_root: Path | None = None) -> DoctorReport:
     llama_srv = find_llama_server()
     ctxk = find_ctxkeeper(repo_root)
 
-    warnings: list[str] = []
     fixes: list[str] = []
     for gpu in gpus:
         if gpu.full_bar is False:
-            warnings.append(f"Card {gpu.index} PCIe Resizable BAR aperture is smaller than its VRAM "
+            warnings.append(f"PCI inventory ID {gpu.index} PCIe Resizable BAR aperture is smaller than its VRAM "
                             f"({gpu.bar_aperture_bytes / 1024**2:g} MiB vs {gpu.vram_gib:g} GiB)")
     if "MemAvailable" in meminfo and ram_avail < 2:
         warnings.append(f"Low host RAM headroom ({ram_avail:.1f} GiB available)")

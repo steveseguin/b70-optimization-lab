@@ -147,6 +147,7 @@ template<class G> int32_t prefill(G& g, const int32_t* t, size_t n, int chunk, i
 }
 struct DenseGraph : ModelGraphBase {
     int tp = 1;
+    bool supports_json_schema() const override { return true; }
     int current_pos() const override { return cur_pos; }
     size_t total_vram_bytes() const override { return 0; }
     static constexpr int MAX_PREFILL_CHUNK = 256, MAX_BATCH = 64, MAX_WIDE_BATCH = 64;
@@ -172,14 +173,19 @@ struct DenseGraph : ModelGraphBase {
         void wait_and_throw() { if (fail) throw std::runtime_error("queue error"); }
     };
     struct { Queue q; } devs[1];
-    struct { struct { void abort() { std::abort(); } } barrier; bool has_p2p() const { return false; } } allreduce;
+    struct {
+        bool has_p2p() const { return false; }
+        struct { void abort() { throw std::logic_error("unexpected TP barrier abort"); } } barrier;
+    } allreduce;
     struct {
         struct { void reset() {} float* cur() { return nullptr; } } p2p_partial;
         struct { int type = 0; float* ptr = nullptr; } lm_head;
         float x[256]{}, *d_x = x, *d_norm = x, *d_logits = x, *output_norm = x, *d_partial = x;
         int32_t d_argmax[64]{};
     } ranks[1];
-    int32_t sample_last_row_1rank(Queue&, float*, int, int, const JsonVerifyPlan*, int) { std::abort(); }
+    int32_t sample_last_row_1rank(Queue&, float*, int, int, const JsonVerifyPlan*, int) {
+        throw std::logic_error("unexpected sampled or constrained logits path");
+    }
     void run_layers(const int32_t*, const int32_t*, const int32_t*, int, bool) { ++calls; }
     void launch_rmsnorm(Queue&, auto...) {}
     void launch_gemm(Queue&, auto...) {}
@@ -307,6 +313,25 @@ void check_dense() {
     g.forward_chunk(tokens, 2, false);
     assert(g.cur_pos == 2 && g.wide_slot_len[0] == 2);
     invalid([&] { wide(0, 6); });
+
+    // Use the real ModelGraphBase constraint state with a byte vocabulary and EOS.
+    std::vector<std::string> pieces;
+    for (int i = 0; i < 256; ++i) pieces.emplace_back(1, char(i));
+    pieces.emplace_back("<eos>");
+    g.cfg.vocab_size = pieces.size();
+    g.set_json_mode(std::make_unique<json_schema::Engine>(
+        json_schema::Vocabulary(std::move(pieces), 256), json_schema::Schema::json_object()), g.cfg.vocab_size);
+    invalid([&] { wide(0, 0); });
+    g.json_commit('{');
+    g.json_commit('}');
+    g.json_commit(256);
+    const auto before = snapshot();
+    assert(g.forward_chunk(tokens, 1, true) == -1);
+    std::vector<int32_t> generated = {99};
+    int drafted = -1, accepted = -1;
+    g.decode_step_mtp(0, 3, generated, &drafted, &accepted, nullptr);
+    assert(generated.empty() && drafted == 0 && accepted == 0);
+    assert(snapshot() == before);
 }
 
 void run(bool fast) {
@@ -350,7 +375,7 @@ def main():
         subprocess.run([exe], check=True, env=env)
         subprocess.run([exe, "serial"], check=True, env={**env, "B70_LFM3_FAST_CONV": "0"})
     print("PASS CPU 0-ULP outputs and state, K=3..7, M=1/7/8/9/31/64/256, E=129/2048")
-    print("PASS serial fallback, verification, LFM quality and pictures, Dense shapes, OOV and slot prefixes")
+    print("PASS serial fallback, verification, LFM quality and pictures, Dense shapes, OOV, slot prefixes and JSON stops")
 
 
 if __name__ == "__main__":

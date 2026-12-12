@@ -12,6 +12,7 @@
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
 #include "platform.hpp"
+#include "pci_bdf.hpp"
 #include "safetensors.hpp"
 #include "adaptive_mtp_config.hpp"
 #include "models/model_factories.hpp"
@@ -142,6 +143,7 @@ public:
 
     ModelConfig cfg;
     std::vector<int> cards;
+    std::vector<std::string> pci_bdfs;
     int max_ctx = 8192;
     int wide_slots = 1;
     bool q8_kv = false;
@@ -271,11 +273,7 @@ public:
         auto t1 = std::chrono::steady_clock::now();
         double load_s = std::chrono::duration<double>(t1 - t0).count();
 
-        std::string card_s;
-        for (size_t i = 0; i < cards.size(); ++i) {
-            if (i) card_s += ",";
-            card_s += std::to_string(cards[i]);
-        }
+        pci_bdfs = engine_card_bdfs(cards);
         std::string mtp_s = std::to_string(graph->mtp_draft_count());
         if (std::string(graph->spec_kind()) == "dflash2") {
             mtp_s = "0 spec=dflash2(k=" + std::to_string(graph->mtp_draft_count()) + ")";
@@ -287,13 +285,13 @@ public:
         }
         std::fprintf(
             stderr,
-            "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s%s (TP=%zu) | "
+            "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
             "ctx=%d slots=%d kv=%s %s%s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
             cfg.name.c_str(), cfg.arch.c_str(),
             cfg.expert_count > 0 ? (" MoE " + std::to_string(cfg.expert_count) + "x" + std::to_string(cfg.expert_used_count)).c_str() : "",
             cfg.n_layers, cfg.n_embd, cfg.n_ff,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
-            card_s.c_str(), engine_cards_pci_tag(cards).c_str(), cards.size(),
+            format_card_load_tag(cards, pci_bdfs).c_str(), cards.size(),
             max_ctx, wide_slots, kv_name(), quality_desc(" ").c_str(), wire_desc(" ").c_str(),
             mtp_s.c_str(),
             static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0), load_s

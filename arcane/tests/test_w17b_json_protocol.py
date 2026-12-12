@@ -318,6 +318,7 @@ struct Worker {
     enum Scenario { EmptyPrefill, PeerFailure, EmptyDecode, Spec, EmptySpec, BadPrefill, EarlyEos };
     int cur_pos = 0, max_ctx = 6, wide_slots = 1, scenario = 9;
     std::vector<int> cards{0,1};
+    std::vector<std::string> pci_bdfs{"0000:34:00.0", ""};
     TPWorkerPool pool;
     TPSyncBarrier barrier{2};
     Worker() { pool.init(1, false); }
@@ -431,6 +432,7 @@ class JsonProtocol(unittest.TestCase):
         self.assertEqual(cap.count(" json_schema="), 1)
         fields = dict(field.split("=", 1) for field in cap.split()[1:])
         self.assertEqual(fields["json_schema"], "1" if mode == "supported" else "0")
+        self.assertEqual(fields["pci_bdfs"], "0000:34:00.0,?")
         self.assertTrue(ready.startswith("@@READY "))
         self.assertEqual(bye, "@@BYE")
         # Check the timing fields, then compare the entire deterministic transcript.

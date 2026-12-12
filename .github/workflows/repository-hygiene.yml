@@ -36,11 +36,15 @@ jobs:
           /usr/bin/ffmpeg -hide_banner -decoders | grep -F 'librsvg'
           /usr/bin/python3 -m venv "$RUNNER_TEMP/arcane-serve-tests"
           "$RUNNER_TEMP/arcane-serve-tests/bin/python" -m pip install --only-binary=:all: Pillow==13.0.0
-      - name: Test Arcane serving regressions including Wave-17C tool calls, video and timings
+      - name: Test Arcane serving regressions including field report 327, tool calls, video and timings
         working-directory: arcane/serve
         timeout-minutes: 2
         run: |
           "$RUNNER_TEMP/arcane-serve-tests/bin/python" -B -m unittest discover -v -p 'test_*.py'
+      - name: Test PCI card labels and Level Zero property formatting on CPU
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off arcane/tests/test_pci_bdf.cpp -o "$RUNNER_TEMP/test_pci_bdf"
+          "$RUNNER_TEMP/test_pci_bdf"
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2

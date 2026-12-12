@@ -177,12 +177,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
     // WC accepted. Older parsers ignore unknown k=v tokens.
     const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
     const bool video_ok = eng.graph->supports_video();
-    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d video=%d json_schema=%d\n",
+    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d video=%d json_schema=%d%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
-                json.supported() ? 1 : 0);
+                json.supported() ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();

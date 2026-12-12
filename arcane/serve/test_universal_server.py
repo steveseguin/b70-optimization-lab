@@ -1456,11 +1456,10 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
         self.assertEqual(json.loads(h.wfile.getvalue()), {"error": {"message": "private worker detail"}})
         self._assert_trace(h, log, "generate-before-prefill-marker", 1, 42)
 
-    def test_stream_failure_after_prefill_marker_keeps_single_http_response(self):
+    def test_stream_failure_after_prefill_before_flush_keeps_http_error_status(self):
         h, log = self._post(stream=True, prefill=True)
-        h.send_response.assert_called_once_with(200)
-        self.assertIn(b'"type": "server_error"', h.wfile.getvalue())
-        self.assertTrue(h.wfile.getvalue().endswith(b"data: [DONE]\n\n"))
+        h.send_response.assert_called_once_with(500)
+        self.assertIn("error", json.loads(h.wfile.getvalue()))
         self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42)
 
     def test_native_pipe_failure_before_first_flush_returns_http_error(self):
@@ -1500,14 +1499,16 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
         self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42, "WorkerPipeError")
         self.assertTrue(self.pool.primary.engine.broken)
 
-    def test_stream_client_disconnect_is_quiet_and_drains_worker(self):
+    def test_stream_client_disconnect_logs_and_recovers_worker(self):
         for error in (BrokenPipeError, ConnectionResetError, OSError):
             with (self.subTest(error=error), patch.object(server.os, "write", return_value=self.WIRE_SIZE),
-                  patch.object(server.os, "read", return_value=b"@@OK\n@@FED 1\n@@TOK 0\n@@DONE 1 0\n")):
+                  patch.object(server.selectors, "DefaultSelector"),
+                  patch.object(server.os, "read", side_effect=[b"@@OK\n@@FED 1\n@@TOK 0\n@@DONE 1 0\n", b"@@OK\n"])):
                 h, log = self._post(stream=True, native=True, disconnect=error)
                 h.send_response.assert_called_once_with(200)
                 h.wfile.write.assert_called_once()
-                self.assertEqual(log, "")
+                self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42, error.__name__)
+                self.assertEqual(self.pool.primary.engine.recovery_resets, 1)
                 self.assertFalse(self.pool.primary.engine.broken)
 
     def test_client_disconnect_with_failed_drain_retires_worker(self):
@@ -1536,13 +1537,13 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
                 h.send_response.assert_called_once_with(status)
                 self.assertEqual(log, "")
 
-    def test_nonstream_client_disconnect_does_not_log_or_send_a_second_response(self):
+    def test_nonstream_client_disconnect_logs_once_without_a_second_response(self):
         for error in (BrokenPipeError, ConnectionResetError):
             with self.subTest(error=error):
                 h, log = self._post(fail=False, disconnect=error)
                 h.send_response.assert_called_once_with(200)
                 h.wfile.write.assert_called_once()
-                self.assertEqual(log, "")
+                self.assertEqual(log.count("[universal_server] ERROR client disconnected"), 1)
                 self.assertTrue(h.close_connection)
 
 
@@ -1568,7 +1569,7 @@ class SingleSlotServerTest(unittest.TestCase):
         for line in wire.splitlines():
             self.commands.append(line)
             cmd, *args = line.split()
-            if cmd in self.overrides:
+            if cmd in self.overrides and line != b"S reset":
                 reply = self.overrides[cmd]
             elif cmd in (b"E", b"E0"):
                 reply = b"@@IDS " + b" ".join(str(i).encode() for i in bytes.fromhex(args[0].decode()))
@@ -1961,7 +1962,7 @@ class SingleSlotServerTest(unittest.TestCase):
         self.assertEqual(self.replica.requests_total, 0)
         self.assertFalse(self.commands)
         self.assertEqual(self._request("/v1/completions", {"prompt": "A", "max_tokens": 2**31 - 1})[0], 200)
-        self.assertEqual(self.commands[-1], b"G2 2147483647")
+        self.assertEqual(self.commands[-1], b"G2 1023")
         for path in ("/api/chat", "/api/generate"):
             body = {"stream": False, "prompt": "A", "messages": [{"role": "user", "content": "A"}]}
             for value in (-2, 2**31):

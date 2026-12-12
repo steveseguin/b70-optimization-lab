@@ -72,10 +72,11 @@ operations to the worker. The graph advertises which optional operations it impl
 `--card` and `--cards` use logical device indices. Level Zero enumeration and affinity
 masks can change which physical GPU an index selects. Both engines log the mapping
 in the **stderr** load banner when [`zeDevicePciGetPropertiesExt`](include/runtime/device.hpp)
-is available. For example, `on card(s) 0,1 [pci=0000:03:00.0,0000:23:00.0] (TP=2)`
-lists physical PCI domain, bus, device and function (BDF) in rank order. A `?` marks
-an unknown address. The tag is omitted if none resolve. The pipe reports `tp` in
-`@@READY`. Look in the load log for BDFs when comparing runs across masks.
+is available. For example, `on card(s) 0 [0000:03:00.0],1 [0000:23:00.0] (TP=2)`
+lists the physical PCI domain, bus, device and function (BDF) beside each logical
+index. A card with an unknown address shows just its index. The pipe includes
+`pci_bdfs=0000:03:00.0,0000:23:00.0` in `@@CAP` in rank order, with `?` for
+unknown addresses. The field is omitted if none resolve.
 
 ## Worker pipe protocol
 
@@ -85,7 +86,8 @@ and drain stderr separately. Replies carry no request ID. Serialize each transac
 through its final reply, including tokenizer commands that share the pipe.
 
 1. `@@CAP` advertises `g2`, `sampling`, `host_cache`, `vision`, `wide_mask`,
-   `slot_chunk`, `lookup` and `video` as `key=0` or `key=1`.
+   `slot_chunk`, `lookup`, `video` and `json_schema` as `key=0` or `key=1`. The optional
+   `pci_bdfs` field contains the [device addresses](#device-identity).
 2. `@@READY` reports `arch`, `ctx`, `kv`, `vocab`, `eos`, `tp`, `slots`, `mtp`,
    `mtp_adaptive`, `tok`, `spec`, `wide_mtp` and `mode`. Read `spec` for the drafting
    method and `mtp` for the active depth. Optional fields include `native_text_chat`,
@@ -222,6 +224,23 @@ and then index. Each worker has its own model state and prefix cache. A lock pro
 each single-slot `R`, optional `S`, `F` and `G2` or `G` exchange through completion.
 `ContinuousBatchScheduler` advances independent slots on wide workers and drains
 peers before a request that requires single-sequence processing.
+
+The [field report from @thebaronofsd](https://github.com/steveseguin/b70-optimization-lab/issues/327)
+motivated [host regressions](serve/test_field_report_327.py) for two clients sharing one
+MTP worker. Once the worker reports its effective context, a prompt that fills it
+returns HTTP 400 with `context_length_exceeded`. The server caps generation at the
+remaining positions. At that ceiling OpenAI reports `finish_reason=length`, Ollama
+reports `done_reason=length` and Anthropic reports `stop_reason=max_tokens`.
+After a failed or interrupted single-slot decode, the server drains the outstanding
+replies and requires a successful reset before releasing the pipe to a waiting peer.
+If recovery fails, the replica becomes unavailable.
+
+`GET /health` exposes the worker's optional `pci_bdfs` in each replica's capabilities.
+`error_counts` tracks HTTP 400, 500 and combined 502/503 responses, context rejections,
+successful recovery resets and the last HTTP error summary. Polling health leaves the
+counters unchanged. For failures after streaming starts, use the trace ID from
+`X-Arcane-Trace-Id` to find the corresponding stderr entry. The HTTP status has
+already been sent at that point.
 
 - **Text.** The server adapts OpenAI, Ollama and Anthropic requests, resolves chat
   templates and tool dialects, and streams decoded output. Qwen4 and Qwen3.5-family

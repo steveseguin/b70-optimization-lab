@@ -195,11 +195,8 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
         graph = std::move(g);
     }
     if (graph->slot_ctx_limit() > 0) max_ctx = graph->slot_ctx_limit();
-    std::string card_s, per_card;
-    for (size_t i = 0; i < cards.size(); ++i) {
-        if (i) card_s += ",";
-        card_s += std::to_string(cards[i]);
-    }
+    for (const auto& d : devices) pci_bdfs.push_back(l0_device_pci_bdf(d));
+    std::string per_card;
     if (auto* g = dynamic_cast<Inkling2Graph*>(graph.get()); g && g->tp_world() > 1) {
         char b[64];
         for (int r = 0; r < g->tp_world(); ++r) {
@@ -209,17 +206,26 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
     }
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-                 "[b70_engine] Loaded %s (arch=%s, native Inkling2%sGraph%s) on card(s) %s%s (TP=%zu) | ctx=%d slots=%d "
+                 "[b70_engine] Loaded %s (arch=%s, native Inkling2%sGraph%s) on card(s) %s (TP=%zu) | ctx=%d slots=%d "
                  "kv=f16 %s spec=%s | VRAM=%.2f GiB%s | %.2fs\n",
-                 cfg.name.c_str(), cfg.arch.c_str(), wide ? "Wide" : "", extra.c_str(), card_s.c_str(),
-                 cards_pci_tag(cards).c_str(), cards.size(),
+                 cfg.name.c_str(), cfg.arch.c_str(), wide ? "Wide" : "", extra.c_str(),
+                 format_card_load_tag(cards, pci_bdfs).c_str(), cards.size(),
                  max_ctx, wide_slots, quality_desc(" ").c_str(), graph->spec_kind(),
                  double(graph->total_vram_bytes()) / double(1u << 30), per_card.c_str(), load_s);
 }
 
 NativeInklingEngine::~NativeInklingEngine() = default;
 
-std::string engine_cards_pci_tag(const std::vector<int>& cards) { return cards_pci_tag(cards); }
+std::vector<std::string> engine_card_bdfs(const std::vector<int>& cards) noexcept {
+    try {
+        const auto gpus = enumerate_intel_gpus();
+        std::vector<std::string> bdfs;
+        for (const int c : cards) {
+            bdfs.push_back(c >= 0 && size_t(c) < gpus.size() ? l0_device_pci_bdf(gpus[c]) : std::string{});
+        }
+        return bdfs;
+    } catch (...) { return {}; }
+}
 
 bool NativeInklingEngine::host_cache_active() const {
     return !graph->logits_selection_active() && (impl->snapshots || impl->held.held());

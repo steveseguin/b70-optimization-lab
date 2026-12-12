@@ -59,10 +59,8 @@ std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const st
 // The non-Qwen4 graphs share the XeBit4 / BF16 decode launchers: TP > 1 flag, lifted WG cap when every selected card
 // runs NEO >= 26.44 (xebit4_set_multi_gpu). Qwen4 configures its own in both loaders.
 void engine_set_shared_multi_gpu(const std::vector<int>& cards);
-// Issue #332 (defined in inkling2_tu.cpp, which links into every b70_engine build): " [pci=0000:bb:dd.f,...]" for the
-// cards a model loaded on, "" when Level Zero reports no PCI address. Host-side, never throws; keeps the startup banner
-// in engine.hpp free of device headers.
-std::string engine_cards_pci_tag(const std::vector<int>& cards);
+// Defined in inkling2_tu.cpp. Preserve rank order and keep SYCL out of the host CLI.
+std::vector<std::string> engine_card_bdfs(const std::vector<int>& cards) noexcept;
 // set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m)): process-wide (function-local static) switch.
 void engine_apply_xebit4_int8_prefill(QualityMode m);
 
@@ -86,6 +84,7 @@ class NativeInklingEngine {
 public:
     ModelConfig cfg;
     std::vector<int> cards;
+    std::vector<std::string> pci_bdfs;
     int max_ctx = 8192;
     int wide_slots = 1;
     bool q8_kv = false;

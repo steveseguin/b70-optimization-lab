@@ -119,13 +119,13 @@ class SamplingTest(unittest.TestCase):
         self.post({"temperature": 0.7}, strict=True, status=400)
         self.assertEqual(self.worker.commands, ["R", "F 7", "G2 1"])
 
-    def test_rejected_sampler_prevents_prefill_and_resets_on_reuse(self):
+    def test_rejected_sampler_prevents_prefill_and_resets_before_reuse(self):
         self.worker.reject_sampler = True
-        self.post({"temperature": 1, "seed": 1}, status=500)
-        self.assertEqual(len(self.worker.commands), 2)
+        self.post({"temperature": 1, "seed": 1}, status=502)
+        self.assertEqual(self.worker.commands[2:], ["R", "S reset"])
         self.worker.reject_sampler = False
         self.post({})
-        self.assertEqual(self.worker.commands[2:], ["R", "S reset", "F 7", "G2 1"])
+        self.assertEqual(self.worker.commands[4:], ["R", "F 7", "G2 1"])
 
     def test_wide_scheduler_drains_greedy_slots_around_engine_global_sampler(self):
         self.worker.slots = 2
