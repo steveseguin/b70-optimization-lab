@@ -27,10 +27,20 @@ jobs:
         working-directory: cli
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting
+      - name: Set up Arcane serving test dependencies
+        timeout-minutes: 5
+        run: |
+          # The SVG/RGB smoke test needs Pillow and the distro ffmpeg's librsvg decoder.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-venv
+          /usr/bin/ffmpeg -hide_banner -decoders | grep -F 'librsvg'
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/arcane-serve-tests"
+          "$RUNNER_TEMP/arcane-serve-tests/bin/python" -m pip install --only-binary=:all: Pillow==13.0.0
       - name: Test Arcane serving regressions
         working-directory: arcane/serve
         timeout-minutes: 2
-        run: python3 -B -m unittest discover -v -p 'test_*.py'
+        run: |
+          "$RUNNER_TEMP/arcane-serve-tests/bin/python" -B -m unittest discover -v -p 'test_*.py'
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2
