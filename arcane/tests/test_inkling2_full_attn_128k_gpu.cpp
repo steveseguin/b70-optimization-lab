@@ -75,14 +75,17 @@ struct FullAttnFixture {
         out_got = dev.alloc_dev<float>(q_elems + 1);
 
         std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
-        // Repeat a deterministic 4096-row FP16 block across the 128K allocation to keep CPU init < 0.2 s
-        // while keeping K/V non-uniform across heads, channels, and positions.
+        // Reuse bounded host staging while keeping K/V non-uniform.
+        // A queue orders device work, not host reuse/destruction of copy sources.
+        auto copy = [&](void* dst, const void* src, size_t bytes) {
+            dev.q.memcpy(dst, src, bytes).wait_and_throw();
+        };
         const int pat = std::min(vld, 4096);
         std::vector<sycl::half> kh_pat(static_cast<size_t>(pat) * nkvh * sr::HD);
         for (auto& v : kh_pat) v = sycl::half(dist(rng));
         for (int off = 0; off < vld; off += pat) {
             const int chunk = std::min(pat, vld - off);
-            dev.q.memcpy(K + static_cast<size_t>(off) * nkvh * sr::HD,
+            copy(K + static_cast<size_t>(off) * nkvh * sr::HD,
                          kh_pat.data(),
                          static_cast<size_t>(chunk) * nkvh * sr::HD * sizeof(sycl::half));
         }
@@ -90,20 +93,19 @@ struct FullAttnFixture {
         for (int c = 0; c < nkvh * sr::HD; ++c) {
             for (int p = 0; p < pat; ++p) v_row[p] = sycl::half(dist(rng));
             for (int p = pat; p < vld; ++p) v_row[p] = v_row[p % pat];
-            dev.q.memcpy(Vt + static_cast<size_t>(c) * vld, v_row.data(), static_cast<size_t>(vld) * sizeof(sycl::half));
+            copy(Vt + static_cast<size_t>(c) * vld, v_row.data(), static_cast<size_t>(vld) * sizeof(sycl::half));
         }
 
         auto fill_f32 = [&](float* dst, size_t n) {
             std::vector<float> buf(n);
             for (auto& x : buf) x = dist(rng);
-            dev.q.memcpy(dst, buf.data(), n * sizeof(float));
+            copy(dst, buf.data(), n * sizeof(float));
         };
         fill_f32(Q, q_elems);
         fill_f32(Rc, static_cast<size_t>(max_ntok) * nh * nr);
         fill_f32(rel_bias, static_cast<size_t>(ext) * nr);
         fill_f32(sink, static_cast<size_t>(max_ntok) * nh);
         fill_f32(gate, q_elems);
-        dev.q.wait_and_throw();
     }
 
     sr::AttnArgs args(int pos0, int ntok, float* out) const {
