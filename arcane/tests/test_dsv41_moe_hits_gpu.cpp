@@ -1,4 +1,4 @@
-// Wave-17K standalone parity and latency test. Use the engine's precise FP flags.
+// Routed-hit parity and latency test. Use the engine's precise FP flags.
 #include "../src/models/deepseek41_moe_hits.hpp"
 
 #include <algorithm>
@@ -22,6 +22,31 @@ using dsv41_graph_detail::ScaleWeights32;
 using dsv41_graph_detail::launch_dsv41_scale_rows_f32;
 
 static_assert(!dsv41_hits_iquant_supported(GGML_Q2_K) && !dsv41_hits_iquant_supported(GGML_IQ3_S));
+
+// Exercise the host layout even in a syntax-only build. Expert 7 needs a
+// second group, and the repeated token in its first group has distinct weights.
+static_assert([] {
+    constexpr Dsv41HitPack36 pack{{1, 2, 1, 3, 4, 5, 0, 2, 3}, {7, 3, 7, 7, 3, 7, 8, 7, 3},
+                                 {0.5f, -0.0f, 0.25f, 1, 2, 3, 4, 5, 6}};
+    constexpr int slots[] = {0, 2, 3, 5, 1, 4, 8, 6, 7};
+    constexpr int lengths[] = {4, 3, 1, 1};
+    for (bool group : {false, true}) {
+        const auto p = make_grouped_hit_pack(pack, 9, group);
+        if (p.n_groups != (group ? 4 : 9)) return false;
+        int i = 0;
+        for (int g = 0; g < p.n_groups; ++g) {
+            if (p.group_start[g] != i || p.group_len[g] != (group ? lengths[g] : 1)) return false;
+            const int end = i + p.group_len[g];
+            for (; i < end; ++i) {
+                const int j = group ? slots[i] : i;
+                if (p.hit_slot[i] != j || p.local_expert[g] != pack.local_expert[j] ||
+                    p.token_idx[i] != pack.token_idx[j] ||
+                    std::bit_cast<uint32_t>(p.weight[i]) != std::bit_cast<uint32_t>(pack.weight[j])) return false;
+            }
+        }
+    }
+    return true;
+}());
 
 void negative_tests(DeviceContext& dev) {
     auto& q = dev.q;
@@ -135,7 +160,7 @@ void exact(sycl::queue& q, const char* label, const float* ref, const float* got
 }
 
 template<class Serial, class Fused>
-void latency(sycl::queue& q, Serial serial, Fused fused) {
+void latency(sycl::queue& q, Serial serial, Fused fused, int unique_experts, bool group_hits) {
     // Parity has already executed both paths. Measure submission through
     // completion, excluding fixture setup, readback and comparisons.
     const auto measure = [&](auto run) {
@@ -157,15 +182,16 @@ void latency(sycl::queue& q, Serial serial, Fused fused) {
         return (values[mid - 1] + values[mid]) / 2;
     };
     const double old_us = median(a), new_us = median(b);
-    std::printf("Card 5 IQ2_S K=5120 FF=2304 E=5120 M=6 hits=9 median serial %.2f us fused %.2f us (%.3fx)\n",
-                old_us, new_us, old_us / new_us);
+    std::printf("Card 5 IQ2_S K=5120 FF=2304 E=5120 M=6 hits=9 unique_experts=%d group_hits=%d "
+                "median serial %.2f us fused %.2f us (%.3fx)\n",
+                unique_experts, int(group_hits), old_us, new_us, old_us / new_us);
 }
 
 template<int E>
 void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark = false) {
     auto& q = dev.q;
     constexpr int M = 6;
-    const int experts = 8;
+    const int experts = benchmark ? 9 : 8;
     const int capacity = benchmark ? 9 : kDsv41HitPackMax;
     std::mt19937 rng(0x17b70u + type);
     Bank gate(dev, rng, type, experts, FF, K, benchmark ? 0 : 4);
@@ -179,9 +205,9 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
         pack.weight[h] = float(1 + h) / 37.0f;
         if (h < 32) small.w[h] = pack.weight[h];
     }
-    // The first pair shares a token, and the first and last hits share an expert.
+    // The first pair shares a token. Interleave experts to exercise slot scatter.
     pack.token_idx[0] = pack.token_idx[1];
-    pack.local_expert[capacity - 1] = pack.local_expert[0];
+    if (!benchmark) pack.local_expert[capacity - 1] = pack.local_expert[0];
 
     std::vector<float> host(M * K);
     for (float& v : host) v = float(rng() >> 8) * 0x1p-23f - 1.0f;
@@ -217,22 +243,38 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
             }
             if (full) launch_dsv41_scale_rows_f32<E>(q, out_ref, n, small, n > 32 ? weights : nullptr);
         };
-        const auto fused = [&] {
-            launch_dsv41_routed_hits_gate_up_clamp(q, type, gate.data, gate.stride, up.data, up.stride,
-                x, act, pack, n, tokens, experts, ff, K, limit);
-            if (full)
-                launch_dsv41_routed_hits_down_scale(q, type, down.data, down.stride, act, out, pack, n, experts, E, FF);
-        };
-        std::printf("%s M=%d hits=%d K=%d ff=%d E=%d clamp=%.0f\n", ggml_type_name(type), tokens, n, K, ff, E, limit);
-        q.memset(act, 0xff, (n * ff + 1) * sizeof(float));
-        q.memset(out, 0xff, (n * E + 1) * sizeof(float));
+        std::vector<int> counts(experts);
+        for (int h = 0; h < n; ++h) ++counts[pack.local_expert[h]];
+        int unique = 0, groups = 0;
+        for (int count : counts) {
+            unique += count > 0;
+            groups += (count + 3) / 4;
+        }
         serial();
-        fused();
-        exact(q, "gate/up/clamp", act_ref, act, size_t(n) * ff);
-        if (full) exact(q, "down/scale", out_ref, out, size_t(n) * E);
-        if (benchmark) latency(q, serial, fused);
+        for (bool group_hits : {false, true}) {
+            std::printf("%s M=%d hits=%d unique_experts=%d group_hits=%d K=%d ff=%d E=%d clamp=%.0f\n",
+                        ggml_type_name(type), tokens, n, unique, int(group_hits), K, ff, E, limit);
+            if (make_grouped_hit_pack(pack, n, group_hits).n_groups != (group_hits ? groups : n))
+                throw std::runtime_error("incorrect routed group count");
+            const auto fused = [&] {
+                launch_dsv41_routed_hits_gate_up_clamp(q, type, gate.data, gate.stride, up.data, up.stride,
+                    x, act, pack, n, tokens, experts, ff, K, limit, group_hits);
+                if (full)
+                    launch_dsv41_routed_hits_down_scale(q, type, down.data, down.stride, act, out, pack, n,
+                        experts, E, FF, group_hits);
+            };
+            // Poison both destinations for each mode so missing stores cannot pass.
+            q.memset(act, 0xff, (n * ff + 1) * sizeof(float));
+            q.memset(out, 0xff, (n * E + 1) * sizeof(float));
+            fused();
+            exact(q, "gate/up/clamp", act_ref, act, size_t(n) * ff);
+            if (full) exact(q, "down/scale", out_ref, out, size_t(n) * E);
+            if (benchmark) latency(q, serial, fused, unique, group_hits);
+        }
     };
     if (benchmark) {
+        check(9, FF, 10.0f, M);
+        for (int h = 0; h < 9; ++h) pack.local_expert[h] = uint16_t(h % 5);
         check(9, FF, 10.0f, M);
     } else {
         for (int n : {1, 2, 6, 9, 36}) {
@@ -244,6 +286,60 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
         // Decode with all six experts local to the same rank.
         std::fill_n(pack.token_idx, 6, uint16_t{0});
         check(6, FF, 10.0f, 1);
+        // Repeated tokens and distinct weights within a group, including 4+4+1.
+        for (int h = 0; h < 9; ++h) pack.token_idx[h] = uint16_t(h % M);
+        pack.token_idx[2] = pack.token_idx[0];
+        std::fill_n(pack.local_expert, 9, uint16_t{3});
+        for (int n : {2, 3, 4, 5, 9}) check(n, FF, 10.0f, M);
+        // Multi-slice n_hits > 36 path (36 + 14) matching DeepSeek41Graph prefill slicing.
+        if (E == 37) {
+            constexpr int M_wide = 10, N_wide = 50;
+            Bank gate_w(dev, rng, type, experts, FF, K, 4);
+            Bank up_w(dev, rng, type, experts, FF, K, 12);
+            Bank down_w(dev, rng, type, experts, E, FF, 8);
+            std::vector<float> hw(M_wide * K);
+            for (float& v : hw) v = float(rng() >> 8) * 0x1p-23f - 1.0f;
+            auto* xw = dev.alloc_dev<float>(hw.size());
+            auto* act_w = dev.alloc_dev<float>(kDsv41HitPackMax * FF + 1);
+            auto* out_ref_w = dev.alloc_dev<float>(N_wide * E);
+            auto* out_w = dev.alloc_dev<float>(N_wide * E + 1);
+            auto* w_dev = dev.alloc_dev<float>(N_wide);
+            q.memcpy(xw, hw.data(), hw.size() * sizeof(float));
+            std::array<int, N_wide> tok_arr{}, exp_arr{};
+            std::array<float, N_wide> wt_arr{};
+            for (int h = 0; h < N_wide; ++h) {
+                tok_arr[h] = (h * 3 + 1) % M_wide;
+                exp_arr[h] = (h * 5 + 2) % experts;
+                wt_arr[h] = (h % 7 == 0) ? -0.0f : float(1 + (h % 23)) / 29.0f;
+            }
+            q.memcpy(w_dev, wt_arr.data(), N_wide * sizeof(float));
+            q.wait_and_throw();
+            for (int h = 0; h < N_wide; ++h) {
+                const float* tx = xw + size_t(tok_arr[h]) * K;
+                gemm(gate_w[exp_arr[h]], tx, g, FF, K);
+                gemm(up_w[exp_arr[h]], tx, u, FF, K);
+                dsv41::launch_dsv41_swiglu_clamp(q, g, u, act_w, FF, 10.0f);
+                gemm(down_w[exp_arr[h]], act_w, out_ref_w + size_t(h) * E, E, FF);
+            }
+            launch_dsv41_scale_rows_f32<E>(q, out_ref_w, N_wide, small, w_dev);
+            for (bool gh : {false, true}) {
+                q.memset(out_w, 0xff, (N_wide * E + 1) * sizeof(float));
+                for (int base = 0; base < N_wide; base += kDsv41HitPackMax) {
+                    const int slice = std::min(N_wide - base, kDsv41HitPackMax);
+                    Dsv41HitPack36 sp{};
+                    for (int s = 0; s < slice; ++s) {
+                        sp.token_idx[s] = uint16_t(tok_arr[base + s]);
+                        sp.local_expert[s] = uint16_t(exp_arr[base + s]);
+                        sp.weight[s] = wt_arr[base + s];
+                    }
+                    launch_dsv41_routed_hits_gate_up_clamp(q, type, gate_w.data, gate_w.stride, up_w.data, up_w.stride,
+                        xw, act_w, sp, slice, M_wide, experts, FF, K, 10.0f, gh);
+                    launch_dsv41_routed_hits_down_scale(q, type, down_w.data, down_w.stride, act_w, out_w + size_t(base) * E,
+                        sp, slice, experts, E, FF, gh);
+                }
+                exact(q, "multi-slice n=50", out_ref_w, out_w, size_t(N_wide) * E);
+            }
+        }
     }
 }
 

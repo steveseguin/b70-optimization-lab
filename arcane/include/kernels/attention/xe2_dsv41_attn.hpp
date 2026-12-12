@@ -346,15 +346,45 @@ inline void matmul_f32_f32acc(sycl::queue& q, const float* W_nk, const float* X_
     const size_t outputs = detail::product(M, N);
     detail::check_buffers({{Y_mn, outputs}}, {{W_nk, detail::product(N, K)}, {X_mk, detail::product(M, K)},
                                              {bias_n, bias_n ? size_t(N) : 0}});
-    const size_t threads = detail::product(outputs, 16);
-    q.parallel_for(sycl::nd_range<1>{threads, 16}, detail::Kernel{[=](sycl::nd_item<1> it) {
-        const size_t i = it.get_group(0), lane = it.get_local_linear_id();
-        const float* x = X_mk + (i / N) * K;
-        const float* w = W_nk + (i % N) * K;
-        float dot = 0;
-        for (size_t d = lane; d < size_t(K); d += 16) dot += x[d] * w[d];
-        dot = detail::sum16(it.get_sub_group(), dot);
-        if (!lane) Y_mn[i] = bias_n ? dot + bias_n[i % N] : dot;
+    constexpr size_t wg_sg = 8, local_size = wg_sg * 16;
+    const size_t row_blocks = (size_t(M) + 3) / 4;
+    const size_t total_sg = detail::product(row_blocks, size_t(N));
+    const size_t global_threads = detail::product((total_sg - 1) / wg_sg + 1, local_size);
+    q.parallel_for(sycl::nd_range<1>{global_threads, local_size}, detail::Kernel{[=](sycl::nd_item<1> it) {
+        const auto sg = it.get_sub_group();
+        const size_t sg_id = size_t(it.get_group(0)) * wg_sg + sg.get_group_linear_id();
+        if (sg_id >= total_sg) return;
+        const size_t lane = sg.get_local_linear_id();
+        const int m0 = int(sg_id / size_t(N)) * 4;
+        const size_t n = sg_id % size_t(N);
+        const int cnt = sycl::min(4, M - m0);
+        const float* x0 = X_mk + size_t(m0) * K;
+        const float* x1 = cnt > 1 ? x0 + K : x0;
+        const float* x2 = cnt > 2 ? x0 + 2 * size_t(K) : x0;
+        const float* x3 = cnt > 3 ? x0 + 3 * size_t(K) : x0;
+        const float* w = W_nk + n * size_t(K);
+
+        // Share only the weight load. Each row keeps the M=1 lane order and reduction.
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (size_t d = lane; d < size_t(K); d += 16) {
+            const float wv = w[d];
+            d0 += x0[d] * wv;
+            if (cnt > 1) d1 += x1[d] * wv;
+            if (cnt > 2) d2 += x2[d] * wv;
+            if (cnt > 3) d3 += x3[d] * wv;
+        }
+        d0 = detail::sum16(sg, d0);
+        if (cnt > 1) d1 = detail::sum16(sg, d1);
+        if (cnt > 2) d2 = detail::sum16(sg, d2);
+        if (cnt > 3) d3 = detail::sum16(sg, d3);
+        if (lane == 0) {
+            const float b = bias_n ? bias_n[n] : 0.0f;
+            float* y = Y_mn + size_t(m0) * N + n;
+            y[0] = bias_n ? d0 + b : d0;
+            if (cnt > 1) y[N] = bias_n ? d1 + b : d1;
+            if (cnt > 2) y[2 * size_t(N)] = bias_n ? d2 + b : d2;
+            if (cnt > 3) y[3 * size_t(N)] = bias_n ? d3 + b : d3;
+        }
     }});
 }
 

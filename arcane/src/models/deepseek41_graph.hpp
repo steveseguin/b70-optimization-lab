@@ -216,6 +216,11 @@ inline void project_attn_out(sycl::queue& q, const DevWeight& wo_a, const DevWei
         DevWeight wg = wo_a;
         wg.ptr = wo_a.ptr + size_t(g) * kOLora * wo_a.row_bytes;
         wg.N = kOLora;
+        if (M == 1) {
+            // Both group views are contiguous for a single token.
+            project_rows(q, wg, attn + size_t(g) * kOGroupIn, cat + size_t(g) * kOLora, 1);
+            continue;
+        }
         dsv41_attn::extract_wo_a_group_in(q, attn, grp_in, M, g);
         project_rows(q, wg, grp_in, grp_out, M);
         dsv41_attn::insert_wo_a_group_out(q, grp_out, cat, M, g);
@@ -286,7 +291,7 @@ class DeepSeek41Graph final : public ModelGraph {
     ModelConfig cfg;
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
     bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
-    bool fused_routed_hits = true;
+    bool fused_routed_hits = true, group_routed_hits = true;
     float rms_eps = 1e-20f, hc_eps = 1e-6f, weights_scale = 1.5f;
     int hc_iters = 20;
     std::vector<Block> blocks;
@@ -1081,11 +1086,11 @@ class DeepSeek41Graph final : public ModelGraph {
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
-                     "VRAM %.2f GiB fused_hits=%d\n",
+                     "VRAM %.2f GiB fused_hits=%d group_hits=%d\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
-                     int(fused_routed_hits));
+                     int(fused_routed_hits), int(group_routed_hits));
     }
 
 public:
@@ -1099,6 +1104,7 @@ public:
         max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
         fused_routed_hits = env_flag("B70_DSV41_FUSED_HITS", true);
+        group_routed_hits = env_flag("B70_DSV41_GROUP_EXPERT_HITS", true);
         trace = env_flag("B70_DSV41_TRACE", false);
         packed_router_readback = env_flag("B70_DSV41_PACKED_ROUTER_READBACK", true);
         // DSpark: validate the whole draft file before any target weight is read.
@@ -1319,7 +1325,7 @@ private:
         if (n_hits < 1 || n_hits > M * kTopK || M > max_chunk)
             throw std::runtime_error("DeepSeek41: invalid routed hit count");
         const bool independent = row_invariant || verify_rows_ > 0 || M == 1;
-        const bool fuse = independent && fused_routed_hits && n_hits <= kDsv41HitPackMax &&
+        const bool fuse = independent && fused_routed_hits &&
                           e.gate.type == e.up.type && dsv41_hits_iquant_supported(e.gate.type);
         const bool fuse_down = fuse && dsv41_hits_iquant_supported(e.down.type);
         ScaleWeights32 small{};
@@ -1359,25 +1365,33 @@ private:
         // Verification always uses M=1 arithmetic, even with grouped prefill enabled.
         if (independent) {
             if (fuse) {
-                Dsv41HitPack36 pack{};
-                for (int j = 0; j < n_hits; ++j) {
-                    pack.token_idx[j] = uint16_t(hits[j].token_idx);
-                    pack.local_expert[j] = uint16_t(hits[j].local_expert);
-                    pack.weight[j] = hits[j].weight;
+                // The in-order queue finishes each slice's down reads before reusing ex_a_batch.
+                for (int base = 0; base < n_hits; base += kDsv41HitPackMax) {
+                    const int slice = std::min(n_hits - base, kDsv41HitPackMax);
+                    Dsv41HitPack36 pack{};
+                    for (int j = 0; j < slice; ++j) {
+                        const auto& h = hits[base + j];
+                        pack.token_idx[j] = uint16_t(h.token_idx);
+                        pack.local_expert[j] = uint16_t(h.local_expert);
+                        pack.weight[j] = h.weight;
+                    }
+                    launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
+                        e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, slice, M, kLocalExperts, kFf, kEmbd,
+                        b.clamp_exp, group_routed_hits);
+                    if (fuse_down) {
+                        launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
+                            rk.ex_a_batch, out + size_t(base) * kEmbd, pack, slice, kLocalExperts, kEmbd, kFf,
+                            group_routed_hits);
+                    } else {
+                        // Block 0 uses Q2_K down. Scale all slices together below.
+                        for (int j = 0; j < slice; ++j) {
+                            const auto* w = e.down.ptr + size_t(pack.local_expert[j]) * e.down.expert_bytes;
+                            launch_gemm(q, e.down.type, w, rk.ex_a_batch + size_t(j) * kFf,
+                                        out + size_t(base + j) * kEmbd, kEmbd, kFf, 1, nullptr, false, false, false, false);
+                        }
+                    }
                 }
-                launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
-                    e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, n_hits, M, kLocalExperts, kFf, kEmbd, b.clamp_exp);
-                if (fuse_down) {
-                    launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
-                        rk.ex_a_batch, out, pack, n_hits, kLocalExperts, kEmbd, kFf);
-                    return;
-                }
-                // Block 0 uses Q2_K down. Keep the exact single-row projection and scale below.
-                for (int j = 0; j < n_hits; ++j) {
-                    const auto* w = e.down.ptr + size_t(hits[j].local_expert) * e.down.expert_bytes;
-                    launch_gemm(q, e.down.type, w, rk.ex_a_batch + size_t(j) * kFf, out + size_t(j) * kEmbd,
-                                kEmbd, kFf, 1, nullptr, false, false, false, false);
-                }
+                if (fuse_down) return;
             } else {
                 for (int j = 0; j < n_hits; ++j) direct(j);
             }

@@ -274,7 +274,26 @@
       + '<label>Speed-up<select name="spec"><option value="none">none</option><option value="mtp:3">MTP (3 drafts)</option><option value="mtp:5">MTP (5 drafts)</option><option value="dflash:7">DFlash</option><option value="dspark:7">DSpark</option></select></label>'
       + '<label>Prompt tokens<input name="prompt" type="number" min="64" max="131072" step="64" value="1024"></label>'
       + '<label>Concurrent users<input name="batch" type="number" min="1" max="64" step="1" value="1"></label>';
+    // Keep the curated examples first and use the installed SDK as the catalog.
+    let catalogEngine;
+    const selectOf = name => (form.elements && form.elements[name]) || form.querySelector?.('[name="' + name + '"]') || null;
+    function formats() {
+      const modelEl = selectOf('model');
+      const quantEl = selectOf('quant');
+      if (!catalogEngine?.listQuantFormats || !modelEl || !quantEl) return;
+      const available = new Map(MINI_QUANTS);
+      const list = catalogEngine.listQuantFormats(modelEl.value);
+      if (Array.isArray(list)) {
+        for (const format of list) {
+          if (format?.label && !available.has(format.label)) available.set(format.label, format.label);
+        }
+      }
+      quantEl.innerHTML = option([...available], available.has(quantEl.value) ? quantEl.value : 'Q4_K_M');
+    }
+    selectOf('model')?.addEventListener?.('change', formats);
+    let generation = 0;
     const update = async () => {
+      const current = ++generation;
       const data = new FormData(form);
       const request = {
         model: String(data.get('model')),
@@ -291,8 +310,31 @@
       try {
         engine = await loadEngine();
       } catch (error) {
+        if (generation !== current) return;
         output.innerHTML = '<p class="mini-note">The prediction engine could not be loaded. ' + miniPlannerLink(request, 'Open this setup on mlbottleneck.com') + '</p>';
         return;
+      }
+      if (generation !== current) return;
+      const modelEl = selectOf('model');
+      const presets = engine.catalogs?.MODEL_PRESETS;
+      if (!catalogEngine && modelEl && typeof engine.listModels === 'function' && typeof engine.listQuantFormats === 'function' && presets) {
+        catalogEngine = engine;
+        const examples = new Map(MINI_MODELS);
+        const rawModels = engine.listModels();
+        const models = (Array.isArray(rawModels) ? rawModels : []).filter(m => {
+          const p = m && presets[m.key];
+          return p && !examples.has(m.key) && !p.isAudioModel && !p.isVideoGen && !p.isImageGen &&
+            m.key !== 'large_model_400b' && m.key !== 'very_large_model_1kb';
+        }).map(m => [m.key, m.label]).sort((a, b) => String(a[1]).localeCompare(String(b[1])));
+        if (models.length && typeof modelEl.insertAdjacentHTML === 'function') {
+          modelEl.insertAdjacentHTML('beforeend', '<optgroup label="More models">' + option(models) + '</optgroup>');
+        }
+        formats();
+        if (typeof engine.recommendHardware === 'function' && typeof form.insertAdjacentHTML === 'function') {
+          form.insertAdjacentHTML('beforeend',
+            '<label>Min tok/s per user<input name="target" type="number" min="0.1" step="any" placeholder="Optional"></label>'
+            + '<label>First token by (s)<input name="ttft" type="number" min="0.001" step="any" placeholder="Optional"></label>');
+        }
       }
       let result;
       try {
@@ -302,11 +344,39 @@
         return;
       }
       const device = result.devices[0] || {};
+      const deadline = Number(data.get('ttft'));
+      const minRate = Number(data.get('target'));
+      const hasRate = Number.isFinite(minRate) && minRate > 0;
+      const hasDeadline = Number.isFinite(deadline) && deadline > 0;
+      let suggestion = '';
+      if (typeof engine.recommendHardware === 'function' && (hasRate || hasDeadline)) {
+        try {
+          const search = engine.recommendHardware({ ...request, hardware: { ...request.hardware, count: 4 } },
+            { targetTokS: hasRate ? minRate : Number.EPSILON, maxTTFTSeconds: hasDeadline ? deadline : Infinity });
+          const best = Array.isArray(search?.rows) ? search.rows.find(r => r.meetsTarget && [1, 2, 4].includes(r.count)) : null;
+          suggestion = '<p class="mini-note">' + (best
+            ? 'Fewest projected cards meeting your goal · ' + miniPlannerLink({ ...request, hardware: { ...request.hardware, count: best.count } },
+              best.count + '× ' + request.hardware.template) + ' · ' + esc(fmt(best.expectedTokS)) + ' tok/s per user'
+            : esc(search?.reason || 'None of the 1, 2 or 4 card setups fits and meets this goal.')) + '</p>';
+        } catch (error) {
+          suggestion = '';
+        }
+      }
       const fit = result.fits
         ? 'Fits: ' + fmt(result.memory.residentWeightsGB) + ' GB weights + ' + fmt(result.memory.kvCacheGB) + ' GB KV of ' + fmt(result.memory.availableGB) + ' GB'
         : (device.overflowMode === 'experts' ? 'Does not fit: MoE experts stream from system RAM' : 'Does not fit: weights spill to system RAM');
-      const perUser = result.decode.perUserTokensPerSecond;
-      const aggregate = result.decode.tokensPerSecond;
+      const perUser = result.ceiling?.expectedTokensPerSecond ?? result.decode.perUserTokensPerSecond;
+      const aggregate = perUser * request.batchSize;
+      let target = null;
+      if (typeof engine.simulateOptimizations === 'function' && result.fits && !result.synthetic?.exceedsModelLimit) {
+        try {
+          target = engine.simulateOptimizations(request, 2)?.trials?.[0] || null;
+        } catch (error) {
+          target = null;
+        }
+      }
+      const stage = { weights: 'weight reads', kv: 'KV reads', gemm: 'matrix compute', attention: 'attention compute',
+        runtime: 'runtime overhead', draft: 'drafting', coordination: 'device sync' };
       output.innerHTML =
         '<div class="mini-stats">'
         + '<div><span class="mini-k">Decode</span><span class="mini-v">' + esc(fmt(perUser)) + '</span><span class="mini-u">tok/s per user' + (request.batchSize > 1 ? ' · ' + esc(fmt(aggregate)) + ' combined' : '') + '</span></div>'
@@ -316,6 +386,10 @@
         + '<p class="mini-note">' + esc(fit) + ' · limiter: ' + esc(limiterText(result))
         + (result.warnings.length ? ' · ' + esc(result.warnings.join(' ')) : '')
         + ' · ' + (result.ceiling && result.ceiling.peers > 0 ? 'calibrated on ' + result.ceiling.peers + ' community run' + (result.ceiling.peers === 1 ? '' : 's') : 'physics only, no matching community runs') + '.</p>'
+        + (result.synthetic?.exceedsModelLimit ? '<p class="mini-note">This request exceeds the published context limit. Shorten the prompt.</p>' : '')
+        + suggestion
+        + (target?.savedMsPerToken > 0.01 ? '<p class="mini-note">Largest projected gain from doubling the speed of ' +
+          esc(stage[target.stage] || target.stage) + ' · ' + esc(fmt(target.expectedTokS)) + ' tok/s per user.</p>' : '')
         + '<p class="mini-links">' + miniPlannerLink(request, 'Open the full plan on mlbottleneck.com') + '</p>';
     };
     form.addEventListener('change', update);

@@ -162,8 +162,7 @@ void test_math() {
         close_to(dy.read(), scaled, 1e-8f, 5e-7f, "device scale");
 #endif
     }
-    for (int K : {37, 5120}) {
-        const int M = 3, N = K == 37 ? 13 : 384;
+    const auto check_matmul = [](int M, int N, int K) {
         const auto w = samples(N * K, 12, 0.03f), x = samples(M * K, 34), bias = samples(N, 56);
         for (bool add : {false, true}) {
             Floats control(M * N), expected(M * N);
@@ -173,17 +172,25 @@ void test_math() {
                     double dot = 0;
                     for (int j = 0; j < K; ++j) dot += double(x[m * K + j]) * w[i * K + j];
                     expected[m * N + i] = float(dot + b);
-                    control[m * N + i] = tree<16>(K, [&](int j) { return x[m * K + j] * w[i * K + j]; }) + b;
+                    const float acc = tree<16>(K, [&](int j) { return x[m * K + j] * w[i * K + j]; });
+                    control[m * N + i] = add ? acc + b : acc;
                 }
             }
             close_to(control, expected, 3e-6f, 1e-6f, "matmul FP64");
 #ifndef B70_SHARED_HOST_ONLY
-            Device<float> dx(x), dw(w), db(bias), dy(M * N);
-            matmul_f32_f32acc(queue(), dw.p, dx.p, dy.p, M, N, K, add ? db.p : nullptr);
-            exact(dy.read(), control, "FP32 matmul");
+            Device<float> dx(x), dw(w), db(bias), dy(M * N), serial(M * N);
+            const float* bias_n = add ? db.p : nullptr;
+            matmul_f32_f32acc(queue(), dw.p, dx.p, dy.p, M, N, K, bias_n);
+            for (int m = 0; m < M; ++m)
+                matmul_f32_f32acc(queue(), dw.p, dx.p + m * K, serial.p + m * N, 1, N, K, bias_n);
+            const auto got = dy.read();
+            exact(got, serial.read(), "FP32 matmul vs M=1");
+            exact(got, control, "FP32 matmul vs SG16 tree");
 #endif
         }
-    }
+    };
+    for (int M : {1, 2, 3, 4, 5, 6, 7, 64}) check_matmul(M, 13, 37);
+    check_matmul(3, 384, 5120);
     std::puts("PASS RMSNorm 128/512/1280/5120, scale, FP32 matmul with and without bias");
 }
 
