@@ -727,13 +727,56 @@ void gpu_attention(sycl::queue& q) {
         out.poison();
         scratch.poison();
         q.memcpy(ring.p, c.ring.data(), kRingElems * sizeof(uint16_t)).wait_and_throw();
-        ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p);
-        const auto d = diff(out.down(), c.ref);
+        ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p, false);
+        const auto ref_split = out.down();
+        out.poison();
+        scratch.poison();
+        ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p, true);
+        const auto got_fused = out.down();
+        const auto d = diff(got_fused, c.ref);
         const auto staged = scratch.down();
-        bool exact = !std::memcmp(ring.down().data(), c.ring.data(), kRingElems * sizeof(uint16_t));
+        bool exact = !std::memcmp(ring.down().data(), c.ring.data(), kRingElems * sizeof(uint16_t)) &&
+                     !std::memcmp(got_fused.data(), ref_split.data(), got_fused.size() * sizeof(float));
         for (size_t i = 0; i < c.window.size(); ++i) exact &= float(staged[i]) == c.window[i];
-        check(exact && d.max_abs <= 3e-6, "GPU block attention vs CPU, exact window and unchanged ring",
+        check(exact && d.max_abs <= 3e-6, "GPU block attention (#359 fused==split 0-ULP vs CPU, exact ring)",
               fmt("pos0=%.0f B=%.0f max_abs=%.3g", pos, B, d.max_abs));
+    }
+    // Issue #359: Card-5 whole-call latency A/B across B=5 at pos0=128 (anchors 126..129 covered).
+    for (int pos : {126, 129}) {
+        for (int B : {1, 3, 5}) {
+            const AttentionCase c(pos, B);
+            Dev<float> query(q, c.query), kv(q, c.kv), sinks(q, c.sinks), out(q, c.ref.size());
+            Dev<sycl::half> scratch(q, size_t(ds::kSwa + B) * ds::kHeadDim);
+            q.memcpy(ring.p, c.ring.data(), kRingElems * sizeof(uint16_t)).wait_and_throw();
+            ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p, false);
+            const auto a = out.down();
+            out.poison();
+            ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p, true);
+            const auto b = out.down();
+            check(!std::memcmp(a.data(), b.data(), a.size() * sizeof(float)),
+                  "GPU block attention #359 boundary anchor 0-ULP fused==split",
+                  fmt("pos0=%.0f B=%.0f", pos, B));
+        }
+    }
+    {
+        const AttentionCase c(128, 5);
+        Dev<float> query(q, c.query), kv(q, c.kv), sinks(q, c.sinks), out(q, c.ref.size());
+        Dev<sycl::half> scratch(q, size_t(ds::kSwa + 5) * ds::kHeadDim);
+        q.memcpy(ring.p, c.ring.data(), kRingElems * sizeof(uint16_t)).wait_and_throw();
+        auto bench = [&](bool fuse) {
+            for (int i = 0; i < 10; ++i)
+                ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, 128, 5, scratch.p, out.p, fuse);
+            q.wait_and_throw();
+            const double t0 = b70::now_s();
+            for (int i = 0; i < 200; ++i)
+                ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, 128, 5, scratch.p, out.p, fuse);
+            q.wait_and_throw();
+            return (b70::now_s() - t0) * 1e3 / 200.0;
+        };
+        const double ms_split = bench(false);
+        const double ms_fused = bench(true);
+        std::printf("INFO #359 attend_dspark_block(pos=128, B=5): split=%.4f ms, fused=%.4f ms (%.3fx)\n",
+                    ms_split, ms_fused, ms_split / std::max(ms_fused, 1e-6));
     }
 }
 

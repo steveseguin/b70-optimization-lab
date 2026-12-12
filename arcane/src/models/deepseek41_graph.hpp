@@ -17,7 +17,7 @@
 // Lossless only: FP16 KV (full 16-bit compressed rows and raw windows), FP32 router logits for every M
 // (dsv41_attn::matmul_f32_f32acc, never the FP16 XMX path), BF16 compressor / indexer weights widened exactly to FP32.
 // Row-invariant by default (B70_DSV41_ROW_INVARIANT=1): projections run under VerifyScope in chunks of at most
-// kVerifyChunkMax rows, routed experts one hit at a time, so a token's arithmetic does not depend on how the prompt
+// kVerifyChunkMax rows, routed experts with independent M=1 dots, so a token's arithmetic does not depend on how the prompt
 // was split into chunks. EP6 transport moves bytes only; staged and P2P give the same bits (B70_TP_P2P=0 forces staged).
 //
 // Host memory (15 GiB host): 16 MiB pageable staging per loader, one waited copy at a time per queue.
@@ -28,8 +28,8 @@
 //
 // DSpark speculative decoding (Wave-17J, b70_engine --draft <dspark.gguf> [--spec 1..5] sets B70_DSV41_DSPARK_DRAFT /
 // B70_DSV41_DSPARK_K): deepseek41_dspark.hpp proposes up to k tokens per step from the HC means at the input of
-// blocks 37 / 38 / 39 (taps). The target verifies [cur_tok, drafts] in one exact pass (VerifyScope + one routed hit
-// at a time, so every row equals sequential M = 1 decode even with B70_DSV41_ROW_INVARIANT=0) and keeps the longest
+// blocks 37 / 38 / 39 (taps). The target verifies [cur_tok, drafts] in one exact pass (VerifyScope + independent
+// routed hits, so every row equals sequential M = 1 decode even with B70_DSV41_ROW_INVARIANT=0) and keeps the longest
 // agreeing prefix plus its own next token. Rejected rows are rolled back: the raw window slots they overwrote, the
 // ratio-2 pending compressor row, the Engram history; compressed rows past the prefix are rewritten before any
 // query can see them. The output is the unchanged target's, greedy or sampled.
@@ -40,6 +40,7 @@
 #include "xe2_gemv.hpp"
 #include "xe2_dsv41_hc.hpp"
 #include "xe2_dsv41_moe.hpp"
+#include "deepseek41_moe_hits.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "dsv41_ep.hpp"
 #include "deepseek41_engram.hpp"
@@ -69,7 +70,7 @@ namespace b70 {
 
 namespace dsv41_graph_detail {
 
-inline constexpr int kLayers = 40, kEmbd = 5120, kVocab = 129280;
+inline constexpr int kLayers = 40, kVocab = 129280;
 inline constexpr int kExperts = 384, kTopK = 6, kFf = 2304, kRanks = 6, kLocalExperts = kExperts / kRanks;
 inline constexpr int kQLora = 1280, kHeads = 64, kHeadDim = 512, kRope = 64, kQDim = kHeads * kHeadDim;
 inline constexpr int kOGroups = 8, kOLora = 1024, kOGroupIn = kQDim / kOGroups, kOCat = kOGroups * kOLora;
@@ -83,6 +84,7 @@ inline constexpr int kExpertBatch = 64;
 inline constexpr int kVerifyMax = 6;      // DSpark verify rows: cur_tok + at most 5 drafts
 inline constexpr int kTapLayer0 = 37;     // DSpark taps: HC means at the input of blocks 37, 38, 39
 static_assert(kVerifyMax <= kVerifyChunkMax && kVerifyMax <= kDefaultChunk);
+static_assert(kDsv41HitPackMax == kVerifyMax * kTopK && kDsv41HitPackMax <= kExpertBatch);
 static_assert(kExpertBatch * (2 * kEmbd + 3 * kFf) * sizeof(float) <= (5u << 20));
 static_assert(kMaxChunk * kTopK <= UINT16_MAX && kLocalExperts <= kExpertBatch);
 
@@ -120,8 +122,7 @@ inline const char* type_name(uint32_t t) {
 // Projection types this graph sends to launch_gemm. Anything else fails at load, not mid-forward.
 inline bool dense_type_ok(uint32_t t) { return t == GGML_Q8_0 || t == GGML_Q6_K || t == GGML_Q5_K; }
 inline bool expert_type_ok(uint32_t t) {
-    return t == GGML_IQ1_S || t == GGML_IQ2_XXS || t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_IQ3_XXS ||
-           t == GGML_Q2_K;
+    return dsv41_hits_iquant_supported(t) || t == GGML_Q2_K;
 }
 
 inline std::string shape_str(const TensorInfo& t) {
@@ -175,38 +176,9 @@ inline long long mem_available_mib() {
 #endif
 }
 
-// Use constant offsets into by-value kernel arguments so the compiler needn't
-// materialize an indirectly indexed array in private memory.
-template<class T, int N>
-inline T select_hit(const T (&values)[N], int j) {
-    T v = values[0];
-    #pragma unroll
-    for (int i = 1; i < N; ++i)
-        if (j == i) v = values[i];
-    return v;
-}
-
-struct ScaleWeights32 {
-    float w[32];
-    float operator[](int j) const { return select_hit(w, j); }
-};
-
 struct BatchRows {
     uint16_t index[kExpertBatch];
     int operator[](int j) const { return select_hit(index, j); }
-};
-
-struct ConsecutiveRows {
-    int operator[](int j) const { return j; }
-};
-
-struct HitKernelProperties {
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        // Express reqd_sub_group_size(16) alongside the GRF property.
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<128>,
-            sycl::ext::oneapi::experimental::sub_group_size<16>};
-    }
 };
 
 inline sycl::nd_range<1> hit_grid(int count) {
@@ -224,31 +196,6 @@ struct Dsv41GatherHitRowsKernel : HitKernelProperties {
         batch[i] = x[tokens[i / kEmbd] * kEmbd + i % kEmbd];
     }
 };
-
-// A null batch scales direct results in place. Otherwise scatter each grouped
-// result back to its original hit before the owner folds slots 0 through 5.
-template<class Weights, class Rows>
-struct Dsv41ScaleHitRowsKernel : HitKernelProperties {
-    float* out;
-    const float* batch;
-    Weights weights;
-    Rows rows;
-
-    void operator()(sycl::nd_item<1> it) const {
-        const int i = int(it.get_global_linear_id());
-        const int j = rows[i / kEmbd], dst = j * kEmbd + i % kEmbd;
-        out[dst] = (batch ? batch[i] : out[dst]) * weights[j];
-    }
-};
-
-template<class Rows = ConsecutiveRows>
-inline void launch_dsv41_scale_rows_f32(sycl::queue& q, float* out, int count, const ScaleWeights32& small,
-                                       const float* weights_dev, Rows rows = {}, const float* batch = nullptr) {
-    if (weights_dev)
-        q.parallel_for(hit_grid(count), Dsv41ScaleHitRowsKernel<const float*, Rows>{{}, out, batch, weights_dev, rows});
-    else
-        q.parallel_for(hit_grid(count), Dsv41ScaleHitRowsKernel<ScaleWeights32, Rows>{{}, out, batch, small, rows});
-}
 
 // Row-invariant projections: under VerifyScope verify_chunk_cap keeps every launch at <= kVerifyChunkMax rows on the
 // M = 1 kernel family; without a scope it returns M unchanged (B70_DSV41_ROW_INVARIANT=0).
@@ -339,6 +286,7 @@ class DeepSeek41Graph final : public ModelGraph {
     ModelConfig cfg;
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
     bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
+    bool fused_routed_hits = true;
     float rms_eps = 1e-20f, hc_eps = 1e-6f, weights_scale = 1.5f;
     int hc_iters = 20;
     std::vector<Block> blocks;
@@ -883,6 +831,8 @@ class DeepSeek41Graph final : public ModelGraph {
             rk.ex_u_batch = F(rows * kFf);
             rk.ex_a_batch = F(rows * kFf);
             rk.ex_o_batch = F(rows * kEmbd);
+        } else if (fused_routed_hits) {
+            rk.ex_a_batch = F(std::min<size_t>(M * kTopK, kDsv41HitPackMax) * kFf);
         }
         bool engram = false;
         for (const Block& bl : blocks) engram |= bl.owner == r && bl.engram >= 0;
@@ -1131,10 +1081,11 @@ class DeepSeek41Graph final : public ModelGraph {
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
-                     "VRAM %.2f GiB\n",
+                     "VRAM %.2f GiB fused_hits=%d\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
-                     int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30));
+                     int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
+                     int(fused_routed_hits));
     }
 
 public:
@@ -1147,6 +1098,7 @@ public:
         max_chunk = std::clamp(env_int("B70_DSV41_MAX_CHUNK", kDefaultChunk), 1, kMaxChunk);
         max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
+        fused_routed_hits = env_flag("B70_DSV41_FUSED_HITS", true);
         trace = env_flag("B70_DSV41_TRACE", false);
         packed_router_readback = env_flag("B70_DSV41_PACKED_ROUTER_READBACK", true);
         // DSpark: validate the whole draft file before any target weight is read.
@@ -1357,8 +1309,7 @@ private:
         }
     }
 
-    // The default path keeps one-row GEMMs. Both paths multiply each hit by
-    // its FP32 weight exactly once, independently of the other hits.
+    // Each hit is scaled exactly once, in FP32, before the owner combines slots.
     void run_local_experts(const Block& b, int M, int rank, const dsv41_ep::EpRankHit* hits, int n_hits,
                            const float* x, float* out) {
         using namespace dsv41_graph_detail;
@@ -1367,6 +1318,10 @@ private:
         const ExpertBank& e = experts[size_t(b.il)][size_t(rank)];
         if (n_hits < 1 || n_hits > M * kTopK || M > max_chunk)
             throw std::runtime_error("DeepSeek41: invalid routed hit count");
+        const bool independent = row_invariant || verify_rows_ > 0 || M == 1;
+        const bool fuse = independent && fused_routed_hits && n_hits <= kDsv41HitPackMax &&
+                          e.gate.type == e.up.type && dsv41_hits_iquant_supported(e.gate.type);
+        const bool fuse_down = fuse && dsv41_hits_iquant_supported(e.down.type);
         ScaleWeights32 small{};
         std::array<float, kMaxChunk * kTopK> host_weights;
         float* weights = n_hits <= 32 ? small.w : host_weights.data();
@@ -1378,7 +1333,7 @@ private:
             weights[j] = h.weight;
         }
         const float* weights_dev = nullptr;
-        if (n_hits > 32) {
+        if (n_hits > 32 && !fuse_down) {
             // Wait before launching the rank's GEMMs so this pageable upload
             // never forces the host to wait for all the projections as well.
             q.memcpy(rk.ex_weights_dev, host_weights.data(), size_t(n_hits) * sizeof(float));
@@ -1401,9 +1356,31 @@ private:
         const auto direct = [&](int j) {
             expert(hits[j].local_expert, 1, x + size_t(hits[j].token_idx) * kEmbd, out + size_t(j) * kEmbd);
         };
-        // A verify pass always takes the one-hit path: each row must equal its sequential M = 1 decode.
-        if (row_invariant || verify_rows_ > 0 || M == 1) {
-            for (int j = 0; j < n_hits; ++j) direct(j);
+        // Verification always uses M=1 arithmetic, even with grouped prefill enabled.
+        if (independent) {
+            if (fuse) {
+                Dsv41HitPack36 pack{};
+                for (int j = 0; j < n_hits; ++j) {
+                    pack.token_idx[j] = uint16_t(hits[j].token_idx);
+                    pack.local_expert[j] = uint16_t(hits[j].local_expert);
+                    pack.weight[j] = hits[j].weight;
+                }
+                launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
+                    e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, n_hits, M, kLocalExperts, kFf, kEmbd, b.clamp_exp);
+                if (fuse_down) {
+                    launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
+                        rk.ex_a_batch, out, pack, n_hits, kLocalExperts, kEmbd, kFf);
+                    return;
+                }
+                // Block 0 uses Q2_K down. Keep the exact single-row projection and scale below.
+                for (int j = 0; j < n_hits; ++j) {
+                    const auto* w = e.down.ptr + size_t(hits[j].local_expert) * e.down.expert_bytes;
+                    launch_gemm(q, e.down.type, w, rk.ex_a_batch + size_t(j) * kFf, out + size_t(j) * kEmbd,
+                                kEmbd, kFf, 1, nullptr, false, false, false, false);
+                }
+            } else {
+                for (int j = 0; j < n_hits; ++j) direct(j);
+            }
             launch_dsv41_scale_rows_f32(q, out, n_hits, small, weights_dev);
             return;
         }

@@ -1,0 +1,168 @@
+{
+  "wave": "Wave-17K",
+  "version": "v1.7k",
+  "status": "ok",
+  "timestamp_utc": "2026-12-12T15:35:10+00:00",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_resolved": ["#352", "#359", "#360", "#362"],
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 51,
+      "total_kernels": 5638,
+      "grf_counts": [128, 256],
+      "simd_sizes": [1, 16, 32],
+      "spill_violations": 0
+    },
+    "dsv41_moe_hits_standalone_card5": {
+      "zebins": 2,
+      "kernels": 162,
+      "grf_count": 128,
+      "simd_size": 16,
+      "spill_violations": 0,
+      "gpu_0_ulp_all_pass": true,
+      "iq2s_k5120_ff2304_e5120_m6_hits9_us": {
+        "serial_median_us": 2446.00,
+        "fused_median_us": 557.74,
+        "speedup": 4.386
+      }
+    },
+    "dsv41_dspark_standalone_card5": {
+      "zebins": 2,
+      "kernels": 50,
+      "grf_count": 128,
+      "simd_size": 16,
+      "spill_violations": 0,
+      "cpu_tests_passed": 47,
+      "gpu_tests_passed": 112,
+      "issue_359_attend_pos128_b5_ms": {
+        "split_ms": 0.0524,
+        "fused_ms": 0.0518,
+        "speedup": 1.012
+      }
+    },
+    "dsv41_ep_standalone": {
+      "zebins": 1,
+      "kernels": 10,
+      "grf_count": 128,
+      "simd_size": 16,
+      "spill_violations": 0,
+      "cpu_span_cases_passed": 684,
+      "staged_vs_p2p_bytes": 209360736
+    },
+    "dsv41_engram_cpu": {
+      "checks_passed": 576834,
+      "q5k_dedup_m6_24_of_144_median_us": {
+        "per_row_us": 36.75,
+        "dedup_us": 8.89,
+        "speedup": 4.13
+      }
+    }
+  },
+  "audits": {
+    "wave17k_carbon_pro": "dac7c351 (0 P0, 0 P1; P2-1 test_dsv41_moe_hits_gpu.cpp include fixed & re-verified on Card 5)",
+    "tu_coupling_check": "Boundary violations (0)",
+    "incremental_build": "1 TU rebuilt (mla_moe_tu.o; 6/7 TUs reused)"
+  },
+  "fused_routed_hits_abba": {
+    "status": "ok",
+    "order": [1, 0, 0, 1],
+    "spec_k": 5,
+    "golden_parity": "217/217",
+    "fused_1_mean_decode_tok_s": 39.02,
+    "fused_0_mean_decode_tok_s": 18.41,
+    "decode_ratio": 2.1195,
+    "fused_1_arm0_verify_s": 5.194,
+    "fused_0_mean_verify_s": 11.621,
+    "verify_speedup_matched_prompts": 2.237,
+    "default_fused_hits": true
+  },
+  "pr362_draft_activation_span_abba": {
+    "status": "ok",
+    "order": [0, 1, 1, 0],
+    "spec_k": 5,
+    "golden_parity": "217/217",
+    "span_1_mean_decode_tok_s": 39.06,
+    "span_0_mean_decode_tok_s": 39.05,
+    "decode_ratio": 1.0005,
+    "span_1_mean_draft_s": 0.550,
+    "span_0_mean_draft_s": 0.551,
+    "draft_speedup": 1.0027,
+    "default_draft_activation_span": false,
+    "decision": "Keep opt-in B70_DSV41_DRAFT_ACTIVATION_SPAN=1 (delta < 0.3% within PCIe P2P noise; folded cleanly behind flag)."
+  },
+  "deepseek41_dspark_6xb70_lossless": {
+    "status": "ok",
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+    "draft_model": "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
+    "mode": "lossless",
+    "kv": "f16",
+    "ctx": 4096,
+    "cards": "0,1,2,3,4,5",
+    "p2p_edges": "30/30",
+    "total_vram_gib": 162.19,
+    "spec_0": {
+      "math_parity": "33/33",
+      "math_prefill_tok_s": 24.23,
+      "math_decode_tok_s": 24.84,
+      "note": "vs 16.48 tok/s in Wave-17J (+50.7% on non-speculative decode via fused 6-hit MoE kernel)"
+    },
+    "spec_5": {
+      "golden_parity": "217/217",
+      "p256_wraparound_parity": {
+        "exact": true,
+        "tokens": 33,
+        "decode_tok_s": 34.35
+      },
+      "seeded_sampling_parity": {
+        "params": "temp=0.6 top_p=0.95 seed=42",
+        "exact": true,
+        "tokens": 33,
+        "decode_tok_s": 38.92
+      },
+      "mean_prefill_tok_s": 33.17,
+      "mean_decode_tok_s": 39.02,
+      "code_decode_tok_s": 37.31,
+      "math_decode_tok_s": 50.32,
+      "prose_decode_tok_s": 29.42,
+      "verify_steps": 60,
+      "drafted": 285,
+      "accepted": 154,
+      "accept_pct": 54.0,
+      "tokens_per_step": 3.57,
+      "draft_s": 0.550,
+      "verify_s": 5.194,
+      "inject_rows": 339,
+      "inject_s": 0.019
+    },
+    "spec_3": {
+      "golden_parity": "217/217",
+      "mean_prefill_tok_s": 32.72,
+      "mean_decode_tok_s": 41.36,
+      "speedup_vs_wave17j_spec3": 2.043,
+      "code_decode_tok_s": 38.86,
+      "math_decode_tok_s": 44.29,
+      "prose_decode_tok_s": 40.93,
+      "verify_steps": 73,
+      "drafted": 215,
+      "accepted": 141,
+      "accept_pct": 65.6,
+      "tokens_per_step": 2.93,
+      "draft_s": 0.472,
+      "verify_s": 4.892,
+      "inject_rows": 339,
+      "inject_s": 0.009
+    }
+  },
+  "glm47_flash_regression_check": {
+    "status": "ok",
+    "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+    "cards": "0",
+    "mode": "lossless",
+    "kv": "f16",
+    "prefill_tokens": 16,
+    "prefill_tok_s": 120.49,
+    "decode_steps": 32,
+    "decode_tok_s": 92.66,
+    "new_gpu_faults": 0
+  }
+}

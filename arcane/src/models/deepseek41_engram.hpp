@@ -346,6 +346,27 @@ inline void q5_k_dequant_row(const uint8_t* blk_176, float* dst_256) {
     }
 }
 
+namespace detail {
+// launch() numbers unique rows in order of first appearance. A repeated
+// index therefore always names an already expanded destination in this batch.
+template<class Index>
+inline void expand_duplicate_q5_k_rows(const uint8_t* slab, const size_t* indices, size_t count,
+                                       float* out_f32, Index* first_dst) {
+    size_t seen_unique = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t u = indices[i];
+        float* dst = out_f32 + i * kWidth;
+        if (u == seen_unique) {
+            first_dst[u] = Index(i);
+            ++seen_unique;
+            q5_k_dequant_row(slab + u * kRowBytes, dst);
+        } else {
+            std::memcpy(dst, out_f32 + size_t(first_dst[u]) * kWidth, kWidth * sizeof(float));
+        }
+    }
+}
+} // namespace detail
+
 // One reusable slab per module, four persistent readers per slab. The input
 // is one module's compact [n_text,24] slice, containing global row numbers.
 // Generation zero requests a synchronous read. A miss always reads the
@@ -515,8 +536,17 @@ public:
         lock.unlock();
         if (out_wait_ns)
             *out_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
-        for (size_t i = 0; i < count; ++i)
-            q5_k_dequant_row(s.slab.data() + s.indices[i] * kRowBytes, out_f32 + i * kWidth);
+        if (s.unique.size() == count) {
+            for (size_t i = 0; i < count; ++i)
+                q5_k_dequant_row(s.slab.data() + i * kRowBytes, out_f32 + i * kWidth);
+        } else if (count <= size_t(UINT16_MAX) + 1) {
+            std::array<uint16_t, kMaxPositions * kCols> first_dst;
+            detail::expand_duplicate_q5_k_rows(s.slab.data(), s.indices.data(), count, out_f32, first_dst.data());
+        } else {
+            // Up to 4096 * 24 rows. Reuse consumed indices for wide destinations:
+            // u <= i and launch() rebuilds every index before the next consume.
+            detail::expand_duplicate_q5_k_rows(s.slab.data(), s.indices.data(), count, out_f32, s.indices.data());
+        }
     }
 
     // Per-worker successful preads in the most recently completed batch.

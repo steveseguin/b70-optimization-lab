@@ -232,6 +232,23 @@ inline Ep6RoutePlan build_dspark_ep6_route_plan(const int32_t* expert_ids, const
     return plan;
 }
 
+// A DSpark rank reads only the token rows named by its ordered route hits (#360 / PR #362).
+// Preserve the original row offsets; this never adds a copy to skip an interior hole.
+struct Ep6ActivationSpan {
+    int first;
+    int count;
+};
+inline constexpr int kDsparkPullSpanMaxM = 5;  // DSpark's live draft-block limit
+inline Ep6ActivationSpan ep6_dspark_activation_span(const std::vector<EpRankHit>& hits, int M, bool trim) noexcept {
+    if (hits.empty()) return {0, 0};
+    if (!trim || M < 2 || M > kDsparkPullSpanMaxM) return {0, M};
+    const int first = hits.front().token_idx;
+    return {first, hits.back().token_idx - first + 1};
+}
+inline bool ep6_dspark_activation_span_enabled(const char* value) noexcept {
+    return value && value[0] == '1' && value[1] == '\0';
+}
+
 // Gather visitor and fixture from steveseguin, PR #354 (4cd13951e9c8, #353).
 // The route planner orders each rank's hits by (token, slot), matching the
 // contiguous source rows returned by the local expert callback.
@@ -691,6 +708,7 @@ public:
                                     owner_shexp_dev, owner_out_dev, on_owner_ready);
     }
 
+    // With B70_DSV41_DRAFT_ACTIVATION_SPAN=1, a direct peer callback must not read x rows outside its hit span.
     template <class Fn, class OnOwnerReady = void (*)()>
     Ep6RoutePlan exchange_dspark_ep6(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                      const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
@@ -748,7 +766,12 @@ private:
         };
         const auto pull = [&](int r) {
             if (peer_ok_[r][owner_rank]) {
-                q(r).memcpy(remote_x(r), peer(r, owner_rank) + x_off, nb);
+                Ep6ActivationSpan span{0, M};
+                if constexpr (TopK == kDsparkTopK)
+                    span = ep6_dspark_activation_span(plan.rank_hits[r], M, dspark_activation_span_);
+                const size_t offset = static_cast<size_t>(span.first) * row;
+                q(r).memcpy(remote_x(r) + offset, peer(r, owner_rank) + x_off + offset,
+                            static_cast<size_t>(span.count) * row);
                 if (!overlap_) q(r).wait_and_throw();
             } else if (nb <= stage_bytes_) {
                 q(r).memcpy(remote_x(r), host_x, nb);
@@ -837,6 +860,8 @@ private:
     const bool coalesce_gather_ = ep6_gather_runs_enabled(std::getenv("B70_DSV41_EP_GATHER_RUNS"));
     const bool share_cand_ = env_flag_on_default_true("B70_DSV41_CAND_SHARE");
     const bool overlap_ = env_flag_on_default_true("B70_DSV41_EP_OVERLAP");
+    const bool dspark_activation_span_ =
+        ep6_dspark_activation_span_enabled(std::getenv("B70_DSV41_DRAFT_ACTIVATION_SPAN"));
     bool same_device_ = false;
     std::array<sycl::queue*, kEpRanks> q_{};
 #if defined(B70_DSV41_EP_HAS_L0)

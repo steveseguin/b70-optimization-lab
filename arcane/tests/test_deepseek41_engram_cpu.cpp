@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdint>
@@ -1260,6 +1261,10 @@ struct IndependentFile {
             const auto want = dequantize_q5_K(b);
             CHECK(std::memcmp(want.data(), got.data() + i * 256, 256 * sizeof(float)) == 0,
                   "Q5_K mismatch at position %zu column %zu row %d", i / 24, i % 24, rows[i]);
+            std::array<float, ds::kWidth> direct;
+            ds::q5_k_dequant_row(b.data(), direct.data());
+            CHECK(std::memcmp(direct.data(), got.data() + i * ds::kWidth, sizeof(direct)) == 0,
+                  "expanded row differs from per-row Q5_K at index %zu", i);
         }
     }
 };
@@ -1276,6 +1281,73 @@ void consume(ds::DeepSeek41EngramReader& reader, const IndependentFile& file,
     if (unique.size() >= counts.size())
         CHECK(*std::min_element(counts.begin(), counts.end()) > 0, "all reader threads participated");
     file.check(rows, out);
+}
+
+void test_expansion(ds::DeepSeek41EngramReader& reader, const IndependentFile& ref) {
+    constexpr size_t m = 6;
+    Rows unique(m * ds::kCols), repeated(unique.size());
+    for (size_t i = 0; i < unique.size(); ++i) {
+        unique[i] = int32_t((i * 17) % unique.size());
+        // Interleave first occurrences and repeats so first_dst[u] != u.
+        repeated[i] = int32_t((i / 2) % ds::kCols);
+    }
+    consume(reader, ref, reader.start_prefetch(0, unique.data(), m), 0, unique);
+    consume(reader, ref, reader.start_prefetch(0, repeated.data(), m), 0, repeated);
+    const auto stale = reader.start_prefetch(0, unique.data(), m);
+    reader.invalidate_pending();
+    std::rotate(repeated.begin(), repeated.begin() + 7, repeated.end());
+    consume(reader, ref, stale, 0, repeated);
+
+    // The first destination of row 1 falls just outside the uint16_t range.
+    // Consume twice with the same ticket to exercise index reconstruction.
+    constexpr size_t late = size_t(UINT16_MAX) + 1;
+    Rows wide((late / ds::kCols + 1) * ds::kCols, 0);
+    wide[late] = wide[late + 1] = 1;
+    const auto gen = reader.start_prefetch(1, wide.data(), wide.size() / ds::kCols);
+    for (int pass = 0; pass < 2; ++pass)
+        consume(reader, ref, gen, 1, wide);
+}
+
+// Time only FP32 expansion from a resident slab, excluding pread and dedup setup.
+void benchmark_duplicate_expansion() {
+    constexpr size_t count = 6 * ds::kCols;
+    std::array<uint8_t, ds::kCols * ds::kRowBytes> slab;
+    SplitMix64 rng{0x352};
+    for (auto& byte : slab) byte = uint8_t(rng.next());
+    for (size_t i = 0; i < ds::kCols; ++i) {
+        slab[i * ds::kRowBytes + 1] = 0x29;
+        slab[i * ds::kRowBytes + 3] = 0x34;
+    }
+    std::array<size_t, count> indices;
+    for (size_t i = 0; i < count; ++i) indices[i] = i % ds::kCols;
+    std::array<uint16_t, count> first_dst;
+    std::vector<float> direct(count * ds::kWidth), dedup(direct.size());
+    auto per_row = [&] {
+        for (size_t i = 0; i < count; ++i)
+            ds::q5_k_dequant_row(slab.data() + indices[i] * ds::kRowBytes, direct.data() + i * ds::kWidth);
+    };
+    auto once = [&] {
+        ds::detail::expand_duplicate_q5_k_rows(slab.data(), indices.data(), count, dedup.data(), first_dst.data());
+    };
+    auto time_us = [](auto expand) {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        expand();
+        return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+    };
+    std::array<double, 31> before, after;
+    for (size_t i = 0; i < before.size(); ++i) {
+        if (i % 2 == 0) before[i] = time_us(per_row);
+        after[i] = time_us(once);
+        if (i % 2 != 0) before[i] = time_us(per_row);
+        CHECK(std::memcmp(direct.data(), dedup.data(), direct.size() * sizeof(float)) == 0,
+              "Q5_K duplicate microbenchmark mismatch");
+    }
+    std::sort(before.begin(), before.end());
+    std::sort(after.begin(), after.end());
+    const auto mid = before.size() / 2;
+    std::printf("Q5_K expansion only M=6 (%zu/%zu unique), median per-row %.2f us, dedup %.2f us, %.2fx\n",
+                ds::kCols, count, before[mid], after[mid], before[mid] / after[mid]);
 }
 
 // Synthetic split uses full logical geometry but allocates only written
@@ -1373,7 +1445,9 @@ void test_synthetic() {
     {
         Writer w(last, false);
         base = w.table(128) + 128;
-        for (const auto* rows : {&a, &b}) {
+        Rows low(6 * ds::kCols);
+        std::iota(low.begin(), low.end(), 0);
+        for (const auto* rows : {&low, &b}) {
             for (int32_t row : std::set<int32_t>(rows->begin(), rows->end())) {
                 Block block;
                 for (auto& byte : block) byte = uint8_t(rng.next());
@@ -1398,6 +1472,8 @@ void test_synthetic() {
         return ds::DeepSeek41EngramReader(model.table);
     };
     auto reader = load();  // model and its mapping owner have gone out of scope
+    test_expansion(reader, ref);
+    benchmark_duplicate_expansion();
     const auto g0 = reader.start_prefetch(0, a.data(), 3);
     const auto g1 = reader.start_prefetch(1, b.data(), 3);
     CHECK(g1 > g0 && g0 != 0, "distinct prefetch generations");

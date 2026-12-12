@@ -692,10 +692,18 @@ inline void write_dspark_injected_kv(sycl::queue& q, sycl::half* ring_f16, const
     });
 }
 
+inline bool dspark_fuse_attn_rope_enabled() noexcept {
+    const char* s = std::getenv("B70_DSV41_DSPARK_FUSE_ATTN_ROPE");
+    if (!s || !*s) return true;
+    return std::strcmp(s, "0") != 0 && std::strcmp(s, "false") != 0 && std::strcmp(s, "FALSE") != 0 &&
+           std::strcmp(s, "no") != 0 && std::strcmp(s, "off") != 0;
+}
+
 // Mode 2 never commits speculative keys. Scratch holds (kSwa + B) FP16 rows.
 inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, const float* q_rot_dev,
                                 const float* kv_rot_dev, const float* attn_sinks_dev, int pos0, int B,
-                                sycl::half* scratch_win_f16, float* attn_derope_out_dev) {
+                                sycl::half* scratch_win_f16, float* attn_derope_out_dev,
+                                bool fuse_rope = dspark_fuse_attn_rope_enabled()) {
     namespace attn = dsv41_attn::detail;
     attn::ordered(q);
     const int prev = detail::block_history(pos0, B), count = prev + B;
@@ -712,6 +720,7 @@ inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, cons
     });
     constexpr int wg = attn::kWG;
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
+    const auto rope = attn::resolve_rope(0);
     q.submit([&](sycl::handler& h) {
         attn::LocalFloats logits(count, h), partial(kSubGroup, h);
         h.parallel_for(sycl::nd_range<1>{size_t(B) * kHeads * wg, wg}, attn::Kernel{[=](sycl::nd_item<1> it) {
@@ -746,11 +755,28 @@ inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, cons
                 lo += logits[j] * float(key[lane]);
                 hi += logits[j] * float(key[lane + wg]);
             }
-            attn_derope_out_dev[head * kHeadDim + lane] = lo * inv;
-            attn_derope_out_dev[head * kHeadDim + lane + wg] = hi * inv;
+            const float lo_norm = lo * inv;
+            const float hi_norm = hi * inv;
+            attn_derope_out_dev[head * kHeadDim + lane] = lo_norm;
+            constexpr int kTailStart = kHeadDim - kRopeDim - wg;  // 192: 4 complete SIMD16 subgroups
+            static_assert(kTailStart == 192 && kTailStart % kSubGroup == 0 && (kRopeDim % 2) == 0);
+            if (!fuse_rope || lane < kTailStart) {
+                attn_derope_out_dev[head * kHeadDim + lane + wg] = hi_norm;
+            } else {
+                const float peer = sycl::permute_group_by_xor(sg, hi_norm, 1u);
+                if ((lane & 1) == 0) {
+                    const int pair = (lane - kTailStart) >> 1;
+                    const float theta = rope.angle(pos0 + int(head / kHeads), pair);
+                    const float c = sycl::cos(theta) * rope.magnitude;
+                    const float s = -sycl::sin(theta) * rope.magnitude;
+                    const size_t base = head * kHeadDim + size_t(lane) + size_t(wg);
+                    attn_derope_out_dev[base] = hi_norm * c - peer * s;
+                    attn_derope_out_dev[base + 1] = hi_norm * s + peer * c;
+                }
+            }
         }});
     });
-    dsv41_attn::rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, B, kHeads, kHeadDim, 0, false);
+    if (!fuse_rope) dsv41_attn::rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, B, kHeads, kHeadDim, 0, false);
 }
 
 namespace detail {

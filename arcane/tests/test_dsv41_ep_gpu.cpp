@@ -324,6 +324,57 @@ void test_dspark_route_plan() {
     }
 }
 
+void test_dspark_activation_span_cpu() {
+    CHECK(ep6_dspark_activation_span_enabled("1"));
+    CHECK(!ep6_dspark_activation_span_enabled(nullptr));
+    for (const char* v : {"", "0", "10", "1 "}) CHECK(!ep6_dspark_activation_span_enabled(v));
+    CHECK(ep6_dspark_activation_span({}, 5, true).count == 0);
+    const std::vector<EpRankHit> wide{{1, 0, 0, 1.0f}};
+    CHECK(ep6_dspark_activation_span(wide, 6, true).count == 6);
+    constexpr size_t row = size_t(kEmbd) * sizeof(float);
+    constexpr uint8_t poison = 0xa5;
+    int tested = 0;
+    for (int M = 1; M <= kDsparkPullSpanMaxM; ++M) {
+        std::vector<uint8_t> source(size_t(M) * row), remote(source.size());
+        for (size_t i = 0; i < source.size(); ++i) source[i] = uint8_t((i * 17 + i / row) % 163);
+        for (int rank = 0, first_id = 0; rank < kEpRanks; first_id += kDsparkRankExperts[rank++]) {
+            const int other_id = rank == 0 ? kDsparkRankExperts[0] : 0;
+            for (unsigned mask = 1; mask < (1u << M); ++mask) {
+                std::vector<int32_t> ids(size_t(M) * kDsparkTopK, other_id);
+                std::vector<float> weights(ids.size(), 1.0f);
+                int first = M, last = 0;
+                for (int m = 0; m < M; ++m) {
+                    if (!(mask & (1u << m))) continue;
+                    ids[m * kDsparkTopK] = first_id;
+                    ids[m * kDsparkTopK + 2] = first_id + 1;
+                    first = std::min(first, m);
+                    last = m;
+                }
+                const auto plan = build_dspark_ep6_route_plan(ids.data(), weights.data(), M);
+                for (bool trim : {false, true}) {
+                    const auto span = ep6_dspark_activation_span(plan.rank_hits[rank], M, trim);
+                    const int start = trim ? first : 0, end = trim ? last + 1 : M;
+                    CHECK(span.first == start && span.count == end - start);
+                    if (span.first != start || span.count != end - start) continue;
+                    std::fill(remote.begin(), remote.end(), poison);
+                    const size_t off = size_t(span.first) * row;
+                    std::memcpy(remote.data() + off, source.data() + off, size_t(span.count) * row);
+                    for (const auto& hit : plan.rank_hits[rank]) {
+                        const size_t at = size_t(hit.token_idx) * row;
+                        CHECK(!std::memcmp(source.data() + at, remote.data() + at, row));
+                    }
+                    CHECK(std::all_of(remote.begin(), remote.begin() + off, [](auto v) { return v == poison; }));
+                    CHECK(std::all_of(remote.begin() + size_t(end) * row, remote.end(),
+                                      [](auto v) { return v == poison; }));
+                    ++tested;
+                }
+            }
+        }
+    }
+    CHECK(tested == 684);
+    std::printf("DSpark EP6 activation span: %d full-width copy cases with canaries\n", tested);
+}
+
 void test_dspark_combine_cpu() {
     constexpr int M = 2, D = 2;
     float slots[] = {1e8f, -0.f, -1e8f, -0.f, 1.f, -0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
@@ -939,6 +990,7 @@ int main(int argc, char** argv) {
     test_router_packet();
     test_combine_cpu();
     test_dspark_route_plan();
+    test_dspark_activation_span_cpu();
     test_dspark_combine_cpu();
     test_mode_parse();
     std::printf("host tests: %s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
