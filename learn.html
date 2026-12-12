@@ -3,40 +3,40 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Learn how to tune local AI on Intel Arc — neural.download</title>
-<meta name="description" content="Learn how Arcane v1.6 runs models on Intel Arc. Compare quality modes, KV cache, context length, DFlash-2, MTP, PromptLookup and seeded sampling.">
+<title>Learn how to run local AI on Intel Arc — neural.download</title>
+<meta name="description" content="Explore Arcane v1.7a on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="manifest" href="site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn.html">
-<meta property="og:title" content="Learn how to tune local AI on Intel Arc — neural.download">
-<meta property="og:description" content="Learn how Arcane v1.6 runs models on Intel Arc. Compare quality modes, KV cache, context length, DFlash-2, MTP, PromptLookup and seeded sampling.">
+<meta property="og:title" content="Learn how to run local AI on Intel Arc — neural.download">
+<meta property="og:description" content="Explore Arcane v1.7a on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn.html">
-<meta name="twitter:title" content="Learn how to tune local AI on Intel Arc — neural.download">
-<meta name="twitter:description" content="Learn how Arcane v1.6 runs models on Intel Arc. Compare quality modes, KV cache, context length, DFlash-2, MTP, PromptLookup and seeded sampling.">
+<meta name="twitter:title" content="Learn how to run local AI on Intel Arc — neural.download">
+<meta name="twitter:description" content="Explore Arcane v1.7a on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"CollectionPage","name":"Learn how to tune local AI on Intel Arc","description":"Learn how Arcane v1.6 runs models on Intel Arc. Compare quality modes, KV cache, context length, DFlash-2, MTP, PromptLookup and seeded sampling.","url":"https://neural.download/learn.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"CollectionPage","name":"Learn how to run local AI on Intel Arc","description":"Explore Arcane v1.7a on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.","url":"https://neural.download/learn.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <link rel="stylesheet" href="learn/learn.css">
 </head>
-<body>
+<body class="learn hub" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
@@ -51,84 +51,146 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="eyebrow">Learn · concept guides</p>
-  <h1>What sets your tokens per second?</h1>
-  <p>How quickly can a model read a document, and how fast can it write back? Start with an Arcane recipe for your B70 or explore how the model, memory and decoding settings affect each step.</p>
+  <div>
+    <p class="eyebrow">Learn hub · Intel Arc Pro B70</p>
+    <h1>What sets your tokens per second?</h1>
+    <p>Reading a document and writing a reply put different demands on your GPU. Learn how to measure both and choose an Arcane setup for your workload.</p>
+    <div class="actions"><a href="#setup">Explore 13 guides ↓</a><a href="#cookbook">Arcane cookbook</a></div>
+  </div>
+  <figure class="sample">
+    <p class="eyebrow">v1.6 release · Decode in tok/s</p>
+    <h2>Qwen4-35B-A3B</h2>
+    <p>XeBit4 · DFlash-2 · Lossless · FP16 KV</p>
+    <div class="reading-bar"><span>1× B70</span><meter min="0" max="500" value="306.10" aria-label="1 card decode, tokens per second"></meter><b>306.10</b></div>
+    <div class="reading-bar"><span>2× B70</span><meter min="0" max="500" value="395.93" aria-label="2 card decode, tokens per second"></meter><b>395.93</b></div>
+    <div class="reading-bar"><span>4× B70</span><meter min="0" max="500" value="473.41" aria-label="4 card decode, tokens per second"></meter><b>473.41</b></div>
+    <figcaption>Single-user mean over fresh code, math and prose prompts. 256 output tokens each. <a href="learn/speculative-methods.html#release">View chart and evidence →</a></figcaption>
+  </figure>
 </div></header>
 
 <main id="main"><div class="wrap">
-
-  <section aria-labelledby="cookbook">
-    <h2 id="cookbook" style="margin-top:0;scroll-margin-top:86px">Arcane cookbook</h2>
-    <p class="prose">For the full set of examples, use the <a href="learn/runtimes.html#current-build">current CLI and matching source build</a>. The <a href="downloads.html#universal-release">v1.6 download</a> supports OpenAI and Ollama chat. Native video, microphone uploads, Ollama generation and Anthropic Messages need newer code.</p>
-    <div class="guide-cards">
-      <a class="guide-card" href="guides.html#multimodal">
-        <div class="gc-top"><span class="gc-n">Open WebUI</span><h3>Vision, video &amp; audio</h3></div>
-        <div class="gc-body">Attach a local mmproj automatically, compare a still with a clip and transcribe a recording on the chat port.</div>
-        <div class="gc-go">Set up media →</div>
-      </a>
-      <a class="guide-card" href="guides.html#api">
-        <div class="gc-top"><span class="gc-n">Local API</span><h3>Connect a client</h3></div>
-        <div class="gc-body">Try OpenAI, Ollama and Anthropic requests against one model. Check thinking controls, tool calls and Claude Code settings.</div>
-        <div class="gc-go">Copy a request →</div>
-      </a>
-      <a class="guide-card" href="learn/runtimes.html#multi-gpu">
-        <div class="gc-top"><span class="gc-n">Two or four B70s</span><h3>Multi-GPU P2P</h3></div>
-        <div class="gc-body">Verify PCIe Resizable BAR, confirm the transfer path in the worker log and separate fresh prompts from cached replies.</div>
-        <div class="gc-go">Check the cards →</div>
-      </a>
-      <a class="guide-card" href="learn/speculative-methods.html#field-guide">
-        <div class="gc-top"><span class="gc-n">Lossless decoding</span><h3>Choose a drafter</h3></div>
-        <div class="gc-body">Compare DFlash-2 with DDTree, the Qwen4 1207 MTP head and PromptLookup. Check token IDs against a plain run.</div>
-        <div class="gc-go">Open the field guide →</div>
-      </a>
-    </div>
-  </section>
-
-  <div class="col">
-    <div class="tldr">
-      <h2>How to read these</h2>
-      <p>Check the source before comparing speeds.
-      <span class="badge lab">Lab-measured</span> means we ran the test on our B70s.
-      <span class="badge comm">Community</span> means we checked a contributor’s report for consistency without repeating the test.
-      <span class="badge spec">Spec / vendor</span> marks a published figure we haven’t benchmarked.</p>
-    </div>
-    <p class="lede prose">Start with <a href="learn/speculative-methods.html#quality">Lossless</a> for exact output at your chosen weight precision. It keeps the full FP16 KV cache. Balanced and Speed are optional and can change the answer.</p>
+<section id="cookbook" class="cookbook" aria-labelledby="cookbook-title">
+  <div class="prose">
+    <p class="eyebrow">Source build · Arcane v1.7a</p>
+    <h2 id="cookbook-title">Arcane cookbook</h2>
+    <p>One 7-TU C++/SYCL/ESIMD binary covers 17+ architectures. Use the <a href="learn/runtimes.html#current-build">matching engine and server</a> for these examples. The <a href="downloads.html#universal-release">prebuilt v1.6 bundle</a> has its own feature set and <a href="docs/release-notes/arcane-v1.6-sweep-receipts.json">benchmark results</a>.</p>
   </div>
+  <div class="shortcuts">
+    <a href="learn/runtimes.html#multi-gpu">Direct Level Zero GPU P2P and fused HC combine</a>
+    <a href="learn/kv-cache-precision.html#paging">Hardware MMU and 2 MiB VMM paged KV</a>
+    <a href="learn/speculative-methods.html#field-guide">DFlash-2, DDTree, 1207 MTP and PromptLookup</a>
+    <a href="learn/speculative-methods.html#sampling">Seeded Philox Gumbel-max sampling</a>
+    <a href="learn/models.html#multimodal">Vision, video and audio</a>
+    <a href="guides.html#api">OpenAI, Ollama and Anthropic clients</a>
+  </div>
+</section>
 
-  <h2 class="prose" style="margin-top:30px">Pick your setup</h2>
+<section class="shelf" aria-labelledby="setup">
+  <h2 id="setup">Start with a model</h2>
   <div class="guide-cards">
-    <a class="guide-card" href="learn/models.html"><div class="gc-top"><span class="gc-n">Guide 01</span><h3>Models</h3></div><div class="gc-body">Dense vs mixture-of-experts, parameters vs VRAM, and which model on our board fits your card and job.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/quantization-and-speed.html"><div class="gc-top"><span class="gc-n">Guide 02</span><h3>Quantization</h3></div><div class="gc-body">Q4/Q5/Q8/INT4/FP8 explained — and the surprise that a smaller file can decode <em>slower</em>.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/hardware.html"><div class="gc-top"><span class="gc-n">Guide 08</span><h3>Hardware</h3></div><div class="gc-body">B65 vs B70 vs Intel Max 1100 vs AMD R9700 Pro vs GB10 Spark — VRAM, bandwidth, and what we've actually tested.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/b70-ecc-and-vram.html"><div class="gc-top"><span class="gc-n">Guide 08b</span><h3>B70 ECC &amp; VRAM</h3></div><div class="gc-body">How to choose between roughly 28 GB with memory error correction and 32 GB without it—and change the setting safely.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/host-tuning.html"><div class="gc-top"><span class="gc-n">Guide 10</span><h3>Host tuning</h3></div><div class="gc-body">Why the same recipe ran 1.8x slower on a second host, when XPU graph capture gets it back, a five-minute probe, and which host fixes changed speed, stability, or nothing.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/host-stability.html"><div class="gc-top"><span class="gc-n">Guide 10b</span><h3>Host stability</h3></div><div class="gc-body">A machine that froze 34 times had four separate faults. Symptoms, counts, and the checks that told bad memory from a bad GPU.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/runtimes.html"><div class="gc-top"><span class="gc-n">Guide 07</span><h3>Runtimes</h3></div><div class="gc-body">Run Arcane v1.6 without installing oneAPI. Compare it with llama.cpp and vLLM, and see how Arcane shares work across B70s.</div><div class="gc-go">Read guide →</div></a>
+    <a class="guide-card" href="learn/models.html">
+      <span class="gc-n">Guide 01</span>
+      <h3>Choosing a model</h3>
+      <span class="gc-body">Read a model name, estimate memory and check which inputs the model understands.</span>
+    </a>
+    <a class="guide-card" href="learn/quantization-and-speed.html">
+      <span class="gc-n">Guide 02</span>
+      <h3>Weight formats</h3>
+      <span class="gc-body">Compare XeBit4, GGUF and ternary weights without mixing up size, speed and quality.</span>
+    </a>
+    <a class="guide-card" href="learn/runtimes.html">
+      <span class="gc-n">Guide 07</span>
+      <h3>Running Arcane</h3>
+      <span class="gc-body">Match the engine and server, check GPU transfers and connect a client.</span>
+    </a>
   </div>
+</section>
 
-  <h2 class="prose" style="margin-top:34px">Tune for speed</h2>
+<section class="shelf" aria-labelledby="memory">
+  <h2 id="memory">Read longer prompts</h2>
   <div class="guide-cards">
-    <a class="guide-card" href="learn/kv-cache-precision.html"><div class="gc-top"><span class="gc-n">Guide 03</span><h3>KV precision</h3></div><div class="gc-body">What the model remembers in its KV cache, how FP16 and 8-bit storage differ, and why saving memory can slow down a long chat.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/context-length.html"><div class="gc-top"><span class="gc-n">Guide 04</span><h3>Context length</h3></div><div class="gc-body">See how prompt reading, time to first token and writing speed change in tests up to 32K. For longer Arcane windows, see the context checks below.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/prefill-vs-clockrate.html"><div class="gc-top"><span class="gc-n">Guide 05</span><h3>Prefill vs clock</h3></div><div class="gc-body">Why prefill scales with clock and power but decode scales with memory bandwidth — and what that means for tuning.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/mtp-ladder.html"><div class="gc-top"><span class="gc-n">Guide 06</span><h3>MTP 1·2·3·4</h3></div><div class="gc-body">How many tokens should the model predict ahead? See when checking a longer draft costs more than it saves.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/speculative-methods.html"><div class="gc-top"><span class="gc-n">Guide 06b</span><h3>Speculative decoding</h3></div><div class="gc-body">Compare DFlash-2, MTP and PromptLookup. See how Arcane checks guesses and keeps seeded sampling repeatable.</div><div class="gc-go">Read guide →</div></a>
-    <a class="guide-card" href="learn/multi-user.html"><div class="gc-top"><span class="gc-n">Guide 09</span><h3>Many users</h3></div><div class="gc-body">One B70 measured serving 64 people at once — 1,039 combined tok/s — and why per-user speed falls while total climbs.</div><div class="gc-go">Read guide →</div></a>
+    <a class="guide-card" href="learn/context-length.html">
+      <span class="gc-n">Guide 04</span>
+      <h3>Context length</h3>
+      <span class="gc-body">Tell a configured window from a filled prompt and read the 128K chart.</span>
+    </a>
+    <a class="guide-card" href="learn/kv-cache-precision.html">
+      <span class="gc-n">Guide 03</span>
+      <h3>KV cache precision</h3>
+      <span class="gc-body">See what FP16 stores and how Arcane maps 2 MiB pages as your chat grows.</span>
+    </a>
+    <a class="guide-card" href="learn/prefill-vs-clockrate.html">
+      <span class="gc-n">Guide 05</span>
+      <h3>Prefill and decode</h3>
+      <span class="gc-body">Find out why a long pause before the first word can lead to a fast reply.</span>
+    </a>
   </div>
+</section>
 
-  <div class="col">
-    <div class="callout warn">
-      <span class="tag">Check the build and the workload</span>
-      <p>Arcane maps KV memory in 2 MiB pages as a conversation grows. The <a href="downloads.html#context"><strong>context checks</strong></a> distinguish a 128K prompt from a 262K window with room to grow. The <a href="downloads.html#release-results"><strong>v1.6 speed tests</strong></a> used short prompts. For images, video and speech, the <a href="downloads.html#multimodal"><strong>multimodal guide</strong></a> covers newer source builds and the tools they require.</p>
-    </div>
+<section class="shelf" aria-labelledby="decode">
+  <h2 id="decode">Generate replies</h2>
+  <div class="guide-cards">
+    <a class="guide-card" href="learn/speculative-methods.html">
+      <span class="gc-n">Guide 06b</span>
+      <h3>Speculative decoding</h3>
+      <span class="gc-body">Try DFlash-2 with DDTree, Qwen4’s 1207 MTP head or PromptLookup.</span>
+    </a>
+    <a class="guide-card" href="learn/mtp-ladder.html">
+      <span class="gc-n">Guide 06</span>
+      <h3>MTP depth</h3>
+      <span class="gc-body">Test how many tokens to draft ahead and when verification costs too much.</span>
+    </a>
+    <a class="guide-card" href="learn/multi-user.html">
+      <span class="gc-n">Guide 09</span>
+      <h3>Serving multiple users</h3>
+      <span class="gc-body">Compare one person’s wait with the total work a batch can finish.</span>
+    </a>
   </div>
+</section>
 
+<section class="shelf" aria-labelledby="machine">
+  <h2 id="machine">Check your machine</h2>
+  <div class="guide-cards">
+    <a class="guide-card" href="learn/hardware.html">
+      <span class="gc-n">Guide 08</span>
+      <h3>Choosing hardware</h3>
+      <span class="gc-body">Check memory, the PCIe connection and software support before adding cards.</span>
+    </a>
+    <a class="guide-card" href="learn/b70-ecc-and-vram.html">
+      <span class="gc-n">Guide 08b</span>
+      <h3>ECC and usable VRAM</h3>
+      <span class="gc-body">Check how much memory your B70 exposes with error correction enabled.</span>
+    </a>
+    <a class="guide-card" href="learn/host-tuning.html">
+      <span class="gc-n">Guide 10</span>
+      <h3>Host tuning</h3>
+      <span class="gc-body">Look for delays between CPU submissions and GPU work on your machine.</span>
+    </a>
+    <a class="guide-card" href="learn/host-stability.html">
+      <span class="gc-n">Guide 10b</span>
+      <h3>Host stability</h3>
+      <span class="gc-body">Separate memory pressure, hardware errors and driver faults using the logs.</span>
+    </a>
+  </div>
+</section>
+
+<div class="prose">
+  <aside class="callout key"><strong class="tag">Reading the evidence</strong>
+    <p>Start with <a href="learn/speculative-methods.html#quality">Lossless</a> to check output against the same weights with full 16-bit KV. Balanced and Speed can change answers. The <a href="docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">v1.7a checks</a> isolate individual changes. Follow the <a href="optimization-timeline.html">optimization timeline</a> for the model, workload and result of each test.</p>
+  </aside>
+</div>
 </div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel, AMD, or NVIDIA.</span>
-  <span><a href="index.html">Home</a> · <a href="guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="index.html">Home</a>
+    <a href="learn.html">All guides</a>
+    <a href="optimization-timeline.html">Timeline</a>
+    <a href="guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 </body>
 </html>

@@ -30,6 +30,7 @@ class DenseGraph final : public ModelGraph {
 public:
     bool supports_prompt_lookup() const override { return wide_slots == 1; }
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
+    bool supports_json_schema() const override { return true; }
     static constexpr int MAX_WIDE_BATCH = 64;
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
@@ -603,12 +604,22 @@ private:
         return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
     }
 
-    void forward_verify_batch(const int32_t* tokens, int M, int32_t* sampled, const std::vector<int32_t>* stops) {
+    int32_t sample_target_row(float* logits, int pos_after, const JsonVerifyPlan* plan = nullptr, int row = 0) {
+        try {
+            return sample_last_row_1rank(devs[0].q, logits, cfg.vocab_size, pos_after, plan, row);
+        } catch (const sampler::JsonDeadEnd&) {
+            if (tp > 1) allreduce.barrier.abort();
+            throw;
+        }
+    }
+
+    void forward_verify_batch(const int32_t* tokens, int M, int32_t* sampled,
+                              const std::vector<int32_t>* stops, const JsonVerifyPlan* plan = nullptr) {
         if (M < 1 || M > kVerifyChunkMax) throw std::invalid_argument("Dense: invalid verify width");
         forward_rows(tokens, M, M);
         auto& q = devs[0].q;
         auto& r = ranks[0];
-        if (!sampling_active()) {
+        if (!logits_selection_active()) {
             launch_argmax_batched(q, r.d_logits, M, cfg.vocab_size, r.d_argmax);
             q.memcpy(sampled, r.d_argmax, size_t(M) * sizeof(*sampled)).wait_and_throw();
             return;
@@ -619,10 +630,9 @@ private:
             ~RestoreHistory() { hist.resize(size); }
         } restore{sampling_history, sampling_history.size()};
         for (int m = 0; m < M; ++m) {
-            sampled[m] = sample_last_row_1rank(q, r.d_logits + size_t(m) * cfg.vocab_size,
-                                               cfg.vocab_size, cur_pos + m + 1);
+            sampled[m] = sample_target_row(r.d_logits + size_t(m) * cfg.vocab_size, cur_pos + m + 1, plan, m);
             if (m + 1 == M || sampled[m] != tokens[m + 1] || is_stop(sampled[m], stops)) break;
-            sampling_history.push_back(tokens[m + 1]);
+            if (sampling_.has_rep()) sampling_history.push_back(tokens[m + 1]);
         }
     }
 
@@ -635,12 +645,13 @@ private:
 
 public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        if (json_engine_ && json_engine_->stopped()) return -1;
         forward_rows(tokens, M, compute_logits ? 1 : 0);
         int32_t next_tok = -1;
         if (compute_logits) {
             auto& q = devs[0].q;
             auto& r = ranks[0];
-            if (sampling_active()) next_tok = sample_last_row_1rank(q, r.d_logits, cfg.vocab_size, cur_pos + M);
+            if (logits_selection_active()) next_tok = sample_target_row(r.d_logits, cur_pos + M);
             else {
                 launch_argmax(q, r.d_logits, cfg.vocab_size, r.d_argmax);
                 q.memcpy(&next_tok, r.d_argmax, sizeof(next_tok)).wait_and_throw();
@@ -655,18 +666,25 @@ public:
         out_tokens.clear();
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
-        if (max_new <= 0) return;
+        if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
         validate_input_tokens(&cur_tok, 1);  // propose() updates the lookup index.
         const int cap = std::min({lookup_draft_k_, max_new - 1, slot_ctx - cur_pos - 1});
         int32_t batch[kVerifyChunkMax] = {cur_tok};
-        const int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
-                                                 cur_tok, cap, batch + 1) : 0;
+        int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
+                                           cur_tok, cap, batch + 1) : 0;
         if (nd == 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
         }
         int32_t sampled[kVerifyChunkMax];
-        forward_verify_batch(batch, nd + 1, sampled, stops);
+        if (json_active()) {
+            const auto plan = json_verify_plan(batch, nd + 1);
+            if (!plan.rows()) return;
+            nd = plan.rows() - 1;  // Keep the correction row before an illegal or terminal draft.
+            forward_verify_batch(batch, nd + 1, sampled, stops, &plan);
+        } else {
+            forward_verify_batch(batch, nd + 1, sampled, stops);
+        }
         int accepted = 0;
         while (accepted < nd && !is_stop(sampled[accepted], stops) && sampled[accepted] == batch[accepted + 1])
             ++accepted;
@@ -680,6 +698,7 @@ public:
     void forward_wide_batch(
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
+        if (json_active()) throw std::invalid_argument("Dense JSON output requires a single sequence");
         if (B <= 0 || B > wide_slots || B > MAX_BATCH) throw std::runtime_error("Invalid wide batch size");
         if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Dense: null wide batch buffer");
         validate_input_tokens(tokens, B);

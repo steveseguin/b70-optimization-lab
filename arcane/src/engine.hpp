@@ -21,12 +21,100 @@
 #include <chrono>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace b70 {
+
+// One per loaded serving engine, shared by the Universal and native Inkling
+// worker paths. Only the graph owns a mutable sequence cursor. The tokenizer
+// is borrowed during construction and never consulted on a J command.
+class EngineJson {
+    using Stops = std::vector<int32_t>;
+    ModelGraph& graph_;
+    const int32_t logits_vocab_;
+    std::shared_ptr<const json_schema::VocabBase> base_;
+    Stops defaults_, active_stops_;
+    // logits_vocab_ is fixed for this load. Keep the default overlay and a
+    // bounded number of distinct stop sets, all sharing the same piece table.
+    std::map<Stops, json_schema::Vocabulary> vocabularies_;
+    std::optional<json_schema::Schema> object_, schema_;
+    std::string schema_text_;
+
+    static void normalize(Stops& ids) {
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    }
+    const json_schema::Vocabulary& vocabulary(const Stops& stops) {
+        auto it = vocabularies_.find(stops);
+        if (it != vocabularies_.end()) return it->second;
+        auto vocab = json_schema::Vocabulary::from_base(base_, logits_vocab_, stops);
+        if (vocabularies_.size() >= 8) {
+            auto victim = vocabularies_.begin();
+            if (victim->first == defaults_) ++victim;
+            vocabularies_.erase(victim);
+        }
+        return vocabularies_.emplace(stops, std::move(vocab)).first->second;
+    }
+    void install(const json_schema::Schema& schema, Stops stops) {
+        if (!supported()) throw std::invalid_argument("json mask: unsupported");
+        if (stops.empty()) stops = defaults_;
+        else normalize(stops);
+        // Fully validate the new overlay and construct the cursor before
+        // replacing either the current constraint or the G/G2 stop contract.
+        const auto& vocab = vocabulary(stops);
+        auto next = std::make_unique<json_schema::Engine>(vocab, schema);
+        graph_.set_json_mode(std::move(next), vocab.size());
+        active_stops_ = std::move(stops);
+    }
+
+public:
+    template<class Tokenizer>
+    EngineJson(ModelGraph& graph, const ModelConfig& cfg, const Tokenizer* tok)
+        : graph_(graph), logits_vocab_(cfg.vocab_size) {
+        if (!tok || !graph.supports_json_schema()) return;
+        try {
+            base_ = json_schema::VocabBase::from_arcane(*tok);
+            if (cfg.eos_id >= 0) defaults_.push_back(cfg.eos_id);
+            if (cfg.eot_id >= 0) defaults_.push_back(cfg.eot_id);
+            normalize(defaults_);
+            vocabulary(defaults_);
+        } catch (const std::exception& e) {
+            // A tokenizer with missing byte fallbacks can still serve text.
+            base_.reset();
+            std::fprintf(stderr, "[b70_engine] JSON output unavailable: %s\n", e.what());
+        }
+    }
+    bool supported() const { return bool(base_); }
+    bool active() const { return graph_.json_active(); }
+    bool complete() const { return graph_.json_complete(); }
+    void clear() {
+        graph_.set_json_mode(nullptr);
+        active_stops_.clear();
+    }
+    void json_object(Stops stops = {}) {
+        if (!object_) object_ = json_schema::Schema::json_object();
+        install(*object_, std::move(stops));
+    }
+    void json_schema_text(std::string text, Stops stops = {}) {
+        if (!schema_ || schema_text_ != text) {
+            auto compiled = json_schema::Schema::compile(text);
+            schema_text_ = std::move(text);
+            schema_ = std::move(compiled);
+        }
+        install(*schema_, std::move(stops));
+    }
+    bool match_stops(Stops& stops) const {
+        if (stops.empty()) stops = defaults_;
+        else normalize(stops);
+        return stops == active_stops_;
+    }
+};
 
 // The native HF reader implements Qwen4. Check the checkpoint's own identity before
 // accepting a Qwen4-only override, including on host-only dispatch probes.

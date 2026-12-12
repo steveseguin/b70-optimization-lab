@@ -1,0 +1,2687 @@
+{
+  "version": "v1.7b",
+  "wave": "Wave-17B",
+  "timestamp_utc": "2026-12-12T04:38:09.913515+00:00",
+  "commit": null,
+  "date": "2026-12-12",
+  "latest_receipt": "docs/release-notes/arcane-v1.7b-json-schema-kquant-dpas-receipts.json",
+  "latest_recorded_commit": {
+    "path": "docs/release-notes/arcane-v1.6-sweep-receipts.json",
+    "commit": "ac6d3d9e0e"
+  },
+  "sources": [
+    {
+      "path": "docs/release-notes/arcane-v1.6-sweep-receipts.json",
+      "sha256": "e4b8f1ed21ed65894ee559783ca590fb3825acf6ec98822d732760e6d15d3b65",
+      "version": "v1.6",
+      "wave": null,
+      "timestamp_utc": "2026-12-11T07:03:29+00:00",
+      "commit": "ac6d3d9e0e"
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6n-vision-receipts.json",
+      "sha256": "517636e9a7e536d6823cad2f155ba9ea8f894986eb63b536d8068971b8fbe3db",
+      "version": "v1.6n",
+      "wave": "Wave-16N",
+      "timestamp_utc": "2026-12-11T17:52:26.278891+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6o-vision-receipts.json",
+      "sha256": "2ab75f6967d01d598db09591f6d46f7e3f7985e375db3b03a4d51dd2919de564",
+      "version": "v1.6o",
+      "wave": "Wave-16O",
+      "timestamp_utc": "2026-12-11T17:52:26.278891+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6p-vision-receipts.json",
+      "sha256": "0b104a6b912608d33df4b8e584caa9e83c70b0719e78c7403e8815d68f9baf7a",
+      "version": "v1.6p",
+      "wave": "Wave-16P",
+      "timestamp_utc": "2026-12-11T17:52:26.278891+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6q-video-receipts.json",
+      "sha256": "a2f03250d6103d661b6bbe76b71a1f824ee787ed11a6f4e717ecb33112041af0",
+      "version": "v1.6q",
+      "wave": "Wave-16Q",
+      "timestamp_utc": "2026-12-11T20:14:38.476689+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json",
+      "sha256": "cc36f403ccb9478581dce9148d26483cd684121adb9c0e8fdba65b5eebbaf95e",
+      "version": "v1.6r",
+      "wave": "Wave-16R",
+      "timestamp_utc": "2026-12-11T20:41:15.698167+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json",
+      "sha256": "3c24a2c316083a41079c621ed78a43db59e41db79a3ba02e65087951b4709268",
+      "version": "v1.6s",
+      "wave": "Wave-16S",
+      "timestamp_utc": "2026-12-11T21:19:03.888634+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6t-p2p-push-receipts.json",
+      "sha256": "497fed215654490967cad395a4d7fd9e26bf8d360dea2c76aa0c42e71373d138",
+      "version": "v1.6t",
+      "wave": "Wave-16T",
+      "timestamp_utc": "2026-12-11T21:55:13.821317+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json",
+      "sha256": "f3d4385de9902465422a378175fe61cfe582cb6bbd29603a78f5ccbe8e710a7b",
+      "version": "v1.6u",
+      "wave": "Wave-16U",
+      "timestamp_utc": "2026-12-11T22:46:10.549091+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json",
+      "sha256": "1afb7f9673ea907a587ac63cda719b904dba480b9296d61af7592f0a691477fa",
+      "version": "v1.6v",
+      "wave": "Wave-16V",
+      "timestamp_utc": "2026-12-11T23:31:48.414863+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json",
+      "sha256": "1d80129e35d8f6f55d62c29916037050ff34c4fb03b8f66b3c44b1211a132cda",
+      "version": "v1.6w",
+      "wave": "Wave-16W",
+      "timestamp_utc": "2026-12-12T00:13:42.614962+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json",
+      "sha256": "55edec3fc99f61601cd6dc01aa970a3935089fcd7626b41ae9ef17d589cc92a8",
+      "version": "v1.6x",
+      "wave": "Wave-16X",
+      "timestamp_utc": "2026-12-12T01:04:28.376759+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6y-ptq1-xmx-serving-receipts.json",
+      "sha256": "8f577711e033f7b63e2754c32c4d7f28f87ae918358f1788df5a82c198b8c9f5",
+      "version": "v1.6y",
+      "wave": "Wave-16Y",
+      "timestamp_utc": "2026-12-12T01:43:37.550522+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json",
+      "sha256": "328f0d49cfec54a96fef98ccf9c57e951fd7e7b361dfda9c9e85b37adcfd4ba5",
+      "version": "v1.6z",
+      "wave": "Wave-16Z",
+      "timestamp_utc": "2026-12-12T02:35:26.445236+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json",
+      "sha256": "b2033756b94e1ab172a9271b2ec02248a8465d28b404761ae7c61a38bbd640bf",
+      "version": "v1.7a",
+      "wave": "Wave-17A",
+      "timestamp_utc": "2026-12-12T03:25:46.664258+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7b-json-schema-kquant-dpas-receipts.json",
+      "sha256": "17448ca3d7051d5cdfc43449a014cc3f8f687d9961cf66c48f23a3cefe214738",
+      "version": "v1.7b",
+      "wave": "Wave-17B",
+      "timestamp_utc": "2026-12-12T04:38:09.913515+00:00",
+      "commit": null
+    }
+  ],
+  "architectures": {
+    "source": "arcane/README.md#supported-models",
+    "gguf": {
+      "qwen4exp": [
+        "Qwen4"
+      ],
+      "inkling2": [
+        "Inkling-2"
+      ],
+      "inkling2_loop": [
+        "Inkling-2"
+      ],
+      "qwen35": [
+        "Qwen3.5 family",
+        "Ternary-Bonsai"
+      ],
+      "qwen35moe": [
+        "Qwen3.5 family"
+      ],
+      "gemma4": [
+        "Gemma-4"
+      ],
+      "glm4moelite": [
+        "MLA MoE"
+      ],
+      "deepseek2": [
+        "MLA MoE"
+      ],
+      "lfm3": [
+        "LFM"
+      ],
+      "lfm2": [
+        "LFM"
+      ],
+      "lfm2moe": [
+        "LFM"
+      ],
+      "llama": [
+        "DenseGraph"
+      ],
+      "qwen2": [
+        "DenseGraph"
+      ],
+      "qwen3": [
+        "DenseGraph"
+      ],
+      "qwen3moe": [
+        "DenseGraph"
+      ],
+      "phi3": [
+        "DenseGraph"
+      ],
+      "minicpm5": [
+        "DenseGraph"
+      ]
+    }
+  },
+  "release": {
+    "version": "v1.6",
+    "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/sweep",
+    "hardware": "Intel Arc Pro B70",
+    "method": "Arcane v1.6 sweep arcane-v16-sweep-20261211T013343: mean decode tok/s over 3 fixed prompts (code, math, prose), gen=256, ctx=8192, temp=0, cold process per prompt. Lossless = bit-exact, FP16 KV. Balanced is lossy: KV8 (Q8_0 KV) for Qwen4, Qwen3.8 and Gemma-4; Inkling-2-Mini Balanced keeps FP16 KV (its lossy part is partial TP sums / NVFP4 DPAS). Speed is lossy. New GPU faults: 0.",
+    "git_rev": "ac6d3d9e0e",
+    "bin_sha256": "5dd504da19d63c29902ebf333fa5b66118f2c4f5ccce4f7797c9ee390bc921a8",
+    "prompts_sha256": "7c24a297650bdd3d22aa4d26bcb705e453e02ea3d9b4548fd6ebbd1847e2117c",
+    "ctx": 8192,
+    "gen": 256,
+    "temp": 0,
+    "skipped": [
+      {
+        "lane": "qwen4-bf16-4x",
+        "reason": "missing files"
+      }
+    ],
+    "profiles": [
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/0",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-xebit4-1x/lossless",
+        "lane": "qwen4-xebit4-1x",
+        "label": "1× B70 · XeBit4 (4-bit)",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 1,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 306.1033333333333,
+        "model": "Qwen4-35B-A3B-XeBit4",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1016.0,
+            "decode_tokens": 256,
+            "decode_tps": 348.04
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1157.9,
+            "decode_tokens": 256,
+            "decode_tps": 367.59
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 837.7,
+            "decode_tokens": 256,
+            "decode_tps": 202.68
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/1",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-xebit4-1x/balanced",
+        "lane": "qwen4-xebit4-1x",
+        "label": "1× B70 · XeBit4 (4-bit)",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 1,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 333.21666666666664,
+        "model": "Qwen4-35B-A3B-XeBit4",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1292.1,
+            "decode_tokens": 256,
+            "decode_tps": 410.37
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1426.5,
+            "decode_tokens": 256,
+            "decode_tps": 398.99
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 959.4,
+            "decode_tokens": 256,
+            "decode_tps": 190.29
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/2",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-xebit4-1x/speed",
+        "lane": "qwen4-xebit4-1x",
+        "label": "1× B70 · XeBit4 (4-bit)",
+        "mode": "speed",
+        "expected": {
+          "mode": "speed",
+          "kv": "q8_0",
+          "tp": 1,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 387.12999999999994,
+        "model": "Qwen4-35B-A3B-XeBit4",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1269.3,
+            "decode_tokens": 256,
+            "decode_tps": 459.58
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1507.1,
+            "decode_tokens": 256,
+            "decode_tps": 491.87
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 975.5,
+            "decode_tokens": 256,
+            "decode_tps": 209.94
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/3",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-xebit4-2x/lossless",
+        "lane": "qwen4-xebit4-2x",
+        "label": "2× B70 · XeBit4 (4-bit)",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 2,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 395.93,
+        "model": "Qwen4-35B-A3B-XeBit4",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1267.4,
+            "decode_tokens": 256,
+            "decode_tps": 447.07
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1895.0,
+            "decode_tokens": 256,
+            "decode_tps": 499.25
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 988.8,
+            "decode_tokens": 256,
+            "decode_tps": 241.47
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/4",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-xebit4-2x/balanced",
+        "lane": "qwen4-xebit4-2x",
+        "label": "2× B70 · XeBit4 (4-bit)",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 2,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 416.3,
+        "model": "Qwen4-35B-A3B-XeBit4",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1287.0,
+            "decode_tokens": 256,
+            "decode_tps": 473.38
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1611.7,
+            "decode_tokens": 256,
+            "decode_tps": 536.25
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1011.5,
+            "decode_tokens": 256,
+            "decode_tps": 239.27
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/5",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-xebit4-2x/speed",
+        "lane": "qwen4-xebit4-2x",
+        "label": "2× B70 · XeBit4 (4-bit)",
+        "mode": "speed",
+        "expected": {
+          "mode": "speed",
+          "kv": "q8_0",
+          "tp": 2,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 525.0866666666666,
+        "model": "Qwen4-35B-A3B-XeBit4",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1253.5,
+            "decode_tokens": 256,
+            "decode_tps": 586.8
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1550.1,
+            "decode_tokens": 256,
+            "decode_tps": 708.68
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1023.5,
+            "decode_tokens": 256,
+            "decode_tps": 279.78
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/6",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-xebit4-4x/lossless",
+        "lane": "qwen4-xebit4-4x",
+        "label": "4× B70 · XeBit4 (4-bit)",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 4,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 473.4066666666667,
+        "model": "Qwen4-35B-A3B-XeBit4",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1474.5,
+            "decode_tokens": 256,
+            "decode_tps": 573.79
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1534.4,
+            "decode_tokens": 256,
+            "decode_tps": 565.51
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 847.6,
+            "decode_tokens": 256,
+            "decode_tps": 280.92
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/7",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-xebit4-4x/balanced",
+        "lane": "qwen4-xebit4-4x",
+        "label": "4× B70 · XeBit4 (4-bit)",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 4,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 510.2033333333334,
+        "model": "Qwen4-35B-A3B-XeBit4",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1318.1,
+            "decode_tokens": 256,
+            "decode_tps": 599.24
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1541.4,
+            "decode_tokens": 256,
+            "decode_tps": 640.58
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1204.5,
+            "decode_tokens": 256,
+            "decode_tps": 290.79
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/8",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-xebit4-4x/speed",
+        "lane": "qwen4-xebit4-4x",
+        "label": "4× B70 · XeBit4 (4-bit)",
+        "mode": "speed",
+        "expected": {
+          "mode": "speed",
+          "kv": "q8_0",
+          "tp": 4,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 592.33,
+        "model": "Qwen4-35B-A3B-XeBit4",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1228.0,
+            "decode_tokens": 256,
+            "decode_tps": 714.85
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1584.7,
+            "decode_tokens": 256,
+            "decode_tps": 725.36
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1070.4,
+            "decode_tokens": 256,
+            "decode_tps": 336.78
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/9",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-ud4-1x/lossless",
+        "lane": "qwen4-ud4-1x",
+        "label": "1× B70 · UD-Q4_K_XL (GGUF)",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 1,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 252.76,
+        "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1034.1,
+            "decode_tokens": 256,
+            "decode_tps": 288.33
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1313.8,
+            "decode_tokens": 256,
+            "decode_tps": 298.83
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1117.2,
+            "decode_tokens": 256,
+            "decode_tps": 171.12
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/10",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-ud4-1x/balanced",
+        "lane": "qwen4-ud4-1x",
+        "label": "1× B70 · UD-Q4_K_XL (GGUF)",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 1,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 273.9733333333333,
+        "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 845.1,
+            "decode_tokens": 256,
+            "decode_tps": 319.98
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 905.6,
+            "decode_tokens": 256,
+            "decode_tps": 341.15
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 886.3,
+            "decode_tokens": 256,
+            "decode_tps": 160.79
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/11",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-ud4-1x/speed",
+        "lane": "qwen4-ud4-1x",
+        "label": "1× B70 · UD-Q4_K_XL (GGUF)",
+        "mode": "speed",
+        "expected": {
+          "mode": "speed",
+          "kv": "q8_0",
+          "tp": 1,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 315.05333333333334,
+        "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 837.4,
+            "decode_tokens": 256,
+            "decode_tps": 329.65
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 898.8,
+            "decode_tokens": 256,
+            "decode_tps": 423.35
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 877.0,
+            "decode_tokens": 256,
+            "decode_tps": 192.16
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/12",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-ud4-2x/lossless",
+        "lane": "qwen4-ud4-2x",
+        "label": "2× B70 · UD-Q4_K_XL (GGUF)",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 2,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 329.51666666666665,
+        "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1298.0,
+            "decode_tokens": 256,
+            "decode_tps": 391.15
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1450.7,
+            "decode_tokens": 256,
+            "decode_tps": 389.18
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1271.3,
+            "decode_tokens": 256,
+            "decode_tps": 208.22
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/13",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-ud4-2x/balanced",
+        "lane": "qwen4-ud4-2x",
+        "label": "2× B70 · UD-Q4_K_XL (GGUF)",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 2,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 385.78999999999996,
+        "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1118.4,
+            "decode_tokens": 256,
+            "decode_tps": 450.06
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1218.5,
+            "decode_tokens": 256,
+            "decode_tps": 476.46
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1204.0,
+            "decode_tokens": 256,
+            "decode_tps": 230.85
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/14",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen4-ud4-2x/speed",
+        "lane": "qwen4-ud4-2x",
+        "label": "2× B70 · UD-Q4_K_XL (GGUF)",
+        "mode": "speed",
+        "expected": {
+          "mode": "speed",
+          "kv": "q8_0",
+          "tp": 2,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 457.8733333333333,
+        "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1119.3,
+            "decode_tokens": 256,
+            "decode_tps": 508.48
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1226.7,
+            "decode_tokens": 256,
+            "decode_tps": 607.91
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1208.3,
+            "decode_tokens": 256,
+            "decode_tps": 257.23
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/15",
+        "run_id": "arcane-v16-sweep-20261211T020541/qwen4-iq3s-1x/lossless",
+        "lane": "qwen4-iq3s-1x",
+        "label": "1× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 1,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 197.85666666666668,
+        "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1068.2,
+            "decode_tokens": 256,
+            "decode_tps": 221.83
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1148.0,
+            "decode_tokens": 256,
+            "decode_tps": 234.15
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 419.0,
+            "decode_tokens": 256,
+            "decode_tps": 137.59
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/16",
+        "run_id": "arcane-v16-sweep-20261211T020541/qwen4-iq3s-1x/balanced",
+        "lane": "qwen4-iq3s-1x",
+        "label": "1× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 1,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 341.17,
+        "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1026.5,
+            "decode_tokens": 256,
+            "decode_tps": 411.95
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1018.6,
+            "decode_tokens": 256,
+            "decode_tps": 435.71
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 995.8,
+            "decode_tokens": 256,
+            "decode_tps": 175.85
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/17",
+        "run_id": "arcane-v16-sweep-20261211T020541/qwen4-iq3s-1x/speed",
+        "lane": "qwen4-iq3s-1x",
+        "label": "1× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+        "mode": "speed",
+        "expected": {
+          "mode": "speed",
+          "kv": "q8_0",
+          "tp": 1,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 333.05,
+        "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1025.6,
+            "decode_tokens": 256,
+            "decode_tps": 354.4
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1018.1,
+            "decode_tokens": 250,
+            "decode_tps": 438.3
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 994.1,
+            "decode_tokens": 256,
+            "decode_tps": 206.45
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/18",
+        "run_id": "arcane-v16-sweep-20261211T020541/qwen4-iq3s-2x/lossless",
+        "lane": "qwen4-iq3s-2x",
+        "label": "2× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 2,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 279.57666666666665,
+        "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1304.9,
+            "decode_tokens": 256,
+            "decode_tps": 312.55
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1454.0,
+            "decode_tokens": 256,
+            "decode_tps": 343.64
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 621.4,
+            "decode_tokens": 256,
+            "decode_tps": 182.54
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/19",
+        "run_id": "arcane-v16-sweep-20261211T020541/qwen4-iq3s-2x/balanced",
+        "lane": "qwen4-iq3s-2x",
+        "label": "2× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 2,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 423.21000000000004,
+        "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1266.7,
+            "decode_tokens": 256,
+            "decode_tps": 492.3
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1278.5,
+            "decode_tokens": 256,
+            "decode_tps": 558.75
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1243.0,
+            "decode_tokens": 256,
+            "decode_tps": 218.58
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/20",
+        "run_id": "arcane-v16-sweep-20261211T020541/qwen4-iq3s-2x/speed",
+        "lane": "qwen4-iq3s-2x",
+        "label": "2× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+        "mode": "speed",
+        "expected": {
+          "mode": "speed",
+          "kv": "q8_0",
+          "tp": 2,
+          "spec": "dflash2=7"
+        },
+        "mean_tps": 425.98,
+        "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 72,
+            "prefill_tps": 1098.0,
+            "decode_tokens": 256,
+            "decode_tps": 454.37
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 89,
+            "prefill_tps": 1140.3,
+            "decode_tokens": 239,
+            "decode_tps": 576.66
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 62,
+            "prefill_tps": 1042.1,
+            "decode_tokens": 256,
+            "decode_tps": 246.91
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/21",
+        "run_id": "arcane-v16-sweep-20261211T021321/inkling-1x/lossless",
+        "lane": "inkling-1x",
+        "label": "1× B70 · Inkling-2-Mini + DFlash-2",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 1,
+          "spec": "mtp=7"
+        },
+        "mean_tps": 165.44,
+        "model": "Inkling-2-Mini-UD-IQ4_XS.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 64,
+            "prefill_tps": 519.5,
+            "decode_tokens": 256,
+            "decode_tps": 165.29
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 82,
+            "prefill_tps": 628.9,
+            "decode_tokens": 256,
+            "decode_tps": 195.54
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 56,
+            "prefill_tps": 475.9,
+            "decode_tokens": 256,
+            "decode_tps": 135.49
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/22",
+        "run_id": "arcane-v16-sweep-20261211T021321/inkling-1x/balanced",
+        "lane": "inkling-1x",
+        "label": "1× B70 · Inkling-2-Mini + DFlash-2",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "f16",
+          "tp": 1,
+          "spec": "mtp=7"
+        },
+        "mean_tps": 175.32666666666668,
+        "model": "Inkling-2-Mini-UD-IQ4_XS.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 64,
+            "prefill_tps": 533.7,
+            "decode_tokens": 256,
+            "decode_tps": 179.05
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 82,
+            "prefill_tps": 644.6,
+            "decode_tokens": 256,
+            "decode_tps": 209.24
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 56,
+            "prefill_tps": 473.0,
+            "decode_tokens": 256,
+            "decode_tps": 137.69
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/23",
+        "run_id": "arcane-v16-sweep-20261211T021321/inkling-4x/lossless",
+        "lane": "inkling-4x",
+        "label": "4× B70 · Inkling-2-Mini + DFlash-2",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 4,
+          "spec": "mtp=7"
+        },
+        "mean_tps": 244.19333333333336,
+        "model": "Inkling-2-Mini-UD-IQ4_XS.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 64,
+            "prefill_tps": 551.2,
+            "decode_tokens": 256,
+            "decode_tps": 248.29
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 82,
+            "prefill_tps": 646.8,
+            "decode_tokens": 256,
+            "decode_tps": 289.11
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 56,
+            "prefill_tps": 502.5,
+            "decode_tokens": 256,
+            "decode_tps": 195.18
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/24",
+        "run_id": "arcane-v16-sweep-20261211T021321/inkling-4x/balanced",
+        "lane": "inkling-4x",
+        "label": "4× B70 · Inkling-2-Mini + DFlash-2",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "f16",
+          "tp": 4,
+          "spec": "mtp=7"
+        },
+        "mean_tps": 275.68333333333334,
+        "model": "Inkling-2-Mini-UD-IQ4_XS.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 64,
+            "prefill_tps": 589.7,
+            "decode_tokens": 256,
+            "decode_tps": 289.68
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 82,
+            "prefill_tps": 711.0,
+            "decode_tokens": 256,
+            "decode_tps": 340.84
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 56,
+            "prefill_tps": 534.0,
+            "decode_tokens": 256,
+            "decode_tps": 196.53
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/25",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen38-1x/lossless",
+        "lane": "qwen38-1x",
+        "label": "1× B70 · Qwen3.8-27B Q4_K_M + MTP",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 1,
+          "spec": "mtp=3"
+        },
+        "mean_tps": 54.28333333333333,
+        "model": "Qwen3.8-27B-Q4_K_M.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 61,
+            "prefill_tps": 202.5,
+            "decode_tokens": 256,
+            "decode_tps": 62.54
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 78,
+            "prefill_tps": 225.6,
+            "decode_tokens": 256,
+            "decode_tps": 58.07
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 51,
+            "prefill_tps": 171.2,
+            "decode_tokens": 256,
+            "decode_tps": 42.24
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/26",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen38-1x/balanced",
+        "lane": "qwen38-1x",
+        "label": "1× B70 · Qwen3.8-27B Q4_K_M + MTP",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 1,
+          "spec": "mtp=3"
+        },
+        "mean_tps": 73.18666666666667,
+        "model": "Qwen3.8-27B-Q4_K_M.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 61,
+            "prefill_tps": 202.0,
+            "decode_tokens": 256,
+            "decode_tps": 84.05
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 78,
+            "prefill_tps": 218.2,
+            "decode_tokens": 256,
+            "decode_tps": 78.2
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 51,
+            "prefill_tps": 184.7,
+            "decode_tokens": 256,
+            "decode_tps": 57.31
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/27",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen38-2x/lossless",
+        "lane": "qwen38-2x",
+        "label": "2× B70 · Qwen3.8-27B Q4_K_M + MTP",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 2,
+          "spec": "mtp=3"
+        },
+        "mean_tps": 84.48333333333333,
+        "model": "Qwen3.8-27B-Q4_K_M.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 61,
+            "prefill_tps": 228.1,
+            "decode_tokens": 256,
+            "decode_tps": 97.02
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 78,
+            "prefill_tps": 257.5,
+            "decode_tokens": 256,
+            "decode_tps": 90.35
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 51,
+            "prefill_tps": 187.3,
+            "decode_tokens": 256,
+            "decode_tps": 66.08
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/28",
+        "run_id": "arcane-v16-sweep-20261211T013343/qwen38-2x/balanced",
+        "lane": "qwen38-2x",
+        "label": "2× B70 · Qwen3.8-27B Q4_K_M + MTP",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 2,
+          "spec": "mtp=3"
+        },
+        "mean_tps": 104.74000000000001,
+        "model": "Qwen3.8-27B-Q4_K_M.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 61,
+            "prefill_tps": 270.9,
+            "decode_tokens": 256,
+            "decode_tps": 121.28
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 78,
+            "prefill_tps": 295.8,
+            "decode_tokens": 256,
+            "decode_tps": 110.2
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 51,
+            "prefill_tps": 242.1,
+            "decode_tokens": 256,
+            "decode_tps": 82.74
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/29",
+        "run_id": "arcane-v16-sweep-20261211T013343/gemma4-1x/lossless",
+        "lane": "gemma4-1x",
+        "label": "1× B70 · Gemma-4 26B-A4B + MTP",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 1,
+          "spec": "mtp=3"
+        },
+        "mean_tps": 122.07666666666667,
+        "model": "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 58,
+            "prefill_tps": 315.0,
+            "decode_tokens": 256,
+            "decode_tps": 131.21
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 75,
+            "prefill_tps": 430.0,
+            "decode_tokens": 256,
+            "decode_tps": 141.61
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 48,
+            "prefill_tps": 238.9,
+            "decode_tokens": 256,
+            "decode_tps": 93.41
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/30",
+        "run_id": "arcane-v16-sweep-20261211T013343/gemma4-1x/balanced",
+        "lane": "gemma4-1x",
+        "label": "1× B70 · Gemma-4 26B-A4B + MTP",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 1,
+          "spec": "mtp=3"
+        },
+        "mean_tps": 122.30333333333334,
+        "model": "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 58,
+            "prefill_tps": 306.2,
+            "decode_tokens": 256,
+            "decode_tps": 133.0
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 75,
+            "prefill_tps": 417.9,
+            "decode_tokens": 256,
+            "decode_tps": 141.9
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 48,
+            "prefill_tps": 271.1,
+            "decode_tokens": 256,
+            "decode_tps": 92.01
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/31",
+        "run_id": "arcane-v16-sweep-20261211T013343/gemma4-2x/lossless",
+        "lane": "gemma4-2x",
+        "label": "2× B70 · Gemma-4 26B-A4B + MTP",
+        "mode": "lossless",
+        "expected": {
+          "mode": "lossless",
+          "kv": "f16",
+          "tp": 2,
+          "spec": "mtp=3"
+        },
+        "mean_tps": 151.12666666666667,
+        "model": "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 58,
+            "prefill_tps": 281.7,
+            "decode_tokens": 256,
+            "decode_tps": 161.76
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 75,
+            "prefill_tps": 361.3,
+            "decode_tokens": 256,
+            "decode_tps": 175.79
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 48,
+            "prefill_tps": 236.7,
+            "decode_tokens": 256,
+            "decode_tps": 115.83
+          }
+        ]
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6-sweep-receipts.json#/receipts/32",
+        "run_id": "arcane-v16-sweep-20261211T013343/gemma4-2x/balanced",
+        "lane": "gemma4-2x",
+        "label": "2× B70 · Gemma-4 26B-A4B + MTP",
+        "mode": "balanced",
+        "expected": {
+          "mode": "balanced",
+          "kv": "q8_0",
+          "tp": 2,
+          "spec": "mtp=3"
+        },
+        "mean_tps": 145.63666666666666,
+        "model": "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+        "prompts": [
+          {
+            "class": "code",
+            "prefill_tokens": 58,
+            "prefill_tps": 280.2,
+            "decode_tokens": 256,
+            "decode_tps": 148.63
+          },
+          {
+            "class": "math",
+            "prefill_tokens": 75,
+            "prefill_tps": 347.9,
+            "decode_tokens": 256,
+            "decode_tps": 168.81
+          },
+          {
+            "class": "prose",
+            "prefill_tokens": 48,
+            "prefill_tps": 231.9,
+            "decode_tokens": 256,
+            "decode_tps": 119.47
+          }
+        ]
+      }
+    ]
+  },
+  "lab_scope": "Separate development tests. Only explicit modes and card counts are shown. Cache and wide-batch diagnostics are excluded from release headlines.",
+  "lab": [
+    {
+      "source": "docs/release-notes/arcane-v1.6o-vision-receipts.json#/wave16o_track_a_bonsai_mtp",
+      "model": "Bonsai",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "bonsai_mtp0_tps": 18.32,
+        "bonsai_mtp2_tps": 36.13,
+        "bonsai_mtp3_tps": 43.45
+      },
+      "checks": {
+        "bonsai_parity_tokens": 64
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6o-vision-receipts.json#/wave16o_track_a_bonsai_mtp",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "qwen4_2x_text_plain_tps": 192.06,
+        "qwen4_2x_text_df2_tps": 403.99
+      },
+      "checks": {
+        "qwen4_2x_text_parity_tokens": 128
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/trackb_qwen35_gdn_xmx/qwen3.5-4b",
+      "model": "Qwen3.5 family",
+      "cards": null,
+      "mode": "balanced",
+      "label": "Qwen3.5-4B (Q4_K_M)",
+      "metrics": {
+        "balanced_1080p_ttft_simt_ms": 1756.8,
+        "balanced_1080p_ttft_xmx_ms": 1548.1
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/trackb_qwen35_gdn_xmx/ornith-1.5-35b-a3b-tp2",
+      "model": "Ornith",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× Ornith-1.5-35B-A3B Q4_K_M + MTP",
+      "metrics": {
+        "balanced_1080p_ttft_simt_ms": 806.29,
+        "balanced_1080p_ttft_xmx_ms": 673.8
+      },
+      "checks": {
+        "ui_hit": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6t-p2p-push-receipts.json#/lanes/qwen4_xebit4_4x_df2",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4x Qwen4-35B-A3B XeBit4 + DFlash-2 (Lossless)",
+      "max_tokens": 224,
+      "metrics": {
+        "mean_push0_tok_s": 435.95,
+        "mean_push1_tok_s": 200.22
+      },
+      "checks": {
+        "zero_ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6t-p2p-push-receipts.json#/lanes/qwen4_xebit4_2x_df2",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2x Qwen4-35B-A3B XeBit4 + DFlash-2 (Lossless)",
+      "max_tokens": 224,
+      "metrics": {
+        "mean_push0_tok_s": 379.94,
+        "mean_push1_tok_s": 378.54
+      },
+      "checks": {
+        "zero_ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6t-p2p-push-receipts.json#/lanes/qwen38_27b_4x_mtp",
+      "model": "Qwen3.8",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4x Qwen3.8-27B Q4_K_M + MTP (Lossless)",
+      "max_tokens": 160,
+      "metrics": {
+        "mean_push0_tok_s": 122.62,
+        "mean_push1_tok_s": 121.67
+      },
+      "checks": {
+        "zero_ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6t-p2p-push-receipts.json#/lanes/ornith_35b_2x_mtp",
+      "model": "Ornith",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2x Ornith-1.5-35B-A3B Q4_K_M + MTP (Lossless)",
+      "max_tokens": 128,
+      "metrics": {
+        "mean_push0_tok_s": 213.03,
+        "mean_push1_tok_s": 212.58
+      },
+      "checks": {
+        "zero_ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json#/track_a_qwen35_shexp/tp1_stack_0ulp",
+      "model": "Qwen3.5 family",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "unstacked_tok_s": 141.33,
+        "stacked_tok_s": 145.39
+      },
+      "checks": {
+        "zero_ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json#/track_a_qwen35_shexp/tp2_abba",
+      "model": "Qwen3.5 family",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "mtp0_base_tok_s": 163.17,
+        "mtp0_new_tok_s": 165.13,
+        "mtp2_base_tok_s": 212.6,
+        "mtp2_new_tok_s": 220.29,
+        "prefill_base_ms": 73.01,
+        "prefill_new_ms": 70.95
+      },
+      "checks": {
+        "mtp0_eq_mtp2_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json#/track_a_qwen35_shexp/tp4_spread_ep/base",
+      "model": "Qwen3.5 family",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "mtp2_tok_s": 236.7,
+        "mtp0_tok_s": 182.13,
+        "prefill_ms": 83.71
+      },
+      "checks": {
+        "mtp0_eq_mtp2_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json#/track_a_qwen35_shexp/tp4_spread_ep/sharded_stacked",
+      "model": "Qwen3.5 family",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "mtp2_tok_s": 237.54,
+        "mtp0_tok_s": 185.02,
+        "prefill_ms": 79.4
+      },
+      "checks": {
+        "mtp0_eq_mtp2_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json#/track_a_qwen4_xebit4_prefill/1x",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "p512_base_ms": 8.71,
+        "p512_fused_ms": 9.32,
+        "p2048_base_ms": 327.02,
+        "p2048_fused_ms": 345.46,
+        "p2048_base_tok_s": 6262.5,
+        "p2048_fused_tok_s": 5928.3,
+        "decode_tok_s": 205.52
+      },
+      "checks": {
+        "lossless_gates_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json#/track_a_qwen4_xebit4_prefill/2x",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "p512_base_ms": 7.11,
+        "p512_fused_ms": 7.25,
+        "p2048_base_ms": 258.22,
+        "p2048_fused_ms": 266.22,
+        "p2048_base_tok_s": 7931.2,
+        "p2048_fused_tok_s": 7693.0,
+        "decode_tok_s": 257.43
+      },
+      "checks": {
+        "lossless_gates_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json#/track_a_qwen4_xebit4_prefill/4x",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "p512_base_ms": 7.5,
+        "p512_fused_ms": 6.88,
+        "p2048_base_ms": 293.87,
+        "p2048_fused_ms": 295.55,
+        "p2048_base_tok_s": 6969.2,
+        "p2048_fused_tok_s": 6929.5,
+        "decode_tok_s": 295.32
+      },
+      "checks": {
+        "lossless_gates_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json#/track_b_inkling2_nvfp4_dpas/lossless_1x_2x_4x_0ulp",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "tok_s": {
+          "1x": 175.56,
+          "2x": 233.09,
+          "4x": 272.83
+        }
+      },
+      "checks": {
+        "exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json#/track_b_inkling2_nvfp4_dpas/1x",
+      "model": "Inkling-2",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "contiguous_down0_tok_s": 210.58,
+        "contiguous_down2x5_tok_s": 213.46
+      },
+      "checks": {
+        "tp24_0ulp_exact_between_1x5_and_2x5": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json#/track_b_inkling2_nvfp4_dpas/2x",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "contiguous_down0_tok_s": 284.3,
+        "contiguous_down2x5_tok_s": 284.13
+      },
+      "checks": {
+        "tp24_0ulp_exact_between_1x5_and_2x5": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json#/track_b_inkling2_nvfp4_dpas/4x",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "contiguous_down0_tok_s": 343.7,
+        "contiguous_down2x5_tok_s": 341.29
+      },
+      "checks": {
+        "tp24_0ulp_exact_between_1x5_and_2x5": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json#/track_a_mla_moe_prefill",
+      "model": "MLA MoE",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "1x_plain_vs_lookup5_code_tok_s": {
+          "lookup0": 96.78,
+          "lookup5": 106.82
+        }
+      },
+      "checks": {
+        "lossless_lookup0_eq_lookup5_0ulp": true,
+        "o_mode_010_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json#/track_a_mla_moe_prefill/1x",
+      "model": "MLA MoE",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "p256_base_ms": 780.19,
+        "p256_xmx_ms": 234.98,
+        "p256_base_tok_s": 328.1,
+        "p256_xmx_tok_s": 1089.5,
+        "p1024_base_ms": 3444.95,
+        "p1024_xmx_ms": 1266.52,
+        "p1024_base_tok_s": 297.2,
+        "p1024_xmx_tok_s": 808.5,
+        "decode_tok_s": 92.58
+      },
+      "checks": {
+        "lossless_lookup0_eq_lookup5_0ulp": true,
+        "o_mode_010_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json#/track_a_mla_moe_prefill/2x",
+      "model": "MLA MoE",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "p256_base_ms": 502.54,
+        "p256_xmx_ms": 172.79,
+        "p256_base_tok_s": 509.4,
+        "p256_xmx_tok_s": 1481.6,
+        "p1024_base_ms": 2237.35,
+        "p1024_xmx_ms": 899.51,
+        "p1024_base_tok_s": 457.7,
+        "p1024_xmx_tok_s": 1138.4,
+        "decode_tok_s": 113.78
+      },
+      "checks": {
+        "lossless_lookup0_eq_lookup5_0ulp": true,
+        "o_mode_010_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json#/track_b_bonsai_27b_ptq1/lossless_abba",
+      "model": "Bonsai",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "m1_base_tok_s": 17.3,
+        "m1_fast_tok_s": 21.09,
+        "mtp3_base_tok_s": 10.35,
+        "mtp3_fast_tok_s": 43.89,
+        "p256_base_ms": 35084.01,
+        "p256_fast_ms": 2002.72,
+        "p256_base_tok_s": 7.3,
+        "p256_fast_tok_s": 127.8
+      },
+      "checks": {
+        "lossless_fast0_eq_fast1_0ulp": true,
+        "lossless_mtp0_eq_mtp3_0ulp": true,
+        "o_mode_010_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json#/track_b_bonsai_27b_ptq1/balanced_mtp3",
+      "model": "Bonsai",
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "mean_tok_s": 43.89,
+        "code_tok_s": 41.06,
+        "math_tok_s": 50.8,
+        "prose_tok_s": 39.81,
+        "p256_ms": 1972.61,
+        "p256_tok_s": 129.8
+      },
+      "checks": {
+        "o_mode_010_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json#/track_a_qwen4_p2p_qsa_df2/1x_lossless_fast_select_abba",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "base_tok_s": 285.96,
+        "fast_select_tok_s": 286.32
+      },
+      "checks": {
+        "0ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json#/track_a_qwen4_p2p_qsa_df2/p10240_qsa_p2p_abba/2x",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "p10240_base_ms": 1875.78,
+        "p10240_p2p_ms": 1845.64,
+        "p10240_base_tok_s": 5459.0,
+        "p10240_p2p_tok_s": 5548.2,
+        "decode_mean_tok_s": 380.84
+      },
+      "checks": {
+        "0ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json#/track_a_qwen4_p2p_qsa_df2/p10240_qsa_p2p_abba/4x",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "p10240_base_ms": 1624.11,
+        "p10240_p2p_ms": 1614.77,
+        "p10240_base_tok_s": 6305.0,
+        "p10240_p2p_tok_s": 6341.5,
+        "decode_mean_tok_s": 454.49
+      },
+      "checks": {
+        "0ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json#/track_b_inkling2_esimd_p2p/lossless/2x",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "metrics": {
+        "esimd0_tok_s": 251.48,
+        "esimd1_tok_s": 249.3
+      },
+      "checks": {
+        "0ulp_exact_esimd0_eq_esimd1": true,
+        "0ulp_exact_eq_1x": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json#/track_b_inkling2_esimd_p2p/lossless/4x",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "lossless",
+      "metrics": {
+        "esimd0_tok_s": 293.75,
+        "esimd1_tok_s": 284.32
+      },
+      "checks": {
+        "0ulp_exact_esimd0_eq_esimd1": true,
+        "0ulp_exact_eq_1x": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json#/track_b_inkling2_esimd_p2p/balanced/2x",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "balanced",
+      "metrics": {
+        "esimd0_tok_s": 284.32,
+        "esimd1_tok_s": 285.61
+      },
+      "checks": {
+        "0ulp_exact_esimd0_eq_esimd1": true,
+        "0ulp_exact_eq_1x": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json#/track_b_inkling2_esimd_p2p/balanced/4x",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "balanced",
+      "metrics": {
+        "esimd0_tok_s": 342.48,
+        "esimd1_tok_s": 347.46
+      },
+      "checks": {
+        "0ulp_exact_esimd0_eq_esimd1": true,
+        "0ulp_exact_eq_1x": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6y-ptq1-xmx-serving-receipts.json#/track_b_ink_wide_masked_128",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "zero_demand_ms": 72.91,
+        "with_head_ms": 13.22
+      },
+      "checks": {
+        "slot_reuse_ok": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6y-ptq1-xmx-serving-receipts.json#/track_a_bonsai_27b_xmx_t8/lossless_t8",
+      "model": "Bonsai",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "p256_ms": 2034.54,
+        "p256_tok_s": 125.8,
+        "p1024_ms": 8106.43,
+        "p1024_tok_s": 126.3
+      },
+      "checks": {
+        "0ulp_vs_legacy": true,
+        "o_mode_010_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6y-ptq1-xmx-serving-receipts.json#/track_a_bonsai_27b_xmx_t8/balanced_xmx_abba",
+      "model": "Bonsai",
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "p256_t16_ms": 3136.32,
+        "p256_xmx_ms": 377.39,
+        "p256_t16_tok_s": 81.6,
+        "p256_xmx_tok_s": 678.3,
+        "p1024_t16_ms": 12562.4,
+        "p1024_xmx_ms": 1538.8,
+        "p1024_t16_tok_s": 81.5,
+        "p1024_xmx_tok_s": 665.5,
+        "decode_mtp3_tok_s": 38.91,
+        "p256_t8_lossless_tok_s": 125.8
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json#/track_a_mla_moe_phase2_xmx/1x_lossless",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL.gguf",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "p256_base_ms": 233.38,
+        "p256_xmx_ms": 99.49,
+        "p256_base_tok_s": 1096.9,
+        "p256_xmx_tok_s": 2573.1,
+        "p1024_base_ms": 1260.96,
+        "p1024_xmx_ms": 415.34,
+        "p1024_base_tok_s": 812.1,
+        "p1024_xmx_tok_s": 2465.4,
+        "decode_lookup5_tok_s": 231.3
+      },
+      "checks": {
+        "lossless_lookup0_eq_lookup5_0ulp": true,
+        "o_mode_010_0ulp": true,
+        "lossless_exact2_eq_simt_tokens": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json#/track_a_mla_moe_phase2_xmx/1x_balanced",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL.gguf",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "p256_base_ms": 220.3,
+        "p256_xmx_ms": 97.57,
+        "p256_base_tok_s": 1162.1,
+        "p256_xmx_tok_s": 2623.8,
+        "p1024_base_ms": 1026.91,
+        "p1024_xmx_ms": 407.24,
+        "p1024_base_tok_s": 997.2,
+        "p1024_xmx_tok_s": 2514.5,
+        "decode_lookup5_tok_s": 295.09
+      },
+      "checks": {
+        "o_mode_010_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json#/track_a_mla_moe_phase2_xmx/2x_balanced",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL.gguf",
+      "cards": "2x",
+      "mode": "balanced",
+      "metrics": {
+        "p256_base_ms": 168.99,
+        "p256_xmx_ms": 75.38,
+        "p256_base_tok_s": 1514.9,
+        "p256_xmx_tok_s": 3396.1,
+        "p1024_base_ms": 751.43,
+        "p1024_xmx_ms": 315.9,
+        "p1024_base_tok_s": 1362.7,
+        "p1024_xmx_tok_s": 3241.5,
+        "decode_lookup5_tok_s": 369.59
+      },
+      "checks": {
+        "o_mode_010_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json#/track1_qwen35_gpu_mtp/bonsai_27b_ptq1_mtp3",
+      "model": "Bonsai",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "abba_host_mtp_tok_s": 30.95,
+        "abba_gpu_mtp_tok_s": 30.95
+      },
+      "checks": {
+        "exact_0ulp_vs_mtp0": true,
+        "exact_0ulp_gpu_vs_host_mtp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json#/track1_qwen35_gpu_mtp/qwen38_27b_q4km_mtp3",
+      "model": "Qwen3.8",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "host_mtp_tok_s": 44.14,
+        "gpu_mtp_tok_s": 44.12
+      },
+      "checks": {
+        "exact_0ulp_vs_mtp0": true,
+        "exact_0ulp_gpu_vs_host_mtp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json#/track2_inkling_k18_and_tp2_skip_combine/wide_w16_k18",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "abba_base_tok_s": 375.07,
+        "abba_k18_tok_s": 378.12
+      },
+      "checks": {
+        "exact_0ulp_768_tokens": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json#/track2_inkling_k18_and_tp2_skip_combine/tp2_lossless_p512_skip_combine",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "metrics": {
+        "tp2_p512_ms": 266.56,
+        "tp2_p512_tok_s": 1920.8,
+        "tp2_decode_tok_s": 135.28
+      },
+      "checks": {
+        "exact_0ulp_vs_1x": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json#/track3_lfm3_2d_shortconv",
+      "model": "LFM3",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "p256_base_ms": 36.67,
+        "p256_fast_ms": 35.6,
+        "p256_base_tok_s": 6980.2,
+        "p256_fast_tok_s": 7190.0,
+        "p1024_base_ms": 269.5,
+        "p1024_fast_ms": 265.32,
+        "p1024_base_tok_s": 3799.7,
+        "p1024_fast_tok_s": 3859.4
+      },
+      "checks": {
+        "exact_0ulp_p256_and_p1024": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json#/track5_qwen4_atomic_p2p_mailbox_and_prompt_cache",
+      "model": "Qwen4",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "p256_cold_ms": 65.99,
+        "p256_warm_cache_ms": 5.61,
+        "decode_tok_s": 778.84
+      },
+      "checks": {
+        "exact_0ulp_p2p_vs_nop2p": true,
+        "exact_0ulp_prompt_only_cache_restore": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7b-json-schema-kquant-dpas-receipts.json#/track1_qwen4_xebit4_json_schema",
+      "model": "Qwen4",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "unconstrained_1x_tok_s": 592.04,
+        "unconstrained_2x_tok_s": 787.72
+      },
+      "checks": {
+        "unconstrained_0ulp_1x_eq_2x": true,
+        "http_400_gates": true,
+        "seeded_temp07_1x_eq_2x": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7b-json-schema-kquant-dpas-receipts.json#/track2_issue318_q6k_moe_nt2",
+      "model": null,
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "1x_decode_tok_s": 448.6,
+        "2x_decode_tok_s": 638.17
+      },
+      "checks": {
+        "exact_0ulp_1x_eq_2x": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7b-json-schema-kquant-dpas-receipts.json#/track3_issue287_dense_dpas_nt2",
+      "model": null,
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "p512_mt0_ms": 1244.26,
+        "p512_mt1_ms": 1245.09,
+        "decode_mt0_tok_s": 49.96,
+        "decode_mt1_tok_s": 50.05
+      },
+      "checks": {
+        "exact_0ulp_prefill_mt0_vs_mt1": true
+      }
+    }
+  ],
+  "multimodal": {
+    "vision": [
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/10",
+        "model_label": "Qwen3.5-4B (Q4_K_M)",
+        "arch": "qwen35",
+        "resolution_id": "ocr_512",
+        "width": 512,
+        "height": 512,
+        "encode_cold_ms": 63.0,
+        "prefill_ttft_ms": 211.3,
+        "decode_tok_s": 129.6,
+        "exact_match": true,
+        "ocr_recall": 1.0,
+        "xmx_token_parity": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/11",
+        "model_label": "Qwen3.5-4B (Q4_K_M)",
+        "arch": "qwen35",
+        "resolution_id": "table_1024",
+        "width": 1024,
+        "height": 1024,
+        "encode_cold_ms": 123.0,
+        "prefill_ttft_ms": 571.9,
+        "decode_tok_s": 130.6,
+        "exact_match": false,
+        "ocr_recall": 0.25,
+        "table_qa_accuracy": 0.25,
+        "xmx_token_parity": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/12",
+        "model_label": "Qwen3.5-4B (Q4_K_M)",
+        "arch": "qwen35",
+        "resolution_id": "browser_1080p",
+        "width": 1920,
+        "height": 1080,
+        "encode_cold_ms": 374.0,
+        "prefill_ttft_ms": 1084.4,
+        "decode_tok_s": 128.2,
+        "exact_match": false,
+        "ocr_recall": 0.5,
+        "ui_hit": false,
+        "xmx_token_parity": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/16",
+        "model_label": "Inkling-2-Mini + DFlash-2",
+        "arch": "inkling2",
+        "resolution_id": "ocr_512",
+        "width": 512,
+        "height": 512,
+        "encode_cold_ms": 47.0,
+        "prefill_ttft_ms": 231.6,
+        "decode_tok_s": 128.5,
+        "xmx_token_parity": false
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/17",
+        "model_label": "Inkling-2-Mini + DFlash-2",
+        "arch": "inkling2",
+        "resolution_id": "table_1024",
+        "width": 1024,
+        "height": 1024,
+        "encode_cold_ms": 69.0,
+        "prefill_ttft_ms": 647.9,
+        "decode_tok_s": 259.9,
+        "xmx_token_parity": false
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/18",
+        "model_label": "Inkling-2-Mini + DFlash-2",
+        "arch": "inkling2",
+        "resolution_id": "browser_1080p",
+        "width": 1920,
+        "height": 1080,
+        "encode_cold_ms": 173.0,
+        "prefill_ttft_ms": 1143.7,
+        "decode_tok_s": 121.0,
+        "xmx_token_parity": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/22",
+        "model_label": "Qwen3.8-27B Q4_K_M + MTP (1x)",
+        "arch": "qwen35",
+        "resolution_id": "ocr_512",
+        "width": 512,
+        "height": 512,
+        "encode_cold_ms": 70.0,
+        "prefill_ttft_ms": 968.0,
+        "decode_tok_s": 49.4,
+        "exact_match": true,
+        "ocr_recall": 1.0,
+        "xmx_token_parity": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/23",
+        "model_label": "Qwen3.8-27B Q4_K_M + MTP (1x)",
+        "arch": "qwen35",
+        "resolution_id": "table_1024",
+        "width": 1024,
+        "height": 1024,
+        "encode_cold_ms": 184.0,
+        "prefill_ttft_ms": 3078.0,
+        "decode_tok_s": 57.0,
+        "exact_match": false,
+        "ocr_recall": 0.75,
+        "table_qa_accuracy": 0.75,
+        "xmx_token_parity": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/24",
+        "model_label": "Qwen3.8-27B Q4_K_M + MTP (1x)",
+        "arch": "qwen35",
+        "resolution_id": "browser_1080p",
+        "width": 1920,
+        "height": 1080,
+        "encode_cold_ms": 563.0,
+        "prefill_ttft_ms": 5776.2,
+        "decode_tok_s": 55.7,
+        "exact_match": false,
+        "ocr_recall": 0.5,
+        "ui_hit": false,
+        "xmx_token_parity": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/0",
+        "model_label": "2× Qwen4-35B-A3B XeBit4 + DFlash-2",
+        "arch": "qwen4exp",
+        "resolution_id": "ocr_512",
+        "width": 512,
+        "height": 512,
+        "encode_cold_ms": 40.0,
+        "prefill_ttft_ms": 87.7,
+        "decode_tok_s": 450.8,
+        "exact_match": true,
+        "ocr_recall": 1.0
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/1",
+        "model_label": "2× Qwen4-35B-A3B XeBit4 + DFlash-2",
+        "arch": "qwen4exp",
+        "resolution_id": "table_1024",
+        "width": 1024,
+        "height": 1024,
+        "encode_cold_ms": 164.0,
+        "prefill_ttft_ms": 239.9,
+        "decode_tok_s": 478.6,
+        "exact_match": false,
+        "ocr_recall": 0.5,
+        "table_qa_accuracy": 0.5
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/2",
+        "model_label": "2× Qwen4-35B-A3B XeBit4 + DFlash-2",
+        "arch": "qwen4exp",
+        "resolution_id": "browser_1080p",
+        "width": 1920,
+        "height": 1080,
+        "encode_cold_ms": 529.0,
+        "prefill_ttft_ms": 324.1,
+        "decode_tok_s": 403.8,
+        "exact_match": false,
+        "ocr_recall": 0.5,
+        "ui_hit": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/3",
+        "model_label": "2× Ornith-1.5-35B-A3B Q4_K_M + MTP",
+        "arch": "qwen35moe",
+        "resolution_id": "ocr_512",
+        "width": 512,
+        "height": 512,
+        "encode_cold_ms": 64.0,
+        "prefill_ttft_ms": 273.0,
+        "decode_tok_s": 183.8,
+        "exact_match": true,
+        "ocr_recall": 1.0
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/4",
+        "model_label": "2× Ornith-1.5-35B-A3B Q4_K_M + MTP",
+        "arch": "qwen35moe",
+        "resolution_id": "table_1024",
+        "width": 1024,
+        "height": 1024,
+        "encode_cold_ms": 164.0,
+        "prefill_ttft_ms": 434.2,
+        "decode_tok_s": 224.4,
+        "exact_match": false,
+        "ocr_recall": 0.25,
+        "table_qa_accuracy": 0.25
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/5",
+        "model_label": "2× Ornith-1.5-35B-A3B Q4_K_M + MTP",
+        "arch": "qwen35moe",
+        "resolution_id": "browser_1080p",
+        "width": 1920,
+        "height": 1080,
+        "encode_cold_ms": 529.0,
+        "prefill_ttft_ms": 806.6,
+        "decode_tok_s": 228.6,
+        "exact_match": false,
+        "ocr_recall": 0.5,
+        "ui_hit": false
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/6",
+        "model_label": "1× Qwen4-35B-A3B UD-Q4_K_XL + DFlash-2",
+        "arch": "qwen4exp",
+        "resolution_id": "ocr_512",
+        "width": 512,
+        "height": 512,
+        "encode_cold_ms": 85.0,
+        "prefill_ttft_ms": 104.8,
+        "decode_tok_s": 290.17,
+        "exact_match": true,
+        "ocr_recall": 1.0
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/34",
+        "model_label": "LFM2-VL-1.6B (Q8_0)",
+        "arch": "lfm2",
+        "resolution_id": "ocr_512",
+        "width": 512,
+        "height": 512,
+        "encode_cold_ms": 121.0,
+        "prefill_ttft_ms": 103.0,
+        "decode_tok_s": 289.4,
+        "exact_match": true,
+        "ocr_recall": 1.0
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/35",
+        "model_label": "LFM2-VL-1.6B (Q8_0)",
+        "arch": "lfm2",
+        "resolution_id": "table_1024",
+        "width": 1024,
+        "height": 1024,
+        "encode_cold_ms": 179.0,
+        "prefill_ttft_ms": 323.7,
+        "decode_tok_s": 219.5,
+        "exact_match": true,
+        "ocr_recall": 1.0,
+        "table_qa_accuracy": 1.0
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/36",
+        "model_label": "LFM2-VL-1.6B (Q8_0)",
+        "arch": "lfm2",
+        "resolution_id": "browser_1080p",
+        "width": 1920,
+        "height": 1080,
+        "encode_cold_ms": 182.0,
+        "prefill_ttft_ms": 315.2,
+        "decode_tok_s": 221.1,
+        "exact_match": false,
+        "ocr_recall": 0.0,
+        "ui_hit": false
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/37",
+        "model_label": "LFM2-VL-1.6B (Q2_K)",
+        "arch": "lfm2",
+        "resolution_id": "ocr_512",
+        "width": 512,
+        "height": 512,
+        "encode_cold_ms": 96.0,
+        "prefill_ttft_ms": 369.0,
+        "decode_tok_s": 159.5,
+        "exact_match": true,
+        "ocr_recall": 1.0
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/38",
+        "model_label": "LFM2-VL-1.6B (Q2_K)",
+        "arch": "lfm2",
+        "resolution_id": "table_1024",
+        "width": 1024,
+        "height": 1024,
+        "encode_cold_ms": 181.0,
+        "prefill_ttft_ms": 1304.9,
+        "decode_tok_s": 136.8,
+        "exact_match": false,
+        "ocr_recall": 0.0,
+        "table_qa_accuracy": 0.0
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/runs/39",
+        "model_label": "LFM2-VL-1.6B (Q2_K)",
+        "arch": "lfm2",
+        "resolution_id": "browser_1080p",
+        "width": 1920,
+        "height": 1080,
+        "encode_cold_ms": 180.0,
+        "prefill_ttft_ms": 1278.6,
+        "decode_tok_s": 137.1,
+        "exact_match": false,
+        "ocr_recall": 0.0,
+        "ui_hit": false
+      }
+    ],
+    "video": [
+      {
+        "source": "docs/release-notes/arcane-v1.6q-video-receipts.json#/video_runs/0",
+        "model_label": "Qwen3.5-4B (Q4_K_M)",
+        "case": "video_4f_512x512",
+        "n_frames": 4,
+        "encode_cold_ms": 63.0,
+        "frames_per_s": 63.49,
+        "prefill_ttft_ms": 296.627,
+        "decode_tok_s": 130.42,
+        "temporal_recall": 0.0,
+        "temporal_order_ok": false
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6q-video-receipts.json#/video_runs/1",
+        "model_label": "2× Qwen4-35B-A3B XeBit4 + DFlash-2",
+        "case": "video_4f_512x512",
+        "n_frames": 4,
+        "encode_cold_ms": 109.0,
+        "frames_per_s": 36.7,
+        "prefill_ttft_ms": 125.677,
+        "decode_tok_s": 489.69,
+        "temporal_recall": 1.0,
+        "temporal_order_ok": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6q-video-receipts.json#/video_runs/2",
+        "model_label": "2× Ornith-1.5-35B-A3B Q4_K_M + MTP",
+        "case": "video_4f_512x512",
+        "n_frames": 4,
+        "encode_cold_ms": 110.0,
+        "frames_per_s": 36.36,
+        "prefill_ttft_ms": 230.625,
+        "decode_tok_s": 214.04,
+        "temporal_recall": 1.0,
+        "temporal_order_ok": true
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6q-video-receipts.json#/qwen35_8frame_video_runs/0",
+        "model_label": "Qwen3.5-4B (Q4_K_M)",
+        "case": "video_8f_512x512",
+        "n_frames": 8,
+        "encode_cold_ms": 123.0,
+        "frames_per_s": 65.04,
+        "prefill_ttft_ms": 553.548,
+        "decode_tok_s": 130.8,
+        "temporal_recall": 0.875,
+        "temporal_order_ok": false
+      },
+      {
+        "source": "docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json#/video_8f_1080p_wave16s",
+        "models": {
+          "Qwen3.5-4B (Q4_K_M)": {
+            "video_8f_1080p_ms": 1553.0,
+            "video_8f_1080p_fps": 5.15
+          },
+          "2× Qwen4-35B-A3B XeBit4 + DFlash-2": {
+            "video_8f_1080p_ms": 2128.0,
+            "video_8f_1080p_fps": 3.76
+          }
+        }
+      }
+    ],
+    "audio": [
+      {
+        "source": "docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json#/live_xpu_asr_to_qwen4",
+        "asr_model": "openai/whisper-tiny.en",
+        "asr_device": "xpu:5",
+        "llm_model": "2x Qwen4-35B-A3B XeBit4 + DFlash-2 (cards 0,1)",
+        "clip_seconds": 12.0,
+        "cold_e2e_ms": 508.28
+      }
+    ],
+    "mode_comparison": [
+      {
+        "source": "docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json#/track_b_vit_fast_fp16",
+        "o_mode_cache_isolation_0ulp": true,
+        "o_mode_qwen35_1080p_cold_lossless_ms": 413.0,
+        "o_mode_qwen35_1080p_cold_balanced_ms": 365.0,
+        "lossless_12_of_12_0ulp_vs_w16s": true,
+        "models": {
+          "inkling-2-mini": {
+            "ocr_512": {
+              "lossless_ms": 15.0,
+              "balanced_ms": 13.0,
+              "speedup": 1.15,
+              "seq4_img_per_s": 76.9
+            },
+            "table_1024": {
+              "lossless_ms": 71.0,
+              "balanced_ms": 62.3,
+              "speedup": 1.14,
+              "seq4_img_per_s": 16.1
+            },
+            "browser_1080p": {
+              "lossless_ms": 174.0,
+              "balanced_ms": 160.3,
+              "speedup": 1.08,
+              "seq4_img_per_s": 6.3
+            }
+          },
+          "qwen3.5-4b": {
+            "ocr_512": {
+              "lossless_ms": 21.0,
+              "balanced_ms": 17.0,
+              "speedup": 1.24,
+              "seq4_img_per_s": 58.8
+            },
+            "table_1024": {
+              "lossless_ms": 121.0,
+              "balanced_ms": 106.0,
+              "speedup": 1.14,
+              "seq4_img_per_s": 9.4
+            },
+            "browser_1080p": {
+              "lossless_ms": 377.0,
+              "balanced_ms": 369.0,
+              "speedup": 1.02,
+              "cold_lossless_ms": 413.0,
+              "cold_balanced_ms": 365.0
+            },
+            "video_8f_1080p": {
+              "lossless_ms": 1554.0,
+              "balanced_ms": 1510.0,
+              "speedup": 1.03,
+              "balanced_fps": 5.3
+            }
+          },
+          "lfm2-vl-1.6b-q8": {
+            "ocr_512": {
+              "lossless_ms": 42.0,
+              "balanced_ms": 36.0,
+              "speedup": 1.17,
+              "seq4_img_per_s": 27.8
+            },
+            "table_1024": {
+              "lossless_ms": 181.0,
+              "balanced_ms": 160.0,
+              "speedup": 1.13,
+              "seq4_img_per_s": 6.2
+            },
+            "browser_1080p": {
+              "lossless_ms": 181.0,
+              "balanced_ms": 162.7,
+              "speedup": 1.11,
+              "seq4_img_per_s": 6.2
+            }
+          },
+          "qwen4-35b-a3b-xebit4-tp2": {
+            "ocr_512": {
+              "lossless_ms": 34.0,
+              "balanced_ms": 30.0,
+              "speedup": 1.13,
+              "seq4_img_per_s": 33.3
+            },
+            "table_1024": {
+              "lossless_ms": 163.0,
+              "balanced_ms": 153.0,
+              "speedup": 1.06,
+              "seq4_img_per_s": 6.5
+            },
+            "browser_1080p": {
+              "lossless_ms": 530.0,
+              "balanced_ms": 530.0,
+              "speedup": 1.0,
+              "seq4_img_per_s": 1.9
+            },
+            "video_8f_1080p": {
+              "lossless_ms": 2129.0,
+              "balanced_ms": 2123.0,
+              "speedup": 1.0,
+              "balanced_fps": 3.77
+            }
+          }
+        }
+      }
+    ]
+  },
+  "coverage": {
+    "6x": {
+      "status": "pending receipt",
+      "sources": []
+    },
+    "128k": {
+      "status": "pending receipt",
+      "sources": []
+    }
+  }
+}

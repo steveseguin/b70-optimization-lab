@@ -3,126 +3,119 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Prefill speed vs clock rate & power — neural.download</title>
-<meta name="description" content="Why prefill is compute-bound (scales with GPU clock and power) while decode is memory-bandwidth-bound — and what that means for tuning a local LLM on Intel Arc.">
+<title>Why the first token takes time — neural.download</title>
+<meta name="description" content="Measure prefill separately from decode. Compare Arcane v1.7a ShortConv timings and learn why GPU clock rate alone cannot predict latency.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn/prefill-vs-clockrate.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/prefill-vs-clockrate.html">
-<meta property="og:title" content="Prefill speed vs clock rate &amp; power — neural.download">
-<meta property="og:description" content="Why prefill is compute-bound (scales with GPU clock and power) while decode is memory-bandwidth-bound — and what that means for tuning a local LLM on Intel Arc.">
+<meta property="og:title" content="Why the first token takes time — neural.download">
+<meta property="og:description" content="Measure prefill separately from decode. Compare Arcane v1.7a ShortConv timings and learn why GPU clock rate alone cannot predict latency.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/prefill-vs-clockrate.html">
-<meta name="twitter:title" content="Prefill speed vs clock rate &amp; power — neural.download">
-<meta name="twitter:description" content="Why prefill is compute-bound (scales with GPU clock and power) while decode is memory-bandwidth-bound — and what that means for tuning a local LLM on Intel Arc.">
+<meta name="twitter:title" content="Why the first token takes time — neural.download">
+<meta name="twitter:description" content="Measure prefill separately from decode. Compare Arcane v1.7a ShortConv timings and learn why GPU clock rate alone cannot predict latency.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"Prefill speed vs clock rate & power","description":"Why prefill is compute-bound (scales with GPU clock and power) while decode is memory-bandwidth-bound \u2014 and what that means for tuning a local LLM on Intel Arc.","url":"https://neural.download/learn/prefill-vs-clockrate.html","dateModified":"2026-08-23","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","tokens per second"]}
+{"@context":"https://schema.org","@type":"TechArticle","name":"Why the first token takes time","description":"Measure prefill separately from decode. Compare Arcane v1.7a ShortConv timings and learn why GPU clock rate alone cannot predict latency.","url":"https://neural.download/learn/prefill-vs-clockrate.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Why the first token takes time","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Prefill speed vs clock rate & power","item":"https://neural.download/learn/prefill-vs-clockrate.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Why the first token takes time","item":"https://neural.download/learn/prefill-vs-clockrate.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
 </head>
-<body>
+<body class="learn article-page" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="../models/">Models</a>
-    <a href="../learn.html" aria-current="page">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 05</p>
-  <p class="eyebrow">Tune for speed</p>
-  <h1>Prefill speed vs clock rate</h1>
-  <p>The two halves of a request are limited by two different things. Prefill is starved for <strong>compute</strong> — it loves clock speed and power. Decode is starved for <strong>memory bandwidth</strong> — more clock barely helps it. Knowing which is which tells you what to tune and what to buy.</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 05 <span>/</span> Arcane v1.7a</p>
+  <h1>Why the first token takes time</h1>
+  <p>A long document can leave you waiting for the first word even when the rest of the answer streams quickly. Measure those two parts separately before deciding where to tune.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose">
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#phases">Two phases</a>
+    <a href="#shortconv">ShortConv timings</a>
+    <a href="#diagnosis">Find the delay</a>
+  </aside>
+  <article class="prose">
+  <h2 id="phases">Reading and writing use the GPU differently</h2>
+  <p><strong>Prefill</strong> processes the prompt in groups of tokens. Matrix kernels can reuse weights across many rows. Compute throughput matters here, along with the prompt length, attention pattern and memory traffic.</p>
+  <p><strong>Decode</strong> generates the reply. With one user, the GPU often spends much of a step fetching weights and reading the KV cache. <a href="speculative-methods.html">Speculation</a> can verify several guesses together. <a href="multi-user.html">Batching</a> shares work across conversations.</p>
+  <p>Clock rate alone cannot tell you how long either phase will take. A faster compute unit can spend the same time waiting on a memory read or a CPU submission. The release tests below change software and supply no controlled frequency sweep.</p>
 
-  <div class="tldr">
-    <h2>The short version</h2>
-    <ul>
-      <li><strong>Prefill = compute-bound.</strong> It scales with the GPU's clock and power budget. A faster or higher-power card reads your prompt faster.</li>
-      <li><strong>Decode = memory-bandwidth-bound.</strong> It's waiting on memory, not math, so raising the clock does little. This is why decode draws <em>less</em> power than prefill.</li>
-      <li>To speed up <strong>prefill</strong>: more compute / clock / power headroom.</li>
-      <li>To speed up <strong>decode</strong>: more memory bandwidth, a smaller model, or a <a href="speculative-methods.html">speculative trick</a> that does more per memory read.</li>
-    </ul>
+  <h2 id="shortconv">One kernel change at two prompt lengths</h2>
+  <p>Wave 17A split the short convolution work across two dimensions on the LFM model path. The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">v1.7a ShortConv check</a> reports exact results at both input lengths. Compare across each row. Lower time means faster prefill.</p>
+  <div class="scroller" role="region" aria-label="ShortConv prefill from the Wave 17A receipt" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Prompt tokens</th><th scope="col">Original</th><th scope="col">Parallel ShortConv</th><th scope="col">New prefill (tok/s)</th></tr></thead>
+    <tbody>
+      <tr><td>256</td><td>36.67 ms</td><td>35.60 ms</td><td>7,190.0</td></tr>
+      <tr><td>1,024</td><td>269.50 ms</td><td>265.32 ms</td><td>3,859.4</td></tr>
+    </tbody>
+  </table></div>
+  <p>The longer prompt took more time and processed fewer tokens per second. Both figures cover prompt processing in an engine test. Neither includes the client’s full wait or the speed of the generated reply.</p>
+
+  <h2 id="diagnosis">Choose the next measurement</h2>
+  <ul>
+    <li><strong>Slow first word, fast reply.</strong> Compare the actual prompt size and prefill time. Check queue time, cache hits and image encoding separately.</li>
+    <li><strong>Fast first word, slow reply.</strong> Compare the same model with drafting off and on. Check accepted tokens per step and time spent verifying guesses.</li>
+    <li><strong>Only slow on several cards.</strong> Check <a href="runtimes.html#multi-gpu">peer access</a> and <a href="host-tuning.html">host submission delays</a>.</li>
+  </ul>
+  <aside class="callout key"><strong class="tag">A useful counterexample</strong>
+    <p>In the <a href="../docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json">Wave 16V XeBit4 check</a>, the four-card fused path cut Qwen4 prefill from 7.50 to 6.88 ms at 512 tokens. At 2,048 tokens it went from 293.87 to 295.55 ms. The short test alone would have pointed to the wrong choice for longer inputs.</p>
+  </aside>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="context-length.html"><b>Context length →</b><span>Tell a configured window from a filled prompt and read the 128K chart.</span></a>
+      <a href="host-tuning.html"><b>Host tuning →</b><span>Look for delays between CPU submissions and GPU work on your machine.</span></a>
+      <a href="speculative-methods.html"><b>Speculative decoding →</b><span>Try DFlash-2 with DDTree, Qwen4’s 1207 MTP head or PromptLookup.</span></a>
   </div>
-
-  <h2>Two phases, two bottlenecks</h2>
-  <p>Prefill reads your whole prompt in parallel — thousands of multiply-adds firing at once. The GPU's arithmetic units are the limit, so prefill behaves like a classic compute benchmark: give it more clock and more power and it goes faster.</p>
-  <p>Decode is the opposite. To write each new token the GPU must read the entire model (and the growing <a href="kv-cache-precision.html">KV cache</a>) out of memory, do a relatively small amount of math, and repeat. It spends most of each token <em>waiting for memory</em>. Cranking the clock speeds up math that wasn't the bottleneck, so decode barely moves.</p>
-
-  <div class="callout key">
-    <span class="tag">The mental model</span>
-    <p>Prefill is like <strong>how fast you can read a page</strong> — more brainpower helps. Decode is like <strong>how fast pages arrive in the mail</strong> — thinking faster doesn't make the mail truck quicker. For local LLMs, "the mail truck" is memory bandwidth.</p>
-  </div>
-
-  <h2>The evidence: decode isn't compute-starved</h2>
-  <p>A telling clue is power draw. If decode were compute-bound it would pin the card at its power limit. It doesn't — and it draws <em>less</em> power as it becomes more efficient. A community B70 run recorded GPU power across multi-token-prediction settings while decode throughput went <em>up</em>: <span class="badge comm">Community</span></p>
-  <figure class="chart">
-    <h4>GPU power during decode, by MTP setting</h4>
-    <img src="assets/power-mtp.svg" alt="Bar chart of GPU watts during decode: 230 W with MTP off, dropping to 186, 174, 174, and 176 W as MTP increases.">
-    <figcaption>Power falls from 230 W to ~174 W as MTP raises throughput — the card is doing more useful work with less power because decode was never compute-limited. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/community/field-reports/reddit-arc-b70-vllm-52tps/README.md">Field report</a>.</figcaption>
-  </figure>
-  <p>If throughput and power both fell, you'd suspect throttling. Here throughput <em>rose</em> while power fell — the signature of a workload that was waiting on memory, not on the clock.</p>
-
-  <h2>Prefill, measured</h2>
-  <p>Prefill throughput on our single-B70 Q4_K_M lane, as context grows: <span class="badge lab">Lab-measured</span></p>
-  <figure class="chart">
-    <h4>Prefill rate vs context</h4>
-    <img src="assets/ctx-prefill.svg" alt="Line chart of prefill tokens per second peaking near 890 around 4K context then easing to about 670 by 32K.">
-    <figcaption>Hundreds of tokens per second — an order of magnitude above the decode rate, because it's compute-parallel. It's this number that a faster clock or a beefier card would lift most. <a href="../experiments/qwen38-27b-b70/data/2026-08-22-q4km-tp1-context-kv-sweep.json">Raw data</a>.</figcaption>
-  </figure>
-
-  <div class="callout warn">
-    <span class="tag">What to be aware of</span>
-    <p>We have <strong>not</strong> run a controlled clock/frequency sweep on the B70, so we're not quoting a "tok/s per MHz" curve — the clock relationship above is the <em>physical</em> behavior of compute-bound vs bandwidth-bound work, corroborated by the power evidence, not a measured lab line. Two practical consequences hold regardless: a <strong>power or thermal cap</strong> hits prefill first (the community run noted a B65 losing throughput at a 150 W limit), and <strong>underclocking to save power</strong> costs you prefill and first-token latency far more than it costs decode.</p>
-  </div>
-
-  <div class="callout good">
-    <span class="tag">Recommendation</span>
-    <p>If your pain is <strong>long-prompt first-token latency</strong>, that's a prefill/compute problem — give the card headroom (power, cooling, clocks) or add compute. If your pain is <strong>slow word-by-word output</strong>, that's a decode/bandwidth problem — clocks won't fix it; reach for a smaller model, keep <a href="kv-cache-precision.html">KV at f16</a>, or use <a href="mtp-ladder.html">MTP</a>. Buying decisions follow the same split: for chat and code, prioritize memory bandwidth; for heavy document ingestion, prioritize compute.</p>
-  </div>
-
-  <div class="related">
-    <h2>Keep going</h2>
-    <div class="related-grid">
-      <a href="context-length.html"><b>Context length</b><span>Where prefill and TTFT come from</span></a>
-      <a href="mtp-ladder.html"><b>MTP 1·2·3·4</b><span>Beating the bandwidth wall on decode</span></a>
-      <a href="hardware.html"><b>Hardware</b><span>Bandwidth vs compute across cards</span></a>
-      <a href="../learn.html"><b>All guides</b><span>Back to the Learn index</span></a>
-    </div>
-  </div>
-
-</div></div></main>
+</section>
+</div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 </body>
 </html>

@@ -253,9 +253,9 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
     const int eff_chunk = std::max(1, std::min(max_chunk, chunk_cap));
     size_t restored = 0;
     int32_t next_tok = -1;
-    // Wave-10B: while sampling, never reuse a cached greedy next_tok; restore at most n - 1 tokens so the
-    // last prompt token is evaluated and sampled at abs_pos n - 1, and never store a sampled next_tok.
-    const bool sampling = g.sampling_active();
+    // Recompute the last row under the current sampler or schema. Neither
+    // kind of prediction can stand in for a cached greedy next_tok.
+    const bool sampling = g.sampling_active() || g.json_active();
     const size_t lookup_n = sampling ? n - 1 : n;
     if (hc.active(g.hc_wide_slots()) && cur == 0 && lookup_n > 0) {
         if (const HostCacheEntry* hit = hc.cache.find_longest_prefix(g.hc_key(), tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/sampling)) {

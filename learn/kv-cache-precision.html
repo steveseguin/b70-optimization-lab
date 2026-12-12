@@ -3,154 +3,120 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KV cache precision: KV8 vs KV16 vs FP8 — neural.download</title>
-<meta name="description" content="What the KV cache is, and why an 8-bit KV cache saves memory but its decode-speed cost grows with context — measured 0 to 32K on an Intel Arc Pro B70.">
+<title>KV cache precision and paging — neural.download</title>
+<meta name="description" content="Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn/kv-cache-precision.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/kv-cache-precision.html">
-<meta property="og:title" content="KV cache precision: KV8 vs KV16 vs FP8 — neural.download">
-<meta property="og:description" content="What the KV cache is, and why an 8-bit KV cache saves memory but its decode-speed cost grows with context — measured 0 to 32K on an Intel Arc Pro B70.">
+<meta property="og:title" content="KV cache precision and paging — neural.download">
+<meta property="og:description" content="Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/kv-cache-precision.html">
-<meta name="twitter:title" content="KV cache precision: KV8 vs KV16 vs FP8 — neural.download">
-<meta name="twitter:description" content="What the KV cache is, and why an 8-bit KV cache saves memory but its decode-speed cost grows with context — measured 0 to 32K on an Intel Arc Pro B70.">
+<meta name="twitter:title" content="KV cache precision and paging — neural.download">
+<meta name="twitter:description" content="Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"KV cache precision: KV8 vs KV16 vs FP8","description":"What the KV cache is, and why an 8-bit KV cache saves memory but its decode-speed cost grows with context \u2014 measured 0 to 32K on an Intel Arc Pro B70.","url":"https://neural.download/learn/kv-cache-precision.html","dateModified":"2026-08-23","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","tokens per second"]}
+{"@context":"https://schema.org","@type":"TechArticle","name":"KV cache precision and paging","description":"Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.","url":"https://neural.download/learn/kv-cache-precision.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"KV cache precision and paging","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"KV cache precision: KV8 vs KV16 vs FP8","item":"https://neural.download/learn/kv-cache-precision.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"KV cache precision and paging","item":"https://neural.download/learn/kv-cache-precision.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
 </head>
-<body>
+<body class="learn article-page" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="../models/">Models</a>
-    <a href="../learn.html" aria-current="page">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 03</p>
-  <p class="eyebrow">Tune for speed</p>
-  <h1>KV cache precision: KV8 vs KV16 vs FP8</h1>
-  <p>An 8-bit KV cache is sold as free memory savings. It is not free — on our lane its decode cost is invisible at short context and brutal at long context. Here's the measured shape and how to choose.</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 03 <span>/</span> Arcane v1.7a</p>
+  <h1>KV cache precision and paging</h1>
+  <p>The model needs a way to look back at earlier tokens. How it stores that history affects memory use, speed and the answers you get.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose">
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#keys">What KV holds</a>
+    <a href="#paging">How paging works</a>
+    <a href="#precision">Precision and quality</a>
+    <a href="#budget">When memory is tight</a>
+  </aside>
+  <article class="prose">
+  <h2 id="keys">What does the cache remember?</h2>
+  <p>Attention layers compute keys and values for each new token. A query uses the keys to find relevant earlier positions, then combines their values. Keeping those tensors on the GPU saves the work of recomputing them at every step.</p>
+  <p>Model weights are shared across requests. Each independent conversation has its own history. Both a longer prompt and <a href="multi-user.html">more active conversations</a> can increase the memory needed for KV.</p>
 
-  <div class="tldr">
-    <h2>The short version</h2>
-    <ul>
-      <li><strong>KV16 (f16)</strong> is the speed choice. Decode barely drops as context grows.</li>
-      <li><strong>KV8 (q8_0)</strong> roughly halves KV memory, but its decode penalty <strong>grows with context</strong>: ~2% slower at an empty prompt, <strong>~51% slower at 32K</strong> on our Q4_K_M B70 lane.</li>
-      <li>Prefill (reading your prompt) barely cares about KV precision either way.</li>
-      <li><strong>Use KV8 only when you need the memory</strong> to fit a long context on the card — not as a default speed setting.</li>
-    </ul>
-  </div>
+  <h2 id="paging">Hardware MMU and 2 MiB VMM pages</h2>
+  <p>On supported paths, Arcane’s <strong>VMM paged KV</strong> reserves a contiguous range of virtual addresses for the cache. Level Zero maps physical GPU memory in 2 MiB pages as the sequence grows. The hardware memory management unit (MMU) translates the addresses when the kernel reads them.</p>
+  <p>That lets a kernel see a continuous array even when the underlying memory arrives in pieces. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/runtime/xe2_vmm_kv.hpp">allocator</a> checks available memory as it maps pages. A long <a href="context-length.html">configured window</a> can still run out of space as you fill it.</p>
+  <aside class="callout key"><strong class="tag">Three independent choices</strong>
+    <p>Paging controls when memory is allocated. Precision controls how many bits a value occupies. Prefix reuse controls how much work a later request can skip. A fresh prompt can use paged FP16 KV without reusing a single earlier token.</p>
+  </aside>
 
-  <h2>What the KV cache actually is</h2>
-  <p>When a model reads your prompt, every token produces two vectors per attention layer — a <em>key</em> and a <em>value</em>. The model keeps them so that when it writes the next word it can "look back" at everything so far without recomputing it. That stored pile of keys and values is the <strong>KV cache</strong>, and it grows by one slot per token, forever, until the request ends.</p>
-  <p>Two things follow. First, the cache gets big — it is usually the main thing eating your spare VRAM at long context. Second, on every single decoded token the GPU has to <em>read the entire cache back</em> out of memory. That second fact is the whole story of this guide.</p>
-
-  <h2>The knob: how each KV slot is stored</h2>
-  <ul>
-    <li><strong>KV16 / f16</strong> — 16 bits per number. The default. Biggest, but stored exactly as the model produced it.</li>
-    <li><strong>KV8 / q8_0</strong> — 8-bit quantized. Roughly half the size. Each slot must be <em>de-quantized</em> back to a real number every time it's read.</li>
-    <li><strong>FP8</strong> — an 8-bit floating format used by vLLM's XPU path (a different runtime; see <a href="runtimes.html">Runtimes</a>). Same memory idea, different backend and dequant path, so its speed tradeoff can differ from llama.cpp's q8_0.</li>
-  </ul>
-
-  <h2>What we measured</h2>
-  <p>Single Arc Pro B70, Qwen3.8-27B Q4_K_M, one card (TP1), context filled from empty to 32K, everything identical except the KV format. <span class="badge lab">Lab-measured</span></p>
-
-  <figure class="chart">
-    <h4>Decode: the penalty grows with context</h4>
-    <img src="assets/kv-decode.svg" alt="Line chart of decode tokens per second versus context length. KV f16 stays near flat from 24.8 at 0 to 21.8 at 32K. KV q8_0 starts at 24.3 but falls steeply to 10.7 at 32K.">
-    <figcaption>KV f16 barely sags. KV q8_0 tracks it at first, then falls off a cliff as the cache fills. <a href="../experiments/qwen38-27b-b70/data/2026-08-22-q4km-tp1-context-kv-sweep.json">Raw data</a>.</figcaption>
-  </figure>
-
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Context</th><th class="num">Decode KV f16</th><th class="num">Decode KV q8_0</th><th class="num">q8 vs f16</th></tr></thead>
+  <h2 id="precision">Keep the cache at full precision</h2>
+  <p>Arcane v1.7a defaults to <strong>Lossless with FP16 KV</strong>. A four-bit model can still use 16-bit keys and values. Other runtimes may use BF16 for a full 16-bit cache.</p>
+  <div class="scroller" role="region" aria-label="KV formats and their trade-offs" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Format</th><th scope="col">Effect</th></tr></thead>
     <tbody>
-      <tr><td>0</td><td class="num">24.81</td><td class="num">24.27</td><td class="num">−2.2%</td></tr>
-      <tr><td>4K</td><td class="num">24.25</td><td class="num">21.05</td><td class="num">−13.2%</td></tr>
-      <tr><td>8K</td><td class="num">23.83</td><td class="num">18.68</td><td class="num">−21.6%</td></tr>
-      <tr><td>16K</td><td class="num">23.10</td><td class="num">14.86</td><td class="num">−35.7%</td></tr>
-      <tr><td>32K</td><td class="num best">21.77</td><td class="num">10.66</td><td class="num">−51.0%</td></tr>
+      <tr><td>FP16 or BF16</td><td>Full 16-bit storage. Match the reference runtime’s format.</td></tr>
+      <tr><td>Q8_0</td><td>Quantized blocks with scale data. Conversion can add work and rounding can change the next token.</td></tr>
+      <tr><td>FP8</td><td>Eight-bit floating point. This also changes precision and requires its own quality checks.</td></tr>
     </tbody>
   </table></div>
+  <p>In the <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">v1.6 sweep</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling retained FP16 KV and changed expert calculations instead. <strong>Balanced and Speed are both lossy.</strong> Check <code>mode</code> and <code>kv</code> together at <code>/health</code>.</p>
 
-  <div class="callout key">
-    <span class="tag">Why it grows</span>
-    <p>Every decoded token reads the whole KV cache. With q8_0, every one of those reads also has to un-pack an 8-bit number back into a real one. At an empty prompt there's almost nothing to unpack, so the two are tied. By 32K the GPU is de-quantizing a huge cache on <em>every</em> token, and that work — not the memory saving — dominates. The cost scales with how full your context is.</p>
+  <h2 id="budget">If the next turn no longer fits</h2>
+  <p>Try fewer slots, a shorter history or a supported split across GPUs. Compare the resulting output with the original task. If you change weight formats, treat the new checkpoint as a separate model. Recheck quality before measuring throughput.</p>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="context-length.html"><b>Context length →</b><span>Tell a configured window from a filled prompt and read the 128K chart.</span></a>
+      <a href="multi-user.html"><b>Serving multiple users →</b><span>Compare one person’s wait with the total work a batch can finish.</span></a>
+      <a href="quantization-and-speed.html"><b>Weight formats →</b><span>Compare XeBit4, GGUF and ternary weights without mixing up size, speed and quality.</span></a>
   </div>
-
-  <h2>Prefill doesn't care</h2>
-  <p>Reading the prompt (prefill) is limited by raw math, not by re-reading the cache, so KV precision barely touches it — the two lines sit on top of each other.</p>
-  <figure class="chart">
-    <h4>Prefill: KV format is almost irrelevant</h4>
-    <img src="assets/kv-prefill.svg" alt="Line chart of prefill tokens per second versus context. KV f16 and KV q8_0 overlap closely across all context lengths, both declining gently from about 900 to about 660.">
-    <figcaption>Under 1.5% apart at every depth. The entire q8_0 cost lands on decode, not prefill.</figcaption>
-  </figure>
-
-  <h2>So why would anyone use KV8?</h2>
-  <p>Memory. The KV cache is often what stops a long context from fitting. For Qwen3.8-27B a full 256K-token context needs about <strong>16 GiB</strong> of KV cache at f16 — half your 32 GiB card, on top of the weights. Switching to q8_0 drops that to roughly <strong>8.5 GiB</strong>, which can be the difference between "fits" and "out of memory."</p>
-  <div class="metrics">
-    <div class="metric"><b>~16 GiB</b><span>f16 KV cache at 256K context (Qwen3.8-27B)</span></div>
-    <div class="metric"><b>~8.5 GiB</b><span>q8_0 KV cache, same context</span></div>
-    <div class="metric"><b>−51%</b><span>q8_0 decode cost at 32K on our lane</span></div>
-  </div>
-  <p>That's the real trade: KV8 buys headroom for longer context, and you pay for it in decode speed that gets worse the longer the context runs.</p>
-
-  <h2>What to pick</h2>
-  <div class="callout good">
-    <span class="tag">Recommendation</span>
-    <p>On the llama.cpp SYCL B70 lane, <strong>keep KV at f16</strong> for everyday use — it's faster and, at 32K, nearly twice as fast. Reach for <strong>q8_0 only when a long context won't otherwise fit in VRAM</strong>, and expect the decode hit to deepen as the conversation grows. If you're on vLLM's XPU path, its FP8 KV is a separate mechanism — measure it yourself rather than assuming it behaves like q8_0 here.</p>
-  </div>
-
-  <div class="callout warn">
-    <span class="tag">What to be aware of</span>
-    <p>The exact percentages are specific to our Q4_K-tuned build and this model's attention shape; a different model or backend will have a different curve. But the <em>direction</em> is robust and worth internalizing: <strong>any</strong> quantized KV cache pays a per-token dequant tax that compounds with context length. Short chats: barely matters. Long documents and agents: it matters a lot. Community reports on the newer vLLM XPU stack run FP8 KV by default and still hit good rates, which is a reminder that the backend's dequant path matters as much as the format.</p>
-  </div>
-
-  <div class="related">
-    <h2>Keep going</h2>
-    <div class="related-grid">
-      <a href="context-length.html"><b>Context length</b><span>How everything changes from 0 to 32K</span></a>
-      <a href="quantization-and-speed.html"><b>Quantization</b><span>The same story for the model weights</span></a>
-      <a href="runtimes.html"><b>Runtimes</b><span>Where FP8 KV lives: vLLM vs llama.cpp</span></a>
-      <a href="../learn.html"><b>All guides</b><span>Back to the Learn index</span></a>
-    </div>
-  </div>
-
-</div></div></main>
+</section>
+</div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 </body>
 </html>

@@ -470,6 +470,7 @@ class Lfm3Graph final : public ModelGraph {
 public:
     bool supports_prompt_lookup() const override { return true; }
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
+    bool supports_json_schema() const override { return true; }
     static constexpr int MAX_PREFILL_CHUNK = 256;
 
     struct Layer {
@@ -963,10 +964,11 @@ public:
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        if (json_engine_ && json_engine_->stopped()) return -1;
         forward_rows(tokens, M, compute_logits ? 1 : 0, false);
         int32_t next = -1;
         if (compute_logits) {
-            if (sampling_active()) {
+            if (logits_selection_active()) {
                 next = sample_last_row_1rank(dev->q, d_logits, cfg.vocab_size, cur_pos + M);
             } else {
                 launch_argmax(dev->q, d_logits, cfg.vocab_size, d_argmax);
@@ -982,17 +984,24 @@ public:
         out_tokens.clear();
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
-        if (max_new <= 0) return;
+        if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
         const int cap = std::min({lookup_draft_k_, max_new - 1, max_ctx - cur_pos - 1});
         int32_t batch[kVerifyChunkMax] = {cur_tok};
-        const int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
-                                                 cur_tok, cap, batch + 1) : 0;
+        int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
+                                           cur_tok, cap, batch + 1) : 0;
         if (nd == 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
         }
         int32_t sampled[kVerifyChunkMax];
-        forward_verify_batch(batch, 1 + nd, sampled, stop_ids);
+        if (json_active()) {
+            const auto plan = json_verify_plan(batch, nd + 1);
+            if (!plan.rows()) return;
+            nd = plan.rows() - 1;  // Even a one-row correction goes through the convolution verify window.
+            forward_verify_batch(batch, nd + 1, sampled, stop_ids, &plan);
+        } else {
+            forward_verify_batch(batch, nd + 1, sampled, stop_ids);
+        }
         int accepted = 0;
         while (accepted < nd && !is_stop(sampled[accepted], stop_ids) &&
                sampled[accepted] == batch[accepted + 1]) ++accepted;
@@ -1055,10 +1064,10 @@ private:
     }
 
     void forward_verify_batch(const int32_t* tokens, int M, int32_t* sampled,
-                              const std::vector<int32_t>* stops) {
+                              const std::vector<int32_t>* stops, const JsonVerifyPlan* plan = nullptr) {
         if (M < 1 || M > kVerifyChunkMax) throw std::invalid_argument("Invalid LFM3 verify width");
         forward_rows(tokens, M, M, true);
-        if (!sampling_active()) {
+        if (!logits_selection_active()) {
             launch_argmax_batched(dev->q, d_logits, M, cfg.vocab_size, d_argmax);
             dev->q.memcpy(sampled, d_argmax, sizeof(*sampled) * M).wait_and_throw();
             return;
@@ -1070,9 +1079,9 @@ private:
         } restore{sampling_history, sampling_history.size()};
         for (int m = 0; m < M; ++m) {
             sampled[m] = sample_last_row_1rank(dev->q, d_logits + elems(m, cfg.vocab_size), cfg.vocab_size,
-                                               cur_pos + m + 1);
+                                               cur_pos + m + 1, plan, m);
             if (m + 1 == M || sampled[m] != tokens[m + 1] || is_stop(sampled[m], stops)) break;
-            sampling_history.push_back(tokens[m + 1]);
+            if (sampling_.has_rep()) sampling_history.push_back(tokens[m + 1]);
         }
     }
 

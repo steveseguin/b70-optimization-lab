@@ -36,15 +36,127 @@
 </script>
 <link rel="stylesheet" href="../learn/learn.css">
 <style>
-  .guide-card .gc-body { padding: 12px 16px 14px; }
-  .guide-card .gc-body p { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
-  .guide-card .gc-meta { font: 11px var(--mono); color: var(--ink); }
-  .family-card { grid-column: span 2; }
-  .family-card .gc-top { background: var(--spot); color: #fff; }
-  .family-card .gc-top .gc-n { color: rgba(255,255,255,.82); }
-  .section-title { margin: 30px 0 10px; font: 900 22px/1.1 var(--display); text-transform: uppercase; }
-  .section-note { max-width: 72ch; margin: -3px 0 14px; color: var(--muted); font-size: 13px; }
-  @media (max-width: 720px) { .family-card { grid-column: span 1; } }
+  .section-title { margin: 40px 0 12px; font: 900 26px/1.1 var(--display); letter-spacing: -.02em; text-transform: uppercase; }
+  .section-note { max-width: 78ch; margin: 0 0 20px; color: var(--muted); }
+  .guide-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .guide-card { background: white; border: 1px solid var(--line); overflow-wrap: anywhere; }
+  .guide-card[hidden] { display: none; }
+  .guide-card .gc-top { padding: 18px 20px; border-color: var(--line); }
+  .guide-card .gc-n { font-size: 11px; line-height: 1.5; }
+  .guide-card h3 { font: 800 18px/1.28 var(--body); text-transform: none; letter-spacing: -.015em; }
+  .guide-card .gc-body { display: flex; flex-direction: column; padding: 16px 20px; font-size: 14px; }
+  .guide-card .gc-body p { margin: 0 0 12px; }
+  .guide-card .gc-body .gc-meta { margin: auto 0 0; font-size: 14px; }
+  .gc-meta strong { display: block; color: var(--spot-dark); font-size: 17px; }
+  .family-card { border-top: 3px solid var(--spot); }
+  .family-card .gc-top { padding-bottom: 0; border: 0; }
+  .family-card .gc-body { padding-top: 10px; }
+  .family-card h3::after { content: " ↗"; color: var(--spot-dark); }
+  .family-card .gc-meta strong { display: inline; color: inherit; font-size: inherit; }
+  .guide-card:hover h3 { color: var(--spot-dark); }
+  .chart-set { margin-top: 42px; }
+  #model-search:not([hidden]) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 14px; padding: 18px; background: var(--surface); border: 1px solid var(--line); }
+  #model-search :is(label, span) { font: 700 12px/1.5 var(--mono); text-transform: uppercase; }
+  #model-search :is(input, button) { min-height: 44px; padding: 10px 14px; font: 16px var(--body); border: 1px solid var(--ink); border-radius: 0; }
+  #model-query { min-width: 0; }
+  #clear-query { background: var(--ink); color: white; cursor: pointer; }
+  #clear-query:hover { background: var(--spot); }
+  @media (max-width: 940px) {
+    .guide-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #model-search:not([hidden]) { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 14px; }
+    #model-search :is(label, span) { grid-column: 1/-1; }
+  }
+  @media (max-width: 600px) { .guide-cards { grid-template-columns: minmax(0, 1fr); } }
+
+  /* Core navigation and benchmark gallery */
+  :root { --spot: #1056cc; --spot-dark: #083f9d; --line: #c9c3b6; }
+  body { font-size: 16px; line-height: 1.6; }
+  .wrap { max-width: 1160px; padding-inline: clamp(16px, 3vw, 32px); }
+  .site-nav { position: sticky; top: 0; z-index: 50; background: var(--paper); border-bottom: 2px solid var(--ink); }
+  .site-nav .wrap { display: flex; align-items: stretch; min-height: 64px; }
+  .site-nav .brand { display: flex; align-items: center; border: 0; font: 900 17px var(--display); text-transform: uppercase; letter-spacing: -.04em; }
+  .brand-mark { margin-right: 8px; color: var(--spot); letter-spacing: 0; }
+  .site-nav nav { display: flex; margin-left: auto; font: 700 13px var(--body); text-transform: none; letter-spacing: normal; overflow: visible; }
+  .site-nav nav a { display: flex; align-items: center; padding: 4px clamp(8px, 1.1vw, 16px) 0; border-bottom: 4px solid transparent; }
+  .site-nav nav a:hover, .site-nav nav a[aria-current] { color: var(--spot-dark); border-bottom-color: var(--spot); }
+  .site-nav nav .github { align-self: center; margin-left: 8px; padding: 0 14px; min-height: 38px; border: 2px solid var(--ink); }
+  .site-nav nav .github:hover { background: var(--ink); color: white; border-color: var(--ink); }
+  [id], :focus-visible { scroll-margin-top: 84px; }
+  :focus-visible { outline: 3px solid var(--spot-dark); outline-offset: 3px; }
+  .site-nav a:focus-visible { outline-offset: -3px; }
+
+  header { position: relative; isolation: isolate; border-bottom: 2px solid var(--ink); }
+  header::before {
+    content: ""; position: absolute; inset: 0; z-index: -1;
+    background: radial-gradient(#ffffff42 1px, transparent 1.3px) center / 18px 18px;
+    mask-image: linear-gradient(105deg, transparent 34%, #000);
+  }
+  header .wrap h1 { letter-spacing: -.035em; text-wrap: balance; }
+  header .wrap p { text-wrap: pretty; }
+  header a:focus-visible { outline-color: white; }
+
+  .chart-set { padding: clamp(28px, 4vw, 48px) 0; border-block: 1px solid var(--line); }
+  .chart-set :is(h2, h3) { margin: 0 0 10px; font: 900 clamp(22px, 2.4vw, 28px)/1.15 var(--display); letter-spacing: -.025em; text-transform: uppercase; }
+  .chart-set .chart-note { margin: 0; color: var(--muted); font-size: 15px; }
+  .chart-gallery { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(14px, 2vw, 24px); margin: 22px 0; }
+  .chart-gallery figure { display: flex; flex-direction: column; margin: 0; padding: clamp(16px, 1.7vw, 22px); border: 1px solid var(--line); background: white; }
+  .chart-gallery figure:focus-within, .chart-gallery figure:hover { border-color: var(--spot); }
+  .chart-gallery .chart-image { display: block; color: var(--ink); border: 0; cursor: zoom-in; }
+  .chart-image b { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 14px; font: 800 18px/1.25 var(--body); }
+  .chart-image b::after { content: "↗"; color: var(--spot); }
+  .chart-image:hover b { color: var(--spot-dark); }
+  .chart-image img { display: block; width: 100%; height: auto; aspect-ratio: 1 / 1.16; object-fit: contain; }
+  .chart-gallery figcaption { flex: 1; display: flex; flex-direction: column; align-items: start; margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; font: 14px/1.55 var(--body); color: var(--muted); }
+  .chart-gallery figcaption a, .chart-set .lab-check a { color: var(--spot-dark); border-bottom: 1px solid currentColor; font-weight: 700; }
+  .chart-gallery figcaption a { margin-top: auto; padding-top: 12px; }
+  .chart-set .lab-check { margin: 0; padding: 16px 20px; border-left: 4px solid var(--spot); background: #edf4ff; font-size: 15px; text-wrap: pretty; }
+  .lab-check strong { display: block; margin-bottom: 6px; font: 700 13px/1.5 var(--mono); text-transform: uppercase; }
+  .lab-check a, .lab-check b { white-space: nowrap; }
+  footer .wrap { font-size: 13px; line-height: 1.7; }
+  footer .lab-stamp { flex-basis: 100%; }
+  footer .lab-stamp a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
+
+  @media (max-width: 940px) {
+    .site-nav { position: static; }
+    .site-nav .wrap { flex-direction: column; align-items: center; padding: 0 8px; }
+    .site-nav .brand { min-height: 42px; font-size: 15px; }
+    .site-nav nav { width: 100%; display: grid; grid-template-columns: repeat(8, 1fr); }
+    .site-nav nav a, .site-nav nav .github { min-height: 44px; padding: 4px 2px 0; justify-content: center; }
+    .site-nav nav .github { margin: 0; border: 0; padding-top: 0; }
+    [id], :focus-visible { scroll-margin-top: 12px; }
+  }
+  @media (max-width: 760px) {
+    .site-nav nav { grid-template-columns: repeat(4, 1fr); }
+    .chart-gallery { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (min-width: 501px) and (max-width: 760px) {
+    .chart-gallery figure { display: grid; grid-template-columns: 44% 1fr; gap: 24px; align-items: center; }
+    .chart-gallery figcaption { border: 0; padding: 0; margin: 0; }
+  }
+  @media (max-width: 500px) {
+    .chart-image img { aspect-ratio: auto; }
+    .chart-set .lab-check { padding: 14px 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  header.hero { padding: clamp(28px, 4vw, 52px) 0; }
+  header.hero .wrap { position: relative; }
+  header.hero h1 { max-width: 22ch; font-size: clamp(32px, 4.3vw, 54px); }
+  header.hero p { max-width: 65ch; margin: 15px 0 0; font-size: 17px; opacity: 1; }
+  header.hero .eyebrow { margin: 0 0 12px; font: 700 12px/1.5 var(--mono); letter-spacing: .08em; }
+  .hero-art { position: absolute; right: 4%; top: 50%; transform: translateY(-50%); width: 25%; max-height: 100%; }
+  .run-links { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; margin-top: 22px; font: 700 14px/1.4 var(--body); }
+  .run-links a { padding: 4px 0; border-bottom: 1px solid #a6caff; }
+  .run-links a:hover { border-color: white; }
+  .run-links a:first-child { padding: 12px 18px; border: 0; color: var(--spot-dark); background: white; }
+  .run-links a:first-child:hover { background: var(--ink); color: white; }
+  @media (min-width: 941px) { header.hero .wrap { padding-right: min(33%, 380px); } }
+  @media (max-width: 940px) { .hero-art { display: none; } }
+  @media (max-width: 600px) {
+    header.hero p { font-size: 16px; }
+    .run-links { gap: 8px 16px; }
+    .run-links a:first-child { text-align: center; width: 100%; }
+    .run-links a { padding-block: 8px; }
+  }
 </style>
 </head>
 <body>
@@ -53,30 +165,194 @@
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
     <a href="../downloads.html">Download</a>
-    <a href="index.html" aria-current="page">Models</a>
+    <a href="../downloads.html#configurator">Configure</a>
+    <a href="../models/" aria-current="page">Models</a>
     <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
     <a href="../learn.html">Learn</a>
+    <a href="../optimization-timeline.html">Timeline</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../index.html">Home</a> / Models</p>
-  <p class="eyebrow">Models and tested setups</p>
-  <h1>Models</h1>
-  <p>Choose a model, then compare the tested setups. See how fast each reads your prompt and writes an answer.</p>
+  <svg class="hero-art" aria-hidden="true" viewBox="0 0 300 230" fill="none" stroke="#acdaff" stroke-width="1.8" stroke-linejoin="round">
+    <path d="M10 70h280M10 158h280M150 5v220M30 46v138M270 46v138" stroke-dasharray="3 6" opacity=".5"/>
+    <path d="M30 158l120 60 120-60-120-60z" fill="#073783"/>
+    <path d="M30 114l120 60 120-60-120-60z" fill="#0a48ae"/>
+    <path d="M30 70l120 60 120-60-120-60z" fill="#1665de" stroke="white"/>
+    <path d="M30 70v88m240-88v88m-120-28v88" stroke-dasharray="4 5"/>
+    <g stroke="white" stroke-linecap="round"><path d="m106 71 44-22 44 22-44 22zM128 60l44 22m0-22-44 22m-22-11v10l44 22 44-22V71m-44 22v10" stroke-width="3"/></g>
+    <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
+  </svg>
+  <p class="eyebrow">Intel Arc Pro B70 · Tested setups</p>
+  <h1>Model library</h1>
+  <p>Compare model families, then open a setup to check its hardware, measured performance and remaining tests.</p>
+  <div class="run-links">
+    <a href="#families">Browse families ↓</a>
+    <a href="#setups">Tested setups</a>
+    <a href="#charts">Benchmark charts</a>
+    <a href="../guides.html#catalog">Filter recipes</a>
+  </div>
 </div></header>
 <main id="main"><div class="wrap">
-  <h2 class="section-title">Model families</h2>
-  <p class="section-note">Start here to compare sizes and versions of the same model.</p>
-  <div class="guide-cards"><a class="guide-card family-card" href="deepseek-coder-v2.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>DeepSeek Coder V2 · Lite Instruct</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="deepseek-v4.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>DeepSeek V4 · Flash 180B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target / MTP0–4 / DSpark5–8 · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="gemma-4.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 2 packets</div><h3>Gemma 4 · 26B A4B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target-verified MTP 0–7 · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="glm-4-7.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>GLM 4.7 · Flash 30B-A3B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="inkling-2-mini.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>Inkling 2 Mini</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>Cards —</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="laguna-s.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 3 packets</div><h3>Laguna S · 2.1</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 4</strong> · DFlash 11 · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="lfm-2-5.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>LFM2.5 2.6B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="lfm-2-5-24b-a2b.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>LFM2.5 24B A2B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="ltx-25.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>LTX 2.5 · continuing video</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>Cards —</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="minimax-m2-7.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 4 packets</div><h3>MiniMax M2.7</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="minimax-h3.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>MiniMax-H3 · video with audio</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>Cards —</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="mistral-small-3-2.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>Mistral Small 3.2 · 24B Instruct 2506</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="muse-glimmer.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 3 packets</div><h3>Muse-Glimmer 30B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · none / DFlash 0–15 · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="nemotron-3-5.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>Nemotron 3.5 Lightning 30B-A3B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>Cards 1 / 2</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="nemotron-cascade-2.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>Nemotron Cascade 2 · 30B-A3B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="ornith-1-5.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 2 packets</div><h3>Ornith 1.5 · dense 9B + MoE 35B-A3B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>Cards 1 / 2</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="phi-4.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>Phi-4 Mini · Instruct</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="qwen-27b.html"><div class="gc-top"><div class="gc-n">Model family · 2 revisions · 73 packets</div><h3>Qwen 27B · 3.6 → 3.8</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 3 / 4</strong> · MTP 0–9 · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="qwen-14b.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 1 packet</div><h3>Qwen3 14B · Instruct</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="qwen-30b-a3b.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 2 packets</div><h3>Qwen3 30B-A3B · General + Coder</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="qwen-4b.html"><div class="gc-top"><div class="gc-n">Model family · 2 revisions · 1 packet</div><h3>Qwen3.5 4B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2</strong> · MTP 0–3 · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="qwen-9b.html"><div class="gc-top"><div class="gc-n">Model family · 2 revisions · 2 packets</div><h3>Qwen3.5 9B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2</strong> · MTP 0–6 · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="qwen-35b.html"><div class="gc-top"><div class="gc-n">Model family · 1 revision · 2 packets</div><h3>Qwen3.6 35B A3B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · MTP 0–4 · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a><a class="guide-card family-card" href="qwen-flash-next.html"><div class="gc-top"><div class="gc-n">Model family · 3 revisions · 15 packets</div><h3>Qwen3.8 Flash-Next · 125B-A6B</h3></div><div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · MTP 0–4 · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a></div>
-  <h2 class="section-title">Tested setups</h2>
-  <p class="section-note">Choose the software, model size and number of GPUs that fit your needs. Each setup links to its tests and installation guide.</p>
-  <div class="guide-cards"><a class="guide-card" href="gemma4-26b-a4b-q8-b70-125tps-20260701.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Gemma 4 26B A4B UD-Q8_K_XL on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Gemma 4 26B A4B</p><p class="gc-meta"><strong>122 tok/s</strong> measured · 1× B70 · UD-Q8_K_XL + Q4_0 MTP</p></div></a><a class="guide-card" href="inkling-2-mini-iq4xs-ownrt-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + ink_run_multi + DFlash2/DSpark)</div><h3>Inkling-2-Mini UD-IQ4_XS — own Xe runtime, one B70 (Plain, DSpark &amp; DFlash2)</h3></div><div class="gc-body"><p>Inkling-2-Mini UD-IQ4_XS UD-IQ4_XS quantized weights (+ optional lossless DFlash2 Q8_0 or DSpark Q8_0 drafter, auto-detected)</p><p class="gc-meta"><strong>strict headline pending</strong> · 1× B70 · UD-IQ4_XS</p></div></a><a class="guide-card" href="laguna-s-2.1-int4-b70-125tps-20260731.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Laguna S 2.1 INT4 with DFlash on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Laguna S 2.1 INT4 target plus INT4 DFlash draft</p><p class="gc-meta"><strong>125 tok/s</strong> measured · 4× B70 · INT4 / BF16 KV</p></div></a><a class="guide-card" href="lfm25-26b-q8-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>LFM2.5 2.6B Q8_0 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>LFM2.5 2.6B</p><p class="gc-meta"><strong>132 tok/s</strong> measured · 1× B70 · Q8_0</p></div></a><a class="guide-card" href="lfm25-24b-a2b-q8-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL + lab patch</div><h3>LFM2.5 24B A2B Q8_0 on one Intel Arc Pro B70 (exact fast path)</h3></div><div class="gc-body"><p>LFM2.5 24B A2B</p><p class="gc-meta"><strong>138 tok/s</strong> measured · 1× B70 · Q8_0</p></div></a><a class="guide-card" href="ltx25-continuation-stream-b70-145f-20261010.html"><div class="gc-top"><div class="gc-n">Candidate package · ComfyUI / PyTorch XPU</div><h3>LTX 2.5 continuous video on four B70 cards</h3></div><div class="gc-body"><p>Make a continuing video on four cards. An early test window took 5.24 seconds for six seconds of new video. Expert setup; public runtime rebuild still incomplete.</p><p class="gc-meta"><strong>strict headline pending</strong> · 4× B70 · BF16 distilled weights; F32 output checks</p></div></a><a class="guide-card" href="minimax-m27-b70-89tps-20260520.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU + llm-scaler</div><h3>MiniMax M2.7 AutoRound INT4 on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>MiniMax M2.7 AutoRound W4A16 INT4</p><p class="gc-meta"><strong>89.3 tok/s</strong> measured · 4× B70 · AutoRound W4A16 INT4</p></div></a><a class="guide-card" href="minimax-h3-pruned-bf16-tp2-b70-20261004.html"><div class="gc-top"><div class="gc-n">Candidate package · Native diffusers / PyTorch XPU</div><h3>MiniMax-H3 video with audio on two B70 cards</h3></div><div class="gc-body"><p>Make independent video clips with stereo sound on turin: two B70 cards and 15 GiB RAM. Eight clips took 396.6 seconds each on average. The published weights are pinned and verified; clean-build and independent full-suite repeat evidence remain missing.</p><p class="gc-meta"><strong>strict headline pending</strong> · 2× B70 · Comfy-Org pruned BF16 denoiser + INT8 ConvRot encoder</p></div></a><a class="guide-card" href="muse-glimmer-30b-q8-woq-b70-100tps-20260813.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Muse-Glimmer 30B Q8/WOQ with DFlash on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Muse-Glimmer 30B UD-Q8_K_XL target plus BF16 DFlash assistant</p><p class="gc-meta"><strong>100 tok/s</strong> measured · 4× B70 · UD-Q8_K_XL / BF16 draft</p></div></a><a class="guide-card" href="nemotron-35-lightning-30b-a3b-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Nemotron 3.5 Lightning 30B-A3B UD-Q4_K_M on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Nemotron 3.5 Lightning 30B-A3B</p><p class="gc-meta"><strong>strict headline pending</strong> · 1× B70 · UD-Q4_K_M</p></div></a><a class="guide-card" href="ornith-15-35b-a3b-q4km-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Ornith 1.5 35B-A3B Q4_K_M on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Ornith 1.5 35B-A3B</p><p class="gc-meta"><strong>strict headline pending</strong> · 1× B70 · Q4_K_M</p></div></a><a class="guide-card" href="ornith-15-9b-q8-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Ornith 1.5 9B Q8_0 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Ornith 1.5 9B</p><p class="gc-meta"><strong>strict headline withheld</strong> · 1× B70 · Q8_0</p></div></a><a class="guide-card" href="qwen35-4b-w4a16-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.5 4B W4A16 with its own MTP head on one or two Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.5 4B W4A16 (compressed-tensors INT4 weights, FP16 activations) with the publisher MTP head</p><p class="gc-meta"><strong>192 tok/s</strong> measured · 1× B70 · W4A16 (compressed-tensors INT4 weights, FP16 activations)</p></div></a><a class="guide-card" href="qwen35-9b-fp8-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.5 9B FP8-dynamic with its own MTP head on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.5 9B FP8-dynamic (compressed-tensors, per-channel FP8 weights, dynamic activations) with the publisher&#x27;s MTP head</p><p class="gc-meta"><strong>98.1 tok/s</strong> measured · 1× B70 · FP8-dynamic (compressed-tensors, per-channel FP8 weights, dynamic activations)</p></div></a><a class="guide-card" href="qwen35-9b-w4a16-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.5 9B W4A16 with its own MTP head on one or two Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.5 9B W4A16 (compressed-tensors INT4 weights, FP16 activations) with the publisher MTP head</p><p class="gc-meta"><strong>124 tok/s</strong> measured · 1× B70 · W4A16 (compressed-tensors INT4 weights, FP16 activations)</p></div></a><a class="guide-card" href="qwen38-27b-q4km-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q4_K_M on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B</p><p class="gc-meta"><strong>27.8 tok/s</strong> measured · 1× B70 · Q4_K_M</p></div></a><a class="guide-card" href="qwen38-27b-q4km-mtp2-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q4_K_M + MTP2 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B</p><p class="gc-meta"><strong>42.6 tok/s</strong> measured · 1× B70 · Q4_K_M target + Q4_0 MTP draft</p></div></a><a class="guide-card" href="qwen38-27b-q8-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q8_0 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B</p><p class="gc-meta"><strong>19.6 tok/s</strong> measured · 1× B70 · Q8_0</p></div></a><a class="guide-card" href="qwen38-27b-q8-q4mtp-mtp2-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q8_0 + MTP2 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B</p><p class="gc-meta"><strong>37.1 tok/s</strong> measured · 1× B70 · Q8_0 target + Q4_0 MTP draft</p></div></a><a class="guide-card" href="qwen38-27b-autoround-int4-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 27B AutoRound INT4, fixed-K batch-invariant profile, on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 27B AutoRound INT4 W4A16</p><p class="gc-meta"><strong>118 tok/s</strong> measured · 2× B70 · AutoRound INT4 W4A16 (group 128, symmetric)</p></div></a><a class="guide-card" href="qwen38-27b-256k-vision-mtp-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B 256K + vision + MTP draft on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B flagship package</p><p class="gc-meta"><strong>26.7 tok/s</strong> measured · 1× B70 · UD-Q5_K_S (shipped) / UD-Q4_K_XL (alternative)</p></div></a><a class="guide-card" href="qwen38-27b-fp8-vllm-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 27B official FP8 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Official Qwen FP8 weights on one Intel Arc Pro B70. Recommended: MTP depth 5 with a draft-only INT4 shortlist head and a single-checkpoint recurrent state, 32,768 tokens of context, 54.0 tok/s writing speed; outputs identical to no MTP. A max-context profile reaches 40,960 tokens at 54.0 tok/s, and a no-quantization profile (52.2 tok/s, 28,672 tokens) drafts with an FP16 copy of the output layer instead of an INT4 one. Since September 18 the image also computes the draft verifier&#x27;s attention rows in one pass, which leaves short prompts as they were and writes 9-17% faster after prompts above 16,384 tokens.</p><p class="gc-meta"><strong>54.0 tok/s</strong> measured · 1× B70 · FP8</p></div></a><a class="guide-card" href="qwen38-27b-fp8-vllm-tp2-asrock-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 27B official FP8 on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Official FP8 Qwen 27B on two B70 cards. Choose recommended for one person. The historical turin writing result is 90.3 tokens/s; the latest acceptance on another configured lab host measured 46.0. Choose multi-user for shared requests: 875 tokens/s combined at 64 short requests, or 66 with 2K–8K inputs. Clean-host installation remains untested.</p><p class="gc-meta"><strong>90.3 tok/s</strong> measured · 2× B70 · FP8</p></div></a><a class="guide-card" href="qwen38-27b-q4km-q4mtp-mtp2-tp2-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q4_K_M + MTP2 on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 27B Q4_K_M target + Q4_0 MTP2 TP2</p><p class="gc-meta"><strong>64.2 tok/s</strong> measured · 2× B70 · Q4_K_M target + Q4_0 MTP draft / F16 KV</p></div></a><a class="guide-card" href="qwen38-27b-q4km-tp2-asrock-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q4_K_M on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 27B Q4_K_M target-only TP2</p><p class="gc-meta"><strong>49.7 tok/s</strong> measured · 2× B70 · Q4_K_M / F16 KV</p></div></a><a class="guide-card" href="qwen38-27b-q8-tp2-asrock-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q8_0 on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 27B Q8_0 target-only</p><p class="gc-meta"><strong>36.7 tok/s</strong> measured · 2× B70 · Q8_0 / F16 KV</p></div></a><a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-lossless-b70-27tps-20260905.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1 on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1</p><p class="gc-meta"><strong>27.0 tok/s</strong> measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a><a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-placement-b70-32tps-20260906.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1 and never-routed experts host-placed on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1, never-routed experts host-placed</p><p class="gc-meta"><strong>31.9 tok/s</strong> measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a><a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-qsafused-b70-38tps-20260907.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1, never-routed experts host-placed and both reference Triton kernels restored, on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1, never-routed experts host-placed, hyper-connection glue and QSA pre-indexer restored to the reference kernels</p><p class="gc-meta"><strong>37.8 tok/s</strong> measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a><a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-exactgdn-b70-47tps-20260913.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1 and the GDN verifier rows in the kernel extension&#x27;s exact serial mode, on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1, never-routed experts host-placed, reference Triton kernels restored, exact serial GDN verifier rows in the rebuilt kernel extension</p><p class="gc-meta"><strong>46.9 tok/s</strong> measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a><a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-hctriton-b70-37tps-20260907.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1, never-routed experts host-placed and the Triton hyper-connection glue on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1, never-routed experts host-placed, Triton HC glue on XPU</p><p class="gc-meta"><strong>37.0 tok/s</strong> measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a><a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp0-w13n64-b70-34tps-20260908.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with no speculation, never-routed experts host-placed, both reference Triton kernels restored and the W13 MoE tile at the base width, on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, no speculation, never-routed experts host-placed, hyper-connection glue and QSA pre-indexer restored to the reference kernels, W13 per-phase MoE tile set to the base width</p><p class="gc-meta"><strong>34.5 tok/s</strong> measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a><a class="guide-card" href="qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe runtime (packet58aj / packet165c)</div><h3>Qwen3.8 Flash-Next UD-IQ3_XXS — own runtime, one GPU</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next UD-IQ3_XXS UD-IQ3_XXS quantized weights</p><p class="gc-meta"><strong>strict headline pending</strong> · 1× B70 · UD-IQ3_XXS</p></div></a><a class="guide-card" href="qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe runtime (bundle 8 / packet165)</div><h3>Qwen3.8 Flash-Next UD-IQ3_XXS — own runtime, two GPUs</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next UD-IQ3_XXS UD-IQ3_XXS quantized weights</p><p class="gc-meta"><strong>strict headline pending</strong> · 2× B70 · UD-IQ3_XXS</p></div></a><a class="guide-card" href="sc117-iq3s-b70-research-draft-20261028.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe/SYCL runtime; BMG-G31 AOT</div><h3>SC117 Flash-Next IQ3_S — dedicated draft, three or four B70 cards</h3></div><div class="gc-body"><p>Build the research runtime for three or four B70 cards. Source and model files are pinned; the latest dedicated-draft launcher still needs expert adaptation.</p><p class="gc-meta"><strong>strict headline pending</strong> · 4× B70 · IQ3_S mixed GSQ-RCO</p></div></a></div>
+  <div id="model-search" hidden>
+    <label for="model-query">Search the library</label>
+    <input id="model-query" type="search" placeholder="Model, runtime or quant" autocomplete="off">
+    <button type="button" id="clear-query">Clear</button>
+    <span role="status" id="model-count"></span>
+  </div>
+  <h2 class="section-title" id="families">Model families</h2>
+  <p class="section-note">Compare versions and sizes. TP shows how many cards split the work for one model.</p>
+  <div class="guide-cards">
+    <a class="guide-card family-card" href="deepseek-coder-v2.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>DeepSeek Coder V2 · Lite Instruct</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="deepseek-v4.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>DeepSeek V4 · Flash 180B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target / MTP0–4 / DSpark5–8</p></div></a>
+    <a class="guide-card family-card" href="gemma-4.html"><div class="gc-top"><div class="gc-n">1 revision · 2 packets</div><h3>Gemma 4 · 26B A4B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target-verified MTP 0–4, 7</p></div></a>
+    <a class="guide-card family-card" href="glm-4-7.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>GLM 4.7 · Flash 30B-A3B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="inkling-2-mini.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>Inkling-2-Mini</h3></div><div class="gc-body"><p class="gc-meta"><strong>1 / 2 / 4 B70s</strong> · DFlash-2 · text generation</p></div></a>
+    <a class="guide-card family-card" href="laguna-s.html"><div class="gc-top"><div class="gc-n">1 revision · 3 packets</div><h3>Laguna S · 2.1</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 4</strong> · DFlash 11</p></div></a>
+    <a class="guide-card family-card" href="lfm-2-5.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>LFM2.5 2.6B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="lfm-2-5-24b-a2b.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>LFM2.5 24B A2B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="ltx-25.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>LTX 2.5 · continuing video</h3></div><div class="gc-body"><p class="gc-meta"><strong>4 B70s</strong> · seconds per video chunk</p></div></a>
+    <a class="guide-card family-card" href="minimax-m2-7.html"><div class="gc-top"><div class="gc-n">1 revision · 4 packets</div><h3>MiniMax M2.7</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="minimax-h3.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>MiniMax-H3 · video with audio</h3></div><div class="gc-body"><p class="gc-meta"><strong>2 B70s</strong> · seconds per clip with audio</p></div></a>
+    <a class="guide-card family-card" href="mistral-small-3-2.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>Mistral Small 3.2 · 24B Instruct 2506</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="muse-glimmer.html"><div class="gc-top"><div class="gc-n">1 revision · 3 packets</div><h3>Muse-Glimmer 30B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · none / DFlash 4–6, 15</p></div></a>
+    <a class="guide-card family-card" href="nemotron-3-5.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>Nemotron 3.5 Lightning 30B-A3B</h3></div><div class="gc-body"><p class="gc-meta"><strong>Cards 1 / 2</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="nemotron-cascade-2.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>Nemotron Cascade 2 · 30B-A3B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="ornith-1-5.html"><div class="gc-top"><div class="gc-n">1 revision · 2 packets</div><h3>Ornith 1.5 · dense 9B + MoE 35B-A3B</h3></div><div class="gc-body"><p class="gc-meta"><strong>Cards 1 / 2</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="phi-4.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>Phi-4 Mini · Instruct</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="qwen-27b.html"><div class="gc-top"><div class="gc-n">2 revisions · 73 packets</div><h3>Qwen 27B · 3.6 → 3.8</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 3 / 4</strong> · MTP 0–9</p></div></a>
+    <a class="guide-card family-card" href="qwen-14b.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>Qwen3 14B · Instruct</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="qwen-30b-a3b.html"><div class="gc-top"><div class="gc-n">1 revision · 2 packets</div><h3>Qwen3 30B-A3B · General + Coder</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
+    <a class="guide-card family-card" href="qwen-4b.html"><div class="gc-top"><div class="gc-n">2 revisions · 1 packet</div><h3>Qwen3.5 4B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2</strong> · MTP 0, 3</p></div></a>
+    <a class="guide-card family-card" href="qwen-9b.html"><div class="gc-top"><div class="gc-n">2 revisions · 2 packets</div><h3>Qwen3.5 9B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2</strong> · MTP 0, 3–6</p></div></a>
+    <a class="guide-card family-card" href="qwen-35b.html"><div class="gc-top"><div class="gc-n">1 revision · 2 packets</div><h3>Qwen3.6 35B A3B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · MTP 0–4</p></div></a>
+    <a class="guide-card family-card" href="qwen-flash-next.html"><div class="gc-top"><div class="gc-n">3 revisions · 15 packets</div><h3>Qwen3.8 Flash-Next · 125B-A6B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · MTP 0–4</p></div></a>
+  </div>
+  <h2 class="section-title" id="setups">Tested setups</h2>
+  <p class="section-note">Each result belongs to the listed runtime and weights. Check the test conditions before comparing speeds. Candidate packages still need validation on a fresh machine.</p>
+  <div class="guide-cards">
+    <a class="guide-card" href="gemma4-26b-a4b-q8-b70-125tps-20260701.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Gemma 4 26B A4B UD-Q8_K_XL on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Gemma 4 26B A4B</p><p class="gc-meta"><strong>122.16 tok/s</strong>Measured · 1× B70 · UD-Q8_K_XL + Q4_0 MTP</p></div></a>
+    <a class="guide-card" href="inkling-2-mini-iq4xs-ownrt-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + ink_run_multi + DFlash2/DSpark)</div><h3>Inkling-2-Mini UD-IQ4_XS — own Xe runtime, one B70 (Plain, DSpark &amp; DFlash2)</h3></div><div class="gc-body"><p>Inkling-2-Mini UD-IQ4_XS UD-IQ4_XS quantized weights (+ optional lossless DFlash2 Q8_0 or DSpark Q8_0 drafter, auto-detected)</p><p class="gc-meta"><strong>strict headline pending</strong>1× B70 · UD-IQ4_XS</p></div></a>
+    <a class="guide-card" href="laguna-s-2.1-int4-b70-125tps-20260731.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Laguna S 2.1 INT4 with DFlash on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Laguna S 2.1 INT4 target plus INT4 DFlash draft</p><p class="gc-meta"><strong>125.46 tok/s</strong>Measured · 4× B70 · INT4 / BF16 KV</p></div></a>
+    <a class="guide-card" href="lfm25-26b-q8-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>LFM2.5 2.6B Q8_0 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>LFM2.5 2.6B</p><p class="gc-meta"><strong>132.14 tok/s</strong>Measured · 1× B70 · Q8_0</p></div></a>
+    <a class="guide-card" href="lfm25-24b-a2b-q8-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL + lab patch</div><h3>LFM2.5 24B A2B Q8_0 on one Intel Arc Pro B70 (exact fast path)</h3></div><div class="gc-body"><p>LFM2.5 24B A2B</p><p class="gc-meta"><strong>137.62 tok/s</strong>Measured · 1× B70 · Q8_0</p></div></a>
+    <a class="guide-card" href="ltx25-continuation-stream-b70-145f-20261010.html"><div class="gc-top"><div class="gc-n">Candidate package · ComfyUI / PyTorch XPU</div><h3>LTX 2.5 continuous video on four B70 cards</h3></div><div class="gc-body"><p>Make a continuing video on four cards. An early test window took 5.24 seconds for six seconds of new video. Expert setup; public runtime rebuild still incomplete.</p><p class="gc-meta"><strong>strict headline pending</strong>4× B70 · BF16 distilled weights; F32 output checks</p></div></a>
+    <a class="guide-card" href="minimax-m27-b70-89tps-20260520.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU + llm-scaler</div><h3>MiniMax M2.7 AutoRound INT4 on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>MiniMax M2.7 AutoRound W4A16 INT4</p><p class="gc-meta"><strong>89.314 tok/s</strong>Four warm runs at 2K context · 4× B70 · AutoRound W4A16 INT4</p></div></a>
+    <a class="guide-card" href="minimax-h3-pruned-bf16-tp2-b70-20261004.html"><div class="gc-top"><div class="gc-n">Candidate package · Native diffusers / PyTorch XPU</div><h3>MiniMax-H3 video with audio on two B70 cards</h3></div><div class="gc-body"><p>Make independent video clips with stereo sound on turin: two B70 cards and 15 GiB RAM. Eight clips took 396.6 seconds each on average. The published weights are pinned and verified; clean-build and independent full-suite repeat evidence remain missing.</p><p class="gc-meta"><strong>strict headline pending</strong>2× B70 · Comfy-Org pruned BF16 denoiser + INT8 ConvRot encoder</p></div></a>
+    <a class="guide-card" href="muse-glimmer-30b-q8-woq-b70-100tps-20260813.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Muse-Glimmer 30B Q8/WOQ with DFlash on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Muse-Glimmer 30B UD-Q8_K_XL target plus BF16 DFlash assistant</p><p class="gc-meta"><strong>100.37 tok/s</strong>Measured · 4× B70 · UD-Q8_K_XL / BF16 draft</p></div></a>
+    <a class="guide-card" href="nemotron-35-lightning-30b-a3b-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Nemotron 3.5 Lightning 30B-A3B UD-Q4_K_M on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Nemotron 3.5 Lightning 30B-A3B</p><p class="gc-meta"><strong>strict headline pending</strong>1× B70 · UD-Q4_K_M</p></div></a>
+    <a class="guide-card" href="ornith-15-35b-a3b-q4km-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Ornith 1.5 35B-A3B Q4_K_M on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Ornith 1.5 35B-A3B</p><p class="gc-meta"><strong>strict headline pending</strong>1× B70 · Q4_K_M</p></div></a>
+    <a class="guide-card" href="ornith-15-9b-q8-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Ornith 1.5 9B Q8_0 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Ornith 1.5 9B</p><p class="gc-meta"><strong>strict headline withheld</strong>1× B70 · Q8_0</p></div></a>
+    <a class="guide-card" href="qwen35-4b-w4a16-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.5 4B W4A16 with its own MTP head on one or two Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.5 4B W4A16 (compressed-tensors INT4 weights, FP16 activations) with the publisher MTP head</p><p class="gc-meta"><strong>191.73 tok/s</strong>Measured · 1× B70 · W4A16 (compressed-tensors INT4 weights, FP16 activations)</p></div></a>
+    <a class="guide-card" href="qwen35-9b-fp8-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.5 9B FP8-dynamic with its own MTP head on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.5 9B FP8-dynamic (compressed-tensors, per-channel FP8 weights, dynamic activations) with the publisher&#x27;s MTP head</p><p class="gc-meta"><strong>98.139 tok/s</strong>Measured · 1× B70 · FP8-dynamic (compressed-tensors, per-channel FP8 weights, dynamic activations)</p></div></a>
+    <a class="guide-card" href="qwen35-9b-w4a16-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.5 9B W4A16 with its own MTP head on one or two Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.5 9B W4A16 (compressed-tensors INT4 weights, FP16 activations) with the publisher MTP head</p><p class="gc-meta"><strong>124.08 tok/s</strong>Measured · 1× B70 · W4A16 (compressed-tensors INT4 weights, FP16 activations)</p></div></a>
+    <a class="guide-card" href="qwen38-27b-q4km-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q4_K_M on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B</p><p class="gc-meta"><strong>27.826 tok/s</strong>Measured · 1× B70 · Q4_K_M</p></div></a>
+    <a class="guide-card" href="qwen38-27b-q4km-mtp2-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q4_K_M + MTP2 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B</p><p class="gc-meta"><strong>42.637 tok/s</strong>Measured · 1× B70 · Q4_K_M target + Q4_0 MTP draft</p></div></a>
+    <a class="guide-card" href="qwen38-27b-q8-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q8_0 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B</p><p class="gc-meta"><strong>19.619 tok/s</strong>Measured · 1× B70 · Q8_0</p></div></a>
+    <a class="guide-card" href="qwen38-27b-q8-q4mtp-mtp2-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q8_0 + MTP2 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B</p><p class="gc-meta"><strong>37.062 tok/s</strong>Measured · 1× B70 · Q8_0 target + Q4_0 MTP draft</p></div></a>
+    <a class="guide-card" href="qwen38-27b-autoround-int4-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 27B AutoRound INT4, fixed-K batch-invariant profile, on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 27B AutoRound INT4 W4A16</p><p class="gc-meta"><strong>117.53 tok/s</strong>Measured · 2× B70 · AutoRound INT4 W4A16 (group 128, symmetric)</p></div></a>
+    <a class="guide-card" href="qwen38-27b-256k-vision-mtp-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B 256K + vision + MTP draft on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Qwen3.8 27B flagship package</p><p class="gc-meta"><strong>26.668 tok/s</strong>Measured · 1× B70 · UD-Q5_K_S (shipped) / UD-Q4_K_XL (alternative)</p></div></a>
+    <a class="guide-card" href="qwen38-27b-fp8-vllm-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 27B official FP8 on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Official Qwen FP8 weights on one Intel Arc Pro B70. Recommended: MTP depth 5 with a draft-only INT4 shortlist head and a single-checkpoint recurrent state, 32,768 tokens of context, 54.0 tok/s writing speed; outputs identical to no MTP. A max-context profile reaches 40,960 tokens at 54.0 tok/s, and a no-quantization profile (52.2 tok/s, 28,672 tokens) drafts with an FP16 copy of the output layer instead of an INT4 one. Since September 18 the image also computes the draft verifier&#x27;s attention rows in one pass, which leaves short prompts as they were and writes 9-17% faster after prompts above 16,384 tokens.</p><p class="gc-meta"><strong>54.036 tok/s</strong>Measured · 1× B70 · FP8</p></div></a>
+    <a class="guide-card" href="qwen38-27b-fp8-vllm-tp2-asrock-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 27B official FP8 on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Official FP8 Qwen 27B on two B70 cards. Choose recommended for one person. The historical turin writing result is 90.3 tokens/s; the latest acceptance on another configured lab host measured 46.0. Choose multi-user for shared requests: 875 tokens/s combined at 64 short requests, or 66 with 2K–8K inputs. Clean-host installation remains untested.</p><p class="gc-meta"><strong>90.310 tok/s</strong>Measured · 2× B70 · FP8</p></div></a>
+    <a class="guide-card" href="qwen38-27b-q4km-q4mtp-mtp2-tp2-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q4_K_M + MTP2 on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 27B Q4_K_M target + Q4_0 MTP2 TP2</p><p class="gc-meta"><strong>64.237 tok/s</strong>Measured · 2× B70 · Q4_K_M target + Q4_0 MTP draft / F16 KV</p></div></a>
+    <a class="guide-card" href="qwen38-27b-q4km-tp2-asrock-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q4_K_M on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 27B Q4_K_M target-only TP2</p><p class="gc-meta"><strong>49.718 tok/s</strong>Measured · 2× B70 · Q4_K_M / F16 KV</p></div></a>
+    <a class="guide-card" href="qwen38-27b-q8-tp2-asrock-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Qwen3.8 27B Q8_0 on two Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 27B Q8_0 target-only</p><p class="gc-meta"><strong>36.726 tok/s</strong>Measured · 2× B70 · Q8_0 / F16 KV</p></div></a>
+    <a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-lossless-b70-27tps-20260905.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1 on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1</p><p class="gc-meta"><strong>27.048 tok/s</strong>Measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a>
+    <a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-placement-b70-32tps-20260906.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1 and never-routed experts host-placed on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1, never-routed experts host-placed</p><p class="gc-meta"><strong>31.929 tok/s</strong>Measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a>
+    <a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-qsafused-b70-38tps-20260907.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1, never-routed experts host-placed and both reference Triton kernels restored, on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1, never-routed experts host-placed, hyper-connection glue and QSA pre-indexer restored to the reference kernels</p><p class="gc-meta"><strong>37.826 tok/s</strong>Measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a>
+    <a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-exactgdn-b70-47tps-20260913.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1 and the GDN verifier rows in the kernel extension&#x27;s exact serial mode, on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1, never-routed experts host-placed, reference Triton kernels restored, exact serial GDN verifier rows in the rebuilt kernel extension</p><p class="gc-meta"><strong>46.854 tok/s</strong>Measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a>
+    <a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp1-hctriton-b70-37tps-20260907.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with lossless MTP1, never-routed experts host-placed and the Triton hyper-connection glue on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, lossless MTP1, never-routed experts host-placed, Triton HC glue on XPU</p><p class="gc-meta"><strong>37.046 tok/s</strong>Measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a>
+    <a class="guide-card" href="qwen38-flash-next-fp8-tp4-mtp0-w13n64-b70-34tps-20260908.html"><div class="gc-top"><div class="gc-n">Candidate package · vLLM XPU</div><h3>Qwen3.8 Flash-Next FP8 with no speculation, never-routed experts host-placed, both reference Triton kernels restored and the W13 MoE tile at the base width, on four Intel Arc Pro B70 cards</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next official FP8 export, TP4/EP4, deterministic full-decode graph, no speculation, never-routed experts host-placed, hyper-connection glue and QSA pre-indexer restored to the reference kernels, W13 per-phase MoE tile set to the base width</p><p class="gc-meta"><strong>34.495 tok/s</strong>Measured · 4× B70 · FP8 block-128 weights / BF16 KV</p></div></a>
+    <a class="guide-card" href="qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe runtime (packet58aj / packet165c)</div><h3>Qwen3.8 Flash-Next UD-IQ3_XXS — own runtime, one GPU</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next UD-IQ3_XXS UD-IQ3_XXS quantized weights</p><p class="gc-meta"><strong>strict headline pending</strong>1× B70 · UD-IQ3_XXS</p></div></a>
+    <a class="guide-card" href="qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe runtime (bundle 8 / packet165)</div><h3>Qwen3.8 Flash-Next UD-IQ3_XXS — own runtime, two GPUs</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next UD-IQ3_XXS UD-IQ3_XXS quantized weights</p><p class="gc-meta"><strong>strict headline pending</strong>2× B70 · UD-IQ3_XXS</p></div></a>
+    <a class="guide-card" href="sc117-iq3s-b70-research-draft-20261028.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe/SYCL runtime; BMG-G31 AOT</div><h3>SC117 Flash-Next IQ3_S — dedicated draft, three or four B70 cards</h3></div><div class="gc-body"><p>Build the research runtime for three or four B70 cards. Source and model files are pinned; the latest dedicated-draft launcher still needs expert adaptation.</p><p class="gc-meta"><strong>strict headline pending</strong>4× B70 · IQ3_S mixed GSQ-RCO</p></div></a>
+  </div>
+
+  <section class="chart-set" id="charts" aria-labelledby="charts-title">
+    <h2 id="charts-title">Arcane benchmark charts</h2>
+    <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
+    <div class="chart-gallery">
+      <figure>
+        <a class="chart-image" href="../docs/assets/arcane-v1.6-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
+          <b>Single-user decode</b>
+          <img src="../docs/assets/arcane-v1.6-b70-qwen4-chart.png" width="3150" height="3431" alt="Qwen4, Inkling, Qwen3.8 and Gemma 4 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          The 8K panels average three short prompts. The middle panel shows a separate test with 128,000 input tokens.
+          <a href="../downloads.html#release-results">8K release table →</a>
+        </figcaption>
+      </figure>
+      <figure>
+        <a class="chart-image" href="../docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
+          <b>Long context</b>
+          <img src="../docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" width="3300" height="3814" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          Compare reply speeds after 8,192, 32,768, 65,536 and 128,000 tokens of code. Each reply is 192 tokens long.
+          <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L635">Long-context tests →</a>
+        </figcaption>
+      </figure>
+      <figure>
+        <a class="chart-image" href="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
+          <b>Vision and OCR</b>
+          <img src="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          Compare image processing time and reply speed on invoices, tables and screenshots. The helper test includes a cached follow-up.
+          <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Vision results →</a>
+        </figcaption>
+      </figure>
+    </div>
+    <div id="lab-update">
+      <!-- ARCANE_LIVE_DATA:headline -->
+      <p class="lab-check">
+        <strong>Source build · Wave 17A</strong>
+        In a separate two-card test, Inkling-2-Mini read 512 tokens at <b>1,920.8 tok/s</b> and wrote at <b>135.28 tok/s</b>.
+        Output matched the single-card run.
+        <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Lab measurements</a>
+      </p>
+      <!-- /ARCANE_LIVE_DATA:headline -->
+    </div>
+  </section>
 </div></main>
 <footer><div class="wrap">
   <span>Unofficial lab, not affiliated with Intel.</span>
   <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v1.7a · Wave-17A · 2026-12-12 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
+<script>
+  (() => {
+    const search = document.getElementById('model-search');
+    const query = document.getElementById('model-query');
+    const count = document.getElementById('model-count');
+    const normalize = text => text.toLowerCase().replace(/[\s._-]+/g, '');
+    const groups = [...document.querySelectorAll('.guide-cards')].map(grid =>
+      [...grid.children].map(card => ({card, text: normalize(card.textContent)}))
+    );
+    function filter() {
+      const term = normalize(query.value);
+      const totals = groups.map(cards => {
+        let matches = 0;
+        for (const {card, text} of cards) {
+          card.hidden = !text.includes(term);
+          if (!card.hidden) matches++;
+        }
+        return matches;
+      });
+      count.textContent = totals.some(Boolean)
+        ? `Families · ${totals[0]}   /   Setups · ${totals[1]}`
+        : 'No matches. Try a shorter name.';
+    }
+    query.addEventListener('input', filter);
+    document.getElementById('clear-query').addEventListener('click', () => {
+      query.value = '';
+      filter();
+      query.focus();
+    });
+    filter();
+    search.hidden = false;
+  })();
+</script>
 </body>
 </html>

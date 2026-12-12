@@ -222,7 +222,7 @@ NativeInklingEngine::~NativeInklingEngine() = default;
 std::string engine_cards_pci_tag(const std::vector<int>& cards) { return cards_pci_tag(cards); }
 
 bool NativeInklingEngine::host_cache_active() const {
-    return !graph->sampling_active() && (impl->snapshots || impl->held.held());
+    return !graph->logits_selection_active() && (impl->snapshots || impl->held.held());
 }
 
 void NativeInklingEngine::finish_request() {
@@ -276,8 +276,13 @@ int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks) {
     if (fresh && toks.size() > static_cast<size_t>(max_ctx))
         throw std::invalid_argument("prompt of " + std::to_string(toks.size()) + " tokens does not fit the context (" +
                                     std::to_string(max_ctx) + ")");
-    // Prefix snapshots contain a greedy next token. Sampled requests evaluate their whole prompt.
-    const bool use_prefix_state = fresh && !g->sampling_active();
+    // Inkling snapshots include the greedy prediction and its logits. Keep them
+    // intact and evaluate the whole prompt for sampled or constrained requests.
+    const auto needs_selection = [](const auto& model) {
+        if constexpr (requires { model.logits_selection_active(); }) return model.logits_selection_active();
+        else return model.sampling_active();  // Sampling-only host cache harnesses.
+    };
+    const bool use_prefix_state = fresh && !needs_selection(*g);
     if (use_prefix_state) {
         if (!impl->cache_load_path.empty()) {   // one-shot runs: the first prompt starts from the file
             const std::string path = std::exchange(impl->cache_load_path, std::string());

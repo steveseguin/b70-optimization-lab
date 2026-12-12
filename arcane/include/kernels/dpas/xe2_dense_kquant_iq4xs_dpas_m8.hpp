@@ -1,6 +1,6 @@
 #pragma once
 // Wave-15M Track C (Carbon Pro): Unified Arbitrary-K Dense Q4_K, Q5_K, Q6_K, IQ4_XS
-// ESIMD xmx::dpas GEMM for M = 1..4 (RC=4), M = 5..8 (RC=8), and M > 8 sliced.
+// ESIMD xmx::dpas GEMM for M = 1..4 (RC=4), M = 5..8 (RC=8), and M > 8 sliced or grouped for prefill.
 //
 // Features:
 //   - Arbitrary K % 256 == 0 (supports K = 2048..17408+ across Qwen3.8-27B, Qwen4, Gemma-4).
@@ -12,7 +12,7 @@
 //     accumulator GRFs, X loads, scale/bias FMAs, and SLM reduction vs RC=8).
 //   - Single-kernel launch: loads X[M, K] directly via Xe2 2D LSC block loads with
 //     hardware row masking and computes FP32 row sums prior to half conversion.
-//   - Strict grf_size<128> with 0 B register spill across all specializations.
+//   - Request grf_size<128>. Recheck register allocation for new shapes in .ze_info.
 
 #include "device.hpp"  // GGML types and per-slice profiling
 #include "dispatch_m.hpp"
@@ -503,18 +503,109 @@ ESIMD_INLINE void epilogue_reduce_store(
     }
 }
 
+// Each panel owns RC rows and independent accumulators. Panels in the same
+// group share packed weights. SLM holds the IQ LUT, reductions, then weights.
+// A short final K round may have idle tid values; all workers still synchronize.
+template <uint32_t WT, int RC, int N_TILES, int WG_N, int WG_K, int MT_M>
+struct DenseLayout {
+    static_assert(MT_M == 1 || (RC == 8 && N_TILES == 2 && WG_N == 1 &&
+                                WG_K == 4 && MT_M >= 2 && MT_M <= 4));
+    static constexpr int PANELS = MT_M;
+    static constexpr int TILES = N_TILES;
+    static constexpr int SPLIT = WG_K;
+    static constexpr int WORKERS = MT_M * WG_N * WG_K;
+    static constexpr uint32_t LUT = WT == GGML_IQ4_XS ? 1024u : 0u;
+    static constexpr uint32_t RED = WG_K > 1 ? WORKERS * N_TILES * RC * 64u : 0u;
+    static constexpr uint32_t TILE = xmx_tile_bytes(WT);
+    // Two N tiles on one panel only stage the K45 scale and high-bit planes.
+    // Each worker owns its copy, so this adds no K-loop barriers.
+    static constexpr uint32_t PREFIX = WT == GGML_Q5_K ? 768u : WT == GGML_Q4_K ? 256u : 0u;
+    static constexpr uint32_t STAGE = MT_M > 1 ? TILE : (N_TILES == 2 ? PREFIX : 0u);
+    static constexpr uint32_t BYTES = LUT + RED + WG_N * WG_K * N_TILES * STAGE;
+    static_assert(BYTES <= (MT_M == 1 ? 20u : 64u) * 1024u);
+    static_assert(STAGE % 256u == 0 || STAGE % 256u == 32 || STAGE % 256u == 128);
+
+    int lane, tid, group_n, group_m;
+    constexpr int panel() const { return lane / WG_N; }
+    constexpr int row() const { return (group_m * MT_M + panel()) * RC; }
+    constexpr int tile0() const { return (group_n * WG_N + lane % WG_N) * N_TILES; }
+    constexpr size_t index(int nt, int nb, int b) const {
+        return static_cast<size_t>(tile0() + nt) * nb + b;
+    }
+    constexpr uint32_t slot(int nt) const {
+        return LUT + RED + ((lane % WG_N * WG_K + tid) * N_TILES + nt) * STAGE;
+    }
+};
+
+template <class Layout, class Body>
+ESIMD_INLINE void dense_blocks(const Layout& l, const void* weights, int N, int nb,
+                               Body body) SYCL_ESIMD_FUNCTION {
+    constexpr int MT_M = Layout::PANELS, WG_K = Layout::SPLIT, N_TILES = Layout::TILES;
+    constexpr uint32_t bytes = Layout::STAGE;
+    #pragma nounroll
+    for (int base = 0; base < nb; base += WG_K) {
+        const int b = base + l.tid;
+        if constexpr (MT_M > 1) {
+            if (base != 0) es::barrier(); // finish reading the previous round
+        }
+        if constexpr (bytes != 0) {
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                if (b >= nb || l.tile0() + nt >= N / 16) continue;
+                const auto* src = static_cast<const uint8_t*>(weights) + l.index(nt, nb, b) * Layout::TILE;
+                const uint32_t dst = l.slot(nt);
+                // Disjoint 256-byte chunks. IQ4_XS and Q6_K have short final chunks.
+                for (uint32_t off = l.panel() * 256u; off + 256u <= bytes; off += MT_M * 256u) {
+                    es::slm_block_store<uint32_t, 64>(dst + off,
+                        load_stream_cached<uint32_t, 64>(reinterpret_cast<const uint32_t*>(src + off)));
+                }
+                if constexpr (bytes % 256u != 0) {
+                    constexpr uint32_t off = bytes / 256u * 256u;
+                    constexpr int tail = (bytes - off) / 4u;
+                    if (l.panel() == static_cast<int>((off / 256u) % MT_M)) {
+                        es::slm_block_store<uint32_t, tail>(dst + off,
+                            load_stream_cached<uint32_t, tail>(reinterpret_cast<const uint32_t*>(src + off)));
+                    }
+                }
+            }
+        }
+        if constexpr (MT_M > 1) es::barrier(); // publish the shared tile
+        if (b < nb && l.tile0() < N / 16) body(b);
+    }
+}
+
+template <typename T, int Count>
+ESIMD_INLINE es::simd<T, Count> load_local(uint32_t off) SYCL_ESIMD_FUNCTION {
+    if constexpr (Count <= 64) {
+        return es::slm_block_load<T, Count>(off);
+    } else {
+        static_assert(Count == 128);
+        es::simd<T, Count> v;
+        v.template select<64, 1>(0) = es::slm_block_load<T, 64>(off);
+        v.template select<64, 1>(64) = es::slm_block_load<T, 64>(off + 64 * sizeof(T));
+        return v;
+    }
+}
+
+template <int MT_M, typename T, int Count>
+ESIMD_INLINE es::simd<T, Count> load_weight(const T* tile, uint32_t slot, uint32_t index) SYCL_ESIMD_FUNCTION {
+    if constexpr (MT_M > 1) return load_local<T, Count>(slot + index * sizeof(T));
+    else return load_stream_cached<T, Count>(tile + index);
+}
+
 // -----------------------------------------------------------------------------
 // 1. Dense Q4_K / Q5_K ESIMD DPAS Kernel (RC = 4 or 8)
 // -----------------------------------------------------------------------------
-template <uint32_t WType, int RC, int N_TILES, int WG_N, int WG_K>
+template <uint32_t WType, int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1>
 struct EsimdDenseK45DpasKernel {
     static_assert(WType == GGML_Q4_K || WType == GGML_Q5_K);
     static_assert(RC == 4 || RC == 8);
     static_assert(N_TILES == 1 || N_TILES == 2);
     static_assert(WG_K >= 1 && WG_K <= 16);
     static constexpr bool IS_Q5 = (WType == GGML_Q5_K);
-    static constexpr size_t TILE_DW   = IS_Q5 ? 704u : 576u;
     static constexpr size_t QS_OFF_DW = IS_Q5 ? 192u : 64u;
+
+    using Layout = DenseLayout<WType, RC, N_TILES, WG_N, WG_K, MT_M>;
 
     const uint32_t* W;
     const float* X;
@@ -530,99 +621,92 @@ struct EsimdDenseK45DpasKernel {
     }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-        if constexpr (WG_K > 1) es::slm_init<static_cast<uint32_t>(WG_N * N_TILES * WG_K * RC * 16 * 4)>();
-        const int loc_n   = static_cast<int>(it.get_local_id(0));
-        const int tid     = static_cast<int>(it.get_local_id(1));
-        const int wg_n0   = (static_cast<int>(it.get_group(0)) * WG_N + loc_n) * N_TILES;
-        const int n0_base = wg_n0 * 16;
-        const int nb      = K / 256;
-
+        if constexpr (Layout::BYTES > 0) es::slm_init<Layout::BYTES>();
+        const Layout l{static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_local_id(1)),
+                       static_cast<int>(it.get_group(0)), static_cast<int>(it.get_group(1))};
+        const int wg_n0 = l.tile0();
+        const int nb = K / 256;
+        const int rows = MT_M == 1 ? M : RC;
+        const float* xp = X + static_cast<size_t>(l.row()) * K;
+        float* yp = Y + static_cast<size_t>(l.row()) * N;
         const unsigned x_surf_w = static_cast<unsigned>(static_cast<size_t>(K) * sizeof(float)) - 1u;
-        const unsigned x_surf_h = static_cast<unsigned>(M) - 1u;
+        const unsigned x_surf_h = static_cast<unsigned>(rows) - 1u;
 
         es::simd<float, RC * 16> acc[N_TILES];
         #pragma unroll
         for (int nt = 0; nt < N_TILES; ++nt) acc[nt] = 0.0f;
 
-        if (n0_base < N) {
+        dense_blocks(l, W, N, nb, [&](int b) SYCL_ESIMD_FUNCTION {
+            // The original one-tile shapes can keep a single prefix in registers.
+            es::simd<uint32_t, 64> single_hdr;
+            es::simd<uint32_t, 128> single_qh;
+            if constexpr (N_TILES == 1) {
+                const uint32_t* tile = W + l.index(0, nb, b) * (Layout::TILE / 4u);
+                single_hdr = load_stream_cached<uint32_t, 64>(tile);
+                if constexpr (IS_Q5) single_qh = load_stream_cached<uint32_t, 128>(tile + 64u);
+            }
             #pragma nounroll
-            for (int b = tid; b < nb; b += WG_K) {
-                es::simd<uint32_t, 64> hdr[N_TILES];
-                es::simd<uint32_t, 128> qh[N_TILES];
+            for (int grp = 0; grp < 4; ++grp) {
+                // Both 32-value subgroups use the same quant bytes. Load X once
+                // for both N tiles, then retire one tile's weights at a time.
+                es::simd<hf, RC * 16> a0[2], a1[2];
+                es::simd<float, RC> sx[2];
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    load_x_pair_hf_sum<RC>(xp, x_surf_w, x_surf_h, b * 256 + grp * 64 + sub * 32,
+                                           a0[sub], a1[sub], sx[sub]);
+                }
                 #pragma unroll
                 for (int nt = 0; nt < N_TILES; ++nt) {
-                    const int tile_idx = wg_n0 + nt;
-                    if (tile_idx * 16 < N) {
-                        const uint32_t* tile = W + (static_cast<size_t>(tile_idx) * nb + b) * TILE_DW;
-                        hdr[nt] = load_stream_cached<uint32_t, 64>(tile);
-                        if constexpr (IS_Q5) qh[nt] = load_stream_cached<uint32_t, 128>(tile + 64u);
-                        else                 qh[nt] = 0u;
-                    }
-                }
-
-                #pragma nounroll
-                for (int grp = 0; grp < 4; ++grp) {
-                    es::simd<uint32_t, 128> qw[N_TILES];
-                    es::simd<float, 16> d1[N_TILES], dm1[N_TILES], d2[N_TILES], dm2[N_TILES];
-                    #pragma unroll
-                    for (int nt = 0; nt < N_TILES; ++nt) {
-                        const int tile_idx = wg_n0 + nt;
-                        if (tile_idx * 16 < N) {
-                            const uint32_t* tile = W + (static_cast<size_t>(tile_idx) * nb + b) * TILE_DW;
-                            qw[nt] = load_stream_cached<uint32_t, 128>(tile + QS_OFF_DW + grp * 128u);
-                            decode_k45_scales_16(hdr[nt], grp, d1[nt], dm1[nt], d2[nt], dm2[nt]);
-                        }
-                    }
-
+                    if (wg_n0 + nt >= N / 16) continue;
+                    const uint32_t* tile = W + l.index(nt, nb, b) * (Layout::TILE / 4u);
+                    const auto hdr = N_TILES == 1 ? single_hdr : load_local<uint32_t, 64>(l.slot(nt));
+                    es::simd<uint32_t, 128> qh = 0u;
+                    if constexpr (IS_Q5)
+                        qh = N_TILES == 1 ? single_qh : load_local<uint32_t, 128>(l.slot(nt) + 256u);
+                    auto qw = load_weight<MT_M, uint32_t, 128>(tile, l.slot(nt), QS_OFF_DW + grp * 128u);
+                    es::simd<float, 16> d1, dm1, d2, dm2;
+                    decode_k45_scales_16(hdr, grp, d1, dm1, d2, dm2);
                     #pragma unroll
                     for (int sub = 0; sub < 2; ++sub) {
                         const int sb = grp * 2 + sub;
-                        const int k0 = b * 256 + sb * 32;
-                        es::simd<hf, RC * 16> a0, a1;
-                        es::simd<float, RC> sx;
-                        load_x_pair_hf_sum<RC>(X, x_surf_w, x_surf_h, k0, a0, a1, sx);
-
                         const int nsh = sub * 4;
-                        #pragma unroll
-                        for (int nt = 0; nt < N_TILES; ++nt) {
-                            if ((wg_n0 + nt) * 16 < N) {
-                                es::simd<hf, 256> bw;
-                                unpack_k45_vnni_16<IS_Q5>(
-                                    qw[nt].template select<16, 1>(0),  qw[nt].template select<16, 1>(16),
-                                    qw[nt].template select<16, 1>(32), qw[nt].template select<16, 1>(48),
-                                    qh[nt].template select<16, 1>(0),  qh[nt].template select<16, 1>(16),
-                                    qh[nt].template select<16, 1>(32), qh[nt].template select<16, 1>(48),
-                                    nsh, sb, bw);
-                                es::simd<float, RC * 16> sub_acc = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0);
-                                unpack_k45_vnni_16<IS_Q5>(
-                                    qw[nt].template select<16, 1>(64), qw[nt].template select<16, 1>(80),
-                                    qw[nt].template select<16, 1>(96), qw[nt].template select<16, 1>(112),
-                                    qh[nt].template select<16, 1>(64), qh[nt].template select<16, 1>(80),
-                                    qh[nt].template select<16, 1>(96), qh[nt].template select<16, 1>(112),
-                                    nsh, sb, bw);
-                                sub_acc = xmx::dpas<8, RC, float>(sub_acc, bw, a1);
-                                scale_bias_acc_rc<RC>(acc[nt], sub_acc, (sub == 0) ? d1[nt] : d2[nt],
-                                                      (sub == 0) ? dm1[nt] : dm2[nt], sx);
-                            }
-                        }
+                        es::simd<hf, 256> bw;
+                        unpack_k45_vnni_16<IS_Q5>(
+                            qw.template select<16, 1>(0),  qw.template select<16, 1>(16),
+                            qw.template select<16, 1>(32), qw.template select<16, 1>(48),
+                            qh.template select<16, 1>(0),  qh.template select<16, 1>(16),
+                            qh.template select<16, 1>(32), qh.template select<16, 1>(48),
+                            nsh, sb, bw);
+                        es::simd<float, RC * 16> sub_acc = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0[sub]);
+                        unpack_k45_vnni_16<IS_Q5>(
+                            qw.template select<16, 1>(64), qw.template select<16, 1>(80),
+                            qw.template select<16, 1>(96), qw.template select<16, 1>(112),
+                            qh.template select<16, 1>(64), qh.template select<16, 1>(80),
+                            qh.template select<16, 1>(96), qh.template select<16, 1>(112),
+                            nsh, sb, bw);
+                        sub_acc = xmx::dpas<8, RC, float>(sub_acc, bw, a1[sub]);
+                        scale_bias_acc_rc<RC>(acc[nt], sub_acc, (sub == 0) ? d1 : d2,
+                                              (sub == 0) ? dm1 : dm2, sx[sub]);
                     }
                 }
             }
-        }
-
-        epilogue_reduce_store<RC, N_TILES, WG_K, 0u>(loc_n, tid, n0_base, N, M, acc, Y, bias, add_to_y);
+        });
+        epilogue_reduce_store<RC, N_TILES, WG_K, Layout::LUT>(
+            l.lane, l.tid, wg_n0 * 16, N, rows, acc, yp, bias, add_to_y);
     }
 };
 
 // -----------------------------------------------------------------------------
 // 2. Dense Q6_K ESIMD DPAS Kernel (RC = 4 or 8)
 // -----------------------------------------------------------------------------
-template <int RC, int N_TILES, int WG_N, int WG_K>
+template <int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1>
 struct EsimdDenseQ6KDpasKernel {
     static_assert(RC == 4 || RC == 8);
     static_assert(N_TILES == 1 || N_TILES == 2);
     static_assert(WG_K >= 1 && WG_K <= 16);
-    static constexpr size_t TILE_BYTES = 3360u;
+
+    using Layout = DenseLayout<GGML_Q6_K, RC, N_TILES, WG_N, WG_K, MT_M>;
 
     const uint8_t* W;
     const float* X;
@@ -638,132 +722,126 @@ struct EsimdDenseQ6KDpasKernel {
     }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-        if constexpr (WG_K > 1) es::slm_init<static_cast<uint32_t>(WG_N * N_TILES * WG_K * RC * 16 * 4)>();
-        const int loc_n   = static_cast<int>(it.get_local_id(0));
-        const int tid     = static_cast<int>(it.get_local_id(1));
-        const int wg_n0   = (static_cast<int>(it.get_group(0)) * WG_N + loc_n) * N_TILES;
-        const int n0_base = wg_n0 * 16;
-        const int nb      = K / 256;
-
+        if constexpr (Layout::BYTES > 0) es::slm_init<Layout::BYTES>();
+        const Layout l{static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_local_id(1)),
+                       static_cast<int>(it.get_group(0)), static_cast<int>(it.get_group(1))};
+        const int wg_n0 = l.tile0();
+        const int nb = K / 256;
+        const int rows = MT_M == 1 ? M : RC;
+        const float* xp = X + static_cast<size_t>(l.row()) * K;
+        float* yp = Y + static_cast<size_t>(l.row()) * N;
         const unsigned x_surf_w = static_cast<unsigned>(static_cast<size_t>(K) * sizeof(float)) - 1u;
-        const unsigned x_surf_h = static_cast<unsigned>(M) - 1u;
+        const unsigned x_surf_h = static_cast<unsigned>(rows) - 1u;
 
         es::simd<float, RC * 16> acc[N_TILES];
         #pragma unroll
         for (int nt = 0; nt < N_TILES; ++nt) acc[nt] = 0.0f;
 
-        if (n0_base < N) {
+        dense_blocks(l, W, N, nb, [&](int b) SYCL_ESIMD_FUNCTION {
             #pragma nounroll
-            for (int b = tid; b < nb; b += WG_K) {
-                #pragma nounroll
-                for (int h = 0; h < 2; ++h) {
-                    const int k_h = b * 256 + h * 128;
-                    const es::simd<hf, RC * 16> a0 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k_h + 0);
-                    const es::simd<hf, RC * 16> a1 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k_h + 16);
-                    const es::simd<hf, RC * 16> a2 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k_h + 32);
-                    const es::simd<hf, RC * 16> a3 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k_h + 48);
-                    const es::simd<hf, RC * 16> a4 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k_h + 64);
-                    const es::simd<hf, RC * 16> a5 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k_h + 80);
-                    const es::simd<hf, RC * 16> a6 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k_h + 96);
-                    const es::simd<hf, RC * 16> a7 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k_h + 112);
+            for (int h = 0; h < 2; ++h) {
+                const int k_h = b * 256 + h * 128;
+                const es::simd<hf, RC * 16> a0 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k_h + 0);
+                const es::simd<hf, RC * 16> a1 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k_h + 16);
+                const es::simd<hf, RC * 16> a2 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k_h + 32);
+                const es::simd<hf, RC * 16> a3 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k_h + 48);
+                const es::simd<hf, RC * 16> a4 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k_h + 64);
+                const es::simd<hf, RC * 16> a5 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k_h + 80);
+                const es::simd<hf, RC * 16> a6 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k_h + 96);
+                const es::simd<hf, RC * 16> a7 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k_h + 112);
 
-                    #pragma unroll
-                    for (int nt = 0; nt < N_TILES; ++nt) {
-                        const int tile_idx = wg_n0 + nt;
-                        if (tile_idx * 16 >= N) continue;
-                        const uint8_t* tile  = W + (static_cast<size_t>(tile_idx) * nb + b) * TILE_BYTES;
-                        const uint32_t* ql_p = reinterpret_cast<const uint32_t*>(tile);
-                        const uint32_t* qh_p = reinterpret_cast<const uint32_t*>(tile + 2048u);
-                        const uint32_t* sc_p = reinterpret_cast<const uint32_t*>(tile + 3072u);
-                        const uint16_t* d_p  = reinterpret_cast<const uint16_t*>(tile + 3328u);
+                #pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    if (wg_n0 + nt >= N / 16) continue;
+                    const uint8_t* tile = W + l.index(nt, nb, b) * Layout::TILE;
+                    const auto* dw = reinterpret_cast<const uint32_t*>(tile);
+                    const uint32_t slot = l.slot(nt);
+                    auto du = load_weight<MT_M, uint16_t, 16>(reinterpret_cast<const uint16_t*>(tile), slot, 3328u / 2u);
+                    const es::simd<float, 16> dv = es::simd<float, 16>(du.template bit_cast_view<hf>());
+                    auto ql_l0 = load_weight<MT_M, uint32_t, 128>(dw, slot, h * 256);
+                    auto ql_l1 = load_weight<MT_M, uint32_t, 128>(dw, slot, h * 256 + 128);
+                    auto qh_w  = load_weight<MT_M, uint32_t, 128>(dw, slot, 2048u / 4u + h * 128);
+                    auto scw   = load_weight<MT_M, uint32_t, 32>(dw, slot, 3072u / 4u + h * 32);
+                    es::simd<int8_t, 128> scb     = scw.template bit_cast_view<int8_t>();
 
-                        es::simd<uint16_t, 16> du = load_stream_cached<uint16_t, 16>(d_p);
-                        const es::simd<float, 16> dv = es::simd<float, 16>(du.template bit_cast_view<hf>());
-                        es::simd<uint32_t, 128> ql_l0 = load_stream_cached<uint32_t, 128>(ql_p + h * 256 + 0);
-                        es::simd<uint32_t, 128> ql_l1 = load_stream_cached<uint32_t, 128>(ql_p + h * 256 + 128);
-                        es::simd<uint32_t, 128> qh_w  = load_stream_cached<uint32_t, 128>(qh_p + h * 128);
-                        es::simd<uint32_t, 32> scw    = load_stream_cached<uint32_t, 32>(sc_p + h * 32);
-                        es::simd<int8_t, 128> scb     = scw.template bit_cast_view<int8_t>();
+                    auto apply_quarter = [&](int sc_off, es::simd<float, RC * 16> qa_dp, es::simd<float, RC * 16> qb_dp) SYCL_ESIMD_FUNCTION {
+                        const es::simd<float, 16> s0 = es::simd<float, 16>(scb.template select<16, 4>(sc_off)) * dv;
+                        const es::simd<float, 16> s1 = es::simd<float, 16>(scb.template select<16, 4>(sc_off + 1)) * dv;
+                        #pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            const es::simd<float, 16> cur = acc[nt].template select<16, 1>(m * 16);
+                            const es::simd<float, 16> r0  = qa_dp.template select<16, 1>(m * 16);
+                            const es::simd<float, 16> r1  = qb_dp.template select<16, 1>(m * 16);
+                            acc[nt].template select<16, 1>(m * 16) = esx::fma(s1, r1, esx::fma(s0, r0, cur));
+                        }
+                    };
 
-                        auto apply_quarter = [&](int sc_off, es::simd<float, RC * 16> qa_dp, es::simd<float, RC * 16> qb_dp) SYCL_ESIMD_FUNCTION {
-                            const es::simd<float, 16> s0 = es::simd<float, 16>(scb.template select<16, 4>(sc_off)) * dv;
-                            const es::simd<float, 16> s1 = es::simd<float, 16>(scb.template select<16, 4>(sc_off + 1)) * dv;
-                            #pragma unroll
-                            for (int m = 0; m < RC; ++m) {
-                                const es::simd<float, 16> cur = acc[nt].template select<16, 1>(m * 16);
-                                const es::simd<float, 16> r0  = qa_dp.template select<16, 1>(m * 16);
-                                const es::simd<float, 16> r1  = qb_dp.template select<16, 1>(m * 16);
-                                acc[nt].template select<16, 1>(m * 16) = esx::fma(s1, r1, esx::fma(s0, r0, cur));
-                            }
-                        };
+                    es::simd<hf, 256> bw;
+                    unpack_q6k_vnni_16(ql_l0.template select<16, 1>(0),  ql_l0.template select<16, 1>(16),
+                                       ql_l0.template select<16, 1>(32), ql_l0.template select<16, 1>(48),
+                                       qh_w.template select<16, 1>(0),   qh_w.template select<16, 1>(16),
+                                       qh_w.template select<16, 1>(32),  qh_w.template select<16, 1>(48), 0, 0, bw);
+                    es::simd<float, RC * 16> d0 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0);
+                    unpack_q6k_vnni_16(ql_l0.template select<16, 1>(64), ql_l0.template select<16, 1>(80),
+                                       ql_l0.template select<16, 1>(96), ql_l0.template select<16, 1>(112),
+                                       qh_w.template select<16, 1>(64),  qh_w.template select<16, 1>(80),
+                                       qh_w.template select<16, 1>(96),  qh_w.template select<16, 1>(112), 0, 0, bw);
+                    es::simd<float, RC * 16> d1 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a1);
+                    apply_quarter(0, d0, d1);
 
-                        es::simd<hf, 256> bw;
-                        unpack_q6k_vnni_16(ql_l0.template select<16, 1>(0),  ql_l0.template select<16, 1>(16),
-                                           ql_l0.template select<16, 1>(32), ql_l0.template select<16, 1>(48),
-                                           qh_w.template select<16, 1>(0),   qh_w.template select<16, 1>(16),
-                                           qh_w.template select<16, 1>(32),  qh_w.template select<16, 1>(48), 0, 0, bw);
-                        es::simd<float, RC * 16> d0 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0);
-                        unpack_q6k_vnni_16(ql_l0.template select<16, 1>(64), ql_l0.template select<16, 1>(80),
-                                           ql_l0.template select<16, 1>(96), ql_l0.template select<16, 1>(112),
-                                           qh_w.template select<16, 1>(64),  qh_w.template select<16, 1>(80),
-                                           qh_w.template select<16, 1>(96),  qh_w.template select<16, 1>(112), 0, 0, bw);
-                        es::simd<float, RC * 16> d1 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a1);
-                        apply_quarter(0, d0, d1);
+                    unpack_q6k_vnni_16(ql_l1.template select<16, 1>(0),  ql_l1.template select<16, 1>(16),
+                                       ql_l1.template select<16, 1>(32), ql_l1.template select<16, 1>(48),
+                                       qh_w.template select<16, 1>(0),   qh_w.template select<16, 1>(16),
+                                       qh_w.template select<16, 1>(32),  qh_w.template select<16, 1>(48), 0, 2, bw);
+                    d0 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a2);
+                    unpack_q6k_vnni_16(ql_l1.template select<16, 1>(64), ql_l1.template select<16, 1>(80),
+                                       ql_l1.template select<16, 1>(96), ql_l1.template select<16, 1>(112),
+                                       qh_w.template select<16, 1>(64),  qh_w.template select<16, 1>(80),
+                                       qh_w.template select<16, 1>(96),  qh_w.template select<16, 1>(112), 0, 2, bw);
+                    d1 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a3);
+                    apply_quarter(2, d0, d1);
 
-                        unpack_q6k_vnni_16(ql_l1.template select<16, 1>(0),  ql_l1.template select<16, 1>(16),
-                                           ql_l1.template select<16, 1>(32), ql_l1.template select<16, 1>(48),
-                                           qh_w.template select<16, 1>(0),   qh_w.template select<16, 1>(16),
-                                           qh_w.template select<16, 1>(32),  qh_w.template select<16, 1>(48), 0, 2, bw);
-                        d0 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a2);
-                        unpack_q6k_vnni_16(ql_l1.template select<16, 1>(64), ql_l1.template select<16, 1>(80),
-                                           ql_l1.template select<16, 1>(96), ql_l1.template select<16, 1>(112),
-                                           qh_w.template select<16, 1>(64),  qh_w.template select<16, 1>(80),
-                                           qh_w.template select<16, 1>(96),  qh_w.template select<16, 1>(112), 0, 2, bw);
-                        d1 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a3);
-                        apply_quarter(2, d0, d1);
+                    unpack_q6k_vnni_16(ql_l0.template select<16, 1>(0),  ql_l0.template select<16, 1>(16),
+                                       ql_l0.template select<16, 1>(32), ql_l0.template select<16, 1>(48),
+                                       qh_w.template select<16, 1>(0),   qh_w.template select<16, 1>(16),
+                                       qh_w.template select<16, 1>(32),  qh_w.template select<16, 1>(48), 4, 4, bw);
+                    d0 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a4);
+                    unpack_q6k_vnni_16(ql_l0.template select<16, 1>(64), ql_l0.template select<16, 1>(80),
+                                       ql_l0.template select<16, 1>(96), ql_l0.template select<16, 1>(112),
+                                       qh_w.template select<16, 1>(64),  qh_w.template select<16, 1>(80),
+                                       qh_w.template select<16, 1>(96),  qh_w.template select<16, 1>(112), 4, 4, bw);
+                    d1 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a5);
+                    apply_quarter(64, d0, d1);
 
-                        unpack_q6k_vnni_16(ql_l0.template select<16, 1>(0),  ql_l0.template select<16, 1>(16),
-                                           ql_l0.template select<16, 1>(32), ql_l0.template select<16, 1>(48),
-                                           qh_w.template select<16, 1>(0),   qh_w.template select<16, 1>(16),
-                                           qh_w.template select<16, 1>(32),  qh_w.template select<16, 1>(48), 4, 4, bw);
-                        d0 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a4);
-                        unpack_q6k_vnni_16(ql_l0.template select<16, 1>(64), ql_l0.template select<16, 1>(80),
-                                           ql_l0.template select<16, 1>(96), ql_l0.template select<16, 1>(112),
-                                           qh_w.template select<16, 1>(64),  qh_w.template select<16, 1>(80),
-                                           qh_w.template select<16, 1>(96),  qh_w.template select<16, 1>(112), 4, 4, bw);
-                        d1 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a5);
-                        apply_quarter(64, d0, d1);
-
-                        unpack_q6k_vnni_16(ql_l1.template select<16, 1>(0),  ql_l1.template select<16, 1>(16),
-                                           ql_l1.template select<16, 1>(32), ql_l1.template select<16, 1>(48),
-                                           qh_w.template select<16, 1>(0),   qh_w.template select<16, 1>(16),
-                                           qh_w.template select<16, 1>(32),  qh_w.template select<16, 1>(48), 4, 6, bw);
-                        d0 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a6);
-                        unpack_q6k_vnni_16(ql_l1.template select<16, 1>(64), ql_l1.template select<16, 1>(80),
-                                           ql_l1.template select<16, 1>(96), ql_l1.template select<16, 1>(112),
-                                           qh_w.template select<16, 1>(64),  qh_w.template select<16, 1>(80),
-                                           qh_w.template select<16, 1>(96),  qh_w.template select<16, 1>(112), 4, 6, bw);
-                        d1 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a7);
-                        apply_quarter(66, d0, d1);
-                    }
+                    unpack_q6k_vnni_16(ql_l1.template select<16, 1>(0),  ql_l1.template select<16, 1>(16),
+                                       ql_l1.template select<16, 1>(32), ql_l1.template select<16, 1>(48),
+                                       qh_w.template select<16, 1>(0),   qh_w.template select<16, 1>(16),
+                                       qh_w.template select<16, 1>(32),  qh_w.template select<16, 1>(48), 4, 6, bw);
+                    d0 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a6);
+                    unpack_q6k_vnni_16(ql_l1.template select<16, 1>(64), ql_l1.template select<16, 1>(80),
+                                       ql_l1.template select<16, 1>(96), ql_l1.template select<16, 1>(112),
+                                       qh_w.template select<16, 1>(64),  qh_w.template select<16, 1>(80),
+                                       qh_w.template select<16, 1>(96),  qh_w.template select<16, 1>(112), 4, 6, bw);
+                    d1 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a7);
+                    apply_quarter(66, d0, d1);
                 }
             }
-        }
-
-        epilogue_reduce_store<RC, N_TILES, WG_K, 0u>(loc_n, tid, n0_base, N, M, acc, Y, bias, add_to_y);
+        });
+        epilogue_reduce_store<RC, N_TILES, WG_K, Layout::LUT>(
+            l.lane, l.tid, wg_n0 * 16, N, rows, acc, yp, bias, add_to_y);
     }
 };
 
 // -----------------------------------------------------------------------------
 // 3. Dense IQ4_XS ESIMD DPAS Kernel (RC = 4 or 8)
 // -----------------------------------------------------------------------------
-template <int RC, int N_TILES, int WG_N, int WG_K>
+template <int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1>
 struct EsimdDenseIq4xsDpasKernel {
     static_assert(RC == 4 || RC == 8);
     static_assert(N_TILES == 1 || N_TILES == 2);
     static_assert(WG_K >= 1 && WG_K <= 16);
-    static constexpr size_t TILE_DW     = 544u;
-    static constexpr uint32_t LUT_BYTES = 1024u;
+
+    using Layout = DenseLayout<GGML_IQ4_XS, RC, N_TILES, WG_N, WG_K, MT_M>;
 
     const uint32_t* W;
     const float* X;
@@ -779,92 +857,71 @@ struct EsimdDenseIq4xsDpasKernel {
     }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-        constexpr int WG_TOTAL       = WG_N * WG_K;
-        constexpr uint32_t RED_BYTES = (WG_K > 1) ? static_cast<uint32_t>(WG_N * N_TILES * WG_K * RC * 16 * 4) : 0u;
-        es::slm_init<LUT_BYTES + RED_BYTES>();
-
-        const int loc_n    = static_cast<int>(it.get_local_id(0));
-        const int tid      = static_cast<int>(it.get_local_id(1));
-        const int loc_flat = loc_n * WG_K + tid;
-        init_iq4xs_slm_lut<WG_TOTAL>(loc_flat);
-        if constexpr (WG_TOTAL > 1) es::barrier();
-
-        const int wg_n0   = (static_cast<int>(it.get_group(0)) * WG_N + loc_n) * N_TILES;
-        const int n0_base = wg_n0 * 16;
-        const int nb      = K / 256;
+        if constexpr (Layout::BYTES > 0) es::slm_init<Layout::BYTES>();
+        const Layout l{static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_local_id(1)),
+                       static_cast<int>(it.get_group(0)), static_cast<int>(it.get_group(1))};
+        init_iq4xs_slm_lut<Layout::WORKERS>(l.lane * WG_K + l.tid);
+        if constexpr (Layout::WORKERS > 1) es::barrier();
+        const int wg_n0 = l.tile0();
+        const int nb = K / 256;
+        const int rows = MT_M == 1 ? M : RC;
+        const float* xp = X + static_cast<size_t>(l.row()) * K;
+        float* yp = Y + static_cast<size_t>(l.row()) * N;
         const unsigned x_surf_w = static_cast<unsigned>(static_cast<size_t>(K) * sizeof(float)) - 1u;
-        const unsigned x_surf_h = static_cast<unsigned>(M) - 1u;
+        const unsigned x_surf_h = static_cast<unsigned>(rows) - 1u;
 
         es::simd<float, RC * 16> acc[N_TILES];
         #pragma unroll
         for (int nt = 0; nt < N_TILES; ++nt) acc[nt] = 0.0f;
 
-        if (n0_base < N) {
-            #pragma nounroll
-            for (int b = tid; b < nb; b += WG_K) {
-                es::simd<uint32_t, 16> sl[N_TILES], sh[N_TILES];
-                es::simd<float, 16> d[N_TILES];
-                #pragma unroll
-                for (int nt = 0; nt < N_TILES; ++nt) {
-                    const int tile_idx = wg_n0 + nt;
-                    if (tile_idx * 16 < N) {
-                        const uint32_t* tile = W + (static_cast<size_t>(tile_idx) * nb + b) * TILE_DW;
-                        es::simd<uint32_t, 32> hdr = load_stream_cached<uint32_t, 32>(tile);
-                        es::simd<uint32_t, 16> h0  = hdr.template select<16, 1>(0);
-                        sl[nt] = hdr.template select<16, 1>(16);
-                        es::simd<uint16_t, 16> du = h0 & 0xFFFFu;
-                        sh[nt] = h0 >> 16u;
-                        d[nt]  = es::simd<float, 16>(du.template bit_cast_view<hf>());
-                    }
-                }
-
-                #pragma nounroll
-                for (int pair = 0; pair < 4; ++pair) {
-                    es::simd<uint32_t, 128> qw[N_TILES];
-                    #pragma unroll
-                    for (int nt = 0; nt < N_TILES; ++nt) {
-                        const int tile_idx = wg_n0 + nt;
-                        if (tile_idx * 16 < N) {
-                            const uint32_t* tile = W + (static_cast<size_t>(tile_idx) * nb + b) * TILE_DW;
-                            qw[nt] = load_stream_cached<uint32_t, 128>(tile + 32u + pair * 128u);
-                        }
-                    }
-
-                    #pragma unroll
-                    for (int s = 0; s < 2; ++s) {
-                        const int ib = pair * 2 + s;
-                        const int k0 = b * 256 + ib * 32;
-                        const es::simd<hf, RC * 16> a0 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k0);
-                        const es::simd<hf, RC * 16> a1 = load_x_tile_hf<RC>(X, x_surf_w, x_surf_h, k0 + 16);
-                        const int qoff = s * 64;
-
-                        #pragma unroll
-                        for (int nt = 0; nt < N_TILES; ++nt) {
-                            if ((wg_n0 + nt) * 16 < N) {
-                                const es::simd<uint32_t, 16> ls =
-                                    ((sl[nt] >> static_cast<uint32_t>(4 * ib)) & 0x0Fu) |
-                                    (((sh[nt] >> static_cast<uint32_t>(2 * ib)) & 0x03u) << 4u);
-                                const es::simd<float, 16> db = d[nt] * (es::simd<float, 16>(ls) - 32.0f);
-                                es::simd<hf, 256> bw;
-                                unpack_iq4xs_vnni_16(
-                                    qw[nt].template select<16, 1>(qoff + 0),  qw[nt].template select<16, 1>(qoff + 16),
-                                    qw[nt].template select<16, 1>(qoff + 32), qw[nt].template select<16, 1>(qoff + 48),
-                                    0, bw);
-                                es::simd<float, RC * 16> sub_acc = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0);
-                                unpack_iq4xs_vnni_16(
-                                    qw[nt].template select<16, 1>(qoff + 0),  qw[nt].template select<16, 1>(qoff + 16),
-                                    qw[nt].template select<16, 1>(qoff + 32), qw[nt].template select<16, 1>(qoff + 48),
-                                    4, bw);
-                                sub_acc = xmx::dpas<8, RC, float>(sub_acc, bw, a1);
-                                scale_acc_rc<RC>(acc[nt], sub_acc, db);
-                            }
-                        }
-                    }
+        dense_blocks(l, W, N, nb, [&](int b) SYCL_ESIMD_FUNCTION {
+            es::simd<uint32_t, 16> sl[N_TILES], sh[N_TILES];
+            es::simd<float, 16> d[N_TILES];
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const int tile_idx = wg_n0 + nt;
+                if (tile_idx < N / 16) {
+                    const uint32_t* tile = W + l.index(nt, nb, b) * (Layout::TILE / 4u);
+                    es::simd<uint32_t, 32> hdr = load_weight<MT_M, uint32_t, 32>(tile, l.slot(nt), 0u);
+                    es::simd<uint32_t, 16> h0  = hdr.template select<16, 1>(0);
+                    sl[nt] = hdr.template select<16, 1>(16);
+                    es::simd<uint16_t, 16> du = h0 & 0xFFFFu;
+                    sh[nt] = h0 >> 16u;
+                    d[nt]  = es::simd<float, 16>(du.template bit_cast_view<hf>());
                 }
             }
-        }
 
-        epilogue_reduce_store<RC, N_TILES, WG_K, LUT_BYTES>(loc_n, tid, n0_base, N, M, acc, Y, bias, add_to_y);
+            #pragma nounroll
+            for (int ib = 0; ib < 8; ++ib) {
+                const int k0 = b * 256 + ib * 32;
+                const auto a0 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k0);
+                const auto a1 = load_x_tile_hf<RC>(xp, x_surf_w, x_surf_h, k0 + 16);
+                #pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    if (wg_n0 + nt >= N / 16) continue;
+                    const uint32_t* tile = W + l.index(nt, nb, b) * (Layout::TILE / 4u);
+                    auto qw = load_weight<MT_M, uint32_t, 64>(tile, l.slot(nt), 32u + ib * 64u);
+                    const es::simd<uint32_t, 16> ls =
+                        ((sl[nt] >> static_cast<uint32_t>(4 * ib)) & 0x0Fu) |
+                        (((sh[nt] >> static_cast<uint32_t>(2 * ib)) & 0x03u) << 4u);
+                    const es::simd<float, 16> db = d[nt] * (es::simd<float, 16>(ls) - 32.0f);
+                    es::simd<hf, 256> bw;
+                    unpack_iq4xs_vnni_16(
+                        qw.template select<16, 1>(0),  qw.template select<16, 1>(16),
+                        qw.template select<16, 1>(32), qw.template select<16, 1>(48),
+                        0, bw);
+                    es::simd<float, RC * 16> sub_acc = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0);
+                    unpack_iq4xs_vnni_16(
+                        qw.template select<16, 1>(0),  qw.template select<16, 1>(16),
+                        qw.template select<16, 1>(32), qw.template select<16, 1>(48),
+                        4, bw);
+                    sub_acc = xmx::dpas<8, RC, float>(sub_acc, bw, a1);
+                    scale_acc_rc<RC>(acc[nt], sub_acc, db);
+                }
+            }
+        });
+        epilogue_reduce_store<RC, N_TILES, WG_K, Layout::LUT>(
+            l.lane, l.tid, wg_n0 * 16, N, rows, acc, yp, bias, add_to_y);
     }
 };
 
@@ -877,25 +934,27 @@ struct LaunchCfg {
     int wg_k;
 };
 
+// Only widen N where the original split was four. A different split changes
+// both the FP32 block accumulation and the final sum, even for a head prefix.
 inline LaunchCfg select_cfg(uint32_t wtype, int N, int K, int M = 8) {
-    if (K > 4096) {
-        const int nb = K / 256;
-        if (N >= 65536) return (nb % 5 == 0 && M <= 4) ? LaunchCfg{1, 1, 5} : LaunchCfg{1, 1, 8};
+    const int nb = K / 256;
+    // Qwen3.8-27B (K=5120) must use the serial five-way split in VerifyScope.
+    if (K > 4096 && N >= 4096 && (nb % 5) == 0 && (M <= 4 || ::b70::verify_mode_on()))
+        return {1, 1, 5};
+    if (N >= 65536) return K > 4096 ? LaunchCfg{1, 1, 8} : LaunchCfg{1, 8, 1};
+    if (K <= 4096) {
         if (N >= 4096) {
-            if ((nb % 5) == 0 && M <= 4) return {1, 1, 5};
-            if ((nb % 4) == 0)            return {1, 2, 4};
-            return {1, 1, 4};
+            if (wtype != GGML_Q6_K || K < 2048) return {1, 8, 2};
+        } else {
+            if (K == 4096) return {1, 1, 16};
+            if (K < 2048) return {1, 4, 2};
         }
-        return ((nb % 4) == 0) ? LaunchCfg{1, 2, 4} : LaunchCfg{1, 1, 4};
     }
-    if (N >= 65536) return {1, 8, 1};
-    if (N >= 4096)  return (wtype == GGML_Q6_K && K >= 2048) ? LaunchCfg{2, 2, 4} : LaunchCfg{1, 8, 2};
-    if (K >= 4096)  return {1, 1, 16};
-    if (K >= 2048)  return {1, 2, 4};
-    return {1, 4, 2};
+    if (N == 16) return {1, 1, 4};
+    return N >= 4096 && (nb % 4) == 0 ? LaunchCfg{2, 2, 4} : LaunchCfg{2, 1, 4};
 }
 
-template <int RC, int N_TILES, int WG_N, int WG_K>
+template <int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1>
 inline sycl::event launch_dense_dpas_slice(
     sycl::queue& q, uint32_t wtype,
     const uint8_t* W, const float* X, float* Y,
@@ -903,20 +962,24 @@ inline sycl::event launch_dense_dpas_slice(
 ) {
     const size_t total_nt = static_cast<size_t>(N / 16);
     const size_t g_n = (total_nt + static_cast<size_t>(N_TILES * WG_N) - 1u) / static_cast<size_t>(N_TILES * WG_N);
-    const sycl::nd_range<2> rng(sycl::range<2>(g_n * WG_N, WG_K), sycl::range<2>(WG_N, WG_K));
+    // Multi-panel launches cover only whole groups. Handle a short tail as a
+    // normal slice to keep every panel valid at both workgroup barriers.
+    const size_t g_m = MT_M == 1 ? 1u : static_cast<size_t>(M_slice / (MT_M * RC));
+    const sycl::nd_range<2> rng(sycl::range<2>(g_n * WG_N * MT_M, g_m * WG_K),
+                                sycl::range<2>(WG_N * MT_M, WG_K));
     if (wtype == GGML_Q4_K) {
-        return q.parallel_for(rng, EsimdDenseK45DpasKernel<GGML_Q4_K, RC, N_TILES, WG_N, WG_K>{
+        return q.parallel_for(rng, EsimdDenseK45DpasKernel<GGML_Q4_K, RC, N_TILES, WG_N, WG_K, MT_M>{
             reinterpret_cast<const uint32_t*>(W), X, Y, bias, N, K, M_slice, add_to_y});
     }
     if (wtype == GGML_Q5_K) {
-        return q.parallel_for(rng, EsimdDenseK45DpasKernel<GGML_Q5_K, RC, N_TILES, WG_N, WG_K>{
+        return q.parallel_for(rng, EsimdDenseK45DpasKernel<GGML_Q5_K, RC, N_TILES, WG_N, WG_K, MT_M>{
             reinterpret_cast<const uint32_t*>(W), X, Y, bias, N, K, M_slice, add_to_y});
     }
     if (wtype == GGML_Q6_K) {
-        return q.parallel_for(rng, EsimdDenseQ6KDpasKernel<RC, N_TILES, WG_N, WG_K>{
+        return q.parallel_for(rng, EsimdDenseQ6KDpasKernel<RC, N_TILES, WG_N, WG_K, MT_M>{
             W, X, Y, bias, N, K, M_slice, add_to_y});
     }
-    return q.parallel_for(rng, EsimdDenseIq4xsDpasKernel<RC, N_TILES, WG_N, WG_K>{
+    return q.parallel_for(rng, EsimdDenseIq4xsDpasKernel<RC, N_TILES, WG_N, WG_K, MT_M>{
         reinterpret_cast<const uint32_t*>(W), X, Y, bias, N, K, M_slice, add_to_y});
 }
 
@@ -929,14 +992,14 @@ inline sycl::event dispatch_cfg_rc(
 ) {
     if (cfg.n_tiles == 2 && cfg.wg_n == 2 && cfg.wg_k == 4)
         return launch_dense_dpas_slice<RC, 2, 2, 4>(q, wtype, W, X, Y, N, K, M_slice, bias, add_to_y);
+    if (cfg.n_tiles == 2 && cfg.wg_n == 1 && cfg.wg_k == 4)
+        return launch_dense_dpas_slice<RC, 2, 1, 4>(q, wtype, W, X, Y, N, K, M_slice, bias, add_to_y);
     if (cfg.n_tiles == 1 && cfg.wg_n == 8 && cfg.wg_k == 1)
         return launch_dense_dpas_slice<RC, 1, 8, 1>(q, wtype, W, X, Y, N, K, M_slice, bias, add_to_y);
     if (cfg.n_tiles == 1 && cfg.wg_n == 8 && cfg.wg_k == 2)
         return launch_dense_dpas_slice<RC, 1, 8, 2>(q, wtype, W, X, Y, N, K, M_slice, bias, add_to_y);
     if (cfg.n_tiles == 1 && cfg.wg_n == 4 && cfg.wg_k == 2)
         return launch_dense_dpas_slice<RC, 1, 4, 2>(q, wtype, W, X, Y, N, K, M_slice, bias, add_to_y);
-    if (cfg.n_tiles == 1 && cfg.wg_n == 2 && cfg.wg_k == 4)
-        return launch_dense_dpas_slice<RC, 1, 2, 4>(q, wtype, W, X, Y, N, K, M_slice, bias, add_to_y);
     if (cfg.n_tiles == 1 && cfg.wg_n == 1 && cfg.wg_k == 4)
         return launch_dense_dpas_slice<RC, 1, 1, 4>(q, wtype, W, X, Y, N, K, M_slice, bias, add_to_y);
     if (cfg.n_tiles == 1 && cfg.wg_n == 1 && cfg.wg_k == 5)
@@ -964,20 +1027,37 @@ inline bool launch_dense_dpas_m8(
         return false;
     }
 
-    // Verification scores the serial target. For large K, changing WG_K
-    // between decode and verification would change the FP32 reduction order.
-    const LaunchCfg cfg = select_cfg(wtype, geometry_rows, K, ::b70::verify_mode_on() ? 1 : M);
+    // Select once for the entire batch, including any short final slice.
+    const LaunchCfg cfg = select_cfg(wtype, geometry_rows, K, M);
+    int row = 0;
+    auto finish = [&](const sycl::event& ev, int count) {
+        ::b70::prof_emit(ev);
+        row += count;
+        if (out_ev && row == M) *out_ev = ev;
+    };
+    // Sharing packed weights costs more SLM and adds K-loop barriers. Keep
+    // this opt-in and use it only where the four-way reduction already applies.
+    if (M >= 16 && !::b70::verify_mode_on() && cfg.n_tiles == 2 && cfg.wg_k == 4 &&
+        ::b70::env_flag("B70_DENSE_DPAS_PREFILL_MT", false)) {
+        auto prefill = [&]<int MT_M>(int count) {
+            const float* xp = X + static_cast<size_t>(row) * K;
+            float* yp = Y + static_cast<size_t>(row) * N;
+            finish(launch_dense_dpas_slice<8, 2, 1, 4, MT_M>(
+                q, wtype, W, xp, yp, N, K, count, bias, add_to_y), count);
+        };
+        if (M >= 32) prefill.template operator()<4>(M / 32 * 32);
+        if (M - row >= 24) prefill.template operator()<3>(24);
+        else if (M - row >= 16) prefill.template operator()<2>(16);
+    }
     // K and N preserve the input/output alignment for every slice.
-    for (int row = 0; row < M;) {
+    while (row < M) {
         const int count = std::min(8, M - row);
         const float* xp = X + static_cast<size_t>(row) * K;
         float* yp = Y + static_cast<size_t>(row) * N;
         auto ev = count <= 4
             ? dispatch_cfg_rc<4>(q, wtype, W, xp, yp, N, K, count, cfg, bias, add_to_y)
             : dispatch_cfg_rc<8>(q, wtype, W, xp, yp, N, K, count, cfg, bias, add_to_y);
-        ::b70::prof_emit(ev);
-        row += count;
-        if (out_ev && row == M) *out_ev = ev;
+        finish(ev, count);
     }
     return true;
 }

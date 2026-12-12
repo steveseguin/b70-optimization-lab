@@ -2776,9 +2776,10 @@ class Inkling2Graph final : public ModelGraph {
 
 public:
     bool supports_vision() const override { return vision != nullptr; }
-    // Wave-10B: one-row steps (prompt end, plain decode) and DFlash-2 / lookup checks honour sampling_active();
-    // greedy keeps the untouched softcap-argmax picks.
+    // Prompt end, plain decode and DFlash-2 / lookup checks share target selection.
+    // Unconstrained greedy keeps the original softcap-argmax picks.
     bool supports_sampling() const override { return true; }
+    bool supports_json_schema() const override { return true; }
     // One card (the single-device form) or TP over 1, 2 or 4 distinct cards; one context per card.
     Inkling2Graph(const std::string& path, const std::vector<sycl::device>& devices, int ctx, int max_step = 512)
         : gg(path), world(validate_world_size(devices.size())), capacity(ctx), batch(std::min(ctx, max_step)) {
@@ -3172,7 +3173,7 @@ public:
     ink_state::State capture_state(const std::vector<int32_t>& tokens) {
         using R = Inkling2Rank;
         if (!usable || checked_rows) throw std::logic_error("Inkling state: finish the step (accept the checked rows) first");
-        if (sampling_active()) throw std::logic_error("Inkling state: prefix states hold a greedy next token; not while sampling");
+        if (logits_selection_active()) throw std::logic_error("Inkling prefix states require unconstrained greedy selection");
         if (position < 1 || tokens.size() != size_t(position))
             throw std::invalid_argument("Inkling state: the tokens must be the positions read");
         if (last_row < 0 || last_row >= valid_logits_rows || committed_next < 0)
@@ -3229,7 +3230,7 @@ public:
     // state without them: no drafts for the next WIN - 1 positions; the emitted tokens are the same).
     int32_t restore_state(const ink_state::State& st) {
         using R = Inkling2Rank;
-        if (sampling_active()) throw std::logic_error("Inkling state: prefix states hold a greedy next token; not while sampling");
+        if (logits_selection_active()) throw std::logic_error("Inkling prefix states require unconstrained greedy selection");
         const auto& h = st.h;
         if (const std::string err = ink_state::header_error(h, state_geometry(), uint64_t(capacity), false); !err.empty())
             throw std::invalid_argument("Inkling state: " + err);
@@ -3357,10 +3358,10 @@ public:
     // Check rows: tokens[0] is the newest committed token, tokens[1..m) the guesses. ids[i] is the target's
     // choice after row i, from the same per-row arithmetic as a one-row step. The position advances by m
     // until accept(k) keeps the first k rows.
-    const int32_t* check(const int32_t* tokens, int m) {
+    const int32_t* check(const int32_t* tokens, int m, const JsonVerifyPlan* plan = nullptr) {
         if (m < 1 || m > std::min(batch, verify_max)) throw std::invalid_argument("Inkling check rows");
         if (dump_head) throw std::logic_error("Inkling checks do not dump the head");
-        step(tokens, m, m, true);
+        step(tokens, m, m, true, plan);
         checked_rows = m;
         return checked_ids.data();
     }
@@ -3477,6 +3478,8 @@ public:
         if (out_accepted) *out_accepted = 0;
         out_tokens.clear();
         if (max_new <= 0) return;
+        const bool constrained = json_active();
+        if (constrained && json_engine_->stopped()) return;
         if (!usable) throw std::logic_error("Reset Inkling2Graph after a failed forward");
         if (checked_rows) throw std::logic_error("Accept the checked Inkling rows first");
         if (cur_tok < 0 || cur_tok >= vocab) throw std::out_of_range("Inkling token ID");
@@ -3585,6 +3588,19 @@ public:
             g.resize(size_t(bd)); lsrc = bd;
             ++sp.lk_rounds[0];
         }
+        // The worker already committed cur_tok to the JSON cursor. Plan the chosen
+        // chain on a copy, keeping the correction row before an illegal or stop draft.
+        std::array<int32_t, verify_max> tk;
+        std::optional<JsonVerifyPlan> plan;
+        if (!g.empty()) {
+            tk[0] = cur_tok;
+            std::copy(g.begin(), g.end(), tk.begin() + 1);
+            if (constrained) {
+                plan.emplace(json_verify_plan(tk.data(), int(g.size()) + 1));
+                if (!plan->rows()) return;
+                g.resize(size_t(plan->rows() - 1));
+            }
+        }
         ++sp.kchose[g.size()];
         if (position >= qmin && plain_skip > 0) {
             if (!g.empty()) sp.plain_run = 0;
@@ -3621,11 +3637,10 @@ public:
             }
             return;
         }
-        std::vector<int32_t> tk(1, cur_tok);
-        tk.insert(tk.end(), g.begin(), g.end());
-        const int32_t* y = check(tk.data(), int(tk.size()));
+        const int m = int(g.size()) + 1;
+        const int32_t* y = check(tk.data(), m, plan ? &*plan : nullptr);
         const auto tc1 = wall::now();
-        sp.tcheck[tk.size()] += std::chrono::duration<double>(tc1 - tc0).count(); ++sp.ncheck[tk.size()];
+        sp.tcheck[m] += std::chrono::duration<double>(tc1 - tc0).count(); ++sp.ncheck[m];
         int a = 0;
         while (a < int(g.size()) && g[size_t(a)] == y[a] && !is_stop(y[a])) ++a;
         for (int j = 0; j <= a && j < int(g.size()); ++j) {
@@ -3637,6 +3652,14 @@ public:
                 sp.qk[b] = float((double(sp.pb_k[b]) + 4.0 * qk_base[b]) / (double(sp.pb_n[b]) + 4.0));
         }
         std::array<int32_t, verify_max> yk{};
+        if (json_active()) {
+            for (int j = 0; j <= a; ++j) {
+                if (y[j] < 0) {
+                    usable = false;
+                    throw sampler::JsonDeadEnd();
+                }
+            }
+        }
         std::copy_n(y, a + 1, yk.data());
         out_tokens.reserve(size_t(a + 1));
         accept(a + 1);
@@ -3779,7 +3802,8 @@ private:
     // tokens[1..j] (tokens[0] is the committed token already in the history), so it equals the one-row step at
     // that position; a regular step's rows only see the history (the engine appended the whole chunk). Padded head columns are set to -inf (never live);
     // TP ranks hand the host <= 2 KiB per row each, never a full logit gather.
-    void sample_step_rows(const int32_t* tokens, int m, int rows, int first, int n, bool is_check) {
+    void sample_step_rows(const int32_t* tokens, int m, int rows, int first, int n, bool is_check,
+                          const JsonVerifyPlan* plan) {
         if (n < 1 || n > int(checked_ids.size())) throw std::logic_error("Inkling sampling rows");
         std::vector<sampler::RankLogits> rl;
         rl.reserve(ranks.size());
@@ -3802,12 +3826,22 @@ private:
                                                     : sampling_row_history();
         }
         std::vector<uint32_t> picks(static_cast<size_t>(n));
-        sampler::sample_rows_tp(rl, uint32_t(n), sampling_, abs_pos.data(), hist, picks.data(), &sampler_scratch_);
-        for (int i = 0; i < n; ++i)
-            checked_ids[size_t(i)] = (picks[size_t(i)] < uint32_t(vocab)) ? int32_t(picks[size_t(i)]) : 0;
+        sample_target_rows_tp(rl, uint32_t(n), abs_pos.data(), hist, picks.data(), plan);
+        for (int i = 0; i < n; ++i) {
+            uint32_t id = picks[size_t(i)];
+            if (id >= uint32_t(vocab)) {
+                if (json_active()) {
+                    if (i == 0) throw sampler::JsonDeadEnd();
+                    checked_ids[size_t(i)] = -1;
+                    continue;
+                }
+                id = 0;
+            }
+            checked_ids[size_t(i)] = int32_t(id);
+        }
     }
 
-    void step(const int32_t* tokens, int m, int rows, bool is_check) {
+    void step(const int32_t* tokens, int m, int rows, bool is_check, const JsonVerifyPlan* plan = nullptr) {
         if (!usable) throw std::logic_error("Reset Inkling2Graph after a failed forward");
         if (checked_rows) throw std::logic_error("Accept the checked Inkling rows first");
         if (!tokens || m < 1 || m > batch || m > capacity - position)
@@ -3862,10 +3896,12 @@ private:
             merge_picks(keep ? rows : 1);
             if (dump_head) dump_assembled_head(rows);
         }
-        if (rows && sampling_active()) [[unlikely]] {
+        if (rows && logits_selection_active()) [[unlikely]] {
             try {
-                sample_step_rows(tokens, m, rows, keep ? 0 : rows - 1, keep ? rows : 1, is_check);
+                sample_step_rows(tokens, m, rows, keep ? 0 : rows - 1, keep ? rows : 1, is_check, plan);
             } catch (...) {
+                // coll.run has joined every rank. Leave TP aborted until reset() rearms it.
+                if (world > 1) coll.barrier.abort();
                 drain_all();
                 throw;
             }

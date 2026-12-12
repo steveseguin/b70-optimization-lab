@@ -1,153 +1,92 @@
-# B70 Optimization Lab Docs
+# Arcane and B70 lab documentation
 
-This docs folder is the navigation layer for a multi-model Intel XPU
-optimization lab. Classified reproduction artifacts live under `../repro/`, promoted or
-closed-out model packets live under `../results/`, active research lanes live
-under `../experiments/`, and chronological evidence lives under `../notes/`.
-Docs should point to those artifacts instead of duplicating every script.
+Start with the task you want to do. The [lab home](../README.md) has the short
+version. The [directory map](../DIRECTORY_MAP.md) explains where code, evidence
+and guides live.
 
-## Start Here
+## Start here
 
-- [Current Workspace State](../CURRENT.md): authority for recorded host state, active work, protected artifacts, and immediate next actions.
-- [Model Effort Index](model-effort-index.md): cross-model status, completed experiment arms, and lane entry points.
-- [Model Optimization Guide](model-optimization-guide.md): start-to-finish guide for an AI agent optimizing a new model lane.
-- [Research Workflow Playbook](research-workflow-playbook.md): reusable prompts, validation ladders, and experiment discipline that produced the best outcomes.
-- [Reproducibility Map](current-reproducibility-map.md): stable promoted reproduction catalog; `CURRENT.md` owns live state.
-- [Results Index](../results/README.md): promoted model-specific result packets and how to promote a lane.
-- [Model Recipes](model-recipes.md): which recipe folder to use for each model/build target.
-- [Reproduction Guide Certification](reproduction-guide-certification.md):
-  starter, candidate, lab-replay, record, research, and archive definitions;
-  no current repro is starter-certified.
-- [Model Packages](../packages/README.md): user-facing machine-readable package
-  front doors for promoted deployment and research recipes.
-- [SC117 engine review and four-card direction](sc117-engine-review.md): current evidence, reusable model/quant/topology design and public release gaps.
-- [The Own Xe Runtime](own-runtime.md): the custom SYCL/Xe engine for Qwen3.8
-  hybrid models — measured state, exactness discipline, session-swap contract,
-  and open qualification items.
-- [Portability Replay Standard](portability-replay.md): how clean-host and
-  non-originating-host replay `missing` items get closed — procedure, receipt
-  set, closeout path, and the current burn-down order.
-- [Model Family Coverage](../families/README.md): normalized lineage,
-  quantization variants, TP/MTP/context axes, and explicit
-  measured/screened/closed/estimated coverage states behind the public model
-  family pages.
-- [Single Model Slot Switching](model-slot-switching.md): historical service procedure; current launch permissions come from AGENTS.md and CURRENT.md.
-- [Model Intake Queue](../model-intake/README.md): revision-pinned candidate
-  downloads, USB safety checks, popularity snapshot, and already-covered
-  families that should not be duplicated.
-- [long-horizon-context-program.md](long-horizon-context-program.md) — the long-horizon context problem (weeks-long agents, 1M-10M histories, live cap 200K): every idea tried, proposed and seen, engine constraints (hybrid GDN / SWA state), and the benchmark design to compare solutions (2026-10-10).
-- [Own Model-Specific Runtimes For Intel Xe](own-xpu-runtime-objective.md):
-  the 2026-10-10 long-running objective, its rules (own project, official or
-  Unsloth weights, B70 only), design pillars and staged gates.
-  [Stage 0 design, inventory, idea survey and storage plan](../experiments/own-xpu-runtime/README.md)
-  include the first ten packets for the one-card 27B decode core.
-- [Model Distribution And Packaging Roadmap](model-distribution-and-packaging-roadmap.md):
-  novice one/two-GPU packets, contributor recognition, digest-pinned Docker
-  packaging, and the bounded Windows path.
-- [Intel Arc Pro B70 ECC And Usable VRAM](b70-ecc-and-vram.md): check,
-  disable, or re-enable ECC on Linux and Windows; understand the verified
-  capacity gain, reliability trade-off, and benchmark-disclosure boundary.
+| I want to… | Read |
+| --- | --- |
+| Run my first local model | [b70 command guide](../cli/README.md) · [Quickstart](../README.md#60-second-quickstart) · [FAQ](faq.md) |
+| Check hardware or operating systems | [Intel GPU support matrix](intel-gpu-support-matrix.md) · [Windows port and validation plan](windows-port-and-validation-plan.md) · [Multiple GPUs](../cli/README.md#multiple-gpus) |
+| Connect a client | [Dashboard](../cli/README.md#serve-and-open-the-dashboard) · [Open WebUI](../README.md#connect-open-webui) · [HTTP routes](../arcane/README.md#http-and-multimodal-inputs) |
+| Try images or structured replies | [Screenshot walkthrough](faq.md#vision) · [Video and audio](../README.md#multimodal-inputs) · [Constrained JSON example](faq.md#constrained-json) |
+| Find a compatible checkpoint | [Arcane models and slots](../arcane/README.md#supported-models) · [Weight formats](../arcane/README.md#weight-formats) · [Model recipes](model-recipes.md) |
+| Understand a benchmark | [Arcane charts](#arcane-charts-and-receipts) · [Quality modes](../arcane/README.md#quality-modes) · [Lab scoreboard](../results/scoreboard.md) |
+| Build or extend the engine | [Build instructions](../arcane/README.md#from-this-checkout) · [Architecture](../arcane/ARCHITECTURE.md) · [Contributing](../CONTRIBUTING.md) |
+| Resume lab work | [Current host state](../CURRENT.md) · [Working rules](../AGENTS.md) · [Model effort index](model-effort-index.md) |
 
-## Model Lane Entry Points
+![Arcane request flow from the CLI, HTTP APIs and worker pipe to the model graph, shared kernels and runtime features](assets/arcane-architecture-overview.svg)
 
-- [Muse-Glimmer-30B Q8/WOQ Result](../results/muse-glimmer-30b-q8-woq-b70/README.md): closed four-B70 no-training record, LocalMaxxing approval, validity boundary, exact source bundle, raw evidence, and standalone replay.
-- [Muse-Glimmer-30B Standalone Repro](../repro/muse-glimmer-30b-q8-woq-b70-100tps-20260813/README.md): rebuild from the public llama.cpp base, verify model/evidence hashes, and rerun the canonical and cold realistic gates.
-- [Laguna S 2.1 Result Resume](../experiments/laguna-s-2.1-xpu-b70/RESUME.md): historical sealed repro plus the current exact four-B70 M12 shared-elementwise record at historical 126.729 / conventional 125.462 tok/s.
-- [Laguna S 2.1 Qualified Result Packet](../results/laguna-s-2.1-int4-b70/README.md): promoted identity, qualification, evidence, patches, and LocalMaxxing receipt.
-- [Laguna S 2.1 125 tok/s Standalone Repro](../repro/laguna-s-2.1-int4-b70-125tps-20260731/README.md): exact source bundles, binary/runtime lock, formal command, and first-valid cold gate.
-- [Laguna Metric Accounting Correction](../experiments/laguna-s-2.1-xpu-b70/notes/2026-07-26-throughput-window-accounting-correction.md): the 100-event versus 99-interval finding, impact, and prevention rule.
-- [Laguna Standalone Repro](../repro/laguna-s-2.1-int4-b70-102tps-20260726/README.md): fail-closed source/runtime restoration, historical-receipt audit, and one-cold-suite replay.
-- [Laguna Campaign Transfer Ledger](../experiments/laguna-s-2.1-xpu-b70/notes/2026-07-26-campaign-transfer-ledger.md): condensed wins, losses, correctness failures, graph lessons, and harness rules for future models.
-- [Laguna KV-Cache Precision Decision](../experiments/laguna-s-2.1-xpu-b70/notes/2026-07-26-kv-cache-precision-decision.md): why the exact record uses BF16 although the official quantized checkpoint specifies calibrated FP8 KV.
-- [Gemma 4 26B Handoff](../results/gemma4-26b-a4b-q8-b70/HANDOFF.md): one-B70 Q8/INT8-quality production backend, speed frontier, resume bookmark, and next-work assessment.
-- [Gemma 4 26B Q8 Service Runbook](gemma4-26b-q8-service-runbook.md): restore or stop the temporary llama.cpp OpenAI endpoint on one or four B70 GPUs.
-- [Gemma 4 26B Result Packet](../results/gemma4-26b-a4b-q8-b70/README.md): detailed one-B70 speed frontier, long-context service lane, validity notes, and LocalMaxxing context.
-- [Qwen3.6 27B INT4 AutoRound Result Packet](../results/qwen36-27b-autoround-int4-b70/README.md): historical TP1/TP2 vLLM/XPU results, long-context service ladder, closed no-win paths, and the newer strict-fail classification. The [standalone historical repro](../repro/qwen36-27b-autoround-int4-b70/README.md) includes the exact private source bundles, dirty patches, model/runtime manifests, and original run evidence; the [independent validation](../experiments/qwen36-27b-autoround-int4-b70/validation-20260815/README.md), [dependency closeout](../notes/2026-08-17-qwen36-int4-input-dependency-closeout.md), and [RMSNorm closeout](../notes/2026-08-17-qwen36-int4-batch-invariant-rmsnorm-closeout.md) preserve the validation history. The [August 18 determinism and speed account](../notes/2026-08-18-qwen36-int4-determinism-speed-tradeoff.md) records the later conclusion and suite-composition correction.
-- [Qwen3.8 27B INT4 AutoRound Research Lane](../repro/qwen38-27b-autoround-int4-b70/README.md): retained September R294b/R304 MTP4 qualification, per-runtime concurrency profiles, and their limits. Its research-status recipe preserves earlier invalidated rows and oracle corrections; it does not establish a live deployment.
-- [Flash-Next final campaign results](../results/qwen38-flash-next-fp8-b70/CLOSEOUT-20260913.md): approved 46.854250 tok/s exact-GDN MTP1 record, repeated 32K depth evidence, and updated [recipe](../repro/qwen38-flash-next-fp8-tp4-mtp1-exactgdn-b70-47tps-20260913/README.md).
-- [Qwen3.8 Flash-Next FP8 Research Snapshot](../repro/qwen38-flash-next-fp8-tp4-mtp3-b70/EXPERIMENTAL-SNAPSHOT-20260831.md): four-B70 125B-A6B ongoing-work preview, exact model/source/runtime reconstruction map, 20.727 tok/s short MTP4 screen, preferred 15.502 tok/s exact-4K MTP3 profile, and the explicit non-runnable/LocalMaxxing-withheld boundary.
-- [Qwen3.6 Family Research Map](qwen36-research-map.md): consolidated navigation for the 27B Q8, INT4/MTP, Q4/DFlash, FP8, and 35B Quark identities.
-- [Qwen3.6 35B Quark INT8 Result Packet](../results/qwen36-35b-quark-int8-b70/README.md): best valid 2x/4x results, invalid fast lanes, reproduction commands, and carryover lessons.
-- [DeepSeek V4 Flash Investment Plan](../plans/2026-07-13-deepseek-v4-flash-b70-investment-gated-plan.md): gated four-B70 vLLM/XPU bring-up, exact-shape kernel tests, K160-first capacity selection, and quality controls.
-- [DeepSeek V4 Flash K160 Result Packet](../results/deepseek-v4-flash-k160-b70/README.md): paused-lane 80.820 tok/s target-verified record, standalone pinned repro, source bundles, validity caveats, and reopen conditions.
-- [MiniMax M2.7 INT4 on 4x B70, Ubuntu 24](b70-minimax-ubuntu24-deployment.md): historical expert deployment candidate; review its mutable system dependencies before use.
-- [MiniMax C1 Service Recipe](minimax-production-c1-service.md): historical 32K service setup, health checks, and benchmark procedure.
-- [Gemma 4 12B INT4 AutoRound profile](../experiments/gemma4-12b-int4-autoround-vllm/README.md): recorded deployment and research profiles; consult the lane status before reuse.
+The [daemon](../cli/b70_cli/daemon.py) owns the dashboard. The
+[Python server](../arcane/serve/universal_server.py) schedules HTTP requests.
+The [engine worker](../arcane/ARCHITECTURE.md#worker-pipe-protocol) runs the model.
+The diagram describes the current checkout. See the [v1.6 release notes](release-notes/arcane-v1.6-universal.md)
+for what ships in the prebuilt bundle.
 
-## Community And Operations
+## Arcane charts and receipts
 
-- Browse third-party kernels, serving stacks, benchmarks and recipes in the [B70, Arc and XPU repository directory](../suggestions/findings/sources.md#b70-arc-and-xpu-repository-directory).
-- [Contribution Guide](../CONTRIBUTING.md): submission expectations and the
-  required benchmark/result identity.
-- [Contribution Verification](contribution-verification.md): manual evidence
-  and hardware-verification policy.
-- [Community Contributions](../community/README.md): where outside work lands,
-  and what has to happen before it enters the promoted ledger.
-- [Reference Lab Storage Layout](reference-lab-storage.md): what the
-  `/mnt/fast-ai/...` and `/mnt/usb-models/...` paths throughout this repo mean.
-  Read this first if a recipe points somewhere that does not exist on your
-  machine.
-- [Performance Index](../results/scoreboard.md): expected performance with
-  explicit comparison and verification boundaries.
-- [Manager Playbook](../MANAGER.md): manual human/AI review procedure.
-- [Experimental Disclaimer](../DISCLAIMER.md): use and benchmark risks; the
-  repository `LICENSE` remains controlling.
-- [FAQ](faq.md): practical answers for users new to B70s, vLLM, XPU, and local model deployment.
-- [GPU Comparison for Local AI](gpu-comparison-local-ai.md): rough pricing/spec/performance framing for B70s versus common alternatives.
-- [PCIe Topology And Local-LLM Inference](pcie-topology-and-llm-inference.md): what Gen3, narrow slots, Thunderbolt, and multi-GPU fabrics can change; measured B70 examples and topology checks.
-- [Host Stability And Fault Diagnosis](host-stability-and-fault-diagnosis.md): how a four-B70 host's freezes split into faulty non-ECC memory, one unresponsive GPU, an idle-state bug and a debugging setting; counts, commands and the runtime memory fence.
-- [Community Results And Build Notes](community-results.md): how to share records, build photos, reproducible logs, and discussion links.
-- [LocalMaxxing Submissions](localmaxxing.md): credential location, submit helper, and secret-handling rules.
-- [Local Operations](local-ops.md): sudo-password location, driver/runtime ops guidance, and Claude/OpenCode-to-Codex delegation.
-- [Feedback for Intel](feedback-for-intel.md): short discussion guide plus the detailed Intel feedback note.
+A **receipt** is a saved record of a test. Use it to check the model, card
+count, settings and input behind a chart. A larger configured context window
+alone does not tell you how many tokens the model read.
 
-## Build Photos
+| Question | Evidence | What to compare |
+| --- | --- | --- |
+| How fast did v1.6 generate text? | [Release table](../README.md#intel-arc-pro-b70-benchmarks) · [Per-prompt JSON](release-notes/arcane-v1.6-sweep-receipts.json) | One user, fresh process per prompt, three short inputs, 256-token output cap. Compare like weights and modes. |
+| What happened with long inputs? | [Experiment tracker, Z62](../notes/2026-12-06-master-tracker-and-north-star.md) · [Filled-context chart](assets/arcane-v1.6-b70-long-context-128k-chart.png) | A separate development test filled the KV cache with code before decoding. The tracker and chart summarize it. The release JSON lacks these per-run records. |
+| How did image processing work? | [Vision and OCR](release-notes/arcane-v1.6s-vit-gdn-receipts.json) · [Chart calculations](../scripts/render_arcane_vision_chart.py) | Match image size, encoder, number of replicas and cold or cached state. |
+| What about video and speech? | [Frame-pair checks](release-notes/arcane-v1.6q-video-receipts.json) · [Preprocessing and ASR](release-notes/arcane-v1.6r-preproc-audio-receipts.json) | Video frame order, image preprocessing and speech transcription have separate tests. |
 
-The community build guide includes example B70 photos and explains what details future contributors should capture: card spacing, airflow, power, slot order, risers, cooling, and visible diagnostics.
+<details>
+<summary>Text decode by model and card count</summary>
 
-- [Community build photos and result format](community-results.md#build-photos)
+In the **top and bottom panels**, 8K is the available window. The inputs were
+48–89 tokens long. The **middle panel** comes from the separate 128,000-token
+test. Blue denotes Lossless. Orange and green can change the output.
 
-## Repository Layout
+![Combined v1.6 chart with separate short-prompt and filled-context panels](assets/arcane-v1.6-b70-qwen4-chart.png)
 
-- `docs/`: narrative guides, FAQ, community-facing summaries, comparison notes.
-- `repro/`: classified candidates, lab replays, records, research status, and archives; see [`../repro/guide-catalog.json`](../repro/guide-catalog.json).
-- `packages/`: user-facing manifests and concise entry points over verified in-repository dependencies.
-- `results/`: promoted result packets and closed-out model efforts. See [../results/README.md](../results/README.md).
-- `notes/`: lab notebook entries, including negative results. See [../notes/README.md](../notes/README.md).
-- `data/`: structured benchmark records, payloads, and LocalMaxxing responses. See [../data/README.md](../data/README.md).
-- `patches/`: patch records and source-level optimization deltas. See [../patches/README.md](../patches/README.md).
-- `scripts/`: shared harnesses used by repro folders and lab runs.
-- `model-intake/`: curated model discovery, immutable artifact identities, and
-  the external-store download queue.
-- `experiments/`: active research lanes that are not production recipes yet.
-- `prompts/`: quality canaries and reusable prompt templates. See [../prompts/README.md](../prompts/README.md).
+[Qwen4 panel](assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png) · [Other models](assets/arcane-v1.6-b70-qwen4-chart-flagship-multi-model-stack.png) · [Sweep script](../scripts/bench_arcane_v16_chart_sweep.py)
 
-## Community Links
+</details>
 
-- Maintainer/site: https://steveseguin.com
-- X feed with ongoing build notes: https://x.com/xyster
-- LocalMaxxing profile/results: https://localmaxxing.com/user/steveseguin
-- LocalMaxxing submission credentials and helper: [localmaxxing.md](localmaxxing.md)
-- Project pages timeline: https://steveseguin.github.io/llm-optimizations/optimization-timeline.html
+<details>
+<summary>Historical filled-context tests</summary>
 
-## Hardware Coverage
+Wave 16L used four input lengths and a 192-token output cap. The first chart
+groups results by quality mode. The colors represent input length. In the
+second chart, colors instead represent quality mode at the longest input.
 
-The lab works on two hosts: a two-B70 system with 15 GiB of host RAM and a
-four-B70 system with 128 GiB. Results retain their original hardware identity;
-card count, host memory and topology can change what fits and how it performs.
-[AGENTS.md](../AGENTS.md#host-facts) records host facts and standing rules;
-[CURRENT.md](../CURRENT.md) records the latest known work and restrictions.
+![Decode after processing 8,192, 32,768, 65,536 or 128,000 tokens of code](assets/arcane-v1.6-b70-long-context-128k-chart.png)
 
-## How To Help
+![Separate comparison of the tested modes after 128,000 prompt tokens](assets/arcane-v1.6-b70-qwen4-chart-long-context-decode-128k-filled-context-128-000-.png)
 
-The best help is evidence that is easy to reuse: exact commands, driver/runtime
-versions, model identity, quality checks, logs, and negative results. This
-project has already turned B70 runs into LocalMaxxing submissions, X discussion,
-GitHub-indexed troubleshooting, and reusable vLLM/XPU and llama.cpp notes. To
-increase the number of optimized models, the highest-leverage additions are
-more independent Intel test systems, larger-VRAM Intel devices, clean
-driver/runtime repros, and help turning local findings into upstream issues or
-patches.
+</details>
+
+<details>
+<summary>Vision, OCR and multimodal responses</summary>
+
+- **Top panel.** Blue and gray measure image encoding. Green measures complete
+  HTTP turns with two replicas. The units differ.
+- **Bottom panel.** Native rows show decode rate and the sum of timed stages.
+  The orange helper row derives a rate from a **cached follow-up** using 64
+  tokens divided by the warm turn duration. Keep it separate from fresh requests.
+- **Footer.** The text describes the [earlier Wave 16P test](release-notes/arcane-v1.6p-vision-receipts.json).
+  Use the [Wave 16S records](release-notes/arcane-v1.6s-vit-gdn-receipts.json)
+  for the newer image measurements in the bars.
+
+![Vision chart showing encoding, replica throughput, native decode and cached helper timings](assets/arcane-v1.6-b70-vision-multimodal-chart.png)
+
+</details>
+
+## Repository layout
+
+![The top-level repository and an expanded view of arcane, including its own tools and HTTP server](assets/arcane-repo-layout.svg)
+
+Use the [full directory map](../DIRECTORY_MAP.md) to place a change. Extend
+[Arcane's model graphs](../arcane/ARCHITECTURE.md#adding-a-model-family) for
+new models. Keep model-specific experiments and results with their evidence.
 
 <a id="deployable-baselines-and-current-frontiers"></a>
 <a id="minimax-32k-deployable-endpoint"></a>
@@ -156,43 +95,77 @@ patches.
 <a id="qwen36-27b-q8_0-gguf"></a>
 <a id="gemma-4-26b-short-decode-and-service-lanes"></a>
 
-## Finding Results And Lessons
+## Finding results and lessons
 
-Use the [model effort index](model-effort-index.md) to find each lane, the
-[result packets](../results/README.md) for measured outcomes and caveats, and
-the [reproducibility map](current-reproducibility-map.md) for exact recipes.
-Those records own the performance numbers; this navigation page does not keep
-another copy. Historical service recipes describe how a setup was operated,
-not permission to start it or evidence that it is running today.
+| Step | Where to look |
+| --- | --- |
+| Identify the exact model and build | [Family coverage](../families/README.md) · [Model effort index](model-effort-index.md) · [Reproducibility map](current-reproducibility-map.md) |
+| Decide what you can run | [Package catalog](../packages/README.md) · [Reproduction guides](../repro/README.md) · [Certification levels](reproduction-guide-certification.md) · [Portability checks](portability-replay.md) |
+| Verify a claim | [Result packets](../results/README.md) · [Structured data](../data/README.md) · [Patch records](../patches/README.md) · [Experiment notes](../notes/README.md) |
+| Design a test | [Optimization guide](model-optimization-guide.md) · [Research workflow](research-workflow-playbook.md) · [Prompt fixtures](../prompts/README.md) · [Long-context research](long-horizon-context-program.md) |
+| Find previous designs | [Xe runtime objective](own-xpu-runtime-objective.md) · [Early inventory](../experiments/own-xpu-runtime/README.md) · [Qwen3.8 runtime](own-runtime.md) · [SC117 review](sc117-engine-review.md) |
 
-The [research workflow playbook](research-workflow-playbook.md) collects
-transferable lessons. Each lane's handoff and negative-result ledger preserve
-model-specific failures, rejected patches and conditions for revisiting them.
-[Notes](../notes/README.md), [patches](../patches/README.md) and
-[data](../data/README.md) retain the supporting history.
+The [lab navigator](../tools/lab_navigator.py) and [evidence reader](../tools/lab_evidence.py)
+index passages at a specific revision. Follow their citations for caveats.
+For retention decisions, use the [cleanup audit](../audits/repository-cleanup/README.md).
 
-For source-backed retrieval, use the existing
-[lab navigator](../tools/lab_navigator.py) and
-[evidence reader](../tools/lab_evidence.py). Their indexes bind passages to a
-Git revision; rebuild after changes, and follow citations for caveats. Search
-indexes deliberately exclude some raw evidence and are not cleanup inventories.
-The [repository cleanup record](../audits/repository-cleanup/README.md) records
-coverage, dispositions, integrity checks and material still awaiting review.
+## Model lane entry points
 
-## Writing Future Docs
+These records cover multiple runtimes and dates. A historical runbook describes
+how a system was operated. [CURRENT.md](../CURRENT.md) records current host state.
 
-When adding or refreshing docs for another model:
+| Model | Results and methods | Replay and context |
+| --- | --- | --- |
+| Muse-Glimmer-30B | [Q8/WOQ result](../results/muse-glimmer-30b-q8-woq-b70/README.md) | [Standalone replay](../repro/muse-glimmer-30b-q8-woq-b70-100tps-20260813/README.md) |
+| Laguna S 2.1 | [Handoff](../experiments/laguna-s-2.1-xpu-b70/RESUME.md) · [Qualified packet](../results/laguna-s-2.1-int4-b70/README.md) | [Standalone replay](../repro/laguna-s-2.1-int4-b70-125tps-20260731/README.md) · [Earlier replay](../repro/laguna-s-2.1-int4-b70-102tps-20260726/README.md) |
+| Gemma 4 | [26B Q8 packet](../results/gemma4-26b-a4b-q8-b70/README.md) · [Handoff](../results/gemma4-26b-a4b-q8-b70/HANDOFF.md) | [Q8 runbook](gemma4-26b-q8-service-runbook.md) · [12B INT4 research](../experiments/gemma4-12b-int4-autoround-vllm/README.md) |
+| Qwen3.6 | [Family map](qwen36-research-map.md) · [27B INT4 history](../results/qwen36-27b-autoround-int4-b70/README.md) · [35B Quark](../results/qwen36-35b-quark-int8-b70/README.md) | [27B historical replay](../repro/qwen36-27b-autoround-int4-b70/README.md) · [Independent validation](../experiments/qwen36-27b-autoround-int4-b70/validation-20260815/README.md) |
+| Qwen3.8 | [27B INT4 research](../repro/qwen38-27b-autoround-int4-b70/README.md) · [Flash-Next closeout](../results/qwen38-flash-next-fp8-b70/CLOSEOUT-20260913.md) | [Exact-GDN recipe](../repro/qwen38-flash-next-fp8-tp4-mtp1-exactgdn-b70-47tps-20260913/README.md) · [Older experimental snapshot](../repro/qwen38-flash-next-fp8-tp4-mtp3-b70/EXPERIMENTAL-SNAPSHOT-20260831.md) |
+| DeepSeek V4 Flash | [Investment plan](../plans/2026-07-13-deepseek-v4-flash-b70-investment-gated-plan.md) | [Paused K160 result](../results/deepseek-v4-flash-k160-b70/README.md) |
+| MiniMax M2.7 | [Historical four-card deployment](b70-minimax-ubuntu24-deployment.md) | [Single-user runbook](minimax-production-c1-service.md) · [Model switching](model-slot-switching.md) |
 
-- make the target audience explicit: operator, optimizer, upstream developer,
-  or benchmark reader;
-- link to the model packet instead of copying long command blocks into several
-  places;
-- label active, paused, closed, superseded, invalid, and diagnostic lanes
-  plainly;
-- keep model-specific lessons in the model packet and cross-model lessons in
-  [model-effort-index.md](model-effort-index.md) or
-  [research-workflow-playbook.md](research-workflow-playbook.md);
-- keep CURRENT.md a short state snapshot; put dated chronology in lane notes or linked history.
-- avoid copying headline numbers into navigation pages; link the authoritative result and its identity.
-- do not expand the top-level README with every run. Promote summaries into
-  `results/`, `repro/`, `experiments/`, `notes/`, `patches/`, and `data/`.
+<details>
+<summary>Measurement corrections and negative results</summary>
+
+- **Laguna** · [Timing window correction](../experiments/laguna-s-2.1-xpu-b70/notes/2026-07-26-throughput-window-accounting-correction.md) · [KV precision decision](../experiments/laguna-s-2.1-xpu-b70/notes/2026-07-26-kv-cache-precision-decision.md) · [Lessons from the campaign](../experiments/laguna-s-2.1-xpu-b70/notes/2026-07-26-campaign-transfer-ledger.md)
+- **Qwen3.6 27B INT4** · [Dependency closeout](../notes/2026-08-17-qwen36-int4-input-dependency-closeout.md) · [RMSNorm investigation](../notes/2026-08-17-qwen36-int4-batch-invariant-rmsnorm-closeout.md) · [Determinism and suite correction](../notes/2026-08-18-qwen36-int4-determinism-speed-tradeoff.md)
+
+</details>
+
+## Hardware coverage
+
+The lab's six-card host previously had two B70s. Its other host has four.
+Use the card count, topology and host memory recorded **with each run**.
+See [host facts](../AGENTS.md#host-facts), [ECC and usable VRAM](b70-ecc-and-vram.md),
+[PCIe topology](pcie-topology-and-llm-inference.md) and the [GPU comparison](gpu-comparison-local-ai.md).
+
+## Community and operations
+
+| Topic | References |
+| --- | --- |
+| Getting involved | [Contribution guide](../CONTRIBUTING.md) · [Verification](contribution-verification.md) · [Community submissions](../community/README.md) · [Review process](../MANAGER.md) |
+| Research leads | [Model intake](../model-intake/README.md) · [External projects](../suggestions/findings/sources.md#b70-arc-and-xpu-repository-directory) · [Intel feedback](feedback-for-intel.md) |
+| Lab machines | [Storage paths](reference-lab-storage.md) · [Host stability](host-stability-and-fault-diagnosis.md) · [Local operations](local-ops.md) |
+| Reporting results | [LocalMaxxing submissions](localmaxxing.md) · [Publication standard](recipe-publication-standard.md) · [Distribution roadmap](model-distribution-and-packaging-roadmap.md) · [Disclaimer](../DISCLAIMER.md) |
+
+### Build photos
+
+The [community gallery](community-results.md#build-photos) shows how to document
+slot order, risers, airflow and cooling alongside a run.
+
+### Community links
+
+[Maintainer](https://steveseguin.com) · [Build notes](https://x.com/xyster) · [LocalMaxxing profile](https://localmaxxing.com/user/steveseguin) · [Project timeline](../optimization-timeline.html)
+
+## How to help
+
+Reproduce a recipe on a different system, add a quality check or document a
+failure. Include exact commands, the model and quantization, driver and runtime,
+card count, inputs, output limits, cache settings and logs.
+
+## Writing future docs
+
+Name the audience and the status of the work. Link the exact result and receipt
+for every performance claim. Keep procedures with the relevant recipe, dated
+observations in [notes](../notes/) and cross-model lessons in the
+[research playbook](research-workflow-playbook.md).

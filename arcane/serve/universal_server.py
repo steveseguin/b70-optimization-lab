@@ -169,6 +169,34 @@ def _gguf_chat_template(path: Path) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _checkpoint_eot_id(model_path: str | Path) -> int:
+    """Recover a distinct end-of-turn ID when @@READY only reports EOS."""
+    if not model_path:
+        return -1
+    path = Path(model_path)
+    try:
+        if path.suffix.lower() == ".gguf":
+            key = "tokenizer.ggml.eot_token_id"
+            value = _gguf_metadata(path, (key,)).get(key)
+        elif path.is_dir():
+            # The safetensors loader prefers the tokenizer's endoftext ID over
+            # the second generation_config EOS. The template also supplies it.
+            tokenizer = path / "tokenizer_config.json"
+            if tokenizer.is_file():
+                added = json.loads(tokenizer.read_text(encoding="utf-8")).get("added_tokens_decoder", {})
+                for tid, entry in added.items():
+                    if isinstance(entry, dict) and entry.get("content") == "<|endoftext|>":
+                        return int(tid)
+            config = json.loads((path / "generation_config.json").read_text(encoding="utf-8"))
+            ids = config.get("eos_token_id")
+            value = ids[1] if isinstance(ids, list) and len(ids) > 1 else None
+        else:
+            return -1
+        return value if type(value) is int else -1
+    except (OSError, ValueError, TypeError, AttributeError, struct.error, OverflowError):
+        return -1
+
+
 # llama.cpp llama_ftype -> Ollama-style quantization label (general.file_type).
 _GGUF_FILE_TYPES = {
     0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K",
@@ -1775,7 +1803,7 @@ _MAX_GENERATION_TOKENS = (1 << 31) - 1
 
 def _check_request_error(reply: bytes) -> None:
     fields = reply.split(None, 2)
-    if len(fields) >= 2 and fields[0] == b"@@ERR" and fields[1] in (b"bad_request", b"bad_sampling"):
+    if len(fields) >= 2 and fields[0] == b"@@ERR" and fields[1] in (b"bad_request", b"bad_sampling", b"json_dead_end"):
         raise ChatRequestError(reply.decode("utf-8", errors="replace").strip())
 
 
@@ -3727,7 +3755,7 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
-_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video")
+_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema")
 
 
 def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
@@ -3762,6 +3790,9 @@ class EngineWorker:
     has_g2 = False
     supports_sampling = False
     _sampling_active = False
+    supports_json_schema = False
+    _json_active = False
+    _json_command: bytes | None = None
     broken = False
     _drain_deadline: float | None = None
     _drain_timeout = 30.0
@@ -3884,6 +3915,7 @@ class EngineWorker:
         self.wire = "f32"
         self.p2p = p2p
         self.eos_id = -1
+        self.eot_id = -1
         self.mtp = max(0, mtp)
         self.wide_mtp = False
         self.wide_df2_prefill_window = 0
@@ -3946,6 +3978,7 @@ class EngineWorker:
             if line.startswith("@@READY"):
                 self.supports_g2 = self.has_g2 = self.capabilities.get("g2") == "1"
                 self.supports_sampling = self.capabilities.get("sampling") == "1"
+                self.supports_json_schema = self.capabilities.get("json_schema") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 reported_wide_mtp = None
@@ -3965,6 +3998,8 @@ class EngineWorker:
                             self.wire = v
                         elif k == "eos":
                             self.eos_id = int(v)
+                        elif k == "eot":
+                            self.eot_id = int(v)
                         elif k == "mtp":
                             self.mtp = int(v)
                             # @@READY uses mtp= for the effective depth of either draft method.
@@ -4207,13 +4242,29 @@ class EngineWorker:
         return [int(t) for t in parts[2:]], stops
 
     def reset(self) -> None:
-        """Clear all sequences and restore greedy sampling for the wide scheduler."""
+        """Clear all sequences and restore unconstrained greedy decoding for wide slots."""
         with self.lock:
             self._write_all(b"R\n")
             reply = self._readline_bytes().strip()
             if reply != b"@@OK":
                 raise RuntimeError(f"b70_engine reset failed: {reply!r}")
+            self._set_json_locked(None)
             self._set_sampling_locked(None)
+
+    def _set_json_locked(self, command: bytes | None) -> None:
+        # R rewinds the JSON cursor but retains the compiled schema and its stop IDs.
+        if command == self._json_command and self._json_active == (command is not None):
+            return
+        # A rejected change may have left the previous constraint installed. Do
+        # not reuse its cached command or let text/wide decoding skip J reset.
+        self._json_active, self._json_command = True, None
+        self._write_all(command or b"J reset\n")
+        reply = self._readline_bytes().strip()
+        if reply != b"@@OK":
+            if command is not None and reply.startswith(b"@@ERR"):
+                raise ChatRequestError(reply.decode("utf-8", errors="replace"))
+            raise RuntimeError(f"b70_engine structured output configuration failed: {reply!r}")
+        self._json_active, self._json_command = command is not None, command
 
     def _set_sampling_locked(self, command: bytes | None) -> None:
         if self.supports_sampling and (command is not None or self._sampling_active):
@@ -4337,14 +4388,22 @@ class EngineWorker:
         on_flush: Callable[[], None] | None = None,
         on_prefill: Callable[[int | None], None] | None = None,
         sampling: bytes | None = None,
+        json_cmd: bytes | None = None,
     ) -> tuple[int, str]:
         if not 0 <= max_tokens <= _MAX_GENERATION_TOKENS:
             raise ChatRequestError(f"max_tokens must be between 0 and {_MAX_GENERATION_TOKENS}")
-        if max_tokens == 0:
+        if max_tokens == 0 and json_cmd is None:
             return 0, "length"
         if not prompt_ids:
             prompt_ids = [0]
         stop_s = " ".join(str(s) for s in stop_ids)
+        if json_cmd is not None:
+            if not self.supports_json_schema:
+                raise ChatRequestError("JSON constrained decoding is not supported by this worker (json_schema=0)")
+            # Use the final G/G2 list, including any scheduler deduplication.
+            if stop_s:
+                json_cmd += b" stops=" + stop_s.replace(" ", ",").encode("ascii")
+            json_cmd += b"\n"
         # Pipeline R + F + G in ONE single pipe write (zero intermediate IPC round-trips before TTFT!).
         req_wire = (
             "R\nF "
@@ -4359,9 +4418,9 @@ class EngineWorker:
         with self.lock:
             if self.broken:
                 raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
-            # R clears sequence state. Set S after R and confirm it before F
-            # so a rejected configuration can never generate a wrong answer.
-            configure = self.supports_sampling and (sampling is not None or self._sampling_active)
+            # Acknowledge engine-wide changes after R and before submitting F/G.
+            configure = (json_cmd is not None or self._json_active or
+                         (self.supports_sampling and (sampling is not None or self._sampling_active)))
             self._write_all(b"R\n" if configure else req_wire)
             ok = self._readline_bytes().decode("ascii", errors="replace").strip()
             if ok != "@@OK":
@@ -4369,6 +4428,9 @@ class EngineWorker:
                     self._drain_request(f_pending=True)
                 raise RuntimeError(f"b70_engine reset failed: {ok!r}")
             if configure:
+                self._set_json_locked(json_cmd)
+                if max_tokens == 0:
+                    return 0, "length"  # Validate the schema even for a zero-token request.
                 self._set_sampling_locked(sampling)
                 self._write_all(req_wire[2:])
             fed = self._readline_bytes().strip()
@@ -4380,6 +4442,7 @@ class EngineWorker:
             gen_n = 0
             saw_eos = False
             context_limit = False
+            json_incomplete = False
             done = False
             lines = []
             try:
@@ -4398,8 +4461,9 @@ class EngineWorker:
                         elif raw.startswith(b"@@EOS"):
                             saw_eos = True
                         elif raw.startswith(b"@@DONE"):
-                            if self.has_g2:
-                                context_limit = raw.split()[3:] == [b"reason=context"]
+                            fields = raw.split()
+                            context_limit = self.has_g2 and b"reason=context" in fields
+                            json_incomplete = json_cmd is not None and b"json_complete=0" in fields
                             done = True
                             break
                         elif raw.startswith(b"@@ERR"):
@@ -4411,8 +4475,8 @@ class EngineWorker:
                 if not self.broken:
                     self._drain_request(f_pending=False, batch=lines)
                 raise
-            finish_reason = "length" if not saw_eos and (context_limit or gen_n >= max_tokens) else "stop"
-            return gen_n, finish_reason
+            truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
+            return gen_n, "length" if truncated else "stop"
 
     def generate(
         self,
@@ -4460,6 +4524,7 @@ class _BatchRequest:
     stop_ids: set[int]
     sampling: bytes | None = None
     requires_f: bool = False
+    json_cmd: bytes | None = None
     out_queue: "queue.Queue[tuple[str, Any]]" = field(default_factory=queue.Queue)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     slot: int = -1
@@ -4530,16 +4595,18 @@ class ContinuousBatchScheduler:
         cancel_event: threading.Event | None = None,
         sampling: bytes | None = None,
         requires_f: bool = False,
+        json_cmd: bytes | None = None,
     ) -> _BatchRequest:
         req = _BatchRequest(
             prompt_ids=list(prompt_ids) if prompt_ids else [0],
             max_tokens=max(0, int(max_tokens)),
             stop_ids=set(stop_ids),
             sampling=sampling,
-            requires_f=requires_f or sampling is not None,
+            json_cmd=json_cmd,
+            requires_f=requires_f or sampling is not None or json_cmd is not None,
             cancel_event=cancel_event if cancel_event is not None else threading.Event(),
         )
-        if req.max_tokens <= 0:
+        if req.max_tokens <= 0 and json_cmd is None:
             req.out_queue.put(("done", ("length", 0)))
             return req
         with self._cond:
@@ -4561,10 +4628,11 @@ class ContinuousBatchScheduler:
         sampling: bytes | None = None,
         on_prefill: Callable[[int | None], None] | None = None,
         requires_f: bool = False,
+        json_cmd: bytes | None = None,
     ) -> tuple[int, str]:
         cancel = cancel_event if cancel_event is not None else threading.Event()
         req = self.submit(prompt_ids, max_tokens, stop_ids, cancel_event=cancel,
-                          sampling=sampling, requires_f=requires_f)
+                          sampling=sampling, requires_f=requires_f, json_cmd=json_cmd)
         gen_n = 0
         try:
             while True:
@@ -4664,7 +4732,7 @@ class ContinuousBatchScheduler:
                     return
 
                 while self._free_slots and self._waiting:
-                    # S addresses the whole engine and only F accepts picture
+                    # J and S address the whole engine and only F accepts picture
                     # tokens. Drain all W/WM slots before an exclusive R/F/G.
                     if self._waiting[0].requires_f:
                         if not self._active:
@@ -4718,9 +4786,8 @@ class ContinuousBatchScheduler:
                 plain.remove(chunk_req)
 
             try:
-                # A sampled F/G leaves a live sequence. R must succeed before
-                # S reset, and both must precede the first greedy wide command.
-                if getattr(self.worker, "_sampling_active", False):
+                # R must succeed before J/S reset and the first wide command.
+                if getattr(self.worker, "_sampling_active", False) or getattr(self.worker, "_json_active", False):
                     self.worker.reset()
                 # All eligible decoders share one WM, then at most one slot's prompt
                 # chunk (WC), then at most one W/WN before the next admission round.
@@ -4757,6 +4824,7 @@ class ContinuousBatchScheduler:
             count, reason = self.worker.generate_with_reason(
                 req.prompt_ids, req.max_tokens, sorted(req.stop_ids), on_token,
                 sampling=req.sampling,
+                **({"json_cmd": req.json_cmd} if req.json_cmd is not None else {}),
                 on_prefill=lambda restored: req.out_queue.put(("prefill", restored)),
             )
             req.out_queue.put(("done", (reason, count)))
@@ -4958,10 +5026,11 @@ class ReplicaWorker:
         on_prefill: Callable[[int | None], None] | None = None,
         sampling: bytes | None = None,
         requires_f: bool = False,
+        json_cmd: bytes | None = None,
     ) -> tuple[int, str]:
         if self.scheduler is not None:
             # W/WM cannot restore snapshots, while F reports its native receipt.
-            if sampling is None and not requires_f and on_prefill is not None:
+            if sampling is None and json_cmd is None and not requires_f and on_prefill is not None:
                 on_prefill(0)
 
             def _tok_and_flush(tid: int) -> None:
@@ -4970,12 +5039,13 @@ class ReplicaWorker:
                     on_flush()
             return self.scheduler.generate_with_reason(
                 prompt_ids, max_tokens, stop_ids, _tok_and_flush, cancel_event=cancel_event,
-                sampling=sampling, on_prefill=on_prefill, requires_f=requires_f,
+                sampling=sampling, on_prefill=on_prefill, requires_f=requires_f, json_cmd=json_cmd,
             )
         # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
         return self.engine.generate_with_reason(
             prompt_ids, max_tokens, stop_ids, on_token, on_flush=on_flush, on_prefill=on_prefill,
             **({"sampling": sampling} if sampling is not None else {}),
+            **({"json_cmd": json_cmd} if json_cmd is not None else {}),
         )
 
     def close(self) -> None:
@@ -5866,6 +5936,8 @@ def _ollama_chat_request(body: dict) -> dict:
     if not isinstance(options, dict):
         raise ChatRequestError("options must be an object")
     req = {"stream": _parse_strict_bool(body.get("stream", True), "stream")}
+    if "format" in body:
+        req["format"] = body["format"]
     # Ollama's boolean thinking switch (#290) maps onto the existing architecture-specific
     # enable_thinking flag. Omitted/null and named levels ("low"/"medium"/"high") keep the
     # model's default path; any other JSON type is a client error, not a silent drop.
@@ -5965,7 +6037,7 @@ def _ollama_generate_request(body: dict) -> dict:
     messages = ([{"role": "system", "content": system}] if system else []) + [user]
     if not prompt and not user.get("images"):
         messages = []  # Same lifecycle probe as /api/chat with no messages.
-    chat = {k: v for k, v in body.items() if k in ("options", "stream", "think", "model")}
+    chat = {k: v for k, v in body.items() if k in ("options", "stream", "think", "model", "format")}
     return _ollama_chat_request({**chat, "messages": messages})
 
 
@@ -6040,14 +6112,15 @@ def _anthropic_chat_request(body: dict) -> dict:
     if config is not None:
         if not isinstance(config, dict):
             raise ChatRequestError("output_config must be an object")
-        if config.get("format") is not None:
-            raise ChatRequestError("Anthropic output_config.format is not supported: JSON/JSON-schema "
-                                   "constrained decoding is not implemented yet")
+        if config.keys() - {"format"}:
+            raise ChatRequestError("Only format is supported in output_config")
     max_tokens = body.get("max_tokens")
     if type(max_tokens) is not int or max_tokens < 1:
         raise ChatRequestError("max_tokens must be a positive integer")
     stream = _parse_strict_bool(body.get("stream", False), "stream")
     req: dict[str, Any] = {"max_tokens": max_tokens, "stream": stream}
+    if config is not None:
+        req["output_config"] = config
     for name in ("temperature", "top_p", "top_k"):
         if body.get(name) is not None:
             req[name] = body[name]
@@ -6230,21 +6303,100 @@ class _AnthropicStream:
         self.event("message_stop", {"type": "message_stop"})
 
 
-def _structured_output_error(req: dict, ollama: bool) -> str | None:
-    """Constrained JSON decoding is not implemented: refuse it instead of returning unconstrained prose (#292)."""
+_JSON_TYPES = {"object", "array", "string", "integer", "number", "boolean", "null"}
+_SCHEMA_METADATA = {"title", "description", "$comment", "default", "examples", "$schema", "$id"}
+
+
+def _validate_json_schema(schema: Any, *, root: bool = True) -> None:
+    """Check the native compiler's keyword subset. The worker decides satisfiability."""
+    if not root and isinstance(schema, bool):
+        return
+    if not isinstance(schema, dict) or (root and not schema.keys() - _SCHEMA_METADATA):
+        raise ChatRequestError("JSON schema must be a nonempty schema object")
+    for key, value in schema.items():
+        if key in _SCHEMA_METADATA or key == "const":
+            continue
+        if key == "type":
+            types = value if isinstance(value, list) else [value]
+            if (not types or any(not isinstance(t, str) or t not in _JSON_TYPES for t in types)
+                    or len(set(types)) != len(types)):
+                raise ChatRequestError("Invalid JSON schema type")
+        elif key == "properties":
+            if not isinstance(value, dict):
+                raise ChatRequestError("JSON schema properties must be an object")
+            for child in value.values():
+                _validate_json_schema(child, root=False)
+        elif key == "required":
+            if (not isinstance(value, list) or any(not isinstance(k, str) for k in value)
+                    or len(set(value)) != len(value)):
+                raise ChatRequestError("JSON schema required must be a list of unique strings")
+        elif key == "additionalProperties":
+            if not isinstance(value, bool):
+                raise ChatRequestError("JSON schema additionalProperties must be a boolean")
+        elif key == "items":
+            _validate_json_schema(value, root=False)
+        elif key in ("enum", "anyOf", "oneOf"):
+            if not isinstance(value, list) or not value:
+                raise ChatRequestError(f"JSON schema {key} must be a nonempty list")
+            if key != "enum":
+                for child in value:
+                    _validate_json_schema(child, root=False)
+        else:
+            raise ChatRequestError(f"Unsupported JSON schema keyword {key!r}")
+
+
+def _parse_structured_output(req: dict, ollama: bool, anthropic: bool = False) -> bytes | None:
+    """Return a J command prefix. The worker adds the final stop IDs and newline."""
     if ollama:
         fmt = req.get("format")
-        if fmt is not None and fmt != "":
-            return ("Structured Ollama output (format) is not supported: JSON/JSON-schema constrained decoding "
-                    "is not implemented yet; omit format for text output")
-        return None
-    fmt = req.get("response_format")
-    if fmt is None or (isinstance(fmt, dict) and fmt.get("type") == "text"):
-        return None
-    kind = fmt.get("type") if isinstance(fmt, dict) else None
-    detail = f"type {kind!r}" if isinstance(kind, str) else "this value"
-    return (f"Structured response_format ({detail}) is not supported: JSON/JSON-schema constrained decoding "
-            "is not implemented yet; use {\"type\": \"text\"} or omit response_format")
+        if fmt is None or fmt == "":
+            return None
+        if fmt == "json":
+            return b"J json_object"
+        if not isinstance(fmt, dict):
+            raise ChatRequestError("Ollama format must be 'json' or a JSON schema object")
+        schema = fmt
+    else:
+        field = "output_config.format" if anthropic else "response_format"
+        fmt = req.get("output_config", {}).get("format") if anthropic else req.get(field)
+        if fmt is None:
+            return None
+        kind = fmt.get("type") if isinstance(fmt, dict) else None
+        if not anthropic and kind == "text":
+            return None
+        if not anthropic and kind == "json_object":
+            return b"J json_object"
+        if kind != "json_schema":
+            raise ChatRequestError(f"{field} type {kind!r} is not supported for constrained decoding")
+        spec = fmt if anthropic else fmt.get("json_schema")
+        if not isinstance(spec, dict):
+            raise ChatRequestError("response_format.json_schema must be an object")
+        if not anthropic and (not isinstance(spec.get("name"), str) or not spec["name"].strip()):
+            raise ChatRequestError("response_format.json_schema.name must be a nonempty string")
+        if not _parse_strict_bool(spec.get("strict", True), "strict"):
+            raise ChatRequestError(f"{field} requires strict JSON schema decoding (strict=false is unsupported)")
+        schema = spec.get("schema")
+    _validate_json_schema(schema)
+    payload = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return b"J schema_hex " + payload.encode("utf-8").hex().encode("ascii")
+
+
+def _check_json_thinking(body: dict) -> None:
+    """Check the original switches, including named Ollama levels the text adapter ignores."""
+    for source in (body, body.get("chat_template_kwargs")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("enable_thinking", "thinking", "think", "reasoning_effort", "reasoning"):
+            value = source.get(key)
+            switches = (value,)
+            if key in ("thinking", "reasoning") and isinstance(value, dict):
+                switches = (value.get("type"), value.get("effort"), value.get("enabled"))
+            for switch in switches:
+                if switch is None or switch == 0:
+                    continue
+                label = str(switch).strip().lower()
+                if label and _QWEN4_EFFORT_ALIASES.get(label) != "off":
+                    raise ChatRequestError(f"Explicit thinking ({key}) is incompatible with structured JSON output")
 
 
 class _GenerationClock:
@@ -6396,6 +6548,9 @@ def make_http_handler(
     tag_details, tag_size, tag_digest = ollama_model_details(getattr(primary_eng, "model_path", ""),
                                                              primary_eng.arch)
     native_ctx_len = _model_native_context_length(getattr(primary_eng, "model_path", ""), primary_eng.arch)
+    checkpoint_eot = -1
+    if getattr(primary_eng, "supports_json_schema", False) and getattr(primary_eng, "eot_id", -1) < 0:
+        checkpoint_eot = _checkpoint_eot_id(getattr(primary_eng, "model_path", ""))
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -6568,9 +6723,7 @@ def make_http_handler(
                                          "modified_at": modified_at.isoformat().replace("+00:00", "Z"),
                                          "capabilities": caps})
                         return
-                structured = _structured_output_error(req, ollama)
-                if structured:
-                    raise ChatRequestError(structured)
+                body = req
                 if ollama:
                     keep_alive = req.get("keep_alive")
                     req = _ollama_generate_request(req) if ollama_generate else _ollama_chat_request(req)
@@ -6580,11 +6733,22 @@ def make_http_handler(
                     if "n" in req and (type(req["n"]) is not int or req["n"] != 1):
                         raise ChatRequestError("Only n=1 is supported")
                     req["stream"] = _parse_strict_bool(req.get("stream", False), "stream")
+                json_cmd = _parse_structured_output(req, ollama, anthropic)
+                if json_cmd is not None:
+                    if not getattr(primary_eng, "supports_json_schema", False):
+                        field = "format" if ollama else "output_config.format" if anthropic else "response_format"
+                        raise ChatRequestError(f"{field} is not supported by this model or engine "
+                                               "(JSON constrained decoding requires json_schema=1)")
+                    _check_json_thinking(body)
+                    if "stop_token_ids" in body:
+                        req["stop_token_ids"] = body["stop_token_ids"]
+                    elif ollama and "stop_token_ids" in body.get("options", {}):
+                        req["stop_token_ids"] = body["options"]["stop_token_ids"]
                 limit_field = "max_completion_tokens" if req.get("max_completion_tokens") is not None else "max_tokens"
                 max_tokens = 512 if req.get(limit_field) is None else req[limit_field]
                 if not ollama and (type(max_tokens) is not int or not 0 <= max_tokens <= _MAX_GENERATION_TOKENS):
                     raise ChatRequestError(f"{limit_field} must be an integer between 0 and {_MAX_GENERATION_TOKENS}")
-            except (ValueError, TypeError, OverflowError) as exc:
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 self._json(400, error_body(str(exc)))
                 return
             stream = req["stream"]
@@ -6670,7 +6834,9 @@ def make_http_handler(
                             f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
                         )
                 tool_parser = None
-                inkling_chat = is_chat and eng.arch in INKLING2_ARCHS
+                # Constrained output is literal JSON. Even a complete tool call or
+                # reasoning delimiter inside a string is ordinary answer content.
+                inkling_chat = is_chat and eng.arch in INKLING2_ARCHS and json_cmd is None
                 started_in_think = False
                 native_stops: list[int] = []
                 native_chat = getattr(eng, "native_text_chat", "")
@@ -6688,7 +6854,7 @@ def make_http_handler(
                 if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
                     raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
                 if is_chat:
-                    if tool_prompt.call_tools:
+                    if tool_prompt.call_tools and json_cmd is None:
                         tool_parser = ToolCallParser(active_dialect, chat_template, tool_prompt.call_tools,
                                                      parallel_tool_calls=req.get("parallel_tool_calls") is not False)
                     if images:
@@ -6697,16 +6863,19 @@ def make_http_handler(
                         family = "LFM3" if eng.arch == "lfm3" else "LFM2"
                         raise ChatRequestError(f"{family} chat requires an Arcane bundle with native {family} chat encoding")
                     if native_chat:
-                        started_in_think = _resolve_thinking(native_chat, req, model_name)
-                        # The LFM2.5 template opens <think> on every generation prompt; the engine follows it.
-                        if native_chat == "lfm2" and lfm2_template_opens_think(chat_template or ""):
-                            started_in_think = True
+                        opens_think = native_chat == "lfm2" and lfm2_template_opens_think(chat_template or "")
+                        if json_cmd is None:
+                            started_in_think = _resolve_thinking(native_chat, req, model_name) or opens_think
                         cpu_helper = getattr(tok, "cpu_helper", None)
                         prompt_ids, native_stops = (
                             eng.encode_native_text_chat(messages, started_in_think, helper=cpu_helper)
                             if cpu_helper is not None
                             else eng.encode_native_text_chat(messages, started_in_think)
                         )
+                        if json_cmd is not None and opens_think:
+                            # LFM2.5 appends <think> even with TC 0. Close it in the
+                            # prompt so the first constrained token starts the answer.
+                            prompt_ids += encode_chat_segments(tok, [("</think>", True), ("\n", False)], worker=eng)
                         if tool_prompt.markers:
                             prompt_ids = _splice_native_markers(
                                 tok, prompt_ids, eng, tool_prompt.markers,
@@ -6718,17 +6887,18 @@ def make_http_handler(
                         stop_strs = []
                     elif eng.arch in INKLING2_ARCHS:
                         segs, stop_strs, started_in_think = _format_inkling2_segments(
-                            messages, _resolve_inkling_effort(req), tools=tool_prompt.inkling_tools,
+                            messages, 0.0 if json_cmd is not None else _resolve_inkling_effort(req),
+                            tools=tool_prompt.inkling_tools,
                             tool_dialect=active_dialect,
                         )
                     elif eng.arch == "qwen4exp":
-                        effort = _resolve_reasoning_effort(req)
+                        effort = "off" if json_cmd is not None else _resolve_reasoning_effort(req)
                         segs, stop_strs, started_in_think = format_chat_segments(
                             eng.arch, messages, model_name, enable_thinking=(effort != "off"),
                             reasoning_effort=effort, preserve_thinking=_resolve_preserve_thinking(req),
                         )
                     else:
-                        enable_thinking = _resolve_thinking(eng.arch, req, model_name)
+                        enable_thinking = json_cmd is None and _resolve_thinking(eng.arch, req, model_name)
                         segs, stop_strs, started_in_think = format_chat_segments(
                             eng.arch, messages, model_name, enable_thinking=enable_thinking
                         )
@@ -6742,7 +6912,13 @@ def make_http_handler(
                         prompt_ids = tok.encode(prompt_str, parse_special=True, worker=eng)
                     else:
                         prompt_ids = tok.encode(prompt_str, parse_special=True)
-                    stop_strs = ["<|im_end|>", "<|endoftext|>"] if eng.arch.startswith("qwen") else []
+                    if eng.arch.startswith("qwen") or (json_cmd is not None and native_chat):
+                        stop_strs = ["<|im_end|>", "<|endoftext|>"]
+                    elif json_cmd is not None:
+                        # Raw completions have no chat prompt to supply end-of-turn IDs.
+                        _, stop_strs, _ = format_chat_segments(eng.arch, [], model_name)
+                    else:
+                        stop_strs = []
 
                 # E/TC may need an idle engine before we know the tokens. Only
                 # text can move after encoding. Picture IDs belong to one worker.
@@ -6750,6 +6926,8 @@ def make_http_handler(
                 if affinity and prompt_ids:
                     replica = pool.acquire(prompt_ids, current=replica)
                     eng = replica.engine
+                if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
+                    raise ChatRequestError("JSON constrained decoding is not supported by this replica (json_schema=0)")
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
 
                 # Refuse a prompt that cannot fit before committing a success/SSE response.
@@ -6769,6 +6947,15 @@ def make_http_handler(
                 stop_ids = [*extra_ids, *native_stops]
                 if eng.eos_id >= 0:
                     stop_ids.append(eng.eos_id)
+                if json_cmd is not None:
+                    eot_id = getattr(eng, "eot_id", -1)
+                    if eot_id < 0:
+                        eot_id = checkpoint_eot
+                    if eot_id >= 0:
+                        stop_ids.append(eot_id)
+                    if eng.arch in INKLING2_ARCHS:
+                        stop_strs.append("<|endoftext|>")
+                    stop_ids = list(dict.fromkeys(stop_ids))
                 for ss in stop_strs:
                     if isinstance(tok, NativeEngineTokenizer):
                         enc = tok.encode(ss, parse_special=True, worker=eng)
@@ -6841,7 +7028,7 @@ def make_http_handler(
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
                             cancel_event=cancel_ev, on_flush=on_flush, on_prefill=note_prefill,
-                            sampling=sampling, requires_f=is_chat and bool(images),
+                            sampling=sampling, requires_f=is_chat and bool(images), json_cmd=json_cmd,
                         )
                     except concurrent.futures.CancelledError:
                         clock.finish()
@@ -6860,8 +7047,8 @@ def make_http_handler(
                     return count, reason
 
                 def ollama_timings(completed: int) -> dict[str, int]:
-                    # Sampled and image requests use F/G even on a scheduler-backed replica.
-                    native_prefill = replica.scheduler is None or sampling is not None or bool(images)
+                    # Sampled, constrained and image requests use F/G even on wide replicas.
+                    native_prefill = replica.scheduler is None or sampling is not None or json_cmd is not None or bool(images)
                     return clock.fields(len(prompt_ids), completed, cached_tokens, native_prefill)
 
                 def usage_for(completed: int) -> dict[str, Any]:
@@ -6875,7 +7062,7 @@ def make_http_handler(
                     return usage
 
                 if stream:
-                    # Keep the status open until the first flush. S, F or G2 can still reject the request.
+                    # Keep the status open until the first flush. J, S, F or G2 can still reject the request.
                     stream_started = False
 
                     def start_stream() -> None:

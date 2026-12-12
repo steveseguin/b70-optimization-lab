@@ -3,175 +3,124 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>B70 ECC: 28 GB or 32 GB of usable VRAM — neural.download</title>
-<meta name="description" content="How to check, disable, or enable memory ECC on Intel Arc Pro B70 under Linux and Windows; what usable VRAM it changes; and why it is a reliability-versus-capacity choice, not a promised bandwidth boost.">
+<title>How much VRAM can a B70 use? — neural.download</title>
+<meta name="description" content="Check active and pending ECC settings, read the B70 memory total and budget for Arcane weights, FP16 KV and concurrent requests.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn/b70-ecc-and-vram.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/b70-ecc-and-vram.html">
-<meta property="og:title" content="B70 ECC: 28 GB or 32 GB of usable VRAM — neural.download">
-<meta property="og:description" content="How to check, disable, or enable B70 memory ECC, what it changes, and why ECC-off is a capacity choice rather than a promised bandwidth boost.">
+<meta property="og:title" content="How much VRAM can a B70 use? — neural.download">
+<meta property="og:description" content="Check active and pending ECC settings, read the B70 memory total and budget for Arcane weights, FP16 KV and concurrent requests.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/b70-ecc-and-vram.html">
-<meta name="twitter:title" content="B70 ECC: 28 GB or 32 GB of usable VRAM — neural.download">
-<meta name="twitter:description" content="How to check, disable, or enable B70 memory ECC, what it changes, and why ECC-off is a capacity choice rather than a promised bandwidth boost.">
+<meta name="twitter:title" content="How much VRAM can a B70 use? — neural.download">
+<meta name="twitter:description" content="Check active and pending ECC settings, read the B70 memory total and budget for Arcane weights, FP16 KV and concurrent requests.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"B70 ECC: 28 GB or 32 GB of usable VRAM","description":"How to check, disable, or enable memory ECC on Intel Arc Pro B70 under Linux and Windows, and understand the reliability-versus-capacity trade-off.","url":"https://neural.download/learn/b70-ecc-and-vram.html","dateModified":"2026-08-30","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["Intel Arc Pro B70","ECC memory","GPU VRAM","local LLM inference"]}
+{"@context":"https://schema.org","@type":"TechArticle","name":"How much VRAM can a B70 use?","description":"Check active and pending ECC settings, read the B70 memory total and budget for Arcane weights, FP16 KV and concurrent requests.","url":"https://neural.download/learn/b70-ecc-and-vram.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How much VRAM can a B70 use?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"B70 ECC and usable VRAM","item":"https://neural.download/learn/b70-ecc-and-vram.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"How much VRAM can a B70 use?","item":"https://neural.download/learn/b70-ecc-and-vram.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
 </head>
-<body>
+<body class="learn article-page" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="../models/">Models</a>
-    <a href="../learn.html" aria-current="page">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 08b</p>
-  <p class="eyebrow">Hardware setup</p>
-  <h1>B70 ECC and usable VRAM</h1>
-  <p>ECC enabled gives you memory error correction and roughly 28 GB visible. ECC disabled exposes the advertised 32 GB. For local LLMs, that is a real capacity choice—but not a promised memory-bandwidth boost.</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 08b <span>/</span> Arcane v1.7a</p>
+  <h1>How much VRAM can a B70 use?</h1>
+  <p>A 32 GB Arc Pro B70 can report about 28 GB with error correction enabled. Check the active setting before deciding whether a model and its conversation history will fit.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose">
-
-  <div class="tldr">
-    <h2>The short version</h2>
-    <ul>
-      <li><strong>ECC on:</strong> roughly 28 GB usable, with memory error correction.</li>
-      <li><strong>ECC off:</strong> roughly 32 GB usable, without that correction.</li>
-      <li>The extra capacity can prevent OOM, CPU offload, or a smaller context. That can be a large practical speed win.</li>
-      <li>Intel still specifies the B70 at <strong>608 GB/s</strong>. We have no controlled evidence that ECC-off increases raw bandwidth, so we do not claim it does.</li>
-    </ul>
-  </div>
-
-  <h2>What the switch changes</h2>
-  <p>The B70 has 32 GB of physical GDDR6 and supports ECC. With ECC enabled, part of that memory is used for error correction. Intel's own support article describes the visible result as <strong>28 GB instead of 32 GB</strong>. <span class="badge spec">Intel documented</span></p>
-
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#capacity">What ECC costs</a>
+    <a href="#check">Check each card</a>
+    <a href="#budget">Budget for Arcane</a>
+    <a href="#change">Changing ECC</a>
+  </aside>
+  <article class="prose">
+  <h2 id="capacity">Where the memory goes</h2>
+  <p>Error-correcting code (ECC) reserves part of the card’s GDDR6 memory to detect and correct memory errors. <a href="https://www.intel.com/content/www/us/en/support/articles/000102907/graphics.html">Intel describes two typical totals</a>. The driver can reserve additional space, and running applications use some of what remains.</p>
   <div class="metrics">
-    <div class="metric"><b>~28 GB</b><span>visible with ECC enabled</span></div>
-    <div class="metric"><b>~32 GB</b><span>visible with ECC disabled</span></div>
-    <div class="metric"><b>608 GB/s</b><span>published B70 bandwidth either way</span></div>
+    <div class="metric"><b>≈28 GB</b><span>Visible with ECC enabled</span></div>
+    <div class="metric"><b>≈32 GB</b><span>Visible with ECC disabled</span></div>
   </div>
+  <p>Keep ECC enabled when memory protection matters, especially for long unattended work. Disabling it frees capacity and gives up that protection. The extra space can help if it keeps the model on the GPU. The <a href="https://www.intel.com/content/www/us/en/products/sku/245797/intel-arc-pro-b70-graphics/specifications.html">608 GB/s bandwidth rating</a> gives no evidence of a speed gain from switching ECC off.</p>
 
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Choose</th><th>Best fit</th><th>What you give up</th></tr></thead>
-    <tbody>
-      <tr><td class="best">ECC off</td><td>Local inference, model development, or benchmarking where capacity is the hard limit</td><td>VRAM error correction</td></tr>
-      <tr><td>ECC on</td><td>Long unattended jobs, reliability-sensitive work, or diagnosing possible memory errors</td><td>About 4 GB of usable capacity</td></tr>
-    </tbody>
-  </table></div>
-
-  <div class="callout key">
-    <span class="tag">Capacity win, not an automatic speed switch</span>
-    <p>If your workload already fits fully in VRAM, turning ECC off may not move tok/s in a meaningful way. If the extra capacity prevents CPU/RAM offload, paging, an out-of-memory failure, a smaller KV cache, or reduced concurrency, the practical improvement can be enormous. That is a capacity effect—not evidence of higher raw memory bandwidth.</p>
-  </div>
-
-  <h2>Check ECC on Linux</h2>
-  <p>Use Intel XPU-SMI. Discover the IDs first; do not assume that the B70 you want is always device 0.</p>
+  <h2 id="check">Check the active setting on Linux</h2>
+  <p>Run discovery first. Match each device ID to its PCI address, then query that device. The second command uses device 0 as an example.</p>
   <pre class="command"><code>xpu-smi discovery
+xpu-smi config --device 0</code></pre>
+  <p>Under <strong>Memory ECC</strong>, record both fields. <code>Current</code> describes this run. <code>Pending</code> describes the setting requested for the next reset or reboot. If the summary query shows <code>N/A</code>, check the device configuration directly.</p>
+  <aside class="callout key"><strong class="tag">A two-card snapshot</strong>
+    <p>On August 30, 2026, devices 0 and 1 each reported <strong>32,656 MiB total</strong>. Both fields read <code>disabled</code>. The <a href="../data/2026-08-30-b70-ecc-state.json">XPU-SMI record</a> identifies those two cards. A later run needs its own reading, including how much memory was free.</p>
+  </aside>
 
-xpu-smi config --device 0
-xpu-smi config --device 1</code></pre>
-  <p>Only query IDs that discovery actually lists. Under <code>Memory ECC</code>, look for both:</p>
-  <pre class="command"><code>Current: disabled
-Pending: disabled</code></pre>
-  <p><strong>Current</strong> is active now. <strong>Pending</strong> is what should become active after the required reset or reboot. If they differ, the pending state is not yet valid benchmark metadata.</p>
+  <h2 id="budget">Leave room for the last turn</h2>
+  <p>Arcane v1.7a defaults to Lossless with <a href="kv-cache-precision.html#precision">FP16 keys and values</a>. Even with four-bit weights, each conversation needs its own history. On supported paths, Arcane maps <a href="kv-cache-precision.html#paging">2 MiB pages</a> as the cache grows. A model can load successfully and run out of memory midway through a long answer.</p>
+  <ol>
+    <li>Check free memory on <strong>each</strong> selected GPU before loading weights, any draft model and any image projector.</li>
+    <li>Try one slot with a representative prompt. Measure memory during prompt processing and again near the end of the reply.</li>
+    <li>Add the other active conversations and check the busiest card. If space runs short, reduce slots or context, or use a supported <a href="runtimes.html#multi-gpu">multi-card split</a>.</li>
+  </ol>
+  <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A tests</a> checked two-card Inkling output against one card. They did not measure the effect of ECC on memory use or speed.</p>
 
-  <h2>Disable ECC on Linux</h2>
-  <div class="callout warn">
-    <span class="tag">Stop GPU work first</span>
-    <p>Stop inference servers, containers, desktop applications, and other processes using the selected GPU. The change may require a reboot. Save your work before proceeding.</p>
+  <h2 id="change">If you change the setting</h2>
+  <p>ECC persists across applications. Save your work and stop workloads on the selected card first. On Linux, check <code>xpu-smi config --help</code> for <code>--memoryecc</code>. The <a href="../docs/b70-ecc-and-vram.md">step-by-step guide</a> covers disabling and restoring it, and the <a href="https://intel.github.io/xpumanager/2.0/xpu-smi/config.html">XPU-SMI reference</a> lists the options.</p>
+  <p>On Windows, look for ECC under Graphics in Intel Graphics Software. After any required reboot, verify the active state and total memory again. Record them with your results. For errors in the computer’s main RAM, check <a href="host-stability.html#ram">host memory separately</a>.</p>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="hardware.html"><b>Choosing hardware →</b><span>Check memory, the PCIe connection and software support before adding cards.</span></a>
+      <a href="kv-cache-precision.html"><b>KV cache precision →</b><span>See what FP16 stores and how Arcane maps 2 MiB pages as your chat grows.</span></a>
+      <a href="host-stability.html"><b>Host stability →</b><span>Separate memory pressure, hardware errors and driver faults using the logs.</span></a>
   </div>
-  <p>Change each explicitly identified B70, one at a time:</p>
-  <pre class="command"><code>sudo xpu-smi config --device 0 --memoryecc 0
-sudo xpu-smi config --device 1 --memoryecc 0
-sudo reboot</code></pre>
-  <p>Run the device-1 command only if device 1 is another B70 you intend to change. After reboot, repeat discovery and configuration checks. Require both <code>Current</code> and <code>Pending</code> to say <code>disabled</code>; do not infer the state only from a larger memory number.</p>
-
-  <h2>Re-enable ECC on Linux</h2>
-  <p>Use <code>1</code> instead of <code>0</code>, then reboot and verify:</p>
-  <pre class="command"><code>sudo xpu-smi config --device 0 --memoryecc 1
-sudo xpu-smi config --device 1 --memoryecc 1
-sudo reboot</code></pre>
-  <p>Both fields should say <code>enabled</code> afterward. Re-check your model, KV-cache, and concurrency budget before relaunching: the usable capacity will shrink again.</p>
-
-  <h2>Windows</h2>
-  <p>Intel documents the setting in <strong>Intel Graphics Software → Graphics → ECC</strong>. Stop GPU workloads, choose the desired state, reboot if requested, and verify both the setting and reported VRAM afterward. Driver interfaces move over time, so use Intel's current support article rather than treating an old screenshot as authoritative.</p>
-
-  <h2>Pros, cons, and side effects</h2>
-  <ul>
-    <li><strong>More usable VRAM with ECC off.</strong> Intel documents approximately 28 GB versus 32 GB. Exact MiB/GiB displays vary with units and driver reservations.</li>
-    <li><strong>Less fault protection with ECC off.</strong> An uncorrected memory fault can affect any computation. ECC on is the conservative choice for reliability-sensitive work.</li>
-    <li><strong>No published bus change.</strong> The card remains a 256-bit GDDR6 design rated at 608 GB/s. Intel has not published a matched B70 bandwidth A/B for these two states.</li>
-    <li><strong>No intentional model-quality change.</strong> Weights and arithmetic are the same, but memory corruption is always capable of changing a result.</li>
-    <li><strong>The state persists.</strong> Treat it as part of the machine's benchmark identity, not a per-process flag.</li>
-  </ul>
-
-  <h2>What our lab is using</h2>
-  <p>On <strong>August 30, 2026</strong>, both B70s on our current two-card host reported ECC <strong>Current: disabled</strong> and <strong>Pending: disabled</strong>. Each card reported <strong>32,656 MiB</strong> total memory. <span class="badge lab">Lab-checked</span> <a href="../data/2026-08-30-b70-ecc-state.json">Exact observation</a></p>
-  <div class="callout good">
-    <span class="tag">Honest benchmark disclosure</span>
-    <p>Recent runs made on this host therefore used ECC disabled unless the run artifact says otherwise. Older manifests did not always record ECC state, so we will not retroactively label every historical result as ECC-off. Going forward, ECC-sensitive results should retain the device IDs and both ECC fields in their hardware receipt.</p>
-  </div>
-
-  <h2>If the command is missing or unsupported</h2>
-  <ul>
-    <li>If <code>xpu-smi</code> is missing, install a current Intel XPU Manager/XPU-SMI package supported by your driver stack.</li>
-    <li>If <code>--memoryecc</code> is absent from <code>xpu-smi config --help</code>, do not invent an <code>xe</code> module option or copy an undocumented sysfs command. Update the supported management stack or check with Intel or the system vendor.</li>
-    <li>If Pending changes but Current does not, reboot. Intel says a device reboot may be required.</li>
-    <li>If a model stops fitting after ECC is enabled, reduce context, cache allocation, concurrency, or model size before treating it as a runtime bug.</li>
-  </ul>
-
-  <h2>Official references</h2>
-  <ul>
-    <li><a href="https://www.intel.com/content/www/us/en/support/articles/000102907/graphics.html">Intel: Arc Pro B-Series showing less VRAM</a></li>
-    <li><a href="https://www.intel.com/content/www/us/en/products/sku/245797/intel-arc-pro-b70-graphics/specifications.html">Intel Arc Pro B70 specifications</a></li>
-    <li><a href="https://intel.github.io/xpumanager/2.0/xpu-smi/config.html">Intel XPU-SMI configuration reference</a></li>
-  </ul>
-
-  <div class="related">
-    <h2>Keep going</h2>
-    <div class="related-grid">
-      <a href="hardware.html"><b>Hardware</b><span>Capacity, bandwidth, compute, and software</span></a>
-      <a href="context-length.html"><b>Context length</b><span>How extra VRAM changes the usable window</span></a>
-      <a href="kv-cache-precision.html"><b>KV precision</b><span>Another capacity-versus-speed trade-off</span></a>
-      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/b70-ecc-and-vram.md"><b>Markdown guide</b><span>Canonical in-repo copy</span></a>
-    </div>
-  </div>
-
-</div></div></main>
+</section>
+</div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 </body>
 </html>

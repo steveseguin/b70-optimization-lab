@@ -3,229 +3,142 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Host stability: freezes, bad memory, and how to tell faults apart — neural.download</title>
-<meta name="description" content="How a four-card Intel Arc Pro B70 workstation that froze 34 times turned out to have four separate faults: non-ECC memory with a bad chip, one GPU that stops answering, a CPU idle-state bug, and a debugging setting that hid the evidence. Symptoms, counts, and the commands that separated them.">
+<title>Why did the GPU job stop? — neural.download</title>
+<meta name="description" content="Read kernel logs, distinguish host RAM pressure from faulty memory and save evidence when a B70 job stops during loading or inference.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn/host-stability.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/host-stability.html">
-<meta property="og:title" content="Host stability: freezes, bad memory, and how to tell faults apart — neural.download">
-<meta property="og:description" content="How a four-card Intel Arc Pro B70 workstation that froze 34 times turned out to have four separate faults: non-ECC memory with a bad chip, one GPU that stops answering, a CPU idle-state bug, and a debugging setting that hid the evidence. Symptoms, counts, and the commands that separated them.">
+<meta property="og:title" content="Why did the GPU job stop? — neural.download">
+<meta property="og:description" content="Read kernel logs, distinguish host RAM pressure from faulty memory and save evidence when a B70 job stops during loading or inference.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/host-stability.html">
-<meta name="twitter:title" content="Host stability: freezes, bad memory, and how to tell faults apart — neural.download">
-<meta name="twitter:description" content="How a four-card Intel Arc Pro B70 workstation that froze 34 times turned out to have four separate faults: non-ECC memory with a bad chip, one GPU that stops answering, a CPU idle-state bug, and a debugging setting that hid the evidence. Symptoms, counts, and the commands that separated them.">
+<meta name="twitter:title" content="Why did the GPU job stop? — neural.download">
+<meta name="twitter:description" content="Read kernel logs, distinguish host RAM pressure from faulty memory and save evidence when a B70 job stops during loading or inference.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"Host stability: freezes, bad memory, and how to tell faults apart","description":"How a four-card Intel Arc Pro B70 workstation that froze 34 times turned out to have four separate faults: non-ECC memory with a bad chip, one GPU that stops answering, a CPU idle-state bug, and a debugging setting that hid the evidence. Symptoms, counts, and the commands that separated them.","url":"https://neural.download/learn/host-stability.html","dateModified":"2026-10-03","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["Intel Arc Pro B70","vLLM XPU graph","PCIe","GPU firmware","local LLM inference"]}
+{"@context":"https://schema.org","@type":"TechArticle","name":"Why did the GPU job stop?","description":"Read kernel logs, distinguish host RAM pressure from faulty memory and save evidence when a B70 job stops during loading or inference.","url":"https://neural.download/learn/host-stability.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Why did the GPU job stop?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Host stability","item":"https://neural.download/learn/host-stability.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Why did the GPU job stop?","item":"https://neural.download/learn/host-stability.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
 </head>
-<body>
+<body class="learn article-page" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="../models/">Models</a>
-    <a href="../learn.html" aria-current="page">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 10b</p>
-  <p class="eyebrow">Hardware setup</p>
-  <h1>Host stability</h1>
-  <p>Our four-card B70 machine froze again and again for three weeks. It looked like one problem. It was four, and the biggest one was plain faulty memory that nothing on the machine could report. This guide shows what each fault looked like, how many times it happened, and the checks that told them apart, so you can run the same checks on your own box.</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 10b <span>/</span> Arcane v1.7a</p>
+  <h1>Why did the GPU job stop?</h1>
+  <p>Start with what stopped. A single worker can disappear while the machine stays responsive. A computer that resets with every GPU idle calls for a different investigation.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose">
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#capture">Save the evidence</a>
+    <a href="#symptoms">Read the symptoms</a>
+    <a href="#ram">Test host RAM</a>
+    <a href="#pressure">Find hidden memory use</a>
+    <a href="#uploads">Check model uploads</a>
+    <a href="#resume">Verify recovery</a>
+  </aside>
+  <article class="prose">
+  <h2 id="capture">Save the evidence first</h2>
+  <p>Pause new jobs. Record the time, what the model was doing and the PCI addresses of the active cards. Save the worker log, kernel messages and any device coredump before clearing anything. A forced stop can itself produce a GPU fault, so record how the job ended.</p>
+  <pre class="command"><code>journalctl -k -b -o cat
+journalctl -k -b -1 -o cat
+grep -E 'MemAvailable|SwapFree|GPUActive' /proc/meminfo
+cat /proc/pressure/memory</code></pre>
+  <p>The first two commands read this boot and the previous one, if retained. Keep the full messages. A filter that shows only the first line can hide the engine and address involved. A gap at the end of a log can mean the last writes never reached disk.</p>
 
-  <div class="tldr">
-    <h2>The short version</h2>
-    <ul>
-      <li><strong>34 of 38 boots ended badly</strong> between September 13 and October 3, 2026. <span class="badge lab">Lab-measured</span></li>
-      <li><strong>The main memory was faulty, and it has no error correction</strong>, so no error was ever logged. A memory test over 104 GB failed in 13 minutes. An earlier test over 64 GB had passed.</li>
-      <li>A targeted test found the bad spots: <strong>eleven small regions</strong>, about <strong>45,000 wrong values per minute</strong>. The machine reset itself during that test with every GPU idle.</li>
-      <li>We <strong>switched the bad memory off in software</strong> (10 GB of 125), tested the rest twice, and got <strong>zero errors</strong>.</li>
-      <li>Separately: <strong>one GPU sometimes stops answering</strong>, a <strong>CPU idle-state bug</strong> caused idle freezes, and a <strong>debugging setting</strong> turned stalls the machine survived into silent halts.</li>
-      <li>On our <strong>second machine</strong> the GPU faults came from a <strong>container memory limit</strong> that made the container swap while loading a model. One launcher argument made them rare (one fault in the 59 starts since, against five in four days before), and uploading large weights in pieces removes the operation that faults.</li>
-      <li>A program using <strong>several cards at once was silently using as much main memory as video memory</strong>: 92.6 GB of 115.6. The system killed it for running out of memory. One runtime setting fixes it.</li>
-      <li>One popular theory, "the disk dies first", was <strong>wrong</strong>. It was the system log's five-minute save interval.</li>
-    </ul>
-  </div>
-
-  <h2>What we saw, and what it really was</h2>
-  <p>Every row is a symptom from our own four-B70 host, how often it happened, and the cause we could show. <span class="badge lab">Lab-measured</span></p>
-
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Symptom</th><th class="num">How often</th><th>Cause</th></tr></thead>
+  <h2 id="symptoms">Which clue should you follow?</h2>
+  <div class="scroller" role="region" aria-label="Failure symptoms and the next observation to collect" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Symptom</th><th scope="col">Check next</th></tr></thead>
     <tbody>
-      <tr><td>Machine frozen solid, reset by hand</td><td class="num">25 boots</td><td>A mix of faults 1 to 4 below</td></tr>
-      <tr><td>Machine reset itself</td><td class="num">4 boots</td><td>Faulty memory (once during a memory-only test)</td></tr>
-      <tr><td>One byte wrong after loading a 26 GB file that was correct on disk</td><td class="num">2</td><td>Faulty memory</td></tr>
-      <tr><td>Program crash at the exact same instruction</td><td class="num">2</td><td>Faulty memory (inferred)</td></tr>
-      <tr><td>One wrong result in about a hundred, neighbours perfect, never repeats</td><td class="num">5 runs</td><td>Probably faulty memory; not yet shown</td></tr>
-      <tr><td><code>hard LOCKUP</code> in the GPU driver's interrupt handler</td><td class="num">5</td><td>One specific GPU stops answering</td></tr>
-      <tr><td><code>soft lockup</code>, a CPU waiting forever for another CPU</td><td class="num">2 boots</td><td>CPU deep idle state</td></tr>
-      <tr><td>GPU engine faults when a program exits</td><td class="num">5 boots</td><td>Driver or card; did not lead straight to freezes</td></tr>
-      <tr><td>GPU program killed for running out of memory, though the program itself is small</td><td class="num">1 kill; present in every four-card run</td><td>The GPU runtime keeps a main-memory copy of every buffer when one program uses several cards</td></tr>
-      <tr><td>Log stops minutes before the freeze; recent files empty</td><td class="num">every freeze</td><td>Normal caching, not a fault</td></tr>
+      <tr><th scope="row" data-label="Symptom">The worker vanished</th><td data-label="Check next">Look for an out-of-memory kill. Compare process memory with host and container limits.</td></tr>
+      <tr><th scope="row" data-label="Symptom">A copy failed during loading</th><td data-label="Check next">Save the full <code>Fault response</code> and <code>CAT error</code> messages. Look for <code>class=bcs</code>, the copy engine.</td></tr>
+      <tr><th scope="row" data-label="Symptom">The whole host froze</th><td data-label="Check next">Check for <code>hard LOCKUP</code> and <code>xe_guc_irq_handler</code>. Map the affected CPU’s interrupts to the PCI device.</td></tr>
+      <tr><th scope="row" data-label="Symptom">The host reset while idle or file copies changed</th><td data-label="Check next">Check system memory and compare file hashes. Test the RAM with GPU jobs stopped.</td></tr>
     </tbody>
   </table></div>
+  <p>On the four-B70 machine, five hard lockups involved the CPU handling interrupts for the same GPU. The trace narrowed the search to that path. The card, slot and driver remained possible causes. The <a href="../docs/host-stability-and-fault-diagnosis.md">full investigation</a> also covers separate CPU idle stalls and missing crash logs.</p>
 
-  <div class="callout warn">
-    <span class="tag">Silence is not health</span>
-    <p>Across all of this the machine logged zero hardware errors. On a board without error-correcting memory there is nothing to report a memory fault, and on this board the firmware keeps PCIe errors to itself. "No errors logged" told us nothing.</p>
-  </div>
-
-  <h2>Fault 1: bad memory with no error correction</h2>
-  <p>The board holds four ordinary 32 GB memory modules without error correction (ECC). That is a property of the modules, not a setting. It is a different thing from the <a href="b70-ecc-and-vram.html">B70's own VRAM ECC</a>, which you can switch on and off.</p>
-
-  <h3>Check what you have</h3>
-  <pre class="command"><code>sudo dmidecode -t 16 | grep 'Error Correction'    # None = no ECC
-ls /sys/devices/system/edac/mc                    # empty = nothing can report memory errors</code></pre>
-
-  <h3>Test nearly all of it</h3>
-  <pre class="command"><code>sudo apt-get install memtester
-for i in 1 2 3 4 5 6 7 8; do sudo memtester 13G 1 &gt; worker-$i.log 2&gt;&amp;1 &amp; done</code></pre>
-  <p>Size the workers to cover everything except 15 to 20 GB. Run it with the GPUs idle. Coverage mattered: our fault sits in the top quarter of memory, and a smaller test never touched it.</p>
-
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Test</th><th class="num">Memory covered</th><th>Result</th></tr></thead>
+  <h2 id="ram">A small memory test can miss a bad chip</h2>
+  <p>Between September 13 and October 3, 2026, 34 of 38 boots on that machine ended uncleanly. Its main RAM lacked error correction. A quiet hardware log gave little reassurance. The B70’s own <a href="b70-ecc-and-vram.html">VRAM ECC setting</a> only covers memory on the card.</p>
+  <div class="scroller" role="region" aria-label="Four-card host memory tests, September and October 2026" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Test coverage</th><th scope="col">Observed result</th></tr></thead>
     <tbody>
-      <tr><td>September 20, four workers</td><td class="num">64 GB</td><td>Pass</td></tr>
-      <tr><td class="best">October 3, eight workers, locked</td><td class="num">104 GB</td><td><strong>1,192 errors in 13 minutes</strong>, in two of eight workers</td></tr>
-      <tr><td>Targeted test, last 4 MB of each 1 GB block</td><td class="num">106 blocks</td><td>128 errors, all in one block; control set 0</td></tr>
-      <tr><td>Targeted test, last 8 MB, five rounds</td><td class="num">106 blocks</td><td>226,271 errors in eleven 32 KB regions; control set 0; machine reset itself</td></tr>
-      <tr><td class="best">After switching off 10 GB, every page, two rounds</td><td class="num">99 GB</td><td><strong>0 errors</strong></td></tr>
+      <tr><th scope="row" data-label="Test coverage">64 GiB</th><td data-label="Observed result">Passed the first test.</td></tr>
+      <tr><th scope="row" data-label="Test coverage">104 GiB</th><td data-label="Observed result">1,192 errors in 13 minutes. A targeted test found eleven affected regions.</td></tr>
+      <tr><th scope="row" data-label="Test coverage">99 GiB after isolating 10 GiB</th><td data-label="Observed result">Two complete passes with zero errors.</td></tr>
     </tbody>
   </table></div>
+  <p>One reset occurred during a memory-only test. The <a href="../tools/physmap_memtest.py">physical-address test</a> helped locate the bad regions. The lab isolated those blocks temporarily. The addresses apply only to that host. Replacing the faulty module is the lasting repair.</p>
 
-  <p>Every error was in the same byte of each 8-byte value, and the bad byte held the <em>previous</em> value: a write that did not land. One byte position only points to one memory chip on one module. It was intermittent, which is why short tests passed.</p>
+  <h2 id="pressure">Where did the free RAM go?</h2>
+  <p>A different failure appeared when a video process opened four GPUs. Its own memory use looked small, yet the kernel reported <strong>92.6 GiB</strong> under <code>GPUActive</code>. In that driver and runtime combination, shared GPU buffers also held pages in main memory.</p>
+  <p>In the <a href="../docs/host-stability-and-fault-diagnosis.md#host-ram-that-vanishes-while-a-multi-gpu-process-runs">four-card follow-up</a>, disabling deferred backing for the process brought that reading down to <strong>3.6 GiB</strong>. All 10 placement checks and 115 timed clips matched their references. Check the driver version and memory counters before applying that specific workaround to another runtime.</p>
 
-  <h3>Switch off the bad part without rebooting</h3>
-  <p>Linux can take blocks of memory out of use while running. Our tool logs each error by physical address; divide the address by the block size to get the block number.</p>
-  <pre class="command"><code>sudo python3 tools/physmap_memtest.py --gib 104 --tail-mib 8 --rounds 12 --out run.jsonl
-cat /sys/devices/system/memory/block_size_bytes          # ours: 2 GB blocks
-for n in 53 54 55 56 57; do echo offline | sudo tee /sys/devices/system/memory/memory$n/state; done
-sudo python3 tools/physmap_memtest.py --gib 99 --rounds 2 --all --out after.jsonl</code></pre>
+  <h2 id="uploads">Look at the moment the weights moved</h2>
+  <p>On a separate two-card setup, a container swapped during model loading even with free memory on the host. Inspect <code>memory.events</code> and <code>memory.swap.peak</code> in the job’s cgroup. Size the memory limit for the working set. The lab set Docker’s <code>--memory-swap</code> equal to <code>--memory</code> to avoid container swap.</p>
+  <p>After 58 clean starts, the <a href="../experiments/qwen38-27b-b70/notes/2026-10-04-gpu-fault-mtp-start.md">59th start faulted</a> with swap already excluded. Runtime logs traced the copy to a temporary mapping of host memory. Sending the large weights in 128 MiB pieces avoided that mapping on this stack and preserved the output.</p>
 
-  <div class="callout key">
-    <span class="tag">This is a workaround</span>
-    <p>The blocks come back after every reboot, so the command has to be run again each time. The real fix is replacing the module. Until bad memory is switched off or replaced, do not install system updates and do not trust any measurement from the machine.</p>
+  <h2 id="resume">Verify recovery before timing again</h2>
+  <p>After addressing the cause, run a short health check on the affected devices and inspect the new kernel messages. If a device is missing, fails the check or faults again, keep the evidence and investigate before launching more work. Once healthy, compare a fresh answer with the reference.</p>
+  <aside class="callout key"><strong class="tag">What a clean run establishes</strong>
+    <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Arcane v1.7a Wave-17A receipt</a> recorded zero new GPU faults. It separately checked that Qwen4 produced the same output with and without direct peer transfers. Report both checks for the specific run you measured.</p>
+  </aside>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="host-tuning.html"><b>Host tuning →</b><span>Look for delays between CPU submissions and GPU work on your machine.</span></a>
+      <a href="b70-ecc-and-vram.html"><b>ECC and usable VRAM →</b><span>Check how much memory your B70 exposes with error correction enabled.</span></a>
+      <a href="hardware.html"><b>Choosing hardware →</b><span>Check memory, the PCIe connection and software support before adding cards.</span></a>
   </div>
-
-  <h2>Fault 2: one GPU stops answering</h2>
-  <p>Five times the kernel reported a processor stuck inside the Intel GPU driver, reading a message from a card that did not reply. It was the same processor each time, and that processor handles one specific card. The machine recovered from the first two after 16 and 72 seconds. We do not yet know whether the card, its slot, its power cable or the driver is at fault. Swapping the card to another slot is the test.</p>
-  <p>It happened twice more on a newer kernel (7.0.0-38). With panic-on-lockup switched off, the machine stalled for about 14 and 24 seconds and then carried on, and every video clip stayed exact. With it switched on, the same event is a silent freeze.</p>
-  <pre class="command"><code>journalctl -k -b -1 | grep -A12 'hard LOCKUP'            # look for xe_guc_irq_handler
-i=$(ls /sys/bus/pci/devices/0000:43:00.0/msi_irqs | head -1)
-cat /proc/irq/$i/effective_affinity_list                 # which CPU serves this card</code></pre>
-
-  <h2>Fault 3: the CPU's deep idle state</h2>
-  <p>Two boots died with one processor waiting forever for another, one of them minutes after startup with nothing running. This is a known problem with deep idle on some AMD processors. Turning off the deepest idle state ended it: the next idle boot ran 5.6 days. The BIOS setting <strong>Power Supply Idle Control = Typical Current Idle</strong> is the cleaner fix.</p>
-
-  <h2>Fault 4: a setting that hid the evidence</h2>
-  <p>We had told the kernel to stop on any lockup so we could read the trace. Nothing was set up to save that trace, so the machine just stopped. A stall it had survived twice became a permanent silent freeze. Only use panic-on-lockup when something will catch the panic.</p>
-
-  <h2>Fault 5: video memory that also costs main memory</h2>
-  <p>Our video server uses all four cards from one program. When we added a third worker, the system ran out of main memory and killed the server. No GPU fault was logged. The puzzle: the program's own memory was under 10 GB, yet about 90 GB of the machine's 115.6 GB was gone, the swap was full and the file cache had been squeezed to almost nothing. <span class="badge lab">Lab-measured</span></p>
-  <p><strong>The cause is two defaults in Intel's GPU software that combine.</strong> When one program opens several cards, every buffer on a card is shared with the other cards so that card-to-card copies can go directly. And on this GPU family buffers are created with "deferred backing". A buffer that is both deferred and shared ends up holding main-memory pages of its own size as well as its video memory. So every gigabyte of video memory in use costs a gigabyte of main memory. Main memory, not video memory, became the limit: we could use about 100 of our 128 GB of video memory. A program that opens only one card does not pay this.</p>
-  <p>The kernel reports these pages on their own line, and nowhere else:</p>
-  <pre><code>grep -E 'GPUActive|MemAvailable' /proc/meminfo     # GPUActive close to your video memory use = this problem
-sudo tail -1 /sys/kernel/debug/dma_buf/bufinfo      # how many GPU buffers are shared, and their total size</code></pre>
-  <p>The fix is one setting on the program's command line. It changes where buffers live, not the arithmetic:</p>
-  <pre><code>NEOReadDebugKeys=1 EnableDeferBacking=0 python your_server.py</code></pre>
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Measurement</th><th class="num">Default</th><th class="num">With the setting</th></tr></thead>
-    <tbody>
-      <tr><td>Small four-card test, 12 GB of buffers: main memory held by the GPU driver</td><td class="num">12.6 GB</td><td class="num">0.3 GB</td></tr>
-      <tr><td>Same test: speed reading a 4 GB weight</td><td class="num">603 GB/s</td><td class="num">603 GB/s</td></tr>
-      <tr><td>Same test: results</td><td>reference</td><td>identical</td></tr>
-      <tr><td>Real video server: main memory held by the GPU driver</td><td class="num">92.6 GB</td><td class="num">3.6 GB</td></tr>
-      <tr><td>Real video server: main memory still available</td><td class="num">16 GB</td><td class="num">100 GB</td></tr>
-    </tbody>
-  </table></div>
-  <p>With the setting, the three-worker server that had been killed ran to the end: every checked clip was byte-identical to its reference (125 of 125), with no fault. Speed was never affected: the cards compute from their own video memory either way. If the setting ever misbehaves, <code>NEOReadDebugKeys=1 ForceZeDeviceCanAccessPerReturnValue=0</code> stops the sharing itself, at the price of card-to-card copies going through main memory.</p>
-
-  <h2>A second machine: faults from a container memory limit</h2>
-  <p>Our two-card host has error-correcting memory and its error counters read zero, so none of the above applies to it. At least five times in two weeks a card's copy engine faulted while a model was loading, never while it was serving: <code>Fault response: Unsuccessful -EINVAL</code>, then <code>Engine memory CAT error ... class=bcs</code>, then a timed-out job. Other owners of two B70s report the same lines in an open Intel issue.</p>
-  <p>A recorder beside a start showed 4.4 GB swapped out during the load with 7 GB of memory free. The host was not doing it. The container was started with <code>--memory 12g --memory-swap 16g</code>, the 29 GB of weights filled its page cache, it hit its own 12 GB limit about two thousand times, and each time the kernel pushed the container's working memory to swap. A container at its limit swaps whatever the host's swappiness is set to.</p>
-  <pre><code>docker run --memory 12g --memory-swap 12g ...   # equal values: the container gets no swap
-cat /sys/fs/cgroup/system.slice/docker-&lt;id&gt;.scope/memory.swap.peak   # should read 0</code></pre>
-  <div class="scroller"><table class="data">
-    <thead><tr><th>After the fix</th><th>Kernel</th><th>Faults</th></tr></thead>
-    <tbody>
-      <tr><td>3 validation starts</td><td>7.0.0-31</td><td class="num">0</td></tr>
-      <tr><td>10 start/stop cycles, then 3 more after video-model runs</td><td>7.0.0-31</td><td class="num">0</td></tr>
-      <tr><td>10 start/stop cycles after a reboot</td><td>7.0.0-38</td><td class="num">0</td></tr>
-      <tr><td>33 research-server starts on that same boot</td><td>7.0.0-38</td><td class="num">1</td></tr>
-    </tbody>
-  </table></div>
-  <p>Every start gave the reference answers exactly, at about 90 tokens a second. <span class="badge lab">Lab-measured</span> The fix did not end the fault: the 59th start after it faulted the same way, with the container unable to swap and plenty of memory free. The cause turned out to be more specific: Intel's runtime makes a temporary mapping of host memory for any single upload over about 256 MiB, and the fault is the copy engine finding that mapping gone. Swap only made the timing worse. Uploading large weights in 128 MiB pieces makes no such mapping; with that change the server gives the same answers at the same speed. A memory limit set below what a job really touches is not a safety net. It creates memory pressure.</p>
-  <p>Two things on that host are separate and still true: copying directly from one card to the other faulted both cards, and killing a busy GPU job logs the same fault lines by itself. After any fault line we stop, save the evidence, and do no more GPU work on that boot until a health check passes cleanly.</p>
-
-  <h2>The false lead: "the disk dies first"</h2>
-  <p>The system log stopped up to five minutes before each freeze while work carried on, and files written just before the freeze came back empty. Both are normal. The log is saved to disk every five minutes, and file data about 30 seconds late. A freeze loses whatever was not yet saved. The disk was healthy. To keep a machine's last words, send kernel messages to another computer, or follow the kernel log into a file and sync after every line.</p>
-
-  <h2>Decision table</h2>
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Symptom</th><th>Likely cause</th><th>What to check</th><th>Fix</th></tr></thead>
-    <tbody>
-      <tr><td>Freezes or self-resets, even with GPUs idle</td><td>Faulty memory</td><td>ECC type; locked memory test over nearly all RAM</td><td>Switch off the bad blocks, then replace the module</td></tr>
-      <tr><td>One byte wrong in a big copy; same-instruction crashes; one bad result among perfect ones</td><td>Faulty memory</td><td>Same test</td><td>Same</td></tr>
-      <tr><td><code>hard LOCKUP</code> with <code>xe_guc_irq_handler</code> in the trace</td><td>A GPU not answering</td><td>Which card that CPU serves</td><td>Move the card; check its power; try a newer kernel and GPU firmware</td></tr>
-      <tr><td>Freezes when idle; <code>soft lockup</code> in <code>smp_call_function</code></td><td>CPU deep idle</td><td>Idle states in <code>/sys/devices/system/cpu/cpu0/cpuidle</code></td><td>Disable the deepest state, or set the BIOS idle option</td></tr>
-      <tr><td>Freeze leaves no trace at all</td><td>Panic with nowhere to write</td><td><code>sysctl kernel.hardlockup_panic kernel.panic</code></td><td>Turn panic-on-lockup off, or set up a network console</td></tr>
-      <tr><td>Log ends minutes early; new files empty</td><td>Normal caching</td><td>Nothing</td><td>Sync important results as they are written</td></tr>
-      <tr><td>Copy-engine faults (<code>class=bcs</code>, <code>-EINVAL</code>) while a model loads in a container</td><td>The container is swapping at its own memory limit</td><td><code>memory.swap.peak</code> and <code>memory.events</code> in the container's cgroup</td><td>Set <code>--memory-swap</code> equal to <code>--memory</code></td></tr>
-      <tr><td>Multi-card program killed for lack of memory; swap full; the program itself is small</td><td>GPU buffers each hold a main-memory copy</td><td><code>GPUActive</code> in <code>/proc/meminfo</code></td><td>Start it with <code>NEOReadDebugKeys=1 EnableDeferBacking=0</code></td></tr>
-      <tr><td>Newer kernel number, same GPU faults</td><td>The update had no GPU changes</td><td>The kernel changelog</td><td>Pick a kernel for its driver fixes, not its number</td></tr>
-    </tbody>
-  </table></div>
-
-  <div class="callout warn">
-    <span class="tag">What we have not shown</span>
-    <p>One machine only. We do not yet know which memory slot is bad, whether the wrong-result symptom is the memory fault, whether the GPU lockups follow the card or the slot, or how the 12 V supply behaves with four cards loaded.</p>
-  </div>
-
-  <div class="related">
-    <h2>Keep going</h2>
-    <div class="related-grid">
-      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/host-stability-and-fault-diagnosis.md"><b>Full write-up</b><span>Every command, count, address and open question</span></a>
-      <a href="host-tuning.html"><b>Host tuning</b><span>Why the same recipe runs faster on one host than another</span></a>
-      <a href="b70-ecc-and-vram.html"><b>B70 ECC &amp; VRAM</b><span>The card's own error correction, and what it costs</span></a>
-      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/tools/physmap_memtest.py"><b>Memory test tool</b><span>Finds bad memory by physical address</span></a>
-    </div>
-  </div>
-
-</div></div></main>
+</section>
+</div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 </body>
 </html>

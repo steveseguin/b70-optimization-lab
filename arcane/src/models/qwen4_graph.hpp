@@ -5272,9 +5272,10 @@ public:
     }
 
     bool supports_host_prefill() const override { return true; }
-    // Wave-10B: every single-sequence target head (prefill last row, decode, MTP / DFlash-2 chain / DDTree
-    // verify) honours sampling_active(); greedy keeps the untouched argmax paths (sreq == nullptr).
+    // All single-sequence target heads use the shared sampler for sampling or JSON.
+    // Unconstrained greedy keeps the direct argmax path (sreq == nullptr).
     bool supports_sampling() const override { return true; }
+    bool supports_json_schema() const override { return true; }
     PrefillCacheStats last_prefill_stats() const override { return last_prefill; }
 
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
@@ -5289,13 +5290,13 @@ public:
 
         size_t restored = 0;
         int32_t next_tok = -1;
-        // Wave-10B: while sampling, restore at most n - 1 tokens (the last prompt token is evaluated and sampled
-        // at abs_pos n - 1; a cached greedy next_tok is never reused) and never store a sampled next_tok.
-        const bool sampling = sampling_active();
-        const size_t lookup_n = sampling ? n - 1 : n;
+        // Always recompute the final row under the current sampler/schema. Only an
+        // unconstrained greedy prediction can be saved or reused as next_tok.
+        const bool reuse_prediction = host_cache_active(/*require_greedy=*/true);
+        const size_t lookup_n = reuse_prediction ? n : n - 1;
         if (!has_picture && host_cache_active() && cur_pos == 0 && lookup_n > 0) {
             const HostCacheKey key = current_host_cache_key();
-            if (const HostCacheEntry* hit = host_cache.find_longest_prefix(key, tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/sampling)) {
+            if (const HostCacheEntry* hit = host_cache.find_longest_prefix(key, tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/!reuse_prediction)) {
                 const double rt0 = now_s();
                 try {
                     restore_host_snapshot(*hit);
@@ -5326,7 +5327,7 @@ public:
                 next_tok = forward_chunk(tokens + off, chunk, is_last);
                 off += static_cast<size_t>(chunk);
             }
-            if (host_cache_active() && !sampling) {
+            if (host_cache_active(/*require_greedy=*/true)) {
                 const double kt0 = now_s();
                 if (save_host_snapshot(next_tok)) {
                     last_prefill.keep_ms = (now_s() - kt0) * 1e3;
@@ -5341,7 +5342,7 @@ public:
 
     void finish_request() override {
         df2_finish_request_stats();
-        if (host_cache_active() && !sampling_active() && !host_cache_prompt_only) {
+        if (host_cache_active(/*require_greedy=*/true) && !host_cache_prompt_only) {
             (void)save_host_snapshot(/*next_tok=*/-1);
         }
     }
@@ -5428,8 +5429,14 @@ private:
         return planner;
     }
 
-    bool host_cache_active() const noexcept {
-        return wide_slots == 1 && host_cache.enabled() && !prompt_had_picture_;
+    bool host_cache_active(bool require_greedy = false) const noexcept {
+        if (wide_slots != 1 || !host_cache.enabled() || prompt_had_picture_) return false;
+        if (!require_greedy) return true;
+        // The standalone host-cache harness exposes only the sampling switch.
+        return [](const auto& graph) {
+            if constexpr (requires { graph.logits_selection_active(); }) return !graph.logits_selection_active();
+            else return !graph.sampling_active();
+        }(*this);
     }
 
     void init_host_cache() {
@@ -8318,6 +8325,7 @@ private:
         int rows = 0;
         uint64_t abs_pos[MV_MAX]{};
         std::vector<std::vector<int32_t>> hist;   // filled on rank 0 only
+        const JsonVerifyPlan* plan = nullptr;    // null for a single prompt/decode row
     };
     int32_t sample_picks_[MV_MAX]{};
 
@@ -8498,16 +8506,37 @@ private:
     // logit gather); peers wait at one barrier and read the shared picks. Row m samples at abs_pos[m] with the
     // penalty window hist[m] (history + that row's draft ancestors), so verify row m == the spec=0 step.
 
+    // Only rank 0 touches the cursor's mask cache. Publish the pruned chain width
+    // before any rank selects its verify kernels or GDN snapshot count. Trees keep
+    // their physical slots, including unreachable nodes. The worker commits emitted
+    // tokens, so neither the anchor nor speculative rows advance the live cursor here.
+    int prepare_json_verify_rank(int r, std::optional<JsonVerifyPlan>& plan, const int32_t* ver_toks,
+                                 int nd, const qdf2::DdTreeMeta* tree = nullptr) {
+        if (r == 0) {
+            try {
+                plan = tree ? json_tree_plan(ver_toks, 1 + nd, [&](int i) { return tree->parent[i]; })
+                            : json_verify_plan(ver_toks, 1 + nd);
+                if (!plan->rows()) throw sampler::JsonDeadEnd();
+            } catch (...) {
+                if (tp > 1) allreduce.barrier.abort();
+                throw;
+            }
+        }
+        if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at JSON verify planning");
+        return plan->rows() - 1;
+    }
+
     // Chain (tree == nullptr): row m sits at pos0 + m with ancestors ver_toks[1..m]; DDTree: pos0 + depth(m),
     // ancestors = the nodes on the root -> m path (root excluded; the root token is already in the history).
     void fill_verify_sample_req(TargetSampleReq& req, int r, int pos0, const int32_t* ver_toks, int M,
-                                const DdTreePlan* tree) const {
+                                const std::optional<JsonVerifyPlan>& plan, const DdTreePlan* tree = nullptr) const {
         if (M < 1 || M > MV_MAX) throw std::runtime_error("Qwen4 sampling: verify rows out of range");
         req.rows = M;
         for (int m = 0; m < M; ++m)
             req.abs_pos[m] = static_cast<uint64_t>(pos0 + (tree ? ddt_depth(*tree, m) : m));
         req.hist.clear();
         if (r != 0) return;
+        req.plan = plan ? &*plan : nullptr;
         req.hist.resize(static_cast<size_t>(M));
         for (int m = 0; m < M; ++m) {
             int32_t anc[MV_MAX];
@@ -8536,10 +8565,11 @@ private:
                                                      static_cast<uint32_t>(ranks[k].v_count),
                                                      static_cast<uint32_t>(ranks[k].v_start)});
                 uint32_t picks[MV_MAX];
-                sampler::sample_rows_tp(rl, static_cast<uint32_t>(B_out), sampling_, req.abs_pos, req.hist, picks,
-                                        &sampler_scratch_);
+                sample_target_rows_tp(rl, static_cast<uint32_t>(B_out), req.abs_pos, req.hist, picks, req.plan);
+                // Check row 0 eagerly; speculative rows > 0 only fail if accepted.
+                if (json_active() && B_out > 0) sampler::check_masked_token(picks[0]);
                 for (int b = 0; b < B_out; ++b)
-                    sample_picks_[b] = picks[b] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[b]);
+                    sample_picks_[b] = picks[b] == sampler::kNoToken ? (json_active() ? -1 : 0) : static_cast<int32_t>(picks[b]);
             } catch (...) {
                 if (tp > 1) allreduce.barrier.abort();
                 throw;
@@ -10270,6 +10300,7 @@ private:
 public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         require_valid_weight_layout();
+        if (compute_logits && json_engine_ && json_engine_->stopped()) throw sampler::JsonDeadEnd();
         if (M <= 0 || M > prefill_chunk_cap) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         const bool has_picture = validate_prompt_tokens(tokens, M);
@@ -10370,10 +10401,10 @@ public:
         }
 
         int32_t next_tok = -1;
-        // Wave-10B: the last row samples at abs_pos = cur_pos - 1 after this chunk (greedy: no request).
+        // The final row uses the live mask at abs_pos = cur_pos - 1 after this chunk.
         TargetSampleReq fc_req;
         const TargetSampleReq* fc_sreq = nullptr;
-        if (compute_logits && sampling_active()) {
+        if (compute_logits && logits_selection_active()) {
             fc_req.rows = 1;
             fc_req.abs_pos[0] = static_cast<uint64_t>(pos0 + M - 1);
             fc_req.hist.push_back(sampling_row_history());
@@ -10493,6 +10524,7 @@ public:
 
 private:
     void validate_wide_rows(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B) const {
+        if (json_active()) throw std::invalid_argument("Qwen4 JSON output requires a single sequence");
         if (B <= 0 || B > wide_slots || B > MAX_WIDE_SLOTS) {
             throw std::runtime_error("Invalid Qwen4 wide batch size " + std::to_string(B) +
                                      " (wide_slots=" + std::to_string(wide_slots) + ")");
@@ -10813,6 +10845,7 @@ public:
     }
     int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
         require_valid_weight_layout();
+        if (json_active()) throw std::invalid_argument("Qwen4 JSON output requires a single sequence");
         if (!supports_slot_prefill()) throw std::runtime_error("slot prefill unsupported");
         if (!tokens || M <= 0) throw std::invalid_argument("Qwen4 slot prefill: empty chunk");
         if (slot < 0 || slot >= wide_slots)
@@ -11047,7 +11080,7 @@ public:
                          int* out_drafted = nullptr, int* out_accepted = nullptr,
                          const std::vector<int32_t>* stop_ids = nullptr) override {
         require_valid_weight_layout();
-        if (max_new <= 0) {
+        if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) {
             if (out_drafted) *out_drafted = 0;
             if (out_accepted) *out_accepted = 0;
             out_tokens.clear();
@@ -11094,9 +11127,10 @@ public:
 
         int32_t final_ver_toks[MAX_MTP_DRAFT + 1]{};
         int final_k_accept = 1;
-        // Wave-8E speed mode: relaxed acceptance margin, read once so every rank uses the same value.
-        // Wave-10B: sampling accepts a draft only on an exact match with the sampled target pick.
-        const float delta = (sampling_active() || prompt_had_picture_) ? 0.0f : speed_delta;
+        // A masked or sampled target must match exactly, even in speed mode.
+        const bool use_sampler = logits_selection_active();
+        const float delta = (use_sampler || prompt_had_picture_) ? 0.0f : speed_delta;
+        std::optional<JsonVerifyPlan> json_plan;
         int final_relaxed = 0;
 
         if (tp == 1) {
@@ -11201,6 +11235,7 @@ public:
             if (pr) pr->add_host("mtp_draft", (now_s() - draft_t0) * 1e3);
 
             // 2. Verify M_ver_cur = 1 + cur_nd tokens in ONE batched trunk pass (InlineTokens8 -> zero H2D!)
+            if (json_active()) cur_nd = prepare_json_verify_rank(0, json_plan, ver_toks, cur_nd);
             const int M_ver_cur = 1 + cur_nd;
             const size_t ple_bytes = has_ple ? (static_cast<size_t>(M_ver_cur) * ple_emb_dim * sizeof(float)) : 0u;
             double ver_t0 = pr ? now_s() : 0.0;
@@ -11325,9 +11360,9 @@ public:
                 if (relax) {
                     run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                             ver_toks + 1, cur_nd, best_vals, draft_vals);
-                } else if (sampling_active()) {
+                } else if (use_sampler) {
                     TargetSampleReq sreq;
-                    fill_verify_sample_req(sreq, 0, pos0, ver_toks, M_ver_cur, nullptr);
+                    fill_verify_sample_req(sreq, 0, pos0, ver_toks, M_ver_cur, json_plan);
                     run_lm_head_argmax_rank(0, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                             nullptr, 0, nullptr, nullptr, nullptr, &sreq);
                 } else {
@@ -11342,6 +11377,9 @@ public:
             const int k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
                                              relax ? best_vals : nullptr, relax ? draft_vals : nullptr,
                                              is_stop_tok, emit, &final_relaxed);
+            if (json_active()) {
+                for (int j = 0; j < k_accept; ++j) if (emit[j] < 0) throw sampler::JsonDeadEnd();
+            }
             out_tokens.assign(emit, emit + k_accept);
             if (out_drafted) *out_drafted = cur_nd;
             if (out_accepted) *out_accepted = k_accept - 1;
@@ -11456,6 +11494,7 @@ public:
                 if (pr) pr->add_host("mtp_draft", (now_s() - draft_t0) * 1e3);
 
                 // 2. Verify all M_ver_cur = 1 + cur_nd tokens in ONE batched trunk forward pass
+                if (json_active()) cur_nd = prepare_json_verify_rank(r, json_plan, ver_toks, cur_nd);
                 const int M_ver_cur = 1 + cur_nd;
                 double ver_t0 = pr ? now_s() : 0.0;
                 const int ple_start_row = pre_dequant_ple ? (std::min(ple_done_tok + 1, M_ver_cur) * cfg.ple_n_heads) : 0;
@@ -11476,9 +11515,9 @@ public:
                     if (relax) {
                         run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                                 ver_toks + 1, cur_nd, best_vals, draft_vals);
-                    } else if (sampling_active()) {
+                    } else if (use_sampler) {
                         TargetSampleReq sreq;
-                        fill_verify_sample_req(sreq, r, pos0, ver_toks, M_ver_cur, nullptr);
+                        fill_verify_sample_req(sreq, r, pos0, ver_toks, M_ver_cur, json_plan);
                         run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M_ver_cur, pred_toks, /*wide=*/false,
                                                 nullptr, 0, nullptr, nullptr, nullptr, &sreq);
                     } else {
@@ -11494,6 +11533,14 @@ public:
                 const int k_accept = spec_accept(ver_toks, pred_toks, cur_nd, max_new, delta,
                                                  relax ? best_vals : nullptr, relax ? draft_vals : nullptr,
                                                  is_stop_tok, emit, &n_relaxed);
+                if (json_active()) {
+                    for (int j = 0; j < k_accept; ++j) {
+                        if (emit[j] < 0) {
+                            if (tp > 1) allreduce.barrier.abort();
+                            throw sampler::JsonDeadEnd();
+                        }
+                    }
+                }
                 if (r == 0) {
                     out_tokens.assign(emit, emit + k_accept);
                     if (out_drafted) *out_drafted = cur_nd;
@@ -11919,9 +11966,9 @@ private:
         int final_relaxed = 0;
         int final_depth = 0;
         bool final_tree = false;
-        // Wave-8E speed mode: relaxed acceptance margin, read once so every rank uses the same value.
-        // Wave-10B: sampling accepts a draft only on an exact match with the sampled target pick.
-        const float delta = (sampling_active() || prompt_had_picture_) ? 0.0f : speed_delta;
+        const bool use_sampler = logits_selection_active();
+        const float delta = (use_sampler || prompt_had_picture_) ? 0.0f : speed_delta;
+        std::optional<JsonVerifyPlan> json_plan;
 
         allreduce.run_parallel([&](int r) {
             auto& q = devs[r].q;
@@ -11950,6 +11997,8 @@ private:
             const bool is_tree = tree_walk && tmeta.is_tree && nd > 0;
             if (nd < 0 || nd > (use_lookup ? n_req_full : n_req))
                 throw std::logic_error("Qwen4 DFlash-2: invalid draft count");
+            if (json_active())
+                nd = prepare_json_verify_rank(r, json_plan, ver_toks, nd, is_tree ? &tmeta : nullptr);
             DdTreePlan tplan{};
             int tdepth = nd;
             if (is_tree) {
@@ -12028,9 +12077,9 @@ private:
                 if (delta > 0.0f && nd > 0) {
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
                                             ver_toks + 1, nd, best_vals, draft_vals, is_tree ? &tplan : nullptr);
-                } else if (sampling_active()) {
+                } else if (use_sampler) {
                     TargetSampleReq sreq;
-                    fill_verify_sample_req(sreq, r, pos0, ver_toks, M, is_tree ? &tplan : nullptr);
+                    fill_verify_sample_req(sreq, r, pos0, ver_toks, M, json_plan, is_tree ? &tplan : nullptr);
                     run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, 0, M, pred, /*wide=*/false,
                                             nullptr, 0, nullptr, nullptr, nullptr, &sreq);
                 } else {
@@ -12046,6 +12095,12 @@ private:
             int n_relaxed = 0;
             int k = 1;
             if (is_tree) {
+                // Detach invalid and post-stop edges only from the host walk.
+                // Keep tplan and physical row numbers intact for KV/GDN rollback.
+                if (json_plan) {
+                    for (int i = 1; i < M; ++i)
+                        if (!json_plan->valid[i]) tmeta.parent[i] = -1;
+                }
                 // Wave-8I tree walk: from the root, follow the child whose token is the target argmax of its parent
                 // (speed mode: the relaxed child with the best draft logit); path = the accepted nodes.
                 k = qdf2::tree_accept(ver_toks, pred, tmeta, M, max_new, delta,
@@ -12057,6 +12112,14 @@ private:
                                 (delta > 0.0f && nd > 0) ? draft_vals : nullptr,
                                 is_stop_tok, emit, &n_relaxed);
                 for (int j = 0; j < k; ++j) path[j] = j;
+            }
+            if (json_active()) {
+                for (int j = 0; j < k; ++j) {
+                    if (emit[j] < 0) {
+                        if (tp > 1) allreduce.barrier.abort();
+                        throw sampler::JsonDeadEnd();
+                    }
+                }
             }
 
             // 4. Commit / roll back, then inject the k committed rows into the drafter context.

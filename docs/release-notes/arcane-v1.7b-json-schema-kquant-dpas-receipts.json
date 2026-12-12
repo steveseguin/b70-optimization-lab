@@ -1,0 +1,63 @@
+{
+  "wave": "Wave-17B",
+  "timestamp_utc": "2026-12-12T04:38:09.913515+00:00",
+  "track1_qwen4_xebit4_json_schema": {
+    "unconstrained_1x_tok_s": 592.04,
+    "unconstrained_2x_tok_s": 787.72,
+    "unconstrained_0ulp_1x_eq_2x": true,
+    "http_400_gates": true,
+    "seeded_temp07_1x_eq_2x": true
+  },
+  "track1_other_families_json_schema": {
+    "inkling2_df2": {
+      "json_object": true,
+      "json_schema_strict": true,
+      "sample_keys": [
+        "metrics",
+        "status",
+        "summary"
+      ]
+    },
+    "qwen38_27b_mtp3": {
+      "json_object": true,
+      "json_schema_strict": true,
+      "sample_keys": [
+        "metrics",
+        "status",
+        "summary"
+      ]
+    },
+    "glm47_flash_lookup": {
+      "json_object": true,
+      "json_schema_strict": true,
+      "sample_keys": [
+        "metrics",
+        "status",
+        "summary"
+      ]
+    },
+    "lfm2_vl_16b": {
+      "json_object": true,
+      "json_schema_strict": true,
+      "sample_keys": [
+        "metrics",
+        "status",
+        "summary"
+      ]
+    }
+  },
+  "track2_issue318_q6k_moe_nt2": {
+    "1x_decode_tok_s": 448.6,
+    "2x_decode_tok_s": 638.17,
+    "exact_0ulp_1x_eq_2x": true
+  },
+  "track3_issue287_dense_dpas_nt2": {
+    "exact_0ulp_prefill_mt0_vs_mt1": true,
+    "p512_mt0_ms": 1244.26,
+    "p512_mt1_ms": 1245.09,
+    "p512_speedup_x": 0.999,
+    "decode_mt0_tok_s": 49.96,
+    "decode_mt1_tok_s": 50.05
+  },
+  "total_new_gpu_faults": 0
+}

@@ -311,16 +311,17 @@ class StructuredOutputTests(_Fixture):
                 self.assertEqual(msg["content"], "A")
 
     def test_helper_contract(self):
-        err = server._structured_output_error
-        self.assertIsNone(err({}, ollama=False))
-        self.assertIsNone(err({"response_format": {"type": "text"}}, ollama=False))
-        self.assertIsNone(err({"format": ""}, ollama=True))
+        parse = server._parse_structured_output
+        self.assertIsNone(parse({}, ollama=False))
+        self.assertIsNone(parse({"response_format": {"type": "text"}}, ollama=False))
+        self.assertIsNone(parse({"format": ""}, ollama=True))
         # An Ollama request's format is not an OpenAI response_format, and vice versa.
-        self.assertIsNone(err({"response_format": {"type": "json_object"}}, ollama=True))
-        self.assertIsNone(err({"format": "json"}, ollama=False))
-        for fmt in ({"type": "json_object"}, {"type": "json_schema", "json_schema": {}}, [], "text"):
-            with self.subTest(fmt=fmt):
-                self.assertIsNotNone(err({"response_format": fmt}, ollama=False))
+        self.assertIsNone(parse({"response_format": {"type": "json_object"}}, ollama=True))
+        self.assertIsNone(parse({"format": "json"}, ollama=False))
+        self.assertEqual(parse({"response_format": {"type": "json_object"}}, ollama=False), b"J json_object")
+        for fmt in ({"type": "json_schema", "json_schema": {}}, [], "text"):
+            with self.subTest(fmt=fmt), self.assertRaises(server.ChatRequestError):
+                parse({"response_format": fmt}, ollama=False)
 
 
 if __name__ == "__main__":

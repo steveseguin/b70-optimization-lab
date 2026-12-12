@@ -39,25 +39,128 @@
 </script>
 <link rel="stylesheet" href="learn/learn.css">
 <style>
-#current-sc117 .data { width: 100%; min-width: 680px; table-layout: fixed; }
-#current-sc117 .data th, #current-sc117 .data td { white-space: normal; vertical-align: top; }
-.run-links { display:flex; align-items:center; flex-wrap:wrap; gap:10px 22px; margin-top:20px; font:700 12px var(--mono); }
-.run-links a { padding:5px 0; border-color:#fff; }
-.run-links a:first-child, .run-links a:hover { color:var(--spot-dark); background:white; }
-.run-links a:first-child { padding:12px 15px; text-transform:uppercase; }
-.hero a:focus-visible { outline-color:white; }
-:target { scroll-margin-top:70px; }
-@media (max-width:900px) {
-  .site-nav nav a { padding:0 8px; }
-  .site-nav nav .github { display:none; }
-}
-@media (max-width:720px) {
-  .site-nav .wrap { padding:6px 10px 0; }
-  .site-nav nav { flex-basis:100%; justify-content:space-between; margin:0; font-size:10px; letter-spacing:.02em; }
-  .site-nav nav a { min-height:36px; padding:0 3px; }
-  :target { scroll-margin-top:80px; }
-  .prose { overflow-wrap:anywhere; }
-}
+  #current-sc117 .data { width: 100%; min-width: 680px; table-layout: fixed; }
+  #current-sc117 .data th, #current-sc117 .data td { white-space: normal; vertical-align: top; }
+
+  /* Core navigation and benchmark gallery */
+  :root { --spot: #1056cc; --spot-dark: #083f9d; --line: #c9c3b6; }
+  body { font-size: 16px; line-height: 1.6; }
+  .wrap { max-width: 1160px; padding-inline: clamp(16px, 3vw, 32px); }
+  .site-nav { position: sticky; top: 0; z-index: 50; background: var(--paper); border-bottom: 2px solid var(--ink); }
+  .site-nav .wrap { display: flex; align-items: stretch; min-height: 64px; }
+  .site-nav .brand { display: flex; align-items: center; border: 0; font: 900 17px var(--display); text-transform: uppercase; letter-spacing: -.04em; }
+  .brand-mark { margin-right: 8px; color: var(--spot); letter-spacing: 0; }
+  .site-nav nav { display: flex; margin-left: auto; font: 700 13px var(--body); text-transform: none; letter-spacing: normal; overflow: visible; }
+  .site-nav nav a { display: flex; align-items: center; padding: 4px clamp(8px, 1.1vw, 16px) 0; border-bottom: 4px solid transparent; }
+  .site-nav nav a:hover, .site-nav nav a[aria-current] { color: var(--spot-dark); border-bottom-color: var(--spot); }
+  .site-nav nav .github { align-self: center; margin-left: 8px; padding: 0 14px; min-height: 38px; border: 2px solid var(--ink); }
+  .site-nav nav .github:hover { background: var(--ink); color: white; border-color: var(--ink); }
+  [id], :focus-visible { scroll-margin-top: 84px; }
+  :focus-visible { outline: 3px solid var(--spot-dark); outline-offset: 3px; }
+  .site-nav a:focus-visible { outline-offset: -3px; }
+
+  header { position: relative; isolation: isolate; border-bottom: 2px solid var(--ink); }
+  header::before {
+    content: ""; position: absolute; inset: 0; z-index: -1;
+    background: radial-gradient(#ffffff42 1px, transparent 1.3px) center / 18px 18px;
+    mask-image: linear-gradient(105deg, transparent 34%, #000);
+  }
+  header .wrap h1 { letter-spacing: -.035em; text-wrap: balance; }
+  header .wrap p { text-wrap: pretty; }
+  header a:focus-visible { outline-color: white; }
+
+  .chart-set { padding: clamp(28px, 4vw, 48px) 0; border-block: 1px solid var(--line); }
+  .chart-set :is(h2, h3) { margin: 0 0 10px; font: 900 clamp(22px, 2.4vw, 28px)/1.15 var(--display); letter-spacing: -.025em; text-transform: uppercase; }
+  .chart-set .chart-note { margin: 0; color: var(--muted); font-size: 15px; }
+  .chart-gallery { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(14px, 2vw, 24px); margin: 22px 0; }
+  .chart-gallery figure { display: flex; flex-direction: column; margin: 0; padding: clamp(16px, 1.7vw, 22px); border: 1px solid var(--line); background: white; }
+  .chart-gallery figure:focus-within, .chart-gallery figure:hover { border-color: var(--spot); }
+  .chart-gallery .chart-image { display: block; color: var(--ink); border: 0; cursor: zoom-in; }
+  .chart-image b { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 14px; font: 800 18px/1.25 var(--body); }
+  .chart-image b::after { content: "↗"; color: var(--spot); }
+  .chart-image:hover b { color: var(--spot-dark); }
+  .chart-image img { display: block; width: 100%; height: auto; aspect-ratio: 1 / 1.16; object-fit: contain; }
+  .chart-gallery figcaption { flex: 1; display: flex; flex-direction: column; align-items: start; margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; font: 14px/1.55 var(--body); color: var(--muted); }
+  .chart-gallery figcaption a, .chart-set .lab-check a { color: var(--spot-dark); border-bottom: 1px solid currentColor; font-weight: 700; }
+  .chart-gallery figcaption a { margin-top: auto; padding-top: 12px; }
+  .chart-set .lab-check { margin: 0; padding: 16px 20px; border-left: 4px solid var(--spot); background: #edf4ff; font-size: 15px; text-wrap: pretty; }
+  .lab-check strong { display: block; margin-bottom: 6px; font: 700 13px/1.5 var(--mono); text-transform: uppercase; }
+  .lab-check a, .lab-check b { white-space: nowrap; }
+  footer .wrap { font-size: 13px; line-height: 1.7; }
+  footer .lab-stamp { flex-basis: 100%; }
+  footer .lab-stamp a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
+
+  @media (max-width: 940px) {
+    .site-nav { position: static; }
+    .site-nav .wrap { flex-direction: column; align-items: center; padding: 0 8px; }
+    .site-nav .brand { min-height: 42px; font-size: 15px; }
+    .site-nav nav { width: 100%; display: grid; grid-template-columns: repeat(8, 1fr); }
+    .site-nav nav a, .site-nav nav .github { min-height: 44px; padding: 4px 2px 0; justify-content: center; }
+    .site-nav nav .github { margin: 0; border: 0; padding-top: 0; }
+    [id], :focus-visible { scroll-margin-top: 12px; }
+  }
+  @media (max-width: 760px) {
+    .site-nav nav { grid-template-columns: repeat(4, 1fr); }
+    .chart-gallery { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (min-width: 501px) and (max-width: 760px) {
+    .chart-gallery figure { display: grid; grid-template-columns: 44% 1fr; gap: 24px; align-items: center; }
+    .chart-gallery figcaption { border: 0; padding: 0; margin: 0; }
+  }
+  @media (max-width: 500px) {
+    .chart-image img { aspect-ratio: auto; }
+    .chart-set .lab-check { padding: 14px 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  header.hero { padding: clamp(28px, 4vw, 52px) 0; }
+  header.hero .wrap { position: relative; }
+  header.hero h1 { max-width: 22ch; font-size: clamp(32px, 4.3vw, 54px); }
+  header.hero p { max-width: 65ch; margin: 15px 0 0; font-size: 17px; opacity: 1; }
+  header.hero .eyebrow { margin: 0 0 12px; font: 700 12px/1.5 var(--mono); letter-spacing: .08em; }
+  .hero-art { position: absolute; right: 4%; top: 50%; transform: translateY(-50%); width: 25%; max-height: 100%; }
+  .run-links { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; margin-top: 22px; font: 700 14px/1.4 var(--body); }
+  .run-links a { padding: 4px 0; border-bottom: 1px solid #a6caff; }
+  .run-links a:hover { border-color: white; }
+  .run-links a:first-child { padding: 12px 18px; border: 0; color: var(--spot-dark); background: white; }
+  .run-links a:first-child:hover { background: var(--ink); color: white; }
+  @media (min-width: 941px) { header.hero .wrap { padding-right: min(33%, 380px); } }
+  @media (max-width: 940px) { .hero-art { display: none; } }
+  @media (max-width: 600px) {
+    header.hero p { font-size: 16px; }
+    .run-links { gap: 8px 16px; }
+    .run-links a:first-child { text-align: center; width: 100%; }
+    .run-links a { padding-block: 8px; }
+  }
+
+  .prose.col { max-width: none; overflow-wrap: anywhere; }
+  .prose :is(p, ul, .callout) { max-width: 80ch; }
+  .prose section:first-child h2 { margin-top: 0; }
+  .prose h2 { line-height: 1.2; letter-spacing: -.025em; }
+  .prose li + li { margin-top: 12px; }
+  .prose .chart-set { margin: 36px 0; }
+  .prose .chart-set p { max-width: none; }
+  .prose #inkling ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding: 0; max-width: none; list-style: none; margin: 24px 0; }
+  #inkling li { margin: 0; padding: clamp(16px, 2vw, 24px); background: white; border: 1px solid var(--line); font-size: 15px; }
+  #inkling li strong:first-child { display: block; margin-bottom: 8px; font-size: 18px; }
+  #inkling li strong:not(:first-child) { color: var(--spot-dark); white-space: nowrap; }
+  .prose .callout { background: #fffdf8; }
+  .prose .tag { font-size: 12px; }
+  #deepseek-v41, #current-sc117, .related { margin-top: 40px; border-top: 1px solid var(--line); }
+  details > summary { padding-block: 12px; font-weight: 700; cursor: pointer; color: var(--spot-dark); }
+  .scroller { border: 1px solid var(--line); }
+  table.data { min-width: 850px; background: white; font-size: 14px; }
+  table.data :is(th, td), #current-sc117 .data :is(th, td) { padding: 12px 14px; white-space: normal; vertical-align: top; text-align: left; }
+  table.data thead th { background: var(--ink); color: white; }
+  table.data tbody tr:nth-child(even) { background: #faf8f3; }
+  table.data tbody tr:hover { background: #edf4ff; }
+  .prose .related-grid a { color: var(--ink); border: 1px solid var(--line); background: white; padding: 18px; }
+  .prose .related-grid a:hover { border-color: var(--spot); color: var(--spot-dark); }
+  .prose .related-grid a b { font-size: 16px; }
+  .prose .related-grid a span { color: var(--muted); font-size: 14px; }
+  @media (max-width: 720px) {
+    .prose #inkling ul { grid-template-columns: 1fr; }
+    .scroller::before { content: "Scroll for all columns →"; display: block; position: sticky; left: 0; padding: 8px 12px; font: 700 12px var(--mono); color: var(--spot-dark); }
+  }
 </style>
 </head>
 <body>
@@ -71,20 +174,30 @@
     <a href="own-runtime.html" aria-current="page">Engines</a>
     <a href="guides.html">Recipes</a>
     <a href="learn.html">Learn</a>
+    <a href="optimization-timeline.html">Timeline</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="index.html">Home</a> / Arcane v1.6</p>
-  <p class="eyebrow">Unified Xe2 runtime · Intel Arc Pro B70 · Linux</p>
+  <svg class="hero-art" aria-hidden="true" viewBox="0 0 300 230" fill="none" stroke="#acdaff" stroke-width="1.8" stroke-linejoin="round">
+    <path d="M10 70h280M10 158h280M150 5v220M30 46v138M270 46v138" stroke-dasharray="3 6" opacity=".5"/>
+    <path d="M30 158l120 60 120-60-120-60z" fill="#073783"/>
+    <path d="M30 114l120 60 120-60-120-60z" fill="#0a48ae"/>
+    <path d="M30 70l120 60 120-60-120-60z" fill="#1665de" stroke="white"/>
+    <path d="M30 70v88m240-88v88m-120-28v88" stroke-dasharray="4 5"/>
+    <g stroke="white" stroke-linecap="round"><path d="M150 47l49 24-49 24-49-24zM150 57l28 14-28 14-28-14z"/><path d="M110 60 96 53m29 0-14-7m29 0-14-7m64 21 14-7m-29 0 14-7m-29 0 14-7m16 43 14 7m-29 0 14 7m-29 0 14 7m-64-21-14 7m29 0-14 7m29 0-14 7"/></g>
+    <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
+  </svg>
+  <p class="eyebrow">Intel Arc Pro B70 · Xe2 runtime</p>
   <h1>Arcane v1.6</h1>
-  <p>One C++20 engine runs Qwen4, Inkling-2-Mini, Gemma 4 and other supported models on Intel Arc. The prebuilt Linux bundle includes the SYCL and Level Zero libraries. Bring your GPU driver and model weights. No separate oneAPI installation is needed.</p>
+  <p>Run Qwen4, Inkling-2-Mini and Gemma 4 with one engine. The Linux bundle includes SYCL and Level Zero. Add your Intel GPU driver and model weights to get started.</p>
   <div class="run-links">
     <a href="downloads.html#configurator">Build a command &rarr;</a>
     <a href="downloads.html#cli-install">Install b70</a>
     <a href="downloads.html#universal-release">Download Arcane</a>
     <a href="#inkling">Benchmarks</a>
+    <a href="#charts">Charts</a>
     <a href="#b70-universal">Engine features</a>
   </div>
 </div></header>
@@ -92,7 +205,7 @@
 <main id="main"><div class="wrap"><div class="col prose">
 
   <section id="inkling">
-    <h2>What the v1.6 download measured</h2>
+    <h2>Lossless performance on B70</h2>
     <p>The <a href="downloads.html#universal-release">Arcane v1.6 download</a> defaults to <strong>Lossless</strong>. It keeps full FP16 KV and targets bit-exact agreement (0-ULP) with plain decoding at the chosen weight precision. In the <a href="docs/release-notes/arcane-v1.6-sweep-receipts.json">release tests</a>, one user ran code, math and prose prompts, each in a fresh process. These are mean rates for reading the prompt and writing the answer in tokens per second, with 48–89 input tokens, an 8,192-token window, temperature zero and 256 output tokens.</p>
     <ul>
       <li><strong>Qwen4-35B-A3B XeBit4</strong> with DFlash-2 read at 1,003.9 tok/s and wrote at <strong>306.1 tok/s</strong> on one B70. On four cards it read at 1,285.5 tok/s and wrote at <strong>473.4 tok/s</strong>.</li>
@@ -101,6 +214,51 @@
       <li><strong>Gemma 4 26B-A4B UD-Q8_K_XL</strong> with MTP at depth three read at 328.0 tok/s and wrote at <strong>122.1 tok/s</strong> on one B70.</li>
     </ul>
     <p><strong>Balanced</strong> and <strong>Speed</strong> are opt-in lossy modes. In these tests Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling kept FP16 KV but changed expert math and how multiple cards sum results. Speed adds further approximations. See the <a href="downloads.html#release-results">full mode comparison</a> and <a href="docs/release-notes/arcane-v1.6-universal.md">release notes</a> for tested combinations.</p>
+  </section>
+
+  <section class="chart-set" id="charts" aria-labelledby="charts-title">
+    <h2 id="charts-title">Arcane benchmark charts</h2>
+    <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
+    <div class="chart-gallery">
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
+          <b>Single-user decode</b>
+          <img src="docs/assets/arcane-v1.6-b70-qwen4-chart.png" width="3150" height="3431" alt="Qwen4, Inkling, Qwen3.8 and Gemma 4 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          The 8K panels average three short prompts. The middle panel shows a separate test with 128,000 input tokens.
+          <a href="downloads.html#release-results">8K release table →</a>
+        </figcaption>
+      </figure>
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
+          <b>Long context</b>
+          <img src="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" width="3300" height="3814" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          Compare reply speeds after 8,192, 32,768, 65,536 and 128,000 tokens of code. Each reply is 192 tokens long.
+          <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L635">Long-context tests →</a>
+        </figcaption>
+      </figure>
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
+          <b>Vision and OCR</b>
+          <img src="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          Compare image processing time and reply speed on invoices, tables and screenshots. The helper test includes a cached follow-up.
+          <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Vision results →</a>
+        </figcaption>
+      </figure>
+    </div>
+    <div id="lab-update">
+      <!-- ARCANE_LIVE_DATA:headline -->
+      <p class="lab-check">
+        <strong>Source build · Wave 17B</strong>
+        <a href="docs/release-notes/arcane-v1.7b-json-schema-kquant-dpas-receipts.json">Lab measurements</a>
+      </p>
+      <!-- /ARCANE_LIVE_DATA:headline -->
+    </div>
   </section>
 
   <section id="b70-universal">
@@ -133,7 +291,7 @@
     <h2>SC117 Flash-Next on four cards · October 2026</h2>
     <p>Compiling the kernels ahead of time for B70 cut startup by <strong>142 seconds</strong> in both matched comparisons. On two fresh servers with 65,536 positions available, decode averaged <strong>94.26 tok/s</strong> across the two suite medians. The outputs matched the reference. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">October 31 measurements and build settings</a>.</p>
     <p>The model is <a href="https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF">SC117’s IQ3_S quantization of Qwen3.8 Flash-Next</a> (125B total, about 6B active per token), with the official FP8 multi-token draft. Activations, recurrent state and the attention cache stay in 32-bit floats; decoding is greedy. In an earlier split-layer configuration, <strong>four cards decoded at 87.63–87.76 tok/s</strong> on fresh servers, 1.32× two cards (66.42), with identical outputs at a 64K context. The two-card service build reaches 66.21 tok/s at 64K, and a separate four-card layout holds a <strong>262,144-token context</strong>.</p>
-    <div class="scroller"><table class="data">
+    <div class="scroller" tabindex="0" role="region" aria-label="SC117 comparisons"><table class="data">
       <thead><tr><th>Setup</th><th>Result</th><th>Output checks</th></tr></thead>
       <tbody>
       <tr><td>Four B70s, as below plus faster hyper-connection kernels (64K context)</td><td><strong>87.76 / 87.63 tok/s</strong> median decode on two fresh servers, against 84.61 / 84.58 for the same build without them (1.037×); every one of the twelve prompts is faster</td><td>All 5,965 output tokens and draft hits identical to build B19 on every server. The hyper-connection norm now runs as one launch, the step before it is merged into that launch, and a compiler-placement fix speeds up one projection; each step’s arithmetic is unchanged. A first attempt changed the draft model’s input and was stopped by the server’s own startup check; the fix and a new check are in the result. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/hc-kernels-2026-10-30/RESULT.md">Result</a></td></tr>
@@ -153,7 +311,7 @@
     <details>
       <summary>Earlier SC117 results and source snapshots (October 25)</summary>
       <p>The SC117 IQ3_S engine writes at about <strong>48 tokens a second on two cards</strong>. The four-card parent-capture scheduler measured <strong>44.9679 tok/s</strong>, an <strong>8.62% gain</strong> over its matched four-card baseline of 41.3990 tok/s, with all twelve answers unchanged.</p>
-    <div class="scroller"><table class="data">
+    <div class="scroller" tabindex="0" role="region" aria-label="October 25 SC117 results"><table class="data">
       <thead><tr><th>SC117 setup</th><th>Median decode</th><th>Output checks</th></tr></thead>
       <tbody><tr><td>Two B70s, normal MTP service</td><td>47.9706 tok/s</td><td>All 5,965 output tokens match; zero cached prompt tokens.</td></tr>
       <tr><td>Four B70s, earlier live-draft overlap</td><td>42.31 tok/s</td><td>All 5,965 output tokens match; twelve cold requests in the same workers.</td></tr>
@@ -197,9 +355,9 @@
   <p>The lab designed this SYCL engine around Qwen3.8 Flash-Next’s 48 layers. It handled 36 gated delta net layers and 12 full-attention layers, with a cache for the experts selected on each token.</p>
   <p>Direct access to the model’s working memory also let the lab save a session, restart the process and check that the answer continued exactly where it left off. The tests below cover that earlier engine.</p>
 
-  <h2>Historical measured state <span class="badge lab">Lab-measured</span></h2>
-  <p>Every row below carries receipts in the lab repository. Caps are stated, not hidden: where a suite stops at 128 tokens, the table says so.</p>
-  <div class="scroller"><table class="data">
+  <h2>Historical measurements</h2>
+  <p>Check the output length and reference for each row before comparing speeds. The tests used different builds and generation limits.</p>
+  <div class="scroller" tabindex="0" role="region" aria-label="Historical performance and output checks"><table class="data">
     <thead><tr><th>Lane</th><th>Profile</th><th class="num">Decode (tok/s)</th><th class="num">Prompt reading (tok/s)</th><th>Exactness</th></tr></thead>
     <tbody>
       <tr>
@@ -370,6 +528,7 @@
 <footer><div class="wrap">
   <span>Independent community lab. Intel has no affiliation with this site.</span>
   <span><a href="learn.html">Learn</a> · <a href="guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v1.7b · Wave-17B · 2026-12-12 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 </body>
 </html>

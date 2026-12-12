@@ -50,22 +50,9 @@
   .wrap { max-width: 1120px; margin: 0 auto; padding: 0 18px; }
   .skip { position: absolute; left: 9px; top: -60px; z-index: 100; padding: 9px 14px; background: var(--ink); color: var(--paper); font: 12px var(--mono); }
   .skip:focus { top: 9px; }
-  .site-nav { position: sticky; top: 0; z-index: 20; background: rgba(246,241,229,.97); border-bottom: 2px solid var(--ink); }
-  .site-nav .wrap { min-height: 56px; display: flex; align-items: stretch; }
-  .brand { display: flex; align-items: center; flex: 0 0 auto; border: 0; font: 16px var(--display); text-transform: uppercase; letter-spacing: -.02em; }
-  .brand-mark { margin-right: 8px; color: var(--spot); letter-spacing: -3px; }
-  nav { display: flex; align-items: stretch; margin-left: auto; overflow-x: auto; scrollbar-width: none; font: 700 11.5px var(--mono); text-transform: uppercase; letter-spacing: .05em; }
-  nav::-webkit-scrollbar { display: none; }
-  nav a { display: flex; align-items: center; flex: 0 0 auto; padding: 0 13px; border-bottom: 4px solid transparent; }
-  nav a:hover, nav a[aria-current="page"] { color: var(--spot-dark); border-bottom-color: var(--spot); }
-  nav .github { align-self: center; min-height: 32px; margin-left: 8px; border: 2px solid var(--ink); }
-  nav .github:hover { background: var(--ink); color: var(--paper); border-color: var(--ink); }
-  header { padding: 50px 0 35px; background: var(--spot); color: #fff; }
-  .kicker, .eyebrow { margin: 0 0 7px; font: 700 11px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+  header { background: var(--spot); color: #fff; }
   h1 { max-width: 900px; margin: 0; font: 900 clamp(31px,5vw,54px)/1.04 var(--display); text-transform: uppercase; letter-spacing: -.01em; }
-  header p:last-child { max-width: 72ch; margin: 14px 0 0; font-size: 15px; }
   main { padding: 30px 0 20px; }
-  [id] { scroll-margin-top: 74px; }
   .cookbook { margin-bottom: 30px; border: 2px solid var(--ink); overflow-wrap: anywhere; }
   .book-head, .book-links { padding: 13px 17px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 22px; }
   .book-head { background: var(--surface); justify-content: space-between; }
@@ -157,12 +144,6 @@
     .filters label:first-child { grid-column: span 2; }
   }
   @media (max-width: 720px) {
-    .site-nav .wrap { padding-right: 0; min-height: 51px; }
-    .brand { font: 700 11px var(--mono); }
-    nav { font-size: 10px; }
-    nav a { padding: 0 9px; }
-    nav .github { display: none; }
-    header { padding: 37px 0 30px; }
     .library-intro { grid-template-columns: 1fr; }
     .summary { width: max-content; }
     .grid { grid-template-columns: 1fr; }
@@ -177,6 +158,146 @@
     .actions .button, .actions .copy { flex: 1 1 130px; }
     .actions .submit { flex-basis: 100%; width: max-content; }
   }
+
+  /* Core navigation and benchmark gallery */
+  :root { --spot: #1056cc; --spot-dark: #083f9d; --line: #c9c3b6; }
+  body { font-size: 16px; line-height: 1.6; }
+  .wrap { max-width: 1160px; padding-inline: clamp(16px, 3vw, 32px); }
+  .site-nav { position: sticky; top: 0; z-index: 50; background: var(--paper); border-bottom: 2px solid var(--ink); }
+  .site-nav .wrap { display: flex; align-items: stretch; min-height: 64px; }
+  .site-nav .brand { display: flex; align-items: center; border: 0; font: 900 17px var(--display); text-transform: uppercase; letter-spacing: -.04em; }
+  .brand-mark { margin-right: 8px; color: var(--spot); letter-spacing: 0; }
+  .site-nav nav { display: flex; margin-left: auto; font: 700 13px var(--body); text-transform: none; letter-spacing: normal; overflow: visible; }
+  .site-nav nav a { display: flex; align-items: center; padding: 4px clamp(8px, 1.1vw, 16px) 0; border-bottom: 4px solid transparent; }
+  .site-nav nav a:hover, .site-nav nav a[aria-current] { color: var(--spot-dark); border-bottom-color: var(--spot); }
+  .site-nav nav .github { align-self: center; margin-left: 8px; padding: 0 14px; min-height: 38px; border: 2px solid var(--ink); }
+  .site-nav nav .github:hover { background: var(--ink); color: white; border-color: var(--ink); }
+  [id], :focus-visible { scroll-margin-top: 84px; }
+  :focus-visible { outline: 3px solid var(--spot-dark); outline-offset: 3px; }
+  .site-nav a:focus-visible { outline-offset: -3px; }
+
+  header { position: relative; isolation: isolate; border-bottom: 2px solid var(--ink); }
+  header::before {
+    content: ""; position: absolute; inset: 0; z-index: -1;
+    background: radial-gradient(#ffffff42 1px, transparent 1.3px) center / 18px 18px;
+    mask-image: linear-gradient(105deg, transparent 34%, #000);
+  }
+  header .wrap h1 { letter-spacing: -.035em; text-wrap: balance; }
+  header .wrap p { text-wrap: pretty; }
+  header a:focus-visible { outline-color: white; }
+
+  .chart-set { padding: clamp(28px, 4vw, 48px) 0; border-block: 1px solid var(--line); }
+  .chart-set :is(h2, h3) { margin: 0 0 10px; font: 900 clamp(22px, 2.4vw, 28px)/1.15 var(--display); letter-spacing: -.025em; text-transform: uppercase; }
+  .chart-set .chart-note { margin: 0; color: var(--muted); font-size: 15px; }
+  .chart-gallery { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(14px, 2vw, 24px); margin: 22px 0; }
+  .chart-gallery figure { display: flex; flex-direction: column; margin: 0; padding: clamp(16px, 1.7vw, 22px); border: 1px solid var(--line); background: white; }
+  .chart-gallery figure:focus-within, .chart-gallery figure:hover { border-color: var(--spot); }
+  .chart-gallery .chart-image { display: block; color: var(--ink); border: 0; cursor: zoom-in; }
+  .chart-image b { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 14px; font: 800 18px/1.25 var(--body); }
+  .chart-image b::after { content: "↗"; color: var(--spot); }
+  .chart-image:hover b { color: var(--spot-dark); }
+  .chart-image img { display: block; width: 100%; height: auto; aspect-ratio: 1 / 1.16; object-fit: contain; }
+  .chart-gallery figcaption { flex: 1; display: flex; flex-direction: column; align-items: start; margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; font: 14px/1.55 var(--body); color: var(--muted); }
+  .chart-gallery figcaption a, .chart-set .lab-check a { color: var(--spot-dark); border-bottom: 1px solid currentColor; font-weight: 700; }
+  .chart-gallery figcaption a { margin-top: auto; padding-top: 12px; }
+  .chart-set .lab-check { margin: 0; padding: 16px 20px; border-left: 4px solid var(--spot); background: #edf4ff; font-size: 15px; text-wrap: pretty; }
+  .lab-check strong { display: block; margin-bottom: 6px; font: 700 13px/1.5 var(--mono); text-transform: uppercase; }
+  .lab-check a, .lab-check b { white-space: nowrap; }
+  footer .wrap { font-size: 13px; line-height: 1.7; }
+  footer .lab-stamp { flex-basis: 100%; }
+  footer .lab-stamp a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
+
+  @media (max-width: 940px) {
+    .site-nav { position: static; }
+    .site-nav .wrap { flex-direction: column; align-items: center; padding: 0 8px; }
+    .site-nav .brand { min-height: 42px; font-size: 15px; }
+    .site-nav nav { width: 100%; display: grid; grid-template-columns: repeat(8, 1fr); }
+    .site-nav nav a, .site-nav nav .github { min-height: 44px; padding: 4px 2px 0; justify-content: center; }
+    .site-nav nav .github { margin: 0; border: 0; padding-top: 0; }
+    [id], :focus-visible { scroll-margin-top: 12px; }
+  }
+  @media (max-width: 760px) {
+    .site-nav nav { grid-template-columns: repeat(4, 1fr); }
+    .chart-gallery { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (min-width: 501px) and (max-width: 760px) {
+    .chart-gallery figure { display: grid; grid-template-columns: 44% 1fr; gap: 24px; align-items: center; }
+    .chart-gallery figcaption { border: 0; padding: 0; margin: 0; }
+  }
+  @media (max-width: 500px) {
+    .chart-image img { aspect-ratio: auto; }
+    .chart-set .lab-check { padding: 14px 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  header.hero { padding: clamp(28px, 4vw, 52px) 0; }
+  header.hero .wrap { position: relative; }
+  header.hero h1 { max-width: 22ch; font-size: clamp(32px, 4.3vw, 54px); }
+  header.hero p { max-width: 65ch; margin: 15px 0 0; font-size: 17px; opacity: 1; }
+  header.hero .eyebrow { text-transform: uppercase; margin: 0 0 12px; font: 700 12px/1.5 var(--mono); letter-spacing: .08em; }
+  .hero-art { position: absolute; right: 4%; top: 50%; transform: translateY(-50%); width: 25%; max-height: 100%; }
+  .run-links { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; margin-top: 22px; font: 700 14px/1.4 var(--body); }
+  .run-links a { padding: 4px 0; border-bottom: 1px solid #a6caff; }
+  .run-links a:hover { border-color: white; }
+  .run-links a:first-child { padding: 12px 18px; border: 0; color: var(--spot-dark); background: white; }
+  .run-links a:first-child:hover { background: var(--ink); color: white; }
+  @media (min-width: 941px) { header.hero .wrap { padding-right: min(33%, 380px); } }
+  @media (max-width: 940px) { .hero-art { display: none; } }
+  @media (max-width: 600px) {
+    header.hero p { font-size: 16px; }
+    .run-links { gap: 8px 16px; }
+    .run-links a:first-child { text-align: center; width: 100%; }
+    .run-links a { padding-block: 8px; }
+  }
+
+  header.hero p a { border-bottom: 1px solid currentColor; font-weight: 700; }
+  .cookbook { background: #fffdf8; }
+  .book-head, .cookbook summary, .book-links { padding: 18px 22px; }
+  .cookbook summary { font-size: 16px; }
+  .book-head a, .book-links { font-size: 14px; }
+  .recipe { padding-inline: 22px; }
+  .recipe pre { background: var(--ink); }
+  .recipe pre code { background: none; color: white; }
+  .recipe .copy { color: white; border: 1px solid #aea99e; }
+  .recipe .copy:hover { color: var(--ink); background: white; }
+  .chart-set { margin-top: 40px; }
+  .library-intro h2 { font-size: 26px; }
+  .filters { gap: 14px; grid-template-columns: repeat(6, minmax(0, 1fr)); padding: 20px; }
+  .filters label:first-child { grid-column: 1/-1; }
+  .filters label { grid-template-columns: minmax(0, 1fr); font-size: 12px; gap: 8px; }
+  .filters :is(input, select) { min-height: 44px; border-width: 1px; background: white; font-size: 16px; text-overflow: ellipsis; }
+  .filters input::placeholder { color: #595650; }
+  .summary, #result-count, .reset { font-size: 12px; }
+  .reset { padding: 10px; color: var(--spot-dark); }
+  .grid { gap: 20px; }
+  .package { background: white; border: 1px solid var(--line); border-top: 3px solid var(--spot); overflow-wrap: anywhere; }
+  .package-head { padding: 20px; border-color: var(--line); }
+  .package h3 { font-size: 21px; letter-spacing: -.02em; }
+  .package-body { padding: 18px 20px 20px; }
+  .package .metric { border: 0; padding: 16px; background: #edf4ff; }
+  .package .metric strong { color: var(--spot-dark); }
+  .package .metric.pending { background: #f6f3ec; }
+  .package .metric.pending strong { color: var(--ink); }
+  .package :is(.fact, summary, .status, .button, .copy, .submit) { font-size: 12px; line-height: 1.4; }
+  .package :is(.variant, .metric span, .testing-note, .profile-note, .profile-empty, .credit, ul) { font-size: 13px; }
+  .package .technical { font-size: 14px; }
+  .package :is(.button, .copy) { min-height: 44px; padding-inline: 14px; }
+  .package .technical summary { padding-block: 6px; }
+  .performance summary { padding: 12px; flex-wrap: wrap; }
+  .profile-chart { min-width: 0; padding: 12px; }
+  .profile-chart text { font-size: 11px; }
+  @media (max-width: 1000px) {
+    .filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .package-head, .package .metric { grid-template-columns: minmax(0, 1fr); }
+    .status { justify-self: start; }
+  }
+  @media (max-width: 600px) {
+    .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .filters, .package-head, .package-body, .book-head, .cookbook summary, .book-links { padding: 14px; }
+    .recipe { padding-inline: 14px; }
+    .filters label { font-size: 11px; letter-spacing: .01em; }
+    .filter-footer { flex-wrap: wrap; }
+    .grid { grid-template-columns: minmax(0, 1fr); }
+  }
 </style>
 </head>
 <body>
@@ -185,18 +306,35 @@
   <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
     <a href="downloads.html">Download</a>
+    <a href="downloads.html#configurator">Configure</a>
     <a href="models/">Models</a>
     <a href="own-runtime.html">Engines</a>
     <a href="guides.html" aria-current="page">Recipes</a>
     <a href="learn.html">Learn</a>
+    <a href="optimization-timeline.html">Timeline</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
-<header><div class="wrap">
-  <p class="kicker">Run AI on Intel Arc Pro B70</p>
-  <h1>Find a recipe for your machine.</h1>
-  <p>For Arcane v1.6, start with the <a href="downloads.html#cli-install"><strong>b70 CLI</strong></a> or the <a href="downloads.html#universal-release"><strong>Linux download</strong></a>. The unified Xe2 runtime needs a GPU driver and model weights. The bundle includes the Intel libraries, so you can skip the oneAPI install.</p>
+<header class="hero"><div class="wrap">
+  <svg class="hero-art" aria-hidden="true" viewBox="0 0 300 230" fill="none" stroke="#acdaff" stroke-width="1.8" stroke-linejoin="round">
+    <path d="M10 70h280M10 158h280M150 5v220M30 46v138M270 46v138" stroke-dasharray="3 6" opacity=".5"/>
+    <path d="M30 158l120 60 120-60-120-60z" fill="#073783"/>
+    <path d="M30 114l120 60 120-60-120-60z" fill="#0a48ae"/>
+    <path d="M30 70l120 60 120-60-120-60z" fill="#1665de" stroke="white"/>
+    <path d="M30 70v88m240-88v88m-120-28v88" stroke-dasharray="4 5"/>
+    <g stroke="white" stroke-linecap="round"><path d="m98 65 42-21 62 31-42 21zM115 65l17 9m-5-15 39 20m-27-26 39 20" stroke-width="3"/></g>
+    <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
+  </svg>
+  <p class="eyebrow">Intel Arc Pro B70 · Setup guides</p>
+  <h1>Find a recipe</h1>
+  <p>Choose a model and card count to see the exact software, commands and test results for each setup. For Arcane v1.6, start with the <a href="downloads.html#cli-install">b70 CLI</a> or the <a href="downloads.html#universal-release">Linux download</a>.</p>
+  <div class="run-links">
+    <a href="#catalog">Find model recipes ↓</a>
+    <a href="#multimodal">Media setup</a>
+    <a href="#api">API examples</a>
+    <a href="#charts">Benchmark charts</a>
+  </div>
 </div></header>
 
 <main id="main"><div class="wrap">
@@ -309,7 +447,7 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
     "tool_choice":{"type":"tool","name":"get_time","disable_parallel_tool_use":true}
   }'</code></pre>
         <p>On <code>stop_reason:"tool_use"</code>, keep the assistant’s content, run the requested tool in your client and send a user <code>tool_result</code> with <code>tool_use_id</code> set to the returned ID. Switch <code>tool_choice</code> to <code>{"type":"auto"}</code> for the follow-up. Other choices are <code>any</code> and <code>none</code>.</p>
-        <p>The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/universal_server.py#L6037-L6139">Messages adapter</a> maps <code>thinking.type</code> values <code>enabled</code> and <code>adaptive</code> to thinking on, and <code>disabled</code> to off. It ignores <code>thinking.budget_tokens</code> and <code>output_config.effort</code>. For graded Qwen4 effort use <a href="#openai">OpenAI chat</a>.</p>
+        <p>The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/universal_server.py">Messages adapter</a> maps <code>thinking.type</code> values <code>enabled</code> and <code>adaptive</code> to thinking on, and <code>disabled</code> to off. It ignores <code>thinking.budget_tokens</code> and <code>output_config.effort</code>. For graded Qwen4 effort use <a href="#openai">OpenAI chat</a>.</p>
 
         <h3 id="claude-code">Claude Code connection check</h3>
         <p>Point the <a href="https://code.claude.com/docs/en/llm-gateway-connect">Claude Code CLI</a> at the root URL. It appends <code>/v1/messages</code>. The placeholder token is for unkeyed loopback only. This checks local compatibility. <a href="https://code.claude.com/docs/en/llm-gateway">Anthropic does not support routing to non-Claude models</a>.</p>
@@ -320,13 +458,14 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
       </div>
     </details>
     <div class="book-links">
+      <a href="#charts">Arcane benchmark charts →</a>
       <a href="learn/runtimes.html#multi-gpu">Multi-GPU P2P &amp; PCIe BAR checks →</a>
       <a href="learn/speculative-methods.html#field-guide">Speculative decoding field guide →</a>
     </div>
   </section>
 
   <div class="library-intro" id="catalog">
-    <div><h2>Recipes</h2><p class="sub">Choose a model and card count. Each result belongs to the runtime, weights and settings on that card. Open “Test details” for the workload and any checks still pending. An “Expert recipe” may still need testing on a fresh PC.</p></div>
+    <div><h2>Recipes</h2><p class="sub">Each speed applies to one set of weights, settings and software. Open “Test details” for the workload and checks still pending. Expert recipes may need testing on a fresh PC.</p></div>
     <div class="summary" id="catalog-summary">Loading catalog…</div>
   </div>
 
@@ -344,13 +483,64 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
     <noscript><p class="load-error">This searchable view needs JavaScript. Browse the <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/packages">package directory on GitHub</a>.</p></noscript>
   </section>
 
+  <section class="chart-set" id="charts" aria-labelledby="charts-title">
+    <h2 id="charts-title">Arcane benchmark charts</h2>
+    <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
+    <div class="chart-gallery">
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
+          <b>Single-user decode</b>
+          <img src="docs/assets/arcane-v1.6-b70-qwen4-chart.png" width="3150" height="3431" alt="Qwen4, Inkling, Qwen3.8 and Gemma 4 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          The 8K panels average three short prompts. The middle panel shows a separate test with 128,000 input tokens.
+          <a href="downloads.html#release-results">8K release table →</a>
+        </figcaption>
+      </figure>
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
+          <b>Long context</b>
+          <img src="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" width="3300" height="3814" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          Compare reply speeds after 8,192, 32,768, 65,536 and 128,000 tokens of code. Each reply is 192 tokens long.
+          <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L635">Long-context tests →</a>
+        </figcaption>
+      </figure>
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
+          <b>Vision and OCR</b>
+          <img src="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          Compare image processing time and reply speed on invoices, tables and screenshots. The helper test includes a cached follow-up.
+          <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Vision results →</a>
+        </figcaption>
+      </figure>
+    </div>
+    <div id="lab-update">
+      <!-- ARCANE_LIVE_DATA:headline -->
+      <p class="lab-check">
+        <strong>Source build · Wave 17A</strong>
+        In a separate two-card test, Inkling-2-Mini read 512 tokens at <b>1,920.8 tok/s</b> and wrote at <b>135.28 tok/s</b>.
+        Output matched the single-card run.
+        <a href="docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Lab measurements</a>
+      </p>
+      <!-- /ARCANE_LIVE_DATA:headline -->
+    </div>
+  </section>
+
   <aside class="boundary">
     <h2>Where to find Arcane results</h2>
     <p>The <a href="downloads.html#release-results">Arcane v1.6 tests</a> separate the default Lossless mode (FP16 KV) from Balanced and Speed, both of which can change answers. See <a href="own-runtime.html">how Arcane works</a> for drafting and long context. The <a href="downloads.html#multimodal">image, video and speech setup</a> uses a newer source build. Experiments without a complete recipe stay in the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/guide-catalog.json">lab records</a>.</p>
   </aside>
 </div></main>
 
-<footer><div class="wrap"><span>Unofficial community lab — not affiliated with or endorsed by Intel.</span><span><a href="packages/catalog.json">Machine-readable package catalog</a> · <a href="llms.txt">For AI agents</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span></div></footer>
+<footer><div class="wrap">
+  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
+  <span><a href="packages/catalog.json">Machine-readable package catalog</a> · <a href="llms.txt">For AI agents</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v1.7a · Wave-17A · 2026-12-12 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+</div></footer>
 
 <script>
 (() => {
@@ -365,10 +555,11 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
   const packageReadme = item => item.guide || item.manifest.replace(/package\.json$/, "README.md");
   const shortNumber = value => value >= 1000 ? `${(value / 1000).toFixed(value >= 10000 ? 0 : 1)}K` : Number(value).toFixed(value >= 100 ? 0 : 1);
   const profileChart = profile => {
-    const width = 440, height = 160, left = 47, right = 10, top = 10, bottom = 34;
+    const width = 440, height = 180, left = 82, right = 10, top = 12, bottom = 34;
     const innerWidth = width - left - right, innerHeight = height - top - bottom;
     const xMetric = profile.x_metric || "context_tokens";
-    const xSuffix = xMetric === "concurrent_sequences" ? " sequences" : " tokens";
+    const xSuffix = xMetric === "concurrent_sequences" ? " sequences"
+      : xMetric === "speculative_tokens" ? " draft tokens" : " tokens";
     const xMax = Math.max(...profile.points.map(point => point[xMetric]));
     const yMax = Math.max(...profile.points.map(point => point.value)) * 1.08;
     const x = value => left + (value / xMax) * innerWidth;
@@ -377,7 +568,7 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
     const dots = profile.points.map(point => `<circle class="point" cx="${x(point[xMetric]).toFixed(1)}" cy="${y(point.value).toFixed(1)}" r="3.5"><title>${escapeHtml(point[xMetric].toLocaleString())}${xSuffix} · ${escapeHtml(Number(point.value).toFixed(2))} ${escapeHtml(profile.unit)}${point.per_user_value ? ` aggregate · ${escapeHtml(Number(point.per_user_value).toFixed(2))} per user` : ""}${point.samples ? ` · ${escapeHtml(point.samples)} samples` : ""}</title></circle>`).join("");
     const evidence = `${GITHUB}${encodeURI(profile.evidence)}`;
     return `<section class="profile-chart"><h4>${escapeHtml(profile.label)}</h4>
-      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(profile.label)} from zero to ${escapeHtml(xMax.toLocaleString())}${xSuffix}">
+      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(profile.label)} · ${escapeHtml(profile.x_label)} · axis to ${escapeHtml(xMax.toLocaleString())}${xSuffix}">
         <line class="gridline" x1="${left}" y1="${top}" x2="${width - right}" y2="${top}" />
         <line class="gridline" x1="${left}" y1="${top + innerHeight / 2}" x2="${width - right}" y2="${top + innerHeight / 2}" />
         <line class="axis" x1="${left}" y1="${top + innerHeight}" x2="${width - right}" y2="${top + innerHeight}" />
@@ -389,7 +580,7 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
         <text x="${width - right}" y="${height - 9}" text-anchor="end">${escapeHtml(shortNumber(xMax))}${xSuffix}</text>
         <polyline class="curve" points="${points}" />${dots}
       </svg>
-      <p class="profile-note">${escapeHtml(profile.scope)} <a href="${evidence}">Evidence</a></p></section>`;
+      <p class="profile-note"><strong>${escapeHtml(profile.x_label)}</strong> · ${escapeHtml(profile.scope)} <a href="${evidence}">Evidence</a></p></section>`;
   };
   const performanceBlock = item => {
     const profiles = item.performance_profiles || [];
@@ -508,7 +699,7 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
       return b.library.published_at.localeCompare(a.library.published_at) || statusRank[a.status] - statusRank[b.status] || a.name.localeCompare(b.name);
     });
     count.textContent = `${visible.length} of ${packages.length} deployment${packages.length === 1 ? "" : "s"}`;
-    grid.innerHTML = visible.length ? visible.map(card).join("") : `<p class="empty"><strong>No package matches those filters.</strong><br>Clear a filter or submit the deployment you want us to validate.</p>`;
+    grid.innerHTML = visible.length ? visible.map(card).join("") : `<p class="empty"><strong>No package matches those filters.</strong><br>Try a shorter model name or clear the filters above.</p>`;
     const params = new URLSearchParams();
     controls.forEach(control => { if (control.value && !(control.id === "sort" && control.value === "newest")) params.set(control.name, control.value); });
     history.replaceState(null, "", `${location.pathname}${params.size ? `?${params}` : ""}${location.hash || ""}`);
@@ -557,8 +748,13 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
     restoreParams();
     document.getElementById("catalog-summary").textContent = `${packages.length} recipes`;
     render();
+    // A direct link below the catalog moves when the recipe cards arrive.
+    if (location.hash === "#charts" || location.hash === "#lab-update") {
+      document.getElementById(location.hash.slice(1)).scrollIntoView();
+    }
   }).catch(error => {
     console.error(error); count.textContent = "Catalog unavailable";
+    document.getElementById("catalog-summary").textContent = "Offline";
     grid.innerHTML = `<p class="load-error">The package catalog could not be loaded. <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/packages">Browse packages on GitHub</a>.</p>`;
   });
 })();

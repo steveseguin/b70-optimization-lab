@@ -3,286 +3,179 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>One card, many people at once — measured multi-user throughput — neural.download</title>
-<meta name="description" content="A single Intel Arc Pro B70 was measured serving 1 to 64 simultaneous users: one user gets ~88 tok/s, 64 users share over 1,000 combined tokens per second. The full measured sweep, why per-user speed falls while combined throughput climbs, and the projected stock curve beside it.">
+<title>How fast is a shared GPU? — neural.download</title>
+<meta name="description" content="Compare combined throughput with individual wait times. Read Arcane v1.7a batching results and two vLLM tests that also checked the answers.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn/multi-user.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/multi-user.html">
-<meta property="og:title" content="One card, many people at once — measured multi-user throughput — neural.download">
-<meta property="og:description" content="A single Intel Arc Pro B70 was measured serving 1 to 64 simultaneous users: one user gets ~88 tok/s, 64 users share over 1,000 combined tokens per second. The full measured sweep, why per-user speed falls while combined throughput climbs, and the projected stock curve beside it.">
+<meta property="og:title" content="How fast is a shared GPU? — neural.download">
+<meta property="og:description" content="Compare combined throughput with individual wait times. Read Arcane v1.7a batching results and two vLLM tests that also checked the answers.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/multi-user.html">
-<meta name="twitter:title" content="One card, many people at once — measured multi-user throughput — neural.download">
-<meta name="twitter:description" content="A single Intel Arc Pro B70 was measured serving 1 to 64 simultaneous users: one user gets ~88 tok/s, 64 users share over 1,000 combined tokens per second. The full measured sweep, why per-user speed falls while combined throughput climbs, and the projected stock curve beside it.">
+<meta name="twitter:title" content="How fast is a shared GPU? — neural.download">
+<meta name="twitter:description" content="Compare combined throughput with individual wait times. Read Arcane v1.7a batching results and two vLLM tests that also checked the answers.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"One card, many people at once — measured multi-user throughput","description":"A single Intel Arc Pro B70 measured serving 1 to 64 simultaneous users: ~88 tok/s for one user, over 1,000 combined tok/s at 64. Full measured sweep, caveats, and the projected stock curve beside it.","url":"https://neural.download/learn/multi-user.html","dateModified":"2026-09-08","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","aggregate throughput","concurrent users"]}
+{"@context":"https://schema.org","@type":"TechArticle","name":"How fast is a shared GPU?","description":"Compare combined throughput with individual wait times. Read Arcane v1.7a batching results and two vLLM tests that also checked the answers.","url":"https://neural.download/learn/multi-user.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How fast is a shared GPU?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"One card, many people at once","item":"https://neural.download/learn/multi-user.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"How fast is a shared GPU?","item":"https://neural.download/learn/multi-user.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
 <link rel="preconnect" href="https://mlbottleneck.com">
 </head>
-<body>
+<body class="learn article-page" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="../models/">Models</a>
-    <a href="../learn.html" aria-current="page">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="../learn.html">Learn</a> / Guide 09</p>
-  <p class="eyebrow">Guide 09 · Serving · measured, experimental</p>
-  <h1>One card, many people at once</h1>
-  <p>
-    A single Arc Pro B70 was measured answering <strong>1 to 64 requests at the same time</strong>
-    with Qwen3.6-35B-A3B (AutoRound INT4, vLLM XPU, lab kernel stack). One user gets ~88 tok/s;
-    64 users together get over <strong>1,000 combined tokens per second</strong> from one card.
-    This page is the full measured sweep, why that works, and the honest caveats.
-  </p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 09 <span>/</span> Arcane v1.7a</p>
+  <h1>How fast is a shared GPU?</h1>
+  <p>A GPU can finish more work per second while each person waits longer. Measure how quickly each reply starts, how fast it streams and how many answers still match a single-user run.</p>
 </div></header>
 
-<main id="main"><div class="wrap article">
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#reading">Throughput and latency</a>
+    <a href="#slots">Slots and replicas</a>
+    <a href="#inkling">Inkling on Arcane</a>
+    <a href="#measured">One-card sweep</a>
+    <a href="#qwen38-int4">Two-card sweep</a>
+    <a href="#identity-kernel">Check the answers</a>
+  </aside>
+  <article class="prose">
+  <h2 id="reading">Which rate describes your wait?</h2>
+  <p>Suppose several people ask questions at once. The GPU can reuse a block of weights across their requests. Each conversation still has its own <a href="kv-cache-precision.html">KV cache</a>, and the GPU has more calculations to do at each step.</p>
+  <ul>
+    <li><strong>Time to first token</strong> includes waiting in line and reading the prompt. Record it for each person.</li>
+    <li><strong>Per-user decode</strong> describes how quickly one answer streams after the first token. Track slow replies as well as typical ones.</li>
+    <li><strong>Aggregate decode</strong> counts output across all active streams in the same time interval. Dividing by the number of streams gives a group average. Individual users can see very different speeds.</li>
+  </ul>
 
-  <div class="callout good">
-    <span class="tag">Why one card can serve a crowd</span>
-    <p>Each decode step reads the model's weights from memory <strong>once</strong>, no matter how
-    many people are waiting on an answer — the arithmetic for every user shares that single read.
-    So adding users barely adds memory traffic; it mostly adds math, and the card has math to
-    spare. Per-user speed falls, but the <em>combined</em> rate keeps climbing until the compute
-    units saturate.</p>
-  </div>
-
-  <h2 id="measured">The measured sweep</h2>
-  <p>
-    Persistent raw-engine batching, 128-token prompts, 1,024-token answers, temperature 0, two
-    repeats per point. <em>Combined</em> counts every token after each request's first;
-    <em>per user</em> is the combined rate divided by the number of users.
-    <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/qwen36-35b-aggregate-throughput-evidence.md">Methodology &amp; data</a> ·
-    <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/data/qwen36-35b-autoround-b70-concurrency-20260824.json">raw data</a>.
-  </p>
-  <div class="scroller">
-  <table class="data">
-    <thead>
-      <tr><th scope="col" class="num">Users at once</th><th scope="col" class="num">Combined (tok/s)</th><th scope="col" class="num">Per user (tok/s)</th><th scope="col">Notes</th></tr>
-    </thead>
+  <h2 id="slots">Choose how to share the cards</h2>
+  <p>In <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#cards-replicas-and-slots">Arcane v1.7a</a>, a slot holds one active sequence. A worker can advance several slots in one batch. A replica is another worker with its own copy of the weights. Tensor parallelism (TP) splits one model across multiple cards.</p>
+  <div class="scroller" role="region" aria-label="Arcane options for batching or sharing GPUs" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Goal</th><th scope="col">Option</th><th scope="col">What to check</th></tr></thead>
     <tbody>
-      <tr><th scope="row" class="num">1</th><td class="num">87.64</td><td class="num">87.64</td><td>graph-captured single-user path</td></tr>
-      <tr><th scope="row" class="num">2</th><td class="num">77.19</td><td class="num">38.59</td><td>runs off-graph; dips below one user</td></tr>
-      <tr><th scope="row" class="num">4</th><td class="num">149.48</td><td class="num">37.37</td><td>off-graph</td></tr>
-      <tr><th scope="row" class="num">8</th><td class="num">276.77</td><td class="num">34.60</td><td>off-graph</td></tr>
-      <tr><th scope="row" class="num">16</th><td class="num">488.65</td><td class="num">30.54</td><td>off-graph</td></tr>
-      <tr><th scope="row" class="num">32</th><td class="num">823.15</td><td class="num">25.72</td><td>graph-captured</td></tr>
-      <tr><th scope="row" class="num">64</th><td class="num">1,039.41</td><td class="num">16.24</td><td>graph-captured · determinism open</td></tr>
+      <tr><th scope="row" data-label="Goal">Batch two requests</th><td data-label="Option"><code>--slots 2</code></td><td data-label="What to check">The model must support multiple slots. Allow room for both histories.</td></tr>
+      <tr><th scope="row" data-label="Goal">Run independent workers</th><td data-label="Option"><code>--replicas 2 --replica-cards '0;1'</code></td><td data-label="What to check">Each card must fit the full model. Workers keep separate prefix caches.</td></tr>
+      <tr><th scope="row" data-label="Goal">Split one model</th><td data-label="Option"><code>--cards 0,1</code></td><td data-label="What to check">Check the <a href="runtimes.html#multi-gpu">transfer path</a> and memory use on both cards.</td></tr>
     </tbody>
-  </table>
-  </div>
-  <p>
-    A newer treatment measured separately (never joined to the curve above) reached
-    <strong>90.91</strong> tok/s for one user and <strong>1,052.87</strong> combined at 64.
-    The dip from 1 to 2 users is a property of this tuned stack — its XPU Graphs are captured
-    only at 1, 32, and 64 users, so in-between sizes pay eager-mode overhead.
-  </p>
+  </table></div>
+  <p>Inkling-2-Mini’s wide path supports up to 32 plain text slots on one card. Its single-sequence path supports DFlash-2 and multi-card splits. Check the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#supported-models">model limits</a> before combining flags.</p>
 
+  <h2 id="inkling">Two Inkling tests, two different questions</h2>
+  <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A lab receipt</a> compares a batch of 16 before and after the K18 kernel change. All 768 tokens matched. Both rates below cover the <strong>whole batch</strong>.</p>
+  <div class="metrics">
+    <div class="metric"><b>375.07</b><span>Baseline · combined tok/s</span></div>
+    <div class="metric"><b>378.12</b><span>K18 · combined tok/s</span></div>
+  </div>
+  <p>A separate two-card Lossless test read 512 tokens at 1,920.8 tok/s and generated at 135.28 tok/s. Its output matched the one-card run. The <a href="../downloads.html#release-results">v1.6 single-user sweep</a> uses different prompts and has its own results.</p>
+
+  <h2 id="measured">One B70 serving up to 64 requests</h2>
+  <p>In August 2026 the lab ran Qwen3.6-35B-A3B AutoRound INT4 in vLLM XPU. Each request had 128 input tokens and 1,024 forced output tokens. The engine used greedy decoding with prefix caching off. The table shows two-run means, counting tokens after the first, and the number of identical answers across repeats.</p>
+  <div class="scroller" role="region" aria-label="Qwen3.6 on one B70, experimental vLLM aggregate and derived rates" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Requests</th><th scope="col">Total tok/s</th><th scope="col">Mean per user (tok/s)</th><th scope="col">Exact repeats</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" class="num" data-label="Requests">1</th><td class="num" data-label="Total tok/s">87.64</td><td class="num" data-label="Mean per user (tok/s)">87.64</td><td class="num" data-label="Exact repeats">1/1</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">2</th><td class="num" data-label="Total tok/s">77.19</td><td class="num" data-label="Mean per user (tok/s)">38.59</td><td class="num" data-label="Exact repeats">1/2</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">4</th><td class="num" data-label="Total tok/s">149.48</td><td class="num" data-label="Mean per user (tok/s)">37.37</td><td class="num" data-label="Exact repeats">4/4</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">8</th><td class="num" data-label="Total tok/s">276.77</td><td class="num" data-label="Mean per user (tok/s)">34.60</td><td class="num" data-label="Exact repeats">7/8</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">16</th><td class="num" data-label="Total tok/s">488.65</td><td class="num" data-label="Mean per user (tok/s)">30.54</td><td class="num" data-label="Exact repeats">13/16</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">32</th><td class="num" data-label="Total tok/s">823.15</td><td class="num" data-label="Mean per user (tok/s)">25.72</td><td class="num" data-label="Exact repeats">29/32</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">64</th><td class="num" data-label="Total tok/s">1,039.41</td><td class="num" data-label="Mean per user (tok/s)">16.24</td><td class="num" data-label="Exact repeats">27/64</td></tr>
+    </tbody>
+  </table></div>
+  <p>With 64 streams, the average share was <strong>16.24 tok/s</strong>. Only 27 of the 64 answers repeated exactly. At two users even the total dipped. This setup replayed recorded GPU operations at 1, 32 and 64 users and paid the <a href="host-tuning.html#capture">individual launch cost</a> at the other sizes.</p>
+  <p>The <a href="../docs/qwen36-35b-aggregate-throughput-evidence.md">experiment notes</a> distinguish this seven-point sweep from a later two-point test. The <a href="../data/qwen36-35b-autoround-b70-concurrency-20260824.json">raw results</a> include both repeat rates at each size. Output repeatability remains open.</p>
   <div id="multi-user"
     data-ml-model="qwen3.6_35b_a3b" data-ml-quant="AutoRound INT4" data-ml-quant-label="AutoRound INT4"
     data-ml-runtime="vllm" data-ml-runtime-label="vLLM XPU" data-ml-cards="1"
     data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="none"
-    data-ml-prompt="128" data-ml-output="1024"
-    data-ml-measured-sweep="[[1,87.6],[2,77.2],[4,149.5],[8,276.8],[16,488.6],[32,823.2],[64,1039.4]]">
+    data-ml-prompt="128" data-ml-output="1024" data-ml-measured-sweep="[[1,87.64],[2,77.19],[4,149.48],[8,276.77],[16,488.65],[32,823.15],[64,1039.41]]">
     <div class="projection" data-concurrency-chart hidden>
-      <p class="projection-status" data-concurrency-status>Loading the projected curve from mlbottleneck.com…</p>
+      <p class="projection-status" data-concurrency-status>Loading the comparison from mlbottleneck.com…</p>
       <figure class="chart" data-concurrency-figure></figure>
-      <p class="projection-foot">Dashed line: what the <a class="inline" href="https://mlbottleneck.com/?model=qwen3.6_35b_a3b&amp;hardware=Intel%20Arc%20Pro%20B70&amp;count=1&amp;quant=q4&amp;format=AutoRound%20INT4&amp;runtime=vllm&amp;prompt=128&amp;output=1024&amp;batch=64#plan">ML Bottleneck physics engine</a> projects for <em>stock</em> software on this exact setup. It is a projection, not an independent check: the engine's batched-compute constant for Intel vLLM is calibrated partly against this sweep's 32- and 64-user anchors. Solid line: the lab's measured tuned stack, whose win over stock is biggest at one user; tuning of the batched path continues.</p>
+      <p class="projection-foot">The solid points show the measured sweep. The dashed line for stock software is <strong>projected, not measured</strong>. The <a href="https://mlbottleneck.com/?model=qwen3.6_35b_a3b&amp;hardware=Intel%20Arc%20Pro%20B70&amp;count=1&amp;quant=q4&amp;format=AutoRound%20INT4&amp;runtime=vllm&amp;prompt=128&amp;output=1024&amp;batch=64#plan">ML Bottleneck planner</a> uses the 32- and 64-user results in its calibration.</p>
     </div>
-    <noscript><p class="projection-status">The projected stock-software curve needs JavaScript; the measured table above is static and complete.</p></noscript>
+    <noscript><p class="projection-status">The optional stock projection needs JavaScript. All measured points are in the table above.</p></noscript>
   </div>
 
-  <h2 id="reading">How to read it</h2>
-  <p>
-    <strong>If you are one person</strong>, the number that matters is the single-user rate
-    (87.6–90.9 tok/s here — the same class as the promoted single-user recipes on the
-    <a class="inline" href="../index.html#lab-speeds">benchmark board</a>).
-    <strong>If a household, class, or office shares the box</strong> — or one person fans out
-    agent jobs — the combined rate is the budget: at 64 streams each one still gets ~16 tok/s,
-    which is faster than most people read, while the card as a whole does the work of a small
-    serving cluster.
-  </p>
-
-  <div class="callout warn">
-    <span class="tag">What to be aware of</span>
-    <p>Three honest caveats. <strong>1)</strong> This is experimental evidence, not a promoted
-    recipe: speeds repeat cleanly, but fixed-seed outputs at 64 users are not yet bit-identical
-    across repeats (27–29 of 64 sequences matched). <strong>2)</strong> The 2–16-user dip is
-    real for this stack — the XPU Graph captures exist only at batch 1/32/64; a deployment
-    expecting 8 concurrent users would want a capture at 8. <strong>3)</strong> Numbers are for
-    128-token prompts and 1,024-token answers; long prompts shift work toward prefill and
-    lower every row.</p>
-  </div>
-
-  <p>
-    Want the same curve for a different model, card count, or user count?
-    <a class="inline" href="https://mlbottleneck.com/?model=qwen3.6_35b_a3b&amp;hardware=Intel%20Arc%20Pro%20B70&amp;count=1&amp;quant=q4&amp;format=AutoRound%20INT4&amp;runtime=vllm&amp;batch=64#plan">Open this setup in ML Bottleneck</a>
-    and change anything — its "throughput vs concurrent users" chart is the projected version of
-    this page, and this sweep is part of the measured evidence that keeps it honest.
-  </p>
-
-  <h2 id="qwen38-int4">Two cards, many people: Qwen3.8-27B INT4 with speculation</h2>
-  <p>
-    The Qwen3.8-27B AutoRound INT4 lane (two B70s, vLLM XPU, lab kernel stack, XPU graph capture) was
-    swept the same way over HTTP on 2026-09-06, with every response compared token-for-token against
-    its own single-user oracle, at four speculation settings. Warm pass; the count in brackets is how
-    many of the concurrent answers were byte-identical to the oracle.
-    <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/qwen38-27b-autoround-int4-b70/README.md">Recipe</a> ·
-    <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/data/2026-09-05-qwen38-int4-graph-capture-tp2-mtp4-r247-result.json">raw data (R284-R290)</a>.
-  </p>
-  <div class="scroller">
-  <table class="data">
-    <thead>
-      <tr><th scope="col" class="num">Users at once</th><th scope="col" class="num">No speculation</th><th scope="col" class="num">MTP depth 1</th><th scope="col" class="num">MTP depth 2</th><th scope="col" class="num">MTP depth 4</th></tr>
-    </thead>
+  <h2 id="qwen38-int4">When does drafting help on two cards?</h2>
+  <p>In September the lab tested Qwen3.8-27B AutoRound INT4 over HTTP with two B70s and vLLM XPU. These are historical <strong>warm-pass diagnostics</strong>. Each cell gives combined tok/s and, in parentheses, the number of replies matching the corresponding sequential answer. A dash means no measurement.</p>
+  <div class="scroller" role="region" aria-label="Qwen3.8 two-card warm pass, aggregate tok/s and exact matches by draft depth" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Requests</th><th scope="col">Plain</th><th scope="col">MTP 1</th><th scope="col">MTP 2</th><th scope="col">MTP 4</th></tr></thead>
     <tbody>
-      <tr><th scope="row" class="num">1</th><td class="num">50.0</td><td class="num">-</td><td class="num">-</td><td class="num">112.4</td></tr>
-      <tr><th scope="row" class="num">2</th><td class="num">94.6 (2/2)</td><td class="num">147.3 (2/2)</td><td class="num">-</td><td class="num">191.0 (2/2)</td></tr>
-      <tr><th scope="row" class="num">4</th><td class="num">178.5 (4/4)</td><td class="num">268.6 (4/4)</td><td class="num">-</td><td class="num">294.7 (4/4)</td></tr>
-      <tr><th scope="row" class="num">8</th><td class="num">327.0 (8/8)</td><td class="num">456.0 (7/8)</td><td class="num">-</td><td class="num">422.6 (7/8)</td></tr>
-      <tr><th scope="row" class="num">16</th><td class="num">533.8 (16/16)</td><td class="num">711.0 (16/16)</td><td class="num">591.0 (16/16)</td><td class="num">574.3 (16/16)</td></tr>
-      <tr><th scope="row" class="num">32</th><td class="num">815.0 (32/32)</td><td class="num">854.4 (32/32)</td><td class="num">723.4 (29/32)</td><td class="num">641.3 (32/32)</td></tr>
-      <tr><th scope="row" class="num">64</th><td class="num">991.4 (64/64)</td><td class="num">842.0 (61/64)</td><td class="num">815.2 (59/64)</td><td class="num">591.4 (58/64)</td></tr>
-      <tr><th scope="row" class="num">128</th><td class="num">1,085.3 (128/128)</td><td class="num">894.8 (121/128)</td><td class="num">815.0 (121/128)</td><td class="num">584.7 (117/128)</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">2</th><td class="num" data-label="Plain">94.6 (2/2)</td><td class="num" data-label="MTP 1">147.3 (2/2)</td><td class="num" data-label="MTP 2">—</td><td class="num" data-label="MTP 4">191.0 (2/2)</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">4</th><td class="num" data-label="Plain">178.5 (4/4)</td><td class="num" data-label="MTP 1">268.6 (4/4)</td><td class="num" data-label="MTP 2">—</td><td class="num" data-label="MTP 4">294.7 (4/4)</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">8</th><td class="num" data-label="Plain">327.0 (8/8)</td><td class="num" data-label="MTP 1">456.0 (7/8)</td><td class="num" data-label="MTP 2">—</td><td class="num" data-label="MTP 4">422.6 (7/8)</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">16</th><td class="num" data-label="Plain">533.8 (16/16)</td><td class="num" data-label="MTP 1">711.0 (16/16)</td><td class="num" data-label="MTP 2">591.0 (16/16)</td><td class="num" data-label="MTP 4">574.3 (16/16)</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">32</th><td class="num" data-label="Plain">815.0 (32/32)</td><td class="num" data-label="MTP 1">854.4 (32/32)</td><td class="num" data-label="MTP 2">723.4 (29/32)</td><td class="num" data-label="MTP 4">641.3 (32/32)</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">64</th><td class="num" data-label="Plain">991.4 (64/64)</td><td class="num" data-label="MTP 1">842.0 (61/64)</td><td class="num" data-label="MTP 2">815.2 (59/64)</td><td class="num" data-label="MTP 4">591.4 (58/64)</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">96</th><td class="num" data-label="Plain">915.4 (95/96)</td><td class="num" data-label="MTP 1">906.3 (92/96)</td><td class="num" data-label="MTP 2">777.8 (90/96)</td><td class="num" data-label="MTP 4">590.6 (89/96)</td></tr>
+      <tr><th scope="row" class="num" data-label="Requests">128</th><td class="num" data-label="Plain">1,085.3 (128/128)</td><td class="num" data-label="MTP 1">894.8 (121/128)</td><td class="num" data-label="MTP 2">815.0 (121/128)</td><td class="num" data-label="MTP 4">584.7 (117/128)</td></tr>
     </tbody>
-  </table>
-  </div>
-  <p>
-    Speculative decoding wins while the verify batch is small: depth 4 for one to four users, depth 1
-    from about eight to thirty-two. Past that every depth plateaus (the verify batch exceeds the
-    ~32-row tier of the INT4 matmul) and plain decoding keeps climbing to ~1,000 combined tok/s at
-    64 users and ~1,085 at 128, still byte-identical to the single-user answers. The few non-identical
-    answers above 32 users are always the same prompts diverging at the same token, a near-tie in the
-    next-token scores that the wider matmul tier rounds the other way; they are valid answers, but the
-    recipe withholds those points from its identity-qualified profiles. One card alone peaks at 514
-    combined tok/s at 32 users without speculation and 465 at 16 with depth 1.
-  </p>
+  </table></div>
+  <p>At four requests, drafting four tokens ahead helped and all four answers matched. At 64 requests, plain decoding finished more tokens per second and matched all 64. At 96, even plain decoding missed one. The <a href="../repro/qwen38-27b-autoround-int4-b70/README.md">recipe</a> documents the server limits for each test. The <a href="../experiments/qwen38-27b-b70/data/2026-09-05-qwen38-int4-graph-capture-tp2-mtp4-r247-result.json">run data</a> records where the outputs split.</p>
 
-  <h2 id="identity-kernel">Why answers change when the server gets busy, and what fixes it</h2>
-  <p>
-    Every table above reports how many of the concurrent answers came back <em>byte-identical</em> to the answer the
-    same server gives one user at a time. That count is usually perfect at low concurrency and slips at high
-    concurrency: a handful of prompts come back different. The answers are not wrong, they are a second valid
-    continuation. Measurements on four lanes in September 2026 pinned down why, and one configuration removes it
-    entirely.
-  </p>
-  <div class="callout good">
-    <span class="tag">The short version</span>
-    <p>It is the matmul, not the model. When a kernel sums a row differently depending on how many rows are in the
-    batch, any token whose top two candidates are exactly tied can fall the other way. Kernels that keep one summation
-    order regardless of batch size do not have the problem. On these cards that is the INT4 W4A16 path.</p>
-  </div>
-  <p>
-    Two models show it failing in two different ways on the same stack, same launcher, same 12 prompts, and both are
-    clean once the weights are INT4:
-  </p>
-  <div class="scroller">
-  <table class="data">
-    <thead><tr><th scope="col">Model and check</th><th scope="col">FP8 weights</th><th scope="col">INT4 W4A16 weights</th></tr></thead>
-    <tbody>
-      <tr><th scope="row">Qwen3.5-4B, two fresh servers, one user</th><td>11/12, 9/12, 11/12 over three tries</td><td>12/12</td></tr>
-      <tr><th scope="row">Qwen3.5-9B, 16 users at once</th><td>15/16</td><td>16/16, both passes</td></tr>
-      <tr><th scope="row">Qwen3.5-9B, 64 users at once</th><td>59/64</td><td>64/64, both passes</td></tr>
-      <tr><th scope="row">Qwen3.5-9B, one user, tokens per second</th><td>98.3</td><td>113.6</td></tr>
-      <tr><th scope="row">Qwen3.5-9B on llama.cpp (Q8), two fresh servers</th><td colspan="2">8/12 agree, 47.2 tok/s</td></tr>
-    </tbody>
-  </table>
-  </div>
-  <p>
-    The 4B case is the clearest evidence that this is arithmetic and not load: two servers started from the same files,
-    with one request each and nothing concurrent, still disagreed on three of twelve prompts. Each of those prompts had
-    exactly two possible answers and each server picked one, never a third. That is what an exact tie looks like.
-  </p>
-  <p>
-    <strong>A second, independent check.</strong> Concurrency is not the only thing that changes the batch shape.
-    These models can draft several tokens ahead and then verify them in one step, and a deeper draft means more rows
-    in that step, without any extra users. On the FP8 weights, drafting four ahead instead of three broke a third of
-    the answers; five and six broke the same third. On the INT4 weights, drafting three, four, five or six ahead all
-    returned byte-identical answers. Same models, same prompts, same servers. So the thing that decides whether
-    answers are reproducible is not how many people are connected and not whether drafting is switched on: it is
-    whether the matmul sums the same way when the batch changes shape.
-  </p>
-  <p>
-    It is not a quirk of one engine either. The same 9B model served by llama.cpp from a Q8 file, a different runtime
-    with a different quantization and different kernels, agreed on only 8 of 12 prompts between two fresh servers. A
-    26B model on that same runtime is worse still: two fresh servers, greedy decoding, identical prompts, and not one
-    of twelve answers came back the same - some diverging within the first thirty characters. We checked whether
-    drafting was to blame by turning it off entirely, and the answer was still zero of twelve, so it is the model's own
-    decoding, not the speed trick layered on top. Reproducible output is not something a stack has by default. On these
-    cards it is something the INT4 path provides and the alternatives do not.
-  </p>
-  <p>
-    <strong>One card, though.</strong> Everything above was measured on a single GPU. Add a second card and the
-    guarantee weakens: the same INT4 build on two cards matched 63 of 64 answers at sixty-four users, in both passes,
-    and the 4B model held only to thirty-two users. The kernel has not changed and is still the same row-count
-    invariant matmul, so whatever varies is something the second card adds. We tested the obvious candidate - the step
-    that combines the two cards' partial results - by forcing it to run the same way it does for a single request, and
-    then tested it together with the one other batch-size-dependent step we found. Neither helped at all. The reason
-    turned up in the same measurement: send the <em>identical</em> question sixty-four times at once, and the copies do
-    not all come back the same. They share a batch, a size, and every input, so how many requests are present cannot be
-    what separates them - which is why making the arithmetic independent of that number changed nothing. Something
-    about <em>where</em> a request sits in the batch matters, and we do not yet know what. What is settled is the
-    practical part. If you need the byte-exact guarantee, one card gives it and two do not.
-  </p>
-  <p>
-    The obvious knob does not help. Padding the decode batch to fixed row counts, so the matmul always sees the same
-    shapes, is inert below its threshold and costs 13% of throughput at 64 users above it, while changing nothing about
-    how many answers match. So the flips that remain when speculative decoding is switched on come from somewhere other
-    than the matmul's row count, and that thread is still open.
-  </p>
-  <p>
-    <strong>What to do with this.</strong> If you need identical answers no matter how busy the server is, serve the
-    INT4 build and leave speculative decoding off: that combination was byte-exact at every level from one to sixty-four
-    users, twice in a row, at about 1,270 combined tokens per second on a single card. If you want the fastest answer
-    for one person, turn speculation on and accept that a rare tied token may fall either way once many people share the
-    server. The recipes state which of their numbers are identity-qualified and withhold the ones that are not.
-  </p>
+  <h2 id="identity-kernel">Check the answers at each batch size</h2>
+  <p>Changing the number of rows can select a different matrix kernel. When two candidate tokens have nearly equal scores, a small rounding difference can change which one wins. Where a request sits in a batch can also matter. Repeating one question cannot establish that every prompt will behave the same way.</p>
+  <ol>
+    <li>Save a sequential reference for each prompt using the same weights, precision and decoding settings.</li>
+    <li>Repeat with fresh requests at each intended concurrency. Record queue time, first-token time, output length and the complete token sequence for each request.</li>
+    <li>Compare every answer and report mismatches alongside the timing. Repeat on fresh workers before choosing a slot count.</li>
+  </ol>
+  </article>
+</div>
 
-  <div class="related">
-    <h2>Keep going</h2>
-    <div class="related-grid">
-      <a href="../models/qwen-35b.html"><b>Qwen3.6-35B details</b><span>The model this sweep ran on</span></a>
-      <a href="runtimes.html"><b>Runtimes</b><span>Why vLLM is the batching engine</span></a>
-      <a href="context-length.html"><b>Context length</b><span>What long prompts do to these numbers</span></a>
-      <a href="../learn.html"><b>All guides</b><span>Back to the Learn index</span></a>
-    </div>
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="context-length.html"><b>Context length →</b><span>Tell a configured window from a filled prompt and read the 128K chart.</span></a>
+      <a href="speculative-methods.html"><b>Speculative decoding →</b><span>Try DFlash-2 with DDTree, Qwen4’s 1207 MTP head or PromptLookup.</span></a>
+      <a href="host-tuning.html"><b>Host tuning →</b><span>Look for delays between CPU submissions and GPU work on your machine.</span></a>
   </div>
-
+</section>
 </div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 <script defer src="assets/mlbottleneck-bridge.js?v=2bb3049222"></script>
 </body>

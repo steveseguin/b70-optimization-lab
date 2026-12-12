@@ -3,148 +3,128 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MTP 1·2·3·4: the multi-token-prediction ladder — neural.download</title>
-<meta name="description" content="What multi-token prediction (MTP) is, how the 1/2/3/4 draft-depth ladder trades cost for acceptance, and why 2 is often the knee — with measured B70 numbers.">
+<title>How far should MTP draft ahead? — neural.download</title>
+<meta name="description" content="Learn how to compare Arcane MTP depths against plain decoding, select a compatible head and interpret the v1.7a GPU MTP checks.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn/mtp-ladder.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/mtp-ladder.html">
-<meta property="og:title" content="MTP 1·2·3·4: the multi-token-prediction ladder — neural.download">
-<meta property="og:description" content="What multi-token prediction (MTP) is, how the 1/2/3/4 draft-depth ladder trades cost for acceptance, and why 2 is often the knee — with measured B70 numbers.">
+<meta property="og:title" content="How far should MTP draft ahead? — neural.download">
+<meta property="og:description" content="Learn how to compare Arcane MTP depths against plain decoding, select a compatible head and interpret the v1.7a GPU MTP checks.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/mtp-ladder.html">
-<meta name="twitter:title" content="MTP 1·2·3·4: the multi-token-prediction ladder — neural.download">
-<meta name="twitter:description" content="What multi-token prediction (MTP) is, how the 1/2/3/4 draft-depth ladder trades cost for acceptance, and why 2 is often the knee — with measured B70 numbers.">
+<meta name="twitter:title" content="How far should MTP draft ahead? — neural.download">
+<meta name="twitter:description" content="Learn how to compare Arcane MTP depths against plain decoding, select a compatible head and interpret the v1.7a GPU MTP checks.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"MTP 1\u00b72\u00b73\u00b74: the multi-token-prediction ladder","description":"What multi-token prediction (MTP) is, how draft depth trades verification cost for acceptance, and why the winning depth depends on the exact deployment \u2014 with measured B70 numbers.","url":"https://neural.download/learn/mtp-ladder.html","dateModified":"2026-10-22","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","tokens per second"]}
+{"@context":"https://schema.org","@type":"TechArticle","name":"How far should MTP draft ahead?","description":"Learn how to compare Arcane MTP depths against plain decoding, select a compatible head and interpret the v1.7a GPU MTP checks.","url":"https://neural.download/learn/mtp-ladder.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How far should MTP draft ahead?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"MTP 1\u00b72\u00b73\u00b74: the multi-token-prediction ladder","item":"https://neural.download/learn/mtp-ladder.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"How far should MTP draft ahead?","item":"https://neural.download/learn/mtp-ladder.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
 </head>
-<body>
+<body class="learn article-page" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="../models/">Models</a>
-    <a href="../learn.html" aria-current="page">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 06</p>
-  <p class="eyebrow">Tune for speed</p>
-  <h1>MTP 1·2·3·4</h1>
-  <p>Multi-token prediction can be the biggest decode speed-up on this hardware — often <strong>1.5×</strong> or more when the verify path is fast and target agreement is proven. Here's how the draft-depth ladder works and where it stops paying off.</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 06 <span>/</span> Arcane v1.7a</p>
+  <h1>How far should MTP draft ahead?</h1>
+  <p>Multi-token prediction uses a small part of the model to guess what comes next. Each extra guess takes work, even when the target rejects it.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose">
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#depth">Draft depth</a>
+    <a href="#ladder">Bonsai results</a>
+    <a href="#gpu">GPU MTP checks</a>
+    <a href="#heads">Compatible heads</a>
+  </aside>
+  <article class="prose">
+  <h2 id="depth">Start with depth zero</h2>
+  <p>Set <code>--mtp 0</code> for a plain reference. At depth two the head can propose two tokens before the full model checks them. When the first guess fails, the target’s correction changes what follows and the second guess is discarded.</p>
+  <p>Record how many tokens the target commits per step and how long a step takes. Longer drafts can increase both. The faster setup is the one that finishes the same answer sooner.</p>
 
-  <div class="tldr">
-    <h2>The short version</h2>
-    <ul>
-      <li><strong>MTP</strong> lets the model guess several next tokens at once, then verify them in one pass. Accepted guesses are free speed.</li>
-      <li>The number (1/2/3/4/5) is how many tokens it drafts ahead. More drafts = more potential speed, but also more wasted work when guesses miss.</li>
-      <li>The community GPTQ curve bent near MTP 2; our current AutoRound INT4 nightly regressed at every tested depth. There is no universal knee.</li>
-      <li>Done right, target-verified MTP is <strong>lossless</strong>: the output is exactly what the target model would have produced anyway.</li>
-      <li>Runtime, quantization, graph mode, concurrency, and draft depth all change the result; validate the exact combination you serve.</li>
-    </ul>
+  <h2 id="ladder">An example with three measured depths</h2>
+  <p>The <a href="../docs/release-notes/arcane-v1.6o-vision-receipts.json">Wave 16O Bonsai test</a> recorded a 64-token parity check. These are the three decode rates in that test. It gives no result for depth one or four.</p>
+  <div class="metrics">
+    <div class="metric"><b>18.32</b><span>Depth 0 · tok/s</span></div>
+    <div class="metric"><b>36.13</b><span>Depth 2 · tok/s</span></div>
+    <div class="metric"><b>43.45</b><span>Depth 3 · tok/s</span></div>
   </div>
+  <p>Depth three worked well for this input. A change in prompt, weight format or number of users can shift the cost of verification. Repeat the comparison with your own mix of requests.</p>
 
-  <h2>How it works</h2>
-  <p>Normal decoding writes one token per pass through the model — and each pass is <a href="prefill-vs-clockrate.html">bandwidth-bound</a>, so the GPU spends most of it waiting on memory. MTP puts that idle time to use: a small, cheap "draft" head proposes the next few tokens, and then the full model checks them <em>all in a single pass</em>. Every draft token the full model agrees with is a token you got almost for free.</p>
-  <p>The key number is <strong>acceptance length</strong> — how many drafted tokens survive verification on average. High acceptance means MTP is winning; low acceptance means you're paying to draft tokens that get thrown away.</p>
-
-  <div class="callout key">
-    <span class="tag">Why it's free quality</span>
-    <p>MTP only <em>accepts</em> a drafted token if it matches what the full model would have chosen. Rejected guesses are discarded. So a correct MTP implementation produces the <strong>same output</strong> as plain decoding — it just gets there faster. That's the difference between speculation (this) and a smaller/worse model (not this).</p>
-  </div>
-
-  <h2>The ladder, measured</h2>
-  <p>A community single-B70 run swept the whole ladder on Qwen3.8-27B (vLLM XPU, fp8 KV): <span class="badge comm">Community</span></p>
-  <figure class="chart">
-    <h4>Decode tok/s vs MTP depth</h4>
-    <img src="assets/mtp-ladder.svg" alt="Bar chart of decode tokens per second: MTP off 33.2, MTP1 47.1, MTP2 52.2, MTP3 51.6, MTP4 51.9.">
-    <figcaption>Off → 1 is a big jump, 1 → 2 a solid one, then 3 and 4 flatten out (and can dip). MTP 2 = +57% over off. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/community/field-reports/reddit-arc-b70-vllm-52tps/README.md">Field report</a>.</figcaption>
-  </figure>
-
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Setting</th><th class="num">tok/s</th><th class="num">vs off</th><th>Source</th></tr></thead>
+  <h2 id="gpu">Does moving the draft to the GPU help?</h2>
+  <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Arcane v1.7a comparison</a> fixed depth at three and changed where the draft chain ran. Both variants matched plain decoding in the recorded checks.</p>
+  <div class="scroller" role="region" aria-label="Host and GPU MTP3 in Wave 17A" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Model</th><th scope="col">Host MTP (tok/s)</th><th scope="col">GPU MTP (tok/s)</th></tr></thead>
     <tbody>
-      <tr><td>MTP off</td><td class="num">33.2</td><td class="num">—</td><td><span class="badge comm">Community</span> Reddit, GPTQ</td></tr>
-      <tr><td>MTP 1</td><td class="num">47.1</td><td class="num">+42%</td><td><span class="badge comm">Community</span></td></tr>
-      <tr><td class="best">MTP 2</td><td class="num best">52.2</td><td class="num">+57%</td><td><span class="badge comm">Community</span></td></tr>
-      <tr><td>MTP 3 / 4</td><td class="num">51.6 / 51.9</td><td class="num">+55%</td><td><span class="badge comm">Community</span></td></tr>
-      <tr><td>AutoRound INT4, MTP 4, two cards (XPU graphs on)</td><td class="num">117.53</td><td class="num">—</td><td><span class="badge lab">Lab-measured</span> qualified package record, September 2026; every test answer matched plain decoding</td></tr>
-      <tr><td>AutoRound INT4, MTP 4, one card (XPU graphs on)</td><td class="num">81.16</td><td class="num">—</td><td><span class="badge lab">Lab-measured</span> same package on one card; every test answer matched plain decoding</td></tr>
-      <tr><td>AutoRound INT4, one card, MTP off (XPU graph on)</td><td class="num">30.2</td><td class="num">—</td><td><span class="badge lab">Lab-measured</span> August 2026 vLLM XPU nightly, TP1</td></tr>
-      <tr><td>AutoRound INT4, one card, MTP 1 / 2 / 3</td><td class="num">4.5 / 4.4 / 4.3</td><td class="num">−81%</td><td><span class="badge lab">Lab-measured</span> August 2026 nightly: drafts accepted fine; the <em>verify step</em> was the slow part</td></tr>
+      <tr><td>Bonsai 27B PTQ1</td><td>30.95</td><td>30.95</td></tr>
+      <tr><td>Qwen3.8-27B Q4_K_M</td><td>44.14</td><td>44.12</td></tr>
     </tbody>
   </table></div>
+  <p>Both results were effectively flat. The earlier depth test and this placement test have different baselines. Comparing them as one speed trend would hide what changed.</p>
 
-  <h2>Why the knee moves</h2>
-  <p>The sweet spot isn't always 2. It depends on <strong>acceptance length</strong>, which depends on the model, the weights, and the prompt. The same-family GPTQ weights in one archived run kept climbing to MTP 4 (54 → 68 → 84 tok/s) because their drafts were accepted more often; the Reddit run plateaued at 2. The rule isn't "always pick 2" — it's:</p>
+  <h2 id="heads">Pick a head and compare it fairly</h2>
   <ul>
-    <li>Each extra draft token adds cost whether or not it's accepted.</li>
-    <li>It pays off only while the <em>added</em> acceptance outweighs that cost.</li>
-    <li>Predictable text (code, structured output) accepts more, pushing the knee higher; creative text accepts less, pulling it lower.</li>
+    <li><strong>Qwen4.</strong> Try the built-in block 40 head, then the <a href="speculative-methods.html#mtp-1207">1207 MTP override</a> at the same depth. One slot allows depths 1–7. With 2–8 slots use depths 1–3.</li>
+    <li><strong>Qwen3.5 family.</strong> Check for an embedded <code>nextn</code> block or supply an external head. Use one slot and depths 1–4.</li>
+    <li><strong>Gemma 4.</strong> Use a matching assistant head with one slot and depth 1–4. See <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#drafting">drafting flags</a> for each family.</li>
   </ul>
-  <p>And the knee can sit <em>below</em> "off" entirely. Our own August 2026 lab sweep of the same ladder — same model family, one card, but AutoRound INT4 weights instead of GPTQ — measured MTP <strong>losing</strong> to plain decode five-fold (24 → 4.5 tok/s) even though 91% of drafts were accepted. The drafting was fine; the <em>verification</em> forward pass was hitting a slow kernel path for that quant format. Speculative decoding multiplies whatever your verify step costs, so one slow kernel can flip the whole ladder negative.</p>
-  <p><strong>Sweep it once for your workload — including "off".</strong> Compare the depths your exact runtime supports and keep whichever passes both speed and output gates. Engine boot and graph compilation can take much longer than the requests themselves, and "off wins" is a real possible answer.</p>
+  <aside class="callout key"><strong class="tag">Before comparing speed</strong>
+    <p>Keep weights, prompt tokens, full FP16 KV, temperature, output limit and GPU count fixed. Use a fresh run at each depth. Check every generated token against depth zero. Include plain decoding among the candidates.</p>
+  </aside>
+  </article>
+</div>
 
-  <div class="callout warn">
-    <span class="tag">What to be aware of</span>
-    <ul>
-      <li><strong>Both runtime families can speculate.</strong> vLLM XPU has native Qwen MTP lanes; llama.cpp SYCL has validated model-specific MTP and draft-model lanes. Support depends on the exact weights, draft artifact, and build. See <a href="runtimes.html">Runtimes</a>.</li>
-      <li><strong>Concurrency can crash some lanes.</strong> One tested hybrid vLLM setup required <code>--max-num-seqs 1</code> with MTP. That finding is not a blanket limit for every Qwen quant or runtime.</li>
-      <li><strong>Verify it's actually lossless.</strong> A broken speculative setup can change output. Check your MTP result against a plain-decode answer on a known prompt before trusting it — that's why our MTP numbers count only after their answers match plain decoding.</li>
-      <li><strong>Check MTP with XPU graph mode on your exact build.</strong> On the August 2026 vLLM XPU nightly (tested August 22), graph capture plus MTP produced zero accepted drafts <em>and</em> wrong outputs on every test prompt. Our later qualified INT4 package does combine XPU graphs with MTP 4 (117.53 tok/s on two cards) and passed its exact-output checks, so test the combination on your build rather than assuming either way.</li>
-      <li><strong>The ladder depends on your quant format's kernels, not just the model.</strong> GPTQ weights climbed the ladder on one card; AutoRound INT4 weights collapsed on the identical ladder because their verify kernels are slow at speculative batch shapes. Measure on <em>your</em> weights.</li>
-    </ul>
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="speculative-methods.html"><b>Speculative decoding →</b><span>Try DFlash-2 with DDTree, Qwen4’s 1207 MTP head or PromptLookup.</span></a>
+      <a href="multi-user.html"><b>Serving multiple users →</b><span>Compare one person’s wait with the total work a batch can finish.</span></a>
+      <a href="models.html"><b>Choosing a model →</b><span>Read a model name, estimate memory and check which inputs the model understands.</span></a>
   </div>
-
-  <div class="callout good">
-    <span class="tag">Recommendation</span>
-    <p>Compare an exact-deployment MTP arm with MTP <em>off</em>; keep MTP only when it improves the workload and preserves target output. On the August 2026 AutoRound nightly, graph-on with MTP off was the valid fast path; the qualified September INT4 package runs graphs with MTP 4. Treat concurrency and graph composition as separate gates rather than inherited defaults.</p>
-  </div>
-
-  <div class="related">
-    <h2>Keep going</h2>
-    <div class="related-grid">
-      <a href="speculative-methods.html"><b>Spec methods</b><span>MTP vs DFlash vs draft-model vs none</span></a>
-      <a href="runtimes.html"><b>Runtimes</b><span>Which backend gives you MTP</span></a>
-      <a href="prefill-vs-clockrate.html"><b>Prefill vs clock</b><span>The idle time MTP fills</span></a>
-      <a href="../models/qwen-27b.html"><b>Qwen coverage</b><span>Measured depths, TP cells, closures, and gaps</span></a>
-    </div>
-  </div>
-
-</div></div></main>
+</section>
+</div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 </body>
 </html>

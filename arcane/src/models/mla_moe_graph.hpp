@@ -476,6 +476,7 @@ public:
     const char* spec_kind() const override { return lookup_draft_k_ > 0 ? "lookup" : "none"; }
     bool supports_prompt_lookup() const override { return wide_slots == 1; }
     bool supports_sampling() const override { return true; }
+    bool supports_json_schema() const override { return true; }
     int current_pos() const override { return cur_pos; }
     int slot_ctx_limit() const override { return max_ctx; }
     int max_prefill_chunk() const override { return chunk_limit; }
@@ -538,7 +539,7 @@ private:
         });
     }
 
-    void sample_logits(int first_row, int rows, int pos, int32_t* out) {
+    void sample_logits(int first_row, int rows, int pos, int32_t* out, const JsonVerifyPlan* plan = nullptr) {
         std::vector<sampler::RankLogits> shards;
         uint32_t start = 0;
         for (int r = 0; r < tp; ++r) {
@@ -552,9 +553,16 @@ private:
         // Only greedy rows are sampled in bulk. Sampled rows use their own committed history.
         std::vector<std::vector<int32_t>> histories(rows);
         if (sampling_active()) histories.front() = sampling_row_history();
-        sampler::sample_rows_tp(shards, rows, sampling_, positions, histories, picks, &sampler_scratch_);
-        for (int m = 0; m < rows; ++m)
-            out[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
+        try {
+            sample_target_rows_tp(shards, rows, positions, histories, picks, plan, first_row);
+            for (int m = 0; m < rows; ++m) {
+                if (m == 0 && json_active()) sampler::check_masked_token(picks[m]);
+                out[m] = picks[m] == sampler::kNoToken ? (json_active() ? -1 : 0) : static_cast<int32_t>(picks[m]);
+            }
+        } catch (const sampler::JsonDeadEnd&) {
+            if (tp > 1) tp_comm.barrier.abort();
+            throw;
+        }
     }
 
     static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
@@ -562,10 +570,10 @@ private:
     }
 
     void forward_verify_batch(const int32_t* tokens, int M, int32_t* out_sampled,
-                              const std::vector<int32_t>* stops) {
+                              const std::vector<int32_t>* stops, const JsonVerifyPlan* plan = nullptr) {
         if (M < 1 || M > kVerifyChunkMax) throw std::invalid_argument("MLA: invalid verify width");
         forward_rows(tokens, M, M);
-        if (!sampling_active()) {
+        if (!logits_selection_active()) {
             sample_logits(0, M, cur_pos, out_sampled);
             return;
         }
@@ -576,9 +584,9 @@ private:
             ~RestoreHistory() { hist.resize(size); }
         } restore{sampling_history, sampling_history.size()};
         for (int m = 0; m < M; ++m) {
-            sample_logits(m, 1, cur_pos + m, out_sampled + m);
+            sample_logits(m, 1, cur_pos + m, out_sampled + m, plan);
             if (m + 1 == M || out_sampled[m] != tokens[m + 1] || is_stop(out_sampled[m], stops)) break;
-            sampling_history.push_back(tokens[m + 1]);
+            if (sampling_.has_rep()) sampling_history.push_back(tokens[m + 1]);
         }
     }
 
@@ -590,6 +598,7 @@ private:
 
 public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        if (json_engine_ && json_engine_->stopped()) return -1;
         forward_rows(tokens, M, compute_logits ? 1 : 0);
         int32_t next = -1;
         if (compute_logits) sample_logits(0, 1, cur_pos + M - 1, &next);
@@ -602,18 +611,25 @@ public:
         out_tokens.clear();
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
-        if (max_new <= 0) return;
+        if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
         const int cap = std::min({lookup_draft_k_, max_new - 1, std::max(0, max_ctx - cur_pos - 1),
                                   kVerifyChunkMax - 1});
         int32_t batch[kVerifyChunkMax] = {cur_tok};
-        const int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
-                                                 cur_tok, cap, batch + 1) : 0;
+        int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
+                                           cur_tok, cap, batch + 1) : 0;
         if (nd == 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
         }
         int32_t sampled[kVerifyChunkMax];
-        forward_verify_batch(batch, 1 + nd, sampled, stop_ids);
+        if (json_active()) {
+            const auto plan = json_verify_plan(batch, nd + 1);
+            if (!plan.rows()) return;
+            nd = plan.rows() - 1;
+            forward_verify_batch(batch, nd + 1, sampled, stop_ids, &plan);
+        } else {
+            forward_verify_batch(batch, nd + 1, sampled, stop_ids);
+        }
         int accepted = 0;
         while (accepted < nd && !is_stop(sampled[accepted], stop_ids) &&
                sampled[accepted] == batch[accepted + 1]) ++accepted;

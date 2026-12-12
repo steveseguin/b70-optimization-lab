@@ -3,10 +3,13 @@
 // (single-sequence prefill/decode + optional wide-batch B<=32 multi-sequence decode).
 
 #include "xe2_sampler.hpp"
+#include "json_schema_mask.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,6 +29,94 @@ struct PrefillCacheStats {
     double keep_ms = 0.0;
 };
 
+// Row 0 predicts from the committed prefix. Row m predicts *after* its
+// ancestors and ver_toks[m]. The root input has already been emitted.
+// Build on the sampling rank only. No draft ever steps the live cursor.
+struct JsonVerifyPlan {
+    uint32_t mask_bits = 0, mask_words = 0;
+    json_schema::Mask masks;
+    std::vector<uint8_t> valid;
+
+    int rows() const noexcept { return static_cast<int>(valid.size()); }
+    std::span<const uint32_t> row(int m) const {
+        if (m < 0 || m >= rows()) throw std::out_of_range("json mask: verify row");
+        return std::span<const uint32_t>(masks).subspan(size_t(m) * mask_words, mask_words);
+    }
+
+    static bool mask_has_bit(const json_schema::Mask& mask) noexcept {
+        for (uint32_t w : mask) if (w) return true;
+        return false;
+    }
+
+    JsonVerifyPlan() = default;
+    JsonVerifyPlan(json_schema::Engine& root, uint32_t bits, int count)
+        : mask_bits(bits), mask_words(sampler::mask_words(bits)) {
+        if (count < 1) throw std::invalid_argument("json mask: invalid verify width");
+        if (root.stopped()) return;
+        const auto& m0 = root.allowed_mask();
+        if (!mask_has_bit(m0)) return;
+        sampler::validate_sampler_extent(uint32_t(count), mask_words, sizeof(uint32_t));
+        masks.reserve(size_t(count) * mask_words);
+        valid.reserve(count);
+        append(m0, true);
+    }
+
+    // Before launching a linear verify, use rows() as M (zero if stopped).
+    // Keep the correction row immediately before the first illegal/stop draft.
+    void chain(const json_schema::Engine& root, const int32_t* ver_toks, int M) {
+        if (!rows() || M == 1) return;
+        auto cursor = root;
+        for (int m = 1; m < M; ++m) {
+            if (!cursor.step(ver_toks[m]) || cursor.stopped()) break;
+            const auto& mask = cursor.allowed_mask();
+            if (!mask_has_bit(mask)) break;
+            append(mask, true);
+        }
+    }
+
+    // Preserve the graph's row numbering for a tree. Exact acceptance cannot
+    // enter a rejected edge and ends at a stop. Descendants get a harmless
+    // root mask, never an allowed_mask() call on a stopped engine.
+    template<class Parent>
+    void tree(const json_schema::Engine& root, const int32_t* ver_toks, int M, Parent parent) {
+        if (!rows()) return;
+        std::vector<int> path;
+        for (int m = 1; m < M; ++m) {
+            path.clear();
+            for (int i = m; i > 0; ) {
+                path.push_back(i);
+                const int p = parent(i);
+                if (p < 0 || p >= i) throw std::invalid_argument("json mask: invalid tree parent");
+                i = p;
+            }
+            auto cursor = root;
+            bool ok = true;
+            for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                if (!cursor.step(ver_toks[*it]) || cursor.stopped()) { ok = false; break; }
+            }
+            const json_schema::Mask* next_mask = nullptr;
+            if (ok) {
+                next_mask = &cursor.allowed_mask();
+                if (!mask_has_bit(*next_mask)) ok = false;
+            }
+            if (ok) append(*next_mask, true);
+            else {
+                const size_t offset = masks.size();
+                masks.resize(offset + mask_words);
+                std::copy_n(masks.begin(), mask_words, masks.begin() + offset);
+                valid.push_back(false);
+            }
+        }
+    }
+
+private:
+    void append(const json_schema::Mask& mask, bool reachable) {
+        if (mask.size() != mask_words) throw std::logic_error("json mask: vocabulary width mismatch");
+        masks.insert(masks.end(), mask.begin(), mask.end());
+        valid.push_back(reachable);
+    }
+};
+
 class ModelGraph {
 public:
     virtual ~ModelGraph() = default;
@@ -34,6 +125,39 @@ public:
     // its exact argmax path unless sampling_active() (temperature > 0, repetition penalty or bans).
     // A graph returns true only once its logits paths honour sampling_active(); others refuse non-greedy S.
     virtual bool supports_sampling() const { return false; }
+    // Graphs opt in only after wiring every target head (including verify).
+    // Default graphs stay inactive and complete. Passing nullptr is J reset.
+    virtual bool supports_json_schema() const { return false; }
+    virtual bool json_active() const { return json_engine_ != nullptr; }
+    virtual bool json_complete() const {
+        return !json_engine_ || json_engine_->stopped() || json_engine_->accepting();
+    }
+    virtual void set_json_mode(std::unique_ptr<json_schema::Engine> engine, uint32_t mask_bits = 0) {
+        if (engine && (!supports_json_schema() || !mask_bits))
+            throw std::invalid_argument("json mask: unsupported graph or empty vocabulary");
+        json_mask_bits_ = engine ? mask_bits : 0;
+        json_engine_ = std::move(engine);
+    }
+    bool logits_selection_active() const { return sampling_active() || json_active(); }
+    void json_reset() { if (json_engine_) json_engine_->reset(); }
+    // The worker calls this once per emitted token, including EOS, after
+    // selection/verification. F and rejected or unrequested drafts never commit.
+    void json_commit(int32_t token) {
+        if (json_engine_ && (token < 0 || !json_engine_->step(uint32_t(token)))) throw sampler::JsonDeadEnd();
+    }
+    JsonVerifyPlan json_verify_plan(const int32_t* ver_toks, int M) const {
+        if (!json_engine_) return {};
+        JsonVerifyPlan plan(*json_engine_, json_mask_bits_, M);
+        plan.chain(*json_engine_, ver_toks, M);
+        return plan;
+    }
+    template<class Parent>
+    JsonVerifyPlan json_tree_plan(const int32_t* ver_toks, int M, Parent parent) const {
+        if (!json_engine_) return {};
+        JsonVerifyPlan plan(*json_engine_, json_mask_bits_, M);
+        plan.tree(*json_engine_, ver_toks, M, parent);
+        return plan;
+    }
     virtual bool supports_vision() const { return false; }
     virtual bool supports_video() const { return false; }
     // Wave-10C model-agnostic pictures (serve `I <key> <w> <h> <rgb file>`): encode an 8-bit RGB file (w x h, rows
@@ -174,15 +298,41 @@ public:
 
 protected:
     sampler::SamplingParams sampling_{};
+    std::unique_ptr<json_schema::Engine> json_engine_;
+    uint32_t json_mask_bits_ = 0;
 #if defined(B70_SAMPLER_HAS_SYCL)
-    // Non-greedy pick for one full-vocab logits row on one queue (logits are penalized in place).
+    // Call inside the graph's rank-0 try/abort region when peers are waiting.
+    // A single final prompt/decode row borrows the cached mask without copying.
+    // Verify heads can sample all rows at once or one row at a time.
+    void sample_target_rows_tp(const std::vector<sampler::RankLogits>& ranks, uint32_t M, const uint64_t* abs_pos,
+                               const std::vector<std::vector<int32_t>>& hist, uint32_t* out,
+                               const JsonVerifyPlan* plan = nullptr, uint32_t first = 0) {
+        if (!json_active()) {
+            sampler::sample_rows_tp(ranks, M, sampling_, abs_pos, hist, out, &sampler_scratch_);
+            return;
+        }
+        if (json_engine_->stopped()) throw sampler::JsonDeadEnd();
+        const uint32_t words = sampler::mask_words(json_mask_bits_);
+        std::span<const uint32_t> masks;
+        if (plan) {
+            if (plan->mask_bits != json_mask_bits_ || uint64_t(first) + M > uint32_t(plan->rows()))
+                throw std::invalid_argument("json mask: verify plan does not cover target rows");
+            masks = std::span<const uint32_t>(plan->masks).subspan(size_t(first) * words);
+        } else {
+            if (M != 1 || first) throw std::invalid_argument("json mask: missing verify plan");
+            masks = json_engine_->allowed_mask();
+        }
+        sampler::apply_mask_and_sample_rows_tp(ranks, M, sampling_, abs_pos, hist, masks, words, json_mask_bits_,
+                                                out, &sampler_scratch_);
+    }
+    // Pick for one full-vocab logits row on one queue (logits are penalized in place).
     // pos_after = sequence length after this row's token, so the row samples at abs_pos = pos_after - 1.
-    int32_t sample_last_row_1rank(sycl::queue& q, float* logits, int vocab, int pos_after) {
+    int32_t sample_last_row_1rank(sycl::queue& q, float* logits, int vocab, int pos_after,
+                                  const JsonVerifyPlan* plan = nullptr, uint32_t row = 0) {
         const uint64_t pos = static_cast<uint64_t>(std::max(pos_after - 1, 0));
         const std::vector<std::vector<int32_t>> hist{sampling_row_history()};
         uint32_t tok = 0;
-        sampler::sample_rows_1rank(q, logits, 1, static_cast<uint32_t>(vocab), sampling_, &pos, hist, &tok,
-                                   &sampler_scratch_);
+        sample_target_rows_tp({{&q, logits, static_cast<uint32_t>(vocab), 0}}, 1, &pos, hist, &tok, plan, row);
         return tok == sampler::kNoToken ? 0 : static_cast<int32_t>(tok);
     }
     // Wave-10C: grow-only device scratch for every sampled step of this graph (no per-step malloc/free). Each rank

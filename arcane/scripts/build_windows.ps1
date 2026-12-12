@@ -1,0 +1,69 @@
+# Run from PowerShell in an x64 oneAPI environment. CMake owns the compiler
+# and device-link flags. Check its actual source list before compiling.
+[CmdletBinding()]
+param(
+    [ValidateSet('intel_gpu_bmg_g31', 'intel_gpu_bmg_g21', 'spir64')]
+    [string]$B70_AOT_TARGET = $(if ($env:B70_AOT_TARGET) { $env:B70_AOT_TARGET } else { 'intel_gpu_bmg_g31' }),
+    [string]$BuildDir,
+    [string]$Compiler = 'icx',
+    [ValidateRange(1, 256)][int]$Jobs = 1,
+    [ValidateRange(1, 256)][int]$LinkJobs = 1,
+    [switch]$ConfigureOnly,
+    [switch]$TokenizerOnly
+)
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (!$BuildDir) {
+    $BuildDir = Join-Path $root "build/windows-$B70_AOT_TARGET"
+}
+$engineSources = @(
+    'src/models/inkling2_tu.cpp'
+    'src/models/qwen4_tu.cpp'
+    'src/models/qwen35_tu.cpp'
+    'src/models/other_models_tu.cpp'
+    'src/models/mla_moe_tu.cpp'
+    'src/models/lfm3_tu.cpp'
+    'tools/b70_engine.cpp'  # b70_engine_main
+)
+$tokenizerSource = 'tools/arcane_tokenizer.cpp'
+foreach ($tool in @('cmake', 'ninja', $Compiler)) {
+    if (!(Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
+        throw "Cannot find $tool. Start PowerShell from the x64 Intel oneAPI command prompt."
+    }
+}
+if (!(Select-String -LiteralPath (Join-Path $root 'include/runtime/platform.hpp') -SimpleMatch 'set_binary_stdio(' -Quiet)) {
+    throw 'Apply w17c_windows_portability.diff to the validation copy before configuring.'
+}
+
+$config = @(
+    '-S', $root, '-B', $BuildDir, '-G', 'Ninja'
+    "-DCMAKE_CXX_COMPILER=$Compiler", '-DCMAKE_BUILD_TYPE=Release'
+    '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON', '-DB70_BUILD_ENGINE=ON'
+    "-DB70_AOT_TARGET=$B70_AOT_TARGET", "-DB70_LINK_JOBS=$LinkJobs"
+)
+& cmake @config
+if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
+
+$database = Get-Content -Raw -LiteralPath (Join-Path $BuildDir 'compile_commands.json') | ConvertFrom-Json
+$actual = @($database | ForEach-Object { [IO.Path]::GetFullPath($_.file) })
+$expected = @(($engineSources + $tokenizerSource) | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $root $_)) })
+if (Compare-Object -ReferenceObject $expected -DifferenceObject $actual) {
+    throw 'Unexpected compiler inputs. Check scripts/build.sh, CMakeLists.txt and build_windows.ps1.'
+}
+if ($ConfigureOnly) {
+    Write-Host 'SKIPPED compilation and link (-ConfigureOnly). Verified seven engine sources and the tokenizer.'
+    return
+}
+$targets = @('arcane_tokenizer')
+if ($TokenizerOnly) {
+    Write-Host 'SKIPPED b70_engine (-TokenizerOnly).'
+} else {
+    $targets += 'b70_engine'
+}
+& cmake --build $BuildDir --parallel $Jobs --target @targets
+if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
+foreach ($target in $targets) {
+    $output = Get-Item -LiteralPath (Join-Path $BuildDir "$target.exe")
+    if (!$output.Length) { throw "Empty executable $output" }
+    Write-Host "Built $($output.FullName)"
+}

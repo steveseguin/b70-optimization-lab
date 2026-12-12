@@ -1,11 +1,17 @@
 # Arcane on Intel Arc Pro B70
 
-Arcane runs local models on Intel Xe2 using SYCL, ESIMD and XMX. The `b70` CLI
-downloads weights and starts a dashboard. The [HTTP server](serve/universal_server.py)
-handles chat, streaming, media and batching. One `b70_engine` process (also called
-`arcane`) loads a model and executes the [worker protocol](ARCHITECTURE.md#worker-pipe-protocol).
+Arcane is a native Intel Xe2 inference engine. A single `b70_engine` worker
+(also called `arcane`) loads one model graph. The Python server handles HTTP,
+scheduling and streaming. The [b70 CLI](../cli/README.md) manages downloads,
+launches and the browser dashboard.
 
-[Install](#60-second-quickstart) · [Model matrix](#supported-models) · [Quality](#quality-modes) · [API and media](#http-and-multimodal-inputs) · [Build](#from-this-checkout) · [Troubleshooting](#troubleshooting)
+| I need… | Go to |
+| --- | --- |
+| A working example | [Quickstart](#60-second-quickstart) · [Troubleshooting](#troubleshooting) |
+| A compatible build | [Intel GPU support matrix](../docs/intel-gpu-support-matrix.md) · [Windows validation plan](../docs/windows-port-and-validation-plan.md) · [Multiple GPUs](../cli/README.md#multiple-gpus) |
+| Model requirements | [Models and slots](#supported-models) · [Weights](#weight-formats) · [Drafting](#drafting) · [Quality](#quality-modes) |
+| An integration | [HTTP routes](#http-and-multimodal-inputs) · [Constrained JSON](#constrained-json) · [Media](#images-and-video) · [Worker pipe](ARCHITECTURE.md#worker-pipe-protocol) · [Prefix replay](#full-prompt-replay-and-incremental-input-on-qwen4) |
+| Source and tests | [Engine layers](#how-a-request-reaches-the-gpu) · [Build](#from-this-checkout) · [Directory map](../DIRECTORY_MAP.md) |
 
 ## 60-second quickstart
 
@@ -18,33 +24,60 @@ libraries. No oneAPI install is needed. Budget extra time for the initial downlo
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
+b70 list
 b70 pull qwen3.5-4b --vision
-b70 run qwen3.5-4b --prompt "Explain a solar eclipse in one sentence."
+b70 info qwen3.5-4b --ctx 8k
+b70 run qwen3.5-4b --ctx 8k --prompt "Explain a solar eclipse in one sentence."
 b70 serve qwen3.5-4b --port 8001
 ```
 
-`pull` downloads the model, projector and runtime. `run` answers once, then frees the
-worker. Omit `--prompt` for interactive chat (`/exit` to quit). While `serve` runs,
-open [the dashboard](http://127.0.0.1:8001/ui) or check
+`pull` downloads the model, projector and runtime. `info` estimates memory use.
+`run` answers once, then frees the worker. Omit `--prompt` for interactive
+chat (`/exit` to quit). While `serve` runs, open
+[the dashboard](http://127.0.0.1:8001/ui) or check
 [worker health](http://127.0.0.1:8001/health). Stop with **Ctrl+C**.
 
-Run any one request in a second terminal. OpenAI and Ollama chat work with the
-pinned v1.6 server. [Switch to a source build](#use-your-build-with-b70) for
-Anthropic Messages, Ollama `/api/generate`, native video and transcription.
+Try either chat request in a second terminal with the pinned v1.6 server.
 
 ```bash
 # OpenAI chat
-curl -fsS http://127.0.0.1:8001/v1/chat/completions --json '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"Say hello."}],"max_tokens":128}'
+curl -fsS http://127.0.0.1:8001/v1/chat/completions \
+  --json '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"Say hello."}],"max_tokens":128}'
+
 # Ollama chat
-curl -fsS http://127.0.0.1:8001/api/chat --json '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
-# Anthropic Messages (current server required)
-curl -fsS http://127.0.0.1:8001/v1/messages --json '{"model":"qwen3.5-4b","max_tokens":128,"messages":[{"role":"user","content":"Say hello."}]}'
+curl -fsS http://127.0.0.1:8001/api/chat \
+  --json '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
 ```
+
+[Switch to a source build](#use-your-build-with-b70) for Anthropic Messages,
+Ollama `/api/generate`, constrained JSON, native video and transcription.
+
+```bash
+# Anthropic Messages
+curl -fsS http://127.0.0.1:8001/v1/messages \
+  --json '{"model":"qwen3.5-4b","max_tokens":128,"messages":[{"role":"user","content":"Say hello."}]}'
+```
+
+## How a request reaches the GPU
+
+![Current Arcane architecture from HTTP, b70 and the worker pipe through ModelGraph and Xe2 kernels to memory, peer transfers and media](../docs/assets/arcane-architecture-overview.svg)
+
+| Layer | What it owns |
+| --- | --- |
+| [b70 daemon](../cli/b70_cli/daemon.py) | Serves `GET /ui`, selects the active model and forwards requests. |
+| [Python server](serve/universal_server.py) | Adapts HTTP requests, schedules slots and sends line-oriented commands to each worker over its `--serve` pipe. |
+| [Engine](src/engine.hpp) and [ModelGraph](src/models/model_graph.hpp) | Select a graph from checkpoint metadata. The [seven translation units](ARCHITECTURE.md#dispatch-and-translation-units) link into one executable. |
+| [Shared kernels](include/kernels/) | Implement operations such as attention, expert routing and sampling with SYCL, XMX matrix engines and explicit SIMD (ESIMD). |
+| [Runtime](include/runtime/) | Coordinates cards and manages memory. [Level Zero peer transfers](include/runtime/tp_allreduce.hpp) can fall back to host staging. [Virtual KV memory](include/runtime/xe2_vmm_kv.hpp) maps pages of at least 2 MiB. [Prefix snapshots](include/runtime/xe2_host_cache.hpp) live in host RAM. |
+
+On a compatible graph, the worker encodes pixels. The [audio helper](#audio-on-the-main-port)
+transcribes speech before the language model sees it. Check the worker's advertised
+capabilities for the model and version you actually loaded.
 
 ## Supported models
 
-The [host CLI](tools/b70_engine.cpp) and [engine](src/engine.hpp) dispatch on **17
-GGUF architecture keys**. Only Qwen4 also loads a safetensors target directory.
+The [host CLI](tools/b70_engine.cpp) and [engine](src/engine.hpp) dispatch on
+**17 GGUF architecture keys**. Only Qwen4 also loads a safetensors target directory.
 This table describes the **current source**. Use the [v1.6 sweep](../docs/release-notes/arcane-v1.6-sweep-receipts.json)
 for release measurements and the [tracker](../notes/2026-12-06-master-tracker-and-north-star.md)
 for later changes. A model can have several weight variants and a key can cover
@@ -59,7 +92,7 @@ below are engine limits for compatible shapes with enough VRAM.
 | [Inkling-2](src/models/inkling2_graph.hpp) · `inkling2`, `inkling2_loop` | Mini UD-IQ4_XS, GSQ-RCO-IQ2_S, mixed NVFP4 experts | TP 1/2/4 on one slot. [Wide](src/models/inkling2_wide.hpp) uses one card and up to 32 slots. | Single sequence supports DFlash-2, images and prefix files. Wide uses plain text decoding. |
 | [Qwen3.5 family](src/models/qwen35_graph.hpp) · `qwen35`, `qwen35moe` | Qwen3.5/3.6/3.8 and Ornith-1.5 9B or 35B-A3B, including Q4_K_M | TP 1/2/4, one slot | Embedded `nextn` or external MTP. Images and video with compatible weights. |
 | [Ternary-Bonsai](src/models/ptq10_ops.hpp) · `qwen35` | 2.5-27B with Prism rotations and PTQ1_0 | One card, one slot | Embedded MTP. Reduced-precision [XMX prefill](include/kernels/quant/xe2_ptq1.hpp) is limited to eligible lossy work. |
-| [Gemma-4](src/models/gemma4_graph.hpp) · `gemma4` | 26B-A4B MoE (UD-Q8_K_XL), 12B dense, E4B with per-layer embeddings | TP 2/4 for compatible 26B and 12B models on one slot. E4B and wide batches use one card. | Assistant MTP and 12B `gemma4uv` images each need one slot. |
+| [Gemma-4](src/models/gemma4_graph.hpp) · `gemma4` | 26B-A4B MoE (UD-Q8_K_XL), 12B dense, E4B with per-layer embeddings | TP 1/2/4 for compatible 26B and 12B models on one slot. E4B and wide batches use one card. | Assistant MTP and 12B `gemma4uv` images each need one slot. |
 | [MLA MoE](src/models/mla_moe_graph.hpp) · `glm4moelite`, `deepseek2` | GLM-4.7-Flash UD-Q4_K_XL, DeepSeek-Coder-V2-Lite Q4_K_M | TP 1/2/4, one slot | Absorbed-latent FlashMLA and PromptLookup. |
 | [LFM](src/models/lfm3_graph.hpp) · `lfm3`, `lfm2`, `lfm2moe` | LFM3 NVFP4, LFM2/2.5 dense or MoE, LFM2-VL Q8_0 or Q2_K | One card, one slot | PromptLookup. LFM2-VL uses an `lfm2` or `lfm2v` image projector. |
 | [DenseGraph](src/models/dense_graph.hpp) · `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Llama, Qwen2/3, Qwen3 MoE, Phi3 and MiniCPM5-2B Q4_K_M | TP 1/2/4, up to 64 slots | PromptLookup on one slot. |
@@ -69,10 +102,37 @@ keeps 512 latent values and 64 rotary features per position and layer. The
 [GLM-4.7-Flash checks](../docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json)
 compare prefill and verified lookup with the reference path.
 
-Use `--cards 0,1` to split a compatible model or `--slots 2` for continuous batching
-on a wide graph. The `b70` CLI caps `--slots` at 32. For two independent model
-copies use `--replicas 2 --replica-cards '0;1'` on the server. Check the load log
-for the [physical PCI addresses](ARCHITECTURE.md#device-identity) in card order.
+### Cards, replicas and slots
+
+These are **`b70 serve` options**. The Python server starts replicas.
+Each engine process runs one replica on its assigned card or group of cards.
+
+| Goal | Option | What changes |
+| --- | --- | --- |
+| Split one model | `--cards 0,1` | Two cards share a compatible graph. Check the [physical PCI addresses](ARCHITECTURE.md#device-identity) in the load log. |
+| Handle independent requests | `--replicas 2 --replica-cards '0;1'` | Two workers, each with its own weights and prefix state. |
+| Batch within a worker | `--slots 2` | A wide graph advances two sequences. The CLI accepts up to 32 slots, subject to the model limits above. |
+
+For native Inkling-2-Mini, add `--profile concurrent` for replicas or multiple
+slots. The [CLI planner](../cli/b70_cli/planner.py) selects one card per
+replica for `gemma4` and `qwen3moe`. Use the [direct server](#direct-http-server)
+to split compatible models from those families. Verify `cards`, `tp` and
+`replica_status` at `/health`.
+
+<details>
+<summary>See the v1.6 text benchmarks by topology and quality</summary>
+
+The [release table](../README.md#intel-arc-pro-b70-benchmarks) and
+[per-prompt receipts](../docs/release-notes/arcane-v1.6-sweep-receipts.json)
+cover single-user, short-prompt decode. The 8K label describes the configured
+window. Each bar averages code, math and prose with a fresh process for each
+prompt. Blue is Lossless. Both other presets can change the output.
+
+![Qwen4 with DFlash-2, grouped by weight format and B70 count](../docs/assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2-8k-context.png)
+
+![Inkling, Qwen3.8 and Gemma release decode with one or more B70s](../docs/assets/arcane-v1.6-b70-qwen4-chart-flagship-multi-model-stack-8k-context.png)
+
+</details>
 
 ### Weight formats
 
@@ -95,7 +155,7 @@ graph checks the type and dimensions of each tensor it uses.
 
 Choose one method per sequence. Lossless mode verifies the proposals with the
 unchanged target. These are **engine flags**. For `b70 run` and `b70 serve`,
-see the [CLI options](../cli/b70_cli/main.py).
+see the [CLI guide](../cli/README.md) and [argument parser](../cli/b70_cli/main.py).
 
 | Method | Configuration and limits |
 | --- | --- |
@@ -142,6 +202,23 @@ the calls streamed as `delta.tool_calls`.
 | `POST /v1/audio/transcriptions`, `POST /audio/transcriptions` | Transcribe a multipart upload on the main HTTP port with a configured audio helper. |
 | `GET /ui` | The [b70d dashboard](../cli/b70_cli/dashboard.py) served by `b70 serve` shows model capabilities, helper presets and a drag-and-drop media tester. Direct `universal_server.py` launches expose the APIs only. |
 
+### Constrained JSON
+
+Use the [current engine and server](#use-your-build-with-b70). Check
+`capabilities.json_schema` at `GET /health` for `true` before sending a
+constraint. The equivalent worker flag is `json_schema=1` in `@@CAP`.
+
+| API | Request field | Accepted value |
+| --- | --- | --- |
+| OpenAI chat or completions | `response_format` | `{"type":"json_object"}` or a [named JSON schema](../docs/faq.md#constrained-json) |
+| Ollama chat or generate | `format` | `"json"` or a schema object |
+| Anthropic Messages | `output_config.format` | An object with `"type":"json_schema"` and a `schema` field |
+
+Strict mode is required and defaults to true. Leave thinking off. The server
+accepts a [subset of JSON Schema](serve/test_json_schema_serving.py) and
+returns HTTP 400 for unsupported keywords. Check for truncation before
+parsing the reply, especially with a low output token limit.
+
 ### Images and video
 
 **Vision with a local projector.** For catalog weights, fetch the projector once
@@ -151,8 +228,12 @@ with `b70 pull qwen3.5-4b --vision`. For local GGUFs, the
 for a compatible one-slot launch unless a vision helper was requested. Use
 `--no-vision` to opt out or `--vision` to request it explicitly. Automatic attachment
 doesn't download a missing file. Direct engine and Python server launches take
-`--vision /path/to/mmproj.gguf`. For a text-only model, `--vision-helper qwen3.5-4b`
-or a helper URL supplies OCR or descriptions as text.
+`--vision /path/to/mmproj.gguf`.
+
+**Vision for a text-only model.** With the helper weights and projector
+downloaded, add `--vision-helper qwen3.5-4b` to `b70 serve`. The helper uses
+another free card by default and sends OCR results or descriptions as text.
+You can also supply an OpenAI-compatible helper URL.
 
 For OpenAI chat, send this body to `POST /v1/chat/completions` with the media in the
 user's `content` array. The example assumes `start.png` and `clip.mp4` are under
@@ -195,6 +276,19 @@ user's `content` array. The example assumes `start.png` and `clip.mp4` are under
   frames. `ARCANE_VIDEO_NATIVE=0`
   selects this fallback explicitly.
 
+<details>
+<summary>Read the image benchmarks and OCR checks</summary>
+
+The [Wave 16S receipt](../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json)
+records image encoding and output checks. The chart also shows replicated HTTP
+turns and an orange cached helper follow-up. Its footer describes an [earlier
+run](../docs/release-notes/arcane-v1.6p-vision-receipts.json). See the
+[chart guide](../docs/README.md#arcane-charts-and-receipts) for how to compare these.
+
+![Image and multimodal measurements across input resolutions and model configurations](../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png)
+
+</details>
+
 ### Audio on the main port
 
 Add `--audio-helper asr:whisper-tiny.en` to the server command for the managed
@@ -230,6 +324,18 @@ and MLA. The sixth (`other_models_tu.cpp`) covers Gemma and DenseGraph.
 [`tools/b70_engine.cpp`](tools/b70_engine.cpp) owns the host CLI and worker loop.
 The CPU tokenizer builds separately.
 
+<details>
+<summary>Locate the files before changing the engine</summary>
+
+![Repository tree showing the distinction between root tools and the engine tools, server, kernels and model sources](../docs/assets/arcane-repo-layout.svg)
+
+**Keep model support in the unified engine.** Extend an existing graph or
+[register a new family](ARCHITECTURE.md#adding-a-model-family) in `src/models/`.
+Use [shared kernels](include/kernels/) across graphs. See the
+[directory map](../DIRECTORY_MAP.md) for tests, receipts and archived experiments.
+
+</details>
+
 ### CPU-only tests
 
 Start here with Python 3, Git and a C++20 host compiler. These checks need no
@@ -244,6 +350,13 @@ python3 -B arcane/tests/test_loader_and_build_safety.py
 ```
 
 See [Contributing](../CONTRIBUTING.md#cpu-only-checks) for the shared C++ tests.
+
+### Choose a build
+
+| Goal | Script | Output with the examples below |
+| --- | --- | --- |
+| Iterate on a kernel | [build_dev.sh](scripts/build_dev.sh) | `arcane/build/arcane_dev`, compiled for the device on first use |
+| Validate a B70 build | [build.sh](scripts/build.sh) | `arcane/build/b70_engine` and its `arcane` alias, compiled ahead of time for G31 |
 
 ### Fast development build
 

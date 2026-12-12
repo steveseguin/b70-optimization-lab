@@ -3,101 +3,93 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Arcane v1.6, llama.cpp and vLLM on Intel Arc — neural.download</title>
-<meta name="description" content="Choose an Intel Arc runtime. Learn how Arcane v1.6 handles quality modes, speculative decoding, long context, multiple B70s and multimodal input.">
+<title>Arcane v1.7a, llama.cpp and vLLM on Intel Arc — neural.download</title>
+<meta name="description" content="Choose an Arcane v1.7a source build or the v1.6 Linux bundle, inspect Level Zero peer access and compare a host-staged run.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn/runtimes.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/runtimes.html">
-<meta property="og:title" content="Arcane v1.6, llama.cpp and vLLM on Intel Arc — neural.download">
-<meta property="og:description" content="Choose an Intel Arc runtime. Learn how Arcane v1.6 handles quality modes, speculative decoding, long context, multiple B70s and multimodal input.">
+<meta property="og:title" content="Arcane v1.7a, llama.cpp and vLLM on Intel Arc — neural.download">
+<meta property="og:description" content="Choose an Arcane v1.7a source build or the v1.6 Linux bundle, inspect Level Zero peer access and compare a host-staged run.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/runtimes.html">
-<meta name="twitter:title" content="Arcane v1.6, llama.cpp and vLLM on Intel Arc — neural.download">
-<meta name="twitter:description" content="Choose an Intel Arc runtime. Learn how Arcane v1.6 handles quality modes, speculative decoding, long context, multiple B70s and multimodal input.">
+<meta name="twitter:title" content="Arcane v1.7a, llama.cpp and vLLM on Intel Arc — neural.download">
+<meta name="twitter:description" content="Choose an Arcane v1.7a source build or the v1.6 Linux bundle, inspect Level Zero peer access and compare a host-staged run.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"Arcane v1.6, llama.cpp and vLLM on Intel Arc","description":"Choose an Intel Arc runtime. Learn how Arcane v1.6 handles quality modes, speculative decoding, long context, multiple B70s and multimodal input.","url":"https://neural.download/learn/runtimes.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","Arcane v1.6"]}
+{"@context":"https://schema.org","@type":"TechArticle","name":"Arcane v1.7a, llama.cpp and vLLM on Intel Arc","description":"Choose an Arcane v1.7a source build or the v1.6 Linux bundle, inspect Level Zero peer access and compare a host-staged run.","url":"https://neural.download/learn/runtimes.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Arcane v1.7a, llama.cpp and vLLM on Intel Arc","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Arcane v1.6, llama.cpp and vLLM on Intel Arc","item":"https://neural.download/learn/runtimes.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Arcane v1.7a, llama.cpp and vLLM on Intel Arc","item":"https://neural.download/learn/runtimes.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
-<style>
-  [id] { scroll-margin-top: 86px; }
-  .prose { overflow-wrap: anywhere; }
-  .chart img { max-width: 100%; height: auto; }
-</style>
 </head>
-<body>
+<body class="learn article-page" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="../models/">Models</a>
-    <a href="../learn.html" aria-current="page">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 07</p>
-  <p class="eyebrow">Pick your setup</p>
-  <h1>Choosing a runtime for Intel Arc</h1>
-  <p>A runtime loads the model, reads your prompt and generates the answer. Start with Arcane v1.6 for supported B70 models. If you want to reproduce a result, use the exact runtime and settings in its recipe.</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 07 <span>/</span> Arcane v1.7a</p>
+  <h1>Running Arcane on Intel Arc</h1>
+  <p>The runtime loads the weights and runs the model. The server receives your requests. Match the two before you test a new feature or compare two machines.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose">
-
-  <div class="tldr">
-    <h2>The short version</h2>
-    <ul>
-      <li><strong>Arcane v1.6</strong> runs several model families in one Xe2 engine. The Linux download includes the Intel libraries. You need a GPU driver and model weights.</li>
-      <li><strong>llama.cpp with SYCL</strong> runs GGUF models, including the lab’s single-card reference recipes.</li>
-      <li><strong>vLLM with XPU</strong> serves multiple users and splits supported models across cards. Match the container version to the recipe.</li>
-      <li><strong>XPU</strong> is the Intel GPU target in PyTorch. Some older guides also mention IPEX-LLM, a separate Intel acceleration library.</li>
-    </ul>
-  </div>
-  <p><strong>Running Arcane?</strong> Jump to the <a href="#current-build">current build</a>, <a href="#multi-gpu">multi-GPU checks</a>, <a href="../guides.html#multimodal">vision, video and audio setup</a> or <a href="../guides.html#api">client recipes</a>.</p>
-
-  <h2>Which runtime fits your model?</h2>
-  <h3>Arcane v1.6</h3>
-  <p>The lab’s <a href="../own-runtime.html">unified Xe2 runtime</a> uses C++20, SYCL and explicit SIMD (ESIMD). Model families such as Qwen4, Inkling-2-Mini and Gemma 4 share the same GPU kernels. The <a href="../downloads.html#universal-release">prebuilt Linux bundle</a> ships SYCL and Level Zero with <code>bin/arcane</code>, so you can run it without installing oneAPI.</p>
-  <p>For a long chat, Arcane’s <strong>Unified Paged KV</strong> uses the GPU’s hardware memory management unit (MMU) to map 2 MiB pages as the cache grows. The lab checked Qwen4 XeBit4 with 128K and 262,144-token windows and Inkling with 512K configured. A separate <a href="../downloads.html#context">four-card Qwen4 test</a> actually read 128,000 tokens.</p>
-
-  <h3>llama.cpp with SYCL</h3>
-  <p>Choose a <a href="../guides.html?q=llama.cpp">GGUF recipe</a> that matches your card count and weight format. Some recipes use the target model alone. Others add a matching draft file or <a href="mtp-ladder.html">multi-token prediction (MTP)</a> head. Check which files the recipe tested before switching on drafting.</p>
-
-  <h3>vLLM with XPU</h3>
-  <p>Continuous batching lets requests join and leave while the server is running. Tensor parallelism lets cards share the work inside each layer. The <a href="../guides.html?q=vLLM">vLLM recipes</a> pin the software and settings used for each measurement, including the cache precision and any draft model.</p>
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#choice">Choose a runtime</a>
+    <a href="#current-build">Build from source</a>
+    <a href="#multi-gpu">Multi-GPU checks</a>
+    <a href="#prefix-cache">Cache isolation</a>
+  </aside>
+  <article class="prose">
+  <h2 id="choice">Which runtime fits your model?</h2>
+  <p><strong>Arcane v1.7a</strong> uses a unified C++/SYCL/ESIMD binary for Intel Xe2. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md#dispatch-and-translation-units">7-TU build</a> links six translation units for model code and one for the host command line. They share GPU kernels. The loader recognizes 17 GGUF architecture keys across <a href="models.html">17+ architectures and variants</a>, plus Qwen4 safetensors.</p>
+  <p><strong>Replaying an older result?</strong> Match the recipe’s runtime. The <a href="../guides.html?q=llama.cpp">llama.cpp recipes</a> use SYCL builds for GGUF files. The <a href="../guides.html?q=vLLM">vLLM XPU recipes</a> pin containers, batching settings and patches. The same model name can hide different weight formats and arithmetic.</p>
+  <aside class="callout key"><strong class="tag">Which version do I have?</strong>
+    <p>The <a href="../downloads.html#universal-release">v1.6 Linux bundle</a> includes the Intel runtime libraries. You need a GPU driver and weights. The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">v1.7a lab checks</a> cover a later source build. Use matching source for native video, audio helpers and standalone PromptLookup.</p>
+  </aside>
 
   <h2 id="current-build">Use a matching engine and server</h2>
-  <p>The v1.6 bundle is the reference for the release tables. Native video, the audio proxy and standalone PromptLookup need newer code. With the <a href="../downloads.html#cli-install">current CLI</a>, set <code>B70_ENGINE_DIR</code> to a current extracted bundle. To build one from the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/README.md#connect-open-webui">source checkout</a> instead, run this in Bash from the repository root with Intel oneAPI installed.</p>
+  <p>Install the <a href="../downloads.html#cli-install">b70 CLI</a> and follow the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#use-your-build-with-b70">B70 build instructions</a>. From the repository root in Bash with Intel oneAPI installed, point this shell at the engine, server and shared files in the same checkout.</p>
   <pre class="command"><code>source /opt/intel/oneapi/setvars.sh
+B70_REUSE_OBJ=1 bash arcane/scripts/build.sh arcane/build/b70_engine
 export B70_ENGINE_DIR="$(mktemp -d)"
-bash arcane/scripts/build.sh "$B70_ENGINE_DIR/bin/b70_engine" &amp;&amp;
-  ln -s "$PWD/arcane/serve" "$B70_ENGINE_DIR/serve"</code></pre>
-  <p>Keep this shell for the launch. The CLI looks for <code>bin/b70_engine</code> and <code>serve/universal_server.py</code> together. Use <code>--no-engine</code> on model pulls when you already have the matching engine.</p>
+ln -s "$PWD/arcane/build" "$B70_ENGINE_DIR/bin"
+ln -s "$PWD/arcane/serve" "$B70_ENGINE_DIR/serve"
+ln -s "$PWD/arcane/share" "$B70_ENGINE_DIR/share"
+export B70_UNIVERSAL_ENGINE_DIR="$B70_ENGINE_DIR"
+b70 doctor</code></pre>
+  <p>Continue in this shell. The universal loader checks <code>B70_UNIVERSAL_ENGINE_DIR</code> first. Use <code>--no-engine</code> when pulling just the weights. When finished, stop the server and run <code>unset B70_UNIVERSAL_ENGINE_DIR B70_ENGINE_DIR</code> to restore normal discovery.</p>
+  <p>For one GPU, start with the <a href="../guides.html#api">client recipes</a>. Check <code>/health</code> for the effective quality mode, cache precision and media capabilities. Open <code>/ui</code> on a <code>b70 serve</code> launch to try <a href="../guides.html#multimodal">image, video or audio input</a>. The direct Python server exposes the APIs only.</p>
 
-  <h2 id="multi-gpu">Multi-GPU P2P &amp; PCIe BAR checks</h2>
+  <h2 id="multi-gpu">Direct Level Zero GPU P2P</h2>
   <p>Tensor parallelism (TP) splits one model across cards. TP2 uses two cards and TP4 uses four. Each layer needs results from its peers. Direct peer-to-peer (P2P) access lets cards exchange those results over PCIe. Host staging copies them through system RAM.</p>
 
   <h3 id="rebar">1. Verify Resizable BAR on every selected card</h3>
@@ -129,64 +121,35 @@ grep -E 'Loaded|Direct GPU P2P|P2P disabled' "$log"</code></pre>
   <p>Send a <a href="../guides.html#openai">greedy chat request</a> using <code>"model":"qwen4-35b-a3b"</code>. Stop the first server with Ctrl+C. Restart with <code>--p2p off</code> (alias <code>--no-p2p</code>) and look for <code>P2P disabled</code>.</p>
   <pre class="command"><code>B70_HOST_CACHE=0 b70 serve qwen4-35b-a3b --cards 0,1 --slots 1 \
   --quality lossless --no-drafter --no-vision --p2p off --port 8001</code></pre>
-  <p>Repeat the same request on the fresh worker. Check output agreement before comparing latency. For TP4, stop the worker and use <code>--cards 0,1,2,3</code> in both commands. To isolate just the fused kernel, keep <code>--p2p auto</code> on a confirmed direct path and add <code>B70_TP_P2P_HC_FUSED=0</code> before <code>b70 serve</code>. See the <a href="../docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">two- and four-card checks</a>.</p>
+  <p>Repeat the same request on the fresh worker. Check output agreement before comparing latency. For TP4, stop the worker and use <code>--cards 0,1,2,3</code> in both commands. To isolate just the fused kernel, keep <code>--p2p auto</code> on a confirmed direct path and add <code>B70_TP_P2P_HC_FUSED=0</code> before <code>b70 serve</code>. Stop each test with Ctrl+C.</p>
 
-  <h3 id="prefix-cache">TP2 and TP4 cache isolation</h3>
+  <h2 id="prefix-cache">Was the prompt read from scratch?</h2>
   <p>For regular single-slot Qwen4 chat, omit <code>B70_HOST_CACHE=0</code> to allow <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#qwen4-prefix-reuse-over-http">HostPrefixCache</a>. Each worker keeps its own snapshots in host RAM, with separate state for each card. A new TP4 worker starts cold even if a TP2 worker just saw the same conversation. Separate replicas also have independent caches.</p>
   <p>To test reuse, send the full conversation twice to one worker. Read <code>usage.prompt_tokens_details.cached_tokens</code> in the second response. A positive value confirms a hit. Missing accounting leaves reuse unknown. Keep replay timing separate from fresh-prompt tests. Stop the server with Ctrl+C when done.</p>
-  <div class="callout warn">
-    <span class="tag">Measuring idle power on drm/xe</span>
-    <p>Avoid tight polling loops over <code>/proc/&lt;pid&gt;/fdinfo</code> or <code>hwmon</code>. Reading telemetry can wake an idle GPU or keep it awake. Close live dashboards and stop pollers, let the system settle, then use an external meter for <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/common/README.md#measuring-idle-power">whole-system idle power</a>.</p>
+  <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave 17A Qwen4 tests</a> checked direct P2P against host staging and separately verified restoring a prompt-only snapshot. The two tests answer different questions. Cache hits bypass work and must be excluded from cold timing.</p>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="hardware.html"><b>Choosing hardware →</b><span>Check memory, the PCIe connection and software support before adding cards.</span></a>
+      <a href="speculative-methods.html"><b>Speculative decoding →</b><span>Try DFlash-2 with DDTree, Qwen4’s 1207 MTP head or PromptLookup.</span></a>
+      <a href="multi-user.html"><b>Serving multiple users →</b><span>Compare one person’s wait with the total work a batch can finish.</span></a>
   </div>
-
-  <h2>What a same-card test can tell you</h2>
-  <p>One reader tested two Qwen3.8-27B setups on the same B70. Both used MTP at depth two. <span class="badge comm">Community</span></p>
-  <figure class="chart">
-    <h4>llama.cpp vs vLLM on one card</h4>
-    <img src="assets/runtime-1card.svg" alt="Bar chart: llama.cpp SYCL about 29 tokens per second versus vLLM XPU about 52 tokens per second on the same single card.">
-    <figcaption>The reader reported about 29 tok/s with llama.cpp SYCL and Q5_K_M weights, and 52.2 tok/s with vLLM XPU and GPTQ INT4. The vLLM run also used FP8 KV and enabled prefix caching. The different settings prevent attributing the gap to the runtime alone. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/community/field-reports/reddit-arc-b70-vllm-52tps/README.md">Field report and limitations</a>.</figcaption>
-  </figure>
-
-  <h2>Choose your Arcane settings</h2>
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Setting</th><th>What changes</th><th>What to check</th></tr></thead>
-    <tbody>
-      <tr><td>Lossless</td><td class="best">Full FP16 KV by default</td><td>0-ULP target for the chosen weights</td></tr>
-      <tr><td>Balanced</td><td class="best">Model-specific tradeoffs</td><td>Lossy, even with FP16 KV on Inkling</td></tr>
-      <tr><td>Speed</td><td>More approximate math</td><td class="best">Lossy, opt in only</td></tr>
-      <tr><td>DFlash-2</td><td>A separate drafter guesses ahead</td><td class="best">Match the drafter to the target</td></tr>
-      <tr><td>MTP</td><td class="best">A prediction head drafts tokens</td><td>Qwen4 can use the “1207” head</td></tr>
-      <tr><td>PromptLookup</td><td>Repeat earlier token sequences</td><td class="best">Check support in your build</td></tr>
-      <tr><td>Seeded sampling</td><td>Philox Gumbel-max</td><td>Match seed and sampling settings</td></tr>
-    </tbody>
-  </table></div>
-
-  <div class="callout warn">
-    <span class="tag">When the answer must match</span>
-    <p>Use <code>--quality lossless</code> with the b70 CLI or <code>--mode lossless</code> with Arcane directly. Zero units in the last place (0-ULP) means exact agreement with the reference at the same weight precision. In the <a href="../docs/release-notes/arcane-v1.6-universal.md">release tests</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling kept FP16 KV but changed expert calculations and multi-card sums. Both Balanced and Speed can change answers. The <a href="speculative-methods.html#field-guide">speculative decoding field guide</a> shows how to compare each method with the target alone.</p>
-  </div>
-
-  <div class="callout good">
-    <span class="tag">Using images, video or speech</span>
-    <p>Use the <a href="../guides.html#multimodal">multimodal cookbook</a> for automatic projector loading, lazy speech transcription and Open WebUI. The <code>b70 serve</code> dashboard lives at <code>/ui</code>. Direct Python launches expose the APIs only. The <a href="../guides.html#api">client examples</a> use the same port for OpenAI, Ollama and Anthropic requests.</p>
-  </div>
-
-  <div class="related">
-    <h2>Keep going</h2>
-    <div class="related-grid">
-      <a href="mtp-ladder.html"><b>MTP 1·2·3·4</b><span>How many guesses to make at once</span></a>
-      <a href="kv-cache-precision.html"><b>KV precision</b><span>How cache precision affects memory and speed</span></a>
-      <a href="hardware.html"><b>Hardware</b><span>One card vs many</span></a>
-      <a href="../own-runtime.html"><b>Arcane v1.6</b><span>Release tests and newer lab results</span></a>
-      <a href="../learn.html"><b>All guides</b><span>Back to the Learn index</span></a>
-    </div>
-  </div>
-
-</div></div></main>
+</section>
+</div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 </body>
 </html>

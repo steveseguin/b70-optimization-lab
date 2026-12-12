@@ -3,147 +3,135 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Models: which one to run and why — neural.download</title>
-<meta name="description" content="Dense vs mixture-of-experts, active vs total parameters, VRAM math, and how to pick a local LLM for your Intel Arc card and your job — with the lab&#x27;s measured model board.">
+<title>Which model fits your job? — neural.download</title>
+<meta name="description" content="Choose among the 17+ architectures and variants in Arcane v1.7a. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn/models.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/models.html">
-<meta property="og:title" content="Models: which one to run and why — neural.download">
-<meta property="og:description" content="Dense vs mixture-of-experts, active vs total parameters, VRAM math, and how to pick a local LLM for your Intel Arc card and your job — with the lab&#x27;s measured model board.">
+<meta property="og:title" content="Which model fits your job? — neural.download">
+<meta property="og:description" content="Choose among the 17+ architectures and variants in Arcane v1.7a. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/models.html">
-<meta name="twitter:title" content="Models: which one to run and why — neural.download">
-<meta name="twitter:description" content="Dense vs mixture-of-experts, active vs total parameters, VRAM math, and how to pick a local LLM for your Intel Arc card and your job — with the lab&#x27;s measured model board.">
+<meta name="twitter:title" content="Which model fits your job? — neural.download">
+<meta name="twitter:description" content="Choose among the 17+ architectures and variants in Arcane v1.7a. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"Models: which one to run and why","description":"Dense vs mixture-of-experts, active vs total parameters, VRAM math, and how to pick a local LLM for your Intel Arc card and your job \u2014 with the lab's measured model board.","url":"https://neural.download/learn/models.html","dateModified":"2026-10-22","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","tokens per second"]}
+{"@context":"https://schema.org","@type":"TechArticle","name":"Which model fits your job?","description":"Choose among the 17+ architectures and variants in Arcane v1.7a. Compare dense and MoE models, estimate VRAM and read image, video and audio results.","url":"https://neural.download/learn/models.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Which model fits your job?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Models: which one to run and why","item":"https://neural.download/learn/models.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Which model fits your job?","item":"https://neural.download/learn/models.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
 </head>
-<body>
+<body class="learn article-page" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="../models/">Models</a>
-    <a href="../learn.html" aria-current="page">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 01</p>
-  <p class="eyebrow">Pick your setup</p>
-  <h1>Models</h1>
-  <p>Before you tune anything, you pick a model — and that choice sets the quality and capability ceiling. Active parameters set an important speed baseline, but quantization, runtime, card count, graph mode, and speculation can move the observed rate substantially.</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 01 <span>/</span> Arcane v1.7a</p>
+  <h1>Which model fits your job?</h1>
+  <p>Start with a task you can check. A code edit, a question about a table and a spoken interview each need different inputs. Then check what will fit on your cards.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose">
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#design">Dense and MoE</a>
+    <a href="#fit">Memory budget</a>
+    <a href="#families">Model support</a>
+    <a href="#multimodal">Vision, video and audio</a>
+  </aside>
+  <article class="prose">
+  <h2 id="design">Read the model name</h2>
+  <p>In <strong>Qwen4-35B-A3B</strong>, 35B describes the approximate total parameter count. A3B means roughly three billion parameters are active for each token. A router selects a subset of the model’s experts as it works. The other experts still need somewhere to live.</p>
+  <p>A dense model such as <strong>Qwen3.8-27B</strong> uses the same dense layers for each token. A mixture of experts (MoE) can therefore read fewer weights per token than a smaller dense model. The result also depends on the kernels, precision and prompt.</p>
 
-  <div class="tldr">
-    <h2>The short version</h2>
-    <ul>
-      <li><strong>Total parameters</strong> decide how much VRAM the model needs. <strong>Active parameters</strong> strongly influence decode speed.</li>
-      <li><strong>Dense</strong> models use all their weights per token. <strong>Mixture-of-Experts (MoE)</strong> models use only a slice — so they're fast for their size.</li>
-      <li>A name like <strong>A4B</strong> or <strong>A3B</strong> tells you the active size (≈4B or 3B active) — that's your speed hint.</li>
-      <li>Fit first, then quality/capability and packet evidence; compare decode, prefill, TTFT, memory, and context only inside that viable set.</li>
-    </ul>
-  </div>
+  <h2 id="fit">Budget for the whole request</h2>
+  <p>Start with all weight shards, then add the draft model, image projector, working buffers and <a href="kv-cache-precision.html">KV cache</a> for every active conversation. Check the busiest card individually. Tensor parallelism can leave some buffers on every GPU.</p>
+  <aside class="callout key"><strong class="tag">A quick first estimate</strong>
+    <p>Multiply the total parameter count by bits per weight and divide by eight for the raw bytes. Real <a href="quantization-and-speed.html">weight files</a> include scales, metadata and sometimes a mix of precisions. Use the actual files and a load test for the final decision.</p>
+  </aside>
+  <p>The <a href="../downloads.html#configurator">download configurator</a> helps narrow the choices. Check <a href="b70-ecc-and-vram.html">usable memory</a> before filling the context or adding slots.</p>
 
-  <h2>Dense vs mixture-of-experts</h2>
-  <p>A <strong>dense</strong> model runs every one of its weights for every token. A 27B dense model does ~27B parameters' worth of work per token — accurate, but heavy on the memory reads that set <a href="prefill-vs-clockrate.html">decode speed</a>.</p>
-  <p>A <strong>mixture-of-experts</strong> model is split into many "experts," and a router picks only a few per token. It might hold 30B parameters total but activate just 3–4B on any given token. You pay the <em>VRAM</em> of the big model but the <em>speed</em> of a small one. That's the trick behind the fastest models on modest hardware.</p>
-
-  <figure class="chart">
-    <h4>Same card, two designs</h4>
-    <img src="assets/models-1card.svg" alt="Bar chart: Gemma-4-26B A4B mixture-of-experts at about 125 tokens per second versus Qwen3.8-27B at about 28 tokens per second, both on one B70.">
-    <figcaption>Both on one B70. Gemma-4-26B is a sparse MoE (~4B active); Qwen3.8-27B activates far more per token. Decode tracks <em>active</em> size — total parameters (26B vs 27B) barely differ. (Quant also differs, Q8 vs Q4; the design gap is the dominant factor.) <span class="badge lab">Lab-measured</span></figcaption>
-  </figure>
-
-  <div class="callout key">
-    <span class="tag">Reading a model name</span>
-    <p><strong>Qwen3.8-27B</strong> is a dense hybrid model: it has no <code>A3B</code> suffix and does not get MoE-style 3B-active decode. <strong>Gemma-4-26B-A4B</strong> is about 4B active; <strong>Nemotron-30B-A3B</strong> is about 3B active. When a model really has an <code>A#B</code> suffix, that active size is the better speed hint.</p>
-  </div>
-
-  <h2>The VRAM math</h2>
-  <p>Whatever the design, the model's weights must fit in memory, and you need room left for the <a href="kv-cache-precision.html">KV cache</a> (your context) on top. A rough single-card budget on a 32 GiB B70:</p>
-  <ul>
-    <li><strong>Weights:</strong> total params × bits-per-weight ÷ 8. A 27B model at 4-bit (Q4) ≈ 15–18 GB; at 8-bit (Q8) ≈ 27–30 GB. See <a href="quantization-and-speed.html">Quantization</a>.</li>
-    <li><strong>KV cache:</strong> grows with context; can be several GB to 16 GB at very long context.</li>
-    <li><strong>Rule of thumb:</strong> keep weights + expected KV under ~30 GB on a 32 GiB card. If a Q8 model is tight, drop to Q4 or add a card.</li>
-  </ul>
-
-  <h2>Selected lab measurements</h2>
-  <p>What we've actually measured on B70s. Rates are for different card counts and methods — read the columns, don't compare rows blindly. <span class="badge lab">Lab-measured</span></p>
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Model</th><th>Design</th><th class="num">Cards</th><th class="num">Decode tok/s</th><th>Note</th></tr></thead>
+  <h2 id="families">Find the right model family</h2>
+  <p>Arcane v1.7a recognizes 17 GGUF architecture keys. Several releases share a key. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#supported-models">support matrix</a> lists the exact limits behind these examples.</p>
+  <div class="scroller" role="region" aria-label="Selected Arcane model families" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Family</th><th scope="col">Draft choice</th><th scope="col">Input to check</th></tr></thead>
     <tbody>
-      <tr><td><a href="../models/qwen38-27b-autoround-int4-b70.html">Qwen3.8-27B</a></td><td>hybrid, AutoRound INT4 + MTP 4</td><td class="num">1</td><td class="num">81.16</td><td>Qualified package; every test answer matched plain decoding</td></tr>
-      <tr><td><a href="../models/qwen38-27b-autoround-int4-b70.html">Qwen3.8-27B</a></td><td>AutoRound INT4 + MTP 4</td><td class="num">2</td><td class="num">117.53</td><td>Qualified package record; every test answer matched plain decoding</td></tr>
-      <tr><td><a href="../models/qwen38-27b-fp8-vllm-tp1-b70.html">Qwen3.8-27B</a></td><td>official FP8 + MTP 5</td><td class="num">1</td><td class="num">54.04</td><td>Official weights; every test answer matched plain decoding</td></tr>
-      <tr><td><a href="../models/gemma-4.html">Gemma-4-26B A4B</a></td><td>MoE (~4B active), Q8 + MTP 3</td><td class="num">1</td><td class="num">122.16</td><td>Runs on one card; middle value across prompt types</td></tr>
-      <tr><td><a href="../models/qwen-27b.html">Qwen3.8-27B</a></td><td>Q4_K_M</td><td class="num">1</td><td class="num">27.83</td><td>Quality-checked; speed measured out to 32K</td></tr>
-      <tr><td><a href="../models/qwen-27b.html">Qwen3.8-27B</a></td><td>Q8_0</td><td class="num">2</td><td class="num">36.73</td><td>8-bit: slower, more conservative</td></tr>
-      <tr><td><a href="../models/laguna-s.html">Laguna S 2.1</a></td><td>INT4 + DFlash</td><td class="num">4</td><td class="num">125.46</td><td>Lab record run</td></tr>
-      <tr><td><a href="../models/muse-glimmer.html">Muse-Glimmer-30B</a></td><td>Q8/WOQ + DFlash</td><td class="num">4</td><td class="num">100.37</td><td>Average across repeat runs</td></tr>
+      <tr><td>Qwen4-35B-A3B</td><td>DFlash-2 with DDTree or block 40 MTP</td><td>Images and native video with a projector</td></tr>
+      <tr><td>Qwen3.5, 3.6, 3.8 and Ornith</td><td>Compatible embedded or external MTP</td><td>Images and video on supported variants</td></tr>
+      <tr><td>Inkling-2-Mini</td><td>DFlash-2 on one slot</td><td>Images on one slot, text in wide mode</td></tr>
+      <tr><td>Gemma 4</td><td>Matching assistant MTP</td><td>12B image projector</td></tr>
+      <tr><td>GLM-4.7-Flash, DeepSeek-Coder-V2-Lite</td><td>PromptLookup</td><td>Single-slot text</td></tr>
+      <tr><td>LFM family</td><td>PromptLookup</td><td>LFM2-VL for still images</td></tr>
     </tbody>
   </table></div>
-  <p>The <a href="../models/qwen-27b.html">Qwen 27B family page</a> keeps weights, quantizations, TP, MTP, context, prefill, TTFT, quality, and gaps together. The full filterable packet list lives in the <a href="../guides.html">Recipes</a>.</p>
+  <p>For other families, see the <a href="../models/">model library</a>. A recipe may use another runtime. Verify the weight format and software before comparing results.</p>
 
-  <h2>How to choose</h2>
-  <ol>
-    <li><strong>Match to your cards.</strong> One B70 runs a 27B model or a fast MoE such as Gemma-4-26B. More cards unlock bigger models and faster records.</li>
-    <li><strong>Match to your job.</strong> Coding and agents need tool behavior and responsiveness; document work needs long <a href="context-length.html">context</a>; image tasks need a vision-enabled packet such as the Qwen3.8 Q5_K_S flagship.</li>
-    <li><strong>Then optimize.</strong> Once the model fits and runs, the six guides under “Tune for speed” on the <a href="../learn.html">Learn page</a> show how to make it faster.</li>
-  </ol>
-
-  <div class="callout warn">
-    <span class="tag">What to be aware of</span>
-    <p>A high headline number can hide caveats: it may be a research lane with unresolved determinism, a narrow benchmark shape, or a different card count than yours. It may also be a model that's fast but weaker at your task. We now have B70 measurements for Ornith, Nemotron, and LFM2.5, but their packets still carry different maturity and quality boundaries. Always check the evidence label and exact configuration behind a rate.</p>
+  <h2 id="multimodal">Vision, video and audio</h2>
+  <p><strong>Still images.</strong> A vision transformer encodes the picture. A matching projector maps it into the language model’s input. A text-only model can instead use a helper that supplies a caption or extracted text. Try the <a href="../guides.html#multimodal">multimodal cookbook</a> and check the worker’s capabilities at <code>/health</code>.</p>
+  <p>On the <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Wave 16S OCR test</a>, two B70s ran Qwen4-35B-A3B XeBit4 with DFlash-2 in Lossless mode. The 512 × 512 image matched the expected text. Here is how that single turn broke down.</p>
+  <div class="metrics">
+    <div class="metric"><b>40 ms</b><span>Cold image encoding</span></div>
+    <div class="metric"><b>87.7 ms</b><span>Prefill to first token</span></div>
+    <div class="metric"><b>158.8 ms</b><span>Reply generation</span></div>
   </div>
+  <figure class="chart">
+    <a class="plot" href="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png"><img src="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Wave 16S B70 vision encoder and text generation results by model and image size. The Qwen4 OCR turn took 286.5 ms in total." loading="lazy" decoding="async"></a>
+    <figcaption>Read encoding time in milliseconds separately from text generation in tokens per second. The <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Wave 16S rows</a> include cold and repeat timings. The chart retains an older 16P footer and a cached helper comparison. Use the cold rows for a new picture. <a href="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png">Open full size</a></figcaption>
+  </figure>
+  <p><strong>Video.</strong> On supported Qwen models, paired frames and temporal positions preserve order. In the <a href="../docs/release-notes/arcane-v1.6q-video-receipts.json">four-frame Qwen3.5-4B Q4_K_M test</a>, native 512 × 512 video used 512 vision rows versus 1,024 for separate stills. The temporal-order check failed on this example. Test the answer as well as the memory use.</p>
+  <p><strong>Audio.</strong> A speech recognition helper sends a transcript to the language model. In the <a href="../docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">12-second audio test</a>, Whisper tiny.en ran on a separate XPU and passed text to two-card Qwen4. The cold end-to-end time was 508.28 ms. Transcript reuse has its own timing. See <a href="../guides.html#audio">audio setup</a> for a microphone or clip soundtrack.</p>
+  </article>
+</div>
 
-  <div class="callout good">
-    <span class="tag">Recommendation</span>
-    <p>Start with the setup we pick for your number of cards in <a href="../index.html#t-featured">What should I run?</a> on the home page. It names the current choice for each job, with its measured speed and setup guide. Get that one exact setup running, then tune.</p>
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="quantization-and-speed.html"><b>Weight formats →</b><span>Compare XeBit4, GGUF and ternary weights without mixing up size, speed and quality.</span></a>
+      <a href="hardware.html"><b>Choosing hardware →</b><span>Check memory, the PCIe connection and software support before adding cards.</span></a>
+      <a href="runtimes.html"><b>Running Arcane →</b><span>Match the engine and server, check GPU transfers and connect a client.</span></a>
   </div>
-
-  <div class="related">
-    <h2>Keep going</h2>
-    <div class="related-grid">
-      <a href="quantization-and-speed.html"><b>Quantization</b><span>Make the model fit your card</span></a>
-      <a href="hardware.html"><b>Hardware</b><span>How many cards you need</span></a>
-      <a href="mtp-ladder.html"><b>MTP 1·2·3·4</b><span>Make your model faster</span></a>
-      <a href="../learn.html"><b>All guides</b><span>Back to the Learn index</span></a>
-    </div>
-  </div>
-
-</div></div></main>
+</section>
+</div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 </body>
 </html>

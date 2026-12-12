@@ -1,0 +1,274 @@
+"""CPU-only tests. Synthetic files stay in memory, the real Arcane tree is read-only."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import re
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import analyze_arcane_tu_coupling as analyzer
+else:
+    import analyze_arcane_tu_coupling as analyzer
+
+
+Q4 = "src/models/qwen4_tu.cpp"
+Q35 = "src/models/qwen35_tu.cpp"
+INK = "src/models/inkling2_tu.cpp"
+MAIN = "tools/b70_engine.cpp"
+
+
+def invoke(*args):
+    output = io.StringIO()
+    with redirect_stdout(output):
+        status = analyzer.main(list(args))
+    return status, output.getvalue()
+
+
+class SyntheticTree(unittest.TestCase):
+    def setUp(self):
+        self.files = dict.fromkeys(analyzer.TUS, "")
+
+    def scan(self):
+        return analyzer.analyze_tree(self.files.get)
+
+    def cli(self, *args):
+        with patch.object(analyzer, "analyze", return_value=self.scan()):
+            return invoke(*args)
+
+    def test_diamond_cycle_duplicate_and_physical_lines(self):
+        self.files.update({
+            Q4: '#include "a.h"\n#include "b.h"\n#include "./a.h"\n',
+            "include/a.h": '#include "c.inc"\n\n// blank and comment count\n',
+            "include/b.h": '#include "runtime/../c.inc"',
+            "include/c.inc": '#include "a.h"\nint c;',
+            "include/unreachable.h": '#include "missing.h"',
+        })
+        report = self.scan()
+        row = report["tus"][Q4]
+        self.assertEqual(row["source_loc"], 3)
+        self.assertEqual(row["transitive_loc"], 9)
+        self.assertEqual(row["headers"], ["include/a.h", "include/b.h", "include/c.inc"])
+        self.assertEqual(report["unique_loc"], 9)
+        self.assertEqual(report["total_tu_loc"], 9)
+        self.assertEqual(report["headers"]["include/c.inc"]["tus"], [Q4])
+        self.assertFalse(report["unresolved"])
+
+    def test_search_order_and_distinct_equal_basenames(self):
+        self.files.update({
+            Q4: '#include "x.h"\n#include <x.h>\n#include "loaders/x.h"\n#include <vector>',
+            "src/models/x.h": "local",
+            "include/runtime/x.h": "runtime",
+            "include/loaders/x.h": "loader",
+            "include/kernels/dpas/x.h": "dpas",
+        })
+        report = self.scan()
+        self.assertEqual(report["includes"][Q4],
+                         ["include/loaders/x.h", "include/runtime/x.h", "src/models/x.h"])
+        self.assertFalse(report["unresolved"])
+
+    def test_indented_directives_comments_raw_strings_and_splicing(self):
+        self.files[Q4] = (
+            '/* #include "ghost.h"\n#include "ghost.h" */\n'
+            'const char *s = "/* //"; // #include "ghost.h"\n'
+            'auto text = R"doc(\n#include "ghost.h"\n)doc";\n'
+            '// ignored \\\n#include "ghost.h"\n'
+            '  # /**/ include \\\n "real.h" // comment\n'
+        )
+        self.files["include/real.h"] = ""
+        report = self.scan()
+        self.assertEqual(report["includes"][Q4], ["include/real.h"])
+        self.assertFalse(report["unresolved"])
+
+    def test_constant_guards_and_unknown_macros(self):
+        self.files[Q4] = """
+#if 0
+#if UNKNOWN
+#include "disabled.h"
+#endif
+#elif 1
+#include "a.h"
+#else
+#include "never.h"
+#endif
+#ifdef FEATURE
+#include "b.h"
+#else
+#include "c.h"
+#endif
+#include "d.h"
+"""
+        for name in "abcd":
+            self.files[f"include/{name}.h"] = ""
+        report = self.scan()
+        self.assertEqual(report["includes"][Q4], [f"include/{name}.h" for name in "abcd"])
+        self.assertFalse(report["unresolved"])
+
+    def test_bad_conditional_does_not_silently_truncate(self):
+        for source in ("#endif", "#else", "#elif 0", "#if 1"):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.files[MAIN] = source
+                self.scan()
+
+    def test_three_indirect_consumers_threshold_and_budget(self):
+        for tu in (Q4, Q35, INK):
+            self.files[tu] = '#include "common.h"'
+        self.files["include/common.h"] = '#include "leaf.h"\n'
+        self.files["include/leaf.h"] = "line one\nline two"
+        self.files[Q4] += '\n#include "pair.h"'
+        self.files[Q35] += '\n#include "pair.h"'
+        self.files["include/pair.h"] = "pair"
+        report = self.scan()
+        self.assertEqual(report["high_fanout"], ["include/leaf.h", "include/common.h"])
+        self.assertEqual(report["headers"]["include/leaf.h"]["fanout"], 3)
+        self.assertEqual(report["headers"]["include/pair.h"]["fanout"], 2)
+        self.assertEqual(report["total_tu_loc"], 16)
+        self.assertEqual(self.cli("--max-high-fanout", "2")[0], 0)
+        self.assertEqual(self.cli("--max-high-fanout", "1")[0], 1)
+        self.assertNotIn("include/pair.h", self.cli()[1])
+        self.assertIn("include/pair.h", self.cli("--all")[1])
+        self.assertTrue(any("leaf.h" in tip for tip in report["recommendations"]))
+
+    def test_indirect_private_header_reports_complete_path(self):
+        self.files.update({
+            Q4: '#include "qwen4_graph.hpp"',
+            "src/models/qwen4_graph.hpp": '#include "bridge.h"',
+            "include/bridge.h": '#include "../src/models/inkling2_wide.hpp"',
+            "src/models/inkling2_wide.hpp": "",
+        })
+        status, output = self.cli("--check", "--json")
+        self.assertEqual(status, 1)
+        issue, = json.loads(output)["violations"]
+        self.assertEqual(issue["path"], [Q4, "src/models/qwen4_graph.hpp",
+                                         "include/bridge.h", "src/models/inkling2_wide.hpp"])
+        self.assertIn(INK, issue["reason"])
+        self.assertEqual(self.cli()[0], 0)
+        self.assertIn("bridge.h -> src/models/inkling2_wide.hpp", self.cli()[1])
+
+    def test_exception_does_not_allow_second_edge(self):
+        self.files.update({
+            Q4: '#include "qwen4_graph.hpp"',
+            "src/models/qwen4_graph.hpp": '#include "qwen35_vision.hpp"',
+            "src/models/qwen35_vision.hpp": "",
+        })
+        self.assertEqual(self.cli("--check")[0], 0)
+        self.assertEqual(self.cli("--strict")[0], 1)
+        self.files[Q4] += '\n#include "qwen35_vision.hpp"'
+        report = self.scan()
+        self.assertEqual(len(report["known_couplings"]), 1)
+        self.assertEqual(report["violations"][0]["path"], [Q4, "src/models/qwen35_vision.hpp"])
+        self.assertEqual(self.cli("--check")[0], 1)
+
+    def test_shared_contract_cannot_hide_private_or_device_headers(self):
+        self.files.update({
+            Q4: '#include "model_factories.hpp"',
+            MAIN: '#include "../src/models/model_factories.hpp"',
+            "src/models/model_factories.hpp": '#include "qwen4_graph.hpp"\n#include "device.hpp"',
+            "src/models/qwen4_graph.hpp": "",
+            "include/runtime/device.hpp": "",
+        })
+        issues = self.scan()["violations"]
+        self.assertEqual(len(issues), 3)
+        self.assertTrue(any("shared header" in v["reason"] for v in issues))
+        self.assertTrue(any("host CLI" in v["reason"] for v in issues))
+
+    def test_other_models_and_ptq10_ownership(self):
+        other = "src/models/other_models_tu.cpp"
+        self.files[other] = '#include "dense_graph.hpp"\n#include "gemma4_graph.hpp"'
+        self.files[Q35] = '#include "ptq10_ops.hpp"'
+        for header in ("dense_graph.hpp", "gemma4_graph.hpp", "ptq10_ops.hpp"):
+            self.files["src/models/" + header] = ""
+        self.assertEqual(self.cli("--strict")[0], 0)
+        self.files[other] += '\n#include "ptq10_ops.hpp"'
+        self.assertEqual(self.cli("--check")[0], 1)
+
+    def test_new_graph_and_included_cpp_require_review(self):
+        self.files[INK] = '#include "unassigned_graph.hpp"\n#include "qwen35_tu.cpp"'
+        self.files["src/models/unassigned_graph.hpp"] = ""
+        self.assertEqual({v["reason"] for v in self.scan()["violations"]},
+                         {"unassigned model header", "included implementation file"})
+
+    def test_external_angle_headers_ignored_but_unresolved_project_files_fail(self):
+        self.files[MAIN] = ('#include <sycl/sycl.hpp>\n#include <kernels/dpas/absent.h>\n'
+                            '#include "lost.hpp"\n#include HEADER\n#include "../../outside.h"')
+        self.files["../outside.h"] = "outside"
+        report = self.scan()
+        self.assertEqual([v["include"] for v in report["unresolved"]],
+                         ["kernels/dpas/absent.h", "lost.hpp", "HEADER", "../../outside.h"])
+        self.assertFalse(report["headers"])
+        self.assertEqual(self.cli("--check")[0], 1)
+
+    def test_missing_translation_unit_is_an_input_error(self):
+        del self.files[INK]
+        with self.assertRaisesRegex(ValueError, INK):
+            self.scan()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            invoke("--root", str(Path(__file__).parent / "nonexistent-tree"))
+        self.assertEqual(error.exception.code, 2)
+
+    def test_digest_stable_and_sensitive_to_same_length_edit(self):
+        self.files[Q4] = '#include "file.h"'
+        self.files["include/file.h"] = "alpha"
+        first = self.scan()
+        self.assertEqual(first, self.scan())
+        self.files["include/file.h"] = "omega"
+        self.assertNotEqual(first["source_sha256"], self.scan()["source_sha256"])
+
+
+class ArcaneTree(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.report = analyzer.analyze()
+
+    def test_sources_and_search_order_match_both_builds(self):
+        self.assertEqual(len(analyzer.TUS), 7)
+        for script in ("build.sh", "build_dev.sh"):
+            with self.subTest(script=script):
+                source = (analyzer.DEFAULT_ROOT / "scripts" / script).read_text(encoding="utf-8")
+                sources = re.findall(r'\$HERE/([^\s"|]+\.cpp)(?:\||")', source)
+                self.assertCountEqual([p for p in sources if p != "tools/arcane_tokenizer.cpp"], analyzer.TUS)
+                dirs = re.findall(r'"-I\$HERE/(include[^"$]*)"', source.split("for sub in")[0])
+                kernels = re.search(r'for sub in ([^;]+); do INCLUDE_FLAGS', source)[1].split()
+                dirs.extend("include/kernels/" + k for k in kernels)
+                self.assertEqual(tuple(dirs), analyzer.INCLUDE_DIRS)
+
+    def test_factory_cli_and_shared_kernels(self):
+        report = self.report
+        self.assertFalse(report["unresolved"])
+        self.assertFalse(report["violations"])
+        self.assertEqual(report["headers"]["src/models/model_factories.hpp"]["fanout"], 7)
+        self.assertEqual(report["headers"]["src/models/qwen4_graph.hpp"]["tus"], [Q4])
+        self.assertNotIn("include/runtime/device.hpp", report["tus"][MAIN]["headers"])
+        self.assertNotIn("src/models/dense_graph.hpp", report["tus"]["src/models/mla_moe_tu.cpp"]["headers"])
+        for path in ("include/kernels/dpas/xe2_gemv.hpp", "include/kernels/norm_hc/xe2_ops.hpp"):
+            self.assertIn(path, report["high_fanout"])
+            self.assertTrue(any(path in tip for tip in report["recommendations"]))
+
+    def test_reverse_index_and_line_totals(self):
+        report = self.report
+        root = analyzer.DEFAULT_ROOT
+        self.assertEqual(set(report["high_fanout"]), {path for path, row in report["headers"].items()
+                                                     if row["fanout"] >= 3})
+        for path, info in report["headers"].items():
+            self.assertEqual(info["tus"], [tu for tu in analyzer.TUS if path in report["tus"][tu]["headers"]])
+            self.assertEqual(info["fanout"], len(info["tus"]))
+        for tu, row in report["tus"].items():
+            files = set(row["headers"]) | {tu}
+            self.assertEqual(row["transitive_loc"], sum(len((root / p).read_bytes().splitlines()) for p in files))
+        self.assertGreater(report["total_tu_loc"], report["unique_loc"])
+
+    def test_cli_json_and_human_summary(self):
+        status, output = invoke("--root", str(analyzer.DEFAULT_ROOT.parent), "--json", "--check")
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output), self.report)
+        text = analyzer.summary(self.report)
+        self.assertIn("High fan-out (>= 3 TUs)", text)
+        self.assertIn("Recommended splits", text)
+        for path in (*analyzer.TUS, *self.report["high_fanout"]):
+            self.assertIn(path, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

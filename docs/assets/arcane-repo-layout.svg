@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="740" viewBox="0 0 1120 740"
+     role="img" aria-labelledby="title desc" font-family="DejaVu Sans, Arial, sans-serif">
+  <title id="title">Where to work in the Arcane repository</title>
+  <desc id="desc">The left tree shows common directories at the repository root. The right tree expands arcane, home to the unified engine, model graphs, shared headers and HTTP server. The b70 command and dashboard live in cli. Root tools validate the repository. Arcane tools contain the engine entry points.</desc>
+  <style>
+    .canvas { fill:#0b1526; stroke:#425470 }
+    .panel { fill:#14243a; stroke:#405675 }
+    .title { font-size:34px; font-weight:700; fill:#f6faff }
+    .tag { font-size:16px; font-weight:700; letter-spacing:2px; fill:#77e4d5 }
+    .root { font-size:23px; font-weight:700; fill:#f6faff }
+    .folder { font:700 20px "DejaVu Sans Mono",monospace; fill:#f6faff }
+    .role { font-size:18px; fill:#cedbec }
+    .tree { fill:none; stroke:#7095b8; stroke-width:2; stroke-linecap:round }
+    .focus { fill:#77e4d5; stroke:#299e94; stroke-width:1.5 }
+    .ink { fill:#0b313b }
+    .arrow { fill:none; stroke:#77e4d5; stroke-width:3; stroke-linecap:round; stroke-linejoin:round }
+    @media (prefers-color-scheme: light) {
+      .canvas { fill:#f4f8fc; stroke:#9dacc2 }
+      .panel { fill:#fff; stroke:#a0b5ca }
+      .title,.root,.folder { fill:#132441 }
+      .role { fill:#364967 }
+      .tag { fill:#06665e }
+      .arrow { stroke:#08766e }
+      .tree { stroke:#668bab }
+      .ink { fill:#0b313b }
+    }
+  </style>
+
+  <rect class="canvas" x="1" y="1" width="1118" height="738" rx="24" stroke-width="2"/>
+  <g transform="translate(42 32)">
+    <path d="M0 27 23 15 46 27 23 39Z" fill="#8583eb"/>
+    <path d="M0 19 23 7 46 19 23 31Z" fill="#399dde"/>
+    <path d="M0 11 23 0 46 11 23 23Z" fill="#55d6c2"/>
+  </g>
+  <text class="title" x="109" y="63">Where to work in the repo</text>
+  <text class="tag" x="1078" y="58" text-anchor="end">ARCANE</text>
+
+  <!-- Left paths are relative to the checkout. The right panel expands arcane/. -->
+  <rect class="panel" x="40" y="102" width="480" height="538" rx="16" stroke-width="1.5"/>
+  <rect class="panel" x="584" y="102" width="496" height="538" rx="16" stroke-width="1.5"/>
+  <path class="tree" d="M79 167v421q0 9 9 9h15M79 219h24m-24 54h24m-24 54h24m-24 54h24m-24 54h24m-24 54h24m-24 54h24"/>
+  <path class="tree" d="M623 167v421q0 9 9 9h15M623 219h24m-24 54h24m-24 54h24m-24 54h24m-24 54h24m-24 54h24m-24 54h24"/>
+  <path class="arrow" d="M67 132h11l5 6h14v18H67Z"/>
+  <text class="root" x="115" y="153">Repository root</text>
+
+  <rect class="focus" x="105" y="194" width="394" height="50" rx="10"/>
+  <path class="arrow" d="M501 219h43q8 0 8-8v-58q0-8 8-8h42m-9-9 9 9-9 9"/>
+  <rect class="focus" x="607" y="120" width="451" height="50" rx="10"/>
+  <text class="root ink" x="630" y="153">Inside arcane/</text>
+
+  <g class="folder">
+    <text class="ink" x="119" y="226">arcane/</text>
+    <text x="119" y="280">cli/</text>
+    <text x="119" y="334">tools/</text>
+    <text x="119" y="388">docs/</text>
+    <text x="119" y="442">notes/</text>
+    <text x="119" y="496">data/</text>
+    <text x="119" y="550">repro/</text>
+    <text x="119" y="604">archive/</text>
+  </g>
+  <g class="role">
+    <text class="ink" x="248" y="226">Engine and HTTP server</text>
+    <text x="248" y="280">b70 and dashboard</text>
+    <text x="248" y="334">Repository checks</text>
+    <text x="248" y="388">Guides and charts</text>
+    <text x="248" y="442">Experiment journal</text>
+    <text x="248" y="496">Run records and logs</text>
+    <text x="248" y="550">Replay instructions</text>
+    <text x="248" y="604">Earlier runtimes</text>
+  </g>
+
+  <g class="folder">
+    <text x="663" y="226">src/models/</text>
+    <text x="663" y="280">include/</text>
+    <text x="663" y="334">serve/</text>
+    <text x="663" y="388">tools/</text>
+    <text x="663" y="442">scripts/</text>
+    <text x="663" y="496">share/</text>
+    <text x="663" y="550">tests/</text>
+    <text x="663" y="604">benchmarks/</text>
+  </g>
+  <g class="role">
+    <text x="823" y="226">Model graphs</text>
+    <text x="823" y="280">Shared Xe2 headers</text>
+    <text x="823" y="334">HTTP and scheduling</text>
+    <text x="823" y="388">Engine entry points</text>
+    <text x="823" y="442">Build and release</text>
+    <text x="823" y="496">Runtime assets</text>
+    <text x="823" y="550">CPU and GPU checks</text>
+    <text x="823" y="604">Media benchmarks</text>
+  </g>
+  <text class="tag" x="42" y="698">ADDING A MODEL?</text>
+  <text class="role" x="260" y="698">Extend a graph in arcane/src/models/ and reuse arcane/include/kernels/.</text>
+</svg>

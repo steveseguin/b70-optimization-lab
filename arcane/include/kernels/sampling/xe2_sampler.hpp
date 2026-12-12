@@ -41,6 +41,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -54,6 +55,14 @@
 namespace b70::sampler {
 
 inline constexpr uint32_t kNoToken = 0xFFFFFFFFu;
+// Propagate through the graph's rank-0 exception/abort handler before any
+// signed conversion or legacy fallback to token zero.
+struct JsonDeadEnd : std::runtime_error {
+    JsonDeadEnd() : std::runtime_error("json_mask: no allowed token") {}
+};
+inline void check_masked_token(uint32_t token) {
+    if (token == kNoToken) throw JsonDeadEnd();
+}
 inline constexpr uint64_t kNoCut = ~0ull;
 inline constexpr float kMassScale = 1099511627776.0f;  // 2^40
 inline constexpr uint32_t kMaxCand = 256;
@@ -274,14 +283,33 @@ inline bool mask_allows(const uint32_t* mask, uint32_t mask_base, uint32_t mask_
     return b < mask_bits && ((mask[b >> 5] >> (b & 31u)) & 1u) != 0;
 }
 
+// Global, row-major masks. Addressing is shared by the CPU reference and
+// ApplyAllowedMaskKernel, including unaligned TP splits and padded heads.
+inline void apply_mask_element(float* row, size_t i, uint32_t offset, const uint32_t* mask,
+                               uint32_t base, uint32_t bits) noexcept {
+    if (!mask_allows(mask, base, bits, offset + uint32_t(i)))
+        row[i] = -std::numeric_limits<float>::infinity();
+}
+
 inline void apply_allowed_mask_cpu(float* row, uint32_t local_V, uint32_t vocab_offset,
                                    const uint32_t* mask, uint32_t mask_base, uint32_t mask_bits) {
     if (!mask) return;
     if ((local_V && !row) || uint64_t(vocab_offset) + local_V > kNoToken)
         throw std::invalid_argument("invalid sampler mask arguments");
     for (uint32_t i = 0; i < local_V; ++i)
-        if (!mask_allows(mask, mask_base, mask_bits, vocab_offset + i)) row[i] = -std::numeric_limits<float>::infinity();
+        apply_mask_element(row, i, vocab_offset, mask, mask_base, mask_bits);
 }
+
+struct AllowedMaskRows {
+    std::span<const uint32_t> words;
+    uint32_t stride = 0, bits = 0;
+
+    void validate(uint32_t rows) const {
+        validate_sampler_extent(rows, stride, sizeof(uint32_t));
+        if (!rows || !bits || stride < mask_words(bits) || words.size() < size_t(rows) * stride)
+            throw std::invalid_argument("invalid sampler mask rows");
+    }
+};
 
 // ---------------------------------------------------------------- per-rank (shard) host reference
 struct ShardView { const float* logits; uint32_t local_V; uint32_t vocab_offset; };
@@ -623,8 +651,7 @@ struct ApplyAllowedMaskKernel {
         const size_t m = block / tiles;
         const size_t i = (block % tiles) * kSamplerWG + it.get_local_id(0);
         if (i >= local_V) return;
-        if (!mask_allows(mask + m * mask_stride_words, mask_base, mask_bits, vocab_offset + uint32_t(i)))
-            logits[m * local_V + i] = -std::numeric_limits<float>::infinity();
+        apply_mask_element(logits + m * local_V, i, vocab_offset, mask + m * mask_stride_words, mask_base, mask_bits);
     }
 };
 
@@ -1042,6 +1069,7 @@ struct RankScratch {
         try { q.wait(); } catch (...) {}
         hist.release(q); hn.release(q); ban.release(q); rm.release(q); gmax.release(q); cut.release(q);
         pos.release(q); mass.release(q); best.release(q); cand.release(q); cand_n.release(q);
+        d_mask.release(q);
     }
     RankScratch(const RankScratch&) = delete;
     RankScratch& operator=(const RankScratch&) = delete;
@@ -1049,7 +1077,7 @@ struct RankScratch {
         return hist.cap * sizeof(int32_t) + hn.cap * sizeof(int32_t) + ban.cap * sizeof(int32_t) +
                rm.cap * sizeof(RowMax) + gmax.cap * sizeof(float) + cut.cap * sizeof(uint64_t) +
                pos.cap * sizeof(uint64_t) + mass.cap * sizeof(MassCount) + best.cap * sizeof(ScoredTok) +
-               cand.cap * sizeof(Cand) + cand_n.cap * sizeof(uint32_t);
+               cand.cap * sizeof(Cand) + (cand_n.cap + d_mask.cap) * sizeof(uint32_t);
     }
     sycl::queue q;
     SamplerGrowBuf<int32_t> hist, hn, ban;
@@ -1059,7 +1087,7 @@ struct RankScratch {
     SamplerGrowBuf<MassCount> mass;
     SamplerGrowBuf<ScoredTok> best;
     SamplerGrowBuf<Cand> cand;
-    SamplerGrowBuf<uint32_t> cand_n;
+    SamplerGrowBuf<uint32_t> cand_n, d_mask;
 };
 
 // Per-owner (e.g. per ModelGraph) scratch: rank i's buffers live on ranks[i]'s queue. sample_rows_tp holds mu
@@ -1067,6 +1095,7 @@ struct RankScratch {
 struct SamplerScratch {
     std::mutex mu;
     std::vector<std::unique_ptr<RankScratch>> ranks;
+    uint32_t mask_words = 0;  // global stride shared by all rank-local d_mask buffers
     // Caller holds mu. A different queue at index i replaces that rank's scratch (old one drained and freed).
     RankScratch& rank(size_t i, const sycl::queue& q) {
         if (ranks.size() <= i) ranks.resize(i + 1);
@@ -1079,6 +1108,7 @@ struct SamplerScratch {
     void release() noexcept {
         std::lock_guard<std::mutex> lk(mu);
         ranks.clear();
+        mask_words = 0;
     }
     size_t device_bytes() noexcept {
         std::lock_guard<std::mutex> lk(mu);
@@ -1090,7 +1120,7 @@ struct SamplerScratch {
 
 inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
                            const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
-                           uint32_t* out, SamplerScratch* scratch = nullptr) {
+                           uint32_t* out, SamplerScratch* scratch = nullptr, const AllowedMaskRows* masks = nullptr) {
     if (const auto reason = validate_sampling_params(p); !reason.empty()) throw std::invalid_argument(reason);
     if (ranks.empty() || !M || !out || !abs_pos || rows_hist.size() < M)
         throw std::invalid_argument("sample_rows_tp: bad arguments");
@@ -1123,6 +1153,23 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
             }
         }
     };
+
+    // The mask upload, penalties and global row max share the same in-order
+    // queues and scratch lock. No extra wait, even on the greedy path. Drain
+    // pending reads of the borrowed host rows on any exceptional exit.
+    DrainOnException mask_drain{ranks};
+    if (masks) {
+        masks->validate(M);
+        pool.mask_words = masks->stride;
+        const size_t count = size_t(M) * pool.mask_words;
+        for (size_t i = 0; i < R; ++i) {
+            const auto& r = ranks[i];
+            uint32_t* d_mask = sc[i]->d_mask.get(*r.q, count);
+            r.q->memcpy(d_mask, masks->words.data(), count * sizeof(uint32_t));
+            launch_apply_allowed_mask(*r.q, r.logits, M, r.local_V, r.vocab_offset,
+                                      d_mask, pool.mask_words, 0, masks->bits);
+        }
+    }
 
     // 1) repetition penalty + bans (in place, every rank).
     const bool has_ban = p.banned_tokens && p.n_banned > 0;
@@ -1172,6 +1219,12 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     std::vector<RowMax> gm(M, RowMax{-std::numeric_limits<float>::infinity(), kNoToken, 0});
     for (uint32_t m = 0; m < M; ++m)
         for (size_t i = 0; i < R; ++i) gm[m] = merge_row_max(gm[m], rm[i][m]);
+    // A shard may be completely masked. Row 0 is always committed/evaluated;
+    // speculative rows > 0 may be rejected before use, so defer dead-end failure
+    // until an accepted row has kNoToken.
+    if (masks && M) {
+        check_masked_token(gm[0].argmax);
+    }
     if (p.is_greedy()) {
         for (uint32_t m = 0; m < M; ++m) out[m] = gm[m].argmax;
         return;
@@ -1284,6 +1337,14 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
         const uint64_t cut = host_bisect_cut(reduce, p, total[m], nullptr);
         gumbel_rows(m, 1, min_p, &cut);
     }
+}
+
+inline void apply_mask_and_sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
+        const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
+        std::span<const uint32_t> host_masks, uint32_t mask_words, uint32_t mask_bits,
+        uint32_t* out, SamplerScratch* scratch = nullptr) {
+    const AllowedMaskRows masks{host_masks, mask_words, mask_bits};
+    sample_rows_tp(ranks, M, p, abs_pos, rows_hist, out, scratch, &masks);
 }
 
 inline void sample_rows_1rank(sycl::queue& q, float* logits, uint32_t M, uint32_t V, const SamplingParams& p,

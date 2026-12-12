@@ -1323,12 +1323,13 @@ inline sycl::event launch_grouped_down_stripe(
     const size_t exp_bytes = row_bytes * E;
     const auto* stripe = static_cast<const uint8_t*>(weights) + first_col * row_bytes;
     auto launch = [&]<uint32_t WT, int Threads>() {
-        const sycl::nd_range<2> grid({max_tiles, static_cast<size_t>(width / 16) * Threads}, {1, Threads});
         if constexpr (WT == GGML_Q6_K) {
-            return q.parallel_for(grid, EsimdMoeDownQ6KDpasKernel<1, Threads, true>{
+            const sycl::nd_range<2> grid({max_tiles, static_cast<size_t>(width / 32) * Threads}, {1, Threads});
+            return q.parallel_for(grid, EsimdMoeDownQ6KDpasKernel<2, Threads, true>{
                 stripe, ws.d_act_hf, ws.d_n_unique, ws.d_u_exp, ws.d_u_cnt, ws.d_u_slot,
                 ws.d_down_slot, exp_bytes, width, FF, tile_starts});
         } else {
+            const sycl::nd_range<2> grid({max_tiles, static_cast<size_t>(width / 16) * Threads}, {1, Threads});
             return q.parallel_for(grid, EsimdMoeDownK45DpasKernel<WT, 1, Threads, true>{
                 reinterpret_cast<const uint32_t*>(stripe), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
                 ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, exp_bytes / 4, width, FF, tile_starts});
@@ -1418,6 +1419,13 @@ inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
             return down45.template operator()<WT, 2>();
         };
         auto down6 = [&]<int Threads>() {
+            if ((E % 32) == 0) {
+                return q.parallel_for(
+                    sycl::nd_range<2>({max_u, static_cast<size_t>(E / 32) * Threads}, {1, Threads}),
+                    EsimdMoeDownQ6KDpasKernel<2, Threads>{
+                        static_cast<const uint8_t*>(W_down), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
+                        ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, eb_dn_b, E, FF_exp});
+            }
             return q.parallel_for(
                 sycl::nd_range<2>({max_u, static_cast<size_t>(E / 16) * Threads}, {1, Threads}),
                 EsimdMoeDownQ6KDpasKernel<1, Threads>{

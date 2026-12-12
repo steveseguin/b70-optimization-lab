@@ -1,212 +1,164 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>B70 LLM Optimization Timeline</title>
-<meta name="description" content="The B70 optimization timeline: measured changes on the lab&#x27;s Qwen and MiniMax lanes from May to August 2026 (newer results are in the model catalog), with the result, the gain, and a link to the raw artifact behind each row.">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B70 optimization timeline — neural.download</title>
+<meta name="description" content="Arcane v1.6 release measurements and v1.7a lab checks through December 12, 2026. Follow the evidence for text, images, video, audio and FlashMLA on Intel Arc Pro B70.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="manifest" href="site.webmanifest">
 <link rel="canonical" href="https://neural.download/optimization-timeline.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/optimization-timeline.html">
-<meta property="og:title" content="B70 LLM Optimization Timeline">
-<meta property="og:description" content="The B70 optimization timeline: measured changes on the lab&#x27;s Qwen and MiniMax lanes from May to August 2026 (newer results are in the model catalog), with the result, the gain, and a link to the raw artifact behind each row.">
+<meta property="og:title" content="B70 optimization timeline — neural.download">
+<meta property="og:description" content="Arcane v1.6 release measurements and v1.7a lab checks through December 12, 2026. Follow the evidence for text, images, video, audio and FlashMLA on Intel Arc Pro B70.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/optimization-timeline.html">
-<meta name="twitter:title" content="B70 LLM Optimization Timeline">
-<meta name="twitter:description" content="The B70 optimization timeline: measured changes on the lab&#x27;s Qwen and MiniMax lanes from May to August 2026 (newer results are in the model catalog), with the result, the gain, and a link to the raw artifact behind each row.">
+<meta name="twitter:title" content="B70 optimization timeline — neural.download">
+<meta name="twitter:description" content="Arcane v1.6 release measurements and v1.7a lab checks through December 12, 2026. Follow the evidence for text, images, video, audio and FlashMLA on Intel Arc Pro B70.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "Article", "name": "B70 LLM Optimization Timeline", "headline": "B70 LLM Optimization Timeline", "description": "The B70 optimization timeline: measured changes on the lab's Qwen and MiniMax lanes from May to August 2026 (newer results are in the model catalog), with the result, the gain, and a link to the raw artifact behind each row.", "url": "https://neural.download/optimization-timeline.html", "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download lab", "url": "https://neural.download/"}, "isAccessibleForFree": true, "dateModified": "2026-08-27"}</script>
-<style>
-    :root {
-      --grid: #c9ced6;
-      --head: #e9edf3;
-      --subhead: #f6f8fb;
-      --ink: #111827;
-      --muted: #4b5563;
-      --qwen: #edf7f8;
-      --fp8: #f5f0ff;
-      --minimax: #fff5e6;
-      --note: #f8fafc;
-    }
-
-    body {
-      margin: 16px;
-      color: var(--ink);
-      background: #fff;
-      font-family: Arial, Helvetica, sans-serif;
-      font-size: 13px;
-      line-height: 1.25;
-    }
-
-    h1 {
-      margin: 0 0 6px;
-      font-size: 20px;
-      line-height: 1.15;
-    }
-
-    p {
-      margin: 0 0 10px;
-      color: var(--muted);
-      max-width: 1100px;
-    }
-
-    a {
-      color: #075985;
-      text-decoration: none;
-    }
-
-    a:hover {
-      text-decoration: underline;
-    }
-
-    .sheet {
-      width: 100%;
-      overflow-x: auto;
-      border: 1px solid var(--grid);
-    }
-
-    table {
-      width: 100%;
-      min-width: 1180px;
-      border-collapse: collapse;
-      table-layout: fixed;
-    }
-
-    th,
-    td {
-      border: 1px solid var(--grid);
-      padding: 5px 7px;
-      vertical-align: top;
-    }
-
-    th {
-      position: sticky;
-      top: 0;
-      z-index: 1;
-      background: var(--head);
-      font-weight: 700;
-      text-align: left;
-      white-space: nowrap;
-    }
-
-    td {
-      background: #fff;
-    }
-
-    .section td {
-      background: var(--subhead);
-      font-weight: 700;
-      color: #111827;
-    }
-
-    .qwen td:first-child {
-      background: var(--qwen);
-      font-weight: 700;
-    }
-
-    .fp8 td:first-child {
-      background: var(--fp8);
-      font-weight: 700;
-    }
-
-    .minimax td:first-child {
-      background: var(--minimax);
-      font-weight: 700;
-    }
-
-    .note td {
-      background: var(--note);
-      color: var(--muted);
-    }
-
-    .num {
-      white-space: nowrap;
-      font-variant-numeric: tabular-nums;
-    }
-
-    .tight {
-      color: var(--muted);
-      font-size: 12px;
-    }
-
-    .action {
-      font-weight: 700;
-    }
-
-    col.track { width: 115px; }
-    col.date { width: 92px; }
-    col.action { width: 285px; }
-    col.result { width: 155px; }
-    col.gain { width: 110px; }
-    col.why { width: 330px; }
-    col.source { width: 150px; }
-
-    @media print {
-      body { margin: 8px; font-size: 10px; }
-      .sheet { overflow: visible; border: 0; }
-      table { min-width: 0; }
-      th { position: static; }
-      th, td { padding: 3px 4px; }
-    }
-  </style>
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"B70 optimization timeline","description":"Arcane v1.6 release measurements and v1.7a lab checks through December 12, 2026. Follow the evidence for text, images, video, audio and FlashMLA on Intel Arc Pro B70.","url":"https://neural.download/optimization-timeline.html","dateModified":"2026-12-12","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"B70 optimization timeline","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"B70 optimization timeline","item":"https://neural.download/optimization-timeline.html"}]}
+</script>
+<link rel="stylesheet" href="learn/learn.css">
 </head>
-<body>
-<nav style="margin:0 0 14px;padding:8px 10px;background:#e9edf3;border:1px solid #c9ced6;font-size:13px;" aria-label="Primary">
-  <a href="index.html"><strong>neural.download</strong></a> &nbsp;·&nbsp;
-  <a href="models/">Models</a> ·
-  <a href="learn.html">Learn</a> ·
-  <a href="guides.html">Recipes</a> ·
-  <a href="index.html#lab-speeds">Benchmarks</a> ·
-  <a href="index.html#contribute">Contribute</a> ·
-  <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
-</nav>
+<body class="learn timeline" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="downloads.html">Download</a>
+    <a href="models/">Models</a>
+    <a href="own-runtime.html">Engines</a>
+    <a href="guides.html">Recipes</a>
+    <a href="learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
 
-  <h1>B70 LLM Optimization Timeline</h1>
-  <p style="max-width:1100px;padding:8px 10px;border:1px solid #c9ced6;background:#fff8e6;"><strong>Superseded &mdash; see the catalog.</strong> This history stops at the end of August 2026. Later, faster and better-checked results replaced many rows below; for current speeds use <a href="index.html#t0">All models and setups</a>.</p>
-  <p>
-    Spreadsheet view. Each row is a change/action that either improved speed or unlocked the
-    next measurable result. Percent gains are relative to the closest comparable prior run
-    noted in the source artifact.
-  </p>
-<p style="max-width:1100px;"><em>Words used below:</em> <b>screen</b> = a quick speed check without the full quality battery · <b>A/B</b> = the same run with one change, compared · <b>TP N / PP N</b> = the model split across N cards (by tensor / by pipeline) · <b>MTP</b> = multi-token prediction, a small draft the big model verifies · <b>ubatch</b> = tokens processed per step · <b>XCCL</b> = the cards' communication library. Patch links ending in <b>.b64</b> are base64-encoded patch files. This log follows the Qwen and MiniMax optimization programs through August 2026; Ornith, Gemma, Muse, and Laguna have their own result pages.</p>
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="learn.html">Learn</a> <span>/</span> Lab history <span>/</span> December 2026</p>
+  <h1>B70 optimization timeline</h1>
+  <p>Follow the changes from the first Qwen and MiniMax experiments to Arcane. The December entries separate the downloadable build from later tests of individual kernels and model features.</p>
+</div></header>
 
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#december">December 2026</a>
+    <a href="#wave-17a">7-TU build and GPU MTP</a>
+    <a href="#inkling">Inkling and ShortConv</a>
+    <a href="#flashmla">MLA and FlashMLA</a>
+    <a href="#multimodal">Images, video and audio</a>
+    <a href="#release">v1.6 universal release</a>
+    <a href="#earlier">Earlier projects</a>
+    <a href="#archive">May–August log</a>
+  </aside>
+  <article class="prose">
+  <h2 id="december">December 2026</h2>
+  <p>Dates follow the <a href="data/arcane-live-benchmarks.json">benchmark records</a> in UTC, newest first. Prefill measures how fast the model reads a prompt. Decode measures how fast it writes. A batch rate counts every stream together.</p>
+  <ol class="entries">
+    <li id="wave-17a"><div class="entry">
+      <time datetime="2026-12-12T03:25:46Z">Dec 12, 2026 · Wave-17A</time>
+      <h3>Arcane v1.7a splits the build and tests GPU drafting</h3>
+      <p>The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md#dispatch-and-translation-units">7-TU build</a> links seven translation units into one executable. Six compile model code and one handles the command line.</p>
+      <p>Moving the three-token prediction chain from the host to the GPU preserved every checked output, including the comparison with plain decoding. Speed was essentially unchanged.</p>
+  <div class="scroller" role="region" aria-label="Wave-17A MTP depth three, decode tokens per second" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Model</th><th scope="col">Host tok/s</th><th scope="col">GPU tok/s</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="Model">Bonsai 27B PTQ1</th><td class="num" data-label="Host tok/s">30.95</td><td class="num" data-label="GPU tok/s">30.95</td></tr>
+      <tr><th scope="row" data-label="Model">Qwen3.8-27B Q4_K_M</th><td class="num" data-label="Host tok/s">44.14</td><td class="num" data-label="GPU tok/s">44.12</td></tr>
+    </tbody>
+  </table></div>
+      <p>The <a href="docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A receipt</a> also records zero new GPU faults and exact Qwen4 results for peer transfers and prompt-only cache restore. Restoring a saved prompt skips work, so its timing stays outside the cold results.</p>
+    </div></li>
+    <li id="inkling"><div class="entry">
+      <time datetime="2026-12-12">Dec 12, 2026 · Wave-17A</time>
+      <h3>Inkling batches and LFM prompt processing</h3>
+      <p>With 16 active streams, Inkling-2-Mini’s K18 change took aggregate throughput from <strong>375.07 to 378.12 tok/s</strong>. All 768 checked tokens matched. The <a href="learn/multi-user.html#inkling">batch test</a> measured total work across the streams.</p>
+      <p>In a separate two-B70 Lossless run, Inkling read 512 tokens at <strong>1,920.8 tok/s</strong> and wrote at <strong>135.28 tok/s</strong>. Skipping the combine step preserved the single-card output.</p>
+      <p>The LFM 2D ShortConv kernel raised prefill from 6,980.2 to 7,190.0 tok/s at 256 tokens and from 3,799.7 to 3,859.4 tok/s at 1,024. Both lengths passed the <a href="docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">exactness checks</a>.</p>
+    </div></li>
+    <li id="flashmla"><div class="entry">
+      <time datetime="2026-12-12">Dec 12, 2026 · Waves 16W and 16Z</time>
+      <h3>FlashMLA speeds up GLM prompt reading</h3>
+      <p><a href="docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json">Wave-16W</a> tested Intel’s XMX matrix units for models combining multi-head latent attention (MLA) with a mixture of experts (MoE). One B70 read a 256-token prompt at 328.1 tok/s on the baseline and 1,089.5 tok/s on XMX. The receipt leaves the mode unspecified.</p>
+      <p><a href="docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json">Wave-16Z</a> measured the next FlashMLA changes on <strong>GLM-4.7-Flash UD-Q4_K_XL</strong>. These one-card Lossless comparisons use their own baselines. The XMX output matched the reference tokens.</p>
+  <div class="scroller" role="region" aria-label="Wave-16Z GLM-4.7-Flash Lossless prefill on one B70" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Input tokens</th><th scope="col">Base tok/s</th><th scope="col">XMX tok/s</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" class="num" data-label="Input tokens">256</th><td class="num" data-label="Base tok/s">1,096.9</td><td class="num" data-label="XMX tok/s">2,573.1</td></tr>
+      <tr><th scope="row" class="num" data-label="Input tokens">1,024</th><td class="num" data-label="Base tok/s">812.1</td><td class="num" data-label="XMX tok/s">2,465.4</td></tr>
+    </tbody>
+  </table></div>
+      <p>Decode with verified <a href="learn/speculative-methods.html#field-guide">PromptLookup</a> at depth five measured 231.3 tok/s. The tokens matched decoding with lookup disabled.</p>
+    </div></li>
+    <li id="multimodal"><div class="entry">
+      <time datetime="2026-12-11">Dec 11, 2026 · Waves 16Q–16S</time>
+      <h3>Arcane reads images, video and speech</h3>
+      <p>The lab tested Qwen4-35B-A3B XeBit4 with DFlash-2 on two B70s. The image and video figures time the encoder. Audio includes the speech helper and the language model.</p>
+      <p><strong>Vision.</strong> The <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Wave-16S vision transformer (ViT)</a> encoded a 512 × 512 invoice in 40 ms cold and the transcription matched. A 1080p browser screen took 529 ms. The model found the requested button but missed some text.</p>
+      <p><strong>Video.</strong> In <a href="docs/release-notes/arcane-v1.6q-video-receipts.json">Wave-16Q</a>, four 512 × 512 frames took 109 ms to encode cold. Qwen4 put the events in the correct order. The later Wave-16S test encoded eight 1080p frames in 2,128 ms.</p>
+      <p><strong>Audio.</strong> The <a href="docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">Wave-16R speech helper</a> ran Whisper-tiny.en on a separate GPU and passed the transcript to Qwen4. A 12-second clip took 508.28 ms end to end on the cold run.</p>
+    </div></li>
+    <li id="release"><div class="entry">
+      <time datetime="2026-12-11T07:03:29Z">Dec 11, 2026 · Universal release</time>
+      <h3>Arcane v1.6 ships as one Linux bundle</h3>
+      <p>The <a href="downloads.html#universal-release">Arcane v1.6 universal download</a> includes SYCL and Level Zero libraries for Ubuntu 24.04 x86-64. The <a href="docs/release-notes/arcane-v1.6-universal.md">release notes</a> tie the executable to the binary used for the <a href="docs/release-notes/arcane-v1.6-sweep-receipts.json">release measurements</a>.</p>
+      <p>For Qwen4-35B-A3B XeBit4 with DFlash-2, the lab measured single-user Lossless decode with FP16 KV. Each mean covers three fixed prompts, one each for code, math and prose. Each ran in a fresh process at temperature zero, with an 8,192-token context limit and 256 generated tokens.</p>
+  <div class="scroller" role="region" aria-label="Arcane v1.6 Qwen4 XeBit4 Lossless mean decode" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">B70 cards</th><th scope="col">Mean decode (tok/s)</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="B70 cards">1</th><td class="num" data-label="Mean decode (tok/s)">306.1</td></tr>
+      <tr><th scope="row" data-label="B70 cards">2</th><td class="num" data-label="Mean decode (tok/s)">395.9</td></tr>
+      <tr><th scope="row" data-label="B70 cards">4</th><td class="num" data-label="Mean decode (tok/s)">473.4</td></tr>
+    </tbody>
+  </table></div>
+      <p>See <a href="downloads.html#release-results">all measured configurations</a> for other weight formats and models. Balanced and Speed can change answers. The live data still lacks matching six-card and 128K receipts.</p>
+    </div></li>
+  </ol>
 
-  <div class="sheet">
-    <table aria-label="B70 LLM optimization spreadsheet">
-      <colgroup>
-        <col class="track">
-        <col class="date">
-        <col class="action">
-        <col class="result">
-        <col class="gain">
-        <col class="why">
-        <col class="source">
-      </colgroup>
+  <h2 id="earlier">From model recipes to a shared engine</h2>
+  <p>In September the lab compared <a href="learn/host-tuning.html#capture">Qwen3.8 graph capture on different hosts</a>. October’s <a href="repro/sc117-iq3s-b70-research-draft-20261028/README.md">Flash-Next experiments</a> used a dedicated draft card. November’s <a href="own-runtime.html#deepseek-v41">DeepSeek V4.1 Flash</a> work explored long prompts across six cards.</p>
+  <p>The <a href="repro/inkling-2-mini-iq4xs-ownrt-b70/README.md">December 4 Inkling results</a> used a separate engine and a different prompt suite. Keep each model’s history with its own test conditions when comparing changes.</p>
+  </article>
+</div>
+
+<section class="archive prose" aria-labelledby="archive">
+  <h2 id="archive">May–August 2026 experiment log</h2>
+  <p>These older Qwen and MiniMax rows retain the original measurements, patches and rejected changes. A screen is a quick check. An A/B compares two runs with one change. Gains use the comparison in the linked source. The <a href="models/">model catalog</a> lists later results.</p>
+  <details>
+    <summary>Browse the original Qwen and MiniMax results</summary>
+    <p>TP and PP split a model by tensor and pipeline stage respectively. MTP is multi-token prediction. A microbatch (ubatch) groups tokens for a step. XCCL handles communication between cards. Files ending in <code>.b64</code> contain base64-encoded patches.</p>
+    <div class="scroller" role="region" aria-label="Historical results and evidence" tabindex="0">
+    <table class="data stack">
       <thead>
         <tr>
-          <th>Track</th>
-          <th>Date</th>
-          <th>Change / action</th>
-          <th>Result after change</th>
-          <th>Gain</th>
-          <th>Why it stayed in the path</th>
-          <th>Source</th>
+          <th scope="col">Track</th>
+          <th scope="col">Date</th>
+          <th scope="col">Change</th>
+          <th scope="col">Result</th>
+          <th scope="col">Gain or status</th>
+          <th scope="col">What we learned</th>
+          <th scope="col">Source</th>
         </tr>
       </thead>
       <tbody>
@@ -214,397 +166,395 @@
           <td colspan="7">Qwen3.6 27B Q4_0 GGUF, llama.cpp/SYCL</td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 3</td>
-          <td><span class="action">Set the quality-preserving baseline:</span> SYCL graph-enabled single B70, Q4_0 weights, f16 KV.</td>
-          <td class="num">24.249 tok/s</td>
-          <td>Baseline</td>
-          <td>Established the comparison point: no quantization change, no speculation, no power tuning.</td>
-          <td><a href="results/q4_0-gguf-2026-05-03-sycl-graph-and-split.md">result</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 3</td>
+          <td data-label="Change"><span class="action">Set the quality-preserving baseline:</span> SYCL graph-enabled single B70, Q4_0 weights, f16 KV.</td>
+          <td data-label="Result" class="num">24.249 tok/s</td>
+          <td data-label="Gain or status">Baseline</td>
+          <td data-label="What we learned">Established the comparison point: no quantization change, no speculation, no power tuning.</td>
+          <td data-label="Source"><a href="results/q4_0-gguf-2026-05-03-sycl-graph-and-split.md">result</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 3-4</td>
-          <td><span class="action">Make tensor split viable:</span> split-buffer fixes plus async tensor copy.</td>
-          <td class="num">37.690 tok/s, 2x</td>
-          <td class="num">+40.26%</td>
-          <td>Moved multi-GPU from slower-than-single-card into useful scaling.</td>
-          <td><a href="results/q4_0-gguf-2026-05-04-sycl-single-kernel-allreduce.md">result</a> / <a href="patches/llama-cpp-db44417-b70-sycl-split-fixes.patch">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 3-4</td>
+          <td data-label="Change"><span class="action">Make tensor split viable:</span> split-buffer fixes plus async tensor copy.</td>
+          <td data-label="Result" class="num">37.690 tok/s, 2x</td>
+          <td data-label="Gain or status" class="num">+40.26%</td>
+          <td data-label="What we learned">Moved multi-GPU from slower-than-single-card into useful scaling.</td>
+          <td data-label="Source"><a href="results/q4_0-gguf-2026-05-04-sycl-single-kernel-allreduce.md">result</a> / <a href="patches/llama-cpp-db44417-b70-sycl-split-fixes.patch">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 4</td>
-          <td><span class="action">Fix Qwen split anchoring:</span> recurrent projections share a stable split plan.</td>
-          <td class="num">38.365 tok/s, 3x</td>
-          <td>Enabled 3x</td>
-          <td>Made equal three-card tensor split legal and reproducible.</td>
-          <td><a href="results/q4_0-gguf-2026-05-04-sycl-single-kernel-allreduce.md">result</a> / <a href="patches/llama-cpp-db44417-b70-qwen36-sycl-single-kernel-allreduce.md">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 4</td>
+          <td data-label="Change"><span class="action">Fix Qwen split anchoring:</span> recurrent projections share a stable split plan.</td>
+          <td data-label="Result" class="num">38.365 tok/s, 3x</td>
+          <td data-label="Gain or status">Enabled 3x</td>
+          <td data-label="What we learned">Made equal three-card tensor split legal and reproducible.</td>
+          <td data-label="Source"><a href="results/q4_0-gguf-2026-05-04-sycl-single-kernel-allreduce.md">result</a> / <a href="patches/llama-cpp-db44417-b70-qwen36-sycl-single-kernel-allreduce.md">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 4</td>
-          <td><span class="action">Replace copy/sum with single-kernel allreduce.</span></td>
-          <td class="num">41.737 tok/s, 3x</td>
-          <td class="num">+8.79%</td>
-          <td>Reduced repeated small cross-card reductions in the tensor-parallel path.</td>
-          <td><a href="results/q4_0-gguf-2026-05-04-sycl-single-kernel-allreduce.md">result</a> / <a href="patches/llama-cpp-db44417-b70-qwen36-sycl-single-kernel-allreduce.md">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 4</td>
+          <td data-label="Change"><span class="action">Replace copy/sum with single-kernel allreduce.</span></td>
+          <td data-label="Result" class="num">41.737 tok/s, 3x</td>
+          <td data-label="Gain or status" class="num">+8.79%</td>
+          <td data-label="What we learned">Reduced repeated small cross-card reductions in the tensor-parallel path.</td>
+          <td data-label="Source"><a href="results/q4_0-gguf-2026-05-04-sycl-single-kernel-allreduce.md">result</a> / <a href="patches/llama-cpp-db44417-b70-qwen36-sycl-single-kernel-allreduce.md">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 4</td>
-          <td><span class="action">Cache Q8 activations across sibling Q4 matvecs.</span></td>
-          <td class="num">42.432 tok/s screen</td>
-          <td class="num">+3.65%</td>
-          <td>Avoided repeated activation quantization/copy work inside tensor split.</td>
-          <td><a href="results/qwen36-b70-followup-2026-05-04-q8cache-mtp-fp8.md">note</a> / <a href="patches/llama-cpp-db44417-b70-sycl-q8-activation-cache-2026-05-04.md">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 4</td>
+          <td data-label="Change"><span class="action">Cache Q8 activations across sibling Q4 matvecs.</span></td>
+          <td data-label="Result" class="num">42.432 tok/s screen</td>
+          <td data-label="Gain or status" class="num">+3.65%</td>
+          <td data-label="What we learned">Avoided repeated activation quantization/copy work inside tensor split.</td>
+          <td data-label="Source"><a href="results/qwen36-b70-followup-2026-05-04-q8cache-mtp-fp8.md">note</a> / <a href="patches/llama-cpp-db44417-b70-sycl-q8-activation-cache-2026-05-04.md">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 4</td>
-          <td><span class="action">Use event barrier sync after allreduce.</span></td>
-          <td class="num">43.605 tok/s</td>
-          <td class="num">+3.21% screen</td>
-          <td>Kept the same math while lowering synchronization overhead.</td>
-          <td><a href="data/qwen36-q4-eventbarrier-20260504.json">data</a> / <a href="patches/llama-cpp-sycl-allreduce-event-barrier.patch">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 4</td>
+          <td data-label="Change"><span class="action">Use event barrier sync after allreduce.</span></td>
+          <td data-label="Result" class="num">43.605 tok/s</td>
+          <td data-label="Gain or status" class="num">+3.21% screen</td>
+          <td data-label="What we learned">Kept the same math while lowering synchronization overhead.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-eventbarrier-20260504.json">data</a> / <a href="patches/llama-cpp-sycl-allreduce-event-barrier.patch">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 5</td>
-          <td><span class="action">Fuse allreduce + residual ADD.</span></td>
-          <td class="num">44.004 tok/s</td>
-          <td class="num">+0.92%</td>
-          <td>Did the residual add where the cross-card sum was already happening.</td>
-          <td><a href="data/qwen36-q4-fused-allreduce-add-20260505.json">data</a> / <a href="patches/llama-cpp-sycl-meta-fused-allreduce-add-focused-20260505.patch">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 5</td>
+          <td data-label="Change"><span class="action">Fuse allreduce + residual ADD.</span></td>
+          <td data-label="Result" class="num">44.004 tok/s</td>
+          <td data-label="Gain or status" class="num">+0.92%</td>
+          <td data-label="What we learned">Did the residual add where the cross-card sum was already happening.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-fused-allreduce-add-20260505.json">data</a> / <a href="patches/llama-cpp-sycl-meta-fused-allreduce-add-focused-20260505.patch">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 5</td>
-          <td><span class="action">Fuse reshape-through-ADD graph sites.</span></td>
-          <td class="num">44.813 tok/s</td>
-          <td class="num">+1.30%</td>
-          <td>Collapsed 48 repeated view-plus-residual sites into the backend helper.</td>
-          <td><a href="data/qwen36-q4-reshape-through-add-fusion-20260505.json">data</a> / <a href="patches/llama-cpp-meta-reshapeadd-focused-20260505.patch">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 5</td>
+          <td data-label="Change"><span class="action">Fuse reshape-through-ADD graph sites.</span></td>
+          <td data-label="Result" class="num">44.813 tok/s</td>
+          <td data-label="Gain or status" class="num">+1.30%</td>
+          <td data-label="What we learned">Collapsed 48 repeated view-plus-residual sites into the backend helper.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-reshape-through-add-fusion-20260505.json">data</a> / <a href="patches/llama-cpp-meta-reshapeadd-focused-20260505.patch">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 5</td>
-          <td><span class="action">Add runtime health gate:</span> reboot/peer-read before trusting new data.</td>
-          <td class="num">45.624 tok/s</td>
-          <td class="num">+1.81%</td>
-          <td>Separated real code wins from degraded xe/Level Zero state.</td>
-          <td><a href="data/qwen36-q4-postreboot-reshapeadd-3x4x-20260505.json">data</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 5</td>
+          <td data-label="Change"><span class="action">Add runtime health gate:</span> reboot/peer-read before trusting new data.</td>
+          <td data-label="Result" class="num">45.624 tok/s</td>
+          <td data-label="Gain or status" class="num">+1.81%</td>
+          <td data-label="What we learned">Separated real code wins from degraded xe/Level Zero state.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-postreboot-reshapeadd-3x4x-20260505.json">data</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 6</td>
-          <td><span class="action">Fuse adjacent Q4 matvec pairs.</span></td>
-          <td class="num">46.118 tok/s</td>
-          <td class="num">+1.08%</td>
-          <td>Cut repeated launch/activation work for same-input matvec pairs.</td>
-          <td><a href="data/qwen36-q4-fused-mmvq2-20260506.json">data</a> / <a href="patches/llama-cpp-sycl-fuse-mmvq2-current-20260506.patch.gz.b64">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 6</td>
+          <td data-label="Change"><span class="action">Fuse adjacent Q4 matvec pairs.</span></td>
+          <td data-label="Result" class="num">46.118 tok/s</td>
+          <td data-label="Gain or status" class="num">+1.08%</td>
+          <td data-label="What we learned">Cut repeated launch/activation work for same-input matvec pairs.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-fused-mmvq2-20260506.json">data</a> / <a href="patches/llama-cpp-sycl-fuse-mmvq2-current-20260506.patch.gz.b64">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 6</td>
-          <td><span class="action">Replace broad sync with reduce.wait mode.</span></td>
-          <td class="num">46.194 tok/s</td>
-          <td class="num">+0.17%</td>
-          <td>Small but clean synchronization win on the fused MMVQ2 stack.</td>
-          <td><a href="data/qwen36-q4-syncafter2-reducewait-20260506.json">data</a> / <a href="patches/2026-05-06-q4-syncafter-focused-repro.md">repro</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 6</td>
+          <td data-label="Change"><span class="action">Replace broad sync with reduce.wait mode.</span></td>
+          <td data-label="Result" class="num">46.194 tok/s</td>
+          <td data-label="Gain or status" class="num">+0.17%</td>
+          <td data-label="What we learned">Small but clean synchronization win on the fused MMVQ2 stack.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-syncafter2-reducewait-20260506.json">data</a> / <a href="patches/2026-05-06-q4-syncafter-focused-repro.md">repro</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 6</td>
-          <td><span class="action">Fuse gate/up matvec + SwiGLU.</span></td>
-          <td class="num">46.805 tok/s</td>
-          <td class="num">+2.32%</td>
-          <td>Removed more repeated FFN work while preserving deterministic output.</td>
-          <td><a href="data/qwen36-q4-fused-mmvq2-swiglu-20260506.json">data</a> / <a href="patches/llama-cpp-sycl-fused-mmvq2-swiglu-current-20260506.patch.gz.b64">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 6</td>
+          <td data-label="Change"><span class="action">Fuse gate/up matvec + SwiGLU.</span></td>
+          <td data-label="Result" class="num">46.805 tok/s</td>
+          <td data-label="Gain or status" class="num">+2.32%</td>
+          <td data-label="What we learned">Removed more repeated FFN work while preserving deterministic output.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-fused-mmvq2-swiglu-20260506.json">data</a> / <a href="patches/llama-cpp-sycl-fused-mmvq2-swiglu-current-20260506.patch.gz.b64">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 6</td>
-          <td><span class="action">Fuse RMS_NORM + scale MUL.</span></td>
-          <td class="num">49.366 tok/s</td>
-          <td class="num">+5.47%</td>
-          <td>Largest late Q4 gain; removed a repeated normalization/scale boundary.</td>
-          <td><a href="data/qwen36-q4-rmsnormmul-20260506.json">data</a> / <a href="patches/llama-cpp-sycl-rmsnormmul-current-20260506.patch.gz.b64">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 6</td>
+          <td data-label="Change"><span class="action">Fuse RMS_NORM + scale MUL.</span></td>
+          <td data-label="Result" class="num">49.366 tok/s</td>
+          <td data-label="Gain or status" class="num">+5.47%</td>
+          <td data-label="What we learned">Largest late Q4 gain; removed a repeated normalization/scale boundary.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-rmsnormmul-20260506.json">data</a> / <a href="patches/llama-cpp-sycl-rmsnormmul-current-20260506.patch.gz.b64">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 6</td>
-          <td><span class="action">Fuse final allreduce + GET_ROWS.</span></td>
-          <td class="num">49.404 tok/s</td>
-          <td class="num">+1.18% A/B</td>
-          <td>Removed the final small plain allreduce path without changing output.</td>
-          <td><a href="data/qwen36-q4-getrows-fusion-20260506.json">data</a> / <a href="patches/llama-cpp-sycl-meta-getrows-fusion-current-20260506.patch.gz.b64">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 6</td>
+          <td data-label="Change"><span class="action">Fuse final allreduce + GET_ROWS.</span></td>
+          <td data-label="Result" class="num">49.404 tok/s</td>
+          <td data-label="Gain or status" class="num">+1.18% A/B</td>
+          <td data-label="What we learned">Removed the final small plain allreduce path without changing output.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-getrows-fusion-20260506.json">data</a> / <a href="patches/llama-cpp-sycl-meta-getrows-fusion-current-20260506.patch.gz.b64">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 7</td>
-          <td><span class="action">Fix over-broad Q8 guard.</span></td>
-          <td class="num">49.553 tok/s</td>
-          <td class="num">+0.30%</td>
-          <td>Restored the validated allreduce+ADD fast path after a regression.</td>
-          <td><a href="data/qwen36-q4-q8-allreduce-add-guardfix-20260507.json">data</a> / <a href="patches/llama-cpp-sycl-q4-current-guardfix-20260507.patch.gz.b64">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 7</td>
+          <td data-label="Change"><span class="action">Fix over-broad Q8 guard.</span></td>
+          <td data-label="Result" class="num">49.553 tok/s</td>
+          <td data-label="Gain or status" class="num">+0.30%</td>
+          <td data-label="What we learned">Restored the validated allreduce+ADD fast path after a regression.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-q8-allreduce-add-guardfix-20260507.json">data</a> / <a href="patches/llama-cpp-sycl-q4-current-guardfix-20260507.patch.gz.b64">patch</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen Q4</td>
-          <td class="num">May 7</td>
-          <td><span class="action">Use flat fused beta/alpha GGUF, root-residual off.</span></td>
-          <td class="num">50.130 tok/s</td>
-          <td class="num">+1.16%</td>
-          <td>Quality-cleared Q4 high-water mark as of May 7.</td>
-          <td><a href="data/qwen36-q4-fused-beta-alpha-20260507.json">data</a> / <a href="patches/llama-cpp-qwen35-fused-beta-alpha-experimental-20260507.patch.gz.b64">patch</a></td>
+          <td data-label="Track">Qwen Q4</td>
+          <td data-label="Date" class="num">May 7</td>
+          <td data-label="Change"><span class="action">Use flat fused beta/alpha GGUF, root-residual off.</span></td>
+          <td data-label="Result" class="num">50.130 tok/s</td>
+          <td data-label="Gain or status" class="num">+1.16%</td>
+          <td data-label="What we learned">Quality-cleared Q4 high-water mark as of May 7.</td>
+          <td data-label="Source"><a href="data/qwen36-q4-fused-beta-alpha-20260507.json">data</a> / <a href="patches/llama-cpp-qwen35-fused-beta-alpha-experimental-20260507.patch.gz.b64">patch</a></td>
         </tr>
 
         <tr class="section">
           <td colspan="7">Qwen3.6 27B FP8, vLLM/XPU</td>
         </tr>
         <tr class="fp8">
-          <td>Qwen FP8</td>
-          <td class="num">May 4</td>
-          <td><span class="action">Fix singleton compressed-tensors attention scales for XPU FA2.</span></td>
-          <td class="num">41.503 tok/s</td>
-          <td>Enabled TP4</td>
-          <td>Made the static FP8 checkpoint run through XPU FlashAttention2.</td>
-          <td><a href="notes/2026-05-04-qwen36-fp8-b70-fa2.md">note</a> / <a href="patches/vllm-xpu-fa2-compressed-tensors-scalar-scales.patch">patch</a></td>
+          <td data-label="Track">Qwen FP8</td>
+          <td data-label="Date" class="num">May 4</td>
+          <td data-label="Change"><span class="action">Fix singleton compressed-tensors attention scales for XPU FA2.</span></td>
+          <td data-label="Result" class="num">41.503 tok/s</td>
+          <td data-label="Gain or status">Enabled TP4</td>
+          <td data-label="What we learned">Made the static FP8 checkpoint run through XPU FlashAttention2.</td>
+          <td data-label="Source"><a href="notes/2026-05-04-qwen36-fp8-b70-fa2.md">note</a> / <a href="patches/vllm-xpu-fa2-compressed-tensors-scalar-scales.patch">patch</a></td>
         </tr>
         <tr class="fp8">
-          <td>Qwen FP8</td>
-          <td class="num">May 4</td>
-          <td><span class="action">Add verified CPU n-gram speculative decode, depth 2.</span></td>
-          <td class="num">42.489 tok/s</td>
-          <td class="num">+2.38%</td>
-          <td>Speculative tokens were still verified by the FP8 target model.</td>
-          <td><a href="data/qwen36-fp8-vllm-ngram-validation-20260504.json">data</a> / <a href="patches/bench-vllm-qwen36-fp8-wrapper-speculative-config.patch">patch</a></td>
+          <td data-label="Track">Qwen FP8</td>
+          <td data-label="Date" class="num">May 4</td>
+          <td data-label="Change"><span class="action">Add verified CPU n-gram speculative decode, depth 2.</span></td>
+          <td data-label="Result" class="num">42.489 tok/s</td>
+          <td data-label="Gain or status" class="num">+2.38%</td>
+          <td data-label="What we learned">Speculative tokens were still verified by the FP8 target model.</td>
+          <td data-label="Source"><a href="data/qwen36-fp8-vllm-ngram-validation-20260504.json">data</a> / <a href="patches/bench-vllm-qwen36-fp8-wrapper-speculative-config.patch">patch</a></td>
         </tr>
         <tr class="fp8">
-          <td>Qwen FP8</td>
-          <td class="num">May 5</td>
-          <td><span class="action">Use n-gram depth 4 with default CCL topology.</span></td>
-          <td class="num">47.675 tok/s</td>
-          <td class="num">+14.87%</td>
-          <td>Best stable speculative setting before the library-ordering cleanup.</td>
-          <td><a href="data/qwen36-fp8-xccl-recovered-ngram-validation-20260505.json">data</a> / <a href="patches/vllm-xpu-qwen36-fp8-fa2-ngram-language-only-20260505.patch">patch</a></td>
+          <td data-label="Track">Qwen FP8</td>
+          <td data-label="Date" class="num">May 5</td>
+          <td data-label="Change"><span class="action">Use n-gram depth 4 with default CCL topology.</span></td>
+          <td data-label="Result" class="num">47.675 tok/s</td>
+          <td data-label="Gain or status" class="num">+14.87%</td>
+          <td data-label="What we learned">Best stable speculative setting before the library-ordering cleanup.</td>
+          <td data-label="Source"><a href="data/qwen36-fp8-xccl-recovered-ngram-validation-20260505.json">data</a> / <a href="patches/vllm-xpu-qwen36-fp8-fa2-ngram-language-only-20260505.patch">patch</a></td>
         </tr>
         <tr class="fp8">
-          <td>Qwen FP8</td>
-          <td class="num">May 6</td>
-          <td><span class="action">Fix vLLM library ordering around XCCL.</span></td>
-          <td class="num">49.582 tok/s</td>
-          <td class="num">+4.00%</td>
-          <td>Kept the fast TP4+n-gram path stable with the venv libraries first.</td>
-          <td><a href="data/qwen36-fp8-venvlib-pp2-tp4-20260506.json">data</a> / <a href="patches/bench-vllm-qwen36-fp8-venvlib-20260506.patch">patch</a></td>
+          <td data-label="Track">Qwen FP8</td>
+          <td data-label="Date" class="num">May 6</td>
+          <td data-label="Change"><span class="action">Fix vLLM library ordering around XCCL.</span></td>
+          <td data-label="Result" class="num">49.582 tok/s</td>
+          <td data-label="Gain or status" class="num">+4.00%</td>
+          <td data-label="What we learned">Kept the fast TP4+n-gram path stable with the venv libraries first.</td>
+          <td data-label="Source"><a href="data/qwen36-fp8-venvlib-pp2-tp4-20260506.json">data</a> / <a href="patches/bench-vllm-qwen36-fp8-venvlib-20260506.patch">patch</a></td>
         </tr>
 
         <tr class="section">
           <td colspan="7">Qwen dense B70 program, Q8 baseline to AutoRound/MTP research (different lane identities)</td>
         </tr>
         <tr class="qwen">
-          <td>Qwen dense</td>
-          <td class="num">Aug 8</td>
-          <td><span class="action">Establish the one-B70 Qwen3.6 Q8 decode baseline.</span></td>
-          <td class="num">15.550 tok/s</td>
-          <td>Program baseline</td>
-          <td>Created the measured starting point for the later Qwen kernel and runtime program.</td>
-          <td><a href="experiments/qwen36-27b-q8-gguf-b70/notes/2026-08-08-one-b70-baseline-and-dnn-exactness.md">result</a></td>
+          <td data-label="Track">Qwen dense</td>
+          <td data-label="Date" class="num">Aug 8</td>
+          <td data-label="Change"><span class="action">Establish the one-B70 Qwen3.6 Q8 decode baseline.</span></td>
+          <td data-label="Result" class="num">15.550 tok/s</td>
+          <td data-label="Gain or status">Program baseline</td>
+          <td data-label="What we learned">Created the measured starting point for the later Qwen kernel and runtime program.</td>
+          <td data-label="Source"><a href="experiments/qwen36-27b-q8-gguf-b70/notes/2026-08-08-one-b70-baseline-and-dnn-exactness.md">result</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen dense</td>
-          <td class="num">Aug 18</td>
-          <td><span class="action">Transfer the lab's AutoRound, XPU runtime, graph, sampler, and MTP stack to Qwen3.8.</span></td>
-          <td class="num">91.926 tok/s</td>
-          <td>New lane</td>
-          <td>Reused the lab's Qwen3.6 engineering on the architecture-compatible Qwen3.8 checkpoint.</td>
-          <td><a href="experiments/qwen38-27b-b70/notes/2026-08-18-autoround-int4-transition-handoff-audit.md">audit</a></td>
+          <td data-label="Track">Qwen dense</td>
+          <td data-label="Date" class="num">Aug 18</td>
+          <td data-label="Change"><span class="action">Transfer the lab's AutoRound, XPU runtime, graph, sampler, and MTP stack to Qwen3.8.</span></td>
+          <td data-label="Result" class="num">91.926 tok/s</td>
+          <td data-label="Gain or status">New lane</td>
+          <td data-label="What we learned">Reused the lab's Qwen3.6 engineering on the architecture-compatible Qwen3.8 checkpoint.</td>
+          <td data-label="Source"><a href="experiments/qwen38-27b-b70/notes/2026-08-18-autoround-int4-transition-handoff-audit.md">audit</a></td>
         </tr>
         <tr class="note">
-          <td>Qwen dense</td>
-          <td class="num">Aug 18</td>
-          <td><span class="action">Increase MTP depth and tune the two-B70 lane past 100 tok/s.</span></td>
-          <td class="num">100.497 / 101.922</td>
-          <td>Invalidated</td>
-          <td>The speed was measured here, but an output-changing greedy margin contaminated candidate and baseline; withdrawal is recommended.</td>
-          <td><a href="repro/qwen38-27b-autoround-int4-b70/README.md">audit</a></td>
+          <td data-label="Track">Qwen dense</td>
+          <td data-label="Date" class="num">Aug 18</td>
+          <td data-label="Change"><span class="action">Increase MTP depth and tune the two-B70 lane past 100 tok/s.</span></td>
+          <td data-label="Result" class="num">100.497 / 101.922</td>
+          <td data-label="Gain or status">Invalidated</td>
+          <td data-label="What we learned">The speed was measured here, but an output-changing greedy margin contaminated candidate and baseline; withdrawal is recommended.</td>
+          <td data-label="Source"><a href="repro/qwen38-27b-autoround-int4-b70/README.md">audit</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen dense</td>
-          <td class="num">Aug 20</td>
-          <td><span class="action">Disable the margin and rerun the full 25-prompt lane across three arms.</span></td>
-          <td class="num">101.170 tok/s</td>
-          <td>Research anchor</td>
-          <td>Honest margin-free result; not promoted because pairwise token repeatability is only 21&ndash;22/25.</td>
-          <td><a href="repro/qwen38-27b-autoround-int4-b70/README.md">status</a></td>
+          <td data-label="Track">Qwen dense</td>
+          <td data-label="Date" class="num">Aug 20</td>
+          <td data-label="Change"><span class="action">Disable the margin and rerun the full 25-prompt lane across three arms.</span></td>
+          <td data-label="Result" class="num">101.170 tok/s</td>
+          <td data-label="Gain or status">Research anchor</td>
+          <td data-label="What we learned">Honest margin-free result; not promoted because pairwise token repeatability is only 21&ndash;22/25.</td>
+          <td data-label="Source"><a href="repro/qwen38-27b-autoround-int4-b70/README.md">status</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen dense</td>
-          <td class="num">Aug 26</td>
-          <td><span class="action">Add block-W8A16 dispatch to the official FP8 TP2 service.</span></td>
-          <td class="num">35.011 / 1,112.570 tok/s</td>
-          <td>Qualified profile</td>
-          <td>Raised matched target-only single-user decode by 60.07% and c128 aggregate by 29.30%; the 1,112.570 figure is a separate 256-token service profile.</td>
-          <td><a href="experiments/qwen38-27b-b70/notes/2026-08-26-qwen38-fp8-block-w8a16-tp2-p128-result.md">result</a></td>
+          <td data-label="Track">Qwen dense</td>
+          <td data-label="Date" class="num">Aug 26</td>
+          <td data-label="Change"><span class="action">Add block-W8A16 dispatch to the official FP8 TP2 service.</span></td>
+          <td data-label="Result" class="num">35.011 / 1,112.570 tok/s</td>
+          <td data-label="Gain or status">Qualified profile</td>
+          <td data-label="What we learned">Raised matched target-only single-user decode by 60.07% and c128 aggregate by 29.30%; the 1,112.570 figure is a separate 256-token service profile.</td>
+          <td data-label="Source"><a href="experiments/qwen38-27b-b70/notes/2026-08-26-qwen38-fp8-block-w8a16-tp2-p128-result.md">result</a></td>
         </tr>
         <tr class="qwen">
-          <td>Qwen dense</td>
-          <td class="num">Aug 27</td>
-          <td><span class="action">Audit dynamic-MTP promotion after the harness accepted a short output cap.</span></td>
-          <td class="num">No promoted single-user headline as of Aug 27</td>
-          <td>Corrected / pending</td>
-          <td>The 58.391 varied-prompt result used a 128-token cap and the 146.814 result used a selected high-acceptance fixture. Both were demoted to diagnostic evidence; the LocalMaxxing row is marked for withdrawal. Target-only aggregate/context results remain separately scoped. Later qualified headlines: 90.31 tok/s on two cards (September 17) and 54.04 tok/s on one card (October 4); see the catalog.</td>
-          <td><a href="experiments/qwen38-27b-b70/notes/2026-08-27-qwen38-fp8-w8a16-mtp8-realistic-cold-result.md">audit</a></td>
+          <td data-label="Track">Qwen dense</td>
+          <td data-label="Date" class="num">Aug 27</td>
+          <td data-label="Change"><span class="action">Audit dynamic-MTP promotion after the harness accepted a short output cap.</span></td>
+          <td data-label="Result" class="num">No promoted single-user headline as of Aug 27</td>
+          <td data-label="Gain or status">Corrected / pending</td>
+          <td data-label="What we learned">The 58.391 varied-prompt result used a 128-token cap and the 146.814 result used a selected high-acceptance fixture. Both were demoted to diagnostic evidence; the LocalMaxxing row is marked for withdrawal. Target-only aggregate/context results remain separately scoped. Later qualified headlines: 90.31 tok/s on two cards (September 17) and 54.04 tok/s on one card (October 4); see the catalog.</td>
+          <td data-label="Source"><a href="experiments/qwen38-27b-b70/notes/2026-08-27-qwen38-fp8-w8a16-mtp8-realistic-cold-result.md">audit</a></td>
         </tr>
 
         <tr class="section">
           <td colspan="7">MiniMax M2.7, GGUF/RPC and AutoRound/vLLM</td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 5</td>
-          <td><span class="action">Prototype split expert placement instead of monolithic fallback.</span></td>
-          <td class="num">Graph reserved</td>
-          <td>Diagnostic</td>
-          <td>Turned "does not run" into a specific code-path blocker: expert placement and early GPU kernels.</td>
-          <td><a href="data/minimax-m27-split-mulmatid-tg-20260505.json">data</a> / <a href="patches/llama-cpp-sycl-minimax-split-mulmatid-tg-focused.patch.b64">patch</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 5</td>
+          <td data-label="Change"><span class="action">Prototype split expert placement instead of monolithic fallback.</span></td>
+          <td data-label="Result" class="num">Graph reserved</td>
+          <td data-label="Gain or status">Diagnostic</td>
+          <td data-label="What we learned">Turned "does not run" into a specific code-path blocker: expert placement and early GPU kernels.</td>
+          <td data-label="Source"><a href="data/minimax-m27-split-mulmatid-tg-20260505.json">data</a> / <a href="patches/llama-cpp-sycl-minimax-split-mulmatid-tg-focused.patch.b64">patch</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 7</td>
-          <td><span class="action">Switch to process-per-GPU RPC+SYCL and fix device mapping.</span></td>
-          <td class="num">14.292 tok/s</td>
-          <td>First usable run</td>
-          <td>Produced the first reproducible MiniMax four-B70 completion.</td>
-          <td><a href="data/minimax-m27-ikrpc-sycl-13tok-baseline-20260507.json">data</a> / <a href="patches/ik-llama-minimax-rpc-sycl-20260507.patch">patch</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 7</td>
+          <td data-label="Change"><span class="action">Switch to process-per-GPU RPC+SYCL and fix device mapping.</span></td>
+          <td data-label="Result" class="num">14.292 tok/s</td>
+          <td data-label="Gain or status">First usable run</td>
+          <td data-label="What we learned">Produced the first reproducible MiniMax four-B70 completion.</td>
+          <td data-label="Source"><a href="data/minimax-m27-ikrpc-sycl-13tok-baseline-20260507.json">data</a> / <a href="patches/ik-llama-minimax-rpc-sycl-20260507.patch">patch</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 8</td>
-          <td><span class="action">Enable K/Q/V offload on the RPC+SYCL layer path.</span></td>
-          <td class="num">16.384 tok/s</td>
-          <td class="num">+14.64%</td>
-          <td>Moved more repeated attention-side work onto the GPUs.</td>
-          <td><a href="data/minimax-m27-kqv-offload-layer-improvement-20260508.json">data</a> / <a href="notes/2026-05-08-minimax-kqv-offload-layer-improvement.md">note</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 8</td>
+          <td data-label="Change"><span class="action">Enable K/Q/V offload on the RPC+SYCL layer path.</span></td>
+          <td data-label="Result" class="num">16.384 tok/s</td>
+          <td data-label="Gain or status" class="num">+14.64%</td>
+          <td data-label="What we learned">Moved more repeated attention-side work onto the GPUs.</td>
+          <td data-label="Source"><a href="data/minimax-m27-kqv-offload-layer-improvement-20260508.json">data</a> / <a href="notes/2026-05-08-minimax-kqv-offload-layer-improvement.md">note</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 8</td>
-          <td><span class="action">Add fast IQ4_XS expert-down MUL_MAT_ID path.</span></td>
-          <td class="num">17.336 tok/s</td>
-          <td class="num">+5.67%</td>
-          <td>Targeted the expert hot path instead of generic placement flags.</td>
-          <td><a href="data/minimax-m27-fast-mmid-iq4xs-20260508.json">data</a> / <a href="notes/2026-05-08-minimax-fast-mmid-iq4xs.md">note</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 8</td>
+          <td data-label="Change"><span class="action">Add fast IQ4_XS expert-down MUL_MAT_ID path.</span></td>
+          <td data-label="Result" class="num">17.336 tok/s</td>
+          <td data-label="Gain or status" class="num">+5.67%</td>
+          <td data-label="What we learned">Targeted the expert hot path instead of generic placement flags.</td>
+          <td data-label="Source"><a href="data/minimax-m27-fast-mmid-iq4xs-20260508.json">data</a> / <a href="notes/2026-05-08-minimax-fast-mmid-iq4xs.md">note</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 8</td>
-          <td><span class="action">Use runtime MMV row packing.</span></td>
-          <td class="num">17.547 tok/s</td>
-          <td class="num">+1.22%</td>
-          <td>Small clean kernel scheduling gain on the fast-MMID stack.</td>
-          <td><a href="data/minimax-m27-mmv-y2-20260508.json">data</a> / <a href="notes/2026-05-08-minimax-mmv-row-packing.md">note</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 8</td>
+          <td data-label="Change"><span class="action">Use runtime MMV row packing.</span></td>
+          <td data-label="Result" class="num">17.547 tok/s</td>
+          <td data-label="Gain or status" class="num">+1.22%</td>
+          <td data-label="What we learned">Small clean kernel scheduling gain on the fast-MMID stack.</td>
+          <td data-label="Source"><a href="data/minimax-m27-mmv-y2-20260508.json">data</a> / <a href="notes/2026-05-08-minimax-mmv-row-packing.md">note</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 8</td>
-          <td><span class="action">Allow fused RMSNorm and keep ubatch 64.</span></td>
-          <td class="num">17.698 tok/s</td>
-          <td class="num">+0.86%</td>
-          <td>GGUF/RPC MiniMax baseline as of May 8; deterministic smoke matched prior output.</td>
-          <td><a href="data/minimax-m27-fused-rmsnorm-sycl-20260508.json">data</a> / <a href="notes/2026-05-08-minimax-fused-rmsnorm-sycl.md">note</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 8</td>
+          <td data-label="Change"><span class="action">Allow fused RMSNorm and keep ubatch 64.</span></td>
+          <td data-label="Result" class="num">17.698 tok/s</td>
+          <td data-label="Gain or status" class="num">+0.86%</td>
+          <td data-label="What we learned">GGUF/RPC MiniMax baseline as of May 8; deterministic smoke matched prior output.</td>
+          <td data-label="Source"><a href="data/minimax-m27-fused-rmsnorm-sycl-20260508.json">data</a> / <a href="notes/2026-05-08-minimax-fused-rmsnorm-sycl.md">note</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 8</td>
-          <td><span class="action">Repair vLLM/INC FusedMoE quantization for AutoRound.</span></td>
-          <td class="num">13.450 tok/s</td>
-          <td>Enabled vLLM</td>
-          <td>Made the AutoRound W4A16 safetensors model fit and generate on vLLM/XPU TP4.</td>
-          <td><a href="data/minimax-m27-autoround-vllm-xpu-20260508.json">data</a> / <a href="patches/vllm-inc-xpu-autoround-fusedmoe-wna16-20260508.patch">patch</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 8</td>
+          <td data-label="Change"><span class="action">Repair vLLM/INC FusedMoE quantization for AutoRound.</span></td>
+          <td data-label="Result" class="num">13.450 tok/s</td>
+          <td data-label="Gain or status">Enabled vLLM</td>
+          <td data-label="What we learned">Made the AutoRound W4A16 safetensors model fit and generate on vLLM/XPU TP4.</td>
+          <td data-label="Source"><a href="data/minimax-m27-autoround-vllm-xpu-20260508.json">data</a> / <a href="patches/vllm-inc-xpu-autoround-fusedmoe-wna16-20260508.patch">patch</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 8</td>
-          <td><span class="action">Use pidfd IPC and P2P=1 for vLLM/XPU TP4.</span></td>
-          <td class="num">19.850 tok/s</td>
-          <td class="num">+47.58%</td>
-          <td>Removed a communication setup bottleneck in the AutoRound path.</td>
-          <td><a href="data/minimax-m27-autoround-vllm-xpu-20260508.json">data</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 8</td>
+          <td data-label="Change"><span class="action">Use pidfd IPC and P2P=1 for vLLM/XPU TP4.</span></td>
+          <td data-label="Result" class="num">19.850 tok/s</td>
+          <td data-label="Gain or status" class="num">+47.58%</td>
+          <td data-label="What we learned">Removed a communication setup bottleneck in the AutoRound path.</td>
+          <td data-label="Source"><a href="data/minimax-m27-autoround-vllm-xpu-20260508.json">data</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 8</td>
-          <td><span class="action">Add hybrid B70 MoE config for AutoRound.</span></td>
-          <td class="num">20.110 tok/s</td>
-          <td class="num">+1.31%</td>
-          <td>Small model-level win from using a decode-tuned MoE config.</td>
-          <td><a href="configs/vllm/minimax-m27-b70-int4-w4a16-moe-hybrid-20260508.json">config</a> / <a href="data/localmaxxing-minimax-m27-autoround-hybrid-moe-p512n128-20260508.payload.json">payload</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 8</td>
+          <td data-label="Change"><span class="action">Add hybrid B70 MoE config for AutoRound.</span></td>
+          <td data-label="Result" class="num">20.110 tok/s</td>
+          <td data-label="Gain or status" class="num">+1.31%</td>
+          <td data-label="What we learned">Small model-level win from using a decode-tuned MoE config.</td>
+          <td data-label="Source"><a href="configs/vllm/minimax-m27-b70-int4-w4a16-moe-hybrid-20260508.json">config</a> / <a href="data/localmaxxing-minimax-m27-autoround-hybrid-moe-p512n128-20260508.payload.json">payload</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 9</td>
-          <td><span class="action">Route tiny decode MoE batches through llm-scaler unsigned u4 kernel.</span></td>
-          <td class="num">29.748 tok/s</td>
-          <td class="num">+47.49%</td>
-          <td>Largest MiniMax speed jump; kept prefill on vLLM and accelerated decode-sized MoE work.</td>
-          <td><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a> / <a href="patches/llm-scaler-moe-int4-u4-decode-20260509.patch">kernel</a> / <a href="patches/vllm-minimax-llm-scaler-u4-decode-20260509.patch">vllm</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 9</td>
+          <td data-label="Change"><span class="action">Route tiny decode MoE batches through llm-scaler unsigned u4 kernel.</span></td>
+          <td data-label="Result" class="num">29.748 tok/s</td>
+          <td data-label="Gain or status" class="num">+47.49%</td>
+          <td data-label="What we learned">Largest MiniMax speed jump; kept prefill on vLLM and accelerated decode-sized MoE work.</td>
+          <td data-label="Source"><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a> / <a href="patches/llm-scaler-moe-int4-u4-decode-20260509.patch">kernel</a> / <a href="patches/vllm-minimax-llm-scaler-u4-decode-20260509.patch">vllm</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 9</td>
-          <td><span class="action">Remove per-layer FP32-to-FP16 route-weight cast.</span></td>
-          <td class="num">34.158 tok/s</td>
-          <td class="num">+3.40%</td>
-          <td>Cut avoidable bridge overhead around the custom u4 decode path.</td>
-          <td><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a> / <a href="patches/vllm-minimax-llm-scaler-u4-decode-20260509.patch">patch</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 9</td>
+          <td data-label="Change"><span class="action">Remove per-layer FP32-to-FP16 route-weight cast.</span></td>
+          <td data-label="Result" class="num">34.158 tok/s</td>
+          <td data-label="Gain or status" class="num">+3.40%</td>
+          <td data-label="What we learned">Cut avoidable bridge overhead around the custom u4 decode path.</td>
+          <td data-label="Source"><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a> / <a href="patches/vllm-minimax-llm-scaler-u4-decode-20260509.patch">patch</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 9</td>
-          <td><span class="action">Leave oneCCL IPC at default for the u4 decode path.</span></td>
-          <td class="num">34.578 tok/s</td>
-          <td class="num">+1.23%</td>
-          <td>Best p512/n256 MiniMax AutoRound result; pidfd was not best for this final stack.</td>
-          <td><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a> / <a href="data/localmaxxing-minimax-m27-autoround-u4-decode-default-ipc-p512n256-20260509.payload.json">payload</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 9</td>
+          <td data-label="Change"><span class="action">Leave oneCCL IPC at default for the u4 decode path.</span></td>
+          <td data-label="Result" class="num">34.578 tok/s</td>
+          <td data-label="Gain or status" class="num">+1.23%</td>
+          <td data-label="What we learned">Best p512/n256 MiniMax AutoRound result; pidfd was not best for this final stack.</td>
+          <td data-label="Source"><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a> / <a href="data/localmaxxing-minimax-m27-autoround-u4-decode-default-ipc-p512n256-20260509.payload.json">payload</a></td>
         </tr>
         <tr class="minimax">
-          <td>MiniMax</td>
-          <td class="num">May 9</td>
-          <td><span class="action">Validate longer decode window with same best stack.</span></td>
-          <td class="num">37.136 tok/s</td>
-          <td>Validation</td>
-          <td>MiniMax high-water mark as of May 9; longer output shows setup/prompt overhead was diluting short runs.</td>
-          <td><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a> / <a href="data/localmaxxing-minimax-m27-autoround-u4-decode-default-ipc-p512n512-20260509.payload.json">payload</a></td>
+          <td data-label="Track">MiniMax</td>
+          <td data-label="Date" class="num">May 9</td>
+          <td data-label="Change"><span class="action">Validate longer decode window with same best stack.</span></td>
+          <td data-label="Result" class="num">37.136 tok/s</td>
+          <td data-label="Gain or status">Validation</td>
+          <td data-label="What we learned">MiniMax high-water mark as of May 9; longer output shows setup/prompt overhead was diluting short runs.</td>
+          <td data-label="Source"><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a> / <a href="data/localmaxxing-minimax-m27-autoround-u4-decode-default-ipc-p512n512-20260509.payload.json">payload</a></td>
         </tr>
 
         <tr class="note">
-          <td>Not promoted</td>
-          <td class="num">May 9</td>
-          <td><span class="action">Triton attention A/B, graph capture, PP2/TP2, n-gram speculation, KV fp8.</span></td>
-          <td>Regressed, blocked, or neutral</td>
-          <td>None</td>
-          <td>Useful as screens, but not part of the improvement path.</td>
-          <td><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a></td>
+          <td data-label="Track">Not promoted</td>
+          <td data-label="Date" class="num">May 9</td>
+          <td data-label="Change"><span class="action">Triton attention A/B, graph capture, PP2/TP2, n-gram speculation, KV fp8.</span></td>
+          <td data-label="Result">Regressed, blocked, or neutral</td>
+          <td data-label="Gain or status">None</td>
+          <td data-label="What we learned">Useful as screens, but not part of the improvement path.</td>
+          <td data-label="Source"><a href="data/minimax-m27-autoround-u4-decode-20260509.json">data</a></td>
         </tr>
       </tbody>
     </table>
+    </div>
+  </details>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="index.html">Home</a>
+    <a href="learn.html">All guides</a>
+    <a href="optimization-timeline.html" aria-current="page">Timeline</a>
+    <a href="guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
   </div>
-
-  <p class="tight">
-    Short share version (as of August 2026): Qwen taught the B70 playbook: split carefully, keep data local,
-    fuse repeated work, and verify clean runtime. Qwen Q4 went from 24.2 to 50.1 tok/s;
-    the broader dense-Qwen lab program went from a 15.55 tok/s one-card Q8 baseline to
-    an honest 101.17 tok/s two-card AutoRound/MTP research anchor. The later
-    official-FP8/W8A16 dynamic-MTP singleton screens are diagnostic pending a
-    compliant varied-prompt final gate. Those are different
-    model, quantization, and card identities, not a like-for-like percentage speedup.
-    MiniMax then moved from early 101 GB GGUF bring-up to 17.7 tok/s on GGUF/RPC and
-    37.1 tok/s on vLLM AutoRound with the llm-scaler u4 decode path.
-  </p>
-
-<footer style="margin:22px 0 4px;padding:10px 0 0;border-top:1px solid #c9ced6;font-size:12px;color:#4b5563;">
-  Unofficial lab, not affiliated with Intel. Measured numbers link to proof.
-  <a href="index.html">Home</a> · <a href="learn.html">Learn</a> · <a href="guides.html">Recipes</a>
-</footer>
+</div></footer>
 </body>
 </html>

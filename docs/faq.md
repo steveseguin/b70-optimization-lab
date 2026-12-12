@@ -1,140 +1,245 @@
-# FAQ
+# Arcane and Intel Arc Pro B70 FAQ
 
-## What is an Intel Arc Pro B70?
+Arcane is the lab's inference engine for Intel GPUs. The
+[quickstart](../README.md#60-second-quickstart) runs Qwen3.5-4B on one
+B70. Already have weights? The
+[b70 guide](../cli/README.md#download-weights-or-use-a-local-file) explains
+how to point the CLI at a local checkpoint.
 
-The B70 is a workstation/AI-oriented Intel Arc Pro GPU with 32 GB of VRAM. For local LLM work, the draw is memory capacity per dollar: 32 GB lets more models or larger context fit on the GPU than 16 GB and 24 GB cards.
+[Setup](#setup) · [Multiple GPUs](#multiple-gpus) · [Vision](#vision) · [Constrained JSON](#constrained-json) · [Benchmarks](#benchmarks) · [Older recipes](#older-recipes)
 
-## Why use four B70s?
+## Setup
 
-Four cards provide 128 GB of aggregate VRAM. That does not behave like one simple 128 GB card; the software must split work across GPUs. For vLLM, this usually means tensor parallelism. For llama.cpp, it may mean SYCL tensor split, row split, layer split, or RPC workers depending on the model and backend.
+### What do I need to run Arcane?
 
-## Should I buy two B70s or four?
+The [prebuilt v1.6 bundle](release-notes/arcane-v1.6-universal.md) targets
+Intel Arc Pro B70 on Ubuntu 24.04 x86-64. It includes the Intel runtime
+libraries. Install the GPU driver with Level Zero, Python 3 and curl.
+You only need the oneAPI compiler if you build the engine yourself.
 
-Two is easier: cheaper platform, less power, less heat, fewer slot/layout problems, and often enough for Qwen-class FP8 or smaller local inference. Four is for capacity, larger model experiments, and concurrency headroom. Four is also more work; some models scale poorly if communication overhead dominates.
+After [installing the CLI](../cli/README.md#install), check the machine
+and the model before loading any weights.
 
-## Can I run MiniMax M2.7 INT4 on one B70?
+| Command | What to look for |
+| --- | --- |
+| `b70 doctor` | GPU indices, busy cards, driver, Level Zero and free disk space |
+| `b70 list` | Model IDs and locally discovered weights |
+| `b70 info qwen3.5-4b --ctx 8k` | Estimated memory per card and the path to any image projector |
 
-Not with this recipe. The documented MiniMax M2.7 INT4 vLLM path uses tensor parallel size 4 across four B70s. Smaller models are better first targets for one card.
+A B70 has **32 GB of video memory**. Leave room for the context, any companion
+weights and runtime workspace. Run `info` again after downloading the model
+to use local file sizes. See [usable VRAM and ECC](b70-ecc-and-vram.md).
 
-## Are B70 blower cards loud?
+### Can I run Arcane on Windows?
 
-That depends on case airflow, load, fan curve, and where the system sits. Dense blower cards can be reasonable if intake is not blocked, but a four-card rig should be treated like a workstation/server build rather than a silent desktop by default. Community build notes should include whether the system is home-office tolerable.
+Native Windows support is **under validation**. The v1.6 download is a Linux
+binary. If you're testing the port, follow the
+[Windows port and validation plan](windows-port-and-validation-plan.md)
+for prerequisites, build steps and checks on actual hardware.
 
-## Are extra heatsinks or temperature stickers required?
+### What about other Intel GPUs?
 
-No. They can be useful for quick visual checks or build documentation, and they may make photos easier to understand, but they are not part of the software recipe. If they affect cooling, document exactly where they were placed and why.
+Check the [Intel GPU support matrix](intel-gpu-support-matrix.md) for your
+exact card. The B70 build targets Battlemage G31. The B60, B50, B580 and
+B570 use the [experimental G21 build](../arcane/README.md#experimental-arc-b580b570-developer-build-battlemage-g21).
+Hardware detection alone doesn't establish that a model runs correctly.
 
-## Why does the recipe require so much SSD space?
+### What does “7-TU” mean?
 
-The model is large, build trees are large, Hugging Face cache is large, and vLLM/Inductor compile caches can grow. The recipe assumes at least 512 GB of SSD so the machine does not fail halfway through a build or model download.
+A **translation unit** is a source file compiled with its included headers.
+The current Arcane build links seven of them into **one engine**. Six contain
+model code. The seventh handles command-line arguments and the worker loop.
+The optional CPU tokenizer builds separately.
 
-## Why can a 16 GB RAM system still work?
+You can run any supported model with the same engine. For the file list and
+how Arcane selects a model, see [dispatch and translation units](../arcane/ARCHITECTURE.md#dispatch-and-translation-units).
 
-Runtime weights live mostly on the GPUs, but the native build can need much more host memory than 16 GB. The recipe creates temporary SSD swap for the heavy `vllm-xpu-kernels` compile. This is slower than having 128 GB+ RAM, but it makes the build possible.
+### Should I use `b70 run` or `b70 serve`?
 
-## Why not just use Docker?
+Use `b70 run` for terminal chat. Type `/exit` to free the worker.
+Use `b70 serve` for a browser or an API client. To try it, download
+Qwen3.5-4B, then start the server in a terminal and leave it open.
 
-A container would help, but this stack still depends on exact host GPU drivers, Level Zero, oneAPI/compiler pieces, PyTorch XPU ABI compatibility, and native XPU kernel builds. A good future goal is an Intel-supported container or installer that pins these pieces.
-
-## What is vLLM?
-
-vLLM is the serving engine used here. It exposes an OpenAI-compatible API and handles model loading, scheduling, tensor parallel execution, KV cache management, and generation.
-
-## What API do I get after setup?
-
-The documented server exposes common OpenAI-compatible endpoints:
-
-- `GET /health`
-- `GET /v1/models`
-- `POST /v1/completions`
-- `POST /v1/chat/completions`
-- `POST /v1/responses`
-- `GET /metrics`
-
-The base URL for LAN clients is:
-
-```text
-http://<server-ip>:8000/v1
+```bash
+b70 pull qwen3.5-4b
+b70 serve qwen3.5-4b --port 8001
 ```
 
-## Why bind to `0.0.0.0`?
+| On the same machine | What you'll find |
+| --- | --- |
+| [Dashboard](http://127.0.0.1:8001/ui) | Chat, model controls and a media test |
+| [Health](http://127.0.0.1:8001/health) | Worker status, active settings and capabilities |
+| [Models](http://127.0.0.1:8001/v1/models) | Model IDs for [API requests](../README.md#try-the-apis) |
 
-`0.0.0.0` makes the vLLM server listen on all network interfaces, so another machine on the LAN can reach it. Only do this on a trusted network or behind a firewall/reverse proxy.
+The default address is local to your machine. If health says `idle`, the
+daemon is running without an active model. Press **Ctrl+C** in the server
+terminal to stop. Closing the browser leaves the server running.
 
-## What does "quality gate" mean?
+## Multiple GPUs
 
-It means speed is not accepted unless output quality also passes. The MiniMax recipe checks exact token hashes, semantic canaries, arithmetic repeatability, and an extended six-prompt suite before benchmarking.
+### Do four B70s act like one 128 GB card?
 
-## Why do docs mention both total tok/s and output tok/s?
+Each GPU has its own 32 GB. **Tensor parallelism** splits a compatible model
+across cards. **Replicas** load independent copies so several requests can
+run at once. Each copy must fit on its assigned cards.
 
-Total tok/s includes prompt tokens plus generated tokens. Output tok/s counts generated tokens only. Long prompt or short output tests can make total tok/s look very different from decode speed. Always label which number you mean.
+Choose one of these launches after checking the GPU indices with `b70 doctor`.
 
-## Is 83 output tok/s worse than the earlier 89-94 tok/s notes?
+| Goal | Example |
+| --- | --- |
+| Split one model across two cards | `b70 serve qwen3.5-4b --cards 0,1` |
+| Use host RAM for transfers between those cards | `b70 serve qwen3.5-4b --cards 0,1 --no-p2p` |
+| Run one copy per card | `b70 serve qwen3.5-4b --replicas 2 --replica-cards '0;1'` |
 
-For pure output-token speed, yes, but the comparison needs labels.
+Keep the quotes around `'0;1'`. Check `cards`, `tp` and `replica_status` at
+`/health` to see what loaded. A **slot** holds one sequence within a worker.
+Only some models can process several slots together. See the
+[model limits](../arcane/README.md#supported-models) and
+[multi-GPU CLI examples](../cli/README.md#multiple-gpus).
 
-The old `94 tok/s` result was a constrained structured-output lane, not the same
-random p512/n1536 decode test. The closer comparison is the older strict
-`89.314 output tok/s` p512/n1536 lane versus this fresh host's `83.17-83.79
-output tok/s`.
+### Should I use one, two or four cards?
 
-The current host is running the cards over PCIe4 x16. A PCIe5 x16 path has about
-twice the encoding capacity. A cross-host XCCL observation measured `27.88
-GB/s` on the older reference and `13.79 GB/s` here, while the closer MiniMax
-TP4 decode comparison changed much less, from `89.314` to `83.17-83.79 output
-tok/s`. That makes fabric bandwidth a plausible contributor, not a proven
-one-variable cause.
+Start with one if the model and context fit. For a larger model, check
+`b70 info qwen3.5-4b --cards 0,1 --ctx 8k` with your model ID and intended
+context. For simultaneous users, compare replicas with batching on one card.
 
-A later controlled Qwen TP2 experiment reduced the same selected B70 links
-from Gen4 x16 to Gen3 x16. Its bulk all-reduce slowed by 21.2%, but c1 and c12
-decode stayed inside the Gen4 control envelope. PCIe sensitivity is therefore
-workload- and topology-dependent; a 2x link-rate change does not imply a 2x
-token-rate change. See the
-[PCIe topology and local-LLM inference guide](pcie-topology-and-llm-inference.md)
-for Gen3 boards, Thunderbolt, x1 risers, topology inspection, and a safe
-measurement ladder.
+More cards also mean more heat, fan noise and communication between GPUs.
+Check slot spacing, airflow and [PCIe topology](pcie-topology-and-llm-inference.md).
+A faster link alone doesn't tell you how fast a single answer will arrive.
 
-Also compare warm runs to warm runs. Cold runs can be much slower because they
-include compilation, graph capture, cache setup, or model-load effects.
+## Vision
 
-## Is prompt processing/prefill good?
+### How do I give the model a screenshot?
 
-Yes. On the live 32k-context endpoint, prompt-heavy requests with `max_tokens=1`
-measured about `1.7k-1.8k prompt tok/s` for 2k-16k prompts. The tradeoff is
-time to first token: a 16k prompt took about `9 s` before the generated token.
+A **projector** connects a vision encoder to the language model. Download
+the matching file with the weights, then start a one-slot server. Stop any
+previous server on port 8001 first.
 
-## Can I use this for production?
+```bash
+b70 pull qwen3.5-4b --vision
+b70 serve qwen3.5-4b --slots 1 --port 8001
+```
 
-The c1 32K endpoint now has tracked systemd units, a no-auth LAN frontdoor,
-health check, and endpoint benchmark script. Treat that as the
-production-friendly local service baseline. You still need a firewall or reverse
-proxy if the LAN is not the trust boundary, plus monitoring, request limits, and
-a rollback plan.
+With Pillow installed, drop a screenshot into **Multimodal Quick-Test** on
+[the dashboard](http://127.0.0.1:8001/ui). Ask it to read a specific label.
 
-## Why are there Intel compiler errors if the server works?
+### Why can I chat but get an error when I attach an image?
 
-During one startup, Intel `ocloc`/IGC logged an internal compiler error while compiling a Triton reduction kernel, then vLLM continued and served successfully. That should still be reported and fixed; ambiguous nonfatal compiler crashes are not acceptable UX for ordinary users.
+1. Run `b70 info qwen3.5-4b` and check **Vision mmproj**. For a local GGUF,
+   put the matching `mmproj-*.gguf` beside the weights.
+2. Check `capabilities.vision` at `/health` for native support. The top-level
+   `vision` field names the loaded projector. The CLI automatically attaches
+   a compatible local file for one slot unless you pass `--no-vision` or
+   select a vision helper.
+3. For a text-only model, a [vision helper](../arcane/README.md#images-and-video)
+   can send recognized text or a description to the model. Check
+   `vision_helper` at `/health`.
 
-## What should community contributors publish?
+For clips and speech, use the [current engine and server](../arcane/README.md#use-your-build-with-b70).
+Check `native_video` for video support and `audio_helper` for transcription.
+See [media request examples](../arcane/README.md#http-and-multimodal-inputs).
 
-Publish the model, quantization, hardware, OS, driver/runtime versions, exact commands, quality gate, benchmark shape, output tok/s, total tok/s, and raw artifacts. Negative results are useful too if they save others from repeating a bad path.
+## Constrained JSON
 
-## How can I help if I do not have a faster result?
+### Can I require specific fields in the answer?
 
-Reproduce a recipe, test a driver/runtime update, add a quality canary, publish
-a clean failure log, or help turn a local patch into a small upstream issue.
-For vendors and labs, temporary access to larger Intel hardware is also useful:
-it lets this project test models that are too large for 32 GB cards while
-keeping the existing B70 endpoint and validation lanes available.
+Yes, with a [matching source build](../arcane/README.md#use-your-build-with-b70)
+and a worker that reports **`capabilities.json_schema` as `true`** at `/health`.
+The v1.6 bundle predates this feature. The CLI's `--json` option formats
+command output such as `b70 info qwen3.5-4b --json`.
 
-## What would let this project optimize more models faster?
+For example, this OpenAI chat request requires a single string field named
+`city`. The worker restricts which tokens it can generate as it writes the answer.
 
-More VRAM per Intel device, more independent Intel test systems, and more stable
-binary software paths. The current four-B70 lab is busy enough that optimizing
-one model can occupy the available cards for days or weeks. A higher-memory
-Intel setup would let larger GLM/DeepSeek-class models be optimized directly
-instead of first fighting to fit them.
+```bash
+curl -fsS http://127.0.0.1:8001/v1/chat/completions --json @- <<'JSON'
+{
+  "model": "qwen3.5-4b",
+  "messages": [{"role": "user", "content": "What is the capital of Canada?"}],
+  "max_tokens": 64,
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "capital",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+JSON
+```
 
-## Why talk about concurrency?
+Check `choices[0].finish_reason` before parsing `choices[0].message.content`.
+A value of `length` means the JSON may be incomplete. Allow more output tokens
+or shorten the prompt if the context is full. A schema controls the shape of
+the answer. You still need to check the facts.
 
-Single-request tok/s is only one metric. A local endpoint for coding or agentic workflows may need multiple overlapping requests, tool calls, long contexts, or background jobs. Multi-card systems can be valuable even when batch-1 tok/s does not scale perfectly.
+### Why did the server reject my schema?
+
+Arcane supports a subset of JSON Schema. Start with `type`, `properties` and
+`required`. Leave thinking off. The server rejects `strict: false` and
+unsupported keywords such as `pattern` and `$ref`. If any object will do, use
+`"response_format": {"type": "json_object"}` in OpenAI chat.
+See [formats for OpenAI, Ollama and Anthropic](../arcane/README.md#constrained-json).
+
+## Benchmarks
+
+### Which speed number matters for my use case?
+
+| If you care about… | Compare |
+| --- | --- |
+| Waiting for an answer to start | Time to first token at the same prompt length |
+| Reading a long document | Prefill rate in fresh prompt tokens per second |
+| Watching one answer stream | Decode rate in generated tokens per second after the first token |
+| Serving several users | Aggregate output rate and latency per user at the same concurrency |
+
+Total throughput can include both prompt and output tokens. Compare the same
+checkpoint, quantization, actual input length and cache state. An 8K window
+can hold a short prompt. The [v1.6 sweep](../README.md#intel-arc-pro-b70-benchmarks)
+used 48–89 input tokens. [Long-context and cached tests](README.md#arcane-charts-and-receipts)
+measure different workloads.
+
+### What is a quality gate?
+
+It's a test the output must pass before a speed result counts. For an exact
+comparison, use **Lossless**, the default. It keeps a 16-bit KV cache and
+checks draft tokens with the target model. Compare token IDs against plain
+decoding of the same weights. [Balanced and Speed](../arcane/README.md#quality-modes)
+can change the output.
+
+## Older recipes
+
+### Why do some guides mention vLLM, four cards and 512 GB of disk?
+
+The [historical MiniMax M2.7 INT4 deployment](b70-minimax-ubuntu24-deployment.md)
+used the vLLM serving engine with four B70s. Its disk budget covered weights,
+caches and a large native build. The [16 GB host](b70-minimax-ubuntu24-deployment.md#why-16-gb-ram-is-still-possible)
+relied on SSD swap during compilation. The [Arcane quickstart](../README.md#60-second-quickstart)
+uses a prebuilt runtime and one card.
+
+### Why do I see both port 8000 and port 8001?
+
+The [MiniMax service](minimax-production-c1-service.md) used port 8000.
+For the Arcane examples above, point OpenAI clients at
+`http://127.0.0.1:8001/v1` and Ollama clients at `http://127.0.0.1:8001`.
+Each server implements its own [set of API routes](../arcane/README.md#http-and-multimodal-inputs).
+
+### Why do the MiniMax notes show 83, 89 and 94 tokens per second?
+
+The [512-input, 1,536-output comparison](b70-minimax-ubuntu24-deployment.md#throughput-interpretation)
+recorded 83.17 and 89.314 output tokens per second on different systems.
+The 94 figure came from a shorter structured-output test with different
+accounting. The [PCIe measurements](pcie-topology-and-llm-inference.md)
+explain why the cross-host comparison can't isolate the effect of the link.
+
+## How can I help without a speed record?
+
+Reproduce a result, test a different Intel GPU or report a failure. Include
+the model and quantization, hardware, driver, runtime, commands, input and
+output lengths, quality checks and logs. See [how to contribute](../CONTRIBUTING.md)
+and [community reports](../community/README.md#field-report-index).

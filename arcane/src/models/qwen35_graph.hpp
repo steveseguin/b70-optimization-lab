@@ -42,6 +42,7 @@
 #include <cstring>
 #include <memory>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -53,6 +54,7 @@ namespace b70 {
 class Qwen35Graph final : public ModelGraph {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
+    bool supports_json_schema() const override { return true; }
     static constexpr int MAX_WIDE_BATCH = 64;
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
@@ -1398,6 +1400,7 @@ public:
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        if (json_engine_ && json_engine_->stopped()) return -1;
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
@@ -1438,23 +1441,19 @@ public:
                 launch_dense_gemm(devs[r].q, rk.lm_head, rk.d_norm, rk.d_logits, v_local, cfg.n_embd, 1);
             }
             int32_t next_tok = 0;
-            if (sampling_active()) {
-                const uint64_t pos = static_cast<uint64_t>(std::max(cur_pos - 1, 0));
-                const std::vector<std::vector<int32_t>> hist{sampling_row_history()};
-                uint32_t tok = 0;
-                sampler::sample_rows_tp(shard_logits(false), 1, sampling_, &pos, hist, &tok, &sampler_scratch_);
-                next_tok = tok == sampler::kNoToken ? 0 : static_cast<int32_t>(tok);
-            } else {
-                sharded_argmax(false, 1, &next_tok);
-            }
+            if (logits_selection_active()) sample_logits(cur_pos - 1, 1, &next_tok);
+            else sharded_argmax(false, 1, &next_tok);
             return next_tok;
         }
         launch_rmsnorm(q0, last_x, r0.output_norm, r0.d_norm, 1, cfg.n_embd, cfg.rms_eps);
         invalidate_rotation(r0);
         launch_prism_gemm(q0, r0, r0.lm_head, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, 1);
-        if (sampling_active()) return sample_last_row_1rank(q0, r0.d_logits, cfg.vocab_size, cur_pos);
-        launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
         int32_t next_tok = 0;
+        if (logits_selection_active()) {
+            sample_logits(cur_pos - 1, 1, &next_tok);
+            return next_tok;
+        }
+        launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
         q0.memcpy(&next_tok, r0.d_argmax, sizeof(int32_t));
         q0.wait_and_throw();
         return next_tok;
@@ -2027,17 +2026,15 @@ public:
         }
     }
 
-    // One speculative step: cur_tok + k greedy drafts at cur_pos, commit the target's own tokens. Greedy: the same
-    // exact argmax per verify row as forward_chunk. Sampled: Philox Gumbel-Max per row at abs_pos = P + m with
-    // history + that row's draft ancestors, i.e. the same draw the plain step makes (Wave-10B sample_rows_1rank;
-    // lm_head on rank 0, or vocab-sharded across ranks with sample_rows_tp's multi-rank merge when lm_shard).
+    // One speculative step: cur_tok + k greedy drafts at cur_pos, commit the target's own tokens.
+    // Each verify row uses the same position, history and optional JSON mask as serial decode.
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted = nullptr,
                          int* out_accepted = nullptr, const std::vector<int32_t>* stop_ids = nullptr) override {
         require_valid_weight_layout();
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
         out_tokens.clear();
-        if (max_new <= 0) return;
+        if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
         const int P = cur_pos;
         const int max_k = std::min({mtp_ ? mtp_k_ : 0, dc_ready_ ? Qwen35Mtp::MAX_DRAFT : 0, max_new - 1, max_ctx - P - 1});
         const int k = mtp_h_valid_ && P > 0 && max_k > 0 ? mtp_step_depth(max_k) : 0;
@@ -2063,6 +2060,7 @@ public:
             else
                 mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1, mrope_delta);
         }
+        std::optional<JsonVerifyPlan> plan;
         // A stop at toks[j] is predicted by target row j-1. Verify that prediction,
         // but never feed the stop or its speculative suffix into the target.
         const auto is_stop = [&](int32_t id) {
@@ -2073,6 +2071,13 @@ public:
         while (M <= k && !is_stop(toks[M])) ++M;
         {
             ::b70::VerifyScope vs;
+            // Both drafters have written row P. Even a rejected first draft needs
+            // target row zero and the usual #261 resync of the committed prefix.
+            if (json_active()) {
+                plan.emplace(json_verify_plan(toks, M));
+                M = plan->rows();
+                if (!M) return;
+            }
             run_trunk(toks, M, true);
             Qwen35ProfSpan ps(q0, active_prof_, "mtp_verify");   // full vocabulary for every retained row
             if (lm_shard) {
@@ -2090,21 +2095,8 @@ public:
         }
         Qwen35ProfSpan pick_span(q0, active_prof_, "mtp_verify");
         int32_t tgt[Qwen35Mtp::MAX_DRAFT + 1];
-        if (sampling_active()) {
-            uint64_t abs_pos[Qwen35Mtp::MAX_DRAFT + 1];
-            std::vector<std::vector<int32_t>> hist(static_cast<size_t>(M));
-            for (int m = 0; m < M; ++m) {
-                abs_pos[m] = static_cast<uint64_t>(P + m);   // = forward_chunk's pos_after - 1 for row m
-                hist[static_cast<size_t>(m)] = sampling_row_history(toks + 1, static_cast<size_t>(m));
-            }
-            uint32_t picks[Qwen35Mtp::MAX_DRAFT + 1];
-            if (lm_shard)
-                sampler::sample_rows_tp(shard_logits(true), static_cast<uint32_t>(M), sampling_, abs_pos, hist, picks,
-                                        &sampler_scratch_);
-            else
-                sampler::sample_rows_1rank(q0, d_vlogits, static_cast<uint32_t>(M), static_cast<uint32_t>(cfg.vocab_size),
-                                           sampling_, abs_pos, hist, picks, &sampler_scratch_);
-            for (int m = 0; m < M; ++m) tgt[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
+        if (logits_selection_active()) {
+            sample_logits(P, M, tgt, toks + 1, plan ? &*plan : nullptr);
         } else if (lm_shard) {
             sharded_argmax(true, M, tgt);
         } else {
@@ -2127,6 +2119,9 @@ public:
         // All matched ancestors are non-stop by construction. Only the final
         // target pick can be a stop, including when it differs from the draft.
         const int commit = acc + 1;
+        if (json_active()) {
+            for (int j = 0; j < commit; ++j) if (tgt[j] < 0) throw sampler::JsonDeadEnd();
+        }
         out_tokens.assign(tgt, tgt + commit);
         {
             // DC-GDN commit. Full accept: the *_alt buffers hold the state after all M rows -> swap pointers (0 bytes).
@@ -2732,13 +2727,36 @@ private:
         const auto& rk = ranks[static_cast<size_t>(r)];
         return verify ? rk.d_vlogits : rk.d_logits;
     }
-    std::vector<sampler::RankLogits> shard_logits(bool verify) {
+    // The verify head uses separate buffers even when pruning leaves just one row.
+    void sample_logits(int pos, int M, int32_t* out, const int32_t* drafts = nullptr,
+                       const JsonVerifyPlan* plan = nullptr) {
+        const bool verify = drafts != nullptr;
         std::vector<sampler::RankLogits> rl;
-        rl.reserve(static_cast<size_t>(tp));
-        for (int r = 0; r < tp; ++r)
-            rl.push_back(sampler::RankLogits{&devs[static_cast<size_t>(r)].q, shard_logits_ptr(r, verify),
-                                             static_cast<uint32_t>(v_local), static_cast<uint32_t>(r * v_local)});
-        return rl;
+        if (lm_shard) {
+            rl.reserve(static_cast<size_t>(tp));
+            for (int r = 0; r < tp; ++r)
+                rl.push_back({&devs[r].q, shard_logits_ptr(r, verify), static_cast<uint32_t>(v_local),
+                              static_cast<uint32_t>(r * v_local)});
+        } else {
+            rl.push_back({&devs[0].q, verify ? d_vlogits : ranks[0].d_logits, static_cast<uint32_t>(cfg.vocab_size), 0});
+        }
+        uint64_t abs_pos[Qwen35Mtp::MAX_DRAFT + 1];
+        uint32_t picks[Qwen35Mtp::MAX_DRAFT + 1];
+        std::vector<std::vector<int32_t>> hist(static_cast<size_t>(M));
+        for (int m = 0; m < M; ++m) {
+            abs_pos[m] = static_cast<uint64_t>(pos + m);
+            hist[m] = sampling_row_history(drafts, m);
+        }
+        try {
+            sample_target_rows_tp(rl, M, abs_pos, hist, picks, plan);
+            for (int m = 0; m < M; ++m) {
+                if (m == 0 && json_active()) sampler::check_masked_token(picks[m]);
+                out[m] = picks[m] == sampler::kNoToken ? (json_active() ? -1 : 0) : static_cast<int32_t>(picks[m]);
+            }
+        } catch (const sampler::JsonDeadEnd&) {
+            if (tp > 1) allreduce.barrier.abort();
+            throw;
+        }
     }
     // Greedy over the vocab shards: each rank runs the TP = 1 argmax kernel on its rows (lowest id among equal maxima)
     // and reads that logit back; the host keeps the lowest rank among equal maxima, i.e. the lowest global id, which

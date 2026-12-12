@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="740" viewBox="0 0 1120 740"
+     role="img" aria-labelledby="title desc" font-family="DejaVu Sans, Arial, sans-serif">
+  <title id="title">How Arcane runs a request</title>
+  <desc id="desc">OpenAI, Ollama and Anthropic HTTP requests and the b70 CLI reach the engine through its --serve pipe. Direct clients can use the pipe too. One host and six model translation units form a single ModelGraph engine using shared Xe2 kernels. Features vary by model and hardware. Level Zero handles peer transfers and virtual KV memory. The host stores prefix snapshots. Vision and video use encoders and a speech helper transcribes audio.</desc>
+  <style>
+    .canvas { fill:#0b1526; stroke:#425470 }
+    .panel { fill:#14243a; stroke:#405675 }
+    .compute { fill:#222849; stroke:#807fc4 }
+    .title { font-size:34px; font-weight:700; fill:#f6faff }
+    .heading { font-size:23px; font-weight:700; fill:#f6faff }
+    .feature { font-size:20px; font-weight:700; fill:#f6faff }
+    .copy { font-size:19px; fill:#cedbec }
+    .hint { font-size:18px; fill:#cedbec }
+    .tag { font-size:16px; font-weight:700; letter-spacing:2px; fill:#77e4d5 }
+    .wire { fill:none; stroke:#85a7c6; stroke-width:2.5 }
+    .icon { fill:none; stroke:#77e4d5; stroke-width:2.6; stroke-linecap:round; stroke-linejoin:round }
+    @media (prefers-color-scheme: light) {
+      .canvas { fill:#f4f8fc; stroke:#9dacc2 }
+      .panel { fill:#fff; stroke:#a0b5ca }
+      .compute { fill:#edecff; stroke:#8986c1 }
+      .title,.heading,.feature { fill:#132441 }
+      .copy,.hint { fill:#364967 }
+      .tag { fill:#06665e }
+      .icon { stroke:#08766e }
+      .wire { stroke:#527693 }
+    }
+  </style>
+
+  <rect class="canvas" x="1" y="1" width="1118" height="738" rx="24" stroke-width="2"/>
+  <g transform="translate(42 32)">
+    <path d="M0 27 23 15 46 27 23 39Z" fill="#8583eb"/>
+    <path d="M0 19 23 7 46 19 23 31Z" fill="#399dde"/>
+    <path d="M0 11 23 0 46 11 23 23Z" fill="#55d6c2"/>
+  </g>
+  <text class="title" x="109" y="63">How Arcane runs a request</text>
+  <text class="tag" x="1078" y="58" text-anchor="end">CURRENT SOURCE</text>
+
+  <!-- The HTTP server and CLI use the same worker protocol as a direct client. -->
+  <g stroke-width="1.5">
+    <rect class="panel" x="40" y="102" width="414" height="110" rx="16"/>
+    <rect class="panel" x="474" y="102" width="281" height="110" rx="16"/>
+    <rect class="panel" x="775" y="102" width="305" height="110" rx="16"/>
+  </g>
+  <g class="icon">
+    <circle cx="80" cy="141" r="14"/>
+    <ellipse cx="80" cy="141" rx="6" ry="14"/>
+    <path d="M66 141h28"/>
+    <rect x="500" y="128" width="32" height="26" rx="4"/>
+    <path d="m507 135 6 6-6 6m10 0h7"/>
+    <path d="M801 135h26l-6-6m6 18h-26l6 6"/>
+  </g>
+  <text class="heading" x="111" y="149">HTTP APIs</text>
+  <text class="copy" x="66" y="185">OpenAI · Ollama · Anthropic</text>
+  <text class="heading" x="549" y="149">b70 CLI</text>
+  <text class="copy" x="500" y="185">run · serve · ui</text>
+  <text class="heading" x="845" y="149">--serve pipe</text>
+  <text class="copy" x="801" y="185">stdin / stdout</text>
+
+  <path class="wire" d="M247 213v13q0 8 8 8h664q8 0 8-8v-13m-313 0v21m-54 0v25m-8-8 8 8 8-8"/>
+  <rect x="40" y="264" width="1040" height="106" rx="16" fill="#77e4d5" stroke="#299e94" stroke-width="1.5"/>
+  <g fill="#0b313b">
+    <text x="72" y="308" font-size="28" font-weight="700">ModelGraph engine</text>
+    <text x="72" y="343" font-size="20">One binary from 7 translation units</text>
+    <text x="1048" y="342" text-anchor="end" font-size="18">1 host + 6 model units</text>
+    <rect x="837" y="290" width="23" height="23" rx="5"/>
+    <path d="M882 290h23v23h-23z M911 290h23v23h-23z M940 290h23v23h-23z
+             M969 290h23v23h-23z M998 290h23v23h-23z M1027 290h23v23h-23z" opacity=".73"/>
+  </g>
+  <path class="wire" d="M560 371v31m-8-8 8 8 8-8"/>
+
+  <rect class="compute" x="40" y="407" width="1040" height="106" rx="16" stroke-width="1.5"/>
+  <text class="heading" x="72" y="450">Shared Xe2 kernels</text>
+  <text class="copy" x="72" y="486">Matrix operations · attention · experts · sampling</text>
+  <text class="heading" x="1048" y="470" text-anchor="end">SYCL / XMX / ESIMD</text>
+
+  <!-- Capabilities are optional. Audio becomes text before the graph sees it. -->
+  <text class="tag" x="42" y="561">RUNTIME AND MEDIA</text>
+  <text class="hint" x="1078" y="561" text-anchor="end">Availability depends on the model and host</text>
+  <g stroke-width="1.5">
+    <rect class="panel" x="40" y="585" width="245" height="116" rx="16"/>
+    <rect class="panel" x="305" y="585" width="245" height="116" rx="16"/>
+    <rect class="panel" x="570" y="585" width="245" height="116" rx="16"/>
+    <rect class="panel" x="835" y="585" width="245" height="116" rx="16"/>
+  </g>
+  <g text-anchor="middle">
+    <text class="feature" x="162" y="623">Level Zero P2P</text>
+    <text class="hint" x="162" y="656">Peer transfers or</text>
+    <text class="hint" x="162" y="680">host staging</text>
+    <text class="feature" x="427" y="623">VMM KV cache</text>
+    <text class="hint" x="427" y="656">Map pages on demand</text>
+    <text class="hint" x="427" y="680">2 MiB minimum</text>
+    <text class="feature" x="692" y="623">Host prefix cache</text>
+    <text class="hint" x="692" y="656">Worker snapshots</text>
+    <text class="hint" x="692" y="680">in pageable RAM</text>
+    <text class="feature" x="957" y="623">Vision and video</text>
+    <text class="hint" x="957" y="656">Frame encoders</text>
+    <text class="hint" x="957" y="680">Audio via ASR helper</text>
+  </g>
+</svg>

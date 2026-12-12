@@ -80,43 +80,6 @@ Style genome (duotone-hixffp):
   .skip { position: absolute; left: 9px; top: -54px; background: var(--ink); color: var(--paper); padding: 9px 14px; font-family: var(--mono); font-size: 12px; z-index: 100; }
   .skip:focus-visible { top: 9px; outline: 2px solid var(--paper); }
 
-  /* persistent primary navigation */
-  .site-nav {
-    position: sticky; top: 0; z-index: 50;
-    background: var(--paper); border-bottom: 2px solid var(--ink);
-  }
-  .site-nav .wrap { display: flex; align-items: stretch; min-height: 56px; max-width: 1280px; }
-  .brand {
-    display: flex; align-items: center; flex: 0 0 auto; padding-right: 25px;
-    font-family: var(--display); font-size: 16px; text-transform: uppercase;
-    letter-spacing: -.02em; border-bottom: 0;
-  }
-  .brand-mark { color: var(--spot); margin-right: 8px; letter-spacing: -3px; }
-  .site-nav nav {
-    display: flex; align-items: stretch; margin-left: auto; overflow-x: auto;
-    scrollbar-width: none; font-family: var(--mono); font-size: 11.5px;
-    font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
-  }
-  .site-nav nav::-webkit-scrollbar { display: none; }
-  /* Never truncate the menu silently: below the shared 720px breakpoint the
-     nav wraps to a second row instead of scrolling out of sight. */
-  @media (max-width: 720px) {
-    .site-nav .wrap { flex-wrap: wrap; padding-bottom: 4px; }
-    .site-nav nav { flex-wrap: wrap; overflow-x: visible; justify-content: flex-end; }
-    .site-nav nav a { padding: 0 9px; }
-    .site-nav nav .github { display: none; }
-  }
-  .site-nav nav a {
-    display: flex; align-items: center; flex: 0 0 auto; padding: 0 13px;
-    border-bottom: 4px solid transparent;
-  }
-  .site-nav nav a:hover { color: var(--spot-dark); border-bottom-color: var(--spot); }
-  .site-nav nav .github {
-    align-self: center; min-height: 32px; margin-left: 8px; padding: 0 10px;
-    border: 2px solid var(--ink);
-  }
-  .site-nav nav .github:hover { background: var(--ink); color: var(--paper); border-color: var(--ink); }
-
   /* masthead — full-bleed spot slab */
   .masthead { background: var(--spot); color: #fff; padding: 54px 0 36px; }
   .masthead .kicker { font-family: var(--mono); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; margin: 0 0 9px; }
@@ -162,7 +125,6 @@ Style genome (duotone-hixffp):
   .button.secondary:hover { background: var(--ink); color: var(--paper); }
 
   main section { padding: 36px 0 9px; }
-  :target { scroll-margin-top: 70px; }
   h2 {
     font-family: var(--display); font-weight: 900; text-transform: uppercase;
     letter-spacing: -0.005em; font-size: 20px; margin: 0 0 9px;
@@ -377,7 +339,7 @@ Style genome (duotone-hixffp):
   .more-cards { font-family: var(--mono); font-size: 12px; }
   .more-cards sup { font-size: 9px; }
   .cards-note { display: block; font-family: var(--sans, inherit); font-size: 11px; color: var(--muted); font-weight: 400; }
-  .hr-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+  .hr-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 12px; }
   .hr-card { border: 2px solid var(--ink); background: var(--paper); padding: 13px 14px 11px; }
   .hr-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
   .hr-card h3 { margin: 0; font-family: var(--display); font-size: 15px; text-transform: uppercase; letter-spacing: -.005em; }
@@ -385,7 +347,7 @@ Style genome (duotone-hixffp):
   .hr-grade { flex: 0 0 auto; text-align: right; }
   .hr-grade-letter { display: block; font-family: var(--display); font-size: 26px; line-height: 1; color: var(--spot-dark); }
   .hr-grade-note { display: block; margin-top: 3px; color: var(--muted); font-family: var(--mono); font-size: 9.5px; text-transform: uppercase; letter-spacing: .05em; }
-  .hr-bar-row { display: grid; grid-template-columns: 108px 1fr 78px; align-items: center; gap: 8px; margin: 5px 0; font-family: var(--mono); font-size: 10.5px; }
+  .hr-bar-row { display: grid; grid-template-columns: 108px minmax(0, 1fr) 90px; align-items: center; gap: 8px; margin: 5px 0; font-family: var(--mono); font-size: 10.5px; }
   .hr-bar-label { color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
   .hr-bar-track { display: block; height: 9px; background: var(--surface2); border: 1px solid var(--ink); }
   .hr-bar { display: block; height: 100%; background: var(--ink); }
@@ -463,14 +425,6 @@ Style genome (duotone-hixffp):
   }
 
   @media (max-width: 780px) {
-    .site-nav .wrap { padding-right: 0; }
-    .site-nav .wrap, .site-nav nav { min-height: 51px; }
-    .brand { padding-right: 13px; font-size: 13px; }
-    .brand-mark { margin-right: 6px; }
-    .site-nav nav a { padding: 0 10px; }
-    .masthead { padding: 38px 0 31px; }
-    .masthead .kicker { font-size: 10px; }
-    .masthead .sub { font-size: 14px; }
     .hero-actions .button { flex: 1 1 150px; }
     td .ratebar { display: none; }
     th.hide-s, td.hide-s { display: none; }
@@ -492,7 +446,7 @@ Style genome (duotone-hixffp):
     h2 .key { margin-left: 0; flex-basis: 100%; }
     .mini-panel { grid-template-columns: 1fr; padding: 13px; }
     .mini-stats { grid-template-columns: 1fr; }
-    .hr-bar-row { grid-template-columns: 92px 1fr 70px; }
+    .hr-bar-row { grid-template-columns: 92px minmax(0, 1fr) 90px; }
   }
 
   /* Calm, spacious launcher + engine overview */
@@ -563,21 +517,116 @@ Style genome (duotone-hixffp):
   @media (max-width: 430px) {
     .engine-table th, .engine-table td { padding: 10px 6px; }
     .launch-picker .button { font-size:12px; padding-inline:6px; }
-    .brand { font-family: var(--mono); font-size: 11px; letter-spacing: -.03em; }
-    .site-nav nav { font-size: 10.5px; }
-  }
-  @media (max-width: 900px) {
-    .site-nav nav a { padding:0 8px; }
-    .site-nav nav .github { display:none; }
-  }
-  @media (max-width: 720px) {
-    .site-nav .wrap { padding:6px 10px 0; }
-    .site-nav nav { min-height:36px; flex-basis:100%; justify-content:space-between; margin:0; font-size:10px; letter-spacing:.02em; }
-    .site-nav nav a { min-height:36px; padding:0 3px; }
-    :target { scroll-margin-top:80px; }
   }
   @media (forced-colors: active) {
     .card-choice input:checked + span { outline:3px solid Highlight; outline-offset:-4px; }
+  }
+
+  /* Core navigation and benchmark gallery */
+  :root { --spot: #1056cc; --spot-dark: #083f9d; --line: #c9c3b6; }
+  body { font-size: 16px; line-height: 1.6; }
+  .wrap { max-width: 1160px; padding-inline: clamp(16px, 3vw, 32px); }
+  .site-nav { position: sticky; top: 0; z-index: 50; background: var(--paper); border-bottom: 2px solid var(--ink); }
+  .site-nav .wrap { display: flex; align-items: stretch; min-height: 64px; }
+  .site-nav .brand { display: flex; align-items: center; border: 0; font: 900 17px var(--display); text-transform: uppercase; letter-spacing: -.04em; }
+  .brand-mark { margin-right: 8px; color: var(--spot); letter-spacing: 0; }
+  .site-nav nav { display: flex; margin-left: auto; font: 700 13px var(--body); text-transform: none; letter-spacing: normal; overflow: visible; }
+  .site-nav nav a { display: flex; align-items: center; padding: 4px clamp(8px, 1.1vw, 16px) 0; border-bottom: 4px solid transparent; }
+  .site-nav nav a:hover, .site-nav nav a[aria-current] { color: var(--spot-dark); border-bottom-color: var(--spot); }
+  .site-nav nav .github { align-self: center; margin-left: 8px; padding: 0 14px; min-height: 38px; border: 2px solid var(--ink); }
+  .site-nav nav .github:hover { background: var(--ink); color: white; border-color: var(--ink); }
+  [id], :focus-visible { scroll-margin-top: 84px; }
+  :focus-visible { outline: 3px solid var(--spot-dark); outline-offset: 3px; }
+  .site-nav a:focus-visible { outline-offset: -3px; }
+
+  header { position: relative; isolation: isolate; border-bottom: 2px solid var(--ink); }
+  header::before {
+    content: ""; position: absolute; inset: 0; z-index: -1;
+    background: radial-gradient(#ffffff42 1px, transparent 1.3px) center / 18px 18px;
+    mask-image: linear-gradient(105deg, transparent 34%, #000);
+  }
+  header .wrap h1 { letter-spacing: -.035em; text-wrap: balance; }
+  header .wrap p { text-wrap: pretty; }
+  header a:focus-visible { outline-color: white; }
+
+  .chart-set { padding: clamp(28px, 4vw, 48px) 0; border-block: 1px solid var(--line); }
+  .chart-set :is(h2, h3) { margin: 0 0 10px; font: 900 clamp(22px, 2.4vw, 28px)/1.15 var(--display); letter-spacing: -.025em; text-transform: uppercase; }
+  .chart-set .chart-note { margin: 0; color: var(--muted); font-size: 15px; }
+  .chart-gallery { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(14px, 2vw, 24px); margin: 22px 0; }
+  .chart-gallery figure { display: flex; flex-direction: column; margin: 0; padding: clamp(16px, 1.7vw, 22px); border: 1px solid var(--line); background: white; }
+  .chart-gallery figure:focus-within, .chart-gallery figure:hover { border-color: var(--spot); }
+  .chart-gallery .chart-image { display: block; color: var(--ink); border: 0; cursor: zoom-in; }
+  .chart-image b { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 14px; font: 800 18px/1.25 var(--body); }
+  .chart-image b::after { content: "↗"; color: var(--spot); }
+  .chart-image:hover b { color: var(--spot-dark); }
+  .chart-image img { display: block; width: 100%; height: auto; aspect-ratio: 1 / 1.16; object-fit: contain; }
+  .chart-gallery figcaption { flex: 1; display: flex; flex-direction: column; align-items: start; margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; font: 14px/1.55 var(--body); color: var(--muted); }
+  .chart-gallery figcaption a, .chart-set .lab-check a { color: var(--spot-dark); border-bottom: 1px solid currentColor; font-weight: 700; }
+  .chart-gallery figcaption a { margin-top: auto; padding-top: 12px; }
+  .chart-set .lab-check { margin: 0; padding: 16px 20px; border-left: 4px solid var(--spot); background: #edf4ff; font-size: 15px; text-wrap: pretty; }
+  .lab-check strong { display: block; margin-bottom: 6px; font: 700 13px/1.5 var(--mono); text-transform: uppercase; }
+  .lab-check a, .lab-check b { white-space: nowrap; }
+  footer .wrap { font-size: 13px; line-height: 1.7; }
+  footer .lab-stamp { flex-basis: 100%; }
+  footer .lab-stamp a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
+
+  @media (max-width: 940px) {
+    .site-nav { position: static; }
+    .site-nav .wrap { flex-direction: column; align-items: center; padding: 0 8px; }
+    .site-nav .brand { min-height: 42px; font-size: 15px; }
+    .site-nav nav { width: 100%; display: grid; grid-template-columns: repeat(8, 1fr); }
+    .site-nav nav a, .site-nav nav .github { min-height: 44px; padding: 4px 2px 0; justify-content: center; }
+    .site-nav nav .github { margin: 0; border: 0; padding-top: 0; }
+    [id], :focus-visible { scroll-margin-top: 12px; }
+  }
+  @media (max-width: 760px) {
+    .site-nav nav { grid-template-columns: repeat(4, 1fr); }
+    .chart-gallery { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (min-width: 501px) and (max-width: 760px) {
+    .chart-gallery figure { display: grid; grid-template-columns: 44% 1fr; gap: 24px; align-items: center; }
+    .chart-gallery figcaption { border: 0; padding: 0; margin: 0; }
+  }
+  @media (max-width: 500px) {
+    .chart-image img { aspect-ratio: auto; }
+    .chart-set .lab-check { padding: 14px 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+
+  .masthead { padding: clamp(32px, 5vw, 66px) 0; }
+  .masthead .kicker { font: 700 12px/1.5 var(--mono); }
+  .masthead .sub { font-size: 17px; max-width: 56ch; }
+  .hero-actions .button { min-height: 46px; padding: 10px 16px; font: 700 14px var(--body); text-transform: none; letter-spacing: normal; }
+  .launch-picker { padding: clamp(16px, 2.2vw, 26px); min-width: 0; }
+  .launch-picker > label, .launch-picker legend, .install-box .eyebrow { font-size: 12px; }
+  .launch-picker select { text-overflow: ellipsis; }
+  .launcher-grid { gap: clamp(18px, 2.4vw, 30px); }
+  #download-now { border: 0; }
+  #download-now h2, #by-cards h2, #t-archive { font-size: clamp(22px, 2.4vw, 28px); line-height: 1.15; letter-spacing: -.025em; }
+  .launcher-lead, #by-cards .sub, #benchmarks-archive > .wrap > .sub { font-size: 16px; max-width: 76ch; }
+  .install-note, .tier-card ul { font-size: 14.5px; }
+  .install-links, .tier-card .tier-link { font-size: 12px; line-height: 1.65; }
+  .release-code { padding: 14px; font-size: 13px; }
+  .release-copy { position: static; float: right; margin: 0 0 6px 10px; font-size: 11px; padding: 8px 12px; }
+  .engine-table { font-size: 14px; font-variant-numeric: tabular-nums; }
+  .engine-table small { font-size: 12px; line-height: 1.4; color: var(--muted); }
+  .engine-table thead th { font-size: 11.5px; white-space: normal; }
+  .tier-card { border-top: 3px solid var(--spot); }
+  details.archive-drawer > summary { padding: 18px 20px; }
+  .archive-stack, .archive-drawer, .drawer-body { min-width: 0; overflow-wrap: anywhere; }
+  @media (max-width: 600px) {
+    .masthead .sub { font-size: 16px; }
+    .hero-actions .button { flex: 1 1 120px; }
+    .launch-picker, .install-box, .tier-card { padding: 16px; }
+    .engine-table, .engine-table tbody { display: block; }
+    .engine-table thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+    .engine-table tr { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--line); }
+    .engine-table th[scope="row"] { grid-column: 1 / -1; background: var(--surface2); }
+    .engine-table td, .engine-table th { border: 0; padding: 10px 12px; }
+    .engine-table td::before { display: block; margin-bottom: 4px; font: 700 11px var(--mono); text-transform: uppercase; color: var(--muted); content: "Prefill / latency"; }
+    .engine-table td:last-child::before { content: "Decode"; }
+    details.archive-drawer .drawer-body { padding: 4px 10px 16px; }
+    details.archive-drawer > summary { padding: 14px; }
   }
 </style>
 </head>
@@ -585,33 +634,33 @@ Style genome (duotone-hixffp):
 
 <a class="skip" href="#main">Skip to content</a>
 
-<div class="site-nav">
-  <div class="wrap">
-    <a class="brand" href="#top" aria-current="page"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
-    <nav aria-label="Primary">
-      <a href="downloads.html">Download</a>
-      <a href="downloads.html#configurator">Configure</a>
-      <a href="models/">Models</a>
-      <a href="own-runtime.html">Engines</a>
-      <a href="guides.html">Recipes</a>
-      <a href="learn.html">Learn</a>
-      <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
-    </nav>
-  </div>
-</div>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="index.html" aria-current="page"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="downloads.html">Download</a>
+    <a href="downloads.html#configurator">Configure</a>
+    <a href="models/">Models</a>
+    <a href="own-runtime.html">Engines</a>
+    <a href="guides.html">Recipes</a>
+    <a href="learn.html">Learn</a>
+    <a href="optimization-timeline.html">Timeline</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
 
 <header class="masthead" id="top">
   <div class="wrap launch-start">
     <div>
-      <p class="kicker">Unofficial Intel XPU Optimization Lab &middot; community-run, not affiliated with Intel</p>
+      <p class="kicker">Independent Intel XPU optimization lab</p>
       <h1>Run AI at home.<br>We make it faster.</h1>
       <p class="sub">
-        Run local AI on <strong>Intel Arc Pro B70</strong> with Arcane and the <code>b70</code> CLI.
-        Compare measured speeds and see what fits your cards. No oneAPI install needed for the Linux release.
+        Run local models on <strong>Intel Arc Pro B70</strong> with Arcane and the <code>b70</code> CLI.
+        Pick your cards to check memory use and build a launch command.
       </p>
       <div class="hero-actions">
-        <a class="button light" href="downloads.html#cli-install">Get Started (b70 CLI)</a>
-        <a class="button outline-light" href="models/">Browse All Models</a>
+        <a class="button light" href="downloads.html#cli-install">Install b70 →</a>
+        <a class="button outline-light" href="models/">Browse models</a>
+        <a class="button outline-light" href="#charts">Benchmark charts</a>
       </div>
     </div>
     <form class="launch-picker" action="downloads.html#configurator" method="get" aria-label="Start a B70 configuration">
@@ -648,15 +697,15 @@ Style genome (duotone-hixffp):
 <section id="download-now" aria-labelledby="t-download-now">
   <div class="wrap">
     <h2 id="t-download-now">Arcane on Intel Arc Pro B70</h2>
-    <p class="launcher-lead">Arcane is our native Xe2 engine. <strong>Prefill</strong> is how fast it reads a prompt. <strong>Decode</strong> is how fast it writes the reply. Rates are in tokens per second (tok/s). Timings are in milliseconds (ms). Each row links to its own test.</p>
+    <p class="launcher-lead"><strong>Prefill</strong> measures how fast Arcane reads your prompt. <strong>Decode</strong> measures how fast it writes the reply. Rates are in tokens per second (tok/s) and timings in milliseconds (ms).</p>
 
     <div class="launcher-grid">
-      <div class="scroller">
+      <div class="scroller" tabindex="0" role="region" aria-labelledby="t-download-now">
         <table class="engine-table" aria-label="Arcane on B70, measured tokens per second by model and test">
           <thead>
             <tr>
               <th scope="col">Model &amp; test</th>
-              <th scope="col">Prefill</th>
+              <th scope="col">Prefill / latency</th>
               <th scope="col">Decode</th>
             </tr>
           </thead>
@@ -664,7 +713,7 @@ Style genome (duotone-hixffp):
             <tr>
               <th scope="row"><a href="downloads.html#release-results">Qwen4-35B-A3B</a><br><small>XeBit4 + DFlash-2 · 4× · v1.6</small></th>
               <td>1,285.5<br><small>3 short prompts</small></td>
-              <td><strong>473.4 Lossless</strong><br><small>510.2 Balanced · 592.3 Speed</small></td>
+              <td><strong>473.4 Lossless</strong><br><small>Lossy · 510.2 Balanced<br>592.3 Speed</small></td>
             </tr>
             <tr>
               <th scope="row"><a href="docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Qwen4-35B-A3B</a><br><small>XeBit4 + DFlash-2 · 4× · lab</small></th>
@@ -674,7 +723,7 @@ Style genome (duotone-hixffp):
             <tr>
               <th scope="row"><a href="docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Inkling-2-Mini</a><br><small>DFlash-2 · 4× · lab</small></th>
               <td>Not measured</td>
-              <td><strong>293.8 Lossless</strong><br><small>347.5 Balanced</small></td>
+              <td><strong>293.8 Lossless</strong><br><small>347.5 Balanced · lossy</small></td>
             </tr>
             <tr>
               <th scope="row"><a href="docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json">Ornith-1.5-35B-A3B</a><br><small>Q4_K_M + MTP=2 · lab</small></th>
@@ -688,8 +737,8 @@ Style genome (duotone-hixffp):
             </tr>
             <tr>
               <th scope="row"><a href="downloads.html#lab-results">Ternary-Bonsai-2.5-27B</a><br><small>PTQ1_0 · 5.8 GiB · 1× · lab</small></th>
-              <td>125.8 Lossless<br><small>678.3 Balanced (XMX)<br>256 tokens</small></td>
-              <td><strong>43.9 Lossless</strong><br><small>MTP=3</small></td>
+              <td>125.8 Lossless<br><small>678.3 Balanced (lossy)<br>256 tokens · 16Y</small></td>
+              <td><strong>43.9 Lossless</strong><br><small>MTP=3 · 16W</small></td>
             </tr>
             <tr>
               <th scope="row"><a href="downloads.html#lab-results">LFM3-1.7B</a><br><small>NVFP4 · 1× · lab</small></th>
@@ -727,16 +776,64 @@ b70 run inkling-2-mini</pre></div>
         <div class="install-links">
           <a href="downloads.html#multimodal">Set up images, video &amp; audio &rarr;</a>
         </div>
-        <p class="eyebrow" style="margin-top:20px;">Qwen4 · v1.6 single-user decode</p>
-        <a href="docs/assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png"><img src="docs/assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png" alt="Enlarge the Qwen4 chart comparing Lossless, Balanced and Speed decode on one, two and four B70s" style="max-width:100%;height:auto;" loading="lazy"></a>
+        <p class="eyebrow" style="margin-top:20px;">Release · Arcane v1.6</p>
+        <p class="install-note">Compare the same three prompts across weight formats and card counts. For longer inputs, see the separate test with up to 128,000 tokens already in the cache.</p>
+        <div class="install-links"><a href="#charts">Open the chart gallery →</a></div>
       </div>
     </div>
   </div>
 </section>
 
+<div class="wrap">
+  <section class="chart-set" id="charts" aria-labelledby="charts-title">
+    <h2 id="charts-title">Arcane benchmark charts</h2>
+    <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
+    <div class="chart-gallery">
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
+          <b>Single-user decode</b>
+          <img src="docs/assets/arcane-v1.6-b70-qwen4-chart.png" width="3150" height="3431" alt="Qwen4, Inkling, Qwen3.8 and Gemma 4 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          The 8K panels average three short prompts. The middle panel shows a separate test with 128,000 input tokens.
+          <a href="downloads.html#release-results">8K release table →</a>
+        </figcaption>
+      </figure>
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
+          <b>Long context</b>
+          <img src="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" width="3300" height="3814" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          Compare reply speeds after 8,192, 32,768, 65,536 and 128,000 tokens of code. Each reply is 192 tokens long.
+          <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L635">Long-context tests →</a>
+        </figcaption>
+      </figure>
+      <figure>
+        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
+          <b>Vision and OCR</b>
+          <img src="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
+        </a>
+        <figcaption>
+          Compare image processing time and reply speed on invoices, tables and screenshots. The helper test includes a cached follow-up.
+          <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Vision results →</a>
+        </figcaption>
+      </figure>
+    </div>
+    <div id="lab-update">
+      <!-- ARCANE_LIVE_DATA:headline -->
+      <p class="lab-check">
+        <strong>Source build · Wave 17B</strong>
+        <a href="docs/release-notes/arcane-v1.7b-json-schema-kquant-dpas-receipts.json">Lab measurements</a>
+      </p>
+      <!-- /ARCANE_LIVE_DATA:headline -->
+    </div>
+  </section>
+</div>
+
 <section id="by-cards" aria-labelledby="t-by-cards">
   <div class="wrap">
-    <h2 id="t-by-cards">Start by how many B70 cards you have</h2>
+    <h2 id="t-by-cards">Choose by card count</h2>
     <p class="sub">Each Arc Pro B70 has 32&nbsp;GB of VRAM. The Arcane speeds below are single-user Lossless results from the v1.6 release.</p>
     <div class="tier-grid">
       <article class="tier-card">
@@ -887,7 +984,7 @@ b70 run inkling-2-mini</pre></div>
           <h3><a href="models/sc117-iq3s-b70-research-draft-20261028.html">SC117 Flash-Next IQ3_S · our own engine</a> <span class="card-chip">4 cards</span><small>IQ3_S mixed GSQ-RCO · Own Xe/SYCL runtime; BMG-G31 AOT</small></h3>
           <p class="pick-why">The lab’s own B70 engine running SC117’s IQ3_S quantization of Flash-Next, with 32-bit activations and attention cache. Three target cards plus a draft card hold a 262K context; outputs match CPU-checked reference answers.</p>
         </div></div>
-        <div class="pick-bars"><div class="pick-bar-row"><span class="pick-bar-label">One person · 4 cards</span><div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:23.43%"></div></div><span class="pick-val"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/research/pp4-review-2026-10-28/dedicated-depth2-gate/full12-r2-paired-summary.json">58.57 tok/s</a><small>12 prompts, 64K context; all-interval rate</small></span></div><div class="pick-bar-row"><span class="pick-bar-label">After a long prompt</span><div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:19.41%"></div></div><span class="pick-val"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/research/pp4-review-2026-10-28/equal16-topology-screen/equal16-r1-evidence/summary.json">48.5 tok/s</a><small>121,854 input tokens, 262K context</small></span></div><div class="pick-bar-row"><span class="pick-bar-label">Reads a prompt</span><div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:11.57%"></div></div><span class="pick-val"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/own-xpu-runtime/research/pp4-review-2026-10-28/equal16-topology-screen/equal16-r1-evidence/summary.json">486 tok/s</a><small>121,854 input tokens / first-token wait</small></span></div><p class="pick-note">Lab observations, not certified records; no one-command launcher or clean-host installer yet. The faster four-card split in the banner above (64K context) is a separate setup from this 262K layout.</p></div>
+        <div class="pick-bars"><div class="pick-bar-row"><span class="pick-bar-label">One person · 4 cards</span><div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:23.43%"></div></div><span class="pick-val"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/pp4-review-2026-10-28/dedicated-depth2-gate/full12-r2-paired-summary.json">58.57 tok/s</a><small>12 prompts, 64K context; all-interval rate</small></span></div><div class="pick-bar-row"><span class="pick-bar-label">After a long prompt</span><div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:19.41%"></div></div><span class="pick-val"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/pp4-review-2026-10-28/equal16-topology-screen/equal16-r1-evidence/summary.json">48.5 tok/s</a><small>121,854 input tokens, 262K context</small></span></div><div class="pick-bar-row"><span class="pick-bar-label">Reads a prompt</span><div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:11.57%"></div></div><span class="pick-val"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/pp4-review-2026-10-28/equal16-topology-screen/equal16-r1-evidence/summary.json">486 tok/s</a><small>121,854 input tokens / first-token wait</small></span></div><p class="pick-note">Lab observations, not certified records; no one-command launcher or clean-host installer yet. The faster four-card split in the banner above (64K context) is a separate setup from this 262K layout.</p></div>
         <div class="pick-links"><a class="button" href="models/sc117-iq3s-b70-research-draft-20261028.html">Details</a><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/README.md">Setup guide and quality status</a></div>
       </li>
       <li class="pick-row" data-pick-id="minimax-m27-b70-89tps-20260520">
@@ -1170,7 +1267,7 @@ b70 run inkling-2-mini</pre></div>
         </tr>
         <tr class="variant-row">
           <th scope="row" class="model"><small class="variant-label">2&times; B70 &middot; official FP8 + lab W8A16 &middot; MTP depth 5 &middot; INT4 draft shortlist</small></th>
-          <td class="model-use" data-label="Best for"><span class="use-chip">Recommended FP8</span></td>
+          <td class="model-use" data-label="Best for"><span class="use-chip">FP8 · Sep 2026</span></td>
           <td class="num r model-speed" data-label="1 user" title="Writing speed for one user: 90.37 and 90.28 tok/s in two runs on a fresh server (September 17). Outputs identical to no MTP on every test. See the details page for the tested setup."><a href="models/qwen38-27b-fp8-vllm-tp2-asrock-b70.html#measured">90.31</a></td>
           <td class="num r model-32k mut" data-label="32K input" title="Not measured at 32K for this profile yet; 96.29 tok/s after a 16,384-token prompt is on the details page.">&mdash;</td>
           <td class="num r model-agg mut" data-label="Many users" title="With drafting on, several users at once are not certified exact yet. For many users, start the same package's multi-user profile (drafting off): 875 tok/s for 64 users, every answer identical (the next row)."><a href="models/qwen38-27b-fp8-vllm-tp2-asrock-b70.html#multi-user">&mdash;</a><small>use the multi-user profile</small></td>
@@ -1229,7 +1326,7 @@ b70 run inkling-2-mini</pre></div>
           <td class="num r model-32k" data-label="32K input" title="Writing speed after about 32,000 input tokens."><a href="models/qwen38-27b-q4km-mtp2-tp1-b70.html#profiles">36.51&dagger;</a></td>
           <td class="num r model-agg" data-label="Many users" title="Total writing speed across all users. See details for the user count. Answers can change when users run together."><a href="models/qwen38-27b-q4km-mtp2-tp1-b70.html#profiles">68.3&dagger;</a></td>
           <td class="num r model-prefill mut" data-label="Prefill" title="512-token prefill not measured for this setup.">&mdash;<span class="visually-hidden">not measured</span></td>
-          <td class="lnk model-actions"><div class="guide-actions"><a class="open-guide" href="models/qwen38-27b-q4km-mtp2-tp1-b70.html">Details page</a><a class="open-guide secondary-guide icon-btn" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/packages/qwen38-27b-q4km-mtp2-tp1-b70/README.md" title="GitHub guide" aria-label="GitHub guide"><svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8Z"/></svg><span class="visually-hidden">GitHub guide</span></a><button type="button" class="copy-md" data-copy-markdown="packages/qwen38-27b-q4km-mtp2-tp1-b70/README.md" aria-label="Copy Qwen3.8-27B one-B70 MTP2 package Markdown" aria-live="polite" title="Copy the guide Markdown to your clipboard">📋<span class="visually-hidden">Copy Markdown</span></button></div></td>
+          <td class="lnk model-actions"><div class="guide-actions"><a class="open-guide" href="models/qwen38-27b-q4km-mtp2-tp1-b70.html">Details page</a><a class="open-guide secondary-guide icon-btn" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/packages/qwen38-27b-q4km-mtp2-tp1-b70/README.md" title="GitHub guide" aria-label="GitHub guide"><svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg><span class="visually-hidden">GitHub guide</span></a><button type="button" class="copy-md" data-copy-markdown="packages/qwen38-27b-q4km-mtp2-tp1-b70/README.md" aria-label="Copy Qwen3.8-27B one-B70 MTP2 package Markdown" aria-live="polite" title="Copy the guide Markdown to your clipboard">📋<span class="visually-hidden">Copy Markdown</span></button></div></td>
         </tr>
         <tr class="variant-row">
           <th scope="row" class="model"><small class="variant-label">1&times; B70 &middot; Q8_0 &middot; no MTP</small></th>
@@ -1406,7 +1503,7 @@ b70 run inkling-2-mini</pre></div>
         <tr>
           <th scope="row" class="model"><a href="models/minimax-m2-7.html">MiniMax-M2.7</a> <small>4&times; B70 &middot; AutoRound INT4 &middot; no MTP &middot; MiniMax</small></th>
           <td class="model-use" data-label="Best for"><span class="use-chip">Long context</span></td>
-          <td class="num r model-speed" data-label="1 user" title="Writing speed for one user. See the details page for the tested setup.">89.31</td>
+          <td class="num r model-speed" data-label="1 user" title="Four warm runs at 2K context, 512 input and 1,536 output tokens.">89.31<small>Warm runs</small></td>
           <td class="num r model-32k" data-label="32K input" title="Writing speed after about 32,000 input tokens."><a href="models/minimax-m2-7.html#measured">63.91&dagger;</a></td>
           <td class="num r model-agg mut" data-label="Many users" title="No qualified result for this setup yet.">&mdash;<span class="visually-hidden">not measured</span></td>
           <td class="num r model-prefill mut" data-label="Prefill" title="512-token prefill not measured for this setup.">&mdash;<span class="visually-hidden">not measured</span></td>
@@ -1623,11 +1720,11 @@ b70 run inkling-2-mini</pre></div>
           <td class="lnk"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/qwen36-35b-quark-int8-b70/README.md">test report</a></td>
         </tr>
         <tr data-ml-model="minimax_m2.7" data-ml-quant="AutoRound INT4" data-ml-quant-label="AutoRound INT4" data-ml-runtime="vllm" data-ml-runtime-label="vLLM XPU" data-ml-cards="4" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="none" data-ml-prompt="512" data-ml-output="1536">
-          <th scope="row" class="model"><span class="dot" aria-hidden="true">&#9679;</span><span class="visually-hidden">Lab-verified: </span><a href="models/minimax-m2-7.html">MiniMax-M2.7</a> <small>remembers long conversations (32K) &middot; Mar 2026</small></th>
+          <th scope="row" class="model"><span class="dot" aria-hidden="true">&#9679;</span><span class="visually-hidden">Lab-verified: </span><a href="models/minimax-m2-7.html">MiniMax-M2.7</a> · warm <small>32K tested separately</small></th>
           <td class="mut">vLLM XPU</td><td class="mut">AutoRound INT4 W4A16</td><td class="mut">no MTP</td><td class="num r">4&times;<small class="cards-note" title="229B parameters at INT4 need all four cards">needs 4</small></td>
-          <td class="num r" title="mean of four clean long repeats">89.31<div class="ratebar" style="width:46.6%" aria-hidden="true"></div></td>
+          <td class="num r" title="Mean of four warm runs at 2K context">89.31<div class="ratebar" style="width:46.6%" aria-hidden="true"></div></td>
           <td class="more-cards hide-s">&mdash;</td>
-          <td class="mut hide-s">average of 4 clean runs</td>
+          <td class="mut hide-s">4 warm runs · 2K context</td>
           <td class="lnk"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/minimax-m27-b70-89tps-20260520/README.md">full report</a></td>
         </tr>
         <tr data-ml-model="deepseek_v4_flash_reap_180b" data-ml-quant="q4" data-ml-quant-label="FP8 + FP4 experts" data-ml-runtime="vllm" data-ml-runtime-label="vLLM XPU" data-ml-cards="4" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="dspark:7" data-ml-prompt="128" data-ml-output="128">
@@ -1642,7 +1739,7 @@ b70 run inkling-2-mini</pre></div>
           <th scope="row" class="model"><span class="dot" aria-hidden="true">&#9679;</span><span class="visually-hidden">Lab-tested: </span><a href="models/qwen-27b.html">Qwen3.8-27B</a> <small>newest all-rounder &middot; reads pictures &middot; Aug 2026</small></th>
           <td class="mut">llama.cpp SYCL</td><td class="mut">Q4_K_M</td><td class="mut">no MTP</td><td class="num r">1&times;</td>
           <td class="num r" title="Class-balanced median of input-class medians on the fixed cold 12-prompt suite; cache-zero, no speculation; all-prompt median 27.824790">27.83<div class="ratebar" style="width:14.5%" aria-hidden="true"></div></td>
-          <td class="more-cards hide-s"><span title="Official FP8, MTP depth 5 with the allgather allreduce; median of two fresh servers 90.31 tok/s, 12/12 identical to no MTP.">&times;2 FP8+W8A16+MTP5 <a href="models/qwen38-27b-fp8-vllm-tp2-asrock-b70.html#measured">90.31</a></span> &middot; <span title="AutoRound INT4 + MTP4 shortlist record; strict G1/G2/G3 12/12.">&times;2 INT4+MTP4 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/qwen38-27b-autoround-int4-b70/README.md">117.53</a></span></td>
+          <td class="more-cards hide-s"><span title="Official FP8, MTP depth 5 with the allgather allreduce; September 2026 median of two fresh servers 90.31 tok/s, 12/12 identical to no MTP.">&times;2 FP8+W8A16+MTP5 <a href="models/qwen38-27b-fp8-vllm-tp2-asrock-b70.html#measured">90.31</a></span> &middot; <span title="AutoRound INT4 + MTP4 shortlist record; strict G1/G2/G3 12/12.">&times;2 INT4+MTP4 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/qwen38-27b-autoround-int4-b70/README.md">117.53</a></span></td>
           <td class="mut hide-s">typical of the 1-card Q4 package</td>
           <td class="lnk"><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/qwen38-27b-q4km-tp1-b70/README.md">candidate guide</a></td>
         </tr>
@@ -1819,6 +1916,7 @@ b70 run inkling-2-mini</pre></div>
       <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a>
       <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a> <small class="mut">(same author)</small>
     </span>
+    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v1.7b · Wave-17B · 2026-12-12 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
   </div>
 </footer>
 

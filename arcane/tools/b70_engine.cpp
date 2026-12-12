@@ -117,6 +117,45 @@ static std::string parse_sampling_command(const std::vector<std::string_view>& f
     return err;
 }
 
+// Unlike the legacy CLI CSV syntax, a present stops= must contain a
+// nonempty, exact list. An empty item must never silently select EOS/EOT.
+static void set_json_command(const std::vector<std::string_view>& fields, b70::EngineJson& json) {
+    if (fields.size() == 2 && fields[1] == "reset") {
+        json.clear();
+        return;
+    }
+    if (fields.size() < 2 || (fields[1] != "json_object" && fields[1] != "schema_hex"))
+        throw std::invalid_argument("expected reset, json_object or schema_hex <hex>");
+    const bool schema = fields[1] == "schema_hex";
+    const size_t n = schema ? 3 : 2;
+    if (fields.size() < n || fields.size() > n + 1)
+        throw std::invalid_argument("wrong number of arguments");
+    std::vector<int32_t> stops;
+    if (fields.size() > n) {
+        auto csv = fields[n];
+        if (!csv.starts_with("stops=")) throw std::invalid_argument("expected stops=<csv>");
+        csv.remove_prefix(6);
+        for (;;) {
+            const size_t comma = csv.find(',');
+            const auto id = csv.substr(0, comma);
+            int value = 0;
+            if (!b70::cli::parse_int(id, value) || id.front() == '-')
+                throw std::invalid_argument("invalid stop id");
+            stops.push_back(value);
+            if (comma == csv.npos) break;
+            csv.remove_prefix(comma + 1);
+        }
+    }
+    if (schema) {
+        std::string text;
+        if (!b70::tokenizer_pipe::hex_decode(fields[2], text))
+            throw std::invalid_argument("invalid schema hex");
+        json.json_schema_text(std::move(text), std::move(stops));
+    } else {
+        json.json_object(std::move(stops));
+    }
+}
+
 static bool serve_host_cache_active(const b70::UniversalEngine& eng) {
     return eng.graph->supports_host_prefill() && b70::parse_host_cache_env(eng.wide_slots, true).enabled;
 }
@@ -127,16 +166,20 @@ static bool serve_host_cache_active(const b70::NativeInklingEngine& eng) {
 
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
+    // One worker per loaded model. Finish tokenizer validation before @@CAP,
+    // outside any TP work, even when the graph supports constrained heads.
+    b70::EngineJson json(*eng.graph, eng.cfg, tok);
     // g2=1 stays first for older parsers. sampling=1 only when this graph honours non-greedy S.
     // Wave-14A (#128): wide_mask=1 -> WN accepted (any wide graph; the default ignores the mask), slot_chunk=1 ->
     // WC accepted. Older parsers ignore unknown k=v tokens.
     const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
     const bool video_ok = eng.graph->supports_video();
-    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d video=%d\n",
+    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d video=%d json_schema=%d\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0,
-                (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0);
+                (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
+                json.supported() ? 1 : 0);
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -167,7 +210,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
         auto failed = [&](const std::exception& e) {
             needs_reset = true;
             pending_tok = -1;
-            reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
+            // Graphs propagate sampler failures after aborting/joining TP
+            // peers. No worker barrier is live at this command boundary.
+            if (dynamic_cast<const b70::sampler::JsonDeadEnd*>(&e))
+                reply("@@ERR json_dead_end");
+            else
+                reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
         };
         if (cmd == "Q") {
             try { eng.reset(); } catch (...) {}
@@ -238,10 +286,28 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 if (!eng.graph->sampling_active()) eng.graph->sampling_history.clear();
                 reply("@@OK");
             }
+        } else if (cmd == "J") {
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+            } else if (eng.cur_pos > 0 || pending_tok >= 0) {
+                reply("@@ERR bad_sampling reset sequence before changing structured output");
+            } else if (!json.supported() && !(fields.size() == 2 && fields[1] == "reset")) {
+                reply("@@ERR bad_sampling unsupported");
+            } else {
+                // J is host-only and transactional. Invalid schemas leave
+                // the previous mode intact and require no worker recovery.
+                try {
+                    set_json_command(fields, json);
+                    reply("@@OK");
+                } catch (const std::exception& e) {
+                    reply("@@ERR bad_request J: " + one_line(e.what()));
+                }
+            }
         } else if (cmd == "R") {
             pending_tok = -1;
             try {
                 eng.reset();
+                eng.graph->json_reset();  // retain the schema and stop overlay until J reset
                 needs_reset = false;
                 reply("@@OK");
             } catch (const std::exception& e) {
@@ -285,6 +351,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             // Ids of pictures registered with I (ModelGraph::is_picture) are taken in a prompt; any other id >= vocab is
             // refused with parse_token_fields' own message.
             std::string err = b70::cli::parse_token_fields(fields, 1, std::numeric_limits<int>::max(), toks);
+            if (err.empty() && toks.empty() && json.active()) err = "empty structured prompt";
             for (size_t i = 0; err.empty() && i < toks.size(); ++i)
                 if (toks[i] >= vocab_limit && !eng.is_picture(toks[i]))
                     err = "token " + std::to_string(toks[i]) + " is outside the vocabulary";
@@ -292,7 +359,6 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 err = "prompt of " + std::to_string(toks.size()) + " tokens does not fit the context (" +
                       std::to_string(eng.max_ctx - eng.cur_pos) + " positions left)";
             if (!err.empty()) {
-                pending_tok = -1;
                 reply("@@ERR bad_request " + err);
                 continue;
             }
@@ -304,6 +370,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             try {
                 auto t0 = std::chrono::steady_clock::now();
                 pending_tok = eng.prefill(toks);
+                if (json.active() && (pending_tok < 0 || pending_tok >= vocab_limit))
+                    throw b70::sampler::JsonDeadEnd();
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 // The elapsed time covers the whole F, including any prefix restore.
@@ -314,6 +382,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             } catch (const std::exception& e) {
                 failed(e);
             }
+        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC") && json.active()) {
+            reply("@@ERR bad_sampling structured output requires single-sequence F and G");
         } else if (cmd == "WC") {
             // Wave-14A (#128 arm B): WC <slot> <pos0> <compute_logits 0|1> <tok,tok,...> feeds one slot's
             // contiguous prompt rows [pos0, pos0 + n). Reply "@@WCOK <next|-1> <ms>".
@@ -501,8 +571,16 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 reply("@@ERR needs_reset");
                 continue;
             }
-            if (stops.empty() && eng.cfg.eos_id >= 0) stops.push_back(eng.cfg.eos_id);
-            if (eng.cfg.eot_id >= 0) stops.push_back(eng.cfg.eot_id);
+            const bool constrained = json.active();
+            if (constrained) {
+                if (!json.match_stops(stops)) {
+                    reply("@@ERR bad_request G: stop ids do not match J");
+                    continue;  // keep the pending prediction for a corrected request
+                }
+            } else {
+                if (stops.empty() && eng.cfg.eos_id >= 0) stops.push_back(eng.cfg.eos_id);
+                if (eng.cfg.eot_id >= 0) stops.push_back(eng.cfg.eot_id);
+            }
 
             auto is_stop = [&](int32_t id) {
                 for (int32_t s : stops) if (s == id) return true;
@@ -518,6 +596,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             char out_buf[256];
             try {
                 if (gen_n < max_gen && cur >= 0) {
+                    if (constrained) eng.graph->json_commit(cur);
                     if (is_stop(cur)) {
                         std::printf("@@EOS %d\n", cur);
                         std::fflush(stdout);
@@ -539,6 +618,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                         bool stopped = false;
                         for (size_t si = 0; si < step_toks.size(); ++si) {
                             int32_t t = step_toks[si];
+                            if (constrained) eng.graph->json_commit(t);
                             if (is_stop(t)) {
                                 bpos += std::snprintf(out_buf + bpos, sizeof(out_buf) - static_cast<size_t>(bpos), "@@EOS %d\n", t);
                                 ended_early = true;
@@ -557,6 +637,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                         if (stopped) break;
                     } else {
                         cur = eng.decode_step(cur);
+                        if (constrained) eng.graph->json_commit(cur);
                         if (cur < 0) break;
                         if (is_stop(cur)) {
                             std::printf("@@EOS %d\n", cur);
@@ -576,8 +657,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             const bool context_limit = !ended_early && cur >= 0 && gen_n < max_gen && eng.cur_pos >= eng.max_ctx;
-            std::printf("@@DONE %d %.2f%s\n", gen_n, ms,
-                        cmd == "G2" && context_limit ? " reason=context" : "");
+            std::printf("@@DONE %d %.2f%s%s\n", gen_n, ms,
+                        cmd == "G2" && context_limit ? " reason=context" : "",
+                        constrained ? (json.complete() ? " json_complete=1" : " json_complete=0") : "");
             std::fflush(stdout);
             try {
                 eng.finish_request();

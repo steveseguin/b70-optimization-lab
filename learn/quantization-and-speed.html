@@ -3,142 +3,118 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Quantization vs decode speed — neural.download</title>
-<meta name="description" content="What Q4/Q5/Q8/INT4/FP8 mean for a local LLM, how quantization trades size for quality, and the measured surprise that a smaller file can decode slower on a tuned backend.">
+<title>How weight formats affect speed — neural.download</title>
+<meta name="description" content="Compare Qwen4 XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S decode on one B70 from the Arcane v1.6 sweep. Learn what Lossless means for a quantized model.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
 <link rel="manifest" href="../site.webmanifest">
 <link rel="canonical" href="https://neural.download/learn/quantization-and-speed.html">
-<meta name="theme-color" content="#0f62e8">
+<meta name="theme-color" content="#114ec7">
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/quantization-and-speed.html">
-<meta property="og:title" content="Quantization vs decode speed — neural.download">
-<meta property="og:description" content="What Q4/Q5/Q8/INT4/FP8 mean for a local LLM, how quantization trades size for quality, and the measured surprise that a smaller file can decode slower on a tuned backend.">
+<meta property="og:title" content="How weight formats affect speed — neural.download">
+<meta property="og:description" content="Compare Qwen4 XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S decode on one B70 from the Arcane v1.6 sweep. Learn what Lossless means for a quantized model.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/quantization-and-speed.html">
-<meta name="twitter:title" content="Quantization vs decode speed — neural.download">
-<meta name="twitter:description" content="What Q4/Q5/Q8/INT4/FP8 mean for a local LLM, how quantization trades size for quality, and the measured surprise that a smaller file can decode slower on a tuned backend.">
+<meta name="twitter:title" content="How weight formats affect speed — neural.download">
+<meta name="twitter:description" content="Compare Qwen4 XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S decode on one B70 from the Arcane v1.6 sweep. Learn what Lossless means for a quantized model.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
-<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"Quantization vs decode speed","description":"What Q4/Q5/Q8/INT4/FP8 mean for a local LLM, how quantization trades size for quality, and the measured surprise that a smaller file can decode slower on a tuned backend.","url":"https://neural.download/learn/quantization-and-speed.html","dateModified":"2026-10-22","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","tokens per second"]}
+{"@context":"https://schema.org","@type":"TechArticle","name":"How weight formats affect speed","description":"Compare Qwen4 XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S decode on one B70 from the Arcane v1.6 sweep. Learn what Lossless means for a quantized model.","url":"https://neural.download/learn/quantization-and-speed.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How weight formats affect speed","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Quantization vs decode speed","item":"https://neural.download/learn/quantization-and-speed.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"How weight formats affect speed","item":"https://neural.download/learn/quantization-and-speed.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
 </head>
-<body>
+<body class="learn article-page" id="top">
 <a class="skip" href="#main">Skip to content</a>
 <div class="site-nav"><div class="wrap">
   <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
     <a href="../models/">Models</a>
-    <a href="../learn.html" aria-current="page">Learn</a>
+    <a href="../own-runtime.html">Engines</a>
     <a href="../guides.html">Recipes</a>
-    <a href="../index.html#lab-speeds">Benchmarks</a>
-    <a href="../index.html#contribute">Contribute</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
     <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
   </nav>
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 02</p>
-  <p class="eyebrow">Pick your setup</p>
-  <h1>Quantization vs decode speed</h1>
-  <p>Quantization shrinks a model so it fits your card. The usual assumption is "smaller = faster." We measured a case where the smallest file was the slowest — because speed depends on which kernel the format hits, not just how many bytes it is.</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 02 <span>/</span> Arcane v1.7a</p>
+  <h1>How weight formats affect speed</h1>
+  <p>A smaller weight file leaves more memory for your conversation. Whether it also writes faster depends on how efficiently the GPU can use those weights.</p>
 </div></header>
 
-<main id="main"><div class="wrap"><div class="col prose">
-
-  <div class="tldr">
-    <h2>The short version</h2>
-    <ul>
-      <li>Quantization stores each weight in fewer bits (16 → 8 → 5 → 4). Smaller file, a little less accuracy.</li>
-      <li>Decode is <strong>mostly</strong> limited by how many bytes of weights the GPU reads per token — so smaller <em>usually</em> means faster.</li>
-      <li><strong>But not always.</strong> On our Q4_K-tuned lane, plain <strong>Q4_K_M</strong> (the largest of three files) decoded fastest, and the smallest file decoded slowest — because Q4_K_M hits a hand-tuned kernel the others miss.</li>
-      <li>Quantization can also change answers. Always check quality, not just speed.</li>
-    </ul>
-  </div>
-
-  <h2>What quantization is</h2>
-  <p>A model's "weights" are billions of numbers. Stored at full 16-bit precision, Qwen3.8-27B is about 54 GB — too big for a 32 GiB card. Quantization rounds those numbers into fewer bits so the model fits and loads faster. The trade is a small loss of precision, which <em>usually</em> costs a little quality.</p>
-
-  <h3>Decoding the names</h3>
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#formats">File names</a>
+    <a href="#compare">One-card comparison</a>
+    <a href="#quality">Check quality</a>
+  </aside>
+  <article class="prose">
+  <h2 id="formats">What do the letters mean?</h2>
+  <p>Quantization stores a weight using fewer bits. Many formats store values in blocks with a shared scale. Converting the weights can change the model’s answers, even when the saved file looks very close to the original.</p>
   <ul>
-    <li><strong>Q4_K_M, Q5_K_S, Q6_K, Q8_0</strong> — llama.cpp GGUF formats. The number is roughly bits per weight (4, 5, 6, 8). <code>_K</code> means k-quant (smart per-block scaling); <code>_S/_M/_L</code> is small/medium/large within that. <strong>UD-</strong> prefixes (unsloth "dynamic") mix precisions per-tensor — more bits on the tensors that matter.</li>
-    <li><strong>INT4 (AutoRound / GPTQ)</strong> — 4-bit integer formats used by GPU runtimes like vLLM. Great size, but the recipe matters for quality.</li>
-    <li><strong>FP8</strong> — an 8-bit floating format, often used for the official weights on the vLLM XPU path.</li>
+    <li><strong>GGUF</strong> holds tensors and model metadata. Names like <code>Q4_K_M</code>, <code>IQ3_S</code> and <code>Q8_0</code> describe how weights are encoded. Some files use several formats across layers.</li>
+    <li><strong>XeBit4</strong> is a four-bit format available for Qwen4 in a safetensors directory. A GGUF four-bit file uses a different layout.</li>
+    <li><strong>INT4, FP8 and BF16</strong> describe numeric representations. Check the scale scheme, target runtime and actual checkpoint. Ternary Bonsai uses its own <code>PTQ1_0</code> path.</li>
   </ul>
-  <p>Rule of thumb for quality: <strong>Q8 ≈ lossless</strong>, <strong>Q5/Q6</strong> are a very safe middle, <strong>Q4</strong> is the popular size/quality sweet spot, and below Q4 you start to feel it.</p>
 
-  <h2>The surprise: smaller isn't always faster</h2>
-  <p>We ran three Qwen3.8-27B files through the exact same single-card B70 lane, same settings, KV f16, context 0 → 32K. <span class="badge lab">Lab-measured</span></p>
-
-  <figure class="chart">
-    <h4>Decode rate by weight quant</h4>
-    <img src="assets/quant-decode.svg" alt="Line chart of decode tokens per second versus context for three weight quants. Q4_K_M is highest at every point, UD-Q5_K_S is in the middle, and UD-Q4_K_XL is lowest, despite being the smallest file.">
-    <figcaption>Q4_K_M (blue) leads everywhere. UD-Q4_K_XL (dashed) is last — even though it is the smallest file of the three. <a href="../experiments/qwen38-27b-b70/data/2026-08-22-qwen38-tp1-weight-ladder-sweep.json">Raw data</a>.</figcaption>
-  </figure>
-
-  <figure class="chart">
-    <h4>The inversion, at a glance</h4>
-    <img src="assets/quant-inversion.svg" alt="Bar chart of decode tokens per second at empty context for three files. The largest file Q4_K_M is fastest at 24.8, and the smallest file UD-Q4_K_XL is slowest at 21.8.">
-    <figcaption>Ordered by file size. If decode only tracked bytes, the shortest bar would be on the left. It's on the right.</figcaption>
-  </figure>
-
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Weight file</th><th class="num">Size</th><th class="num">Decode @ 0</th><th class="num">Decode @ 32K</th></tr></thead>
-    <tbody>
-      <tr><td class="best">Q4_K_M (plain)</td><td class="num">17.67 GiB</td><td class="num best">24.81</td><td class="num best">21.77</td></tr>
-      <tr><td>UD-Q5_K_S</td><td class="num">17.38 GiB</td><td class="num">22.72</td><td class="num">20.09</td></tr>
-      <tr><td>UD-Q4_K_XL <span class="muted">(smallest)</span></td><td class="num">16.35 GiB</td><td class="num">21.81</td><td class="num">19.45</td></tr>
-    </tbody>
-  </table></div>
-
-  <div class="callout key">
-    <span class="tag">Why the smallest file lost</span>
-    <p>Decode speed isn't <em>only</em> about bytes read — it's about how fast the kernel that reads them runs. Our lane is specifically tuned for <strong>uniform Q4_K</strong> (a reordered, fused fast path). Plain Q4_K_M is uniform, so it rides that path. The unsloth UD "dynamic" quants mix several block types per tensor, so they fall back to more general, slower code. The smaller download didn't help because the bottleneck moved from memory to the kernel.</p>
+  <h2 id="compare">Three Qwen4 checkpoints on one B70</h2>
+  <p>The <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">Arcane v1.6 release sweep</a> ran Qwen4-35B-A3B with DFlash-2 at depth seven, FP16 KV, Lossless and temperature zero. Each card below reports mean decode across three fresh processes with one short prompt each and 256 output tokens.</p>
+  <div class="metrics">
+    <div class="metric"><b>306.10</b><span>XeBit4 · tok/s</span></div>
+    <div class="metric"><b>252.76</b><span>UD-Q4_K_XL · tok/s</span></div>
+    <div class="metric"><b>197.86</b><span>GSQ-RCO-IQ3_S · tok/s</span></div>
   </div>
+  <p>IQ3_S uses fewer bits but trailed both four-bit options in this test. Each layout has its own unpacking and matrix kernels. The comparison also includes how often the drafter guessed correctly. The rates alone cannot tell you how much each factor mattered.</p>
+  <p>See the <a href="speculative-methods.html#release">full chart</a> for additional GPU counts. The sweep skipped four-card BF16 because the checkpoint was unavailable.</p>
 
-  <div class="callout warn">
-    <span class="tag">This ordering is lane-specific</span>
-    <p>This is a property of <em>our tuned build</em>, not a universal ranking of the formats. On a stock upstream backend the UD quants might rank differently, and on a card with less memory bandwidth the size difference would matter more. The transferable lesson is the mechanism: <strong>match your quant to the kernel your runtime has optimized.</strong> When in doubt, the widely-supported plain Q4_K_M is a safe, fast default here.</p>
+  <h2 id="quality">Keep the reference weights fixed</h2>
+  <aside class="callout key"><strong class="tag">What Lossless means</strong>
+    <p>A Lossless run should agree with plain decoding of that exact checkpoint. A match on Q4 leaves the question of how Q4 compares with BF16 open.</p>
+  </aside>
+  <p>First, compare each checkpoint on the same tasks, such as copying a serial number or passing a unit test. Then hold the chosen weights fixed and check token IDs with drafting off and on. Keep <a href="kv-cache-precision.html">KV precision</a> fixed too.</p>
+  <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Arcane v1.7a MTP checks</a> used distinct baselines for Bonsai PTQ1 and Qwen3.8 Q4_K_M. Both matched their own plain runs.</p>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="models.html"><b>Choosing a model →</b><span>Read a model name, estimate memory and check which inputs the model understands.</span></a>
+      <a href="kv-cache-precision.html"><b>KV cache precision →</b><span>See what FP16 stores and how Arcane maps 2 MiB pages as your chat grows.</span></a>
+      <a href="mtp-ladder.html"><b>MTP depth →</b><span>Test how many tokens to draft ahead and when verification costs too much.</span></a>
   </div>
-
-  <h2>Speed is not the only axis — check the answer</h2>
-  <p>A quant can be fast and still be wrong. We keep a tiny code-result canary (a prompt whose correct answer is <code>14</code>). Our Q8 and Q4_K weights answer it correctly; a GPTQ INT4 build we tested answered <code>30</code> — fast, but wrong on a deterministic task. That's why our leaderboard treats such a route as experimental, not a default, no matter its tok/s.</p>
-  <div class="callout good">
-    <span class="tag">Recommendation</span>
-    <p>To choose a setup, start with our pick for your number of cards in <a href="../index.html#t-featured">What should I run?</a> on the home page; it lists the current choice, its measured speed and its guide. If you are choosing between GGUF files for llama.cpp, plain Q4_K_M was the fastest of the three files above on our tuned build, and it passed our full quality battery. Step up to Q5/Q6/Q8 if you want extra quality headroom and can spare the memory — just don't assume the bigger file is slower until you've measured it, and never adopt a quant on speed alone without a quality check.</p>
-  </div>
-
-  <div class="related">
-    <h2>Keep going</h2>
-    <div class="related-grid">
-      <a href="kv-cache-precision.html"><b>KV precision</b><span>The same size-vs-speed trade, for the cache</span></a>
-      <a href="models.html"><b>Models</b><span>Pick the model before the quant</span></a>
-      <a href="hardware.html"><b>Hardware</b><span>When memory bandwidth is the real limit</span></a>
-      <a href="../learn.html"><b>All guides</b><span>Back to the Learn index</span></a>
-    </div>
-  </div>
-
-</div></div></main>
+</section>
+</div></main>
 
 <footer><div class="wrap">
-  <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
 </div></footer>
 </body>
 </html>

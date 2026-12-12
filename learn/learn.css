@@ -160,3 +160,258 @@ footer a { color: var(--ink); border-bottom: 1px solid currentColor; }
 .projection-table summary { cursor: pointer; font: 700 11px var(--mono); text-transform: uppercase; letter-spacing: .05em; color: var(--spot-dark); }
 .projection-table table { margin-top: 8px; }
 .projection-foot { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+
+/* Other site sections share the base rules above. Only Learn and its timeline
+   use this reading layout. */
+body.learn {
+  --ink: #112440;
+  --muted: #455977;
+  --spot: #195ad6;
+  --spot-dark: #1249b4;
+  --paper: #f7f9fd;
+  --surface: #edf3fc;
+  --line: #d2ddec;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --body: Inter, "Segoe UI", system-ui, sans-serif;
+  --display: var(--body);
+  --gutter: clamp(18px, 4vw, 44px);
+  --pad: clamp(20px, 3vw, 32px);
+  --radius: 16px;
+  font: 1.0625rem/1.74 var(--body);
+  overflow-wrap: anywhere;
+}
+.learn .wrap { max-width: 1216px; padding-inline: var(--gutter); }
+.learn [id] { scroll-margin-top: 92px; }
+.learn :focus-visible { outline: 3px solid #f49321; outline-offset: 3px; }
+.learn a { border: 0; }
+.learn :is(.prose, figcaption, .foot-links) a {
+  color: var(--spot-dark);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: .2em;
+}
+.learn :is(.prose, figcaption, .foot-links) a:hover { text-decoration-thickness: 2px; }
+.learn .site-nav { background: #fff; border-bottom: 1px solid var(--line); }
+.learn .site-nav .wrap { min-height: 68px; align-items: center; gap: 14px; }
+.learn .brand { font: 850 1.15rem var(--body); letter-spacing: -.045em; text-transform: none; }
+.learn .brand-mark { color: var(--spot); letter-spacing: -2px; transform: skew(-13deg); }
+.learn .site-nav nav {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: end;
+  gap: 4px;
+  overflow: visible;
+  letter-spacing: 0;
+  text-transform: none;
+  font: 630 .9rem var(--body);
+}
+.learn .site-nav nav a { display: flex; padding: 11px 14px; border-radius: 8px; }
+.learn .site-nav nav :is(a:hover,[aria-current]) { color: var(--spot-dark); background: var(--surface); }
+.learn .site-nav .github { margin-left: 8px; color: #fff; background: var(--ink); }
+.learn :is(h1,h2,h3) { text-wrap: balance; }
+.learn h2, .learn .prose h2 {
+  font: 780 clamp(1.48rem, 3vw, 1.95rem)/1.23 var(--display);
+  letter-spacing: -.035em;
+  margin: 0 0 18px;
+  text-transform: none;
+}
+.learn .prose h3 { font-size: 1.22rem; line-height: 1.35; margin: 32px 0 10px; letter-spacing: -.02em; }
+.learn .hero {
+  background: radial-gradient(ellipse at 90% 10%, #195ee5, transparent 70%),
+    linear-gradient(115deg, #0d2961, #1046ad);
+  padding: clamp(40px, 6vw, 76px) 0;
+  border: 0;
+}
+.learn .hero h1 {
+  max-width: 24ch;
+  font: 800 clamp(2.15rem, 5vw, 3.7rem)/1.08 var(--display);
+  letter-spacing: -.048em;
+  text-transform: none;
+}
+.learn .hero p { max-width: 63ch; opacity: 1; margin: 22px 0 0; font-size: clamp(1.04rem, 2vw, 1.2rem); line-height: 1.62; color: #edf4ff; }
+.learn .eyebrow, .learn .hero :is(.eyebrow,.breadcrumb), .learn .gc-n,
+.learn .contents strong, .learn .callout .tag, .learn .entry time {
+  font: 700 .77rem/1.55 var(--mono);
+  letter-spacing: .075em;
+  text-transform: uppercase;
+  color: var(--spot-dark);
+  margin: 0 0 12px;
+}
+.learn .hero :is(.eyebrow,.breadcrumb) { margin-bottom: 20px; color: #c5ecff; }
+.learn .breadcrumb span { margin-inline: 6px; opacity: .7; }
+.learn .breadcrumb a { color: white; text-decoration: underline; text-underline-offset: 4px; }
+.learn main { padding: clamp(32px, 5vw, 60px) 0 0; }
+.learn .reading { display: grid; grid-template-columns: minmax(0, 46rem) minmax(200px, 1fr); gap: clamp(32px, 7vw, 100px); }
+.learn .contents {
+  grid-area: 1 / 2;
+  align-self: start;
+  position: sticky;
+  top: 110px;
+  border-left: 1px solid var(--line);
+  padding-left: 24px;
+  display: grid;
+  gap: 8px;
+  font-size: .94rem;
+  line-height: 1.5;
+}
+.learn .contents a { padding-block: 4px; color: var(--muted); }
+.learn .contents a:hover { color: var(--spot-dark); text-decoration: underline; }
+.learn .prose { min-width: 0; }
+.learn .prose p { margin: 0 0 1.1em; text-wrap: pretty; }
+.learn .prose :is(ul,ol) { padding-left: 1.35em; }
+.learn .prose li { margin: .55em 0; padding-left: .25em; }
+.learn .prose li::marker { color: var(--spot); font-weight: bold; }
+.learn .prose h2:not(:first-child) { margin-top: 2em; }
+.learn .prose h2:target { color: var(--spot-dark); }
+.learn .prose :last-child { margin-bottom: 0; }
+.learn .prose code {
+  font: .88em/1.6 var(--mono);
+  color: #233f6a;
+  background: #e8effa;
+  border: 0;
+  border-radius: 5px;
+  padding: .14em .34em;
+  box-decoration-break: clone;
+}
+.learn .command {
+  padding: var(--pad);
+  background: #10213e;
+  color: #e8f3ff;
+  font: .9rem/1.75 var(--mono);
+  white-space: pre-wrap;
+  border: 0;
+  border-radius: 12px;
+  margin-block: 24px;
+  tab-size: 2;
+}
+.learn .command code { padding: 0; color: inherit; font: inherit; white-space: inherit; background: none; }
+.learn :is(.callout,.metrics,.chart,.scroller,.projection) { margin: 28px 0; }
+.learn :is(.callout,.metric,.chart,.scroller,.projection,.guide-card,.related-grid a,.sample,.cookbook,.entry) {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: var(--pad);
+  box-shadow: 0 4px 16px #14386e06;
+}
+.learn .callout { background: var(--surface); border: 0; border-left: 4px solid var(--spot); border-radius: 4px 12px 12px 4px; }
+.learn .callout.warn { background: #fff2e0; border-color: #bf6215; }
+.learn .callout.warn .tag { color: #863a0f; }
+.learn .metrics { grid-template-columns: repeat(auto-fit, minmax(min(175px,100%),1fr)); gap: 14px; }
+.learn .metric { min-width: 0; padding: 22px; }
+.learn .metric b { color: var(--spot-dark); font: 760 clamp(1.4rem, 2.6vw, 1.8rem)/1.25 var(--display); letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
+.learn .metric span { font-size: .92rem; line-height: 1.55; margin-top: 8px; }
+.learn figure.chart { padding: 12px; }
+.learn figure.chart .plot { display: block; cursor: zoom-in; }
+.learn .chart img { display: block; width: 100%; height: auto; border-radius: 9px; }
+.learn figure.chart figcaption { color: var(--muted); margin: 0; padding: 18px 12px 10px; font-size: .94rem; line-height: 1.65; }
+.learn figure.chart figcaption a { border: 0; }
+.learn .scroller { padding: 0; }
+.learn table.data { background: #fff; font-size: .96rem; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.learn table.data :is(th,td) { white-space: normal; vertical-align: top; padding: 15px 18px; }
+.learn table.data thead th { font: 700 .83rem/1.4 var(--body); text-transform: none; letter-spacing: 0; color: #2e4769; }
+.learn table.data tbody tr:nth-child(even) { background: #f8faff; }
+.learn table.data tbody tr:last-child > * { border: 0; }
+.learn .projection { font-size: .94rem; }
+.learn .projection svg { max-width: 100%; height: auto; }
+.learn :is(.projection-foot,.projection-status) { font-size: .9rem; }
+.learn .related { border: 0; margin: 56px 0 0; padding: 0; }
+.learn .related-grid, .learn .guide-cards { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 20px; }
+.learn .related-grid a, .learn .guide-card { color: var(--ink); position: relative; }
+.learn .related-grid b { color: var(--spot-dark); font-size: 1.06rem; }
+.learn .related-grid span, .learn .guide-card .gc-body { color: var(--muted); font-size: .98rem; line-height: 1.62; margin-top: 10px; padding: 0; }
+.learn :is(.related-grid a,.guide-card,.shortcuts a):hover { background: #fff; color: var(--spot-dark); border-color: var(--spot); box-shadow: 0 6px 20px #123d8612; }
+.learn footer { margin-top: 64px; padding: 36px 0; border: 0; background: var(--ink); color: white; font: .9rem/1.6 var(--body); }
+.learn footer .wrap { align-items: center; gap: 18px 32px; }
+.learn footer p { margin: 6px 0 0; color: #c3d0e4; }
+.learn .foot-links { display: flex; align-items: center; gap: 14px 20px; flex-wrap: wrap; }
+.learn .foot-links a { color: white; padding-block: 5px; }
+
+/* Learn hub */
+.learn.hub .hero .wrap { display: grid; align-items: center; grid-template-columns: 1.15fr 1fr; gap: clamp(28px,5vw,72px); }
+.learn.hub .hero h1 { font-size: clamp(2.35rem,5.1vw,4.1rem); max-width: 16ch; }
+.learn .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 28px; }
+.learn .actions a { padding: 12px 18px; border-radius: 9px; color: white; border: 1px solid #bcd7ff; font: 660 .95rem/1.45 var(--body); }
+.learn .actions a:first-child, .learn .actions a:hover { color: var(--spot-dark); background: #fff; }
+.learn .actions a:hover { text-decoration: underline; }
+.learn .sample { color: var(--ink); margin: 0; border: 0; box-shadow: 0 20px 46px #0a225c38; }
+.learn .sample h2 { font-size: clamp(1.3rem, 2.4vw, 1.75rem); margin: 0; }
+.learn .sample p.eyebrow { color: var(--spot-dark); margin-bottom: 10px; }
+.learn .sample p:not(.eyebrow), .learn .sample figcaption { margin: 5px 0 22px; color: var(--muted); font-size: .9rem; line-height: 1.55; }
+.learn .sample figcaption { margin: 20px 0 0; border-top: 1px solid var(--line); padding-top: 16px; }
+.learn .reading-bar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 16px; font: .93rem/1.4 var(--mono); margin: 14px 0; }
+.learn .reading-bar meter { width: 100%; height: 16px; appearance: none; border: 0; background: var(--surface); border-radius: 5px; }
+.learn meter::-webkit-meter-bar { height: 100%; background: var(--surface); border: 0; border-radius: 5px; }
+.learn meter::-webkit-meter-optimum-value { background: var(--spot); border-radius: 5px; }
+.learn meter::-moz-meter-bar { background: var(--spot); border-radius: 5px; }
+.learn .cookbook { display: grid; grid-template-columns: 1fr 1.2fr; align-items: center; gap: 24px 6%; padding: clamp(22px,4vw,48px); }
+.learn .cookbook .prose h2 { margin-top: 0; }
+.learn .shortcuts { display: grid; }
+.learn .shortcuts a { display: flex; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid var(--line); padding: 12px 0; font: 620 .96rem/1.4 var(--body); color: var(--spot-dark); }
+.learn .shortcuts a::after, .learn .guide-card::after { content: "→"; font-size: 1.2rem; color: var(--spot); }
+.learn .shortcuts a:hover { box-shadow: none; }
+.learn .shelf { margin: 52px 0; }
+.learn .shelf:last-of-type .guide-cards { grid-template-columns: repeat(2, minmax(0,1fr)); }
+.learn .guide-card::after { position: absolute; top: calc(var(--pad) - 9px); right: var(--pad); }
+.learn .guide-card h3 { font: 740 1.3rem/1.32 var(--display); text-transform: none; letter-spacing: -.025em; }
+.learn.hub main > .wrap > .prose { max-width: 86ch; }
+
+/* Timeline and archived experiment log */
+.learn .entries { list-style: none; padding: 0; margin: 32px 0 56px; }
+.learn .entries li { position: relative; margin: 0; padding: 0 0 20px 32px; border-left: 2px solid #b5cff6; }
+.learn .entries li::before { content: ""; position: absolute; top: 34px; left: -7px; width: 12px; height: 12px; border-radius: 50%; background: var(--spot); box-shadow: 0 0 0 5px var(--surface); }
+.learn .entry time { display: block; }
+.learn .entry h3 { margin: 0 0 12px; }
+.learn .archive summary { cursor: pointer; font-weight: 700; color: var(--spot-dark); padding: 14px 0; }
+.learn .archive table { font-size: .87rem; }
+.learn .archive tr.section td { font-weight: 750; color: var(--spot-dark); background: var(--surface); }
+
+@media (max-width: 900px) {
+  .learn .site-nav { position: static; }
+  .learn [id] { scroll-margin-top: 18px; }
+  .learn .site-nav .wrap { flex-wrap: wrap; padding-block: 12px; gap: 8px 14px; }
+  .learn .site-nav nav a { padding: 9px 10px; }
+  .learn .reading { display: block; max-width: 46rem; margin: auto; }
+  .learn .contents { position: static; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; padding: 0 0 22px; border: 0; border-bottom: 1px solid var(--line); margin-bottom: 28px; }
+  .learn .contents strong { width: 100%; margin-bottom: 4px; }
+  .learn .contents a { color: var(--spot-dark); text-decoration: underline; text-underline-offset: 3px; }
+  .learn .guide-cards { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .learn .guide-card:last-child:nth-child(odd) { grid-column: 1/-1; }
+  .learn.hub .hero .wrap { grid-template-columns: 1fr 1fr; }
+  .learn .cookbook { grid-template-columns: 1fr; }
+}
+@media (max-width: 740px) {
+  body.learn { font-size: 1rem; }
+  .learn .site-nav .wrap { display: grid; grid-template-columns: minmax(0,1fr); padding-block: 14px 8px; }
+  .learn .site-nav nav { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); margin: 0; gap: 2px 6px; }
+  .learn .site-nav nav a { justify-content: center; margin: 0; padding: 10px 4px; font-size: .875rem; }
+  .learn .site-nav .github { background: transparent; color: var(--ink); }
+  .learn .hero h1 { font-size: clamp(2rem, 8.8vw, 2.6rem); }
+  .learn.hub .hero .wrap, .learn .related-grid, .learn .guide-cards, .learn .shelf:last-of-type .guide-cards { grid-template-columns: minmax(0,1fr); gap: 14px; }
+  .learn .hero .sample { margin-top: 16px; }
+  .learn .actions a { padding: 12px; font-size: .875rem; }
+  .learn .prose .command { font-size: .845rem; }
+  .learn .metrics { gap: 10px; }
+  .learn .metric { padding: 16px 20px; }
+  .learn .shelf { margin: 36px 0; }
+  .learn .entries li { padding-left: 18px; }
+  .learn .chart figcaption { padding: 12px 6px 6px; }
+  .learn table.data :is(th,td) { padding: 12px 10px; font-size: .875rem; }
+}
+/* Stack wide comparisons on small screens. Keep table headings for assistive technology. */
+@media (max-width: 740px) {
+  .learn .stack thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .learn .stack :is(tbody,tr) { display: block; }
+  .learn .stack tr { padding: 14px 16px; border-bottom: 1px solid var(--line); }
+  .learn table.stack tbody :is(td,th) { display: grid; grid-template-columns: 34% minmax(0,1fr); gap: 10px; padding: 6px 0; border: 0; text-align: left; font-size: .94rem; }
+  .learn .stack [data-label]::before { content: attr(data-label); font-weight: 650; color: var(--muted); font-size: .82rem; }
+  .learn table.stack tr.section td { display: block; padding: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html:has(.learn) { scroll-behavior: auto; }
+}
+@media print {
+  .learn :is(.site-nav,.contents,.actions,.related,footer) { display: none; }
+  .learn .hero, .learn .hero p { background: white; color: black; }
+  .learn .reading { display: block; }
+  .learn .chart, .learn .callout, .learn .command, .learn tr { break-inside: avoid; }
+}
