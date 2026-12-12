@@ -97,8 +97,13 @@ struct Graph : Base {
     static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
     Graph() { d.q.device_tokens = d_tokens; }
     void ensure_vmm_kv(int end_pos) { grown_to = end_pos; }
-    bool sampling_active() const { return false; }
-    int32_t sample_last_row_1rank(Queue&, float*, int, int) { return 0; }
+    // This fixture covers greedy text forwarding, not the JSON mask or sampler.
+    struct JsonState { bool stopped() const { return true; } };
+    const JsonState* json_engine_ = nullptr;
+    bool logits_selection_active() const { return false; }
+    int32_t sample_last_row_1rank(Queue&, float*, int, int) {
+        throw std::logic_error("unexpected constrained or sampled logits path");
+    }
     void run_layers(const int32_t* tokens, int m, bool inline_tokens, bool = false) {
         submit_embedding(tokens, m, inline_tokens);
     }
@@ -146,6 +151,15 @@ int main(int argc, char** argv) {
     catch (const std::invalid_argument&) {}
     assert(invalid.grown_to == 0 && invalid.d.q.waits == 0);
     ++cases;
+    // A completed constrained request must exit before embedding or committing.
+    Graph stopped;
+    const Graph::JsonState done;
+    stopped.json_engine_ = &done;
+    token = 8;
+    assert(stopped.forward_chunk(&token, 1, true) == -1);
+    assert(stopped.cur_pos == 0 && stopped.grown_to == 0);
+    assert(stopped.d.q.waits == 0 && stopped.d.q.pending.empty());
+    ++cases;
     if (enabled) {
         Graph detached;
         token = 127;
@@ -155,7 +169,7 @@ int main(int argc, char** argv) {
         assert(detached.d.q.seen == std::vector<int32_t>{127});
         ++cases;
     }
-    return cases != (enabled ? 15 : 14);
+    return cases != (enabled ? 16 : 15);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -172,4 +186,4 @@ with tempfile.TemporaryDirectory() as tmp:
         if setting is not None:
             env["B70_LFM3_INLINE_LOGITS_EMBED"] = setting
         subprocess.run([str(exe), "1" if setting == "1" else "0"], env=env, check=True)
-    print("71 LFM3 inline embedding cases passed (host queue stubs only)")
+    print("76 LFM3 inline embedding cases passed (host queue stubs only)")
