@@ -38,6 +38,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -237,6 +238,24 @@ inline void apply_mask_element(float* row, size_t i, uint32_t offset, const uint
                                uint32_t base, uint32_t bits) noexcept {
     if (!mask_allows(mask, base, bits, offset + uint32_t(i)))
         row[i] = -std::numeric_limits<float>::infinity();
+}
+
+struct MaskWordSlice {
+    std::span<const uint32_t> words;
+    uint32_t base = 0, bits = 0;
+};
+
+// Keep boundary words intact. Relative bits still map to original global
+// token IDs, even with an unaligned shard or padding beyond mask_bits.
+inline MaskWordSlice single_row_mask_slice(std::span<const uint32_t> row, uint32_t mask_bits,
+                                          uint32_t vocab_offset, uint32_t local_V) noexcept {
+    const auto end = std::min<uint64_t>(mask_bits, uint64_t(vocab_offset) + local_V);
+    if (!local_V || end <= vocab_offset) return {};
+    const uint32_t base = vocab_offset & ~31u;
+    const uint32_t bits = uint32_t(end - base);
+    const uint32_t first = base / 32u, count = mask_words(bits);
+    if (first > row.size() || count > row.size() - first) return {};
+    return {row.subspan(first, count), base, bits};
 }
 
 inline void apply_allowed_mask_cpu(float* row, uint32_t local_V, uint32_t vocab_offset,
@@ -1065,7 +1084,7 @@ struct SamplerScratch {
     } host;
     std::mutex mu;
     std::vector<std::unique_ptr<RankScratch>> ranks;
-    uint32_t mask_words = 0;  // global stride shared by all rank-local d_mask buffers
+    uint32_t mask_words = 0;  // stride of the incoming global mask before any rank-local slicing
     // Caller holds mu. A different queue at index i replaces that rank's scratch (old one drained and freed).
     RankScratch& rank(size_t i, const sycl::queue& q) {
         if (ranks.size() <= i) ranks.resize(i + 1);
@@ -1134,12 +1153,24 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
         masks->validate(M);
         pool.mask_words = masks->stride;
         const size_t count = size_t(M) * pool.mask_words;
+        // Experimental A/B only; leave unmasked, TP1 and multirow paths unchanged.
+        static const bool rank_local_mask = [] {
+            const char* v = std::getenv("ARCANE_JSON_MASK_RANK_LOCAL");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+        const bool try_slice = M == 1 && R > 1 && rank_local_mask;
         for (size_t i = 0; i < R; ++i) {
             const auto& r = ranks[i];
-            uint32_t* d_mask = sc[i]->d_mask.get(*r.q, count);
-            r.q->memcpy(d_mask, masks->words.data(), count * sizeof(uint32_t));
+            MaskWordSlice slice;
+            if (try_slice)
+                slice = single_row_mask_slice(masks->words, masks->bits, r.vocab_offset, r.local_V);
+            const auto words = slice.words.empty() ? masks->words.first(count) : slice.words;
+            const uint32_t stride = slice.words.empty() ? pool.mask_words : uint32_t(slice.words.size());
+            const uint32_t bits = slice.words.empty() ? masks->bits : slice.bits;
+            uint32_t* d_mask = sc[i]->d_mask.get(*r.q, words.size());
+            r.q->memcpy(d_mask, words.data(), words.size_bytes());
             launch_apply_allowed_mask(*r.q, r.logits, M, r.local_V, r.vocab_offset,
-                                      d_mask, pool.mask_words, 0, masks->bits);
+                                      d_mask, stride, slice.base, bits);
         }
     }
 
