@@ -363,9 +363,10 @@ int main() {{
     const uint8_t one_mask[3] = {{0, 1, 0}};
     int32_t out[3] = {{9, 9, 9}};
 
+    const bool keep_head = std::getenv("B70_WIDE_SKIP_UNUSED_LM") != nullptr;
     fw.forward_wide_batch_masked(toks, slots, pos, 3, zero_mask, out);
-    assert(!fw.last_head && fw.valid_rows == 0);
-    assert(out[0] == -1 && out[1] == -1 && out[2] == -1);
+    assert(fw.last_head == keep_head && fw.valid_rows == (keep_head ? 3 : 0));
+    for (int i = 0; i < 3; ++i) assert(out[i] == (keep_head ? 100 + i : -1));
     assert(fw.seq_position[0] == 6 && fw.seq_position[2] == 6 && fw.seq_position[5] == 6);
     assert(fw.seq_parity[0] == 0 && fw.seq_parity[2] == 0 && fw.seq_parity[5] == 0);
 
@@ -373,6 +374,13 @@ int main() {{
     fw.forward_wide_batch_masked(toks, slots, pos2, 3, one_mask, out);
     assert(fw.last_head && fw.valid_rows == 3);
     assert(out[0] == 100 && out[1] == 101 && out[2] == 102);
+
+    int32_t pos3[3] = {{7, 7, 7}};
+    fw.forward_wide_batch_masked(toks, slots, pos3, 3, nullptr, out);
+    assert(fw.last_head && fw.valid_rows == 3);
+    assert(out[0] == 100 && out[1] == 101 && out[2] == 102);
+    assert(fw.seq_position[0] == 8 && fw.seq_position[2] == 8 && fw.seq_position[5] == 8);
+    assert(fw.seq_parity[0] == 0 && fw.seq_parity[2] == 0 && fw.seq_parity[5] == 0);
     return 0;
 }}
 """
@@ -385,7 +393,11 @@ int main() {{
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True, timeout=30)
+            env = os.environ.copy()
+            env.pop("B70_WIDE_SKIP_UNUSED_LM", None)
+            subprocess.run([str(exe)], env=env, check=True, timeout=30)
+            subprocess.run([str(exe)], env={**env, "B70_WIDE_SKIP_UNUSED_LM": "0"},
+                           check=True, timeout=30)
 
     def test_native_inkling_engine_decode_wide_masked(self) -> None:
         tu_src = INK_TU.read_text(encoding="utf-8")
