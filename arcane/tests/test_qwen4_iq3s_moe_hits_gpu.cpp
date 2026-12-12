@@ -1,0 +1,403 @@
+// Card-5 0-ULP parity and latency test for b70::iquant_moe_small_m.
+// Compile with Arcane's exact FP flags:
+//   -O3 -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
+#include "../include/kernels/moe/xe2_iquant_moe_small_m.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace b70;
+
+void exact_bits(sycl::queue& q, const char* label, const float* ref, const float* got, size_t n) {
+    std::vector<float> a(n), b(n + 1);
+    q.memcpy(a.data(), ref, n * sizeof(float));
+    q.memcpy(b.data(), got, (n + 1) * sizeof(float));
+    q.wait_and_throw();
+    if (std::bit_cast<uint32_t>(b[n]) != UINT32_MAX) {
+        throw std::runtime_error(std::string(label) + " wrote past trailing canary");
+    }
+    if (std::memcmp(a.data(), b.data(), n * sizeof(float)) != 0) {
+        for (size_t i = 0; i < n; ++i) {
+            if (std::memcmp(&a[i], &b[i], sizeof(float)) == 0) continue;
+            std::fprintf(stderr, "%s[%zu] ref=%a (0x%08x) got=%a (0x%08x)\n",
+                         label, i, a[i], std::bit_cast<uint32_t>(a[i]),
+                         b[i], std::bit_cast<uint32_t>(b[i]));
+            break;
+        }
+        throw std::runtime_error(std::string(label) + " 0-ULP mismatch");
+    }
+}
+
+struct IquantBank {
+    size_t row_bytes = 0;
+    size_t exp_bytes = 0;
+    uint8_t* ptr = nullptr;
+
+    void init(DeviceContext& dev, std::mt19937& rng, uint32_t wtype, int n_exp, int rows, int K) {
+        row_bytes = iquant_detail::row_bytes(wtype, K);
+        exp_bytes = row_bytes * static_cast<size_t>(rows);
+        const size_t blk_bytes = iquant_detail::block_bytes(wtype);
+        const size_t total = exp_bytes * static_cast<size_t>(n_exp);
+        ptr = dev.alloc_dev<uint8_t>(total);
+        std::vector<uint8_t> buf(exp_bytes);
+        for (int e = 0; e < n_exp; ++e) {
+            for (auto& b : buf) b = static_cast<uint8_t>(rng());
+            for (size_t off = 0; off < exp_bytes; off += blk_bytes) {
+                if (wtype == GGML_IQ1_M) {
+                    // Ensure half_float(dbits) is finite and small by fixing the top scale nibble (sc3[15:12]).
+                    const uint16_t sc3_hi = static_cast<uint16_t>(0x1000u + ((rng() & 0x07u) << 8));
+                    buf[off + 54] = static_cast<uint8_t>(buf[off + 54] & 0xFFu);
+                    buf[off + 55] = static_cast<uint8_t>((sc3_hi >> 8) | (buf[off + 55] & 0x0Fu));
+                    // Keep combined exponent bits bounded cleanly to finite non-zero FP16 values (~0.002..0.05).
+                    const uint16_t d = static_cast<uint16_t>(0x2400u + (rng() & 0x03FFu));
+                    buf[off + 48] = static_cast<uint8_t>((buf[off + 48] & 0xFFu));
+                    buf[off + 49] = static_cast<uint8_t>((buf[off + 49] & 0x0Fu) | ((d & 0x000Fu) << 4));
+                    buf[off + 50] = static_cast<uint8_t>((buf[off + 50] & 0xFFu));
+                    buf[off + 51] = static_cast<uint8_t>((buf[off + 51] & 0x0Fu) | (d & 0x00F0u));
+                    buf[off + 52] = static_cast<uint8_t>((buf[off + 52] & 0xFFu));
+                    buf[off + 53] = static_cast<uint8_t>((buf[off + 53] & 0x0Fu) | ((d >> 4) & 0x00F0u));
+                    buf[off + 55] = static_cast<uint8_t>((buf[off + 55] & 0x0Fu) | ((d >> 8) & 0x00F0u));
+                } else {
+                    const uint16_t scale = static_cast<uint16_t>((wtype == GGML_IQ1_S ? 0x2400u : 0x1800u) + (rng() & 0x07FFu));
+                    buf[off + 0] = static_cast<uint8_t>(scale);
+                    buf[off + 1] = static_cast<uint8_t>(scale >> 8);
+                }
+            }
+            dev.q.memcpy(ptr + static_cast<size_t>(e) * exp_bytes, buf.data(), exp_bytes);
+            dev.q.wait_and_throw();
+        }
+    }
+};
+
+void negative_validation_tests(DeviceContext& dev) {
+    auto& q = dev.q;
+    sycl::queue unordered(dev.ctx, dev.dev);
+    auto* dummy_u8 = dev.alloc_dev<uint8_t>(64);
+    auto* dummy_f  = dev.alloc_dev<float>(64);
+    auto* dummy_i  = dev.alloc_dev<int32_t>(64);
+    auto* mis_f    = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(dummy_f) + 2);
+    auto* mis_i    = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(dummy_i) + 2);
+
+    if (iquant_moe_small_m::type_supported(GGML_Q4_K) || iquant_moe_small_m::type_supported(GGML_Q8_0) ||
+        iquant_moe_small_m::type_supported(GGML_Q2_0) || iquant_moe_small_m::type_supported(GGML_IQ4_XS) ||
+        !iquant_moe_small_m::type_supported(GGML_IQ3_S) || !iquant_moe_small_m::type_supported(GGML_IQ1_M)) {
+        throw std::runtime_error("type_supported contract failed");
+    }
+    if (iquant_moe_small_m::can_launch_gate_up(q, GGML_Q2_0, dummy_u8, nullptr, dummy_f, dummy_i, dummy_f, 2, 8, 256, 256, 0, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, nullptr, nullptr, dummy_f, dummy_i, dummy_f, 2, 8, 256, 256, 0, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8, nullptr, dummy_f, mis_i, dummy_f, 2, 8, 256, 256, 0, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8, nullptr, dummy_f, dummy_i, mis_f, 2, 8, 256, 256, 0, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8, nullptr, dummy_f, dummy_i, dummy_f, 2, 0, 256, 256, 0, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8, nullptr, dummy_f, dummy_i, dummy_f, 2, 17, 256, 256, 0, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8, nullptr, dummy_f, dummy_i, dummy_f, 2, 8, 0, 256, 0, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8, nullptr, dummy_f, dummy_i, dummy_f, 2, 8, 256, 128, 0, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8, nullptr, dummy_f, dummy_i, dummy_f, 2, 8, 256, 256, -1, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8, nullptr, dummy_f, dummy_i, dummy_f, 2, 8, 256, 256, 10, 10)) {
+        throw std::runtime_error("can_launch_gate_up accepted invalid arg");
+    }
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 1, 8, 256, 256, 256, 0, 64))
+        throw std::runtime_error("accepted M=1");
+    if (iquant_moe_small_m::can_launch_ffn(unordered, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 2, 8, 256, 256, 256, 0, 64))
+        throw std::runtime_error("accepted unordered queue");
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           mis_f, dummy_i, dummy_f, dummy_f, dummy_f, 2, 8, 256, 256, 256, 0, 64))
+        throw std::runtime_error("accepted misaligned X");
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, mis_f, dummy_f, dummy_f, 2, 8, 256, 256, 256, 0, 64))
+        throw std::runtime_error("accepted misaligned exp_wts");
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, mis_f, 2, 8, 256, 256, 256, 0, 64))
+        throw std::runtime_error("accepted misaligned out");
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 65, 8, 256, 256, 256, 0, 64))
+        throw std::runtime_error("accepted M*top_k > 512");
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 2, 8, 256, 256, 256, 0, 513))
+        throw std::runtime_error("accepted exp span > 512");
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 2, 8, 128, 256, 256, 0, 64))
+        throw std::runtime_error("accepted FF%256 != 0");
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 2, 8, 256, 0, 256, 0, 64))
+        throw std::runtime_error("accepted E=0");
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 2, 8, 256, std::numeric_limits<int>::max(), 256, 0, 2))
+        throw std::runtime_error("accepted M*E > INT_MAX");
+    if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 8, 8, 0x7fffff00, 256, 0x7fffff00, 0, 512))
+        throw std::runtime_error("accepted routed_extents_fit overflow");
+    std::puts("PASS negative validation tests");
+}
+
+void verify_case(
+    DeviceContext& dev, std::mt19937& rng,
+    uint32_t w_gu_type, uint32_t w_down_type,
+    bool fused_gu, bool use_geglu, bool add_to_out,
+    int n_exp, int exp_lo, int exp_hi,
+    int M, int top_k, int E, int FF, int K,
+    int x_float_offset = 0, bool force_all_oob = false, bool test_ffn_direct = false
+) {
+    auto& q = dev.q;
+    const int n_local = exp_hi - exp_lo;
+    IquantBank wg, wu, wd;
+    wg.init(dev, rng, w_gu_type, n_local, fused_gu ? (2 * FF) : FF, K);
+    if (!fused_gu) wu.init(dev, rng, w_gu_type, n_local, FF, K);
+    wd.init(dev, rng, w_down_type, n_local, E, FF);
+
+    std::vector<float> hx(size_t(M) * K + x_float_offset);
+    for (float& v : hx) v = float(rng() >> 8) * 0x1p-23f - 1.0f;
+    std::vector<float> hbase(size_t(M) * E);
+    for (float& v : hbase) v = float(rng() >> 8) * 0x1p-24f - 0.5f;
+
+    std::vector<int32_t> hids(size_t(M) * top_k);
+    std::vector<float> hwts(size_t(M) * top_k);
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < top_k; ++k) {
+            const size_t idx = size_t(m) * top_k + k;
+            if (force_all_oob) {
+                hids[idx] = (k % 3 == 0) ? -1 : ((k & 1) ? (exp_lo > 0 ? 0 : exp_hi) : (exp_hi + (k % 5)));
+            } else if ((m % 3 == 0) && (k < 2) && (exp_lo > 0 || exp_hi < n_exp)) {
+                // Inject out-of-range IDs (including negative ID -1) to exercise EP slice filtering.
+                hids[idx] = (k == 0 && (m & 1)) ? -1 : ((exp_lo > 0 && (k == 0)) ? 0 : exp_hi);
+            } else if (m < 7 && k == 0 && n_local > 1) {
+                // Guarantee cnt >= 4 (up to 7 hits on a single expert) in the same batch!
+                hids[idx] = exp_lo + 1;
+            } else {
+                hids[idx] = exp_lo + static_cast<int>(rng() % static_cast<uint32_t>(std::min(n_local, 10)));
+            }
+            hwts[idx] = (idx % 7 == 0) ? -0.0f : (static_cast<float>(1 + (rng() % 19)) / 32.0f);
+        }
+    }
+
+    auto* d_x_alloc = dev.alloc_dev<float>(hx.size());
+    const float* d_x = d_x_alloc + x_float_offset;
+    auto* d_ids = dev.alloc_dev<int32_t>(hids.size());
+    auto* d_wts = dev.alloc_dev<float>(hwts.size());
+    auto* d_act_ref = dev.alloc_dev<float>(size_t(M) * top_k * FF);
+    auto* d_act_got = dev.alloc_dev<float>(size_t(M) * top_k * FF + 1);
+    auto* d_out_ref = dev.alloc_dev<float>(size_t(M) * E);
+    auto* d_out_got = dev.alloc_dev<float>(size_t(M) * E + 1);
+
+    q.memcpy(d_x_alloc, hx.data(), hx.size() * sizeof(float));
+    q.memcpy(d_ids, hids.data(), hids.size() * sizeof(int32_t));
+    q.memcpy(d_wts, hwts.data(), hwts.size() * sizeof(float));
+    q.memcpy(d_out_ref, hbase.data(), hbase.size() * sizeof(float));
+    q.memcpy(d_out_got, hbase.data(), hbase.size() * sizeof(float));
+    q.memset(d_act_ref, 0xA5, size_t(M) * top_k * FF * sizeof(float));
+    q.memset(d_act_got, 0xFF, (size_t(M) * top_k * FF + 1) * sizeof(float));
+    q.memset(d_out_got + size_t(M) * E, 0xFF, sizeof(float));
+    q.wait_and_throw();
+
+    const uint8_t* wup_ptr = fused_gu ? nullptr : wu.ptr;
+    // Reference: xe2_iquant_gguf.hpp ungrouped GateUp + Down
+    if (!try_launch_iquant_moe_gate_up_act(q, w_gu_type, use_geglu, wg.ptr, wup_ptr, d_x, d_ids, d_act_ref,
+                                           M, top_k, FF, K, exp_lo, exp_hi)) {
+        throw std::runtime_error("reference gate_up launch failed");
+    }
+    if (!try_launch_iquant_moe_down_reduce(q, w_down_type, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref,
+                                           M, top_k, E, FF, add_to_out, exp_lo, exp_hi)) {
+        throw std::runtime_error("reference down launch failed");
+    }
+
+    if (!iquant_moe_small_m::can_launch_ffn(q, w_gu_type, w_down_type, wg.ptr, wup_ptr, wd.ptr,
+                                            d_x, d_ids, d_wts, d_act_got, d_out_got,
+                                            M, top_k, FF, E, K, exp_lo, exp_hi)) {
+        throw std::runtime_error("can_launch_ffn unexpectedly returned false");
+    }
+    if (test_ffn_direct) {
+        // NaN-poison OOB act_scratch to verify zero_oob_slots=false inside launch_ffn is safe!
+        iquant_moe_small_m::launch_ffn(
+            q, w_gu_type, w_down_type, use_geglu, wg.ptr, wup_ptr, wd.ptr,
+            d_x, d_ids, d_wts, d_act_got, d_out_got, M, top_k, FF, E, K, add_to_out, exp_lo, exp_hi);
+    } else {
+        const auto pp = iquant_moe_small_m::prepare_and_launch_gate_up(
+            q, w_gu_type, use_geglu, wg.ptr, wup_ptr, d_x, d_ids, d_act_got,
+            M, top_k, FF, K, exp_lo, exp_hi, E, /*zero_oob_slots=*/true);
+        iquant_moe_small_m::launch_down_and_reduce(
+            q, w_down_type, wd.ptr, d_act_got, d_ids, d_wts, d_out_got,
+            M, top_k, E, FF, add_to_out, exp_lo, exp_hi, pp);
+    }
+    q.wait_and_throw();
+
+    const std::string tag = "t_gu=" + std::to_string(w_gu_type) + " t_dn=" + std::to_string(w_down_type) +
+        " M=" + std::to_string(M) + " E=" + std::to_string(E) + " FF=" + std::to_string(FF) +
+        " fused=" + std::to_string(fused_gu) + " geglu=" + std::to_string(use_geglu) +
+        " add=" + std::to_string(add_to_out) + " xo=" + std::to_string(x_float_offset) +
+        " oob=" + std::to_string(force_all_oob) + " direct=" + std::to_string(test_ffn_direct);
+    if (!test_ffn_direct) {
+        exact_bits(q, (tag + " act").c_str(), d_act_ref, d_act_got, size_t(M) * top_k * FF);
+    }
+    exact_bits(q, (tag + " out").c_str(), d_out_ref, d_out_got, size_t(M) * E);
+
+    // Hybrid path check: grouped GateUp (E_for_down_slot=0, zero_oob_slots=false) + ungrouped Down.
+    q.memcpy(d_out_got, hbase.data(), hbase.size() * sizeof(float));
+    q.memset(d_act_got, 0xFF, (size_t(M) * top_k * FF + 1) * sizeof(float));
+    q.memset(d_out_got + size_t(M) * E, 0xFF, sizeof(float));
+    q.wait_and_throw();
+    (void)iquant_moe_small_m::prepare_and_launch_gate_up(
+        q, w_gu_type, use_geglu, wg.ptr, wup_ptr, d_x, d_ids, d_act_got,
+        M, top_k, FF, K, exp_lo, exp_hi, /*E_for_down_slot=*/0, /*zero_oob_slots=*/false);
+    if (!try_launch_iquant_moe_down_reduce(q, w_down_type, wd.ptr, d_act_got, d_ids, d_wts, d_out_got,
+                                           M, top_k, E, FF, add_to_out, exp_lo, exp_hi)) {
+        throw std::runtime_error("hybrid reference down launch failed");
+    }
+    q.wait_and_throw();
+    exact_bits(q, (tag + " hybrid_out").c_str(), d_out_ref, d_out_got, size_t(M) * E);
+}
+
+void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int top_k = 8) {
+    auto& q = dev.q;
+    constexpr int E = 2048;
+    constexpr int K = 2048;
+    constexpr int n_exp = 64;
+    IquantBank wg, wu, wd;
+    wg.init(dev, rng, GGML_IQ3_S, n_exp, FF, K);
+    wu.init(dev, rng, GGML_IQ3_S, n_exp, FF, K);
+    wd.init(dev, rng, GGML_IQ3_S, n_exp, E, FF);
+
+    std::vector<float> hx(size_t(M) * K);
+    for (float& v : hx) v = float(rng() >> 8) * 0x1p-23f - 1.0f;
+    // Realistic ~55% unique experts (mix of cnt=1..4) as seen in live M=8 verify & M=42 prefill
+    std::vector<int32_t> hids(size_t(M) * top_k);
+    std::vector<float> hwts(size_t(M) * top_k);
+    const int pool_e = std::max(12, (M * top_k) / 2);
+    for (size_t i = 0; i < hids.size(); ++i) {
+        hids[i] = static_cast<int32_t>(rng() % static_cast<uint32_t>(pool_e));
+        hwts[i] = 0.125f;
+    }
+
+    auto* d_x = dev.alloc_dev<float>(hx.size());
+    auto* d_ids = dev.alloc_dev<int32_t>(hids.size());
+    auto* d_wts = dev.alloc_dev<float>(hwts.size());
+    auto* d_act_ref = dev.alloc_dev<float>(size_t(M) * top_k * FF);
+    auto* d_act_got = dev.alloc_dev<float>(size_t(M) * top_k * FF);
+    auto* d_out_ref = dev.alloc_dev<float>(size_t(M) * E);
+    auto* d_out_got = dev.alloc_dev<float>(size_t(M) * E);
+    q.memcpy(d_x, hx.data(), hx.size() * sizeof(float));
+    q.memcpy(d_ids, hids.data(), hids.size() * sizeof(int32_t));
+    q.memcpy(d_wts, hwts.data(), hwts.size() * sizeof(float));
+    q.wait_and_throw();
+
+    // 0-ULP check on exact Qwen4 shape before timing
+    try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
+    try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
+    iquant_moe_small_m::launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, false, wg.ptr, wu.ptr, wd.ptr,
+                                   d_x, d_ids, d_wts, d_act_got, d_out_got, M, top_k, FF, E, K, false, 0, n_exp);
+    q.wait_and_throw();
+    {
+        std::vector<float> a(size_t(M) * E), b(size_t(M) * E);
+        q.memcpy(a.data(), d_out_ref, a.size() * sizeof(float));
+        q.memcpy(b.data(), d_out_got, b.size() * sizeof(float));
+        q.wait_and_throw();
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0)
+            throw std::runtime_error("Qwen4 shape 0-ULP mismatch");
+    }
+
+    auto median_us = [&](auto&& fn) {
+        for (int w = 0; w < 5; ++w) { fn(); q.wait_and_throw(); }
+        std::vector<double> ts;
+        ts.reserve(40);
+        for (int it = 0; it < 40; ++it) {
+            const auto t0 = std::chrono::steady_clock::now();
+            fn();
+            q.wait_and_throw();
+            const auto t1 = std::chrono::steady_clock::now();
+            ts.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::sort(ts.begin(), ts.end());
+        return ts[ts.size() / 2];
+    };
+
+    const double base_gu_us = median_us([&] {
+        try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
+    });
+    const double base_dn_us = median_us([&] {
+        try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
+    });
+    const double grp_gu_us = median_us([&] {
+        (void)iquant_moe_small_m::prepare_and_launch_gate_up(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_got, M, top_k, FF, K, 0, n_exp, E, false);
+    });
+    const auto pp_bench = iquant_moe_small_m::prepare_and_launch_gate_up(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_got, M, top_k, FF, K, 0, n_exp, E, false);
+    q.wait_and_throw();
+    const double grp_dn_us = median_us([&] {
+        iquant_moe_small_m::launch_down_and_reduce(q, GGML_IQ3_S, wd.ptr, d_act_got, d_ids, d_wts, d_out_got, M, top_k, E, FF, false, 0, n_exp, pp_bench);
+    });
+    const double base_us = median_us([&] {
+        try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
+        try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
+    });
+    const double grp_us = median_us([&] {
+        iquant_moe_small_m::launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, false, wg.ptr, wu.ptr, wd.ptr,
+                                       d_x, d_ids, d_wts, d_act_got, d_out_got, M, top_k, FF, E, K, false, 0, n_exp);
+    });
+    std::printf("[Card5 BENCH IQ3_S] M=%2d FF=%3d (n_exp=%d, pool=%d): tot %.2f->%.2f us (%.3fx) | GU %.2f->%.2f (%.3fx) | DN+red %.2f->%.2f (%.3fx)\n",
+                M, FF, n_exp, pool_e, base_us, grp_us, base_us / grp_us,
+                base_gu_us, grp_gu_us, base_gu_us / grp_gu_us,
+                base_dn_us, grp_dn_us, base_dn_us / grp_dn_us);
+}
+
+} // namespace
+
+int main() {
+    const char* selector = std::getenv("ONEAPI_DEVICE_SELECTOR");
+    if (!selector || std::strcmp(selector, "level_zero:5") != 0) {
+        std::fprintf(stderr, "Refusing GPU test without ONEAPI_DEVICE_SELECTOR=level_zero:5\n");
+        return 2;
+    }
+    try {
+        DeviceContext dev(sycl::device{sycl::gpu_selector_v}, 5);
+        std::mt19937 rng(0x17B70u);
+
+        negative_validation_tests(dev);
+
+        // 1. All 7 I-quant formats (fused & unfused, SwiGLU & GeGLU, add_to_out=false/true) at small M=8
+        const uint32_t all7[] = {
+            GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ2_S, GGML_IQ2_XS, GGML_IQ2_XXS, GGML_IQ1_M, GGML_IQ1_S
+        };
+        for (uint32_t t : all7) {
+            verify_case(dev, rng, t, t, /*fused=*/false, /*geglu=*/false, /*add=*/false, 48, 0, 48, 8, 8, 256, 256, 256);
+            verify_case(dev, rng, t, t, /*fused=*/true,  /*geglu=*/true,  /*add=*/true,  64, 16, 48, 3, 8, 260, 256, 512);
+        }
+        std::puts("PASS all 7 I-quant formats 0-ULP (fused/unfused, SwiGLU/GeGLU, OOB EP slice)");
+
+        // 2. Mixed Qwen4-GSQ-RCO combinations, pairs=65..72 threshold, top_k={1,2,16}, odd E=259, K=1024, FF=512, launch_ffn
+        verify_case(dev, rng, GGML_IQ1_M,   GGML_IQ3_S, false, false, false, 64, 0, 64, 5,  8, 512, 256, 512);
+        verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, false, 64, 0, 64, 9,  8, 259, 512, 1024, 0, false, true);  // pairs=72, odd E, FF=512, direct
+        verify_case(dev, rng, GGML_IQ3_XXS, GGML_IQ3_S, false, false, true,  64, 0, 64, 16, 8, 512, 256, 512);
+        verify_case(dev, rng, GGML_IQ2_S,   GGML_IQ3_S, false, false, false, 64, 0, 64, 42, 8, 512, 256, 512, 0, false, true);  // direct launch_ffn
+        verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, false, 64, 0, 64, 64, 8, 256, 256, 512);
+        verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, false, 64, 0, 64, 11, 1, 259, 256, 512);
+        verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, false, 64, 0, 64, 17, 2, 256, 256, 512);
+        verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, false, 64, 0, 64, 10, 16, 256, 256, 512);
+        verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, false, 64, 0, 64, 2,  8, 256, 256, 512, /*x_offset=*/2);
+        verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, true,  64, 16, 48, 8, 8, 256, 256, 512, 0, /*all_oob=*/true, true);
+        verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, false, 1,  0, 1,  8,  8, 256, 256, 512);  // n_local = 1
+        verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, false, 256,0, 256,8,  8, 256, 256, 512);  // n_local = 256
+        std::puts("PASS mixed formats, M=2..64, pairs=72, odd E, unaligned X, and all-OOB 0-ULP");
+
+        // 3. Card-5 40-rep Qwen4 shape microbenchmarks
+        bench_qwen4_shape(dev, rng, 8,  512);
+        bench_qwen4_shape(dev, rng, 42, 512);
+        bench_qwen4_shape(dev, rng, 8,  256);
+        bench_qwen4_shape(dev, rng, 42, 256);
+
+        std::puts("ALL PASS: Card 5 Qwen4 I-quant small-M grouped MoE, 0-ULP");
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        return 1;
+    }
+}

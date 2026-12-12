@@ -30,6 +30,7 @@
 #include "xe2_kquant_moe_dpas_m8.hpp"
 #include "xe2_iq3_moe_dpas_m8.hpp"
 #include "xe2_iq12_moe_dpas_m8.hpp"
+#include "xe2_iquant_moe_small_m.hpp"
 #include "xe2_q80p_shexp_dpas_m8.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_q8p_qkv_grouped_m8.hpp"
@@ -1239,6 +1240,7 @@ public:
     const bool kquant_grouped_prefill = env_flag("B70_KQUANT_MOE_GROUPED_PREFILL", true);
     const bool iq3_moe_enabled = env_flag("B70_IQ3_MOE_DPAS", true);
     const bool iq12_moe_enabled = env_flag("B70_IQ12_MOE_DPAS", true);
+    const bool iquant_moe_grouped_enabled = env_flag("B70_IQUANT_MOE_GROUPED_VERIFY", true);
     bool moe_layout_valid = true;
     const bool dense_dpas_enabled = env_flag("B70_DENSE_KQUANT_DPAS", true);
     const bool df2_head_dpas_enabled = env_flag("B70_DF2_LM_KQUANT_DPAS", true);
@@ -8108,7 +8110,15 @@ private:
                     // The fused prefill path also consumes down weights. Run only its gate/up stage
                     // here; both existing GU readers scatter FP32 to [M, eff_top_k, l_ff].
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
-                    if (wide) {
+                    const bool gu_same_type = lw.fused_moe_gu || lw.w_up_exps.type == lw.w_gate_exps.type;
+                    if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 512 || M > 8) && gu_same_type &&
+                        iquant_moe_small_m::can_launch_gate_up(
+                            q, lw.w_gate_exps.type, lw.w_gate_exps.ptr, up, rk.d_cur,
+                            rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi)) {
+                        (void)iquant_moe_small_m::prepare_and_launch_gate_up(
+                            q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
+                            rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, 0, false);
+                    } else if (wide) {
                         launch_moe_gate_up_act_scalar(q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
                                                       rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
                     } else {
@@ -8193,6 +8203,43 @@ private:
                     }
                 }
             } else if (Md == 1 || (Md <= 7 && lw.w_gate_exps.type == GGML_XEBIT4)) {
+                const uint8_t* up_exps = lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr;
+                const bool gu_same_type = lw.fused_moe_gu || lw.w_up_exps.type == lw.w_gate_exps.type;
+                const bool use_iq_grouped =
+                    !wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 512 || M > 8) &&
+                    lw.w_gate_exps.type != GGML_XEBIT4 && gu_same_type &&
+                    iquant_moe_small_m::can_launch_ffn(
+                        q, lw.w_gate_exps.type, lw.w_down_exps.type,
+                        lw.w_gate_exps.ptr, up_exps, lw.w_down_exps.ptr,
+                        rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, p_out,
+                        M, eff_top_k, l_ff, cfg.n_embd, cfg.n_embd, e_lo, e_hi);
+                if (use_iq_grouped) {
+                    const bool use_iq_grouped_dn = (M > 8);
+                    iquant_moe_small_m::PreparedPlan iq_plan{};
+                    {
+                        ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                        iq_plan = iquant_moe_small_m::prepare_and_launch_gate_up(
+                            q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up_exps,
+                            rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
+                            use_iq_grouped_dn ? cfg.n_embd : 0, false);
+                    }
+                    try_shexp_dpas_gu(nullptr);
+                    {
+                        ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
+                        if (use_iq_grouped_dn) {
+                            iquant_moe_small_m::launch_down_and_reduce(
+                                q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
+                                rk.d_exp_ids, rk.d_exp_wts, p_out,
+                                M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, iq_plan);
+                        } else {
+                            launch_moe_down_reduce(
+                                q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
+                                rk.d_exp_ids, rk.d_exp_wts, p_out,
+                                M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
+                        }
+                    }
+                } else {
                 bool moe_act_rot = false;
                 bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
                 if (lw.w_gate_exps.type == GGML_XEBIT4 && lw.w_down_exps.type == GGML_XEBIT4 && lw.fused_moe_gu) {
@@ -8256,16 +8303,53 @@ private:
                         }
                     }
                 }
+                }
             } else {
                 try_shexp_dpas_gu(nullptr);
+                const uint8_t* up_exps = lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr;
+                const bool gu_same_type = lw.fused_moe_gu || lw.w_up_exps.type == lw.w_gate_exps.type;
+                const bool iq1s_exact = quality_mode == QualityMode::Lossless &&
+                    (lw.w_gate_exps.type == GGML_IQ1_S || lw.w_down_exps.type == GGML_IQ1_S);
+                if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 512 || M > 8) &&
+                    M * eff_top_k <= 512 && (Md < 64 || iq1s_exact) && gu_same_type &&
+                    iquant_moe_small_m::can_launch_ffn(
+                        q, lw.w_gate_exps.type, lw.w_down_exps.type,
+                        lw.w_gate_exps.ptr, up_exps, lw.w_down_exps.ptr,
+                        rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, p_out,
+                        M, eff_top_k, l_ff, cfg.n_embd, cfg.n_embd, e_lo, e_hi)) {
+                    const bool use_iq_grouped_dn = (M > 8);
+                    iquant_moe_small_m::PreparedPlan iq_plan{};
+                    {
+                        ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
+                        iq_plan = iquant_moe_small_m::prepare_and_launch_gate_up(
+                            q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up_exps,
+                            rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                            M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
+                            use_iq_grouped_dn ? cfg.n_embd : 0, false);
+                    }
+                    {
+                        ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
+                        if (use_iq_grouped_dn) {
+                            iquant_moe_small_m::launch_down_and_reduce(
+                                q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
+                                rk.d_exp_ids, rk.d_exp_wts, p_out,
+                                M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, iq_plan);
+                        } else {
+                            launch_moe_down_reduce(
+                                q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
+                                rk.d_exp_ids, rk.d_exp_wts, p_out,
+                                M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
+                        }
+                    }
+                } else {
                 ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
                 launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
-                               lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                               lw.w_gate_exps.ptr, up_exps, lw.w_down_exps.ptr,
                                rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, p_out,
                                M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count,
-                               /*exact_fp32=*/(wide || (quality_mode == QualityMode::Lossless &&
-                                                        (lw.w_gate_exps.type == GGML_IQ1_S || lw.w_down_exps.type == GGML_IQ1_S))),
+                               /*exact_fp32=*/(wide || iq1s_exact),
                                /*reuse_rot_f16=*/(cur_pack == CurPack::xebit_rotated && !wide));
+                }
             }
             if (cfg.expert_weights_scale != 1.0f) {
                 const float sc = cfg.expert_weights_scale;
