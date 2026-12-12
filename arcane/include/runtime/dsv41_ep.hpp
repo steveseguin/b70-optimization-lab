@@ -15,6 +15,7 @@
 //                  zeDeviceCanAccessPeer + zeMemOpenIpcHandle + an import tag readback succeed; staged elsewhere.
 //   1              try IPC on every cross-context edge (also same physical device), fall back edge by edge.
 //   0              pageable host staging everywhere.
+//   B70_DSV41_EP_GATHER_RUNS=1 coalesces adjacent destination slots; default remains one copy per hit.
 //   Queues sharing one SYCL context (the --single-card 6-queue test) use direct device copies unless mode 0.
 //   Pull model: the producer stages into its OWN exported exchange region (dedicated zeMemAllocDevice BO, so
 //   exporting never exports a SYCL USM pool), waits (producer-ready), then the reader copies from its IPC import
@@ -146,6 +147,28 @@ inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float*
         }
     }
     return plan;
+}
+
+// The route planner orders each rank's hits by (token, slot), matching the
+// contiguous source rows returned by the local expert callback.
+template<class Emit>
+inline void visit_ep6_gather_copies(const std::vector<EpRankHit>& hits, bool coalesce, Emit&& emit) {
+    const auto slot = [&hits](size_t j) {
+        return static_cast<size_t>(hits[j].token_idx) * kTopK + static_cast<size_t>(hits[j].slot_idx);
+    };
+    if (!coalesce) {
+        for (size_t j = 0; j < hits.size(); ++j) emit(j, slot(j), 1);
+        return;
+    }
+    for (size_t j = 0; j < hits.size();) {
+        const size_t begin = j, dest = slot(j++);
+        while (j < hits.size() && slot(j) == dest + (j - begin)) ++j;
+        emit(begin, dest, j - begin);
+    }
+}
+
+inline bool ep6_gather_runs_enabled(const char* v) noexcept {
+    return v && std::strcmp(v, "1") == 0;
 }
 
 inline size_t checked_mul(size_t a, size_t b, const char* msg) {
@@ -598,10 +621,9 @@ public:
                 copy_staged(r, owner_rank, own(r) + off_hit_[ph], recv, hb);
                 src = recv;
             }
-            for (size_t j = 0; j < hits.size(); ++j) {
-                const size_t slot = static_cast<size_t>(hits[j].token_idx) * kTopK + static_cast<size_t>(hits[j].slot_idx);
-                qo.memcpy(gather + slot * row, src + j * row, row);
-            }
+            visit_ep6_gather_copies(hits, coalesce_gather_, [&](size_t j, size_t slot, size_t count) {
+                qo.memcpy(gather + slot * row, src + j * row, count * row);
+            });
             qo.wait_and_throw();  // reader-done before recv / peer hit_out is reused
         }
         launch_ep6_combine(qo, reinterpret_cast<const float*>(gather), owner_shexp_dev, owner_out_dev, M);
@@ -625,6 +647,7 @@ private:
     EpP2pMode mode_;
     int max_M_, max_cand_, mirror_rows_;
     bool verbose_;
+    const bool coalesce_gather_ = ep6_gather_runs_enabled(std::getenv("B70_DSV41_EP_GATHER_RUNS"));
     bool same_device_ = false;
     std::array<sycl::queue*, kEpRanks> q_{};
 #if defined(B70_DSV41_EP_HAS_L0)
