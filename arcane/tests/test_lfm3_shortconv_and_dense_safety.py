@@ -144,6 +144,9 @@ template<class G> int32_t prefill(G& g, const int32_t* t, size_t n, int chunk, i
     return -1;
 }
 }
+namespace sampler { struct JsonDeadEnd : std::runtime_error { using std::runtime_error::runtime_error; }; }
+struct JsonVerifyPlan { int rows() const { return 0; } };
+
 struct DenseGraph {
     static constexpr int MAX_PREFILL_CHUNK = 256, MAX_BATCH = 64, MAX_WIDE_BATCH = 64;
     ModelConfig cfg;
@@ -168,15 +171,30 @@ struct DenseGraph {
         void wait_and_throw() { if (fail) throw std::runtime_error("queue error"); }
     };
     struct { Queue q; } devs[1];
-    struct { bool has_p2p() const { return false; } } allreduce;
+    struct {
+        bool has_p2p() const { return false; }
+        struct { void abort() { throw std::logic_error("unexpected TP barrier abort"); } } barrier;
+    } allreduce;
+    int tp = 1;
     struct {
         struct { void reset() {} float* cur() { return nullptr; } } p2p_partial;
         struct { int type = 0; float* ptr = nullptr; } lm_head;
         float x[256]{}, *d_x = x, *d_norm = x, *d_logits = x, *output_norm = x, *d_partial = x;
         int32_t d_argmax[64]{};
     } ranks[1];
+    // Neutral sampler state keeps the existing greedy shape and slot tests intact.
+    struct { bool has_rep() const { return false; } } sampling_;
+    struct JsonState { bool done = false; bool stopped() const { return done; } };
+    const JsonState* json_engine_ = nullptr;
+    bool json_active() const { return json_engine_ && !json_engine_->stopped(); }
     bool sampling_active() const { return false; }
-    int32_t sample_last_row_1rank(Queue&, float*, int, int) { return 0; }
+    bool logits_selection_active() const { return sampling_active() || json_active(); }
+    JsonVerifyPlan json_verify_plan(const int32_t*, int) {
+        throw std::logic_error("unexpected JSON verify plan");
+    }
+    int32_t sample_last_row_1rank(Queue&, float*, int, int, const JsonVerifyPlan* = nullptr, int = 0) {
+        throw std::logic_error("unexpected sampled or constrained logits path");
+    }
     void run_layers(const int32_t*, const int32_t*, const int32_t*, int, bool) { ++calls; }
     void launch_rmsnorm(Queue&, auto...) {}
     void launch_gemm(Queue&, auto...) {}
@@ -304,6 +322,18 @@ void check_dense() {
     g.forward_chunk(tokens, 2, false);
     assert(g.cur_pos == 2 && g.wide_slot_len[0] == 2);
     invalid([&] { wide(0, 6); });
+
+    DenseGraph::JsonState json;
+    g.json_engine_ = &json;
+    invalid([&] { wide(0, 0); });
+    json.done = true;
+    const auto before = snapshot();
+    assert(g.forward_chunk(tokens, 1, true) == -1);
+    std::vector<int32_t> generated = {99};
+    int drafted = -1, accepted = -1;
+    g.decode_step_mtp(0, 3, generated, &drafted, &accepted, nullptr);
+    assert(generated.empty() && drafted == 0 && accepted == 0);
+    assert(snapshot() == before);
 }
 
 void run(bool fast) {
