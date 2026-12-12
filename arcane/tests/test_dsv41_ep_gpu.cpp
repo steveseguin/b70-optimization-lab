@@ -1,4 +1,4 @@
-// Wave-17G Track A2: DeepSeek-V4.1 EP=6 placement, route plan and transport gate.
+// DeepSeek-V4.1 EP=6 placement, route plan and transport gate.
 //
 // Host-only (no SYCL / Level Zero includes):
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -pthread -DB70_SHARED_HOST_ONLY
@@ -10,16 +10,22 @@
 //   ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 ZES_ENABLE_SYSMAN=1 /tmp/test_dsv41_ep_gpu --six-cards
 // --single-card (default): six in-order queues on one GPU; arms B70_DSV41_EP_P2P=0 (staged) vs 1 (direct copies
 //   on the shared context). --six-cards: cards 0..5, one context per card, preflight, arms 0 (staged) vs 1 (IPC).
+// Repeat each GPU command with B70_DSV41_EP_GATHER_RUNS=0 and =1 to A/B owner gather.
+// B70_DSV41_EP_GATHER_REPORT=1 prints per-case exchange time and planned copy counts.
+// B70_DSV41_CAND_SHARE=0 and B70_DSV41_EP_OVERLAP=0 select the respective serial controls.
 // Both arms must match the CPU oracle with memcmp and each other on every output byte. Host transfers use
 // ordinary pageable memory only; every pageable copy is waited.
 #include "../include/runtime/dsv41_ep.hpp"
 
+#include <algorithm>
 #include <array>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -129,6 +135,42 @@ std::vector<float> make_weights(SplitMix64& rng, int M) {
     return w;
 }
 
+void verify_gather_copies(const Ep6RoutePlan& plan, const std::vector<int32_t>& ids) {
+    // Compare all destinations against an independent per-slot pattern. Small
+    // rows keep this CPU geometry check cheap; the GPU fixture uses kEmbd.
+    constexpr size_t width = 16;
+    std::vector<uint32_t> expected(ids.size() * width), baseline(expected.size()), coalesced(expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = 0x80000000u ^ uint32_t(i);
+    size_t singles = 0, runs = 0, expected_runs = 0;
+    for (size_t i = 0; i < ids.size(); ++i)
+        if (!i || ids[i] / kExpertsPerRank != ids[i-1] / kExpertsPerRank) ++expected_runs;
+    for (const auto& hits : plan.rank_hits) {
+        std::vector<uint32_t> source(hits.size() * width);
+        for (size_t i = 0; i < hits.size(); ++i) {
+            const size_t slot = size_t(hits[i].token_idx) * kTopK + size_t(hits[i].slot_idx);
+            std::copy_n(expected.data() + slot * width, width, source.data() + i * width);
+        }
+        for (bool merge : {false, true}) {
+            auto& dest = merge ? coalesced : baseline;
+            size_t next = 0;
+            visit_ep6_gather_copies(hits, merge, [&](size_t src, size_t slot, size_t count) {
+                const bool in_range = count && src < hits.size() && count <= hits.size() - src &&
+                                      slot < ids.size() && count <= ids.size() - slot;
+                CHECK(in_range);
+                if (!in_range) return;
+                CHECK(src == next && (merge || count == 1));
+                next += count;
+                std::memcpy(dest.data() + slot * width, source.data() + src * width,
+                            count * width * sizeof(uint32_t));
+                ++(merge ? runs : singles);
+            });
+            CHECK(next == hits.size());
+        }
+    }
+    CHECK(singles == ids.size() && runs == expected_runs);
+    CHECK(baseline == expected && coalesced == expected);
+}
+
 void test_route_plan() {
     SplitMix64 rng{0x17e6a2};
     for (int M : {1, 2, 5, 6, 32, 128}) {
@@ -142,15 +184,16 @@ void test_route_plan() {
                         case 0: id = k; break;                                   // all six on rank 0
                         case 1: id = 320 + (k * 11 + m) % 64; break;             // all six on rank 5
                         case 2: id = 77; break;                                  // duplicate hits
-                        case 3: id = k * 64 + (m * 7 + k) % 64; break;           // balanced 1 per rank
+                        case 3: id = k * 64 + (m * 7 + k) % 64; break;           // striped, no merges
                         case 4: id = ((k & 1) ? 4 : 1) * 64 + (m + k) % 64; break;  // ranks 0, 2, 3, 5 empty
                         case 5: id = rng.below(kTotalExperts); break;            // random
-                        default: id = (k < 4 ? 2 * 64 : 0) + rng.below(64); break;  // skewed
+                        default: id = (k < 3 || k == 5 ? 2 * 64 : 0) + rng.below(64); break;  // cross-token run
                     }
                 }
             }
             verify_plan(ids, w, M);
             const Ep6RoutePlan p = build_ep6_route_plan(ids.data(), w.data(), M);
+            verify_gather_copies(p, ids);
             if (pat == 0) CHECK(p.rank_hits[0].size() == static_cast<size_t>(M) * kTopK && p.n_active_ranks() == 1);
             if (pat == 1) CHECK(p.rank_hits[5].size() == static_cast<size_t>(M) * kTopK && p.n_active_ranks() == 1);
             if (pat == 2) CHECK(p.rank_hits[1].size() == static_cast<size_t>(M) * kTopK);
@@ -262,8 +305,8 @@ struct DevBuf {
         }
     }
     template <class T> T* as() const { return static_cast<T*>(p); }
-    void upload(const void* h, size_t n) { q->memcpy(p, h, n).wait_and_throw(); }
-    void download(void* h, size_t n) const { q->memcpy(h, p, n).wait_and_throw(); }
+    void upload(const void* h, size_t n) { q->memcpy(p, h, n); q->wait_and_throw(); }
+    void download(void* h, size_t n) const { q->memcpy(h, p, n); q->wait_and_throw(); }
     void poison() { q->memset(p, 0xff, bytes).wait_and_throw(); }
 };
 
@@ -311,7 +354,8 @@ struct Fixture {
         embd_dst = DevBuf(*q[0], ef);
         const size_t rb = size_t(kRows) * kCompRowHalfs * 2;
         rows3 = DevBuf(*q[3], rb); rows4 = DevBuf(*q[4], rb); rows5 = DevBuf(*q[5], rb);
-        cand3 = DevBuf(*q[3], kMaxCand * 4); cand4 = DevBuf(*q[4], kMaxCand * 4); cand5 = DevBuf(*q[5], kMaxCand * 4);
+        const size_t cb = (kMaxCand + 2) * sizeof(int32_t);  // guards even at full capacity
+        cand3 = DevBuf(*q[3], cb); cand4 = DevBuf(*q[4], cb); cand5 = DevBuf(*q[5], cb);
     }
 };
 
@@ -338,6 +382,17 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
     if (min_p2p_edges > 0) CHECK(edges >= min_p2p_edges);
     SplitMix64 rng{0xd5a41e6};
     const int Ms[] = {1, 2, 6, 16};
+    const char* report = std::getenv("B70_DSV41_EP_GATHER_REPORT");
+    const bool report_gather = report && std::strcmp(report, "1") == 0;
+    const bool coalesce_gather = ep6_gather_runs_enabled(std::getenv("B70_DSV41_EP_GATHER_RUNS"));
+    struct GatherCase {
+        int owner, M, pattern;
+        size_t planned_copies;
+        double exchange_us;
+        bool exact;
+    };
+    std::vector<GatherCase> gather_cases;
+    if (report_gather) gather_cases.reserve(kEpRanks * std::size(Ms) * 6);
 
     // 1. Embedding handoff 4 -> 0.
     for (int M : Ms) {
@@ -386,28 +441,43 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
         fx.rows3.upload(src.data(), rh * 2);
         fx.rows4.poison();
         fx.rows5.poison();
+        auto check_mirror = [&](int offset, int rows, const std::vector<int32_t>& cand) {
+            // Unlike the poisoned destinations, all source guards are nonnegative.
+            // Overcopying even a single ID in either direction must be visible.
+            std::vector<int32_t> padded(Fixture::kMaxCand + 2, INT32_MAX);
+            std::copy(cand.begin(), cand.end(), padded.begin() + 1);
+            fx.cand3.upload(padded.data(), fx.cand3.bytes);
+            fx.cand4.poison();
+            fx.cand5.poison();
+            const auto before = comm.stats(Dsv41Ep6Comm::kMirror);
+            comm.mirror_source20_rows(fx.rows3.as<sycl::half>(), fx.rows4.as<sycl::half>(), fx.rows5.as<sycl::half>(),
+                                      offset, rows, fx.cand3.as<int32_t>() + 1, fx.cand4.as<int32_t>() + 1,
+                                      fx.cand5.as<int32_t>() + 1, static_cast<int>(cand.size()));
+            const auto after = comm.stats(Dsv41Ep6Comm::kMirror);
+            const size_t payload = size_t(rows) * kCompRowHalfs * sizeof(sycl::half) + cand.size() * sizeof(int32_t);
+            CHECK(after.calls == before.calls + 1 && after.bytes == before.bytes + 2 * payload);
+            std::vector<int32_t> expected(padded.size(), -1), c4(padded.size()), c5(padded.size());
+            std::copy(cand.begin(), cand.end(), expected.begin() + 1);
+            fx.cand4.download(c4.data(), fx.cand4.bytes);
+            fx.cand5.download(c5.data(), fx.cand5.bytes);
+            CHECK(c4 == expected && c5 == expected);
+            append(res.bytes, c4);
+            append(res.bytes, c5);
+        };
         const int cuts[] = {0, 1, 7, 1100, Fixture::kRows};
         for (int c = 0; c + 1 < 5; ++c) {
             const int n_cand = c == 0 ? 0 : 1 + rng.below(Fixture::kMaxCand);
+            // Preserve the Wave-17H random stream for the later exchange cases.
             std::vector<int32_t> cand(static_cast<size_t>(std::max(1, n_cand)));
             for (auto& v : cand) v = rng.below(cuts[c + 1]);
-            if (n_cand) fx.cand3.upload(cand.data(), size_t(n_cand) * 4);
-            comm.mirror_source20_rows(reinterpret_cast<const sycl::half*>(fx.rows3.p), fx.rows4.as<sycl::half>(),
-                                      fx.rows5.as<sycl::half>(), cuts[c], cuts[c + 1] - cuts[c], fx.cand3.as<int32_t>(),
-                                      fx.cand4.as<int32_t>(), fx.cand5.as<int32_t>(), n_cand);
+            cand.resize(static_cast<size_t>(n_cand));
+            check_mirror(cuts[c], cuts[c + 1] - cuts[c], cand);
             fx.rows4.download(g4.data(), rh * 2);
             fx.rows5.download(g5.data(), rh * 2);
             const size_t done = size_t(cuts[c + 1]) * kCompRowHalfs;
             CHECK(std::memcmp(src.data(), g4.data(), done * 2) == 0);
             CHECK(std::memcmp(src.data(), g5.data(), done * 2) == 0);
             for (size_t i = done; i < rh; ++i) CHECK(g4[i] == 0xffffu && g5[i] == 0xffffu);
-            if (n_cand) {
-                std::vector<int32_t> c4(cand.size()), c5(cand.size());
-                fx.cand4.download(c4.data(), size_t(n_cand) * 4);
-                fx.cand5.download(c5.data(), size_t(n_cand) * 4);
-                CHECK(c4 == cand && c5 == cand);
-                append(res.bytes, c4);
-            }
         }
         append(res.bytes, g4);
         // Rollback: rank 3 restores a snapshot (rows rewritten); mirrors are poisoned and refilled up to 1500.
@@ -425,6 +495,23 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
         for (size_t i = done; i < rh; ++i) CHECK(g4[i] == 0xffffu && g5[i] == 0xffffu);
         append(res.bytes, g4);
         append(res.bytes, g5);
+        // #355. Leave the first row beyond the restored prefix poisoned.
+        for (int n_cand : {1, 32, 128, 512}) {
+            std::vector<int32_t> cand(static_cast<size_t>(n_cand));
+            for (int j = 0; j < n_cand; ++j) cand[j] = (n_cand + 17 * j) % 1500;
+            check_mirror(1500, 0, cand);
+        }
+        for (int bad : {-1, Fixture::kMaxCand + 1}) {
+            CHECK(throws<std::invalid_argument>([&] {
+                comm.mirror_source20_rows(fx.rows3.as<sycl::half>(), fx.rows4.as<sycl::half>(), fx.rows5.as<sycl::half>(),
+                                          1500, 0, fx.cand3.as<int32_t>(), fx.cand4.as<int32_t>(),
+                                          fx.cand5.as<int32_t>(), bad);
+            }));
+        }
+        fx.rows4.download(g4.data(), rh * 2);
+        fx.rows5.download(g5.data(), rh * 2);
+        CHECK(std::memcmp(src.data(), g4.data(), done * 2) == 0 && std::memcmp(src.data(), g5.data(), done * 2) == 0);
+        for (size_t i = done; i < rh; ++i) CHECK(g4[i] == 0xffffu && g5[i] == 0xffffu);
     }
     // 4. exchange_moe_ep6 on every owner rank, M = 1/2/6/16, six routing patterns, with and without shexp.
     auto run_local = [&](int r, const EpRankHit* hits, int n, const float* xr, float* outr) {
@@ -474,21 +561,50 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
                 const bool with_sh = (pat + M) % 2 == 0;
                 combine_ep6_slots_cpu(slots.data(), with_sh ? hs.data() : nullptr, want.data(), M);
                 fx.x[owner].upload(hx.data(), n * 4);
-                fx.sh[owner].upload(hs.data(), n * 4);
+                // Simulate shared work with a device copy on the owner queue, including
+                // pattern 1 at M=1 where the owner has no local experts to run.
+                if (with_sh) {
+                    fx.st_src[owner].upload(hs.data(), n * 4);
+                    fx.sh[owner].poison();
+                }
+                int owner_calls = 0;
+                auto on_owner_ready = [&] {
+                    ++owner_calls;
+                    comm.queue(owner).memcpy(fx.sh[owner].p, fx.st_src[owner].p, n * 4);
+                };
                 fx.out[owner].poison();
-                comm.exchange_moe_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), w.data(), run_local,
-                                      with_sh ? fx.sh[owner].as<float>() : nullptr, fx.out[owner].as<float>());
+                const double before = report_gather ? comm.stats(Dsv41Ep6Comm::kExchange).seconds : 0.0;
+                const auto plan = with_sh
+                    ? comm.exchange_moe_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), w.data(), run_local,
+                                            fx.sh[owner].as<float>(), fx.out[owner].as<float>(), on_owner_ready)
+                    : comm.exchange_moe_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), w.data(), run_local,
+                                            nullptr, fx.out[owner].as<float>());
+                CHECK(owner_calls == int(with_sh));
+                const double exchange_us = report_gather
+                    ? 1e6 * (comm.stats(Dsv41Ep6Comm::kExchange).seconds - before) : 0.0;
                 fx.out[owner].download(got.data(), n * 4);
-                comm.queue(owner).memcpy(gat.data(), comm.last_gather_dev(owner), n * kTopK * 4).wait_and_throw();
+                comm.queue(owner).memcpy(gat.data(), comm.last_gather_dev(owner), n * kTopK * 4);
+                comm.queue(owner).wait_and_throw();
                 const bool ok_out = std::memcmp(want.data(), got.data(), n * 4) == 0;
                 const bool ok_gather = std::memcmp(slots.data(), gat.data(), n * kTopK * 4) == 0;
                 CHECK(ok_out);
                 CHECK(ok_gather);
+                if (report_gather) {
+                    size_t copies = 0;
+                    for (const auto& hits : plan.rank_hits)
+                        visit_ep6_gather_copies(hits, coalesce_gather, [&](size_t, size_t, size_t) { ++copies; });
+                    gather_cases.push_back({owner, M, pat, copies, exchange_us, ok_out && ok_gather});
+                }
                 if (!ok_out || !ok_gather)
                     std::fprintf(stderr, "[%s] exchange mismatch owner=%d M=%d pattern=%d\n", label, owner, M, pat);
                 append(res.bytes, got);
                 append(res.bytes, gat);
             }
+    // Print after the shape sweep so stdout is outside adjacent measurements.
+    for (const auto& c : gather_cases)
+        std::printf("[%s] ep6_exchange gather_runs=%d owner=%d M=%d pattern=%d planned_copies=%zu "
+                    "exchange_us=%.3f parity=%s\n", label, int(coalesce_gather), c.owner, c.M, c.pattern,
+                    c.planned_copies, c.exchange_us, c.exact ? "exact" : "different");
     // Negative: unordered rejects and bad arguments.
     CHECK(throws<std::invalid_argument>([&] {
         comm.handoff_embedding_4_to_0(fx.embd_src.as<float>(), fx.embd_dst.as<float>(), Fixture::kMaxM + 1);
@@ -616,7 +732,12 @@ int run_six_cards(size_t min_free_mib) {
 
 int main(int argc, char** argv) {
     test_block_owner();
+    CHECK(ep6_gather_runs_enabled(nullptr));
+    CHECK(ep6_gather_runs_enabled("1"));
+    for (const char* v : {"", "0", "10", "1 "})
+        CHECK(!ep6_gather_runs_enabled(v));
     test_route_plan();
+    std::printf("EP6 gather geometry: 42 route cases, both flag arms\n");
     test_combine_cpu();
     test_mode_parse();
     std::printf("host tests: %s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);

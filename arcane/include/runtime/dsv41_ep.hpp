@@ -15,6 +15,9 @@
 //                  zeDeviceCanAccessPeer + zeMemOpenIpcHandle + an import tag readback succeed; staged elsewhere.
 //   1              try IPC on every cross-context edge (also same physical device), fall back edge by edge.
 //   0              pageable host staging everywhere.
+//   B70_DSV41_EP_GATHER_RUNS=0 restores one owner gather copy per hit.
+//   B70_DSV41_CAND_SHARE=0 restores independent candidate exports for the two mirrors.
+//   B70_DSV41_EP_OVERLAP=0 restores waited dispatch and per-rank gather fences.
 //   Queues sharing one SYCL context (the --single-card 6-queue test) use direct device copies unless mode 0.
 //   Pull model: the producer stages into its OWN exported exchange region (dedicated zeMemAllocDevice BO, so
 //   exporting never exports a SYCL USM pool), waits (producer-ready), then the reader copies from its IPC import
@@ -146,6 +149,34 @@ inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float*
         }
     }
     return plan;
+}
+
+// Gather visitor and fixture from steveseguin, PR #354 (4cd13951e9c8, #353).
+// The route planner orders each rank's hits by (token, slot), matching the
+// contiguous source rows returned by the local expert callback.
+template<class Emit>
+inline void visit_ep6_gather_copies(const std::vector<EpRankHit>& hits, bool coalesce, Emit&& emit) {
+    const auto slot = [&hits](size_t j) {
+        return static_cast<size_t>(hits[j].token_idx) * kTopK + static_cast<size_t>(hits[j].slot_idx);
+    };
+    if (!coalesce) {
+        for (size_t j = 0; j < hits.size(); ++j) emit(j, slot(j), 1);
+        return;
+    }
+    for (size_t j = 0; j < hits.size();) {
+        const size_t begin = j, dest = slot(j++);
+        while (j < hits.size() && slot(j) == dest + (j - begin)) ++j;
+        emit(begin, dest, j - begin);
+    }
+}
+
+inline bool ep6_gather_runs_enabled(const char* v) noexcept {
+    return !v || std::strcmp(v, "1") == 0;
+}
+
+inline bool env_flag_on_default_true(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return !v || std::strcmp(v, "0") != 0;
 }
 
 inline size_t checked_mul(size_t a, size_t b, const char* msg) {
@@ -374,6 +405,7 @@ public:
     ~Dsv41Ep6Comm() { release(); }
 
     sycl::queue& queue(int r) const { return q(r); }
+    bool overlap_enabled() const noexcept { return overlap_; }
     bool same_device() const noexcept { return same_device_; }
     EpP2pMode mode() const noexcept { return mode_; }
     bool edge_p2p(int src, int dst) const noexcept { return peer_ok_[dst][src]; }
@@ -482,8 +514,23 @@ public:
                           nbytes);
         if (cb) {
             const int ph = flip();
-            copy_edge(kSource20OwnerRank, kSource20MirrorRanks[0], src3_cand_dev, dst4_cand_dev, cb, off_cand_[ph], cap_cand_);
-            copy_edge(kSource20OwnerRank, kSource20MirrorRanks[1], src3_cand_dev, dst5_cand_dev, cb, off_cand_[ph], cap_cand_);
+            constexpr int s = kSource20OwnerRank;
+            const auto [a, b] = kSource20MirrorRanks;
+            const bool direct = peer_ok_[a][s] && peer_ok_[b][s] && cb <= cap_cand_;
+            const bool staged = !peer_ok_[a][s] && !peer_ok_[b][s] && cb <= stage_bytes_;
+            if (share_cand_ && (direct || staged)) {
+                // #355: one immutable producer buffer until both readers have finished.
+                q(s).memcpy(direct ? own(s) + off_cand_[ph] : stage(s), src3_cand_dev, cb);
+                q(s).wait_and_throw();
+                for (int d : kSource20MirrorRanks) {
+                    const uint8_t* src = direct ? peer(d, s) + off_cand_[ph] : stage(s);
+                    q(d).memcpy(d == a ? dst4_cand_dev : dst5_cand_dev, src, cb);
+                    q(d).wait_and_throw();
+                }
+            } else {
+                copy_edge(s, a, src3_cand_dev, dst4_cand_dev, cb, off_cand_[ph], cap_cand_);
+                copy_edge(s, b, src3_cand_dev, dst5_cand_dev, cb, off_cand_[ph], cap_cand_);
+            }
         }
         account(kMirror, t0, 2 * (nbytes + cb));
     }
@@ -510,10 +557,12 @@ public:
 
     // 4. EP6 dispatch + ordered combine. host_ids/host_weights are [M, 6] on the host; owner_norm_x_dev and
     //    owner_shexp_dev (nullable) are [M, 5120] on owner_rank; owner_out_dev [M, 5120] on owner_rank.
-    template <class Fn>
+    // on_owner_ready may enqueue formation of owner_shexp_dev on the owner queue,
+    // even if that rank has no routed hits. All callbacks finish before return.
+    template <class Fn, class OnOwnerReady = void (*)()>
     Ep6RoutePlan exchange_moe_ep6(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                   const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
-                                  float* owner_out_dev) {
+                                  float* owner_out_dev, OnOwnerReady&& on_owner_ready = []() {}) {
         check_rank(owner_rank, "exchange_moe_ep6");
         check_M(M, "exchange_moe_ep6");
         detail::require(owner_norm_x_dev && owner_out_dev && host_ids && host_weights, "exchange_moe_ep6: null pointer");
@@ -526,86 +575,99 @@ public:
         const double t0 = now_s();
         const int ph = flip();
         last_exchange_phase_ = ph;
-        q(owner_rank).wait_and_throw();  // owner_norm_x_dev and owner_shexp_dev are ready
-
-        // Distribute norm_x to active ranks only.
-        std::array<const float*, kEpRanks> rank_x{};
-        bool host_has_x = false, owner_x_exported = false;
-        uint8_t* host_x = stage(owner_rank);
+        auto& qo = q(owner_rank);
         const size_t x_off = off_norm_x_[ph];
-        for (int r = 0; r < kEpRanks; ++r) {
-            if (plan.rank_hits[static_cast<size_t>(r)].empty()) continue;
-            if (r == owner_rank) { rank_x[r] = owner_norm_x_dev; continue; }
-            float* dst = reinterpret_cast<float*>(own(r) + x_off);
+        uint8_t* host_x = stage(owner_rank);
+        bool exported = false, staged = false;
+        const auto active = [&](int r) { return !plan.rank_hits[r].empty(); };
+        const auto remote_x = [&](int r) { return own(r) + x_off; };
+        const auto prepare = [&](int r) {
             if (peer_ok_[r][owner_rank]) {
-                if (!owner_x_exported) {
-                    q(owner_rank).memcpy(own(owner_rank) + x_off, owner_norm_x_dev, nb);
-                    q(owner_rank).wait_and_throw();
-                    owner_x_exported = true;
-                }
-                q(r).memcpy(dst, peer(r, owner_rank) + x_off, nb);
-                q(r).wait_and_throw();
-            } else {
-                // Staged once to pageable RAM, then uploaded per rank (bounded chunks of the stage buffer).
-                if (nb <= stage_bytes_) {
-                    if (!host_has_x) {
-                        q(owner_rank).memcpy(host_x, owner_norm_x_dev, nb);
-                        q(owner_rank).wait_and_throw();
-                        host_has_x = true;
-                    }
-                    q(r).memcpy(dst, host_x, nb);
-                    q(r).wait_and_throw();
-                } else {
-                    copy_staged(owner_rank, r, owner_norm_x_dev, dst, nb);
-                }
+                if (exported) return;
+                qo.memcpy(own(owner_rank) + x_off, owner_norm_x_dev, nb);
+                qo.wait_and_throw();
+                exported = true;
+            } else if (nb > stage_bytes_) {
+                // Complete oversized transfers before launching shared work on qo.
+                copy_staged(owner_rank, r, owner_norm_x_dev, remote_x(r), nb);
+            } else if (!staged) {
+                qo.memcpy(host_x, owner_norm_x_dev, nb);
+                qo.wait_and_throw();
+                staged = true;
             }
-            rank_x[r] = dst;
-        }
-
-        // Local experts: callbacks enqueue on their own in-order queues; drain all active queues even on throw.
+        };
+        const auto pull = [&](int r) {
+            if (peer_ok_[r][owner_rank]) {
+                q(r).memcpy(remote_x(r), peer(r, owner_rank) + x_off, nb);
+                if (!overlap_) q(r).wait_and_throw();
+            } else if (nb <= stage_bytes_) {
+                q(r).memcpy(remote_x(r), host_x, nb);
+                q(r).wait_and_throw();
+            }
+        };
+        const auto run = [&](int r) {
+            const auto& hits = plan.rank_hits[r];
+            const float* x = r == owner_rank ? owner_norm_x_dev : reinterpret_cast<const float*>(remote_x(r));
+            run_local_experts(r, hits.data(), static_cast<int>(hits.size()), x,
+                              reinterpret_cast<float*>(own(r) + off_hit_[ph]));
+        };
         try {
+            if (!overlap_) on_owner_ready();
+            qo.wait_and_throw();  // norm_x ready, and any precomputed shared result
             for (int r = 0; r < kEpRanks; ++r) {
-                const auto& hits = plan.rank_hits[static_cast<size_t>(r)];
-                if (hits.empty()) continue;
-                run_local_experts(r, hits.data(), static_cast<int>(hits.size()), rank_x[r],
-                                  reinterpret_cast<float*>(own(r) + off_hit_[ph]));
+                if (r == owner_rank || !active(r)) continue;
+                prepare(r);
+                if (!overlap_) pull(r);
+            }
+            if (overlap_) {
+                on_owner_ready();
+                // Each in-order peer queue consumes its own pull immediately. Leave
+                // the waited pageable uploads until all peer work is in flight.
+                for (bool direct : {true, false}) {
+                    for (int r = 0; r < kEpRanks; ++r) {
+                        if (r == owner_rank || !active(r) || peer_ok_[r][owner_rank] != direct) continue;
+                        pull(r);
+                        run(r);
+                    }
+                }
+                if (active(owner_rank)) run(owner_rank);
+            } else {
+                for (int r = 0; r < kEpRanks; ++r)
+                    if (active(r)) run(r);
             }
             for (int r = 0; r < kEpRanks; ++r)
-                if (!plan.rank_hits[static_cast<size_t>(r)].empty()) q(r).wait_and_throw();
-        } catch (...) {
+                if (r == owner_rank || active(r)) q(r).wait_and_throw();
+
+            // Only the staged path reuses recv within this phase. Peer hit rows
+            // remain immutable through the final owner combine fence.
+            uint8_t* gather = own(owner_rank) + off_gather_[ph];
+            uint8_t* recv = own(owner_rank) + off_recv_[ph];
             for (int r = 0; r < kEpRanks; ++r) {
-                if (!plan.rank_hits[static_cast<size_t>(r)].empty()) {
-                    try { q(r).wait_and_throw(); } catch (...) {}
+                const auto& hits = plan.rank_hits[r];
+                if (hits.empty()) continue;
+                const bool use_recv = r != owner_rank && !peer_ok_[owner_rank][r];
+                const uint8_t* src;
+                if (use_recv) {
+                    copy_staged(r, owner_rank, own(r) + off_hit_[ph], recv, hits.size() * row);
+                    src = recv;
+                } else {
+                    src = (r == owner_rank ? own(r) : peer(owner_rank, r)) + off_hit_[ph];
                 }
+                visit_ep6_gather_copies(hits, coalesce_gather_, [&](size_t j, size_t slot, size_t count) {
+                    qo.memcpy(gather + slot * row, src + j * row, count * row);
+                });
+                if (use_recv || !overlap_) qo.wait_and_throw();
+            }
+            launch_ep6_combine(qo, reinterpret_cast<const float*>(gather), owner_shexp_dev, owner_out_dev, M);
+            qo.wait_and_throw();
+        } catch (...) {
+            // Also drain a hitless owner and any outstanding IPC readers.
+            for (int r = 0; r < kEpRanks; ++r) {
+                if (r != owner_rank && !active(r)) continue;
+                try { q(r).wait_and_throw(); } catch (...) {}
             }
             throw;
         }
-
-        // Gather into owner's [M, 6, D] slots, strictly at (token * 6 + slot).
-        uint8_t* gather = own(owner_rank) + off_gather_[ph];
-        uint8_t* recv = own(owner_rank) + off_recv_[ph];
-        sycl::queue& qo = q(owner_rank);
-        for (int r = 0; r < kEpRanks; ++r) {
-            const auto& hits = plan.rank_hits[static_cast<size_t>(r)];
-            if (hits.empty()) continue;
-            const size_t hb = hits.size() * row;
-            const uint8_t* src;
-            if (r == owner_rank) {
-                src = own(r) + off_hit_[ph];
-            } else if (peer_ok_[owner_rank][r]) {
-                src = peer(owner_rank, r) + off_hit_[ph];
-            } else {
-                copy_staged(r, owner_rank, own(r) + off_hit_[ph], recv, hb);
-                src = recv;
-            }
-            for (size_t j = 0; j < hits.size(); ++j) {
-                const size_t slot = static_cast<size_t>(hits[j].token_idx) * kTopK + static_cast<size_t>(hits[j].slot_idx);
-                qo.memcpy(gather + slot * row, src + j * row, row);
-            }
-            qo.wait_and_throw();  // reader-done before recv / peer hit_out is reused
-        }
-        launch_ep6_combine(qo, reinterpret_cast<const float*>(gather), owner_shexp_dev, owner_out_dev, M);
-        qo.wait_and_throw();
         account(kExchange, t0, plan.total_hits() * row);
         return plan;
     }
@@ -625,6 +687,9 @@ private:
     EpP2pMode mode_;
     int max_M_, max_cand_, mirror_rows_;
     bool verbose_;
+    const bool coalesce_gather_ = ep6_gather_runs_enabled(std::getenv("B70_DSV41_EP_GATHER_RUNS"));
+    const bool share_cand_ = env_flag_on_default_true("B70_DSV41_CAND_SHARE");
+    const bool overlap_ = env_flag_on_default_true("B70_DSV41_EP_OVERLAP");
     bool same_device_ = false;
     std::array<sycl::queue*, kEpRanks> q_{};
 #if defined(B70_DSV41_EP_HAS_L0)
