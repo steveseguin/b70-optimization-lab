@@ -1,4 +1,4 @@
-name: Arcane Windows video draft smoke
+name: Arcane Windows video landing smoke
 on:
   push:
     branches: [dot/windows-video-smoke-20261212]
@@ -25,7 +25,7 @@ jobs:
             throw 'FFmpeg or ffprobe not found'
           }
           $bin.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Verify combined #345 and #346 with synthetic MP4s
+      - name: Verify the Wave-17E landing with synthetic MP4s
         shell: pwsh
         run: |
           @'
@@ -40,9 +40,7 @@ jobs:
           import urllib.request
           import wave
 
-          BASE = "ad95a328a43ba0e9e293c2b35920a0875f706c62"
-          STAGING = "9238f84348fef299e7d57b16b72b84f57815aee0"
-          PIPE = "430fc5051fb034983ce884d6da8a697fc18f69da"
+          WAVE = "f30af4aa016e2e59814d8084b51e2e43c8717415"
           def fetch(commit):
               url = "https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/" + commit + "/arcane/serve/universal_server.py"
               with urllib.request.urlopen(url, timeout=20) as result:
@@ -59,11 +57,7 @@ jobs:
           print(run("ffprobe", "-version").splitlines()[0].decode())
           with tempfile.TemporaryDirectory(prefix="arcane-draft-smoke-") as root:
               d = Path(root)
-              for file, sha in (("base.py", BASE), ("staging.py", STAGING), ("pipe.py", PIPE)):
-                  (d / file).write_bytes(fetch(sha))
-              merged = run("git", "merge-file", "-p", str(d / "pipe.py"), str(d / "base.py"), str(d / "staging.py"))
-              print("combined source", hashlib.sha256(merged).hexdigest())
-              (d / "universal_server.py").write_bytes(merged)
+              (d / "universal_server.py").write_bytes(fetch(WAVE))
               sys.dont_write_bytecode = True
               sys.path.insert(0, root)
               import universal_server as arcane
