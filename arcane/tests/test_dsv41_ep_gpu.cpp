@@ -10,6 +10,8 @@
 //   ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 ZES_ENABLE_SYSMAN=1 /tmp/test_dsv41_ep_gpu --six-cards
 // --single-card (default): six in-order queues on one GPU; arms B70_DSV41_EP_P2P=0 (staged) vs 1 (direct copies
 //   on the shared context). --six-cards: cards 0..5, one context per card, preflight, arms 0 (staged) vs 1 (IPC).
+// Repeat each GPU command with B70_DSV41_EP_GATHER_RUNS=0 and =1 to A/B owner gather.
+// B70_DSV41_EP_GATHER_REPORT=1 prints per-case exchange time and planned copy counts.
 // Both arms must match the CPU oracle with memcmp and each other on every output byte. Host transfers use
 // ordinary pageable memory only; every pageable copy is waited.
 #include "../include/runtime/dsv41_ep.hpp"
@@ -20,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -129,6 +132,38 @@ std::vector<float> make_weights(SplitMix64& rng, int M) {
     return w;
 }
 
+void verify_gather_copies(const Ep6RoutePlan& plan, const std::vector<int32_t>& ids) {
+    // Compare all destinations against an independent per-slot pattern. Small
+    // rows keep this CPU geometry check cheap; the GPU fixture uses kEmbd.
+    constexpr size_t width = 16;
+    std::vector<uint32_t> expected(ids.size() * width), baseline(expected.size()), coalesced(expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = 0x80000000u ^ uint32_t(i);
+    size_t singles = 0, runs = 0, expected_runs = 0;
+    for (size_t i = 0; i < ids.size(); ++i)
+        if (!i || ids[i] / kExpertsPerRank != ids[i-1] / kExpertsPerRank) ++expected_runs;
+    for (const auto& hits : plan.rank_hits) {
+        std::vector<uint32_t> source(hits.size() * width);
+        for (size_t i = 0; i < hits.size(); ++i) {
+            const size_t slot = size_t(hits[i].token_idx) * kTopK + size_t(hits[i].slot_idx);
+            std::copy_n(expected.data() + slot * width, width, source.data() + i * width);
+        }
+        for (bool merge : {false, true}) {
+            auto& dest = merge ? coalesced : baseline;
+            visit_ep6_gather_copies(hits, merge, [&](size_t src, size_t slot, size_t count) {
+                const bool in_range = count && src < hits.size() && count <= hits.size() - src &&
+                                      slot < ids.size() && count <= ids.size() - slot;
+                CHECK(in_range);
+                if (!in_range) return;
+                std::memcpy(dest.data() + slot * width, source.data() + src * width,
+                            count * width * sizeof(uint32_t));
+                ++(merge ? runs : singles);
+            });
+        }
+    }
+    CHECK(singles == ids.size() && runs == expected_runs);
+    CHECK(baseline == expected && coalesced == expected);
+}
+
 void test_route_plan() {
     SplitMix64 rng{0x17e6a2};
     for (int M : {1, 2, 5, 6, 32, 128}) {
@@ -151,6 +186,7 @@ void test_route_plan() {
             }
             verify_plan(ids, w, M);
             const Ep6RoutePlan p = build_ep6_route_plan(ids.data(), w.data(), M);
+            verify_gather_copies(p, ids);
             if (pat == 0) CHECK(p.rank_hits[0].size() == static_cast<size_t>(M) * kTopK && p.n_active_ranks() == 1);
             if (pat == 1) CHECK(p.rank_hits[5].size() == static_cast<size_t>(M) * kTopK && p.n_active_ranks() == 1);
             if (pat == 2) CHECK(p.rank_hits[1].size() == static_cast<size_t>(M) * kTopK);
@@ -338,6 +374,16 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
     if (min_p2p_edges > 0) CHECK(edges >= min_p2p_edges);
     SplitMix64 rng{0xd5a41e6};
     const int Ms[] = {1, 2, 6, 16};
+    const bool report_gather = ep6_gather_runs_enabled(std::getenv("B70_DSV41_EP_GATHER_REPORT"));
+    const bool coalesce_gather = ep6_gather_runs_enabled(std::getenv("B70_DSV41_EP_GATHER_RUNS"));
+    struct GatherCase {
+        int owner, M, pattern;
+        size_t planned_copies;
+        double exchange_us;
+        bool exact;
+    };
+    std::vector<GatherCase> gather_cases;
+    if (report_gather) gather_cases.reserve(kEpRanks * std::size(Ms) * 6);
 
     // 1. Embedding handoff 4 -> 0.
     for (int M : Ms) {
@@ -476,19 +522,34 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
                 fx.x[owner].upload(hx.data(), n * 4);
                 fx.sh[owner].upload(hs.data(), n * 4);
                 fx.out[owner].poison();
-                comm.exchange_moe_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), w.data(), run_local,
-                                      with_sh ? fx.sh[owner].as<float>() : nullptr, fx.out[owner].as<float>());
+                const double before = report_gather ? comm.stats(Dsv41Ep6Comm::kExchange).seconds : 0.0;
+                const auto plan = comm.exchange_moe_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), w.data(),
+                                                        run_local, with_sh ? fx.sh[owner].as<float>() : nullptr,
+                                                        fx.out[owner].as<float>());
+                const double exchange_us = report_gather
+                    ? 1e6 * (comm.stats(Dsv41Ep6Comm::kExchange).seconds - before) : 0.0;
                 fx.out[owner].download(got.data(), n * 4);
                 comm.queue(owner).memcpy(gat.data(), comm.last_gather_dev(owner), n * kTopK * 4).wait_and_throw();
                 const bool ok_out = std::memcmp(want.data(), got.data(), n * 4) == 0;
                 const bool ok_gather = std::memcmp(slots.data(), gat.data(), n * kTopK * 4) == 0;
                 CHECK(ok_out);
                 CHECK(ok_gather);
+                if (report_gather) {
+                    size_t copies = 0;
+                    for (const auto& hits : plan.rank_hits)
+                        visit_ep6_gather_copies(hits, coalesce_gather, [&](size_t, size_t, size_t) { ++copies; });
+                    gather_cases.push_back({owner, M, pat, copies, exchange_us, ok_out && ok_gather});
+                }
                 if (!ok_out || !ok_gather)
                     std::fprintf(stderr, "[%s] exchange mismatch owner=%d M=%d pattern=%d\n", label, owner, M, pat);
                 append(res.bytes, got);
                 append(res.bytes, gat);
             }
+    // Print after the shape sweep so stdout is outside adjacent measurements.
+    for (const auto& c : gather_cases)
+        std::printf("[%s] ep6_exchange gather_runs=%d owner=%d M=%d pattern=%d planned_copies=%zu "
+                    "exchange_us=%.3f parity=%s\n", label, int(coalesce_gather), c.owner, c.M, c.pattern,
+                    c.planned_copies, c.exchange_us, c.exact ? "exact" : "different");
     // Negative: unordered rejects and bad arguments.
     CHECK(throws<std::invalid_argument>([&] {
         comm.handoff_embedding_4_to_0(fx.embd_src.as<float>(), fx.embd_dst.as<float>(), Fixture::kMaxM + 1);
@@ -616,7 +677,11 @@ int run_six_cards(size_t min_free_mib) {
 
 int main(int argc, char** argv) {
     test_block_owner();
+    CHECK(ep6_gather_runs_enabled("1"));
+    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "10", "1 "})
+        CHECK(!ep6_gather_runs_enabled(v));
     test_route_plan();
+    std::printf("EP6 gather geometry: 42 route cases, both flag arms\n");
     test_combine_cpu();
     test_mode_parse();
     std::printf("host tests: %s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
