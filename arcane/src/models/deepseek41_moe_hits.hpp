@@ -25,6 +25,11 @@ inline bool dsv41_group_expert_hits_enabled() {
     return enabled;
 }
 
+inline bool dsv41_hits_uniform_cnt_enabled() {
+    static const bool enabled = env_flag("B70_DSV41_HITS_UNIFORM_CNT", true);
+    return enabled;
+}
+
 // Group metadata followed by contiguous hits. Only the metadata is reordered:
 // activation and output buffers always use the original slice-relative slots.
 struct Dsv41GroupedHitPack36 {
@@ -387,6 +392,7 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
     float clamp_limit;
     dsv41_hits_detail::Layout layout;
     const iquant_detail::DeviceLut* lut;
+    bool uniform_cnt = true;
 
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
@@ -400,6 +406,16 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
         const uint16_t meta = spack.meta_slot.get(group);
         const int gs = int((meta >> 6) & 0x3Fu), cnt = int((meta >> 12) & 0xFu);
         const auto token = [&](int i) { return X + size_t(spack.token_idx.get(i)) * K; };
+        const auto store1 = [&](int slot_idx, int r, float ag, float au) {
+            const float gv = sycl::reduce_over_group(sg, ag, sycl::plus<float>());
+            const float uv = sycl::reduce_over_group(sg, au, sycl::plus<float>());
+            if (lane == 0 && ff0 + r < FF) {
+                const int slot = int(spack.meta_slot.get(slot_idx) & 0x3Fu);
+                const float gg = sycl::fmin(gv, clamp_limit);
+                const float uu = sycl::fmax(-clamp_limit, sycl::fmin(uv, clamp_limit));
+                act_out[size_t(slot) * FF + ff0 + r] = (gg / (1.0f + sycl::exp(-gg))) * uu;
+            }
+        };
         const float* x0 = token(gs);
         if constexpr (MaxCnt == 1) {
             const auto* gridt = iquant_detail::iq_grid_slm<WType>(it, lut);
@@ -418,18 +434,8 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
                 dot(g1 + off, k0, ag1);
                 dot(u1 + off, k0, au1);
             }
-            const auto store1 = [&](int r, float ag, float au) {
-                const float gv = sycl::reduce_over_group(sg, ag, sycl::plus<float>());
-                const float uv = sycl::reduce_over_group(sg, au, sycl::plus<float>());
-                if (lane == 0 && ff0 + r < FF) {
-                    const int slot = int(spack.meta_slot.get(gs) & 0x3Fu);
-                    const float gg = sycl::fmin(gv, clamp_limit);
-                    const float uu = sycl::fmax(-clamp_limit, sycl::fmin(uv, clamp_limit));
-                    act_out[size_t(slot) * FF + ff0 + r] = (gg / (1.0f + sycl::exp(-gg))) * uu;
-                }
-            };
-            store1(0, ag0, au0);
-            store1(1, ag1, au1);
+            store1(gs, 0, ag0, au0);
+            store1(gs, 1, ag1, au1);
         } else {
             auto& slm = *sycl::ext::oneapi::group_local_memory_for_overwrite<
                 dsv41_hits_detail::HitSlm<WType, MaxCnt>>(it.get_group());
@@ -438,76 +444,98 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
             for (int i = tid; i < iquant_detail::IqGrid<WType>::N; i += int(iquant_detail::WG_SG * iquant_detail::SG))
                 slm.grid[i] = gsrc[i];
 
-            const int ff_safe = active ? ff0 : 0;
-            const float* x1 = (MaxCnt >= 2 && cnt > 1) ? token(gs + 1) : x0;
-            const float* x2 = (MaxCnt >= 3 && cnt > 2) ? token(gs + 2) : x0;
-            const float* x3 = (MaxCnt >= 4 && cnt > 3) ? token(gs + 3) : x0;
-            const int lane_slm = lane * 17;
-            const float* sx0 = &slm.x[0][lane_slm];
-            const float* sx1 = &slm.x[MaxCnt >= 2 ? 1 : 0][lane_slm];
-            const float* sx2 = &slm.x[MaxCnt >= 3 ? 2 : 0][lane_slm];
-            const float* sx3 = &slm.x[MaxCnt >= 4 ? 3 : 0][lane_slm];
-            const dsv41_hits_detail::GroupDot<WType, MaxCnt> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
-
-            const uint8_t* g0 = W_gate + le * exp_bytes_gate + size_t(ff_safe) * layout.rb;
-            const uint8_t* u0 = W_up + le * exp_bytes_up + size_t(ff_safe) * layout.rb;
-            const uint8_t* g1 = ff_safe + 1 < FF ? g0 + layout.rb : g0;
-            const uint8_t* u1 = ff_safe + 1 < FF ? u0 + layout.rb : u0;
-            float ag0_0 = 0, ag0_1 = 0, ag1_0 = 0, ag1_1 = 0, ag2_0 = 0, ag2_1 = 0, ag3_0 = 0, ag3_1 = 0;
-            float au0_0 = 0, au0_1 = 0, au1_0 = 0, au1_1 = 0, au2_0 = 0, au2_1 = 0, au3_0 = 0, au3_1 = 0;
-            const int i0 = tid, i1 = tid + 128;
-            const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
-            for (int b = 0; b < K / 256; ++b) {
-                if (b > 0) sycl::group_barrier(it.get_group());
-                const int k0 = b * 256;
-                slm.x[0][s0] = x0[k0 + i0];
-                slm.x[0][s1] = x0[k0 + i1];
-                if constexpr (MaxCnt >= 2) {
-                    slm.x[1][s0] = x1[k0 + i0];
-                    slm.x[1][s1] = x1[k0 + i1];
-                }
-                if constexpr (MaxCnt >= 3) {
-                    slm.x[2][s0] = x2[k0 + i0];
-                    slm.x[2][s1] = x2[k0 + i1];
-                }
-                if constexpr (MaxCnt >= 4) {
-                    slm.x[3][s0] = x3[k0 + i0];
-                    slm.x[3][s1] = x3[k0 + i1];
-                }
+            if (uniform_cnt && cnt == 1) {
+                // Barrier publishes slm.grid before any subgroup-uniform early exit.
                 sycl::group_barrier(it.get_group());
-                if (active) {
+                if (!active) return;
+                const dsv41_hits_detail::SingleDot<WType> dot{lut, slm.grid, lane, x0};
+                const uint8_t* g0 = W_gate + le * exp_bytes_gate + size_t(ff0) * layout.rb;
+                const uint8_t* u0 = W_up + le * exp_bytes_up + size_t(ff0) * layout.rb;
+                const uint8_t* g1 = ff0 + 1 < FF ? g0 + layout.rb : g0;
+                const uint8_t* u1 = ff0 + 1 < FF ? u0 + layout.rb : u0;
+                float ag0 = 0, ag1 = 0, au0 = 0, au1 = 0;
+                for (int b = 0; b < K / 256; ++b) {
                     const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
-                    dot(g0 + off, k0, ag0_0, ag1_0, ag2_0, ag3_0);
-                    dot(u0 + off, k0, au0_0, au1_0, au2_0, au3_0);
-                    dot(g1 + off, k0, ag0_1, ag1_1, ag2_1, ag3_1);
-                    dot(u1 + off, k0, au0_1, au1_1, au2_1, au3_1);
+                    const int k0 = b * 256;
+                    dot(g0 + off, k0, ag0);
+                    dot(u0 + off, k0, au0);
+                    dot(g1 + off, k0, ag1);
+                    dot(u1 + off, k0, au1);
                 }
+                store1(gs, 0, ag0, au0);
+                store1(gs, 1, ag1, au1);
+                return;
             }
-            if (!active) return;
-            const auto store = [&](int i, int r, float ag, float au) {
-                const float gv = sycl::reduce_over_group(sg, ag, sycl::plus<float>());
-                const float uv = sycl::reduce_over_group(sg, au, sycl::plus<float>());
-                if (lane == 0 && ff0 + r < FF) {
-                    const int slot = int(spack.meta_slot.get(i) & 0x3Fu);
-                    const float gg = sycl::fmin(gv, clamp_limit);
-                    const float uu = sycl::fmax(-clamp_limit, sycl::fmin(uv, clamp_limit));
-                    act_out[size_t(slot) * FF + ff0 + r] = (gg / (1.0f + sycl::exp(-gg))) * uu;
+
+            auto run_grouped = [&]<int CurCnt>() {
+                const int ff_safe = active ? ff0 : 0;
+                const float* x1 = (CurCnt >= 2 && cnt > 1) ? token(gs + 1) : x0;
+                const float* x2 = (CurCnt >= 3 && cnt > 2) ? token(gs + 2) : x0;
+                const float* x3 = (CurCnt >= 4 && cnt > 3) ? token(gs + 3) : x0;
+                const int lane_slm = lane * 17;
+                const float* sx0 = &slm.x[0][lane_slm];
+                const float* sx1 = &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm];
+                const float* sx2 = &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm];
+                const float* sx3 = &slm.x[CurCnt >= 4 ? 3 : 0][lane_slm];
+                const dsv41_hits_detail::GroupDot<WType, CurCnt> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
+
+                const uint8_t* g0 = W_gate + le * exp_bytes_gate + size_t(ff_safe) * layout.rb;
+                const uint8_t* u0 = W_up + le * exp_bytes_up + size_t(ff_safe) * layout.rb;
+                const uint8_t* g1 = ff_safe + 1 < FF ? g0 + layout.rb : g0;
+                const uint8_t* u1 = ff_safe + 1 < FF ? u0 + layout.rb : u0;
+                float ag0_0 = 0, ag0_1 = 0, ag1_0 = 0, ag1_1 = 0, ag2_0 = 0, ag2_1 = 0, ag3_0 = 0, ag3_1 = 0;
+                float au0_0 = 0, au0_1 = 0, au1_0 = 0, au1_1 = 0, au2_0 = 0, au2_1 = 0, au3_0 = 0, au3_1 = 0;
+                const int i0 = tid, i1 = tid + 128;
+                const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
+                for (int b = 0; b < K / 256; ++b) {
+                    if (b > 0) sycl::group_barrier(it.get_group());
+                    const int k0 = b * 256;
+                    slm.x[0][s0] = x0[k0 + i0];
+                    slm.x[0][s1] = x0[k0 + i1];
+                    if constexpr (CurCnt >= 2) {
+                        slm.x[1][s0] = x1[k0 + i0];
+                        slm.x[1][s1] = x1[k0 + i1];
+                    }
+                    if constexpr (CurCnt >= 3) {
+                        slm.x[2][s0] = x2[k0 + i0];
+                        slm.x[2][s1] = x2[k0 + i1];
+                    }
+                    if constexpr (CurCnt >= 4) {
+                        slm.x[3][s0] = x3[k0 + i0];
+                        slm.x[3][s1] = x3[k0 + i1];
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (active) {
+                        const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
+                        dot(g0 + off, k0, ag0_0, ag1_0, ag2_0, ag3_0);
+                        dot(u0 + off, k0, au0_0, au1_0, au2_0, au3_0);
+                        dot(g1 + off, k0, ag0_1, ag1_1, ag2_1, ag3_1);
+                        dot(u1 + off, k0, au0_1, au1_1, au2_1, au3_1);
+                    }
+                }
+                if (!active) return;
+                store1(gs, 0, ag0_0, au0_0);
+                store1(gs, 1, ag0_1, au0_1);
+                if constexpr (CurCnt >= 2) if (cnt > 1) {
+                    store1(gs + 1, 0, ag1_0, au1_0);
+                    store1(gs + 1, 1, ag1_1, au1_1);
+                }
+                if constexpr (CurCnt >= 3) if (cnt > 2) {
+                    store1(gs + 2, 0, ag2_0, au2_0);
+                    store1(gs + 2, 1, ag2_1, au2_1);
+                }
+                if constexpr (CurCnt >= 4) if (cnt > 3) {
+                    store1(gs + 3, 0, ag3_0, au3_0);
+                    store1(gs + 3, 1, ag3_1, au3_1);
                 }
             };
-            store(gs, 0, ag0_0, au0_0);
-            store(gs, 1, ag0_1, au0_1);
-            if constexpr (MaxCnt >= 2) if (cnt > 1) {
-                store(gs + 1, 0, ag1_0, au1_0);
-                store(gs + 1, 1, ag1_1, au1_1);
+            if constexpr (MaxCnt >= 3) {
+                if (uniform_cnt && cnt == 2) { run_grouped.template operator()<2>(); return; }
             }
-            if constexpr (MaxCnt >= 3) if (cnt > 2) {
-                store(gs + 2, 0, ag2_0, au2_0);
-                store(gs + 2, 1, ag2_1, au2_1);
+            if constexpr (MaxCnt == 4) {
+                if (uniform_cnt && cnt == 3) { run_grouped.template operator()<3>(); return; }
             }
-            if constexpr (MaxCnt >= 4) if (cnt > 3) {
-                store(gs + 3, 0, ag3_0, au3_0);
-                store(gs + 3, 1, ag3_1, au3_1);
-            }
+            run_grouped.template operator()<MaxCnt>();
         }
     }
 };
@@ -522,6 +550,7 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
     int E, FF;
     dsv41_hits_detail::Layout layout;
     const iquant_detail::DeviceLut* lut;
+    bool uniform_cnt = true;
 
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
@@ -535,6 +564,17 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
         const uint16_t meta = spack.meta_slot.get(group);
         const int gs = int((meta >> 6) & 0x3Fu), cnt = int((meta >> 12) & 0xFu);
         const auto activation = [&](int i) { return act_in + size_t(spack.meta_slot.get(i) & 0x3Fu) * FF; };
+        const auto store1 = [&](int slot_idx, float a0, float a1) {
+            const float dv0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>());
+            const float dv1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>());
+            if (lane == 0) {
+                const int slot = int(spack.meta_slot.get(slot_idx) & 0x3Fu);
+                const float wt = spack.weight.get(slot_idx);
+                float* y = out + size_t(slot) * E + e0;
+                y[0] = dv0 * wt;
+                if (e0 + 1 < E) y[1] = dv1 * wt;
+            }
+        };
         const float* x0 = activation(gs);
         if constexpr (MaxCnt == 1) {
             const auto* gridt = iquant_detail::iq_grid_slm<WType>(it, lut);
@@ -549,15 +589,7 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
                 dot(d0 + off, k0, ad0);
                 dot(d1 + off, k0, ad1);
             }
-            const float dv0 = sycl::reduce_over_group(sg, ad0, sycl::plus<float>());
-            const float dv1 = sycl::reduce_over_group(sg, ad1, sycl::plus<float>());
-            if (lane == 0) {
-                const int slot = int(spack.meta_slot.get(gs) & 0x3Fu);
-                const float wt = spack.weight.get(gs);
-                float* y = out + size_t(slot) * E + e0;
-                y[0] = dv0 * wt;
-                if (e0 + 1 < E) y[1] = dv1 * wt;
-            }
+            store1(gs, ad0, ad1);
         } else {
             auto& slm = *sycl::ext::oneapi::group_local_memory_for_overwrite<
                 dsv41_hits_detail::HitSlm<WType, MaxCnt>>(it.get_group());
@@ -566,62 +598,77 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
             for (int i = tid; i < iquant_detail::IqGrid<WType>::N; i += int(iquant_detail::WG_SG * iquant_detail::SG))
                 slm.grid[i] = gsrc[i];
 
-            const int e_safe = active ? e0 : 0;
-            const float* x1 = (MaxCnt >= 2 && cnt > 1) ? activation(gs + 1) : x0;
-            const float* x2 = (MaxCnt >= 3 && cnt > 2) ? activation(gs + 2) : x0;
-            const float* x3 = (MaxCnt >= 4 && cnt > 3) ? activation(gs + 3) : x0;
-            const int lane_slm = lane * 17;
-            const float* sx0 = &slm.x[0][lane_slm];
-            const float* sx1 = &slm.x[MaxCnt >= 2 ? 1 : 0][lane_slm];
-            const float* sx2 = &slm.x[MaxCnt >= 3 ? 2 : 0][lane_slm];
-            const float* sx3 = &slm.x[MaxCnt >= 4 ? 3 : 0][lane_slm];
-            const dsv41_hits_detail::GroupDot<WType, MaxCnt> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
-
-            const uint8_t* d0 = W_down + le * exp_bytes_down + size_t(e_safe) * layout.rb;
-            const uint8_t* d1 = e_safe + 1 < E ? d0 + layout.rb : d0;
-            float ad0_0 = 0, ad0_1 = 0, ad1_0 = 0, ad1_1 = 0, ad2_0 = 0, ad2_1 = 0, ad3_0 = 0, ad3_1 = 0;
-            const int i0 = tid, i1 = tid + 128;
-            const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
-            for (int b = 0; b < FF / 256; ++b) {
-                if (b > 0) sycl::group_barrier(it.get_group());
-                const int k0 = b * 256;
-                slm.x[0][s0] = x0[k0 + i0];
-                slm.x[0][s1] = x0[k0 + i1];
-                if constexpr (MaxCnt >= 2) {
-                    slm.x[1][s0] = x1[k0 + i0];
-                    slm.x[1][s1] = x1[k0 + i1];
-                }
-                if constexpr (MaxCnt >= 3) {
-                    slm.x[2][s0] = x2[k0 + i0];
-                    slm.x[2][s1] = x2[k0 + i1];
-                }
-                if constexpr (MaxCnt >= 4) {
-                    slm.x[3][s0] = x3[k0 + i0];
-                    slm.x[3][s1] = x3[k0 + i1];
-                }
+            if (uniform_cnt && cnt == 1) {
                 sycl::group_barrier(it.get_group());
-                if (active) {
+                if (!active) return;
+                const dsv41_hits_detail::SingleDot<WType> dot{lut, slm.grid, lane, x0};
+                const uint8_t* d0 = W_down + le * exp_bytes_down + size_t(e0) * layout.rb;
+                const uint8_t* d1 = e0 + 1 < E ? d0 + layout.rb : d0;
+                float ad0 = 0, ad1 = 0;
+                for (int b = 0; b < FF / 256; ++b) {
                     const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
-                    dot(d0 + off, k0, ad0_0, ad1_0, ad2_0, ad3_0);
-                    dot(d1 + off, k0, ad0_1, ad1_1, ad2_1, ad3_1);
+                    const int k0 = b * 256;
+                    dot(d0 + off, k0, ad0);
+                    dot(d1 + off, k0, ad1);
                 }
+                store1(gs, ad0, ad1);
+                return;
             }
-            if (!active) return;
-            const auto store = [&](int i, float a0, float a1) {
-                const float dv0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>());
-                const float dv1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>());
-                if (lane == 0) {
-                    const int slot = int(spack.meta_slot.get(i) & 0x3Fu);
-                    const float wt = spack.weight.get(i);
-                    float* y = out + size_t(slot) * E + e0;
-                    y[0] = dv0 * wt;
-                    if (e0 + 1 < E) y[1] = dv1 * wt;
+
+            auto run_grouped = [&]<int CurCnt>() {
+                const int e_safe = active ? e0 : 0;
+                const float* x1 = (CurCnt >= 2 && cnt > 1) ? activation(gs + 1) : x0;
+                const float* x2 = (CurCnt >= 3 && cnt > 2) ? activation(gs + 2) : x0;
+                const float* x3 = (CurCnt >= 4 && cnt > 3) ? activation(gs + 3) : x0;
+                const int lane_slm = lane * 17;
+                const float* sx0 = &slm.x[0][lane_slm];
+                const float* sx1 = &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm];
+                const float* sx2 = &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm];
+                const float* sx3 = &slm.x[CurCnt >= 4 ? 3 : 0][lane_slm];
+                const dsv41_hits_detail::GroupDot<WType, CurCnt> dot{lut, slm.grid, lane, sx0, sx1, sx2, sx3};
+
+                const uint8_t* d0 = W_down + le * exp_bytes_down + size_t(e_safe) * layout.rb;
+                const uint8_t* d1 = e_safe + 1 < E ? d0 + layout.rb : d0;
+                float ad0_0 = 0, ad0_1 = 0, ad1_0 = 0, ad1_1 = 0, ad2_0 = 0, ad2_1 = 0, ad3_0 = 0, ad3_1 = 0;
+                const int i0 = tid, i1 = tid + 128;
+                const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
+                for (int b = 0; b < FF / 256; ++b) {
+                    if (b > 0) sycl::group_barrier(it.get_group());
+                    const int k0 = b * 256;
+                    slm.x[0][s0] = x0[k0 + i0];
+                    slm.x[0][s1] = x0[k0 + i1];
+                    if constexpr (CurCnt >= 2) {
+                        slm.x[1][s0] = x1[k0 + i0];
+                        slm.x[1][s1] = x1[k0 + i1];
+                    }
+                    if constexpr (CurCnt >= 3) {
+                        slm.x[2][s0] = x2[k0 + i0];
+                        slm.x[2][s1] = x2[k0 + i1];
+                    }
+                    if constexpr (CurCnt >= 4) {
+                        slm.x[3][s0] = x3[k0 + i0];
+                        slm.x[3][s1] = x3[k0 + i1];
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (active) {
+                        const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
+                        dot(d0 + off, k0, ad0_0, ad1_0, ad2_0, ad3_0);
+                        dot(d1 + off, k0, ad0_1, ad1_1, ad2_1, ad3_1);
+                    }
                 }
+                if (!active) return;
+                store1(gs, ad0_0, ad0_1);
+                if constexpr (CurCnt >= 2) if (cnt > 1) store1(gs + 1, ad1_0, ad1_1);
+                if constexpr (CurCnt >= 3) if (cnt > 2) store1(gs + 2, ad2_0, ad2_1);
+                if constexpr (CurCnt >= 4) if (cnt > 3) store1(gs + 3, ad3_0, ad3_1);
             };
-            store(gs, ad0_0, ad0_1);
-            if constexpr (MaxCnt >= 2) if (cnt > 1) store(gs + 1, ad1_0, ad1_1);
-            if constexpr (MaxCnt >= 3) if (cnt > 2) store(gs + 2, ad2_0, ad2_1);
-            if constexpr (MaxCnt >= 4) if (cnt > 3) store(gs + 3, ad3_0, ad3_1);
+            if constexpr (MaxCnt >= 3) {
+                if (uniform_cnt && cnt == 2) { run_grouped.template operator()<2>(); return; }
+            }
+            if constexpr (MaxCnt == 4) {
+                if (uniform_cnt && cnt == 3) { run_grouped.template operator()<3>(); return; }
+            }
+            run_grouped.template operator()<MaxCnt>();
         }
     }
 };
@@ -630,7 +677,8 @@ inline void launch_dsv41_routed_hits_gate_up_clamp(
     sycl::queue& q, uint32_t wtype, const uint8_t* W_gate, size_t exp_bytes_gate,
     const uint8_t* W_up, size_t exp_bytes_up, const float* X, float* act_out,
     const Dsv41HitPack36& pack, int n_hits, int M, int n_local_experts, int FF, int K, float clamp_limit,
-    bool group_hits = dsv41_group_expert_hits_enabled()) {
+    bool group_hits = dsv41_group_expert_hits_enabled(),
+    bool uniform_cnt = dsv41_hits_uniform_cnt_enabled()) {
     using namespace dsv41_hits_detail;
     if (!dsv41::moe_detail::positive(clamp_limit))
         throw std::invalid_argument("DSV41 invalid routed SwiGLU clamp");
@@ -643,7 +691,8 @@ inline void launch_dsv41_routed_hits_gate_up_clamp(
     dispatch(q, wtype, [&]<uint32_t T>(const iquant_detail::DeviceLut* lut) {
         dispatch_max_cnt(gpack.max_group_len, [&]<int MaxCnt>() {
             iquant_detail::launch_nd(q, layout.jobs, Dsv41GateUpClampHitsKernel<T, MaxCnt>{
-                {}, W_gate, W_up, exp_bytes_gate, exp_bytes_up, X, act_out, spack, FF, K, clamp_limit, layout, lut});
+                {}, W_gate, W_up, exp_bytes_gate, exp_bytes_up, X, act_out, spack, FF, K, clamp_limit, layout, lut,
+                uniform_cnt});
         });
     });
 }
@@ -651,7 +700,8 @@ inline void launch_dsv41_routed_hits_gate_up_clamp(
 inline void launch_dsv41_routed_hits_down_scale(
     sycl::queue& q, uint32_t wtype, const uint8_t* W_down, size_t exp_bytes_down,
     const float* act_in, float* out, const Dsv41HitPack36& pack, int n_hits, int n_local_experts, int E, int FF,
-    bool group_hits = dsv41_group_expert_hits_enabled()) {
+    bool group_hits = dsv41_group_expert_hits_enabled(),
+    bool uniform_cnt = dsv41_hits_uniform_cnt_enabled()) {
     using namespace dsv41_hits_detail;
     const size_t rb = validate(q, wtype, act_in, out, pack, n_hits, n_local_experts, E, FF, n_hits, false);
     const auto gpack = make_grouped_hit_pack(pack, n_hits, group_hits);
@@ -661,7 +711,7 @@ inline void launch_dsv41_routed_hits_down_scale(
     dispatch(q, wtype, [&]<uint32_t T>(const iquant_detail::DeviceLut* lut) {
         dispatch_max_cnt(gpack.max_group_len, [&]<int MaxCnt>() {
             iquant_detail::launch_nd(q, layout.jobs, Dsv41DownScaleHitsKernel<T, MaxCnt>{
-                {}, W_down, exp_bytes_down, act_in, out, spack, E, FF, layout, lut});
+                {}, W_down, exp_bytes_down, act_in, out, spack, E, FF, layout, lut, uniform_cnt});
         });
     });
 }

@@ -291,7 +291,7 @@ class DeepSeek41Graph final : public ModelGraph {
     ModelConfig cfg;
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
     bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
-    bool fused_routed_hits = true, group_routed_hits = true;
+    bool fused_routed_hits = true, group_routed_hits = true, uniform_cnt_hits = true, hits_hist = false;
     float rms_eps = 1e-20f, hc_eps = 1e-6f, weights_scale = 1.5f;
     int hc_iters = 20;
     std::vector<Block> blocks;
@@ -323,6 +323,21 @@ class DeepSeek41Graph final : public ModelGraph {
     double forward_s = 0.0;
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0, spec_tokens = 0, spec_empty = 0;
     double spec_verify_s = 0.0;
+    struct HitsPhaseHist {
+        uint64_t moe_layers = 0, active_rank_calls = 0, slices = 0, mixed_slices = 0, padded_slices = 0;
+        uint64_t total_hits = 0, total_groups = 0, sched_slots_w17l = 0, padded_slots_w17l = 0;
+        std::array<uint64_t, 5> group_len_hist{};
+        std::array<uint64_t, 5> slice_maxlen_hist{};
+        uint64_t launches_gate_up = 0, launches_down_fused = 0, launches_down_q2k = 0, launches_scale = 0;
+        uint64_t crit_hits = 0, crit_sched_slots_w17l = 0, crit_padded_slots_w17l = 0;
+        double crit_total_us = 0.0, crit_padded_us = 0.0;
+    };
+    HitsPhaseHist hist_prefill_{}, hist_verify_{}, hist_decode_{};
+    HitsPhaseHist& hist_for(int M) noexcept {
+        return (verify_rows_ > 0) ? hist_verify_ : ((M > 1) ? hist_prefill_ : hist_decode_);
+    }
+    std::array<double, dsv41_graph_detail::kRanks> cur_rank_us_{};
+    std::array<uint64_t, dsv41_graph_detail::kRanks> cur_rank_hits_{}, cur_rank_sched_{}, cur_rank_padded_{};
 
     // ---- device state. Declaration order is destruction order reversed: devs outlive every buffer, cache and the
     // communicator (ep_comm is declared last, so ~Dsv41Ep6Comm runs before any DeviceContext queue or context dies).
@@ -1086,11 +1101,12 @@ class DeepSeek41Graph final : public ModelGraph {
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
-                     "VRAM %.2f GiB fused_hits=%d group_hits=%d ep_direct=%d\n",
+                     "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d ep_direct=%d\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
-                     int(fused_routed_hits), int(group_routed_hits), int(ep_comm->direct_combine_enabled()));
+                     int(fused_routed_hits), int(group_routed_hits), int(uniform_cnt_hits),
+                     int(ep_comm->direct_combine_enabled()));
     }
 
 public:
@@ -1105,6 +1121,8 @@ public:
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
         fused_routed_hits = env_flag("B70_DSV41_FUSED_HITS", true);
         group_routed_hits = env_flag("B70_DSV41_GROUP_EXPERT_HITS", true);
+        uniform_cnt_hits = env_flag("B70_DSV41_HITS_UNIFORM_CNT", true);
+        hits_hist = env_flag("B70_DSV41_HITS_HIST", false);
         trace = env_flag("B70_DSV41_TRACE", false);
         packed_router_readback = env_flag("B70_DSV41_PACKED_ROUTER_READBACK", true);
         // DSpark: validate the whole draft file before any target weight is read.
@@ -1149,6 +1167,38 @@ public:
                          spec_steps ? double(spec_tokens) / double(spec_steps) : 0.0, (unsigned long long)spec_empty,
                          (unsigned long long)s.rejected_nonfinite,
                          s.draft_s, spec_verify_s, (unsigned long long)s.inject_rows, s.inject_s);
+        }
+        if (hits_hist && (hist_prefill_.moe_layers || hist_verify_.moe_layers || hist_decode_.moe_layers)) {
+            auto emit = [](const char* phase, const HitsPhaseHist& h) {
+                if (!h.moe_layers) return;
+                const double pad_slot_pct = h.sched_slots_w17l ? 100.0 * double(h.padded_slots_w17l) / double(h.sched_slots_w17l) : 0.0;
+                const double crit_time_pct = h.crit_total_us > 0.0 ? 100.0 * h.crit_padded_us / h.crit_total_us : 0.0;
+                const double crit_slot_pct = h.crit_sched_slots_w17l ? 100.0 * double(h.crit_padded_slots_w17l) / double(h.crit_sched_slots_w17l) : 0.0;
+                std::fprintf(stderr,
+                    "[DeepSeek41] hits_hist phase=%s layers=%llu active_ranks=%llu slices=%llu mixed_slices=%llu "
+                    "padded_slices=%llu hits=%llu groups=%llu sched_slots=%llu padded_slots=%llu padded_slot_pct=%.2f%% "
+                    "len1=%llu len2=%llu len3=%llu len4=%llu max1=%llu max2=%llu max3=%llu max4=%llu "
+                    "launches_gu=%llu launches_dn=%llu launches_q2k=%llu launches_scale=%llu "
+                    "crit_us=%.1f crit_padded_us=%.1f crit_padded_time_pct=%.2f%% "
+                    "crit_hits=%llu crit_sched=%llu crit_padded=%llu crit_padded_slot_pct=%.2f%%\n",
+                    phase, (unsigned long long)h.moe_layers, (unsigned long long)h.active_rank_calls,
+                    (unsigned long long)h.slices, (unsigned long long)h.mixed_slices,
+                    (unsigned long long)h.padded_slices, (unsigned long long)h.total_hits,
+                    (unsigned long long)h.total_groups, (unsigned long long)h.sched_slots_w17l,
+                    (unsigned long long)h.padded_slots_w17l, pad_slot_pct,
+                    (unsigned long long)h.group_len_hist[1], (unsigned long long)h.group_len_hist[2],
+                    (unsigned long long)h.group_len_hist[3], (unsigned long long)h.group_len_hist[4],
+                    (unsigned long long)h.slice_maxlen_hist[1], (unsigned long long)h.slice_maxlen_hist[2],
+                    (unsigned long long)h.slice_maxlen_hist[3], (unsigned long long)h.slice_maxlen_hist[4],
+                    (unsigned long long)h.launches_gate_up, (unsigned long long)h.launches_down_fused,
+                    (unsigned long long)h.launches_down_q2k, (unsigned long long)h.launches_scale,
+                    h.crit_total_us, h.crit_padded_us, crit_time_pct,
+                    (unsigned long long)h.crit_hits, (unsigned long long)h.crit_sched_slots_w17l,
+                    (unsigned long long)h.crit_padded_slots_w17l, crit_slot_pct);
+            };
+            emit("prefill", hist_prefill_);
+            emit("verify", hist_verify_);
+            emit("decode", hist_decode_);
         }
         release_device_state();
     }
@@ -1362,6 +1412,20 @@ private:
         const auto direct = [&](int j) {
             expert(hits[j].local_expert, 1, x + size_t(hits[j].token_idx) * kEmbd, out + size_t(j) * kEmbd);
         };
+        // When B70_DSV41_HITS_HIST=1 (diagnostic only; off in benchmarks), drain q around each
+        // rank's local expert launches so max_r rank_us[r] reflects contention-free GPU duration.
+        double t_ex0 = 0.0;
+        if (hits_hist) {
+            q.wait_and_throw();
+            t_ex0 = now_s();
+        }
+        auto record_rank_time = [&] {
+            if (hits_hist) {
+                q.wait_and_throw();
+                cur_rank_us_[size_t(rank)] = (now_s() - t_ex0) * 1e6;
+                ++hist_for(M).active_rank_calls;
+            }
+        };
         // Verification always uses M=1 arithmetic, even with grouped prefill enabled.
         if (independent) {
             if (fuse) {
@@ -1375,27 +1439,59 @@ private:
                         pack.local_expert[j] = uint16_t(h.local_expert);
                         pack.weight[j] = h.weight;
                     }
+                    if (hits_hist) {
+                        HitsPhaseHist& hp = hist_for(M);
+                        const auto gp = make_grouped_hit_pack(pack, slice, group_routed_hits);
+                        ++hp.slices;
+                        hp.total_hits += uint64_t(slice);
+                        hp.total_groups += uint64_t(gp.n_groups);
+                        const uint64_t sched = uint64_t(gp.n_groups) * uint64_t(gp.max_group_len);
+                        const uint64_t pad = sched - uint64_t(slice);
+                        hp.sched_slots_w17l += sched;
+                        hp.padded_slots_w17l += pad;
+                        if (gp.max_group_len >= 1 && gp.max_group_len <= 4)
+                            ++hp.slice_maxlen_hist[size_t(gp.max_group_len)];
+                        int min_len = gp.max_group_len;
+                        for (int g = 0; g < gp.n_groups; ++g) {
+                            const int gl = gp.group_len[g];
+                            if (gl >= 1 && gl <= 4) ++hp.group_len_hist[size_t(gl)];
+                            if (gl < min_len) min_len = gl;
+                        }
+                        if (min_len < gp.max_group_len) ++hp.mixed_slices;
+                        if (pad > 0) ++hp.padded_slices;
+                        cur_rank_hits_[size_t(rank)] += uint64_t(slice);
+                        cur_rank_sched_[size_t(rank)] += sched;
+                        cur_rank_padded_[size_t(rank)] += pad;
+                        ++hp.launches_gate_up;
+                    }
                     launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
                         e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, slice, M, kLocalExperts, kFf, kEmbd,
-                        b.clamp_exp, group_routed_hits);
+                        b.clamp_exp, group_routed_hits, uniform_cnt_hits);
                     if (fuse_down) {
+                        if (hits_hist) ++hist_for(M).launches_down_fused;
                         launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
                             rk.ex_a_batch, out + size_t(base) * kEmbd, pack, slice, kLocalExperts, kEmbd, kFf,
-                            group_routed_hits);
+                            group_routed_hits, uniform_cnt_hits);
                     } else {
                         // Block 0 uses Q2_K down. Scale all slices together below.
                         for (int j = 0; j < slice; ++j) {
+                            if (hits_hist) ++hist_for(M).launches_down_q2k;
                             const auto* w = e.down.ptr + size_t(pack.local_expert[j]) * e.down.expert_bytes;
                             launch_gemm(q, e.down.type, w, rk.ex_a_batch + size_t(j) * kFf,
                                         out + size_t(base + j) * kEmbd, kEmbd, kFf, 1, nullptr, false, false, false, false);
                         }
                     }
                 }
-                if (fuse_down) return;
+                if (fuse_down) {
+                    record_rank_time();
+                    return;
+                }
             } else {
                 for (int j = 0; j < n_hits; ++j) direct(j);
             }
+            if (hits_hist) ++hist_for(M).launches_scale;
             launch_dsv41_scale_rows_f32(q, out, n_hits, small, weights_dev);
+            record_rank_time();
             return;
         }
 
@@ -1433,6 +1529,7 @@ private:
         }
         if (n_single == n_hits) launch_dsv41_scale_rows_f32(q, out, n_hits, small, weights_dev);
         else if (n_single) launch_dsv41_scale_rows_f32(q, out, n_single, small, weights_dev, singles);
+        record_rank_time();
     }
 
     void ffn(const Block& b, int M) {
@@ -1465,12 +1562,37 @@ private:
         };
         const bool overlap = ep_comm->overlap_enabled();
         if (!overlap) shared();
+        if (hits_hist) {
+            cur_rank_us_.fill(-1.0);
+            cur_rank_hits_.fill(0);
+            cur_rank_sched_.fill(0);
+            cur_rank_padded_.fill(0);
+        }
         const auto plan = ep_comm->exchange_moe_ep6(
             b.owner, M, rk.cur, host_ids.data(), host_w.data(),
             [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
                 run_local_experts(b, M, rank, hits, n, x, out);
             },
             rk.sh_out, rk.moe_out, [&] { if (overlap) shared(); });
+        if (hits_hist) {
+            HitsPhaseHist& hp = hist_for(M);
+            ++hp.moe_layers;
+            int r_crit = -1;
+            double best_us = -1.0;
+            for (int r = 0; r < dsv41_graph_detail::kRanks; ++r) {
+                if (cur_rank_us_[size_t(r)] > best_us) {
+                    best_us = cur_rank_us_[size_t(r)];
+                    r_crit = r;
+                }
+            }
+            if (r_crit >= 0) {
+                hp.crit_total_us += best_us;
+                if (cur_rank_padded_[size_t(r_crit)] > 0) hp.crit_padded_us += best_us;
+                hp.crit_hits += cur_rank_hits_[size_t(r_crit)];
+                hp.crit_sched_slots_w17l += cur_rank_sched_[size_t(r_crit)];
+                hp.crit_padded_slots_w17l += cur_rank_padded_[size_t(r_crit)];
+            }
+        }
         n_hits += plan.total_hits();
     }
 
