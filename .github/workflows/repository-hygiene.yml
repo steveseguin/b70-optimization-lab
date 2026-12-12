@@ -49,6 +49,14 @@ jobs:
         working-directory: arcane
         timeout-minutes: 2
         run: python3 -B tests/test_lookup_disabled_history.py
+      - name: Test MLA lossless prefill dispatch on CPU
+        working-directory: arcane
+        timeout-minutes: 2
+        run: python3 -B tests/test_mla_moe_prefill_scope.py
+      - name: Test PTQ1 fast kernels with CPU collectives
+        working-directory: arcane
+        timeout-minutes: 2
+        run: python3 -B tests/test_ptq1_fast_cpu.py
       - name: Test Gemma4 logits capacity on CPU
         timeout-minutes: 2
         run: python3 -B tests/test_gemma4_logits_capacity.py
