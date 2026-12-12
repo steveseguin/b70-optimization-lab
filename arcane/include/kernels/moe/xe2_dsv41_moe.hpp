@@ -51,14 +51,14 @@ inline void launch_dsv41_route_topk(sycl::queue& q, const float* logits, const f
                                     int32_t* out_ids, float* out_weights, int M, int n_expert,
                                     int top_k, float w_scale = 1.5f, float norm_eps = 1e-20f) {
     const bool supported = (n_expert == 384 && top_k == 6) || (n_expert == 128 && top_k == 3);
-    if (!q.is_in_order() || !logits || !exp_probs_b || !out_ids || !out_weights || M <= 0 ||
+    if (!q.is_in_order() || !logits || !out_ids || !out_weights || M <= 0 ||
         !supported || !moe_detail::positive(w_scale) || !moe_detail::positive(norm_eps))
         throw std::invalid_argument("DSV41 invalid top-k router arguments");
     const size_t n = moe_detail::product(M, n_expert), slots = moe_detail::product(M, top_k);
     moe_detail::disjoint(out_ids, slots, out_weights, slots);
     const auto check = [&](auto* out) {
         moe_detail::disjoint(out, slots, logits, n);
-        moe_detail::disjoint(out, slots, exp_probs_b, n_expert);
+        if (exp_probs_b) moe_detail::disjoint(out, slots, exp_probs_b, n_expert);
     };
     check(out_ids);
     check(out_weights);
@@ -71,7 +71,7 @@ inline void launch_dsv41_route_topk(sycl::queue& q, const float* logits, const f
             const float x = logits[it.get_global_linear_id()];
             const float sp = x > 20.0f ? x : sycl::log1p(sycl::exp(x));
             const float score = sycl::sqrt(sp);
-            const float sel = score + exp_probs_b[i];
+            const float sel = score + (exp_probs_b ? exp_probs_b[i] : 0.0f);
 
             // Sort FP32 bits numerically (collapse +/-0), then prefer smaller IDs.
             // Even -inf outranks the zero key used for an already selected lane.

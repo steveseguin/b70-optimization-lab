@@ -92,7 +92,7 @@ void route(sycl::queue& q, int M) {
             }
         }
         logits.upload();
-        bias.upload();
+        if (biased) bias.upload();
         std::vector<int32_t> expected(slots);
         std::vector<float> ref(slots);
         for (int m = 0; m < M; ++m) {
@@ -117,7 +117,7 @@ void route(sycl::queue& q, int M) {
             Buffer<> weights(q, slots);
             ids.poison();
             weights.poison();
-            launch_dsv41_route_top6(q, logits.dev, bias.dev, ids.dev, weights.dev, M);
+            launch_dsv41_route_top6(q, logits.dev, biased ? bias.dev : nullptr, ids.dev, weights.dev, M);
             ids.download();
             weights.download();
             if (ids.host != expected) throw std::runtime_error("router IDs differ");
@@ -128,7 +128,7 @@ void route(sycl::queue& q, int M) {
             packet.poison();
             auto* ids_dev = reinterpret_cast<int32_t*>(packet.dev);
             auto* weights_dev = reinterpret_cast<float*>(packet.dev + ep6_router_id_bytes(slots));
-            launch_dsv41_route_topk(q, logits.dev, bias.dev, ids_dev, weights_dev, M, N, K);
+            launch_dsv41_route_topk(q, logits.dev, biased ? bias.dev : nullptr, ids_dev, weights_dev, M, N, K);
             std::vector<int32_t> ids(slots);
             std::vector<float> weights(slots);
             read_ep6_router_packet(q, packet.dev, packet.host.data(), ids.data(), weights.data(), slots);
@@ -421,7 +421,6 @@ void negative_tests(sycl::queue& q) {
     reject("route top_k", [&] { launch_dsv41_route_top6(q, x, y, ids.dev, dst, 1, 384, 5); });
     reject("route outputs", [&] { launch_dsv41_route_top6(q, x, y, reinterpret_cast<int32_t*>(dst), dst + 1, 1); });
     reject("route bias", [&] { launch_dsv41_route_top6(q, x, y, ids.dev, y + 2, 1); });
-    reject("route null bias", [&] { launch_dsv41_route_topk(q, x, nullptr, ids.dev, dst, 1, 128, 3); });
     reject("route mismatched k", [&] { launch_dsv41_route_topk(q, x, y, ids.dev, dst, 1, 128, 6); });
     reject("route logits alias", [&] { launch_dsv41_route_topk(q, x, y, ids.dev, x + 127, 1, 128, 3); });
     reject("HC mean queue", [&] { launch_dsv41_hc_mean(unordered, x, dst, 1); });

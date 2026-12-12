@@ -97,6 +97,19 @@ static_assert([] {
     return total == kDsparkTotalExperts;
 }());
 
+inline size_t checked_mul(size_t a, size_t b, const char* msg) {
+    if (a && b > SIZE_MAX / a) throw std::invalid_argument(msg);
+    return a * b;
+}
+
+inline bool ranges_overlap_bytes(const void* a, size_t na, const void* b, size_t nb) noexcept {
+    if (!a || !b || !na || !nb) return false;
+    const auto pa = reinterpret_cast<uintptr_t>(a);
+    const auto pb = reinterpret_cast<uintptr_t>(b);
+    if (na > UINTPTR_MAX - pa || nb > UINTPTR_MAX - pb) return true;
+    return pa < pb + nb && pb < pa + na;
+}
+
 // From steveseguin, PR #357 (89163f7db0eb, #356): a single waited copy of the
 // [int32 IDs | float weights] router result, with no padding between views.
 constexpr size_t ep6_router_id_bytes(size_t slots) noexcept { return slots * sizeof(int32_t); }
@@ -108,13 +121,23 @@ static_assert(sizeof(int32_t) % alignof(float) == 0);
 template <class Queue>
 void read_ep6_router_packet(Queue& q, const std::byte* device, std::byte* pageable,
                             int32_t* ids, float* weights, size_t slots) {
+    if constexpr (requires { q.is_in_order(); }) {
+        if (!q.is_in_order()) throw std::invalid_argument("read_ep6_router_packet: queue must be in-order");
+    }
     if (!slots || slots > SIZE_MAX / (sizeof(int32_t) + sizeof(float)) ||
         !device || !pageable || !ids || !weights)
         throw std::invalid_argument("read_ep6_router_packet: invalid slot count or null pointer");
-    q.memcpy(pageable, device, ep6_router_packet_bytes(slots));
+    const size_t ids_bytes = ep6_router_id_bytes(slots);
+    const size_t w_bytes = slots * sizeof(float);
+    const size_t packet_bytes = ids_bytes + w_bytes;
+    if (ranges_overlap_bytes(pageable, packet_bytes, ids, ids_bytes) ||
+        ranges_overlap_bytes(pageable, packet_bytes, weights, w_bytes) ||
+        ranges_overlap_bytes(ids, ids_bytes, weights, w_bytes))
+        throw std::invalid_argument("read_ep6_router_packet: overlapping host destination buffers");
+    q.memcpy(pageable, device, packet_bytes);
     q.wait_and_throw();
-    std::memcpy(ids, pageable, ep6_router_id_bytes(slots));
-    std::memcpy(weights, pageable + ep6_router_id_bytes(slots), slots * sizeof(float));
+    std::memcpy(ids, pageable, ids_bytes);
+    std::memcpy(weights, pageable + ids_bytes, w_bytes);
 }
 
 // Exact blueprint split: 0-7 | 8-13 | 14-19 | 20-27 | 28-31 | 32-39.
@@ -214,8 +237,12 @@ inline Ep6RoutePlan build_dspark_ep6_route_plan(const int32_t* expert_ids, const
 // contiguous source rows returned by the local expert callback.
 template<class Emit>
 inline void visit_ep6_gather_copies(const std::vector<EpRankHit>& hits, bool coalesce, Emit&& emit, int top_k = kTopK) {
+    if (top_k < 1) throw std::invalid_argument("visit_ep6_gather_copies: top_k must be >= 1");
     const auto slot = [&hits, top_k](size_t j) {
-        return static_cast<size_t>(hits[j].token_idx) * static_cast<size_t>(top_k) + static_cast<size_t>(hits[j].slot_idx);
+        const auto& h = hits[j];
+        if (h.token_idx < 0 || h.slot_idx < 0 || h.slot_idx >= top_k)
+            throw std::invalid_argument("visit_ep6_gather_copies: invalid token_idx or slot_idx");
+        return static_cast<size_t>(h.token_idx) * static_cast<size_t>(top_k) + static_cast<size_t>(h.slot_idx);
     };
     if (!coalesce) {
         for (size_t j = 0; j < hits.size(); ++j) emit(j, slot(j), 1);
@@ -235,19 +262,6 @@ inline bool ep6_gather_runs_enabled(const char* v) noexcept {
 inline bool env_flag_on_default_true(const char* name) noexcept {
     const char* v = std::getenv(name);
     return !v || std::strcmp(v, "0") != 0;
-}
-
-inline size_t checked_mul(size_t a, size_t b, const char* msg) {
-    if (a && b > SIZE_MAX / a) throw std::invalid_argument(msg);
-    return a * b;
-}
-
-inline bool ranges_overlap_bytes(const void* a, size_t na, const void* b, size_t nb) noexcept {
-    if (!a || !b || !na || !nb) return false;
-    const auto pa = reinterpret_cast<uintptr_t>(a);
-    const auto pb = reinterpret_cast<uintptr_t>(b);
-    if (na > UINTPTR_MAX - pa || nb > UINTPTR_MAX - pb) return true;
-    return pa < pb + nb && pb < pa + na;
 }
 
 namespace detail {

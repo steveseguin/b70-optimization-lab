@@ -2779,9 +2779,10 @@ DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 
 def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None, mtp: int, slots: int) -> None:
     """--draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>, one sequence only.
 
-    --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Gemma-4 gemma4-assistant MTP drafter or the
-    Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4). The depth is given once; b70_engine applies the
-    arch-specific range (and ignores --mtp for Inkling-2, which has no MTP head)."""
+    --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Gemma-4 gemma4-assistant MTP drafter, the
+    Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5,
+    no --mtp). The depth is given once; b70_engine applies the arch-specific range (and ignores --mtp for Inkling-2,
+    which has no MTP head)."""
     if draft:
         if dflash:
             raise ValueError("--draft (Inkling-2 DFlash-2 GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
@@ -4013,17 +4014,29 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe")
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41")
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
-    """--draft is the Inkling-2 DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter or the Qwen3.5/3.8
-    nextn MTP GGUF (--spec 1..4)."""
+    """--draft is the Inkling-2 DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
+    nextn MTP GGUF (--spec 1..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5, six cards, one slot)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
-            f"--draft (Inkling-2 DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP drafter) requires an Inkling-2 model, Gemma-4"
-            f" model, or Qwen3.5/3.8 model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
+            f"--draft (Inkling-2 DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 DSpark drafter) requires an"
+            f" Inkling-2, Gemma-4, Qwen3.5/3.8 or DeepSeek-V4.1 model, but the engine loaded arch={arch!r}"
+            f" (use --dflash for Qwen4)"
         )
+
+
+def spec_label(spec_kind: str, mtp: int, mtp_adaptive: bool = False, dflash_spec: int = 0) -> str:
+    """The mtp= field of the Ready line: the speculative method and its depth."""
+    if spec_kind == "dflash2":
+        return f"dflash2(k={dflash_spec})"
+    if spec_kind == "dspark":
+        return f"dspark(k={mtp})"
+    if spec_kind == "lookup":
+        return f"lookup(k={mtp})"
+    return f"{mtp}{'+adaptive' if mtp_adaptive else ''}"
 
 
 def fed_cached_tokens(fed: str, submitted_tokens: int) -> int | None:
@@ -6336,9 +6349,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
     ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1..8, no --mtp > 0)")
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
-                    help="Maximum drafts per step (1..7 for Qwen4 or Inkling-2 DFlash-2, 1..4 for Gemma-4 or Qwen3.5-family MTP)")
+                    help="Maximum drafts per step (1..7 for Qwen4 or Inkling-2 DFlash-2, 1..4 for Gemma-4 or Qwen3.5-family MTP, "
+                    "1..5 for DeepSeek-V4.1 DSpark; default 5)")
     ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini DFlash-2 drafter, Gemma-4 assistant, "
-                    "or compatible Qwen3.5-family dense nextn drafter GGUF")
+                    "compatible Qwen3.5-family dense nextn drafter, or DeepSeek-V4.1 DSpark drafter GGUF")
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
     ap.add_argument("--host", default="127.0.0.1")
@@ -8069,11 +8083,7 @@ def main(argv: list[str] | None = None) -> int:
             install_signals()
         _check_startup(stop)
         cb_lbl = "continuous-wide" if any(r.scheduler is not None for r in pool.replicas) else "single-slot"
-        mtp_lbl = f"{eng.mtp}{'+adaptive' if eng.mtp_adaptive else ''}"
-        if eng.spec_kind == "dflash2":
-            mtp_lbl = f"dflash2(k={eng.dflash_spec})"
-        elif eng.spec_kind == "lookup":
-            mtp_lbl = f"lookup(k={eng.mtp})"
+        mtp_lbl = spec_label(eng.spec_kind, eng.mtp, eng.mtp_adaptive, eng.dflash_spec)
         print(
             f"[universal_server] Ready: {args.model_name} "
             f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "

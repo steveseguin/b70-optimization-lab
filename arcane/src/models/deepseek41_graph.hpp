@@ -22,6 +22,17 @@
 //
 // Host memory (15 GiB host): 16 MiB pageable staging per loader, one waited copy at a time per queue.
 // Parallel readers release a block only after all six slices land. Include ONLY from mla_moe_tu.cpp.
+//
+// Router readback (B70_DSV41_PACKED_ROUTER_READBACK=1, default): ids and weights share one [int32 | float] device
+// packet and come back in one waited copy (dsv41_ep::read_ep6_router_packet, from steveseguin PR #357 / #356).
+//
+// DSpark speculative decoding (Wave-17J, b70_engine --draft <dspark.gguf> [--spec 1..5] sets B70_DSV41_DSPARK_DRAFT /
+// B70_DSV41_DSPARK_K): deepseek41_dspark.hpp proposes up to k tokens per step from the HC means at the input of
+// blocks 37 / 38 / 39 (taps). The target verifies [cur_tok, drafts] in one exact pass (VerifyScope + one routed hit
+// at a time, so every row equals sequential M = 1 decode even with B70_DSV41_ROW_INVARIANT=0) and keeps the longest
+// agreeing prefix plus its own next token. Rejected rows are rolled back: the raw window slots they overwrote, the
+// ratio-2 pending compressor row, the Engram history; compressed rows past the prefix are rewritten before any
+// query can see them. The output is the unchanged target's, greedy or sampled.
 
 #include "model_sampling.hpp"
 #include "device.hpp"
@@ -47,6 +58,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -68,6 +80,9 @@ inline constexpr int kEngramOut = (kHc + 1) * kEmbd;
 inline constexpr int kSwa = 128, kTopKRows = 512, kCandBlock = 8, kCandTopKBlocks = 2048, kCandSource = 20;
 inline constexpr int kDefaultChunk = 64, kMaxChunk = 256;
 inline constexpr int kExpertBatch = 64;
+inline constexpr int kVerifyMax = 6;      // DSpark verify rows: cur_tok + at most 5 drafts
+inline constexpr int kTapLayer0 = 37;     // DSpark taps: HC means at the input of blocks 37, 38, 39
+static_assert(kVerifyMax <= kVerifyChunkMax && kVerifyMax <= kDefaultChunk);
 static_assert(kExpertBatch * (2 * kEmbd + 3 * kFf) * sizeof(float) <= (5u << 20));
 static_assert(kMaxChunk * kTopK <= UINT16_MAX && kLocalExperts <= kExpertBatch);
 
@@ -235,7 +250,41 @@ inline void launch_dsv41_scale_rows_f32(sycl::queue& q, float* out, int count, c
         q.parallel_for(hit_grid(count), Dsv41ScaleHitRowsKernel<ScaleWeights32, Rows>{{}, out, batch, small, rows});
 }
 
+// Row-invariant projections: under VerifyScope verify_chunk_cap keeps every launch at <= kVerifyChunkMax rows on the
+// M = 1 kernel family; without a scope it returns M unchanged (B70_DSV41_ROW_INVARIANT=0).
+inline void project_rows(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
+    for (int off = 0; off < M;) {
+        const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
+        launch_gemm(q, w.type, w.ptr, x + size_t(off) * size_t(w.K), y + size_t(off) * size_t(w.N), w.N, w.K, n,
+                    nullptr, false, false, false, false);
+        off += n;
+    }
+}
+
+// attn_output_a: eight [4096 -> 1024] groups (rows g*1024 .. g*1024 + 1023), concatenated, then attn_output_b.
+// Shared by the target blocks and the DSpark stages.
+inline void project_attn_out(sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b, const float* attn,
+                             float* grp_in, float* grp_out, float* cat, float* out, int M) {
+    for (int g = 0; g < kOGroups; ++g) {
+        DevWeight wg = wo_a;
+        wg.ptr = wo_a.ptr + size_t(g) * kOLora * wo_a.row_bytes;
+        wg.N = kOLora;
+        dsv41_attn::extract_wo_a_group_in(q, attn, grp_in, M, g);
+        project_rows(q, wg, grp_in, grp_out, M);
+        dsv41_attn::insert_wo_a_group_out(q, grp_out, cat, M, g);
+    }
+    project_rows(q, wo_b, cat, out, M);
+}
+
 } // namespace dsv41_graph_detail
+} // namespace b70
+
+// The DSpark drafter reuses the helpers above; it is part of this header.
+#define B70_DSV41_DSPARK_FROM_GRAPH 1
+#include "deepseek41_dspark.hpp"
+#undef B70_DSV41_DSPARK_FROM_GRAPH
+
+namespace b70 {
 
 class DeepSeek41Graph final : public ModelGraph {
     using Clock = std::chrono::steady_clock;
@@ -271,8 +320,8 @@ class DeepSeek41Graph final : public ModelGraph {
         int32_t *cand = nullptr, *sel_idx = nullptr;   // cand [M, 2048]: source 20's blocks on ranks 3, 4, 5
         size_t sel_cap = 0;
         sycl::half* win_scratch = nullptr;
-        float *router_logits = nullptr, *route_w = nullptr;
-        int32_t* route_ids = nullptr;
+        float* router_logits = nullptr;
+        std::byte* route_packet = nullptr;   // [M * 6 int32 ids | M * 6 float weights], no padding
         float *sh_g = nullptr, *sh_u = nullptr, *sh_a = nullptr, *sh_out = nullptr, *moe_out = nullptr;
         float *ex_g = nullptr, *ex_u = nullptr, *ex_a = nullptr;   // one routed-expert row [2304]
         float* ex_weights_dev = nullptr;
@@ -281,7 +330,7 @@ class DeepSeek41Graph final : public ModelGraph {
         float *engram_in = nullptr, *engram_kv_out = nullptr;      // cards owning an Engram block
         int32_t* tokens = nullptr;                                 // rank 4
         float* embd = nullptr;                                     // rank 4 (lookup) and rank 0 (received rows)
-        float *head_in = nullptr, *logits = nullptr;               // rank 5
+        float *head_in = nullptr, *logits = nullptr;               // rank 5, [head rows, ...] (6 rows with DSpark)
         int32_t* argmax = nullptr;                                 // rank 5
         size_t extra_vram = 0;   // Track A caches allocated outside DeviceContext::alloc_dev
     };
@@ -289,7 +338,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // ---- configuration --------------------------------------------------------------------------------------------
     ModelConfig cfg;
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
-    bool row_invariant = true, trace = false, state_valid = true;
+    bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
     float rms_eps = 1e-20f, hc_eps = 1e-6f, weights_scale = 1.5f;
     int hc_iters = 20;
     std::vector<Block> blocks;
@@ -304,12 +353,23 @@ class DeepSeek41Graph final : public ModelGraph {
     std::vector<float> engram_host;                       // [M, 6144] pageable FP32 rows
     std::vector<int32_t> host_ids;                        // [M, 6]
     std::vector<float> host_w;                            // [M, 6]
+    std::vector<std::byte> host_route_packet;             // pageable [M * 6 ids | M * 6 weights]
     std::vector<std::vector<int32_t>> sample_histories_;
+
+    // ---- DSpark (configured before any target weight loads) -------------------------------------------------------
+    std::string dspark_path_;
+    int dspark_k_ = 0;
+    std::optional<dsv41_dspark::DsparkHeader> dspark_header_;
+    int prefill_future_tokens_ = 0;
+    int tap_first_ = 0, tap_rows_ = 0;   // this pass: chunk rows [tap_first_, tap_first_ + tap_rows_) feed the taps
+    int verify_rows_ = 0;                // > 0 during a verify pass: exact rows + rollback saves
 
     // ---- telemetry ------------------------------------------------------------------------------------------------
     uint64_t n_chunks = 0, n_tokens = 0, n_handoffs = 0, n_hits = 0;
     std::array<uint64_t, 2> engram_wait_ns{};
     double forward_s = 0.0;
+    uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0, spec_tokens = 0, spec_empty = 0;
+    double spec_verify_s = 0.0;
 
     // ---- device state. Declaration order is destruction order reversed: devs outlive every buffer, cache and the
     // communicator (ep_comm is declared last, so ~Dsv41Ep6Comm runs before any DeviceContext queue or context dies).
@@ -326,7 +386,15 @@ class DeepSeek41Graph final : public ModelGraph {
     std::array<int, dsv41_graph_detail::kLayers> k_sel{};
     int last_k_blk = 0;
     dsv41_attn::CommitRange last_commit20{};
+    // DSpark buffers (DeviceContext allocations): taps [128, 5120] x 3 on rank 5; per block the raw window slots a
+    // verify pass overwrites for rows 1..5 [5, 512] FP16; per ratio-2 KV source the verify rows' compressor state
+    // [6, 512] FP32 (kv and gate), on the block's owner.
+    std::array<float*, 3> taps{};
+    std::array<sycl::half*, dsv41_graph_detail::kLayers> win_save{};
+    std::array<float*, dsv41_graph_detail::kLayers> comp_save_kv{}, comp_save_gate{};
     std::unique_ptr<dsv41_ep::Dsv41Ep6Comm> ep_comm;
+    // Declared after ep_comm so it is destroyed first; release_device_state() frees it before anything else.
+    std::unique_ptr<DeepSeek41DsparkDrafter> dspark;
 
     // =================================================================================================================
     // Configuration
@@ -798,8 +866,7 @@ class DeepSeek41Graph final : public ModelGraph {
         rk.sel_idx = I(rk.sel_cap);
         rk.win_scratch = take<sycl::half>(d, (size_t(kSwa) + M) * kHeadDim, b);
         rk.router_logits = F(M * kExperts);
-        rk.route_w = F(M * kTopK);
-        rk.route_ids = I(M * kTopK);
+        rk.route_packet = take<std::byte>(d, dsv41_ep::ep6_router_packet_bytes(M * kTopK), b);
         rk.sh_g = F(M * kFf);
         rk.sh_u = F(M * kFf);
         rk.sh_a = F(M * kFf);
@@ -826,8 +893,9 @@ class DeepSeek41Graph final : public ModelGraph {
         if (r == dsv41_ep::kEmbdOwnerRank) rk.tokens = I(M);
         if (r == dsv41_ep::kEmbdOwnerRank || r == 0) rk.embd = F(M * kEmbd);
         if (r == dsv41_ep::kHeadOwnerRank) {
-            rk.head_in = F(kEmbd);
-            rk.logits = F(kVocab);
+            const size_t rows = dspark_on() ? size_t(kVerifyMax) : 1;   // a verify pass needs every row's logits
+            rk.head_in = F(rows * kEmbd);
+            rk.logits = F(rows * kVocab);
             rk.argmax = I(16);
         }
         for (const Block& bl : blocks) {
@@ -835,8 +903,30 @@ class DeepSeek41Graph final : public ModelGraph {
             int32_t* t = I(M * kTopKRows);
             if (d) topk_rows[size_t(bl.il)] = t;
         }
+        if (!dspark_on()) return b;
+        if (r == dsv41_ep::kHeadOwnerRank) {
+            for (float*& t : taps) {
+                float* p = F(size_t(kSwa) * kEmbd);
+                if (d) t = p;
+            }
+        }
+        for (const Block& bl : blocks) {
+            if (bl.owner != r) continue;
+            const size_t il = size_t(bl.il);
+            sycl::half* w = take<sycl::half>(d, size_t(kVerifyMax - 1) * kHeadDim, b);
+            if (d) win_save[il] = w;
+            if (!bl.kv_source || bl.ratio != 2) continue;
+            float* kv = F(size_t(kVerifyMax) * kHeadDim);
+            float* gate = F(size_t(kVerifyMax) * kHeadDim);
+            if (d) {
+                comp_save_kv[il] = kv;
+                comp_save_gate[il] = gate;
+            }
+        }
         return b;
     }
+
+    bool dspark_on() const noexcept { return !dspark_path_.empty(); }
 
     // Track A caches and the EP6 exchange region, estimated for the preflight (both are allocated outside alloc_dev).
     size_t cache_and_comm_estimate(int r) const {
@@ -855,6 +945,8 @@ class DeepSeek41Graph final : public ModelGraph {
         b += 2 * (2 * M * kEmbd * sizeof(float) + M * kStream * sizeof(float) + M * kHc * sizeof(float) + 3 * hit +
                   size_t(4096) * (kHeadDim + kIdxDim) * sizeof(sycl::half) +
                   std::max<size_t>(1, M * kCandTopKBlocks) * sizeof(int32_t)) + 64 * 1024;
+        // DSpark weights and scratch (sycl::malloc_device outside alloc_dev), counted by the drafter's own planner.
+        if (dspark_header_) b += DeepSeek41DsparkDrafter::estimate_vram_bytes(r, *dspark_header_);
         return b;
     }
 
@@ -893,12 +985,14 @@ class DeepSeek41Graph final : public ModelGraph {
         for (auto& d : devs) d.q.wait_and_throw();
     }
 
-    // Wait every queue, then drop the communicator, Track A caches, Engram readers and sampler scratch while every
-    // DeviceContext is still alive. Safe after a partial construction.
+    // Wait every queue, then drop the DSpark drafter, the communicator, Track A caches, Engram readers and sampler
+    // scratch while every DeviceContext is still alive. Safe after a partial construction.
     void release_device_state() noexcept {
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
+        if (dspark) dspark->free();   // its exchanges use ep_comm; its buffers live on devs
+        dspark.reset();
         ep_comm.reset();
         if (devs.size() == size_t(dsv41_graph_detail::kRanks)) {
             for (const Block& bl : blocks) {
@@ -1019,6 +1113,11 @@ class DeepSeek41Graph final : public ModelGraph {
         for (int r = 0; r < kRanks; ++r) queues[size_t(r)] = &devs[size_t(r)].q;
         ep_comm = std::make_unique<dsv41_ep::Dsv41Ep6Comm>(queues, max_chunk, max_chunk * kCandTopKBlocks, 4096, mode,
                                                            true);
+        // DSpark after the communicator it exchanges through; the target's token_embd (rank 4) and output.weight
+        // (rank 5) are shared, not copied.
+        if (dspark_header_)
+            dspark = std::make_unique<DeepSeek41DsparkDrafter>(devs, *ep_comm, *dspark_header_, dspark_k_, tok_embd,
+                                                               output_w, rms_eps, hc_eps, hc_iters, row_invariant);
         for (auto& d : devs) check_reserve(d, "after the runtime buffers");
 
         const size_t M = size_t(max_chunk);
@@ -1027,12 +1126,15 @@ class DeepSeek41Graph final : public ModelGraph {
         engram_host.resize(M * kEngramIn);
         host_ids.resize(M * kTopK);
         host_w.resize(M * kTopK);
+        host_route_packet.resize(dsv41_ep::ep6_router_packet_bytes(M * kTopK));
         sample_histories_.resize(1);
+        const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
-                     "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 | VRAM %.2f GiB\n",
+                     "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
+                     "VRAM %.2f GiB\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
-                     double(total_vram_bytes()) / double(1ull << 30));
+                     int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30));
     }
 
 public:
@@ -1046,6 +1148,18 @@ public:
         max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
         trace = env_flag("B70_DSV41_TRACE", false);
+        packed_router_readback = env_flag("B70_DSV41_PACKED_ROUTER_READBACK", true);
+        // DSpark: validate the whole draft file before any target weight is read.
+        if (const char* draft = std::getenv("B70_DSV41_DSPARK_DRAFT"); draft && *draft) {
+            dspark_k_ = env_int("B70_DSV41_DSPARK_K", DeepSeek41DsparkDrafter::kBlockMax);
+            if (dspark_k_ < 1 || dspark_k_ > DeepSeek41DsparkDrafter::kBlockMax)
+                throw std::invalid_argument("DeepSeek41: B70_DSV41_DSPARK_K must be 1..5, got " +
+                                            std::to_string(dspark_k_));
+            dspark_header_ = DeepSeek41DsparkDrafter::validate_file(draft);
+            dspark_path_ = draft;
+            // A verify pass is one chunk of up to 6 rows. forward_chunk still bounds every chunk by the context.
+            max_chunk = std::max(max_chunk, kVerifyMax);
+        }
         try {
             construct(gguf, cards);
         } catch (...) {
@@ -1067,6 +1181,17 @@ public:
                              (unsigned long long)s.calls, s.seconds, double(s.bytes) / double(1u << 20));
             }
         }
+        if (dspark && (spec_steps || spec_empty)) {
+            const auto& s = dspark->stats();
+            std::fprintf(stderr, "[DeepSeek41] spec dspark(k=%d): %llu verify steps, %llu drafted, %llu accepted "
+                         "(%.1f%%), %.2f tokens/step, %llu empty drafts (%llu reject) | draft %.3f s, verify %.3f s, inject %llu rows "
+                         "%.3f s\n", dspark_k_, (unsigned long long)spec_steps, (unsigned long long)spec_drafted,
+                         (unsigned long long)spec_accepted,
+                         spec_drafted ? 100.0 * double(spec_accepted) / double(spec_drafted) : 0.0,
+                         spec_steps ? double(spec_tokens) / double(spec_steps) : 0.0, (unsigned long long)spec_empty,
+                         (unsigned long long)s.rejected_nonfinite,
+                         s.draft_s, spec_verify_s, (unsigned long long)s.inject_rows, s.inject_s);
+        }
         release_device_state();
     }
 
@@ -1077,16 +1202,9 @@ private:
     // =================================================================================================================
     // Forward
     // =================================================================================================================
-    // Row-invariant projections: VerifyScope is active for the whole chunk, so verify_chunk_cap keeps every launch at
-    // <= kVerifyChunkMax rows on the M = 1 kernel family.
-    // verify_chunk_cap returns M - off unchanged when B70_DSV41_ROW_INVARIANT=0 (no VerifyScope).
+    // Projections: dsv41_graph_detail::project_rows (VerifyScope is active for the whole chunk when row_invariant).
     static void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
-        for (int off = 0; off < M;) {
-            const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
-            launch_gemm(q, w.type, w.ptr, x + size_t(off) * size_t(w.K), y + size_t(off) * size_t(w.N), w.N, w.K, n,
-                        nullptr, false, false, false, false);
-            off += n;
-        }
+        dsv41_graph_detail::project_rows(q, w, x, y, M);
     }
 
     void start_engram(const int32_t* tokens, int M) {
@@ -1152,6 +1270,12 @@ private:
             dsv41_attn::matmul_f32_f32acc(q, b.comp_gate, rk.cur, rk.state_gate, M, kHeadDim, kEmbd);
             gate = rk.state_gate;
         }
+        if (verify_rows_ > 0 && b.ratio == 2) {
+            // Rollback: the pending pair row is the last kept row's state when the kept prefix ends on an odd count.
+            const size_t bytes = size_t(M) * kHeadDim * sizeof(float);
+            q.memcpy(comp_save_kv[size_t(b.il)], rk.state_kv, bytes);
+            q.memcpy(comp_save_gate[size_t(b.il)], rk.state_gate, bytes);
+        }
         // Index K from the normalized, RoPE-free latent: [rows, 512] -> [rows, 128] (BF16 weight widened to FP32).
         const float* idx_k_w = b.idx_attn_k;
         const auto idx_k = [&q, idx_k_w](const float* latent, float* out, int rows) {
@@ -1208,18 +1332,29 @@ private:
         const sycl::half* comp = b.ratio ? comp_rows_for(b) : nullptr;
         const int32_t* topk = b.ratio ? topk_rows[size_t(b.topk_src)] : nullptr;
         const int ks = b.ratio ? k_sel[size_t(b.topk_src)] : 0;
+        if (verify_rows_ > 1) copy_window_rows(b, pos0, 1, M, true);   // slots rows 1..M-1 overwrite (row 0 is kept)
         dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0,
                                              M, b.ratio, rk.win_scratch, rk.attn);
-        // attn_output_a: eight [4096 -> 1024] groups (rows g*1024 .. g*1024 + 1023), concatenated, then attn_output_b.
-        for (int g = 0; g < kOGroups; ++g) {
-            DevWeight wg = b.wo_a;
-            wg.ptr = b.wo_a.ptr + size_t(g) * kOLora * b.wo_a.row_bytes;
-            wg.N = kOLora;
-            dsv41_attn::extract_wo_a_group_in(q, rk.attn, rk.grp_in, M, g);
-            project(q, wg, rk.grp_in, rk.grp_out, M);
-            dsv41_attn::insert_wo_a_group_out(q, rk.grp_out, rk.cat, M, g);
+        dsv41_graph_detail::project_attn_out(q, b.wo_a, b.wo_b, rk.attn, rk.grp_in, rk.grp_out, rk.cat, rk.attn_out, M);
+    }
+
+    // Verify rows [m0, m1) (1 <= m0) <-> win_save rows m - 1 of block b: ring slots (pos0 + m) % 128, at most two runs.
+    void copy_window_rows(const Block& b, int pos0, int m0, int m1, bool save) {
+        using namespace dsv41_graph_detail;
+        if (m0 < 1 || m1 > kVerifyMax || !win_save[size_t(b.il)])
+            throw std::logic_error("DeepSeek41: invalid verify window rollback range");
+        auto& q = devs[size_t(b.owner)].q;
+        sycl::half* ring = windows[size_t(b.il)].ring_f16;
+        sycl::half* keep = win_save[size_t(b.il)];
+        for (int m = m0; m < m1;) {
+            const int slot = (pos0 + m) % kSwa, run = std::min(m1 - m, kSwa - slot);
+            sycl::half* r = ring + size_t(slot) * kHeadDim;
+            sycl::half* k = keep + size_t(m - 1) * kHeadDim;
+            const size_t bytes = size_t(run) * kHeadDim * sizeof(sycl::half);
+            if (save) q.memcpy(k, r, bytes);
+            else q.memcpy(r, k, bytes);
+            m += run;
         }
-        project(q, b.wo_b, rk.cat, rk.attn_out, M);
     }
 
     // The default path keeps one-row GEMMs. Both paths multiply each hit by
@@ -1266,7 +1401,8 @@ private:
         const auto direct = [&](int j) {
             expert(hits[j].local_expert, 1, x + size_t(hits[j].token_idx) * kEmbd, out + size_t(j) * kEmbd);
         };
-        if (row_invariant || M == 1) {
+        // A verify pass always takes the one-hit path: each row must equal its sequential M = 1 decode.
+        if (row_invariant || verify_rows_ > 0 || M == 1) {
             for (int j = 0; j < n_hits; ++j) direct(j);
             launch_dsv41_scale_rows_f32(q, out, n_hits, small, weights_dev);
             return;
@@ -1314,13 +1450,21 @@ private:
         Rank& rk = ranks[size_t(b.owner)];
         // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
         dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd);
-        dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, rk.route_ids, rk.route_w, M, kExperts,
-                                       kTopK, weights_scale, 1e-20f);
-        // Routes to pageable host memory, each copy followed by its own wait.
-        q.memcpy(host_ids.data(), rk.route_ids, size_t(M) * kTopK * sizeof(int32_t));
-        q.wait_and_throw();
-        q.memcpy(host_w.data(), rk.route_w, size_t(M) * kTopK * sizeof(float));
-        q.wait_and_throw();
+        const size_t slots = size_t(M) * kTopK;
+        auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
+        auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
+        dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, route_ids, route_w, M, kExperts, kTopK,
+                                       weights_scale, 1e-20f);
+        // Routes to pageable host memory: one waited copy of the packet, or (packed readback off) two waited copies.
+        if (packed_router_readback) {
+            dsv41_ep::read_ep6_router_packet(q, rk.route_packet, host_route_packet.data(), host_ids.data(),
+                                             host_w.data(), slots);
+        } else {
+            q.memcpy(host_ids.data(), route_ids, slots * sizeof(int32_t));
+            q.wait_and_throw();
+            q.memcpy(host_w.data(), route_w, slots * sizeof(float));
+            q.wait_and_throw();
+        }
         const auto shared = [&] {
             project(q, b.sh_gate, rk.cur, rk.sh_g, M);
             project(q, b.sh_up, rk.cur, rk.sh_u, M);
@@ -1352,6 +1496,10 @@ private:
         Rank& rk = ranks[size_t(b.owner)];
         const uint32_t m = uint32_t(M);
         if (b.engram >= 0) engram_inject(b, M);
+        // DSpark taps: HC mean of the streams entering blocks 37 / 38 / 39 (all on rank 5, next to the drafter).
+        if (tap_rows_ > 0 && b.il >= kTapLayer0 && b.il < kTapLayer0 + 3)
+            dsv41_hc::launch_dsv41_hc_mean(q, rk.streams + size_t(tap_first_) * kStream, taps[size_t(b.il - kTapLayer0)],
+                                           uint32_t(tap_rows_));
         // Attention sublayer: own mix, collapse with the lagged pre (identity at block 0), post with own post / C.
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, rk.pre_a,
                                                rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters);
@@ -1369,30 +1517,27 @@ private:
         q.memcpy(rk.pre_prev, rk.pre_f, size_t(M) * kHc * sizeof(float));  // next attention (or the head) lags here
     }
 
-    // Collapse row M - 1 with block 39's FFN pre, output RMSNorm, 129,280 logits on rank 5.
-    void head(int M) {
+    // Collapse the last `rows` rows of the chunk with block 39's FFN pre, output RMSNorm, 129,280 logits per row on
+    // rank 5 (rows = 1 for prompts and plain decode, every row for a verify pass).
+    void head(int M, int rows) {
         using namespace dsv41_graph_detail;
         constexpr int hr = dsv41_ep::kHeadOwnerRank;
         auto& q = devs[size_t(hr)].q;
         Rank& rk = ranks[size_t(hr)];
-        const size_t last = size_t(M - 1);
-        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams + last * kStream, rk.pre_prev + last * kHc,
-                                                   output_norm, rk.head_in, 1, dsv41_hc::D, rms_eps);
-        project(q, output_w, rk.head_in, rk.logits, 1);
-        if (!logits_selection_active()) launch_argmax(q, rk.logits, kVocab, rk.argmax);
+        const size_t first = size_t(M - rows);
+        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams + first * kStream, rk.pre_prev + first * kHc,
+                                                   output_norm, rk.head_in, uint32_t(rows), dsv41_hc::D, rms_eps);
+        project(q, output_w, rk.head_in, rk.logits, rows);
+        if (!logits_selection_active()) launch_argmax_batched(q, rk.logits, rows, kVocab, rk.argmax);
     }
 
-    int32_t select_token(int pos) {
+    // Sampled / JSON-masked pick from logits row `row` (absolute position pos). A verify row passes its plan row.
+    int32_t sample_row(int row, int pos, const JsonVerifyPlan* plan) {
         using namespace dsv41_graph_detail;
         constexpr int hr = dsv41_ep::kHeadOwnerRank;
         auto& q = devs[size_t(hr)].q;
-        if (!logits_selection_active()) {
-            int32_t tok = -1;
-            q.memcpy(&tok, ranks[size_t(hr)].argmax, sizeof(tok));
-            q.wait_and_throw();
-            return tok;
-        }
-        std::vector<sampler::RankLogits> shards{{&q, ranks[size_t(hr)].logits, uint32_t(kVocab), 0u}};
+        std::vector<sampler::RankLogits> shards{
+            {&q, ranks[size_t(hr)].logits + size_t(row) * kVocab, uint32_t(kVocab), 0u}};
         auto& h = sample_histories_.front();
         h.clear();
         if (sampling_.has_rep()) {
@@ -1402,15 +1547,25 @@ private:
         }
         const uint64_t position = uint64_t(pos);
         uint32_t pick = sampler::kNoToken;
-        sample_target_rows_tp(shards, 1, &position, sample_histories_, &pick, nullptr, 0);
+        sample_target_rows_tp(shards, 1, &position, sample_histories_, &pick, plan, plan ? uint32_t(row) : 0u);
         if (json_active()) sampler::check_masked_token(pick);
         return pick == sampler::kNoToken ? (json_active() ? -1 : 0) : static_cast<int32_t>(pick);
     }
 
-public:
-    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+    int32_t select_token(int pos) {
+        constexpr int hr = dsv41_ep::kHeadOwnerRank;
+        if (!logits_selection_active()) {
+            auto& q = devs[size_t(hr)].q;
+            int32_t tok = -1;
+            q.memcpy(&tok, ranks[size_t(hr)].argmax, sizeof(tok));
+            q.wait_and_throw();
+            return tok;
+        }
+        return sample_row(0, pos, nullptr);
+    }
+
+    void check_chunk(const int32_t* tokens, int M) const {
         using namespace dsv41_graph_detail;
-        if (json_engine_ && json_engine_->stopped()) return -1;
         if (!state_valid)
             throw std::runtime_error("DeepSeek41: the sequence state is invalid after a failed chunk; reset() first");
         if (!tokens || M <= 0 || M > max_chunk || M > max_ctx - cur_pos)
@@ -1419,41 +1574,209 @@ public:
                                         std::to_string(cur_pos) + " of " + std::to_string(max_ctx) + ")");
         for (int m = 0; m < M; ++m)
             if (tokens[m] < 0 || tokens[m] >= kVocab) throw std::out_of_range("DeepSeek41: token outside vocabulary");
-        const double t0 = now_s();
+    }
+
+    // Window rings, compressed rows, pending compressor state and the DSpark rings may be partly written.
+    void fail_closed(size_t hist0) noexcept {
+        state_valid = false;
+        verify_rows_ = 0;
+        for (auto& d : devs) {
+            try { d.q.wait(); } catch (...) {}
+        }
+        try {
+            engram_reader->invalidate_pending();
+            engram_hist->rewind_to(hist0);
+        } catch (...) {}
+        engram_gen = {};
+    }
+
+    // One target pass over tokens[0, M) at positions cur_pos .. cur_pos + M - 1; cur_pos is advanced by the caller.
+    // head_rows: 0, 1 (last row) or M (verify). A verify pass forces exact rows, saves its rollback state and leaves the
+    // DSpark rings to the caller (only the accepted prefix is injected). Fails closed.
+    void run_forward(const int32_t* tokens, int M, int head_rows, bool verify) {
+        using namespace dsv41_graph_detail;
         const size_t hist0 = engram_hist->commit_pos();
         const int pos0 = cur_pos;
+        // Taps: every verify row; otherwise the rows that can still sit in the drafter's 128-slot ring after the rest
+        // of the prompt (prefill_future_tokens_) has been fed.
+        tap_first_ = tap_rows_ = 0;
+        if (dspark) {
+            const int64_t tail = verify ? 0 : std::max<int64_t>(0, int64_t(M) + prefill_future_tokens_ - kSwa);
+            tap_first_ = int(std::min<int64_t>(tail, M));
+            tap_rows_ = M - tap_first_;
+        }
+        verify_rows_ = verify ? M : 0;
         try {
-            VerifyScope scope(row_invariant);
+            VerifyScope scope(row_invariant || verify);
             k_sel.fill(0);
             last_k_blk = 0;
             last_commit20 = {};
             start_engram(tokens, M);  // NVMe reads for both modules overlap the embedding and blocks 0 / 0-13
             embed(tokens, M);
             for (const Block& b : blocks) run_block(b, M, pos0);
-            if (compute_logits) head(M);
+            if (head_rows) head(M, head_rows);
+            if (!verify && tap_rows_ > 0)
+                dspark->inject_taps(taps[0], taps[1], taps[2], pos0 + tap_first_, tap_rows_);
             for (auto& d : devs) d.q.wait_and_throw();
         } catch (...) {
-            // Window rings, compressed rows and pending compressor state may be partly written: fail closed.
-            state_valid = false;
-            for (auto& d : devs) {
-                try { d.q.wait(); } catch (...) {}
-            }
-            try {
-                engram_reader->invalidate_pending();
-                engram_hist->rewind_to(hist0);
-            } catch (...) {}
-            engram_gen = {};
+            fail_closed(hist0);
             throw;
         }
+        verify_rows_ = 0;
+    }
+
+    void count_forward(int M, double t0) {
         cur_pos += M;
         ++n_chunks;
         n_tokens += uint64_t(M);
         forward_s += now_s() - t0;
+    }
+
+    // Keep verify rows [0, n_keep): roll back what rows n_keep .. M - 1 wrote, inject the kept taps into the drafter.
+    void commit_verified(int pos0, size_t hist0, int M, int n_keep, double t0) {
+        using namespace dsv41_graph_detail;
+        try {
+            if (n_keep < 1 || n_keep > M) throw std::logic_error("DeepSeek41: invalid verify commit");
+            if (n_keep < M) {
+                for (const Block& b : blocks) copy_window_rows(b, pos0, n_keep, M, false);
+                // A kept prefix ending on an odd count leaves its last row pending for the next ratio-2 pair; an even
+                // one leaves no pending row the next chunk reads.
+                if ((pos0 + n_keep) % 2)
+                    for (const Block& b : blocks) {
+                        if (!b.kv_source || b.ratio != 2) continue;
+                        auto& q = devs[size_t(b.owner)].q;
+                        const auto& src = sources[size_t(b.il)];
+                        const size_t row = size_t(n_keep - 1) * kHeadDim, bytes = size_t(kHeadDim) * sizeof(float);
+                        q.memcpy(src.pending_kv, comp_save_kv[size_t(b.il)] + row, bytes);
+                        q.memcpy(src.pending_gate, comp_save_gate[size_t(b.il)] + row, bytes);
+                    }
+                engram_hist->rewind_to(hist0 + size_t(n_keep));
+            }
+            dspark->inject_taps(taps[0], taps[1], taps[2], pos0, n_keep);
+            for (auto& d : devs) d.q.wait_and_throw();
+        } catch (...) {
+            fail_closed(hist0);
+            throw;
+        }
+        cur_pos = pos0;
+        count_forward(n_keep, t0);
+    }
+
+    static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
+        return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
+    }
+
+public:
+    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        if (json_engine_ && json_engine_->stopped()) return -1;
+        check_chunk(tokens, M);
+        const double t0 = now_s();
+        const int pos0 = cur_pos;
+        run_forward(tokens, M, compute_logits ? 1 : 0, false);
+        count_forward(M, t0);
         if (trace)
             std::fprintf(stderr, "[DeepSeek41] chunk pos=%d M=%d %.1f ms | Engram wait %.3f / %.3f ms total\n", pos0, M,
                          (now_s() - t0) * 1e3, double(engram_wait_ns[0]) * 1e-6, double(engram_wait_ns[1]) * 1e-6);
         // The state already includes this chunk; a JSON dead end below leaves it consistent.
         return compute_logits ? select_token(cur_pos - 1) : -1;
+    }
+
+    // DSpark step: draft up to k tokens after cur_tok, verify [cur_tok, drafts] in one exact pass, keep the agreeing
+    // prefix plus the target's own next token. Without DSpark (or with no room) this is one plain decode step.
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted,
+                         int* out_accepted, const std::vector<int32_t>* stop_ids) override {
+        using namespace dsv41_graph_detail;
+        constexpr int hr = dsv41_ep::kHeadOwnerRank;
+        out_tokens.clear();
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
+        const int cap = dspark ? std::min({dspark_k_, max_new - 1, std::max(0, max_ctx - cur_pos - 1), max_chunk - 1,
+                                           kVerifyMax - 1})
+                               : 0;
+        if (cap <= 0) {
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            return;
+        }
+        check_chunk(&cur_tok, 1);
+        std::array<int32_t, kVerifyMax> batch{};
+        batch[0] = cur_tok;
+        int nd = 0;
+        try {
+            nd = dspark->draft_block(cur_tok, cap, cur_pos, batch.data() + 1);
+        } catch (...) {
+            // The drafter writes no ring and the target state is untouched: drain the queues and report.
+            for (auto& d : devs) {
+                try { d.q.wait(); } catch (...) {}
+            }
+            throw;
+        }
+        if (nd <= 0) {
+            ++spec_empty;
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            return;
+        }
+        JsonVerifyPlan plan;
+        if (json_active()) {
+            plan = json_verify_plan(batch.data(), nd + 1);
+            if (!plan.rows()) return;
+            nd = plan.rows() - 1;
+        }
+        const int M = nd + 1;
+        check_chunk(batch.data(), M);
+        const double t0 = now_s();
+        const int pos0 = cur_pos;
+        const size_t hist0 = engram_hist->commit_pos();
+        run_forward(batch.data(), M, M, true);
+
+        std::array<int32_t, kVerifyMax> sampled{};
+        int row = 0;
+        try {
+            if (!logits_selection_active()) {
+                auto& q = devs[size_t(hr)].q;
+                q.memcpy(sampled.data(), ranks[size_t(hr)].argmax, size_t(M) * sizeof(int32_t));
+                q.wait_and_throw();
+            } else {
+                // UniversalEngine recorded cur_tok and appends the accepted drafts on return: rows after the first see
+                // their accepted ancestors only for the length of this loop.
+                struct RestoreHistory {
+                    std::vector<int32_t>& hist;
+                    size_t size;
+                    ~RestoreHistory() { hist.resize(size); }
+                } restore{sampling_history, sampling_history.size()};
+                for (row = 0; row < M; ++row) {
+                    sampled[size_t(row)] = sample_row(row, pos0 + row, json_active() ? &plan : nullptr);
+                    if (row + 1 == M || sampled[size_t(row)] != batch[size_t(row) + 1] ||
+                        is_stop(sampled[size_t(row)], stop_ids))
+                        break;
+                    if (sampling_.has_rep()) sampling_history.push_back(batch[size_t(row) + 1]);
+                }
+            }
+        } catch (const sampler::JsonDeadEnd&) {
+            // Rows 0 .. row are genuine (each matched the previous row's pick): keep them, as forward_chunk keeps a
+            // chunk whose selection dead-ends, then report.
+            commit_verified(pos0, hist0, M, std::min(row, M - 1) + 1, t0);
+            throw;
+        } catch (...) {
+            fail_closed(hist0);
+            throw;
+        }
+        int accepted = 0;
+        while (accepted < nd && !is_stop(sampled[size_t(accepted)], stop_ids) &&
+               sampled[size_t(accepted)] == batch[size_t(accepted) + 1])
+            ++accepted;
+        commit_verified(pos0, hist0, M, accepted + 1, t0);
+        out_tokens.assign(sampled.begin(), sampled.begin() + accepted + 1);
+        ++spec_steps;
+        spec_drafted += uint64_t(nd);
+        spec_accepted += uint64_t(accepted);
+        spec_tokens += uint64_t(accepted + 1);
+        spec_verify_s += now_s() - t0;
+        if (trace)
+            std::fprintf(stderr, "[DeepSeek41] verify pos=%d M=%d accepted=%d %.1f ms\n", pos0, M, accepted,
+                         (now_s() - t0) * 1e3);
+        if (out_drafted) *out_drafted = nd;
+        if (out_accepted) *out_accepted = accepted;
     }
 
     void reset() override {
@@ -1468,14 +1791,19 @@ public:
         }
         for (int i = 0; i < 2; ++i)
             mirrors[size_t(i)].reset(devs[size_t(dsv41_ep::kSource20MirrorRanks[size_t(i)])].q);
+        if (dspark) dspark->reset(devs[size_t(dsv41_ep::kHeadOwnerRank)].q);
         for (auto& d : devs) d.q.wait_and_throw();
         cur_pos = 0;
         k_sel.fill(0);
         last_k_blk = 0;
         last_commit20 = {};
+        verify_rows_ = tap_first_ = tap_rows_ = 0;
         state_valid = true;
     }
 
+    void set_prefill_future_tokens(int n_future_tokens) override { prefill_future_tokens_ = std::max(0, n_future_tokens); }
+    int mtp_draft_count() const override { return dspark ? dspark_k_ : 0; }
+    const char* spec_kind() const override { return dspark ? "dspark" : "none"; }
     bool supports_sampling() const override { return true; }
     bool supports_json_schema() const override { return true; }
     int current_pos() const override { return cur_pos; }
@@ -1490,6 +1818,7 @@ public:
         size_t bytes = ep_comm ? ep_comm->total_exchange_bytes() : 0;
         for (const auto& d : devs) bytes += d.total_vram_bytes;
         for (const auto& r : ranks) bytes += r.extra_vram;
+        if (dspark) bytes += dspark->vram_bytes();
         return bytes;
     }
 };

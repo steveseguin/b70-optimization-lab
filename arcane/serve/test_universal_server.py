@@ -841,6 +841,25 @@ class WideMtpServingTest(unittest.TestCase):
                 server.validate_draft_arch("dense-nextn.gguf", arch)
         server.validate_draft_arch("gemma-4-26B-A4B-it-Q4_0-MTP.gguf", "gemma4")
 
+    def test_deepseek41_dspark_draft(self):
+        # Wave-17J: deepseek41 takes --draft <dspark.gguf> [--spec 1..5]; b70_engine checks the 1..5 range.
+        server.validate_draft_arch("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "deepseek41")
+        for spec in (None, 1, 3, 5):
+            with self.subTest(spec=spec):
+                server.validate_inkling_args("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "", "", spec, 0, 1)
+        with self.assertRaisesRegex(ValueError, "--draft requires --slots 1"):
+            server.validate_inkling_args("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "", "", 5, 0, 2)
+        self.assertIn("deepseek41", server.DRAFT_ARCHS)
+        with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1"):
+            server.validate_draft_arch("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "deepseek2")
+        # @@READY reports mtp=<k> spec=dspark; the Ready line names the method and depth.
+        self.assertEqual(server.spec_label("dspark", 5), "dspark(k=5)")
+        self.assertEqual(server.spec_label("dspark", 3, dflash_spec=3), "dspark(k=3)")
+        self.assertEqual(server.spec_label("dflash2", 7, dflash_spec=7), "dflash2(k=7)")
+        self.assertEqual(server.spec_label("lookup", 4), "lookup(k=4)")
+        self.assertEqual(server.spec_label("mtp", 3, True), "3+adaptive")
+        self.assertEqual(server.spec_label("none", 0), "0")
+
     def test_draft_mtp_and_spec_reach_the_engine_command(self):
         # The spawn path forwards --draft with --mtp (or --spec) unchanged; b70_engine validates the arch range.
         for kwargs, flag, value in (({"mtp": 2, "dflash_spec": None}, "--mtp", "2"),

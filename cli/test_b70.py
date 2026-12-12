@@ -2240,6 +2240,38 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                     self.assertEqual(r.returncode, 2, f"{args}: rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}")
                     self.assertNotIn("DISPATCH", r.stdout)
 
+    def test_print_dispatch_deepseek41_dspark_draft(self):
+        # Wave-17J: deepseek41 takes --draft <dspark.gguf> [--spec 1..5] (default 5). The draft must be a readable,
+        # non-empty regular file, --spec needs --draft, and --dflash / --mtp > 0 stay refused: all exit 2 before any
+        # weight loads.
+        binary = self._engine_bin()
+        six = ("--cards", "0,1,2,3,4,5")
+        with tempfile.TemporaryDirectory() as td:
+            gguf = _make_synthetic_gguf(Path(td) / "ds41.gguf", "deepseek41", "DeepSeek-V4.1-Flash")
+            draft = Path(td) / "dspark.gguf"
+            draft.write_bytes(b"GGUF" + b"\0" * 60)
+            empty = Path(td) / "empty.gguf"
+            empty.write_bytes(b"")
+            probe = self._dispatch(binary, gguf, *six)
+            if probe.returncode == 127 and "cannot open shared object file" in probe.stderr:
+                self.skipTest(f"SKIPPED: runtime shared libs unavailable ({probe.stderr.strip()})")
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertIn("arch=deepseek41", probe.stdout)
+            self.assertIn(" spec=0 ", probe.stdout)
+            for args, spec in ((["--draft", str(draft)], 5), (["--draft", str(draft), "--spec", "1"], 1),
+                               (["--draft", str(draft), "--spec", "5"], 5)):
+                with self.subTest("accepted", args=args):
+                    r = self._dispatch(binary, gguf, *six, *args)
+                    self.assertEqual(r.returncode, 0, f"{args}: rc={r.returncode} stderr={r.stderr!r}")
+                    self.assertIn(f" spec={spec} ", r.stdout)
+            for args in (["--spec", "3"], ["--draft", str(draft), "--spec", "0"], ["--draft", str(draft), "--spec", "6"],
+                         ["--draft", str(Path(td) / "missing.gguf")], ["--draft", str(empty)], ["--draft", td],
+                         ["--draft", str(draft), "--mtp", "2"], ["--dflash", td]):
+                with self.subTest("refused", args=args):
+                    r = self._dispatch(binary, gguf, *six, *args)
+                    self.assertEqual(r.returncode, 2, f"{args}: rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}")
+                    self.assertNotIn("DISPATCH", r.stdout)
+
     def test_print_dispatch_refuses_partial_tp_sums_under_lossless(self):
         binary = self._engine_bin()
         with tempfile.TemporaryDirectory() as td:

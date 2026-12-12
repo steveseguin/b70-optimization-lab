@@ -81,6 +81,7 @@ inline constexpr int kConfIn = kHidden + kMarkovRank;  // 5376
 inline constexpr int kTaps = 3;
 inline constexpr int kTapWidth = kTaps * kHidden;      // 15360
 inline constexpr int kMaskToken = 128799;
+inline constexpr int32_t kInvalidProposal = -1;
 inline constexpr std::array<int, kTaps> kTargetLayers = {37, 38, 39};
 inline constexpr int kSubGroup = 16;
 inline constexpr int kRankPerLane = kMarkovRank / kSubGroup;
@@ -501,7 +502,7 @@ private:
 inline float bf16_to_f32(uint16_t h) { return std::bit_cast<float>(uint32_t(h) << 16); }
 inline float sigmoid_ref(float z) { return 1.0f / (1.0f + std::exp(-z)); }
 
-// ggml_vec_argmax_f32, literally.
+// ggml_vec_argmax_f32, literally (kept unchanged for existing callers).
 inline int32_t argmax_ggml(const float* x, int n) {
     if (n < 1 || !x) throw std::invalid_argument("dspark argmax: bad arguments");
     float mx = -std::numeric_limits<float>::infinity();
@@ -509,6 +510,23 @@ inline int32_t argmax_ggml(const float* x, int n) {
     for (int i = 0; i < n; ++i) {
         mx = mx > x[i] ? mx : x[i];
         if (mx == x[i]) idx = i;
+    }
+    return idx;
+}
+
+// Nonfinite-safe Markov proposal argmax (#358): finite values follow ggml's tie rule (last index of maximum wins);
+// intentional -INFINITY entries are valid masks; any NaN/+INFINITY or all-(-INFINITY) row yields kInvalidProposal (-1).
+inline int32_t argmax_markov_proposal(const float* x, int n) {
+    if (n < 1 || !x) throw std::invalid_argument("dspark argmax: bad arguments");
+    float mx = -std::numeric_limits<float>::infinity();
+    int32_t idx = kInvalidProposal;
+    for (int i = 0; i < n; ++i) {
+        const float v = x[i];
+        if (!(v < std::numeric_limits<float>::infinity())) return kInvalidProposal;
+        if (v > -std::numeric_limits<float>::infinity() && (idx < 0 || v >= mx)) {
+            mx = v;
+            idx = i;
+        }
     }
     return idx;
 }
@@ -558,12 +576,18 @@ inline void markov_head_cpu(int32_t anchor, int M, int V, int H, const float* ba
         throw std::invalid_argument("dspark markov: null pointer");
     int32_t prev = anchor;
     for (int i = 0; i < M; ++i) {
-        const uint16_t* w1p = w1 + size_t(prev) * kMarkovRank;
         float* ci = col + size_t(i) * V;
+        if (prev < 0 || prev >= V) {
+            std::fill_n(ci, V, std::numeric_limits<float>::quiet_NaN());
+            if (conf_proj && conf) conf[i] = std::numeric_limits<float>::quiet_NaN();
+            prev = draft[i] = kInvalidProposal;
+            continue;
+        }
+        const uint16_t* w1p = w1 + size_t(prev) * kMarkovRank;
         const float* bi = base + size_t(i) * V;
         for (int v = 0; v < V; ++v) ci[v] = bi[v] + markov_bias_cpu(w2 + size_t(v) * kMarkovRank, w1p);
         if (conf_proj && conf) conf[i] = sigmoid_ref(conf_logit_cpu(conf_proj, hc_out + size_t(i) * H, w1p, H));
-        prev = draft[i] = argmax_ggml(ci, V);
+        prev = draft[i] = argmax_markov_proposal(ci, V);
     }
 }
 
@@ -578,12 +602,13 @@ inline void concat_target_taps_cpu(const float* t0, const float* t1, const float
 }
 
 // Mode 2 uses the anchor's SWA cutoff for the entire non-causal draft block.
-// Each query sees the same 0..127 committed rows followed by all B inline keys.
+// Because single-pass DSpark increments n_swa by 1 (dflash.cpp:98-102), each
+// query sees up to kSwa (128) committed rows followed by all B inline keys.
 namespace detail {
 inline int block_history(int pos0, int B) {
     dsv41_attn::detail::end_pos(pos0, B);
     if (B > kBlockSize) throw std::invalid_argument("dspark attention: block exceeds 5 tokens");
-    return std::min(pos0, kSwa - 1);
+    return std::min(pos0, kSwa);
 }
 
 // Map the launch to the surviving suffix, with exactly one writer per element.
@@ -621,11 +646,11 @@ inline void attend_dspark_block_cpu(const uint16_t* ring_f16_bits, const float* 
 
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
     const auto rope = attn::resolve_rope(0);
-    static_assert(kSwa - 1 + kBlockSize <= kSubGroup * kSubGroup);
+    static_assert(kSwa + kBlockSize <= kSubGroup * kSubGroup);
     for (int head = 0; head < B * kHeads; ++head) {
         const float* query = q_rot + head * kHeadDim;
         const float sink = sinks[head % kHeads];
-        float mx = sink, logits[kSwa - 1 + kBlockSize];
+        float mx = sink, logits[kSwa + kBlockSize];
         for (int j = 0; j < count; ++j) {
             const float* key = keys.data() + j * kHeadDim;
             float lanes[kSubGroup]{};
@@ -734,6 +759,7 @@ using b70::dsv41_mxfp4::detail::Properties;
 inline constexpr int kRowsPerWg = 8;
 inline constexpr int kWg = kRowsPerWg * kSubGroup;
 inline constexpr int kArgmaxChunk = 1024;
+inline constexpr int32_t kPoisonIdx = -2;
 
 inline float bf16_dev(uint16_t h) { return std::bit_cast<float>(uint32_t(h) << 16); }
 
@@ -745,13 +771,15 @@ inline float sg_sum(const sycl::sub_group& sg, float v) {
     return v;
 }
 
-// ggml tie rule: equal values resolve to the larger index.
+// ggml tie rule with #358 poison propagation: kPoisonIdx (-2) beats all, kInvalidProposal (-1) yields to any finite
+// candidate >= 0, and equal finite maxima resolve to the larger index.
 inline void sg_argmax(const sycl::sub_group& sg, float& v, int32_t& i) {
 #pragma unroll
     for (uint32_t off = 8; off >= 1; off >>= 1) {
         const float ov = sycl::permute_group_by_xor(sg, v, off);
         const int32_t oi = sycl::permute_group_by_xor(sg, i, off);
-        if (ov > v || (ov == v && oi > i)) {
+        if (i != kPoisonIdx &&
+            (oi == kPoisonIdx || (oi >= 0 && (i < 0 || ov > v || (ov == v && oi > i))))) {
             v = ov;
             i = oi;
         }
@@ -778,14 +806,18 @@ struct MarkovCol : Properties {
         const int lane = int(sg.get_local_linear_id());
         const int v = int(it.get_group(0)) * kRowsPerWg + int(sg.get_group_linear_id());
         if (v >= V) return;
+        const size_t o = size_t(step) * V + size_t(v);
         const int32_t prev = tok[step];
+        if (prev < 0 || prev >= V) {
+            if (lane == 0) col[o] = std::numeric_limits<float>::quiet_NaN();
+            return;
+        }
         const uint16_t* a = w1 + size_t(prev) * kMarkovRank + size_t(lane) * kRankPerLane;
         const uint16_t* b = w2 + size_t(v) * kMarkovRank + size_t(lane) * kRankPerLane;
         float s = 0.0f;
 #pragma unroll
         for (int j = 0; j < kRankPerLane; ++j) s = s + bf16_dev(b[j]) * bf16_dev(a[j]);
         s = sg_sum(sg, s);
-        const size_t o = size_t(step) * V + size_t(v);
         if (lane == 0) col[o] = base[o] + s;
     }
 };
@@ -801,6 +833,10 @@ struct ConfHead : Properties {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = int(sg.get_local_linear_id());
         const int32_t prev = tok[step];
+        if (prev < 0) {
+            if (lane == 0) conf[step] = std::numeric_limits<float>::quiet_NaN();
+            return;
+        }
         const float* hr = hc + size_t(step) * H;
         const uint16_t* w1p = w1 + size_t(prev) * kMarkovRank;
         const int F = H + kMarkovRank;
@@ -826,16 +862,22 @@ struct ArgmaxPartial : Properties {
         if (c >= chunks) return;
         const float* row = col + size_t(step) * V;
         float bv = -std::numeric_limits<float>::infinity();
-        int32_t bi = -1;
+        int32_t bi = kInvalidProposal;
+        bool poison = false;
         for (int t = 0; t < kArgmaxChunk / kSubGroup; ++t) {
             const int k = c * kArgmaxChunk + t * kSubGroup + lane;
             if (k < V) {
                 const float x = row[k];
-                if (x >= bv) {
+                poison = poison || !(x < std::numeric_limits<float>::infinity());
+                if (x > -std::numeric_limits<float>::infinity() && (bi < 0 || x >= bv)) {
                     bv = x;
                     bi = k;
                 }
             }
+        }
+        if (poison) {
+            bv = std::numeric_limits<float>::quiet_NaN();
+            bi = kPoisonIdx;
         }
         sg_argmax(sg, bv, bi);
         if (lane == 0) {
@@ -854,17 +896,24 @@ struct ArgmaxFinal : Properties {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = int(sg.get_local_linear_id());
         float bv = -std::numeric_limits<float>::infinity();
-        int32_t bi = -1;
+        int32_t bi = kInvalidProposal;
+        bool poison = false;
         for (int c = lane; c < chunks; c += kSubGroup) {
             const float x = pv[c];
             const int32_t xi = pi[c];
-            if (x > bv || (x == bv && xi > bi)) {
+            poison = poison || (xi == kPoisonIdx) || !(x < std::numeric_limits<float>::infinity());
+            if (xi >= 0 && x > -std::numeric_limits<float>::infinity() &&
+                (bi < 0 || x > bv || (x == bv && xi > bi))) {
                 bv = x;
                 bi = xi;
             }
         }
+        if (poison) {
+            bv = std::numeric_limits<float>::quiet_NaN();
+            bi = kPoisonIdx;
+        }
         sg_argmax(sg, bv, bi);
-        if (lane == 0) tok[step + 1] = bi < 0 ? 0 : bi;
+        if (lane == 0) tok[step + 1] = bi >= 0 ? bi : kInvalidProposal;
     }
 };
 

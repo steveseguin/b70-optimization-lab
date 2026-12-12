@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -42,6 +43,17 @@
 #if defined(__linux__)
 #include <unistd.h>
 #endif
+
+// --draft for deepseek41 (DSpark): an existing, readable, non-empty regular file, checked before any weight loads.
+static bool readable_nonempty_file(const std::string& path) {
+    std::error_code ec;
+    const std::filesystem::path p(path);
+    if (path.empty() || !std::filesystem::is_regular_file(p, ec) || ec) return false;
+    const auto size = std::filesystem::file_size(p, ec);
+    if (ec || size == 0) return false;
+    std::ifstream f(p, std::ios::binary);
+    return f.good();
+}
 
 // "1,2,3" (empty items skipped): every item a decimal integer >= 0. Returns "" or the reason.
 static std::string parse_csv_tokens(const std::string& s, std::vector<int32_t>& out) {
@@ -1308,6 +1320,8 @@ int main(int argc, char** argv) {
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
+                "                  [--draft <dspark-DeepSeek-V4.1-*.gguf> [--spec 1..5]]   (deepseek41 DSpark; default k=5;\n"
+                "                    lossless: the target verifies every draft; B70_DSV41_DSPARK_PMIN=0..1 confidence cut)\n"
                 "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1)\n"
                 "                    Supported GGUF architectures: deepseek2, glm4moelite, llama, qwen2, qwen3, qwen3moe,\n"
                 "                    phi3, minicpm5, lfm3, lfm2 and lfm2moe.\n"
@@ -1935,6 +1949,7 @@ int main(int argc, char** argv) {
     // Wave-17H: DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly six cards (blocks split 8/6/6/8/4/8,
     // 64 routed experts of every block per card), one sequence, lossless with FP16 KV only. Checked before
     // --print-dispatch so a wrong topology exits 2 without touching 154 GiB of weights.
+    int dsv41_spec_k = 0;   // deepseek41 DSpark depth (0 = no drafter)
     if (detected_arch == "deepseek41") {
         if (cards.size() != 6) {
             std::fprintf(stderr, "ERROR: deepseek41 needs exactly six GPUs (--cards 0,1,2,3,4,5; got %zu)\n",
@@ -1950,9 +1965,24 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (!dflash_dir.empty() || (mtp_explicit && mtp_draft != 0)) {
-            std::fprintf(stderr, "ERROR: deepseek41 does not yet support --dflash or --mtp drafting\n");
+            std::fprintf(stderr, "ERROR: deepseek41 has no --dflash or --mtp drafter; use --draft <dspark.gguf> "
+                                 "[--spec 1..5]\n");
             return 2;
         }
+        // Wave-17J: DSpark block drafter (deepseek41_dspark.hpp). Default depth k = 5 (the file's block size).
+        if (spec_explicit && draft_path.empty()) {
+            std::fprintf(stderr, "ERROR: --spec needs --draft <dspark.gguf> with deepseek41\n");
+            return 2;
+        }
+        if (spec_explicit && (spec_k < 1 || spec_k > 5)) {
+            std::fprintf(stderr, "ERROR: --spec must be 1..5 with a deepseek41 DSpark --draft (got %d)\n", spec_k);
+            return 2;
+        }
+        if (!draft_path.empty() && !readable_nonempty_file(draft_path)) {
+            std::fprintf(stderr, "ERROR: --draft %s is not a readable, non-empty regular file\n", draft_path.c_str());
+            return 2;
+        }
+        dsv41_spec_k = draft_path.empty() ? 0 : (spec_explicit ? spec_k : 5);
 #if defined(__linux__)
         // Live free VRAM on all six cards for the load preflight: Sysman must be on before the first SYCL call.
         setenv("ZES_ENABLE_SYSMAN", "1", 0);
@@ -1980,9 +2010,10 @@ int main(int argc, char** argv) {
         }
         qwen35_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);
         mtp_draft = 0;   // the depth travels via B70_QWEN35_MTP_K; UniversalEngine's --mtp is the Qwen4 blk.40 knob
-    } else if (!draft_path.empty()) {
+    } else if (!draft_path.empty() && detected_arch != "deepseek41") {
         if (detected_arch != "gemma4") {
-            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4, Qwen3.5/3.8, or Inkling-2 target (got %s)\n",
+            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4, Qwen3.5/3.8, Inkling-2, or DeepSeek-V4.1 (DSpark) "
+                                 "target (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
         }
@@ -2008,7 +2039,8 @@ int main(int argc, char** argv) {
     }
     const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
-        const int disp_spec = !dflash_dir.empty() ? spec_k
+        const int disp_spec = detected_arch == "deepseek41" ? dsv41_spec_k
+                            : !dflash_dir.empty() ? spec_k
                             : (is_qwen35_family && qwen35_mtp_k > 0 ? qwen35_mtp_k
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
         std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s lookup=%d\n",
@@ -2063,10 +2095,19 @@ int main(int argc, char** argv) {
     }
 
     // Wave-12A: pass validated Gemma-4 MTP draft path/depth via env (always clearing stale env when omitted).
+// Wave-17J: the deepseek41 DSpark draft path / depth travel the same way and are always cleared otherwise.
 #if defined(__linux__)
     unsetenv("B70_QWEN35_MTP_DRAFT");
     unsetenv("B70_QWEN35_MTP_K");
-    if (is_qwen35_family && (!draft_path.empty() || qwen35_mtp_k > 0)) {
+    unsetenv("B70_DSV41_DSPARK_DRAFT");
+    unsetenv("B70_DSV41_DSPARK_K");
+    if (detected_arch == "deepseek41" && dsv41_spec_k > 0) {
+        unsetenv("B70_GEMMA4_MTP_DRAFT");
+        unsetenv("B70_GEMMA4_MTP_K");
+        setenv("B70_DSV41_DSPARK_DRAFT", draft_path.c_str(), 1);
+        setenv("B70_DSV41_DSPARK_K", std::to_string(dsv41_spec_k).c_str(), 1);
+        std::fprintf(stderr, "[b70_engine] spec=dspark(k=%d) draft=%s\n", dsv41_spec_k, draft_path.c_str());
+    } else if (is_qwen35_family && (!draft_path.empty() || qwen35_mtp_k > 0)) {
         unsetenv("B70_GEMMA4_MTP_DRAFT");
         unsetenv("B70_GEMMA4_MTP_K");
         if (!draft_path.empty()) setenv("B70_QWEN35_MTP_DRAFT", draft_path.c_str(), 1);

@@ -387,14 +387,34 @@ void cpu_markov_chain() {
         threw = true;
     }
     check(threw, "markov_head_cpu rejects block_drafts > dflash.block_size (5)");
+
+    // Issue #358: CPU nonfinite contract cases (keeping argmax_ggml finite control distinct).
+    const float nf_a[] = {9.f, std::numeric_limits<float>::quiet_NaN(), 1.f};
+    const float nf_b[] = {9.f, std::numeric_limits<float>::quiet_NaN(), 1.f, std::numeric_limits<float>::quiet_NaN()};
+    const float nf_tie[] = {3.f, 3.f, -1.f};
+    const float nf_mask[] = {-INFINITY, -5.f, -INFINITY, -2.f, -INFINITY};
+    const float nf_all_minf[] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    const float nf_pinf[] = {9.f, std::numeric_limits<float>::infinity(), 1.f};
+    std::vector<float> nf_1027(1027, -INFINITY);
+    nf_1027[3] = 90.f;
+    nf_1027[1023] = std::numeric_limits<float>::quiet_NaN();
+    nf_1027[1025] = 9.f;
+    check(ds::argmax_markov_proposal(nf_a, 3) == ds::kInvalidProposal &&
+              ds::argmax_markov_proposal(nf_b, 4) == ds::kInvalidProposal &&
+              ds::argmax_markov_proposal(nf_1027.data(), 1027) == ds::kInvalidProposal &&
+              ds::argmax_markov_proposal(nf_tie, 3) == 1 &&
+              ds::argmax_markov_proposal(nf_mask, 5) == 3 &&
+              ds::argmax_markov_proposal(nf_all_minf, 4) == ds::kInvalidProposal &&
+              ds::argmax_markov_proposal(nf_pinf, 3) == ds::kInvalidProposal,
+          "argmax_markov_proposal (#358): NaN/+inf/all-(-inf) -> -1, mixed -inf masks and finite ties preserved");
 }
 
 // ---- Mode 1 injection and Mode 2 block-uniform SWA --------------------------------
 constexpr int kRingElems = ds::kSwa * ds::kHeadDim;
 constexpr int kInjectPos = 127;
-constexpr int kPositions[] = {0, 7, 127, 300};
+constexpr int kPositions[] = {0, 7, 127, 128, 300};
 constexpr int kBlocks[] = {1, 2, 5};
-constexpr int kInjections[] = {1, 5, 200};
+constexpr int kInjections[] = {1, 5, 128, 129, 200};
 
 // Scalar commit in token order, including all overwritten rows when M > 128.
 std::vector<uint16_t> commit_reference(const std::vector<float>& kv, int pos0) {
@@ -415,9 +435,9 @@ struct AttentionCase {
         query = random_f32(rng, size_t(B) * ds::kQDim, -2, 2);
         kv = random_f32(rng, size_t(B) * ds::kHeadDim, -1, 1);
         sinks = random_f32(rng, ds::kHeads, -1, 3);
-        // Independent mask on absolute positions, without looking up the ring.
+        // Independent mask on absolute positions, without looking up the ring (dflash.cpp:98-102, n_swa=129).
         for (int t = 0; t < pos + B; ++t) {
-            if (pos - t >= 128) continue;
+            if (pos - t > 128) continue;
             const float* row = t < pos ? past.data() + t * 512 : kv.data() + (t - pos) * 512;
             for (int d = 0; d < 512; ++d) window.push_back(float(static_cast<_Float16>(row[d])));
         }
@@ -678,11 +698,31 @@ void gpu_attention(sycl::queue& q) {
         Dev<float> query(q, c.query), kv(q, c.kv), sinks(q, c.sinks), out(q, c.ref.size());
         Dev<sycl::half> scratch(q, size_t(ds::kSwa + B) * ds::kHeadDim);
         if (pos == 0 && B == 1) {
+            sycl::queue unordered{q.get_device()};
             check(rejects_argument([&] {
+                ds::attend_dspark_block(unordered, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p);
+            }) && rejects_argument([&] {
+                ds::write_dspark_injected_kv(unordered, ring.p, kv.p, pos, B);
+            }) && rejects_argument([&] {
+                ds::attend_dspark_block(q, nullptr, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p);
+            }) && rejects_argument([&] {
+                ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, -1, B, scratch.p, out.p);
+            }) && rejects_argument([&] {
+                ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, ds::kBlockSize + 1, scratch.p, out.p);
+            }) && rejects_argument([&] {
+                ds::write_dspark_injected_kv(q, ring.p, kv.p, pos, 0);
+            }) && rejects_argument([&] {
+                ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, query.p);
+            }) && rejects_argument([&] {
+                ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, kv.p);
+            }) && rejects_argument([&] {
+                ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, sinks.p);
+            }) && rejects_argument([&] {
                 ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, ring.p, out.p);
             }) && rejects_argument([&] {
                 ds::write_dspark_injected_kv(q, ring.p, reinterpret_cast<const float*>(ring.p), pos, B);
-            }), "GPU attention and injection reject ring aliases");
+            }), "GPU attention and injection reject invalid queues, nulls, ranges, and aliases");
+            unordered.wait_and_throw();
         }
         out.poison();
         scratch.poison();
@@ -757,6 +797,139 @@ void gpu_markov(sycl::queue& q, int32_t anchor, int M, int V, const std::vector<
               fmt(", argmax chain identical, %.2f ms", (t1 - t0) * 1e3));
 }
 
+void gpu_markov_check_case(sycl::queue& q, int32_t anchor, int M, int V, const std::vector<float>& base,
+                           const std::vector<float>& hc, const std::vector<uint16_t>& w1,
+                           const std::vector<uint16_t>& w2, const std::vector<float>& cp,
+                           const std::vector<int32_t>& want_drafts, const char* tag) {
+    const size_t H = ds::kHidden;
+    std::vector<float> col(size_t(M) * V), conf(static_cast<size_t>(M));
+    std::vector<int32_t> draft(static_cast<size_t>(M));
+    ds::markov_head_cpu(anchor, M, V, int(H), base.data(), hc.data(), w1.data(), w2.data(), cp.data(), col.data(),
+                        conf.data(), draft.data());
+    Dev<float> dbase(q, base), dhc(q, hc), dcp(q, cp), dcol(q, col.size()), dconf(q, conf.size());
+    Dev<uint16_t> dw1(q, w1), dw2(q, w2);
+    Dev<int32_t> dtok(q, size_t(M) + 1);
+    const int chunks = ds::markov_argmax_chunks(V);
+    Dev<float> pv(q, size_t(chunks));
+    Dev<int32_t> pi(q, size_t(chunks));
+    dcol.poison();
+    dconf.poison();
+    dtok.poison();
+    ds::MarkovDeviceArgs a;
+    a.anchor = anchor;
+    a.M = M;
+    a.V = V;
+    a.H = int(H);
+    a.base = dbase.p;
+    a.hc_out = dhc.p;
+    a.w1 = dw1.p;
+    a.w2 = dw2.p;
+    a.conf_proj = dcp.p;
+    a.col = dcol.p;
+    a.conf = dconf.p;
+    a.tok = dtok.p;
+    a.part_val = pv.p;
+    a.part_idx = pi.p;
+    ds::launch_markov_head(q, a).wait_and_throw();
+    const auto gtok = dtok.down();
+    const auto gconf = dconf.down();
+    bool ok = gtok[0] == anchor && draft == want_drafts;
+    for (int i = 0; i < M; ++i) ok = ok && (gtok[size_t(i) + 1] == draft[size_t(i)]);
+    for (int i = 0; i < M; ++i) {
+        if (std::isnan(conf[size_t(i)]) != std::isnan(gconf[size_t(i)])) ok = false;
+    }
+    check(ok, (std::string("GPU markov #358 ") + tag).c_str());
+}
+
+void gpu_markov_nonfinite(sycl::queue& q) {
+    const uint16_t kBf16NaN = 0x7FC0u;
+    const uint16_t kBf16One = 0x3F80u;
+    auto make_zero_weights = [&](int V, int M) { return synthetic_markov(0x358ULL, V, M); };
+
+    // 1. [9, NaN, 1] & [9, NaN, 1, NaN] in base logits
+    {
+        auto c = make_zero_weights(3, 2);
+        std::fill(c.w1.begin(), c.w1.end(), uint16_t(0));
+        std::fill(c.w2.begin(), c.w2.end(), uint16_t(0));
+        c.base = {9.f, std::numeric_limits<float>::quiet_NaN(), 1.f, 2.f, 3.f, 4.f};
+        gpu_markov_check_case(q, 0, 2, 3, c.base, c.hc, c.w1, c.w2, c.cp, {-1, -1}, "[9, NaN, 1] -> -1");
+    }
+    {
+        auto c = make_zero_weights(4, 2);
+        std::fill(c.w1.begin(), c.w1.end(), uint16_t(0));
+        std::fill(c.w2.begin(), c.w2.end(), uint16_t(0));
+        c.base = {9.f, std::numeric_limits<float>::quiet_NaN(), 1.f, std::numeric_limits<float>::quiet_NaN(),
+                  1.f, 2.f, 3.f, 4.f};
+        gpu_markov_check_case(q, 0, 2, 4, c.base, c.hc, c.w1, c.w2, c.cp, {-1, -1}, "[9, NaN, 1, NaN] -> -1");
+    }
+    // 2. 1027-entry 1023/1024 boundary: otherwise -inf, idx 3=90, 1023=NaN, 1025=9
+    {
+        const int V = 1027;
+        auto c = make_zero_weights(V, 2);
+        std::fill(c.w1.begin(), c.w1.end(), uint16_t(0));
+        std::fill(c.w2.begin(), c.w2.end(), uint16_t(0));
+        std::fill(c.base.begin(), c.base.end(), -INFINITY);
+        c.base[3] = 90.f;
+        c.base[1023] = std::numeric_limits<float>::quiet_NaN();
+        c.base[1025] = 9.f;
+        gpu_markov_check_case(q, 0, 2, V, c.base, c.hc, c.w1, c.w2, c.cp, {-1, -1}, "V=1027 idx 1023=NaN -> -1");
+    }
+    // 3. NaN created by corrected logit (finite base + w2 NaN at idx 1024)
+    {
+        const int V = 1030;
+        auto c = make_zero_weights(V, 2);
+        std::fill(c.w1.begin(), c.w1.end(), kBf16One);
+        std::fill(c.w2.begin(), c.w2.end(), uint16_t(0));
+        c.w2[size_t(1024) * ds::kMarkovRank] = kBf16NaN;
+        std::fill(c.base.begin(), c.base.end(), 1.f);
+        c.base[1025] = 10.f;
+        gpu_markov_check_case(q, 5, 2, V, c.base, c.hc, c.w1, c.w2, c.cp, {-1, -1},
+                              "corrected-logit NaN at idx 1024 -> -1");
+    }
+    // 4. Mixed finite + -inf masks, all -inf, +inf, and tied finite [3, 3, -1]
+    {
+        const int V = 2051;
+        auto c = make_zero_weights(V, 2);
+        std::fill(c.w1.begin(), c.w1.end(), uint16_t(0));
+        std::fill(c.w2.begin(), c.w2.end(), uint16_t(0));
+        std::fill(c.base.begin(), c.base.end(), -INFINITY);
+        c.base[5] = -3.f;
+        c.base[2049] = -1.f;
+        c.base[size_t(V) + 7] = 4.f;
+        c.base[size_t(V) + 2050] = 4.f;
+        gpu_markov_check_case(q, 0, 2, V, c.base, c.hc, c.w1, c.w2, c.cp, {2049, 2050},
+                              "V=2051 mixed -inf masks + ties");
+    }
+    {
+        const int V = 1030;
+        auto c = make_zero_weights(V, 1);
+        std::fill(c.w1.begin(), c.w1.end(), uint16_t(0));
+        std::fill(c.w2.begin(), c.w2.end(), uint16_t(0));
+        std::fill(c.base.begin(), c.base.end(), -INFINITY);
+        gpu_markov_check_case(q, 0, 1, V, c.base, c.hc, c.w1, c.w2, c.cp, {-1}, "all -inf -> -1");
+        c.base[1029] = std::numeric_limits<float>::infinity();
+        gpu_markov_check_case(q, 0, 1, V, c.base, c.hc, c.w1, c.w2, c.cp, {-1}, "+inf -> -1");
+    }
+    {
+        auto c = make_zero_weights(3, 1);
+        std::fill(c.w1.begin(), c.w1.end(), uint16_t(0));
+        std::fill(c.w2.begin(), c.w2.end(), uint16_t(0));
+        c.base = {3.f, 3.f, -1.f};
+        gpu_markov_check_case(q, 0, 1, 3, c.base, c.hc, c.w1, c.w2, c.cp, {1}, "finite tie [3, 3, -1] -> 1");
+    }
+    // 5. Full vocab step-2 NaN after valid steps 0..1
+    {
+        auto c = make_zero_weights(ds::kVocab, 4);
+        std::vector<float> col(size_t(4) * ds::kVocab), conf(4);
+        std::vector<int32_t> draft(4);
+        ds::markov_head_cpu(17, 2, ds::kVocab, ds::kHidden, c.base.data(), c.hc.data(), c.w1.data(), c.w2.data(),
+                            c.cp.data(), col.data(), conf.data(), draft.data());
+        c.base[size_t(2) * ds::kVocab + 1023] = std::numeric_limits<float>::quiet_NaN();
+        gpu_markov_check_case(q, 17, 4, ds::kVocab, c.base, c.hc, c.w1, c.w2, c.cp,
+                              {draft[0], draft[1], -1, -1}, "V=129280 step 2 NaN -> steps 2..3 invalid (-1)");
+    }
+}
+
 int run_gpu(const RealData& rd) {
     const char* sel = std::getenv("ONEAPI_DEVICE_SELECTOR");
     if (!sel || std::string(sel) != "level_zero:5") {
@@ -798,6 +971,7 @@ int run_gpu(const RealData& rd) {
     } else {
         std::printf("SKIPPED GPU real-weight markov chain: checkpoint not present\n");
     }
+    gpu_markov_nonfinite(q);
     q.wait_and_throw();
     return 0;
 }

@@ -1,0 +1,769 @@
+#pragma once
+// models/deepseek41_dspark.hpp — DSpark block drafter for DeepSeek-V4.1-Flash-1017 on six Arc Pro B70 (EP6).
+// Wave-17J Track B. Reference: llama.cpp b12588-dsv41 (2026-11-08) src/models/dflash.cpp graph_dsv41 and
+// build_dspark_markov_head; device kernels and the GGUF parser are Track A's (deepseek41_dspark_core.hpp,
+// xe2_dsv41_mxfp4.hpp, xe2_dsv41_hc.hpp, xe2_dsv41_moe.hpp, dsv41_ep.hpp).
+//
+// Part of deepseek41_graph.hpp: include ONLY from there (after namespace dsv41_graph_detail, whose ScaleWeights32,
+// launch_dsv41_scale_rows_f32, project_rows, project_attn_out and mem_available_mib this file reuses).
+//
+// Placement. Every rank holds its 22/22/21/21/21/21 slice of the 128 MXFP4 experts of all three stages. Everything
+// else (fc, norms, attention, HC, router, shared expert, Markov head, the three FP16 rings, block scratch) lives on
+// rank 5 next to the target head, whose output.weight the drafter shares (never copies). Block rows are embedded
+// with the target's token_embd on rank 4 and handed to rank 5 through the EP6 communicator.
+//
+// Two modes (dflash.cpp graph_dsv41):
+//   inject_taps  taps = HC means at the input of target blocks 37 / 38 / 39 (on rank 5, [n, 5120] each) ->
+//                fc -> RMS(enc.output_norm) -> per stage wkv -> RMS(attn_kv_a_norm) -> RoPE (ratio 0, base 10000,
+//                no YaRN) -> FP16 ring slot pos % 128. Only the last 128 rows can survive, so only those are computed.
+//   draft_block  rows [anchor, mask 128799 x (k - 1)] at positions pos0 .. pos0 + k - 1 (k = --spec, llama's n_max),
+//                single-pass HC (identity pre-mix at stage 0), non-causal attention over the anchor's ring window plus
+//                every block key (attend_dspark_block, never writes a ring), MoE top-3 of 128 + shared expert. The
+//                final collapse uses the last FFN pre (no hc_head): conf_proj reads it raw, the target output.weight
+//                reads RMS(dspark output_norm). Markov head: col = logits + W2 . W1[prev], prev_0 = anchor, draft i
+//                from row i (sample_from_anchor), argmax ties to the last index.
+//
+// Drafts are proposals only: the target verifies every token, so the drafter can never change the output. Its own
+// arithmetic still runs under VerifyScope(row_invariant) so proposals do not depend on how the prompt was chunked.
+//
+// The release file's RMS / HC epsilons, Sinkhorn iterations (1e-20 / 1e-6 / 20) and SwiGLU limits (10 / 10 for every
+// stage) equal the target's; Track A's DsparkHeader does not parse them, so the graph passes the target values and
+// kSwigluClamp is fixed at 10.
+//
+// Host memory (15 GiB host): one 16 MiB pageable stage per loader thread, every copy waited before the stage is
+// reused, page cache dropped per chunk and once more per tensor after all six readers finish. No pinned memory.
+
+#ifndef B70_DSV41_DSPARK_FROM_GRAPH
+#error "deepseek41_dspark.hpp is part of deepseek41_graph.hpp; include that header instead"
+#endif
+
+#include "deepseek41_dspark_core.hpp"
+
+#include <atomic>
+#include <filesystem>
+#include <unordered_set>
+
+namespace b70 {
+
+class DeepSeek41DsparkDrafter {
+public:
+    using Header = dsv41_dspark::DsparkHeader;
+    using DTensor = dsv41_dspark::TensorInfo;   // not b70::TensorInfo
+
+    static constexpr int kRanks = dsv41_graph_detail::kRanks;
+    static constexpr int kOwner = dsv41_ep::kHeadOwnerRank;
+    static constexpr int kEmbdRank = dsv41_ep::kEmbdOwnerRank;
+    static constexpr int kStages = dsv41_dspark::kStages;
+    static constexpr int kBlockMax = dsv41_dspark::kBlockSize;
+    static constexpr int kTopK = dsv41_dspark::kExpertsUsed;
+    static constexpr int kInjectMax = dsv41_dspark::kSwa;
+    static constexpr float kSwigluClamp = 10.0f;
+    static constexpr size_t kStageBytes = size_t{16} << 20;
+
+    // Geometry shared with the target graph and the EP6 communicator.
+    static_assert(dsv41_dspark::kHidden == dsv41_graph_detail::kEmbd && dsv41_dspark::kFfn == dsv41_graph_detail::kFf);
+    static_assert(dsv41_dspark::kVocab == dsv41_graph_detail::kVocab && dsv41_dspark::kSwa == dsv41_graph_detail::kSwa);
+    static_assert(dsv41_dspark::kHeads == dsv41_graph_detail::kHeads &&
+                  dsv41_dspark::kHeadDim == dsv41_graph_detail::kHeadDim &&
+                  dsv41_dspark::kQLora == dsv41_graph_detail::kQLora && dsv41_dspark::kQDim == dsv41_graph_detail::kQDim);
+    static_assert(dsv41_dspark::kOGroups == dsv41_graph_detail::kOGroups &&
+                  dsv41_dspark::kOLora == dsv41_graph_detail::kOLora &&
+                  dsv41_dspark::kOGroupIn == dsv41_graph_detail::kOGroupIn &&
+                  dsv41_dspark::kOCat == dsv41_graph_detail::kOCat);
+    static_assert(dsv41_dspark::kExperts == dsv41_ep::kDsparkTotalExperts && kTopK == dsv41_ep::kDsparkTopK);
+    static_assert(dsv41_dspark::kRankExperts == dsv41_ep::kDsparkRankExperts);
+    static_assert(dsv41_dspark::kTargetLayers[0] == 37 && dsv41_dspark::kTargetLayers[1] == 38 &&
+                  dsv41_dspark::kTargetLayers[2] == 39);
+    static_assert(dsv41_ep::block_owner(37) == kOwner && dsv41_ep::block_owner(39) == kOwner,
+                  "the target taps must be produced on the drafter's card");
+    static_assert(GGML_F32 == dsv41_dspark::kGgmlF32 && GGML_Q8_0 == dsv41_dspark::kGgmlQ8_0 &&
+                  GGML_BF16 == dsv41_dspark::kGgmlBF16);
+    static_assert(kBlockMax < 8, "InlineTokens8 carries the whole block");
+    static_assert(kBlockMax * kTopK <= 32, "ScaleWeights32 carries every routed hit of one rank");
+
+    struct Stats {
+        uint64_t drafts = 0, proposed = 0, rejected_nonfinite = 0, inject_calls = 0, inject_rows = 0, hits = 0;
+        double draft_s = 0.0, inject_s = 0.0;
+    };
+
+    // Parse the header and check every tensor the drafter places (name, type, shape: all 78) before any target
+    // weight is read. Throws on any mismatch.
+    static Header validate_file(const std::string& path) {
+        std::error_code ec;
+        if (path.empty() || !std::filesystem::is_regular_file(path, ec))
+            throw std::invalid_argument("DSpark: draft file is not a regular file: " + path);
+        Header h = Header::parse(std::filesystem::path(path));
+        std::unordered_set<std::string> used;
+        for (int r = 0; r < kRanks; ++r) {
+            Arena a;
+            a.used = &used;
+            Layout lay;
+            plan(r, h, a, lay, kInjectMax);
+        }
+        for (const DTensor& t : h.tensors)
+            if (!used.count(t.name)) throw std::invalid_argument("DSpark: unexpected tensor " + t.name + " in " + path);
+        return h;
+    }
+
+    // Device bytes rank `rank` allocates (weights + scratch), counted by the same planner that allocates them,
+    // plus slack for allocator granularity.
+    static size_t estimate_vram_bytes(int rank, const Header& h, int max_inject_rows = kInjectMax) {
+        if (rank < 0 || rank >= kRanks) throw std::out_of_range("DSpark: rank outside [0, 6)");
+        if (max_inject_rows < 1 || max_inject_rows > kInjectMax)
+            throw std::invalid_argument("DSpark: injected rows must be 1..128");
+        Arena a;
+        Layout lay;
+        plan(rank, h, a, lay, max_inject_rows);
+        return a.bytes + (size_t{4} << 20);
+    }
+
+    // block_rows = k (1..5): the drafter runs k block rows and proposes at most k tokens per step.
+    DeepSeek41DsparkDrafter(std::vector<DeviceContext>& devs, dsv41_ep::Dsv41Ep6Comm& comm, const Header& header,
+                            int block_rows, const DevWeight& tok_embd, const DevWeight& output_w, float rms_eps,
+                            float hc_eps, int hc_iters, bool row_invariant)
+        : devs_(devs), comm_(comm), header_(header), B_(block_rows), tok_embd_(tok_embd), output_w_(output_w),
+          rms_eps_(rms_eps), hc_eps_(hc_eps), hc_iters_(hc_iters), row_invariant_(row_invariant),
+          w_scale_(float(header.expert_weights_scale)) {
+        using namespace dsv41_graph_detail;
+        if (devs_.size() != size_t(kRanks)) throw std::invalid_argument("DSpark: needs the six target cards");
+        if (B_ < 1 || B_ > kBlockMax) throw std::invalid_argument("DSpark: block rows (--spec) must be 1..5");
+        if (!tok_embd_.ptr || tok_embd_.K != kEmbd || !output_w_.ptr || output_w_.K != kEmbd || output_w_.N != kVocab)
+            throw std::invalid_argument("DSpark: target token_embd / output.weight not loaded");
+        if (!(rms_eps_ > 0.0f) || !(hc_eps_ > 0.0f) || hc_iters_ < 1 || !(w_scale_ > 0.0f))
+            throw std::invalid_argument("DSpark: invalid RMS / HC epsilon, Sinkhorn iterations or weight scale");
+        p_min_ = read_p_min();
+        test_reject_every_ = read_test_reject_every();
+        const double t0 = now_s();
+        try {
+            std::array<std::vector<Upload>, kRanks> jobs;
+            for (int r = 0; r < kRanks; ++r) {
+                Arena a;
+                a.q = &devs_[size_t(r)].q;
+                a.owned = &owned_[size_t(r)];
+                a.jobs = &jobs[size_t(r)];
+                plan(r, header_, a, L_, kInjectMax);
+                bytes_[size_t(r)] = a.bytes;
+            }
+            load(jobs);
+            reset(devs_[size_t(kOwner)].q);
+            devs_[size_t(kOwner)].q.wait_and_throw();
+        } catch (...) {
+            free();
+            throw;
+        }
+        host_packet_.resize(dsv41_ep::ep6_router_packet_bytes(size_t(kBlockMax) * kTopK));
+        live_ = true;
+        size_t peers = 0;
+        for (int r = 0; r < kRanks; ++r) peers = r == kOwner ? peers : std::max(peers, bytes_[size_t(r)]);
+        std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min=%.3f | rank 5 %.3f GiB, other ranks <= %.3f GiB | "
+                     "%.1f s | MemAvailable %lld MiB\n", header_.path.filename().string().c_str(), B_, double(p_min_),
+                     double(bytes_[size_t(kOwner)]) / double(1ull << 30), double(peers) / double(1ull << 30),
+                     now_s() - t0, mem_available_mib());
+    }
+
+    ~DeepSeek41DsparkDrafter() { free(); }
+    DeepSeek41DsparkDrafter(const DeepSeek41DsparkDrafter&) = delete;
+    DeepSeek41DsparkDrafter& operator=(const DeepSeek41DsparkDrafter&) = delete;
+
+    // Releases every drafter allocation (idempotent). Call while the DeviceContexts and the communicator are alive.
+    void free() noexcept {
+        live_ = false;
+        for (int r = 0; r < kRanks && size_t(r) < devs_.size(); ++r) {
+            auto& owned = owned_[size_t(r)];
+            if (owned.empty()) continue;
+            auto& q = devs_[size_t(r)].q;
+            try { q.wait(); } catch (...) {}
+            for (void* p : owned) {
+                try { sycl::free(p, q); } catch (...) {}
+            }
+            owned.clear();
+        }
+        L_ = {};
+        bytes_ = {};
+    }
+
+    size_t vram_bytes() const noexcept {
+        size_t b = 0;
+        for (size_t v : bytes_) b += v;
+        return b;
+    }
+    int block_rows() const noexcept { return B_; }
+    float p_min() const noexcept { return p_min_; }
+    const Stats& stats() const noexcept { return stats_; }
+
+    // A new sequence: zero the three rings (rows are also never read before their position is injected).
+    void reset(sycl::queue& q5) {
+        for (const Stage& st : L_.stage)
+            if (st.ring) q5.memset(st.ring, 0, size_t(dsv41_dspark::kSwa) * dsv41_dspark::kHeadDim * sizeof(sycl::half));
+    }
+
+    // Taps t0 / t1 / t2: [n, 5120] FP32 on rank 5 for positions pos0 .. pos0 + n - 1. Enqueued on rank 5's queue;
+    // the caller waits. Rows before the last 128 cannot survive in a 128-slot ring and are skipped.
+    void inject_taps(const float* t0, const float* t1, const float* t2, int pos0, int n) {
+        using namespace dsv41_graph_detail;
+        if (!live_) throw std::logic_error("DSpark: drafter released");
+        if (n <= 0) return;
+        if (!t0 || !t1 || !t2 || pos0 < 0) throw std::invalid_argument("DSpark: invalid injection");
+        if (n > kInjectMax) {
+            const size_t skip = size_t(n - kInjectMax) * kEmbd;
+            t0 += skip;
+            t1 += skip;
+            t2 += skip;
+            pos0 += n - kInjectMax;
+            n = kInjectMax;
+        }
+        const double t = now_s();
+        VerifyScope scope(row_invariant_);
+        auto& q = devs_[size_t(kOwner)].q;
+        dsv41_dspark::launch_concat_target_taps(q, t0, t1, t2, L_.taps_cat, n, kEmbd);
+        project_rows(q, L_.fc, L_.taps_cat, L_.inp_g_raw, n);
+        dsv41_attn::rms_norm_f32(q, L_.inp_g_raw, L_.enc_norm, L_.inp_g, n, kEmbd, rms_eps_);
+        for (const Stage& st : L_.stage) {
+            project_rows(q, st.wkv, L_.inp_g, L_.inj_kv_raw, n);
+            dsv41_attn::rms_norm_f32(q, L_.inj_kv_raw, st.kv_norm, L_.inj_kv, n, kHeadDim, rms_eps_);
+            dsv41_attn::rope_last64_inplace_f32(q, L_.inj_kv, pos0, nullptr, n, 1, kHeadDim, 0, true);
+            dsv41_dspark::write_dspark_injected_kv(q, st.ring, L_.inj_kv, pos0, n);
+        }
+        ++stats_.inject_calls;
+        stats_.inject_rows += uint64_t(n);
+        stats_.inject_s += now_s() - t;
+    }
+
+    // Up to nd (1..k) proposals for the tokens after `anchor`, the target's next input at position pos0. Waits for
+    // its readback; never writes a ring. With B70_DSV41_DSPARK_PMIN > 0 the proposals stop at the first row whose
+    // confidence is below it, so the result may be 0.
+    int draft_block(int32_t anchor, int nd, int pos0, int32_t* out) {
+        using namespace dsv41_graph_detail;
+        if (!live_) throw std::logic_error("DSpark: drafter released");
+        if (!out || nd < 1 || nd > B_ || anchor < 0 || anchor >= kVocab || pos0 < 0)
+            throw std::invalid_argument("DSpark: invalid draft request");
+        const double t0 = now_s();
+        VerifyScope scope(row_invariant_);
+        auto& q = devs_[size_t(kOwner)].q;
+        embed_block(anchor);
+        for (int s = 0; s < kStages; ++s) run_stage(s, pos0);
+        dsv41_hc::launch_dsv41_hc_collapse_and_rmsnorm(q, L_.streams, L_.pre_prev, L_.out_norm, L_.hc_out, L_.head_in,
+                                                       uint32_t(B_), dsv41_hc::D, rms_eps_);
+        project_rows(q, output_w_, L_.head_in, L_.base_logits, nd);
+        const bool conf = p_min_ > 0.0f;
+        dsv41_dspark::MarkovDeviceArgs a;
+        a.anchor = anchor;
+        a.M = nd;
+        a.V = kVocab;
+        a.H = kEmbd;
+        a.base = L_.base_logits;
+        a.hc_out = conf ? L_.hc_out : nullptr;
+        a.w1 = L_.markov_w1;
+        a.w2 = L_.markov_w2;
+        a.conf_proj = conf ? L_.conf_proj : nullptr;
+        a.col = L_.col_logits;
+        a.conf = conf ? tok_conf_conf() : nullptr;
+        a.tok = tok_conf_tok();
+        a.part_val = L_.part_val;
+        a.part_idx = L_.part_idx;
+        dsv41_dspark::launch_markov_head(q, a);
+        q.memcpy(&host_tc_, L_.tok_conf, sizeof(host_tc_));
+        q.wait_and_throw();
+        if (test_reject_every_ > 0 && ((stats_.drafts + 1) % test_reject_every_) == 0)
+            host_tc_.tok[1] = dsv41_dspark::kInvalidProposal;
+        for (int i = 0; i < nd; ++i) {
+            const int32_t t = host_tc_.tok[i + 1];
+            const bool bad_tok = (t < 0 || t >= kVocab);
+            const bool bad_conf = conf && !(host_tc_.conf[i] >= 0.0f && host_tc_.conf[i] <= 1.0f);
+            if (bad_tok || bad_conf) {
+                ++stats_.drafts;
+                ++stats_.rejected_nonfinite;
+                stats_.draft_s += now_s() - t0;
+                return 0;
+            }
+        }
+        int n = 0;
+        for (; n < nd; ++n) {
+            if (conf && !(host_tc_.conf[n] >= p_min_)) break;
+            out[n] = host_tc_.tok[n + 1];
+        }
+        ++stats_.drafts;
+        stats_.proposed += uint64_t(n);
+        stats_.draft_s += now_s() - t0;
+        return n;
+    }
+
+private:
+    // ---- layout ---------------------------------------------------------------------------------------------------
+    struct ExpertSlice {
+        const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
+        size_t gate_bytes = 0, up_bytes = 0, down_bytes = 0;   // one expert
+        int count = 0;
+    };
+    struct Stage {
+        float *attn_norm = nullptr, *attn_sinks = nullptr, *q_a_norm = nullptr, *kv_norm = nullptr;
+        float* ffn_norm = nullptr;
+        DevWeight wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down;
+        float *hc_attn_fn = nullptr, *hc_attn_base = nullptr, *hc_attn_scale = nullptr;
+        float *hc_ffn_fn = nullptr, *hc_ffn_base = nullptr, *hc_ffn_scale = nullptr;
+        float *router = nullptr, *exp_probs_b = nullptr;
+        sycl::half* ring = nullptr;   // [128, 512] FP16, slot = pos % 128
+    };
+    struct RankBufs {
+        std::array<ExpertSlice, kStages> experts{};
+        float *ex_g = nullptr, *ex_u = nullptr, *ex_a = nullptr;   // one routed-expert row [2304]
+        float* embd = nullptr;                                    // [5, 5120]: lookup on rank 4, received on rank 5
+    };
+    struct Layout {
+        std::array<RankBufs, kRanks> rank{};
+        std::array<Stage, kStages> stage{};
+        DevWeight fc;
+        float *enc_norm = nullptr, *out_norm = nullptr, *conf_proj = nullptr;
+        const uint16_t *markov_w1 = nullptr, *markov_w2 = nullptr;   // raw BF16 bits [129280, 256]
+        // Injection scratch, [128, ...].
+        float *taps_cat = nullptr, *inp_g_raw = nullptr, *inp_g = nullptr, *inj_kv_raw = nullptr, *inj_kv = nullptr;
+        // Block scratch, [5, ...].
+        float *streams = nullptr, *pre_prev = nullptr;
+        float *pre_a = nullptr, *post_a = nullptr, *comb_a = nullptr, *pre_f = nullptr, *post_f = nullptr;
+        float* comb_f = nullptr;
+        float *cur = nullptr, *qa = nullptr, *qr = nullptr, *q = nullptr, *kv_raw = nullptr, *kv = nullptr;
+        float *attn = nullptr, *grp_in = nullptr, *grp_out = nullptr, *cat = nullptr, *attn_out = nullptr;
+        sycl::half* win_scratch = nullptr;                          // [(128 + 5) * 512]
+        float* router_logits = nullptr;
+        std::byte* route_packet = nullptr;                          // [int32 ids | float weights], 5 x 3 slots
+        float *sh_g = nullptr, *sh_u = nullptr, *sh_a = nullptr, *sh_out = nullptr, *moe_out = nullptr;
+        float *hc_out = nullptr, *head_in = nullptr, *base_logits = nullptr, *col_logits = nullptr;
+        std::byte* tok_conf = nullptr;                              // int32 tok[6] | float conf[5]
+        float* part_val = nullptr;
+        int32_t* part_idx = nullptr;
+    };
+
+    struct Upload {
+        const DTensor* t = nullptr;
+        uint64_t src_off = 0;   // tensor-relative
+        uint8_t* dst = nullptr;
+        size_t nbytes = 0;
+        bool mxfp4 = false;
+    };
+
+    // One rank's planner: counts bytes, and with a queue also allocates and records the uploads.
+    struct Arena {
+        sycl::queue* q = nullptr;
+        std::vector<void*>* owned = nullptr;
+        std::vector<Upload>* jobs = nullptr;
+        std::unordered_set<std::string>* used = nullptr;
+        size_t bytes = 0;
+
+        template <class T>
+        T* take(size_t count) {
+            const size_t nb = dsv41_graph_detail::round_up(std::max<size_t>(count, 1) * sizeof(T), 256);
+            bytes += nb;
+            if (!q) return nullptr;
+            void* p = sycl::malloc_device(nb, *q);
+            if (!p)
+                throw std::runtime_error("DSpark: device allocation of " + std::to_string(nb >> 20) + " MiB failed");
+            owned->push_back(p);
+            return static_cast<T*>(p);
+        }
+    };
+
+    // Pageable readback of the Markov chain: one 44-byte copy.
+    struct TokConf {
+        int32_t tok[kBlockMax + 1];
+        float conf[kBlockMax];
+    };
+    static_assert(sizeof(TokConf) == (kBlockMax + 1) * sizeof(int32_t) + kBlockMax * sizeof(float));
+    int32_t* tok_conf_tok() const { return reinterpret_cast<int32_t*>(L_.tok_conf); }
+    float* tok_conf_conf() const { return reinterpret_cast<float*>(L_.tok_conf + offsetof(TokConf, conf)); }
+
+    // ---- planner (count, validate, allocate) -----------------------------------------------------------------------
+    static const DTensor& need(const Header& h, Arena& a, const std::string& name, uint32_t type,
+                               std::initializer_list<uint64_t> ne) {
+        const DTensor& t = h.tensor(name);
+        std::array<uint64_t, 4> want{1, 1, 1, 1};
+        std::copy(ne.begin(), ne.end(), want.begin());
+        if (t.type != type || t.ne != want) {
+            std::string got = "[", exp = "[";
+            for (int i = 0; i < 4; ++i) {
+                got += (i ? ", " : "") + std::to_string(t.ne[size_t(i)]);
+                exp += (i ? ", " : "") + std::to_string(want[size_t(i)]);
+            }
+            throw std::invalid_argument("DSpark: " + name + " is type " + std::to_string(t.type) + " " + got +
+                                        "], expected type " + std::to_string(type) + " " + exp + "]");
+        }
+        if (a.used) a.used->insert(name);
+        return t;
+    }
+
+    static uint8_t* upload(Arena& a, const DTensor& t, uint64_t src_off, size_t nbytes, bool mxfp4) {
+        if (src_off > t.nbytes || nbytes > t.nbytes - src_off)
+            throw std::invalid_argument("DSpark: upload range outside " + t.name);
+        uint8_t* p = a.take<uint8_t>(nbytes);
+        if (a.q) a.jobs->push_back(Upload{&t, src_off, p, nbytes, mxfp4});
+        return p;
+    }
+
+    static DevWeight load_dense(Arena& a, const Header& h, const std::string& name, int K, int N) {
+        const DTensor& t = need(h, a, name, GGML_Q8_0, {uint64_t(K), uint64_t(N)});
+        if (t.row_bytes != ggml_row_bytes(GGML_Q8_0, K) || t.nbytes != t.row_bytes * uint64_t(N))
+            throw std::invalid_argument("DSpark: Q8_0 size mismatch for " + name);
+        DevWeight w;
+        w.type = GGML_Q8_0;
+        w.K = K;
+        w.N = N;
+        w.n_experts = 1;
+        w.row_bytes = size_t(t.row_bytes);
+        w.expert_bytes = w.row_bytes * size_t(N);
+        w.nbytes = size_t(t.nbytes);
+        w.ptr = upload(a, t, 0, w.nbytes, false);
+        return w;
+    }
+
+    static float* load_f32(Arena& a, const Header& h, const std::string& name, std::initializer_list<uint64_t> ne) {
+        const DTensor& t = need(h, a, name, GGML_F32, ne);
+        return reinterpret_cast<float*>(upload(a, t, 0, size_t(t.nbytes), false));
+    }
+
+    static const uint16_t* load_bf16(Arena& a, const Header& h, const std::string& name) {
+        const DTensor& t = need(h, a, name, GGML_BF16, {uint64_t(dsv41_dspark::kMarkovRank), uint64_t(dsv41_dspark::kVocab)});
+        return reinterpret_cast<const uint16_t*>(upload(a, t, 0, size_t(t.nbytes), false));
+    }
+
+    // Experts [rank_expert_begin(r), + rank_expert_count(r)) of stage s: one contiguous range per bank.
+    static ExpertSlice load_mxfp4_slices(Arena& a, const Header& h, int s, int r) {
+        using namespace dsv41_graph_detail;
+        const std::string p = "blk." + std::to_string(s) + ".";
+        const int begin = dsv41_dspark::rank_expert_begin(r);
+        ExpertSlice e;
+        e.count = dsv41_dspark::rank_expert_count(r);
+        const auto bank = [&](const char* name, int K, int N, const uint8_t*& ptr, size_t& eb) {
+            const DTensor& t = need(h, a, p + name, dsv41_dspark::kGgmlMxfp4,
+                                    {uint64_t(K), uint64_t(N), uint64_t(dsv41_dspark::kExperts)});
+            eb = size_t(dsv41_dspark::DsparkWeights::expert_bytes(t));
+            if (eb != dsv41_mxfp4::row_bytes(K) * size_t(N) || eb % dsv41_mxfp4::kBlockBytes)
+                throw std::invalid_argument("DSpark: MXFP4 expert size mismatch for " + t.name);
+            ptr = upload(a, t, uint64_t(begin) * eb, size_t(e.count) * eb, true);
+        };
+        bank("ffn_gate_exps.weight", kEmbd, kFf, e.gate, e.gate_bytes);
+        bank("ffn_up_exps.weight", kEmbd, kFf, e.up, e.up_bytes);
+        bank("ffn_down_exps.weight", kFf, kEmbd, e.down, e.down_bytes);
+        return e;
+    }
+
+    static void plan_stage(Arena& a, const Header& h, int s, Stage& st) {
+        using namespace dsv41_graph_detail;
+        const std::string p = "blk." + std::to_string(s) + ".";
+        const auto F = [&](const char* name, std::initializer_list<uint64_t> ne) { return load_f32(a, h, p + name, ne); };
+        const auto Q = [&](const char* name, int K, int N) { return load_dense(a, h, p + name, K, N); };
+        st.attn_norm = F("attn_norm.weight", {kEmbd});
+        st.attn_sinks = F("attn_sinks.weight", {kHeads});
+        st.wq_a = Q("attn_q_a.weight", kEmbd, kQLora);
+        st.q_a_norm = F("attn_q_a_norm.weight", {kQLora});
+        st.wq_b = Q("attn_q_b.weight", kQLora, kQDim);
+        st.wkv = Q("attn_kv.weight", kEmbd, kHeadDim);
+        st.kv_norm = F("attn_kv_a_norm.weight", {kHeadDim});
+        // attn_output_a runs as eight contiguous [4096 -> 1024] groups: every group start must stay 4-byte aligned.
+        if ((size_t(kOLora) * ggml_row_bytes(GGML_Q8_0, kOGroupIn)) & 3u)
+            throw std::invalid_argument("DSpark: attn_output_a group offset is not 4-byte aligned");
+        st.wo_a = Q("attn_output_a.weight", kOGroupIn, kOCat);
+        st.wo_b = Q("attn_output_b.weight", kOCat, kEmbd);
+        st.hc_attn_fn = F("hc_attn_fn.weight", {kStream, kMix});
+        st.hc_attn_base = F("hc_attn_base.weight", {kMix});
+        st.hc_attn_scale = F("hc_attn_scale.weight", {3});
+        st.hc_ffn_fn = F("hc_ffn_fn.weight", {kStream, kMix});
+        st.hc_ffn_base = F("hc_ffn_base.weight", {kMix});
+        st.hc_ffn_scale = F("hc_ffn_scale.weight", {3});
+        st.ffn_norm = F("ffn_norm.weight", {kEmbd});
+        st.router = F("ffn_gate_inp.weight", {kEmbd, uint64_t(dsv41_dspark::kExperts)});
+        st.exp_probs_b = F("exp_probs_b.bias", {uint64_t(dsv41_dspark::kExperts)});
+        st.sh_gate = Q("ffn_gate_shexp.weight", kEmbd, kFf);
+        st.sh_up = Q("ffn_up_shexp.weight", kEmbd, kFf);
+        st.sh_down = Q("ffn_down_shexp.weight", kFf, kEmbd);
+        st.ring = a.take<sycl::half>(size_t(dsv41_dspark::kSwa) * kHeadDim);
+    }
+
+    // Everything rank r holds, in upload order. The same code counts (preflight), validates and allocates.
+    static void plan(int r, const Header& h, Arena& a, Layout& L, int inject_rows) {
+        using namespace dsv41_graph_detail;
+        RankBufs& rb = L.rank[size_t(r)];
+        for (int s = 0; s < kStages; ++s) rb.experts[size_t(s)] = load_mxfp4_slices(a, h, s, r);
+        rb.ex_g = a.take<float>(kFf);
+        rb.ex_u = a.take<float>(kFf);
+        rb.ex_a = a.take<float>(kFf);
+        if (r == kEmbdRank || r == kOwner) rb.embd = a.take<float>(size_t(kBlockMax) * kEmbd);
+        if (r != kOwner) return;
+
+        L.fc = load_dense(a, h, "fc.weight", dsv41_dspark::kTapWidth, kEmbd);
+        L.enc_norm = load_f32(a, h, "enc.output_norm.weight", {kEmbd});
+        L.out_norm = load_f32(a, h, "output_norm.weight", {kEmbd});
+        L.conf_proj = load_f32(a, h, "conf_proj.weight", {uint64_t(dsv41_dspark::kConfIn), 1});
+        L.markov_w1 = load_bf16(a, h, "markov_w1.weight");
+        L.markov_w2 = load_bf16(a, h, "markov_w2.weight");
+        for (int s = 0; s < kStages; ++s) plan_stage(a, h, s, L.stage[size_t(s)]);
+
+        const size_t n = size_t(inject_rows), B = size_t(kBlockMax);
+        const auto F = [&](size_t count) { return a.take<float>(count); };
+        L.taps_cat = F(n * dsv41_dspark::kTapWidth);
+        L.inp_g_raw = F(n * kEmbd);
+        L.inp_g = F(n * kEmbd);
+        L.inj_kv_raw = F(n * kHeadDim);
+        L.inj_kv = F(n * kHeadDim);
+        L.streams = F(B * kStream);
+        L.pre_prev = F(B * kHc);
+        L.pre_a = F(B * kHc);
+        L.post_a = F(B * kHc);
+        L.comb_a = F(B * kHc * kHc);
+        L.pre_f = F(B * kHc);
+        L.post_f = F(B * kHc);
+        L.comb_f = F(B * kHc * kHc);
+        L.cur = F(B * kEmbd);
+        L.qa = F(B * kQLora);
+        L.qr = F(B * kQLora);
+        L.q = F(B * kQDim);
+        L.kv_raw = F(B * kHeadDim);
+        L.kv = F(B * kHeadDim);
+        L.win_scratch = a.take<sycl::half>((size_t(dsv41_dspark::kSwa) + B) * kHeadDim);
+        L.attn = F(B * kQDim);
+        L.grp_in = F(B * kOGroupIn);
+        L.grp_out = F(B * kOLora);
+        L.cat = F(B * kOCat);
+        L.attn_out = F(B * kEmbd);
+        L.router_logits = F(B * dsv41_dspark::kExperts);
+        L.route_packet = a.take<std::byte>(dsv41_ep::ep6_router_packet_bytes(B * kTopK));
+        L.sh_g = F(B * kFf);
+        L.sh_u = F(B * kFf);
+        L.sh_a = F(B * kFf);
+        L.sh_out = F(B * kEmbd);
+        L.moe_out = F(B * kEmbd);
+        L.hc_out = F(B * kEmbd);
+        L.head_in = F(B * kEmbd);
+        L.base_logits = F(B * kVocab);
+        L.col_logits = F(B * kVocab);
+        L.tok_conf = a.take<std::byte>(sizeof(TokConf));
+        const size_t chunks = size_t(dsv41_dspark::markov_argmax_chunks(kVocab));
+        L.part_val = F(chunks);
+        L.part_idx = a.take<int32_t>(chunks);
+    }
+
+    // ---- loading ---------------------------------------------------------------------------------------------------
+    static float read_p_min() {
+        const char* s = std::getenv("B70_DSV41_DSPARK_PMIN");
+        if (!s || !*s) return 0.0f;
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || *end || !std::isfinite(v) || v < 0.0f || v > 1.0f)
+            throw std::invalid_argument(std::string("DSpark: B70_DSV41_DSPARK_PMIN must be in [0, 1], got ") + s);
+        return v;
+    }
+
+    static uint64_t read_test_reject_every() {
+        const long long n = env_int("B70_DSV41_DSPARK_TEST_REJECT_EVERY", 0);
+        if (n < 0)
+            throw std::invalid_argument("DSpark: B70_DSV41_DSPARK_TEST_REJECT_EVERY must be >= 0");
+        return uint64_t(n);
+    }
+
+    static void check_memory(const DTensor& t, int rank) {
+        const long long avail = dsv41_graph_detail::mem_available_mib();
+        static const long long floor_mib = env_int("B70_DSV41_MIN_MEMAVAIL_MB", 1024);
+#if defined(__linux__)
+        if (avail < 0) throw std::runtime_error("DSpark: failed to read MemAvailable during upload");
+#endif
+        if (avail >= 0 && avail < floor_mib)
+            throw std::runtime_error("DSpark: host MemAvailable " + std::to_string(avail) + " MiB fell below " +
+                                     std::to_string(floor_mib) + " MiB while loading " + t.name + " on rank " +
+                                     std::to_string(rank));
+    }
+
+    // One tensor range through the pageable stage: bounded pread, NaN-scale check for MXFP4 (every chunk starts on
+    // a 17-byte block), waited copy, page cache of the chunk dropped. Returns false when another rank failed.
+    static bool upload_staged(const MappedFile& file, const Upload& u, PageAlignedBuffer<uint8_t>& stage,
+                              sycl::queue& q, const std::atomic<bool>& cancel) {
+        constexpr size_t kBlk = dsv41_mxfp4::kBlockBytes;
+        const size_t cap = u.mxfp4 ? stage.count / kBlk * kBlk : stage.count;
+        const uint64_t base = u.t->file_offset + u.src_off;
+        if (base > file.size || u.nbytes > file.size - base)
+            throw std::runtime_error("DSpark: " + u.t->name + " extends past the end of the file");
+        for (size_t off = 0; off < u.nbytes; off += cap) {
+            if (cancel.load(std::memory_order_relaxed)) return false;
+            const size_t n = std::min(cap, u.nbytes - off);
+            file.read_at(stage.data(), n, base + off);
+            if (u.mxfp4) dsv41_mxfp4::validate_mxfp4_scales(stage.data(), n / kBlk, u.t->name.c_str());
+            q.memcpy(u.dst + off, stage.data(), n);
+            q.wait_and_throw();
+            file.release_pages(file.data + base + off, n);
+        }
+        return true;
+    }
+
+    void load(const std::array<std::vector<Upload>, kRanks>& jobs) {
+        MappedFile file(header_.path.string(), true);
+        if (uint64_t(file.size) != header_.file_size)
+            throw std::runtime_error("DSpark: " + header_.path.string() + " changed size since it was validated");
+        std::atomic<bool> cancel{false};
+        std::array<std::exception_ptr, kRanks> errors{};
+        std::array<std::thread, kRanks> workers;
+        std::exception_ptr failure;
+        try {
+            for (int r = 0; r < kRanks; ++r) {
+                workers[size_t(r)] = std::thread([&, r] {
+                    // The stage outlives every copy from it: the catch drains the queue first.
+                    PageAlignedBuffer<uint8_t> stage;
+                    auto& q = devs_[size_t(r)].q;
+                    try {
+                        stage.resize(kStageBytes);
+                        for (const Upload& u : jobs[size_t(r)]) {
+                            if (!upload_staged(file, u, stage, q, cancel)) return;
+                            check_memory(*u.t, r);
+                        }
+                    } catch (...) {
+                        errors[size_t(r)] = std::current_exception();
+                        cancel = true;
+                        try { q.wait(); } catch (...) {}
+                    }
+                });
+            }
+        } catch (...) {
+            failure = std::current_exception();
+            cancel = true;
+        }
+        for (auto& w : workers)
+            if (w.joinable()) w.join();
+        for (const auto& e : errors)
+            if (!failure && e) failure = e;
+        for (auto& d : devs_) {
+            try { d.q.wait_and_throw(); }
+            catch (...) { if (!failure) failure = std::current_exception(); }
+        }
+        // Several ranks read each expert bank: drop every tensor's page cache once all readers are done.
+        for (const DTensor& t : header_.tensors) file.release_pages(file.data + t.file_offset, size_t(t.nbytes));
+        if (failure) std::rethrow_exception(failure);
+    }
+
+    // ---- block forward (rank 5 unless noted) ------------------------------------------------------------------------
+    void embed_block(int32_t anchor) {
+        using namespace dsv41_graph_detail;
+        InlineTokens8 in{};
+        in.ids[0] = anchor;
+        for (int i = 1; i < B_; ++i) in.ids[i] = dsv41_dspark::kMaskToken;
+        float* src = L_.rank[size_t(kEmbdRank)].embd;
+        float* dst = L_.rank[size_t(kOwner)].embd;
+        launch_embed_lookup(devs_[size_t(kEmbdRank)].q, tok_embd_.type, tok_embd_.ptr, nullptr, src, B_, kEmbd, 1.0f,
+                            in);
+        comm_.handoff_embedding(kEmbdRank, kOwner, src, dst, B_);
+        // Four replica streams and the identity pre (stage 0 collapses to copy 0, as in llama's hc_init).
+        dsv41_hc::launch_dsv41_hc_init_replicate(devs_[size_t(kOwner)].q, dst, L_.streams, L_.pre_prev, uint32_t(B_));
+    }
+
+    void attention(const Stage& st, int pos0) {
+        using namespace dsv41_graph_detail;
+        auto& q = devs_[size_t(kOwner)].q;
+        project_rows(q, st.wq_a, L_.cur, L_.qa, B_);
+        dsv41_attn::rms_norm_f32(q, L_.qa, st.q_a_norm, L_.qr, B_, kQLora, rms_eps_);
+        project_rows(q, st.wq_b, L_.qr, L_.q, B_);
+        dsv41_attn::rope_last64_inplace_f32(q, L_.q, pos0, nullptr, B_, kHeads, kHeadDim, 0, true);
+        project_rows(q, st.wkv, L_.cur, L_.kv_raw, B_);
+        dsv41_attn::rms_norm_f32(q, L_.kv_raw, st.kv_norm, L_.kv, B_, kHeadDim, rms_eps_);
+        dsv41_attn::rope_last64_inplace_f32(q, L_.kv, pos0, nullptr, B_, 1, kHeadDim, 0, true);
+        dsv41_dspark::attend_dspark_block(q, st.ring, L_.q, L_.kv, st.attn_sinks, pos0, B_, L_.win_scratch, L_.attn);
+        project_attn_out(q, st.wo_a, st.wo_b, L_.attn, L_.grp_in, L_.grp_out, L_.cat, L_.attn_out, B_);
+    }
+
+    // Pre-weighted rows for the communicator: per hit gate / up / clamp(10) / down (MXFP4 GEMMs are row-invariant
+    // for any M, so one-row launches are the simple choice), then one weight scale over all hits.
+    void run_local_experts(int s, int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
+        using namespace dsv41_graph_detail;
+        auto& q = devs_[size_t(rank)].q;
+        const RankBufs& rb = L_.rank[size_t(rank)];
+        const ExpertSlice& e = rb.experts[size_t(s)];
+        if (n < 1 || n > B_ * kTopK) throw std::runtime_error("DSpark: invalid routed hit count");
+        ScaleWeights32 small{};
+        for (int j = 0; j < n; ++j) {
+            const auto& h = hits[j];
+            if (h.local_expert < 0 || h.local_expert >= e.count || h.token_idx < 0 || h.token_idx >= B_ ||
+                !std::isfinite(h.weight))
+                throw std::runtime_error("DSpark: invalid routed hit at stage " + std::to_string(s));
+            small.w[j] = h.weight;
+        }
+        for (int j = 0; j < n; ++j) {
+            const size_t le = size_t(hits[j].local_expert);
+            const float* xt = x + size_t(hits[j].token_idx) * kEmbd;
+            dsv41_mxfp4::launch_mxfp4_gemm(q, e.gate + le * e.gate_bytes, xt, rb.ex_g, kFf, kEmbd, 1);
+            dsv41_mxfp4::launch_mxfp4_gemm(q, e.up + le * e.up_bytes, xt, rb.ex_u, kFf, kEmbd, 1);
+            dsv41::launch_dsv41_swiglu_clamp(q, rb.ex_g, rb.ex_u, rb.ex_a, size_t(kFf), kSwigluClamp);
+            dsv41_mxfp4::launch_mxfp4_gemm(q, e.down + le * e.down_bytes, rb.ex_a, out + size_t(j) * kEmbd, kEmbd,
+                                           kFf, 1);
+        }
+        launch_dsv41_scale_rows_f32(q, out, n, small, nullptr);
+    }
+
+    void ffn(int s) {
+        using namespace dsv41_graph_detail;
+        const Stage& st = L_.stage[size_t(s)];
+        auto& q = devs_[size_t(kOwner)].q;
+        const size_t slots = size_t(B_) * kTopK;
+        auto* ids = reinterpret_cast<int32_t*>(L_.route_packet);
+        auto* w = reinterpret_cast<float*>(L_.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
+        // FP32 router logits, sqrt(softplus) top-3 of 128 (+ exp_probs_b for selection), normalized, x 1.5.
+        dsv41_attn::matmul_f32_f32acc(q, st.router, L_.cur, L_.router_logits, B_, dsv41_dspark::kExperts, kEmbd);
+        dsv41::launch_dsv41_route_topk(q, L_.router_logits, st.exp_probs_b, ids, w, B_, dsv41_dspark::kExperts,
+                                       kTopK, w_scale_, 1e-20f);
+        dsv41_ep::read_ep6_router_packet(q, L_.route_packet, host_packet_.data(), host_ids_.data(), host_w_.data(),
+                                         slots);
+        const auto shared = [&] {
+            project_rows(q, st.sh_gate, L_.cur, L_.sh_g, B_);
+            project_rows(q, st.sh_up, L_.cur, L_.sh_u, B_);
+            dsv41::launch_dsv41_swiglu_clamp(q, L_.sh_g, L_.sh_u, L_.sh_a, size_t(B_) * kFf, kSwigluClamp);
+            project_rows(q, st.sh_down, L_.sh_a, L_.sh_out, B_);
+        };
+        const bool overlap = comm_.overlap_enabled();
+        if (!overlap) shared();
+        const auto plan = comm_.exchange_dspark_ep6(
+            kOwner, B_, L_.cur, host_ids_.data(), host_w_.data(),
+            [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
+                run_local_experts(s, rank, hits, n, x, out);
+            },
+            L_.sh_out, L_.moe_out, [&] { if (overlap) shared(); });
+        stats_.hits += plan.total_hits();
+    }
+
+    // Same single-pass HC as a target block: attention collapses with the lagged pre (identity at stage 0), the FFN
+    // with this stage's attention pre; the next stage (or the head) lags on this stage's FFN pre.
+    void run_stage(int s, int pos0) {
+        using namespace dsv41_graph_detail;
+        const Stage& st = L_.stage[size_t(s)];
+        auto& q = devs_[size_t(kOwner)].q;
+        const uint32_t m = uint32_t(B_);
+        dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, L_.streams, st.hc_attn_fn, st.hc_attn_scale, st.hc_attn_base,
+                                               L_.pre_a, L_.post_a, L_.comb_a, m, dsv41_hc::D, hc_eps_, hc_iters_);
+        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, L_.streams, L_.pre_prev, st.attn_norm, L_.cur, m, dsv41_hc::D,
+                                                   rms_eps_);
+        attention(st, pos0);
+        dsv41_hc::launch_dsv41_hc_post_combine(q, L_.attn_out, L_.streams, L_.post_a, L_.comb_a, L_.streams, m);
+        dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, L_.streams, st.hc_ffn_fn, st.hc_ffn_scale, st.hc_ffn_base,
+                                               L_.pre_f, L_.post_f, L_.comb_f, m, dsv41_hc::D, hc_eps_, hc_iters_);
+        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, L_.streams, L_.pre_a, st.ffn_norm, L_.cur, m, dsv41_hc::D,
+                                                   rms_eps_);
+        ffn(s);
+        dsv41_hc::launch_dsv41_hc_post_combine(q, L_.moe_out, L_.streams, L_.post_f, L_.comb_f, L_.streams, m);
+        q.memcpy(L_.pre_prev, L_.pre_f, size_t(B_) * kHc * sizeof(float));
+    }
+
+    // ---- state -----------------------------------------------------------------------------------------------------
+    std::vector<DeviceContext>& devs_;
+    dsv41_ep::Dsv41Ep6Comm& comm_;
+    Header header_;   // Upload::t points into header_.tensors
+    int B_ = kBlockMax;
+    DevWeight tok_embd_, output_w_;   // the target's, on ranks 4 and 5
+    float rms_eps_ = 1e-20f, hc_eps_ = 1e-6f;
+    int hc_iters_ = 20;
+    bool row_invariant_ = true;
+    float w_scale_ = 1.5f, p_min_ = 0.0f;
+    uint64_t test_reject_every_ = 0;
+    bool live_ = false;
+    Layout L_{};
+    std::array<std::vector<void*>, kRanks> owned_{};
+    std::array<size_t, kRanks> bytes_{};
+    std::vector<std::byte> host_packet_;
+    std::array<int32_t, size_t(kBlockMax) * kTopK> host_ids_{};
+    std::array<float, size_t(kBlockMax) * kTopK> host_w_{};
+    TokConf host_tc_{};
+    Stats stats_{};
+};
+
+} // namespace b70

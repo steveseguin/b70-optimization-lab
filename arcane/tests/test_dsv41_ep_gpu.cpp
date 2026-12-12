@@ -245,13 +245,13 @@ void test_router_packet() {
     std::vector<int32_t> ids(capacity), expected(capacity);
     std::vector<float> weights(capacity);
     std::vector<uint32_t> bits(capacity);
-    for (const size_t m : {256, 1, 64, 2, 16, 6, 1, 256}) {
-        const size_t slots = m * kTopK, offset = ep6_router_id_bytes(slots);
+    for (const size_t slots : {size_t{256 * kTopK}, size_t{5 * kDsparkTopK}, size_t{kDsparkTopK}, size_t{64 * kTopK}, size_t{2 * kTopK}, size_t{1 * kDsparkTopK}}) {
+        const size_t offset = ep6_router_id_bytes(slots);
         std::fill(host.begin(), host.end(), poison);
         std::fill(ids.begin(), ids.end(), -1);
         std::fill(weights.begin(), weights.end(), -987.0f);
         for (size_t i = 0; i < slots; ++i) {
-            expected[i] = int32_t((i * 31 + m * 17) % kTotalExperts);
+            expected[i] = int32_t((i * 31 + slots * 17) % kTotalExperts);
             // Include signed zero and nonfinite bit patterns: transport is a byte copy.
             bits[i] = i % 4 == 0 ? 0x80000000u : i % 4 == 1 ? 0x7fc12345u :
                       i % 4 == 2 ? 0x7f800000u : 0x3f800000u + uint32_t(i);
@@ -751,53 +751,69 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
     // its communicator and allocations, including the most recent gather phases.
     const size_t exchange_bytes = comm.total_exchange_bytes();
     const int owner = kHeadOwnerRank;
-    for (int M : {1, 2, 5, Fixture::kMaxM}) {
-        const size_t n = size_t(M) * kEmbd, bytes = n * sizeof(float);
-        std::vector<float> x(n), sh(n), got(n), want(n), slots(n * kDsparkTopK), gather(slots.size());
-        std::vector<int32_t> ids(size_t(M) * kDsparkTopK);
-        std::vector<float> weights(ids.size());
-        for (float& v : x) v = rng.uniform(-2.0f, 2.0f);
-        for (float& v : sh) v = rng.uniform(-1.0f, 1.0f);
-        fx.embd_src.upload(x.data(), bytes);
-        fx.x[owner].poison();
-        comm.handoff_embedding(4, 5, fx.embd_src.as<float>(), fx.x[owner].as<float>(), M);
-        fx.x[owner].download(got.data(), bytes);
-        CHECK(!std::memcmp(x.data(), got.data(), bytes));
-        append(res.bytes, got);
-
-        for (size_t i = 0; i < ids.size(); ++i) {
-            // Both ends of each rank's expert interval, including a cross-token run.
-            const int r = int(i / 2 % kEpRanks);
-            ids[i] = (i & 1) ? dspark_begin[r + 1] - 1 : dspark_begin[r];
-            weights[i] = rng.uniform(0.0f, 1.5f);
-            const float bias = expert_bias(r, ids[i] - dspark_begin[r]);
-            for (int d = 0; d < kEmbd; ++d)
-                slots[i * kEmbd + d] = (x[(i / kDsparkTopK) * kEmbd + d] + bias) * weights[i];
+    for (bool skewed : {false, true}) {
+        const int cur_owner = skewed ? 1 : owner;
+        for (int M : {1, 2, 5, Fixture::kMaxM}) {
+            const size_t n = size_t(M) * kEmbd, bytes = n * sizeof(float);
+            std::vector<float> x(n), sh(n), got(n), want(n), slots(n * kDsparkTopK), gather(slots.size());
+            std::vector<int32_t> ids(size_t(M) * kDsparkTopK);
+            std::vector<float> weights(ids.size());
+            for (float& v : x) v = rng.uniform(-2.0f, 2.0f);
+            for (float& v : sh) v = rng.uniform(-1.0f, 1.0f);
+            if (!skewed) {
+                fx.embd_src.upload(x.data(), bytes);
+                fx.x[cur_owner].poison();
+                comm.handoff_embedding(4, 5, fx.embd_src.as<float>(), fx.x[cur_owner].as<float>(), M);
+                fx.x[cur_owner].download(got.data(), bytes);
+                CHECK(!std::memcmp(x.data(), got.data(), bytes));
+                append(res.bytes, got);
+            } else {
+                fx.x[cur_owner].upload(x.data(), bytes);
+            }
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const int r = skewed ? 0 : int(i / 2 % kEpRanks);
+                ids[i] = skewed ? int32_t(i % kDsparkRankExperts[0])
+                                : ((i & 1) ? dspark_begin[r + 1] - 1 : dspark_begin[r]);
+                weights[i] = rng.uniform(0.0f, 1.5f);
+                const float bias = expert_bias(r, ids[i] - dspark_begin[r]);
+                for (int d = 0; d < kEmbd; ++d)
+                    slots[i * kEmbd + d] = (x[(i / kDsparkTopK) * kEmbd + d] + bias) * weights[i];
+            }
+            fx.st_src[cur_owner].upload(sh.data(), bytes);
+            for (bool with_sh : {false, true}) {
+                combine_dspark_ep6_slots_cpu(slots.data(), with_sh ? sh.data() : nullptr, want.data(), M);
+                fx.sh[cur_owner].poison();
+                fx.out[cur_owner].poison();
+                int calls = 0;
+                auto on_ready = [&] {
+                    ++calls;
+                    comm.queue(cur_owner).memcpy(fx.sh[cur_owner].p, fx.st_src[cur_owner].p, bytes);
+                };
+                const auto plan = with_sh
+                    ? comm.exchange_dspark_ep6(cur_owner, M, fx.x[cur_owner].as<float>(), ids.data(), weights.data(), run_local,
+                                               fx.sh[cur_owner].as<float>(), fx.out[cur_owner].as<float>(), on_ready)
+                    : comm.exchange_dspark_ep6(cur_owner, M, fx.x[cur_owner].as<float>(), ids.data(), weights.data(), run_local,
+                                               nullptr, fx.out[cur_owner].as<float>());
+                CHECK(calls == int(with_sh) && plan.total_hits() == ids.size());
+                if (skewed) CHECK(plan.rank_hits[size_t(cur_owner)].empty());
+                fx.out[cur_owner].download(got.data(), bytes);
+                comm.queue(cur_owner).memcpy(gather.data(), comm.last_gather_dev(cur_owner), bytes * kDsparkTopK);
+                comm.queue(cur_owner).wait_and_throw();
+                CHECK(!std::memcmp(want.data(), got.data(), bytes));
+                CHECK(!std::memcmp(slots.data(), gather.data(), bytes * kDsparkTopK));
+                append(res.bytes, got);
+                append(res.bytes, gather);
+            }
         }
-        fx.st_src[owner].upload(sh.data(), bytes);
-        for (bool with_sh : {false, true}) {
-            combine_dspark_ep6_slots_cpu(slots.data(), with_sh ? sh.data() : nullptr, want.data(), M);
-            fx.sh[owner].poison();
-            fx.out[owner].poison();
-            int calls = 0;
-            auto on_ready = [&] {
-                ++calls;
-                comm.queue(owner).memcpy(fx.sh[owner].p, fx.st_src[owner].p, bytes);
-            };
-            const auto plan = with_sh
-                ? comm.exchange_dspark_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), weights.data(), run_local,
-                                           fx.sh[owner].as<float>(), fx.out[owner].as<float>(), on_ready)
-                : comm.exchange_dspark_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), weights.data(), run_local,
-                                           nullptr, fx.out[owner].as<float>());
-            CHECK(calls == int(with_sh) && plan.total_hits() == ids.size());
-            fx.out[owner].download(got.data(), bytes);
-            comm.queue(owner).memcpy(gather.data(), comm.last_gather_dev(owner), bytes * kDsparkTopK);
-            comm.queue(owner).wait_and_throw();
-            CHECK(!std::memcmp(want.data(), got.data(), bytes));
-            CHECK(!std::memcmp(slots.data(), gather.data(), bytes * kDsparkTopK));
-            append(res.bytes, got);
-            append(res.bytes, gather);
-        }
+    }
+    // Positive same-rank handoff_embedding check with disjoint buffers.
+    {
+        std::vector<float> x(kEmbd, 1.25f), got(kEmbd, 0.0f);
+        fx.embd_src.upload(x.data(), kEmbd * sizeof(float));
+        fx.x[kEmbdOwnerRank].poison();
+        comm.handoff_embedding(kEmbdOwnerRank, kEmbdOwnerRank, fx.embd_src.as<float>(), fx.x[kEmbdOwnerRank].as<float>(), 1);
+        fx.x[kEmbdOwnerRank].download(got.data(), kEmbd * sizeof(float));
+        CHECK(!std::memcmp(x.data(), got.data(), kEmbd * sizeof(float)));
     }
     CHECK(comm.total_exchange_bytes() == exchange_bytes && comm.p2p_edge_count() == edges);
     CHECK(throws<std::invalid_argument>([&] {
