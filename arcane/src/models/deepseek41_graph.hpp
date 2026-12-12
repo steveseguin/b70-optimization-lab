@@ -287,6 +287,7 @@ class DeepSeek41Graph final : public ModelGraph {
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
     bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
     bool fused_routed_hits = true;
+    bool split_fused_routed_hits = false;
     float rms_eps = 1e-20f, hc_eps = 1e-6f, weights_scale = 1.5f;
     int hc_iters = 20;
     std::vector<Block> blocks;
@@ -1081,11 +1082,11 @@ class DeepSeek41Graph final : public ModelGraph {
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
-                     "VRAM %.2f GiB fused_hits=%d\n",
+                     "VRAM %.2f GiB fused_hits=%d split_fused_hits=%d\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
-                     int(fused_routed_hits));
+                     int(fused_routed_hits), int(split_fused_routed_hits));
     }
 
 public:
@@ -1099,6 +1100,7 @@ public:
         max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
         fused_routed_hits = env_flag("B70_DSV41_FUSED_HITS", true);
+        split_fused_routed_hits = env_flag("B70_DSV41_SPLIT_FUSED_HITS", false);
         trace = env_flag("B70_DSV41_TRACE", false);
         packed_router_readback = env_flag("B70_DSV41_PACKED_ROUTER_READBACK", true);
         // DSpark: validate the whole draft file before any target weight is read.
@@ -1319,8 +1321,9 @@ private:
         if (n_hits < 1 || n_hits > M * kTopK || M > max_chunk)
             throw std::runtime_error("DeepSeek41: invalid routed hit count");
         const bool independent = row_invariant || verify_rows_ > 0 || M == 1;
-        const bool fuse = independent && fused_routed_hits && n_hits <= kDsv41HitPackMax &&
-                          e.gate.type == e.up.type && dsv41_hits_iquant_supported(e.gate.type);
+        const bool can_fuse = independent && fused_routed_hits &&
+                              e.gate.type == e.up.type && dsv41_hits_iquant_supported(e.gate.type);
+        const bool fuse = can_fuse && n_hits <= kDsv41HitPackMax;
         const bool fuse_down = fuse && dsv41_hits_iquant_supported(e.down.type);
         ScaleWeights32 small{};
         std::array<float, kMaxChunk * kTopK> host_weights;
@@ -1331,6 +1334,26 @@ private:
                 !std::isfinite(h.weight))
                 throw std::runtime_error("DeepSeek41: invalid routed hit at block " + std::to_string(b.il));
             weights[j] = h.weight;
+        }
+        if (split_fused_routed_hits && can_fuse && n_hits > kDsv41HitPackMax &&
+            dsv41_hits_iquant_supported(e.down.type)) {
+            // The in-order down launch consumes the pack's scratch before the
+            // next gate/up overwrites it. Output offsets keep original hit order.
+            for (int first = 0; first < n_hits; first += kDsv41HitPackMax) {
+                const int n = std::min(n_hits - first, kDsv41HitPackMax);
+                Dsv41HitPack36 pack{};
+                for (int j = 0; j < n; ++j) {
+                    const auto& hit = hits[first + j];
+                    pack.token_idx[j] = uint16_t(hit.token_idx);
+                    pack.local_expert[j] = uint16_t(hit.local_expert);
+                    pack.weight[j] = hit.weight;
+                }
+                launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
+                    e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, n, M, kLocalExperts, kFf, kEmbd, b.clamp_exp);
+                launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
+                    rk.ex_a_batch, out + size_t(first) * kEmbd, pack, n, kLocalExperts, kEmbd, kFf);
+            }
+            return;
         }
         const float* weights_dev = nullptr;
         if (n_hits > 32 && !fuse_down) {
