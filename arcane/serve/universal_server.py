@@ -4328,6 +4328,55 @@ class EngineWorker:
             total += written
 
     def _read_pipe(self, size: int) -> bytes:
+        if sys.platform == "win32" and (self._startup_cancel is not None or self._drain_deadline is not None):
+            try:
+                chunk = self._read_windows_timed_pipe(size)
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                raise self._pipe_error("b70_engine stdout wait/read failed") from exc
+        else:
+            chunk = self._read_selectable_pipe(size)
+        if not chunk:
+            if self._drain_deadline is not None:
+                raise EOFError("Engine terminated during drain")
+            # Startup reports the exit code itself. Once ready, even a partial
+            # final line (e.g. @@FED without a newline) is a lost reply.
+            if getattr(self, "ready", False):
+                raise self._pipe_error("b70_engine stdout closed")
+        return chunk
+
+    def _read_windows_timed_pipe(self, size: int) -> bytes:
+        # Windows SelectSelector cannot wait on Popen's anonymous stdout pipe.
+        # This worker is the sole reader; never read more than is available.
+        # Ordinary decode reads remain blocking and do not poll.
+        from _winapi import PeekNamedPipe
+        from msvcrt import get_osfhandle
+
+        handle = get_osfhandle(self._out_fd)
+        cancel, deadline = self._startup_cancel, self._drain_deadline
+        while True:
+            _check_startup(cancel)
+            delay = 0.010
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Engine drain timed out")
+                delay = min(delay, remaining)
+            try:
+                available, _ = PeekNamedPipe(handle)
+            except OSError as exc:
+                if exc.winerror == 109:  # ERROR_BROKEN_PIPE: writer closed
+                    return b""
+                raise
+            if available:
+                return os.read(self._out_fd, min(size, available))
+            if cancel is not None:
+                cancel.wait(delay)
+            else:
+                time.sleep(delay)
+
+    def _read_selectable_pipe(self, size: int) -> bytes:
         # A signal is delivered to the main thread, even when a replica is
         # waiting for @@READY in a ThreadPoolExecutor thread.
         if self._startup_cancel is not None:
@@ -4351,13 +4400,6 @@ class EngineWorker:
             chunk = os.read(self._out_fd, size)
         except OSError as exc:
             raise self._pipe_error("b70_engine stdout read failed") from exc
-        if not chunk:
-            if self._drain_deadline is not None:
-                raise EOFError("Engine terminated during drain")
-            # Startup reports the exit code itself. Once ready, even a partial
-            # final line (e.g. @@FED without a newline) is a lost reply.
-            if getattr(self, "ready", False):
-                raise self._pipe_error("b70_engine stdout closed")
         return chunk
 
     def _readline_bytes(self) -> bytes:

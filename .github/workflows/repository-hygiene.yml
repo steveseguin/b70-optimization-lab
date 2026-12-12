@@ -173,3 +173,13 @@ jobs:
           python3 -B tools/test_arcane_site_freshness.py
           python3 -B tools/test_analyze_arcane_tu_coupling.py
           python3 -B tools/check_site_freshness.py
+
+  windows-engine-pipe:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test serving worker against real Windows subprocess pipes
+        working-directory: arcane/serve
+        run: python -B -m unittest -v test_engine_pipe_wait
