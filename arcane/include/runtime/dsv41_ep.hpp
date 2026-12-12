@@ -1,0 +1,947 @@
+#pragma once
+// runtime/dsv41_ep.hpp — DeepSeek-V4.1 six-card expert-parallel (EP=6) placement, routing plan and
+// transport (Wave-17G Track A2). Blueprint: notes/2026-12-12-deepseek41-6xb70-blueprint.md
+// ("Placement and expert exchange", "Compressed KV" mirrors of source 20).
+//
+// Part A (always compiled, also under -DB70_SHARED_HOST_ONLY with zero SYCL / Level Zero includes):
+//   block ownership, route-plan partition (token, slot, local expert, weight) and the exact ordered combine
+//   oracle (((((s0 + s1) + s2) + s3) + s4) + s5) + shexp.
+// Part B (SYCL): Dsv41Ep6Comm, four collective primitives. Every primitive moves bytes only (memcpy), so the
+//   staged and P2P transports are 0-ULP identical by construction; the only arithmetic is the owner-side
+//   ordered combine kernel, which is the same kernel on both transports.
+//
+// Transport (B70_DSV41_EP_P2P):
+//   auto (default) Level Zero IPC peer reads on directed edges between distinct physical devices where
+//                  zeDeviceCanAccessPeer + zeMemOpenIpcHandle + an import tag readback succeed; staged elsewhere.
+//   1              try IPC on every cross-context edge (also same physical device), fall back edge by edge.
+//   0              pageable host staging everywhere.
+//   Queues sharing one SYCL context (the --single-card 6-queue test) use direct device copies unless mode 0.
+//   Pull model: the producer stages into its OWN exported exchange region (dedicated zeMemAllocDevice BO, so
+//   exporting never exports a SYCL USM pool), waits (producer-ready), then the reader copies from its IPC import
+//   and waits (reader-done) before the phase is reused.
+//
+// Memory rules: host staging is ordinary 4096-byte aligned pageable RAM (b70::PageAlignedBuffer) only. ZERO
+// sycl::malloc_host, ZERO mlock. Every pageable copy is followed by its own wait (NEO 26.44 event-chained
+// pageable copies can hang). IPC export handles are never put (NEO FD-keyed import cache aliasing; see
+// tp_allreduce.hpp release_p2p) — at most six FDs per communicator lifetime.
+
+#include "platform.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifndef B70_SHARED_HOST_ONLY
+  #include "pci_bdf.hpp"
+  #include "ze_dyn_loader.hpp"
+  #include <sycl/sycl.hpp>
+  #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+  // device.hpp needs the engine include path (-I include/loaders for gguf.hpp). Without it this header still
+  // compiles: preflight_vram_6cards is a template over any per-card context exposing dev/pci_bdf/card_idx.
+  #if __has_include("gguf.hpp") && __has_include("safetensors.hpp")
+    #include "device.hpp"
+    #define B70_DSV41_EP_HAS_DEVICE_CONTEXT 1
+  #endif
+  #if __has_include(<level_zero/ze_api.h>) && __has_include(<sycl/ext/oneapi/backend/level_zero.hpp>)
+    #include <level_zero/ze_api.h>
+    #include <sycl/ext/oneapi/backend/level_zero.hpp>
+    #define B70_DSV41_EP_HAS_L0 1
+  #endif
+#endif
+
+namespace b70::dsv41_ep {
+
+// =====================================================================================================
+// Part A — host-only core
+// =====================================================================================================
+inline constexpr int kEpRanks = 6;
+inline constexpr int kNumBlocks = 40;
+inline constexpr int kTotalExperts = 384;
+inline constexpr int kExpertsPerRank = 64;
+inline constexpr int kTopK = 6;
+inline constexpr int kEmbd = 5120;
+inline constexpr int kHcStreams = 4;
+inline constexpr int kCompRowHalfs = 640;  // 512 latent + 128 index K, full 16-bit
+inline constexpr int kEmbdOwnerRank = 4;
+inline constexpr int kHeadOwnerRank = 5;
+inline constexpr int kSource20OwnerRank = 3;
+inline constexpr std::array<int, 2> kSource20MirrorRanks = {4, 5};
+inline constexpr int kStreamFloats = kHcStreams * kEmbd;  // 20480 per token
+
+static_assert(kExpertsPerRank * kEpRanks == kTotalExperts);
+static_assert(kTopK == kEpRanks, "combine folds exactly six slots");
+
+// Exact blueprint split: 0-7 | 8-13 | 14-19 | 20-27 | 28-31 | 32-39.
+constexpr int block_owner_or_neg(int il) noexcept {
+    if (il < 0 || il >= kNumBlocks) return -1;
+    if (il < 8) return 0;
+    if (il < 14) return 1;
+    if (il < 20) return 2;
+    if (il < 28) return 3;
+    if (il < 32) return 4;
+    return 5;
+}
+
+constexpr int block_owner(int il) {
+    const int r = block_owner_or_neg(il);
+    if (r < 0) throw std::out_of_range("dsv41_ep::block_owner: block index outside [0, 40)");
+    return r;
+}
+
+static_assert(block_owner_or_neg(0) == 0 && block_owner_or_neg(7) == 0 && block_owner_or_neg(8) == 1);
+static_assert(block_owner_or_neg(13) == 1 && block_owner_or_neg(14) == 2 && block_owner_or_neg(19) == 2);
+static_assert(block_owner_or_neg(20) == 3 && block_owner_or_neg(27) == 3 && block_owner_or_neg(28) == 4);
+static_assert(block_owner_or_neg(31) == 4 && block_owner_or_neg(32) == 5 && block_owner_or_neg(39) == 5);
+static_assert(block_owner_or_neg(-1) == -1 && block_owner_or_neg(40) == -1);
+static_assert(block_owner_or_neg(20) == kSource20OwnerRank);
+
+struct EpRankHit {
+    int token_idx;
+    int slot_idx;
+    int local_expert;
+    float weight;
+};
+
+struct Ep6RoutePlan {
+    int M = 0;
+    std::array<std::vector<EpRankHit>, kEpRanks> rank_hits;
+
+    int n_active_ranks() const noexcept {
+        int n = 0;
+        for (const auto& h : rank_hits) n += h.empty() ? 0 : 1;
+        return n;
+    }
+    size_t total_hits() const noexcept {
+        size_t n = 0;
+        for (const auto& h : rank_hits) n += h.size();
+        return n;
+    }
+};
+
+// expert_ids / weights are [M, kTopK] row-major. Hits keep (m, k) iteration order inside each rank, so
+// duplicate experts and several hits of one token on one rank are preserved as separate slots.
+inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float* weights, int M) {
+    if (M < 1) throw std::invalid_argument("build_ep6_route_plan: M must be >= 1");
+    if (!expert_ids || !weights) throw std::invalid_argument("build_ep6_route_plan: null ids or weights");
+    Ep6RoutePlan plan;
+    plan.M = M;
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < kTopK; ++k) {
+            const size_t i = static_cast<size_t>(m) * kTopK + static_cast<size_t>(k);
+            const int32_t id = expert_ids[i];
+            if (id < 0 || id >= kTotalExperts)
+                throw std::invalid_argument("build_ep6_route_plan: expert id " + std::to_string(id) +
+                                            " outside [0, 384) at token " + std::to_string(m));
+            const int rank = id / kExpertsPerRank;
+            plan.rank_hits[static_cast<size_t>(rank)].push_back(
+                EpRankHit{m, k, id % kExpertsPerRank, weights[i]});
+        }
+    }
+    return plan;
+}
+
+inline size_t checked_mul(size_t a, size_t b, const char* msg) {
+    if (a && b > SIZE_MAX / a) throw std::invalid_argument(msg);
+    return a * b;
+}
+
+inline bool ranges_overlap_bytes(const void* a, size_t na, const void* b, size_t nb) noexcept {
+    if (!a || !b || !na || !nb) return false;
+    const auto pa = reinterpret_cast<uintptr_t>(a);
+    const auto pb = reinterpret_cast<uintptr_t>(b);
+    if (na > UINTPTR_MAX - pa || nb > UINTPTR_MAX - pb) return true;
+    return pa < pb + nb && pb < pa + na;
+}
+
+// slot_down_flat is [M, 6, D] (pre-weighted down vectors in slot order); shexp_down is [M, D] or null.
+inline void combine_ep6_slots_cpu(const float* slot_down_flat, const float* shexp_down, float* dst, int M,
+                                  int D = kEmbd) {
+    if (M < 1 || D < 1) throw std::invalid_argument("combine_ep6_slots_cpu: M and D must be >= 1");
+    if (!slot_down_flat || !dst) throw std::invalid_argument("combine_ep6_slots_cpu: null input or output");
+    const size_t n = checked_mul(static_cast<size_t>(M), static_cast<size_t>(D), "combine_ep6_slots_cpu: size overflow");
+    const size_t n_slots = checked_mul(n, kTopK, "combine_ep6_slots_cpu: slot overflow");
+    const size_t n_bytes = checked_mul(n, sizeof(float), "combine_ep6_slots_cpu: byte overflow");
+    const size_t slot_bytes = checked_mul(n_slots, sizeof(float), "combine_ep6_slots_cpu: slot byte overflow");
+    if (ranges_overlap_bytes(slot_down_flat, slot_bytes, dst, n_bytes) ||
+        (shexp_down && ranges_overlap_bytes(shexp_down, n_bytes, dst, n_bytes)))
+        throw std::invalid_argument("combine_ep6_slots_cpu: output overlaps an input");
+    for (int m = 0; m < M; ++m) {
+        const float* s = slot_down_flat + static_cast<size_t>(m) * kTopK * D;
+        for (int d = 0; d < D; ++d) {
+            float acc = s[d];
+            for (int k = 1; k < kTopK; ++k) acc = acc + s[static_cast<size_t>(k) * D + d];
+            const float sh = shexp_down ? shexp_down[static_cast<size_t>(m) * D + d] : 0.0f;
+            dst[static_cast<size_t>(m) * D + d] = acc + sh;
+        }
+    }
+}
+
+enum class EpP2pMode { Auto, On, Off };
+
+inline EpP2pMode parse_ep_p2p_mode(const char* v) {
+    if (!v || !*v || std::strcmp(v, "auto") == 0) return EpP2pMode::Auto;
+    if (std::strcmp(v, "1") == 0) return EpP2pMode::On;
+    if (std::strcmp(v, "0") == 0) return EpP2pMode::Off;
+    throw std::invalid_argument(std::string("B70_DSV41_EP_P2P must be auto, 1 or 0 (got '") + v + "')");
+}
+
+inline EpP2pMode ep_p2p_mode_from_env() { return parse_ep_p2p_mode(std::getenv("B70_DSV41_EP_P2P")); }
+
+inline const char* ep_p2p_mode_name(EpP2pMode m) noexcept {
+    return m == EpP2pMode::Auto ? "auto" : m == EpP2pMode::On ? "1" : "0";
+}
+
+// =====================================================================================================
+// Part B — SYCL + Level Zero transport
+// =====================================================================================================
+#ifndef B70_SHARED_HOST_ONLY
+
+namespace detail {
+inline bool ranges_overlap(const void* a, size_t na, const void* b, size_t nb) noexcept {
+    return ranges_overlap_bytes(a, na, b, nb);
+}
+inline size_t checked_product(size_t a, size_t b, const char* msg) { return checked_mul(a, b, msg); }
+inline void require(bool ok, const char* msg) {
+    if (!ok) throw std::invalid_argument(msg);
+}
+}  // namespace detail
+
+inline std::string ep_device_pci_bdf(const sycl::device& dev) noexcept {
+#if defined(B70_DSV41_EP_HAS_L0)
+    try {
+        if (dev.get_backend() != sycl::backend::ext_oneapi_level_zero) return {};
+        static const ZeDynLoader loader;
+        using FnPciProps = ze_result_t(ZE_APICALL*)(ze_device_handle_t, PciExtProps*);
+        static const auto get_pci = loader.symbol<FnPciProps>("zeDevicePciGetPropertiesExt");
+        if (!get_pci) return {};
+        PciExtProps props{};
+        if (get_pci(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev), &props) == ZE_RESULT_SUCCESS)
+            return format_pci_bdf(props);
+    } catch (...) {}
+#else
+    (void)dev;
+#endif
+    return {};
+}
+
+struct PreflightReport {
+    bool ok = false;
+    std::string why;
+    std::array<std::string, kEpRanks> bdf{};
+    std::array<size_t, kEpRanks> free_bytes{};
+    std::array<size_t, kEpRanks> total_bytes{};
+};
+
+// Ctx: DeviceContext (device.hpp) or any per-card context exposing `dev`, `pci_bdf`, `card_idx`.
+// Needs six distinct physical BDFs and `min_free_bytes_per_card` live free VRAM (ZES_ENABLE_SYSMAN=1).
+template <class Ctx>
+PreflightReport preflight_vram_6cards(const std::array<Ctx*, kEpRanks>& devs, size_t min_free_bytes_per_card) {
+    PreflightReport rep;
+    for (int r = 0; r < kEpRanks; ++r) {
+        const Ctx* c = devs[static_cast<size_t>(r)];
+        if (!c) { rep.why = "rank " + std::to_string(r) + ": null device context"; return rep; }
+        const sycl::device& dev = c->dev;
+        if (!dev.is_gpu() || dev.get_backend() != sycl::backend::ext_oneapi_level_zero) {
+            rep.why = "rank " + std::to_string(r) + ": not a Level Zero GPU";
+            return rep;
+        }
+        std::string bdf = c->pci_bdf.empty() ? ep_device_pci_bdf(dev) : c->pci_bdf;
+        if (bdf.empty()) { rep.why = "rank " + std::to_string(r) + ": PCI BDF unavailable"; return rep; }
+        for (int k = 0; k < r; ++k) {
+            if (rep.bdf[static_cast<size_t>(k)] == bdf) {
+                rep.why = "ranks " + std::to_string(k) + " and " + std::to_string(r) + " share BDF " + bdf;
+                return rep;
+            }
+        }
+        rep.bdf[static_cast<size_t>(r)] = bdf;
+        rep.total_bytes[static_cast<size_t>(r)] = dev.get_info<sycl::info::device::global_mem_size>();
+        if (!dev.has(sycl::aspect::ext_intel_free_memory)) {
+            rep.why = "rank " + std::to_string(r) + ": free-memory query unsupported (set ZES_ENABLE_SYSMAN=1)";
+            return rep;
+        }
+        const size_t avail = dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        rep.free_bytes[static_cast<size_t>(r)] = avail;
+        if (avail < min_free_bytes_per_card) {
+            rep.why = "rank " + std::to_string(r) + " (card " + std::to_string(c->card_idx) + ", " + bdf +
+                      "): free " + std::to_string(avail >> 20) + " MiB < required " +
+                      std::to_string(min_free_bytes_per_card >> 20) + " MiB";
+            return rep;
+        }
+    }
+    rep.ok = true;
+    return rep;
+}
+
+// Ordered six-slot fold on the owner. One work item per output float; HasShexp is a template mode
+// (no runtime branch), and the no-shexp variant still adds +0.0f to match combine_ep6_slots_cpu bit for bit.
+template <bool HasShexp>
+struct Dsv41EpCombineKernel {
+    const float* gather;  // [M, 6, D]
+    const float* shexp;   // [M, D] or null
+    float* out;           // [M, D]
+    size_t n;             // M * D
+    int D;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i >= n) return;
+        const size_t m = i / static_cast<size_t>(D);
+        const size_t d = i - m * static_cast<size_t>(D);
+        const float* s = gather + m * kTopK * static_cast<size_t>(D) + d;
+        const size_t st = static_cast<size_t>(D);
+        float acc = s[0];
+        acc = acc + s[st];
+        acc = acc + s[2 * st];
+        acc = acc + s[3 * st];
+        acc = acc + s[4 * st];
+        acc = acc + s[5 * st];
+        float sh = 0.0f;
+        if constexpr (HasShexp) sh = shexp[i];
+        out[i] = acc + sh;
+    }
+};
+
+inline void launch_ep6_combine(sycl::queue& q, const float* gather, const float* shexp, float* out, int M,
+                               int D = kEmbd) {
+    detail::require(q.is_in_order(), "launch_ep6_combine: queue must be in-order");
+    detail::require(gather && out && M >= 1 && D >= 1, "launch_ep6_combine: null pointer or empty shape");
+    const size_t n = detail::checked_product(static_cast<size_t>(M), static_cast<size_t>(D),
+                                             "launch_ep6_combine: element overflow");
+    const size_t gather_n = detail::checked_product(n, kTopK, "launch_ep6_combine: gather overflow");
+    const size_t out_bytes = detail::checked_product(n, sizeof(float), "launch_ep6_combine: out byte overflow");
+    const size_t gather_bytes = detail::checked_product(gather_n, sizeof(float), "launch_ep6_combine: gather byte overflow");
+    detail::require(!detail::ranges_overlap(out, out_bytes, gather, gather_bytes) &&
+                        !detail::ranges_overlap(out, out_bytes, shexp, shexp ? out_bytes : 0),
+                    "launch_ep6_combine: output overlaps an input");
+    constexpr size_t wg = 256;
+    detail::require(n <= SIZE_MAX - (wg - 1), "launch_ep6_combine: grid overflow");
+    const sycl::nd_range<1> range{sycl::range<1>{(n + wg - 1) / wg * wg}, sycl::range<1>{wg}};
+    if (shexp) q.parallel_for(range, Dsv41EpCombineKernel<true>{gather, shexp, out, n, D});
+    else q.parallel_for(range, Dsv41EpCombineKernel<false>{gather, nullptr, out, n, D});
+}
+
+struct EpPrimitiveStats {
+    uint64_t calls = 0;
+    double seconds = 0.0;
+    uint64_t bytes = 0;
+};
+
+class Dsv41Ep6Comm {
+public:
+    // Callback signature for exchange_moe_ep6:
+    //   void(int rank, const EpRankHit* hits, int n_hits, const float* rank_norm_x_dev /*[M, 5120]*/,
+    //        float* rank_hit_out_dev /*[n_hits, 5120]*/)
+    // It must enqueue its work on queue(rank) (in-order) or finish it before returning. Slot j of
+    // rank_hit_out_dev receives the PRE-WEIGHTED down vector of hits[j]: hits[j].weight * expert(token) —
+    // the communicator never multiplies, it only moves bytes and folds the six slots in order.
+    Dsv41Ep6Comm(const std::array<sycl::queue*, kEpRanks>& queues, int max_M, int max_cand,
+                 int mirror_chunk_rows = 4096, EpP2pMode mode = ep_p2p_mode_from_env(), bool verbose = true)
+        : mode_(mode), max_M_(max_M), max_cand_(max_cand), mirror_rows_(mirror_chunk_rows), verbose_(verbose) {
+        if (max_M < 1 || max_cand < 0 || mirror_chunk_rows < 1)
+            throw std::invalid_argument("Dsv41Ep6Comm: max_M >= 1, max_cand >= 0, mirror_chunk_rows >= 1");
+        for (int r = 0; r < kEpRanks; ++r) {
+            sycl::queue* q = queues[static_cast<size_t>(r)];
+            if (!q) throw std::invalid_argument("Dsv41Ep6Comm: null queue for rank " + std::to_string(r));
+            if (!q->is_in_order()) throw std::invalid_argument("Dsv41Ep6Comm: rank queue must be in-order");
+            q_[static_cast<size_t>(r)] = q;
+        }
+        same_device_ = true;
+        for (int r = 1; r < kEpRanks; ++r) same_device_ &= q(r).get_device() == q(0).get_device();
+        layout();
+        try {
+            allocate_and_connect();
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    Dsv41Ep6Comm(const Dsv41Ep6Comm&) = delete;
+    Dsv41Ep6Comm& operator=(const Dsv41Ep6Comm&) = delete;
+    ~Dsv41Ep6Comm() { release(); }
+
+    sycl::queue& queue(int r) const { return q(r); }
+    bool same_device() const noexcept { return same_device_; }
+    EpP2pMode mode() const noexcept { return mode_; }
+    bool edge_p2p(int src, int dst) const noexcept { return peer_ok_[dst][src]; }
+    int p2p_edge_count() const noexcept {
+        int n = 0;
+        for (int d = 0; d < kEpRanks; ++d)
+            for (int s = 0; s < kEpRanks; ++s) n += (s != d && peer_ok_[d][s]) ? 1 : 0;
+        return n;
+    }
+    const EpPrimitiveStats& stats(int primitive) const { return stats_.at(static_cast<size_t>(primitive)); }
+    enum Primitive { kEmbdHandoff = 0, kOwnerState = 1, kMirror = 2, kExchange = 3 };
+
+    void log_edges(FILE* f = stderr) const {
+        std::fprintf(f, "[dsv41_ep] mode=%s same_device=%d p2p_edges=%d/30\n", ep_p2p_mode_name(mode_),
+                     same_device_ ? 1 : 0, p2p_edge_count());
+        for (int s = 0; s < kEpRanks; ++s)
+            for (int d = 0; d < kEpRanks; ++d)
+                if (s != d)
+                    std::fprintf(f, "[dsv41_ep]   edge %d->%d %s%s%s\n", s, d, peer_ok_[d][s] ? "p2p" : "staged",
+                                 edge_why_[d][s].empty() ? "" : " (", edge_why_[d][s].empty() ? "" : (edge_why_[d][s] + ")").c_str());
+    }
+
+    // 1. Embedding rows [M, 5120] FP32 from rank 4 (token_embd owner) to rank 0 (block 0 owner).
+    void handoff_embedding_4_to_0(const float* src_rank4_dev, float* dst_rank0_dev, int M) {
+        check_M(M, "handoff_embedding_4_to_0");
+        detail::require(src_rank4_dev && dst_rank0_dev, "handoff_embedding_4_to_0: null pointer");
+        const size_t bytes = static_cast<size_t>(M) * kEmbd * sizeof(float);
+        detail::require(q(kEmbdOwnerRank).get_device() != q(0).get_device() ||
+                            !detail::ranges_overlap(src_rank4_dev, bytes, dst_rank0_dev, bytes),
+                        "handoff_embedding_4_to_0: overlapping buffers");
+        const double t0 = now_s();
+        const int ph = flip();
+        copy_edge(kEmbdOwnerRank, 0, src_rank4_dev, dst_rank0_dev, bytes, off_embd_[ph], cap_embd_);
+        account(kEmbdHandoff, t0, bytes);
+    }
+
+    // 2. Owner change: four FP32 HC streams [M, 20480] plus lagged pre-mix weights [M, 4] (pre is optional).
+    void handoff_owner_state(int src_rank, int dst_rank, const float* src_streams_dev, const float* src_pre_dev,
+                             float* dst_streams_dev, float* dst_pre_dev, int M) {
+        check_rank(src_rank, "handoff_owner_state");
+        check_rank(dst_rank, "handoff_owner_state");
+        check_M(M, "handoff_owner_state");
+        detail::require(src_streams_dev && dst_streams_dev, "handoff_owner_state: null stream pointer");
+        detail::require(!src_pre_dev || dst_pre_dev,
+                        "handoff_owner_state: null dst_pre_dev with non-null src_pre_dev");
+        const size_t sb = static_cast<size_t>(M) * kStreamFloats * sizeof(float);
+        const size_t pb = static_cast<size_t>(M) * kHcStreams * sizeof(float);
+        const bool with_pre = src_pre_dev && dst_pre_dev;
+        const bool same_dev = (src_rank == dst_rank) || (q(src_rank).get_device() == q(dst_rank).get_device());
+        if (same_dev) {
+            detail::require(!detail::ranges_overlap(src_streams_dev, sb, dst_streams_dev, sb) &&
+                                (!with_pre ||
+                                 (!detail::ranges_overlap(src_pre_dev, pb, dst_pre_dev, pb) &&
+                                  !detail::ranges_overlap(src_pre_dev, pb, dst_streams_dev, sb))),
+                            "handoff_owner_state: overlapping buffers");
+        }
+        detail::require(!detail::ranges_overlap(dst_streams_dev, sb, dst_pre_dev, with_pre ? pb : 0),
+                        "handoff_owner_state: destination streams and pre overlap");
+        const double t0 = now_s();
+        const int ph = flip();
+        copy_edge(src_rank, dst_rank, src_streams_dev, dst_streams_dev, sb, off_streams_[ph], cap_streams_);
+        if (with_pre) copy_edge(src_rank, dst_rank, src_pre_dev, dst_pre_dev, pb, off_pre_[ph], cap_pre_);
+        account(kOwnerState, t0, sb + (with_pre ? pb : 0));
+    }
+
+    // 3a. Newly completed source-20 rows [row_offset, row_offset + n_new_rows) x 640 halfs plus candidate IDs
+    //     (cand_elems, may be 0) from rank 3 to the mirrors on ranks 4 and 5.
+    void mirror_source20_rows(const sycl::half* src3_rows_dev, sycl::half* dst4_rows_dev, sycl::half* dst5_rows_dev,
+                              int row_offset, int n_new_rows, const int32_t* src3_cand_dev, int32_t* dst4_cand_dev,
+                              int32_t* dst5_cand_dev, int cand_elems) {
+        detail::require(src3_rows_dev && dst4_rows_dev && dst5_rows_dev, "mirror_source20_rows: null row pointer");
+        detail::require(row_offset >= 0 && n_new_rows >= 0, "mirror_source20_rows: negative row range");
+        detail::require(cand_elems >= 0 && cand_elems <= max_cand_, "mirror_source20_rows: cand_elems > max_cand");
+        detail::require(cand_elems == 0 || (src3_cand_dev && dst4_cand_dev && dst5_cand_dev),
+                        "mirror_source20_rows: null candidate pointer");
+        const size_t row_bytes = kCompRowHalfs * sizeof(sycl::half);
+        const size_t roff_halfs = static_cast<size_t>(row_offset) * kCompRowHalfs;
+        const size_t nbytes = static_cast<size_t>(n_new_rows) * row_bytes;
+        if (q(kSource20MirrorRanks[0]).get_device() == q(kSource20MirrorRanks[1]).get_device()) {
+            detail::require(!detail::ranges_overlap(dst4_rows_dev + roff_halfs, nbytes, dst5_rows_dev + roff_halfs, nbytes),
+                            "mirror_source20_rows: mirror outputs overlap");
+        }
+        if (q(kSource20OwnerRank).get_device() == q(kSource20MirrorRanks[0]).get_device()) {
+            detail::require(!detail::ranges_overlap(src3_rows_dev + roff_halfs, nbytes, dst4_rows_dev + roff_halfs, nbytes),
+                            "mirror_source20_rows: src3 overlaps dst4");
+        }
+        if (q(kSource20OwnerRank).get_device() == q(kSource20MirrorRanks[1]).get_device()) {
+            detail::require(!detail::ranges_overlap(src3_rows_dev + roff_halfs, nbytes, dst5_rows_dev + roff_halfs, nbytes),
+                            "mirror_source20_rows: src3 overlaps dst5");
+        }
+        const size_t cb = static_cast<size_t>(cand_elems) * sizeof(int32_t);
+        if (cb) {
+            if (q(kSource20MirrorRanks[0]).get_device() == q(kSource20MirrorRanks[1]).get_device())
+                detail::require(!detail::ranges_overlap(dst4_cand_dev, cb, dst5_cand_dev, cb),
+                                "mirror_source20_rows: cand outputs overlap");
+            if (q(kSource20OwnerRank).get_device() == q(kSource20MirrorRanks[0]).get_device())
+                detail::require(!detail::ranges_overlap(src3_cand_dev, cb, dst4_cand_dev, cb),
+                                "mirror_source20_rows: cand src3 overlaps dst4");
+            if (q(kSource20OwnerRank).get_device() == q(kSource20MirrorRanks[1]).get_device())
+                detail::require(!detail::ranges_overlap(src3_cand_dev, cb, dst5_cand_dev, cb),
+                                "mirror_source20_rows: cand src3 overlaps dst5");
+        }
+        const double t0 = now_s();
+        mirror_rows_range(src3_rows_dev, dst4_rows_dev, dst5_rows_dev, static_cast<size_t>(row_offset) * row_bytes,
+                          nbytes);
+        if (cb) {
+            const int ph = flip();
+            copy_edge(kSource20OwnerRank, kSource20MirrorRanks[0], src3_cand_dev, dst4_cand_dev, cb, off_cand_[ph], cap_cand_);
+            copy_edge(kSource20OwnerRank, kSource20MirrorRanks[1], src3_cand_dev, dst5_cand_dev, cb, off_cand_[ph], cap_cand_);
+        }
+        account(kMirror, t0, 2 * (nbytes + cb));
+    }
+
+    // 3b. After a snapshot restore on rank 3, rewrite rows [0, total_rows) of both mirrors.
+    void refill_source20_mirrors(const sycl::half* src3_rows_dev, sycl::half* dst4_rows_dev, sycl::half* dst5_rows_dev,
+                                 int total_rows) {
+        detail::require(src3_rows_dev && dst4_rows_dev && dst5_rows_dev && total_rows >= 0,
+                        "refill_source20_mirrors: null pointer or negative rows");
+        const size_t bytes = static_cast<size_t>(total_rows) * kCompRowHalfs * sizeof(sycl::half);
+        if (q(kSource20MirrorRanks[0]).get_device() == q(kSource20MirrorRanks[1]).get_device())
+            detail::require(!detail::ranges_overlap(dst4_rows_dev, bytes, dst5_rows_dev, bytes),
+                            "refill_source20_mirrors: mirror outputs overlap");
+        if (q(kSource20OwnerRank).get_device() == q(kSource20MirrorRanks[0]).get_device())
+            detail::require(!detail::ranges_overlap(src3_rows_dev, bytes, dst4_rows_dev, bytes),
+                            "refill_source20_mirrors: src3 overlaps dst4");
+        if (q(kSource20OwnerRank).get_device() == q(kSource20MirrorRanks[1]).get_device())
+            detail::require(!detail::ranges_overlap(src3_rows_dev, bytes, dst5_rows_dev, bytes),
+                            "refill_source20_mirrors: src3 overlaps dst5");
+        const double t0 = now_s();
+        mirror_rows_range(src3_rows_dev, dst4_rows_dev, dst5_rows_dev, 0, bytes);
+        account(kMirror, t0, 2 * bytes);
+    }
+
+    // 4. EP6 dispatch + ordered combine. host_ids/host_weights are [M, 6] on the host; owner_norm_x_dev and
+    //    owner_shexp_dev (nullable) are [M, 5120] on owner_rank; owner_out_dev [M, 5120] on owner_rank.
+    template <class Fn>
+    Ep6RoutePlan exchange_moe_ep6(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
+                                  const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
+                                  float* owner_out_dev) {
+        check_rank(owner_rank, "exchange_moe_ep6");
+        check_M(M, "exchange_moe_ep6");
+        detail::require(owner_norm_x_dev && owner_out_dev && host_ids && host_weights, "exchange_moe_ep6: null pointer");
+        const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
+        const size_t nb = static_cast<size_t>(M) * row;
+        detail::require(!detail::ranges_overlap(owner_out_dev, nb, owner_norm_x_dev, nb) &&
+                            !detail::ranges_overlap(owner_out_dev, nb, owner_shexp_dev, owner_shexp_dev ? nb : 0),
+                        "exchange_moe_ep6: output overlaps norm_x or shexp");
+        Ep6RoutePlan plan = build_ep6_route_plan(host_ids, host_weights, M);
+        const double t0 = now_s();
+        const int ph = flip();
+        last_exchange_phase_ = ph;
+        q(owner_rank).wait_and_throw();  // owner_norm_x_dev and owner_shexp_dev are ready
+
+        // Distribute norm_x to active ranks only.
+        std::array<const float*, kEpRanks> rank_x{};
+        bool host_has_x = false, owner_x_exported = false;
+        uint8_t* host_x = stage(owner_rank);
+        const size_t x_off = off_norm_x_[ph];
+        for (int r = 0; r < kEpRanks; ++r) {
+            if (plan.rank_hits[static_cast<size_t>(r)].empty()) continue;
+            if (r == owner_rank) { rank_x[r] = owner_norm_x_dev; continue; }
+            float* dst = reinterpret_cast<float*>(own(r) + x_off);
+            if (peer_ok_[r][owner_rank]) {
+                if (!owner_x_exported) {
+                    q(owner_rank).memcpy(own(owner_rank) + x_off, owner_norm_x_dev, nb);
+                    q(owner_rank).wait_and_throw();
+                    owner_x_exported = true;
+                }
+                q(r).memcpy(dst, peer(r, owner_rank) + x_off, nb);
+                q(r).wait_and_throw();
+            } else {
+                // Staged once to pageable RAM, then uploaded per rank (bounded chunks of the stage buffer).
+                if (nb <= stage_bytes_) {
+                    if (!host_has_x) {
+                        q(owner_rank).memcpy(host_x, owner_norm_x_dev, nb);
+                        q(owner_rank).wait_and_throw();
+                        host_has_x = true;
+                    }
+                    q(r).memcpy(dst, host_x, nb);
+                    q(r).wait_and_throw();
+                } else {
+                    copy_staged(owner_rank, r, owner_norm_x_dev, dst, nb);
+                }
+            }
+            rank_x[r] = dst;
+        }
+
+        // Local experts: callbacks enqueue on their own in-order queues; drain all active queues even on throw.
+        try {
+            for (int r = 0; r < kEpRanks; ++r) {
+                const auto& hits = plan.rank_hits[static_cast<size_t>(r)];
+                if (hits.empty()) continue;
+                run_local_experts(r, hits.data(), static_cast<int>(hits.size()), rank_x[r],
+                                  reinterpret_cast<float*>(own(r) + off_hit_[ph]));
+            }
+            for (int r = 0; r < kEpRanks; ++r)
+                if (!plan.rank_hits[static_cast<size_t>(r)].empty()) q(r).wait_and_throw();
+        } catch (...) {
+            for (int r = 0; r < kEpRanks; ++r) {
+                if (!plan.rank_hits[static_cast<size_t>(r)].empty()) {
+                    try { q(r).wait_and_throw(); } catch (...) {}
+                }
+            }
+            throw;
+        }
+
+        // Gather into owner's [M, 6, D] slots, strictly at (token * 6 + slot).
+        uint8_t* gather = own(owner_rank) + off_gather_[ph];
+        uint8_t* recv = own(owner_rank) + off_recv_[ph];
+        sycl::queue& qo = q(owner_rank);
+        for (int r = 0; r < kEpRanks; ++r) {
+            const auto& hits = plan.rank_hits[static_cast<size_t>(r)];
+            if (hits.empty()) continue;
+            const size_t hb = hits.size() * row;
+            const uint8_t* src;
+            if (r == owner_rank) {
+                src = own(r) + off_hit_[ph];
+            } else if (peer_ok_[owner_rank][r]) {
+                src = peer(owner_rank, r) + off_hit_[ph];
+            } else {
+                copy_staged(r, owner_rank, own(r) + off_hit_[ph], recv, hb);
+                src = recv;
+            }
+            for (size_t j = 0; j < hits.size(); ++j) {
+                const size_t slot = static_cast<size_t>(hits[j].token_idx) * kTopK + static_cast<size_t>(hits[j].slot_idx);
+                qo.memcpy(gather + slot * row, src + j * row, row);
+            }
+            qo.wait_and_throw();  // reader-done before recv / peer hit_out is reused
+        }
+        launch_ep6_combine(qo, reinterpret_cast<const float*>(gather), owner_shexp_dev, owner_out_dev, M);
+        qo.wait_and_throw();
+        account(kExchange, t0, plan.total_hits() * row);
+        return plan;
+    }
+
+    // Owner-side view of the last gather (phase of the last exchange), for tests: [M, 6, 5120] FP32.
+    const float* last_gather_dev(int owner_rank) const {
+        check_rank(owner_rank, "last_gather_dev");
+        return reinterpret_cast<const float*>(own(owner_rank) + off_gather_[last_exchange_phase_]);
+    }
+
+private:
+    struct RankBuf {
+        uint8_t* base = nullptr;
+        bool ze_alloc = false;
+    };
+
+    EpP2pMode mode_;
+    int max_M_, max_cand_, mirror_rows_;
+    bool verbose_;
+    bool same_device_ = false;
+    std::array<sycl::queue*, kEpRanks> q_{};
+#if defined(B70_DSV41_EP_HAS_L0)
+    // Declared before the import tables: the loader must outlive every zeMemCloseIpcHandle / zeMemFree call.
+    ZeDynLoader ze_loader_;
+    decltype(&zeDeviceCanAccessPeer) ze_can_peer_ = nullptr;
+    decltype(&zeMemGetIpcHandle) ze_get_ipc_ = nullptr;
+    decltype(&zeMemOpenIpcHandle) ze_open_ipc_ = nullptr;
+    decltype(&zeMemCloseIpcHandle) ze_close_ipc_ = nullptr;
+    decltype(&zeMemAllocDevice) ze_alloc_ = nullptr;
+    decltype(&zeMemFree) ze_free_ = nullptr;
+    std::array<ze_context_handle_t, kEpRanks> zctx_{};
+    std::array<ze_device_handle_t, kEpRanks> zdev_{};
+#endif
+    std::array<RankBuf, kEpRanks> buf_{};
+    // import_[dst][src]: src's exchange region mapped in dst's context (or src's own pointer on a shared context).
+    std::array<std::array<uint8_t*, kEpRanks>, kEpRanks> import_{};
+    std::array<std::array<bool, kEpRanks>, kEpRanks> imported_ipc_{};
+    bool peer_ok_[kEpRanks][kEpRanks] = {};
+    std::array<std::array<std::string, kEpRanks>, kEpRanks> edge_why_{};
+    std::array<PageAlignedBuffer<uint8_t>, kEpRanks> host_stage_{};
+    size_t stage_bytes_ = 0;
+    size_t region_bytes_ = 0;
+    int phase_ = 1;
+    int last_exchange_phase_ = 0;
+    std::array<EpPrimitiveStats, 4> stats_{};
+
+    // Per-phase region offsets inside each rank's exchange allocation (blueprint names: d_recv_embd,
+    // d_recv_streams, d_recv_pre, d_recv_norm_x, d_local_hit_out, d_gather_slots, mirror rows / candidates).
+    size_t off_embd_[2]{}, off_streams_[2]{}, off_pre_[2]{}, off_norm_x_[2]{}, off_hit_[2]{}, off_gather_[2]{},
+        off_recv_[2]{}, off_rows_[2]{}, off_cand_[2]{};
+    size_t cap_embd_ = 0, cap_streams_ = 0, cap_pre_ = 0, cap_rows_ = 0, cap_cand_ = 0;
+    static constexpr size_t kTagBytes = 256;
+    static constexpr size_t kMaxStageBytes = size_t{16} << 20;
+
+    sycl::queue& q(int r) const { return *q_[static_cast<size_t>(r)]; }
+    uint8_t* own(int r) const { return buf_[static_cast<size_t>(r)].base; }
+    const uint8_t* peer(int dst, int src) const { return import_[static_cast<size_t>(dst)][static_cast<size_t>(src)]; }
+    uint8_t* stage(int r) { return host_stage_[static_cast<size_t>(r)].data(); }
+    int flip() noexcept { return phase_ ^= 1; }
+
+    static void check_rank(int r, const char* who) {
+        if (r < 0 || r >= kEpRanks) throw std::invalid_argument(std::string(who) + ": rank outside [0, 6)");
+    }
+    void check_M(int M, const char* who) const {
+        if (M < 1 || M > max_M_) throw std::invalid_argument(std::string(who) + ": M outside [1, max_M]");
+    }
+    void account(int p, double t0, size_t bytes) {
+        auto& s = stats_[static_cast<size_t>(p)];
+        ++s.calls;
+        s.seconds += now_s() - t0;
+        s.bytes += bytes;
+    }
+
+    void layout() {
+        const size_t M = static_cast<size_t>(max_M_);
+        const auto al = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+        cap_embd_ = M * kEmbd * sizeof(float);
+        cap_streams_ = M * kStreamFloats * sizeof(float);
+        cap_pre_ = M * kHcStreams * sizeof(float);
+        cap_rows_ = static_cast<size_t>(mirror_rows_) * kCompRowHalfs * sizeof(sycl::half);
+        cap_cand_ = std::max<size_t>(1, static_cast<size_t>(max_cand_)) * sizeof(int32_t);
+        const size_t hit = static_cast<size_t>(kTopK) * M * kEmbd * sizeof(float);
+        size_t o = kTagBytes;
+        for (int ph = 0; ph < 2; ++ph) {
+            off_embd_[ph] = o; o = al(o + cap_embd_);
+            off_streams_[ph] = o; o = al(o + cap_streams_);
+            off_pre_[ph] = o; o = al(o + cap_pre_);
+            off_norm_x_[ph] = o; o = al(o + cap_embd_);
+            off_hit_[ph] = o; o = al(o + hit);
+            off_gather_[ph] = o; o = al(o + hit);
+            off_recv_[ph] = o; o = al(o + hit);
+            off_rows_[ph] = o; o = al(o + cap_rows_);
+            off_cand_[ph] = o; o = al(o + cap_cand_);
+        }
+        region_bytes_ = o;
+        stage_bytes_ = std::min(kMaxStageBytes, std::max({cap_streams_, cap_rows_, hit, cap_cand_}));
+    }
+
+    void log(const char* fmt, const std::string& a) const {
+        if (verbose_) std::fprintf(stderr, fmt, a.c_str());
+    }
+
+    void allocate_and_connect() {
+        for (auto& h : host_stage_) h.resize(stage_bytes_);
+        // Which edges are candidates for IPC (different SYCL contexts, mode != Off)?
+        bool want_ipc = false;
+        for (int d = 0; d < kEpRanks; ++d) {
+            for (int s = 0; s < kEpRanks; ++s) {
+                if (s == d) continue;
+                if (mode_ == EpP2pMode::Off) { edge_why_[d][s] = "B70_DSV41_EP_P2P=0"; continue; }
+                if (q(s).get_context() == q(d).get_context()) continue;  // direct device copy below
+                if (mode_ == EpP2pMode::Auto && q(s).get_device() == q(d).get_device()) {
+                    edge_why_[d][s] = "same physical device (auto)";
+                    continue;
+                }
+                want_ipc = true;
+            }
+        }
+#if defined(B70_DSV41_EP_HAS_L0)
+        bool ipc_api = false;
+        if (want_ipc) {
+            ze_can_peer_ = ze_loader_.symbol<decltype(&zeDeviceCanAccessPeer)>("zeDeviceCanAccessPeer");
+            ze_get_ipc_ = ze_loader_.symbol<decltype(&zeMemGetIpcHandle)>("zeMemGetIpcHandle");
+            ze_open_ipc_ = ze_loader_.symbol<decltype(&zeMemOpenIpcHandle)>("zeMemOpenIpcHandle");
+            ze_close_ipc_ = ze_loader_.symbol<decltype(&zeMemCloseIpcHandle)>("zeMemCloseIpcHandle");
+            ze_alloc_ = ze_loader_.symbol<decltype(&zeMemAllocDevice)>("zeMemAllocDevice");
+            ze_free_ = ze_loader_.symbol<decltype(&zeMemFree)>("zeMemFree");
+            ipc_api = ze_loader_ && ze_can_peer_ && ze_get_ipc_ && ze_open_ipc_ && ze_close_ipc_ && ze_alloc_ && ze_free_;
+            for (int r = 0; ipc_api && r < kEpRanks; ++r) {
+                if (q(r).get_backend() != sycl::backend::ext_oneapi_level_zero) { ipc_api = false; break; }
+                zctx_[r] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q(r).get_context());
+                zdev_[r] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q(r).get_device());
+            }
+            if (!ipc_api) log("[dsv41_ep] %s\n", std::string("Level Zero IPC unavailable; all cross-context edges staged"));
+        }
+#else
+        if (want_ipc) log("[dsv41_ep] %s\n", std::string("built without Level Zero headers; cross-context edges staged"));
+#endif
+        // Allocate each rank's exchange region (dedicated BO when it may be exported).
+        for (int r = 0; r < kEpRanks; ++r) {
+            RankBuf& b = buf_[static_cast<size_t>(r)];
+#if defined(B70_DSV41_EP_HAS_L0)
+            if (ipc_api) {
+                ze_device_mem_alloc_desc_t desc{};
+                desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+                void* p = nullptr;
+                if (ze_alloc_(zctx_[r], &desc, region_bytes_, 4096, zdev_[r], &p) != ZE_RESULT_SUCCESS || !p)
+                    throw std::runtime_error("Dsv41Ep6Comm: zeMemAllocDevice failed on rank " + std::to_string(r));
+                b.base = static_cast<uint8_t*>(p);
+                b.ze_alloc = true;
+                continue;
+            }
+#endif
+            b.base = static_cast<uint8_t*>(sycl::malloc_device(region_bytes_, q(r)));
+            if (!b.base) throw std::runtime_error("Dsv41Ep6Comm: malloc_device failed on rank " + std::to_string(r));
+        }
+        for (int r = 0; r < kEpRanks; ++r) {
+            q(r).memset(own(r), 0, region_bytes_);
+            const uint32_t tag = 0xE6000000u + static_cast<uint32_t>(r) * 0x101u;
+            q(r).memcpy(own(r), &tag, sizeof(tag));
+            q(r).wait_and_throw();
+        }
+        for (int d = 0; d < kEpRanks; ++d) {
+            for (int s = 0; s < kEpRanks; ++s) {
+                import_[d][s] = (s == d) ? own(s) : nullptr;
+                if (s == d || mode_ == EpP2pMode::Off) continue;
+                if (q(s).get_context() == q(d).get_context()) {
+                    import_[d][s] = own(s);
+                    peer_ok_[d][s] = true;
+                    edge_why_[d][s] = "shared context";
+                }
+            }
+        }
+#if defined(B70_DSV41_EP_HAS_L0)
+        if (ipc_api) connect_ipc();
+#endif
+        // Verify every non-staged edge by reading the producer's tag through the reader's pointer.
+        for (int d = 0; d < kEpRanks; ++d) {
+            for (int s = 0; s < kEpRanks; ++s) {
+                if (s == d || !peer_ok_[d][s]) continue;
+                uint32_t got = 0;
+                q(d).memcpy(&got, import_[d][s], sizeof(got));
+                q(d).wait_and_throw();
+                if (got != 0xE6000000u + static_cast<uint32_t>(s) * 0x101u) {
+                    peer_ok_[d][s] = false;
+                    edge_why_[d][s] = "import tag mismatch";
+                }
+            }
+        }
+        if (verbose_) log_edges();
+    }
+
+#if defined(B70_DSV41_EP_HAS_L0)
+    void connect_ipc() {
+        for (int s = 0; s < kEpRanks; ++s) {
+            bool needed = false;
+            for (int d = 0; d < kEpRanks; ++d)
+                needed |= d != s && !peer_ok_[d][s] && edge_why_[d][s].empty();
+            if (!needed) continue;
+            ze_ipc_mem_handle_t h{};
+            if (ze_get_ipc_(zctx_[s], own(s), &h) != ZE_RESULT_SUCCESS) {
+                for (int d = 0; d < kEpRanks; ++d)
+                    if (d != s && edge_why_[d][s].empty()) edge_why_[d][s] = "zeMemGetIpcHandle failed";
+                continue;
+            }
+            for (int d = 0; d < kEpRanks; ++d) {
+                if (d == s || peer_ok_[d][s] || !edge_why_[d][s].empty()) continue;
+                ze_bool_t can = 0;
+                if (ze_can_peer_(zdev_[d], zdev_[s], &can) != ZE_RESULT_SUCCESS || !can) {
+                    edge_why_[d][s] = "zeDeviceCanAccessPeer=0";
+                    continue;
+                }
+                void* mapped = nullptr;
+                if (ze_open_ipc_(zctx_[d], zdev_[d], h, 0, &mapped) != ZE_RESULT_SUCCESS || !mapped) {
+                    edge_why_[d][s] = "zeMemOpenIpcHandle failed";
+                    continue;
+                }
+                if (static_cast<uint8_t*>(mapped) == own(d)) {
+                    if (ze_close_ipc_) (void)ze_close_ipc_(zctx_[d], mapped);
+                    edge_why_[d][s] = "IPC import aliased local buffer";
+                    continue;
+                }
+                import_[d][s] = static_cast<uint8_t*>(mapped);
+                imported_ipc_[d][s] = true;
+                peer_ok_[d][s] = true;
+                edge_why_[d][s] = "ipc";
+            }
+        }
+    }
+#endif
+
+    void release() noexcept {
+        for (int r = 0; r < kEpRanks; ++r) {
+            if (q_[static_cast<size_t>(r)]) {
+                try { q(r).wait_and_throw(); } catch (...) {}
+            }
+        }
+        for (int d = 0; d < kEpRanks; ++d) {
+            for (int s = 0; s < kEpRanks; ++s) {
+#if defined(B70_DSV41_EP_HAS_L0)
+                if (imported_ipc_[d][s] && import_[d][s] && ze_close_ipc_) (void)ze_close_ipc_(zctx_[d], import_[d][s]);
+#endif
+                imported_ipc_[d][s] = false;
+                import_[d][s] = nullptr;
+                peer_ok_[d][s] = false;
+            }
+        }
+        for (int r = 0; r < kEpRanks; ++r) {
+            RankBuf& b = buf_[static_cast<size_t>(r)];
+            if (!b.base) continue;
+#if defined(B70_DSV41_EP_HAS_L0)
+            if (b.ze_alloc) {
+                if (ze_free_) (void)ze_free_(zctx_[r], b.base);
+                b.base = nullptr;
+                continue;
+            }
+#endif
+            try { sycl::free(b.base, q(r)); } catch (...) {}
+            b.base = nullptr;
+        }
+        for (auto& h : host_stage_) h.reset();
+    }
+
+    // Bounded pageable host staging: D2H wait, H2D wait, chunk by chunk.
+    void copy_staged(int src, int dst, const void* src_dev, void* dst_dev, size_t bytes) {
+        uint8_t* h = stage(src);
+        const auto* s = static_cast<const uint8_t*>(src_dev);
+        auto* d = static_cast<uint8_t*>(dst_dev);
+        for (size_t off = 0; off < bytes; off += stage_bytes_) {
+            const size_t n = std::min(stage_bytes_, bytes - off);
+            q(src).memcpy(h, s + off, n);
+            q(src).wait_and_throw();
+            q(dst).memcpy(d + off, h, n);
+            q(dst).wait_and_throw();
+        }
+    }
+
+    // One directed edge: same rank -> local copy; p2p -> producer stages into its exchange region, reader pulls;
+    // otherwise pageable staging. region_off/region_cap bound the chunk size on the p2p path.
+    void copy_edge(int src, int dst, const void* src_dev, void* dst_dev, size_t bytes, size_t region_off,
+                   size_t region_cap) {
+        if (!bytes) return;
+        if (src == dst) {
+            q(src).memcpy(dst_dev, src_dev, bytes);
+            q(src).wait_and_throw();
+            return;
+        }
+        if (!peer_ok_[dst][src]) {
+            copy_staged(src, dst, src_dev, dst_dev, bytes);
+            return;
+        }
+        const auto* s = static_cast<const uint8_t*>(src_dev);
+        auto* d = static_cast<uint8_t*>(dst_dev);
+        for (size_t off = 0; off < bytes; off += region_cap) {
+            const size_t n = std::min(region_cap, bytes - off);
+            q(src).memcpy(own(src) + region_off, s + off, n);
+            q(src).wait_and_throw();  // producer-ready
+            q(dst).memcpy(d + off, peer(dst, src) + region_off, n);
+            q(dst).wait_and_throw();  // reader-done
+        }
+    }
+
+    // Rank 3 -> ranks 4 and 5, through rank 3's mirror-row region (double-buffered by chunk); a staged edge
+    // shares one D2H per chunk between both mirrors.
+    void mirror_rows_range(const sycl::half* src3, sycl::half* dst4, sycl::half* dst5, size_t byte_off, size_t bytes) {
+        const int s = kSource20OwnerRank;
+        const auto* sp = reinterpret_cast<const uint8_t*>(src3) + byte_off;
+        std::array<uint8_t*, 2> dp = {reinterpret_cast<uint8_t*>(dst4) + byte_off, reinterpret_cast<uint8_t*>(dst5) + byte_off};
+        const size_t chunk = std::min(cap_rows_, stage_bytes_);
+        for (size_t off = 0; off < bytes; off += chunk) {
+            const size_t n = std::min(chunk, bytes - off);
+            const int ph = flip();
+            bool exported = false, staged = false;
+            for (int i = 0; i < 2; ++i) {
+                const int d = kSource20MirrorRanks[static_cast<size_t>(i)];
+                if (peer_ok_[d][s]) {
+                    if (!exported) {
+                        q(s).memcpy(own(s) + off_rows_[ph], sp + off, n);
+                        q(s).wait_and_throw();
+                        exported = true;
+                    }
+                    q(d).memcpy(dp[static_cast<size_t>(i)] + off, peer(d, s) + off_rows_[ph], n);
+                    q(d).wait_and_throw();
+                } else {
+                    if (!staged) {
+                        q(s).memcpy(stage(s), sp + off, n);
+                        q(s).wait_and_throw();
+                        staged = true;
+                    }
+                    q(d).memcpy(dp[static_cast<size_t>(i)] + off, stage(s), n);
+                    q(d).wait_and_throw();
+                }
+            }
+        }
+    }
+};
+
+#endif  // B70_SHARED_HOST_ONLY
+
+}  // namespace b70::dsv41_ep

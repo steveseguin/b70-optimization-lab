@@ -8,6 +8,7 @@
 #include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "xe2_gemv.hpp"
+#include "xe2_q8p_gate_up_r2.hpp"
 #include "xe2_ops.hpp"
 #include "hc_glue.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -1442,8 +1443,16 @@ private:
                 lfm3_detail::launch_post_norm_residual(dev->q, d_op, 1.0f, lw.post_ffn_norm,
                                                        d_x, M, cfg.n_embd, cfg.rms_eps);
             } else {
-                launch_gemm(dev->q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, cfg.n_ff, cfg.n_embd, M);
-                launch_gemm(dev->q, lw.wup.type, lw.wup.ptr, d_norm, d_up, cfg.n_ff, cfg.n_embd, M);
+                if (q8p_gate_up_fused_ &&
+                    can_launch_q8p_gate_up_r2(M, lw.wgate.type, lw.wgate.ptr, lw.wup.type, lw.wup.ptr,
+                                             d_norm, d_gate, d_up, cfg.n_ff, cfg.n_embd)) {
+                    launch_gemv_q8p_gate_up_r2(dev->q, static_cast<const uint8_t*>(lw.wgate.ptr),
+                                               static_cast<const uint8_t*>(lw.wup.ptr), d_norm, d_gate, d_up,
+                                               cfg.n_ff, cfg.n_embd, M);
+                } else {
+                    launch_gemm(dev->q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, cfg.n_ff, cfg.n_embd, M);
+                    launch_gemm(dev->q, lw.wup.type, lw.wup.ptr, d_norm, d_up, cfg.n_ff, cfg.n_embd, M);
+                }
                 lfm3_detail::launch_scaled_swiglu(dev->q, d_gate, d_up, d_act, M, cfg.n_ff, lw.sgate, lw.sup);
                 launch_gemm(dev->q, lw.wdown.type, lw.wdown.ptr, d_act, d_op, cfg.n_embd, cfg.n_ff, M);
                 lfm3_detail::launch_post_norm_residual(dev->q, d_op, lw.sdown, lw.post_ffn_norm,
@@ -1523,6 +1532,8 @@ private:
     int max_ctx = 0;
     bool q8_kv = false;
     bool is_lfm3 = false;
+    const bool q8p_gate_up_fused_ =
+        env_flag("B70_LFM_Q8P_GATE_UP_FUSED", true) && env_flag("B70_ESIMD_DECODE", true);
     QualityMode quality_mode_ = QualityMode::Lossless;
     int l_cache = 7;                 // shortconv.l_cache: 7 (lfm3) or 3 (lfm2 / lfm2moe)
     int d_conv() const noexcept { return l_cache - 1; }

@@ -1,0 +1,657 @@
+// Wave-17G Track A2: DeepSeek-V4.1 EP=6 placement, route plan and transport gate.
+//
+// Host-only (no SYCL / Level Zero includes):
+//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -pthread -DB70_SHARED_HOST_ONLY
+//       arcane/tests/test_dsv41_ep_gpu.cpp -o /tmp/test_dsv41_ep_cpu && /tmp/test_dsv41_ep_cpu
+// GPU (add -Iarcane/include/runtime -Iarcane/include/loaders to use DeviceContext for --six-cards):
+//   icpx -fsycl -O2 -std=c++20 -fp-model=precise -ffp-contract=off -Wno-overriding-option -Wall -Wextra -Werror
+//       arcane/tests/test_dsv41_ep_gpu.cpp -o /tmp/test_dsv41_ep_gpu
+//   ZES_ENABLE_SYSMAN=1 ONEAPI_DEVICE_SELECTOR=level_zero:gpu /tmp/test_dsv41_ep_gpu --single-card [--card N]
+//   ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 ZES_ENABLE_SYSMAN=1 /tmp/test_dsv41_ep_gpu --six-cards
+// --single-card (default): six in-order queues on one GPU; arms B70_DSV41_EP_P2P=0 (staged) vs 1 (direct copies
+//   on the shared context). --six-cards: cards 0..5, one context per card, preflight, arms 0 (staged) vs 1 (IPC).
+// Both arms must match the CPU oracle with memcmp and each other on every output byte. Host transfers use
+// ordinary pageable memory only; every pageable copy is waited.
+#include "../include/runtime/dsv41_ep.hpp"
+
+#include <array>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace b70::dsv41_ep;
+
+int g_fail = 0;
+#define CHECK(cond)                                                                    \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            ++g_fail;                                                                  \
+            std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                              \
+    } while (0)
+
+template <class Ex, class Fn>
+bool throws(Fn&& fn) {
+    try {
+        fn();
+    } catch (const Ex&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+struct SplitMix64 {
+    uint64_t state;
+    uint64_t next() {
+        uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    float uniform(float lo, float hi) { return lo + (hi - lo) * (float(next() >> 40) * 0x1p-24f); }
+    int below(int n) { return static_cast<int>(next() % static_cast<uint64_t>(n)); }
+};
+
+uint32_t bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Host-only tests
+// ---------------------------------------------------------------------------------------------------
+void test_block_owner() {
+    const int first[kEpRanks + 1] = {0, 8, 14, 20, 28, 32, 40};
+    std::array<int, kEpRanks> count{};
+    for (int il = 0; il < kNumBlocks; ++il) {
+        int want = -1;
+        for (int r = 0; r < kEpRanks; ++r)
+            if (il >= first[r] && il < first[r + 1]) want = r;
+        CHECK(block_owner_or_neg(il) == want);
+        CHECK(block_owner(il) == want);
+        ++count[static_cast<size_t>(block_owner(il))];
+    }
+    CHECK((count == std::array<int, kEpRanks>{8, 6, 6, 8, 4, 8}));
+    for (int bad : {-1, 40, 41, 1000, INT_MIN, INT_MAX}) {
+        CHECK(block_owner_or_neg(bad) == -1);
+        CHECK(throws<std::out_of_range>([bad] { (void)block_owner(bad); }));
+    }
+    std::vector<std::pair<int, int>> handoffs;
+    for (int il = 1; il < kNumBlocks; ++il) {
+        if (block_owner(il - 1) != block_owner(il)) {
+            CHECK(block_owner(il) == block_owner(il - 1) + 1);
+            handoffs.emplace_back(il - 1, il);
+        }
+    }
+    CHECK((handoffs == std::vector<std::pair<int, int>>{{7, 8}, {13, 14}, {19, 20}, {27, 28}, {31, 32}}));
+    CHECK(block_owner(20) == kSource20OwnerRank);
+    CHECK(kSource20MirrorRanks[0] == 4 && kSource20MirrorRanks[1] == 5);
+    CHECK(kEmbdOwnerRank == 4 && kHeadOwnerRank == block_owner(39));
+    CHECK(kCompRowHalfs == 512 + 128 && kStreamFloats == 20480);
+}
+
+void verify_plan(const std::vector<int32_t>& ids, const std::vector<float>& w, int M) {
+    const Ep6RoutePlan p = build_ep6_route_plan(ids.data(), w.data(), M);
+    CHECK(p.M == M);
+    CHECK(p.total_hits() == static_cast<size_t>(M) * kTopK);
+    std::vector<int> seen(static_cast<size_t>(M) * kTopK, 0);
+    for (int r = 0; r < kEpRanks; ++r) {
+        long prev = -1;
+        for (const EpRankHit& h : p.rank_hits[static_cast<size_t>(r)]) {
+            CHECK(h.token_idx >= 0 && h.token_idx < M && h.slot_idx >= 0 && h.slot_idx < kTopK);
+            const size_t i = static_cast<size_t>(h.token_idx) * kTopK + static_cast<size_t>(h.slot_idx);
+            CHECK(static_cast<long>(i) > prev);  // (m, k) order preserved inside a rank
+            prev = static_cast<long>(i);
+            ++seen[i];
+            CHECK(ids[i] / kExpertsPerRank == r);
+            CHECK(h.local_expert == ids[i] % kExpertsPerRank);
+            CHECK(bits(h.weight) == bits(w[i]));
+        }
+    }
+    for (int s : seen) CHECK(s == 1);
+    int active = 0;
+    for (int r = 0; r < kEpRanks; ++r) active += p.rank_hits[static_cast<size_t>(r)].empty() ? 0 : 1;
+    CHECK(active == p.n_active_ranks());
+}
+
+std::vector<float> make_weights(SplitMix64& rng, int M) {
+    std::vector<float> w(static_cast<size_t>(M) * kTopK);
+    for (auto& v : w) v = rng.uniform(0.0f, 1.5f);
+    return w;
+}
+
+void test_route_plan() {
+    SplitMix64 rng{0x17e6a2};
+    for (int M : {1, 2, 5, 6, 32, 128}) {
+        const auto w = make_weights(rng, M);
+        std::vector<int32_t> ids(w.size());
+        for (int pat = 0; pat < 7; ++pat) {
+            for (int m = 0; m < M; ++m) {
+                for (int k = 0; k < kTopK; ++k) {
+                    int32_t& id = ids[static_cast<size_t>(m) * kTopK + k];
+                    switch (pat) {
+                        case 0: id = k; break;                                   // all six on rank 0
+                        case 1: id = 320 + (k * 11 + m) % 64; break;             // all six on rank 5
+                        case 2: id = 77; break;                                  // duplicate hits
+                        case 3: id = k * 64 + (m * 7 + k) % 64; break;           // balanced 1 per rank
+                        case 4: id = ((k & 1) ? 4 : 1) * 64 + (m + k) % 64; break;  // ranks 0, 2, 3, 5 empty
+                        case 5: id = rng.below(kTotalExperts); break;            // random
+                        default: id = (k < 4 ? 2 * 64 : 0) + rng.below(64); break;  // skewed
+                    }
+                }
+            }
+            verify_plan(ids, w, M);
+            const Ep6RoutePlan p = build_ep6_route_plan(ids.data(), w.data(), M);
+            if (pat == 0) CHECK(p.rank_hits[0].size() == static_cast<size_t>(M) * kTopK && p.n_active_ranks() == 1);
+            if (pat == 1) CHECK(p.rank_hits[5].size() == static_cast<size_t>(M) * kTopK && p.n_active_ranks() == 1);
+            if (pat == 2) CHECK(p.rank_hits[1].size() == static_cast<size_t>(M) * kTopK);
+            if (pat == 3) {
+                for (const auto& h : p.rank_hits) CHECK(h.size() == static_cast<size_t>(M));
+            }
+            if (pat == 4) CHECK(p.n_active_ranks() == 2 && p.rank_hits[0].empty() && p.rank_hits[5].empty());
+        }
+    }
+    std::vector<int32_t> ids(kTopK, 0);
+    std::vector<float> w(kTopK, 1.0f);
+    CHECK(throws<std::invalid_argument>([&] { (void)build_ep6_route_plan(ids.data(), w.data(), 0); }));
+    CHECK(throws<std::invalid_argument>([&] { (void)build_ep6_route_plan(ids.data(), w.data(), -1); }));
+    CHECK(throws<std::invalid_argument>([&] { (void)build_ep6_route_plan(nullptr, w.data(), 1); }));
+    CHECK(throws<std::invalid_argument>([&] { (void)build_ep6_route_plan(ids.data(), nullptr, 1); }));
+    for (int32_t bad : {-1, 384, 1000, INT32_MIN}) {
+        ids[3] = bad;
+        CHECK(throws<std::invalid_argument>([&] { (void)build_ep6_route_plan(ids.data(), w.data(), 1); }));
+    }
+    ids[3] = 383;
+    verify_plan(ids, w, 1);
+}
+
+void test_combine_cpu() {
+    SplitMix64 rng{0xc0b1e};
+    for (int M : {1, 2, 6, 16}) {
+        const size_t n = static_cast<size_t>(M) * kEmbd;
+        std::vector<float> slots(n * kTopK), sh(n), a(n), b(n), ref(n);
+        for (auto& v : slots) v = rng.uniform(-4.0f, 4.0f);
+        for (auto& v : sh) v = rng.uniform(-1.0f, 1.0f);
+        combine_ep6_slots_cpu(slots.data(), sh.data(), a.data(), M);
+        combine_ep6_slots_cpu(slots.data(), sh.data(), b.data(), M);
+        CHECK(std::memcmp(a.data(), b.data(), n * sizeof(float)) == 0);
+        for (int m = 0; m < M; ++m)
+            for (int d = 0; d < kEmbd; ++d) {
+                const float* s = slots.data() + static_cast<size_t>(m) * kTopK * kEmbd + d;
+                volatile float acc = s[0];
+                for (int k = 1; k < kTopK; ++k) acc = acc + s[static_cast<size_t>(k) * kEmbd];
+                ref[static_cast<size_t>(m) * kEmbd + d] = acc + sh[static_cast<size_t>(m) * kEmbd + d];
+            }
+        CHECK(std::memcmp(a.data(), ref.data(), n * sizeof(float)) == 0);
+        std::vector<float> zeros(n, 0.0f), c(n), d(n);
+        combine_ep6_slots_cpu(slots.data(), nullptr, c.data(), M);
+        combine_ep6_slots_cpu(slots.data(), zeros.data(), d.data(), M);
+        CHECK(std::memcmp(c.data(), d.data(), n * sizeof(float)) == 0);
+    }
+    // Fold order is the specified left fold, not pairwise: (((((1e8 + 1) - 1e8) + 1) + 0) + 0) = 1.
+    const float s[kTopK] = {1e8f, 1.0f, -1e8f, 1.0f, 0.0f, 0.0f};
+    float out = -7.0f;
+    combine_ep6_slots_cpu(s, nullptr, &out, 1, 1);
+    CHECK(bits(out) == bits(1.0f));
+    const float neg0[kTopK] = {-0.0f, -0.0f, -0.0f, -0.0f, -0.0f, -0.0f};
+    const float shn = -0.0f;
+    combine_ep6_slots_cpu(neg0, nullptr, &out, 1, 1);
+    CHECK(bits(out) == 0u);  // -0 + (+0 shexp default) = +0
+    combine_ep6_slots_cpu(neg0, &shn, &out, 1, 1);
+    CHECK(bits(out) == 0x80000000u);
+    const float inf_s[kTopK] = {INFINITY, -INFINITY, 0, 0, 0, 0};
+    combine_ep6_slots_cpu(inf_s, nullptr, &out, 1, 1);
+    CHECK(std::isnan(out));
+    // Negative inputs.
+    std::vector<float> buf(static_cast<size_t>(kTopK + 2) * kEmbd, 1.0f), dst(kEmbd);
+    CHECK(throws<std::invalid_argument>([&] { combine_ep6_slots_cpu(buf.data(), nullptr, dst.data(), 0); }));
+    CHECK(throws<std::invalid_argument>([&] { combine_ep6_slots_cpu(buf.data(), nullptr, dst.data(), 1, 0); }));
+    CHECK(throws<std::invalid_argument>([&] { combine_ep6_slots_cpu(nullptr, nullptr, dst.data(), 1); }));
+    CHECK(throws<std::invalid_argument>([&] { combine_ep6_slots_cpu(buf.data(), nullptr, nullptr, 1); }));
+    CHECK(throws<std::invalid_argument>(
+        [&] { combine_ep6_slots_cpu(buf.data(), nullptr, buf.data() + 3 * kEmbd, 1); }));
+    CHECK(throws<std::invalid_argument>(
+        [&] { combine_ep6_slots_cpu(buf.data(), buf.data() + 7 * kEmbd, buf.data() + 7 * kEmbd, 1); }));
+}
+
+void test_mode_parse() {
+    CHECK(parse_ep_p2p_mode(nullptr) == EpP2pMode::Auto);
+    CHECK(parse_ep_p2p_mode("") == EpP2pMode::Auto);
+    CHECK(parse_ep_p2p_mode("auto") == EpP2pMode::Auto);
+    CHECK(parse_ep_p2p_mode("1") == EpP2pMode::On);
+    CHECK(parse_ep_p2p_mode("0") == EpP2pMode::Off);
+    CHECK(throws<std::invalid_argument>([] { (void)parse_ep_p2p_mode("yes"); }));
+    CHECK(throws<std::invalid_argument>([] { (void)parse_ep_p2p_mode("2"); }));
+}
+
+// ---------------------------------------------------------------------------------------------------
+// GPU tests
+// ---------------------------------------------------------------------------------------------------
+#ifndef B70_SHARED_HOST_ONLY
+
+struct DevBuf {
+    sycl::queue* q = nullptr;
+    void* p = nullptr;
+    size_t bytes = 0;
+    DevBuf() = default;
+    DevBuf(sycl::queue& queue, size_t n) : q(&queue), bytes(n) {
+        p = sycl::malloc_device(n ? n : 1, queue);
+        if (!p) throw std::runtime_error("test malloc_device failed");
+    }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    DevBuf(DevBuf&& o) noexcept : q(o.q), p(o.p), bytes(o.bytes) { o.p = nullptr; }
+    DevBuf& operator=(DevBuf&& o) noexcept {
+        std::swap(q, o.q);
+        std::swap(p, o.p);
+        std::swap(bytes, o.bytes);
+        return *this;
+    }
+    ~DevBuf() {
+        if (p) {
+            try { q->wait(); sycl::free(p, *q); } catch (...) {}
+        }
+    }
+    template <class T> T* as() const { return static_cast<T*>(p); }
+    void upload(const void* h, size_t n) { q->memcpy(p, h, n).wait_and_throw(); }
+    void download(void* h, size_t n) const { q->memcpy(h, p, n).wait_and_throw(); }
+    void poison() { q->memset(p, 0xff, bytes).wait_and_throw(); }
+};
+
+// Test expert: out[j, d] = (x[token_j, d] + bias_j) * weight_j. Add-then-multiply cannot contract to FMA.
+struct TestExpertKernel {
+    const float* x;
+    const int32_t* tok;
+    const float* bias;
+    const float* w;
+    float* out;
+    size_t n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i >= n) return;
+        const size_t j = i / kEmbd, d = i - j * kEmbd;
+        out[i] = (x[static_cast<size_t>(tok[j]) * kEmbd + d] + bias[j]) * w[j];
+    }
+};
+
+float expert_bias(int rank, int local) { return float(rank) * 0.5f - float(local) * 0.03125f; }
+
+struct Fixture {
+    static constexpr int kMaxM = 16;
+    static constexpr int kRows = 2600;
+    static constexpr int kMaxCand = 512;
+    std::array<sycl::queue*, kEpRanks> q{};
+    std::array<DevBuf, kEpRanks> st_src, st_dst, pre_src, pre_dst, x, sh, out, sc_tok, sc_bias, sc_w;
+    DevBuf embd_src, embd_dst, rows3, rows4, rows5, cand3, cand4, cand5;
+    explicit Fixture(const std::array<sycl::queue*, kEpRanks>& qs) : q(qs) {
+        const size_t sf = size_t(kMaxM) * kStreamFloats * 4, ef = size_t(kMaxM) * kEmbd * 4, pf = kMaxM * 16;
+        for (int r = 0; r < kEpRanks; ++r) {
+            sycl::queue& qq = *q[static_cast<size_t>(r)];
+            st_src[r] = DevBuf(qq, sf); st_dst[r] = DevBuf(qq, sf);
+            pre_src[r] = DevBuf(qq, pf); pre_dst[r] = DevBuf(qq, pf);
+            x[r] = DevBuf(qq, ef); sh[r] = DevBuf(qq, ef); out[r] = DevBuf(qq, ef);
+            sc_tok[r] = DevBuf(qq, kTopK * kMaxM * 4); sc_bias[r] = DevBuf(qq, kTopK * kMaxM * 4);
+            sc_w[r] = DevBuf(qq, kTopK * kMaxM * 4);
+        }
+        embd_src = DevBuf(*q[kEmbdOwnerRank], ef);
+        embd_dst = DevBuf(*q[0], ef);
+        const size_t rb = size_t(kRows) * kCompRowHalfs * 2;
+        rows3 = DevBuf(*q[3], rb); rows4 = DevBuf(*q[4], rb); rows5 = DevBuf(*q[5], rb);
+        cand3 = DevBuf(*q[3], kMaxCand * 4); cand4 = DevBuf(*q[4], kMaxCand * 4); cand5 = DevBuf(*q[5], kMaxCand * 4);
+    }
+};
+
+struct ArmResult {
+    std::vector<uint8_t> bytes;  // every output byte, in a fixed order
+    int failures = 0;
+};
+
+template <class T>
+void append(std::vector<uint8_t>& v, const std::vector<T>& h) {
+    const auto* p = reinterpret_cast<const uint8_t*>(h.data());
+    v.insert(v.end(), p, p + h.size() * sizeof(T));
+}
+
+ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP2pMode mode, const char* label,
+                  int expected_p2p_edges = -1, int min_p2p_edges = 0) {
+    const int fail0 = g_fail;
+    ArmResult res;
+    Dsv41Ep6Comm comm(qs, Fixture::kMaxM, Fixture::kMaxCand, 1024, mode, true);
+    const int edges = comm.p2p_edge_count();
+    std::printf("[%s] mode=%s same_device=%d p2p_edges=%d/30\n", label, ep_p2p_mode_name(mode),
+                comm.same_device() ? 1 : 0, edges);
+    if (expected_p2p_edges >= 0) CHECK(edges == expected_p2p_edges);
+    if (min_p2p_edges > 0) CHECK(edges >= min_p2p_edges);
+    SplitMix64 rng{0xd5a41e6};
+    const int Ms[] = {1, 2, 6, 16};
+
+    // 1. Embedding handoff 4 -> 0.
+    for (int M : Ms) {
+        std::vector<float> h(size_t(M) * kEmbd), got(h.size());
+        for (auto& v : h) v = rng.uniform(-2.0f, 2.0f);
+        fx.embd_src.upload(h.data(), h.size() * 4);
+        fx.embd_dst.poison();
+        comm.handoff_embedding_4_to_0(fx.embd_src.as<float>(), fx.embd_dst.as<float>(), M);
+        fx.embd_dst.download(got.data(), got.size() * 4);
+        CHECK(std::memcmp(h.data(), got.data(), h.size() * 4) == 0);
+        append(res.bytes, got);
+    }
+    // 2. Owner-state handoff on all 30 directed edges (the five model handoffs are 0->1 .. 4->5).
+    for (int s = 0; s < kEpRanks; ++s)
+        for (int d = 0; d < kEpRanks; ++d) {
+            if (s == d) continue;
+            for (int M : Ms) {
+                std::vector<float> hs(size_t(M) * kStreamFloats), hp(size_t(M) * kHcStreams);
+                for (auto& v : hs) v = rng.uniform(-3.0f, 3.0f);
+                for (auto& v : hp) v = rng.uniform(0.0f, 1.0f);
+                fx.st_src[s].upload(hs.data(), hs.size() * 4);
+                fx.pre_src[s].upload(hp.data(), hp.size() * 4);
+                fx.st_dst[d].poison();
+                fx.pre_dst[d].poison();
+                const bool with_pre = (M != 2);  // M=2 exercises the nullable pre_prev path
+                comm.handoff_owner_state(s, d, fx.st_src[s].as<float>(), with_pre ? fx.pre_src[s].as<float>() : nullptr,
+                                         fx.st_dst[d].as<float>(), fx.pre_dst[d].as<float>(), M);
+                std::vector<float> gs(hs.size()), gp(hp.size());
+                fx.st_dst[d].download(gs.data(), gs.size() * 4);
+                fx.pre_dst[d].download(gp.data(), gp.size() * 4);
+                CHECK(std::memcmp(hs.data(), gs.data(), hs.size() * 4) == 0);
+                if (with_pre) {
+                    CHECK(std::memcmp(hp.data(), gp.data(), hp.size() * 4) == 0);
+                } else {
+                    for (float v : gp) CHECK(bits(v) == 0xffffffffu);
+                }
+                append(res.bytes, gs);
+                append(res.bytes, gp);
+            }
+        }
+    // 3. Source-20 mirrors: incremental rows + candidates, then rollback refill.
+    {
+        const size_t rh = size_t(Fixture::kRows) * kCompRowHalfs;
+        std::vector<uint16_t> src(rh), g4(rh), g5(rh);
+        for (auto& v : src) v = static_cast<uint16_t>(rng.next());
+        fx.rows3.upload(src.data(), rh * 2);
+        fx.rows4.poison();
+        fx.rows5.poison();
+        const int cuts[] = {0, 1, 7, 1100, Fixture::kRows};
+        for (int c = 0; c + 1 < 5; ++c) {
+            const int n_cand = c == 0 ? 0 : 1 + rng.below(Fixture::kMaxCand);
+            std::vector<int32_t> cand(static_cast<size_t>(std::max(1, n_cand)));
+            for (auto& v : cand) v = rng.below(cuts[c + 1]);
+            if (n_cand) fx.cand3.upload(cand.data(), size_t(n_cand) * 4);
+            comm.mirror_source20_rows(reinterpret_cast<const sycl::half*>(fx.rows3.p), fx.rows4.as<sycl::half>(),
+                                      fx.rows5.as<sycl::half>(), cuts[c], cuts[c + 1] - cuts[c], fx.cand3.as<int32_t>(),
+                                      fx.cand4.as<int32_t>(), fx.cand5.as<int32_t>(), n_cand);
+            fx.rows4.download(g4.data(), rh * 2);
+            fx.rows5.download(g5.data(), rh * 2);
+            const size_t done = size_t(cuts[c + 1]) * kCompRowHalfs;
+            CHECK(std::memcmp(src.data(), g4.data(), done * 2) == 0);
+            CHECK(std::memcmp(src.data(), g5.data(), done * 2) == 0);
+            for (size_t i = done; i < rh; ++i) CHECK(g4[i] == 0xffffu && g5[i] == 0xffffu);
+            if (n_cand) {
+                std::vector<int32_t> c4(cand.size()), c5(cand.size());
+                fx.cand4.download(c4.data(), size_t(n_cand) * 4);
+                fx.cand5.download(c5.data(), size_t(n_cand) * 4);
+                CHECK(c4 == cand && c5 == cand);
+                append(res.bytes, c4);
+            }
+        }
+        append(res.bytes, g4);
+        // Rollback: rank 3 restores a snapshot (rows rewritten); mirrors are poisoned and refilled up to 1500.
+        for (size_t i = 0; i < size_t(1500) * kCompRowHalfs; ++i) src[i] = static_cast<uint16_t>(rng.next());
+        fx.rows3.upload(src.data(), rh * 2);
+        fx.rows4.poison();
+        fx.rows5.poison();
+        comm.refill_source20_mirrors(reinterpret_cast<const sycl::half*>(fx.rows3.p), fx.rows4.as<sycl::half>(),
+                                     fx.rows5.as<sycl::half>(), 1500);
+        fx.rows4.download(g4.data(), rh * 2);
+        fx.rows5.download(g5.data(), rh * 2);
+        const size_t done = size_t(1500) * kCompRowHalfs;
+        CHECK(std::memcmp(src.data(), g4.data(), done * 2) == 0);
+        CHECK(std::memcmp(src.data(), g5.data(), done * 2) == 0);
+        for (size_t i = done; i < rh; ++i) CHECK(g4[i] == 0xffffu && g5[i] == 0xffffu);
+        append(res.bytes, g4);
+        append(res.bytes, g5);
+    }
+    // 4. exchange_moe_ep6 on every owner rank, M = 1/2/6/16, six routing patterns, with and without shexp.
+    auto run_local = [&](int r, const EpRankHit* hits, int n, const float* xr, float* outr) {
+        std::vector<int32_t> tok(static_cast<size_t>(n));
+        std::vector<float> bias(static_cast<size_t>(n)), w(static_cast<size_t>(n));
+        for (int j = 0; j < n; ++j) {
+            tok[j] = hits[j].token_idx;
+            bias[j] = expert_bias(r, hits[j].local_expert);
+            w[j] = hits[j].weight;
+        }
+        fx.sc_tok[r].upload(tok.data(), tok.size() * 4);
+        fx.sc_bias[r].upload(bias.data(), bias.size() * 4);
+        fx.sc_w[r].upload(w.data(), w.size() * 4);
+        const size_t total = size_t(n) * kEmbd;
+        comm.queue(r).parallel_for(sycl::nd_range<1>{sycl::range<1>{(total + 255) / 256 * 256}, sycl::range<1>{256}},
+                                   TestExpertKernel{xr, fx.sc_tok[r].as<int32_t>(), fx.sc_bias[r].as<float>(),
+                                                    fx.sc_w[r].as<float>(), outr, total});
+    };
+    for (int owner = 0; owner < kEpRanks; ++owner)
+        for (int M : Ms)
+            for (int pat = 0; pat < 6; ++pat) {
+                const size_t n = size_t(M) * kEmbd;
+                std::vector<int32_t> ids(size_t(M) * kTopK);
+                std::vector<float> w(ids.size()), hx(n), hs(n), slots(n * kTopK), want(n), got(n), gat(n * kTopK);
+                for (int m = 0; m < M; ++m)
+                    for (int k = 0; k < kTopK; ++k) {
+                        int32_t& id = ids[size_t(m) * kTopK + k];
+                        switch (pat) {
+                            case 0: id = rng.below(kTotalExperts); break;              // random
+                            case 1: id = ((owner + 3) % kEpRanks) * 64 + k; break;     // all six on one rank
+                            case 2: id = (k < 5 ? 0 : 5) * 64 + rng.below(64); break;  // skewed
+                            case 3: id = ((k & 1) ? 4 : 1) * 64 + rng.below(64); break;  // empty ranks
+                            case 4: id = k * 64 + (m + k) % 64; break;                 // balanced
+                            default: id = 200; break;                                  // duplicates
+                        }
+                        w[size_t(m) * kTopK + k] = rng.uniform(0.0f, 1.5f);
+                    }
+                for (auto& v : hx) v = rng.uniform(-2.0f, 2.0f);
+                for (auto& v : hs) v = rng.uniform(-1.0f, 1.0f);
+                for (int m = 0; m < M; ++m)
+                    for (int k = 0; k < kTopK; ++k) {
+                        const int id = ids[size_t(m) * kTopK + k];
+                        const float b = expert_bias(id / 64, id % 64), wk = w[size_t(m) * kTopK + k];
+                        for (int d = 0; d < kEmbd; ++d)
+                            slots[(size_t(m) * kTopK + k) * kEmbd + d] = (hx[size_t(m) * kEmbd + d] + b) * wk;
+                    }
+                const bool with_sh = (pat + M) % 2 == 0;
+                combine_ep6_slots_cpu(slots.data(), with_sh ? hs.data() : nullptr, want.data(), M);
+                fx.x[owner].upload(hx.data(), n * 4);
+                fx.sh[owner].upload(hs.data(), n * 4);
+                fx.out[owner].poison();
+                comm.exchange_moe_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), w.data(), run_local,
+                                      with_sh ? fx.sh[owner].as<float>() : nullptr, fx.out[owner].as<float>());
+                fx.out[owner].download(got.data(), n * 4);
+                comm.queue(owner).memcpy(gat.data(), comm.last_gather_dev(owner), n * kTopK * 4).wait_and_throw();
+                const bool ok_out = std::memcmp(want.data(), got.data(), n * 4) == 0;
+                const bool ok_gather = std::memcmp(slots.data(), gat.data(), n * kTopK * 4) == 0;
+                CHECK(ok_out);
+                CHECK(ok_gather);
+                if (!ok_out || !ok_gather)
+                    std::fprintf(stderr, "[%s] exchange mismatch owner=%d M=%d pattern=%d\n", label, owner, M, pat);
+                append(res.bytes, got);
+                append(res.bytes, gat);
+            }
+    // Negative: unordered rejects and bad arguments.
+    CHECK(throws<std::invalid_argument>([&] {
+        comm.handoff_embedding_4_to_0(fx.embd_src.as<float>(), fx.embd_dst.as<float>(), Fixture::kMaxM + 1);
+    }));
+    CHECK(throws<std::invalid_argument>([&] { comm.handoff_owner_state(0, 6, nullptr, nullptr, nullptr, nullptr, 1); }));
+    {
+        std::vector<int32_t> ids(kTopK, 0);
+        std::vector<float> w(kTopK, 1.0f);
+        CHECK(throws<std::invalid_argument>([&] {
+            comm.exchange_moe_ep6(0, 1, fx.x[0].as<float>(), ids.data(), w.data(), run_local, nullptr, fx.x[0].as<float>());
+        }));
+    }
+    const char* names[] = {"embd_handoff", "owner_state", "source20_mirror", "exchange_moe_ep6"};
+    for (int p = 0; p < 4; ++p) {
+        const auto& s = comm.stats(p);
+        std::printf("[%s]   %-17s calls=%llu avg_us=%.1f bytes=%llu\n", label, names[p],
+                    static_cast<unsigned long long>(s.calls), s.calls ? 1e6 * s.seconds / double(s.calls) : 0.0,
+                    static_cast<unsigned long long>(s.bytes));
+    }
+    res.failures = g_fail - fail0;
+    return res;
+}
+
+int compare_arms(const ArmResult& a, const ArmResult& b) {
+    const bool same = a.bytes.size() == b.bytes.size() && std::memcmp(a.bytes.data(), b.bytes.data(), a.bytes.size()) == 0;
+    std::printf("staged vs p2p: %zu vs %zu bytes, memcmp %s\n", a.bytes.size(), b.bytes.size(), same ? "IDENTICAL" : "DIFFERENT");
+    CHECK(same);
+    return same ? 0 : 1;
+}
+
+int run_single_card(int card) {
+    std::vector<sycl::device> gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+    if (card < 0 || card >= static_cast<int>(gpus.size())) {
+        std::fprintf(stderr, "FAIL: GPU %d not found (%zu visible)\n", card, gpus.size());
+        return 1;
+    }
+    const sycl::device dev = gpus[static_cast<size_t>(card)];
+    std::printf("single-card: %s bdf=%s\n", dev.get_info<sycl::info::device::name>().c_str(),
+                ep_device_pci_bdf(dev).c_str());
+    const sycl::context ctx{dev};
+    std::array<sycl::queue, kEpRanks> qs{
+        sycl::queue{ctx, dev, sycl::property::queue::in_order{}}, sycl::queue{ctx, dev, sycl::property::queue::in_order{}},
+        sycl::queue{ctx, dev, sycl::property::queue::in_order{}}, sycl::queue{ctx, dev, sycl::property::queue::in_order{}},
+        sycl::queue{ctx, dev, sycl::property::queue::in_order{}}, sycl::queue{ctx, dev, sycl::property::queue::in_order{}}};
+    std::array<sycl::queue*, kEpRanks> qp{};
+    for (int r = 0; r < kEpRanks; ++r) qp[r] = &qs[r];
+    // Unordered queue is rejected.
+    sycl::queue unordered{ctx, dev};
+    {
+        auto bad = qp;
+        bad[2] = &unordered;
+        CHECK(throws<std::invalid_argument>([&] { Dsv41Ep6Comm c(bad, 1, 1, 1, EpP2pMode::Off, false); }));
+        bad[2] = nullptr;
+        CHECK(throws<std::invalid_argument>([&] { Dsv41Ep6Comm c(bad, 1, 1, 1, EpP2pMode::Off, false); }));
+    }
+    int rc = 0;
+    {
+        Fixture fx(qp);
+        const ArmResult staged = run_arm(qp, fx, EpP2pMode::Off, "single:staged", 0);
+        const ArmResult direct_auto = run_arm(qp, fx, EpP2pMode::Auto, "single:auto", 30);
+        const ArmResult direct = run_arm(qp, fx, EpP2pMode::On, "single:direct", 30);
+        rc |= compare_arms(staged, direct_auto);
+        rc |= compare_arms(staged, direct);
+    }
+    for (auto& q : qs) q.wait_and_throw();
+    return rc;
+}
+
+#if defined(B70_DSV41_EP_HAS_DEVICE_CONTEXT)
+using CardCtx = b70::DeviceContext;
+#else
+// Same per-card shape as b70::DeviceContext (dedicated context per card, in-order queue).
+struct CardCtx {
+    int card_idx;
+    sycl::device dev;
+    std::string pci_bdf;
+    sycl::context ctx;
+    sycl::queue q;
+    CardCtx(const sycl::device& d, int idx)
+        : card_idx(idx), dev(d), pci_bdf(ep_device_pci_bdf(d)), ctx(d), q(ctx, d, sycl::property::queue::in_order{}) {}
+};
+#endif
+
+int run_six_cards(size_t min_free_mib) {
+    std::vector<sycl::device> gpus;
+    for (const auto& p : sycl::platform::get_platforms())
+        if (p.get_backend() == sycl::backend::ext_oneapi_level_zero)
+            for (const auto& d : p.get_devices(sycl::info::device_type::gpu)) gpus.push_back(d);
+    if (gpus.size() < static_cast<size_t>(kEpRanks)) {
+        std::fprintf(stderr, "FAIL: need 6 Level Zero GPUs, found %zu\n", gpus.size());
+        return 1;
+    }
+    std::vector<CardCtx> cards;
+    cards.reserve(kEpRanks);
+    for (int r = 0; r < kEpRanks; ++r) cards.emplace_back(gpus[static_cast<size_t>(r)], r);
+    std::array<CardCtx*, kEpRanks> cp{};
+    std::array<sycl::queue*, kEpRanks> qp{};
+    for (int r = 0; r < kEpRanks; ++r) {
+        cp[r] = &cards[static_cast<size_t>(r)];
+        qp[r] = &cards[static_cast<size_t>(r)].q;
+    }
+    const PreflightReport pf = preflight_vram_6cards(cp, min_free_mib << 20);
+    for (int r = 0; r < kEpRanks; ++r)
+        std::printf("preflight rank=%d card=%d bdf=%s free=%zu MiB total=%zu MiB\n", r, cp[r]->card_idx,
+                    pf.bdf[r].c_str(), pf.free_bytes[r] >> 20, pf.total_bytes[r] >> 20);
+    if (!pf.ok) {
+        std::fprintf(stderr, "FAIL: preflight: %s\n", pf.why.c_str());
+        return 1;
+    }
+    int rc = 0;
+    {
+        Fixture fx(qp);
+        const ArmResult staged = run_arm(qp, fx, EpP2pMode::Off, "six:staged", 0);
+        const ArmResult p2p_auto = run_arm(qp, fx, EpP2pMode::Auto, "six:auto", -1, 1);
+        const ArmResult p2p = run_arm(qp, fx, EpP2pMode::On, "six:p2p", -1, 1);
+        rc |= compare_arms(staged, p2p_auto);
+        rc |= compare_arms(staged, p2p);
+    }
+    for (auto* q : qp) q->wait_and_throw();
+    return rc;
+}
+#endif  // B70_SHARED_HOST_ONLY
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    test_block_owner();
+    test_route_plan();
+    test_combine_cpu();
+    test_mode_parse();
+    std::printf("host tests: %s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
+#ifdef B70_SHARED_HOST_ONLY
+    (void)argc;
+    (void)argv;
+#else
+    bool six = false;
+    int card = 0;
+    size_t min_free_mib = 1024;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--six-cards") six = true;
+        else if (a == "--single-card") six = false;
+        else if (a == "--card" && i + 1 < argc) card = std::atoi(argv[++i]);
+        else if (a == "--min-free-mib" && i + 1 < argc) {
+            const long long v = std::atoll(argv[++i]);
+            if (v < 0) {
+                std::fprintf(stderr, "invalid --min-free-mib %lld\n", v);
+                return 2;
+            }
+            min_free_mib = static_cast<size_t>(v);
+        } else {
+            std::fprintf(stderr, "usage: %s [--single-card [--card N] | --six-cards [--min-free-mib N]]\n", argv[0]);
+            return 2;
+        }
+    }
+    try {
+        const int rc = six ? run_six_cards(min_free_mib) : run_single_card(card);
+        if (rc) ++g_fail;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: exception: %s\n", e.what());
+        return 1;
+    }
+    std::printf("gpu tests (%s): %s\n", six ? "six-cards" : "single-card", g_fail ? "FAIL" : "PASS");
+#endif
+    return g_fail ? 1 : 0;
+}

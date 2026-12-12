@@ -1,13 +1,13 @@
 {
-  "version": "v1.7f",
-  "wave": "Wave-17F",
-  "timestamp_utc": "2026-12-12T10:02:37+00:00",
-  "commit": "f30af4aa016e2e59814d8084b51e2e43c8717415",
+  "version": "v1.7g",
+  "wave": "Wave-17G",
+  "timestamp_utc": "2026-12-12T10:53:00+00:00",
+  "commit": "76bf08549ca19de9a77f7b9ddf77ec8f2c9e103d",
   "date": "2026-12-12",
-  "latest_receipt": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7g-dsv41-moe-ep6-lfm306-receipts.json",
   "latest_recorded_commit": {
-    "path": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json",
-    "commit": "f30af4aa016e2e59814d8084b51e2e43c8717415"
+    "path": "docs/release-notes/arcane-v1.7g-dsv41-moe-ep6-lfm306-receipts.json",
+    "commit": "76bf08549ca19de9a77f7b9ddf77ec8f2c9e103d"
   },
   "sources": [
     {
@@ -169,6 +169,14 @@
       "wave": "Wave-17F",
       "timestamp_utc": "2026-12-12T10:02:37+00:00",
       "commit": "f30af4aa016e2e59814d8084b51e2e43c8717415"
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7g-dsv41-moe-ep6-lfm306-receipts.json",
+      "sha256": "74932faa7302abdecf47703f788b5414fb68f59932f878b265ae44277fb491d4",
+      "version": "v1.7g",
+      "wave": "Wave-17G",
+      "timestamp_utc": "2026-12-12T10:53:00+00:00",
+      "commit": "76bf08549ca19de9a77f7b9ddf77ec8f2c9e103d"
     }
   ],
   "architectures": {
@@ -3364,6 +3372,47 @@
       "checks": {
         "parity_lookup0_vs_01": true,
         "parity_lookup5_vs_01": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7g-dsv41-moe-ep6-lfm306-receipts.json#/track_b_issue_306_q8p_gate_up_r2/abba_lookup_0",
+      "model": "LFM2-VL-1.6B-Q8_0",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "split_mean_tok_s": 309.12,
+        "fused_mean_tok_s": 311.66
+      },
+      "checks": {
+        "exact_token_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7g-dsv41-moe-ep6-lfm306-receipts.json#/track_b_issue_306_q8p_gate_up_r2/abba_lookup_5",
+      "model": "LFM2-VL-1.6B-Q8_0",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "split_mean_tok_s": 372.03,
+        "fused_mean_tok_s": 374.21
+      },
+      "checks": {
+        "exact_token_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7g-dsv41-moe-ep6-lfm306-receipts.json#/track_b_issue_306_q8p_gate_up_r2/cli_lossless_chat_128t",
+      "model": "LFM2-VL-1.6B-Q8_0",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "split_decode_tps": 302.05,
+        "split_decode_ms": 420.45,
+        "fused_decode_tps": 299.28,
+        "fused_decode_ms": 424.35
+      },
+      "checks": {
+        "exact_token_parity": true
       }
     }
   ],

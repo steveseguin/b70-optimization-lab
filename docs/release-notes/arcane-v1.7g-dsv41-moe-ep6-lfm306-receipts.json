@@ -1,0 +1,117 @@
+{
+  "wave": "Wave-17G",
+  "version": "v1.7g",
+  "status": "ok",
+  "timestamp_utc": "2026-12-12T10:53:00+00:00",
+  "commit": "76bf08549ca19de9a77f7b9ddf77ec8f2c9e103d",
+  "total_new_gpu_faults": 0,
+  "zebins_spill_audit": {
+    "zebins": 51,
+    "tu_compiled": "lfm3_tu.o",
+    "tu_cached": 6,
+    "q8p_gate_up_r2_instantiations": 2,
+    "q8p_gate_up_r2_grf": 128,
+    "q8p_gate_up_r2_simd": 1,
+    "q8p_gate_up_r2_spills": 0,
+    "dsv41_moe_kernels": 5,
+    "dsv41_moe_zebin_entries": 10,
+    "dsv41_moe_grf": 128,
+    "dsv41_moe_simd": 16,
+    "dsv41_moe_spills": 0,
+    "dsv41_ep_kernels": 3,
+    "dsv41_ep_zebin_entries": 6,
+    "dsv41_ep_grf": 128,
+    "dsv41_ep_simd": 16,
+    "dsv41_ep_spills": 0
+  },
+  "track_a1_deepseek41_moe_engram_phase2a": {
+    "status": "ok",
+    "header": "arcane/include/kernels/moe/xe2_dsv41_moe.hpp",
+    "gpu_test": "arcane/tests/test_dsv41_moe_gpu.cpp",
+    "card": 5,
+    "shapes_m": [1, 2, 5, 6, 32],
+    "route_top6_max_abs": 2.98023224e-08,
+    "swiglu_clamp_max_abs": 2.38418579e-07,
+    "ordered_combine6_bit_exact": true,
+    "engram_inject_max_abs": 2.38418579e-07,
+    "q5_k_dequant_rows": [24, 48, 768],
+    "q5_k_dequant_bit_exact": true,
+    "expert_quant_gemm_formats_verified": ["IQ2_S", "IQ2_XXS", "IQ1_S", "IQ3_XXS", "IQ2_XS", "Q2_K", "Q6_K"],
+    "new_gpu_faults": 0
+  },
+  "track_a2_deepseek41_ep6_runtime_phase2a": {
+    "status": "ok",
+    "header": "arcane/include/runtime/dsv41_ep.hpp",
+    "cpu_test_cmd": "g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -pthread -DB70_SHARED_HOST_ONLY arcane/tests/test_dsv41_ep_gpu.cpp -o /tmp/test_dsv41_ep_cpu && /tmp/test_dsv41_ep_cpu",
+    "cpu_failures": 0,
+    "single_card_test": {
+      "card": 5,
+      "bdf": "0000:e3:00.0",
+      "p2p_edges_auto": "30/30",
+      "compared_bytes": 200976112,
+      "memcmp_identical": true
+    },
+    "six_card_test": {
+      "cards": "0,1,2,3,4,5",
+      "pci_bdfs": [
+        "0000:03:00.0",
+        "0000:23:00.0",
+        "0000:43:00.0",
+        "0000:83:00.0",
+        "0000:a3:00.0",
+        "0000:e3:00.0"
+      ],
+      "p2p_edges_auto": "30/30",
+      "p2p_edges_direct": "30/30",
+      "compared_bytes": 200976112,
+      "memcmp_identical": true,
+      "embd_handoff_staged_us": 186.8,
+      "embd_handoff_p2p_us": 20.2,
+      "owner_state_staged_us": 91.3,
+      "owner_state_p2p_us": 43.9,
+      "source20_mirror_staged_us": 278.1,
+      "source20_mirror_p2p_us": 127.7,
+      "exchange_moe_ep6_staged_us": 305.9,
+      "exchange_moe_ep6_p2p_us": 290.1
+    },
+    "new_gpu_faults": 0
+  },
+  "track_b_issue_306_q8p_gate_up_r2": {
+    "status": "ok",
+    "issue": 306,
+    "pr_folded": 349,
+    "default_env": "B70_LFM_Q8P_GATE_UP_FUSED=1",
+    "model": "LFM2-VL-1.6B-Q8_0",
+    "cards": "0",
+    "mode": "lossless",
+    "cpu_test_shapes": 28,
+    "cpu_test_outputs_bit_identical": 629784,
+    "abba_lookup_0": {
+      "split_mean_tok_s": 309.12,
+      "split_runs": [309.08, 309.16],
+      "fused_mean_tok_s": 311.66,
+      "fused_runs": [312.29, 311.03],
+      "speedup_x": 1.0082,
+      "exact_token_parity": true,
+      "parity_tokens": 716
+    },
+    "abba_lookup_5": {
+      "split_mean_tok_s": 372.03,
+      "split_runs": [373.03, 371.03],
+      "fused_mean_tok_s": 374.21,
+      "fused_runs": [374.06, 374.35],
+      "speedup_x": 1.0059,
+      "exact_token_parity": true,
+      "parity_tokens": 716
+    },
+    "cli_lossless_chat_128t": {
+      "split_decode_tps": 302.05,
+      "split_decode_ms": 420.45,
+      "fused_decode_tps": 299.28,
+      "fused_decode_ms": 424.35,
+      "exact_token_parity": true,
+      "tokens": 128
+    },
+    "new_gpu_faults": 0
+  }
+}

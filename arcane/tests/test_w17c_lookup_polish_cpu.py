@@ -522,13 +522,33 @@ struct MlaMoeGraph : ModelGraph {
     struct Rank {
         struct { int N; } lm_head;
         float* logits=nullptr;
-        struct { void reset() {} float* cur() { return nullptr; } } p2p_partial;
+        struct {
+            float current=0;
+            int resets=0;
+            void reset() { ++resets; }
+            float* cur() { return &current; }
+        } p2p_partial;
         float* partial=nullptr;
     };
     struct {
-        bool has_p2p() const { return false; }
-        template <typename Q> void enqueue_p2p_timeout(int, Q&) {}
-        void reset_p2p_status() {}
+        bool p2p=false;
+        int enqueued=0, cleared=0;
+        std::array<sycl::queue*,TP_MAX_RANKS> queues{};
+        std::array<int,TP_MAX_RANKS> before{};
+        bool has_p2p() const { return p2p; }
+        void enqueue_p2p_timeout(int r, sycl::queue& q) {
+            assert(p2p && r==enqueued && r<TP_MAX_RANKS && q.id==r);
+            for (int i=0;i<enqueued;++i) assert(queues[i]->waits==before[i]);
+            queues[r]=&q;
+            before[r]=q.waits;
+            ++enqueued;
+        }
+        void reset_p2p_status() {
+            assert(p2p && enqueued>0);
+            for (int i=0;i<enqueued;++i) assert(queues[i]->waits==before[i]+1);
+            cleared=enqueued;
+            enqueued=0;
+        }
         struct { bool aborted=false; void abort() { aborted=true; } } barrier;
     } tp_comm;
     int tp, cur_pos=0, reject=-1;
@@ -576,6 +596,25 @@ struct MlaMoeGraph : ModelGraph {
     }
     @mla@
 };
+
+// TP reset ordering fixture from steveseguin, PR #349 (11425c122fb8).
+static void test_mla_p2p_reset() {
+    for (int tp : {2,4}) {
+        MlaMoeGraph g(tp);
+        g.tp_comm.p2p=true;
+        g.cur_pos=4;
+        g.lookup_hist_=prefix;
+        g.hc.hist=prefix;
+        g.reset();
+        assert(g.cur_pos==0 && g.lookup_hist_.empty() && g.hc.hist.empty());
+        assert(g.tp_comm.cleared==tp && g.tp_comm.enqueued==0);
+        for (const auto& rk : g.ranks) {
+            assert(rk.p2p_partial.resets==1);
+            assert(rk.partial==&rk.p2p_partial.current);
+        }
+    }
+    std::printf("PASS mocked MLA reset: all TP2/4 queues drained before P2P status clear\n");
+}
 
 static void test_mla() {
     for (int tp : {1,2,4}) {
@@ -656,6 +695,7 @@ int main() {
     test_conv<7>(layouts,words);
     std::printf("PASS conv: %zu layouts, %zu state words\n",layouts,words);
     test_mla();
+    test_mla_p2p_reset();
     assert(checks && !counted_calls);
     std::printf("PASS zero heap calls across %zu checks\n",checks);
 }
