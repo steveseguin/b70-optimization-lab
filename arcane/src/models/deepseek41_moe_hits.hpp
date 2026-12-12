@@ -19,6 +19,25 @@ struct Dsv41HitPack36 {
     float weight[kDsv41HitPackMax];
 };
 
+// Each emission covers a contiguous slice of the original hit order.
+// The caller validates the hits before submission.
+template <class Hit, class Emit>
+inline void visit_dsv41_hit_packs(const Hit* hits, int n_hits, Emit&& emit) {
+    for (int first = 0; first < n_hits;) {
+        const int left = n_hits - first;
+        const int n = left < kDsv41HitPackMax ? left : kDsv41HitPackMax;
+        Dsv41HitPack36 pack{};
+        for (int j = 0; j < n; ++j) {
+            const auto& hit = hits[first + j];
+            pack.token_idx[j] = uint16_t(hit.token_idx);
+            pack.local_expert[j] = uint16_t(hit.local_expert);
+            pack.weight[j] = hit.weight;
+        }
+        emit(first, n, pack);
+        first += n;
+    }
+}
+
 inline constexpr bool dsv41_hits_iquant_supported(uint32_t t) {
     return t == GGML_IQ1_S || t == GGML_IQ2_XXS || t == GGML_IQ2_XS ||
            t == GGML_IQ2_S || t == GGML_IQ3_XXS;

@@ -1339,20 +1339,12 @@ private:
             dsv41_hits_iquant_supported(e.down.type)) {
             // The in-order down launch consumes the pack's scratch before the
             // next gate/up overwrites it. Output offsets keep original hit order.
-            for (int first = 0; first < n_hits; first += kDsv41HitPackMax) {
-                const int n = std::min(n_hits - first, kDsv41HitPackMax);
-                Dsv41HitPack36 pack{};
-                for (int j = 0; j < n; ++j) {
-                    const auto& hit = hits[first + j];
-                    pack.token_idx[j] = uint16_t(hit.token_idx);
-                    pack.local_expert[j] = uint16_t(hit.local_expert);
-                    pack.weight[j] = hit.weight;
-                }
+            visit_dsv41_hit_packs(hits, n_hits, [&](int first, int n, const Dsv41HitPack36& pack) {
                 launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
                     e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, n, M, kLocalExperts, kFf, kEmbd, b.clamp_exp);
                 launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
                     rk.ex_a_batch, out + size_t(first) * kEmbd, pack, n, kLocalExperts, kEmbd, kFf);
-            }
+            });
             return;
         }
         const float* weights_dev = nullptr;

@@ -247,6 +247,53 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
     }
 }
 
+void exercise_split_packs(DeviceContext& dev) {
+    auto& q = dev.q;
+    constexpr int M = 64, K = 512, FF = 512, E = 37, experts = 8, capacity = 73;
+    constexpr uint32_t type = GGML_IQ2_S;
+    constexpr float limit = 10.0f;
+    std::mt19937 rng(0x365u);
+    Bank gate(dev, rng, type, experts, FF, K, 4), up(dev, rng, type, experts, FF, K, 12),
+         down(dev, rng, type, experts, E, FF, 8);
+    struct Hit { int token_idx, local_expert; float weight; };
+    std::array<Hit, capacity> hits{};
+    for (int j = 0; j < capacity; ++j)
+        hits[j] = {(j / 2) % M, j % experts, float(1 + j) / 79.0f};
+    hits[36] = hits[35];
+    hits[72] = hits[71];
+
+    std::vector<float> host(M * K);
+    for (float& v : host) v = float(rng() >> 8) * 0x1p-23f - 1.0f;
+    auto* x = dev.alloc_dev<float>(host.size());
+    auto* scratch = dev.alloc_dev<float>(kDsv41HitPackMax * FF);
+    auto* ref = dev.alloc_dev<float>(capacity * E);
+    auto* got = dev.alloc_dev<float>(capacity * E + 1);
+    q.memcpy(x, host.data(), host.size() * sizeof(float));
+    q.wait_and_throw();
+
+    const auto submit = [&](float* out, int first, int n, const Dsv41HitPack36& pack) {
+        launch_dsv41_routed_hits_gate_up_clamp(q, type, gate.data, gate.stride, up.data, up.stride,
+            x, scratch, pack, n, M, experts, FF, K, limit);
+        launch_dsv41_routed_hits_down_scale(q, type, down.data, down.stride, scratch,
+            out + size_t(first) * E, pack, n, experts, E, FF);
+    };
+    for (int n : {35, 36, 37, 64, 72, 73, 37}) {
+        q.memset(got, 0xff, (size_t(n) * E + 1) * sizeof(float));
+        for (int i = 0; i < n; ++i) {
+            Dsv41HitPack36 pack{};
+            pack.token_idx[0] = uint16_t(hits[i].token_idx);
+            pack.local_expert[0] = uint16_t(hits[i].local_expert);
+            pack.weight[0] = hits[i].weight;
+            submit(ref, i, 1, pack);
+        }
+        // No waits between pack submissions. The last output cell is a canary.
+        visit_dsv41_hit_packs(hits.data(), n, [&](int first, int count, const Dsv41HitPack36& pack) {
+            submit(got, first, count, pack);
+        });
+        exact(q, "split packs vs one-hit fused calls", ref, got, size_t(n) * E);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -263,6 +310,7 @@ int main() {
         negative_tests(dev);
         for (auto type : {GGML_IQ1_S, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS})
             exercise<37>(dev, type, 512, 512);
+        exercise_split_packs(dev);
         exercise<5120>(dev, GGML_IQ2_S, 5120, 2304, true);
         std::puts("ALL PASS: Card 5 routed hits, 0-ULP");
         return 0;
