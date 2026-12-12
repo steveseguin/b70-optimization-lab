@@ -5,6 +5,7 @@ MLA forward logits and cache transport are simulated. JSON parity is
 checked separately from allocation counts.
 """
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
@@ -144,11 +145,12 @@ template<int D> struct nd_range {
 struct queue {
     int id = 0, submits = 0, waits = 0;
     bool ordered = true, fail = false;
+    size_t last_copy_bytes = 0;
     bool is_in_order() const { return ordered; }
     bool operator==(const queue& q) const { return id == q.id; }
     void wait() { ++waits; }
     void wait_and_throw() { wait(); if (fail) throw std::runtime_error("mock drain"); }
-    void memcpy(void* dst, const void* src, size_t n) { std::memcpy(dst, src, n); }
+    void memcpy(void* dst, const void* src, size_t n) { last_copy_bytes = n; std::memcpy(dst, src, n); }
     void memset(void* dst, int value, size_t n) { std::memset(dst, value, n); }
     template<class K> int parallel_for(nd_range<2> r, K k) {
         ++submits;
@@ -174,8 +176,15 @@ void free(void* p, int) { ::operator delete(p); }
 }
 
 namespace b70::sampler {
-void launch_apply_allowed_mask(sycl::queue&, float* row, uint32_t M, uint32_t V, uint32_t off,
+struct MaskLaunch {
+    size_t bytes;
+    uint32_t stride, base, bits;
+    bool operator==(const MaskLaunch&) const = default;
+};
+static std::vector<MaskLaunch>* mask_launches = nullptr;
+void launch_apply_allowed_mask(sycl::queue& q, float* row, uint32_t M, uint32_t V, uint32_t off,
                                const uint32_t* mask, uint32_t stride, uint32_t base, uint32_t bits) {
+    if (mask_launches) mask_launches->push_back({q.last_copy_bytes,stride,base,bits});
     for (uint32_t m=0; m<M; ++m)
         apply_allowed_mask_cpu(row + m*V, V, off, mask + m*stride, base, bits);
 }
@@ -684,7 +693,61 @@ static void test_mla() {
     std::printf("PASS MLA lookup: 1/2/4 ranks, growth rollback, greedy and sampled rows, JSON masks\n");
 }
 
-int main() {
+static void test_mask_uploads(bool sliced) {
+    using namespace sampler;
+    constexpr uint32_t vocab = 130, stride = 7;
+    auto check = [&](uint32_t tp, uint32_t rows, uint32_t bits,
+                     std::initializer_list<MaskLaunch> expected) {
+        std::array<sycl::queue,2> q{};
+        std::array<std::vector<float>,2> logits;
+        std::vector<RankLogits> ranks;
+        std::vector<uint32_t> words(stride*rows);
+        std::array<uint32_t,2> want{bits==64 ? 63u : 129u, 33u}, out{};
+        for (uint32_t m=0;m<rows && bits;++m)
+            words[m*stride+want[m]/32] |= 1u << (want[m]%32);
+        for (uint32_t r=0;r<tp;++r) {
+            const uint32_t n = vocab/tp;
+            q[r].id=int(r);
+            logits[r].resize(n*rows);
+            for (uint32_t m=0;m<rows;++m)
+                for (uint32_t i=0;i<n;++i) logits[r][m*n+i]=float(r*n+i);
+            ranks.push_back({&q[r],logits[r].data(),n,r*n});
+        }
+        const std::array<uint64_t,2> positions{0,1};
+        std::vector<std::vector<int32_t>> hist(rows);
+        const AllowedMaskRows mask{words,stride,bits};
+        std::vector<MaskLaunch> observed;
+        mask_launches=&observed;
+        sample_rows_tp(ranks,rows,{},positions.data(),hist,out.data(),nullptr,bits?&mask:nullptr);
+        mask_launches=nullptr;
+        assert(observed==std::vector<MaskLaunch>(expected));
+        for (uint32_t m=0;m<rows;++m) {
+            assert(out[m]==want[m]);
+            for (const auto& r:ranks)
+                for (uint32_t i=0;i<r.local_V;++i) {
+                    const uint32_t id = r.vocab_offset+i;
+                    const float value = !bits || id==want[m] ? float(id) : -std::numeric_limits<float>::infinity();
+                    assert(r.logits[m*r.local_V+i]==value);
+                }
+        }
+    };
+    const MaskLaunch full{28,7,0,130}, two_rows{56,7,0,130}, short_full{28,7,0,64};
+    check(2,1,130,{sliced ? MaskLaunch{12,3,0,65} : full,
+                    sliced ? MaskLaunch{12,3,64,66} : full});
+    // Rank 1 starts at 65 and has no overlap with the 64-bit mask.
+    check(2,1,64,{sliced ? MaskLaunch{8,2,0,64} : short_full, short_full});
+    check(2,2,130,{two_rows,two_rows});
+    check(1,1,130,{full});
+    check(2,1,0,{});
+    std::printf("PASS TP sampler mask transfers: flag=%d, sliced and fallback geometry\n",int(sliced));
+}
+
+int main(int argc, char**) {
+    if (argc > 1) {
+        test_mask_uploads(true);
+        return 0;
+    }
+    test_mask_uploads(false);
     test_lookup();
     test_lfm_decode();
     size_t layouts=0, words=0;
@@ -709,7 +772,10 @@ class LookupPolishCPU(unittest.TestCase):
             includes = [f"-I{ARCANE / d}" for d in ("include/runtime", "include/kernels/sampling", "src/models")]
             subprocess.run(["g++", *FLAGS, *includes, "-x", "c++", "-", "-o", str(exe)],
                            input=fixture(ARCANE), text=True, check=True)
-            subprocess.run([exe], check=True, timeout=120, cwd=tmp)
+            env = dict(os.environ, ARCANE_JSON_MASK_RANK_LOCAL="0")
+            subprocess.run([exe], check=True, timeout=120, cwd=tmp, env=env)
+            env["ARCANE_JSON_MASK_RANK_LOCAL"] = "1"
+            subprocess.run([exe, "rank-local"], check=True, timeout=120, cwd=tmp, env=env)
 
 
 if __name__ == "__main__":
