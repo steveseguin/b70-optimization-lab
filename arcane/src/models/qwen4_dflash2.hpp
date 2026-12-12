@@ -1118,18 +1118,15 @@ struct InitBatchTablesK {
     static constexpr int WG = 64;
     BatchTableArgs args;
     int32_t* row_tok;
-    int32_t* row_slot;
     int32_t* row_local;
     int32_t* row_p0;
     int32_t* row_mask;
-    int32_t* mask_slot;
     int32_t* mask_local;
     int32_t* mask_anchor;
     QDF2_KERNEL_PROPS
     void operator()(sycl::nd_item<1> it) const {
         const int t = static_cast<int>(it.get_local_id(0));
         if (t < args.m_tot) {
-            int j = 0;
             int r0 = 0;
             int m0 = 0;
             int32_t anc = 0;
@@ -1137,7 +1134,6 @@ struct InitBatchTablesK {
 #pragma unroll
             for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
                 if (s < args.n_act && t >= args.row_off[s] && t < args.row_off[s + 1]) {
-                    j = s;
                     r0 = args.row_off[s];
                     m0 = args.mask_off[s];
                     anc = args.anchor[s];
@@ -1145,25 +1141,21 @@ struct InitBatchTablesK {
                 }
             }
             const int loc = t - r0;
-            row_slot[t] = j;
             row_local[t] = loc;
             row_p0[t] = p0;
             row_tok[t] = (loc == 0) ? anc : MASK_ID;
             row_mask[t] = (loc > 0) ? (m0 + loc - 1) : -1;
         }
         if (t < args.n_tot) {
-            int j = 0;
             int m0 = 0;
             int32_t anc = 0;
 #pragma unroll
             for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
                 if (s < args.n_act && t >= args.mask_off[s] && t < args.mask_off[s + 1]) {
-                    j = s;
                     m0 = args.mask_off[s];
                     anc = args.anchor[s];
                 }
             }
-            mask_slot[t] = j;
             mask_local[t] = t - m0;
             mask_anchor[t] = anc;
         }
@@ -1687,11 +1679,9 @@ public:
         float* scores = nullptr;             // rank 0: [cand_rows][TOPK][TOPK]
         int batch_cap = 0;                   // num_slots * B when num_slots > 1, else 0
         int32_t* batch_toks = nullptr;       // [batch_cap]
-        int32_t* batch_row_slot = nullptr;   // [batch_cap]
         int32_t* batch_row_local = nullptr;  // [batch_cap]
         int32_t* batch_row_p0 = nullptr;     // [batch_cap]
         int32_t* batch_row_mask = nullptr;   // [batch_cap]
-        int32_t* batch_mask_slot = nullptr;  // [num_slots * MAX_DRAFT]
         int32_t* batch_mask_local = nullptr; // [num_slots * MAX_DRAFT]
         int32_t* batch_mask_anchor = nullptr;// [num_slots * MAX_DRAFT]
         int32_t* inj_src = nullptr;          // [batch_cap]
@@ -1886,11 +1876,9 @@ public:
             if (num_slots > 1) {
                 b.batch_cap = act_rows;
                 b.batch_toks = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
-                b.batch_row_slot = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
                 b.batch_row_local = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
                 b.batch_row_p0 = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
                 b.batch_row_mask = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
-                b.batch_mask_slot = d.alloc_dev<int32_t>(static_cast<size_t>(cand_rows));
                 b.batch_mask_local = d.alloc_dev<int32_t>(static_cast<size_t>(cand_rows));
                 b.batch_mask_anchor = d.alloc_dev<int32_t>(static_cast<size_t>(cand_rows));
                 b.inj_src = d.alloc_dev<int32_t>(static_cast<size_t>(act_rows));
@@ -2455,8 +2443,8 @@ public:
         ::b70::ScopedProfSink trunk_sink(pr, "df2_trunk");
         ::b70::prof_emit(q.parallel_for(
             sycl::nd_range<1>(InitBatchTablesK::WG, InitBatchTablesK::WG),
-            InitBatchTablesK{args, b.batch_toks, b.batch_row_slot, b.batch_row_local, b.batch_row_p0, b.batch_row_mask,
-                             b.batch_mask_slot, b.batch_mask_local, b.batch_mask_anchor}));
+            InitBatchTablesK{args, b.batch_toks, b.batch_row_local, b.batch_row_p0, b.batch_row_mask,
+                             b.batch_mask_local, b.batch_mask_anchor}));
         ::b70::launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, b.batch_toks, b.x, m_tot, E, 1.0f);
 
         float* y1 = b.y;

@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Run the real CLI parser and generation report with a CPU-only stand-in for the model."""
+import ast
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+from arcane_include import ARCANE, include_flags
+
+
+def flags_in(tree, *names):
+    """Read literal options in the named Python command builders, excluding help text."""
+    flags = set()
+    for path in names:
+        node = tree
+        for name in path.split("."):
+            node = next(child for child in node.body if getattr(child, "name", None) == name)
+        flags.update(n.value for n in ast.walk(node) if isinstance(n, ast.Constant)
+                     and isinstance(n.value, str) and re.fullmatch(r"--[\w-]+", n.value))
+    return flags
+
+
+def host_source():
+    src = (ARCANE / "tools/b70_engine.cpp").read_text()
+    # Omit the serve/benchmark functions and stop before model or device setup.
+    end = src.index("#if defined(__linux__)", src.index("std::vector<int32_t> cli_tokens"))
+    parser = src[:src.index("static bool serve_host_cache_active")] + src[src.index("static std::string path_basename"):end]
+    start = src.index("auto t0 =", src.index("auto run_loaded ="))
+    generation = src[start:src.index('std::printf("TOKENS ', start)]
+    # Echo the prompt's first token so a prompt of 2 gives immediate EOS. Each timed interval is 10 ms.
+    return parser + r"""
+    if (cli_tokens.empty()) return 0;
+    const auto& prompt = cli_tokens;
+    const std::vector<int32_t> chat_stops;
+    struct {
+        struct { int eos_id = 2, eot_id = -1; } cfg;
+        b70::PrefillCacheStats last_prefill;
+        int cur_pos = 1, max_ctx = 8192;
+        int prefill(const std::vector<int32_t>& ids) { return ids.front(); }
+        int decode_step(int id) { return id; }
+        void decode_step_mtp(int, int, std::vector<int32_t>&, int*, int*, const std::vector<int32_t>*) {
+            std::abort();
+        }
+        int mtp_draft_count() { return 0; }
+        bool mtp_is_adaptive() { return false; }
+        const char* spec_kind() { return "none"; }
+        const char* kv_name() { return "f16"; }
+        std::string quality_desc(const char*) { return "mode=lossless"; }
+        std::string wire_desc(const char*) { return ""; }
+    } eng;
+    auto now = [tick = 0]() mutable { return std::chrono::milliseconds(10 * ++tick); };
+    """ + generation.replace("std::chrono::steady_clock::now()", "now()") + "\n}\n"
+
+
+class EngineCliTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.exe = Path(tmp.name) / "engine-cli"
+        subprocess.run([os.environ.get("CXX_HOST", "c++"), "-std=c++20", "-DB70_SHARED_HOST_ONLY",
+                        *include_flags(), f"-I{ARCANE / 'tools'}", "-x", "c++", "-", "-o", str(cls.exe)],
+                       input=host_source(), text=True, check=True)
+
+    def cli(self, *args, code=0):
+        proc = subprocess.run([self.exe, "--model", "fake.gguf", *args], env={}, capture_output=True,
+                              text=True, timeout=5)
+        self.assertEqual(proc.returncode, code, proc.stderr)
+        return proc
+
+    def test_caller_flags(self):
+        planner = ast.parse((ARCANE.parent / "cli/b70_cli/planner.py").read_text())
+        server = ast.parse((ARCANE / "serve/universal_server.py").read_text())
+        planned = flags_in(planner, "Inkling2Adapter._plan_universal", "B70UniversalAdapter.plan",
+                           "_maybe_native_tokenizer_helper", "serving_flags", "build_launch_plan")
+        worker = flags_in(server, "EngineWorker.__init__")
+        # The planner invokes the HTTP server. Only EngineWorker builds b70_engine argv.
+        self.assertLessEqual(planned, flags_in(server, "build_arg_parser"))
+        self.assertTrue({"--replica-cards", "--cards", "--model"} <= planned)
+        values = {
+            "--model": "a.gguf", "--card": "1", "--cards": "0,1", "--ctx": "512", "--kv": "f16",
+            "--serve": None, "--ple": "p.gguf", "--mtp-weights": "m.gguf", "--mode": "lossless",
+            "--speed-topk": "6", "--speed-delta": "0.5", "--decode-wire": "f32", "--p2p": "off",
+            "--mtp": "2", "--lookup": "1", "--mtp-adaptive": None, "--mtp-tau": "0.9",
+            "--mtp-tau-cum": "0.8", "--slots": "2", "--dflash": "draft", "--spec": "3",
+            "--draft": "d.gguf", "--vision": "v.gguf",
+        }
+        self.assertEqual(worker, set(values))
+        for flag, value in values.items():
+            with self.subTest(flag=flag):
+                self.cli(flag, *([] if value is None else [value]))
+
+    def test_unknown_option(self):
+        for flag in ("--bogus-flag", "--bogus-flag=1"):
+            proc = self.cli("--serve", flag, code=2)
+            self.assertIn(f"unknown option: {flag}", proc.stderr)
+        self.cli("--prompt", "--bogus-flag", "--ple-vram=partial", "--p2p=off")
+
+    def test_replica_cards(self):
+        self.cli("--replica-cards", "00,01;02,3")
+        for groups in ("1;01", "0,001;2,1", "01,1"):
+            proc = self.cli("--replica-cards", groups, code=2)
+            self.assertIn("--replica-cards", proc.stderr)
+            self.assertIn("card 1 is listed twice", proc.stderr)
+
+    def test_decode_rate(self):
+        for count, first, emitted, rate in [(0, 7, 0, "0.00"), (1, 7, 1, "0.00"),
+                                            (8, 2, 1, "0.00"), (4, 7, 4, "300.00")]:
+            with self.subTest(gen=count, first=first):
+                proc = self.cli("--tokens", str(first), "--gen", str(count))
+                self.assertIn(f"DECODE  {emitted} tok in 10.00 ms ({rate} tok/s) "
+                              "[kv=f16, tp=1, slots=1, mtp=0, mode=lossless]", proc.stdout.splitlines())
+
+
+if __name__ == "__main__":
+    unittest.main()

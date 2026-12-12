@@ -5,7 +5,9 @@
 // CLI translation unit instantiates no SYCL device kernels and compiles in seconds. Each family lives in its own TU:
 //   - qwen4_tu.cpp        : Qwen4Graph (qwen4exp; GGUF and safetensors)
 //   - inkling2_tu.cpp     : Inkling2Graph + Inkling2WideGraph behind NativeInklingEngine (inkling2 / inkling2_loop)
-//   - other_models_tu.cpp : DenseGraph, Gemma4Graph, Qwen35Graph + the shared XeBit4 runtime switches
+//   - qwen35_tu.cpp       : Qwen35Graph (Qwen3.5 / Qwen3.8 / Ornith / Bonsai)
+//   - lfm3_tu.cpp         : Lfm3Graph (LFM3 / LFM2 / LFM2-VL)
+//   - other_models_tu.cpp : DenseGraph, Gemma4Graph + the shared XeBit4 runtime switches
 //   - mla_moe_tu.cpp      : MlaMoeGraph (deepseek2 / glm4moelite absorbed-latent MLA + sparse MoE, Wave-16B)
 // Editing one family's graph header recompiles only that family's object (scripts/build.sh B70_REUSE_OBJ=1).
 //
@@ -40,14 +42,20 @@ std::unique_ptr<ModelGraph> make_qwen4_graph_gguf(const GGUFFile& gguf, const st
 // R3 --ple-vram: B70_PLE_VRAM parses to something other than off (ple_vram_mode_from_env(), with its warning).
 bool qwen4_ple_vram_requested();
 
+// ---- qwen35_tu.cpp ------------------------------------------------------------------------------------------------
+std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                              bool use_q8_kv);
+
+// ---- lfm3_tu.cpp --------------------------------------------------------------------------------------------------
+std::unique_ptr<ModelGraph> make_lfm3_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                            bool use_q8_kv, int num_slots);
+
 // ---- other_models_tu.cpp ------------------------------------------------------------------------------------------
 std::unique_ptr<ModelGraph> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots);
 // Wave-13B: one card per TP rank (TP = cards.size(); TP > 1 needs one slot and dims divisible by TP).
 std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv, int num_slots);
-std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
-                                              bool use_q8_kv);
 // The non-Qwen4 graphs share the XeBit4 / BF16 decode launchers: TP > 1 flag, lifted WG cap when every selected card
 // runs NEO >= 26.44 (xebit4_set_multi_gpu). Qwen4 configures its own in both loaders.
 void engine_set_shared_multi_gpu(const std::vector<int>& cards);

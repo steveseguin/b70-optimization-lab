@@ -2813,6 +2813,10 @@ inline void launch_moe_route(
         constexpr int NSG = 16;
         constexpr int WG = NSG * SG;
         prof_emit(q.submit([&](sycl::handler& h) {
+            // All subgroups read both reductions. Keep their slots distinct from each
+            // other and from top-k so a faster subgroup cannot overwrite a late read.
+            sycl::local_accessor<float, 1> maxima(NSG, h);
+            sycl::local_accessor<float, 1> sums(NSG, h);
             sycl::local_accessor<float, 1> smax(NSG, h);
             sycl::local_accessor<int32_t, 1> sidx(NSG, h);
             sycl::local_accessor<int32_t, 1> win_e_slm(1, h);
@@ -2836,15 +2840,15 @@ inline void launch_moe_route(
                         prob = active ? (1.0f / (1.0f + sycl::exp(-v))) : -1e38f;
                     } else {
                         float sg_mx = sycl::reduce_over_group(sg, v, sycl::maximum<float>());
-                        if (lane == 0) smax[sg_id] = sg_mx;
+                        if (lane == 0) maxima[sg_id] = sg_mx;
                         it.barrier(sycl::access::fence_space::local_space);
-                        float gmax = sycl::reduce_over_group(sg, smax[lane], sycl::maximum<float>());
+                        float gmax = sycl::reduce_over_group(sg, maxima[lane], sycl::maximum<float>());
 
                         float ex = active ? sycl::exp(v - gmax) : 0.0f;
                         float sg_sm = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
-                        if (lane == 0) smax[sg_id] = sg_sm;
+                        if (lane == 0) sums[sg_id] = sg_sm;
                         it.barrier(sycl::access::fence_space::local_space);
-                        float gsum = sycl::reduce_over_group(sg, smax[lane], sycl::plus<float>());
+                        float gsum = sycl::reduce_over_group(sg, sums[lane], sycl::plus<float>());
                         float inv = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
                         prob = active ? (ex * inv) : -1e38f;
                     }

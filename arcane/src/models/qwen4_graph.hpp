@@ -1750,6 +1750,7 @@ public:
     std::array<bool, MAX_WIDE_MTP_SLOTS> slot_has_mtp_h{};
     HostPrefixCache host_cache;
     bool host_cache_serve_mode = false;
+    bool host_cache_prompt_only = false;
     bool host_cache_logged = false;
     bool host_cache_warned = false;
     PrefillCacheStats last_prefill{};
@@ -1859,7 +1860,7 @@ public:
           prof_prefill("prefill", prof_on),
           prof_decode("decode", prof_on) {
         if (tp != 1 && tp != 2 && tp != 4) {
-            throw std::runtime_error("Qwen4Graph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
+            throw std::invalid_argument("Qwen4Graph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
         if (!req_dflash_dir.empty() && num_slots < 1)
             throw std::invalid_argument("Qwen4Graph: --dflash supports --slots 1..8");
@@ -2994,8 +2995,8 @@ public:
         if (is_xe && (cfg.n_embd % 8 || cfg.expert_ff_len % 8))
             throw std::runtime_error("XeBit4 dimensions must align to packed words");
         if (tp != 1 && tp != 2 && tp != 4) {
-            throw std::runtime_error(std::string("Qwen4Graph(") + (is_xe ? "XeBit4" : "BF16") +
-                                     ") supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
+            throw std::invalid_argument(std::string("Qwen4Graph(") + (is_xe ? "XeBit4" : "BF16") +
+                                        ") supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
         if (!req_dflash_dir.empty() && num_slots < 1)
             throw std::invalid_argument("Qwen4Graph: --dflash supports --slots 1..8");
@@ -4490,7 +4491,9 @@ public:
             if (tp_p2p_on || std::any_of(ranks.begin(), ranks.end(),
                                          [](const RankState& rs) { return rs.p2p_partial.phase != 0u; })) {
                 for (auto& qc : q_copy) qc.wait();
+                for (int r = 0; r < tp; ++r) allreduce.enqueue_p2p_timeout(r, devs[r].q);
                 for (auto& d : devs) d.q.wait();
+                allreduce.reset_p2p_status();  // never re-arm a timed-out mailbox
             }
             for (auto& rs : ranks) {
                 if (!rs.p2p_partial.bound()) continue;
@@ -4502,10 +4505,8 @@ public:
 #if defined(B70_HAS_L0_BCS_INTEROP)
             auto& rk = ranks[r];
             if (rk.vmm_kv) {
-                devs[r].q.wait_and_throw();
+                rk.vmm_kv->release_all_slots();
                 rk.vmm_slot_committed.fill(0);
-                const int count = 2 * static_cast<int>(vmm_row_bytes.size()) * rk.vmm_slots_per_buffer;
-                for (int i = 0; i < count; ++i) rk.vmm_kv->release_slot(i);
             }
 #endif
             ranks[r].reducer_phase = 0;
@@ -5340,7 +5341,7 @@ public:
 
     void finish_request() override {
         df2_finish_request_stats();
-        if (host_cache_active() && !sampling_active()) {
+        if (host_cache_active() && !sampling_active() && !host_cache_prompt_only) {
             (void)save_host_snapshot(/*next_tok=*/-1);
         }
     }
@@ -5371,7 +5372,12 @@ private:
         bool has_picture = false;
         for (int i = 0; i < count; ++i) {
             if (tokens[i] >= 0 && tokens[i] < cfg.vocab_size) continue;
-            if (!is_picture(tokens[i])) throw std::out_of_range("Unregistered Qwen4 prompt ID " + std::to_string(tokens[i]));
+            const auto row = picture_rows.find(tokens[i]);
+            if (tokens[i] < picture_id0 || row == picture_rows.end())
+                throw std::out_of_range("Unregistered Qwen4 prompt ID " + std::to_string(tokens[i]));
+            const auto& pic = pics_.at(row->second.key);
+            if (pic.projector_id != vision_->projector_identity())
+                throw std::invalid_argument("picture-mode-stale: re-register image after quality mode change");
             has_picture = true;
         }
         return has_picture;
@@ -5444,11 +5450,13 @@ private:
                 host_cache_warned = true;
             }
         }
+        host_cache_prompt_only = ec.prompt_only;
         host_cache.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
         if (host_cache.enabled() && !host_cache_logged) {
             host_cache_logged = true;
-            std::fprintf(stderr, "[Qwen4] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable)\n",
-                         host_cache.max_bytes() >> 20, host_cache.min_tokens());
+            std::fprintf(stderr, "[Qwen4] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable%s)\n",
+                         host_cache.max_bytes() >> 20, host_cache.min_tokens(),
+                         host_cache_prompt_only ? ", prompt-only" : "");
         }
     }
 
@@ -5627,6 +5635,7 @@ private:
 
         allreduce.run_parallel([&](int r) {
             with_host_cache_copy_batch(devs[r].q, [&] {
+                allreduce.enqueue_p2p_timeout(r, devs[r].q);
                 uint8_t* dst_base = entry.rank_blobs[static_cast<size_t>(r)].data();
                 visit_rank_snapshot_slices(
                     r, pos, key.has_mtp, df2_lo, df2_hi, /*capture_mode=*/true,
@@ -5634,6 +5643,7 @@ private:
                         copy_slice_rank(r, /*to_dev=*/false, dev_ptr, dst_base + off, bytes, is_vmm_kv);
                     });
             });
+            allreduce.check_p2p_timeout(r);
         });
 
         try {
@@ -6023,10 +6033,6 @@ private:
         }
         if (out != rk.d_partial) throw std::logic_error("Qwen4: fused P2P+HC output is not the flipped partial buffer");
         return true;
-    }
-
-    inline bool try_allreduce_p2p_hc_combine_rank(int r, const char* lbl, size_t x_elems, int M) {
-        return try_allreduce_p2p_hc_combine_rank_overlap(r, lbl, x_elems, M, []() noexcept {});
     }
 
     // Wave-8G: does this collective go over the BF16 wire? Only when the mode resolves the request to bf16
@@ -8315,6 +8321,43 @@ private:
     };
     int32_t sample_picks_[MV_MAX]{};
 
+    // #228: the status copy precedes the final D2H on the same in-order queue.
+    // A failing rank aborts the existing rendezvous before anyone can consume
+    // the records. Sampling without greedy logits already drains the queue here.
+    void read_head_rank(int r, void* dst, const void* src, size_t bytes, ProfAccum* pr,
+                        const char* label, const char* abort_msg) {
+        auto& q = devs[r].q;
+        auto ready = [&] {
+            if (tp > 1) {
+                allreduce.check_p2p_timeout(r);
+                allreduce.barrier.arrive(abort_msg);
+            }
+        };
+        auto* timeout = allreduce.p2p_gpu_pending[r] ? &allreduce.p2p_gpu_timeout[r] : nullptr;
+        if (bytes && !pr && allreduce.raw_l0_d2h_sync(r, dst, src, bytes, timeout)) {
+            ready();
+            return;
+        }
+        allreduce.enqueue_p2p_timeout(r, q);
+        if (!bytes) {
+            q.wait_and_throw();
+        } else if (!pr && (allreduce.eventless_memcpy || devs[r].discard_events)) {
+            sycl::ext::oneapi::experimental::memcpy(q, dst, src, bytes);
+            q.wait_and_throw();
+        } else {
+            sycl::event ev = q.memcpy(dst, src, bytes);
+            const double sync_t0 = pr ? now_s() : 0.0;
+            sync_event_bounded(ev, allreduce.poll_us);
+            ready();
+            if (pr) {
+                pr->add_host(tp > 1 ? "tp_argmax" : "argmax_wait", (now_s() - sync_t0) * 1e3);
+                pr->add_event(label, std::move(ev), static_cast<double>(bytes), /*count_in_busy=*/false);
+            }
+            return;
+        }
+        ready();
+    }
+
     // Vocab-sharded LM head + exact global deterministic argmax for B_out rows (1 <= B_out <= MAX_LOGIT_BATCH).
     // When use_mtp_res && use_mtp_shortlist, scores the compact lossless MTP draft shortlist (80K Q6_K_P rows)
     // and maps winner index -> global vocab ID via rk.d_shortlist_map (target trunk always verifies full vocab!).
@@ -8397,8 +8440,7 @@ private:
         rk.reducer_phase ^= 1u;
         if (!need_greedy_argmax) {
             // Same ordering as the D2H path: every rank's lm_head is complete before rank 0 samples its logits.
-            q.wait_and_throw();
-            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at argmax");
+            read_head_rank(r, nullptr, nullptr, 0, pr, l_d2h, "Qwen4: peer aborted at argmax");
             if (out_draft_vals)
                 for (int j = 0; j < n_draft; ++j) out_draft_vals[j] = -1e38f;
             sample_target_rows_rank(r, use_mtp_res, B_out, *sreq, out_ids);
@@ -8407,24 +8449,7 @@ private:
         uint32_t* records = argmax_pair_host.data() + phase * tp * ARGMAX_STRIDE;
         uint32_t* dst_pair = records + static_cast<size_t>(r) * ARGMAX_STRIDE;
         const size_t pair_bytes = sizeof(uint32_t) * static_cast<size_t>(2 * logit_batch_cap + (n_gather > 0 ? MV_MAX : 0));
-        if (!pr && allreduce.raw_l0_d2h_sync(r, dst_pair, rk.d_argmax_buf, pair_bytes)) {
-            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at argmax");
-        } else if (!pr && (allreduce.eventless_memcpy || devs[r].discard_events)) {
-            sycl::ext::oneapi::experimental::memcpy(q, dst_pair, rk.d_argmax_buf, pair_bytes);
-            q.wait_and_throw();
-            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at argmax");
-        } else {
-            // Packed readback includes the capacity-sized ID/value spans and optional draft span.
-            sycl::event ev_pair = q.memcpy(dst_pair, rk.d_argmax_buf, pair_bytes);
-            double sync_t0 = pr ? now_s() : 0.0;
-            sync_event_bounded(ev_pair, allreduce.poll_us);
-            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at argmax");
-            if (pr) {
-                pr->add_host(tp > 1 ? "tp_argmax" : "argmax_wait", (now_s() - sync_t0) * 1e3);
-                pr->add_event(l_d2h, std::move(ev_pair),
-                              static_cast<double>(pair_bytes), /*count_in_busy=*/false);
-            }
-        }
+        read_head_rank(r, dst_pair, rk.d_argmax_buf, pair_bytes, pr, l_d2h, "Qwen4: peer aborted at argmax");
 
         for (int b = 0; b < B_out; ++b) {
             float best_v = -1e38f;
@@ -8525,7 +8550,7 @@ private:
     }
 
     // Exact global softmax p_max + argmax over B=1 row (for Adaptive MTP draft on TP=1, TP=2, OR TP=4!).
-    // Packs (best_id, max_logit, sum_exp) into a single 12-byte D2H per rank -> ZERO extra D2H transfers!
+    // Packs (best_id, max_logit, sum_exp) into one 12-byte record per rank.
     // Also overlaps CPU PLE dequant via while_gpu_runs() when blk.40 runs locally with 0 AllReduces!
     template <class PreD2HFn>
     void run_lm_head_argmax_prob_rank_overlap(int r, bool use_mtp_res, int row_offset, ArgmaxProbResult& out_res,
@@ -8573,22 +8598,7 @@ private:
         uint32_t* records = h_draft_prob.data() + phase * tp * DRAFT_PROB_STRIDE;
         uint32_t* dst3 = records + static_cast<size_t>(r) * DRAFT_PROB_STRIDE;
         constexpr size_t d2h_bytes = 3u * sizeof(uint32_t);
-        if (!pr && allreduce.raw_l0_d2h_sync(r, dst3, rk.d_draft_prob, d2h_bytes)) {
-            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at draft argmax_prob");
-        } else if (!pr && (allreduce.eventless_memcpy || devs[r].discard_events)) {
-            sycl::ext::oneapi::experimental::memcpy(q, dst3, rk.d_draft_prob, d2h_bytes);
-            q.wait_and_throw();
-            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at draft argmax_prob");
-        } else {
-            sycl::event ev3 = q.memcpy(dst3, rk.d_draft_prob, d2h_bytes);
-            double sync_t0 = pr ? now_s() : 0.0;
-            sync_event_bounded(ev3, allreduce.poll_us);
-            if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted at draft argmax_prob");
-            if (pr) {
-                pr->add_host(tp > 1 ? "tp_argmax" : "argmax_wait", (now_s() - sync_t0) * 1e3);
-                pr->add_event(l_d2h, std::move(ev3), static_cast<double>(d2h_bytes), /*count_in_busy=*/false);
-            }
-        }
+        read_head_rank(r, dst3, rk.d_draft_prob, d2h_bytes, pr, l_d2h, "Qwen4: peer aborted at draft argmax_prob");
 
         int32_t ids[4]{};
         float maxs[4]{};
@@ -10617,9 +10627,10 @@ private:
                 // Wave-14A (#128 arm A): no row reads its next token. The trunk (and any blk.40 commit queued by
                 // before_head) already wrote every slot's KV/GDN/QSA/PLE state; drain the in-order queue so the
                 // PLE / token / slot uploads are complete before the host staging buffers are reused.
+                allreduce.enqueue_p2p_timeout(r, devs[r].q);
                 devs[r].q.wait_and_throw();
+                allreduce.check_p2p_timeout(r);
                 if (has_ple) ple_ev_valid[r] = 0;
-                if (r == 0) std::fill_n(out_next_tokens, B, int32_t{-1});
                 return;
             }
             int32_t local_out[MAX_WIDE_SLOTS]{};
@@ -10633,6 +10644,7 @@ private:
                 std::memcpy(out_next_tokens, local_out, sizeof(int32_t) * static_cast<size_t>(B));
             }
         });
+        if (skip_head) std::fill_n(out_next_tokens, B, int32_t{-1});
         if (profile.owns) {
             for (int r = 0; r < tp; ++r) devs[r].q.wait_and_throw();
             profile.collect(B);

@@ -101,6 +101,7 @@ private:
         const void *down[4]{}, *gain[4]{}, *forget[4]{};
         bool packed_control = false;
     };
+    const inkling_ops::FeedbackMessages feedback_mix{/*wide=*/true};
     struct BlockScratch {
         std::array<float*, 8> boundary{};
         float *rolling[2]{};
@@ -287,6 +288,10 @@ private:
         PageAlignedBuffer<uint8_t> stage;
         stage.resize(8u << 20);
         for (const auto* t : ordered) {
+            // Only the per-block controllers are deferred. The two global loop queries stay F32.
+            if (t->name.find(".loop_") != std::string::npos &&
+                (t->name.ends_with("_down.weight") || t->name.ends_with("_gain.weight") ||
+                 t->name.ends_with("_forget.weight"))) continue;
             const int k = int(t->ne[0]), n = int(t->ne[1]);
             const bool packed = t->name.starts_with("blk.") && t->ne[2] == 1 &&
                                 (t->type == GGML_Q8_0 || t->type == GGML_Q6_K || t->type == GGML_BF16);
@@ -440,7 +445,7 @@ private:
         for (auto &p : bs.boundary) p = alloc<float>(cells);
         for (auto &p : bs.rolling) p = alloc<float>(cells);
         bs.loop_messages = alloc<float>(4 * cells);
-        bs.decode_messages = alloc<float>(size_t(48) * std::min(max_step, 8) * block_width);
+        bs.decode_messages = alloc<float>(feedback_mix.cells(max_step));
         bs.mixed = alloc<float>(3 * cells);
         bs.controlled = alloc<float>(3 * cells);
         bs.normalized = alloc<float>(3 * cells);
@@ -516,47 +521,58 @@ private:
             w.qclip = get("attn_q_clip"); w.rclip = get("attn_rel_clip"); w.bias = get("attn_rel_bias");
             w.kconv = get("attn_k_conv"); w.vconv = get("attn_v_conv");
             w.aconv = get("attn_post_conv"); w.fconv = get("ffn_post_conv");
-            if (p >= 6 && p < 18) {
-                const char* names[] = {"loop_attn_", "loop_k_", "loop_v_", "loop_mlp_"};
-                for (int j = 0; j < 4; ++j) {
-                    const std::string name(names[j]);
-                    w.down[j] = get(name + "down"); w.gain[j] = get(name + "gain"); w.forget[j] = get(name + "forget");
-                }
-            }
+            if (p >= 6 && p < 18) pack_layer_controls(p);
         }
     }
 
-    // The twelve controller weights of a core layer as half words when every low halfword is zero (else F32).
+    // Certify all twelve tensors before allocating any of them. launch_control has one layout flag per layer.
     void pack_layer_controls(int p) {
         struct Packed {
-            int which, j;
+            const TensorInfo &tensor;
+            const void *&slot;
             PageAlignedBuffer<uint32_t> words;
         };
         std::vector<Packed> tensors;
+        tensors.reserve(12);
         auto &w = visit_weights[size_t(p)];
         constexpr const char *mods[] = {"attn", "k", "v", "mlp"};
-        constexpr std::array<std::pair<const char*, int>, 3> specs{{{"down.weight", 0}, {"gain.weight", 1}, {"forget.weight", 2}}};
+        bool exact_all = true;
         for (int j = 0; j < 4; ++j) {
             const std::string base = w.prefix + "loop_" + mods[j] + "_";
-            for (const auto& [suffix, which] : specs) {
-                Packed target{which, j, {}};
+            auto prepare = [&](const char *suffix, const void *&slot, bool down) {
                 const auto &ti = gg.require(base + suffix);
+                auto &target = tensors.emplace_back(Packed{ti, slot, {}});
+                if (!exact_all || reinterpret_cast<uintptr_t>(ti.host_ptr) % alignof(float)) {
+                    exact_all = false;
+                    return;
+                }
                 target.words.resize(ti.nbytes / (2 * sizeof(float)));
-                if (reinterpret_cast<uintptr_t>(ti.host_ptr) % alignof(float)) { w.packed_control = false; return; }
                 const auto *src = reinterpret_cast<const float *>(ti.host_ptr);
-                const bool exact = which == 0
+                exact_all = down
                     ? depth_mix::pack_ctl_down_host(src, depth_mix::RANK, 2 * block_width, target.words.data())
                     : depth_mix::pack_ctl_out_host(src, block_width, target.words.data());
-                ti.file_ptr->release_pages(ti.host_ptr, ti.nbytes);
-                if (!exact) { w.packed_control = false; return; }
-                tensors.push_back(std::move(target));
-            }
+            };
+            prepare("down.weight", w.down[j], true);
+            prepare("gain.weight", w.gain[j], false);
+            prepare("forget.weight", w.forget[j], false);
         }
+        PageAlignedBuffer<uint8_t> stage;
         for (const auto &t : tensors) {
-            const void *device = t.which == 0 ? w.down[t.j] : t.which == 1 ? w.gain[t.j] : w.forget[t.j];
-            upload(static_cast<uint8_t*>(const_cast<void*>(device)), t.words.data(), t.words.count * sizeof(uint32_t));
+            const auto &ti = t.tensor;
+            const size_t bytes = exact_all ? t.words.count * sizeof(uint32_t) : ti.nbytes;
+            auto *device = alloc<uint8_t>(bytes);
+            if (exact_all) {
+                upload(device, t.words.data(), bytes);
+            } else {
+                if (stage.count < bytes) stage.resize(bytes);
+                std::memcpy(stage.data(), ti.host_ptr, bytes);
+                upload(device, stage.data(), bytes);
+            }
+            ti.file_ptr->release_pages(ti.host_ptr, ti.nbytes);
+            weights.emplace(ti.name, device);
+            t.slot = device;
         }
-        w.packed_control = true;
+        w.packed_control = exact_all;
     }
 
     void init_mix_tables() {
@@ -677,90 +693,13 @@ private:
         depth_mix::launch_mix(dc.q, mix);
     }
 
-    // The previous pass's two states as the loop messages of up to eight rows (the depth-mix tree and bank order).
-    // Reuses saved_boundaries' precomputed inverse RMS for `older` (bank[0]) when present.
-    template <bool HAVE_INV_A>
-    struct PassMessages {
-        const float *older, *last, *res_queries, *kv_queries, *inv_older;
-        float *out;
-        int m;
-        sycl::local_accessor<float, 1> slm;
-        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-            return sycl::ext::oneapi::experimental::properties{
-                sycl::ext::intel::experimental::grf_size<128>,
-                sycl::ext::oneapi::experimental::sub_group_size<16>};
-        }
-        void operator()(sycl::nd_item<1> it) const {
-            namespace dm = depth_mix::detail;
-            const auto sg = it.get_sub_group();
-            const int group = int(it.get_group_linear_id());
-            const int t = group % m, message = group / m;
-            const int j = (message / 4) * 2 + message % 2;
-            const float *query = (message % 4 < 2 ? res_queries : kv_queries) + size_t(j) * block_width;
-            const int lane = int(it.get_local_linear_id());
-            const size_t base = size_t(t) * block_width + size_t(lane);
-            constexpr int turns = block_width / depth_mix::WG;
-            float a[turns], b[turns];
-            float ia;
-            if constexpr (HAVE_INV_A) {
-                ia = inv_older[t];
-            } else {
-                float na = 0.0f;
-#pragma unroll
-                for (int k = 0; k < turns; ++k) {
-                    a[k] = older[base + size_t(k) * depth_mix::WG];
-                    na = dm::mac(na, a[k], a[k]);
-                }
-                ia = 1.0f / sycl::sqrt(dm::wg_sum_at(it, sg, na, slm, 48) / block_width + norm_epsilon);
-            }
-            float nb = 0.0f;
-#pragma unroll
-            for (int k = 0; k < turns; ++k) {
-                b[k] = last[base + size_t(k) * depth_mix::WG];
-                nb = dm::mac(nb, b[k], b[k]);
-            }
-            const float ib = 1.0f / sycl::sqrt(dm::wg_sum_at(it, sg, nb, slm, 0) / block_width + norm_epsilon);
-            float sa = 0.0f, sb = 0.0f;
-#pragma unroll
-            for (int k = 0; k < turns; ++k) {
-                if constexpr (HAVE_INV_A) a[k] = older[base + size_t(k) * depth_mix::WG] * ia;
-                else a[k] *= ia;
-                b[k] *= ib;
-                const float qv = query[lane + k * depth_mix::WG];
-                sa = dm::mac(sa, a[k], qv);
-                sb = dm::mac(sb, b[k], qv);
-            }
-            const float scale = 1.0f / sycl::sqrt(float(block_width));
-            sa = dm::wg_sum_at(it, sg, sa, slm, 16) * scale;
-            sb = dm::wg_sum_at(it, sg, sb, slm, 32) * scale;
-            const float hi = sycl::fmax(sa, sb);
-            const float ea = sycl::exp(sa - hi), eb = sycl::exp(sb - hi);
-            const float inv = 1.0f / ((0.0f + ea) + eb);
-            const float pa = ea * inv, pb = eb * inv;
-            float *dst = out + size_t(group) * block_width + size_t(lane);
-#pragma unroll
-            for (int k = 0; k < turns; ++k)
-                dst[size_t(k) * depth_mix::WG] = dm::mac(dm::mac(0.0f, a[k], pa), b[k], pb);
-        }
-    };
     void prepare_decode_messages(const BlockList &bank, const float *last, int m) {
         if (bank.size() != 1) throw std::logic_error("Inkling previous-pass bank geometry");
         const auto end = saved_boundaries.begin() + num_saved;
         const auto it = std::find(saved_boundaries.begin(), end, bank[0]);
-        const float *inv_a = (it != end && m <= batch)
-            ? decode_inv + size_t(it - saved_boundaries.begin()) * size_t(batch)
-            : nullptr;
-        prof_emit(dc.q.submit([&](sycl::handler &h) {
-            if (inv_a) {
-                sycl::local_accessor<float, 1> slm(48, h);
-                h.parallel_for(sycl::nd_range<1>(size_t(48 * m) * depth_mix::WG, depth_mix::WG),
-                               PassMessages<true>{bank[0], last, loop_query, loop_kv_query, inv_a, bs.decode_messages, m, slm});
-            } else {
-                sycl::local_accessor<float, 1> slm(64, h);
-                h.parallel_for(sycl::nd_range<1>(size_t(48 * m) * depth_mix::WG, depth_mix::WG),
-                               PassMessages<false>{bank[0], last, loop_query, loop_kv_query, nullptr, bs.decode_messages, m, slm});
-            }
-        }));
+        const float *inv_a = it != end ? decode_inv + size_t(it - saved_boundaries.begin()) * batch : nullptr;
+        feedback_mix.launch(dc.q, bank[0], last, loop_query, loop_kv_query, inv_a,
+                            bs.loop_messages, bs.decode_messages, m);
     }
 
     void attention_inputs(const BlockList &saved, const VisitWeights &w, const float *cur, bool full,
@@ -1005,6 +944,7 @@ private:
         const int m = plan.m;
         const size_t cells = size_t(m) * block_width;
         num_saved = 0;
+        const bool batch_messages = m <= feedback_mix.max_rows;
         BlockList saved, prelude, bank;
         const float *cur = embedding_rows, *prelude_cur = nullptr, *bank_last = nullptr;
         for (int il = 0; il < applications; ++il) {
@@ -1015,10 +955,10 @@ private:
             if (il == 18 || il == 30) {
                 bank.assign(saved.begin() + std::ptrdiff_t(prelude.size()) + 1, saved.end());
                 bank_last = cur; saved = prelude; cur = prelude_cur;
-                if (m <= 8) prepare_decode_messages(bank, bank_last, m);
+                if (batch_messages) prepare_decode_messages(bank, bank_last, m);
             }
             const float *messages = nullptr;
-            if (feedback && m <= 8) {
+            if (feedback && batch_messages) {
                 messages = bs.decode_messages + size_t((p - 6) * 4) * cells;
             } else if (feedback) {
                 messages = bs.loop_messages;
@@ -1145,7 +1085,6 @@ public:
             load_weights(model_weights);
             init_moe();
             init_blocks();
-            for (int p = 6; p < 18; ++p) pack_layer_controls(p);
             init_tail_buffers();
             load_prefill_operands(model_weights);
             load_nv_raw_scales();

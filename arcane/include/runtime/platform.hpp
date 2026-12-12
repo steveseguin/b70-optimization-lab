@@ -78,11 +78,13 @@ struct PageAlignedBuffer {
     }
 
     void resize(size_t n) {
+        constexpr size_t mask = PAGE_ALIGN_BYTES - 1u;
+        if (n > (SIZE_MAX - mask) / sizeof(T)) throw std::bad_array_new_length();
         if (n == count && ptr) return;
         reset();
         if (n == 0) return;
         size_t bytes = n * sizeof(T);
-        size_t padded = (bytes + PAGE_ALIGN_BYTES - 1u) & ~(PAGE_ALIGN_BYTES - 1u);
+        size_t padded = (bytes + mask) & ~mask;
         ptr = static_cast<T*>(::operator new(padded, std::align_val_t{PAGE_ALIGN_BYTES}));
         count = n;
     }

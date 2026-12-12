@@ -64,7 +64,7 @@ enum GGMLType : uint32_t {
     GGML_Q2_0    = 42,
     GGML_PQ2_0   = 142,
     GGML_PTQ1_0  = 143,
-    // Internal runtime-only repacked layouts (0 extra VRAM, never written to GGUF files)
+    // IDs from GGML_Q8_0_P onward are reserved for runtime layouts, never GGUF tensor types.
     GGML_Q8_0_P  = 1008, // Planar Q8_0: [N, K] contiguous int8 qs followed by [N, K/32] contiguous fp16 scales
     GGML_Q4_0_P  = 1009, // Planar Q4_0: [K/16,2,N] interleaved-nibble dwords, then [K/32,N] fp16 scales
     GGML_Q4_K_P  = 1012, // Planar Q4_K (per-expert): [N*nb, 128B qs | 16B hdr], 0 extra VRAM, 16B-aligned
@@ -1236,6 +1236,11 @@ struct ModelConfig {
 
     // Qwen 3.5 / 3.6 / 3.8 / 4 hybrid Gated DeltaNet extensions
     int full_attn_interval = 4;
+    void set_full_attn_interval(int64_t interval) {
+        if (interval <= 0 || interval > std::numeric_limits<int>::max())
+            throw std::runtime_error("Invalid full_attention_interval: " + std::to_string(interval));
+        full_attn_interval = static_cast<int>(interval);
+    }
     int ssm_conv_kernel = 4;
     int ssm_state_size = 128;
     int ssm_group_count = 16;
@@ -1531,6 +1536,9 @@ private:
                 ti.ne[d] = dim;
             }
             ti.type = read_pod<uint32_t>();
+            // Runtime row sizes can omit auxiliary data such as XeBit4's trailing d_row scales.
+            if (ti.type >= GGML_Q8_0_P)
+                throw std::runtime_error("Runtime-only GGUF tensor type " + std::to_string(ti.type) + " for " + ti.name);
             ti.offset = read_pod<uint64_t>();
             uint64_t rows = 1;
             for (uint32_t d = 1; d < 4; ++d) {
@@ -1806,7 +1814,8 @@ private:
         }
 
         // Qwen 3.5 / 3.6 / 3.8 / 4 hybrid Gated DeltaNet parameters
-        cfg.full_attn_interval = gi("full_attention_interval", 4);
+        if (auto it = meta_i.find(p + "full_attention_interval"); it != meta_i.end())
+            cfg.set_full_attn_interval(it->second);
         cfg.ssm_conv_kernel = gi("ssm.conv_kernel", 4);
         cfg.ssm_state_size = gi("ssm.state_size", 128);
         cfg.ssm_group_count = gi("ssm.group_count", 16);
@@ -1819,8 +1828,6 @@ private:
                 for (int l = 0; l < cfg.n_layers && l < static_cast<int>(it->second.size()); ++l)
                     cfg.layer_is_recurrent[l] = (it->second[l] != 0);
             } else {
-                if (has_prism_metadata_ && cfg.full_attn_interval <= 0)
-                    throw std::runtime_error("invalid Prism full_attention_interval");
                 for (int l = 0; l < cfg.n_layers; ++l)
                     cfg.layer_is_recurrent[l] = (l < n_trunk) && ((l + 1) % cfg.full_attn_interval != 0);
             }

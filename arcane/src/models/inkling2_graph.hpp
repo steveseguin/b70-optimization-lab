@@ -50,7 +50,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
                     const uint32_t *raw_gu = nullptr, const uint32_t *raw_dn = nullptr, bool skip_combine = false) {
     if (format != nvfp4::WeightFormat::COMPACT || gt != GGML_NVFP4 || dt != GGML_NVFP4 || m < 2 || m > 8) {
         experts(q, ws, gu, gt, dn, dt, gs, ds, x, ids, weights, hidden, out, m, width, ff, beta, lb,
-                format, group_offsets, write_y);
+                format, group_offsets, write_y, skip_combine);
         return;
     }
     if (!gu || !dn || !x || !ids || !weights || !hidden || !out || width != 2304 || ff != 1152 ||
@@ -656,17 +656,17 @@ class Inkling2Rank {
             }
             ink_p2p::assign_step(dc.q, route_ids, table, step_map, local_route_ids, rows, rank, world, m > 8,
                                  place.shared > 0);
+            // Exact TP consumes ws.y only. exact_combine (checks) or gather_rows (prefill) fills combined.
+            static const bool skip_tp_local_combine = env_flag("B70_INK_TP_SKIP_LOCAL_COMBINE", true);
             if (nv && compact_nv && m > 8) {
                 inkling_ops::compact_prefill(dc.q, nv_ws, g, d, gsl, dsl, x, local_route_ids, route_weights,
-                                             grouped_hidden, combined, m, raw.gu, raw.dn, group_offsets);
+                                             grouped_hidden, combined, m, raw.gu, raw.dn, group_offsets, skip_tp_local_combine);
             } else {
                 // write_y: the exact sums read this step's slot rows (the fused one-token NVT down kernel skips them
                 // otherwise, B70_INKLING_NV_COMPACT=0).
                 const auto fmt = nv && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
-                static const bool skip_tp_local_combine = env_flag("B70_INK_TP_SKIP_LOCAL_COMBINE", true);
-                // The exchange reads only slot rows and exact_combine overwrites every element of combined.
-                const bool skip_combine = skip_tp_local_combine && m >= 2 && m <= 8 &&
-                                          fmt == nvfp4::WeightFormat::COMPACT && gt == GGML_NVFP4 && dt == GGML_NVFP4;
+                // Packed tails always write slot rows. Keep the diagnostic NVFP4 NVT path unchanged.
+                const bool skip_combine = skip_tp_local_combine && (!nv || compact_nv);
                 inkling_ops::experts(dc.q, nv_ws, g, gt, d, dt, gsl, dsl, x, local_route_ids, route_weights,
                                      expert_hidden, combined, m, width, expert_width, 4.0f, 25.0f, fmt, group_offsets,
                                      true, expert_count, verify_raw.gu, verify_raw.dn, skip_combine);
@@ -1290,6 +1290,13 @@ class Inkling2Rank {
     // The shared NVFP4 workspace has no owning destructor. Allocate its fields
     // through this context so constructor failures and the reserve cover it too.
     void init_moe() {
+        expert_hidden = alloc<float>(size_t(batch) * top_k * expert_width);
+        route_ids = alloc<int32_t>(size_t(batch) * top_k);
+        route_weights = alloc<float>(size_t(batch) * top_k);
+        router_logits = alloc<float>(size_t(batch) * experts_per_layer);
+        // Match moe(): general_experts reads only the buffers above. The official mixed layout
+        // needs the full workspace for compact NVFP4 and the four packed tail layers.
+        if (!official_layout) return;
         auto& w = nv_ws;
         w.max_tokens = batch; w.top_k = top_k; w.n_exp = experts_per_layer;
         w.max_k = width; w.max_n = width;
@@ -1305,10 +1312,6 @@ class Inkling2Rank {
         static_assert(small * nvfp4::SMALL_SLOTS >= 8 * 72 * 48, "split expert hidden buffer");
         w.lead = alloc<uint32_t>(1 + nvfp4::detail::LEAD_W * nvfp4::SMALL_SLOTS);
         if (!exact_sums) w.y = alloc<float>(size_t(batch) * top_k * width);   // exact TP: y is the exchanged buffer
-        expert_hidden = alloc<float>(size_t(batch) * top_k * expert_width);
-        route_ids = alloc<int32_t>(size_t(batch) * top_k);
-        route_weights = alloc<float>(size_t(batch) * top_k);
-        router_logits = alloc<float>(size_t(batch) * experts_per_layer);
     }
     // Each visit owns its KV and convolution history, even where weights repeat.
     static constexpr int block_width = 2304, query_heads = 24, kv_heads = 8, head_width = 128;
@@ -1463,6 +1466,7 @@ class Inkling2Rank {
         const void *down[4]{}, *gain[4]{}, *forget[4]{};
         bool packed_control = false;
     };
+    const inkling_ops::FeedbackMessages feedback_mix{/*wide=*/false};
     struct BlockScratch {
         std::array<float*, 8> boundary{};
         float *rolling[2]{}, *conv[2]{};
@@ -1616,7 +1620,7 @@ class Inkling2Rank {
         for (auto &p : bs.rolling) p = alloc<float>(cells);
         for (auto &p : bs.conv) p = alloc<float>(applications * conv_stride);
         bs.loop_messages = alloc<float>(4 * cells);
-        bs.decode_messages = alloc<float>(size_t(48) * std::min(max_step, 8) * block_width);
+        bs.decode_messages = alloc<float>(feedback_mix.cells(max_step));
         bs.mixed = alloc<float>(3 * cells);
         bs.controlled = alloc<float>(3 * cells);
         bs.normalized = alloc<float>(3 * cells);
@@ -1868,7 +1872,7 @@ class Inkling2Rank {
     size_t num_saved = 0;
     int query_count = 0;
     const float** decode_queries = nullptr;
-    float *decode_inv = nullptr, *decode_scores = nullptr, *decode_msg_inv = nullptr;
+    float *decode_inv = nullptr, *decode_scores = nullptr;
 
     void init_mix_tables() {
         std::vector<const float*> queries;
@@ -1885,7 +1889,6 @@ class Inkling2Rank {
         query_count = int(queries.size());
         decode_queries = alloc<const float*>(queries.size());
         decode_inv = alloc<float>(saved_boundaries.size()*batch);
-        decode_msg_inv = alloc<float>(2*size_t(batch));
         decode_scores = alloc<float>(saved_boundaries.size() * queries.size() * batch);
         queue().memcpy(decode_queries, queries.data(), queries.size() * sizeof(const float*));
         queue().wait_and_throw();
@@ -1928,169 +1931,13 @@ class Inkling2Rank {
         depth_mix::launch_mix(queue(), mix);
     }
 
-
-    // The two previous-pass states are fixed through the next twelve visits.
-    // A work-group computes one query on one token. Its sums are the 256-lane
-    // depth-mix tree, and its two-state softmax and FMAs keep the bank order.
-    // Reuses saved_boundaries' precomputed inverse RMS for `older` (bank[0]) when present.
-    // K18 (B70_INK_K18, default 1): the 48 message groups of a token all rebuilt the same RMS of `last` (and of
-    // `older` without a saved inverse). MessageNorms builds each once per token with the identical arithmetic: the
-    // same 256-lane layout, per-lane dm::mac chain in k order, wg_sum_at tree (sg_sum, then the NSG partials in
-    // order; the SLM base only moves the slot) and 1/sqrt(sum/block_width + eps). Same inputs, same ops, so every
-    // group reads bit-identical inverses; the two reductions it drops per group are pure recomputation.
-    template <bool NEED_A>
-    struct MessageNorms {
-        const float *older, *last;
-        float *inv;   // [0, m): inverse RMS of `last`; [m, 2m): of `older` when NEED_A
-        int m;
-        sycl::local_accessor<float, 1> slm;
-        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-            return sycl::ext::oneapi::experimental::properties{
-                sycl::ext::intel::experimental::grf_size<128>,
-                sycl::ext::oneapi::experimental::sub_group_size<16>};
-        }
-        static float inv_rms(sycl::nd_item<1> it, const sycl::sub_group &sg, const float *row,
-                             const sycl::local_accessor<float, 1> &slm, int at) {
-            namespace dm = depth_mix::detail;
-            constexpr int turns = block_width / depth_mix::WG;
-            const int lane = int(it.get_local_linear_id());
-            float s = 0.0f;
-#pragma unroll
-            for (int k=0; k<turns; ++k) {
-                const float v = row[lane + k * depth_mix::WG];
-                s = dm::mac(s, v, v);
-            }
-            return 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,s,slm,at)/block_width + norm_epsilon);
-        }
-        void operator()(sycl::nd_item<1> it) const {
-            const auto sg = it.get_sub_group();
-            const int t = int(it.get_group_linear_id());
-            const size_t row = size_t(t) * block_width;
-            const float ib = inv_rms(it, sg, last + row, slm, 0);
-            if (it.get_local_linear_id() == 0) inv[t] = ib;
-            if constexpr (NEED_A) {
-                const float ia = inv_rms(it, sg, older + row, slm, 48);
-                if (it.get_local_linear_id() == 0) inv[m + t] = ia;
-            }
-        }
-    };
-
-    template <bool HAVE_INV_A, bool HAVE_INV_B = false>
-    struct PassMessages {
-        const float *older, *last, *res_queries, *kv_queries, *inv_older;
-        float *out;
-        int m;
-        sycl::local_accessor<float, 1> slm;
-        const float *inv_last = nullptr;
-        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-            return sycl::ext::oneapi::experimental::properties{
-                sycl::ext::intel::experimental::grf_size<128>,
-                sycl::ext::oneapi::experimental::sub_group_size<16>};
-        }
-        void operator()(sycl::nd_item<1> it) const {
-            namespace dm = depth_mix::detail;
-            const auto sg = it.get_sub_group();
-            const int group = int(it.get_group_linear_id());
-            const int t = group % m, message = group / m;
-            // Each layer consumes [res_attn,res_mlp,kv_k,kv_v].
-            const int j = (message / 4) * 2 + message % 2;
-            const float *query = (message % 4 < 2 ? res_queries : kv_queries) + size_t(j) * block_width;
-            const int lane = int(it.get_local_linear_id());
-            const size_t base = size_t(t) * block_width + lane;
-            constexpr int turns = block_width / depth_mix::WG;
-            float a[turns], b[turns];
-            float ia;
-            if constexpr (HAVE_INV_A) {
-                ia = inv_older[t];
-            } else {
-                float na = 0.0f;
-#pragma unroll
-                for (int k=0; k<turns; ++k) {
-                    a[k] = older[base + k * depth_mix::WG];
-                    na = dm::mac(na, a[k], a[k]);
-                }
-                ia = 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,na,slm,48)/block_width + norm_epsilon);
-            }
-            float ib;
-            if constexpr (HAVE_INV_B) {
-                ib = inv_last[t];
-#pragma unroll
-                for (int k=0; k<turns; ++k) b[k] = last[base + k * depth_mix::WG];
-            } else {
-                float nb = 0.0f;
-#pragma unroll
-                for (int k=0; k<turns; ++k) {
-                    b[k] = last[base + k * depth_mix::WG];
-                    nb = dm::mac(nb, b[k], b[k]);
-                }
-                ib = 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,nb,slm,0)/block_width + norm_epsilon);
-            }
-            float sa = 0.0f, sb = 0.0f;
-#pragma unroll
-            for (int k=0; k<turns; ++k) {
-                if constexpr (HAVE_INV_A) a[k] = older[base + k * depth_mix::WG] * ia;
-                else a[k] *= ia;
-                b[k] *= ib;
-                const float qv = query[lane + k * depth_mix::WG];
-                sa = dm::mac(sa, a[k], qv);
-                sb = dm::mac(sb, b[k], qv);
-            }
-            const float scale = 1.0f/sycl::sqrt(float(block_width));
-            sa = dm::wg_sum_at(it,sg,sa,slm,16) * scale;
-            sb = dm::wg_sum_at(it,sg,sb,slm,32) * scale;
-            const float hi = sycl::fmax(sa,sb);
-            const float ea = sycl::exp(sa-hi), eb = sycl::exp(sb-hi);
-            const float inv = 1.0f/((0.0f+ea)+eb);
-            const float pa = ea*inv, pb = eb*inv;
-            float *dst = out + size_t(group)*block_width + lane;
-#pragma unroll
-            for (int k=0; k<turns; ++k)
-                dst[k*depth_mix::WG] = dm::mac(dm::mac(0.0f,a[k],pa),b[k],pb);
-        }
-    };
-
     void prepare_decode_messages(const BlockList &bank, const float *last, int m) {
         if (bank.size()!=1) throw std::logic_error("Inkling previous-pass bank geometry");
         const auto end = saved_boundaries.begin() + num_saved;
         const auto it = std::find(saved_boundaries.begin(), end, bank[0]);
-        const float *inv_a = (it != end && m <= batch)
-            ? decode_inv + size_t(it - saved_boundaries.begin()) * size_t(batch)
-            : nullptr;
-        auto &q = queue();
-        static const bool k18 = [] {
-            const char *e = std::getenv("B70_INK_K18");
-            return !(e && std::string_view(e) == "0");
-        }();
-        if (k18 && m <= batch && decode_msg_inv) {
-            float *inv = decode_msg_inv;
-            prof_emit(q.submit([&](sycl::handler &h) {
-                sycl::local_accessor<float,1> slm(64,h);
-                if (inv_a)
-                    h.parallel_for(sycl::nd_range<1>(size_t(m)*depth_mix::WG,depth_mix::WG),
-                                   MessageNorms<false>{bank[0],last,inv,m,slm});
-                else
-                    h.parallel_for(sycl::nd_range<1>(size_t(m)*depth_mix::WG,depth_mix::WG),
-                                   MessageNorms<true>{bank[0],last,inv,m,slm});
-            }));
-            const float *ia = inv_a ? inv_a : inv + m;
-            prof_emit(q.submit([&](sycl::handler &h) {
-                sycl::local_accessor<float,1> slm(48,h);
-                h.parallel_for(sycl::nd_range<1>(size_t(48*m)*depth_mix::WG,depth_mix::WG),
-                               PassMessages<true,true>{bank[0],last,loop_query,loop_kv_query,ia,bs.decode_messages,m,slm,inv});
-            }));
-            return;
-        }
-        prof_emit(q.submit([&](sycl::handler &h) {
-            if (inv_a) {
-                sycl::local_accessor<float,1> slm(48,h);
-                h.parallel_for(sycl::nd_range<1>(size_t(48*m)*depth_mix::WG,depth_mix::WG),
-                               PassMessages<true>{bank[0],last,loop_query,loop_kv_query,inv_a,bs.decode_messages,m,slm});
-            } else {
-                sycl::local_accessor<float,1> slm(64,h);
-                h.parallel_for(sycl::nd_range<1>(size_t(48*m)*depth_mix::WG,depth_mix::WG),
-                               PassMessages<false>{bank[0],last,loop_query,loop_kv_query,nullptr,bs.decode_messages,m,slm});
-            }
-        }));
+        const float *inv_a = it != end ? decode_inv + size_t(it - saved_boundaries.begin()) * batch : nullptr;
+        feedback_mix.launch(queue(), bank[0], last, loop_query, loop_kv_query, inv_a,
+                            bs.loop_messages, bs.decode_messages, m);
     }
 
     void attention_inputs(const BlockList &saved, const VisitWeights &w, const float *cur,
@@ -2329,6 +2176,7 @@ class Inkling2Rank {
     float *forward_blocks(float *embedding, int m, int pos, bool capture_taps) {
         const size_t cells = size_t(m) * block_width;
         num_saved = 0;
+        const bool batch_messages = m <= feedback_mix.max_rows;
         BlockList saved, prelude, bank;
         const float *cur = embedding, *prelude_cur = nullptr, *bank_last = nullptr;
         for (int il = 0; il < applications; ++il) {
@@ -2340,10 +2188,10 @@ class Inkling2Rank {
                 // Drop the copy of the prelude endpoint at the first core boundary.
                 bank.assign(saved.begin() + prelude.size() + 1, saved.end());
                 bank_last = cur; saved = prelude; cur = prelude_cur;
-                if (m <= 8) prepare_decode_messages(bank, bank_last, m);
+                if (batch_messages) prepare_decode_messages(bank, bank_last, m);
             }
             const float *messages = nullptr;
-            if (feedback && m <= 8) {
+            if (feedback && batch_messages) {
                 messages = bs.decode_messages + size_t((p-6)*4) * cells;
             } else if (feedback) {
                 messages = bs.loop_messages;
@@ -2750,6 +2598,17 @@ class Inkling2Graph final : public ModelGraph {
     size_t picture_bytes = 0;
     uint64_t picture_clock = 0;
     static_assert(Inkling2Rank::picture_id0 == ink_state::picture_id0, "one picture id base");
+
+    bool picture_projector_matches(int32_t id) const {
+        if (id < picture_id0) return false;
+        // Picture keys start disjoint ranges. Interior rows belong to the preceding key too.
+        const uint32_t offset = uint32_t(id - picture_id0);
+        auto it = pics.upper_bound(offset);
+        if (it == pics.begin()) return false;
+        const auto &[key, pic] = *--it;
+        return offset - key < uint32_t(pic.count) &&
+               (!pic.projector_id || (vision && pic.projector_id == vision->projector_identity()));
+    }
 
     std::vector<sycl::queue*> all_queues() {
         std::vector<sycl::queue*> v;
@@ -3304,7 +3163,7 @@ public:
         for (const auto& slot : st.pictures) {
             if (slot.pos >= ids.size()) return false;
             const auto d = picture_digest(ids[size_t(slot.pos)]);
-            if (!d || *d != slot.digest) return false;
+            if (!d || *d != slot.digest || !picture_projector_matches(ids[size_t(slot.pos)])) return false;
         }
         return true;
     }
@@ -3953,12 +3812,16 @@ private:
         if (checked_rows) throw std::logic_error("Accept the checked Inkling rows first");
         if (!tokens || m < 1 || m > batch || m > capacity - position)
             throw std::invalid_argument("Invalid Inkling token count or context overflow");
-        for (int i = 0; i < m; ++i)
-            if (tokens[i] < 0 || (tokens[i] >= vocab && !is_picture(tokens[i]))) throw std::out_of_range("Inkling token ID");
         // The rows the picture ids stand for now (a state records them).
         std::vector<ink_state::PictureSlot> new_pictures;
-        for (int i = 0; i < m; ++i)
-            if (tokens[i] >= picture_id0) new_pictures.push_back({uint64_t(position) + uint64_t(i), picture_digests.at(tokens[i])});
+        for (int i = 0; i < m; ++i) {
+            const int32_t id = tokens[i];
+            if (id >= 0 && id < vocab) continue;
+            if (!is_picture(id)) throw std::out_of_range("Inkling token ID");
+            if (!picture_projector_matches(id))
+                throw std::invalid_argument("Inkling picture projector precision changed. Re-register the picture before use.");
+            new_pictures.push_back({uint64_t(position) + uint64_t(i), picture_digests.at(id)});
+        }
         usable = false;
         last_row = -1;
         valid_logits_rows = 0;

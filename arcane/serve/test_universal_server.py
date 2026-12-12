@@ -7,6 +7,9 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -24,11 +27,11 @@ else:
     import universal_server as server
 
 
-def spawn(groups, slots=1):
+def spawn(groups, slots=1, *, startup_cancel=None):
     return server._spawn_replicas(
         engine_bin="fake", on_card=None, card_groups=groups, gguf="fake.gguf",
         ctx=8192, kv="f16", mtp=0, slots=slots, ple="", mtp_adaptive=False,
-        mtp_tau=None, mtp_tau_cum=None,
+        mtp_tau=None, mtp_tau_cum=None, startup_cancel=startup_cancel,
     )
 
 
@@ -45,6 +48,113 @@ class FakeEngine:
 
 
 class ReplicaStartupTest(unittest.TestCase):
+    def test_interrupt_during_parallel_startup_closes_successful_peers(self):
+        good = FakeEngine()
+
+        def engine(_bin, _on_card, _card, group, *args, **kwargs):
+            if group == "1":
+                raise KeyboardInterrupt()
+            return good
+
+        with patch.object(server, "EngineWorker", side_effect=engine), self.assertRaises(KeyboardInterrupt):
+            spawn(["0", "1"])
+        self.assertEqual(good.close_count, 1)
+
+    def test_stop_during_replica_launch_unwinds_before_tokenizer_or_bind(self):
+        args = ["--engine-bin", "fake", "--model", "fake.gguf", "--replica-cards", "0;1"]
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        for sig in previous:
+            pool = Mock()
+
+            def launch(**kwargs):
+                handler = signal.getsignal(sig)
+                self.assertIsNot(handler, previous[sig])
+                handler(sig, None)
+                return pool
+
+            with (self.subTest(sig=sig), patch.object(server, "_spawn_replicas", side_effect=launch),
+                  patch.object(server, "NativeEngineTokenizer") as tok,
+                  patch.object(server, "ThreadingHTTPServer") as listener):
+                self.assertEqual(server.main(args), 0)
+                pool.close.assert_called_once_with()
+                tok.assert_not_called()
+                listener.assert_not_called()
+                for number, before in previous.items():
+                    self.assertIs(signal.getsignal(number), before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX pipe readiness")
+    def test_cancel_interrupts_blocked_parallel_ready_reads(self):
+        # Neither process prints READY. Both must receive Q and exit normally.
+        real_popen = subprocess.Popen
+        children = []
+        both_launched = threading.Event()
+        cancel = threading.Event()
+
+        def launch(*args, **kwargs):
+            process = real_popen([sys.executable, "-c",
+                                  "import sys; sys.exit(0 if sys.stdin.readline().strip() == 'Q' else 1)"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            children.append(process)
+            if len(children) == 2:
+                both_launched.set()
+            return process
+
+        with (patch.object(server.subprocess, "Popen", side_effect=launch),
+              concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor):
+            future = executor.submit(spawn, ["0", "1"], startup_cancel=cancel)
+            try:
+                self.assertTrue(both_launched.wait(3))
+                cancel.set()
+                with self.assertRaises(server._StartupCancelled):
+                    future.result(timeout=4)
+                for child in children:
+                    self.assertEqual(child.returncode, 0)
+                    self.assertTrue(child.stdin.closed and child.stdout.closed)
+            finally:
+                cancel.set()
+                for child in children:
+                    if child.poll() is None:
+                        child.terminate()
+                        child.wait(timeout=2)
+
+    def test_signal_while_starting_managed_helper_reaps_it_and_pool(self):
+        engine = SimpleNamespace(arch="qwen4", has_native_tok=True)
+        pool = SimpleNamespace(primary=SimpleNamespace(engine=engine), close=Mock())
+        child = Mock(poll=Mock(return_value=None))
+        from_spec = server.AudioHelper.from_spec
+
+        def launch(*args, **kwargs):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return child
+
+        def managed(*args, **kwargs):
+            return from_spec(*args, popen=launch, **kwargs)
+
+        with (patch.object(server, "_spawn_replicas", return_value=pool),
+              patch.object(server, "NativeEngineTokenizer") as tok,
+              patch.object(server.AudioHelper, "from_spec", side_effect=managed),
+              patch.object(server, "ThreadingHTTPServer") as listener):
+            self.assertEqual(server.main(["--engine-bin", "fake", "--model", "fake.gguf",
+                                          "--audio-helper", "asr", "--audio-helper-idle-ttl", "0"]), 0)
+        child.terminate.assert_called_once_with()
+        child.wait.assert_called_once()
+        tok.return_value.close.assert_called_once_with()
+        pool.close.assert_called_once_with()
+        listener.assert_not_called()
+
+    def test_managed_child_has_grace_before_escalation(self):
+        for graceful in (True, False):
+            with self.subTest(graceful=graceful):
+                child = Mock(spec=subprocess.Popen)
+                child.poll.return_value = None
+                child.wait.side_effect = [0] if graceful else [subprocess.TimeoutExpired("helper", 3), 0]
+                server.VisionHelper._reap(child)
+                self.assertEqual([c[0] for c in child.method_calls],
+                                 ["poll", "send_signal", "wait"] + ([] if graceful else ["terminate", "wait"]))
+                child.send_signal.assert_called_once_with(signal.SIGINT)
+                self.assertGreater(child.wait.call_args_list[0].kwargs["timeout"], 0)
+                child.kill.assert_not_called()
+
     def test_card_groups_use_disjoint_integer_indices(self):
         parse = server.parse_replica_card_groups
         self.assertEqual(parse(replica_cards="00, 01; 02,3"), ["0,1", "2,3"])
@@ -361,6 +471,57 @@ class WidePipe(server.EngineWorker):
 
     def _read_lines_batch(self):
         return [f"@@TOK {self.next_token}".encode(), b"@@DONE"]
+
+
+class ReplicaAffinityTest(unittest.TestCase):
+    def setUp(self):
+        self.a, self.b = [server.ReplicaWorker(i, str(i), FakeEngine(), None) for i in range(2)]
+        self.pool = server.ReplicaPool([self.a, self.b])
+
+    def test_longest_prefix_including_partial_block_and_busy_fallback(self):
+        ids = list(range(100))
+        self.pool.remember_prompt(self.a, ids[:64])
+        self.pool.remember_prompt(self.b, ids[:71])
+        self.b.requests_total = 20
+        for prompt in (ids[:71], ids[:72], ids):
+            with self.subTest(length=len(prompt)):
+                warm = self.pool.acquire(prompt)
+                self.assertIs(warm, self.b)
+                fallback = self.pool.acquire(prompt)
+                self.assertIs(fallback, self.a)
+                self.pool.release(fallback)
+                self.pool.release(warm)
+        self.b.engine.broken = True
+        self.assertIs(self.pool.acquire(ids), self.a)
+
+    def test_block_match_requires_the_whole_prefix(self):
+        ids = list(range(99))
+        self.pool.remember_prompt(self.b, ids)
+        # A divergent tail still shares two blocks. A divergent first token
+        # invalidates all subsequent block hashes, even with the same suffix.
+        chosen = self.pool.acquire(ids[:64] + [500])
+        self.assertIs(chosen, self.b)
+        self.pool.release(chosen)
+        self.assertIs(self.pool.acquire([500] + ids[1:]), self.a)
+
+    def test_lru_is_bounded_and_refreshes_a_match(self):
+        self.pool._PREFIX_LIMIT = 2
+        for ids in ([1], [2]):
+            self.pool.remember_prompt(self.b, ids)
+        self.assertIs(self.pool.acquire([1, 9]), self.b)
+        self.pool.release(self.b)
+        self.pool.remember_prompt(self.b, [3])
+        self.assertEqual(len(self.b.prefixes), 2)
+        self.assertIs(self.pool.acquire([2]), self.a)
+        self.pool.release(self.a)
+        self.assertIs(self.pool.acquire([1]), self.b)
+
+    def test_busy_replicas_still_balance_by_load_then_request_count(self):
+        self.pool.remember_prompt(self.b, [1, 2])
+        self.assertIs(self.pool.acquire(), self.a)
+        self.assertIs(self.pool.acquire(), self.b)
+        self.assertIs(self.pool.acquire([1, 2]), self.a)
+        self.assertIs(self.pool.acquire([1, 2]), self.b)
 
 
 class ReplicaHealthTest(unittest.TestCase):
@@ -1427,7 +1588,8 @@ class SingleSlotServerTest(unittest.TestCase):
             self.engine._rx_buf.extend(reply + b"\n")
 
     def _start_http(self, **kwargs):
-        handler = server.make_http_handler(self.pool, self.tok, "native", "mock", ["0"], 0, **kwargs)
+        groups = [r.card_spec for r in self.pool.replicas]
+        handler = server.make_http_handler(self.pool, self.tok, "native", "mock", groups, 0, **kwargs)
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.addCleanup(httpd.server_close)
         thread = threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True)
@@ -1435,6 +1597,7 @@ class SingleSlotServerTest(unittest.TestCase):
         self.addCleanup(thread.join, 2)
         self.addCleanup(httpd.shutdown)
         self.address = httpd.server_address
+        return httpd
 
     def _request(self, path, body, content_type="application/json", method="POST", **headers):
         if isinstance(body, dict):
@@ -1447,6 +1610,99 @@ class SingleSlotServerTest(unittest.TestCase):
     def _generate_text(self, text):
         output = text.encode()
         self.overrides[b"G2"] = b"".join(b"@@TOK %d\n" % t for t in output) + b"@@DONE %d 0" % len(output)
+
+    def test_http_affinity_moves_tokenizer_reservation_and_reports_actual_replica(self):
+        peer = SimpleNamespace(arch="phi3", slots=1, eos_id=-1, supports_sampling=True,
+                               encode_text=Mock(side_effect=lambda text, **kw: list(text.encode())),
+                               generate_with_reason=Mock(return_value=(0, "stop")))
+        other = server.ReplicaWorker(1, "1", peer, None)
+        self.pool.replicas.append(other)
+        self._start_http()
+        prompt = "A" * 37
+        for text, stream in ((prompt, False), (prompt, True), (prompt + " longer", False)):
+            status, raw, headers = self._request("/v1/completions", {"prompt": text, "stream": stream})
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(headers["X-Arcane-Replica"], "0")
+            if stream:
+                self.assertIn(b"[DONE]", raw)
+            else:
+                self.assertEqual(json.loads(raw)["choices"][0]["text"], "A")
+        peer.encode_text.assert_called_once_with(prompt + " longer", parse_special=True)
+        peer.generate_with_reason.assert_not_called()
+        self.assertEqual([r.requests_total for r in self.pool.replicas], [3, 0])
+        self.assertEqual([r.tokens_generated for r in self.pool.replicas], [3, 0])
+        self.assertEqual(self.pool.health_summary()["in_flight"], 0)
+        status, _, headers = self._request("/v1/completions", {"prompt": "unrelated"})
+        self.assertEqual((status, headers["X-Arcane-Replica"]), (200, "1"))
+
+    def test_engine_quit_and_pipe_close_wait_for_active_generation(self):
+        worker = self.engine
+        worker.proc = Mock(poll=Mock(return_value=None))
+        entered, resume, closing = threading.Event(), threading.Event(), threading.Event()
+        observed = []
+
+        def write(wire):
+            if wire == b"Q\n":
+                observed.append(("quit", worker.lock.locked()))
+            else:
+                self._reply(wire)
+
+        def on_token(_tid):
+            entered.set()
+            self.assertTrue(resume.wait(3))
+            observed.append(("token", worker.lock.locked()))
+
+        def close():
+            closing.set()
+            worker.close()
+
+        worker._write_all = write
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            generation = executor.submit(worker.generate, [65], 1, [], on_token)
+            try:
+                self.assertTrue(entered.wait(2))
+                shutdown = executor.submit(close)
+                self.assertTrue(closing.wait(2))
+                worker.proc.stdin.close.assert_not_called()
+                worker.proc.stdout.close.assert_not_called()
+            finally:
+                resume.set()
+            self.assertEqual(generation.result(timeout=2), 1)
+            shutdown.result(timeout=2)
+        self.assertEqual(observed, [("token", True), ("quit", True)])
+        worker.proc.stdin.close.assert_called_once_with()
+        worker.proc.stdout.close.assert_called_once_with()
+        with self.assertRaises(server.WorkerPipeError):
+            worker.generate([65], 1, [], on_token)
+
+    def test_http_close_drains_active_response_and_wakes_idle_client(self):
+        entered, resume = threading.Event(), threading.Event()
+        read_batch = self.engine._read_lines_batch
+
+        def pause():
+            entered.set()
+            self.assertTrue(resume.wait(4))
+            return read_batch()
+
+        self.engine._read_lines_batch = pause
+        httpd = self._start_http()
+        with (socket.create_connection(self.address, timeout=2) as idle,
+              concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor):
+            pending = executor.submit(self._request, "/v1/completions", {"prompt": "A"})
+            try:
+                self.assertTrue(entered.wait(2))
+                httpd.shutdown()
+                closing = executor.submit(httpd.server_close)
+                self.assertEqual(idle.recv(1), b"")
+                self.assertFalse(closing.done())
+                self.assertEqual(self.replica.in_flight, 1)
+            finally:
+                resume.set()
+            closing.result(timeout=2)
+            status, raw, _ = pending.result(timeout=2)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["choices"][0]["text"], "A")
+        self.assertEqual(self.replica.in_flight, 0)
 
     def test_tool_selection_filters_before_indexing_and_limiting(self):
         self._start_http(tool_dialect="chatml_qwen")
@@ -1959,6 +2215,61 @@ class AudioDecodeTest(unittest.TestCase):
         # Put the diagnostic exactly at the tail boundary without a preceding newline.
         with self.assertRaisesRegex(audio_server.AudioError, "unreadable audio: final diagnostic$"):
             decode("sys.stderr.buffer.write(b'final diagnostic'.ljust(65536))\nsys.exit(1)")
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX process groups")
+class AudioCommandGroupTest(unittest.TestCase):
+    def _exited_wrapper(self, shutdown):
+        # The leader exits successfully. A child ignoring TERM keeps stdout
+        # open, so communicate() can finish only after the group is stopped.
+        script = ("import os, signal, time\n"
+                  "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                  "if os.fork() == 0: time.sleep(10)\n")
+        launched = threading.Event()
+        children = []
+
+        def launch(argv, **kwargs):
+            self.assertTrue(kwargs.get("start_new_session"))
+            child = subprocess.Popen(argv, **kwargs)
+            children.append(child)
+            self.assertEqual(child.wait(timeout=3), 0)
+            launched.set()
+            return child
+
+        helper = server.AudioHelper("cmd", [sys.executable, "-c", script, "{wav}"],
+                                    timeout=6 if shutdown else 0.1, popen=launch)
+        with (patch.object(os, "killpg", wraps=os.killpg) as killpg,
+              concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor):
+            running = executor.submit(helper._run_command, b"clip", "wav")
+            try:
+                self.assertTrue(launched.wait(4))
+                child = children[0]
+                if shutdown:
+                    helper.close()
+                    with self.assertRaisesRegex(RuntimeError, "closed"):
+                        running.result(timeout=3)
+                else:
+                    with self.assertRaisesRegex(server.ChatRequestError, "timed out"):
+                        running.result(timeout=3)
+                killpg.assert_any_call(child.pid, signal.SIGTERM)
+                killpg.assert_any_call(child.pid, signal.SIGKILL)
+                self.assertTrue(child.stdout.closed and child.stderr.closed)
+                self.assertFalse(helper._commands)
+                self.assertFalse(Path(child.args[-1]).exists())
+            finally:
+                helper.close()
+                for child in children:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            helper._run_command(b"later", "wav")
+        self.assertEqual(len(children), 1)
+
+    def test_timeout_kills_descendants_of_exited_wrapper(self):
+        self._exited_wrapper(shutdown=False)
+
+    def test_close_kills_descendants_of_exited_wrapper(self):
+        self._exited_wrapper(shutdown=True)
 
 
 class AudioIdleTest(unittest.TestCase):

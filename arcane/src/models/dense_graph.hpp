@@ -112,6 +112,7 @@ public:
     int ff_local = 0;
     int exp_local = 0;
     int cur_pos = 0;
+    std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
     QualityMode quality_mode_ = QualityMode::Lossless;
     // The engine resolves B70_TP_DECODE_WIRE and CLI overrides before setting decode_wire.
     DecodeWire decode_wire_ = DecodeWire::Auto;
@@ -134,6 +135,7 @@ public:
         }
         slot_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         max_ctx = slot_ctx;
+        validate_projections(gguf);
         if (q8_kv && (cfg.head_dim % 32 != 0)) {
             throw std::runtime_error("Q8 KV cache requires head_dim divisible by 32");
         }
@@ -390,14 +392,12 @@ public:
                 rk.d_partial = rk.p2p_partial.cur();
             }
         }
-        cur_pos = 0;
-        lookup_hist_.clear();
-        lookup_.clear();
-        hc.on_reset();
+        wide_slot_len.fill(0);
+        clear_serial_state();
     }
     bool set_runtime_option(const std::string& key, int val) override {
         if (key == "decode_wire") {
-            if (cur_pos || val < 0 || val > 2) return false;
+            if (has_live_slots() || val < 0 || val > 2) return false;
             const auto wire = static_cast<DecodeWire>(val);
             if (!decode_wire_allowed(wire, quality_mode_)) return false;
             decode_wire_ = wire;
@@ -410,7 +410,7 @@ public:
         return true;
     }
     bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
-        if (cur_pos || (mode != int(QualityMode::Lossless) && mode != int(QualityMode::Balanced)) ||
+        if (has_live_slots() || (mode != int(QualityMode::Lossless) && mode != int(QualityMode::Balanced)) ||
             (q8_kv && mode == int(QualityMode::Lossless))) return false;
         const auto next = static_cast<QualityMode>(mode);
         if (!decode_wire_allowed(decode_wire_, next)) return false;
@@ -428,11 +428,14 @@ public:
     // ---- Wave-10A host prefix cache: every layer's K/V rows [0..pos) on every TP rank (FP16 or Q8_0).
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Dense", wide_slots); }
-    bool supports_host_prefill() const override { return tp > 1 || hc.active(wide_slots); }
+    // Validate the whole prompt before splitting it, even with the host cache disabled.
+    bool supports_host_prefill() const override { return true; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         const int start = cur_pos;
-        if (lookup_draft_k_ > 0 && tokens && n <= size_t(slot_ctx - start)) lookup_hist_.reserve(size_t(start) + n);
+        if (n > size_t(slot_ctx - start)) throw std::runtime_error("Dense: context limit exceeded");
+        validate_input_tokens(tokens, n);
+        if (lookup_draft_k_ > 0) lookup_hist_.reserve(size_t(start) + n);
         // A restored prefix bypasses forward_chunk. Include it exactly once, even on partial prefill.
         struct PrefillGuard {
             DenseGraph& g;
@@ -482,8 +485,8 @@ public:
     void hc_copy(int r, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool /*vmm: plain alloc_dev KV*/) {
         hc_glue::copy_slice(devs[static_cast<size_t>(r)].q, to_dev, dev_ptr, host_ptr, bytes, false, nullptr, 0);
     }
-    void hc_before_restore(int /*pos*/) { cur_pos = 0; }
-    void hc_after_restore(int pos) { cur_pos = pos; }
+    void hc_before_restore(int /*pos*/) { wide_slot_len[0] = cur_pos = 0; }
+    void hc_after_restore(int pos) { wide_slot_len[0] = cur_pos = pos; }
     size_t total_vram_bytes() const override {
         size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
     }
@@ -492,9 +495,95 @@ public:
     int slot_ctx_limit() const override { return slot_ctx; }
 
 private:
+    // Check the full GGUF rows before any rank computes slice offsets or uploads a weight.
+    static void validate_projections(const GGUFFile& gguf) {
+        const auto& cfg = gguf.cfg;
+        // Shared GQA uses 16 lanes with at most 32 values per lane.
+        if (cfg.n_heads <= 0 || cfg.n_kv_heads <= 0 || cfg.n_heads % cfg.n_kv_heads != 0 ||
+            cfg.head_dim <= 0 || cfg.head_dim > 512 || cfg.head_dim % 16 != 0 ||
+            cfg.rope_dim <= 0 || cfg.rope_dim > cfg.head_dim || cfg.rope_dim % 2 != 0)
+            throw std::runtime_error("Dense: invalid GQA geometry");
+        constexpr int max_dim = (std::numeric_limits<int>::max() - 255) / MAX_PREFILL_CHUNK;
+        const int E = cfg.n_embd, N = cfg.expert_count, F = N ? cfg.expert_ff_len : cfg.n_ff;
+        if (E <= 0 || E > max_dim || F <= 0 || F > max_dim / 2 || cfg.n_layers <= 0 ||
+            cfg.vocab_size <= 0 || cfg.max_ctx_train <= 0 ||
+            (cfg.n_heads + 2LL * cfg.n_kv_heads) * cfg.head_dim > max_dim)
+            throw std::runtime_error("Dense: invalid projection dimensions");
+        if (N < 0 || N > 512 || (N && (cfg.expert_used_count <= 0 || cfg.expert_used_count > std::min(N, 16))))
+            throw std::runtime_error("Dense: invalid expert geometry");
+        const int Q = cfg.n_heads * cfg.head_dim, K = cfg.n_kv_heads * cfg.head_dim;
+        auto check = [](const TensorInfo& ti, int cols, int rows = 0, int experts = 0) {
+            if (ti.n_dims != (experts ? 3u : rows ? 2u : 1u) || ti.ne[0] != size_t(cols) ||
+                ti.ne[1] != size_t(rows ? rows : 1) || ti.ne[2] != size_t(experts ? experts : 1) || ti.ne[3] != 1)
+                throw std::runtime_error("Dense: invalid tensor shape for " + ti.name);
+        };
+        check(gguf.require("token_embd.weight"), E, cfg.vocab_size);
+        check(gguf.require("output_norm.weight"), E);
+        if (const auto* w = gguf.find("output.weight")) check(*w, E, cfg.vocab_size);
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            check(gguf.require(pre + "attn_norm.weight"), E);
+            check(gguf.require(pre + "ffn_norm.weight"), E);
+            if (const auto* qkv = gguf.find(pre + "attn_qkv.weight")) {
+                check(*qkv, E, Q + 2 * K);
+            } else {
+                check(gguf.require(pre + "attn_q.weight"), E, Q);
+                check(gguf.require(pre + "attn_k.weight"), E, K);
+                check(gguf.require(pre + "attn_v.weight"), E, K);
+                if (const auto* b = gguf.find(pre + "attn_q.bias")) check(*b, Q);
+                if (const auto* b = gguf.find(pre + "attn_k.bias")) check(*b, K);
+                if (const auto* b = gguf.find(pre + "attn_v.bias")) check(*b, K);
+            }
+            check(gguf.require(pre + "attn_output.weight"), Q, E);
+            if (const auto* w = gguf.find(pre + "attn_q_norm.weight")) check(*w, cfg.head_dim);
+            if (const auto* w = gguf.find(pre + "attn_k_norm.weight")) check(*w, cfg.head_dim);
+            if (N) {
+                // MoE ranks have no dense FFN scratch. Every layer must have a router.
+                check(gguf.require(pre + "ffn_gate_inp.weight"), E, N);
+                if (const auto* gu = gguf.find(pre + "ffn_gate_up_exps.weight")) {
+                    check(*gu, E, 2 * F, N);
+                } else {
+                    const auto& gate = gguf.require(pre + "ffn_gate_exps.weight");
+                    const auto& up = gguf.require(pre + "ffn_up_exps.weight");
+                    check(gate, E, F, N);
+                    check(up, E, F, N);
+                    if (gate.type != up.type)
+                        throw std::runtime_error("Dense: mismatched expert gate/up types in " + pre);
+                }
+                check(gguf.require(pre + "ffn_down_exps.weight"), F, E, N);
+            } else {
+                const auto* gate = gguf.find(pre + "ffn_gate.weight");
+                if (gate) check(*gate, E, F);
+                check(gguf.require(pre + "ffn_up.weight"), E, gate ? F : 2 * F);
+                check(gguf.require(pre + "ffn_down.weight"), F, E);
+            }
+        }
+    }
+
+    void validate_input_tokens(const int32_t* tokens, size_t n) const {
+        if (n && !tokens) throw std::invalid_argument("Dense: null token buffer");
+        for (size_t i = 0; i < n; ++i)
+            if (tokens[i] < 0 || tokens[i] >= cfg.vocab_size)
+                throw std::invalid_argument("Dense: invalid token ID " + std::to_string(tokens[i]));
+    }
+
+    bool has_live_slots() const {
+        return std::any_of(wide_slot_len.begin(), wide_slot_len.end(), [](int len) { return len != 0; });
+    }
+
+    void clear_serial_state() {
+        cur_pos = 0;
+        lookup_hist_.clear();
+        lookup_.clear();
+        sampling_history.clear();
+        hc.on_reset();
+    }
+
     void forward_rows(const int32_t* tokens, int M, int logits_rows) {
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
+        if (!in_prefill_) validate_input_tokens(tokens, M);
         if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
+        if (cur_pos == 0) wide_slot_len[0] = 0;  // A new serial sequence overwrites any wide prefix.
         // Single-sequence verify uses decode-family arithmetic through the final projection.
         // Regular multi-row prefill retains its existing dispatch.
         VerifyScope scope(verify_mode_on() || (logits_rows > 1 && quality_mode_ == QualityMode::Lossless) || M == 1);
@@ -540,6 +629,7 @@ private:
     void commit_tokens(const int32_t* tokens, int n) {
         if (lookup_draft_k_ > 0 && !in_prefill_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
         cur_pos += n;
+        wide_slot_len[0] = cur_pos;
         hc.on_tokens(wide_slots, tokens, n);
     }
 
@@ -566,6 +656,7 @@ public:
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
         if (max_new <= 0) return;
+        validate_input_tokens(&cur_tok, 1);  // propose() updates the lookup index.
         const int cap = std::min({lookup_draft_k_, max_new - 1, slot_ctx - cur_pos - 1});
         int32_t batch[kVerifyChunkMax] = {cur_tok};
         const int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
@@ -590,11 +681,23 @@ public:
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
         if (B <= 0 || B > wide_slots || B > MAX_BATCH) throw std::runtime_error("Invalid wide batch size");
+        if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Dense: null wide batch buffer");
+        validate_input_tokens(tokens, B);
+        std::array<int, MAX_WIDE_BATCH> next_len{};
         for (int b = 0; b < B; ++b) {
-            if (slots[b] < 0 || slots[b] >= wide_slots || pos_arr[b] < 0 || pos_arr[b] >= slot_ctx)
+            const int s = slots[b], pos = pos_arr[b];
+            if (s < 0 || s >= wide_slots || pos < 0 || pos >= slot_ctx)
                 throw std::runtime_error("Wide slot/pos out of bounds");
+            if (next_len[s]) throw std::invalid_argument("Dense: duplicate wide slot");
+            if (pos != 0 && pos != wide_slot_len[s])
+                throw std::invalid_argument("Dense: noncontiguous wide position");
+            next_len[s] = pos + 1;
         }
-        hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
+        // Only slot zero shares KV with serial decode. A reset can destroy an old
+        // prefix even on dispatch failure, so invalidate it before the first write.
+        if (next_len[0]) clear_serial_state();
+        for (int s = 0; s < wide_slots; ++s)
+            if (next_len[s] == 1) wide_slot_len[s] = 0;
         run_layers(tokens, slots, pos_arr, B, true);
 
         auto& q0 = devs[0].q;
@@ -603,6 +706,8 @@ public:
         launch_gemm(q0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, B);
         launch_argmax_batched(q0, r0.d_logits, B, cfg.vocab_size, r0.d_argmax);
         q0.memcpy(out_next_tokens, r0.d_argmax, sizeof(int32_t) * B).wait_and_throw();
+        for (int s = 0; s < wide_slots; ++s)
+            if (next_len[s]) wide_slot_len[s] = next_len[s];
     }
 
 private:

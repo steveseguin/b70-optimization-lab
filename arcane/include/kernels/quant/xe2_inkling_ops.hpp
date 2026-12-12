@@ -39,6 +39,7 @@ template <class T> constexpr T* head_lanes_for(T* scratch, size_t capacity, int 
 #ifndef B70_SHARED_HOST_ONLY
 #include "gguf.hpp"
 #include "xe2_nvfp4.hpp"
+#include "xe2_depth_mix.hpp"
 #include "xe2_iquant_gguf.hpp"
 #include <bit>
 
@@ -101,6 +102,178 @@ B70_INKLING_MATRIX_OVERLOAD(b70nv_short8,b70nv_float8)
 #endif
 
 namespace b70::inkling_ops {
+// Both graphs use the same query order and arithmetic for every row of a feedback pass.
+struct FeedbackMessages {
+    static constexpr int block_width = 2304, count = 12 * 4;
+    static constexpr float norm_epsilon = 1.0e-6f;
+    int max_rows;
+    bool use_norms;
+
+    explicit FeedbackMessages(bool wide) {
+        const bool k18 = env_flag("B70_INK_K18", true);
+        const bool extend = k18 && env_flag("B70_INK_K18_M32", true);
+        // With the extension off, restore each graph's original <=8-row path.
+        max_rows = extend ? 32 : 8;
+        use_norms = wide ? extend : k18;
+    }
+
+    size_t cells(int batch) const { return size_t(count) * std::min(batch, max_rows) * block_width; }
+
+    // The two previous-pass states are fixed through the next twelve visits.
+    // A work-group computes one query on one token. Its sums are the 256-lane
+    // depth-mix tree, and its two-state softmax and FMAs keep the bank order.
+    // Reuses saved_boundaries' precomputed inverse RMS for `older` (bank[0]) when present.
+    // K18 (B70_INK_K18, default 1): the 48 message groups of a token all rebuilt the same RMS of `last` (and of
+    // `older` without a saved inverse). MessageNorms builds each once per token with the identical arithmetic: the
+    // same 256-lane layout, per-lane dm::mac chain in k order, wg_sum_at tree (sg_sum, then the NSG partials in
+    // order; the SLM base only moves the slot) and 1/sqrt(sum/block_width + eps). Same inputs, same ops, so every
+    // group reads bit-identical inverses; the two reductions it drops per group are pure recomputation.
+    template <bool NEED_A>
+    struct MessageNorms {
+        const float *older, *last;
+        float *inv;   // [0, m): inverse RMS of `last`; [m, 2m): of `older` when NEED_A
+        int m;
+        sycl::local_accessor<float, 1> slm;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        static float inv_rms(sycl::nd_item<1> it, const sycl::sub_group &sg, const float *row,
+                             const sycl::local_accessor<float, 1> &slm, int at) {
+            namespace dm = depth_mix::detail;
+            constexpr int turns = block_width / depth_mix::WG;
+            const int lane = int(it.get_local_linear_id());
+            float s = 0.0f;
+#pragma unroll
+            for (int k=0; k<turns; ++k) {
+                const float v = row[lane + k * depth_mix::WG];
+                s = dm::mac(s, v, v);
+            }
+            return 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,s,slm,at)/block_width + norm_epsilon);
+        }
+        void operator()(sycl::nd_item<1> it) const {
+            const auto sg = it.get_sub_group();
+            const int t = int(it.get_group_linear_id());
+            const size_t row = size_t(t) * block_width;
+            const float ib = inv_rms(it, sg, last + row, slm, 0);
+            if (it.get_local_linear_id() == 0) inv[t] = ib;
+            if constexpr (NEED_A) {
+                const float ia = inv_rms(it, sg, older + row, slm, 48);
+                if (it.get_local_linear_id() == 0) inv[m + t] = ia;
+            }
+        }
+    };
+
+    template <bool HAVE_INV_A, bool HAVE_INV_B = false>
+    struct PassMessages {
+        const float *older, *last, *res_queries, *kv_queries, *inv_older;
+        float *out;
+        int m;
+        sycl::local_accessor<float, 1> slm;
+        const float *inv_last = nullptr;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        void operator()(sycl::nd_item<1> it) const {
+            namespace dm = depth_mix::detail;
+            const auto sg = it.get_sub_group();
+            const int group = int(it.get_group_linear_id());
+            const int t = group % m, message = group / m;
+            // Each layer consumes [res_attn,res_mlp,kv_k,kv_v].
+            const int j = (message / 4) * 2 + message % 2;
+            const float *query = (message % 4 < 2 ? res_queries : kv_queries) + size_t(j) * block_width;
+            const int lane = int(it.get_local_linear_id());
+            const size_t base = size_t(t) * block_width + lane;
+            constexpr int turns = block_width / depth_mix::WG;
+            float a[turns], b[turns];
+            float ia;
+            if constexpr (HAVE_INV_A) {
+                ia = inv_older[t];
+            } else {
+                float na = 0.0f;
+#pragma unroll
+                for (int k=0; k<turns; ++k) {
+                    a[k] = older[base + k * depth_mix::WG];
+                    na = dm::mac(na, a[k], a[k]);
+                }
+                ia = 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,na,slm,48)/block_width + norm_epsilon);
+            }
+            float ib;
+            if constexpr (HAVE_INV_B) {
+                ib = inv_last[t];
+#pragma unroll
+                for (int k=0; k<turns; ++k) b[k] = last[base + k * depth_mix::WG];
+            } else {
+                float nb = 0.0f;
+#pragma unroll
+                for (int k=0; k<turns; ++k) {
+                    b[k] = last[base + k * depth_mix::WG];
+                    nb = dm::mac(nb, b[k], b[k]);
+                }
+                ib = 1.0f/sycl::sqrt(dm::wg_sum_at(it,sg,nb,slm,0)/block_width + norm_epsilon);
+            }
+            float sa = 0.0f, sb = 0.0f;
+#pragma unroll
+            for (int k=0; k<turns; ++k) {
+                if constexpr (HAVE_INV_A) a[k] = older[base + k * depth_mix::WG] * ia;
+                else a[k] *= ia;
+                b[k] *= ib;
+                const float qv = query[lane + k * depth_mix::WG];
+                sa = dm::mac(sa, a[k], qv);
+                sb = dm::mac(sb, b[k], qv);
+            }
+            const float scale = 1.0f/sycl::sqrt(float(block_width));
+            sa = dm::wg_sum_at(it,sg,sa,slm,16) * scale;
+            sb = dm::wg_sum_at(it,sg,sb,slm,32) * scale;
+            const float hi = sycl::fmax(sa,sb);
+            const float ea = sycl::exp(sa-hi), eb = sycl::exp(sb-hi);
+            const float inv = 1.0f/((0.0f+ea)+eb);
+            const float pa = ea*inv, pb = eb*inv;
+            float *dst = out + size_t(group)*block_width + lane;
+#pragma unroll
+            for (int k=0; k<turns; ++k)
+                dst[k*depth_mix::WG] = dm::mac(dm::mac(0.0f,a[k],pa),b[k],pb);
+        }
+    };
+
+    // The per-visit block_mix buffer is idle on this path. Its first 2*m floats hold the inverses.
+    void launch(sycl::queue &q, const float *older, const float *last, const float *loop_query,
+                const float *loop_kv_query, const float *inv_a, float *inv, float *out, int m) const {
+        if (use_norms) {
+            prof_emit(q.submit([&](sycl::handler &h) {
+                sycl::local_accessor<float,1> slm(64,h);
+                if (inv_a)
+                    h.parallel_for(sycl::nd_range<1>(size_t(m)*depth_mix::WG,depth_mix::WG),
+                                   MessageNorms<false>{older,last,inv,m,slm});
+                else
+                    h.parallel_for(sycl::nd_range<1>(size_t(m)*depth_mix::WG,depth_mix::WG),
+                                   MessageNorms<true>{older,last,inv,m,slm});
+            }));
+            const float *ia = inv_a ? inv_a : inv + m;
+            prof_emit(q.submit([&](sycl::handler &h) {
+                sycl::local_accessor<float,1> slm(48,h);
+                h.parallel_for(sycl::nd_range<1>(size_t(count*m)*depth_mix::WG,depth_mix::WG),
+                               PassMessages<true,true>{older,last,loop_query,loop_kv_query,ia,out,m,slm,inv});
+            }));
+            return;
+        }
+        prof_emit(q.submit([&](sycl::handler &h) {
+            if (inv_a) {
+                sycl::local_accessor<float,1> slm(48,h);
+                h.parallel_for(sycl::nd_range<1>(size_t(count*m)*depth_mix::WG,depth_mix::WG),
+                               PassMessages<true>{older,last,loop_query,loop_kv_query,inv_a,out,m,slm});
+            } else {
+                sycl::local_accessor<float,1> slm(64,h);
+                h.parallel_for(sycl::nd_range<1>(size_t(count*m)*depth_mix::WG,depth_mix::WG),
+                               PassMessages<false>{older,last,loop_query,loop_kv_query,nullptr,out,m,slm});
+            }
+        }));
+    }
+};
+
 // The IQ4_NL code book (gguf.hpp's iq4nl_val) from two packed constants: the same 16 values without a constant table
 // in global memory, so the kernels carry no relocated data (and their modules no symbol-table program).
 inline constexpr float iq4nl_code(int i) {
@@ -3992,9 +4165,11 @@ struct GatherExpertParts : dense_detail::KernelProperties {
 inline void compact_prefill(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, const uint8_t *dn,
                             const float *gs, const float *ds, const float *x, const int32_t *ids,
                             const float *wts, uint16_t *grouped_hidden, float *out, int m,
-                            const uint32_t* gu_raw, const uint32_t* dn_raw, int32_t* offsets) {
+                            const uint32_t* gu_raw, const uint32_t* dn_raw, int32_t* offsets, bool skip_combine = false) {
     using namespace nvfp4::detail;
     constexpr int e = 2304, ff = 1152, k = 8, nexp = 128;
+    if (!ws.parts || !grouped_hidden || !ws.y || (m >= 512 && gu_raw && dn_raw && !ws.hparts))
+        throw std::invalid_argument("Inkling compact prefill workspace");
     const int mt = nvfp4::max_tiles_for(m,k,nexp);
     auto *prof = prof_sub_sink().acc;
     {
@@ -4050,6 +4225,7 @@ inline void compact_prefill(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t 
         down.nout = e; down.P = grouped_hidden; down.Y = ws.y; down.ldy = e;
         launch_prod(q,down,mt,e/16);
     }
+    if (skip_combine) return;  // exact TP exchanges the unweighted slot rows in ws.y
     CombineK combine;
     combine.Y=ws.y; combine.ids=ids; combine.wts=wts; combine.escale=ds; combine.out=out;
     combine.M=m; combine.top_k=k; combine.E=e; combine.exp_hi=nexp; combine.full=true;
@@ -4307,6 +4483,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
             else wide_project<false,GGML_Q5_0>(q,ws,dn,H,nullptr,nullptr,ws.y,M,E,FF,beta,lb);
         } else run.template operator()<8>();
     }
+    if (skip_combine && write_y) return;  // packed tail down already populated ws.y
     nvfp4::detail::CombineK combine;
     combine.Y=ws.y; combine.ids=ids; combine.wts=wt; combine.escale=ds; combine.out=out;
     combine.M=M; combine.top_k=8; combine.E=E; combine.exp_hi=128; combine.full=true;

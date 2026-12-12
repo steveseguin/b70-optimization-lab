@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# build.sh [out_path] — Compile ONE universal Xe2 SYCL/ESIMD binary (G31 default, G21 development target) from five TUs
-# (Wave-8Z), compiled in parallel (B70_COMPILE_JOBS, default 2) and linked with a per_source device-code split:
+# build.sh [out_path] — Compile ONE universal Xe2 SYCL/ESIMD binary (G31 default, G21 development target) from seven TUs
+# compiled in parallel (B70_COMPILE_JOBS, default 2) and linked with a per_source device-code split:
 #   - inkling2_tu.o       : Inkling-2-Mini (Inkling2Graph 1x/TP2/TP4 + DFlash-2/Vision/prefix cache, Inkling2WideGraph B<=32)
 #   - qwen4_tu.o          : Qwen4 (qwen4exp; GGUF + safetensors)
-#   - other_models_tu.o   : Gemma4, Qwen3.5/3.6/3.8, Llama/Qwen2/Qwen3/Phi3 (+ shared XeBit4 runtime switches)
+#   - qwen35_tu.o         : Qwen3.5/3.6/3.8, Ornith, Bonsai
+#   - lfm3_tu.o           : LFM3 / LFM2 / LFM2-VL
+#   - other_models_tu.o   : Gemma4, Llama/Qwen2/Qwen3/Phi3 (+ shared XeBit4 runtime switches)
 #   - mla_moe_tu.o        : MLA + sparse MoE (deepseek2 / glm4moelite: DeepSeek-Coder-V2-Lite, GLM-4.7-Flash; Wave-16B)
 #   - b70_engine_main.o   : unified CLI / --serve loop / tokenizer / UniversalEngine dispatch (host only, no kernels)
 # B70_REUSE_OBJ=1 reuses an object whose source and every header it included (the compiler's own -MMD list, kept
@@ -100,6 +102,9 @@ INCLUDE_FLAGS=(
 )
 for sub in dpas moe attention ssm norm_hc quant sampling; do INCLUDE_FLAGS+=("-I$HERE/include/kernels/$sub"); done
 LINK_JOBS="${B70_LINK_JOBS:-2}"
+if [ -z "${B70_LINK_JOBS:-}" ] && [ "$avail" -lt 7 ]; then
+  LINK_JOBS=1
+fi
 
 COMPILE_JOBS="${B70_COMPILE_JOBS:-2}"
 if ! [[ "$COMPILE_JOBS" =~ ^[0-9]{1,6}$ ]] || (( 10#$COMPILE_JOBS < 1 )); then
@@ -121,7 +126,9 @@ TOOLCHAIN_ID="icpx=$(readlink -f "$ICPX_BIN")
 $(icpx --version 2>&1)
 ocloc=$( [ "$OCLOC_BIN" = none ] && echo none || readlink -f "$OCLOC_BIN")
 $( [ "$OCLOC_BIN" = none ] || ocloc --version 2>&1)
-ld_library_path=${LD_LIBRARY_PATH:-}"
+ld_library_path=${LD_LIBRARY_PATH:-}
+CPATH=${CPATH:-}
+CPLUS_INCLUDE_PATH=${CPLUS_INCLUDE_PATH:-}"
 
 # obj_stamp <src> <obj>: everything besides the dependency files that decides what the object contains.
 obj_stamp() {
@@ -129,30 +136,40 @@ obj_stamp() {
     "$1" "$2" "${COMMON_FLAGS[*]}" "${INCLUDE_FLAGS[*]}" "${B70_CFLAGS:-}" "$TOOLCHAIN_ID"
 }
 
-# Make-syntax dependency parser for <obj>.d: honours line continuations and the escapes the compiler writes
-# (backslash-space, backslash-hash, $$), so paths with spaces survive. Prints one prerequisite per line and fails on
-# anything it cannot represent (a newline in a path, no rule at all).
+# Accept one -MMD rule for this object and source. Decode Make escapes on both sides of the colon (-MQ target).
+# Strip final newlines first so a truncated continuation also fails as a dangling escape.
 DEP_PARSER='
 import sys
-text = open(sys.argv[1], encoding="utf-8", errors="surrogateescape").read()
-deps, tok, in_target, rules = [], [], True, 0
+text = open(sys.argv[1], encoding="utf-8", errors="surrogateescape").read().rstrip("\n")
+targets, deps, tok = [], [], []
+words = targets
 def flush():
     if tok:
-        if not in_target: deps.append("".join(tok))
+        words.append("".join(tok))
         tok.clear()
 i, n = 0, len(text)
 while i < n:
     c = text[i]
-    if c == "\\" and i + 1 < n and text[i + 1] == "\n": flush(); i += 2; continue
-    if c == "\\" and i + 1 < n and text[i + 1] in " \t#:": tok.append(text[i + 1]); i += 2; continue
-    if c == "$" and i + 1 < n and text[i + 1] == "$": tok.append("$"); i += 2; continue
-    if c == "\n": flush(); in_target = True; i += 1; continue
-    if c in " \t": flush(); i += 1; continue
-    if c == ":" and in_target and (i + 1 == n or text[i + 1] in " \t\n"):
-        tok.clear(); in_target = False; rules += 1; i += 1; continue
-    tok.append(c); i += 1
+    i += 1
+    if c == "\\":
+        if i == n: sys.exit(1)
+        if text[i] == "\n": flush()
+        elif text[i] in " \t#:": tok.append(text[i])
+        else: sys.exit(1)
+        i += 1
+    elif c == "$":
+        if i == n or text[i] != "$": sys.exit(1)
+        tok.append("$")
+        i += 1
+    elif c in " \t": flush()
+    elif c == ":":
+        flush()
+        if words is not targets or targets != [sys.argv[2]]: sys.exit(1)
+        words = deps
+    elif c in "\n#\0": sys.exit(1)
+    else: tok.append(c)
 flush()
-if not rules or any("\n" in d for d in deps): sys.exit(1)
+if sys.argv[3] not in deps: sys.exit(1)
 sys.stdout.write("".join(d + "\n" for d in deps))
 '
 
@@ -163,31 +180,30 @@ obj_is_fresh() {
   local src="$1" obj="$2"
   local dep="$obj.d" stamp="$obj.stamp"
   [ "${B70_REUSE_OBJ:-0}" = "1" ] || return 1
-  [ -f "$obj" ] && [ -s "$dep" ] && [ -f "$stamp" ] || return 1
+  [ -f "$obj" ] && [ -s "$obj" ] && [ -s "$dep" ] && [ -f "$stamp" ] || return 1
   [ "$(cat "$stamp")" = "$(obj_stamp "$src" "$obj")" ] || return 1
-  local deps f n=0
-  deps="$(python3 -c "$DEP_PARSER" "$dep")" || return 1
+  local deps f
+  deps="$(python3 -c "$DEP_PARSER" "$dep" "$obj" "$src")" || return 1
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     [ -f "$f" ] && ! [ "$f" -nt "$obj" ] || return 1
-    n=$((n + 1))
   done <<< "$deps"
-  [ "$n" -gt 0 ]
 }
 
 # compile_one <label> <src> <obj> <log>: one icpx -c with its dependency list; the exit code goes to <log>.rc.
 compile_one() {
   set +e   # runs as a background job: always record the exit code instead of dying under set -e
   local label="$1" src="$2" obj="$3" log="$4"
-  rm -f "$obj.d" "$obj.stamp" "$log.rc"
-  icpx "${COMMON_FLAGS[@]}" "${INCLUDE_FLAGS[@]}" ${B70_CFLAGS:-} -MMD -MF "$obj.d.tmp" -MT "$obj" -c "$src" -o "$obj" > "$log" 2>&1
+  # Invalidate first, publish the stamp last. Any failed step must prevent linking.
+  rm -f "$obj.d.tmp" "$obj.tmp" "$obj.stamp.tmp" "$obj.stamp" &&
+    icpx "${COMMON_FLAGS[@]}" "${INCLUDE_FLAGS[@]}" ${B70_CFLAGS:-} -MMD -MF "$obj.d.tmp" -MQ "$obj" -c "$src" -o "$obj.tmp" > "$log" 2>&1 &&
+    [ -s "$obj.tmp" ] && [ -s "$obj.d.tmp" ] &&
+    mv -f "$obj.tmp" "$obj" &&
+    mv -f "$obj.d.tmp" "$obj.d" &&
+    obj_stamp "$src" "$obj" > "$obj.stamp.tmp" &&
+    mv -f "$obj.stamp.tmp" "$obj.stamp"
   local rc=$?
-  if [ "$rc" -eq 0 ] && [ -s "$obj.d.tmp" ]; then
-    mv -f "$obj.d.tmp" "$obj.d"
-    obj_stamp "$src" "$obj" > "$obj.stamp"   # written last: a stamp only ever describes a finished object
-  else
-    rm -f "$obj.d.tmp"
-  fi
+  if [ "$rc" -ne 0 ]; then rm -f "$obj.tmp" "$obj.d.tmp" "$obj.stamp.tmp"; fi
   echo "$rc" > "$log.rc"
 }
 
@@ -195,8 +211,10 @@ compile_one() {
 TUS=(
   "inkling2|$HERE/src/models/inkling2_tu.cpp|$OBJ_DIR/inkling2_tu.o|Inkling-2 native graphs (Inkling2Graph + Inkling2WideGraph)"
   "qwen4|$HERE/src/models/qwen4_tu.cpp|$OBJ_DIR/qwen4_tu.o|Qwen4 (qwen4exp) graph"
-  "other|$HERE/src/models/other_models_tu.cpp|$OBJ_DIR/other_models_tu.o|Dense / Gemma4 / Qwen35 graphs"
+  "qwen35|$HERE/src/models/qwen35_tu.cpp|$OBJ_DIR/qwen35_tu.o|Qwen3.5 / Qwen3.8 / Ornith / Bonsai graph"
+  "other|$HERE/src/models/other_models_tu.cpp|$OBJ_DIR/other_models_tu.o|Dense / Gemma4 graphs"
   "mla_moe|$HERE/src/models/mla_moe_tu.cpp|$OBJ_DIR/mla_moe_tu.o|MLA + MoE (deepseek2 / glm4moelite) graph"
+  "lfm3|$HERE/src/models/lfm3_tu.cpp|$OBJ_DIR/lfm3_tu.o|LFM3 / LFM2 / LFM2-VL hybrid graph"
   "main|$HERE/tools/b70_engine.cpp|$OBJ_DIR/b70_engine_main.o|b70_engine.cpp CLI + UniversalEngine dispatch (host only)"
 )
 LOG_DIR="$OBJ_DIR/logs"
@@ -212,6 +230,7 @@ for spec in "${TUS[@]}"; do
   fi
   while [ "$(jobs -rp | wc -l)" -ge "$COMPILE_JOBS" ]; do wait -n || true; done
   echo "==> Compiling $label -> $(basename "$obj") (-Wall -Wextra, $AOT_TARGET)..."
+  rm -f "$LOG_DIR/$name.log.rc"
   compile_one "$label" "$src" "$obj" "$LOG_DIR/$name.log" &
   STARTED+=("$name|$label")
 done
@@ -222,6 +241,7 @@ for entry in "${STARTED[@]}"; do
   log="$LOG_DIR/$name.log"
   grep -vE "Compilation from IR|Build succeeded|^$" "$log" || true
   rc=$(cat "$log.rc" 2>/dev/null || echo 1)
+  [[ "$rc" =~ ^[0-9]+$ ]] || rc=1
   if [ "$rc" -ne 0 ]; then
     echo "ERROR: compilation failed for $label (exit $rc; log: $log)" >&2
     fail="$rc"
@@ -230,17 +250,21 @@ done
 [ "$fail" -eq 0 ] || exit "$fail"
 
 echo "==> Linking unified b70_engine -> $OUT ($AOT_TARGET, per_source AOT split, jobs=$LINK_JOBS)..."
+trap 'rm -f "$OUT.tmp.$$"' EXIT
+rm -f "$OUT.tmp.$$"
 set +e
 icpx "${COMMON_FLAGS[@]}" \
   -fsycl-device-code-split=per_source \
   -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
-  "${LINK_OBJS[@]}" -o "$OUT" 2>&1 \
+  "${LINK_OBJS[@]}" -o "$OUT.tmp.$$" 2>&1 \
   | grep -vE "Compilation from IR|Build succeeded|^$"
 rc=${PIPESTATUS[0]}
 set -e
 [ "$rc" -eq 0 ] || { echo "ERROR: link failed (exit $rc)" >&2; exit "$rc"; }
 
-[ -x "$OUT" ] || { echo "ERROR: compilation failed ($OUT missing)" >&2; exit 1; }
+[ -s "$OUT.tmp.$$" ] && [ -x "$OUT.tmp.$$" ] || { echo "ERROR: link produced no executable for $OUT" >&2; exit 1; }
+mv -f "$OUT.tmp.$$" "$OUT"
+trap - EXIT
 if [ "$(basename "$OUT")" = "b70_engine" ]; then
   ln -sf b70_engine "$(dirname "$OUT")/arcane"
 elif [ "$(basename "$OUT")" = "arcane" ]; then
@@ -248,7 +272,7 @@ elif [ "$(basename "$OUT")" = "arcane" ]; then
 fi
 
 # Wave-16D (PR #281): the GPU-free arcane_tokenizer CPU sidecar (V/E/E0 pipe, shared tokenizer_pipe.hpp) beside the
-# engine. Pure host C++20 (no SYCL, no oneAPI): one g++ call, not a sixth SYCL TU. Skipped explicitly when the source
+# engine. Pure host C++20 (no SYCL, no oneAPI): one g++ call. Skipped explicitly when the source
 # is absent (trimmed trees) or no host compiler exists; universal_server.py only uses it with
 # --native-tokenizer-helper and falls back to the worker tokenizer otherwise.
 TOK_SRC="$HERE/tools/arcane_tokenizer.cpp"

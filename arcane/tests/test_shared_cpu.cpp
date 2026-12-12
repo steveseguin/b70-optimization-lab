@@ -5939,11 +5939,14 @@ static void test_wave9r_host_prefix_cache() {
         k_other.bf16_wire = true;
         assert(cache.find_longest_prefix(k_other, t80.data(), t80.size()) == nullptr);
 
-        // Deduplication + next_tok upgrade without redundant GPU capture
+        // Deduplication when next_tok is absent/matching, and full snapshot recapture when next_tok upgrades/changes
         assert(!cache.prepare_slot(k_lossless, t32.data(), t32.size(), 512, -1));
-        assert(!cache.prepare_slot(k_lossless, t64.data(), t64.size(), 1024, 1064));
+        assert(!cache.prepare_slot(k_lossless, t32.data(), t32.size(), 512, 1032));
+        assert(cache.prepare_slot(k_lossless, t64.data(), t64.size(), 1024, 1064));
+        assert(cache.insert(make_entry(k_lossless, t64, {512, 512}, 1064, 5)));
         const auto* hit64_now = cache.find_longest_prefix(k_lossless, t64.data(), t64.size());
-        assert(hit64_now != nullptr && hit64_now->tokens.size() == 64 && hit64_now->next_tok == 1064);
+        assert(hit64_now != nullptr && hit64_now->tokens.size() == 64 && hit64_now->next_tok == 1064 &&
+               hit64_now->rank_blobs[0][0] == 5);
     }
 
     // 4. Strict byte-budget LRU eviction BEFORE allocation + oversize skip

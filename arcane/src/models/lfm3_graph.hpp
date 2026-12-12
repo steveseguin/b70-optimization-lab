@@ -93,6 +93,50 @@ struct ShortconvKernel {
     }
 };
 
+// Each (time, channel) reads a window in [committed history | B * X].
+// Accumulate oldest first, just like ShortconvKernel with FP contraction off.
+template <int LCache>
+struct ShortconvPrefillKernel {
+    static constexpr size_t DConv = LCache - 1;
+    const float *bcx, *conv_w, *conv_state;
+    float* out;
+    size_t width;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return kernel_properties(); }
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t t = it.get_global_id(0), e = it.get_global_id(1);
+        if (e >= width) return;
+        float sum = 0.0f;
+        #pragma unroll
+        for (size_t j = 0; j < LCache; ++j) {
+            const size_t tap = t + j;
+            float bx;
+            if (tap < DConv) {
+                bx = conv_state[tap * width + e];
+            } else {
+                const size_t row = (tap - DConv) * 3 * width + e;
+                bx = bcx[row] * bcx[row + 2 * width];
+            }
+            sum += bx * conv_w[e * LCache + j];
+        }
+        out[t * width + e] = bcx[(3 * t + 1) * width + e] * sum;
+    }
+};
+
+struct ShortconvCommitKernel {
+    const float* tail;
+    float* conv_state;
+    size_t width;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return kernel_properties(); }
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t j = it.get_global_id(0), e = it.get_global_id(1);
+        if (e >= width) return;
+        const size_t row = j * 3 * width + e;
+        conv_state[j * width + e] = tail[row] * tail[row + 2 * width];
+    }
+};
+
 inline void launch_shortconv(
     sycl::queue& q, const float* bcx, const float* conv_w, float* conv_state,
     float* out, int M, int E, int l_cache, float* verify_window = nullptr
@@ -101,10 +145,28 @@ inline void launch_shortconv(
     constexpr int WG = 128;
     const size_t count = static_cast<size_t>(E);
     const size_t glob = ((count + WG - 1) / WG) * WG;
-    const sycl::nd_range<1> range(glob, WG);
+    static const bool fast_conv = env_flag("B70_LFM3_FAST_CONV", true);
+    auto launch = [&]<int LCache>() {
+        if (M >= 8 && !verify_window && !verify_mode_on() && fast_conv) {
+            prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(M), glob}, {1, WG}),
+                                     ShortconvPrefillKernel<LCache>{bcx, conv_w, conv_state, out, count}));
+            // The in-order queue finishes all prefix reads before replacing history.
+            // M >= 8 covers the entire tail for every supported tap count.
+            constexpr size_t history = LCache - 1;
+            const float* tail = bcx + (M - history) * 3 * count;
+            prof_emit(q.parallel_for(sycl::nd_range<2>({history, glob}, {1, WG}),
+                                     ShortconvCommitKernel{tail, conv_state, count}));
+        } else {
+            prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG),
+                                     ShortconvKernel<LCache>{bcx, conv_w, conv_state, verify_window, out, M, E}));
+        }
+    };
     switch (l_cache) {
-        case 3: prof_emit(q.parallel_for(range, ShortconvKernel<3>{bcx, conv_w, conv_state, verify_window, out, M, E})); break;
-        case 7: prof_emit(q.parallel_for(range, ShortconvKernel<7>{bcx, conv_w, conv_state, verify_window, out, M, E})); break;
+        case 3: launch.operator()<3>(); break;
+        case 4: launch.operator()<4>(); break;
+        case 5: launch.operator()<5>(); break;
+        case 6: launch.operator()<6>(); break;
+        case 7: launch.operator()<7>(); break;
         default: throw std::invalid_argument("Unsupported LFM short-convolution cache length");
     }
 }
@@ -447,6 +509,7 @@ public:
         if (cfg.arch != "lfm3" && cfg.arch != "lfm2" && cfg.arch != "lfm2moe")
             throw std::invalid_argument("Lfm3Graph requires the lfm3, lfm2 or lfm2moe architecture");
         set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
+        if (q8_kv) quality_mode_ = QualityMode::Balanced;
         is_lfm3 = cfg.arch == "lfm3";
         validate_geometry(gguf);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
@@ -686,7 +749,8 @@ public:
 
     // Lossless keeps launch_moe_ffn on its exact-FP32 expert paths (lfm2moe); balanced allows the XMX paths.
     bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
-        if (mode != int(QualityMode::Lossless) && mode != int(QualityMode::Balanced)) return false;
+        if (cur_pos || (mode != int(QualityMode::Lossless) && mode != int(QualityMode::Balanced)) ||
+            (q8_kv && mode == int(QualityMode::Lossless))) return false;
         quality_mode_ = static_cast<QualityMode>(mode);
         return true;
     }
@@ -1115,9 +1179,9 @@ private:
             const auto it = gguf.meta_i.find(p + key);
             return it == gguf.meta_i.end() ? fallback : it->second;
         };
-        // llama.cpp LLM_KV_SHORTCONV_L_CACHE: LFM3 uses 7 taps, LFM2 / LFM2.5 (dense and MoE) use 3.
+        // Current checkpoints normally use 7 taps (LFM3) or 3 (LFM2 / LFM2.5).
         const int64_t lc = optional_int("shortconv.l_cache", -1);
-        if (lc != 7 && (is_lfm3 || lc != 3))
+        if (lc < 3 || lc > 7)
             throw std::runtime_error("Unsupported " + cfg.arch + " shortconv.l_cache");
         l_cache = static_cast<int>(lc);
         integer("block_count", cfg.n_layers);
@@ -1502,7 +1566,9 @@ private:
         --it;
         const auto p = pics_.find(it->second);
         if (p == pics_.end() || id - p->second.first_id >= p->second.count) return nullptr;
-        return &p->second;
+        // A mode change can select a different ViT projection. add_picture refreshes the same IDs.
+        const Pic& pic = p->second;
+        return vision_ && pic.projector_id == vision_->projector_identity() ? &pic : nullptr;
     }
 
     // First fit in the slab; evict least-recently registered pictures (their ids become invalid) until it fits.

@@ -50,12 +50,14 @@ template <int TP, class Wire>
 inline sycl::float4 tp_p2p_hc_sum4(
     const Wire* s0, const Wire* s1, const Wire* s2, const Wire* s3, size_t i
 ) noexcept {
-    static_assert(TP >= 2 && TP <= 4, "TP must be 2..4");
+    static_assert(TP == 2 || TP == 4, "Qwen4 P2P requires TP=2 or 4");
     sycl::float4 v[TP];
     v[0] = ld_f4(s0, i);
     v[1] = ld_f4(s1, i);
-    if constexpr (TP >= 3) v[2] = ld_f4(s2, i);
-    if constexpr (TP >= 4) v[3] = ld_f4(s3, i);
+    if constexpr (TP == 4) {
+        v[2] = ld_f4(s2, i);
+        v[3] = ld_f4(s3, i);
+    }
     return tp_p2p_tree_sum<TP>(v);
 }
 
@@ -77,7 +79,8 @@ inline void tp_p2p_hc_pack_bf4(sycl::float4 v, sycl::uint2& p0, sycl::uint2& p1)
 template <class Wire>
 inline bool tp_p2p_hc_common_can_launch(
     int tp, const Wire* const* srcs, float* res_hc, const float* inject, int M, int hc, int E
-) noexcept {
+) {
+    if (tp == 3) throw std::invalid_argument("Qwen4 P2P requires TP=2 or 4");
     static_assert(std::is_same_v<Wire, float> || std::is_same_v<Wire, uint16_t>);
     constexpr size_t src_align = 4u * sizeof(Wire);
     if (!tp_p2p_hc_fused_enabled() || tp < 2 || tp > 4 || !srcs || !res_hc || !inject ||
@@ -118,10 +121,8 @@ struct TpP2pAllGatherF32Kernel {
     void operator()(sycl::nd_item<1> it) const {
         const size_t i = it.get_global_linear_id();
         const sycl::float4* owner = (i >= b1) ? s1 : s0;
-        if constexpr (TP >= 3) {
+        if constexpr (TP == 4) {
             if (i >= b2) owner = s2;
-        }
-        if constexpr (TP >= 4) {
             if (i >= b3) owner = s3;
         }
         dst[i] = owner[i];
@@ -142,20 +143,17 @@ inline sycl::event launch_tp_p2p_hc_allgather(sycl::queue& q, int tp, const floa
         kernel.s0  = reinterpret_cast<const sycl::float4*>(srcs[0]);
         kernel.s1  = reinterpret_cast<const sycl::float4*>(srcs[1]);
         kernel.b1  = bound4(1);
-        if constexpr (TP >= 3) {
+        if constexpr (TP == 4) {
             kernel.s2 = reinterpret_cast<const sycl::float4*>(srcs[2]);
             kernel.b2 = bound4(2);
-        }
-        if constexpr (TP >= 4) {
             kernel.s3 = reinterpret_cast<const sycl::float4*>(srcs[3]);
             kernel.b3 = bound4(3);
         }
         return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * static_cast<size_t>(width / 4), 256), kernel);
     };
     if (tp == 2) return launch.template operator()<2>();
-    if (tp == 3) return launch.template operator()<3>();
     if (tp == 4) return launch.template operator()<4>();
-    throw std::logic_error("Qwen4: unsupported HC allgather topology");
+    throw std::invalid_argument("Qwen4: unsupported HC allgather topology");
 }
 
 // Each peer stages only its owned rows at their offsets within this strip.
@@ -180,10 +178,8 @@ struct TpP2pQsaAllGatherU4Kernel {
         const size_t i = it.get_global_linear_id();
         if (i >= count4) return;
         const sycl::uint4* owner = (i >= b1) ? s1 : s0;
-        if constexpr (TP >= 3) {
+        if constexpr (TP == 4) {
             if (i >= b2) owner = s2;
-        }
-        if constexpr (TP >= 4) {
             if (i >= b3) owner = s3;
         }
         dst[i] = owner[i];
@@ -205,11 +201,9 @@ inline sycl::event launch_tp_p2p_qsa_allgather(sycl::queue& q, int tp, const flo
         kernel.s0 = reinterpret_cast<const sycl::uint4*>(srcs[0]);
         kernel.s1 = reinterpret_cast<const sycl::uint4*>(srcs[1]);
         kernel.b1 = bound4(1);
-        if constexpr (TP >= 3) {
+        if constexpr (TP == 4) {
             kernel.s2 = reinterpret_cast<const sycl::uint4*>(srcs[2]);
             kernel.b2 = bound4(2);
-        }
-        if constexpr (TP >= 4) {
             kernel.s3 = reinterpret_cast<const sycl::uint4*>(srcs[3]);
             kernel.b3 = bound4(3);
         }
@@ -219,9 +213,8 @@ inline sycl::event launch_tp_p2p_qsa_allgather(sycl::queue& q, int tp, const flo
         return q.parallel_for(sycl::nd_range<1>(((count4 + wg - 1) / wg) * wg, wg), kernel);
     };
     if (tp == 2) return launch.template operator()<2>();
-    if (tp == 3) return launch.template operator()<3>();
     if (tp == 4) return launch.template operator()<4>();
-    throw std::logic_error("Qwen4: unsupported QSA allgather topology");
+    throw std::invalid_argument("Qwen4: unsupported QSA allgather topology");
 }
 
 template <int TP, bool P2P_BF16 = false>
@@ -457,7 +450,7 @@ inline bool can_launch_tp_p2p_hc_combine_and_norm(
     sycl::ext::oneapi::bfloat16* next_xn_bf16 = nullptr,
     size_t next_xn_bf16_plane = 0
 ) noexcept {
-    return tp_p2p_hc_fused_enabled() && tp >= 2 && tp <= 4 &&
+    return tp_p2p_hc_fused_enabled() && (tp == 2 || tp == 4) &&
            res_hc && inject && next_w_norm && next_xn &&
            M >= 1 && hc == 4 && E == 2048 &&
            (reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u &&
@@ -472,7 +465,7 @@ inline bool can_launch_tp_p2p_hc_combine_and_norm(
 inline bool can_launch_tp_p2p_hc_combine(
     int tp, float* res_hc, const float* inject, int M, int hc, int E
 ) noexcept {
-    return tp_p2p_hc_fused_enabled() && tp >= 2 && tp <= 4 &&
+    return tp_p2p_hc_fused_enabled() && (tp == 2 || tp == 4) &&
            res_hc && inject && M >= 1 && hc == 4 && E == 2048 &&
            (reinterpret_cast<uintptr_t>(res_hc) & 15u) == 0u;
 }
@@ -494,8 +487,8 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
     }
 
     constexpr bool P2P_BF16 = std::is_same_v<Wire, uint16_t>;
-    const Wire* s2 = tp >= 3 ? srcs[2] : nullptr;
-    const Wire* s3 = tp >= 4 ? srcs[3] : nullptr;
+    const Wire* s2 = tp == 4 ? srcs[2] : nullptr;
+    const Wire* s3 = tp == 4 ? srcs[3] : nullptr;
     sycl::event ev;
     if (tp_p2p_hc_per_stream_enabled()) {
         const sycl::nd_range<1> nr(static_cast<size_t>(M) * 4u * TpP2pHcCombineNormStream2048Kernel<2>::WG,
@@ -504,10 +497,6 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
             sycl::local_accessor<float, 1> ssum(TpP2pHcCombineNormStream2048Kernel<2>::NSG, h);
             if (tp == 2) {
                 h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<2, P2P_BF16>{
-                    srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
-                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
-            } else if (tp == 3) {
-                h.parallel_for(nr, TpP2pHcCombineNormStream2048Kernel<3, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
                     next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
             } else {
@@ -523,10 +512,6 @@ inline bool launch_tp_p2p_hc_combine_and_norm(
             sycl::local_accessor<float, 1> ssum(TpP2pHcCombineNorm2048Kernel<2>::NSG, h);
             if (tp == 2) {
                 h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<2, P2P_BF16>{
-                    srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
-                    next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
-            } else if (tp == 3) {
-                h.parallel_for(nr, TpP2pHcCombineNorm2048Kernel<3, P2P_BF16>{
                     srcs[0], srcs[1], s2, s3, res_hc, inject, next_w_norm, next_xn,
                     next_xn_fp16, next_xn_bf16, next_xn_bf16_plane, eps, ssum});
             } else {
@@ -548,15 +533,13 @@ inline bool launch_tp_p2p_hc_combine(
 ) {
     if (!detail::tp_p2p_hc_common_can_launch(tp, srcs, res_hc, inject, M, hc, E)) return false;
     constexpr bool P2P_BF16 = std::is_same_v<Wire, uint16_t>;
-    const Wire* s2 = tp >= 3 ? srcs[2] : nullptr;
-    const Wire* s3 = tp >= 4 ? srcs[3] : nullptr;
+    const Wire* s2 = tp == 4 ? srcs[2] : nullptr;
+    const Wire* s3 = tp == 4 ? srcs[3] : nullptr;
     const sycl::nd_range<1> nr(static_cast<size_t>(M) * TpP2pHcCombine2048Kernel<2>::WG,
                                TpP2pHcCombine2048Kernel<2>::WG);
     sycl::event ev = q.submit([&](sycl::handler& h) {
         if (tp == 2) {
             h.parallel_for(nr, TpP2pHcCombine2048Kernel<2, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject});
-        } else if (tp == 3) {
-            h.parallel_for(nr, TpP2pHcCombine2048Kernel<3, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject});
         } else {
             h.parallel_for(nr, TpP2pHcCombine2048Kernel<4, P2P_BF16>{srcs[0], srcs[1], s2, s3, res_hc, inject});
         }

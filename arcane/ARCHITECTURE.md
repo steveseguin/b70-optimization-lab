@@ -8,7 +8,7 @@ scheduling and worker lifetimes. See the [README](README.md) for launch commands
 ## Dispatch and translation units
 
 The [AOT build](scripts/build.sh) and [development build](scripts/build_dev.sh) link
-**five translation units (TUs)** into `b70_engine`. Four compile model code. The fifth
+**seven translation units (TUs)** into `b70_engine`. Six compile model code. The seventh
 owns the host CLI. The CPU tokenizer builds separately.
 
 | Translation unit | Responsibility |
@@ -16,8 +16,10 @@ owns the host CLI. The CPU tokenizer builds separately.
 | [`tools/b70_engine.cpp`](tools/b70_engine.cpp) | Host entry point, [argument validation](tools/b70_cli_args.hpp), dispatch, tokenization, `--wide-bench` and `run_serve_loop`. |
 | [`src/models/qwen4_tu.cpp`](src/models/qwen4_tu.cpp) | Builds `Qwen4Graph` from GGUF or safetensors, validates block 40 weights and configures Qwen4's XeBit4 switches. |
 | [`src/models/inkling2_tu.cpp`](src/models/inkling2_tu.cpp) | Implements `NativeInklingEngine`, selects the single or wide graph, manages prefix state and validates wide slot reuse. |
+| [`src/models/qwen35_tu.cpp`](src/models/qwen35_tu.cpp) | Builds `Qwen35Graph` for Qwen3.5/3.6/3.8, Ornith-1.5 and Ternary-Bonsai-2.5. |
+| [`src/models/lfm3_tu.cpp`](src/models/lfm3_tu.cpp) | Builds `Lfm3Graph` for LFM3 and LFM2/LFM2-VL hybrid short-conv + attention models. |
 | [`src/models/mla_moe_tu.cpp`](src/models/mla_moe_tu.cpp) | Implements `make_mla_moe_graph` for the absorbed-latent MLA and sparse MoE models. |
-| [`src/models/other_models_tu.cpp`](src/models/other_models_tu.cpp) | Builds `Qwen35Graph`, `Gemma4Graph`, `Lfm3Graph` and `DenseGraph`. Owns the shared XeBit4 multi-GPU and INT8 prefill switches. |
+| [`src/models/other_models_tu.cpp`](src/models/other_models_tu.cpp) | Builds `Gemma4Graph` and `DenseGraph` (routing LFM architectures to `make_lfm3_graph`). Owns the shared XeBit4 multi-GPU and INT8 prefill switches. |
 
 The CLI routes `inkling2` and `inkling2_loop` to `NativeInklingEngine`. For other
 models [`UniversalEngine`](src/engine.hpp) reads checkpoint metadata and calls a

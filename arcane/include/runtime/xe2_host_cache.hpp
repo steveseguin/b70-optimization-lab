@@ -68,6 +68,7 @@ struct HostCacheEntry {
 
 struct HostCacheEnvConfig {
     bool enabled = false;
+    bool prompt_only = false;
     size_t max_bytes = 0;
     size_t min_tokens = 16;
     bool invalid_flag = false;
@@ -137,6 +138,9 @@ inline HostCacheEnvConfig parse_host_cache_env(int wide_slots, bool serve_mode =
         }
     }
     cfg.min_tokens = min_tok;
+    // Steve Seguin, PR #286 (bba602154c). Only the literal "1" opts in.
+    if (const char* mode = std::getenv("B70_QWEN4_HOST_CACHE_PROMPT_ONLY"))
+        cfg.prompt_only = mode[0] == '1' && mode[1] == '\0';
     return cfg;
 }
 
@@ -218,7 +222,13 @@ public:
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
             if (it->tokens.size() == n && it->key == key &&
                 std::equal(it->tokens.begin(), it->tokens.end(), tokens)) {
-                if (it->next_tok < 0 && next_tok >= 0) it->next_tok = next_tok;
+                // Generated history and a fresh prefill can have different state for
+                // identical IDs. Recapture every rank with its newly computed token.
+                if (next_tok >= 0 && it->next_tok != next_tok) {
+                    used_bytes_ -= it->payload_bytes;
+                    lru_.erase(it);
+                    break;
+                }
                 if (it != lru_.begin()) lru_.splice(lru_.begin(), lru_, it);
                 return false;
             }
@@ -245,7 +255,6 @@ public:
         }
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
             if (it->key == entry.key && it->tokens == entry.tokens) {
-                if (entry.next_tok < 0 && it->next_tok >= 0) entry.next_tok = it->next_tok;
                 used_bytes_ -= it->payload_bytes;
                 lru_.erase(it);
                 break;

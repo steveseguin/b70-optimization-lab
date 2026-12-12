@@ -1307,8 +1307,7 @@ inline sycl::event launch_tp_p2p_reduce_f32(sycl::queue& q, int tp, const float*
     return launch_tp_p2p_reduce(q, tp, srcs, dst, count);
 }
 
-// One aligned posted PCIe write per destination. Only the owner polls atomically:
-// peer atomic operations are not required. A fast peer can publish the next
+// System-scope release/acquire pairs publish payloads to peers. A fast peer can publish the next
 // generation before its previous signal is read, including across uint32 wrap.
 struct TpP2pGpuBarrier {
     static constexpr unsigned stride = 64 / sizeof(uint32_t);
@@ -1332,14 +1331,14 @@ struct TpP2pGpuBarrier {
     }
     void operator()() const {
         constexpr auto system = sycl::memory_scope::system;
-        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, system,
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, system,
                                       sycl::access::address_space::global_space>;
         Slot timeout(own[timeout_slot]);
-        if (timeout.load()) return;
+        if (timeout.load(sycl::memory_order::relaxed)) return;
         sycl::atomic_fence(sycl::memory_order::release, system);
 #pragma unroll
         for (int k = 0; k < TP_MAX_RANKS; ++k) {
-            if (k < world) *static_cast<volatile uint32_t*>(boxes[k] + rank * stride) = seq;
+            if (k < world) Slot(boxes[k][rank * stride]).store(seq, sycl::memory_order::release);
         }
         sycl::atomic_fence(sycl::memory_order::release, system);
         unsigned polls = 0;
@@ -1347,7 +1346,7 @@ struct TpP2pGpuBarrier {
             Slot slot(own[k * stride]);
             while (static_cast<int32_t>(slot.load(sycl::memory_order::acquire) - seq) < 0) {
                 if (++polls == poll_limit) {
-                    timeout.store(seq);
+                    timeout.store(seq, sycl::memory_order::relaxed);
                     return;
                 }
             }
@@ -1467,6 +1466,10 @@ struct TPAllReduce {
     bool p2p_bf16_storage = false; // two packed phases following the mailbox in its IPC allocation
     std::array<uint32_t, TP_MAX_RANKS> p2p_gpu_seq{};
     std::array<bool, TP_MAX_RANKS> p2p_gpu_warmed{};
+    // Each rank owns its readback until the workers join. A headless prefill can
+    // leave a mailbox pending until the next output, snapshot or reset.
+    std::array<bool, TP_MAX_RANKS> p2p_gpu_pending{};
+    std::array<uint32_t, TP_MAX_RANKS> p2p_gpu_timeout{};
     std::array<TpP2pGpuBarrier::View, TP_MAX_RANKS> p2p_inbox{}; // [sender][owner], diagonal owns allocation
     size_t p2p_cap = 0;                                                    // FP32 elements per phase buffer
     std::array<std::array<float*, 2>, TP_MAX_RANKS> p2p_own{};             // [rank][phase], rank's own context
@@ -1577,17 +1580,25 @@ struct TPAllReduce {
     }
 #endif
 
-    inline bool raw_l0_d2h_sync(int r, void* host_dst, const void* dev_src, size_t bytes) const {
+    inline bool raw_l0_d2h_sync(int r, void* host_dst, const void* dev_src, size_t bytes,
+                                uint32_t* mailbox_timeout = nullptr) const {
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!raw_l0_ready || !raw_l0_enabled || r < 0 || r >= tp || !cl_ccs[r]) return false;
         const auto& api = L0FastApi::get();
         auto ev = (raw_l0_clsync && api.cl_sync) ? nullptr : l0_ev_aux[r];
-        if (api.append_copy(cl_ccs[r], host_dst, dev_src, bytes, ev, 0, nullptr) != ZE_RESULT_SUCCESS)
+        // Keep both reads on the same immediate list. Only the last one signals.
+        if (mailbox_timeout && api.append_copy(cl_ccs[r], mailbox_timeout,
+                p2p_inbox[r][r] + TpP2pGpuBarrier::timeout_slot, sizeof(*mailbox_timeout),
+                nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) return false;
+        const auto rc = api.append_copy(cl_ccs[r], host_dst, dev_src, bytes, ev, 0, nullptr);
+        if (rc != ZE_RESULT_SUCCESS) {
+            if (mailbox_timeout) api.check(rc, "D2H after mailbox status");
             return false;
+        }
         finish_d2h(api, r, ev);
         return true;
 #else
-        (void)r; (void)host_dst; (void)dev_src; (void)bytes;
+        (void)r; (void)host_dst; (void)dev_src; (void)bytes; (void)mailbox_timeout;
         return false;
 #endif
     }
@@ -1604,6 +1615,26 @@ struct TPAllReduce {
     }
 
     bool has_p2p() const noexcept { return p2p_ready; }
+
+    void enqueue_p2p_timeout(int r, sycl::queue& q) {
+        if (p2p_gpu_pending[r])
+            q.memcpy(&p2p_gpu_timeout[r], p2p_inbox[r][r] + TpP2pGpuBarrier::timeout_slot, sizeof(uint32_t));
+    }
+
+    // Check before the existing rank barrier. A throw aborts that barrier and
+    // run_parallel disables the mailbox after all workers have joined.
+    void check_p2p_timeout(int r) {
+        if (p2p_gpu_timeout[r]) throw std::runtime_error("tp_p2p_gpu_mailbox_timeout");
+        p2p_gpu_pending[r] = false;
+    }
+
+    // Called after the reset drain, including when a headless chunk was abandoned.
+    void reset_p2p_status() noexcept {
+        for (uint32_t timeout : p2p_gpu_timeout)
+            if (timeout) p2p_gpu_barrier_enabled = false;
+        p2p_gpu_pending.fill(false);
+        p2p_gpu_timeout.fill(0);
+    }
 
     bool p2p_gpu_barrier_would_run(size_t count, const sycl::queue& q) const {
         return p2p_gpu_barrier_enabled && p2p_gpu_ready && !diag_on &&
@@ -1643,6 +1674,7 @@ struct TPAllReduce {
         p2p_bf16_storage = false;
         p2p_gpu_seq.fill(0);
         p2p_gpu_warmed.fill(false);
+        reset_p2p_status();
     }
 
     void init_gpu_inboxes(const std::vector<DeviceContext>& devs,
@@ -1776,10 +1808,13 @@ struct TPAllReduce {
             return false;
         };
         if (tp < 2 || tp > TP_MAX_RANKS) return fail("tp=" + std::to_string(tp) + " (needs 2..4)");
-        if (static_cast<int>(devs.size()) < tp || cap == 0u) return fail("no partial buffers");
+        if (static_cast<int>(devs.size()) < tp || cap < 4u) return fail("need four floats per partial buffer");
 #if defined(B70_HAS_L0_BCS_INTEROP)
         const auto& api = L0FastApi::get();
         if (!api.ipc_ok) return fail("Level Zero peer/IPC entry points not found");
+        // Keep async readback storage alive through release_p2p on a failed submission.
+        std::array<float, TP_MAX_RANKS> observed{};
+        float got4[4]{};
         try {
             std::array<ze_context_handle_t, TP_MAX_RANKS> zc{};
             std::array<ze_device_handle_t, TP_MAX_RANKS> zd{};
@@ -1847,13 +1882,12 @@ struct TPAllReduce {
                     }
                 }
             }
-            // Hardware verification of every peer mapping (<0.1 ms once at init): write unique tag (r+1) into
-            // phase 0 of each card's buffer, run TpP2pReduceF32Kernel on every card into phase 1, and assert every
-            // rank observes the exact pairwise sum. Catches NEO IPC FD-reuse aliasing or broken BAR peer reads
-            // immediately and fails closed to the host AVX-512F path.
+            // Check each mapping as well as the GPU reducer. A permutation of
+            // owners preserves the sum but sends gathers to the wrong rank.
+            const auto rank_tag = [](int rank) { return static_cast<float>(1u << rank); };
             float want_tag = 0.0f;
             for (int r = 0; r < tp; ++r) {
-                const float tag = static_cast<float>(1 << r); // unique bitmask per rank: 1, 2, 4, 8
+                const float tag = rank_tag(r);
                 want_tag += tag;
                 float init4[4] = {tag, tag, tag, tag};
                 sycl::queue q_copy = devs[r].q;
@@ -1869,9 +1903,15 @@ struct TPAllReduce {
             for (int r = 0; r < tp; ++r) {
                 sycl::queue q_copy = devs[r].q;
                 q_copy.wait_and_throw();
-                float got4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int k = 0; k < tp; ++k)
+                    q_copy.memcpy(&observed[k], p2p_src[r][k][0], sizeof(float));
                 q_copy.memcpy(got4, p2p_own[r][1], sizeof(got4));
                 q_copy.wait_and_throw();
+                for (int k = 0; k < tp; ++k) {
+                    if (observed[k] != rank_tag(k))
+                        return fail("P2P import tag mismatch: reader " + std::to_string(r) +
+                                    " owner " + std::to_string(k));
+                }
                 for (int l = 0; l < 4; ++l) {
                     if (got4[l] != want_tag) {
                         return fail("P2P hardware self-test mismatch on card " + std::to_string(devs[r].card_idx) +
@@ -1972,6 +2012,7 @@ struct TPAllReduce {
             // -> 1 is still a forward step in the signed-delta mailbox protocol.
             if (p2p_gpu_seq[r] == UINT32_MAX) p2p_gpu_seq[r] = 0;
             const uint32_t seq = ++p2p_gpu_seq[r];
+            p2p_gpu_pending[r] = true;
             const TpP2pGpuBarrier mailbox{p2p_inbox[r], p2p_inbox[r][r], r, tp, seq};
             if constexpr (std::is_invocable_v<ReduceFn&, const uint16_t* const*, float*>) {
                 if (allow_bf16 && p2p_bf16_storage) {

@@ -27,10 +27,20 @@ jobs:
         working-directory: cli
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting
+      - name: Set up Arcane serving test dependencies
+        timeout-minutes: 5
+        run: |
+          # The SVG/RGB smoke test needs Pillow and the distro ffmpeg's librsvg decoder.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-venv
+          /usr/bin/ffmpeg -hide_banner -decoders | grep -F 'librsvg'
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/arcane-serve-tests"
+          "$RUNNER_TEMP/arcane-serve-tests/bin/python" -m pip install --only-binary=:all: Pillow==13.0.0
       - name: Test Arcane serving regressions
         working-directory: arcane/serve
         timeout-minutes: 2
-        run: python3 -B -m unittest discover -v -p 'test_*.py'
+        run: |
+          "$RUNNER_TEMP/arcane-serve-tests/bin/python" -B -m unittest discover -v -p 'test_*.py'
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2
@@ -118,3 +128,16 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Iinclude/runtime -Iinclude/loaders -Iinclude/kernels/dpas -Iinclude/kernels/moe -Iinclude/kernels/attention -Iinclude/kernels/ssm -Iinclude/kernels/norm_hc -Iinclude/kernels/quant -Iinclude/kernels/sampling tests/test_qwen4_host_cache_copy.cpp -o "$RUNNER_TEMP/test-qwen4-host-cache-copy"
           "$RUNNER_TEMP/test-qwen4-host-cache-copy"
+      - name: Test Wave-17A loader, 7-TU build, GPU-MTP, K18, ShortConv, P2P mailbox and NFC gates on CPU
+        working-directory: arcane
+        timeout-minutes: 3
+        run: |
+          python3 -B tests/test_loader_and_build_safety.py
+          python3 -B tests/test_build_aot_target.py
+          python3 -B tests/test_p2p_mailbox_and_host_cache.py
+          python3 -B tests/test_qwen35_gpu_mtp_and_router.py
+          python3 -B tests/test_inkling_k18_and_vram_cleanup.py
+          python3 -B tests/test_lfm3_shortconv_and_dense_safety.py
+          python3 -B tests/test_b70_engine_cli_flags.py
+          python3 -B tests/test_tokenizer_nfc.py
+          python3 -B tests/test_tokenizer_qwen35_profile.py

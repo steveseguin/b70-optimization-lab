@@ -1,0 +1,55 @@
+{
+  "wave": "Wave-17A",
+  "timestamp_utc": "2026-12-12T03:25:46.664258+00:00",
+  "total_new_gpu_faults": 0,
+  "track1_qwen35_gpu_mtp": {
+    "bonsai_27b_ptq1_mtp3": {
+      "exact_0ulp_vs_mtp0": true,
+      "exact_0ulp_gpu_vs_host_mtp": true,
+      "abba_host_mtp_tok_s": 30.95,
+      "abba_gpu_mtp_tok_s": 30.95,
+      "speedup_x": 1.0
+    },
+    "qwen38_27b_q4km_mtp3": {
+      "exact_0ulp_vs_mtp0": true,
+      "exact_0ulp_gpu_vs_host_mtp": true,
+      "host_mtp_tok_s": 44.14,
+      "gpu_mtp_tok_s": 44.12,
+      "speedup_x": 1.0
+    }
+  },
+  "track2_inkling_k18_and_tp2_skip_combine": {
+    "wide_w16_k18": {
+      "exact_0ulp_768_tokens": true,
+      "abba_base_tok_s": 375.07,
+      "abba_k18_tok_s": 378.12,
+      "speedup_x": 1.008
+    },
+    "tp2_lossless_p512_skip_combine": {
+      "exact_0ulp_vs_1x": true,
+      "tp2_p512_ms": 266.56,
+      "tp2_p512_tok_s": 1920.8,
+      "tp2_decode_tok_s": 135.28
+    }
+  },
+  "track3_lfm3_2d_shortconv": {
+    "exact_0ulp_p256_and_p1024": true,
+    "p256_base_ms": 36.67,
+    "p256_fast_ms": 35.6,
+    "p256_base_tok_s": 6980.2,
+    "p256_fast_tok_s": 7190.0,
+    "p256_speedup_x": 1.03,
+    "p1024_base_ms": 269.5,
+    "p1024_fast_ms": 265.32,
+    "p1024_base_tok_s": 3799.7,
+    "p1024_fast_tok_s": 3859.4,
+    "p1024_speedup_x": 1.016
+  },
+  "track5_qwen4_atomic_p2p_mailbox_and_prompt_cache": {
+    "exact_0ulp_p2p_vs_nop2p": true,
+    "exact_0ulp_prompt_only_cache_restore": true,
+    "p256_cold_ms": 65.99,
+    "p256_warm_cache_ms": 5.61,
+    "decode_tok_s": 778.84
+  }
+}

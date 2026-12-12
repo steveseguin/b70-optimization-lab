@@ -30,7 +30,6 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -40,9 +39,6 @@
 #if defined(__linux__)
 #include <unistd.h>
 #endif
-
-using b70::tokenizer_pipe::hex_decode;
-using b70::tokenizer_pipe::hex_encode;
 
 // "1,2,3" (empty items skipped): every item a decimal integer >= 0. Returns "" or the reason.
 static std::string parse_csv_tokens(const std::string& s, std::vector<int32_t>& out) {
@@ -310,15 +306,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 pending_tok = eng.prefill(toks);
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                // "@@FED <tokens> <next> <ms>"; an engine with prefix reuse appends the split: positions restored from a
-                // cache file or snapshot, positions evaluated, and the restore's milliseconds (ms stays the whole F).
-                if constexpr (requires { eng.last_prefill.restored; }) {
-                    const auto& pf = eng.last_prefill;
-                    std::printf("@@FED %zu %d %.2f restored=%zu eval=%zu restore_ms=%.2f\n", toks.size(), pending_tok, ms,
-                                pf.restored, pf.evaluated, pf.restore_ms);
-                } else {
-                    std::printf("@@FED %zu %d %.2f\n", toks.size(), pending_tok, ms);
-                }
+                // The elapsed time covers the whole F, including any prefix restore.
+                const auto& pf = eng.last_prefill;
+                std::printf("@@FED %zu %d %.2f restored=%zu eval=%zu restore_ms=%.2f\n", toks.size(), pending_tok, ms,
+                            pf.restored, pf.evaluated, pf.restore_ms);
                 std::fflush(stdout);
             } catch (const std::exception& e) {
                 failed(e);
@@ -458,7 +449,6 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                     if constexpr (requires { eng.decode_wide_masked(toks, slots, pos_arr, needs, out_next); }) {
                         eng.decode_wide_masked(toks, slots, pos_arr, needs, out_next);
                     } else {
-                        // Fallback for any engine wrapper that does not implement decode_wide_masked.
                         eng.decode_wide(toks, slots, pos_arr, out_next);
                     }
                 }
@@ -589,14 +579,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             std::printf("@@DONE %d %.2f%s\n", gen_n, ms,
                         cmd == "G2" && context_limit ? " reason=context" : "");
             std::fflush(stdout);
-            if constexpr (requires { eng.finish_request(); }) {
-                try {
-                    eng.finish_request();
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[b70_engine] WARN: finish_request failed: %s\n", e.what());
-                    needs_reset = true;
-                    pending_tok = -1;
-                }
+            try {
+                eng.finish_request();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[b70_engine] WARN: finish_request failed: %s\n", e.what());
+                needs_reset = true;
+                pending_tok = -1;
             }
         } else {
             reply("@@ERR unknown_cmd");
@@ -1032,7 +1020,7 @@ int main(int argc, char** argv) {
     std::string decode_csv;
     int gen_n = 32;
 
-    // Integer options: decimal digits only (exit 2 otherwise), parsed after the loop.
+    // Integer options are parsed here, with the first error reported after the loop.
     std::string bad_number;
     b70::sampler::SamplingParams cli_sampling{};   // Wave-10B --temp/--top-p/--top-k/--min-p/--repeat-*/--seed
     auto int_arg = [&](const std::string& name, const char* v, int& out) {
@@ -1103,6 +1091,21 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-min-nd" && i + 1 < argc) int_arg(a, argv[++i], mtp_min_nd_cli);
         else if (a == "--card" && i + 1 < argc) int_arg(a, argv[++i], card);
         else if (a == "--cards" && i + 1 < argc) { cards_csv = argv[++i]; cards_given = true; }
+        else if (a == "--replica-cards") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "ERROR: --replica-cards needs a card list\n");
+                return 2;
+            }
+            // Check all groups together so parse_cards compares decimal IDs (1 == 01) across
+            // group boundaries. Only the server starts replicas. Never turn their union into TP.
+            std::string groups = argv[++i];
+            std::replace(groups.begin(), groups.end(), ';', ',');
+            std::vector<int> indices;
+            if (const std::string err = b70::cli::parse_cards(groups, indices); !err.empty()) {
+                std::fprintf(stderr, "ERROR: --replica-cards: %s\n", err.c_str());
+                return 2;
+            }
+        }
         else if ((a == "-c" || a == "--ctx") && i + 1 < argc) int_arg(a, argv[++i], max_ctx);
         else if (a == "--slots" && i + 1 < argc) int_arg(a, argv[++i], slots);
         else if (a == "--wide-bench" && i + 1 < argc) int_arg(a, argv[++i], wide_bench);
@@ -1224,6 +1227,7 @@ int main(int argc, char** argv) {
                 "                    With --serve: WM B slot:pos:tok:max_new ... returns @@WMTOK <csv per slot> <ms>.\n"
                 "                  [--mtp-weights <file|directory>] (qwen4exp blk.40 override, or B70_MTP_WEIGHTS)\n"
                 "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64] [--wide] [--kv f16|q8_0]\n"
+                "                  [--replica-cards '0,1;2,3'] validates disjoint groups only. --card/--cards selects this worker.\n"
                 "                  [--ple-vram[=full|partial]] (qwen4exp, B70_PLE_VRAM; default off) keep the PLE n-gram\n"
                 "                    table in VRAM, sharded by head over the --cards ranks: rows are gathered on their card\n"
                 "                    instead of read from NVMe (bit-identical). full: every head or NVMe fallback;\n"
@@ -1263,6 +1267,10 @@ int main(int argc, char** argv) {
                 "                    Inkling-2 only\n"
             );
             return 0;
+        }
+        else if (a.starts_with("--")) {
+            std::fprintf(stderr, "ERROR: unknown option: %s\n", a.c_str());
+            return 2;
         }
     }
 
@@ -1544,27 +1552,22 @@ int main(int argc, char** argv) {
         }
         auto t3 = std::chrono::steady_clock::now();
         double dec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-        int dec_steps = static_cast<int>(gen.size()) > 1 ? static_cast<int>(gen.size()) - 1 : 1;
+        // Prefill supplies the first token, which can already be EOS.
+        const int dec_steps = std::max(0, static_cast<int>(gen.size()) - 1);
+        const double dec_tps = dec_steps * 1000.0 / std::max(dec_ms, 1e-3);
 
         // Throughput counts evaluated positions only: a prefix restored from a cache file or snapshot (and the time a
         // cache save took) is reported apart, never as prefill speed.
-        size_t pf_restored = 0, pf_eval = prompt.size();
-        double pf_restore_ms = 0.0, pf_keep_ms = 0.0;
-        if constexpr (requires { eng.last_prefill.restored; }) {
-            pf_restored = eng.last_prefill.restored;
-            pf_eval = eng.last_prefill.evaluated;
-            pf_restore_ms = eng.last_prefill.restore_ms;
-            pf_keep_ms = eng.last_prefill.keep_ms;
-        }
-        if (pf_restored == 0 && pf_keep_ms == 0.0) {
+        const auto& pf = eng.last_prefill;
+        if (pf.restored == 0 && pf.keep_ms == 0.0) {
             std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)\n",
                         prompt.size(), pref_ms, prompt.size() * 1000.0 / std::max(pref_ms, 1e-3));
         } else {
-            const double eval_ms = std::max(0.0, pref_ms - pf_restore_ms - pf_keep_ms);
+            const double eval_ms = std::max(0.0, pref_ms - pf.restore_ms - pf.keep_ms);
             std::printf("PREFILL %zu tok in %.2f ms (%.1f tok/s)%s restored=%zu eval=%zu restore_ms=%.2f save_ms=%.2f "
-                        "prompt=%zu\n", pf_eval, pf_eval ? eval_ms : 0.0,
-                        pf_eval ? double(pf_eval) * 1000.0 / std::max(eval_ms, 1e-3) : 0.0, pf_eval ? "" : " cached",
-                        pf_restored, pf_eval, pf_restore_ms, pf_keep_ms, prompt.size());
+                        "prompt=%zu\n", pf.evaluated, pf.evaluated ? eval_ms : 0.0,
+                        pf.evaluated ? double(pf.evaluated) * 1000.0 / std::max(eval_ms, 1e-3) : 0.0,
+                        pf.evaluated ? "" : " cached", pf.restored, pf.evaluated, pf.restore_ms, pf.keep_ms, prompt.size());
         }
         // Wave-8E: "mode=..." (+ ", topk=.., delta=.." in speed); Wave-8G: + ", wire=f32|bf16" on TP > 1.
         const std::string mode_s = eng.quality_desc(", ") + eng.wire_desc(", ");
@@ -1573,7 +1576,7 @@ int main(int argc, char** argv) {
                 const double avg_nd = static_cast<double>(total_drafted) / std::max(mtp_steps, 1);
                 const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
                 std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d(adapt), steps=%d, avg_nd=%.2f, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
-                            gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                            gen.size(), dec_ms, dec_tps,
                             eng.kv_name(), cards.size(), slots,
                             eng.mtp_draft_count(), mtp_steps, avg_nd, tok_per_step,
                             total_accepted, total_drafted,
@@ -1581,7 +1584,7 @@ int main(int argc, char** argv) {
             } else {
                 const double tok_per_step = static_cast<double>(dec_steps) / std::max(mtp_steps, 1);
                 std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, %s=%d, steps=%d, tok/step=%.2f, accept=%d/%d (%.1f%%), %s]\n",
-                            gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                            gen.size(), dec_ms, dec_tps,
                             eng.kv_name(), cards.size(), slots,
                             eng.spec_kind(), eng.mtp_draft_count(), mtp_steps, tok_per_step,
                             total_accepted, total_drafted,
@@ -1589,7 +1592,7 @@ int main(int argc, char** argv) {
             }
         } else {
             std::printf("DECODE  %zu tok in %.2f ms (%.2f tok/s) [kv=%s, tp=%zu, slots=%d, mtp=%d, %s]\n",
-                        gen.size(), dec_ms, dec_steps * 1000.0 / std::max(dec_ms, 1e-3),
+                        gen.size(), dec_ms, dec_tps,
                         eng.kv_name(), cards.size(), slots, eng.mtp_draft_count(), mode_s.c_str());
         }
         std::printf("TOKENS ");

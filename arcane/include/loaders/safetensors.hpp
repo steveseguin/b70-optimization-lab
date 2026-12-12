@@ -53,7 +53,12 @@ struct JsonVal {
 
     int64_t as_int(int64_t def = 0) const {
         if (kind == Int) return i;
-        if (kind == Double) return static_cast<int64_t>(d);
+        if (kind == Double) {
+            // INT64_MAX rounds up to 2^63 in binary64, so the upper bound is exclusive.
+            if (!std::isfinite(d) || d < -0x1p63 || d >= 0x1p63 || std::trunc(d) != d)
+                throw std::runtime_error("JSON number is not a representable int64");
+            return static_cast<int64_t>(d);
+        }
         return def;
     }
     double as_double(double def = 0.0) const {
@@ -238,11 +243,12 @@ struct JsonCursor {
                 if (p < end && (*p == '+' || *p == '-')) ++p;
                 while (p < end && *p >= '0' && *p <= '9') ++p;
             }
-            std::string num_s(start, static_cast<size_t>(p - start));
             JsonVal v;
             if (is_fp) {
                 v.kind = JsonVal::Double;
-                v.d = std::strtod(num_s.c_str(), nullptr);
+                const auto res = std::from_chars(start, p, v.d);
+                if (res.ec != std::errc{} || res.ptr != p || !std::isfinite(v.d))
+                    throw std::runtime_error("Invalid JSON number");
             } else {
                 v.kind = JsonVal::Int;
                 const auto res = std::from_chars(start, p, v.i);
@@ -842,7 +848,8 @@ public:
         cfg.hc_mult = static_cast<int>(tc.find("hc_count") ? tc.find("hc_count")->as_int(4) : 4);
         cfg.hc_low_rank = static_cast<int>(tc.find("hc_lowrank") ? tc.find("hc_lowrank")->as_int(256) : 256);
 
-        cfg.full_attn_interval = static_cast<int>(tc.find("full_attention_interval") ? tc.find("full_attention_interval")->as_int(4) : 4);
+        if (const JsonVal* interval = tc.find("full_attention_interval"); interval && !interval->is_null())
+            cfg.set_full_attn_interval(interval->as_int());
         cfg.ssm_conv_kernel = static_cast<int>(tc.find("linear_conv_kernel_dim") ? tc.find("linear_conv_kernel_dim")->as_int(4) : 4);
         cfg.ssm_state_size = static_cast<int>(tc.find("linear_key_head_dim") ? tc.find("linear_key_head_dim")->as_int(128) : 128);
         cfg.ssm_group_count = static_cast<int>(tc.find("linear_num_key_heads") ? tc.find("linear_num_key_heads")->as_int(16) : 16);
@@ -983,14 +990,14 @@ public:
                     ti.ne[1] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
                     throw std::runtime_error("SafetensorsSet: --ple GGUF per_layer_token_embd.weight dimensions overflow");
                 }
-                if (ti.offset > std::numeric_limits<uint64_t>::max() - ple_gguf.data_offset) {
-                    throw std::runtime_error("SafetensorsSet: --ple GGUF tensor offset overflow");
-                }
-                const uint64_t foff = ple_gguf.data_offset + ti.offset;
+                // parse_file bounds-checks host_ptr in the owning shard, whose header can differ from the primary.
+                if (!ti.file_ptr || !ti.host_ptr)
+                    throw std::runtime_error("SafetensorsSet: --ple GGUF tensor has no backing file");
+                const uint64_t foff = static_cast<uint64_t>(ti.host_ptr - ti.file_ptr->data);
                 const int dim = static_cast<int>(ti.ne[0]);
                 const int64_t nr = static_cast<int64_t>(ti.ne[1]);
                 const size_t row_bytes = static_cast<size_t>(dim) * 2u;
-                const size_t file_sz = ti.file_ptr ? ti.file_ptr->size : 0u;
+                const size_t file_sz = ti.file_ptr->size;
                 if (foff > file_sz ||
                     static_cast<uint64_t>(nr) > (file_sz - foff) / row_bytes) {
                     throw std::runtime_error("SafetensorsSet: --ple GGUF per_layer_token_embd.weight exceeds file size");
@@ -1007,7 +1014,7 @@ public:
                                                  ") for PLE head " + std::to_string(hi) + " (needs " + std::to_string(end_row) + ")");
                     }
                 }
-                ple_sharded.file_paths = {ng_path};
+                ple_sharded.file_paths = {ti.file_ptr->path};
                 ple_sharded.row_dim = dim;
                 ple_sharded.row_bytes = row_bytes;
                 ple_sharded.shards = {PleShardSpan{0, foff, 0, nr}};

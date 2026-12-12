@@ -7,18 +7,19 @@ Supports:
   - Single-slot ultra-low-latency MTP fast path (--slots 1, --mtp 0..7, --mtp-adaptive, --mtp-tau, --mtp-tau-cum)
   - Continuous wide batching with W prompt steps and verified multi-token WM decode on capable engines
   - Multi-Replica Data-Parallel Proxy (--replicas N / --replica-cards "0;1;2;3;4;5" or "0,1;2,3;4,5")
-    with least-in-flight routing behind a single OpenAI-compatible HTTP endpoint
+    with prefix affinity among idle workers and least-in-flight routing under load
 """
 from __future__ import annotations
 
 import argparse
+from array import array
 import ast
 import base64
 import bisect
 import codecs
 import collections
 import concurrent.futures
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from datetime import datetime, timezone
 import hashlib
 import http.client
@@ -47,7 +48,7 @@ import uuid
 from urllib.parse import unquote_to_bytes, urljoin, urlsplit, urlunsplit
 from urllib.request import url2pathname
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
@@ -3748,6 +3749,15 @@ class WorkerPipeError(RuntimeError):
     """A native engine pipe failed independently of the HTTP client socket."""
 
 
+class _StartupCancelled(BaseException):
+    """Unwind at a point where every launched child has a cleanup owner."""
+
+
+def _check_startup(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise _StartupCancelled()
+
+
 class EngineWorker:
     has_g2 = False
     supports_sampling = False
@@ -3755,6 +3765,7 @@ class EngineWorker:
     broken = False
     _drain_deadline: float | None = None
     _drain_timeout = 30.0
+    _startup_cancel: threading.Event | None = None
 
     def __init__(
         self,
@@ -3782,6 +3793,7 @@ class EngineWorker:
         vision: str = "",
         mtp_weights: str | None = None,
         lookup: int | None = None,
+        startup_cancel: threading.Event | None = None,
     ):
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
@@ -3892,6 +3904,8 @@ class EngineWorker:
         self.observed_spec_depth: int | None = None
         self.has_native_tok = False
         self.ready = False
+        self._startup_cancel = startup_cancel
+        _check_startup(startup_cancel)
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -3906,6 +3920,7 @@ class EngineWorker:
             self._in_fd = self.proc.stdin.fileno()
             self._out_fd = self.proc.stdout.fileno()
             self._wait_until_ready()
+            self._startup_cancel = None
         except BaseException:
             # The replica pool cannot close a worker whose constructor failed.
             try:
@@ -4021,6 +4036,14 @@ class EngineWorker:
             total += written
 
     def _read_pipe(self, size: int) -> bytes:
+        # A signal is delivered to the main thread, even when a replica is
+        # waiting for @@READY in a ThreadPoolExecutor thread.
+        if self._startup_cancel is not None:
+            with selectors.DefaultSelector() as sel:
+                sel.register(self._out_fd, selectors.EVENT_READ)
+                while not sel.select(0.2):
+                    _check_startup(self._startup_cancel)
+                _check_startup(self._startup_cancel)
         # Only recovery is timed. A partial line must not bypass the drain deadline.
         if self._drain_deadline is not None:
             try:
@@ -4402,6 +4425,13 @@ class EngineWorker:
         return gen_n
 
     def close(self) -> None:
+        # The pipe is untagged. Let the current transaction consume DONE before
+        # sending Q, and prevent queued callers from using recycled descriptors.
+        with self.lock:
+            self.ready, self.broken = False, True
+            self._close_locked()
+
+    def _close_locked(self) -> None:
         try:
             if self.proc.poll() is None:
                 try:
@@ -4913,6 +4943,9 @@ class ReplicaWorker:
     tokens_generated: int = 0
     # A second image request can evict this one's registered picture rows.
     image_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Routing hints only. The engine alone decides whether a snapshot can be reused.
+    prefixes: collections.OrderedDict[tuple[int, bytes], None] = field(
+        default_factory=collections.OrderedDict, init=False, repr=False)
 
     def generate_with_reason(
         self,
@@ -4952,7 +4985,10 @@ class ReplicaWorker:
 
 
 class ReplicaPool:
-    """Manages 1..N independent b70_engine replicas with least-in-flight request routing."""
+    """Prefer a warm idle worker. Never queue behind one for the sake of affinity."""
+
+    _PREFIX_LIMIT = 256
+    _BLOCK_TOKENS = 32
 
     def __init__(self, replicas: list[ReplicaWorker]) -> None:
         if not replicas:
@@ -4975,16 +5011,70 @@ class ReplicaPool:
             return False
         return bool(getattr(engine, "ready", True))
 
-    def acquire(self) -> ReplicaWorker:
-        """Select the least-in-flight replica (tie-broken by total requests, then index)."""
+    @staticmethod
+    def _prefix_keys(ids: list[int], ends: set[int]) -> list[tuple[int, bytes]]:
+        """Hash cumulative token blocks in one pass, outside the pool lock."""
+        if not ends:
+            return []
+        tokens = memoryview(array("i", ids))
+        digest = hashlib.blake2b(digest_size=16)
+        keys = []
+        start = 0
+        for end in sorted(ends):
+            digest.update(tokens[start:end])
+            keys.append((end, digest.digest()))
+            start = end
+        return keys
+
+    def remember_prompt(self, replica: ReplicaWorker, prompt_ids: list[int]) -> None:
+        if not prompt_ids or len(self.replicas) == 1:
+            return
+        # Keep the exact end even for a partial block. Sample longer prompts at
+        # coarser block boundaries so one large context cannot evict the whole LRU.
+        step = self._BLOCK_TOKENS
+        while step * 64 < len(prompt_ids):
+            step *= 2
+        keys = self._prefix_keys(prompt_ids, {*range(step, len(prompt_ids), step), len(prompt_ids)})
+        with self.lock:
+            for key in keys:
+                replica.prefixes[key] = None
+                replica.prefixes.move_to_end(key)
+                if len(replica.prefixes) > self._PREFIX_LIMIT:
+                    replica.prefixes.popitem(last=False)
+
+    def acquire(self, prompt_ids: list[int] | None = None, *,
+                current: ReplicaWorker | None = None) -> ReplicaWorker:
+        """Acquire or atomically transfer the reservation used for native tokenization."""
+        keys = []
+        if prompt_ids and len(self.replicas) > 1:
+            # Include previous partial blocks so a growing turn can match them.
+            with self.lock:
+                ends = {n for r in self.replicas for n, _ in r.prefixes if n <= len(prompt_ids)}
+            keys = self._prefix_keys(prompt_ids, ends)
+
+        def rank(r: ReplicaWorker) -> tuple[int, int, int, int]:
+            load = r.in_flight - int(r is current)
+            match = 0
+            if not load:
+                match = next((k[0] for k in reversed(keys) if k in r.prefixes), 0)
+            return load, -match, r.requests_total - int(r is current), r.index
+
         with self.lock:
             chosen = min(
                 (r for r in self.replicas if self._usable(r)),
-                key=lambda r: (r.in_flight, r.requests_total, r.index),
+                key=rank,
                 default=None,
             )
             if chosen is None:
                 raise RuntimeError("No usable replicas remain, restart the worker")
+            if current is not None:
+                current.in_flight -= 1
+                current.requests_total -= 1
+            if not chosen.in_flight:
+                for key in reversed(keys):
+                    if key in chosen.prefixes:
+                        chosen.prefixes.move_to_end(key)
+                        break
             chosen.in_flight += 1
             chosen.requests_total += 1
             return chosen
@@ -5069,6 +5159,7 @@ def _spawn_replicas(
     vision: str = "",
     mtp_weights: str | None = None,
     lookup: int | None = None,
+    startup_cancel: threading.Event | None = None,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -5097,10 +5188,11 @@ def _spawn_replicas(
             draft=draft,
             vision=vision,
             lookup=lookup,
+            startup_cancel=startup_cancel,
         )
         try:
             sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
-        except Exception:
+        except BaseException:
             # A worker that never returned cannot be recovered from its future.
             try:
                 eng.close()
@@ -5120,7 +5212,7 @@ def _spawn_replicas(
                 futs[ex.submit(_build_one, idx, group)] = idx
             for fut in concurrent.futures.as_completed(futs):
                 replicas[futs[fut]] = fut.result()
-    except Exception:
+    except BaseException:
         # The executor has joined its threads. Some successful workers may
         # have completed after as_completed() stopped at the first failure.
         for fut in futs:
@@ -5234,7 +5326,8 @@ class VisionHelper:
     @classmethod
     def managed(cls, spec: str, card: int, mode: str, *, engine_bin: str, on_card: str = "",
                 tokhelper: str = "", native_tokenizer_helper: str = "", ctx: int = 8192,
-                start_timeout: float | None = None, popen: Callable[..., Any] = subprocess.Popen) -> "VisionHelper":
+                start_timeout: float | None = None, popen: Callable[..., Any] = subprocess.Popen,
+                startup_cancel: threading.Event | None = None) -> "VisionHelper":
         model, mmproj = resolve_helper_spec(spec)
         port = _free_local_port()
         cmd = [sys.executable, str(Path(__file__).resolve()), "--engine-bin", engine_bin, "--model", model,
@@ -5248,12 +5341,14 @@ class VisionHelper:
             cmd += ["--native-tokenizer-helper", native_tokenizer_helper]
         # 2048 vision tokens keep a 1920x1080 browser screenshot at full OCR detail.
         env = {**os.environ, "B70_QWEN35_VISION_MAX_TOKENS": "2048"}
+        _check_startup(startup_cancel)
         process = popen(cmd, env=env, stdin=subprocess.DEVNULL)
         helper = None
         try:
             helper = cls(f"http://127.0.0.1:{port}", mode=mode, process=process)
             helper.wait_ready(start_timeout if start_timeout is not None
-                              else float(os.environ.get("ARCANE_VISION_HELPER_START_TIMEOUT", "900")))
+                              else float(os.environ.get("ARCANE_VISION_HELPER_START_TIMEOUT", "900")),
+                              startup_cancel)
             return helper
         except BaseException:
             if helper is not None:
@@ -5262,9 +5357,10 @@ class VisionHelper:
                 cls._reap(process)
             raise
 
-    def wait_ready(self, timeout: float) -> None:
+    def wait_ready(self, timeout: float, startup_cancel: threading.Event | None = None) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            _check_startup(startup_cancel)
             if self.process is not None and self.process.poll() is not None:
                 raise RuntimeError(f"vision helper exited during startup (code {self.process.returncode})")
             try:
@@ -5280,12 +5376,14 @@ class VisionHelper:
     def _reap(process: Any) -> None:
         if process is None or process.poll() is not None:
             return
-        # On a real Popen child, deliver SIGINT first so Python unwinds EngineWorker/ExitStack even before SIGTERM
-        # handlers install, then send SIGTERM and wait.
+        # Give Python helpers a chance to unwind their own workers and flush
+        # before escalating. A second signal can interrupt that cleanup.
         if isinstance(process, subprocess.Popen):
             try:
                 process.send_signal(signal.SIGINT)
-            except OSError:
+                process.wait(timeout=3)
+                return
+            except (OSError, subprocess.TimeoutExpired):
                 pass
         process.terminate()
         try:
@@ -5478,13 +5576,15 @@ class AudioHelper:
         self.hits = self.misses = 0
         self.idle_ttl = 0.0
         self._child_lock = threading.Lock()
+        self._commands: set[subprocess.Popen] = set()
         self._idle_timer: threading.Timer | None = None
         self._active = 0
         self._closed = False
 
     @classmethod
     def from_spec(cls, spec: str, *, popen: Callable[..., Any] = subprocess.Popen,
-                  start_timeout: float | None = None, idle_ttl: float | None = None) -> "AudioHelper":
+                  start_timeout: float | None = None, idle_ttl: float | None = None,
+                  startup_cancel: threading.Event | None = None) -> "AudioHelper":
         kind, target = parse_audio_helper_spec(spec)
         helper = cls(kind, target, popen=popen)
         if kind not in ("whisper", "asr"):
@@ -5496,10 +5596,10 @@ class AudioHelper:
         helper._start_timeout = (start_timeout if start_timeout is not None
                                  else float(os.environ.get("ARCANE_AUDIO_HELPER_START_TIMEOUT", default_timeout)))
         if not helper.idle_ttl:
-            helper._start_child()
+            helper._start_child(startup_cancel)
         return helper
 
-    def _start_child(self) -> None:
+    def _start_child(self, startup_cancel: threading.Event | None = None) -> None:
         port = _free_local_port()
         if self.kind == "asr":
             py_bin, script, model, card = self._launch_target
@@ -5510,18 +5610,20 @@ class AudioHelper:
             server_bin, model = self._launch_target
             cmd = [server_bin, "-m", model, "--host", "127.0.0.1", "--port", str(port)]
         self.target = f"http://127.0.0.1:{port}"
+        _check_startup(startup_cancel)
         self.process = self._popen(cmd, stdin=subprocess.DEVNULL)
         try:
-            self.wait_ready(self._start_timeout)
+            self.wait_ready(self._start_timeout, startup_cancel)
         except BaseException:
             self._stop_child()
             raise
 
-    def wait_ready(self, timeout: float) -> None:
+    def wait_ready(self, timeout: float, startup_cancel: threading.Event | None = None) -> None:
         """whisper-server: the port accepts connections. asr: GET /health reports status "ready"."""
         parsed = urlsplit(self.target)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            _check_startup(startup_cancel)
             if self.process is not None and self.process.poll() is not None:
                 raise RuntimeError(f"audio helper exited during startup (code {self.process.returncode})")
             if self.kind == "asr":
@@ -5551,6 +5653,8 @@ class AudioHelper:
                 self._idle_timer.cancel()
                 self._idle_timer = None
             self._stop_child()
+            while self._commands:
+                self._reap_command(self._commands.pop(), owns_pg=os.name == "posix")
 
     def _reap_idle(self) -> None:
         with self._child_lock:
@@ -5611,26 +5715,31 @@ class AudioHelper:
 
     @staticmethod
     def _reap_command(process: Any, owns_pg: bool = False) -> None:
-        if process is None or process.poll() is not None:
+        if process is None:
             return
-        if owns_pg and isinstance(process, subprocess.Popen):
+        if owns_pg:
+            # The session leader may already have exited while a grandchild
+            # still owns the output pipes. Its PID remains the group's ID.
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except OSError:
-                process.terminate()
-        else:
+                deadline = time.monotonic() + 0.5
+                while True:
+                    process.poll()  # Collect the leader if it exited.
+                    os.killpg(process.pid, 0)
+                    if time.monotonic() >= deadline:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        break
+                    time.sleep(0.02)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=2)
+        elif process.poll() is None:
             process.terminate()
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            if owns_pg and isinstance(process, subprocess.Popen):
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except OSError:
-                    process.kill()
-            else:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
                 process.kill()
-            process.wait(timeout=2)
+                process.wait(timeout=2)
 
     def _run_command(self, data: bytes, fmt: str) -> str:
         fd, name = tempfile.mkstemp(suffix="." + fmt, prefix="arcane-audio-", dir=_rgb_staging_dir())
@@ -5638,25 +5747,33 @@ class AudioHelper:
             with os.fdopen(fd, "wb") as clip:
                 clip.write(data)
             argv = [arg.replace("{wav}", name) for arg in self.target]
-            owns_pg = self._popen is subprocess.Popen
-            popen_kw = {"start_new_session": True} if owns_pg else {}
-            try:
-                process = self._popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, **popen_kw)
-            except OSError as exc:
-                raise ChatRequestError(f"Audio helper command failed to start: {exc}") from exc
+            owns_pg = os.name == "posix"
+            with self._child_lock:
+                if self._closed:
+                    raise RuntimeError("Audio helper is closed")
+                try:
+                    process = self._popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, start_new_session=owns_pg)
+                except OSError as exc:
+                    raise ChatRequestError(f"Audio helper command failed to start: {exc}") from exc
+                self._commands.add(process)
+            completed = False
             try:
                 out, err = process.communicate(timeout=self.timeout)
+                completed = True
             except subprocess.TimeoutExpired as exc:
-                self._reap_command(process, owns_pg=owns_pg)
-                try:
-                    process.communicate(timeout=2)
-                except Exception:
-                    pass
                 raise ChatRequestError("Audio helper command timed out") from exc
-            except BaseException:
-                self._reap_command(process, owns_pg=owns_pg)
-                raise
+            finally:
+                with self._child_lock:
+                    if process in self._commands:
+                        self._commands.remove(process)
+                        if not completed:
+                            self._reap_command(process, owns_pg=owns_pg)
+                for pipe in (process.stdout, process.stderr):
+                    if pipe is not None:
+                        pipe.close()
+            if self._closed:
+                raise RuntimeError("Audio helper is closed")
             if process.returncode != 0:
                 detail = (err or b"").decode("utf-8", errors="replace").strip()[-200:]
                 raise ChatRequestError(f"Audio helper command exited {process.returncode}: {detail}")
@@ -6219,6 +6336,38 @@ def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict 
     return event
 
 
+class ThreadingHTTPServer(_ThreadingHTTPServer):
+    # ThreadingMixIn tracks non-daemon threads and joins them in server_close.
+    daemon_threads = False
+    block_on_close = True
+
+    def __init__(self, *args, **kwargs):
+        self._clients: set[socket.socket] = set()
+        self._clients_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        with self._clients_lock:
+            self._clients.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        with self._clients_lock:
+            self._clients.discard(request)
+        super().shutdown_request(request)
+
+    def server_close(self):
+        # serve_forever has stopped accepting. Unblock idle/partial reads,
+        # leaving the write side available to finish active responses.
+        with self._clients_lock:
+            for client in self._clients:
+                try:
+                    client.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+        super().server_close()
+
+
 def make_http_handler(
     pool: ReplicaPool,
     tok: Any,
@@ -6251,6 +6400,7 @@ def make_http_handler(
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
+        timeout = 60  # Bound stalled socket I/O, independent of generation time.
 
         def log_message(self, *a):
             pass
@@ -6259,6 +6409,7 @@ def make_http_handler(
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Expose-Headers", "X-Arcane-Replica")
             super().end_headers()
 
         def do_OPTIONS(self) -> None:
@@ -6593,6 +6744,14 @@ def make_http_handler(
                         prompt_ids = tok.encode(prompt_str, parse_special=True)
                     stop_strs = ["<|im_end|>", "<|endoftext|>"] if eng.arch.startswith("qwen") else []
 
+                # E/TC may need an idle engine before we know the tokens. Only
+                # text can move after encoding. Picture IDs belong to one worker.
+                affinity = len(card_groups) > 1 and not images and replica.scheduler is None
+                if affinity and prompt_ids:
+                    replica = pool.acquire(prompt_ids, current=replica)
+                    eng = replica.engine
+                extra_hdrs["X-Arcane-Replica"] = str(replica.index)
+
                 # Refuse a prompt that cannot fit before committing a success/SSE response.
                 # Legacy single-slot workers may lack a native ctx field; do not
                 # enforce the requested launch value as an observed capacity.
@@ -6692,6 +6851,8 @@ def make_http_handler(
                         raise
                     clock.finish()
                     phase = "respond"
+                    if affinity and max_tokens > 0 and sampling is None:
+                        pool.remember_prompt(replica, prompt_ids)
                     if matcher.matched:
                         return consumed, "stop"
                     if matcher.pending:
@@ -7073,34 +7234,61 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         ap.error(str(exc))
 
-    pool = _spawn_replicas(
-        engine_bin=args.engine_bin,
-        on_card=args.on_card or None,
-        card_groups=card_groups,
-        gguf=args.model,
-        ctx=args.ctx,
-        kv=eff_kv,
-        mtp=args.mtp,
-        slots=args.slots,
-        ple=args.ple,
-        mtp_weights=args.mtp_weights,
-        mtp_adaptive=args.mtp_adaptive,
-        mtp_tau=args.mtp_tau,
-        mtp_tau_cum=args.mtp_tau_cum,
-        dflash=args.dflash,
-        dflash_spec=args.dflash_spec,
-        mode=eff_mode,
-        speed_topk=args.speed_topk,
-        speed_delta=args.speed_delta,
-        decode_wire=args.decode_wire,
-        p2p=args.p2p,
-        draft=args.draft,
-        vision=args.vision,
-        lookup=args.lookup,
-    )
+    with suppress(_StartupCancelled), ExitStack() as resources:
+        stop = threading.Event()
+        srv = None
 
-    with ExitStack() as resources:
+        def _sig(*_a):
+            # Do not raise asynchronously between Popen and cleanup registration.
+            if stop.is_set():
+                return
+            stop.set()
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+
+        def install_signals():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous = signal.signal(sig, _sig)
+                resources.callback(signal.signal, sig, previous)
+
+        try:
+            install_signals()
+        except ValueError as exc:
+            # Embedded callers may lack signal support. Retain the mandatory
+            # pre-serve registration check even if early registration failed.
+            print(f"[universal_server] startup signal handlers unavailable: {exc}", file=sys.stderr, flush=True)
+            retry_signals = True
+        else:
+            retry_signals = False
+
+        pool = _spawn_replicas(
+            engine_bin=args.engine_bin,
+            on_card=args.on_card or None,
+            card_groups=card_groups,
+            gguf=args.model,
+            ctx=args.ctx,
+            kv=eff_kv,
+            mtp=args.mtp,
+            slots=args.slots,
+            ple=args.ple,
+            mtp_weights=args.mtp_weights,
+            mtp_adaptive=args.mtp_adaptive,
+            mtp_tau=args.mtp_tau,
+            mtp_tau_cum=args.mtp_tau_cum,
+            dflash=args.dflash,
+            dflash_spec=args.dflash_spec,
+            mode=eff_mode,
+            speed_topk=args.speed_topk,
+            speed_delta=args.speed_delta,
+            decode_wire=args.decode_wire,
+            p2p=args.p2p,
+            draft=args.draft,
+            vision=args.vision,
+            lookup=args.lookup,
+            startup_cancel=stop,
+        )
         _register_close(resources, "replica pool", pool.close)
+        _check_startup(stop)
         eng = pool.primary.engine
         try:
             validate_draft_arch(args.draft, eng.arch)
@@ -7128,6 +7316,7 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
 
         _register_close(resources, "tokenizer", tok.close)
+        _check_startup(stop)
         if args.native_tokenizer_helper and isinstance(tok, NativeEngineTokenizer):
             try:
                 tok.cpu_helper = NativeTokenizerSidecar(args.native_tokenizer_helper, args.model, tok.pieces)
@@ -7135,6 +7324,7 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, EOFError, ValueError):
                 print("[universal_server] native CPU tokenizer unavailable; using worker tokenizer",
                       file=sys.stderr, flush=True)
+        _check_startup(stop)
         vision_helper = None
         if args.vision_helper:
             if _vision_enabled(eng):
@@ -7150,13 +7340,17 @@ def main(argv: list[str] | None = None) -> int:
                 vision_helper = VisionHelper.managed(
                     args.vision_helper, helper_card, args.vision_helper_mode, engine_bin=args.engine_bin,
                     on_card=args.on_card, tokhelper=args.tokhelper,
-                    native_tokenizer_helper=args.native_tokenizer_helper)
+                    native_tokenizer_helper=args.native_tokenizer_helper, startup_cancel=stop)
             if vision_helper is not None:
                 _register_close(resources, "vision helper", vision_helper.close)
+        _check_startup(stop)
         audio_helper = None
         if args.audio_helper:
-            audio_helper = AudioHelper.from_spec(args.audio_helper, idle_ttl=args.audio_helper_idle_ttl)
-            _register_close(resources, "audio helper", audio_helper.close)
+            audio_helper = AudioHelper.from_spec(args.audio_helper, idle_ttl=args.audio_helper_idle_ttl,
+                                                 startup_cancel=stop)
+            if audio_helper.kind != "cmd":
+                _register_close(resources, "audio helper", audio_helper.close)
+        _check_startup(stop)
         chat_template, template_source = resolve_chat_template(args.model, eng.arch)
         if template_source.startswith("builtin:"):
             print(f"[universal_server] model ships no chat_template (chat_template.jinja / tokenizer_config.json); "
@@ -7175,15 +7369,15 @@ def main(argv: list[str] | None = None) -> int:
             audio_helper=audio_helper,
             video_audio=args.video_audio,
         )
-        srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
-        _register_close(resources, "HTTP listener", srv.server_close)
-        srv.daemon_threads = True
-
-        def _sig(*_a):
-            threading.Thread(target=srv.shutdown, daemon=True).start()
-
-        signal.signal(signal.SIGTERM, _sig)
-        signal.signal(signal.SIGINT, _sig)
+        listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
+        _register_close(resources, "HTTP listener", listener.server_close)
+        # A command can hold a handler in communicate() until its timeout.
+        # Reap it before server_close joins handlers. Other resources follow.
+        if audio_helper is not None and audio_helper.kind == "cmd":
+            _register_close(resources, "audio commands", audio_helper.close)
+        if retry_signals:
+            install_signals()
+        _check_startup(stop)
         cb_lbl = "continuous-wide" if any(r.scheduler is not None for r in pool.replicas) else "single-slot"
         mtp_lbl = f"{eng.mtp}{'+adaptive' if eng.mtp_adaptive else ''}"
         if eng.spec_kind == "dflash2":
@@ -7198,7 +7392,9 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
             flush=True,
         )
-        srv.serve_forever(poll_interval=0.5)
+        srv = listener
+        if not stop.is_set():
+            srv.serve_forever(poll_interval=0.5)
     return 0
 
 

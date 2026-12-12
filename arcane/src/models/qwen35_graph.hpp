@@ -30,7 +30,7 @@
 #include "xe2_qwen35_gdn_fused.hpp"
 #include "ptq10_ops.hpp"
 #include "xe2_ptq1.hpp"   // Wave-16M: register-tiled PTQ1_0 projection (B70_PTQ1_FAST, default on)
-#include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
+#include "hc_glue.hpp"
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
 #include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
 
@@ -448,6 +448,30 @@ public:
     bool tp_p2p_req = false;   // Wave-13A: tp > 1 && B70_TP_P2P (default 1): two-phase d_partial allocated
     bool tp_p2p_on = false;    // ... and every card pair mapped (TPAllReduce::init_p2p succeeded)
 
+    // Four taps per channel. Every rank keeps all Q/K channels and its contiguous V slice.
+    float* upload_conv1d(const TensorInfo& ti, int r) {
+        if (ti.type != GGML_F32 && ti.type != GGML_F16 && ti.type != GGML_BF16)
+            throw std::invalid_argument("Qwen35: expected F32/F16/BF16 for " + ti.name);
+        const size_t channels = 2u * size_t(qk_dim) + size_t(tp) * v_dim_loc;
+        const size_t elem_bytes = ti.type == GGML_F32 ? sizeof(float) : sizeof(uint16_t);
+        if (!((ti.n_dims == 2 && ti.ne[0] == 4 && ti.ne[1] == channels) ||
+              (ti.n_dims == 1 && ti.ne[0] == 4 * channels)) ||
+            ti.nbytes != 4 * channels * elem_bytes || !ti.host_ptr)
+            throw std::invalid_argument("Qwen35: invalid conv1d shape or size for " + ti.name);
+        auto& dev = devs[r];
+        if (tp == 1) return dev.upload_f32(ti);
+
+        const int qk_elems = 4 * (2 * qk_dim), v_elems = 4 * v_dim_loc;
+        const size_t v_offset = size_t(qk_elems + r * v_elems) * elem_bytes;
+        std::vector<float> buf(qk_elems + v_elems);
+        dequant_row(ti.type, ti.host_ptr, buf.data(), qk_elems);
+        dequant_row(ti.type, ti.host_ptr + v_offset, buf.data() + qk_elems, v_elems);
+        float* dst = dev.alloc_dev<float>(buf.size());
+        dev.q.memcpy(dst, buf.data(), buf.size() * sizeof(float));
+        dev.q.wait_and_throw();
+        return dst;
+    }
+
     static int shared_expert_ways(int tp, int sff_full, int down_block, bool shard_shexp_on) {
         if (shard_shexp_on) {
             for (int sw = tp; sw >= 2; --sw) {
@@ -484,6 +508,8 @@ public:
         H_k = cfg.ssm_group_count;
         H_v = cfg.ssm_time_step_rank;
         S   = cfg.ssm_state_size;
+        if (H_k <= 0 || H_v <= 0 || S <= 0 || 2 * int64_t(H_k) + H_v > std::numeric_limits<int>::max() / 4 / S)
+            throw std::runtime_error("Qwen35: invalid GDN conv1d dimensions");
         if (has_prism) {
             // Shared attention/GDN kernels use int launch dimensions and fixed per-lane arrays.
             constexpr int64_t max_width = (std::numeric_limits<int>::max() - 256) / MAX_PREFILL_CHUNK;
@@ -708,6 +734,7 @@ public:
                     lw.is_recurrent = true;
                     lw.attn_norm = devs[r].upload_f32(an_ti);
                     lw.ffn_norm  = devs[r].upload_f32(fn_ti);
+                    lw.ssm_conv1d = upload_conv1d(conv_ti, r);
 
                     if (tp == 1) {
                         lw.wqkv        = upload_projection(r, wqkv_ti, mf_r);
@@ -715,7 +742,6 @@ public:
                         lw.w_ssm_alpha = devs[r].upload_weight(wa_ti, stage, mf_r);
                         lw.w_ssm_beta  = devs[r].upload_weight(wb_ti, stage, mf_r);
                         lw.ssm_out     = upload_projection(r, wout_ti, mf_r);
-                        lw.ssm_conv1d  = devs[r].upload_f32(conv_ti);
                         lw.ssm_a       = devs[r].upload_f32(sa_ti);
                         lw.ssm_dt_bias = devs[r].upload_f32(dt_ti);
                     } else {
@@ -738,15 +764,6 @@ public:
                         lw.w_ssm_alpha = devs[r].upload_weight_row_slice(wa_ti,  r * hv_local,  hv_local,  stage, mf_r);
                         lw.w_ssm_beta  = devs[r].upload_weight_row_slice(wb_ti,  r * hv_local,  hv_local,  stage, mf_r);
                         lw.ssm_out     = devs[r].upload_weight_col_slice(wout_ti, r * v_dim_loc, v_dim_loc, stage, mf_r);
-
-                        std::vector<float> conv_buf(static_cast<size_t>(conv_dim_loc) * 4);
-                        const float* csrc = reinterpret_cast<const float*>(conv_ti.host_ptr);
-                        std::memcpy(conv_buf.data(), csrc, static_cast<size_t>(2 * qk_dim) * 4 * sizeof(float));
-                        std::memcpy(conv_buf.data() + static_cast<size_t>(2 * qk_dim) * 4,
-                                    csrc + static_cast<size_t>(2 * qk_dim + r * v_dim_loc) * 4,
-                                    static_cast<size_t>(v_dim_loc) * 4 * sizeof(float));
-                        lw.ssm_conv1d = devs[r].alloc_dev<float>(conv_buf.size());
-                        devs[r].q.memcpy(lw.ssm_conv1d, conv_buf.data(), conv_buf.size() * sizeof(float)).wait();
 
                         lw.ssm_a       = devs[r].upload_f32(sa_ti, r * hv_local, hv_local);
                         lw.ssm_dt_bias = devs[r].upload_f32(dt_ti, r * hv_local, hv_local);
@@ -1293,7 +1310,10 @@ public:
         for (size_t i = 0; i < n; ++i) {
             const int32_t t = tokens[i];
             if (t < 0 || t >= cfg.vocab_size) {
-                if (!is_picture(t)) throw std::out_of_range("Qwen35 invalid prompt token " + std::to_string(t));
+                const auto row = picture_rows.find(t);
+                if (row == picture_rows.end()) throw std::out_of_range("Qwen35 invalid prompt token " + std::to_string(t));
+                // Check the whole prompt before any earlier chunk can advance the recurrent state.
+                require_picture_mode(row->second.key);
                 has_picture = true;
             }
         }
@@ -1570,6 +1590,8 @@ public:
                 mrope_planned = true;
             }
             Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
+            // Direct forward_chunk callers can bypass prefill_tokens.
+            for (const auto& span : spans) require_picture_mode(span.key);
             try {
                 for (int r = 0; r < tp; ++r) {
                     devs[r].q.memcpy(ranks[r].d_tokens, lookup, sizeof(int32_t) * M);
@@ -1780,7 +1802,7 @@ public:
 
     // ---- Wave-12C: official Qwen3.5 / 3.8 nextn MTP drafting (qwen35_mtp.hpp). One sequence. The drafter runs on
     // rank 0 with the target's tok_embd + lm_head (rank 0's vocab shard when lm_shard); verify runs the trunk on
-    // 1 + k rows under VerifyScope with DC-GDN (Wave-13B, see run_trunk), so rejecting drafts leaves the recurrent
+    // up to 1 + k rows under VerifyScope with DC-GDN (Wave-13B, see run_trunk), so rejecting drafts leaves the recurrent
     // state of the last committed row exactly. Full-attention K/V rows past cur_pos are simply stale.
     void attach_mtp(const std::string& path, int k) {
         GGUFFile src(path, GGUFFile::SingleFileOnly{});
@@ -1977,21 +1999,30 @@ public:
         return false;
     }
 
-    // Qwen35Mtp::draft consumes a row-major head. Its nextn block and
-    // scratch are shared here too; only the shortlist projection changes.
+    // Embedded and external nextn both run on rank 0. Even with a sharded target,
+    // draft_vocab is clamped to rank 0's prefix, so each draft argmax is complete here.
     void draft_with_graph_head(sycl::queue& q, RankState& rk, int32_t* tokens, int pos, int k, int rope_delta) {
         auto& mtp = *mtp_;
+        if (gpu_mtp_) q.fill(d_vids, tokens[0], 1);
         q.memcpy(mtp.d_hin, mtp.d_h, static_cast<size_t>(cfg.n_embd) * sizeof(float));
         for (int i = 0; i < k; ++i) {
-            q.fill(mtp.d_tok, tokens[i], 1);
-            mtp.run_block(q, rk.tok_embd, mtp.d_hin, 1, pos + i, rope_delta);
+            if (!gpu_mtp_) q.fill(mtp.d_tok, tokens[i], 1);
+            mtp.lookup_tok_embd(q, rk.tok_embd, 1, gpu_mtp_ ? d_vids + i : mtp.d_tok);
+            mtp.run_block(q, mtp.d_hin, 1, pos + i, rope_delta);
             launch_rmsnorm(q, mtp.d_x, mtp.head_norm, mtp.d_hin, 1, cfg.n_embd, cfg.rms_eps);
             // Each draft overwrites d_hin at the same address.
             invalidate_rotation(rk);
             launch_prism_gemm(q, rk, rk.lm_head, mtp.d_hin, mtp.d_logits, mtp.draft_vocab, cfg.n_embd, 1);
             invalidate_rotation(rk);
-            launch_argmax(q, mtp.d_logits, mtp.draft_vocab, mtp.d_argmax);
-            q.memcpy(tokens + i + 1, mtp.d_argmax, sizeof(int32_t));
+            launch_argmax(q, mtp.d_logits, mtp.draft_vocab, gpu_mtp_ ? d_vids + i + 1 : mtp.d_argmax);
+            if (!gpu_mtp_) {
+                q.memcpy(tokens + i + 1, mtp.d_argmax, sizeof(int32_t));
+                q.wait_and_throw();
+            }
+        }
+        if (gpu_mtp_) {
+            // The in-order queue has consumed every draft ID before verification reuses d_vids.
+            q.memcpy(tokens + 1, d_vids + 1, static_cast<size_t>(k) * sizeof(int32_t));
             q.wait_and_throw();
         }
     }
@@ -2026,17 +2057,24 @@ public:
         const int mrope_delta = mtp_text_rope_delta();
         {
             Qwen35ProfSpan ps(q0, active_prof_, "mtp_draft");
-            if (prism_active || ptq10::is_prism_quant(r0.lm_head.type) || r0.lm_head.dense_dpas_repacked ||
+            if (gpu_mtp_ || prism_active || ptq10::is_prism_quant(r0.lm_head.type) || r0.lm_head.dense_dpas_repacked ||
                 (r0.lm_head.type == GGML_Q8_0_P && q8p_dpas_active()))
                 draft_with_graph_head(q0, r0, toks, P, k, mrope_delta);
             else
                 mtp_->draft(q0, r0.tok_embd, r0.lm_head, cur_tok, P, k, toks + 1, mrope_delta);
         }
-        const int M = 1 + k;
+        // A stop at toks[j] is predicted by target row j-1. Verify that prediction,
+        // but never feed the stop or its speculative suffix into the target.
+        const auto is_stop = [&](int32_t id) {
+            if (!stop_ids) return id == cfg.eos_id || id == cfg.eot_id;
+            return std::find(stop_ids->begin(), stop_ids->end(), id) != stop_ids->end();
+        };
+        int M = 1;
+        while (M <= k && !is_stop(toks[M])) ++M;
         {
             ::b70::VerifyScope vs;
             run_trunk(toks, M, true);
-            Qwen35ProfSpan ps(q0, active_prof_, "mtp_verify");   // target lm_head over the 1 + k rows (full vocab)
+            Qwen35ProfSpan ps(q0, active_prof_, "mtp_verify");   // full vocabulary for every retained row
             if (lm_shard) {
                 for (int r = 0; r < tp; ++r) {
                     auto& rk = ranks[r];
@@ -2076,7 +2114,7 @@ public:
         }
         pick_span.end();
         int acc = 0;
-        while (acc < k && toks[1 + acc] == tgt[acc]) ++acc;
+        while (acc + 1 < M && toks[1 + acc] == tgt[acc]) ++acc;
         if (mtp_adaptive_) {
             if (k == 1 && mtp_ewma_acc_ < 0.25 && acc == 1) {
                 mtp_ewma_acc_ = 0.45;
@@ -2086,12 +2124,9 @@ public:
                 mtp_ewma_acc_ = 0.80 * mtp_ewma_acc_ + 0.20 * step_rate;
             }
         }
-        int commit = acc + 1;
-        if (stop_ids && !stop_ids->empty()) {
-            for (int j = 0; j < commit; ++j) {
-                if (std::find(stop_ids->begin(), stop_ids->end(), tgt[j]) != stop_ids->end()) { commit = j + 1; break; }
-            }
-        }
+        // All matched ancestors are non-stop by construction. Only the final
+        // target pick can be a stop, including when it differs from the draft.
+        const int commit = acc + 1;
         out_tokens.assign(tgt, tgt + commit);
         {
             // DC-GDN commit. Full accept: the *_alt buffers hold the state after all M rows -> swap pointers (0 bytes).
@@ -2239,6 +2274,7 @@ public:
     int max_picture_rows() const { return vision_ ? vision_->max_picture_rows() : 0; }
     bool supports_vision() const override { return vision_ != nullptr; }
     bool supports_video() const override { return static_cast<bool>(vision_); }
+    // The wire parser checks registration here. Report stale mode separately during prefill.
     bool is_picture(int32_t id) const noexcept override { return id >= picture_id0 && picture_rows.count(id) != 0; }
     void add_picture(int key, int w, int h, const std::string& path, std::string& reply) override {
         add_video(key, 1, w, h, path, reply);
@@ -2376,6 +2412,11 @@ private:
     struct PictureRow { const float* data; int32_t end_id; q35_vision::MropePicture pic; uint32_t key = 0; };
     struct PictureSpan { int row, count; const float* data; const q35_vision::MropePicture* pic; uint32_t key = 0; };
     std::unordered_map<int32_t, PictureRow> picture_rows;
+    void require_picture_mode(uint32_t key) const {
+        const auto& pic = pics_.at(key);
+        if (!vision_ || pic.projector_id != vision_->projector_identity())
+            throw std::invalid_argument("picture-mode-stale: re-register image after quality mode change");
+    }
     int32_t next_picture_id_ = picture_id0;
     bool last_prefill_had_picture_ = false;
     // Wave-15G M-RoPE (attach_vision): layout from the GGUF, the committed planner state of this sequence and the host
@@ -2753,6 +2794,7 @@ private:
 
     std::unique_ptr<Qwen35Mtp> mtp_;   // device buffers belong to devs[0] (declared earlier, destroyed later)
     int mtp_k_ = 0;
+    const bool gpu_mtp_ = env_flag("B70_QWEN35_GPU_MTP", true);
     bool mtp_adaptive_ = env_flag("B70_QWEN35_MTP_ADAPTIVE", true);
     double mtp_ewma_acc_ = 0.65;
     int mtp_probe_cd_ = 0;
@@ -2760,7 +2802,7 @@ private:
     bool spec_stats_ = false;
     float* d_vnorm = nullptr;          // rank 0 [MAX_PREFILL_CHUNK, E] post-output_norm rows
     float* d_vlogits = nullptr;        // rank 0 [MAX_DRAFT + 1, V]
-    int32_t* d_vids = nullptr;
+    int32_t* d_vids = nullptr;         // rank 0 [anchor, drafts...], then reused for target picks
     int n_rec_ = 0;                    // GDN layers in the trunk
     bool dc_ready_ = false;            // DC-GDN conv_alt / ssm_alt / rp_* allocated (attach_mtp)
     long long mtp_req_steps_ = 0, mtp_req_drafted_ = 0, mtp_req_accepted_ = 0, mtp_req_tokens_ = 0;

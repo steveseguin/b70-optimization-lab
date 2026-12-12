@@ -10,8 +10,8 @@ import unittest
 ENGINE = Path(__file__).resolve().parents[1]
 G31 = "intel_gpu_bmg_g31"
 G21 = "intel_gpu_bmg_g21"
-# inkling2, qwen4, other_models, mla_moe (Wave-16B) and the host-only CLI main.
-N_TUS = 5
+# inkling2, qwen4, qwen35, lfm3, other_models, mla_moe and the host-only CLI main.
+N_TUS = 7
 
 MOCK = """#!/usr/bin/env python3
 import json, os, pathlib, shutil, sys
@@ -26,7 +26,9 @@ out.write_text("fake")
 out.chmod(0o755)
 if "-c" in a:
     src = a[a.index("-c") + 1]
-    pathlib.Path(a[a.index("-MF") + 1]).write_text(f"{out}: {src}\\n")
+    flag = "-MQ" if "-MQ" in a else ("-MT" if "-MT" in a else None)
+    target = a[a.index(flag) + 1] if flag else str(out)
+    pathlib.Path(a[a.index("-MF") + 1]).write_text(f"{target}: {src}\\n")
 """
 
 
@@ -38,6 +40,7 @@ class BuildAotTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("B70_")}
         for path in (
             "scripts/build.sh", "src/models/inkling2_tu.cpp", "src/models/qwen4_tu.cpp",
+            "src/models/qwen35_tu.cpp", "src/models/lfm3_tu.cpp",
             "src/models/other_models_tu.cpp", "src/models/mla_moe_tu.cpp", "tools/b70_engine.cpp",
             "bin/icpx", "neo/bin/ocloc",
         ):
