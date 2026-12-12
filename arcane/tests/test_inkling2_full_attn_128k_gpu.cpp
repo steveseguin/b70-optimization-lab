@@ -199,11 +199,21 @@ int main() {
     sr::Workspace ws_legacy = sr::alloc_workspace(q, 24576, 192, 0, 0, 0, 0);  // Inkling TP=1/2 legacy (bcap=256)
     sr::Workspace ws_single = sr::alloc_workspace(q, 98304, 192, 0, 0, 0, 0);  // TP=2 128K single-pass (96*1024)
 
-    // 1. 128K parity across legacy, 0-VRAM streaming (bcap=256 & bcap=128), and TP=2 single-pass
+    // Reuse the owning workspace to isolate the launch geometry without another allocation.
+    // This view has bcap=512 for 8 tokens and 12 query heads; free only ws_single.
+    sr::Workspace ws_mid = ws_single;
+    ws_mid.part_rows_blocks = 8u * 12u * 512u;
+
+    // 1. 128K parity across legacy, streaming tiers and TP=2 single-pass
     check_mode(q, "tp2_128k_legacy_off",  fx2, 127992, 8, ws_single, ws_legacy, "0");
     check_mode(q, "tp2_128k_stream_256",  fx2, 127992, 8, ws_single, ws_legacy, "1");
     check_mode(q, "tp2_128k_stream_128",  fx2, 127992, 8, ws_single, ws_small,  "1");
+    check_mode(q, "tp2_128k_stream_512",  fx2, 127992, 8, ws_single, ws_mid,    "1");
     check_mode(q, "tp2_128k_single_pass", fx2, 127992, 8, ws_single, ws_single, "1");
+
+    // At the 512-block seam the last query just fits, or three queries fit and five spill.
+    check_mode(q, "tp2_64k_fit_b512",      fx2, 65528, 8, ws_single, ws_mid, "1");
+    check_mode(q, "tp2_64k_cross_b512",    fx2, 65533, 8, ws_single, ws_mid, "1");
 
     // 2. Boundary-straddling step where tokens 0..2 end in block 255 and tokens 3..7 spill into block 256
     for (int ntok : {2, 3, 5, 7, 8, 19}) {
@@ -264,15 +274,18 @@ int main() {
     // 6. Card-5 40-rep latency benchmark at 128K (nh=12, nkvh=4, pos0=127992, ntok=8)
     const double us_legacy = bench_us(q, fx2, 127992, 8, ws_legacy, "0");
     const double us_stream = bench_us(q, fx2, 127992, 8, ws_legacy, "1");
+    const double us_mid    = bench_us(q, fx2, 127992, 8, ws_mid,    "1");
     const double us_single = bench_us(q, fx2, 127992, 8, ws_single, "1");
     // Exact 128K KV cache bytes (K + Vt FP16 across 4 KV heads, 128 dims, 128,000 rows)
     const double kv_mb = static_cast<double>(128000ULL * 4ULL * sr::HD * 2ULL * 2ULL) / 1e6;
     std::printf("[PASS] All 0-ULP + boundary + fallback tests passed!\n");
     std::printf("[BENCH 128K TP=2 ntok=8] KV=%.1f MB/layer | legacy(0)=%.1f us (%.1f GB/s eff) | "
-                "stream_256(1)=%.1f us (%.2fx, %.1f GB/s) | single_pass(1)=%.1f us (%.2fx, %.1f GB/s)\n",
+                "stream_256(1)=%.1f us (%.2fx, %.1f GB/s) | stream_512(1)=%.1f us (%.2fx, %.1f GB/s) | "
+                "single_pass(1)=%.1f us (%.2fx, %.1f GB/s)\n",
                 kv_mb,
                 us_legacy, kv_mb / (us_legacy / 1e3),
                 us_stream, us_legacy / us_stream, kv_mb / (us_stream / 1e3),
+                us_mid, us_legacy / us_mid, kv_mb / (us_mid / 1e3),
                 us_single, us_legacy / us_single, kv_mb / (us_single / 1e3));
 
     sr::free_workspace(ws_small);
