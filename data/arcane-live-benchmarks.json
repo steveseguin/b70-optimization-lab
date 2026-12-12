@@ -1,13 +1,13 @@
 {
-  "version": "v1.7h",
-  "wave": "Wave-17H",
-  "timestamp_utc": "2026-12-12T12:15:00+00:00",
-  "commit": "2f837c2fcf857b9c83f85b21094c88f4f2e0d869",
+  "version": "v1.7i",
+  "wave": "Wave-17I",
+  "timestamp_utc": "2026-12-12T13:14:00+00:00",
+  "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d",
   "date": "2026-12-12",
-  "latest_receipt": "docs/release-notes/arcane-v1.7h-deepseek41-6xb70-live-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
   "latest_recorded_commit": {
-    "path": "docs/release-notes/arcane-v1.7h-deepseek41-6xb70-live-receipts.json",
-    "commit": "2f837c2fcf857b9c83f85b21094c88f4f2e0d869"
+    "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
+    "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
   },
   "sources": [
     {
@@ -185,6 +185,14 @@
       "wave": "Wave-17H",
       "timestamp_utc": "2026-12-12T12:15:00+00:00",
       "commit": "2f837c2fcf857b9c83f85b21094c88f4f2e0d869"
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
+      "sha256": "8ce9ccbf89a806150e46fbe1853a7b6e593a16d6ca4def4abf71b83a6db81dbf",
+      "version": "v1.7i",
+      "wave": "Wave-17I",
+      "timestamp_utc": "2026-12-12T13:14:00+00:00",
+      "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
     }
   ],
   "architectures": {
@@ -3452,6 +3460,46 @@
         "p2p_vs_staged_exact_parity": true,
         "p2p_vs_staged_parity_tokens": 17
       }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json#/track_a_deepseek41_fastload_and_ep6/6x_b70_lossless",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "6x_mean_prefill_tok_s": 31.83,
+        "6x_mean_decode_tok_s": 16.47,
+        "6x_code_prefill_tok_s": 26.89,
+        "6x_code_decode_tok_s": 16.25,
+        "6x_math_prefill_tok_s": 33.55,
+        "6x_math_decode_tok_s": 16.52,
+        "6x_prose_prefill_tok_s": 35.05,
+        "6x_prose_decode_tok_s": 16.63,
+        "ep_exchange_ms": 13682.0
+      },
+      "checks": {
+        "chunk_split_exact_parity": true,
+        "p2p_vs_staged_exact_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json#/track_a_deepseek41_fastload_and_ep6/6x_b70_lossless/p256_row_invariant_ab",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "row_invariant_1_prefill_tok_s": 32.8,
+        "row_invariant_1_prefill_ms": 7804.59,
+        "row_invariant_1_decode_tok_s": 15.73,
+        "row_invariant_0_prefill_tok_s": 64.45,
+        "row_invariant_0_prefill_ms": 3972.22,
+        "row_invariant_0_decode_tok_s": 15.37
+      },
+      "checks": {
+        "chunk_split_exact_parity": true,
+        "p2p_vs_staged_exact_parity": true,
+        "tokens_identical": false
+      }
     }
   ],
   "multimodal": {
@@ -3940,7 +3988,9 @@
     "6x": {
       "status": "measured",
       "sources": [
-        "docs/release-notes/arcane-v1.7h-deepseek41-6xb70-live-receipts.json#/track_b_deepseek41_ep6/6x_b70_lossless"
+        "docs/release-notes/arcane-v1.7h-deepseek41-6xb70-live-receipts.json#/track_b_deepseek41_ep6/6x_b70_lossless",
+        "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json#/track_a_deepseek41_fastload_and_ep6/6x_b70_lossless",
+        "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json#/track_a_deepseek41_fastload_and_ep6/6x_b70_lossless/p256_row_invariant_ab"
       ]
     },
     "128k": {

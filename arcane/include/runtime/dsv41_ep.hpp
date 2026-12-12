@@ -25,13 +25,15 @@
 //
 // Memory rules: host staging is ordinary 4096-byte aligned pageable RAM (b70::PageAlignedBuffer) only. ZERO
 // sycl::malloc_host, ZERO mlock. Every pageable copy is followed by its own wait (NEO 26.44 event-chained
-// pageable copies can hang). IPC export handles are never put (NEO FD-keyed import cache aliasing; see
-// tp_allreduce.hpp release_p2p) — at most six FDs per communicator lifetime.
+// pageable copies can hang). IPC export handles are never put, and since zeMemFree closes NEO's internal
+// dma-buf FD without evicting NEO's FD-keyed importer cache, release() parks retired FD slots on /dev/null
+// (capped at 128 FDs/process) while allocate_and_connect() verifies a per-instance monotonic atomic tag.
 
 #include "platform.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -47,6 +49,10 @@
   #include "ze_dyn_loader.hpp"
   #include <sycl/sycl.hpp>
   #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+  #if defined(__linux__)
+    #include <fcntl.h>
+    #include <unistd.h>
+  #endif
   // device.hpp needs the engine include path (-I include/loaders for gguf.hpp). Without it this header still
   // compiles: preflight_vram_6cards is a template over any per-card context exposing dev/pci_bdf/card_idx.
   #if __has_include("gguf.hpp") && __has_include("safetensors.hpp")
@@ -708,11 +714,13 @@ private:
     // import_[dst][src]: src's exchange region mapped in dst's context (or src's own pointer on a shared context).
     std::array<std::array<uint8_t*, kEpRanks>, kEpRanks> import_{};
     std::array<std::array<bool, kEpRanks>, kEpRanks> imported_ipc_{};
+    std::array<bool, kEpRanks> exported_ipc_{};
     bool peer_ok_[kEpRanks][kEpRanks] = {};
     std::array<std::array<std::string, kEpRanks>, kEpRanks> edge_why_{};
     std::array<PageAlignedBuffer<uint8_t>, kEpRanks> host_stage_{};
     size_t stage_bytes_ = 0;
     size_t region_bytes_ = 0;
+    uint32_t tag_base_ = 0;
     int phase_ = 1;
     int last_exchange_phase_ = 0;
     std::array<EpPrimitiveStats, 4> stats_{};
@@ -730,6 +738,9 @@ private:
     const uint8_t* peer(int dst, int src) const { return import_[static_cast<size_t>(dst)][static_cast<size_t>(src)]; }
     uint8_t* stage(int r) { return host_stage_[static_cast<size_t>(r)].data(); }
     int flip() noexcept { return phase_ ^= 1; }
+    uint32_t rank_tag(int r) const noexcept {
+        return 0xE6000000u ^ ((tag_base_ + static_cast<uint32_t>(r)) * 0x9E3779B1u);
+    }
 
     static void check_rank(int r, const char* who) {
         if (r < 0 || r >= kEpRanks) throw std::invalid_argument(std::string(who) + ": rank outside [0, 6)");
@@ -827,9 +838,11 @@ private:
             b.base = static_cast<uint8_t*>(sycl::malloc_device(region_bytes_, q(r)));
             if (!b.base) throw std::runtime_error("Dsv41Ep6Comm: malloc_device failed on rank " + std::to_string(r));
         }
+        static std::atomic<uint32_t> next_ipc_tag{1};
+        tag_base_ = next_ipc_tag.fetch_add(kEpRanks, std::memory_order_relaxed);
         for (int r = 0; r < kEpRanks; ++r) {
             q(r).memset(own(r), 0, region_bytes_);
-            const uint32_t tag = 0xE6000000u + static_cast<uint32_t>(r) * 0x101u;
+            const uint32_t tag = rank_tag(r);
             q(r).memcpy(own(r), &tag, sizeof(tag));
             q(r).wait_and_throw();
         }
@@ -854,7 +867,7 @@ private:
                 uint32_t got = 0;
                 q(d).memcpy(&got, import_[d][s], sizeof(got));
                 q(d).wait_and_throw();
-                if (got != 0xE6000000u + static_cast<uint32_t>(s) * 0x101u) {
+                if (got != rank_tag(s)) {
                     peer_ok_[d][s] = false;
                     edge_why_[d][s] = "import tag mismatch";
                 }
@@ -876,6 +889,7 @@ private:
                     if (d != s && edge_why_[d][s].empty()) edge_why_[d][s] = "zeMemGetIpcHandle failed";
                 continue;
             }
+            exported_ipc_[static_cast<size_t>(s)] = true;
             for (int d = 0; d < kEpRanks; ++d) {
                 if (d == s || peer_ok_[d][s] || !edge_why_[d][s].empty()) continue;
                 ze_bool_t can = 0;
@@ -920,14 +934,36 @@ private:
         }
         for (int r = 0; r < kEpRanks; ++r) {
             RankBuf& b = buf_[static_cast<size_t>(r)];
-            if (!b.base) continue;
+            if (!b.base) {
+                exported_ipc_[static_cast<size_t>(r)] = false;
+                continue;
+            }
 #if defined(B70_DSV41_EP_HAS_L0)
             if (b.ze_alloc) {
+                if (q_[static_cast<size_t>(r)]) {
+                    try {
+                        q(r).memset(b.base, 0, sizeof(uint32_t));
+                        q(r).wait_and_throw();
+                    } catch (...) {}
+                }
                 if (ze_free_) (void)ze_free_(zctx_[r], b.base);
+#if defined(__linux__)
+                if (exported_ipc_[static_cast<size_t>(r)]) {
+                    static std::atomic<int> parked_ipc_fds{0};
+                    if (parked_ipc_fds.fetch_add(1, std::memory_order_relaxed) < 128) {
+                        (void)::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                    } else {
+                        parked_ipc_fds.fetch_sub(1, std::memory_order_relaxed);
+                    }
+                }
+#endif
+                exported_ipc_[static_cast<size_t>(r)] = false;
                 b.base = nullptr;
+                b.ze_alloc = false;
                 continue;
             }
 #endif
+            exported_ipc_[static_cast<size_t>(r)] = false;
             try { sycl::free(b.base, q(r)); } catch (...) {}
             b.base = nullptr;
         }

@@ -486,7 +486,11 @@ class DeepSeek41Graph final : public ModelGraph {
             const bool widen = t.type == GGML_BF16;
             if (src_off > t.nbytes || nbytes > t.nbytes - src_off || (widen && (nbytes & 1u)))
                 throw std::invalid_argument("DeepSeek41: invalid upload range for " + t.name);
-            const bool pread = barrier && t.file_ptr && t.file_ptr->data && t.host_ptr;
+            const size_t base_off = (t.file_ptr && t.file_ptr->data && t.host_ptr && t.host_ptr >= t.file_ptr->data)
+                                        ? size_t(t.host_ptr - t.file_ptr->data)
+                                        : SIZE_MAX;
+            const bool pread = barrier && base_off <= t.file_ptr->size && src_off <= t.file_ptr->size - base_off &&
+                               nbytes <= t.file_ptr->size - base_off - src_off;
             const size_t step = stage->size() / (widen ? 2 : 1);
             uint8_t* buf = stage->data();
             for (size_t off = 0; off < nbytes; off += step) {
@@ -695,11 +699,11 @@ class DeepSeek41Graph final : public ModelGraph {
     void load_parallel(const GGUFFile& g) {
         using namespace dsv41_graph_detail;
         LoadBarrier barrier;
-        std::array<std::thread, kRanks> workers;
-        std::array<std::exception_ptr, kRanks> errors{};
         // Keep staging alive even if submission or a wait fails, until every
         // worker has exited and the caller has drained all six queues.
         std::array<std::vector<uint8_t>, kRanks> stages;
+        std::array<std::thread, kRanks> workers;
+        std::array<std::exception_ptr, kRanks> errors{};
         std::exception_ptr failure;
         try {
             for (int r = 0; r < kRanks; ++r) {

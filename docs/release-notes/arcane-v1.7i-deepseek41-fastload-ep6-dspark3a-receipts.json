@@ -1,0 +1,121 @@
+{
+  "wave": "Wave-17I",
+  "version": "v1.7i",
+  "status": "ok",
+  "timestamp_utc": "2026-12-12T13:14:00+00:00",
+  "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d",
+  "total_new_gpu_faults": 0,
+  "zebins_spill_audit": {
+    "zebins": 51,
+    "total_kernels": 5584,
+    "spill_violations": 0,
+    "incremental_tu_rebuilt": "mla_moe_tu.o",
+    "cached_tus": 6,
+    "dsv41_ep_standalone": {
+      "zebins": 1,
+      "kernels": 6,
+      "grf_count": 128,
+      "simd_size": 16,
+      "spill_violations": 0
+    },
+    "dsv41_dspark_standalone_card5": {
+      "zebins": 1,
+      "kernels": 20,
+      "grf_count": 128,
+      "simd_size": 16,
+      "spill_violations": 0
+    }
+  },
+  "track_a_deepseek41_fastload_and_ep6": {
+    "status": "ok",
+    "carbon_pro_audit": "3bab7532 (0 P0, 0 P1, 3 P2 fixed)",
+    "prs_and_issues_resolved": ["#354", "#353", "#355"],
+    "ep_gather_runs_sweep": {
+      "order": [0, 1, 1, 0],
+      "single_card_avg_us": {
+        "runs_0": [113.0, 114.5],
+        "runs_1": [81.9, 83.1]
+      },
+      "six_cards_avg_us": {
+        "runs_0": [268.3, 269.4],
+        "runs_1": [190.7, 192.0]
+      },
+      "planned_copies_across_144_cases": {
+        "runs_0": 5400,
+        "runs_1": 2915,
+        "reduction_pct": 46.0
+      },
+      "staged_vs_p2p_memcmp_bytes": 201004896,
+      "staged_vs_p2p_identical": true,
+      "all_exact": true
+    },
+    "6x_b70_lossless": {
+      "status": "ok",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+      "mode": "lossless",
+      "kv": "f16",
+      "ctx": 4096,
+      "cards": "0,1,2,3,4,5",
+      "p2p_edges": "30/30",
+      "nop2p_edges": "0/30",
+      "total_vram_gib": 154.73,
+      "host_mem_avail_min_gib": 4.84,
+      "6x_cold_load_s": 41.5,
+      "6x_nop2p_cold_load_s": 41.8,
+      "6x_cold_load_speedup_vs_w17h": 8.04,
+      "6x_mean_prefill_tok_s": 31.83,
+      "6x_mean_decode_tok_s": 16.47,
+      "6x_code_prefill_tok_s": 26.89,
+      "6x_code_decode_tok_s": 16.25,
+      "6x_math_prefill_tok_s": 33.55,
+      "6x_math_decode_tok_s": 16.52,
+      "6x_prose_prefill_tok_s": 35.05,
+      "6x_prose_decode_tok_s": 16.63,
+      "ep_exchange_calls": 10360,
+      "ep_exchange_ms": 13682.0,
+      "golden_parity_tokens_exact": "217/217",
+      "chunk_split_exact_parity": true,
+      "p2p_vs_staged_exact_parity": true,
+      "p256_row_invariant_ab": {
+        "row_invariant_1_prefill_tok_s": 32.8,
+        "row_invariant_1_prefill_ms": 7804.59,
+        "row_invariant_1_decode_tok_s": 15.73,
+        "row_invariant_0_prefill_tok_s": 64.45,
+        "row_invariant_0_prefill_ms": 3972.22,
+        "row_invariant_0_decode_tok_s": 15.37,
+        "prefill_speedup": 1.96,
+        "tokens_identical": false,
+        "first_diff_index": 5
+      }
+    }
+  },
+  "track_b_dspark_phase3a": {
+    "status": "ok",
+    "files": [
+      "arcane/include/kernels/quant/xe2_dsv41_mxfp4.hpp",
+      "arcane/src/models/deepseek41_dspark_core.hpp",
+      "arcane/tests/test_dsv41_dspark_gpu.cpp"
+    ],
+    "carbon_pro_audit": "d979b74e (0 P0, 3 P1 fixed, 5 P2 fixed)",
+    "cpu_test_real_passed": 25,
+    "cpu_test_absent_ci_passed": 19,
+    "card5_gpu_test_passed": 54,
+    "gpu_test_failed": 0,
+    "zero_ulp_mxfp4_and_markov_col": true,
+    "new_gpu_faults": 0
+  },
+  "glm47_flash_regression_check": {
+    "status": "ok",
+    "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+    "cards": "0",
+    "mode": "lossless",
+    "kv": "f16",
+    "vram_gib": 16.6,
+    "cold_load_s": 93.95,
+    "prefill_tokens": 16,
+    "prefill_tok_s": 103.44,
+    "decode_steps": 32,
+    "decode_tok_s": 95.04,
+    "new_gpu_faults": 0
+  }
+}
