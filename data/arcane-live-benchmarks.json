@@ -1,10 +1,10 @@
 {
-  "version": "v1.7n",
-  "wave": "Wave-17N",
-  "timestamp_utc": "2026-12-12T18:16:00+00:00",
+  "version": "v1.7o",
+  "wave": "Wave-17O",
+  "timestamp_utc": "2026-12-12T19:03:00+00:00",
   "commit": null,
   "date": "2026-12-12",
-  "latest_receipt": "docs/release-notes/arcane-v1.7n-deepseek41-mixed-hits-hist-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -232,6 +232,14 @@
       "version": "v1.7n",
       "wave": "Wave-17N",
       "timestamp_utc": "2026-12-12T18:16:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json",
+      "sha256": "f0627bf12d631926f60573d4f00a246a240be544b8bbfb6678517dd3c8eb3b38",
+      "version": "v1.7o",
+      "wave": "Wave-17O",
+      "timestamp_utc": "2026-12-12T19:03:00+00:00",
       "commit": null
     }
   ],
@@ -3783,6 +3791,177 @@
         "decode_tok_s": 93.02
       },
       "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "w17o_1_mean_decode_tok_s": 45.11,
+        "w17o_0_mean_decode_tok_s": 44.96,
+        "w17o_1_mean_prefill_tok_s": 95.84,
+        "w17o_0_mean_prefill_tok_s": 96.12,
+        "w17o_1_p256_prefill_tok_s": 108.15,
+        "w17o_0_p256_prefill_tok_s": 107.2,
+        "w17o_1_p256_decode_tok_s": 39.42,
+        "w17o_0_p256_decode_tok_s": 39.06,
+        "w17o_1_p2048_prefill_tok_s": 87.93,
+        "w17o_0_p2048_prefill_tok_s": 87.39,
+        "w17o_1_p2048_decode_tok_s": 46.77,
+        "w17o_0_p2048_decode_tok_s": 46.52,
+        "seed42_decode_tok_s": 44.96
+      },
+      "checks": {
+        "exact_golden_217": true,
+        "exact_p256_33": true,
+        "exact_p2048_17": true,
+        "exact_seed42_33": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba/arm0_w17o_1",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "prefill_tok_s": 95.31,
+        "decode_tok_s": 45.12,
+        "code_prefill_tok_s": 62.51,
+        "code_decode_tok_s": 44.71,
+        "math_prefill_tok_s": 113.53,
+        "math_decode_tok_s": 57.2,
+        "prose_prefill_tok_s": 109.89,
+        "prose_decode_tok_s": 33.46,
+        "p256_prefill_tok_s": 107.85,
+        "p256_decode_tok_s": 39.27,
+        "p2048_prefill_tok_s": 87.93,
+        "p2048_decode_tok_s": 46.76
+      },
+      "checks": {
+        "exact_golden_217": true,
+        "exact_p256_33": true,
+        "exact_p2048_17": true,
+        "exact_seed42_33": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba/arm1_w17o_0",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "prefill_tok_s": 96.16,
+        "decode_tok_s": 44.96,
+        "code_prefill_tok_s": 64.55,
+        "code_decode_tok_s": 44.45,
+        "math_prefill_tok_s": 113.42,
+        "math_decode_tok_s": 57.02,
+        "prose_prefill_tok_s": 110.51,
+        "prose_decode_tok_s": 33.4,
+        "p256_prefill_tok_s": 107.28,
+        "p256_decode_tok_s": 39.05,
+        "p2048_prefill_tok_s": 87.44,
+        "p2048_decode_tok_s": 46.58
+      },
+      "checks": {
+        "exact_golden_217": true,
+        "exact_p256_33": true,
+        "exact_p2048_17": true,
+        "exact_seed42_33": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba/arm2_w17o_0",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "prefill_tok_s": 96.09,
+        "decode_tok_s": 44.96,
+        "code_prefill_tok_s": 63.43,
+        "code_decode_tok_s": 44.49,
+        "math_prefill_tok_s": 113.82,
+        "math_decode_tok_s": 57.03,
+        "prose_prefill_tok_s": 111.01,
+        "prose_decode_tok_s": 33.37,
+        "p256_prefill_tok_s": 107.12,
+        "p256_decode_tok_s": 39.07,
+        "p2048_prefill_tok_s": 87.35,
+        "p2048_decode_tok_s": 46.46
+      },
+      "checks": {
+        "exact_golden_217": true,
+        "exact_p256_33": true,
+        "exact_p2048_17": true,
+        "exact_seed42_33": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba/arm3_w17o_1",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "prefill_tok_s": 96.36,
+        "decode_tok_s": 45.1,
+        "code_prefill_tok_s": 64.18,
+        "code_decode_tok_s": 44.72,
+        "math_prefill_tok_s": 113.35,
+        "math_decode_tok_s": 57.09,
+        "prose_prefill_tok_s": 111.54,
+        "prose_decode_tok_s": 33.5,
+        "p256_prefill_tok_s": 108.45,
+        "p256_decode_tok_s": 39.58,
+        "p2048_prefill_tok_s": 87.93,
+        "p2048_decode_tok_s": 46.77
+      },
+      "checks": {
+        "exact_golden_217": true,
+        "exact_p256_33": true,
+        "exact_p2048_17": true,
+        "exact_seed42_33": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17n_baseline_6x_ref",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "mean_prefill_tok_s": 94.68,
+        "mean_decode_tok_s": 43.97,
+        "code_prefill_tok_s": 59.73,
+        "code_decode_tok_s": 42.0,
+        "math_prefill_tok_s": 113.55,
+        "math_decode_tok_s": 57.2,
+        "prose_prefill_tok_s": 110.76,
+        "prose_decode_tok_s": 32.7,
+        "p256_prefill_tok_s": 107.18,
+        "p256_decode_tok_s": 37.68,
+        "p2048_prefill_tok_s": 87.35,
+        "p2048_decode_tok_s": 46.53
+      },
+      "checks": {
+        "exact_golden_217": true,
+        "exact_p256_33": true,
+        "exact_p2048_17": true,
+        "exact_seed42_33": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_glm47_flash_1x_regression_check",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+      "cards": null,
+      "mode": "lossless",
+      "prefill_tokens": 16,
+      "metrics": {
+        "prefill_ms": 128.91,
+        "prefill_tok_s": 124.12,
+        "decode_ms": 334.2,
+        "decode_tok_s": 95.75
+      },
+      "checks": {}
     }
   ],
   "multimodal": {
@@ -4283,7 +4462,13 @@
         "docs/release-notes/arcane-v1.7n-deepseek41-mixed-hits-hist-receipts.json#/track_a_deepseek41_6xb70_lossless/pmin_030_6x_abba/arm0_pmin_030",
         "docs/release-notes/arcane-v1.7n-deepseek41-mixed-hits-hist-receipts.json#/track_a_deepseek41_6xb70_lossless/pmin_030_6x_abba/arm1_pmin_000",
         "docs/release-notes/arcane-v1.7n-deepseek41-mixed-hits-hist-receipts.json#/track_a_deepseek41_6xb70_lossless/pmin_030_6x_abba/arm2_pmin_000",
-        "docs/release-notes/arcane-v1.7n-deepseek41-mixed-hits-hist-receipts.json#/track_a_deepseek41_6xb70_lossless/pmin_030_6x_abba/arm3_pmin_030"
+        "docs/release-notes/arcane-v1.7n-deepseek41-mixed-hits-hist-receipts.json#/track_a_deepseek41_6xb70_lossless/pmin_030_6x_abba/arm3_pmin_030",
+        "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba",
+        "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba/arm0_w17o_1",
+        "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba/arm1_w17o_0",
+        "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba/arm2_w17o_0",
+        "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17o_6x_abba/arm3_w17o_1",
+        "docs/release-notes/arcane-v1.7o-deepseek41-q2khits-async-ep-pmin-receipts.json#/track_a_deepseek41_6xb70_lossless/w17n_baseline_6x_ref"
       ]
     },
     "128k": {

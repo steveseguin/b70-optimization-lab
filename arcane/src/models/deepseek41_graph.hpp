@@ -110,6 +110,7 @@ inline const char* type_name(uint32_t t) {
         case GGML_Q6_K: return "Q6_K";
         case GGML_Q5_K: return "Q5_K";
         case GGML_Q2_K: return "Q2_K";
+        case GGML_Q3_K: return "Q3_K";
         case GGML_IQ1_S: return "IQ1_S";
         case GGML_IQ2_XXS: return "IQ2_XXS";
         case GGML_IQ2_XS: return "IQ2_XS";
@@ -121,9 +122,7 @@ inline const char* type_name(uint32_t t) {
 
 // Projection types this graph sends to launch_gemm. Anything else fails at load, not mid-forward.
 inline bool dense_type_ok(uint32_t t) { return t == GGML_Q8_0 || t == GGML_Q6_K || t == GGML_Q5_K; }
-inline bool expert_type_ok(uint32_t t) {
-    return dsv41_hits_iquant_supported(t) || t == GGML_Q2_K;
-}
+inline bool expert_type_ok(uint32_t t) { return dsv41_hits_iquant_supported(t); }
 
 inline std::string shape_str(const TensorInfo& t) {
     std::string s = "[";
@@ -291,7 +290,8 @@ class DeepSeek41Graph final : public ModelGraph {
     ModelConfig cfg;
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
     bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
-    bool fused_routed_hits = true, group_routed_hits = true, uniform_cnt_hits = true, hits_hist = false;
+    bool fused_routed_hits = true, group_routed_hits = true, uniform_cnt_hits = true, fuse_k23_hits = true,
+         hits_hist = false, ep_profile = false;
     float rms_eps = 1e-20f, hc_eps = 1e-6f, weights_scale = 1.5f;
     int hc_iters = 20;
     std::vector<Block> blocks;
@@ -320,7 +320,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // ---- telemetry ------------------------------------------------------------------------------------------------
     uint64_t n_chunks = 0, n_tokens = 0, n_handoffs = 0, n_hits = 0;
     std::array<uint64_t, 2> engram_wait_ns{};
-    double forward_s = 0.0;
+    double forward_s = 0.0, router_d2h_s = 0.0;
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0, spec_tokens = 0, spec_empty = 0;
     double spec_verify_s = 0.0;
     struct HitsPhaseHist {
@@ -1101,12 +1101,12 @@ class DeepSeek41Graph final : public ModelGraph {
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
-                     "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d ep_direct=%d\n",
+                     "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d async_combine=%d\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
-                     int(fused_routed_hits), int(group_routed_hits), int(uniform_cnt_hits),
-                     int(ep_comm->direct_combine_enabled()));
+                     int(fused_routed_hits), int(group_routed_hits), int(uniform_cnt_hits), int(fuse_k23_hits),
+                     int(ep_comm->direct_combine_enabled()), int(ep_comm->async_combine_enabled()));
     }
 
 public:
@@ -1122,7 +1122,9 @@ public:
         fused_routed_hits = env_flag("B70_DSV41_FUSED_HITS", true);
         group_routed_hits = env_flag("B70_DSV41_GROUP_EXPERT_HITS", true);
         uniform_cnt_hits = env_flag("B70_DSV41_HITS_UNIFORM_CNT", true);
+        fuse_k23_hits = dsv41_hits_fuse_k23_enabled();
         hits_hist = env_flag("B70_DSV41_HITS_HIST", false);
+        ep_profile = env_flag("B70_DSV41_EP_PROFILE", false);
         trace = env_flag("B70_DSV41_TRACE", false);
         packed_router_readback = env_flag("B70_DSV41_PACKED_ROUTER_READBACK", true);
         // DSpark: validate the whole draft file before any target weight is read.
@@ -1155,6 +1157,14 @@ public:
                 const auto& s = ep_comm->stats(p);
                 std::fprintf(stderr, "[DeepSeek41]   ep %-12s calls %llu  %.3f s  %.1f MiB\n", names[p],
                              (unsigned long long)s.calls, s.seconds, double(s.bytes) / double(1u << 20));
+            }
+            if (ep_profile && ep_comm->profile_ep_enabled()) {
+                const auto& sp = ep_comm->sub_profile();
+                std::fprintf(stderr,
+                             "[DeepSeek41] ep_profile: calls=%llu router_d2h=%.3fs pre_wait=%.3fs "
+                             "dispatch_enq=%.3fs experts_wait=%.3fs combine=%.3fs\n",
+                             (unsigned long long)sp.calls, router_d2h_s, sp.pre_wait_s,
+                             sp.dispatch_enq_s, sp.experts_wait_s, sp.combine_s);
             }
         }
         if (dspark && (spec_steps || spec_empty)) {
@@ -1375,9 +1385,12 @@ private:
         if (n_hits < 1 || n_hits > M * kTopK || M > max_chunk)
             throw std::runtime_error("DeepSeek41: invalid routed hit count");
         const bool independent = row_invariant || verify_rows_ > 0 || M == 1;
+        auto can_fuse_type = [&](uint32_t t) {
+            return dsv41_hits_iquant_supported(t) && (fuse_k23_hits || !dsv41_hits_k23_type(t));
+        };
         const bool fuse = independent && fused_routed_hits &&
-                          e.gate.type == e.up.type && dsv41_hits_iquant_supported(e.gate.type);
-        const bool fuse_down = fuse && dsv41_hits_iquant_supported(e.down.type);
+                          e.gate.type == e.up.type && can_fuse_type(e.gate.type);
+        const bool fuse_down = fuse && can_fuse_type(e.down.type);
         ScaleWeights32 small{};
         std::array<float, kMaxChunk * kTopK> host_weights;
         float* weights = n_hits <= 32 ? small.w : host_weights.data();
@@ -1537,6 +1550,7 @@ private:
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
         // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
+        const double t_rt0 = ep_profile ? now_s() : 0.0;
         dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd);
         const size_t slots = size_t(M) * kTopK;
         auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
@@ -1554,6 +1568,7 @@ private:
             q.memcpy(host_w.data(), route_w, slots * sizeof(float));
             q.wait_and_throw();
         }
+        if (ep_profile) router_d2h_s += now_s() - t_rt0;
         const auto shared = [&] {
             project(q, b.sh_gate, rk.cur, rk.sh_g, M);
             project(q, b.sh_up, rk.cur, rk.sh_u, M);

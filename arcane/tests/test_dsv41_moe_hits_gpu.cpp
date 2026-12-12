@@ -21,7 +21,8 @@ using namespace b70;
 using dsv41_graph_detail::ScaleWeights32;
 using dsv41_graph_detail::launch_dsv41_scale_rows_f32;
 
-static_assert(!dsv41_hits_iquant_supported(GGML_Q2_K) && !dsv41_hits_iquant_supported(GGML_IQ3_S));
+static_assert(dsv41_hits_iquant_supported(GGML_Q2_K) && dsv41_hits_iquant_supported(GGML_Q3_K) &&
+              !dsv41_hits_iquant_supported(GGML_IQ3_S));
 
 // Exercise the host layout even in a syntax-only build. Expert 7 needs a
 // second group, and the repeated token in its first group has distinct weights.
@@ -88,7 +89,7 @@ void negative_tests(DeviceContext& dev) {
         }
     };
     reject("unordered queue", [&](Args& a) { a.queue = &unordered; });
-    reject("Q2_K", [](Args& a) { a.type = GGML_Q2_K; });
+    reject("IQ3_S", [](Args& a) { a.type = GGML_IQ3_S; });
     reject("null bank", [](Args& a) { a.w = nullptr; });
     reject("null up", [](Args& a) { a.up = nullptr; }, true);
     reject("null input", [](Args& a) { a.input = nullptr; });
@@ -123,15 +124,29 @@ struct Bank {
     uint8_t* data;
 
     Bank(DeviceContext& dev, std::mt19937& rng, uint32_t type, int experts, int rows, int cols, int pad)
-        : stride(ggml_row_bytes(type, cols) * rows + pad), data(dev.alloc_dev<uint8_t>(experts * stride)) {
-        const size_t block = ggml_block_bytes(type);
+        : stride(dsv41_hits_detail::hits_row_bytes(type, cols) * rows + pad),
+          data(dev.alloc_dev<uint8_t>(experts * stride)) {
+        const size_t block = dsv41_hits_detail::hits_block_bytes(type);
         std::vector<uint8_t> bytes(stride);
         for (int e = 0; e < experts; ++e) {
             for (auto& v : bytes) v = uint8_t(rng());
             for (size_t off = 0; off < stride - pad; off += block) {
-                const uint16_t scale = uint16_t((type == GGML_IQ1_S ? 0x2800 : 0x1800) + (rng() & 0x7ff));
-                bytes[off] = uint8_t(scale);
-                bytes[off + 1] = uint8_t(scale >> 8);
+                if (type == GGML_Q2_K) {
+                    const uint16_t d = uint16_t(0x1800 + (rng() & 0x7ff));
+                    const uint16_t dmin = uint16_t(0x1400 + (rng() & 0x7ff));
+                    bytes[off + 80] = uint8_t(d);
+                    bytes[off + 81] = uint8_t(d >> 8);
+                    bytes[off + 82] = uint8_t(dmin);
+                    bytes[off + 83] = uint8_t(dmin >> 8);
+                } else if (type == GGML_Q3_K) {
+                    const uint16_t d = uint16_t(0x1800 + (rng() & 0x7ff));
+                    bytes[off + 108] = uint8_t(d);
+                    bytes[off + 109] = uint8_t(d >> 8);
+                } else {
+                    const uint16_t scale = uint16_t((type == GGML_IQ1_S ? 0x2800 : 0x1800) + (rng() & 0x7ff));
+                    bytes[off] = uint8_t(scale);
+                    bytes[off + 1] = uint8_t(scale >> 8);
+                }
             }
             dev.q.memcpy(data + e * stride, bytes.data(), stride);
             dev.q.wait_and_throw();
@@ -140,6 +155,47 @@ struct Bank {
 
     const uint8_t* operator[](int e) const { return data + e * stride; }
 };
+
+// Matches xe2_gemv.hpp visit_k23_lane M=1 reference accumulation order bit-for-bit.
+template<uint32_t WType>
+struct K23RefGemvKernel {
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    size_t rb;
+    int N, K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int row = int(it.get_group(0)) * 8 + int(sg.get_group_linear_id());
+        if (row >= N) return;
+        const int lane = int(sg.get_local_linear_id());
+        const uint8_t* w = W + size_t(row) * rb;
+        float acc = 0.0f;
+        const int nb = K / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = w + size_t(b) * dsv41_hits_detail::hits_block_bytes(WType);
+            for (int i = lane; i < 256; i += 16)
+                acc = mac(acc, dequant_k23_value<WType>(blk, i), X[b * 256 + i]);
+        }
+        const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) Y[row] = sum;
+    }
+};
+
+inline void launch_k23_ref_gemm(sycl::queue& q, uint32_t type, const uint8_t* W, const float* x, float* y, int N, int K) {
+    const size_t rb = dsv41_hits_detail::hits_row_bytes(type, K);
+    const size_t groups = (size_t(N) + 7) / 8;
+    const sycl::nd_range<1> r{sycl::range<1>{groups * 128}, sycl::range<1>{128}};
+    if (type == GGML_Q2_K) q.parallel_for(r, K23RefGemvKernel<GGML_Q2_K>{W, x, y, rb, N, K});
+    else q.parallel_for(r, K23RefGemvKernel<GGML_Q3_K>{W, x, y, rb, N, K});
+}
 
 void exact(sycl::queue& q, const char* label, const float* ref, const float* got, size_t n) {
     std::vector<float> a(n), b(n + 1);
@@ -227,6 +283,10 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
     q.wait_and_throw();
 
     const auto gemm = [&](const uint8_t* w, const float* input, float* dst, int rows, int cols) {
+        if (dsv41_hits_k23_type(type)) {
+            launch_k23_ref_gemm(q, type, w, input, dst, rows, cols);
+            return;
+        }
         if (!try_launch_iquant_gemm(q, type, w, input, dst, rows, cols, 1))
             throw std::runtime_error("M=1 reference GEMM rejected");
     };
@@ -289,6 +349,64 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
             }
         }
     };
+    // Benchmark Block-0-shaped Q2_K down: M=1 serial GEMV + scale vs grouped uniform_cnt=1 HitSlm down.
+    if (E == 5120 && type == GGML_Q2_K) {
+        std::vector<float> h_act(size_t(capacity) * FF);
+        for (size_t i = 0; i < h_act.size(); ++i)
+            h_act[i] = float(rng() >> 8) * 0x1p-23f - 1.0f;
+        q.memcpy(act_ref, h_act.data(), h_act.size() * sizeof(float));
+        q.wait_and_throw();
+        for (int n : {9, 36}) {
+            Dsv41HitPack36 qp{};
+            ScaleWeights32 qp_small{};
+            for (int h = 0; h < n; ++h) {
+                qp.token_idx[h] = uint16_t(h);
+                qp.local_expert[h] = uint16_t(h < 4 ? 0 : (1 + (h - 4) % (experts - 1)));
+                qp.weight[h] = float(1 + (h % 13)) / 17.0f;
+                if (h < 32) qp_small.w[h] = qp.weight[h];
+            }
+            if (n > 32) {
+                q.memcpy(weights, qp.weight, size_t(n) * sizeof(float));
+                q.wait_and_throw();
+            }
+            const auto run_ref_down = [&] {
+                for (int h = 0; h < n; ++h)
+                    launch_k23_ref_gemm(q, GGML_Q2_K, down[qp.local_expert[h]], act_ref + size_t(h) * FF,
+                                        out_ref + size_t(h) * E, E, FF);
+                launch_dsv41_scale_rows_f32<E>(q, out_ref, n, qp_small, n > 32 ? weights : nullptr);
+            };
+            const auto run_fused_down = [&] {
+                launch_dsv41_routed_hits_down_scale(q, GGML_Q2_K, down.data, down.stride, act_ref, out, qp, n,
+                                                    experts, E, FF, true, true);
+            };
+            q.memset(out_ref, 0xff, size_t(n) * E * sizeof(float));
+            q.memset(out, 0xff, (size_t(n) * E + 1) * sizeof(float));
+            run_ref_down();
+            run_fused_down();
+            exact(q, "Q2_K down parity", out_ref, out, size_t(n) * E);
+            const auto measure = [&](auto fn) {
+                using Clock = std::chrono::steady_clock;
+                const auto begin = Clock::now();
+                fn();
+                q.wait_and_throw();
+                return std::chrono::duration<double, std::micro>(Clock::now() - begin).count();
+            };
+            std::array<double, 40> a, b;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (i % 2 == 0) a[i] = measure(run_ref_down);
+                b[i] = measure(run_fused_down);
+                if (i % 2 != 0) a[i] = measure(run_ref_down);
+            }
+            auto med = [](auto v) {
+                std::sort(v.begin(), v.end());
+                return (v[v.size() / 2 - 1] + v[v.size() / 2]) / 2.0;
+            };
+            const double ref_us = med(a), fused_us = med(b);
+            std::printf("Card 5 Q2_K down FF=%d E=%d hits=%d: serial=%.2f us fused=%.2f us (%.3fx)\n",
+                        FF, E, n, ref_us, fused_us, ref_us / fused_us);
+        }
+        return;
+    }
     if (benchmark) {
         // 1. All-distinct control (hits=9, unique=9: 9x1).
         for (int h = 0; h < 9; ++h) { pack.token_idx[h] = uint16_t(h % 6); pack.local_expert[h] = uint16_t(h); }
@@ -429,9 +547,10 @@ int main() {
                 throw std::runtime_error("I-quant sign lookup mismatch");
         DeviceContext dev(sycl::device{sycl::gpu_selector_v}, 5);
         negative_tests(dev);
-        for (auto type : {GGML_IQ1_S, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS})
+        for (auto type : {GGML_IQ1_S, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_Q2_K, GGML_Q3_K})
             exercise<37>(dev, type, 512, 512);
         exercise<5120>(dev, GGML_IQ2_S, 5120, 2304, true);
+        exercise<5120>(dev, GGML_Q2_K, 5120, 1536, true);
         std::puts("ALL PASS: Card 5 routed hits, 0-ULP");
         return 0;
     } catch (const std::exception& e) {

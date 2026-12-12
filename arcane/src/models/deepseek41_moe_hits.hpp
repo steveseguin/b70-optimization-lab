@@ -30,6 +30,15 @@ inline bool dsv41_hits_uniform_cnt_enabled() {
     return enabled;
 }
 
+inline bool dsv41_hits_fuse_k23_enabled() {
+    static const bool enabled = env_flag("B70_DSV41_HITS_FUSE_K23", true);
+    return enabled;
+}
+
+inline constexpr bool dsv41_hits_k23_type(uint32_t t) {
+    return t == GGML_Q2_K || t == GGML_Q3_K;
+}
+
 // Group metadata followed by contiguous hits. Only the metadata is reordered:
 // activation and output buffers always use the original slice-relative slots.
 struct Dsv41GroupedHitPack36 {
@@ -75,7 +84,7 @@ inline constexpr Dsv41GroupedHitPack36 make_grouped_hit_pack(const Dsv41HitPack3
 
 inline constexpr bool dsv41_hits_iquant_supported(uint32_t t) {
     return t == GGML_IQ1_S || t == GGML_IQ2_XXS || t == GGML_IQ2_XS ||
-           t == GGML_IQ2_S || t == GGML_IQ3_XXS;
+           t == GGML_IQ2_S || t == GGML_IQ3_XXS || t == GGML_Q2_K || t == GGML_Q3_K;
 }
 
 // The graph, DSpark and the standalone parity test share the serial scale kernel.
@@ -159,6 +168,20 @@ struct Layout {
           jobs(dsv41::moe_detail::product(size_t(n_groups), jobs_per_group)) {}
 };
 
+template<uint32_t WType>
+inline constexpr bool is_k23() {
+    return WType == GGML_Q2_K || WType == GGML_Q3_K;
+}
+
+inline constexpr size_t hits_block_bytes(uint32_t t) {
+    return t == GGML_Q2_K ? 84u : (t == GGML_Q3_K ? 110u : iquant_detail::block_bytes(t));
+}
+
+inline size_t hits_row_bytes(uint32_t t, int cols) {
+    return dsv41_hits_k23_type(t) ? dsv41::moe_detail::product(size_t(cols) / 256u, hits_block_bytes(t))
+                                  : iquant_detail::row_bytes(t, cols);
+}
+
 // X is indexed by token for gate/up and by hit for down.
 inline size_t validate(sycl::queue& q, uint32_t type, const float* X, float* out,
                        const Dsv41HitPack36& pack, int n_hits, int n_local_experts,
@@ -175,7 +198,7 @@ inline size_t validate(sycl::queue& q, uint32_t type, const float* X, float* out
             throw std::invalid_argument("DSV41 invalid routed hit");
     }
     disjoint(out, product(n_hits, rows), X, product(input_rows, cols));
-    return iquant_detail::row_bytes(type, cols);
+    return hits_row_bytes(type, cols);
 }
 
 inline void check_bank(const uint8_t* W, size_t stride, int n_local_experts, size_t rb,
@@ -188,6 +211,8 @@ inline void check_bank(const uint8_t* W, size_t stride, int n_local_experts, siz
 
 template<class Launch>
 inline void dispatch(sycl::queue& q, uint32_t type, Launch launch) {
+    if (type == GGML_Q2_K) return launch.template operator()<GGML_Q2_K>(nullptr);
+    if (type == GGML_Q3_K) return launch.template operator()<GGML_Q3_K>(nullptr);
     const auto* lut = iquant_detail::device_lut(q);
     if (!lut) throw std::runtime_error("DSV41 I-quant LUT allocation failed");
     switch (type) {
@@ -327,23 +352,51 @@ inline constexpr Dsv41DownScalarPack36 make_down_scalar_pack(const Dsv41GroupedH
     return s;
 }
 
+template<uint32_t WType>
+struct HitsGridTraits {
+    using T = typename iquant_detail::IqGrid<WType>::T;
+    static constexpr int N = iquant_detail::IqGrid<WType>::N;
+    static const T* global(const iquant_detail::DeviceLut* lut) {
+        return iquant_detail::IqGrid<WType>::global(lut);
+    }
+    static const T* slm_for_max1(sycl::nd_item<1> it, const iquant_detail::DeviceLut* lut) {
+        return iquant_detail::iq_grid_slm<WType>(it, lut);
+    }
+};
+
+template<>
+struct HitsGridTraits<GGML_Q2_K> {
+    using T = uint8_t;
+    static constexpr int N = 1;
+    static const T* global(const iquant_detail::DeviceLut*) { return nullptr; }
+    static const T* slm_for_max1(sycl::nd_item<1>, const iquant_detail::DeviceLut*) { return nullptr; }
+};
+
+template<>
+struct HitsGridTraits<GGML_Q3_K> : HitsGridTraits<GGML_Q2_K> {};
+
 template<uint32_t WType, int MaxCnt>
 struct HitSlm {
-    using GT = typename iquant_detail::IqGrid<WType>::T;
-    GT grid[iquant_detail::IqGrid<WType>::N];
-    float x[MaxCnt][16 * 17]; // 17-float stride avoids 32-bank SLM conflicts across 16 lanes
+    using GT = typename HitsGridTraits<WType>::T;
+    alignas(16) float x[MaxCnt][16 * 17]; // 17-float stride avoids 32-bank SLM conflicts across 16 lanes
+    GT grid[HitsGridTraits<WType>::N];
 };
 
 template<uint32_t WType>
 struct SingleDot {
     const iquant_detail::DeviceLut* lut;
-    const typename iquant_detail::IqGrid<WType>::T* gridt;
+    const typename HitsGridTraits<WType>::T* gridt;
     int lane;
     const float* x0;
 
     [[gnu::always_inline]] void operator()(const uint8_t* blk, int k0, float& a0) const {
-        auto visit = [&](int k, float w) { a0 = mac(a0, w, x0[k]); };
-        iquant_detail::visit_block_g<WType, WType != GGML_IQ2_S>(blk, lut, gridt, k0, lane, visit);
+        if constexpr (is_k23<WType>()) {
+            for (int i = lane; i < 256; i += 16)
+                a0 = mac(a0, dequant_k23_value<WType>(blk, i), x0[k0 + i]);
+        } else {
+            auto visit = [&](int k, float w) { a0 = mac(a0, w, x0[k]); };
+            iquant_detail::visit_block_g<WType, WType != GGML_IQ2_S>(blk, lut, gridt, k0, lane, visit);
+        }
     }
 };
 
@@ -352,20 +405,31 @@ struct SingleDot {
 template<uint32_t WType, int MaxCnt>
 struct GroupDot {
     const iquant_detail::DeviceLut* lut;
-    const typename iquant_detail::IqGrid<WType>::T* gridt;
+    const typename HitsGridTraits<WType>::T* gridt;
     int lane;
     const float *sx0, *sx1, *sx2, *sx3;
 
     [[gnu::always_inline]] void operator()(const uint8_t* blk, int k0, float& a0, float& a1, float& a2, float& a3) const {
-        const int k_lane = k0 + lane * 16;
-        auto visit = [&](int k, float w) {
-            const int idx = k - k_lane;
-            a0 = mac(a0, w, sx0[idx]);
-            if constexpr (MaxCnt >= 2) a1 = mac(a1, w, sx1[idx]);
-            if constexpr (MaxCnt >= 3) a2 = mac(a2, w, sx2[idx]);
-            if constexpr (MaxCnt >= 4) a3 = mac(a3, w, sx3[idx]);
-        };
-        iquant_detail::visit_block_g<WType, WType != GGML_IQ2_S>(blk, lut, gridt, k0, lane, visit);
+        if constexpr (is_k23<WType>()) {
+            for (int sub = 0; sub < 16; ++sub) {
+                const float w = dequant_k23_value<WType>(blk, sub * 16 + lane);
+                const int idx = sub * 17;
+                a0 = mac(a0, w, sx0[idx]);
+                if constexpr (MaxCnt >= 2) a1 = mac(a1, w, sx1[idx]);
+                if constexpr (MaxCnt >= 3) a2 = mac(a2, w, sx2[idx]);
+                if constexpr (MaxCnt >= 4) a3 = mac(a3, w, sx3[idx]);
+            }
+        } else {
+            const int k_lane = k0 + lane * 16;
+            auto visit = [&](int k, float w) {
+                const int idx = k - k_lane;
+                a0 = mac(a0, w, sx0[idx]);
+                if constexpr (MaxCnt >= 2) a1 = mac(a1, w, sx1[idx]);
+                if constexpr (MaxCnt >= 3) a2 = mac(a2, w, sx2[idx]);
+                if constexpr (MaxCnt >= 4) a3 = mac(a3, w, sx3[idx]);
+            };
+            iquant_detail::visit_block_g<WType, WType != GGML_IQ2_S>(blk, lut, gridt, k0, lane, visit);
+        }
     }
 };
 
@@ -418,7 +482,7 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
         };
         const float* x0 = token(gs);
         if constexpr (MaxCnt == 1) {
-            const auto* gridt = iquant_detail::iq_grid_slm<WType>(it, lut);
+            const auto* gridt = dsv41_hits_detail::HitsGridTraits<WType>::slm_for_max1(it, lut);
             if (!active) return;
             const dsv41_hits_detail::SingleDot<WType> dot{lut, gridt, lane, x0};
             const uint8_t* g0 = W_gate + le * exp_bytes_gate + size_t(ff0) * layout.rb;
@@ -427,7 +491,7 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
             const uint8_t* u1 = ff0 + 1 < FF ? u0 + layout.rb : u0;
             float ag0 = 0, ag1 = 0, au0 = 0, au1 = 0;
             for (int b = 0; b < K / 256; ++b) {
-                const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
+                const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(WType);
                 const int k0 = b * 256;
                 dot(g0 + off, k0, ag0);
                 dot(u0 + off, k0, au0);
@@ -440,13 +504,16 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
             auto& slm = *sycl::ext::oneapi::group_local_memory_for_overwrite<
                 dsv41_hits_detail::HitSlm<WType, MaxCnt>>(it.get_group());
             const int tid = int(it.get_local_linear_id());
-            const auto* gsrc = iquant_detail::IqGrid<WType>::global(lut);
-            for (int i = tid; i < iquant_detail::IqGrid<WType>::N; i += int(iquant_detail::WG_SG * iquant_detail::SG))
-                slm.grid[i] = gsrc[i];
+            if constexpr (!dsv41_hits_detail::is_k23<WType>()) {
+                const auto* gsrc = dsv41_hits_detail::HitsGridTraits<WType>::global(lut);
+                for (int i = tid; i < dsv41_hits_detail::HitsGridTraits<WType>::N;
+                     i += int(iquant_detail::WG_SG * iquant_detail::SG))
+                    slm.grid[i] = gsrc[i];
+            }
 
             if (uniform_cnt && cnt == 1) {
                 // Barrier publishes slm.grid before any subgroup-uniform early exit.
-                sycl::group_barrier(it.get_group());
+                if constexpr (!dsv41_hits_detail::is_k23<WType>()) sycl::group_barrier(it.get_group());
                 if (!active) return;
                 const dsv41_hits_detail::SingleDot<WType> dot{lut, slm.grid, lane, x0};
                 const uint8_t* g0 = W_gate + le * exp_bytes_gate + size_t(ff0) * layout.rb;
@@ -455,7 +522,7 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
                 const uint8_t* u1 = ff0 + 1 < FF ? u0 + layout.rb : u0;
                 float ag0 = 0, ag1 = 0, au0 = 0, au1 = 0;
                 for (int b = 0; b < K / 256; ++b) {
-                    const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
+                    const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(WType);
                     const int k0 = b * 256;
                     dot(g0 + off, k0, ag0);
                     dot(u0 + off, k0, au0);
@@ -472,7 +539,7 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
                 const float* x1 = (CurCnt >= 2 && cnt > 1) ? token(gs + 1) : x0;
                 const float* x2 = (CurCnt >= 3 && cnt > 2) ? token(gs + 2) : x0;
                 const float* x3 = (CurCnt >= 4 && cnt > 3) ? token(gs + 3) : x0;
-                const int lane_slm = lane * 17;
+                const int lane_slm = dsv41_hits_detail::is_k23<WType>() ? lane : (lane * 17);
                 const float* sx0 = &slm.x[0][lane_slm];
                 const float* sx1 = &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm];
                 const float* sx2 = &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm];
@@ -506,7 +573,7 @@ struct Dsv41GateUpClampHitsKernel : dsv41_graph_detail::HitKernelProperties {
                     }
                     sycl::group_barrier(it.get_group());
                     if (active) {
-                        const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
+                        const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(WType);
                         dot(g0 + off, k0, ag0_0, ag1_0, ag2_0, ag3_0);
                         dot(u0 + off, k0, au0_0, au1_0, au2_0, au3_0);
                         dot(g1 + off, k0, ag0_1, ag1_1, ag2_1, ag3_1);
@@ -577,14 +644,14 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
         };
         const float* x0 = activation(gs);
         if constexpr (MaxCnt == 1) {
-            const auto* gridt = iquant_detail::iq_grid_slm<WType>(it, lut);
+            const auto* gridt = dsv41_hits_detail::HitsGridTraits<WType>::slm_for_max1(it, lut);
             if (!active) return;
             const dsv41_hits_detail::SingleDot<WType> dot{lut, gridt, lane, x0};
             const uint8_t* d0 = W_down + le * exp_bytes_down + size_t(e0) * layout.rb;
             const uint8_t* d1 = e0 + 1 < E ? d0 + layout.rb : d0;
             float ad0 = 0, ad1 = 0;
             for (int b = 0; b < FF / 256; ++b) {
-                const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
+                const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(WType);
                 const int k0 = b * 256;
                 dot(d0 + off, k0, ad0);
                 dot(d1 + off, k0, ad1);
@@ -594,19 +661,22 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
             auto& slm = *sycl::ext::oneapi::group_local_memory_for_overwrite<
                 dsv41_hits_detail::HitSlm<WType, MaxCnt>>(it.get_group());
             const int tid = int(it.get_local_linear_id());
-            const auto* gsrc = iquant_detail::IqGrid<WType>::global(lut);
-            for (int i = tid; i < iquant_detail::IqGrid<WType>::N; i += int(iquant_detail::WG_SG * iquant_detail::SG))
-                slm.grid[i] = gsrc[i];
+            if constexpr (!dsv41_hits_detail::is_k23<WType>()) {
+                const auto* gsrc = dsv41_hits_detail::HitsGridTraits<WType>::global(lut);
+                for (int i = tid; i < dsv41_hits_detail::HitsGridTraits<WType>::N;
+                     i += int(iquant_detail::WG_SG * iquant_detail::SG))
+                    slm.grid[i] = gsrc[i];
+            }
 
             if (uniform_cnt && cnt == 1) {
-                sycl::group_barrier(it.get_group());
+                if constexpr (!dsv41_hits_detail::is_k23<WType>()) sycl::group_barrier(it.get_group());
                 if (!active) return;
                 const dsv41_hits_detail::SingleDot<WType> dot{lut, slm.grid, lane, x0};
                 const uint8_t* d0 = W_down + le * exp_bytes_down + size_t(e0) * layout.rb;
                 const uint8_t* d1 = e0 + 1 < E ? d0 + layout.rb : d0;
                 float ad0 = 0, ad1 = 0;
                 for (int b = 0; b < FF / 256; ++b) {
-                    const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
+                    const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(WType);
                     const int k0 = b * 256;
                     dot(d0 + off, k0, ad0);
                     dot(d1 + off, k0, ad1);
@@ -620,7 +690,7 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
                 const float* x1 = (CurCnt >= 2 && cnt > 1) ? activation(gs + 1) : x0;
                 const float* x2 = (CurCnt >= 3 && cnt > 2) ? activation(gs + 2) : x0;
                 const float* x3 = (CurCnt >= 4 && cnt > 3) ? activation(gs + 3) : x0;
-                const int lane_slm = lane * 17;
+                const int lane_slm = dsv41_hits_detail::is_k23<WType>() ? lane : (lane * 17);
                 const float* sx0 = &slm.x[0][lane_slm];
                 const float* sx1 = &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm];
                 const float* sx2 = &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm];
@@ -651,7 +721,7 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
                     }
                     sycl::group_barrier(it.get_group());
                     if (active) {
-                        const size_t off = size_t(b) * iquant_detail::block_bytes(WType);
+                        const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(WType);
                         dot(d0 + off, k0, ad0_0, ad1_0, ad2_0, ad3_0);
                         dot(d1 + off, k0, ad0_1, ad1_1, ad2_1, ad3_1);
                     }

@@ -770,6 +770,7 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
                 CHECK(owner_calls == int(with_sh));
                 const double exchange_us = report_gather
                     ? 1e6 * (comm.stats(Dsv41Ep6Comm::kExchange).seconds - before) : 0.0;
+                comm.queue(owner).wait_and_throw();
                 fx.out[owner].download(got.data(), n * 4);
                 comm.queue(owner).memcpy(gat.data(), comm.last_gather_dev(owner), n * kTopK * 4);
                 comm.queue(owner).wait_and_throw();
@@ -793,6 +794,75 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
         std::printf("[%s] ep6_exchange gather_runs=%d owner=%d M=%d pattern=%d planned_copies=%zu "
                     "exchange_us=%.3f parity=%s\n", label, int(coalesce_gather), c.owner, c.M, c.pattern,
                     c.planned_copies, c.exchange_us, c.exact ? "exact" : "different");
+    // Pipeline stress: interleave try_enqueue_preexport_x -> handoff_owner_state / mirror_source20_rows ->
+    // back-to-back exchange_moe_ep6 across all 6 distinct owner buffers without draining fx.out in between so
+    // N-2 phase combines overlap and trigger wait_phase_combine(ph) inside exchange_impl.
+    std::array<std::vector<float>, kEpRanks> pipe_want;
+    std::array<int, kEpRanks> pipe_M{};
+    for (int step = 0; step < kEpRanks; ++step) {
+        const int owner = step;
+        const int next_owner = (step + 1) % kEpRanks;
+        const int M = (step % 2) ? 6 : 1;
+        pipe_M[step] = M;
+        const size_t n = size_t(M) * kEmbd;
+        std::vector<int32_t> ids(size_t(M) * kTopK);
+        std::vector<float> w(ids.size()), hx(n), hs(n), hpre(size_t(M) * kHcStreams), slots(n * kTopK),
+            hstreams(size_t(M) * kStreamFloats);
+        pipe_want[step].resize(n);
+        for (int m = 0; m < M; ++m)
+            for (int k = 0; k < kTopK; ++k) {
+                ids[size_t(m) * kTopK + k] = rng.below(kTotalExperts);
+                w[size_t(m) * kTopK + k] = rng.uniform(0.0f, 1.5f);
+            }
+        for (auto& v : hx) v = rng.uniform(-2.0f, 2.0f);
+        for (auto& v : hs) v = rng.uniform(-1.0f, 1.0f);
+        for (auto& v : hpre) v = rng.uniform(-1.0f, 1.0f);
+        for (auto& v : hstreams) v = rng.uniform(-1.0f, 1.0f);
+        for (int m = 0; m < M; ++m)
+            for (int k = 0; k < kTopK; ++k) {
+                const int id = ids[size_t(m) * kTopK + k];
+                const float b = expert_bias(id / 64, id % 64), wk = w[size_t(m) * kTopK + k];
+                for (int d = 0; d < kEmbd; ++d)
+                    slots[(size_t(m) * kTopK + k) * kEmbd + d] = (hx[size_t(m) * kEmbd + d] + b) * wk;
+            }
+        combine_ep6_slots_cpu(slots.data(), hs.data(), pipe_want[step].data(), M);
+        fx.x[owner].upload(hx.data(), n * 4);
+        fx.st_src[owner].upload(hstreams.data(), hstreams.size() * 4);
+        fx.pre_src[owner].upload(hpre.data(), hpre.size() * 4);
+        fx.st_dst[next_owner].poison();
+        fx.pre_dst[next_owner].poison();
+        fx.sh[owner].upload(hs.data(), n * 4);
+        fx.out[owner].poison();
+        (void)comm.try_enqueue_preexport_x(owner, fx.x[owner].as<float>(), M);
+        comm.handoff_owner_state(owner, next_owner, fx.st_src[owner].as<float>(), fx.pre_src[owner].as<float>(),
+                                 fx.st_dst[next_owner].as<float>(), fx.pre_dst[next_owner].as<float>(), M);
+        std::vector<float> gst(hstreams.size()), gpre(hpre.size());
+        fx.st_dst[next_owner].download(gst.data(), gst.size() * 4);
+        fx.pre_dst[next_owner].download(gpre.data(), gpre.size() * 4);
+        CHECK(std::memcmp(hstreams.data(), gst.data(), gst.size() * 4) == 0);
+        CHECK(std::memcmp(hpre.data(), gpre.data(), gpre.size() * 4) == 0);
+        std::vector<sycl::half> mr(64 * kCompRowHalfs, sycl::half(1.25f + 0.125f * float(step))), m4(64 * kCompRowHalfs), m5(64 * kCompRowHalfs);
+        fx.rows3.upload(mr.data(), mr.size() * 2);
+        fx.rows4.poison();
+        fx.rows5.poison();
+        comm.mirror_source20_rows(fx.rows3.as<sycl::half>(), fx.rows4.as<sycl::half>(), fx.rows5.as<sycl::half>(), 0,
+                                  64, nullptr, nullptr, nullptr, 0);
+        fx.rows4.download(m4.data(), m4.size() * 2);
+        fx.rows5.download(m5.data(), m5.size() * 2);
+        CHECK(std::memcmp(mr.data(), m4.data(), mr.size() * 2) == 0);
+        CHECK(std::memcmp(mr.data(), m5.data(), mr.size() * 2) == 0);
+        comm.exchange_moe_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), w.data(), run_local,
+                              fx.sh[owner].as<float>(), fx.out[owner].as<float>());
+    }
+    comm.wait_pending_combines();
+    for (int step = 0; step < kEpRanks; ++step) {
+        const size_t n = size_t(pipe_M[step]) * kEmbd;
+        std::vector<float> got(n);
+        comm.queue(step).wait_and_throw();
+        fx.out[step].download(got.data(), n * 4);
+        CHECK(std::memcmp(pipe_want[step].data(), got.data(), n * 4) == 0);
+        append(res.bytes, got);
+    }
     // Negative: unordered rejects and bad arguments.
     CHECK(throws<std::invalid_argument>([&] {
         comm.handoff_embedding_4_to_0(fx.embd_src.as<float>(), fx.embd_dst.as<float>(), Fixture::kMaxM + 1);
@@ -861,6 +931,7 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
                                                nullptr, fx.out[cur_owner].as<float>());
                 CHECK(calls == int(with_sh) && plan.total_hits() == ids.size());
                 if (skewed) CHECK(plan.rank_hits[size_t(cur_owner)].empty());
+                comm.queue(cur_owner).wait_and_throw();
                 fx.out[cur_owner].download(got.data(), bytes);
                 comm.queue(cur_owner).memcpy(gather.data(), comm.last_gather_dev(cur_owner), bytes * kDsparkTopK);
                 comm.queue(cur_owner).wait_and_throw();

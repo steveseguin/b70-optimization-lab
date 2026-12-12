@@ -232,7 +232,7 @@ public:
 
     // Up to nd (1..k) proposals for the tokens after `anchor`, the target's next input at position pos0. Waits for
     // its readback; never writes a ring. With B70_DSV41_DSPARK_PMIN > 0 the proposals stop at the first row whose
-    // confidence is below it, so the result may be 0.
+    // confidence is below it (at least min_nd_ proposals kept when min_nd_ > 0; 0 possible with min_nd_ == 0).
     int draft_block(int32_t anchor, int nd, int pos0, int32_t* out) {
         using namespace dsv41_graph_detail;
         if (!live_) throw std::logic_error("DSpark: drafter released");
@@ -544,7 +544,7 @@ private:
     // ---- loading ---------------------------------------------------------------------------------------------------
     static float read_p_min() {
         const char* s = std::getenv("B70_DSV41_DSPARK_PMIN");
-        if (!s || !*s) return 0.0f;
+        if (!s || !*s) return 0.30f;
         char* end = nullptr;
         const float v = std::strtof(s, &end);
         if (end == s || *end || !std::isfinite(v) || v < 0.0f || v > 1.0f)
