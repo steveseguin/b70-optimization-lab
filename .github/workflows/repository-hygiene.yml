@@ -179,13 +179,29 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # Historical PCI capture filenames contain ':' and cannot be checked out on Windows.
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /arcane/serve/universal_server.py
-            /arcane/serve/test_engine_pipe_wait.py
+      - name: Extract the test files from the exact PR merge commit
+        shell: pwsh
+        run: |
+          # Windows Git validates historical colon-containing paths even with a sparse checkout.
+          # Fetch commit metadata, then read just these blobs without materializing the tree.
+          git init --quiet
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch the PR merge commit" }
+          @'
+          from pathlib import Path
+          import os
+          import subprocess
+
+          for name in ("universal_server.py", "test_engine_pipe_wait.py"):
+              path = Path("arcane/serve") / name
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(subprocess.check_output(
+                  ["git", "cat-file", "blob", os.environ["GITHUB_SHA"] + ":" + path.as_posix()]
+              ))
+          '@ | python -
       - name: Test serving worker against real Windows subprocess pipes
         working-directory: arcane/serve
         run: python -B -m unittest -v test_engine_pipe_wait
