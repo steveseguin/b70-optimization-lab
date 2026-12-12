@@ -180,6 +180,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Historical PCI capture filenames contain ':' and cannot be checked out on Windows.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /arcane/serve/universal_server.py
+            /arcane/serve/test_engine_pipe_wait.py
       - name: Test serving worker against real Windows subprocess pipes
         working-directory: arcane/serve
         run: python -B -m unittest -v test_engine_pipe_wait
