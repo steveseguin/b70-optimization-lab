@@ -113,6 +113,36 @@ class RepositoryTests(unittest.TestCase):
         self.assertTrue(any("GLM-4.7" in r["model"] and r["mode"] == "lossless" for r in lab))
         self.assertNotIn("warm_cache", json.dumps(self.manifest["release"]))
 
+    def test_lab_cards_use_explicit_scope_without_guessing(self):
+        scope = "receipt.json#/track_reference_6x"
+        fixture = {
+            "ambiguous": {"rate_tok_s": 1},
+            "selector_only": {"cards": "0,1", "rate_tok_s": 1},
+            "local_tp2": {"rate_tok_s": 1},
+            "declared": {
+                "cards": "1x", "rate_tok_s": 1,
+                "arm": {"cards": "5", "rate_tok_s": 1, "nested": {"rate_tok_s": 1}},
+                "different_tp4": {"rate_tok_s": 1},
+                "different_metric": {"tp4_rate_tok_s": 1},
+                "different_declaration": {"cards": "4x", "rate_tok_s": 1},
+                "different_selector": {"cards": "0,1", "nested": {"rate_tok_s": 1}},
+            },
+        }
+        rows = {r["source"].removeprefix(scope): r["cards"]
+                for r in sync.lab_profiles(fixture, scope)}
+        self.assertEqual(rows, {
+            "/ambiguous": None,
+            "/selector_only": None,
+            "/local_tp2": "2x",
+            "/declared": "1x",
+            "/declared/arm": "1x",
+            "/declared/arm/nested": "1x",
+            "/declared/different_tp4": None,
+            "/declared/different_metric": None,
+            "/declared/different_declaration": None,
+            "/declared/different_selector/nested": None,
+        })
+
     def test_multimodal_latency_and_quality(self):
         media = self.manifest["multimodal"]
         for group in media.values():
