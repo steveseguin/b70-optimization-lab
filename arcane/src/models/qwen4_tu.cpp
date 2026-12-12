@@ -103,7 +103,7 @@ std::string take_qwen4_vision_path() {
 }
 } // namespace
 
-std::unique_ptr<ModelGraph> make_qwen4_graph_safetensors(const SafetensorsSet& sf, const std::vector<int>& cards,
+std::unique_ptr<ModelGraphBase> make_qwen4_graph_safetensors(const SafetensorsSet& sf, const std::vector<int>& cards,
                                                          int ctx_limit, bool use_q8_kv, int mtp_draft, int num_slots,
                                                          const AdaptiveMtpConfig& mtp_adaptive,
                                                          const std::string& dflash_dir, int spec_k) {
@@ -114,7 +114,7 @@ std::unique_ptr<ModelGraph> make_qwen4_graph_safetensors(const SafetensorsSet& s
     return g;
 }
 
-std::unique_ptr<ModelGraph> make_qwen4_graph_gguf(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+std::unique_ptr<ModelGraphBase> make_qwen4_graph_gguf(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                                   bool use_q8_kv, int mtp_draft, int num_slots,
                                                   const AdaptiveMtpConfig& mtp_adaptive, const std::string& dflash_dir,
                                                   int spec_k) {

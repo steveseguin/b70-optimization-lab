@@ -36,7 +36,7 @@ jobs:
           /usr/bin/ffmpeg -hide_banner -decoders | grep -F 'librsvg'
           /usr/bin/python3 -m venv "$RUNNER_TEMP/arcane-serve-tests"
           "$RUNNER_TEMP/arcane-serve-tests/bin/python" -m pip install --only-binary=:all: Pillow==13.0.0
-      - name: Test Arcane serving regressions
+      - name: Test Arcane serving regressions including Wave-17C tool calls, video and timings
         working-directory: arcane/serve
         timeout-minutes: 2
         run: |
@@ -151,10 +151,21 @@ jobs:
           python3 -B tests/test_w17b_moe_q6k_cpu.py
           python3 -B tests/test_w17b_dense_dpas_cpu.py
           python3 -B tests/test_windows_portability_cpu.py
-      - name: Test CLI Intel GPU profiles and site/TU coupling tooling
+      - name: Test Wave-17C KV growth, PTQ1, lookup and host CLI isolation on CPU
+        working-directory: arcane
+        timeout-minutes: 5
+        run: |
+          python3 -B tests/test_qwen35_vmm_kv_cpu.py
+          python3 -B tests/test_ptq10_336_cpu.py
+          python3 -B tests/test_w17c_lookup_polish_cpu.py
+          python3 -B tests/test_tu_decoupling.py
+      - name: Test CLI Intel GPU profiles, Windows mocks, offline preflight and site/TU tooling
         timeout-minutes: 2
         run: |
           python3 -B cli/test_intel_gpu_profiles.py
+          python3 -B cli/test_win_cli_mock.py
+          python3 -B tools/test_intel_gpu_preflight.py
+          python3 -B tools/analyze_arcane_tu_coupling.py --check
           python3 -B tools/test_arcane_site_freshness.py
           python3 -B tools/test_analyze_arcane_tu_coupling.py
           python3 -B tools/check_site_freshness.py

@@ -22,6 +22,7 @@ DRIVER = r"""
 #define main unused_device_cli
 #include "b70_engine.cpp"
 #undef main
+#include "xe2_sampler.hpp"
 #include "tp_allreduce.hpp"
 #include <array>
 #include <bit>
@@ -99,7 +100,7 @@ static ModelConfig config() {
     return cfg;
 }
 
-struct Graph : ModelGraph {
+struct Graph : ModelGraphBase {
     bool supported = true;
     int pos = 0;
     bool supports_json_schema() const override { return supported; }

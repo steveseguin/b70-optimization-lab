@@ -1,20 +1,81 @@
 """Hardware, Intel SYCL/Level Zero runtime, card lock, and tool discovery."""
 from __future__ import annotations
 
-import fcntl
+import errno
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .gpu_profiles import GPU_PROFILES, UNKNOWN, GpuProfile, match_gpu
+
+
+WINDOWS = sys.platform == "win32"
+PATH_SEPARATOR = ";" if WINDOWS else os.pathsep
+if WINDOWS:
+    try:
+        import msvcrt
+    except ImportError:  # Non-CPython runtimes and platform mocks.
+        msvcrt = None
+        _local_lock = threading.RLock()
+else:
+    import fcntl
+
+
+@contextmanager
+def exclusive_lock(fd: int, *, blocking: bool = True):
+    """Use byte zero even for an empty lock file or an append-mode descriptor."""
+    if not WINDOWS:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    if msvcrt is None:
+        # No OS lock available. Serialize threads and never certify a card as free.
+        if not blocking:
+            raise BlockingIOError("card lock state unavailable")
+        with _local_lock:
+            yield
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            break
+        except OSError as exc:
+            if not blocking or exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            time.sleep(0.1)
+    try:
+        yield
+    finally:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+def executable(path: Path) -> Path:
+    return path.with_name(path.name + ".exe") if WINDOWS else path
+
+
+def process_group_options() -> dict[str, int | bool]:
+    if WINDOWS:
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+    return {"start_new_session": True}
+
 
 B70_PCI_VENDOR = "0x8086"
-B70_PCI_DEVICE = "0xe223"  # Intel Arc Pro B70 32 GiB (Battlemage BMG-G31)
-B70_VRAM_GIB = 32
+B70_PCI_DEVICE = f"0x{GPU_PROFILES['b70'].pci_ids[0]:04x}"
+B70_VRAM_GIB = GPU_PROFILES["b70"].assumed_vram_gib
 PCI_DEVICES = Path("/sys/bus/pci/devices")
 
 UNIFIED_ENGINE_DIR_PATTERNS = ("arcane-v*-universal-*", "b70-runtime-*")
@@ -41,9 +102,20 @@ class GpuInfo:
     bar_aperture_bytes: int | None = None
 
     @property
+    def profile(self) -> GpuProfile:
+        return match_gpu(self.device, self.name, vendor=self.vendor)
+
+    def safe_vram_gib(self, available_ram_gib: float) -> float:
+        profile = self.profile
+        return profile.safe_vram_gib(
+            vram_gib=None if profile.shared_memory and not self.vram_gib else self.vram_gib,
+            available_ram_gib=available_ram_gib,
+        )
+
+    @property
     def full_bar(self) -> bool | None:
-        # Non-B70 devices have only a placeholder VRAM size.
-        if self.bar_aperture_bytes is None or not self.is_b70:
+        # Shared, unknown and size-ambiguous boards have no reliable BAR comparison.
+        if self.bar_aperture_bytes is None or not self.vram_gib or self.profile.key == "a770":
             return None
         return self.bar_aperture_bytes >= self.vram_gib * 1024**3
 
@@ -77,12 +149,18 @@ class DoctorReport:
 
 
 def get_b70_home() -> Path:
-    return Path(os.environ.get("B70_HOME") or (Path.home() / ".local" / "share" / "b70"))
+    if os.environ.get("B70_HOME"):
+        return Path(os.environ["B70_HOME"])
+    if WINDOWS:
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "b70"
+    return Path.home() / ".local" / "share" / "b70"
 
 
 def get_locks_dir() -> Path:
     if os.environ.get("INK_LOCKS"):
         return Path(os.environ["INK_LOCKS"])
+    if WINDOWS:
+        return get_b70_home() / "locks"
     lab_locks = Path("/home/steve/inkling-work/locks")
     if lab_locks.is_dir() and os.access(lab_locks, os.W_OK):
         return lab_locks
@@ -90,6 +168,8 @@ def get_locks_dir() -> Path:
 
 
 def parse_glibc_version() -> tuple[str, bool]:
+    if WINDOWS:
+        return "n/a", False
     try:
         raw = os.confstr("CS_GNU_LIBC_VERSION") or ""
         parts = raw.split()
@@ -101,6 +181,24 @@ def parse_glibc_version() -> tuple[str, bool]:
 
 
 def _read_meminfo_gib() -> dict[str, float]:
+    if WINDOWS:
+        import ctypes
+
+        # MEMORYSTATUSEX has two DWORDs followed by seven DWORDLONGs.
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                        ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                        ("remaining", ctypes.c_uint64 * 5)]
+
+        status = MemoryStatus()
+        status.length = ctypes.sizeof(status)
+        try:
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return {}
+        except (AttributeError, OSError):
+            return {}
+        return {"MemTotal": round(status.total / 1024**3, 1),
+                "MemAvailable": round(status.available / 1024**3, 1)}
     values = {}
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -122,6 +220,8 @@ def read_mem_gib(meminfo: dict[str, float] | None = None) -> tuple[float, float]
 
 def read_bar_aperture_bytes(pci_slot: str) -> int | None:
     """Stat the PCI resources once. Never open MMIO or sample fdinfo/hwmon (drm/xe #9462)."""
+    if WINDOWS:
+        return None
     largest = 0
     for name in ("resource0", "resource2"):
         try:
@@ -132,6 +232,8 @@ def read_bar_aperture_bytes(pci_slot: str) -> int | None:
 
 
 def find_sycl_lib_dirs() -> list[str]:
+    if WINDOWS:
+        return []  # The oneAPI command prompt puts DLLs on PATH.
     dirs: list[str] = []
     for d in ONEAPI_LIB_CANDIDATES:
         p = Path(d)
@@ -156,7 +258,19 @@ def _ldconfig_libraries() -> dict[str, str]:
     return libs
 
 
+def _windows_dll(*names: str) -> str | None:
+    for entry in os.environ.get("PATH", "").split(PATH_SEPARATOR):
+        if entry:
+            for name in names:
+                path = Path(entry.strip('"')) / name
+                if path.is_file():
+                    return str(path)
+    return None
+
+
 def find_sycl_runtime(libs: dict[str, str] | None = None) -> str | None:
+    if WINDOWS:
+        return _windows_dll("sycl9.dll", "sycl8.dll", "sycl.dll")
     # Check self-contained Arcane and b70-runtime bundles first, then legacy dirs.
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
@@ -208,7 +322,7 @@ def check_asr_helper(bundle: Path | None) -> dict[str, Any]:
     if not script or not script.is_file():
         return {"ok": False, "path": None, "detail": "audio_helper_server.py not installed"}
     override = os.environ.get("ARCANE_ASR_PYTHON", "").strip()
-    candidates = (override,) if override else (
+    candidates = (override,) if override else (sys.executable,) if WINDOWS else (
         "/mnt/fast-ai/venvs/minimax-h3/bin/python3", "/home/steve/.venvs/vllm-xpu/bin/python3", sys.executable,
     )
     python = next((p for c in candidates if (p := shutil.which(c))), None)
@@ -247,7 +361,7 @@ def read_gpu_telemetry(pci_slot: str) -> dict[str, Any]:
         "act_freq_mhz": None,
         "max_freq_mhz": None,
     }
-    if not dev.is_dir():
+    if WINDOWS or not dev.is_dir():
         return out
 
     hwmon_root = dev / "hwmon"
@@ -328,14 +442,23 @@ def _is_card_locked(locks_dir: Path, card: int) -> tuple[bool, str]:
     if not lock_file.exists():
         return False, ""
     try:
-        fd = os.open(str(lock_file), os.O_RDONLY)
+        fd = os.open(str(lock_file), os.O_RDWR if WINDOWS else os.O_RDONLY)
     except OSError:
+        if WINDOWS:
+            return True, "lock unavailable"
         return False, ""
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False, ""
-    except BlockingIOError:
+        with exclusive_lock(fd, blocking=False):
+            return False, ""
+    except OSError as exc:
+        if WINDOWS:
+            busy_errnos = {errno.EACCES, errno.EAGAIN}
+            if hasattr(errno, "EDEADLK"):
+                busy_errnos.add(errno.EDEADLK)
+            if not isinstance(exc, BlockingIOError) and exc.errno not in busy_errnos:
+                raise
+        elif not isinstance(exc, BlockingIOError):
+            raise
         owner = ""
         try:
             owner = owner_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -346,12 +469,59 @@ def _is_card_locked(locks_dir: Path, card: int) -> tuple[bool, str]:
         os.close(fd)
 
 
+def _windows_sycl_gpus(locks: Path) -> list[GpuInfo]:
+    """Keep Level Zero order, including repeated identical cards. Ignore OpenCL duplicates."""
+    try:
+        output = subprocess.check_output(
+            ["sycl-ls"], text=True, stderr=subprocess.DEVNULL, timeout=8,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return []
+    rows = []
+    for line in output.splitlines():
+        match = re.match(r"\s*\[level_zero:gpu(?::(\d+))?\](?:\[level_zero:(\d+)\])?\s*(.+)", line, re.I)
+        if not match:
+            continue
+        index = int(match[1] or match[2] or len(rows))
+        label = match[3].partition(",")[2].strip() or match[3]
+        pci = re.search(r"\[(?:0x)?(?:8086:)?([0-9a-f]{4})\]", label, re.I)
+        device = "0x" + pci[1].lower() if pci else ""
+        profile = match_gpu(device, label)
+        busy, owner = _is_card_locked(locks, index)
+        rows.append(GpuInfo(index, f"level_zero:{index}", B70_PCI_VENDOR, device, label,
+                            profile.key == "b70", float(profile.assumed_vram_gib), busy, owner))
+    return rows
+
+
+def _windows_display_devices() -> list[tuple[str, str, str]]:
+    """CIM inventory only. Do not load SYCL or trust 32-bit AdapterRAM for B70."""
+    try:
+        output = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -ExpandProperty PNPDeviceID"],
+            text=True, stderr=subprocess.DEVNULL, timeout=8,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return []
+    found = []
+    for slot in sorted(set(output.upper().splitlines())):
+        match = re.match(r"PCI\\VEN_8086&DEV_([0-9A-F]{4})(?:&|\\|$)", slot)
+        if match:
+            found.append((slot, B70_PCI_VENDOR, "0x" + match[1].lower()))
+    return found
+
+
 def detect_intel_gpus(locks_dir: Path | None = None, *, include_bars: bool = False) -> list[GpuInfo]:
-    """Detect Intel discrete GPUs (prioritizing Arc Pro B70 / PCI 8086:e223)."""
+    """Identify Intel GPUs in PCI order on Linux or Level Zero order on Windows."""
     locks = locks_dir or get_locks_dir()
     pci_root = PCI_DEVICES
     found: list[tuple[str, str, str]] = []
-    if pci_root.is_dir():
+    if WINDOWS:
+        rows = _windows_sycl_gpus(locks)
+        if rows:
+            return rows
+        found = _windows_display_devices()
+    elif pci_root.is_dir():
         for dev in sorted(pci_root.iterdir()):
             try:
                 vendor = (dev / "vendor").read_text().strip().lower()
@@ -359,16 +529,25 @@ def detect_intel_gpus(locks_dir: Path | None = None, *, include_bars: bool = Fal
                 cls = (dev / "class").read_text().strip().lower()
             except OSError:
                 continue
-            # Display controller classes: 0x03xxxx
-            if vendor == B70_PCI_VENDOR and cls.startswith("0x03"):
+            # Avoid treating unrelated class 12 accelerators (e.g. an NPU) as GPUs.
+            if vendor != B70_PCI_VENDOR:
+                continue
+            if cls.startswith("0x03") or (cls.startswith("0x12") and match_gpu(device).chip == "PVC"):
                 found.append((dev.name, vendor, device))
 
     gpus: list[GpuInfo] = []
     for idx, (slot, vendor, device) in enumerate(found):
-        is_b70 = device == B70_PCI_DEVICE
-        name = "Intel Arc Pro B70 32 GiB (BMG-G31)" if is_b70 else f"Intel GPU ({vendor}:{device})"
-        vram_gib = float(B70_VRAM_GIB) if is_b70 else 16.0
-        busy, owner = _is_card_locked(locks, idx)
+        profile = match_gpu(device, vendor=vendor)
+        is_b70 = profile.key == "b70"
+        name = profile.name if profile is not UNKNOWN else f"Intel GPU ({vendor}:{device})"
+        vram_gib = float(profile.assumed_vram_gib)
+        if vram_gib and profile.key != "a770":
+            name += f" {vram_gib:g} GiB ({profile.chip})"
+        if WINDOWS:
+            # CIM display order cannot be used to choose a Level Zero card.
+            busy, owner = True, "inventory only, verify Level Zero index with sycl-ls"
+        else:
+            busy, owner = _is_card_locked(locks, idx)
         gpus.append(
             GpuInfo(
                 index=idx,
@@ -391,11 +570,14 @@ def find_server_python() -> str | None:
     cands: list[str] = []
     if os.environ.get("B70_SERVER_PYTHON"):
         cands.append(os.environ["B70_SERVER_PYTHON"])
-    cands.extend([
-        str(get_b70_home() / "venv" / "bin" / "python3"),
-        "/home/steve/dsv41-serve/venv/bin/python3",
-        shutil.which("python3") or "python3",
-    ])
+    if WINDOWS:
+        cands.extend([str(get_b70_home() / "venv" / "Scripts" / "python.exe"), sys.executable])
+    else:
+        cands.extend([
+            str(get_b70_home() / "venv" / "bin" / "python3"),
+            "/home/steve/dsv41-serve/venv/bin/python3",
+            shutil.which("python3") or "python3",
+        ])
     seen = set()
     for c in cands:
         if not c or c in seen:
@@ -427,10 +609,10 @@ def find_llama_server() -> str | None:
         cands.append(which_ls)
     engines_dir = get_b70_home() / "engines"
     if engines_dir.is_dir():
-        for p in sorted(engines_dir.glob("llama-*/**/llama-server"), reverse=True):
+        for p in sorted(engines_dir.glob("llama-*/**/llama-server.exe" if WINDOWS else "llama-*/**/llama-server"), reverse=True):
             cands.append(str(p))
     # Known local lab installations (prefer native binary for fast universal fallback, then container wrapper)
-    for pattern in (
+    for pattern in () if WINDOWS else (
         "/home/steve/inkling-work/ref-src/llama.cpp*/build/bin/llama-server",
         "/home/steve/llm-models/gemma4-record-container-*/bin/llama-server",
     ):
@@ -458,16 +640,26 @@ def find_ctxkeeper(repo_root: Path | None = None) -> str | None:
     search.extend([
         Path(__file__).resolve().parents[2] / "tools" / "ctxkeeper" / "ctxkeeper.py",
         get_b70_home() / "tools" / "ctxkeeper" / "ctxkeeper.py",
-        Path("/home/steve/b70-optimization-lab/tools/ctxkeeper/ctxkeeper.py"),
     ])
+    if not WINDOWS:
+        search.append(Path("/home/steve/b70-optimization-lab/tools/ctxkeeper/ctxkeeper.py"))
     for p in search:
         if p.is_file():
             return str(p)
     return None
 
 
+def add_runtime_path(env: dict[str, str], directory: Path) -> None:
+    key = "PATH" if WINDOWS else "LD_LIBRARY_PATH"
+    existing = env.get(key, "")
+    env[key] = str(directory) + (PATH_SEPARATOR + existing if existing else "")
+
+
 def build_sycl_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
+    if WINDOWS:
+        env.setdefault("ZES_ENABLE_SYSMAN", "1")
+        return env
     lib_dirs = find_sycl_lib_dirs()
     existing = env.get("LD_LIBRARY_PATH", "")
     parts = [d for d in lib_dirs if d not in existing.split(":")]
@@ -478,6 +670,35 @@ def build_sycl_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def run_doctor(repo_root: Path | None = None) -> DoctorReport:
+    if WINDOWS:
+        gpus = detect_intel_gpus()
+        cards = [g for g in gpus if g.is_b70]
+        root = get_b70_home()
+        root.mkdir(parents=True, exist_ok=True)
+        total, available = read_mem_gib()
+        sycl = find_sycl_runtime()
+        loader = _windows_dll("ze_loader.dll")
+        warnings = ["Verify Resizable BAR separately on Windows."]
+        if not gpus or not gpus[0].pci_slot.startswith("level_zero:"):
+            warnings.append("No Level Zero GPU from sycl-ls. CIM indices are inventory only.")
+        if msvcrt is None:
+            warnings.append("No msvcrt. Cross-process file locks are unavailable.")
+        if not cards:
+            warnings.append("Windows could not confirm an Intel Arc Pro B70 (PCI 8086:e223)")
+        if not sycl or not loader:
+            warnings.append("Check the oneAPI command prompt PATH and Intel Arc Pro Windows driver")
+        return DoctorReport(
+            os_name=f"Windows {platform.release()}" if os.name == "nt" else "Windows", glibc_version="n/a", glibc_ok=False,
+            gpus=gpus, b70_count=len(cards), free_b70_cards=[g.index for g in cards if not g.busy],
+            sycl_lib_path=sycl, sycl_ok=sycl is not None, ze_loader=loader,
+            ze_intel_gpu=_windows_dll("ze_intel_gpu64.dll", "ze_intel_gpu.dll"),
+            ram_total_gib=total, ram_avail_gib=available,
+            disk_free_gib=round(shutil.disk_usage(root).free / 1024**3, 1),
+            server_python=find_server_python(), llama_server=find_llama_server(),
+            ctxkeeper_path=find_ctxkeeper(repo_root),
+            ffmpeg=shutil.which("ffmpeg"), ffprobe=shutil.which("ffprobe"), warnings=warnings,
+        )
+
     glibc_ver, glibc_ok = parse_glibc_version()
     gpus = detect_intel_gpus(include_bars=True)
     b70s = [g for g in gpus if g.is_b70]
@@ -505,7 +726,9 @@ def run_doctor(repo_root: Path | None = None) -> DoctorReport:
         warnings.append(f"Low swap headroom ({meminfo['SwapFree']:.1f} GiB free)")
     if not glibc_ok:
         warnings.append(f"glibc {glibc_ver} < 2.39 (prebuilt bmg_g31 release targets Ubuntu 24.04+)")
-    if not b70s:
+    if gpus and not b70s:
+        warnings.append("The pinned Arcane bundle targets BMG-G31. Other Intel GPUs need a matching build.")
+    if not gpus:
         warnings.append("No Intel Arc Pro B70 (PCI 8086:e223) detected")
         fixes.append("Ensure Intel Xe/i915 + Level Zero GPU drivers are installed and user is in 'render'/'video' groups.")
     if sycl is None and any(
@@ -559,9 +782,21 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
             {
                 "index": g.index,
                 "pci_slot": g.pci_slot,
+                "vendor": g.vendor,
+                "device": g.device or None,
                 "name": g.name,
                 "is_b70": g.is_b70,
                 "vram_gib": g.vram_gib,
+                "gpu_profile": g.profile.key,
+                "xe_arch": g.profile.xe_arch,
+                "chip": g.profile.chip,
+                "dpas": g.profile.dpas,
+                "slm_bytes": g.profile.slm_bytes,
+                "subgroup_sizes": list(g.profile.subgroup_sizes),
+                "shared_memory": g.profile.shared_memory,
+                "safe_vram_gib": g.safe_vram_gib(rep.ram_avail_gib),
+                "p2p_expectation": g.profile.p2p,
+                "build_target": g.profile.build_target,
                 "busy": g.busy,
                 "owner": g.owner,
                 "rebar": {"aperture_bytes": g.bar_aperture_bytes, "full_vram": g.full_bar},

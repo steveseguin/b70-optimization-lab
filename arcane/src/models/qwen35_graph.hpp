@@ -19,7 +19,7 @@
 //   - B70_QWEN35_MOE_DPAS (default 1): reversible in-place K-quant and I-quant expert
 //     layouts in balanced and speed modes. Expert parallelism keeps the full FF width per rank.
 
-#include "model_graph.hpp"
+#include "model_sampling.hpp"
 #include "device.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_gemv.hpp"
@@ -31,12 +31,18 @@
 #include "ptq10_ops.hpp"
 #include "xe2_ptq1.hpp"   // Wave-16M: register-tiled PTQ1_0 projection (B70_PTQ1_FAST, default on)
 #include "hc_glue.hpp"
+#include "qwen35_kv_growth.hpp"
+#if defined(B70_HAS_L0_BCS_INTEROP)
+#include "xe2_vmm_kv.hpp"
+#endif
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
 #include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -425,6 +431,64 @@ public:
             launch_dense_gemm(q, w, input, Y, N, K, M, bias, add_to_y);
     }
 
+    // #336: rotate once for one contiguous group of readers. Never keep a packed
+    // pointer across a layer, another input, a queue change or an MTP replay.
+    bool launch_ptq1_attention_336(sycl::queue& q, RankState& rk, const LayerShard& lw,
+                                    int M, float* qkv_rows) {
+        if (!prism_active || tp != 1 || !ptq1::attention_336_enabled() || !q.is_in_order() ||
+            M <= 0 || M > MAX_PREFILL_CHUNK) return false;
+        const int K = cfg.n_embd;
+        const int q_dim_loc = h_local * cfg.head_dim;
+        const int kv_dim_loc = kv_local * cfg.head_dim;
+        const bool rec = lw.is_recurrent;
+        const auto& a = rec ? lw.wqkv : lw.wq;
+        const auto& b = rec ? lw.wgate_attn : lw.wk;
+        const bool rotate = rk.prism_forward.count(a.ptr) != 0;
+        const float* X = rotate ? rk.d_rot : rk.d_norm;
+        const bool allow = allow_ptq1_xmx();
+        const bool xmx = ptq1::xmx_eligible(allow, a.N, K, M);
+        auto ok = [&](const DenseWeight& w, float* out, int n) {
+            return w.type == GGML_PTQ1_0 && !w.dense_dpas_repacked && w.K == K && w.N == n &&
+                   (rk.prism_forward.count(w.ptr) != 0) == rotate &&
+                   ptq1::shape_ok(w.ptr, X, out, n, K, M) &&
+                   ptq1::xmx_eligible(allow, n, K, M) == xmx;
+        };
+        if (rec) {
+            if (!ok(a, qkv_rows, conv_dim_loc) || !ok(b, rk.d_z, v_dim_loc)) return false;
+        } else if (!rk.d_q || !rk.d_qgate || cfg.head_dim <= 0 ||
+                   !ok(a, rk.d_qfull, 2 * q_dim_loc) ||
+                   !ok(b, rk.d_k, kv_dim_loc) || !ok(lw.wv, rk.d_v, kv_dim_loc)) {
+            return false;
+        }
+        // Existing lossy prefill only. Borrow the rank's idle FFN scratch until
+        // the last XMX reader on this in-order queue, bypassing the shared pool.
+        const int pad = (M + 31) / 32 * 32;
+        if (xmx && (!rk.d_gate || (reinterpret_cast<uintptr_t>(rk.d_gate) & 63u) ||
+                    gate_ff <= 0 || size_t(pad) * K > 2u * size_t(MAX_PREFILL_CHUNK) * gate_ff))
+            return false;
+        if (rotate) X = rotated_input(q, rk, rk.d_norm, M, K, false);
+        float* yb = rec ? rk.d_z : rk.d_k;
+        if (xmx) {
+            auto* buf = reinterpret_cast<sycl::ext::oneapi::bfloat16*>(rk.d_gate);
+            launch_xmx_split_x<1>(q, X, buf, nullptr, M, pad, K);
+            const auto* p = reinterpret_cast<const sycl::half*>(buf);
+            auto project = [&](const DenseWeight& w, float* y) {
+                ptq1::launch_xmx(q, w.ptr, p, y, w.N, K, M, nullptr, false);
+            };
+            project(a, rec ? qkv_rows : rk.d_qfull);
+            project(b, yb);
+            if (!rec) {
+                project(lw.wv, rk.d_v);
+                launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
+            }
+        } else {
+            const auto c = rec ? ptq1::Projection336{} : ptq1::Projection336{lw.wv.ptr, rk.d_v, kv_dim_loc};
+            ptq1::launch_packed_336<false>(q, X, M, K, {a.ptr, rec ? qkv_rows : rk.d_q, a.N},
+                                            {b.ptr, yb, b.N}, c, rec ? nullptr : rk.d_qgate, cfg.head_dim);
+        }
+        return true;
+    }
+
     // Paired PTQ1 projections share one input (both rotated or both raw). The XMX path
     // uses the rank's prefill-sized gate and up buffers. The lossless tile writes d_act directly.
     bool launch_ptq1_gate_up_swiglu(sycl::queue& q, RankState& rk, const LayerShard& lw, int M) {
@@ -445,6 +509,111 @@ public:
     }
 
     std::vector<DeviceContext> devs;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    q35_kv::Growth<VmmKvPool> kv_growth_; // destroyed before devs
+#endif
+    const bool kv_stats_ = env_flag("B70_QWEN35_KV_STATS", false);
+    int kv_pairs_ = 0;
+
+    bool paged_kv() const noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        return kv_growth_.active();
+#else
+        return false;
+#endif
+    }
+
+    bool recurrent_layer(int l) const {
+        if (size_t(l) < cfg.layer_is_recurrent.size()) return cfg.layer_is_recurrent[l];
+        if (cfg.full_attn_interval <= 0) throw std::invalid_argument("Qwen35: invalid full attention interval");
+        return (l + 1) % cfg.full_attn_interval != 0;
+    }
+
+    void init_kv_growth() {
+        for (int l = 0; l < n_trunk; ++l) if (!recurrent_layer(l)) ++kv_pairs_;
+        // GGUF uses qwen35 for multiple releases. Restrict this arm to the
+        // dense 27B geometry. TP4, Q8 and unrelated graphs stay eager.
+        if (q8_kv || has_moe || tp > 2 || n_trunk != 64 || kv_pairs_ != 16 ||
+            cfg.n_embd != 5120 || cfg.n_heads != 24 || cfg.n_kv_heads != 4 || cfg.head_dim != 256) return;
+        const char* env = std::getenv("B70_VMM_KV");
+        std::string mode = env && *env ? env : "auto";
+        for (char& c : mode) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (mode == "0" || mode == "false" || mode == "off") return;
+        const bool force = mode == "1" || mode == "true" || mode == "on";
+        if (!force && mode != "auto") {
+            std::fprintf(stderr, "[Qwen35] unknown B70_VMM_KV=%s; using eager KV\n", env);
+            return;
+        }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        const size_t row = size_t(kv_local) * cfg.head_dim * sizeof(sycl::half);
+        if (!force && size_t(max_ctx) * row * 2 * kv_pairs_ < (64ULL << 20)) return;
+        try {
+            for (int r = 0; r < tp; ++r) {
+                if (!devs[r].dev.has(sycl::aspect::ext_intel_free_memory))
+                    throw std::runtime_error("VMM requires ZES_ENABLE_SYSMAN=1");
+                kv_growth_.add(r, 2 * kv_pairs_, row, max_ctx, devs[r]);
+            }
+        } catch (const std::exception& e) {
+            kv_growth_.discard_empty_banks();
+            if (force) throw;
+            std::fprintf(stderr, "[Qwen35] VMM reservation unavailable (%s); using eager KV\n", e.what());
+            return;
+        }
+        std::fprintf(stderr, "[Qwen35] FP16 VMM KV enabled, TP=%d, %d full attention layers\n", tp, kv_pairs_);
+#else
+        if (force) throw std::runtime_error("Qwen35: Level Zero VMM unavailable");
+#endif
+    }
+
+    void log_kv(const char* event) const {
+        if (!kv_stats_ || q8_kv) return;
+        for (int i = 0; i < tp + int(bool(mtp_)); ++i) {
+            const bool draft = i == tp;
+            const size_t row = size_t(draft ? cfg.n_kv_heads : kv_local) * cfg.head_dim *
+                               sizeof(sycl::half) * 2 * (draft ? 1 : kv_pairs_);
+            q35_kv::Usage u{row * max_ctx, row * max_ctx, row * cur_pos, 0};
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            if (paged_kv()) u = kv_growth_.usage(i, cur_pos);
+#endif
+            std::fprintf(stderr, "[Qwen35 KV] %s %s rank=%d %s pos=%d reserved=%zu mapped=%zu live=%zu "
+                         "retained=%zu physical=%zu\n", event, paged_kv() ? "vmm" : "eager",
+                         draft ? 0 : i, draft ? "mtp" : "trunk", cur_pos, u.reserved, u.mapped,
+                         u.live, u.retained, u.physical());
+        }
+    }
+
+    void ensure_kv(int end) {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!paged_kv() || end <= kv_growth_.covered()) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        kv_growth_.ensure(end, [&](int r) {
+            const auto& d = devs[r];
+            const size_t limit = d.vram_limit();
+            return limit - std::min(limit, d.total_vram_bytes);
+        });
+        if (kv_stats_) {
+            const auto dt = std::chrono::steady_clock::now() - t0;
+            std::fprintf(stderr, "[Qwen35 KV] end=%d growth_us=%.3f\n", end,
+                         std::chrono::duration<double, std::micro>(dt).count());
+            log_kv("grow");
+        }
+#else
+        (void)end;
+#endif
+    }
+
+    q35_kv::DraftPlan draft_plan(int max_new) const {
+        return q35_kv::plan(cur_pos, max_ctx, max_new, std::min(mtp_k_, Qwen35Mtp::MAX_DRAFT),
+                            mtp_ && dc_ready_ && mtp_h_valid_, mtp_adaptive_, mtp_ewma_acc_, mtp_probe_cd_);
+    }
+
+    void prepare_kv_append(size_t rows, int max_new = 0) override {
+        if (!paged_kv() || (json_engine_ && json_engine_->stopped())) return;
+        const int end = q35_kv::end_position(cur_pos, rows, max_ctx);
+        const int k = max_new > 0 ? draft_plan(max_new).k : 0;
+        ensure_kv(q35_kv::end_position(end, size_t(k), max_ctx));
+    }
+
     std::vector<RankState> ranks;
     TPAllReduce allreduce;
     bool tp_p2p_req = false;   // Wave-13A: tp > 1 && B70_TP_P2P (default 1): two-phase d_partial allocated
@@ -661,12 +830,14 @@ public:
         const int q_dim_loc = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
         const int kv_blks_loc = kv_dim_loc / 32;
+        init_kv_growth();
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        int kv_slot = 0;
+#endif
 
         for (int l = 0; l < n_trunk; ++l) {
             std::string pre = "blk." + std::to_string(l) + ".";
-            bool is_rec = (l < static_cast<int>(cfg.layer_is_recurrent.size()))
-                              ? cfg.layer_is_recurrent[l]
-                              : ((l + 1) % cfg.full_attn_interval != 0);
+            const bool is_rec = recurrent_layer(l);
 
             const TensorInfo& an_ti = gguf.require(pre + "attn_norm.weight");
             const TensorInfo& fn_ti = gguf.require(pre + "post_attention_norm.weight");
@@ -707,6 +878,14 @@ public:
                     if (kn_ti) lw.k_norm = devs[r].upload_f32(*kn_ti);
 
                     size_t kv_elems = static_cast<size_t>(max_ctx) * kv_dim_loc;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+                    if (paged_kv()) {
+                        auto& pool = kv_growth_.pool(r);
+                        lw.k_f16 = static_cast<sycl::half*>(pool.slot_ptr(kv_slot));
+                        lw.v_f16 = static_cast<sycl::half*>(pool.slot_ptr(kv_slot + 1));
+                        continue;
+                    }
+#endif
                     if (!q8_kv) {
                         lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
                         lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
@@ -718,6 +897,9 @@ public:
                         lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
                     }
                 }
+#if defined(B70_HAS_L0_BCS_INTEROP)
+                if (paged_kv()) kv_slot += 2;
+#endif
             } else {
                 const TensorInfo& wqkv_ti  = gguf.require(pre + "attn_qkv.weight");
                 const TensorInfo& wga_ti   = gguf.require(pre + "attn_gate.weight");
@@ -1016,6 +1198,7 @@ public:
             std::fprintf(stderr, "[Qwen35] TP=%d host AVX-512F allreduce (direct GPU P2P disabled)\n", tp);
         }
         reset();
+        log_kv("load");
     }
 
     ~Qwen35Graph() override {
@@ -1059,6 +1242,10 @@ public:
             devs[r].q.wait_and_throw();
         }
         hc.on_reset();
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (paged_kv()) kv_growth_.reset(); // all queues drained above, stable VA survives
+#endif
+        log_kv("reset");
     }
 
     static bool is_dense_dpas_eligible(const DevWeight& w) {
@@ -1301,11 +1488,7 @@ public:
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         require_valid_weight_layout();
-        // A full prefix hit returns the cached next token without a forward pass: the first generation step then
-        // runs plain (forward_chunk refreshes the drafter's h row), like Gemma4Graph.
-        mtp_h_valid_ = false;
-        hc.last = {};
-        if (!tokens || n == 0) return -1;
+        if (!tokens || n == 0) { hc.last = {}; return -1; }
         if (n > static_cast<size_t>(max_ctx - cur_pos))
             throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
         bool has_picture = false;
@@ -1319,6 +1502,10 @@ public:
                 has_picture = true;
             }
         }
+        prepare_kv_append(n); // admit all chunks, including a possible restored prefix
+        // Preserve the eager full-hit policy: one plain step refreshes the drafter h row.
+        mtp_h_valid_ = false;
+        hc.last = {};
         last_prefill_had_picture_ = has_picture;
         if (!has_picture) return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
 
@@ -1386,17 +1573,27 @@ public:
         }
         return off;
     }
-    void hc_copy(int r, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool /*vmm: plain alloc_dev*/) {
-        hc_glue::copy_slice(devs[static_cast<size_t>(r)].q, to_dev, dev_ptr, host_ptr, bytes, false, nullptr, 0);
+    void hc_copy(int r, bool to_dev, void* dev_ptr, uint8_t* host_ptr, size_t bytes, bool vmm) {
+        // d_k is ordinary USM scratch and idle during snapshot/restore.
+        auto* bounce = reinterpret_cast<uint8_t*>(ranks[r].d_k);
+        const size_t cap = size_t(MAX_PREFILL_CHUNK) * kv_local * cfg.head_dim * sizeof(float);
+        hc_glue::copy_slice(devs[r].q, to_dev, dev_ptr, host_ptr, bytes, vmm && paged_kv(), bounce, cap);
     }
-    void hc_before_restore(int /*pos*/) {
+    void hc_before_restore(int pos) {
+        ensure_kv(q35_kv::end_position(0, size_t(pos), max_ctx));
         cur_pos = 0;
+        mtp_h_valid_ = false;
         mrope_.reset();   // a host-cache prefix never holds a picture (picture prompts invalidate the cache)
         for (auto& rk : ranks) invalidate_rotation(rk);
     }
-    void hc_after_restore(int pos) { cur_pos = pos; }
+    void hc_after_restore(int pos) { cur_pos = pos; log_kv("restore"); }
     size_t total_vram_bytes() const override {
-        size_t s = 0; for (const auto& d : devs) s += d.total_vram_bytes; return s;
+        size_t s = 0;
+        for (const auto& d : devs) s += d.total_vram_bytes;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        s += kv_growth_.physical();
+#endif
+        return s;
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
@@ -1425,6 +1622,7 @@ public:
             }
             mtp_h_valid_ = true;
         }
+        log_kv("append");
         if (!compute_logits) return -1;
 
         auto& q0 = devs[0].q;
@@ -1591,6 +1789,7 @@ public:
             Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
             // Direct forward_chunk callers can bypass prefill_tokens.
             for (const auto& span : spans) require_picture_mode(span.key);
+            prepare_kv_append(size_t(M)); // direct forward_chunk and verifier, before any layer writes
             try {
                 for (int r = 0; r < tp; ++r) {
                     devs[r].q.memcpy(ranks[r].d_tokens, lookup, sizeof(int32_t) * M);
@@ -1642,10 +1841,12 @@ public:
             invalidate_rotation(rk);
 
             if (!lw.is_recurrent) {
-                launch_prism_gemm(q, rk, lw.wq, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
-                launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
-                launch_prism_gemm(q, rk, lw.wk, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M);
-                launch_prism_gemm(q, rk, lw.wv, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M);
+                if (!launch_ptq1_attention_336(q, rk, lw, M, nullptr)) {
+                    launch_prism_gemm(q, rk, lw.wq, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
+                    launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
+                    launch_prism_gemm(q, rk, lw.wk, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M);
+                    launch_prism_gemm(q, rk, lw.wv, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M);
+                }
 
                 if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
                 if (lw.k_norm) launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_local, cfg.head_dim, cfg.rms_eps);
@@ -1676,8 +1877,10 @@ public:
                 else         launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
             } else {
                 float* qkv_rows  = dc_gdn ? lw.rp_qkv  : rk.d_qkv;
-                launch_prism_gemm(q, rk, lw.wqkv,        rk.d_norm, qkv_rows,       conv_dim_loc, cfg.n_embd, M);
-                launch_prism_gemm(q, rk, lw.wgate_attn,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M);
+                if (!launch_ptq1_attention_336(q, rk, lw, M, qkv_rows)) {
+                    launch_prism_gemm(q, rk, lw.wqkv,        rk.d_norm, qkv_rows,       conv_dim_loc, cfg.n_embd, M);
+                    launch_prism_gemm(q, rk, lw.wgate_attn,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M);
+                }
                 run_gdn(r, lw, qkv_rows, M, dc_gdn ? GdnPass::Verify : GdnPass::Forward);
                 if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
                 else         launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
@@ -1872,8 +2075,21 @@ public:
         const int prev_n_rec = n_rec_;
         const size_t VR = static_cast<size_t>(Qwen35Mtp::MAX_DRAFT + 1);
         std::unique_ptr<Qwen35Mtp> drafter;
+        if (paged_kv() && (cur_pos != 0 || mtp_))
+            throw std::logic_error("Qwen35 VMM drafter attachment requires a fresh graph");
         try {
-            drafter = std::make_unique<Qwen35Mtp>(devs[0], src, ti);
+            sycl::half *k_va = nullptr, *v_va = nullptr;
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            if (paged_kv()) {
+                // Unsharded even at TP2 and when speculation is temporarily disabled.
+                const size_t row = size_t(ti.n_kv_heads) * ti.head_dim * sizeof(sycl::half);
+                kv_growth_.add(0, 2, row, max_ctx, devs[0]);
+                auto& pool = kv_growth_.pool(tp);
+                k_va = static_cast<sycl::half*>(pool.slot_ptr(0));
+                v_va = static_cast<sycl::half*>(pool.slot_ptr(1));
+            }
+#endif
+            drafter = std::make_unique<Qwen35Mtp>(devs[0], src, ti, k_va, v_va);
             d_vnorm = devs[0].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
             d_vlogits = devs[0].alloc_dev<float>(VR * static_cast<size_t>(v_local));
             d_vids = devs[0].alloc_dev<int32_t>(Qwen35Mtp::MAX_DRAFT + 1);
@@ -1906,6 +2122,9 @@ public:
             }
         } catch (...) {
             drafter.reset();
+#if defined(B70_HAS_L0_BCS_INTEROP)
+            if (kv_growth_.count() > size_t(tp)) kv_growth_.undo_add();
+#endif
             d_vnorm = nullptr; d_vlogits = nullptr; d_vids = nullptr;
             n_rec_ = prev_n_rec;
             for (size_t r = 0; r < devs.size(); ++r) {
@@ -1928,6 +2147,7 @@ public:
             throw;
         }
         mtp_ = std::move(drafter);
+        log_kv("attach");
         dc_ready_ = true;
         mtp_k_ = k;
         mtp_h_valid_ = false;
@@ -1971,17 +2191,6 @@ public:
     void reset_mtp_adaptation() {
         mtp_ewma_acc_ = 0.65;
         mtp_probe_cd_ = 0;
-    }
-
-    int mtp_step_depth(int max_k) {
-        if (!mtp_adaptive_ || mtp_ewma_acc_ >= 0.42) return max_k;
-        if (mtp_ewma_acc_ >= 0.25) return 1;
-        if (mtp_probe_cd_ > 0) {
-            --mtp_probe_cd_;
-            return 0;
-        }
-        mtp_probe_cd_ = 12;
-        return 1;
     }
 
     bool set_runtime_option(const std::string& key, int val) override {
@@ -2036,8 +2245,12 @@ public:
         out_tokens.clear();
         if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
         const int P = cur_pos;
-        const int max_k = std::min({mtp_ ? mtp_k_ : 0, dc_ready_ ? Qwen35Mtp::MAX_DRAFT : 0, max_new - 1, max_ctx - P - 1});
-        const int k = mtp_h_valid_ && P > 0 && max_k > 0 ? mtp_step_depth(max_k) : 0;
+        const auto next = draft_plan(max_new);
+        const int k = next.k;
+        // The drafter writes k rows before stop truncation. Full acceptance
+        // resyncs one more. Never publish the adaptive probe until admission.
+        prepare_kv_append(1, max_new);
+        mtp_probe_cd_ = next.cooldown;
         if (k == 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             if (mtp_) { ++mtp_req_steps_; ++mtp_req_tokens_; }
@@ -2151,6 +2364,7 @@ public:
         }
         for (int r = 1; r < tp; ++r) devs[r].q.wait_and_throw();
         mtp_h_valid_ = true;
+        log_kv("accept"); // only cur_pos is live, including on rejection
         prof_step.tokens = commit;
         if (out_drafted) *out_drafted = k;
         if (out_accepted) *out_accepted = commit - 1;

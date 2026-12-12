@@ -41,6 +41,7 @@
 
 #include "tp_allreduce.hpp"   // Wave-9L mailbox protocol (TpP2pGpuBarrier)
 #include "tp_p2p_ink_host.hpp"
+#include "ze_dyn_loader.hpp"
 #include "xe2_inkling_ops.hpp"
 
 #include <array>
@@ -1540,11 +1541,11 @@ private:
     void init_inboxes(const std::vector<DeviceContext> &devs, const std::array<ze_device_handle_t, max_ranks> &zdev) {
         const auto &api = L0FastApi::get();
         // Dedicated BOs avoid exporting a whole SYCL allocation pool for a single 4 KiB inbox.
-        void *lib = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        // Keep zeMemFree callable until the last inbox is released.
+        static const ZeDynLoader lib;
         if (!lib) throw std::runtime_error("Level Zero loader unavailable");
-        auto alloc = reinterpret_cast<decltype(&zeMemAllocDevice)>(dlsym(lib, "zeMemAllocDevice"));
-        free_inbox = reinterpret_cast<decltype(&zeMemFree)>(dlsym(lib, "zeMemFree"));
-        dlclose(lib);   // L0FastApi retains the loader
+        auto alloc = lib.symbol<decltype(&zeMemAllocDevice)>("zeMemAllocDevice");
+        free_inbox = lib.symbol<decltype(&zeMemFree)>("zeMemFree");
         if (!alloc || !free_inbox || !api.put_ipc) throw std::runtime_error("incomplete Level Zero mailbox API");
 
         const auto system_scope = [](const auto &scopes) {

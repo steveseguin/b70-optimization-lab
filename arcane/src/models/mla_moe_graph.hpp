@@ -1,6 +1,6 @@
 #pragma once
 
-#include "model_graph.hpp"
+#include "model_sampling.hpp"
 #include "device.hpp"
 #include "hc_glue.hpp"
 #include "tp_allreduce.hpp"
@@ -75,6 +75,9 @@ class MlaMoeGraph final : public ModelGraph {
     RuntimePromptLookup lookup_;
     int lookup_draft_k_ = 0;
     std::vector<int32_t> lookup_hist_;
+    std::vector<sampler::RankLogits> sample_shards_;
+    std::vector<std::vector<int32_t>> sample_histories_;
+    int logits_capacity_ = 0;
     int speed_topk_ = kSpeedTopKDefault;
     bool layouts_valid = true;
     mla::YarnRopeConfig yarn;
@@ -152,7 +155,7 @@ class MlaMoeGraph final : public ModelGraph {
         rk.ids = d.alloc_dev<int32_t>(rows * cfg.expert_used_count);
         rk.wts = floats(cfg.expert_used_count);
         rk.moe_act = floats(size_t(cfg.expert_used_count) * cfg.expert_ff_len);
-        rk.logits = d.alloc_dev<float>(size_t(kVerifyChunkMax) * rk.lm_head.N);
+        rk.logits = d.alloc_dev<float>(size_t(logits_capacity_) * rk.lm_head.N);
         for (auto& l : rk.layers) {
             const size_t n = size_t(max_ctx) * kv_width;
             if (q8_kv) {
@@ -179,7 +182,7 @@ public:
         if (num_slots != wide_slots || (tp != 1 && tp != 2 && tp != 4))
             throw std::invalid_argument("MLA requires one slot and TP 1, 2 or 4");
         validate_config();
-        set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
+        logits_capacity_ = 1 + std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1);
         heads = cfg.n_heads / tp;
         scratch_floats = mla::mla_absorbed_decode_scratch_floats_max(heads, latent);
         yarn = {cfg.rope_theta, cfg.rope_freq_scale, cfg.yarn_ext_factor, cfg.yarn_attn_factor,
@@ -240,6 +243,7 @@ public:
         }
         if (q8_kv) set_quality_mode(int(QualityMode::Balanced), -1, 0);
         hc.init("MLA-MoE", wide_slots);
+        configure_lookup(logits_capacity_ - 1);
     }
 
     ~MlaMoeGraph() override {
@@ -249,6 +253,69 @@ public:
     }
 
 private:
+    void reserve_sampling_history(const sampler::SamplingParams& p) {
+        if (!sampling_needed(p)) return;
+        sampling_history.reserve(max_ctx);
+        if (!p.has_rep()) return;
+        const int n = p.repetition_last_n;
+        const size_t window = n < 0 ? max_ctx : std::min(n, max_ctx);
+        sample_histories_.front().reserve(window);
+        {
+            std::lock_guard<std::mutex> lock(sampler_scratch_.mu);
+            sampler_scratch_.host.hist.reserve(window);
+        }
+    }
+
+    // Only called at an empty sequence. A fresh disabled graph has one
+    // logits row per rank and no lookup history or index. Keep high-water
+    // capacities across resets and decreases (including a later disable).
+    void configure_lookup(int depth) {
+        const int rows = depth + 1;
+        sample_shards_.resize(tp);
+        if (sample_histories_.size() < size_t(rows)) sample_histories_.resize(rows);
+        if (depth) {
+            lookup_hist_.reserve(max_ctx);
+            if (hc.active(wide_slots)) hc.hist.reserve(max_ctx);
+            reserve_sampling_history(sampling_);
+            std::lock_guard<std::mutex> lock(sampler_scratch_.mu);
+            sampler_scratch_.host.reserve_lookup(tp, rows, 1);
+            for (int r = 0; r < tp; ++r) sampler_scratch_.rank(r, devs[r].q);
+        }
+
+        // Stage a grow on every rank before publishing any pointer or depth.
+        // New buffers have never been submitted. Old ones are idle after the drain.
+        std::array<float*, TP_MAX_RANKS> pending{};
+        auto release = [&](int r, float* ptr, int capacity) {
+            auto& d = devs[r];
+            auto it = std::find(d.allocs.begin(), d.allocs.end(), ptr);
+            sycl::free(ptr, d.ctx);
+            d.allocs.erase(it);
+            d.total_vram_bytes -= size_t(capacity) * ranks[r].lm_head.N * sizeof(float);
+        };
+        try {
+            if (rows > logits_capacity_) {
+                for (int r = 0; r < tp; ++r) {
+                    auto& d = devs[r];
+                    d.q.wait_and_throw();
+                    d.allocs.reserve(d.allocs.size() + 1);
+                    pending[r] = d.alloc_dev<float>(size_t(rows) * ranks[r].lm_head.N);
+                    check_reserve(d);
+                }
+            }
+            lookup_.configure(depth, 3, max_ctx);
+        } catch (...) {
+            for (int r = 0; r < tp; ++r)
+                if (pending[r]) release(r, pending[r], rows);
+            throw;
+        }
+        lookup_draft_k_ = depth;
+        if (rows > logits_capacity_) {
+            const int old_rows = std::exchange(logits_capacity_, rows);
+            for (int r = 0; r < tp; ++r) std::swap(ranks[r].logits, pending[r]);
+            for (int r = 0; r < tp; ++r) release(r, pending[r], old_rows);
+        }
+    }
+
     bool host_bf16_shape() const {
         const size_t count = size_t(cfg.n_embd);
         return count >= TP_BF16_WIRE_MIN_ELEMS && count % 16 == 0 && count <= tp_comm.bf16_cap;
@@ -318,8 +385,7 @@ public:
     bool set_runtime_option(const std::string& key, int val) override {
         if (key == "prompt_lookup") {
             if (cur_pos || val < 0 || val >= kVerifyChunkMax) return false;
-            lookup_.configure(val);
-            lookup_draft_k_ = val;
+            configure_lookup(val);
             return true;
         }
         if (key == "decode_wire") {
@@ -476,6 +542,10 @@ public:
     const char* spec_kind() const override { return lookup_draft_k_ > 0 ? "lookup" : "none"; }
     bool supports_prompt_lookup() const override { return wide_slots == 1; }
     bool supports_sampling() const override { return true; }
+    void set_sampling(const sampler::SamplingParams& p) override {
+        if (lookup_draft_k_) reserve_sampling_history(p);
+        ModelGraph::set_sampling(p);
+    }
     bool supports_json_schema() const override { return true; }
     int current_pos() const override { return cur_pos; }
     int slot_ctx_limit() const override { return max_ctx; }
@@ -540,19 +610,24 @@ private:
     }
 
     void sample_logits(int first_row, int rows, int pos, int32_t* out, const JsonVerifyPlan* plan = nullptr) {
-        std::vector<sampler::RankLogits> shards;
+        auto& shards = sample_shards_;
         uint32_t start = 0;
         for (int r = 0; r < tp; ++r) {
             const auto n = static_cast<uint32_t>(ranks[r].lm_head.N);
-            shards.push_back({&devs[r].q, ranks[r].logits + size_t(first_row) * n, n, start});
+            shards[r] = {&devs[r].q, ranks[r].logits + size_t(first_row) * n, n, start};
             start += n;
         }
         uint64_t positions[kVerifyChunkMax];
         uint32_t picks[kVerifyChunkMax];
         for (int m = 0; m < rows; ++m) positions[m] = uint64_t(pos + m);
         // Only greedy rows are sampled in bulk. Sampled rows use their own committed history.
-        std::vector<std::vector<int32_t>> histories(rows);
-        if (sampling_active()) histories.front() = sampling_row_history();
+        auto& histories = sample_histories_;
+        histories.front().clear();
+        if (sampling_.has_rep()) {
+            const int n = sampling_.repetition_last_n;
+            const size_t keep = n < 0 ? sampling_history.size() : std::min(sampling_history.size(), size_t(n));
+            histories.front().assign(sampling_history.end() - keep, sampling_history.end());
+        }
         try {
             sample_target_rows_tp(shards, rows, positions, histories, picks, plan, first_row);
             for (int m = 0; m < rows; ++m) {
@@ -571,7 +646,7 @@ private:
 
     void forward_verify_batch(const int32_t* tokens, int M, int32_t* out_sampled,
                               const std::vector<int32_t>* stops, const JsonVerifyPlan* plan = nullptr) {
-        if (M < 1 || M > kVerifyChunkMax) throw std::invalid_argument("MLA: invalid verify width");
+        if (M < 1 || M > lookup_draft_k_ + 1) throw std::invalid_argument("MLA: invalid verify width");
         forward_rows(tokens, M, M);
         if (!logits_selection_active()) {
             sample_logits(0, M, cur_pos, out_sampled);
@@ -642,7 +717,11 @@ public:
 
     // Only one copy of the replicated latent cache goes into the host LRU.
     hc_glue::GraphHostCache hc;
-    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("MLA-MoE", wide_slots); }
+    void set_serve_mode(bool serve) override {
+        hc.serve_mode = serve;
+        hc.init("MLA-MoE", wide_slots);
+        if (lookup_draft_k_ && hc.active(wide_slots)) hc.hist.reserve(max_ctx);
+    }
     bool supports_host_prefill() const override { return tp > 1 || hc.active(wide_slots); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {

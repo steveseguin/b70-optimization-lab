@@ -30,7 +30,7 @@
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "xe2_kquant_moe_dpas_m8.hpp"
-#include "gemma4_mtp.hpp"   // Gemma4Mtp::q40p_eligible / upload_q40p (Wave-12B Q4_0 -> Q4_0_P host repack)
+#include "q4_0_p_repack.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -181,8 +181,14 @@ public:
     Qwen35Mtp(DeviceContext& dev, const std::string& gguf_path, const Qwen35MtpTargetInfo& tgt)
         : Qwen35Mtp(dev, GGUFFile(gguf_path, GGUFFile::SingleFileOnly{}), tgt) {}
 
-    Qwen35Mtp(DeviceContext& dev, const GGUFFile& g, const Qwen35MtpTargetInfo& tgt)
-        : t(tgt), path(g.file.path) { init(dev, g); }
+    // Optional stable, graph-owned VA. The graph commits both slots
+    // together with every trunk rank before draft, verify, resync or restore.
+    Qwen35Mtp(DeviceContext& dev, const GGUFFile& g, const Qwen35MtpTargetInfo& tgt,
+              sycl::half* k_va = nullptr, sycl::half* v_va = nullptr)
+        : t(tgt), path(g.file.path), k_f16(k_va), v_f16(v_va) {
+        if (bool(k_va) != bool(v_va)) fail("incomplete KV reservation");
+        init(dev, g);
+    }
 
 private:
     void init(DeviceContext& dev, const GGUFFile& g) {
@@ -231,7 +237,7 @@ private:
         const bool planar = env_flag("B70_QWEN35_MTP_PLANAR", true);
         std::vector<uint8_t> pstage;   // Q4_0_P staging (pageable)
         auto up2d = [&](const TensorInfo& ti) {
-            if (planar && Gemma4Mtp::q40p_eligible(ti)) return Gemma4Mtp::upload_q40p(dev, {&ti}, pstage);
+            if (planar && q40p_eligible(ti)) return upload_q40p(dev, {&ti}, pstage);
             DevWeight w = upload_raw(ti);
             if (planar) repack_planar(dev, w);
             return w;
@@ -271,8 +277,8 @@ private:
             const auto& dn = need("ffn_down.weight", t.n_ff, E);
             fused_gu = env_flag("B70_QWEN35_MTP_FUSE_GU", true) && gt.type == up.type && row_major_type(gt.type);
             if (fused_gu) {
-                if (planar && Gemma4Mtp::q40p_eligible(gt) && Gemma4Mtp::q40p_eligible(up)) {
-                    wgu = Gemma4Mtp::upload_q40p(dev, {&gt, &up}, pstage);
+                if (planar && q40p_eligible(gt) && q40p_eligible(up)) {
+                    wgu = upload_q40p(dev, {&gt, &up}, pstage);
                 } else {
                     wgu = upload_stacked(dev, {&gt, &up}, stage);
                     if (planar) repack_planar(dev, wgu);
@@ -304,9 +310,11 @@ private:
         }
         if (draft_vocab <= 0 || draft_vocab > t.vocab) fail("bad draft vocabulary size");
 
-        const size_t kv_elems = static_cast<size_t>(t.max_ctx) * static_cast<size_t>(kvd);
-        k_f16 = dev.alloc_dev<sycl::half>(kv_elems);
-        v_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+        if (!k_f16) {
+            const size_t kv_elems = static_cast<size_t>(t.max_ctx) * static_cast<size_t>(kvd);
+            k_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+            v_f16 = dev.alloc_dev<sycl::half>(kv_elems);
+        }
         const size_t R = MAX_ROWS;
         d_tok = dev.alloc_dev<int32_t>(R);
         d_argmax = dev.alloc_dev<int32_t>(1);

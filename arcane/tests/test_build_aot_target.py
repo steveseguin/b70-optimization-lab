@@ -99,6 +99,18 @@ class BuildAotTests(unittest.TestCase):
         self.check_target(data, G21, N_TUS)
         self.assertIn("Using userspace ocloc", p.stdout)
 
+    def test_additional_targets_reach_compile_and_link(self):
+        for name, targets, objdir in [
+            ("intel_gpu_lnl_m", "intel_gpu_lnl_m", "obj-lnl"),
+            ("xe2_fat", f"{G31},{G21}", "obj-xe2-fat"),
+            ("spir64", "spir64", "obj-spir64"),
+        ]:
+            with self.subTest(target=name):
+                data, log = self.build(B70_AOT_TARGET=name, B70_USE_NEO2644_OCLOC="1")
+                self.check_target(data, targets, N_TUS)
+                self.assertTrue((self.root / "output" / objdir / "qwen35_tu.o").is_file())
+                self.assertEqual("Using userspace ocloc" in log.stdout, name != "spir64")
+
     def test_reuse_stamp_never_crosses_targets_even_in_shared_dir(self):
         common = dict(B70_OBJ_DIR="shared", B70_REUSE_OBJ="1", B70_USE_NEO2644_OCLOC="0")
         for target, count in [(G31, N_TUS), (G31, 0), (G21, N_TUS), (G21, 0), (G31, N_TUS)]:

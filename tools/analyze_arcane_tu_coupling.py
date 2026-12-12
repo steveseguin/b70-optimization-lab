@@ -36,18 +36,15 @@ KERNEL_DIRS = ("dpas", "moe", "attention", "ssm", "norm_hc", "quant", "sampling"
 INCLUDE_DIRS = ("include", "include/runtime", "include/loaders",
                 *(f"include/kernels/{name}" for name in KERNEL_DIRS))
 HOT = 3
+SHARED_MODELS = {MODELS + name for name in ("model_graph.hpp", "model_sampling.hpp", "model_factories.hpp")}
 
 # Exceptions apply to a single (consumer TU, direct includer, dependency)
 # triple. The same header reached through a second edge must still be reviewed.
 KNOWN = {
     (MODELS + "qwen4_tu.cpp", MODELS + "qwen4_graph.hpp", MODELS + "qwen35_vision.hpp"):
         "Move the shared Qwen VL encoder and M-RoPE types behind a common vision interface.",
-    (MODELS + "qwen35_tu.cpp", MODELS + "qwen35_mtp.hpp", MODELS + "gemma4_mtp.hpp"):
-        "Isolate q40p_eligible and upload_q40p in a shared planar loader.",
     (MAIN, MAIN, MODELS + "qwen4_dflash2_host.hpp"):
         "Keep the DFlash host helpers free of graph and device includes.",
-    (MAIN, MODELS + "model_graph.hpp", "include/kernels/sampling/xe2_sampler.hpp"):
-        "Expose host sampling parameters separately from the guarded SYCL implementations.",
 }
 
 # Preserve quoted include operands and protect comment markers in literals.
@@ -104,21 +101,20 @@ def boundary(tu: str, parent: str, child: str) -> str | None:
     name = posixpath.basename(child)
     if child.endswith(".cpp"):
         return "included implementation file"
-    if (child.startswith(MODELS) or name.endswith("_graph.hpp")) and child not in (
-            MODELS + "model_graph.hpp", MODELS + "model_factories.hpp"):
+    if (child.startswith(MODELS) or name.endswith("_graph.hpp")) and child not in SHARED_MODELS:
         for family, prefixes in OWNERS.items():
             if any(name.startswith(prefix + "_") or name == prefix + ".hpp" for prefix in prefixes):
                 owner = MODELS + family + "_tu.cpp"
                 if tu != owner:
                     return f"cross-model include owned by {owner}"
-                if parent.startswith("include/") or parent in (MODELS + "model_factories.hpp", MODELS + "model_graph.hpp"):
+                if parent.startswith("include/") or parent in SHARED_MODELS:
                     return "shared header imports private model code"
                 break
         else:
             return "unassigned model header"
     if tu == MAIN:
         if child in ("include/runtime/xe2_host_cache.hpp", "include/runtime/tp_p2p_ink_host.hpp",
-                     "include/kernels/sampling/json_schema_mask.hpp"):
+                     "include/kernels/sampling/json_schema_mask.hpp", "include/kernels/sampling/sampler_params.hpp"):
             return None
         if (child.startswith("include/kernels/") or name.startswith(("xe2_", "tp_"))
                 or name in ("device.hpp", "hc_glue.hpp")):

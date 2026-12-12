@@ -1,0 +1,82 @@
+{
+  "wave": "Wave-17C",
+  "timestamp_utc": "2026-12-12T05:47:03.751070+00:00",
+  "track1_262_qwen35_vmm_kv": {
+    "eager_decode_tok_s": 46.82,
+    "eager_prefill_ms": 374.78,
+    "eager_kv_stats_lines": [
+      "[Qwen35 KV] accept eager rank=0 trunk pos=178 reserved=2147483648 mapped=2147483648 live=11665408 retained=0 physical=2147483648",
+      "[Qwen35 KV] accept eager rank=0 mtp pos=178 reserved=134217728 mapped=134217728 live=729088 retained=0 physical=134217728",
+      "[Qwen35 KV] accept eager rank=0 trunk pos=180 reserved=2147483648 mapped=2147483648 live=11796480 retained=0 physical=2147483648",
+      "[Qwen35 KV] accept eager rank=0 mtp pos=180 reserved=134217728 mapped=134217728 live=737280 retained=0 physical=134217728",
+      "[Qwen35 KV] accept eager rank=0 trunk pos=184 reserved=2147483648 mapped=2147483648 live=12058624 retained=0 physical=2147483648",
+      "[Qwen35 KV] accept eager rank=0 mtp pos=184 reserved=134217728 mapped=134217728 live=753664 retained=0 physical=134217728",
+      "[Qwen35 KV] accept eager rank=0 trunk pos=186 reserved=2147483648 mapped=2147483648 live=12189696 retained=0 physical=2147483648",
+      "[Qwen35 KV] accept eager rank=0 mtp pos=186 reserved=134217728 mapped=134217728 live=761856 retained=0 physical=134217728",
+      "[Qwen35 KV] accept eager rank=0 trunk pos=190 reserved=2147483648 mapped=2147483648 live=12451840 retained=0 physical=2147483648",
+      "[Qwen35 KV] accept eager rank=0 mtp pos=190 reserved=134217728 mapped=134217728 live=778240 retained=0 physical=134217728",
+      "[Qwen35 KV] append eager rank=0 trunk pos=191 reserved=2147483648 mapped=2147483648 live=12517376 retained=0 physical=2147483648",
+      "[Qwen35 KV] append eager rank=0 mtp pos=191 reserved=134217728 mapped=134217728 live=782336 retained=0 physical=134217728"
+    ],
+    "vmm_growth_decode_tok_s": 46.84,
+    "vmm_growth_prefill_ms": 379.62,
+    "vmm_growth_kv_stats_lines": [
+      "[Qwen35 KV] accept vmm rank=0 trunk pos=178 reserved=2147483648 mapped=67108864 live=11665408 retained=0 physical=67108864",
+      "[Qwen35 KV] accept vmm rank=0 mtp pos=178 reserved=134217728 mapped=4194304 live=729088 retained=0 physical=4194304",
+      "[Qwen35 KV] accept vmm rank=0 trunk pos=180 reserved=2147483648 mapped=67108864 live=11796480 retained=0 physical=67108864",
+      "[Qwen35 KV] accept vmm rank=0 mtp pos=180 reserved=134217728 mapped=4194304 live=737280 retained=0 physical=4194304",
+      "[Qwen35 KV] accept vmm rank=0 trunk pos=184 reserved=2147483648 mapped=67108864 live=12058624 retained=0 physical=67108864",
+      "[Qwen35 KV] accept vmm rank=0 mtp pos=184 reserved=134217728 mapped=4194304 live=753664 retained=0 physical=4194304",
+      "[Qwen35 KV] accept vmm rank=0 trunk pos=186 reserved=2147483648 mapped=67108864 live=12189696 retained=0 physical=67108864",
+      "[Qwen35 KV] accept vmm rank=0 mtp pos=186 reserved=134217728 mapped=4194304 live=761856 retained=0 physical=4194304",
+      "[Qwen35 KV] accept vmm rank=0 trunk pos=190 reserved=2147483648 mapped=67108864 live=12451840 retained=0 physical=67108864",
+      "[Qwen35 KV] accept vmm rank=0 mtp pos=190 reserved=134217728 mapped=4194304 live=778240 retained=0 physical=4194304",
+      "[Qwen35 KV] append vmm rank=0 trunk pos=191 reserved=2147483648 mapped=67108864 live=12517376 retained=0 physical=67108864",
+      "[Qwen35 KV] append vmm rank=0 mtp pos=191 reserved=134217728 mapped=4194304 live=782336 retained=0 physical=4194304"
+    ],
+    "exact_0ulp_vmm_vs_eager": true
+  },
+  "track2_336_bonsai_ptq1": {
+    "exact_0ulp_lossless": true,
+    "balanced_p512_off_ms": 754.15,
+    "balanced_p512_on_ms": 751.66,
+    "balanced_p512_speedup_x": 1.003,
+    "balanced_decode_off_tok_s": 30.02,
+    "balanced_decode_on_tok_s": 26.99
+  },
+  "track3_swarm_m7_qwen4": {
+    "1x_ring0_decode_tok_s": 590.62,
+    "2x_ring0_decode_tok_s": 793.59,
+    "2x_ring1_decode_tok_s": 792.6,
+    "exact_0ulp_1x_eq_2x_eq_ring1": true
+  },
+  "track4_lookup_311_308": {
+    "lfm2_vl_16b": {
+      "exact_0ulp_lk0_vs_lk4": true,
+      "lookup0_tok_s": 313.14,
+      "lookup4_tok_s": 883.61
+    },
+    "glm47_flash": {
+      "exact_0ulp_lk0_vs_lk4": true,
+      "lookup0_tok_s": 102.79,
+      "lookup4_tok_s": 134.11
+    }
+  },
+  "track5_serving_278_291": {
+    "health_status": "ready",
+    "usage_prompt_eval_duration_ns": 103240000,
+    "usage_x_arcane_timing": {
+      "completion_tokens": 2,
+      "worker_prefill_wall_ns": 103240000,
+      "prompt_tokens_per_second": 184.03719488570323,
+      "basis": "worker_generation_wall_including_stdout",
+      "post_first_tokens": 1,
+      "post_first_duration_ns": 28100000,
+      "post_first_tokens_per_second": 35.587188612099645
+    },
+    "post_first_eval_duration_ns": 82460000,
+    "post_first_prompt_eval_duration_ns": 101550000,
+    "openai_chat_ok": true
+  },
+  "total_new_gpu_faults": 0
+}

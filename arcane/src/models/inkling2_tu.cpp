@@ -86,7 +86,7 @@ std::string find_inkling_draft_vocab(const std::string& draft_path, std::string&
     return "";
 }
 
-Inkling2Graph* ink(const std::unique_ptr<ModelGraph>& graph) { return dynamic_cast<Inkling2Graph*>(graph.get()); }
+Inkling2Graph* ink(const std::unique_ptr<ModelGraphBase>& graph) { return dynamic_cast<Inkling2Graph*>(graph.get()); }
 
 } // namespace
 
@@ -355,7 +355,7 @@ int32_t NativeInklingEngine::feed(const std::vector<int32_t>& toks, size_t from)
     const int g_max = graph->max_prefill_chunk();
     const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
     struct FutureGuard {
-        ModelGraph* g;
+        ModelGraphBase* g;
         ~FutureGuard() { g->set_prefill_future_tokens(0); }
     } guard{graph.get()};
     int32_t next_tok = -1;

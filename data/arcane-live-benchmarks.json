@@ -1,10 +1,10 @@
 {
-  "version": "v1.7b",
-  "wave": "Wave-17B",
-  "timestamp_utc": "2026-12-12T04:38:09.913515+00:00",
+  "version": "v1.7c",
+  "wave": "Wave-17C",
+  "timestamp_utc": "2026-12-12T05:47:03.751070+00:00",
   "commit": null,
   "date": "2026-12-12",
-  "latest_receipt": "docs/release-notes/arcane-v1.7b-json-schema-kquant-dpas-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7c-vmmkv-ptq1-lookup-portability-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.6-sweep-receipts.json",
     "commit": "ac6d3d9e0e"
@@ -136,6 +136,14 @@
       "version": "v1.7b",
       "wave": "Wave-17B",
       "timestamp_utc": "2026-12-12T04:38:09.913515+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7c-vmmkv-ptq1-lookup-portability-receipts.json",
+      "sha256": "8f7616a2d6724144d0833f735f3a59a7f7bdccfb80e7d4ad68c8889937455a66",
+      "version": "v1.7c",
+      "wave": "Wave-17C",
+      "timestamp_utc": "2026-12-12T05:47:03.751070+00:00",
       "commit": null
     }
   ],
@@ -2189,6 +2197,76 @@
       },
       "checks": {
         "exact_0ulp_prefill_mt0_vs_mt1": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7c-vmmkv-ptq1-lookup-portability-receipts.json#/track1_262_qwen35_vmm_kv",
+      "model": "Qwen3.5 family",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "eager_decode_tok_s": 46.82,
+        "eager_prefill_ms": 374.78,
+        "vmm_growth_decode_tok_s": 46.84,
+        "vmm_growth_prefill_ms": 379.62
+      },
+      "checks": {
+        "exact_0ulp_vmm_vs_eager": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7c-vmmkv-ptq1-lookup-portability-receipts.json#/track2_336_bonsai_ptq1",
+      "model": "Bonsai",
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "balanced_p512_off_ms": 754.15,
+        "balanced_p512_on_ms": 751.66,
+        "balanced_decode_off_tok_s": 30.02,
+        "balanced_decode_on_tok_s": 26.99
+      },
+      "checks": {
+        "exact_0ulp_lossless": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7c-vmmkv-ptq1-lookup-portability-receipts.json#/track3_swarm_m7_qwen4",
+      "model": "Qwen4",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "1x_ring0_decode_tok_s": 590.62,
+        "2x_ring0_decode_tok_s": 793.59,
+        "2x_ring1_decode_tok_s": 792.6
+      },
+      "checks": {
+        "exact_0ulp_1x_eq_2x_eq_ring1": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7c-vmmkv-ptq1-lookup-portability-receipts.json#/track4_lookup_311_308/lfm2_vl_16b",
+      "model": "LFM2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "lookup0_tok_s": 313.14,
+        "lookup4_tok_s": 883.61
+      },
+      "checks": {
+        "exact_0ulp_lk0_vs_lk4": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7c-vmmkv-ptq1-lookup-portability-receipts.json#/track4_lookup_311_308/glm47_flash",
+      "model": null,
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "lookup0_tok_s": 102.79,
+        "lookup4_tok_s": 134.11
+      },
+      "checks": {
+        "exact_0ulp_lk0_vs_lk4": true
       }
     }
   ],

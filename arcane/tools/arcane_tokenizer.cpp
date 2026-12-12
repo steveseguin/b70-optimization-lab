@@ -8,6 +8,7 @@
 #endif
 #include "b70_cli_args.hpp"
 #include "tokenizer_pipe.hpp"
+#include "platform.hpp"
 
 #include <cstdio>
 #include <exception>
@@ -15,6 +16,10 @@
 #include <string>
 
 int main(int argc, char** argv) {
+    if (!b70::set_binary_stdio()) {
+        std::fprintf(stderr, "Cannot set binary mode on stdin/stdout\n");
+        return 1;
+    }
     if (argc != 2) {
         std::fprintf(stderr, "Usage: arcane-tokenizer <model.gguf or tokenizer directory>\n");
         return 2;

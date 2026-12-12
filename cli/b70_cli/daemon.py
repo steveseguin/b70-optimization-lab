@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 from .catalog import discover_models, entry_to_dict, resolve_model
 from .dashboard import DASHBOARD_HTML
 from .downloader import pull_model
-from .hardware import get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
+from .hardware import WINDOWS, get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
 from .planner import (
     LaunchOptions,
     LaunchPlan,
@@ -61,7 +61,35 @@ def daemon_state_path(port: int | None = None) -> Path:
 
 
 def process_start_ticks(pid: int) -> int:
-    """Linux process identity, including PID reuse and exited but unreaped children."""
+    """Process identity for stale state detection. Never use kill(pid, 0) on Windows."""
+    if WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+
+        if not 0 < pid <= 0xffffffff:
+            raise ValueError("Invalid Windows PID")
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        raw = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not raw:
+            code = ctypes.get_last_error()
+            if code == 87:  # ERROR_INVALID_PARAMETER for an absent PID
+                raise ProcessLookupError(pid)
+            raise ctypes.WinError(code)
+        handle = wintypes.HANDLE(raw)
+        try:
+            created, ended, system, user = (ctypes.c_uint64() for _ in range(4))
+            if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(ended),
+                                          ctypes.byref(system), ctypes.byref(user)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            status = wintypes.DWORD()
+            if not kernel.GetExitCodeProcess(handle, ctypes.byref(status)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if status.value != 259:  # STILL_ACTIVE
+                raise ProcessLookupError(pid)
+            return created.value
+        finally:
+            kernel.CloseHandle(handle)
     try:
         # comm (field 2) can contain spaces and parentheses. starttime is field 22.
         fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
@@ -70,6 +98,11 @@ def process_start_ticks(pid: int) -> int:
     if fields[0] in (b"Z", b"X"):
         raise ProcessLookupError(pid)
     return int(fields[19])
+
+
+def windows_stop_path(pid: int, ticks: int) -> Path:
+    """A local stop request works across consoles and only addresses one process lifetime."""
+    return daemon_state_path().with_name(f"stop-{pid}-{ticks}")
 
 
 def _write_daemon_state(state: dict[str, Any]) -> None:
@@ -1113,6 +1146,7 @@ def run_daemon(
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     state = None
+    stop_file = None
     try:
         signal.signal(signal.SIGTERM, _sig_handler)
         signal.signal(signal.SIGINT, _sig_handler)
@@ -1120,6 +1154,19 @@ def run_daemon(
             ctrl.port = port = server.server_port
         state = {"pid": os.getpid(), "host": host, "port": port, "started_at": time.time(),
                  "start_ticks": process_start_ticks(os.getpid())}
+        if WINDOWS:
+            # Windows SIGTERM would bypass the cleanup in finally.
+            if hasattr(signal, "SIGBREAK"):
+                signal.signal(signal.SIGBREAK, _sig_handler)
+            stop_file = windows_stop_path(state["pid"], state["start_ticks"])
+
+            def watch_stop():
+                while not ctrl.closing.wait(0.2):
+                    if stop_file.is_file():
+                        _sig_handler(None, None)
+                        return
+
+            threading.Thread(target=watch_stop, daemon=True).start()
         _write_daemon_state(state)
         if initial_load:
             ctrl.load_model(initial_load)
@@ -1140,4 +1187,6 @@ def run_daemon(
             server.server_close()
             if state is not None:
                 remove_daemon_state(state)
+            if stop_file is not None:
+                stop_file.unlink(missing_ok=True)
     return 0

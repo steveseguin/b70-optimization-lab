@@ -31,11 +31,11 @@ struct AdaptiveMtpConfig;
 
 // ---- qwen4_tu.cpp -------------------------------------------------------------------------------------------------
 void validate_qwen4_mtp_layer(const Qwen4MtpWeights& weights, const ModelConfig& cfg);
-std::unique_ptr<ModelGraph> make_qwen4_graph_safetensors(const SafetensorsSet& sf, const std::vector<int>& cards,
+std::unique_ptr<ModelGraphBase> make_qwen4_graph_safetensors(const SafetensorsSet& sf, const std::vector<int>& cards,
                                                          int ctx_limit, bool use_q8_kv, int mtp_draft, int num_slots,
                                                          const AdaptiveMtpConfig& mtp_adaptive,
                                                          const std::string& dflash_dir, int spec_k);
-std::unique_ptr<ModelGraph> make_qwen4_graph_gguf(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+std::unique_ptr<ModelGraphBase> make_qwen4_graph_gguf(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                                   bool use_q8_kv, int mtp_draft, int num_slots,
                                                   const AdaptiveMtpConfig& mtp_adaptive, const std::string& dflash_dir,
                                                   int spec_k);
@@ -43,18 +43,18 @@ std::unique_ptr<ModelGraph> make_qwen4_graph_gguf(const GGUFFile& gguf, const st
 bool qwen4_ple_vram_requested();
 
 // ---- qwen35_tu.cpp ------------------------------------------------------------------------------------------------
-std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+std::unique_ptr<ModelGraphBase> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv);
 
 // ---- lfm3_tu.cpp --------------------------------------------------------------------------------------------------
-std::unique_ptr<ModelGraph> make_lfm3_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+std::unique_ptr<ModelGraphBase> make_lfm3_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                             bool use_q8_kv, int num_slots);
 
 // ---- other_models_tu.cpp ------------------------------------------------------------------------------------------
-std::unique_ptr<ModelGraph> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots);
 // Wave-13B: one card per TP rank (TP = cards.size(); TP > 1 needs one slot and dims divisible by TP).
-std::unique_ptr<ModelGraph> make_gemma4_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv, int num_slots);
 // The non-Qwen4 graphs share the XeBit4 / BF16 decode launchers: TP > 1 flag, lifted WG cap when every selected card
 // runs NEO >= 26.44 (xebit4_set_multi_gpu). Qwen4 configures its own in both loaders.
@@ -70,7 +70,7 @@ void engine_apply_xebit4_int8_prefill(QualityMode m);
 // DeepSeek-V2 / Coder-V2-Lite and GLM-4.7-Flash: absorbed-latent MLA (one [pos, kv_lora + rope] latent row per layer,
 // FP16 when lossless, Q8_0 with use_q8_kv) and leading-dense + shared-expert MoE. TP = cards.size() in {1, 2, 4}
 // (heads, routed experts, the dense FFN and the vocabulary split across ranks); one sequence slot.
-std::unique_ptr<ModelGraph> make_mla_moe_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+std::unique_ptr<ModelGraphBase> make_mla_moe_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                                bool use_q8_kv, int num_slots);
 
 // ---- inkling2_tu.cpp ----------------------------------------------------------------------------------------------
@@ -92,7 +92,7 @@ public:
     int cur_pos = 0;
     QualityMode mode = QualityMode::Lossless;   // effective mode (lossless unless partial sums run)
     bool partial_sums = false;
-    std::unique_ptr<ModelGraph> graph;
+    std::unique_ptr<ModelGraphBase> graph;
 
     // spec_k: the DFlash-2 draft ceiling (1..7) when draft_path is set. requested: --mode; a non-lossless mode is
     // used only to admit partial TP sums (and then reported), otherwise the engine runs and reports lossless.

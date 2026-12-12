@@ -34,6 +34,7 @@ def run_cpu(source):
 
 DRIVER = r"""
 #include "model_graph.hpp"
+#include "xe2_sampler.hpp"
 #include "dispatch_m.hpp"
 #include "tp_allreduce.hpp"
 #include "qwen4_dflash2_host.hpp"
@@ -65,7 +66,7 @@ void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const Samp
 @mask_sampler@
 }
 
-struct Graph : ModelGraph {
+struct Graph : ModelGraphBase {
     static constexpr int MV_MAX = 8, V = 257;
     int tp;
     TPWorkerPool pool;
@@ -180,7 +181,7 @@ int main() {
 class Qwen4Json(unittest.TestCase):
     def test_verify_and_tp_abort(self):
         graph = (MODELS / "qwen4_graph.hpp").read_text()
-        base = (MODELS / "model_graph.hpp").read_text()
+        base = (MODELS / "model_sampling.hpp").read_text()
         ops = (ARCANE / "include/kernels/norm_hc/xe2_ops.hpp").read_text()
         sampler = (ARCANE / "include/kernels/sampling/xe2_sampler.hpp").read_text()
         methods = [block(graph, "struct TargetSampleReq {"), method(base, "void sample_target_rows_tp(")]

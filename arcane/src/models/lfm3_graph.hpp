@@ -4,7 +4,7 @@
 // token_embd_norm final norm) and LFM2.5 MoE (lfm2moe: dense leading blocks, then sigmoid/softmax-routed experts).
 // ModelOpt NVFP4 FFN scales are applied after dequantization; activation input_scale tensors are not used.
 
-#include "model_graph.hpp"
+#include "model_sampling.hpp"
 #include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "xe2_gemv.hpp"
@@ -444,24 +444,29 @@ inline void launch_scale(sycl::queue& q, float* x, size_t count, float scale) {
     prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), ScaleKernel{x, count, scale}));
 }
 
-struct CopyFloatsKernel {
-    float* dst;
-    const float* src;
-    size_t count;
+// One workgroup range per convolution layer, on the same compute queue as verification.
+struct CommitConvStatesKernel {
+    float* state;
+    const float* window;
+    size_t state_stride, window_stride;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const { return kernel_properties(); }
-    void operator()(sycl::nd_item<1> it) const {
-        const size_t i = it.get_global_id(0);
-        if (i < count) dst[i] = src[i];
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t layer = it.get_global_id(0), i = it.get_global_id(1);
+        if (i < state_stride) state[layer * state_stride + i] = window[layer * window_stride + i];
     }
 };
 
-inline void launch_copy_floats(sycl::queue& q, float* dst, const float* src, size_t count) {
-    if (count == 0) return;
+inline void launch_commit_conv_states(sycl::queue& q, float* state, const float* window,
+                                      size_t layers, size_t history, size_t width, size_t committed) {
+    if (!layers) return;
     require_in_order(q);
-    constexpr int WG = 256;
-    const size_t glob = ((count + WG - 1) / WG) * WG;
-    prof_emit(q.parallel_for(sycl::nd_range<1>(glob, WG), CopyFloatsKernel{dst, src, count}));
+    constexpr size_t WG = 256;
+    const size_t stride = history * width;
+    const size_t glob = ((stride + WG - 1) / WG) * WG;
+    prof_emit(q.parallel_for(sycl::nd_range<2>({layers, glob}, {1, WG}),
+                             CommitConvStatesKernel{state, window + committed * width, stride,
+                                                    (history + kVerifyChunkMax) * width}));
 }
 
 } // namespace lfm3_detail
@@ -591,6 +596,7 @@ public:
 
         layers.resize(cfg.n_layers);
         init_vmm_kv();
+        init_conv_storage();
         const size_t kv_elems = static_cast<size_t>(max_ctx) * kv_dim;
         const size_t kv_sc_elems = static_cast<size_t>(max_ctx) * (kv_dim / 32);
         const bool has_swa_pattern = gguf.meta_ia.count(cfg.arch + ".attention.sliding_window_pattern") != 0;
@@ -638,8 +644,6 @@ public:
                 lw.conv_w = floats(pre + "shortconv.conv.weight", l_cache, E);
                 lw.sconv_in = tensor_scale(gguf, pre + "shortconv.in_proj.weight");
                 lw.sconv_out = tensor_scale(gguf, pre + "shortconv.out_proj.weight");
-                lw.conv_state = dev->alloc_dev<float>(elems(d_conv(), E));
-                lw.verify_window = dev->alloc_dev<float>(elems(d_conv() + kVerifyChunkMax, E));
             } else {
                 lw.wq = matrix(pre + "attn_q.weight", E, E);
                 lw.wk = matrix(pre + "attn_k.weight", E, kv_dim);
@@ -744,7 +748,7 @@ public:
     bool set_runtime_option(const std::string& key, int val) override {
         if (key != "prompt_lookup" || cur_pos != 0 || val < 0 || val >= kVerifyChunkMax) return false;
         lookup_draft_k_ = val;
-        lookup_.configure(val);
+        lookup_.configure(val, max_ctx);
         return true;
     }
 
@@ -1008,12 +1012,8 @@ public:
         const int committed = accepted + 1;
         out_tokens.assign(sampled, sampled + committed);
         // At commit C the last DConv inputs occupy window[C .. C+DConv), even when C < DConv.
-        // Keep the rollback copy on the in-order compute queue to avoid CCS<->BCS engine handoffs.
-        for (const Layer& lw : layers) {
-            if (lw.is_conv) lfm3_detail::launch_copy_floats(dev->q, lw.conv_state,
-                                                            lw.verify_window + elems(committed, cfg.n_embd),
-                                                            elems(d_conv(), cfg.n_embd));
-        }
+        lfm3_detail::launch_commit_conv_states(dev->q, conv_states_, verify_windows_, conv_layers_,
+                                                d_conv(), cfg.n_embd, committed);
         commit_tokens(batch, committed);
         if (out_drafted) *out_drafted = nd;
         if (out_accepted) *out_accepted = accepted;
@@ -1086,6 +1086,23 @@ private:
     }
 
     static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
+
+    // Preserve layer-order views for plain decode, reset and host-prefix snapshots.
+    void init_conv_storage() {
+        conv_layers_ = std::count(cfg.layer_kv_heads.begin(), cfg.layer_kv_heads.end(), 0);
+        if (!conv_layers_) return;
+        const size_t state = elems(d_conv(), cfg.n_embd);
+        const size_t window = elems(d_conv() + kVerifyChunkMax, cfg.n_embd);
+        conv_states_ = dev->alloc_dev<float>(conv_layers_ * state);
+        verify_windows_ = dev->alloc_dev<float>(conv_layers_ * window);
+        size_t index = 0;
+        for (size_t l = 0; l < layers.size(); ++l) {
+            if (cfg.layer_kv_heads[l] != 0) continue;
+            layers[l].conv_state = conv_states_ + index * state;
+            layers[l].verify_window = verify_windows_ + index * window;
+            ++index;
+        }
+    }
 
     void init_vmm_kv() {
         const char* env = std::getenv("B70_VMM_KV");
@@ -1539,6 +1556,8 @@ private:
     float lm_head_scale = 1.0f;
     float* output_norm = nullptr;
     std::vector<Layer> layers;
+    size_t conv_layers_ = 0;
+    float *conv_states_ = nullptr, *verify_windows_ = nullptr;
 
     int32_t* d_tokens = nullptr;
     int32_t* d_argmax = nullptr;

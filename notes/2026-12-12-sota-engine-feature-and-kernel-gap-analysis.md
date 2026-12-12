@@ -136,7 +136,7 @@ Risk of a wrong answer comes first, then work removed on reachable shapes, frequ
 
 ### S03 · 17C · Grow Qwen3.8 trunk and MTP KV as one transaction
 
-[Qwen3.8 uses the Qwen35 factory](../arcane/src/models/qwen35_tu.cpp#L8-L38). [Trunk](../arcane/src/models/qwen35_graph.hpp#L707-L710) and [draft](../arcane/src/models/qwen35_mtp.hpp#L307-L309) allocate FP16 K and V to maximum context. Reuse [VmmKvPool](../arcane/include/runtime/xe2_vmm_kv.hpp#L282-L370) with all-rank precommit, rollback and checked teardown. Include verifier lookahead, restore, reset and retained free pages. Qwen4's [flat fallback](../arcane/src/models/qwen4_graph.hpp#L10545-L10554) can retain gaps up to high slot IDs.
+[Qwen3.8 uses the Qwen35 factory](../arcane/src/models/qwen35_tu.cpp). Wave-17C adds [transactional FP16 KV growth](../arcane/src/models/qwen35_kv_growth.hpp) for dense 27B at TP1 and TP2. The [trunk](../arcane/src/models/qwen35_graph.hpp) and [draft](../arcane/src/models/qwen35_mtp.hpp) reserve stable addresses and commit pages together before verification. [CPU tests](../arcane/tests/test_qwen35_vmm_kv_cpu.py) cover lookahead, rollback, restore, reset and [pool teardown](../arcane/include/runtime/xe2_vmm_kv.hpp) with a simulated driver. Device parity and memory measurements remain open. Qwen4's [flat fallback](../arcane/src/models/qwen4_graph.hpp#L10545-L10554) can retain gaps up to high slot IDs.
 
 **Direct · 0 tok/s assumed**, with possible page-growth stalls. For 8K live versus 256K configured, each FP16 KV layer of rank-local width 1,024 avoids **992 MiB** before page rounding and lookahead. Use `4 × width × (262144 − 8192)` bytes per layer, separately for the draft. Gate page ±1 and injected failure with old continuation intact. Report reserved, mapped, live and retained bytes.
 
@@ -146,9 +146,9 @@ Risk of a wrong answer comes first, then work removed on reachable shapes, frequ
 
 **Direct · 0 tok/s gain**, aim for **under 0.05 ms/request** overhead. Check a reasoning-only stream, tool-only output, buffered multi-token WM, client disconnect and one-token answer. Use N−1 intervals after first token. Server flush does not measure client receipt. Omit prompt text, arguments and keys. Run this instrumentation before judging S01 or S02.
 
-### S05 · 17C · Connect the native grammar to every target selector
+### S05 · 17C · Verify native JSON constraints across target selectors
 
-[JSON schema compilation](../arcane/include/kernels/sampling/json_schema_mask.hpp#L758-L784), [cached mask state](../arcane/include/kernels/sampling/json_schema_mask.hpp#L1397-L1461) and a device mask hook exist. [HTTP rejects structured output](../arcane/serve/universal_server.py#L6233-L6247). Wire the supported subset through request validation and slot-local cursors. Apply eligibility before argmax or normalization on every shard. Advance only committed tokens. Initially reject unsupported speculative combinations, conflicting formats and unsupported keywords before streaming.
+Wave-17B added [HTTP request validation](../arcane/serve/universal_server.py#L6520-L6599) for the supported JSON formats and [native grammar state](../arcane/src/models/model_graph.hpp) for six model families. The [target sampler](../arcane/src/models/model_sampling.hpp) applies the allowed mask before token selection. The [Wave-17B receipts](../docs/release-notes/arcane-v1.7b-json-schema-kquant-dpas-receipts.json) identify the configurations tested. Check [HTTP validation](../arcane/serve/test_json_schema_serving.py) and [worker state](../arcane/tests/test_w17b_json_protocol.py) on each change. Verify that rejected drafts leave the cursor unchanged and unsupported formats fail before streaming.
 
 **Contract · 0 raw tok/s gain assumed.** Budget **≤0.10 ms/token added** on mask hits. Measure compilation, cold mask, transfer and sampler separately. The backlog's sub-µs CPU goal covers only hot lookup and advance. Extend the [independent oracle](../arcane/tests/test_json_schema_mask_unit.py) through HTTP, split UTF-8, empty sets, EOS, truncation and rollback. Unconstrained outputs must stay identical.
 
@@ -190,7 +190,7 @@ Risk of a wrong answer comes first, then work removed on reachable shapes, frequ
 
 ### S12 · 17D · Stream validated tool arguments before frame completion
 
-[ToolCallParser](../arcane/serve/universal_server.py#L918-L950) frames incrementally but joins the body before dispatch. [Anthropic SSE](../arcane/serve/universal_server.py#L6209-L6220) sends a complete argument string in one delta. With S05, commit the permitted name and stable call index, then emit irreversible UTF-8-safe argument fragments. Keep the legacy buffered path where malformed frames must round-trip as text. Enforce required/named tools and argument schemas explicitly.
+[ToolCallParser](../arcane/serve/universal_server.py#L790-L818) frames incrementally but joins the body before dispatch. [Anthropic SSE](../arcane/serve/universal_server.py#L6492-L6502) sends a complete argument string in one delta. With S05, commit the permitted name and stable call index, then emit irreversible UTF-8-safe argument fragments. Keep the legacy buffered path where malformed frames must round-trip as text. Enforce required/named tools and argument schemas explicitly.
 
 **Contract · 0 raw tok/s gain**. At 100 tok/s, releasing a first fragment 20–100 tokens earlier cuts visible tool latency by **200–1,000 ms**. Reassemble parallel calls, escaped delimiters and interrupted strings against the nonstreamed object. Never execute partial arguments or report a truncated call as valid.
 

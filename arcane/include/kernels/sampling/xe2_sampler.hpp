@@ -32,6 +32,8 @@
 // conformance suite: b70-engine/tests/test_xe2_sampler.cpp (CPU + live single-card, TP=1/2/4, spec).
 #pragma once
 
+#include "sampler_params.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cstddef>
@@ -54,63 +56,11 @@
 
 namespace b70::sampler {
 
-inline constexpr uint32_t kNoToken = 0xFFFFFFFFu;
-// Propagate through the graph's rank-0 exception/abort handler before any
-// signed conversion or legacy fallback to token zero.
-struct JsonDeadEnd : std::runtime_error {
-    JsonDeadEnd() : std::runtime_error("json_mask: no allowed token") {}
-};
-inline void check_masked_token(uint32_t token) {
-    if (token == kNoToken) throw JsonDeadEnd();
-}
 inline constexpr uint64_t kNoCut = ~0ull;
 inline constexpr float kMassScale = 1099511627776.0f;  // 2^40
 inline constexpr uint32_t kMaxCand = 256;
 // Each live token can contribute 2^40, including every token in a flat row.
 inline constexpr uint32_t kMaxMassTokens = (1u << 24) - 1;
-
-inline void validate_sampler_extent(uint32_t rows, uint32_t stride, size_t element_bytes) {
-    if (element_bytes && stride && size_t(rows) > std::numeric_limits<size_t>::max() / element_bytes / stride)
-        throw std::overflow_error("sampler array byte size overflows size_t");
-}
-
-// ---------------------------------------------------------------- params
-struct SamplingParams {
-    float temperature = 0.0f;          // <= 0 -> greedy
-    float top_p = 1.0f;                // (0, 1]
-    int32_t top_k = 0;                 // <= 0 -> disabled
-    float min_p = 0.0f;                // [0, 1)
-    float repetition_penalty = 1.0f;   // > 0, 1 -> disabled
-    int32_t repetition_last_n = 64;
-    uint64_t seed = 0;
-    const int32_t* banned_tokens = nullptr;  // optional, not owned
-    int32_t n_banned = 0;
-
-    bool is_greedy() const noexcept { return temperature <= 0.0f; }
-    bool has_top_k() const noexcept { return top_k > 0; }
-    bool has_top_p() const noexcept { return top_p < 1.0f; }
-    bool has_min_p() const noexcept { return min_p > 0.0f; }
-    bool has_rep() const noexcept { return repetition_penalty != 1.0f && repetition_last_n != 0; }
-    bool has_post_filters() const noexcept {
-        return has_top_k() || has_top_p() || has_min_p() || has_rep() || (banned_tokens && n_banned > 0);
-    }
-};
-
-inline bool finite_f(float x) noexcept {
-    return (std::bit_cast<uint32_t>(x) & 0x7F800000u) != 0x7F800000u;
-}
-
-// Returns empty string if valid, else a reason.
-inline std::string validate_sampling_params(const SamplingParams& p) {
-    if (!finite_f(p.temperature) || p.temperature < 0.0f) return "temperature must be finite and >= 0";
-    if (p.temperature > 0.0f && !finite_f(1.0f / p.temperature)) return "temperature too small";
-    if (!finite_f(p.top_p) || !(p.top_p > 0.0f) || p.top_p > 1.0f) return "top_p must be in (0, 1]";
-    if (!finite_f(p.min_p) || p.min_p < 0.0f || !(p.min_p < 1.0f)) return "min_p must be in [0, 1)";
-    if (!finite_f(p.repetition_penalty) || !(p.repetition_penalty > 0.0f)) return "repetition_penalty must be finite and > 0";
-    if (p.repetition_last_n < -1) return "repetition_last_n must be >= -1";
-    if (p.n_banned < 0 || (p.n_banned > 0 && !p.banned_tokens)) return "banned_tokens/n_banned inconsistent";
-    return {};
-}
 
 // ---------------------------------------------------------------- Philox-4x32-10
 struct Philox4 { uint32_t v[4]; };
@@ -275,8 +225,6 @@ inline void apply_rep_penalty_and_ban_cpu(float* row, uint32_t local_V, uint32_t
 // bisection, TP=1/2/4, spec rows) honours it with no other change and the law stays TP-invariant.
 // Apply it before sampling; with no mask nothing is called (zero overhead). TP: give every rank the same
 // global bitset with mask_base = 0, or a rank-local one with mask_base = vocab_offset, mask_bits = local_V.
-inline uint32_t mask_words(uint32_t mask_bits) noexcept { return mask_bits / 32u + (mask_bits % 32u != 0); }
-
 inline bool mask_allows(const uint32_t* mask, uint32_t mask_base, uint32_t mask_bits, uint32_t gid) noexcept {
     if (gid < mask_base) return false;
     const uint32_t b = gid - mask_base;
@@ -299,17 +247,6 @@ inline void apply_allowed_mask_cpu(float* row, uint32_t local_V, uint32_t vocab_
     for (uint32_t i = 0; i < local_V; ++i)
         apply_mask_element(row, i, vocab_offset, mask, mask_base, mask_bits);
 }
-
-struct AllowedMaskRows {
-    std::span<const uint32_t> words;
-    uint32_t stride = 0, bits = 0;
-
-    void validate(uint32_t rows) const {
-        validate_sampler_extent(rows, stride, sizeof(uint32_t));
-        if (!rows || !bits || stride < mask_words(bits) || words.size() < size_t(rows) * stride)
-            throw std::invalid_argument("invalid sampler mask rows");
-    }
-};
 
 // ---------------------------------------------------------------- per-rank (shard) host reference
 struct ShardView { const float* logits; uint32_t local_V; uint32_t vocab_offset; };
@@ -383,13 +320,17 @@ inline std::vector<Cand> shard_local_topk(const ShardView& s, uint32_t k) {
 
 // ---------------------------------------------------------------- shared host protocol
 // Used verbatim by the CPU reference and (Wave-10B) the ModelGraph TP=1/2/4 callers.
-inline std::vector<Cand> host_merge_tp_candidates(const std::vector<std::vector<Cand>>& per_rank, uint32_t k_cand) {
-    std::vector<Cand> all;
-    for (const auto& r : per_rank) all.insert(all.end(), r.begin(), r.end());
+inline void host_trim_candidates(std::vector<Cand>& all, uint32_t k_cand) {
     std::sort(all.begin(), all.end(), [](const Cand& a, const Cand& b) {
         return order_key(a.logit, a.id) < order_key(b.logit, b.id);
     });
     if (all.size() > k_cand) all.resize(k_cand);
+}
+
+inline std::vector<Cand> host_merge_tp_candidates(const std::vector<std::vector<Cand>>& per_rank, uint32_t k_cand) {
+    std::vector<Cand> all;
+    for (const auto& r : per_rank) all.insert(all.end(), r.begin(), r.end());
+    host_trim_candidates(all, k_cand);
     return all;
 }
 
@@ -1093,6 +1034,35 @@ struct RankScratch {
 // Per-owner (e.g. per ModelGraph) scratch: rank i's buffers live on ranks[i]'s queue. sample_rows_tp holds mu
 // for the whole call, so concurrent callers sharing one SamplerScratch serialize instead of racing.
 struct SamplerScratch {
+    // Host staging shares the device pool's lock and drain guards. Resize to
+    // the actual row count on each call, reusing storage across decode steps.
+    struct Host {
+        std::vector<int32_t> hn, hist;
+        std::vector<RowMax> rm, gm;
+        std::vector<float> gmax;
+        std::vector<ScoredTok> best;
+        std::vector<uint64_t> total;
+        std::vector<Cand> cand, merged;
+        std::vector<uint32_t> cand_n;
+        std::vector<MassCount> mc, part;
+
+        // PromptLookup batches greedy rows, but samples penalized or
+        // stochastic rows one at a time (including their accepted ancestors).
+        void reserve_lookup(size_t ranks, size_t rows, size_t history) {
+            rm.reserve(ranks * rows);
+            gm.reserve(rows);
+            hn.reserve(1);
+            hist.reserve(history);
+            gmax.reserve(1);
+            best.reserve(ranks);
+            total.reserve(1);
+            cand.reserve(ranks * kMaxCand);
+            merged.reserve(ranks * kMaxCand);
+            cand_n.reserve(ranks);
+            mc.reserve(ranks);
+            part.reserve(ranks);
+        }
+    } host;
     std::mutex mu;
     std::vector<std::unique_ptr<RankScratch>> ranks;
     uint32_t mask_words = 0;  // global stride shared by all rank-local d_mask buffers
@@ -1108,6 +1078,7 @@ struct SamplerScratch {
     void release() noexcept {
         std::lock_guard<std::mutex> lk(mu);
         ranks.clear();
+        host = {};
         mask_words = 0;
     }
     size_t device_bytes() noexcept {
@@ -1139,8 +1110,9 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     SamplerScratch local_scratch;
     SamplerScratch& pool = scratch ? *scratch : local_scratch;
     std::unique_lock<std::mutex> pool_lock(pool.mu);
-    std::vector<RankScratch*> sc(R);
-    for (size_t i = 0; i < R; ++i) sc[i] = &pool.rank(i, *ranks[i].q);
+    for (size_t i = 0; i < R; ++i) pool.rank(i, *ranks[i].q);
+    const auto& sc = pool.ranks;
+    auto& host = pool.host;
     // Declare after the buffers used by each submission group so they outlive the drain.
     struct DrainOnException {
         const std::vector<RankLogits>& ranks;
@@ -1175,14 +1147,16 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     const bool has_ban = p.banned_tokens && p.n_banned > 0;
     if (p.has_rep() || has_ban) {
         uint32_t stride = 1;
-        std::vector<int32_t> hn(M, 0);
+        auto& hn = host.hn;
+        hn.resize(M);
         for (uint32_t m = 0; m < M; ++m) {
             const size_t sz = rows_hist[m].size();
             const size_t win = p.repetition_last_n < 0 ? sz : std::min<size_t>(sz, size_t(p.repetition_last_n));
             hn[m] = int32_t(win);
             stride = std::max<uint32_t>(stride, uint32_t(win));
         }
-        std::vector<int32_t> hist(size_t(M) * stride, -1);
+        auto& hist = host.hist;
+        hist.assign(size_t(M) * stride, -1);
         for (uint32_t m = 0; m < M; ++m) {
             const auto& h = rows_hist[m];
             std::copy(h.end() - hn[m], h.end(), hist.begin() + size_t(m) * stride);
@@ -1205,20 +1179,22 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     }
 
     // 2) global row max / argmax / live count.
-    std::vector<std::vector<RowMax>> rm(R, std::vector<RowMax>(M));
+    auto& rm = host.rm;
+    rm.resize(R * M);
     {
         DrainOnException drain{ranks};
         for (size_t i = 0; i < R; ++i) {
             const auto& r = ranks[i];
             RowMax* d = sc[i]->rm.get(*r.q, M);
             launch_row_max(*r.q, r.logits, M, r.local_V, r.vocab_offset, d);
-            r.q->memcpy(rm[i].data(), d, sizeof(RowMax) * M);
+            r.q->memcpy(rm.data() + i * M, d, sizeof(RowMax) * M);
         }
         for (const auto& r : ranks) r.q->wait_and_throw();
     }
-    std::vector<RowMax> gm(M, RowMax{-std::numeric_limits<float>::infinity(), kNoToken, 0});
+    auto& gm = host.gm;
+    gm.assign(M, RowMax{-std::numeric_limits<float>::infinity(), kNoToken, 0});
     for (uint32_t m = 0; m < M; ++m)
-        for (size_t i = 0; i < R; ++i) gm[m] = merge_row_max(gm[m], rm[i][m]);
+        for (size_t i = 0; i < R; ++i) gm[m] = merge_row_max(gm[m], rm[i * M + m]);
     // A shard may be completely masked. Row 0 is always committed/evaluated;
     // speculative rows > 0 may be rejected before use, so defer dead-end failure
     // until an accepted row has kNoToken.
@@ -1230,7 +1206,8 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
         return;
     }
     const float inv_temp = 1.0f / p.temperature;
-    std::vector<float> gmax(M);
+    auto& gmax = host.gmax;
+    gmax.resize(M);
     for (uint32_t m = 0; m < M; ++m) gmax[m] = gm[m].max;
 
     // Per-rank scratch for the statistics kernels (sized once here; pointers stay fixed for the rest of the call).
@@ -1246,7 +1223,8 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     }
     // Gumbel winner over all rows [m0, m0+rows) with optional per-row cuts.
     auto gumbel_rows = [&](uint32_t m0, uint32_t rows, float min_p, const uint64_t* cuts) {
-        std::vector<std::vector<ScoredTok>> bt(R, std::vector<ScoredTok>(rows));
+        auto& bt = host.best;
+        bt.resize(R * rows);
         DrainOnException drain{ranks};
         for (size_t i = 0; i < R; ++i) {
             const auto& r = ranks[i];
@@ -1254,13 +1232,13 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
             launch_sample_stats_gumbel(*r.q, r.logits + size_t(m0) * r.local_V, rows, r.local_V, r.vocab_offset,
                                        sc[i]->gmax.p + m0, inv_temp, min_p, cuts ? sc[i]->cut.p + m0 : nullptr,
                                        p.seed, sc[i]->pos.p + m0, true, sc[i]->mass.p + m0, sc[i]->best.p + m0);
-            r.q->memcpy(bt[i].data(), sc[i]->best.p + m0, sizeof(ScoredTok) * rows);
+            r.q->memcpy(bt.data() + i * rows, sc[i]->best.p + m0, sizeof(ScoredTok) * rows);
         }
         for (const auto& r : ranks) r.q->wait_and_throw();
         for (uint32_t j = 0; j < rows; ++j) {
             ScoredTok b{-std::numeric_limits<float>::infinity(), kNoToken};
             for (size_t i = 0; i < R; ++i) {
-                const ScoredTok c = bt[i][j];
+                const ScoredTok c = bt[i * rows + j];
                 if (c.id != kNoToken && (b.id == kNoToken || scored_better(c, b))) b = c;
             }
             out[m0 + j] = b.id;
@@ -1272,12 +1250,16 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
         return;
     }
     // 3) total mass (no cut, no min_p) + local top-K candidates (<= 2 KiB/row/rank).
-    std::vector<uint64_t> total(M, 0);
+    auto& total = host.total;
+    total.assign(M, 0);
     const uint32_t kc = kMaxCand;
-    std::vector<std::vector<Cand>> cand(R, std::vector<Cand>(size_t(M) * kc));
-    std::vector<std::vector<uint32_t>> cand_n(R, std::vector<uint32_t>(M));
+    auto& cand = host.cand;
+    auto& cand_n = host.cand_n;
+    cand.resize(R * M * kc);
+    cand_n.resize(R * M);
     {
-        std::vector<std::vector<MassCount>> mc(R, std::vector<MassCount>(M));
+        auto& mc = host.mc;
+        mc.resize(R * M);
         DrainOnException drain{ranks};
         for (size_t i = 0; i < R; ++i) {
             const auto& r = ranks[i];
@@ -1286,23 +1268,25 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
             launch_sample_stats_gumbel(*r.q, r.logits, M, r.local_V, r.vocab_offset, sc[i]->gmax.p, inv_temp, 0.0f,
                                        nullptr, p.seed, sc[i]->pos.p, false, sc[i]->mass.p, sc[i]->best.p);
             launch_local_topk(*r.q, r.logits, M, r.local_V, r.vocab_offset, kc, dc, dn);
-            r.q->memcpy(mc[i].data(), sc[i]->mass.p, sizeof(MassCount) * M);
-            r.q->memcpy(cand[i].data(), dc, sizeof(Cand) * size_t(M) * kc);
-            r.q->memcpy(cand_n[i].data(), dn, sizeof(uint32_t) * M);
+            r.q->memcpy(mc.data() + i * M, sc[i]->mass.p, sizeof(MassCount) * M);
+            r.q->memcpy(cand.data() + i * M * kc, dc, sizeof(Cand) * size_t(M) * kc);
+            r.q->memcpy(cand_n.data() + i * M, dn, sizeof(uint32_t) * M);
         }
         for (const auto& r : ranks) r.q->wait_and_throw();
         for (uint32_t m = 0; m < M; ++m)
-            for (size_t i = 0; i < R; ++i) total[m] += mc[i][m].mass;
+            for (size_t i = 0; i < R; ++i) total[m] += mc[i * M + m].mass;
     }
     const float min_p = p.has_min_p() ? p.min_p : 0.0f;
     for (uint32_t m = 0; m < M; ++m) {
         if (gm[m].argmax == kNoToken) { out[m] = kNoToken; continue; }
-        std::vector<std::vector<Cand>> per_rank(R);
+        auto& merged = host.merged;
+        merged.clear();
         for (size_t i = 0; i < R; ++i) {
-            const uint32_t n = std::min(cand_n[i][m], kc);
-            per_rank[i].assign(cand[i].begin() + size_t(m) * kc, cand[i].begin() + size_t(m) * kc + n);
+            const size_t row = i * M + m;
+            const auto first = cand.begin() + row * kc;
+            merged.insert(merged.end(), first, first + std::min(cand_n[row], kc));
         }
-        const std::vector<Cand> merged = host_merge_tp_candidates(per_rank, kc);
+        host_trim_candidates(merged, kc);
         uint32_t kept_n = 0;
         if (host_resolve_from_candidates(merged, gm[m].live, total[m], gm[m].max, inv_temp, p, &kept_n)) {
             ScoredTok b{-std::numeric_limits<float>::infinity(), kNoToken};
@@ -1317,7 +1301,8 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
         // 4) exact bisection over the composite key (row m only; 16 B/probe/rank).
         auto reduce = [&](uint64_t c) {
             MassCount acc{0, 0, 0};
-            std::vector<MassCount> part(R);
+            auto& part = host.part;
+            part.resize(R);
             DrainOnException drain{ranks};
             for (size_t i = 0; i < R; ++i) {
                 const auto& r = ranks[i];

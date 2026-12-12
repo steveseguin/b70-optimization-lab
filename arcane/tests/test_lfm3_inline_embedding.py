@@ -97,7 +97,8 @@ struct Graph : Base {
     static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
     Graph() { d.q.device_tokens = d_tokens; }
     void ensure_vmm_kv(int end_pos) { grown_to = end_pos; }
-    bool sampling_active() const { return false; }
+    struct JsonState { bool stopped() const { return false; } } *json_engine_ = nullptr;
+    bool logits_selection_active() const { return false; }
     int32_t sample_last_row_1rank(Queue&, float*, int, int) { return 0; }
     void run_layers(const int32_t* tokens, int m, bool inline_tokens, bool = false) {
         submit_embedding(tokens, m, inline_tokens);

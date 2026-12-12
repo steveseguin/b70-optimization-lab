@@ -9,15 +9,18 @@
 //   - Gemma 4 (gemma4), Qwen 3.5/3.6/3.8 (qwen35 / qwen35moe), Llama / Qwen2 / Qwen3 / Qwen3MoE / Phi3
 // with native zero-dependency GGUF BPE tokenizer, FP16/Q8_0 KV, 1x/2x/4x TP, Xe2 XMX DPAS prefill, & wide batching.
 
-// Wave-8Z: host-only TU. The model graphs compile in src/models/{qwen4,inkling2,other_models}_tu.cpp and are reached
-// through src/models/model_factories.hpp; nothing here includes a SYCL kernel header.
+// The CLI needs graph factories and GGUF metadata only. Leave dequantization
+// to the model TUs, even when the build driver enables SYCL for all sources.
+#define B70_GGUF_METADATA_ONLY
 #include "../src/engine.hpp"
+#undef B70_GGUF_METADATA_ONLY
 #include "../src/models/model_factories.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
 #include "b70_cli_args.hpp"
 #include "tokenizer_pipe.hpp"
+#include "platform.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -277,7 +280,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             }
             b70::sampler::SamplingParams p;
             std::string err = parse_sampling_command(fields, p);
-            if (err.empty() && b70::ModelGraph::sampling_needed(p) && !eng.graph->supports_sampling())
+            if (err.empty() && b70::ModelGraphBase::sampling_needed(p) && !eng.graph->supports_sampling())
                 err = "graph " + eng.cfg.arch + " supports greedy only";
             if (!err.empty()) {
                 reply("@@ERR bad_sampling " + one_line(err));
@@ -320,7 +323,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             // Inkling also requires key + rows <= 2^30 - 1. Qwen allocates row IDs independently of the key.
             // "@@IMG <key> <rows> <first id> <seconds>[ cached]" ("cached": the same pixels were held under that key;
             // other content under a held key: image-id-collision); nothing in the sequence changes.
-            // Model-agnostic: the engine forwards to ModelGraph::add_picture; a graph without an encoder throws
+            // Model-agnostic: the engine forwards to ModelGraphBase::add_picture; a graph without an encoder throws
             // NoVisionError ("@@ERR no_vision"). A UniversalEngine graph without an encoder answers no_vision before
             // the fields are parsed (as before Wave-10C); the native Inkling engine keeps its bad-request answers.
             if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
@@ -348,7 +351,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             }
         } else if (cmd == "F") {
             std::vector<int32_t> toks;
-            // Ids of pictures registered with I (ModelGraph::is_picture) are taken in a prompt; any other id >= vocab is
+            // Ids of pictures registered with I (ModelGraphBase::is_picture) are taken in a prompt; any other id >= vocab is
             // refused with parse_token_fields' own message.
             std::string err = b70::cli::parse_token_fields(fields, 1, std::numeric_limits<int>::max(), toks);
             if (err.empty() && toks.empty() && json.active()) err = "empty structured prompt";
@@ -595,6 +598,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             std::vector<int32_t> step_toks;
             char out_buf[256];
             try {
+                if (eng.mtp_draft_count() > 0) step_toks.reserve(size_t(eng.mtp_draft_count()) + 1);
                 if (gen_n < max_gen && cur >= 0) {
                     if (constrained) eng.graph->json_commit(cur);
                     if (is_stop(cur)) {
@@ -991,6 +995,10 @@ static std::string peek_gguf_architecture(const std::string& path) {
 // src/models/inkling2_tu.cpp so this TU never includes the Inkling graph headers.
 
 int main(int argc, char** argv) {
+    if (!b70::set_binary_stdio()) {
+        std::fprintf(stderr, "Cannot set binary mode on stdin/stdout\n");
+        return 1;
+    }
 #if defined(__linux__)
     // These are private CLI-to-factory handoffs. An inherited path must never attach an encoder.
     unsetenv("B70_QWEN35_VISION_PATH");
@@ -1541,7 +1549,7 @@ int main(int argc, char** argv) {
         // request 256 GRFs; use their 128-GRF tiles on the wide MTP track.
         if (eng.graph->supports_wide_mtp() && b70::verify_wide_grf(5, 4) > 128)
             b70::set_verify_chunk_width(std::min(4, b70::verify_chunk_width()));
-        if (b70::ModelGraph::sampling_needed(cli_sampling)) {
+        if (b70::ModelGraphBase::sampling_needed(cli_sampling)) {
             if (!eng.graph->supports_sampling()) {
                 std::fprintf(stderr, "ERROR: sampling flags given, but the %s graph supports greedy only\n",
                              eng.cfg.arch.c_str());
@@ -1608,6 +1616,7 @@ int main(int argc, char** argv) {
         if (gen_n > 0) {
             gen.push_back(cur);
             std::vector<int32_t> step_toks;
+            if (eng.mtp_draft_count() > 0) step_toks.reserve(size_t(eng.mtp_draft_count()) + 1);
             // Feeding `cur` writes position cur_pos: legal while cur_pos < max_ctx; a speculative step emits at most
             // the remaining positions.
             while (static_cast<int>(gen.size()) < gen_n && !is_stop(cur) && eng.cur_pos < eng.max_ctx) {
@@ -1863,9 +1872,15 @@ int main(int argc, char** argv) {
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
         }
+#ifdef _WIN32
+        struct _stat64 vst {};
+        if (::_stat64(vision_path.c_str(), &vst) != 0 || (vst.st_mode & _S_IFMT) != _S_IFREG ||
+            vst.st_size <= 0 || ::_access(vision_path.c_str(), 4) != 0) {
+#else
         struct stat vst {};
         if (::stat(vision_path.c_str(), &vst) != 0 || !S_ISREG(vst.st_mode) ||
             vst.st_size <= 0 || ::access(vision_path.c_str(), R_OK) != 0) {
+#endif
             std::fprintf(stderr, "ERROR: --vision %s must be a readable, non-empty regular file\n", vision_path.c_str());
             return 2;
         }

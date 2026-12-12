@@ -20,6 +20,7 @@ from .catalog import discover_models, entry_to_dict, resolve_model
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
 from .daemon import (
     daemon_api_key, daemon_bind_allowed, daemon_state_path, process_start_ticks, remove_daemon_state, run_daemon,
+    windows_stop_path,
 )
 from .gguf import read_gguf_meta, split_shard_total_bytes
 from .tokenizer import GGUFTokenizer
@@ -29,7 +30,10 @@ from .downloader import (
     install_inkling2_release,
     pull_model,
 )
-from .hardware import check_asr_helper, get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
+from .hardware import (
+    PATH_SEPARATOR, WINDOWS, check_asr_helper, get_b70_home, process_group_options,
+    report_to_dict, run_doctor, sample_gpus_with_telemetry,
+)
 from .planner import (
     TOOL_DIALECTS,
     VALID_PROFILES,
@@ -363,7 +367,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"Bootstrapping server Python venv in {venv_dir} (aiohttp, jinja2, pillow)...", file=sys.stderr)
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
         subprocess.run(
-            [str(venv_dir / "bin" / "pip"), "install", "-q", "aiohttp", "jinja2", "pillow"],
+            [str(venv_dir / ("Scripts/pip.exe" if WINDOWS else "bin/pip")), "install", "-q", "aiohttp", "jinja2", "pillow"],
             check=True,
         )
         rep = run_doctor()
@@ -378,7 +382,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"b70 v{__version__} — System & Hardware Doctor")
     print("=" * 56)
     print(f"OS / Kernel   : {rep.os_name}")
-    print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
+    if not WINDOWS:
+        print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
     print(f"Host RAM      : {rep.ram_avail_gib:.1f} GiB available / {rep.ram_total_gib:.1f} GiB total")
     if rep.swap_free_gib is None or rep.swap_total_gib is None:
         print("Host swap     : unknown")
@@ -387,13 +392,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         print(f"Host swap     : {rep.swap_free_gib:.1f} GiB free / {rep.swap_total_gib:.1f} GiB total")
     print(f"Disk Free     : {rep.disk_free_gib:.1f} GiB in {get_b70_home()}")
-    print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else 'not found (included in the B70 runtime download)'}")
+    missing = "not found (check oneAPI PATH)" if WINDOWS else "not found (included in the B70 runtime download)"
+    print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else missing}")
     print(f"Level Zero    : {rep.ze_loader or 'loader not found'}")
     print(f"Intel GPU     : {rep.ze_intel_gpu or 'driver library not found'} (NEO package {rep.neo_version or 'unknown'})")
     if ink_dir and univ_dir and ink_dir.resolve() == univ_dir.resolve():
         print(f"B70 Runtime   : OK ({ink_dir.name})")
     else:
-        print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else 'auto-download on demand'} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else 'auto-download on demand'}")
+        absent = "set B70_ENGINE_DIR to a native bundle" if WINDOWS else "auto-download on demand"
+        print(f"Engines       : inkling2={'OK (' + ink_dir.name + ')' if ink_dir else absent} | b70-universal={'OK (' + univ_dir.name + ')' if univ_dir else absent}")
     print(f"Server Python : {rep.server_python or 'not installed (only needed for pre-M9 inkling2 bundles with bin/ink_run; universal_server.py uses pure stdlib)'}")
     print(f"llama-server  : {rep.llama_server or 'not found (Tier-2 universal fallback optional)'}")
     print(f"ctxkeeper     : {rep.ctxkeeper_path or 'not found (optional)'}")
@@ -466,7 +473,12 @@ def cmd_pull(args: argparse.Namespace) -> int:
         print(f"Installed engine plugin to {path}")
         if args.tarball:
             print("To serve Inkling with this local build:")
-            print(f"  B70_ENGINE_DIR={shlex.quote(str(path.resolve()))} b70 serve inkling-2-mini")
+            if WINDOWS:
+                escaped = str(path.resolve()).replace("'", "''")
+                print(f"  $env:B70_ENGINE_DIR = '{escaped}'")
+                print("  b70 serve inkling-2-mini")
+            else:
+                print(f"  B70_ENGINE_DIR={shlex.quote(str(path.resolve()))} b70 serve inkling-2-mini")
         return 0
     if not args.model:
         raise SystemExit("Specify a model id (e.g. 'b70 pull inkling-2-mini') or pass --engine-only")
@@ -687,11 +699,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if key:
             env["B70_API_KEY"] = key
         cli_root = str(Path(__file__).resolve().parents[1])
-        env["PYTHONPATH"] = cli_root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["PYTHONPATH"] = cli_root + (PATH_SEPARATOR + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         proc = None
         try:
             with dlog.open("ab") as fh:
-                proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+                proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, env=env, **process_group_options())
             url = f"{_daemon_base_url(args.host, args.port)}/admin/status"
             deadline = time.monotonic() + 300.0
             while time.monotonic() < deadline:
@@ -715,8 +727,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
             raise TimeoutError(f"Timed out waiting for b70d at {url}. See {dlog}")
         except BaseException:
             if proc is not None and proc.poll() is None:
-                # The daemon owns its workers' separate sessions. Let it unwind them on SIGTERM.
-                proc.terminate()
+                # Let the daemon unwind its workers before returning.
+                if WINDOWS:
+                    try:
+                        windows_stop_path(proc.pid, process_start_ticks(proc.pid)).touch()
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.terminate()
                 proc.wait(timeout=30)
             raise
 
@@ -995,8 +1013,11 @@ def cmd_stop(args: argparse.Namespace) -> int:
             live = _http_json(f"{url}/admin/status", timeout=5.0).get("daemon", {})
             if live.get("pid") != pid or live.get("port") != recorded_port or process_start_ticks(pid) != ticks:
                 raise RuntimeError(f"Cannot verify daemon PID {pid} on port {recorded_port}")
-        # SIGTERM closes admission and unloads all slots. A separate HTTP unload races new loads.
-        os.kill(pid, signal.SIGTERM)
+        # Ask the daemon to close admission and unload every slot.
+        if WINDOWS:
+            windows_stop_path(pid, ticks).touch()
+        else:
+            os.kill(pid, signal.SIGTERM)
         for _ in range(150):
             time.sleep(0.2)
             if process_start_ticks(pid) != ticks:
@@ -1119,7 +1140,7 @@ def cmd_info(args: argparse.Namespace) -> int:
         cmd.extend(["--draft", draft["path"]])
     elif draft["kind"] == "PromptLookup":
         cmd.extend(["--lookup", "4"])
-    info["launch_command"] = shlex.join(cmd)
+    info["launch_command"] = subprocess.list2cmdline(cmd) if WINDOWS else shlex.join(cmd)
     if args.json:
         print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
@@ -1130,9 +1151,10 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"{entry.name} ({entry.id})")
     print(f"  {entry.architecture} | {info['backend']} | {entry.local_path or 'catalog only'}")
     print(f"  Context       {info['ctx']:,} tokens | requested mode {args.mode}")
-    print(f"  Recommended   {info['recommended_cards'] or 'no supported'} B70 card(s)")
-    print(f"  VRAM estimate per rank ({info['rank_count']} × {info['capacity_per_rank_gib']} GiB"
+    print(f"  Recommended   {info['recommended_cards'] or 'no supported'} {info['gpu_profile'].upper()} card(s)")
+    print(f"  VRAM estimate per rank ({info['rank_count']} × {gib(info['capacity_per_rank_gib'])}"
           + (f", cards {cards}" if cards else "") + ")")
+    print(f"    Budget      {gib(info['safe_budget_per_rank_gib'])} after reserve")
     print(f"    Weights     {gib(info['weights_per_rank_gib'])}")
     print(f"    KV cache    {gib(info['kv_per_rank_gib'])} ({info['kv_dtype']})")
     if info["companions_gib"]:

@@ -21,7 +21,9 @@ import collections
 import concurrent.futures
 from contextlib import ExitStack, closing, suppress
 from datetime import datetime, timezone
+from fractions import Fraction
 import hashlib
+import math
 import http.client
 import io
 import ipaddress
@@ -471,8 +473,8 @@ def tool_markers(dialect: str, template: str = "") -> tuple[str, str]:
     return _TOOL_FRAMES.get(dialect, ("", ""))
 
 
-_XML_FUNCTION = re.compile(r"<function=([^<>\s]+)>")
-_XML_PARAMETER = re.compile(r"<parameter=([^<>\s]+)>")
+_XML_FUNCTION = re.compile(r"<function=[ \t]*([^<>\s]+)[ \t]*>")
+_XML_PARAMETER = re.compile(r"<parameter=[ \t]*([^<>\s]+)[ \t]*>")
 _JSON_DECODER = json.JSONDecoder()
 
 
@@ -794,7 +796,9 @@ class ToolCallParser:
     known), is followed by arguments or </function>, and decodes completely.
     The name and the start of the arguments are checked as soon as they arrive,
     so an opener that fails either is released as text at once and never
-    swallows a later call. A stray </tool_call> that follows a decoded call,
+    swallows a later call. An empty marker pair immediately before a bare
+    function is framing only if that function actually decodes and is allowed.
+    A stray </tool_call> that follows a decoded call,
     separated only by whitespace, is dropped as markup. Inside a name-tag
     <tool_call>, a </tool_call> met while a <parameter=...> value is still open
     is taken as value text when that value later closes (</parameter> or
@@ -839,6 +843,8 @@ class ToolCallParser:
                 self.schemas[fn["name"]] = props if isinstance(props, dict) else {}
         # None before the first decoded call; afterwards True while only whitespace followed it.
         self.after_call: bool | None = None
+        self.empty_marker = ""
+        self.qwen_tag = ""
         self.pending = ""
         self.start = ""
         self.bare = ""         # bare <function= frame phase: "name", "args" or "body"
@@ -861,6 +867,10 @@ class ToolCallParser:
         return size
 
     def _content(self, text: str) -> dict:
+        if self.empty_marker:
+            self.rejected += 1
+            text = self.empty_marker + text
+            self.empty_marker = ""
         if self.markdown is not None:
             self.markdown.feed(text)
         if self.after_call and text and not text.isspace():
@@ -897,31 +907,48 @@ class ToolCallParser:
         return None
 
     def _inside_string(self, fragment: str) -> bool:
-        # A tagged JSON call can itself contain the literal closing tag in
-        # an argument. Only treat it as a delimiter outside quoted strings.
-        if self.json_frame is None:
+        # A closing marker inside a JSON string is argument data. In a Qwen
+        # group, JSON can also begin after a name tag or a complete XML call.
+        qwen = self.dialect == "chatml_qwen"
+        if not qwen and self.json_frame is None:
             first = fragment.lstrip()
             if not first:
                 return False
             self.json_frame = first[0] in "{["
-        if self.json_frame:
-            qwen_group = self.dialect == "chatml_qwen" and self.start == "<tool_call>"
-            for char in fragment:
-                if self.escaped:
-                    self.escaped = False
-                elif self.quoted and char == "\\":
-                    self.escaped = True
-                elif char == '"':
-                    self.quoted = not self.quoted
-                elif qwen_group and not self.quoted:
-                    if char in "{[":
-                        self.depth += 1
-                    elif char in "}]":
-                        self.depth -= 1
-                    elif char == "<" and self.depth == 0:
-                        # A Qwen group can follow a complete Hermes object with an XML function.
-                        self.json_frame = False
-                        break
+        if not qwen and not self.json_frame:
+            return False
+        for char in fragment:
+            if qwen and self.depth == 0:
+                if char == "<":
+                    self.qwen_tag = "<"
+                    continue
+                if self.qwen_tag:
+                    # Remember only the tag prefix across chunks. Never interpret
+                    # quotes or braces in a raw XML parameter as JSON framing.
+                    if char == ">":
+                        can_start = self.qwen_tag == "</function" or (
+                            self.json_frame is not False and self.qwen_tag in ("<function=", "<tool_call"))
+                        self.json_frame = None if can_start else False
+                        self.qwen_tag = ""
+                    elif len(self.qwen_tag) < len("<function="):
+                        self.qwen_tag += char
+                    continue
+                if self.json_frame is False or char.isspace():
+                    continue
+                self.json_frame = char in "{["
+                if not self.json_frame:
+                    continue
+            if self.escaped:
+                self.escaped = False
+            elif self.quoted and char == "\\":
+                self.escaped = True
+            elif char == '"':
+                self.quoted = not self.quoted
+            elif qwen and not self.quoted:
+                if char in "{[":
+                    self.depth += 1
+                elif char in "}]":
+                    self.depth -= 1
         return self.quoted
 
     @staticmethod
@@ -949,6 +976,10 @@ class ToolCallParser:
         self.start = self.bare = ""
         self.deferred = None
         self.parts.clear()
+        if (self.dialect == "chatml_qwen" and prefix == "<tool_call>" and closed
+                and len(body) <= _BARE_ARGS_SPACE_LIMIT and not body.strip()):
+            self.empty_marker = prefix + body + end
+            return []
         try:
             functions = self._decode(prefix, body, end, closed)
         except (ValueError, TypeError, SyntaxError, RecursionError, OverflowError):
@@ -961,6 +992,7 @@ class ToolCallParser:
             if not selected:
                 return [self._content(prefix + body + end)]
             functions = selected
+        self.empty_marker = ""
         self.after_call = True
         # Apply the limit across frames, before assigning IDs or emitting any SSE delta.
         if not self.parallel_tool_calls:
@@ -986,6 +1018,19 @@ class ToolCallParser:
         events = []
         while text:
             if not self.start:
+                if self.empty_marker:
+                    # Hold only a bounded gap and partial opener. If the bare
+                    # call fails, _content restores the pair and gap verbatim.
+                    gap = _skip_space(text, 0)
+                    opener = _BARE_FUNCTION[0]
+                    if len(self.empty_marker) + gap <= _BARE_ARGS_SPACE_LIMIT:
+                        self.empty_marker += text[:gap]
+                        text = text[gap:]
+                        if len(text) < len(opener) and opener.startswith(text):
+                            self.pending = text
+                            break
+                    if not text.startswith(opener):
+                        events.append(self._content(""))
                 matches = [(text.find(m), m) for m in self.starts]
                 pos, start = min(((i, m) for i, m in matches if i >= 0), default=(-1, ""))
                 if pos < 0:
@@ -1010,6 +1055,7 @@ class ToolCallParser:
                 self.depth = int(self.dialect == "generic_json")
                 self.quoted = self.escaped = False
                 self.json_frame = None
+                self.qwen_tag = ""
                 self.deferred = None
                 self.parameter_scan = 0
                 continue
@@ -1131,7 +1177,7 @@ class ToolCallParser:
         self.parts.clear()
         self.pending = self.start = self.bare = ""
         self.deferred = None
-        if tail:
+        if tail or self.empty_marker:
             events.append(self._content(tail))
         return events
 
@@ -2754,13 +2800,14 @@ _WAV_RATE = 16000
 
 
 class _VideoSource(list):
-    """Frame image URLs of one video that the worker encodes as a single native V temporal block."""
+    """Frame image URLs or private RGB views of one video that the worker encodes as a single native V temporal block."""
 
 
 class _DecodedVideo(tuple):
-    """(n_frames, width, height, concatenated RGB8 frames) for one V command."""
+    """(n_frames, width, height, concatenated RGB8 bytes or ordered RGB8 views) for one V command."""
 
-    def __new__(cls, n_frames: int, width: int, height: int, pixels: bytes) -> "_DecodedVideo":
+    def __new__(cls, n_frames: int, width: int, height: int,
+                pixels: bytes | tuple[memoryview, ...]) -> "_DecodedVideo":
         return super().__new__(cls, (n_frames, width, height, pixels))
 
 
@@ -2857,9 +2904,133 @@ def _read_video_bytes(url: str) -> tuple[bytes, str]:
     return data, suffix
 
 
+# Opt in while the single-pass path is qualified on more codecs and containers.
+# 64 1080p RGB frames occupy just under 380 MiB. Budget the repeated frames too.
+_VIDEO_RGB_BYTES = 384 * 1024 * 1024
+_VIDEO_METADATA_BYTES = 64 * 1024
+_VIDEO_TIMEOUT = 30
+
+
+@dataclass(frozen=True)
+class _RGBFrame:
+    """A view into a private, unlinked RGB spool. Never accepted from the wire."""
+    width: int
+    height: int
+    pixels: memoryview
+
+
+def _video_pipe(command: list[str], output: Any, limit: int) -> bytes:
+    """Drain both pipes under one deadline, bounding the spool and the side channel."""
+    meta = bytearray()
+    deadline = time.monotonic() + _VIDEO_TIMEOUT
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, bufsize=0) as child, selectors.DefaultSelector() as sel:
+        try:
+            sel.register(child.stdout, selectors.EVENT_READ)
+            sel.register(child.stderr, selectors.EVENT_READ)
+            while sel.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not (events := sel.select(remaining)):
+                    raise subprocess.TimeoutExpired(command, _VIDEO_TIMEOUT)
+                for key, _ in events:
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        sel.unregister(key.fd)
+                    elif key.fileobj is child.stderr:
+                        if len(meta) + len(chunk) > _VIDEO_METADATA_BYTES:
+                            raise ValueError("Excess video metadata")
+                        meta.extend(chunk)
+                    else:
+                        if len(chunk) > limit:
+                            raise ValueError("Excess video data")
+                        limit -= len(chunk)
+                        output.write(chunk)
+            if child.wait(timeout=max(0, deadline - time.monotonic())):
+                raise ValueError("Video decoder failed")
+        except BaseException:
+            child.kill()
+            raise
+    return bytes(meta)
+
+
+def _video_rgb_stream(probe: dict) -> tuple[int, int, Fraction] | None:
+    """Only fixed, unrotated, zero-origin H.264. Preserve PNG color handling elsewhere."""
+    if not isinstance(probe, dict):
+        return None
+    streams = probe.get("streams")
+    fmt = probe.get("format")
+    if not isinstance(streams, list) or not isinstance(fmt, dict):
+        return None
+    if len(streams) != 1 or fmt.get("start_time") != "0.000000":
+        return None
+    stream = streams[0]
+    if not isinstance(stream, dict):
+        return None
+    tags = stream.get("tags")
+    if (stream.get("codec_name") != "h264" or stream.get("pix_fmt") != "yuv420p"
+            or stream.get("start_pts") != 0 or stream.get("side_data_list")
+            or (isinstance(tags, dict) and tags.get("rotate"))):
+        return None
+    w, h = stream.get("width"), stream.get("height")
+    if (not isinstance(w, int) or isinstance(w, bool) or not isinstance(h, int) or isinstance(h, bool)
+            or min(w, h) <= 0 or max(w, h) > _DETAIL_MAX_SIDE["auto"] or w * h > _IMAGE_PIXELS):
+        return None
+    tb_raw = stream.get("time_base")
+    if not isinstance(tb_raw, str):
+        return None
+    try:
+        tb = Fraction(tb_raw)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return (w, h, tb) if tb > 0 else None
+
+
+def _sample_rgb(ffmpeg: str, inputs: list[str], path: str, geometry: tuple[int, int, Fraction],
+                labels: list[float]) -> list[tuple[_RGBFrame, float]]:
+    width, height, tb = geometry
+    stride = width * height * 3
+    budget = stride * len(labels)
+    if budget > _VIDEO_RGB_BYTES:
+        raise ValueError("Video RGB budget exceeded")
+    # Match the original input -ss strings, including their millisecond rounding.
+    # t=pts*TB can be just below the target at equality, e.g. 56832/15360.
+    cuts = [math.ceil(Fraction(f"{at:.3f}") / tb) for at in labels]
+    if cuts[-1] >= 2**53:
+        raise ValueError("Video timestamps exceed exact integer range")
+    crosses = "+".join(f"gte(pts,{c})*if(isnan(prev_pts),1,lt(prev_pts,{c}))" for c in dict.fromkeys(cuts))
+    scale = f"{tb.numerator}/{tb.denominator}"
+    # mux_pre is a packet receipt, not a human-readable showinfo log. Pin both
+    # clocks and reject any diagnostics interleaved with the packet records.
+    command = [ffmpeg, "-nostdin", "-v", "error", "-xerror", *inputs, "-i", path, "-map", "0:v:0",
+               "-vf", f"settb={scale},select='gt({crosses},0)'", "-fps_mode", "passthrough",
+               "-enc_time_base", scale, "-threads:v", "1", "-pix_fmt", "rgb24", "-c:v", "rawvideo",
+               "-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "{n} {tb} {pts} {size}",
+               "-f", "rawvideo", "pipe:1"]
+    with tempfile.TemporaryFile() as spool:
+        records = _video_pipe(command, spool, budget).splitlines()
+        if not records or len(records) > len(labels) or spool.tell() != stride * len(records):
+            raise ValueError("Missing or partial video frames")
+        spool.flush()
+        pixels = memoryview(mmap.mmap(spool.fileno(), 0, access=mmap.ACCESS_READ))
+    frames = []
+    previous = -1
+    for i, record in enumerate(records):
+        number, base, stamp, size = record.split()
+        pts = int(stamp)
+        if (int(number) != i or base != scale.encode() or int(size) != stride
+                or not previous < pts < 2**53 or len(frames) >= len(cuts) or pts < cuts[len(frames)]):
+            raise ValueError("Inconsistent video timestamp or frame size")
+        previous = pts
+        frame = _RGBFrame(width, height, pixels[i * stride:(i + 1) * stride])
+        # Multiple midpoints can land on one frame. An unreached tail stays absent.
+        while len(frames) < len(cuts) and cuts[len(frames)] <= pts:
+            frames.append((frame, labels[len(frames)]))
+    return frames
+
+
 def _extract_video_frames(url: str, limit: int,
-                          clip: tuple[bytes, str] | None = None) -> list[tuple[str, float]]:
-    """Uniformly sample up to ``limit`` PNG frames with ffmpeg; returns (data URL, seconds)."""
+                          clip: tuple[bytes, str] | None = None) -> list[tuple[str | _RGBFrame, float]]:
+    """Uniformly sample (image URL or private RGB frame, original midpoint in seconds)."""
     import shutil
 
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
@@ -2869,27 +3040,37 @@ def _extract_video_frames(url: str, limit: int,
     data, suffix = clip if clip is not None else _read_video_bytes(url)
     if suffix not in _VIDEO_EXTENSIONS:
         raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
+    if len(data) > _IMAGE_BYTES or not 1 <= limit <= 64:
+        raise ChatRequestError("Video exceeds 32 MiB or invalid frame count")
+    inputs = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST]
     with tempfile.NamedTemporaryFile(suffix=suffix, dir=_rgb_staging_dir()) as clip_file:
         clip_file.write(data)
         clip_file.flush()
         try:
-            probe = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file,pipe",
-                                    "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST,
-                                    "-show_entries", "format=duration", "-of", "csv=p=0",
-                                    clip_file.name], capture_output=True, timeout=30, check=True)
-            duration = float(probe.stdout.decode().strip() or "0")
-        except (subprocess.SubprocessError, ValueError, OSError) as exc:
+            info = io.BytesIO()
+            _video_pipe([ffprobe, "-v", "error", *inputs, "-show_entries",
+                         "format=duration,start_time:stream=codec_name,width,height,pix_fmt,time_base,start_pts"
+                         ":stream_side_data=rotation:stream_tags=rotate", "-of", "json", clip_file.name],
+                        info, _VIDEO_METADATA_BYTES)
+            probe = json.loads(info.getvalue())
+            duration = float(probe["format"]["duration"])
+        except (subprocess.SubprocessError, KeyError, ValueError, OSError) as exc:
             raise ChatRequestError("Unsupported or unreadable video format") from exc
-        if not duration > 0:
+        if not 0 < duration < math.inf:
             raise ChatRequestError("Unsupported or unreadable video format")
+        labels = [duration * (2 * i + 1) / (2 * limit) for i in range(limit)]
+        if os.environ.get("ARCANE_VIDEO_SINGLE_DECODE") == "1" and suffix in (".mp4", ".m4v"):
+            geometry = _video_rgb_stream(probe)
+            if geometry is not None:
+                try:
+                    return _sample_rgb(ffmpeg, inputs, clip_file.name, geometry, labels)
+                except (subprocess.SubprocessError, ValueError, OSError) as exc:
+                    raise ChatRequestError("Could not extract frames from the video") from exc
         frames = []
-        for i in range(limit):
-            at = duration * (2 * i + 1) / (2 * limit)
+        for at in labels:
             try:
-                out = subprocess.run([ffmpeg, "-v", "error", "-protocol_whitelist", "file,pipe",
-                                      "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST,
-                                      "-ss", f"{at:.3f}", "-i", clip_file.name, "-frames:v", "1",
-                                      "-f", "image2pipe", "-vcodec", "png", "-"],
+                out = subprocess.run([ffmpeg, "-v", "error", *inputs, "-ss", f"{at:.3f}",
+                                      "-i", clip_file.name, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
                                      capture_output=True, timeout=30, check=True).stdout
             except (subprocess.SubprocessError, OSError) as exc:
                 raise ChatRequestError("Could not extract frames from the video") from exc
@@ -2942,7 +3123,7 @@ def _extract_video_audio(data: bytes, suffix: str) -> bytes | None:
 
 
 def _video_frames_and_audio(part: dict, want_audio: bool = False
-                            ) -> tuple[list[tuple[str, float | None]], bytes | None]:
+                            ) -> tuple[list[tuple[str | _RGBFrame, float | None]], bytes | None]:
     """Sampled frames of a video part, plus its 16 kHz WAV soundtrack when ``want_audio`` (video files only)."""
     video = part.get("video_url", part.get("video"))
     if isinstance(video, dict):
@@ -2957,7 +3138,7 @@ def _video_frames_and_audio(part: dict, want_audio: bool = False
     return frames, _extract_video_audio(*clip)
 
 
-def _video_frames(part: dict) -> list[tuple[str, float | None]]:
+def _video_frames(part: dict) -> list[tuple[str | _RGBFrame, float | None]]:
     video = part.get("video_url", part.get("video"))
     if isinstance(video, dict):
         video = video.get("frames", video.get("url"))
@@ -2978,7 +3159,7 @@ def _video_frames(part: dict) -> list[tuple[str, float | None]]:
 
 
 def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = None,
-                      audio_helper: Any = None, video_audio: bool = False) -> tuple[list[dict], dict[str, str]]:
+                      audio_helper: Any = None, video_audio: bool = False) -> tuple[list[dict], dict[str, _ImageSource | _RGBFrame | _VideoSource]]:
     images = {}
     marked = []
     # One native V block per video only when the worker encodes video itself; a --vision-helper or a
@@ -3009,16 +3190,18 @@ def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = No
                     if soundtrack is not None:
                         parts.append({"type": "text",
                                       "text": f"[Video Audio]: {audio_helper.transcribe(soundtrack, 'wav')}\n"})
+                    frames = [(url if isinstance(url, _RGBFrame) else _ImageSource(url, "auto"), at)
+                              for url, at in frames]
                     if native_video:
                         marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
-                        images[marker] = _VideoSource(_ImageSource(url, "auto") for url, _ in frames)
+                        images[marker] = _VideoSource(url for url, _ in frames)
                         parts.append({"type": "text", "text": marker})
                         continue
                     for index, (url, at) in enumerate(frames, 1):
                         label = f"[Frame {index}/{len(frames)}" + (f" t={at:.2f}s]" if at is not None else "]")
                         parts.append({"type": "text", "text": label})
                         marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
-                        images[marker] = _ImageSource(url, "auto")
+                        images[marker] = url
                         parts.append({"type": "text", "text": marker})
                     continue
                 url = part.get("image_url", part.get("url"))
@@ -3570,12 +3753,18 @@ def _uniform_video(frames: list[tuple[int, int, bytes]]) -> _DecodedVideo:
 
 
 def _decode_source(source: Any) -> tuple[int, int, bytes] | _DecodedVideo:
+    if isinstance(source, _RGBFrame):
+        return source.width, source.height, bytes(source.pixels)
     if isinstance(source, _VideoSource):
+        if source and isinstance(source[0], _RGBFrame):
+            # All views come from one fixed-size stream. Keep repeats as references.
+            return _DecodedVideo(len(source), source[0].width, source[0].height, tuple(f.pixels for f in source))
         return _uniform_video([_read_image(frame) for frame in source])
     return _read_image(source)
 
 
-def _decode_images(images: dict[str, str]) -> dict[str, tuple[int, int, bytes]]:
+def _decode_images(images: dict[str, _ImageSource | _RGBFrame | _VideoSource]
+                   ) -> dict[str, tuple[int, int, bytes] | _DecodedVideo]:
     """Fetch, decode and resize every request image (and video frame) concurrently, before any GPU lock is taken."""
     if not images:
         return {}
@@ -3587,13 +3776,17 @@ def _decode_images(images: dict[str, str]) -> dict[str, tuple[int, int, bytes]]:
     return dict(zip(keys, decoded))
 
 
-def _stage_rgb_command(engine: Any, pixels: bytes, prefix: str, wire: Callable[[str], str]) -> list[bytes]:
+def _stage_rgb_command(engine: Any, pixels: bytes | tuple[memoryview, ...], prefix: str,
+                       wire: Callable[[str], str]) -> list[bytes]:
     # The engine opens this file itself. Keep its private pathname alive
     # through @@IMG and unlink it even if the command or reply fails.
     fd, name = tempfile.mkstemp(suffix=".rgb", prefix=prefix, dir=_rgb_staging_dir())
     try:
         with os.fdopen(fd, "wb") as rgb:
-            rgb.write(pixels)
+            if isinstance(pixels, tuple):
+                rgb.writelines(pixels)
+            else:
+                rgb.write(pixels)
         return _exchange_line(engine, wire(name).encode()).split()
     finally:
         try:
@@ -3606,7 +3799,8 @@ def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[in
     """One native V temporal block: ``V <key> <n_frames> <w> <h> <concat_rgb_path>`` -> @@IMG rows."""
     n_frames, width, height, pixels = video if isinstance(video, _DecodedVideo) else _decode_source(video)
     digest = hashlib.sha256(f"video:{n_frames}:{width}x{height}:".encode())
-    digest.update(pixels)
+    for block in pixels if isinstance(pixels, tuple) else (pixels,):
+        digest.update(block)
     key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
     reply = _stage_rgb_command(engine, pixels, "arcane-vid-",
                                lambda name: f"V {key} {n_frames} {width} {height} {name}\n")
@@ -3745,6 +3939,24 @@ def fed_cached_tokens(fed: str, submitted_tokens: int) -> int | None:
             or counts["restored"] + counts["eval"] != submitted_tokens):
         return None
     return counts["restored"]
+
+
+@dataclass
+class _PrefillObserver:
+    """Preserve the one-argument callback contract. Only this request sees its F/G receipt."""
+    notify: Callable[[int | None], None]
+    receipt: tuple[bytes, int | None, list[bytes]] | None = None
+
+    def __call__(self, restored: int | None) -> None:
+        self.notify(restored)
+
+
+def _worker_ns(value: bytes) -> int:
+    """Worker prints milliseconds. Reject missing, non-finite and sub-ns measurements."""
+    if not re.fullmatch(rb"[0-9]{1,12}(?:\.[0-9]{1,6})?", value):
+        return 0
+    whole, _, frac = value.partition(b".")
+    return int(whole) * 1_000_000 + int(frac.ljust(6, b"0"))
 
 
 class WideMtpUnavailable(RuntimeError):
@@ -4440,6 +4652,7 @@ class EngineWorker:
                 raise RuntimeError(f"Unexpected prefill reply: {fed!r}")
 
             gen_n = 0
+            first_id = None
             saw_eos = False
             context_limit = False
             json_incomplete = False
@@ -4455,13 +4668,18 @@ class EngineWorker:
                     batch_emitted = False
                     for raw in lines:
                         if raw.startswith(b"@@TOK "):
+                            tid = int(raw[6:])
+                            if not gen_n:
+                                first_id = tid
                             gen_n += 1
-                            on_token(int(raw[6:]))
+                            on_token(tid)
                             batch_emitted = True
                         elif raw.startswith(b"@@EOS"):
                             saw_eos = True
                         elif raw.startswith(b"@@DONE"):
                             fields = raw.split()
+                            if isinstance(on_prefill, _PrefillObserver):
+                                on_prefill.receipt = fed, first_id, fields
                             context_limit = self.has_g2 and b"reason=context" in fields
                             json_incomplete = json_cmd is not None and b"json_complete=0" in fields
                             done = True
@@ -4533,6 +4751,7 @@ class _BatchRequest:
     cur_tok: int = -1
     gen_count: int = 0
     phase: str = "prefill"
+    observer: _PrefillObserver | None = None
 
 
 class ContinuousBatchScheduler:
@@ -4651,6 +4870,8 @@ class ContinuousBatchScheduler:
                 elif kind == "prefill" and on_prefill is not None:
                     on_prefill(payload)
                 elif kind == "done":
+                    if req.observer is not None and isinstance(on_prefill, _PrefillObserver):
+                        on_prefill.receipt = req.observer.receipt
                     finish_reason, _ = payload
                     return gen_n, finish_reason
                 elif kind == "err":
@@ -4821,11 +5042,12 @@ class ContinuousBatchScheduler:
                 req.out_queue.put(("tok", token))
 
         try:
+            req.observer = _PrefillObserver(lambda restored: req.out_queue.put(("prefill", restored)))
             count, reason = self.worker.generate_with_reason(
                 req.prompt_ids, req.max_tokens, sorted(req.stop_ids), on_token,
                 sampling=req.sampling,
                 **({"json_cmd": req.json_cmd} if req.json_cmd is not None else {}),
-                on_prefill=lambda restored: req.out_queue.put(("prefill", restored)),
+                on_prefill=req.observer,
             )
             req.out_queue.put(("done", (reason, count)))
         except Exception as exc:
@@ -6400,14 +6622,13 @@ def _check_json_thinking(body: dict) -> None:
 
 
 class _GenerationClock:
-    """Wall-clock receipts for Ollama's nanosecond timing fields (#291).
+    """Per-request Ollama receipts (#291). Never divide N outputs by N-1 intervals.
 
-    total_duration covers the whole HTTP request. The prefill boundary is the native single-slot @@FED reply when
-    one arrives, otherwise the first committed token (continuous-batching replicas announce no per-stream prefill
-    end). In wide mode the first token closes prefill, so only subsequent tokens count toward the timed
-    decode rate. Only fully evaluated prompts get a prompt_eval_duration. After a prefix restore
-    prompt_eval_count still reports the whole prompt, and dividing it by the
-    shorter restore time would overstate the prompt rate. An unmeasurable duration is omitted, never invented.
+    F chooses the first ID. G includes stdout and possibly a terminal stop step.
+    W/WM has no per-request device timer, so its rate is callback wall throughput.
+    ARCANE_OLLAMA_TIMING=usage preserves full counts on both paths and omits
+    incompatible standard durations. post_first opts into a matched count/time
+    pair for stock WebUI. By default retain the existing wide pair and native N.
     """
 
     def __init__(self, request_start_ns: int) -> None:
@@ -6439,28 +6660,59 @@ class _GenerationClock:
         self.end = time.perf_counter_ns()
 
     def fields(self, prompt_tokens: int, eval_count: int, cached_tokens: int | None,
-               native_prefill: bool) -> dict[str, int]:
+               native_prefill: bool, observer: _PrefillObserver | None = None) -> dict[str, Any]:
         end = self.end if self.end is not None else time.perf_counter_ns()
         out = {"total_duration": max(0, end - self.request_start), "load_duration": 0}
         if self.gen_start is None:
             return out
         boundary = self.prefill_end if native_prefill and self.prefill_end is not None else self.first_token
-        if boundary is None or boundary < self.gen_start:
+        if boundary is None or not self.gen_start <= boundary <= end:
             return out
+        mode = os.environ.get("ARCANE_OLLAMA_TIMING", "")
+        receipt = observer.receipt if observer is not None else None
+        detail = {"completion_tokens": eval_count}
+        out["x_arcane_timing"] = detail
         prompt_ns = boundary - self.gen_start
+        if receipt is not None:
+            fed, pending, done = receipt
+            words = fed.split()
+            if len(words) < 4 or words[:2] != [b"@@FED", str(prompt_tokens).encode()]:
+                return out
+            prompt_ns = _worker_ns(words[3])
+            detail["worker_prefill_wall_ns"] = prompt_ns
         if cached_tokens == 0 and prompt_tokens > 0 and prompt_ns > 0:
             out["prompt_eval_duration"] = prompt_ns
-        if eval_count > 0 and self.timed_tokens == eval_count and self.last_token is not None:
-            eval_ns = self.last_token - boundary
-            if eval_ns > 0:
-                out["eval_duration"] = eval_ns
-                if not native_prefill:
-                    out["eval_count"] = eval_count - 1
+            detail["prompt_tokens_per_second"] = prompt_tokens * 1_000_000_000 / prompt_ns
+        if (eval_count <= 1 or self.timed_tokens != eval_count or self.first_token is None
+                or self.last_token is None or not boundary <= self.first_token <= self.last_token <= end):
+            return out
+
+        if receipt is not None:
+            # The first emitted ID must be the prediction already paid for in F.
+            # A text stop can leave extra worker IDs in the pipe. Reject that interval.
+            if (pending is None or words[2] != str(pending).encode() or len(done) < 3
+                    or done[:2] != [b"@@DONE", str(eval_count).encode()]):
+                return out
+            elapsed = _worker_ns(done[2])
+            detail["basis"] = "worker_generation_wall_including_stdout"
+        else:
+            elapsed = self.last_token - self.first_token
+            detail["basis"] = "first_to_last_callback_wall"
+        if elapsed <= 0:
+            return out
+        count = eval_count - 1
+        detail.update(post_first_tokens=count, post_first_duration_ns=elapsed,
+                      post_first_tokens_per_second=count * 1_000_000_000 / elapsed)
+        if mode == "post_first" or (not mode and not native_prefill):
+            out.update(eval_count=count, eval_duration=elapsed)
+        elif not mode and receipt is None:
+            # Compatibility for callback-only adapters that report no pending ID.
+            out["eval_duration"] = self.last_token - boundary
         return out
 
 
 def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict | None = None,
-                  timings: dict[str, int] | None = None) -> dict:
+                  timings: dict[str, Any] | None = None) -> dict:
     message = {"role": "assistant", "content": msg.get("content") or ""}
     if msg.get("reasoning_content"):
         message["thinking"] = msg["reasoning_content"]
@@ -6483,7 +6735,7 @@ def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict 
         event["prompt_eval_count"] = usage["prompt_tokens"]
         event["eval_count"] = usage["completion_tokens"]
         if timings:
-            # The clock supplies the matching count when it measures a wide decode interval.
+            # An explicitly timed post-first interval carries its own matching count.
             event.update(timings)
     return event
 
@@ -6991,6 +7243,7 @@ def make_http_handler(
                     phase = "generate-after-prefill-marker"
                     cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
 
+                observer = _PrefillObserver(note_prefill)
                 cancel_ev = threading.Event()
 
                 def token_piece(tid: int) -> bytes:
@@ -7027,7 +7280,7 @@ def make_http_handler(
                         # Only Ollama reports per-token timings; OpenAI routes keep the direct callback.
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
-                            cancel_event=cancel_ev, on_flush=on_flush, on_prefill=note_prefill,
+                            cancel_event=cancel_ev, on_flush=on_flush, on_prefill=observer if ollama else note_prefill,
                             sampling=sampling, requires_f=is_chat and bool(images), json_cmd=json_cmd,
                         )
                     except concurrent.futures.CancelledError:
@@ -7046,10 +7299,10 @@ def make_http_handler(
                         emit_bytes(matcher.pending)
                     return count, reason
 
-                def ollama_timings(completed: int) -> dict[str, int]:
+                def ollama_timings(completed: int) -> dict[str, Any]:
                     # Sampled, constrained and image requests use F/G even on wide replicas.
                     native_prefill = replica.scheduler is None or sampling is not None or json_cmd is not None or bool(images)
-                    return clock.fields(len(prompt_ids), completed, cached_tokens, native_prefill)
+                    return clock.fields(len(prompt_ids), completed, cached_tokens, native_prefill, observer)
 
                 def usage_for(completed: int) -> dict[str, Any]:
                     usage: dict[str, Any] = {

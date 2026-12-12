@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <memory>
@@ -36,7 +37,7 @@ namespace b70 {
 // is borrowed during construction and never consulted on a J command.
 class EngineJson {
     using Stops = std::vector<int32_t>;
-    ModelGraph& graph_;
+    ModelGraphBase& graph_;
     const int32_t logits_vocab_;
     std::shared_ptr<const json_schema::VocabBase> base_;
     Stops defaults_, active_stops_;
@@ -75,7 +76,7 @@ class EngineJson {
 
 public:
     template<class Tokenizer>
-    EngineJson(ModelGraph& graph, const ModelConfig& cfg, const Tokenizer* tok)
+    EngineJson(ModelGraphBase& graph, const ModelConfig& cfg, const Tokenizer* tok)
         : graph_(graph), logits_vocab_(cfg.vocab_size) {
         if (!tok || !graph.supports_json_schema()) return;
         try {
@@ -151,7 +152,7 @@ public:
     size_t total_vram_bytes = 0;
     PrefillCacheStats last_prefill{};
 
-    std::unique_ptr<ModelGraph> graph;
+    std::unique_ptr<ModelGraphBase> graph;
 
     // dflash_dir (Wave-8B): native Qwen4 DFlash-2 drafter directory; spec_k = max drafts 1..7 (-1 -> 7).
     // Only qwen4exp supports it; any other architecture throws.
@@ -206,6 +207,12 @@ public:
             GGUFFile gguf(gguf_path, ple_path);
             apply_mtp(gguf);
             cfg = gguf.cfg;
+#if defined(__linux__)
+            // Qwen35 VMM checks free memory before committing pages. Request
+            // Sysman before TP discovery, honoring an explicit caller setting.
+            if (cfg.arch == "qwen35" && !q8_kv && cards.size() <= 2 && cfg.n_embd == 5120)
+                setenv("ZES_ENABLE_SYSMAN", "1", 0);
+#endif
             // Qwen4 configures its own TP kernels in both standalone loaders.
             // The other graphs share the BF16 decode launchers as well.
             if (cfg.arch != "qwen4exp") engine_set_shared_multi_gpu(cards);   // other_models_tu.cpp
@@ -394,7 +401,7 @@ public:
         return tok;
     }
 
-    // Wave-10C pictures, forwarded to the graph (ModelGraph::add_picture / is_picture): any architecture whose graph
+    // Wave-10C pictures, forwarded to the graph (ModelGraphBase::add_picture / is_picture): any architecture whose graph
     // carries an image encoder serves `I` and takes its picture ids in prompts with no serve-loop change.
     void add_picture(int key, int w, int h, const std::string& path, std::string& reply) {
         if (!graph) throw NoVisionError();
@@ -407,6 +414,7 @@ public:
     bool is_picture(int32_t id) const noexcept { return graph && graph->is_picture(id); }
 
     int32_t prefill(const std::vector<int32_t>& toks) {
+        if (graph && !toks.empty()) graph->prepare_kv_append(toks.size());
         last_prefill = {};
         if (toks.empty()) return -1;
         if (graph && graph->sampling_active()) {
@@ -422,7 +430,7 @@ public:
             return next_tok;
         }
         struct PrefillFutureGuard {
-            ModelGraph* g;
+            ModelGraphBase* g;
             ~PrefillFutureGuard() { if (g) g->set_prefill_future_tokens(0); }
         } future_guard{graph.get()};
         size_t off = 0;
@@ -446,6 +454,7 @@ public:
     }
 
     int32_t decode_step(int32_t tok) {
+        graph->prepare_kv_append(1);
         graph->sampling_history_append(&tok, 1);
         return forward_chunk(&tok, 1, true);
     }
@@ -453,7 +462,10 @@ public:
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
                          int* out_drafted = nullptr, int* out_accepted = nullptr,
                          const std::vector<int32_t>* stop_ids = nullptr) {
-        graph->sampling_history_append(&cur_tok, 1);
+        if (max_new > 0) {
+            graph->prepare_kv_append(1, max_new);
+            graph->sampling_history_append(&cur_tok, 1);
+        }
         graph->decode_step_mtp(cur_tok, max_new, out_tokens, out_drafted, out_accepted, stop_ids);
         // Every emitted token but the last (the next cur_tok) is already committed to the sequence.
         if (out_tokens.size() > 1) graph->sampling_history_append(out_tokens.data(), out_tokens.size() - 1);

@@ -19,7 +19,17 @@
   #ifndef NOMINMAX
     #define NOMINMAX
   #endif
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
   #include <windows.h>
+  #undef OUT
+  #undef small
+  #include <cstdio>
+  #include <fcntl.h>
+  #include <io.h>
+  #include <malloc.h>
+  #include <memory>
 #else
   #include <fcntl.h>
   #include <sys/mman.h>
@@ -33,6 +43,16 @@
 #endif
 
 namespace b70 {
+
+// Keep LF, embedded CR and 0x1a byte-exact on the worker and tokenizer pipes.
+inline bool set_binary_stdio() noexcept {
+#ifdef _WIN32
+    return ::_setmode(::_fileno(stdin), _O_BINARY) != -1 &&
+           ::_setmode(::_fileno(stdout), _O_BINARY) != -1;
+#else
+    return true;
+#endif
+}
 
 inline double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -85,13 +105,22 @@ struct PageAlignedBuffer {
         if (n == 0) return;
         size_t bytes = n * sizeof(T);
         size_t padded = (bytes + mask) & ~mask;
+#ifdef _WIN32
+        ptr = static_cast<T*>(::_aligned_malloc(padded, PAGE_ALIGN_BYTES));
+        if (!ptr) throw std::bad_alloc();
+#else
         ptr = static_cast<T*>(::operator new(padded, std::align_val_t{PAGE_ALIGN_BYTES}));
+#endif
         count = n;
     }
 
     void reset() noexcept {
         if (ptr) {
+#ifdef _WIN32
+            ::_aligned_free(ptr);
+#else
             ::operator delete(ptr, std::align_val_t{PAGE_ALIGN_BYTES});
+#endif
             ptr = nullptr;
             count = 0;
         }
@@ -143,26 +172,40 @@ struct MappedFile {
     const uint8_t* data = nullptr;
     size_t size = 0;
 #ifdef _WIN32
-    HANDLE hFile = INVALID_HANDLE_VALUE;
-    HANDLE hMap = nullptr;
+    struct Close {
+        void operator()(HANDLE h) const noexcept {
+            if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+        }
+    };
+    using Handle = std::unique_ptr<void, Close>;
+    Handle hFile, hMap;
+
+    static OVERLAPPED read_position(uint64_t off, HANDLE event) noexcept {
+        OVERLAPPED op{};
+        op.Offset = static_cast<DWORD>(off);
+        op.OffsetHigh = static_cast<DWORD>(off >> 32);
+        op.hEvent = event;
+        return op;
+    }
 #else
     int fd = -1;
 #endif
 
     explicit MappedFile(const std::string& p_in, bool random_access = false) : path(p_in) {
 #ifdef _WIN32
-        (void)random_access;
-        hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hFile == INVALID_HANDLE_VALUE)
+        const DWORD hint = random_access ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
+        hFile.reset(::CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_FLAG_OVERLAPPED | hint, nullptr));
+        if (hFile.get() == INVALID_HANDLE_VALUE)
             throw std::runtime_error("Failed to open GGUF: " + path);
         LARGE_INTEGER sz{};
-        if (!GetFileSizeEx(hFile, &sz) || sz.QuadPart <= 0)
+        if (!::GetFileSizeEx(hFile.get(), &sz) || sz.QuadPart <= 0 ||
+            static_cast<uint64_t>(sz.QuadPart) > SIZE_MAX)
             throw std::runtime_error("Empty or unreadable GGUF: " + path);
         size = static_cast<size_t>(sz.QuadPart);
-        hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        hMap.reset(::CreateFileMappingA(hFile.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
         if (!hMap) throw std::runtime_error("CreateFileMapping failed: " + path);
-        void* p = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+        void* p = ::MapViewOfFile(hMap.get(), FILE_MAP_READ, 0, 0, 0);
         if (!p) throw std::runtime_error("MapViewOfFile failed: " + path);
         data = static_cast<const uint8_t*>(p);
 #else
@@ -220,8 +263,6 @@ struct MappedFile {
     ~MappedFile() {
 #ifdef _WIN32
         if (data) UnmapViewOfFile(data);
-        if (hMap) CloseHandle(hMap);
-        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
 #else
         if (data && size) ::munmap(const_cast<uint8_t*>(data), size);
         if (fd >= 0) ::close(fd);
@@ -267,6 +308,30 @@ struct MappedFile {
         }
     }
 #else
+    // Each caller owns its event and OVERLAPPED until completion. Concurrent
+    // PLE reads never seek, share a completion signal or truncate a file offset.
+    void read_at(void* dst, size_t n, uint64_t off) const {
+        if (!n) return;
+        if (!dst || off > size || n > size - off)
+            throw std::runtime_error("MappedFile::read_at outside file: " + path);
+        Handle event(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!event) throw std::runtime_error("MappedFile::read_at CreateEvent failed: " + path);
+        auto* d = static_cast<uint8_t*>(dst);
+        constexpr DWORD chunk = 16u << 20;
+        while (n) {
+            OVERLAPPED op = read_position(off, event.get());
+            const DWORD want = n > chunk ? chunk : static_cast<DWORD>(n);
+            if (!::ReadFile(hFile.get(), d, want, nullptr, &op) && ::GetLastError() != ERROR_IO_PENDING)
+                throw std::runtime_error("MappedFile::read_at ReadFile failed: " + path);
+            DWORD got = 0;
+            if (!::GetOverlappedResult(hFile.get(), &op, &got, TRUE) || !got || got > want)
+                throw std::runtime_error("MappedFile::read_at incomplete read: " + path);
+            d += got;
+            n -= got;
+            off += got;
+        }
+    }
+
     void advise_fd_willneed(uint64_t, size_t) const noexcept {}
 #endif
 

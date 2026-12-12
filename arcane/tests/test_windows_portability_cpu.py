@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""CPU only. Run in a patched copy or set ARCANE_WINDOWS_PATCH to the external diff."""
+"""Host-only checks for the integrated Windows build, loader, I/O and inventory."""
 import importlib.util
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,16 +16,16 @@ RUNTIME = ARCANE / "include/runtime"
 WINDOWS = sys.platform == "win32"
 
 
-def compile_host(work, name, code, *flags, runtime=RUNTIME):
+def compile_host(work, name, code, *flags):
     src = work / (name + ".cpp")
     src.write_text(code, encoding="utf-8")
     exe = work / (name + (".exe" if WINDOWS else ""))
     if WINDOWS:
-        command = ["icx", "/nologo", "/std:c++20", "/EHsc", "/W4", "/WX", "/I" + str(runtime),
+        command = ["icx", "/nologo", "/std:c++20", "/EHsc", "/W4", "/WX", "/I" + str(RUNTIME),
                    "/Fe:" + str(exe), str(src)]
     else:
-        command = [os.environ.get("CXX_HOST", "g++"), "-std=c++20", "-Wall", "-Wextra", "-Werror",
-                   "-pthread", "-I", str(runtime), str(src), "-o", str(exe), *flags, "-ldl"]
+        command = [os.environ.get("CXX_HOST", "g++"), "-std=c++20", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
+                   "-pthread", "-I", str(RUNTIME), str(src), "-o", str(exe), *flags, "-ldl"]
     subprocess.run(command, cwd=work, check=True, timeout=90)
     return exe
 
@@ -225,24 +224,9 @@ class PortTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cls.work = Path(tmp.name)
-        cls.root = ROOT
-        diff = os.environ.get("ARCANE_WINDOWS_PATCH")
-        if diff:
-            cls.root = cls.work / "copy"
-            for path in (RUNTIME / "platform.hpp", RUNTIME / "tp_allreduce.hpp", RUNTIME / "tp_p2p_ink.hpp",
-                         RUNTIME / "xe2_vmm_kv.hpp", ARCANE / "tools/b70_engine.cpp",
-                         ARCANE / "tools/arcane_tokenizer.cpp", ROOT / "cli/b70_cli/hardware.py"):
-                dest = cls.root / path.relative_to(ROOT)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, dest)
-            subprocess.run(["patch", "-p1", "--batch", "--fuzz=0", "-i", str(Path(diff).resolve())],
-                           cwd=cls.root, check=True, timeout=10)
-        cls.runtime = cls.root / "arcane/include/runtime"
-        if not diff and "set_binary_stdio(" not in (cls.runtime / "platform.hpp").read_text(encoding="utf-8"):
-            raise unittest.SkipTest("SKIPPED Wave-17C integration. Set ARCANE_WINDOWS_PATCH or test the patched copy.")
 
     def test_offsets_and_binary_stdio(self):
-        exe = compile_host(self.work, "native", IO_CHECK, runtime=self.runtime)
+        exe = compile_host(self.work, "native", IO_CHECK)
         fixture = self.work / "tiny.bin"
         raw = b"\x00\r\n\x1a\xff\n"
         fixture.write_bytes(raw * 3)
@@ -254,27 +238,28 @@ class PortTests(unittest.TestCase):
             (self.work / "windows.h").write_text(WIN32, encoding="utf-8")
             (self.work / "io.h").write_text("", encoding="utf-8")
             exe = compile_host(self.work, "overlapped", IO_CHECK, "-D_WIN32", "-DSIMULATED_WIN32",
-                               "-I", str(self.work), runtime=self.runtime)
+                               "-I", str(self.work))
             subprocess.run([exe, fixture], check=True, timeout=10)
 
     def test_integration(self):
         for name in ("b70_engine", "arcane_tokenizer"):
-            text = (self.root / f"arcane/tools/{name}.cpp").read_text(encoding="utf-8")
+            text = (ROOT / f"arcane/tools/{name}.cpp").read_text(encoding="utf-8")
             self.assertRegex(text, r"int main\([^)]*\)\s*\{\s*if \(!b70::set_binary_stdio\(\)\)")
         for name in ("tp_allreduce", "tp_p2p_ink", "xe2_vmm_kv"):
-            text = (self.runtime / (name + ".hpp")).read_text(encoding="utf-8")
+            text = (RUNTIME / (name + ".hpp")).read_text(encoding="utf-8")
             self.assertIn('#include "ze_dyn_loader.hpp"', text)
             self.assertIn("ZeDynLoader", text)
             self.assertNotRegex(text, r"\b(?:dlopen|dlsym|dlclose)\(")
 
     def test_windows_inventory_without_sysfs(self):
-        spec = importlib.util.spec_from_file_location("win_hw", self.root / "cli/b70_cli/hardware.py")
+        spec = importlib.util.spec_from_file_location("b70_cli.win_hw", ROOT / "cli/b70_cli/hardware.py")
         hw = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {"win_hw": hw, "fcntl": None, "msvcrt": mock.Mock()}), \
+        with mock.patch.object(sys, "path", [str(ROOT / "cli"), *sys.path]), \
+                mock.patch.dict(sys.modules, {spec.name: hw, "fcntl": None, "msvcrt": mock.Mock()}), \
                 mock.patch.object(sys, "platform", "win32"):
             spec.loader.exec_module(hw)
         ids = "PCI\\VEN_8086&DEV_E223&SUBSYS_1234\\1\nPCI\\VEN_1234&DEV_E223\\2\n"
-        with mock.patch.object(subprocess, "check_output", return_value=ids):
+        with mock.patch.object(subprocess, "check_output", side_effect=[FileNotFoundError(), ids]):
             cards = hw.detect_intel_gpus(self.work, include_bars=True)
             self.assertEqual([(g.is_b70, g.full_bar) for g in cards], [(True, None)])
         with mock.patch.object(subprocess, "check_output", side_effect=OSError):

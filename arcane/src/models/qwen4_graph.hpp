@@ -11,7 +11,7 @@
 //   - Full 1x / 2x / 4x Tensor Parallelism (including n_kv_heads=2 pair-replication on TP=4 & vocab-sharded lm_head!)
 //   - Built-in Layer-40 MTP Speculative Drafting (--mtp 0..3, default 2 when blk.40 present) with exact state rollback
 
-#include "model_graph.hpp"
+#include "model_sampling.hpp"
 #include "qwen4_dflash2.hpp"
 #include "qwen35_vision.hpp"
 #include "device.hpp"
@@ -36,6 +36,9 @@
 #include "xe2_xebit4_dpas_m8.hpp"
 #include "xe2_host_cache.hpp"
 #include "xe2_qsa_decode.hpp"
+#include "gdn_spans.hpp"
+#include "router_quarters.hpp"
+#include "long_qsa.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
 #endif
@@ -6693,6 +6696,9 @@ private:
                     if (::b70::qsa_decode::launch_qsa_topk_fast(q, rk.d_idx_scores, top_rows, tree ? rk.tree.n : rows,
                                                                 row_pos, kpool, n_top_pool, n_pool_stride,
                                                                 tree ? &rk.tree : nullptr)) {
+                    } else if (!tree && m7::qsa::try_launch(q, rk.d_idx_scores, top_rows, rows, row_pos,
+                                                               kpool, n_top_pool, n_pool_stride)) {
+                        // Flat long rows only. The existing gather remains outside the selector.
                     } else if (tree) {
                         launch_qsa_topk_blocks_tree(q, rk.d_idx_scores, rk.d_top_blocks,
                                                     pos0, kpool, n_top_pool, n_pool_stride, rk.tree);
@@ -7242,7 +7248,7 @@ private:
     }
 
     template<int HeadSize>
-    void run_wide_gdn_ring(int r, const LayerShard& lw, const WideRing& ring,
+    ::b70::gdn_fused::StepArgs wide_gdn_args(int r, const LayerShard& lw, const WideRing& ring,
                            const float* g, const float* beta, const float* z, int z_stride, int z_off,
                            int in_stride) {
         auto& rk = ranks[r];
@@ -7279,6 +7285,17 @@ private:
         a.eps = cfg.rms_eps;
         a.qk_arrive = rk.d_gdn_qk_arrive;
         a.qk_arrive_count = rk.gdn_qk_arrive_n;
+        return a;
+    }
+
+    template<int HeadSize>
+    void run_wide_gdn_ring(int r, const LayerShard& lw, const WideRing& ring,
+                           const float* g, const float* beta, const float* z, int z_stride, int z_off,
+                           int in_stride) {
+        auto& rk = ranks[r];
+        auto& q = devs[r].q;
+        const size_t row = static_cast<size_t>(ring.first);
+        auto a = wide_gdn_args<HeadSize>(r, lw, ring, g, beta, z, z_stride, z_off, in_stride);
         if (ring.fresh) {
             q.memset(a.conv_state + ring.active * conv_snap_stride, 0, size_t(conv_dim_loc) * 3 * sizeof(float));
             q.memset(a.ssm_state + ring.active * ssm_snap_stride, 0, size_t(hv_local) * S * S * sizeof(float));
@@ -7434,10 +7451,20 @@ private:
         if (wide_ring) {
             const double state_bytes = static_cast<double>(M) * (hv_local * S * S + conv_dim_loc * 3) * sizeof(float) * 2;
             ScopedProfSink _(pr, "gdn_step", state_bytes);
-            for_each_wide_ring(slots, pos_arr, M, [&](const WideRing& ring) {
-                if (S == 128) run_wide_gdn_ring<128>(r, lw, ring, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride);
-                else          run_wide_gdn_ring<64>(r, lw, ring, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride);
-            });
+            static const bool batch_on = env_flag("B70_M7_RING", false);
+            auto batch = [&]<int HeadSize>() {
+                if (!batch_on || !gdn_fused_on || !rk.gdn_fused_plan.fusable() || M < 2) return false;
+                const WideRing origin{0, 1, 0, n_state_slabs, 0, false};
+                auto base = wide_gdn_args<HeadSize>(r, lw, origin, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride);
+                return m7::gdn::try_launch<HeadSize>(q, rk.gdn_fused_plan, base, slots, pos_arr, M,
+                                                     slot_active_slab.data(), wide_slots);
+            };
+            if (!(S == 128 ? batch.template operator()<128>() : batch.template operator()<64>())) {
+                for_each_wide_ring(slots, pos_arr, M, [&](const WideRing& ring) {
+                    if (S == 128) run_wide_gdn_ring<128>(r, lw, ring, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride);
+                    else          run_wide_gdn_ring<64>(r, lw, ring, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride);
+                });
+            }
         } else if (wide) {
             if (!try_gdn_fused_wide_rank(r, lw, M, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride)) {
                 {
@@ -8020,8 +8047,11 @@ private:
                 {
                     ScopedProfSink _(pr, l_rtr, static_cast<double>(lw.w_router.nbytes));
                     if (!wide && Md >= 33 && lw.w_router.type == GGML_BF16 && (cfg.n_embd % 32) == 0) {
-                        launch_gemm_normed_xmx(q, lw.w_router, rk.d_cur, rk.d_router_logits,
-                                               cfg.expert_count, cfg.n_embd, M, /*reuse_p=*/false, nullptr, false, true);
+                        if (wide_mtp || vmode || !m7::router::try_launch(q, lw.w_router.ptr, rk.d_cur,
+                                rk.d_router_logits, M, cfg.expert_count, cfg.n_embd)) {
+                            launch_gemm_normed_xmx(q, lw.w_router, rk.d_cur, rk.d_router_logits,
+                                                   cfg.expert_count, cfg.n_embd, M, /*reuse_p=*/false, nullptr, false, true);
+                        }
                     } else {
                         launch_gemm(q, lw.w_router, rk.d_cur, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M, nullptr, false, false, wide);
                     }

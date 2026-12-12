@@ -3,7 +3,7 @@
 
 namespace b70 {
 
-std::unique_ptr<ModelGraph> make_lfm3_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+std::unique_ptr<ModelGraphBase> make_lfm3_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                             bool use_q8_kv, int num_slots) {
     // Wave-16P: b70_engine sets this from --vision <mmproj.gguf> (LFM2-VL, clip.projector_type lfm2 / lfm2v).
     // Read and cleared before the load so a failed load never leaves it behind.

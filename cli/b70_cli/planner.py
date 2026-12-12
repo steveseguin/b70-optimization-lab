@@ -43,8 +43,14 @@ from .downloader import (
     install_inkling2_release,
     install_universal_release,
 )
+from .gpu_profiles import GPU_PROFILES, UNKNOWN, recommend_models
 from .hardware import (
-    B70_VRAM_GIB,
+    GpuInfo,
+    read_mem_gib,
+    WINDOWS,
+    add_runtime_path,
+    executable,
+    process_group_options,
     build_sycl_env,
     detect_intel_gpus,
     find_ctxkeeper,
@@ -335,7 +341,7 @@ def _maybe_native_tokenizer_helper(engine_bin: Path, server_py: Path, tok_arg: s
     """Auto-wire the zero-GPU arcane_tokenizer CPU sidecar when present beside b70_engine/arcane."""
     if tok_arg != "native":
         return []
-    helper = engine_bin.parent / "arcane_tokenizer"
+    helper = executable(engine_bin.parent / "arcane_tokenizer")
     if not (helper.is_file() and os.access(helper, os.X_OK)):
         return []
     if not _server_supports_flag(server_py, "--native-tokenizer-helper"):
@@ -716,7 +722,7 @@ class Inkling2Adapter:
         quality_warning: str | None = None
         effective_quality = opts.quality
         unified_bin = next(
-            (b for b in (engine_dir / "bin" / "b70_engine", engine_dir / "bin" / "arcane") if b.is_file()), None
+            (b for name in ("b70_engine", "arcane") if (b := executable(engine_dir / "bin" / name)).is_file()), None
         )
         native_serve = unified_bin is not None and inkling_native_serve_supported(engine_dir)
         if native_serve and opts.quality != "lossless":
@@ -736,7 +742,7 @@ class Inkling2Adapter:
             )
 
         on_card = engine_dir / "scripts" / "on-card.sh"
-        if not on_card.is_file():
+        if not WINDOWS and not on_card.is_file():
             # Fallback to lab on-card.sh when using /home/steve/inkling-serve directly
             lab_oc = Path("/home/steve/b70-optimization-lab/experiments/own-xpu-runtime/inkling2/scripts/on-card.sh")
             if lab_oc.is_file():
@@ -753,7 +759,9 @@ class Inkling2Adapter:
                 entry, opts, free_cards, engine_dir, unified_bin, server_py, manifest,
                 effective_quality, quality_warning, draft_override,
             )
-        legacy_bin = unified_bin if unified_bin is not None else engine_dir / "bin" / "ink_run"
+        if WINDOWS:
+            raise RuntimeError("The legacy Inkling server requires on-card.sh. Use a native universal Windows bundle.")
+        legacy_bin = unified_bin if unified_bin is not None else executable(engine_dir / "bin" / "ink_run")
         if not legacy_bin.is_file() or not (engine_dir / "server.py").is_file():
             raise RuntimeError(
                 f"Inkling-2 engine bundle {engine_dir} is incomplete: a post-M9 bundle needs bin/b70_engine (or "
@@ -781,8 +789,8 @@ class Inkling2Adapter:
         if unified_bin is not None:
             engine_bin = multi_bin = unified_bin
         else:
-            engine_bin = engine_dir / "bin" / "ink_run"
-            multi_bin = engine_dir / "bin" / "ink_run_multi"
+            engine_bin = executable(engine_dir / "bin" / "ink_run")
+            multi_bin = executable(engine_dir / "bin" / "ink_run_multi")
 
         engine_env: dict[str, str] = {
             "INK_SERVE": "1",
@@ -889,8 +897,7 @@ class Inkling2Adapter:
         env = build_sycl_env()
         bundled_lib = engine_dir / "lib"
         if bundled_lib.is_dir():
-            cur_ld = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
+            add_runtime_path(env, bundled_lib)
         env["INK_LOCKS"] = str(get_locks_dir())
 
         drafter_label = Path(engine_env["INK_DRAFT"]).name if "INK_DRAFT" in engine_env else "plain"
@@ -1027,7 +1034,7 @@ class Inkling2Adapter:
         # rejects comma-separated TP groups, so it is never handed to universal_server.py. Only a wrapper the bundle
         # declares universal-compatible is used; otherwise universal_server.py passes --card/--cards directly.
         wrapper_rel = manifest.get("universal_card_wrapper") if isinstance(manifest, dict) else None
-        if isinstance(wrapper_rel, str) and wrapper_rel.strip():
+        if not WINDOWS and isinstance(wrapper_rel, str) and wrapper_rel.strip():
             wrapper = (engine_dir / wrapper_rel).resolve()
             if wrapper.is_file() and engine_dir.resolve() in wrapper.parents:
                 cmd += ["--on-card", str(wrapper)]
@@ -1129,8 +1136,7 @@ class Inkling2Adapter:
         env = build_sycl_env()
         bundled_lib = engine_dir / "lib"
         if bundled_lib.is_dir():
-            cur_ld = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
+            add_runtime_path(env, bundled_lib)
         env["INK_LOCKS"] = str(get_locks_dir())
         if p2p_opt is not None:
             env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
@@ -1343,7 +1349,7 @@ class B70UniversalAdapter:
         else:
             # LFM3 / LFM2.5 (lfm2, lfm2moe) support parallel requests via replicas, not wide slots.
             eff_slots = 1
-        engine_bin = engine_dir / "bin" / "b70_engine"
+        engine_bin = executable(engine_dir / "bin" / "b70_engine")
         if eff_mtp and draft_path is None and arch_low != "qwen4exp" and not opts.lookup:
             if arch_low not in QWEN35_EMBEDDED_MTP_ARCHS or not embedded_mtp_layers(entry):
                 raise ValueError("MTP requires a qwen4exp model, embedded Qwen3.5 nextn layers or --draft")
@@ -1358,7 +1364,7 @@ class B70UniversalAdapter:
                 and arch_low in QWEN35_EMBEDDED_MTP_ARCHS and embedded_mtp_layers(entry) >= 1
                 and _engine_supports_embedded_mtp(engine_bin)):
             eff_mtp = QWEN35_EMBEDDED_MTP_DEFAULT
-        tok_bin = engine_dir / "bin" / "tokhelper"
+        tok_bin = executable(engine_dir / "bin" / "tokhelper")
         on_card = engine_dir / "scripts" / "on-card.sh"
         server_py = engine_dir / "serve" / "universal_server.py"
         tok_arg = "native" if (arch_low == "qwen4exp" or not tok_bin.is_file()) else str(tok_bin)
@@ -1389,7 +1395,7 @@ class B70UniversalAdapter:
             "--engine-bin", str(engine_bin),
             "--tokhelper", tok_arg,
             *_maybe_native_tokenizer_helper(engine_bin, server_py, tok_arg),
-            "--on-card", str(on_card) if on_card.is_file() else "",
+            "--on-card", str(on_card) if not WINDOWS and on_card.is_file() else "",
             "--model", str(Path(entry.local_path).resolve()),
             "--model-name", entry.id,
             "--card", str(cards[0]),
@@ -1480,8 +1486,7 @@ class B70UniversalAdapter:
         env = build_sycl_env()
         bundled_lib = engine_dir / "lib"
         if bundled_lib.is_dir():
-            cur_ld = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
+            add_runtime_path(env, bundled_lib)
         env["INK_LOCKS"] = str(get_locks_dir())
         if p2p_opt is not None:
             env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
@@ -1861,6 +1866,14 @@ def _info_drafter(entry: ModelEntry, backend: str, dims: dict[str, Any]) -> dict
     return {"kind": kind, "source": source, "path": path}
 
 
+def _auto_group(gpus: list[GpuInfo]) -> list[GpuInfo]:
+    """Keep PCI indices stable. Prefer the release GPU, then one SKU at a time."""
+    if not gpus:
+        return []
+    best = max(gpus, key=lambda g: (g.is_b70, bool(g.profile.dpas), g.vram_gib))
+    return [g for g in gpus if g.profile == best.profile]
+
+
 def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any]:
     """Estimate a single sequence without starting, downloading or probing the engine."""
     backend = _select_adapter(entry).name
@@ -1913,6 +1926,39 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     def supports_ctx(n: int) -> bool:
         return not ink or ctx <= Inkling2Adapter._inkling_tp(list(range(n)))[2]
 
+    devices = detect_intel_gpus()
+    by_index = {g.index: g for g in devices}
+    available = [g for g in devices if not g.busy]
+    if opts.cards:
+        chosen = selected(opts.cards)
+        group = [by_index[i] for i in chosen if i in by_index]
+    else:
+        group = _auto_group(available or devices)
+    free = [g.index for g in group if not g.busy]
+    if not devices:
+        # Retain the offline G31 catalog estimate even on a host without sysfs.
+        profile = GPU_PROFILES["b70"]
+        capacity, budget = profile.assumed_vram_gib, profile.safe_vram_gib()
+        notes.append("No Intel GPUs detected. Assuming B70 capacity for offline sizing.")
+    elif not group or (opts.cards and len(group) != len(chosen)):
+        profile, capacity, budget = UNKNOWN, 0, 0
+    else:
+        ram = read_mem_gib()[1] if any(g.profile.shared_memory for g in group) else 0
+        limiting = min(group, key=lambda g: g.safe_vram_gib(ram))
+        profile = limiting.profile
+        budget = limiting.safe_vram_gib(ram)
+        capacity = budget if profile.shared_memory else limiting.vram_gib
+        if any(g.profile != profile for g in group):
+            notes.append("Mixed GPUs. Using the smallest rank budget. Mixed-device TP is unverified.")
+        if profile.shared_memory:
+            notes.append("Shared memory. Capacity is the conservative host RAM budget.")
+        if profile.key == "a770":
+            notes.append("A770 PCI ID covers 8 and 16 GiB. Assuming 8 GiB until capacity is known.")
+    if profile.key != "b70":
+        notes.append(f"Planning for {profile.name}. The G31 release and B70 launch defaults are unverified here.")
+    if not budget:
+        notes.append("No usable GPU memory budget is known.")
+
     # Work in bytes until presentation. Count unsharded companions on the
     # busiest rank and keep a deficit visible instead of rounding it up to zero.
     estimates = {}
@@ -1921,42 +1967,54 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             continue
         weight = (weights + n - 1) // n if weights else None
         kv = _kv_rank_bytes(dims, ctx, n, dtype)
-        remaining = B70_VRAM_GIB * _GIB - (weight or 0) - (kv or 0) - extras
-        estimates[n] = (weight, kv, remaining)
-    recommended = next((n for n, (_, _, remaining) in estimates.items()
-                        if n >= entry.min_b70_cards and supports_ctx(n) and remaining >= 0), None)
+        if profile.shared_memory and n > 1:
+            continue  # one host pool, never count it once per rank
+        used = (weight or 0) + (kv or 0) + extras
+        estimates[n] = (weight, kv, used)
+    recommended = next((n for n, (_, _, used) in estimates.items()
+                        if budget and n >= entry.min_b70_cards and supports_ctx(n)
+                        and used <= int(budget * _GIB)), None)
     if recommended is None:
         notes.append("No supported card count covers this estimate. Try a shorter context.")
-    free = [g.index for g in detect_intel_gpus() if g.is_b70 and not g.busy]
     if opts.cards:
-        cards = selected(opts.cards)
+        cards = chosen
+        if len(cards) not in estimates:
+            raise ValueError("A shared-memory GPU cannot supply multiple independent VRAM ranks")
         ranks = len(cards)
         if cards != opts.cards:
             notes.append(f"The single-sequence planner uses only cards {cards} for {arch}.")
         if set(cards) - set(free):
             notes.append("Some selected cards are busy or were not detected.")
     else:
-        ranks = recommended or max(estimates)
-        cards = free[:ranks] if len(free) >= ranks else []
+        ranks = recommended or (max(estimates) if budget else 1)
+        cards = free[:ranks] if budget and len(free) >= ranks else []
         if not cards:
-            notes.append(f"Detected {len(free)} free B70 cards. The estimate assumes {ranks}.")
-    weight, kv, remaining = estimates[ranks]
+            notes.append(f"Detected {len(free)} free {profile.key} cards. The estimate assumes {ranks}.")
+    weight, kv, used = estimates[ranks]
+    remaining = int(capacity * _GIB) - used
+    safe_remaining = int(budget * _GIB) - used
     if not supports_ctx(ranks):
         notes.append(f"Requested context exceeds the Inkling limit for {ranks} card(s).")
-    if remaining < 0:
+    if capacity and remaining < 0:
         notes.append("Estimated VRAM exceeds card capacity.")
+    elif budget and safe_remaining < 0:
+        notes.append("Estimated VRAM would consume the workspace reserve.")
     complete = weight is not None and kv is not None
     if not complete:
         notes.append("Missing size or attention dimensions. Card count is a lower bound and headroom is unknown.")
     return {
         "backend": backend, "ctx": ctx, "context_length": limit, "mode": opts.quality,
         "cards": cards, "rank_count": ranks, "recommended_cards": recommended,
-        "capacity_per_rank_gib": B70_VRAM_GIB, "kv_dtype": dtype,
+        "gpu_profile": profile.key, "build_target": profile.build_target,
+        "capacity_per_rank_gib": capacity or None, "kv_dtype": dtype,
+        "safe_budget_per_rank_gib": budget,
+        "model_suggestions": [{"id": m.model_id, "quant": m.quant}
+                              for m in recommend_models([budget] * ranks)],
         "weights_per_rank_gib": weight / _GIB if weight is not None else None,
         "kv_per_rank_gib": kv / _GIB if kv is not None else None,
         "companions_gib": extras / _GIB,
-        "headroom_per_rank_gib": remaining / _GIB if complete else None,
-        "fits_vram": remaining >= 0 if complete or remaining < 0 else None,
+        "headroom_per_rank_gib": remaining / _GIB if complete and capacity else None,
+        "fits_vram": safe_remaining >= 0 if budget and (complete or safe_remaining < 0) else None,
         "drafter": draft, "vision_path": str(vision) if vision else None,
         "assumptions": "Estimates assume evenly split weights and full context. Headroom excludes runtime workspace.",
         "warnings": notes,
@@ -2005,7 +2063,7 @@ def start_worker(
             check_cancelled()
             proc = subprocess.Popen(
                 plan.command, cwd=plan.cwd, env=plan.env, stdout=log_fh,
-                stderr=subprocess.STDOUT, start_new_session=True,
+                stderr=subprocess.STDOUT, **process_group_options(),
             )
             handle = WorkerHandle(plan=plan, process=proc, log_path=log_path, started_at=time.time())
 
@@ -2016,7 +2074,7 @@ def start_worker(
             with ck_log.open("wb") as ck_fh:
                 check_cancelled()
                 handle.ctxkeeper_process = subprocess.Popen(
-                    plan.ctxkeeper_command, stdout=ck_fh, stderr=subprocess.STDOUT, start_new_session=True,
+                    plan.ctxkeeper_command, stdout=ck_fh, stderr=subprocess.STDOUT, **process_group_options(),
                 )
             for _ in range(20):
                 check_cancelled()
@@ -2090,6 +2148,25 @@ def _wait_for_worker(handle: WorkerHandle, wait_ready_s: float, check_cancelled:
 
 def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None:
     if proc is None or proc.poll() is not None:
+        return
+    if WINDOWS:
+        # Workers own a console group. Prefer a break, then terminate only this child.
+        try:
+            if hasattr(signal, "CTRL_BREAK_EVENT"):
+                try:
+                    os.kill(proc.pid, signal.CTRL_BREAK_EVENT)
+                    proc.wait(timeout=timeout_s)
+                    return
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3.0)
+        except ProcessLookupError:
+            pass
         return
     try:
         pgid = os.getpgid(proc.pid)

@@ -32,6 +32,7 @@ CPP = r"""
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
 #include "prompt_lookup.hpp"
+#include "model_graph.hpp"
 #include <cassert>
 #include <map>
 #include <random>
@@ -144,7 +145,10 @@ template<class G> int32_t prefill(G& g, const int32_t* t, size_t n, int chunk, i
     return -1;
 }
 }
-struct DenseGraph {
+struct DenseGraph : ModelGraphBase {
+    int tp = 1;
+    int current_pos() const override { return cur_pos; }
+    size_t total_vram_bytes() const override { return 0; }
     static constexpr int MAX_PREFILL_CHUNK = 256, MAX_BATCH = 64, MAX_WIDE_BATCH = 64;
     ModelConfig cfg;
     int wide_slots = 3, slot_ctx = 16, cur_pos = 0, lookup_draft_k_ = 0, calls = 0;
@@ -153,7 +157,7 @@ struct DenseGraph {
     QualityMode quality_mode_ = QualityMode::Lossless;
     DecodeWire decode_wire_ = DecodeWire::Auto;
     RuntimePromptLookup lookup_;
-    std::vector<int32_t> lookup_hist_, sampling_history;
+    std::vector<int32_t> lookup_hist_;
     struct {
         std::vector<int32_t> hist;
         void on_reset() { hist.clear(); }
@@ -168,15 +172,14 @@ struct DenseGraph {
         void wait_and_throw() { if (fail) throw std::runtime_error("queue error"); }
     };
     struct { Queue q; } devs[1];
-    struct { bool has_p2p() const { return false; } } allreduce;
+    struct { struct { void abort() { std::abort(); } } barrier; bool has_p2p() const { return false; } } allreduce;
     struct {
         struct { void reset() {} float* cur() { return nullptr; } } p2p_partial;
         struct { int type = 0; float* ptr = nullptr; } lm_head;
         float x[256]{}, *d_x = x, *d_norm = x, *d_logits = x, *output_norm = x, *d_partial = x;
         int32_t d_argmax[64]{};
     } ranks[1];
-    bool sampling_active() const { return false; }
-    int32_t sample_last_row_1rank(Queue&, float*, int, int) { return 0; }
+    int32_t sample_last_row_1rank(Queue&, float*, int, int, const JsonVerifyPlan*, int) { std::abort(); }
     void run_layers(const int32_t*, const int32_t*, const int32_t*, int, bool) { ++calls; }
     void launch_rmsnorm(Queue&, auto...) {}
     void launch_gemm(Queue&, auto...) {}
@@ -339,7 +342,8 @@ def main():
         flags = shlex.split(os.environ.get("CXXFLAGS", ""))
         subprocess.run([*cxx, *flags, "-std=c++20", "-O2", "-ffp-contract=off", "-UNDEBUG",
                         "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", "-DB70_SHARED_HOST_ONLY",
-                        f"-I{ROOT}/include/runtime", f"-I{ROOT}/include/loaders", "-x", "c++", "-", "-o", exe],
+                        f"-I{ROOT}/include/runtime", f"-I{ROOT}/include/loaders",
+                        f"-I{ROOT}/src/models", f"-I{ROOT}/include/kernels/sampling", "-x", "c++", "-", "-o", exe],
                        input=harness(), text=True, check=True)
         env = os.environ.copy()
         env.pop("B70_LFM3_FAST_CONV", None)

@@ -186,27 +186,36 @@ struct Ptq1TileKernel {
     }
 
     void operator()(sycl::nd_item<1> it) const {
-        constexpr int NW = GU ? 2 * R : R;
         const size_t wg = static_cast<size_t>(it.get_group(0));
         auto sg = it.get_sub_group();
         // Row groups fastest: neighbouring work-groups share the same activation tile in L1/L2.
         const size_t tile = (wg % row_groups) * static_cast<size_t>(kWgSg) +
                             static_cast<size_t>(sg.get_group_linear_id());
-        if (tile >= row_tiles) return;  // tail work-group; the kernel has no barrier
+        run<false>(sg, tile, (wg / row_groups) * T, nullptr, 0);
+    }
+
+    // #336 keeps the lane-local FP32 dot, reduction and epilogue in one source of truth.
+    template <bool Paired>
+    void run(sycl::sub_group sg, size_t tile, size_t first_tok, float* q_gate, int hd) const {
+        if (tile >= row_tiles) return;  // subgroup-uniform, no work-group barriers
+        constexpr int NW = GU ? 2 * R : R;
+        constexpr int step = Paired ? 2 : 1;
+        static_assert(NW % step == 0);
         const size_t first_row = tile * static_cast<size_t>(R);
-        const size_t first_tok = (wg / row_groups) * static_cast<size_t>(T);
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const LaneDecode ld = lane_decode(lane);
         const size_t blocks = static_cast<size_t>(K / 128);
         const size_t last_row = static_cast<size_t>(N - 1), last_tok = static_cast<size_t>(M - 1);
-        const size_t own = static_cast<size_t>(sycl::min(lane, 6));
-
-        const uint32_t* wrow[NW];
+        // Two independent 28-byte blocks in one SG16 load. Lanes 7/15 duplicate
+        // the adjacent scale word, never reading a byte past the last block.
+        const size_t own = static_cast<size_t>(sycl::min(Paired ? lane & 7 : lane, 6));
+        const uint32_t* wrow[NW / step];
 #pragma unroll
-        for (int r = 0; r < NW; ++r) {
+        for (int i = 0; i < NW / step; ++i) {
+            const int r = i * step + (Paired ? lane / 8 : 0);
             const size_t row = sycl::min(first_row + static_cast<size_t>(r % R), last_row);
             const uint8_t* base = (GU && r >= R) ? W2 : W;
-            wrow[r] = reinterpret_cast<const uint32_t*>(base + row * blocks * 28u) + own;
+            wrow[i] = reinterpret_cast<const uint32_t*>(base + row * blocks * 28u) + own;
         }
         const float* xrow[T];
 #pragma unroll
@@ -225,13 +234,18 @@ struct Ptq1TileKernel {
             float w[NW][8];
             float scale[NW];
 #pragma unroll
-            for (int r = 0; r < NW; ++r) {
-                const uint32_t v = wrow[r][b * 7u];  // dword min(lane, 6) of the block: one coalesced load
-                const uint32_t lo = sycl::select_from_group(sg, v, ld.src_lo);
-                const uint32_t hi = sycl::select_from_group(sg, v, ld.src_hi);
-                const uint32_t sw = sycl::group_broadcast(sg, v, 6u);
-                scale[r] = f16_bits_to_f32(static_cast<uint16_t>(sw >> 16));
-                decode8(ld, lo, hi, w[r]);
+            for (int i = 0; i < NW / step; ++i) {
+                const uint32_t v = wrow[i][b * 7u];
+#pragma unroll
+                for (int half = 0; half < step; ++half) {
+                    const int r = i * step + half;
+                    const uint32_t src = 8u * half;
+                    const uint32_t lo = sycl::select_from_group(sg, v, src + ld.src_lo);
+                    const uint32_t hi = sycl::select_from_group(sg, v, src + ld.src_hi);
+                    const uint32_t sw = sycl::group_broadcast(sg, v, src + 6u);
+                    scale[r] = f16_bits_to_f32(static_cast<uint16_t>(sw >> 16));
+                    decode8(ld, lo, hi, w[r]);
+                }
             }
 #pragma unroll
             for (int k = 0; k < T; ++k) {
@@ -267,7 +281,14 @@ struct Ptq1TileKernel {
                         float value = sum;
                         if (bias) value += bias[row];
                         if (add_to_y) value += Y[out];
-                        Y[out] = value;
+                        if (Paired && q_gate) {
+                            // [token, head, Q then gate, channel], as in launch_split_q_gate.
+                            const size_t head2 = row / hd;
+                            const size_t dst = tok * (N / 2) + (head2 / 2) * hd + row % hd;
+                            ((head2 & 1u) ? q_gate : Y)[dst] = value;
+                        } else {
+                            Y[out] = value;
+                        }
                     }
                 }
             }
@@ -295,8 +316,86 @@ inline bool shape_ok(const uint8_t* W, const float* X, const float* Y, int N, in
     return !(reinterpret_cast<uintptr_t>(W) & 3u) && !(reinterpret_cast<uintptr_t>(X) & 15u);
 }
 
+// #336. Both experiments are opt-in. FAST=0 remains the original reference.
+inline bool attention_336_enabled() {
+    static const bool on = fast_enabled() && env_flag("B70_PTQ1_ATTN_336", false);
+    return on;
+}
+inline bool pair_336_enabled() {
+    static const bool on = fast_enabled() && env_flag("B70_PTQ1_PAIR_336", false);
+    return on;
+}
+
+struct Projection336 {
+    const uint8_t* w;
+    float* y;
+    int n;
+};
+
+// A virtual concatenation of row tiles. Each projection keeps its own stride,
+// so a short last tile never reads from the next matrix or needs zero padding.
+template <int R, int T, bool GU>
+struct Packed336 {
+    Ptq1TileKernel<R, T, GU> first;
+    Projection336 second, third;
+    size_t second_tiles, third_tiles;
+    float* q_gate;
+    int hd;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return first.get(tag); }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t wg = it.get_group(0);
+        const size_t tok = (wg / first.row_groups) * T;
+        size_t tile = (wg % first.row_groups) * kWgSg + sg.get_group_linear_id();
+        auto part = first;
+        float* gate = q_gate;
+        if constexpr (!GU) {
+            if (tile >= first.row_tiles) {
+                tile -= first.row_tiles;
+                const bool last = tile >= second_tiles;
+                if (last) tile -= second_tiles;
+                const auto p = last ? third : second;
+                part.W = p.w;
+                part.W2 = nullptr;
+                part.Y = p.y;
+                part.bias = nullptr;
+                part.N = p.n;
+                part.add_to_y = false;
+                part.row_tiles = last ? third_tiles : second_tiles;
+                gate = nullptr;
+            }
+        }
+        part.template run<true>(sg, tile, tok, gate, hd);
+    }
+};
+
 // Verify blocks keep the same narrow tile family regardless of proposal count.
 inline bool wide_tokens(int M) { return M >= 8 && !::b70::verify_mode_on(); }
+
+// Internal to the validated in-order launch sites. No extra USM or repack.
+template <bool GU>
+inline void launch_packed_336(sycl::queue& q, const float* X, int M, int K,
+                              Projection336 a, Projection336 b = {}, Projection336 c = {},
+                              float* q_gate = nullptr, int hd = 0, const uint8_t* up = nullptr,
+                              const float* bias = nullptr, bool add = false) {
+    auto submit = [&]<int R, int T>() {
+        auto tiles = [](int n) { return (static_cast<size_t>(n) + R - 1) / R; };
+        const size_t count = tiles(a.n) + tiles(b.n) + tiles(c.n);
+        const size_t groups = (count + kWgSg - 1) / kWgSg;
+        const size_t tokens = (static_cast<size_t>(M) + T - 1) / T;
+        constexpr size_t wg = kWgSg * 16;
+        if (!tokens || !groups || groups > std::numeric_limits<uint32_t>::max() / wg / tokens)
+            throw std::overflow_error("PTQ1_0 grouped tile count overflow");
+        q.parallel_for(sycl::nd_range<1>(groups * tokens * wg, wg),
+                       Packed336<R, T, GU>{{a.w, up, X, a.y, bias, a.n, K, M, add, tiles(a.n), groups},
+                                            b, c, tiles(b.n), tiles(c.n), q_gate, hd});
+    };
+    if (M == 1) submit.template operator()<GU ? 2 : 4, 1>();
+    else if (wide_tokens(M)) submit.template operator()<GU ? 1 : 2, 8>();
+    else submit.template operator()<GU ? 2 : 4, 4>();
+}
 
 inline bool xmx_eligible(bool allow_xmx, int N, int K, int M) {
     static const bool enabled = env_flag("B70_PTQ1_XMX", true);
@@ -411,6 +510,12 @@ inline bool try_launch_gemm(sycl::queue& q, const uint8_t* W, const float* X, fl
         launch_xmx(q, W, packed, Y, N, K, M, bias, add_to_y);
         return true;
     }
+    // O, SSM out and FFN down each consume a different X. Pair their rows,
+    // never reuse another projection's transformed activations.
+    if (add_to_y && pair_336_enabled()) {
+        launch_packed_336<false>(q, X, M, K, {W, Y, N}, {}, {}, nullptr, 0, nullptr, bias, true);
+        return true;
+    }
     // Tile choice only changes which subgroup computes a (row, token); never the arithmetic.
     const bool wide_n = N >= 4096;
     if (M == 1) {
@@ -442,6 +547,10 @@ inline bool launch_ptq1_gate_up_swiglu(sycl::queue& q, const uint8_t* Wgate, con
         launch_xmx(q, Wgate, packed, gate, N, K, M, nullptr, false);
         launch_xmx(q, Wup, packed, up, N, K, M, nullptr, false);
         ::b70::launch_swiglu(q, gate, up, act, M, N, false);
+        return true;
+    }
+    if (pair_336_enabled()) {
+        launch_packed_336<true>(q, X, M, K, {Wgate, act, N}, {}, {}, nullptr, 0, Wup);
         return true;
     }
     if (M == 1) launch_tile<2, 1, true>(q, Wgate, Wup, X, act, N, K, M, nullptr, false);

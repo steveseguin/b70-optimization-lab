@@ -17,6 +17,7 @@
 // Host-safe under -DB70_SHARED_HOST_ONLY (exposes reductions, partition_range_64, TPSyncBarrier, TPWorkerPool).
 
 #include "platform.hpp"
+#include "ze_dyn_loader.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,7 +39,7 @@
 #include <type_traits>
 #include <vector>
 
-#if defined(__linux__) && !defined(__SYCL_DEVICE_ONLY__)
+#if !defined(_WIN32) && defined(__linux__) && !defined(__SYCL_DEVICE_ONLY__)
   #include <pthread.h>
   #include <sched.h>
   #define B70_TP_LINUX_AFFINITY 1
@@ -1683,11 +1684,11 @@ struct TPAllReduce {
         const auto& api = L0FastApi::get();
         // The engine resolves Level Zero at runtime. Allocate a dedicated inbox BO
         // so exporting a 4 KiB page never exports an entire SYCL USM allocation pool.
-        void* lib = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        // Keep zeMemFree callable until the last inbox is released.
+        static const ZeDynLoader lib;
         if (!lib) throw std::runtime_error("Level Zero loader unavailable");
-        auto alloc = reinterpret_cast<decltype(&zeMemAllocDevice)>(dlsym(lib, "zeMemAllocDevice"));
-        p2p_inbox_free = reinterpret_cast<decltype(&zeMemFree)>(dlsym(lib, "zeMemFree"));
-        dlclose(lib); // L0FastApi holds the loader
+        auto alloc = lib.symbol<decltype(&zeMemAllocDevice)>("zeMemAllocDevice");
+        p2p_inbox_free = lib.symbol<decltype(&zeMemFree)>("zeMemFree");
         if (!alloc || !p2p_inbox_free || !api.put_ipc)
             throw std::runtime_error("Level Zero mailbox allocation/teardown unavailable");
 

@@ -371,8 +371,11 @@ struct GdnFusedStepKernel {
     }
 
     void operator()(sycl::nd_item<1> it) const {
+        run_head(it, static_cast<int>(it.get_group(0)));
+    }
+
+    void run_head(sycl::nd_item<1> it, int h_v) const {
         auto sg = it.get_sub_group();
-        const int h_v   = static_cast<int>(it.get_group(0));
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane  = static_cast<int>(sg.get_local_linear_id());
         const int tid   = sg_id * SG + lane;

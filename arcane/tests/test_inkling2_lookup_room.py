@@ -17,6 +17,8 @@ HARNESS = r"""
 #include <utility>
 #include <vector>
 
+// Preparation telemetry is independent of the lookup index.
+namespace ink_df2 { struct Drafter { struct PrepareStats {}; }; }
 constexpr int verify_max = 8;
 PRODUCTION_STATE
 

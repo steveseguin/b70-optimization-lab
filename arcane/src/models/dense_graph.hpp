@@ -6,7 +6,7 @@
 //   - Native Wide Batching (up to 32 concurrent sequences with independent slot KV caches)
 //   - Native Qwen3 MoE (qwen3moe) routed experts (fused or separate gate/up)
 
-#include "model_graph.hpp"
+#include "model_sampling.hpp"
 #include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "tp_allreduce.hpp"

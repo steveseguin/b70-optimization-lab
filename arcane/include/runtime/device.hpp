@@ -422,6 +422,29 @@ struct XeBit4MetaRegistry {
     }
 };
 
+// Query the selected device, independent of the image(s) in the executable.
+// Older backends may lack the optional architecture descriptor.
+inline const char* device_arch_name(const sycl::device& dev) noexcept {
+#if defined(SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE)
+    namespace exp = sycl::ext::oneapi::experimental;
+    try {
+        using Arch = exp::architecture;
+        switch (dev.get_info<exp::info::device::architecture>()) {
+            case Arch::intel_gpu_bmg_g31: return "BMG-G31";
+            case Arch::intel_gpu_bmg_g21: return "BMG-G21";
+            case Arch::intel_gpu_lnl_m:   return "LNL-M";
+            case Arch::intel_gpu_arl_h:   return "ARL-H";
+            case Arch::intel_gpu_acm_g10: return "ACM-G10";
+            case Arch::intel_gpu_pvc:     return "PVC";
+            default: break;
+        }
+    } catch (const sycl::exception&) {}
+#else
+    (void)dev;
+#endif
+    return "unknown";
+}
+
 struct DeviceContext {
     int card_idx = 0;
     bool prof_enabled = false;
@@ -459,12 +482,12 @@ struct DeviceContext {
     explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), ctx(d),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {}
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)) { log_geometry(); }
     // The same in an existing context of d (e.g. a process-owned one shared with an exchange-buffer pool).
     DeviceContext(const sycl::device& d, const sycl::context& c, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), ctx(c),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {}
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)) { log_geometry(); }
 
     DeviceContext(const DeviceContext&) = delete;
     DeviceContext& operator=(const DeviceContext&) = delete;
@@ -504,6 +527,30 @@ struct DeviceContext {
     }
 
     size_t total_mem() const { return dev.get_info<sycl::info::device::global_mem_size>(); }
+
+    // Compute units are the backend's units, not a count of Xe cores.
+    uint32_t max_compute_units() const { return dev.get_info<sycl::info::device::max_compute_units>(); }
+    uint64_t local_mem_size() const { return dev.get_info<sycl::info::device::local_mem_size>(); }
+    std::vector<size_t> sub_group_sizes() const { return dev.get_info<sycl::info::device::sub_group_sizes>(); }
+
+    void log_geometry() const {
+        if (!env_flag("B70_LOG_DEVICE", true)) return;
+        try {
+            std::string sizes;
+            for (const auto n : sub_group_sizes()) {
+                if (!sizes.empty()) sizes += ',';
+                sizes += std::to_string(n);
+            }
+            std::fprintf(stderr,
+                         "[arcane] card=%d name=%s arch=%s max_compute_units=%u "
+                         "local_mem_size=%llu sub_group_sizes=[%s] global_mem_size=%zu\n",
+                         card_idx, dev.get_info<sycl::info::device::name>().c_str(), device_arch_name(dev),
+                         static_cast<unsigned>(max_compute_units()),
+                         static_cast<unsigned long long>(local_mem_size()), sizes.c_str(), total_mem());
+        } catch (const sycl::exception& e) {
+            std::fprintf(stderr, "[arcane] card=%d device geometry unavailable: %s\n", card_idx, e.what());
+        }
+    }
 
     size_t vram_limit() const {
         static const size_t reserve = static_cast<size_t>(

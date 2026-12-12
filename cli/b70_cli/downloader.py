@@ -1,7 +1,6 @@
 """Resumable HTTP downloader, SHA-256 verifier, and GitHub Release engine plugin installer."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -17,7 +16,7 @@ from typing import Callable
 
 from .catalog import B70_UNIVERSAL_RELEASE, INKLING2_RELEASE, ModelEntry, ModelFileSpec
 from .gguf import split_shard_total_bytes
-from .hardware import UNIFIED_ENGINE_DIR_PATTERNS, get_b70_home
+from .hardware import UNIFIED_ENGINE_DIR_PATTERNS, WINDOWS, exclusive_lock, executable, get_b70_home
 
 
 def sha256_file(path: Path) -> str:
@@ -72,8 +71,7 @@ def download_file(
     """Resumable download to dest via dest.part with optional SHA-256 verification."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     # Keep the lockfile in place so waiters and new callers lock the same inode.
-    with dest.with_name(dest.name + ".lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with dest.with_name(dest.name + ".lock").open("ab") as lock, exclusive_lock(lock.fileno()):
         return _download_file_locked(url, dest, expected_sha256, headers, progress_cb)
 
 
@@ -168,7 +166,7 @@ def inkling_native_serve_supported(d: Path) -> bool:
     pinned pre-M9 bundles such as arcane-v1.1-universal ship bin/b70_engine and a universal_server.py that
     rejects ``--draft`` and never formats Inkling chats, so they must keep the legacy server.py path.
     """
-    unified = (d / "bin" / "b70_engine").is_file() or (d / "bin" / "arcane").is_file()
+    unified = executable(d / "bin" / "b70_engine").is_file() or executable(d / "bin" / "arcane").is_file()
     srv = d / "serve" / "universal_server.py"
     if not (unified and srv.is_file()):
         return False
@@ -200,7 +198,7 @@ def find_installed_inkling2_engine() -> Path | None:
         for d in sorted(engines_root.glob("inkling2-*"), reverse=True):
             cands.append(d)
     lab_serve = Path("/home/steve/inkling-serve")
-    if lab_serve.is_dir():
+    if not WINDOWS and lab_serve.is_dir():
         cands.append(lab_serve)
     for d in cands:
         # M9: a unified bundle serves Inkling-2 through serve/universal_server.py; a pre-M9 bundle needs
@@ -208,8 +206,8 @@ def find_installed_inkling2_engine() -> Path | None:
         # A pre-M9 unified bundle (e.g. arcane-v1.1-universal) still serves Inkling through its legacy server.py.
         if inkling_native_serve_supported(d):
             return d
-        unified = (d / "bin" / "b70_engine").is_file() or (d / "bin" / "arcane").is_file()
-        if (unified or (d / "bin" / "ink_run").is_file()) and (d / "server.py").is_file():
+        unified = executable(d / "bin" / "b70_engine").is_file() or executable(d / "bin" / "arcane").is_file()
+        if (unified or executable(d / "bin" / "ink_run").is_file()) and (d / "server.py").is_file():
             return d
     return None
 
@@ -228,7 +226,7 @@ def find_installed_universal_engine() -> Path | None:
         for d in sorted(engines_root.glob("b70-universal-*"), reverse=True):
             cands.append(d)
     for d in cands:
-        if (d / "bin" / "b70_engine").is_file() and (d / "serve" / "universal_server.py").is_file():
+        if executable(d / "bin" / "b70_engine").is_file() and (d / "serve" / "universal_server.py").is_file():
             return d
     return None
 
@@ -240,6 +238,11 @@ def _install_engine_release(
     local_tarball: Path | None = None,
 ) -> Path:
     """Download (or unpack local) engine release plugin into ~/.local/share/b70/engines/."""
+    if WINDOWS and local_tarball is None and "ubuntu" in rel["asset_name"]:
+        raise RuntimeError(
+            "The pinned engine is Linux-only. Set B70_ENGINE_DIR to a native Windows bundle "
+            "(bin/b70_engine.exe and serve/universal_server.py), or pull models with --no-engine."
+        )
     engines_root = get_b70_home() / "engines"
     engines_root.mkdir(parents=True, exist_ok=True)
     target_name = rel["asset_name"].removesuffix(".tar.gz")
@@ -253,7 +256,7 @@ def _install_engine_release(
         dest_dir = engines_root / target_name
 
     if not force and (dest_dir / "manifest.json").is_file():
-        if (dest_dir / check_relpath).is_file() or (dest_dir / "bin/b70_engine").is_file():
+        if executable(dest_dir / check_relpath).is_file() or executable(dest_dir / "bin/b70_engine").is_file():
             return dest_dir
 
     if local_tarball is None:

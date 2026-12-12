@@ -1,6 +1,6 @@
 #pragma once
 
-#include "model_graph.hpp"
+#include "model_sampling.hpp"
 #include "device.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"

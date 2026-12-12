@@ -22,7 +22,7 @@
 // pageable memory (no USM host allocations, no mlock). A failed step drains the queue and leaves the graph unusable
 // until init().
 
-#include "model_graph.hpp"
+#include "model_sampling.hpp"
 #include "device.hpp"
 #include "xe2_depth_mix.hpp"
 #include "xe2_inkling_ops.hpp"

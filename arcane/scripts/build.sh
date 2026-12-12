@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh [out_path] — Compile ONE universal Xe2 SYCL/ESIMD binary (G31 default, G21 development target) from seven TUs
+# build.sh [out_path] — Compile one SYCL/ESIMD binary (G31 by default) from seven TUs
 # compiled in parallel (B70_COMPILE_JOBS, default 2) and linked with a per_source device-code split:
 #   - inkling2_tu.o       : Inkling-2-Mini (Inkling2Graph 1x/TP2/TP4 + DFlash-2/Vision/prefix cache, Inkling2WideGraph B<=32)
 #   - qwen4_tu.o          : Qwen4 (qwen4exp; GGUF + safetensors)
@@ -19,6 +19,9 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AOT_TARGET="${B70_AOT_TARGET:-intel_gpu_bmg_g31}"
+# The resolved target list feeds compilation, the object stamp and the final link.
+SYCL_TARGETS="$AOT_TARGET"
+NEO_DEFAULT=0
 case "$AOT_TARGET" in
   intel_gpu_bmg_g31)
     DEFAULT_OUT=/tmp/b70-engine-build/b70_engine
@@ -28,11 +31,22 @@ case "$AOT_TARGET" in
   intel_gpu_bmg_g21)
     DEFAULT_OUT=/tmp/arcane-g21-build/arcane-g21
     OBJ_SUBDIR=obj-g21
-    # The staged NEO/IGC auto-selection below was validated on G31, not on G21.
-    NEO_DEFAULT=0
+    ;;
+  intel_gpu_lnl_m)
+    DEFAULT_OUT=/tmp/arcane-lnl-build/arcane-lnl
+    OBJ_SUBDIR=obj-lnl
+    ;;
+  xe2_fat)
+    SYCL_TARGETS=intel_gpu_bmg_g31,intel_gpu_bmg_g21
+    DEFAULT_OUT=/tmp/arcane-xe2-fat-build/arcane-xe2-fat
+    OBJ_SUBDIR=obj-xe2-fat
+    ;;
+  spir64)
+    DEFAULT_OUT=/tmp/arcane-spir64-build/arcane-spir64
+    OBJ_SUBDIR=obj-spir64
     ;;
   *)
-    echo "build: unsupported B70_AOT_TARGET '$AOT_TARGET' (expected intel_gpu_bmg_g31 or intel_gpu_bmg_g21)" >&2
+    echo "build: unsupported B70_AOT_TARGET '$AOT_TARGET' (expected intel_gpu_bmg_g31, intel_gpu_bmg_g21, intel_gpu_lnl_m, xe2_fat or spir64)" >&2
     exit 2
     ;;
 esac
@@ -75,10 +89,10 @@ if [ -z "${TMPDIR:-}" ]; then
   fi
 fi
 
-# Use userspace NEO 26.44 ocloc + IGC 2.43.9 when staged (G31 auto; G21 opt-in).
+# Use userspace NEO 26.44 ocloc + IGC 2.43.9 when staged (G31 auto, other AOT opt-in, JIT skips ocloc).
 # Verified Wave-8P: +1.0% to +3.0% across all lanes, -16 MiB binary, 0 spills, compatible with host NEO 26.22+.
 NEO_DIR="${B70_NEO2644_DIR:-/mnt/fast-ai/neo-26.44}"
-if [ "${B70_USE_NEO2644_OCLOC:-$NEO_DEFAULT}" = "1" ] && [ -x "$NEO_DIR/bin/ocloc" ] && [ -d "$NEO_DIR/root/usr/local/lib" ]; then
+if [ "$AOT_TARGET" != spir64 ] && [ "${B70_USE_NEO2644_OCLOC:-$NEO_DEFAULT}" = "1" ] && [ -x "$NEO_DIR/bin/ocloc" ] && [ -d "$NEO_DIR/root/usr/local/lib" ]; then
   export PATH="$NEO_DIR/bin:$PATH"
   export LD_LIBRARY_PATH="$NEO_DIR/root/usr/local/lib:$NEO_DIR/root/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
   echo "==> Using userspace ocloc $(ocloc --version 2>/dev/null || echo 26.44) + IGC 2.43.9 ($NEO_DIR)"
@@ -90,7 +104,7 @@ COMMON_FLAGS=(
   -fp-model=precise -ffp-contract=off
   -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
   -Wno-overriding-option
-  "-fsycl-targets=$AOT_TARGET"
+  "-fsycl-targets=$SYCL_TARGETS"
 )
 # Arcane header layout (include/{runtime,loaders,kernels/*}). Every directory is on the include path so the existing
 # bare includes (#include "xe2_gemv.hpp") keep compiling unchanged, and new code may also spell the layout out
@@ -121,7 +135,8 @@ fi
 # Toolchain identity for the per-object stamp: resolved icpx and ocloc (which one is on PATH depends on
 # B70_USE_NEO2644_OCLOC/B70_NEO2644_DIR) plus their version banners.
 ICPX_BIN="$(command -v icpx)"
-OCLOC_BIN="$(command -v ocloc || echo none)"
+OCLOC_BIN=none
+if [ "$AOT_TARGET" != spir64 ]; then OCLOC_BIN="$(command -v ocloc || echo none)"; fi
 TOOLCHAIN_ID="icpx=$(readlink -f "$ICPX_BIN")
 $(icpx --version 2>&1)
 ocloc=$( [ "$OCLOC_BIN" = none ] && echo none || readlink -f "$OCLOC_BIN")
@@ -249,7 +264,7 @@ for entry in "${STARTED[@]}"; do
 done
 [ "$fail" -eq 0 ] || exit "$fail"
 
-echo "==> Linking unified b70_engine -> $OUT ($AOT_TARGET, per_source AOT split, jobs=$LINK_JOBS)..."
+echo "==> Linking unified b70_engine -> $OUT ($AOT_TARGET, targets=$SYCL_TARGETS, per_source split, jobs=$LINK_JOBS)..."
 trap 'rm -f "$OUT.tmp.$$"' EXIT
 rm -f "$OUT.tmp.$$"
 set +e

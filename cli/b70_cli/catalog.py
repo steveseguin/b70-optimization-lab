@@ -13,7 +13,7 @@ from typing import Any
 from .config import load_config
 from . import gguf as _gguf
 from .gguf import is_auxiliary_gguf, read_gguf_meta, split_shard_total_bytes
-from .hardware import get_b70_home
+from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 
 
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
@@ -429,21 +429,21 @@ def get_model_search_dirs(extra_dirs: list[str | Path] | None = None) -> list[Pa
         for d in extra_dirs:
             dirs.append(Path(d))
     if os.environ.get("B70_MODELS_DIR"):
-        for part in os.environ["B70_MODELS_DIR"].split(":"):
+        for part in os.environ["B70_MODELS_DIR"].split(PATH_SEPARATOR):
             if part:
                 dirs.append(Path(part))
     cfg = load_config()
     for d in cfg.get("model_dirs") or []:
         if d:
             dirs.append(Path(d))
-    dirs.extend([
-        get_b70_home() / "models",
-        Path("/mnt/fast-ai/llm-models"),
-        Path("/media/steve/extended-ssd/llm-models/migrated-bench"),
-        Path("/media/steve/extended-ssd/llm-models/canary-bench"),
-        Path.home() / "llm-models",
-        Path.home() / "models",
-    ])
+    dirs.append(get_b70_home() / "models")
+    if not WINDOWS:
+        dirs.extend([
+            Path("/mnt/fast-ai/llm-models"),
+            Path("/media/steve/extended-ssd/llm-models/migrated-bench"),
+            Path("/media/steve/extended-ssd/llm-models/canary-bench"),
+        ])
+    dirs.extend([Path.home() / "llm-models", Path.home() / "models"])
     unique: list[Path] = []
     seen: set[str] = set()
     for d in dirs:

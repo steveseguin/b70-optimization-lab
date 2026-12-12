@@ -246,6 +246,16 @@ class ArcaneTree(unittest.TestCase):
             self.assertIn(path, report["high_fanout"])
             self.assertTrue(any(path in tip for tip in report["recommendations"]))
 
+    def test_host_sampler_and_qwen_repack_boundaries(self):
+        headers = self.report["headers"]
+        self.assertEqual(headers["include/kernels/sampling/sampler_params.hpp"]["fanout"], 7)
+        self.assertNotIn(MAIN, headers["include/kernels/sampling/xe2_sampler.hpp"]["tus"])
+        self.assertIn(Q35, headers["include/kernels/quant/q4_0_p_repack.hpp"]["tus"])
+        self.assertEqual(headers["src/models/gemma4_mtp.hpp"]["tus"], ["src/models/other_models_tu.cpp"])
+        self.assertTrue(analyzer.boundary(MAIN, "src/models/model_graph.hpp",
+                                         "include/kernels/sampling/xe2_sampler.hpp"))
+        self.assertTrue(analyzer.boundary(Q35, "src/models/qwen35_mtp.hpp", "src/models/gemma4_mtp.hpp"))
+
     def test_reverse_index_and_line_totals(self):
         report = self.report
         root = analyzer.DEFAULT_ROOT

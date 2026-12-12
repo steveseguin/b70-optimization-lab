@@ -22,7 +22,7 @@
 #include <unordered_set>
 #include <vector>
 
-#ifndef B70_SHARED_HOST_ONLY
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_GGUF_METADATA_ONLY)
   #include <sycl/sycl.hpp>
 #endif
 
@@ -220,6 +220,9 @@ inline const char* ggml_type_name(uint32_t t) {
     }
 }
 
+// The CLI reads model metadata. Omit the unused math entirely so every
+// definition shared with the device TUs still uses the same implementation.
+#ifndef B70_GGUF_METADATA_ONLY
 // -----------------------------------------------------------------------------
 // Shared Host+Device IEEE-754 Scalar Helpers (bit-identical to inkling2/src/{formats,bfsplit}.hpp)
 // -----------------------------------------------------------------------------
@@ -1155,6 +1158,8 @@ inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n,
     }
     throw std::runtime_error("dequant_row unsupported GGML type: " + std::to_string(wtype));
 }
+
+#endif // B70_GGUF_METADATA_ONLY
 
 // -----------------------------------------------------------------------------
 // GGUF Tensor & Unified ModelConfig

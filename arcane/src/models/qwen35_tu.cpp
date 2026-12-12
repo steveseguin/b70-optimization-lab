@@ -3,7 +3,7 @@
 
 namespace b70 {
 
-std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+std::unique_ptr<ModelGraphBase> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv) {
     // Wave-12C: b70_engine sets these from --draft <mtp-Qwen3.8-*.gguf> / --spec / --mtp (signature unchanged).
     // Read and cleared before the (slow) target load so a failed load never leaves them behind.

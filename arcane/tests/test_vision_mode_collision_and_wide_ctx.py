@@ -249,6 +249,7 @@ template<class G> void exercise(G& g, int frames = 1) {
 }
 
 struct Wide {
+    bool json_active() const { return false; }
     int wide_slots = 4, max_ctx = 262144, top_k = 2048, kpool = 4, slot_ctx = 0;
     bool qsa_can_trigger = false;
     static constexpr int MAX_WIDE_SLOTS = 32;

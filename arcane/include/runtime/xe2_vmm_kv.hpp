@@ -1,12 +1,13 @@
 #pragma once
 
-#include <dlfcn.h>
+#include "ze_dyn_loader.hpp"
 #include <level_zero/ze_api.h>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,12 +27,8 @@ struct Api {
     Api() = default;
     Api(const Api&) = delete;
     Api& operator=(const Api&) = delete;
-    void* library = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_LOCAL);
-
-    template<class T> T symbol(const char* name) const noexcept {
-        return library ? reinterpret_cast<T>(dlsym(library, name)) : nullptr;
-    }
-#define B70_VMM_SYMBOL(name) decltype(&name) name##_fn = symbol<decltype(&name)>(#name)
+    ZeDynLoader library;
+#define B70_VMM_SYMBOL(name) decltype(&name) name##_fn = library.symbol<decltype(&name)>(#name)
     B70_VMM_SYMBOL(zeVirtualMemQueryPageSize);
     B70_VMM_SYMBOL(zeVirtualMemReserve);
     B70_VMM_SYMBOL(zeVirtualMemFree);
@@ -47,7 +44,6 @@ struct Api {
                zePhysicalMemCreate_fn && zePhysicalMemDestroy_fn && zeVirtualMemMap_fn &&
                zeVirtualMemUnmap_fn && zeVirtualMemSetAccessAttribute_fn;
     }
-    ~Api() { if (library) dlclose(library); }
 };
 
 inline void check(ze_result_t result, const char* op) {
@@ -104,17 +100,6 @@ struct Clear {
 };
 
 } // namespace vmm_detail
-
-inline bool vmm_supported(const sycl::queue& q) noexcept {
-    try {
-        const vmm_detail::Api api;
-        const vmm_detail::Native native(q, api);
-        void* probe = nullptr;
-        if (api.zeVirtualMemReserve_fn(native.ctx, nullptr, native.page, &probe) != ZE_RESULT_SUCCESS)
-            return false;
-        return api.zeVirtualMemFree_fn(native.ctx, probe, native.page) == ZE_RESULT_SUCCESS;
-    } catch (...) { return false; }
-}
 
 // A pool belongs to one in-order queue. Operations on the shared free list are
 // serialized. The caller orders each slot's kernel submissions before release
@@ -205,25 +190,38 @@ class VmmKvPool {
             return (before - free.size()) * native.page;
         }
 
-        ~State() noexcept {
-            try { queue.wait_and_throw(); }
-            catch (...) { std::fputs("VMM queue reported an error during teardown\n", stderr); }
-            // Freeing the entire reservation also removes residual mappings if
-            // an individual unmap failed. Keep all handles until that point.
-            auto report = [](ze_result_t rc, const char* op) {
-                if (rc != ZE_RESULT_SUCCESS)
-                    std::fprintf(stderr, "VMM teardown %s: Level Zero 0x%x\n", op, unsigned(rc));
-            };
-            for (size_t s = 0; s < slots.size(); ++s)
-                for (size_t p = 0; p < slots[s].size(); ++p)
-                    report(api.zeVirtualMemUnmap_fn(native.ctx, addr(s, p), native.page), "unmap");
-            report(api.zeVirtualMemFree_fn(native.ctx, base, va_bytes), "free VA");
-            for (const auto& slot : slots)
-                for (auto h : slot) report(api.zePhysicalMemDestroy_fn(native.ctx, h), "destroy");
-            for (auto h : free) report(api.zePhysicalMemDestroy_fn(native.ctx, h), "destroy");
+        State* pending_next = nullptr;
+
+        // Exclusive teardown can resume at the first failed operation, even
+        // after a mapping rollback failed. Never destroy a possibly mapped page.
+        void close() {
+            rollback_failed = true;
+            queue.wait_and_throw();
+            for (size_t s = 0; s < slots.size(); ++s) unmap_to(s, 0);
+            if (base) {
+                vmm_detail::check(api.zeVirtualMemFree_fn(native.ctx, base, va_bytes), "zeVirtualMemFree");
+                base = nullptr;
+            }
+            trim(0);
         }
     };
-    std::unique_ptr<State> state_;
+
+    // No allocation in a destructor, even under host memory pressure. Keep
+    // the queue/context and API library alive until an explicit retry succeeds.
+    inline static std::atomic<State*> pending_{nullptr};
+    struct Retire {
+        void operator()(State* p) const noexcept {
+            try {
+                if (p->base || p->physical) p->close();
+                delete p;
+            } catch (...) {
+                std::fputs("VMM close failed; retaining context for retry_pending_closes()\n", stderr);
+                p->pending_next = pending_.load();
+                while (!pending_.compare_exchange_weak(p->pending_next, p)) {}
+            }
+        }
+    };
+    std::unique_ptr<State, Retire> state_;
 
     State& state() const {
         if (!state_) throw std::logic_error("VMM pool has been moved");
@@ -233,13 +231,30 @@ class VmmKvPool {
 public:
     VmmKvPool(sycl::queue& q, int num_slots, size_t slot_va_bytes, size_t max_physical_bytes,
               size_t vram_reserve_bytes = 512ULL << 20)
-        : state_(std::make_unique<State>(q, num_slots, slot_va_bytes, max_physical_bytes,
-                                         vram_reserve_bytes)) {}
+        : state_(new State(q, num_slots, slot_va_bytes, max_physical_bytes, vram_reserve_bytes)) {}
     VmmKvPool(const VmmKvPool&) = delete;
     VmmKvPool& operator=(const VmmKvPool&) = delete;
     VmmKvPool(VmmKvPool&&) noexcept = default;
     VmmKvPool& operator=(VmmKvPool&&) noexcept = default;
     ~VmmKvPool() = default;
+
+    // Checked, idempotent. On failure only close() may be retried.
+    void close() {
+        if (!state_) return;
+        state_->close();
+        state_.reset();
+    }
+
+    // One bounded pass over previously abandoned pools, for a quiescent owner.
+    static bool retry_pending_closes() noexcept {
+        State* p = pending_.exchange(nullptr);
+        while (p) {
+            State* next = p->pending_next;
+            Retire{}(p);
+            p = next;
+        }
+        return pending_.load() == nullptr;
+    }
 
     size_t page_size() const { return state().native.page; }
     size_t queried_page_size() const { return state().native.granularity; }
@@ -370,5 +385,14 @@ public:
         return s.trim(target_free_pages);
     }
 };
+
+inline bool vmm_supported(const sycl::queue& q) noexcept {
+    try {
+        auto queue = q;
+        VmmKvPool probe(queue, 1, vmm_detail::min_page, std::numeric_limits<size_t>::max());
+        probe.close();
+        return true;
+    } catch (...) { return false; }
+}
 
 } // namespace b70
