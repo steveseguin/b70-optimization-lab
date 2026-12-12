@@ -20,7 +20,7 @@ class ServerStartupCleanupTests(unittest.TestCase):
     def setUp(self):
         self.engine = SimpleNamespace(
             has_native_tok=True, arch="qwen4", mtp=0, mtp_adaptive=False,
-            spec_kind="none", wire="f32", mode="lossless", kv="f16", slots=1,
+            spec_kind="none", dflash_spec=None, wire="f32", mode="lossless", kv="f16", slots=1,
         )
         self.pool = SimpleNamespace(
             primary=SimpleNamespace(engine=self.engine),

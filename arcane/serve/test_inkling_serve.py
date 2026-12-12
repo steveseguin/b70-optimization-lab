@@ -305,7 +305,7 @@ class InklingAuditFixesTest(unittest.TestCase):
             server.main(["--engine-bin", "b", "--model", "m", "--vision", "mm.gguf"])
         self.assertEqual(spawn.call_args.kwargs["vision"], "mm.gguf")
 
-    def test_draft_rejected_for_non_inkling_arch(self):
+    def test_draft_rejected_for_unsupported_arch(self):
         server.validate_draft_arch("d.gguf", "inkling2")
         server.validate_draft_arch("d.gguf", "inkling2_loop")
         server.validate_draft_arch("", "qwen4exp")
@@ -318,7 +318,9 @@ class InklingAuditFixesTest(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as err:
             rc = server.main(["--engine-bin", "b", "--model", "m", "--draft", "d.gguf"])
         self.assertEqual(rc, 2)
-        self.assertIn("requires an Inkling-2 model", err.getvalue())
+        self.assertIn("--draft", err.getvalue())
+        self.assertIn("arch='qwen4exp'", err.getvalue())
+        self.assertIn("use --dflash for Qwen4", err.getvalue())
         pool.close.assert_called_once()
 
     def test_numeric_zero_effort_stays_zero(self):
