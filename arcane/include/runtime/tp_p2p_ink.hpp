@@ -35,7 +35,9 @@
 // can instead queue the Wave-9L mailbox rendezvous between producer and consumer on the same in-order queue.
 //
 // Kernels: grf_size<128>, sub-group 16, scalar registers only (no private arrays, no SLM beyond the copied expert
-// kernels' partial sums), adds and multiplies only (build with -ffp-contract=off as the rest of the engine).
+// kernels' partial sums), adds and multiplies only (build with -ffp-contract=off as the rest of the engine). The row
+// exchange kernels also have ESIMD 128-byte-burst twins with the same per-lane arithmetic (burst::, Wave-16X;
+// B70_INK_TP_ESIMD=0 keeps the SIMT forms).
 
 #include "tp_allreduce.hpp"   // Wave-9L mailbox protocol (TpP2pGpuBarrier)
 #include "tp_p2p_ink_host.hpp"
@@ -335,6 +337,95 @@ template<int TP> struct ReduceRows : Props {
         else dst[i] = tree_sum<4>(s0[i], s1[i], s2[i], s3[i]);
     }
 };
+
+// ---- ESIMD 128-byte peer bursts (Wave-16X) ------------------------------------------------------------------------
+// The row exchange kernels (ReduceRows, ExactCombine, GatherRows, WoFold and WoReduce without the one-token tail) each
+// have an ESIMD twin in which one work-item (one hardware thread) moves a 32-float, 128-byte chunk of a 2304-float row
+// with block loads and stores, instead of 4-byte (ReduceRows) or 16-byte (load4) reads per SIMT work-item: fewer and
+// larger PCIe peer read requests. The arithmetic is the SIMT kernel's lane for lane: every SIMD lane does the same
+// IEEE-754 adds and multiplies on the same operands in the same order (the same first term, the same slot order, the
+// same fixed tree), so both forms give the same bits on every path and TP = 1 / 2 / 4 stay bit-identical.
+// B70_INK_TP_ESIMD=0 (or INK_TP_ESIMD=0) keeps the SIMT kernels; a pointer not 16-byte aligned (or, for ReduceRows,
+// a length not a whole number of bursts) does too.
+namespace burst {
+namespace es = sycl::ext::intel::esimd;
+constexpr int lanes = 32;                // floats per burst (128 bytes)
+constexpr int chunks = width / lanes;    // 72 bursts per 2304-float row
+constexpr size_t wg = 8;                 // work-items (hardware threads) per work-group
+static_assert(width % lanes == 0, "Inkling exchange rows are whole 128-byte bursts");
+using V = es::simd<float, lanes>;
+struct Props {
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        // ESIMD: one work-item per hardware thread (SYCL sub-group size 1), so no SG16 requirement.
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+};
+inline bool enabled() {
+    static const bool on = env_flag("B70_INK_TP_ESIMD", true) && env_flag("INK_TP_ESIMD", true);
+    return on;
+}
+// Exact 8-slot / 12-segment Lossless folds (ExactCombine, GatherRows, WoFold): 36-SG SIMT load4 hides 8-12 non-posted
+// PCIe peer reads across all 32 XeCores better than 9-WG ESIMD on 4x B70 (293.75 vs 284.32 tok/s), whereas 2-4-peer
+// partial reduces (ReduceRowsEsimdK / WoReduceEsimdK) win with 128-byte ESIMD bursts (347.46 vs 342.48 tok/s on 4x).
+inline bool enabled_exact() {
+    static const bool on = enabled() && env_flag("B70_INK_TP_ESIMD_EXACT", false);
+    return on;
+}
+inline bool aligned(const void *p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; }
+// Every source of the TP ranks and the destination 16-byte aligned (the bursts then share the row base's alignment:
+// a row is 9216 bytes and a burst 128).
+inline bool usable(int tp, const float *const *src, const void *dst) {
+    if (!enabled() || !aligned(dst)) return false;
+    for (int r = 0; r < tp; ++r)
+        if (!aligned(src[r])) return false;
+    return true;
+}
+inline bool usable_exact(int tp, const float *const *src, const void *dst) {
+    return enabled_exact() && usable(tp, src, dst);
+}
+inline sycl::nd_range<1> range(size_t bursts) { return sycl::nd_range<1>((bursts + wg - 1) / wg * wg, wg); }
+SYCL_ESIMD_FUNCTION inline V load(const float *p) {
+    return es::block_load<float, lanes>(p, es::properties{es::alignment<16>});
+}
+SYCL_ESIMD_FUNCTION inline void store(float *p, const V &v) {
+    es::block_store<float, lanes>(p, v, es::properties{es::alignment<16>});
+}
+// VC (the ESIMD back end) contracts a product followed by an add into one mad (a single rounding) even under
+// -ffp-contract=off (seen in the .asm of a first ExactCombineEsimdK: acc + v * w as mad). XOR-ing the product's bits
+// with a zero the compiler cannot see (a kernel argument the launcher sets to 0, as WideWOESIMDK's zmask) keeps the
+// product rounded on its own before the add, as in the SIMT kernels' separate multiply and add.
+SYCL_ESIMD_FUNCTION inline V rounded(V v, uint32_t zero) {
+    es::simd<uint32_t, lanes> bits = es::simd<uint32_t, lanes>(v.template bit_cast_view<uint32_t>()) ^ zero;
+    return V(bits.template bit_cast_view<float>());
+}
+// tree_sum<TP> per lane: TP = 2 a + b; TP = 4 (a + b) + (c + d).
+template<int TP> SYCL_ESIMD_FUNCTION inline V tree(const float *s0, const float *s1, const float *s2, const float *s3,
+                                                   size_t at) {
+    static_assert(TP == 2 || TP == 4, "Inkling TP is 2 or 4");
+    const V a = load(s0 + at), b = load(s1 + at);
+    if constexpr (TP == 2) {
+        (void)s2; (void)s3;
+        return a + b;
+    } else {
+        const V c = load(s2 + at), d = load(s3 + at);
+        const V ab = a + b;
+        const V cd = c + d;
+        return ab + cd;
+    }
+}
+} // namespace burst
+// ReduceRows over n = bursts * 32 floats.
+template<int TP> struct ReduceRowsEsimdK : burst::Props {
+    const float *s0, *s1, *s2, *s3;
+    float *dst;
+    size_t bursts;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t i = it.get_global_id(0);
+        if (i >= bursts) return;
+        const size_t at = i * burst::lanes;
+        burst::store(dst + at, burst::tree<TP>(s0, s1, s2, s3, at));
+    }
+};
 // One-token rows: the sum goes straight into the FFN post-convolution tail (Convolution::store, the fused tail of
 // compact_decode::launch and of compact_decode::store_tail).
 template<int TP> struct ReduceTail : Props {
@@ -380,6 +471,16 @@ inline void reduce_rows(sycl::queue &q, int tp, const float *const *src, float *
         throw std::invalid_argument("Inkling TP reduce");
     const size_t items = (n + 255) / 256 * 256;
     ScopedProfSink sink(prof_sub_sink().acc, "tp reduce");
+    if (n % burst::lanes == 0 && burst::usable(tp, src, dst)) {
+        const size_t bursts = n / burst::lanes;
+        if (tp == 2)
+            prof_emit(q.parallel_for(burst::range(bursts),
+                                     ReduceRowsEsimdK<2>{{}, src[0], src[1], nullptr, nullptr, dst, bursts}));
+        else
+            prof_emit(q.parallel_for(burst::range(bursts),
+                                     ReduceRowsEsimdK<4>{{}, src[0], src[1], src[2], src[3], dst, bursts}));
+        return;
+    }
     if (tp == 2)
         prof_emit(q.parallel_for(sycl::nd_range<1>(items, 256), ReduceRows<2>{{}, src[0], src[1], nullptr, nullptr, dst, n}));
     else
@@ -503,6 +604,47 @@ template<int TP> struct GatherRows : Props {
         *reinterpret_cast<f4 *>(out + o) = load4(pick<TP>(s0, s1, s2, s3, token_rank<TP>(ids, emap, t)) + o);
     }
 };
+// ESIMD twins (burst:: above): work-item i = burst i % 72 of token i / 72. ExactCombine's per-lane order exactly:
+// v = y[s]; v = v * escale[e] (when present); v = v * w[s]; acc = v (k = 0), acc = acc + v (k = 1..7). The two scales
+// are applied one after the other, never pre-multiplied, and each product is rounded before the add (burst::rounded).
+template<int TP, bool Split> struct ExactCombineEsimdK : burst::Props {
+    const float *s0, *s1, *s2, *s3;
+    const int32_t *ids, *emap;
+    const float *wts, *escale;
+    float *out;
+    int m, self;
+    uint32_t zero;   // always 0 (burst::rounded)
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using burst::V;
+        const int i = int(it.get_global_id(0)), t = i / burst::chunks, c = i % burst::chunks * burst::lanes;
+        if (t >= m) return;
+        if constexpr (Split) {
+            if (token_rank<TP>(ids, emap, t) != self) return;
+        }
+        V acc(0.0f);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int s = t * 8 + k, e = ids[s];
+            V v = burst::load(pick<TP>(s0, s1, s2, s3, emap[e]) + size_t(s) * width + size_t(c));
+            if (escale) v = v * escale[e];
+            v = burst::rounded(v * wts[s], zero);   // every product, the first (acc's start) too
+            acc = k ? V(acc + v) : v;
+        }
+        burst::store(out + size_t(t) * width + size_t(c), acc);
+    }
+};
+template<int TP> struct GatherRowsEsimdK : burst::Props {
+    const float *s0, *s1, *s2, *s3;
+    const int32_t *ids, *emap;
+    float *out;
+    int m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int i = int(it.get_global_id(0)), t = i / burst::chunks, c = i % burst::chunks * burst::lanes;
+        if (t >= m) return;
+        const size_t o = size_t(t) * width + size_t(c);
+        burst::store(out + o, burst::load(pick<TP>(s0, s1, s2, s3, token_rank<TP>(ids, emap, t)) + o));
+    }
+};
 inline void check_src(int tp, const float *const *src, const char *what) {
     if ((tp != 2 && tp != 4) || !src || !src[0] || !src[1] || (tp == 4 && (!src[2] || !src[3])))
         throw std::invalid_argument(what);
@@ -532,10 +674,17 @@ inline void exact_combine(sycl::queue &q, int tp, const float *const *src, const
     if (!ids || !emap || !wts || !out || m < 1 || self >= tp) throw std::invalid_argument("Inkling TP exact combine");
     ScopedProfSink sink(prof_sub_sink().acc, "tp exact sum");
     const sycl::nd_range<2> range({size_t(m), size_t(width / 4)}, {1, 192});
+    const bool esimd = burst::usable_exact(tp, src, out);
     auto go = [&]<int TP, bool Split>() {
-        prof_emit(q.parallel_for(range, ExactCombine<TP, Split>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr,
-                                                                TP == 4 ? src[3] : nullptr, ids, emap, wts, escale, out,
-                                                                m, self}));
+        if (esimd)
+            prof_emit(q.parallel_for(burst::range(size_t(m) * burst::chunks),
+                                     ExactCombineEsimdK<TP, Split>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr,
+                                                                   TP == 4 ? src[3] : nullptr, ids, emap, wts, escale,
+                                                                   out, m, self, 0u}));
+        else
+            prof_emit(q.parallel_for(range, ExactCombine<TP, Split>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr,
+                                                                    TP == 4 ? src[3] : nullptr, ids, emap, wts, escale,
+                                                                    out, m, self}));
     };
     if (tp == 2) { if (self < 0) go.template operator()<2, false>(); else go.template operator()<2, true>(); }
     else { if (self < 0) go.template operator()<4, false>(); else go.template operator()<4, true>(); }
@@ -546,6 +695,14 @@ inline void gather_rows(sycl::queue &q, int tp, const float *const *src, const i
     check_src(tp, src, "Inkling TP row gather");
     if (!ids || !emap || !out || m < 1) throw std::invalid_argument("Inkling TP row gather");
     ScopedProfSink sink(prof_sub_sink().acc, "tp exact sum");
+    if (burst::usable_exact(tp, src, out)) {
+        const auto br = burst::range(size_t(m) * burst::chunks);
+        if (tp == 2)
+            prof_emit(q.parallel_for(br, GatherRowsEsimdK<2>{{}, src[0], src[1], nullptr, nullptr, ids, emap, out, m}));
+        else
+            prof_emit(q.parallel_for(br, GatherRowsEsimdK<4>{{}, src[0], src[1], src[2], src[3], ids, emap, out, m}));
+        return;
+    }
     const sycl::nd_range<2> range({size_t(m), size_t(width / 4)}, {1, 192});
     if (tp == 2) prof_emit(q.parallel_for(range, GatherRows<2>{{}, src[0], src[1], nullptr, nullptr, ids, emap, out, m}));
     else prof_emit(q.parallel_for(range, GatherRows<4>{{}, src[0], src[1], src[2], src[3], ids, emap, out, m}));
@@ -717,6 +874,34 @@ template<int TP, bool Tail> struct WoFold : Props {
         }
     }
 };
+// ESIMD twin of WoFold<TP, false> (burst:: above): per lane the same chain. Not prefolded: v = +0, then v = v + s_g for
+// g = 0..11 in ascending order (so a -0 first segment becomes +0, as in WoFold). Prefolded: v = rank 0's prefix as
+// stored (a plain copy, no 0 + prefix, so a -0 prefix stays -0, as in WoFold), then g = 12 / TP..11.
+template<int TP> struct WoFoldEsimdK : burst::Props {
+    const float *s0, *s1, *s2, *s3;
+    float *out;
+    int m;
+    bool r0_prefolded;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using burst::V;
+        constexpr int segs = 12 / TP;
+        const int i = int(it.get_global_id(0)), t = i / burst::chunks, c = i % burst::chunks * burst::lanes;
+        if (t >= m) return;
+        const size_t at = size_t(t) * width + size_t(c);
+        const size_t stride = size_t(m) * width;
+        V v(0.0f);
+        if (r0_prefolded) {
+            v = burst::load(s0 + at);
+        } else {
+#pragma unroll
+            for (int g = 0; g < segs; ++g) v += burst::load(s0 + size_t(g) * stride + at);
+        }
+#pragma unroll
+        for (int g = segs; g < 12; ++g)
+            v += burst::load(pick<TP>(s0, s1, s2, s3, g / segs) + size_t(g % segs) * stride + at);
+        burst::store(out + at, v);
+    }
+};
 // src[k]: rank k's WoSegs rows [12 / TP][m][2304]. With r0_prefolded, src[0] holds WoSegsLocal's exact
 // left-to-right prefix in [m][2304]. tail (one-token steps): the ProjectionTail of the one-card M = 1
 // path (out unused); otherwise out[m][2304] (the caller then runs the post-convolution as one card does).
@@ -726,6 +911,14 @@ inline void wo_fold(sycl::queue &q, int tp, const float *const *src, int m, floa
     if (m < 1 || (tail && (m != 1 || !tail->w || !tail->in || !tail->state)) || (!tail && !out))
         throw std::invalid_argument("Inkling TP head-split fold");
     ScopedProfSink sink(prof_sub_sink().acc, "tp head fold");
+    if (!tail && burst::usable_exact(tp, src, out)) {
+        const auto br = burst::range(size_t(m) * burst::chunks);
+        if (tp == 2)
+            prof_emit(q.parallel_for(br, WoFoldEsimdK<2>{{}, src[0], src[1], nullptr, nullptr, out, m, r0_prefolded}));
+        else
+            prof_emit(q.parallel_for(br, WoFoldEsimdK<4>{{}, src[0], src[1], src[2], src[3], out, m, r0_prefolded}));
+        return;
+    }
     const size_t n = size_t(m) * (width / 4);
     const sycl::nd_range<1> range((n + 63) / 64 * 64, 64);
     const inkling_ops::ProjectionTail t = tail ? *tail : inkling_ops::ProjectionTail{};
@@ -905,6 +1098,18 @@ template<int TP, bool Tail> struct WoReduce : Props {
         }
     }
 };
+// ESIMD twin of WoReduce<TP, false> (burst:: above): per lane tree_sum<TP> of the ranks' partials.
+template<int TP> struct WoReduceEsimdK : burst::Props {
+    const float *s0, *s1, *s2, *s3;
+    float *out;
+    int m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int i = int(it.get_global_id(0)), t = i / burst::chunks, c = i % burst::chunks * burst::lanes;
+        if (t >= m) return;
+        const size_t at = size_t(t) * width + size_t(c);
+        burst::store(out + at, burst::tree<TP>(s0, s1, s2, s3, at));
+    }
+};
 // src[k]: rank k's partial rows [m][2304] (wo_partial). tail / out as wo_fold.
 inline void wo_reduce(sycl::queue &q, int tp, const float *const *src, int m, float *out,
                       const inkling_ops::ProjectionTail *tail) {
@@ -912,6 +1117,12 @@ inline void wo_reduce(sycl::queue &q, int tp, const float *const *src, int m, fl
     if (m < 1 || (tail && (m != 1 || !tail->w || !tail->in || !tail->state)) || (!tail && !out))
         throw std::invalid_argument("Inkling TP head-split reduce");
     ScopedProfSink sink(prof_sub_sink().acc, "tp head fold");
+    if (!tail && burst::usable(tp, src, out)) {
+        const auto br = burst::range(size_t(m) * burst::chunks);
+        if (tp == 2) prof_emit(q.parallel_for(br, WoReduceEsimdK<2>{{}, src[0], src[1], nullptr, nullptr, out, m}));
+        else prof_emit(q.parallel_for(br, WoReduceEsimdK<4>{{}, src[0], src[1], src[2], src[3], out, m}));
+        return;
+    }
     const size_t n = size_t(m) * (width / 4);
     const sycl::nd_range<1> range((n + 63) / 64 * 64, 64);
     const inkling_ops::ProjectionTail t = tail ? *tail : inkling_ops::ProjectionTail{};

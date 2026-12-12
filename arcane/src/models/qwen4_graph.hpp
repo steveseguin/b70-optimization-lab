@@ -6464,6 +6464,46 @@ private:
         }
     };
 
+    // The 512 x 2048 index query changes K-split at 8 and 33 rows. Select the same
+    // projection as the unsharded launch, even when a rank owns only four rows.
+    static bool launch_qsa_idx_q_shard(sycl::queue& q, const DenseWeight& w, const float* x,
+                                       float* y, int n, int k, int rows, int M) {
+        if (n != 512 || k != 2048) return false;
+        if (w.dense_dpas_repacked) {
+            launch_packed_dense(q, w, x, y, n, k, rows, nullptr, false);
+            return true;
+        }
+        static const bool xmx = env_flag("B70_XMX_PREFILL", true);
+        if (!xmx || ::b70::dispatch_m(M) < 8 || ::b70::drafter_mode_on()) return false;
+        if (w.type == GGML_F32 && (reinterpret_cast<uintptr_t>(w.ptr) & 15u)) return false;
+        auto project = [&]<uint32_t T>() {
+            if (M > 32) {
+                if constexpr (T == GGML_BF16 || T == GGML_F32)
+                    launch_gemm_xmx_dpas_ksplit<T, 2, 4>(q, w.ptr, x, y, n, k, rows, 4);
+                else launch_gemm_xmx_dpas<T, 2, 4>(q, w.ptr, x, y, n, k, rows);
+            } else {
+                auto tile = [&]<int MT>() {
+                    if constexpr (T == GGML_F16)
+                        launch_gemm_xmx_dpas<T, MT, 2>(q, w.ptr, x, y, n, k, rows);
+                    else launch_gemm_xmx_dpas_ksplit<T, MT, 2>(q, w.ptr, x, y, n, k, rows, 8);
+                };
+                if (M == 32) tile.template operator()<4>();
+                else if (M >= 16) tile.template operator()<2>();
+                else tile.template operator()<1>();
+            }
+        };
+        switch (w.type) {
+            case GGML_BF16: project.template operator()<GGML_BF16>(); break;
+            case GGML_F16: project.template operator()<GGML_F16>(); break;
+            case GGML_F32: project.template operator()<GGML_F32>(); break;
+            case GGML_Q8_0_P: project.template operator()<GGML_Q8_0_P>(); break;
+            case GGML_Q8_0: project.template operator()<GGML_Q8_0>(); break;
+            case GGML_Q5_K: project.template operator()<GGML_Q5_K>(); break;
+            default: return false;
+        }
+        return true;
+    }
+
     void run_qsa_block_rank(int r, const LayerShard& lw, int M, int pos0,
                             const char* prof_override = nullptr, bool wide = false,
                             bool kv_only = false, CurPack cur_pack = CurPack::none,
@@ -6544,28 +6584,47 @@ private:
                     launch_qsa_pool_blocks_128_tree(q, lw.idx_k_raw_ring, raw_ring_cap, lw.idx_k_norm, rk.d_idx_tree_pooled,
                                                     pos0, kpool, cfg.rms_eps, cfg.rope_theta, rk.tree);
                 }
-                {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(lw.idx_q_proj.nbytes));
-                    launch_gemm(q, lw.idx_q_proj, rk.d_cur, rk.d_idx_q, idx_n_head * idx_dim, cfg.n_embd, M);
-                }
-                {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
-                    launch_head_rmsnorm(q, rk.d_idx_q, lw.idx_q_norm, M, idx_n_head, idx_dim, cfg.rms_eps);
-                }
-                {
-                    ScopedProfSink _(pr, l_idx, static_cast<double>(M) * idx_n_head * idx_dim * 8.0);
-                    rotate(rk.d_idx_q, idx_n_head, idx_dim);
-                }
                 const int n_pool_stride = pl.nv_blocks;
-                // Wave-9F (#6432): host allgather costs ~34 ms/step on 4x PCIe; auto-enable above 6144 pooled blocks (~24.5K ctx)
-                // where the 3x qsa_indexer GPU savings exceed host-bounce latency (override with B70_TP_QSA_SHARD_MIN_BLOCKS).
-                static const int qsa_shard_min_blocks = std::max(1, env_int("B70_TP_QSA_SHARD_MIN_BLOCKS", 6144));
+                static const bool p2p_qsa_gather = env_flag("B70_TP_QSA_P2P", true);
+                // Pipelined micro-batches keep live output slices in d_partial across invocations.
+                // Only the flat path owns both IPC phases for the duration of this gather.
+                const bool p2p_qsa_ready = tp > 1 && !tree && !partial_override && p2p_qsa_gather && tp_p2p_on &&
+                    n_top_pool % 4 == 0 && size_t(n_top_pool) <= allreduce.p2p_gpu_max_elems &&
+                    allreduce.p2p_cap >= size_t(prefill_mb_cap) * n_top_pool &&
+                    use_p2p_allreduce(r, rk.d_partial, std::min(allreduce.p2p_gpu_max_elems, size_t(M) * n_top_pool));
+                static const bool shard_min_set = std::getenv("B70_TP_QSA_SHARD_MIN_BLOCKS") != nullptr;
+                static const int host_min_blocks = std::max(1, env_int("B70_TP_QSA_SHARD_MIN_BLOCKS", 6144));
+                const int qsa_shard_min_blocks = p2p_qsa_ready && !shard_min_set ? 2048 : host_min_blocks;
+                // Staging is allocated only when sharding is enabled and all rank queues are in order.
                 const bool shard = h_qsa_top_blocks.data() && !tree && M >= tp * 4 &&
                                    n_pool_stride > n_top_pool && n_pool_stride >= qsa_shard_min_blocks;
                 const int m_start = shard ? r * (M / tp) + std::min(r, M % tp) : 0;
                 const int rows = shard ? M / tp + (r < M % tp) : M;
                 const int row_pos = pos0 + m_start;
-                const float* idx_q = rk.d_idx_q + static_cast<size_t>(m_start) * idx_n_head * idx_dim;
+                const int q_width = idx_n_head * idx_dim;
+                float* idx_q = rk.d_idx_q + size_t(m_start) * q_width;
+                const bool shard_q = shard && !rope3d;
+                const int q_rows = shard_q ? rows : M;
+                float* q_out = shard_q ? idx_q : rk.d_idx_q;
+                if (q_rows > 0) {
+                    {
+                        ScopedProfSink _(pr, l_idx, static_cast<double>(lw.idx_q_proj.nbytes));
+                        if (!shard_q || !launch_qsa_idx_q_shard(q, lw.idx_q_proj, rk.d_cur + size_t(m_start) * cfg.n_embd,
+                                                                idx_q, q_width, cfg.n_embd, rows, M))
+                            launch_gemm(q, lw.idx_q_proj, rk.d_cur, rk.d_idx_q, q_width, cfg.n_embd, M);
+                    }
+                    {
+                        ScopedProfSink _(pr, l_idx, static_cast<double>(q_rows) * q_width * 8.0);
+                        launch_head_rmsnorm(q, q_out, lw.idx_q_norm, q_rows, idx_n_head, idx_dim, cfg.rms_eps);
+                    }
+                    {
+                        ScopedProfSink _(pr, l_idx, static_cast<double>(q_rows) * q_width * 8.0);
+                        if (shard_q)
+                            launch_rope(q, idx_q, rows, idx_n_head, idx_dim, cfg.rope_dim, row_pos + rope_delta,
+                                        cfg.rope_theta, true);
+                        else rotate(rk.d_idx_q, idx_n_head, idx_dim);
+                    }
+                }
                 int32_t* top_rows = rk.d_top_blocks + static_cast<size_t>(m_start) * n_top_pool;
                 {
                     ScopedProfSink _(pr, l_idx, static_cast<double>(rows) * n_pool_stride * idx_dim * 2.0);
@@ -6595,20 +6654,43 @@ private:
                 if (shard) {
                     // Top-k leaves dense rows untouched when the chunk crosses the sparse threshold.
                     const int first_sparse = std::max(0, (n_top_pool + 1) * kpool - 1 - pos0);
-                    const int first_owned = std::max(m_start, first_sparse);
-                    const int end_owned = m_start + rows;
-                    if (first_owned < end_owned) {
-                        const size_t off = static_cast<size_t>(first_owned) * n_top_pool;
-                        const size_t n = static_cast<size_t>(end_owned - first_owned) * n_top_pool;
-                        q.memcpy(h_qsa_top_blocks.data() + off, rk.d_top_blocks + off, n * sizeof(int32_t));
+                    if (p2p_qsa_ready) {
+                        const int max_rows = std::max(1, std::min(int(allreduce.p2p_gpu_max_elems / n_top_pool),
+                                                                 int(allreduce.p2p_cap / n_top_pool)));
+                        for (int first = first_sparse; first < M; first += max_rows) {
+                            const int strip_rows = std::min(M - first, max_rows);
+                            const int begin = std::max(first, m_start);
+                            const int end = std::min(first + strip_rows, m_start + rows);
+                            if (begin < end) {
+                                auto* local = reinterpret_cast<int32_t*>(rk.d_partial) + size_t(begin - first) * n_top_pool;
+                                q.memcpy(local, rk.d_top_blocks + size_t(begin) * n_top_pool,
+                                         size_t(end - begin) * n_top_pool * sizeof(int32_t));
+                            }
+                            auto gather = [&](const float* const* srcs, float*) {
+                                return launch_tp_p2p_qsa_allgather(q, tp, srcs, rk.d_top_blocks + size_t(first) * n_top_pool,
+                                                                 first, strip_rows, n_top_pool, M);
+                            };
+                            allreduce.allreduce_p2p_rank_custom(r, q, rk.p2p_partial.phase, size_t(strip_rows) * n_top_pool,
+                                                               [] {}, gather);
+                            rk.p2p_partial.flip();
+                            rk.d_partial = rk.p2p_partial.cur();
+                        }
+                    } else {
+                        const int first_owned = std::max(m_start, first_sparse);
+                        const int end_owned = m_start + rows;
+                        if (first_owned < end_owned) {
+                            const size_t off = static_cast<size_t>(first_owned) * n_top_pool;
+                            const size_t n = static_cast<size_t>(end_owned - first_owned) * n_top_pool;
+                            q.memcpy(h_qsa_top_blocks.data() + off, rk.d_top_blocks + off, n * sizeof(int32_t));
+                            q.wait_and_throw();
+                        }
+                        allreduce.barrier.arrive("Qwen4: peer aborted gathering QSA top blocks");
+                        const size_t off = static_cast<size_t>(first_sparse) * n_top_pool;
+                        const size_t n = static_cast<size_t>(M - first_sparse) * n_top_pool;
+                        q.memcpy(rk.d_top_blocks + off, h_qsa_top_blocks.data() + off, n * sizeof(int32_t));
                         q.wait_and_throw();
+                        allreduce.barrier.arrive("Qwen4: peer aborted before QSA staging reuse");
                     }
-                    allreduce.barrier.arrive("Qwen4: peer aborted gathering QSA top blocks");
-                    const size_t off = static_cast<size_t>(first_sparse) * n_top_pool;
-                    const size_t n = static_cast<size_t>(M - first_sparse) * n_top_pool;
-                    q.memcpy(rk.d_top_blocks + off, h_qsa_top_blocks.data() + off, n * sizeof(int32_t));
-                    q.wait_and_throw();
-                    allreduce.barrier.arrive("Qwen4: peer aborted before QSA staging reuse");
                 }
             }
         }
@@ -11427,6 +11509,13 @@ private:
                 static_cast<size_t>(r)) * qdf2::TOPK;
     }
 
+    static void merge_topk16_local(const qdf2::Cand* lists, int n_lists, qdf2::Cand* out) {
+        std::array<qdf2::Cand, TP_MAX_RANKS * qdf2::TOPK> all;
+        const auto end = std::copy_n(lists, n_lists * qdf2::TOPK, all.begin());
+        std::partial_sort(all.begin(), all.begin() + qdf2::TOPK, end, qdf2::cand_better);
+        std::copy_n(all.begin(), qdf2::TOPK, out);
+    }
+
     // Each rank scores its vocab slice; rank zero walks the globally merged lattice.
     // Double buffering lets the subsequent collective start while peers finish reading a proposal.
     qdf2::WalkResult df2_propose_rank(int r, int slot, int pos, int32_t anchor,
@@ -11438,18 +11527,32 @@ private:
             ::b70::DrafterScope ds;
             df2->forward_topk_rank(r, q, pos, anchor, n, ranks[r].tok_embd, df2_lm_slice(r, slot), pr, slot);
         }
-        if (tp == 1) return df2->select_rank0(q, n, anchor, nullptr, wp, pr, slot);
+        if (tp == 1) return df2->select_rank0(q, n, anchor, nullptr, wp, pr, slot, &allreduce);
 
         std::array<qdf2::Cand, qdf2::MAX_DRAFT * qdf2::TOPK> local{};
-        df2->read_topk_rank(r, q, n, local.data(), pr, slot);
+        df2->read_topk_rank(r, q, n, local.data(), pr, slot, &allreduce);
         for (int i = 0; i < n; ++i)
             std::copy_n(local.data() + i * qdf2::TOPK, qdf2::TOPK,
                         df2_host_cands.data() + df2_cand_index(phase, i, r));
         allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the top-16 merge");
-        if (r == 0) {
-            for (int i = 0; i < n; ++i)
-                qdf2::merge_topk16(df2_host_cands.data() + df2_cand_index(phase, i, 0), tp,
+        auto merge_rows = [&](int begin, int end) {
+            for (int i = begin; i < end; ++i)
+                merge_topk16_local(df2_host_cands.data() + df2_cand_index(phase, i, 0), tp,
                                    local.data() + i * qdf2::TOPK);
+        };
+        if (df2->has_fast_host_select(n) && n > 1) {
+            const int begin = r * (n / tp) + std::min(r, n % tp);
+            const int end = begin + n / tp + (r < n % tp);
+            if (begin < end) {
+                // Each row depends on its predecessor's IDs. Merge the boundary row locally
+                // so the workers can start scoring without a second merge rendezvous.
+                merge_rows(std::max(0, begin - 1), end);
+                df2->host_selector_scores_rows(begin, end, anchor, local.data());
+            }
+            allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted during host selection");
+            if (r == 0) df2_host_walk[phase] = df2->walk_host_selector(wp);
+        } else if (r == 0) {
+            merge_rows(0, n);
             df2_host_walk[phase] = df2->select_rank0(q, n, anchor, local.data(), wp, pr, slot);
         }
         allreduce.barrier.arrive("Qwen4 DFlash-2: peer aborted before the draft broadcast");
@@ -11870,7 +11973,7 @@ private:
                     run_trunk_layers_rank_impl(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0),
                                                nullptr, /*ple_already_prefetched=*/true,
                                                /*async_ple_inflight=*/false, finish_ple_uring_l0,
-                                               nullptr, nullptr, false, 0, false, /*retain_ple_upload=*/(tp > 1),
+                                               nullptr, nullptr, false, 0, false, /*retain_ple_upload=*/false,
                                                [&] { if (defer_ple_submit && submit_suffix) submit_draft_ple(); });
                 } else {
                     run_trunk_layers_rank(r, ver_toks, M, pos0, /*save_snaps=*/(nd > 0), ple_ptr,

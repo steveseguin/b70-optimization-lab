@@ -1,0 +1,67 @@
+{
+  "wave": "Wave-16X",
+  "timestamp_utc": "2026-12-12T01:04:28.376759+00:00",
+  "total_new_gpu_faults": 0,
+  "track_a_qwen4_p2p_qsa_df2": {
+    "1x_lossless_fast_select_abba": {
+      "0ulp_exact": true,
+      "base_tok_s": 285.96,
+      "fast_select_tok_s": 286.32,
+      "gain_pct": 0.13
+    },
+    "p10240_qsa_p2p_abba": {
+      "2x": {
+        "0ulp_exact": true,
+        "p10240_base_ms": 1875.78,
+        "p10240_p2p_ms": 1845.64,
+        "p10240_base_tok_s": 5459.0,
+        "p10240_p2p_tok_s": 5548.2,
+        "p10240_gain_pct": 1.63,
+        "decode_mean_tok_s": 380.84
+      },
+      "4x": {
+        "0ulp_exact": true,
+        "p10240_base_ms": 1624.11,
+        "p10240_p2p_ms": 1614.77,
+        "p10240_base_tok_s": 6305.0,
+        "p10240_p2p_tok_s": 6341.5,
+        "p10240_gain_pct": 0.58,
+        "decode_mean_tok_s": 454.49
+      }
+    }
+  },
+  "track_b_inkling2_esimd_p2p": {
+    "lossless": {
+      "2x": {
+        "0ulp_exact_esimd0_eq_esimd1": true,
+        "0ulp_exact_eq_1x": true,
+        "esimd0_tok_s": 251.48,
+        "esimd1_tok_s": 249.3,
+        "gain_pct": -0.87
+      },
+      "4x": {
+        "0ulp_exact_esimd0_eq_esimd1": true,
+        "0ulp_exact_eq_1x": true,
+        "esimd0_tok_s": 293.75,
+        "esimd1_tok_s": 284.32,
+        "gain_pct": -3.21
+      }
+    },
+    "balanced": {
+      "2x": {
+        "0ulp_exact_esimd0_eq_esimd1": true,
+        "0ulp_exact_eq_1x": false,
+        "esimd0_tok_s": 284.32,
+        "esimd1_tok_s": 285.61,
+        "gain_pct": 0.45
+      },
+      "4x": {
+        "0ulp_exact_esimd0_eq_esimd1": true,
+        "0ulp_exact_eq_1x": false,
+        "esimd0_tok_s": 342.48,
+        "esimd1_tok_s": 347.46,
+        "gain_pct": 1.45
+      }
+    }
+  }
+}

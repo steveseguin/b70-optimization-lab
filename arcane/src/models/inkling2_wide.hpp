@@ -1241,8 +1241,11 @@ public:
         return id;
     }
     // One token for each listed sequence (distinct slots, B in 1..slots), as rows 0..B-1 of one step; out_ids[i] is the
-    // arg-max after row i (its logits: read_logits_row(i)).
-    void decode_wide(const int32_t* slots, const int32_t* tokens, int B, int32_t* out_ids) {
+    // arg-max after row i (its logits: read_logits_row(i)). head = false (#128 arm A, no row needs logits): the same
+    // trunk step (embedding, all 48 applications, every slot's KV / convolution state, positions and parities advance
+    // exactly as with the head) without the 200,058 x 2304 vocabulary head and its arg-max; out_ids[i] = -1 and no
+    // logits row is readable afterwards.
+    void decode_wide(const int32_t* slots, const int32_t* tokens, int B, int32_t* out_ids, bool head = true) {
         if (!slots || !out_ids || B < 1 || B > nslots || B > batch) throw std::invalid_argument("Inkling wide rows");
         check_tokens(tokens, B);
         uint64_t seen = 0;
@@ -1260,15 +1263,16 @@ public:
             max_pos = std::max(max_pos, p);
         }
         Plan plan{};
-        plan.m = B; plan.rows = B; plan.table = true; plan.max_pos = max_pos; plan.wide = true;
+        plan.m = B; plan.rows = head ? B : 0; plan.table = true; plan.max_pos = max_pos; plan.wide = true;
         plan.slot = snap_slots[0]; plan.pos0 = staged_rows[0].pos; plan.par = staged_rows[0].par;
         guarded(tokens, plan, out_ids);
+        if (!head) std::fill_n(out_ids, B, int32_t(-1));
         for (int i = 0; i < B; ++i) {
             const int s = snap_slots[size_t(i)];
             ++seq_position[size_t(s)];
             seq_parity[size_t(s)] ^= 1;
         }
-        valid_rows = B;
+        valid_rows = head ? B : 0;
     }
     // Row r of the last step's head (FP32, the logical vocabulary), via 4 KiB-aligned pageable staging.
     std::vector<float> read_logits_row(int r) {
@@ -1302,15 +1306,30 @@ public:
     bool supports_wide_batch() const override { return true; }
     int max_wide_slots() const override { return nslots; }
     int slot_ctx_limit() const override { return capacity; }
-    void forward_wide_batch(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B,
-                            int32_t* out_next_tokens) override {
+    void check_wide_rows(const int32_t* slots, const int32_t* pos_arr, int B) const {
         if (!slots || !pos_arr || B < 1 || B > nslots) throw std::invalid_argument("Inkling wide rows");
         for (int i = 0; i < B; ++i) {
             check_slot(slots[i]);
             if (pos_arr[i] != seq_position[size_t(slots[i])])
                 throw std::invalid_argument("Inkling wide rows: position differs from the sequence's");
         }
+    }
+    void forward_wide_batch(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B,
+                            int32_t* out_next_tokens) override {
+        check_wide_rows(slots, pos_arr, B);
         decode_wide(slots, tokens, B, out_next_tokens);
+    }
+    // Wave-16X (#128 arm A): a tick whose rows all have needs_logits 0 (non-final prompt rows) runs the full wide trunk
+    // and skips the vocabulary head (out_tokens all -1). Any row needing logits (or needs_logits == nullptr) runs
+    // forward_wide_batch unchanged. B70_WIDE_SKIP_UNUSED_LM=0 keeps the head for A/B timing.
+    bool supports_wide_mask() const override { return true; }
+    void forward_wide_batch_masked(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B,
+                                   const uint8_t* needs_logits, int32_t* out_tokens) override {
+        static const bool skip_unused_lm = env_flag("B70_WIDE_SKIP_UNUSED_LM", true);
+        check_wide_rows(slots, pos_arr, B);
+        bool any_needed = needs_logits == nullptr;
+        for (int b = 0; !any_needed && b < B; ++b) any_needed = needs_logits[b] != 0;
+        decode_wide(slots, tokens, B, out_tokens, any_needed || !skip_unused_lm);
     }
 };
 

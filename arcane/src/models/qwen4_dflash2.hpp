@@ -12,7 +12,7 @@
 //
 // Multi-card: the drafter trunk is replicated on every rank (no drafter all-reduce, no P2P); only the target LM head
 // is vocab-sharded. Each rank returns its slice's top-16 per row, the host merges them exactly (merge_topk16), and
-// rank 0 (the only rank holding the codebooks) runs the selector and the walk.
+// host workers score independent lattice rows from shared codebooks and rank 0 runs the walk.
 //
 // Credit: the kernels below are ports of the lab's own Inkling-2 DFlash-2 kernels
 // (experiments/own-xpu-runtime/inkling2/src/dflash2.hpp, dflash2_kernels.hpp) to the Qwen4 geometry, with a causal
@@ -24,6 +24,7 @@
 #include "qwen4_dflash2_host.hpp"
 #include "device.hpp"
 #include "safetensors.hpp"
+#include "tp_allreduce.hpp"
 #include "xe2_df2_attn.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_gemv.hpp"
@@ -1681,6 +1682,7 @@ public:
         int32_t* tk_si = nullptr;
         Cand* cands = nullptr;               // [cand_rows][TOPK] packed {val, id} for 1-transfer D2H/H2D
         size_t cands_bytes_stride = 0;       // rank 0: byte offset from cands to gate
+        ::b70::PageAlignedBuffer<uint8_t> h_topk_gate_stage_;  // pageable D2H staging owned by this worker
         float* gate = nullptr;               // rank 0: [cand_rows][R]
         float* scores = nullptr;             // rank 0: [cand_rows][TOPK][TOPK]
         int batch_cap = 0;                   // num_slots * B when num_slots > 1, else 0
@@ -1707,7 +1709,7 @@ public:
     // B70_DF2_FUSED=0 restores the 17-launch-per-layer path for A/B parity checks. B70_DF2_ATTN_RH (8 | 16): query
     // rows per fused attention work-group (bits do not depend on it).
     bool fused = ::b70::env_flag("B70_DF2_FUSED", true);
-    // Wave-11C: TP > 1 host selector score (B70_DF2_FAST_SELECT=1 default). Rank 0 reads its hoisted gate with
+    // Host selector score (B70_DF2_FAST_SELECT=1 default). Rank 0 reads its hoisted gate with
     // the top-16 copy it already waits for, then scores the merged lattice on the host with SelectorScoreK's exact
     // FP32 operation order (no H2D of the merged top-16, no score launch, no score D2H / second wait). Needs a
     // pageable host mirror of both Q8_0 codebooks (2 x 67.5 MB). =0 restores the device score path for A/B.
@@ -1897,17 +1899,19 @@ public:
             }
             if (r == 0) {
                 b.sel_hidden = up2d("candidate_selector.hidden_projection.weight");
-                fast_select_ = (tp > 1) && ::b70::env_flag("B70_DF2_FAST_SELECT", true);
+                fast_select_ = ::b70::env_flag("B70_DF2_FAST_SELECT", true);
                 b.cb_prev = upload_codebook_q8(d, st.require("candidate_selector.predecessor_codebook"),
                                                fast_select_ ? &h_cb_prev_ : nullptr);
                 b.cb_next = upload_codebook_q8(d, st.require("candidate_selector.successor_codebook"),
                                                fast_select_ ? &h_cb_next_ : nullptr);
                 if (fast_select_) {
                     h_gate_.resize(static_cast<size_t>(cand_rows) * R);
-                    if (fused_d2h_) h_topk_gate_stage_.resize(b.cands_bytes_stride + MAX_DRAFT * R * sizeof(float));
                 }
                 b.scores = zalloc(static_cast<size_t>(cand_rows) * TOPK * TOPK);
             }
+            b.h_topk_gate_stage_.resize(r == 0 && fast_select_ && fused_d2h_
+                ? b.cands_bytes_stride + MAX_DRAFT * R * sizeof(float)
+                : MAX_DRAFT * TOPK * sizeof(Cand));
             constexpr int warm_rows = 64;
             if (fcat_rows >= warm_rows) {
                 inject_rows_rank(r, d.q, 0, 0, warm_rows, nullptr, 0);
@@ -2132,6 +2136,7 @@ public:
         if (lm.v_cnt > b.lm_cap) throw std::out_of_range("qdf2: LM-head slice exceeds the logits buffer");
         b.proposal_slot = slot;
         b.gate_n = 0;
+        if (r == 0) h_gate_n_ = 0;
         const int Mb = n + 1;
         const float eps = cfg.rms_eps;
 
@@ -2311,8 +2316,9 @@ public:
         if (r == 0) b.gate_n = n;
     }
 
-    // D2H of this rank's top-16 rows (blocking; single packed Cand transfer into caller's host buffer).
-    void read_topk_rank(int r, sycl::queue& q, int n, Cand* out, ::b70::ProfAccum* pr = nullptr, int slot = 0) {
+    // D2H of this rank's top-16 rows into its pageable stage, then copy the packed rows to the caller.
+    void read_topk_rank(int r, sycl::queue& q, int n, Cand* out, ::b70::ProfAccum* pr = nullptr, int slot = 0,
+                        const ::b70::TPAllReduce* allreduce = nullptr) {
         if (!out) throw std::invalid_argument("qdf2: null topk output buffer");
         if (n < 1 || n > MAX_DRAFT) throw std::out_of_range("qdf2: topk row count out of range");
         auto& b = rb.at(static_cast<size_t>(r));
@@ -2320,43 +2326,51 @@ public:
         const size_t cnt = static_cast<size_t>(n) * TOPK;
         ::b70::ScopedProfSink tk_sink(pr, "df2_topk");
         const bool gate_home = (r == 0) && fast_select_ && b.gate_n == n;
-        if (r == 0) h_gate_n_ = 0;
-        const size_t gate_bytes = static_cast<size_t>(n) * R * sizeof(float);
         if (gate_home && fused_d2h_) {
-            ::b70::prof_emit(q.memcpy(h_topk_gate_stage_.data(), b.cands, b.cands_bytes_stride + gate_bytes));
+            read_topk_and_gate(q, n, out, pr, allreduce);
         } else {
-            ::b70::prof_emit(q.memcpy(out, b.cands, cnt * sizeof(Cand)));
-            if (gate_home) ::b70::prof_emit(q.memcpy(h_gate_.data(), b.gate, gate_bytes));
-        }
-        q.wait_and_throw();
-        if (gate_home && fused_d2h_) {
-            std::memcpy(out, h_topk_gate_stage_.data(), cnt * sizeof(Cand));
-            std::memcpy(h_gate_.data(), h_topk_gate_stage_.data() + b.cands_bytes_stride, gate_bytes);
+            auto* stage = b.h_topk_gate_stage_.data();
+            const size_t cand_bytes = cnt * sizeof(Cand);
+            if (gate_home || !read_raw_topk(r, q, stage, b.cands, cand_bytes, pr, allreduce)) {
+                ::b70::prof_emit(q.memcpy(stage, b.cands, cand_bytes));
+                if (gate_home) ::b70::prof_emit(q.memcpy(h_gate_.data(), b.gate, static_cast<size_t>(n) * R * sizeof(float)));
+                q.wait_and_throw();
+            }
+            std::memcpy(out, stage, cand_bytes);
         }
         if (r == 0) h_gate_n_ = gate_home ? n : 0;
+    }
+
+    bool has_fast_host_select(int n) const noexcept { return fast_select_ && h_gate_n_ == n; }
+
+    WalkResult walk_host_selector(const WalkParams& wp) const {
+        return walk_lattice(h_ids_.data(), h_scores_.data(), wp);
     }
 
     // Rank 0: selector gate (if not already hoisted) + bilinear score over the (merged) top-16 lattice, D2H, greedy walk.
     // merged == nullptr: rank 0's own device top-16 is already global (TP=1).
     // pr (B70_PROF=1): the selector GEMM, score kernel and copies land in the "df2_select" bucket.
     WalkResult select_rank0(sycl::queue& q, int n, int32_t anchor, const Cand* merged, const WalkParams& wp,
-                            ::b70::ProfAccum* pr = nullptr, int slot = 0) {
+                            ::b70::ProfAccum* pr = nullptr, int slot = 0, const ::b70::TPAllReduce* allreduce = nullptr) {
         auto& b = rb[0];
         check_proposal_slot(b, slot);
         const size_t cnt = static_cast<size_t>(n) * TOPK;
         ::b70::ScopedProfSink sel_sink(pr, "df2_select");
+        if (!merged && fast_select_ && fused_d2h_ && b.gate_n == n) {
+            read_topk_and_gate(q, n, h_cands_.data(), pr, allreduce);
+            b.gate_n = 0;
+            host_selector_scores(n, anchor);
+            return walk_host_selector(wp);
+        }
         if (merged) {
-            for (size_t i = 0; i < cnt; ++i) {
-                h_ids_[i] = merged[i].id;
-                h_cands_[i] = merged[i];
-            }
-            if (fast_select_ && h_gate_n_ == n && b.gate_n == n) {
+            std::copy_n(merged, cnt, h_cands_.data());
+            if (has_fast_host_select(n) && b.gate_n == n) {
                 // Wave-11C: whole score on the host; no device work, no copies, no wait.
                 b.gate_n = 0;
-                h_gate_n_ = 0;
                 host_selector_scores(n, anchor);
-                return walk_lattice(h_ids_.data(), h_scores_.data(), wp);
+                return walk_host_selector(wp);
             }
+            for (size_t i = 0; i < cnt; ++i) h_ids_[i] = merged[i].id;
             ::b70::prof_emit(q.memcpy(b.cands, h_cands_.data(), cnt * sizeof(Cand)));
         }
         const int pre_gate_n = b.gate_n;
@@ -2432,6 +2446,7 @@ public:
 
         b.proposal_slot = -2;
         b.gate_n = 0;
+        if (r == 0) h_gate_n_ = 0;
         const int m_tot = args.m_tot;
         const int n_tot = args.n_tot;
         const float eps = cfg.rms_eps;
@@ -2763,13 +2778,31 @@ private:
     std::vector<int32_t> h_ids_;
     std::vector<Cand> h_cands_;
     std::vector<float> h_scores_;
-    // Wave-11C fast select (rank 0, TP > 1 only): host Q8_0 codebooks and the gate rows read with the top-16.
+    // Host Q8_0 codebooks and the gate rows read with the top-16.
     std::vector<uint8_t> h_cb_prev_;
     std::vector<uint8_t> h_cb_next_;
-    std::vector<float> h_gate_;
+    ::b70::PageAlignedBuffer<float> h_gate_;
     const bool fused_d2h_ = ::b70::env_flag("B70_DF2_FUSED_D2H", true);
-    std::vector<uint8_t> h_topk_gate_stage_;  // ordinary pageable storage, rank 0 only
     int h_gate_n_ = 0;
+
+    bool read_raw_topk(int rank, const sycl::queue& q, void* dst, const void* src, size_t bytes,
+                       ::b70::ProfAccum* pr, const ::b70::TPAllReduce* allreduce) const {
+        return !pr && allreduce && q == devs_[rank].q && q.is_in_order() &&
+               allreduce->raw_l0_d2h_sync(rank, dst, src, bytes);
+    }
+
+    void read_topk_and_gate(sycl::queue& q, int n, Cand* out, ::b70::ProfAccum* pr, const ::b70::TPAllReduce* allreduce) {
+        auto& b = rb[0];
+        auto* stage = b.h_topk_gate_stage_.data();
+        const size_t gate_bytes = static_cast<size_t>(n) * R * sizeof(float);
+        const size_t bytes = b.cands_bytes_stride + gate_bytes;
+        if (!read_raw_topk(0, q, stage, b.cands, bytes, pr, allreduce)) {
+            ::b70::prof_emit(q.memcpy(stage, b.cands, bytes));
+            q.wait_and_throw();
+        }
+        std::memcpy(out, stage, static_cast<size_t>(n) * TOPK * sizeof(Cand));
+        std::memcpy(h_gate_.data(), stage + b.cands_bytes_stride, gate_bytes);
+    }
 
     static float q8_scale_host(const uint8_t* blk) noexcept {
         const uint16_t bits = static_cast<uint16_t>(blk[0] | (static_cast<uint16_t>(blk[1]) << 8));
@@ -2784,6 +2817,13 @@ private:
     }
 
 #ifdef B70_QDF2_HOST_AVX512
+    static void prefetch_selector_row(const uint8_t* base, int32_t id) noexcept {
+        if (id < 0 || id >= VOCAB) return;
+        constexpr size_t row_bytes = (R / GGUF_Q8_BLK) * GGUF_Q8_BYTES;
+        const auto* row = reinterpret_cast<const char*>(base + static_cast<size_t>(id) * row_bytes);
+        for (size_t offset = 0; offset < row_bytes; offset += 64) _mm_prefetch(row + offset, _MM_HINT_T0);
+    }
+
     __attribute__((target("avx512f")))
     static void unpack_selector_row(const uint8_t* base, int32_t id, float (&dst)[R]) noexcept {
         static_assert(GGUF_Q8_BLK == 32 && GGUF_Q8_BYTES == 34 && R % GGUF_Q8_BLK == 0);
@@ -2806,17 +2846,18 @@ private:
 #if defined(__GNUC__) && !defined(__clang__)
     __attribute__((optimize("fp-contract=off")))
 #endif
-    void host_selector_scores_avx512(int n, int32_t anchor) {
+    void host_selector_scores_avx512(int begin, int end, int32_t anchor, const Cand* cands) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
         static_assert(TOPK == 16);
         alignas(64) float succ[R][TOPK];
         alignas(64) float pred[R];
-        for (int s = 0; s < n; ++s) {
-            const Cand* row = h_cands_.data() + static_cast<size_t>(s) * TOPK;
+        for (int s = begin; s < end; ++s) {
+            const Cand* row = cands + static_cast<size_t>(s) * TOPK;
             const float* gs = h_gate_.data() + static_cast<size_t>(s) * R;
             for (int k = 0; k < TOPK; ++k) {
+                if (k + 1 < TOPK) prefetch_selector_row(h_cb_next_.data(), row[k + 1].id);
                 unpack_selector_row(h_cb_next_.data(), row[k].id, pred);
                 for (int rr = 0; rr < R; ++rr) succ[rr][k] = pred[rr];
             }
@@ -2824,6 +2865,7 @@ private:
             const int predecessors = (s == 0) ? 1 : TOPK;
             for (int p = 0; p < predecessors; ++p) {
                 const int32_t pid = (s == 0) ? anchor : (row - TOPK)[p].id;
+                if (p + 1 < predecessors) prefetch_selector_row(h_cb_prev_.data(), (row - TOPK)[p + 1].id);
                 unpack_selector_row(h_cb_prev_.data(), pid, pred);
                 for (int rr = 0; rr < R; rr += 16) {
                     const __m512 pv = _mm512_load_ps(pred + rr);
@@ -2855,17 +2897,24 @@ private:
     }
 #endif
 
+    void host_selector_scores(int n, int32_t anchor) {
+        host_selector_scores_rows(0, n, anchor, h_cands_.data());
+    }
+
+public:
+    // Each worker owns [begin,end) output rows. Its input also covers row begin-1 if begin > 0.
     // SelectorScoreK on the host, same FP32 operations in the same order per output (pred = cb_prev * gate rounded
     // first, then acc = acc + pred * succ over r = 0..R-1, then u + acc with the same finiteness rules), so the
     // scores are bit-identical. Contraction and reassociation are pinned off for this function.
-    void host_selector_scores(int n, int32_t anchor) {
+    void host_selector_scores_rows(int begin, int end, int32_t anchor, const Cand* cands) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
+        for (int i = begin * TOPK; i < end * TOPK; ++i) h_ids_[i] = cands[i].id;
 #ifdef B70_QDF2_HOST_AVX512
         static const bool use_avx512 = ::b70::env_flag("B70_DF2_AVX512_SELECT", true);
         if (use_avx512 && __builtin_cpu_supports("avx512f")) {
-            host_selector_scores_avx512(n, anchor);
+            host_selector_scores_avx512(begin, end, anchor, cands);
             return;
         }
 #undef B70_QDF2_HOST_AVX512
@@ -2874,16 +2923,16 @@ private:
         const uint8_t* cn = h_cb_next_.data();
         alignas(64) float succ[R][TOPK];
         alignas(64) float pred[R];
-        for (int s = 0; s < n; ++s) {
+        for (int s = begin; s < end; ++s) {
             const float* gs = h_gate_.data() + static_cast<size_t>(s) * R;
-            const Cand* row = h_cands_.data() + static_cast<size_t>(s) * TOPK;
+            const Cand* row = cands + static_cast<size_t>(s) * TOPK;
             for (int k = 0; k < TOPK; ++k) {
                 const int32_t sid = row[k].id;
                 const bool ok = (sid >= 0 && sid < VOCAB);
                 for (int rr = 0; rr < R; ++rr) succ[rr][k] = ok ? read_q8_0_host(cn, sid, rr) : 0.0f;
             }
             for (int p = 0; p < TOPK; ++p) {
-                const int32_t pid = (s == 0) ? anchor : h_cands_[static_cast<size_t>(s - 1) * TOPK + static_cast<size_t>(p)].id;
+                const int32_t pid = (s == 0) ? anchor : (row - TOPK)[p].id;
                 const bool pok = (pid >= 0 && pid < VOCAB);
                 for (int rr = 0; rr < R; ++rr) {
                     const float pv = pok ? read_q8_0_host(cp, pid, rr) : 0.0f;
@@ -2914,6 +2963,7 @@ private:
         }
     }
 
+private:
     // Test the full projection before the legacy batched path splits rows by slot.
     void project_trunk(sycl::queue& q, const ::b70::DevWeight& w, const float* x, float* y,
                        int rows, const int* counts = nullptr, int n_items = 0) const {
