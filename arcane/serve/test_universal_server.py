@@ -1091,9 +1091,11 @@ class HttpTokenizerLockTest(unittest.TestCase):
 
 
 class HttpRequestFailureTraceTest(unittest.TestCase):
-    def _post(self, *, stream=False, prefill=False, fail=True, encode_fail=False, invalid=False):
+    def _post(self, *, stream=False, prefill=False, fail=True, encode_fail=False, invalid=False,
+              pipe_fault=None, client_disconnect=False):
         worker = server.EngineWorker.__new__(server.EngineWorker)
         worker.arch, worker.eos_id = "phi3", -1
+        worker._in_fd, worker._out_fd, worker._rx_buf = 101, 102, bytearray()
         replica = server.ReplicaWorker(0, "0", worker, None)
         pool = server.ReplicaPool([replica])
         helper = server.TokHelper.__new__(server.TokHelper)
@@ -1108,6 +1110,15 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
             self.assertEqual(prompt_ids, [11])
             if prefill:
                 on_prefill(0)
+            if pipe_fault == "write":
+                with patch.object(server.os, "write", side_effect=BrokenPipeError("private pipe detail")):
+                    worker._write_all(b"G 42\n")
+            elif pipe_fault in ("read_line", "read_batch"):
+                with patch.object(server.os, "read", side_effect=OSError("private pipe detail")):
+                    if pipe_fault == "read_line":
+                        worker._readline_bytes()
+                    else:
+                        worker._read_lines_batch()
             if fail:
                 raise RuntimeError("private worker detail")
             return 0, "stop"
@@ -1122,18 +1133,21 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
         h.headers = {"Content-Length": str(len(raw)), "X-Request-Id": "private header"}
         h.send_response = Mock()
         h.send_header, h.end_headers = Mock(), Mock()
+        if client_disconnect:
+            h.wfile = Mock(spec=io.BytesIO)
+            h.wfile.write.side_effect = BrokenPipeError("client left")
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             h.do_POST()
         self.assertEqual(replica.in_flight, 0)
         return h, stderr.getvalue()
 
-    def _assert_trace(self, h, log, phase, prompt, output):
+    def _assert_trace(self, h, log, phase, prompt, output, err="RuntimeError"):
         headers = dict(call.args for call in h.send_header.call_args_list)
         trace_id = headers["X-Arcane-Trace-Id"]
         self.assertIn(f"id={trace_id} api=openai", log)
         self.assertIn(f"phase={phase} replica=0 prompt_tokens={prompt} max_tokens={output}", log)
-        self.assertIn("error=RuntimeError", log)
+        self.assertIn(f"error={err}", log)
         self.assertEqual(len(log.splitlines()), 1)
         self.assertEqual(headers["X-Request-Id"], "private header")
         self.assertNotIn("private", log)
@@ -1150,6 +1164,34 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
         self.assertIn(b'"type": "server_error"', h.wfile.getvalue())
         self.assertTrue(h.wfile.getvalue().endswith(b"data: [DONE]\n\n"))
         self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42)
+
+    def test_worker_pipe_errors_keep_diagnostics_after_stream_headers(self):
+        for op in ("write", "read_line", "read_batch"):
+            with self.subTest(op=op):
+                prefill = op == "read_batch"
+                h, log = self._post(stream=True, prefill=prefill, pipe_fault=op, fail=False)
+                h.send_response.assert_called_once_with(200)
+                data = h.wfile.getvalue()
+                self.assertIn(b'"type": "server_error"', data)
+                self.assertIn(b"b70_engine", data)
+                self.assertNotIn(b"private", data)
+                self.assertTrue(data.endswith(b"data: [DONE]\n\n"))
+                phase = "generate-after-prefill-marker" if prefill else "generate-before-prefill-marker"
+                self._assert_trace(h, log, phase, 1, 42, "WorkerPipeError")
+
+    def test_client_stream_disconnect_is_quiet(self):
+        h, log = self._post(stream=True, fail=False, client_disconnect=True)
+        h.send_response.assert_called_once_with(200)
+        h.wfile.write.assert_called_once()
+        self.assertEqual(log, "")
+
+    def test_successful_stream_still_has_normal_finish(self):
+        h, log = self._post(stream=True, fail=False)
+        h.send_response.assert_called_once_with(200)
+        data = h.wfile.getvalue()
+        self.assertIn(b'"finish_reason": "stop"', data)
+        self.assertTrue(data.endswith(b"data: [DONE]\n\n"))
+        self.assertEqual(log, "")
 
     def test_preparation_failure_has_trace_without_inventing_token_counts(self):
         h, log = self._post(encode_fail=True, stream=True)

@@ -3431,6 +3431,10 @@ def _exchange_line(worker: "EngineWorker", command: bytes) -> bytes:
         return worker._readline_bytes()
 
 
+class WorkerPipeError(RuntimeError):
+    """Native subprocess I/O failed, not the HTTP response socket."""
+
+
 class EngineWorker:
     has_g2 = False
     supports_sampling = False
@@ -3685,9 +3689,12 @@ class EngineWorker:
         total = 0
         n = len(mv)
         while total < n:
-            written = os.write(self._in_fd, mv[total:])
+            try:
+                written = os.write(self._in_fd, mv[total:])
+            except OSError as exc:
+                raise WorkerPipeError("b70_engine stdin write failed") from exc
             if written <= 0:
-                raise BrokenPipeError("b70_engine stdin closed")
+                raise WorkerPipeError("b70_engine stdin closed")
             total += written
 
     def _readline_bytes(self) -> bytes:
@@ -3701,7 +3708,10 @@ class EngineWorker:
                 line = bytes(buf[: nl + 1])
                 del buf[: nl + 1]
                 return line
-            chunk = os.read(self._out_fd, 65536)
+            try:
+                chunk = os.read(self._out_fd, 65536)
+            except OSError as exc:
+                raise WorkerPipeError("b70_engine stdout read failed") from exc
             if not chunk:
                 if buf:
                     line = bytes(buf)
@@ -3721,7 +3731,10 @@ class EngineWorker:
                 block = bytes(buf[: nl + 1])
                 del buf[: nl + 1]
                 return block.splitlines()
-            chunk = os.read(self._out_fd, 4096)
+            try:
+                chunk = os.read(self._out_fd, 4096)
+            except OSError as exc:
+                raise WorkerPipeError("b70_engine stdout read failed") from exc
             if not chunk:
                 if buf:
                     rem = bytes(buf)
