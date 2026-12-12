@@ -276,6 +276,11 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
         check(9, FF, 10.0f, M);
         for (int h = 0; h < 9; ++h) pack.local_expert[h] = uint16_t(h % 5);
         check(9, FF, 10.0f, M);
+        // One group of four interleaved with five singletons. Grouping on
+        // schedules 24 dot slots for 9 hits; grouping off schedules only 9.
+        constexpr uint16_t mixed_experts[] = {0, 1, 0, 2, 0, 3, 0, 4, 5};
+        std::copy_n(mixed_experts, 9, pack.local_expert);
+        check(9, FF, 10.0f, M);
     } else {
         for (int n : {1, 2, 6, 9, 36}) {
             for (float limit : {7.0f, 10.0f}) {
