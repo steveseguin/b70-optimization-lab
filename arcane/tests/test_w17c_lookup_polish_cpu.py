@@ -527,6 +527,8 @@ struct MlaMoeGraph : ModelGraph {
     };
     struct {
         bool has_p2p() const { return false; }
+        template <typename Q> void enqueue_p2p_timeout(int, Q&) {}
+        void reset_p2p_status() {}
         struct { bool aborted=false; void abort() { aborted=true; } } barrier;
     } tp_comm;
     int tp, cur_pos=0, reject=-1;

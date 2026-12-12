@@ -1,9 +1,9 @@
 // arcane/tests/test_deepseek41_engram_cpu.cpp
 //
-// Wave-17E Track A (Phase 0): standalone CPU oracle + unit test for DeepSeek-V4.1-Flash-1017
-// (GGUF arch "deepseek41", 748B-A16B). No SYCL, no GPU, no tensor payload reads.
+// Wave-17F Track A (Phase 1): standalone CPU oracle + unit test for DeepSeek-V4.1-Flash-1017
+// (GGUF arch "deepseek41", 748B-A16B). Host-only, including sampled Q5_K reads.
 //
-//   g++ -O2 -std=c++20 -Wall -Wextra -Werror arcane/tests/test_deepseek41_engram_cpu.cpp -o /tmp/test_deepseek41_engram_cpu
+//   g++ -O2 -std=c++20 -pthread -ffp-contract=off -DB70_SHARED_HOST_ONLY -Wall -Wextra -Werror arcane/tests/test_deepseek41_engram_cpu.cpp -o /tmp/test_deepseek41_engram_cpu
 //   /tmp/test_deepseek41_engram_cpu
 //
 // (a) Engram n-gram hash: the rolling XOR polynomial hash of the official engram.py (NgramHashState.forward) and of
@@ -21,12 +21,16 @@
 //     Missing files print an explicit SKIPPED line and do not fail, so offline CI passes.
 //     Override the shard-1 path with DSV41_GGUF_SHARD1=<path>.
 //
+// (d) Production Engram history, split loader and double-buffered reader on synthetic and real shards.
+//
 // Mirrored sources (read-only):
 //   llama.cpp-dsv41-20261108: src/models/deepseek41.cpp (load_arch_hparams, engram_hash),
 //     src/models/deepseek4.cpp (build_hc_mixes, build_hc_sinkhorn, build_hc_pre, build_hc_post),
 //     ggml/src/ggml-cpu/ops.cpp (ggml_compute_forward_dsv4_hc_comb_f32), src/llama-kv-cache.cpp (get_prev_tokens).
 //   Official reference: experiments/own-xpu-runtime/data/dsv41-reference/{engram.py,model.py,kernel.py}.
 // Blueprint: notes/2026-12-12-deepseek41-6xb70-blueprint.md.
+
+#include "../src/models/deepseek41_engram.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +46,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -912,6 +917,8 @@ engram::Params engram_from_gguf(const gguf::File& f) {
     return p;
 }
 
+const std::vector<int32_t> fixture = {0, 2, 100, 5000, 128000, 7, 7, 7, 1, 42, 129279, 99091};
+
 void check_shard1(const gguf::File& f, uint64_t& total_rows_out) {
     const auto u = [&](const char* k) { return f.at(k).as_u64(); };
     const auto arr = [&](const char* k) { return f.at(k).u; };
@@ -1017,7 +1024,7 @@ void check_shard1(const gguf::File& f, uint64_t& total_rows_out) {
     CHECK(p.pad() == 2, "pad = token_map[2] = %" PRId64, p.pad());
 
     // real-constant hash smoke (no table rows read): both mirrors agree, every id inside its bucket range
-    const std::vector<int32_t> ids = {0, 2, 100, 5000, 128000, 7, 7, 7, 1, 42, 129279, 99091};
+    const auto& ids = fixture;
     std::vector<bool> keep(ids.size(), true);
     keep[6] = false;  // one image position
     const auto llama = engram::hash_sequence_llama(p, ids, keep);
@@ -1143,6 +1150,350 @@ void test_split_gguf() {
 
 }  // namespace ondisk
 
+// (d) Production split reader and speculative history
+namespace reader {
+namespace ds = b70::dsv41_engram;
+namespace fs = std::filesystem;
+using Block = std::array<uint8_t, 176>;
+using Rows = std::vector<int32_t>;
+
+template<class F> void must_reject(F call, const char* label) {
+    bool rejected = false;
+    try { call(); } catch (const std::exception&) { rejected = true; }
+    CHECK(rejected, "accepted %s", label);
+}
+
+void test_history(const ds::EngramMetadata& metadata, const engram::Params& p) {
+    ds::EngramHistoryState state(metadata);
+    engram::RefState ref(p);
+    Rows ids;
+    std::vector<bool> keep;
+    auto append = [&](Rows batch, std::vector<uint8_t> text = {}) {
+        const auto start = state.commit_pos();
+        Rows got, want, safe = batch;
+        std::array<bool, 8> mask{};
+        if (batch.size() > mask.size()) throw std::logic_error("oversized test chunk");
+        state.push_batch(batch.data(), text.empty() ? nullptr : text.data(), batch.size(), got);
+        for (size_t i = 0; i < batch.size(); ++i) {
+            ids.push_back(batch[i]);
+            keep.push_back(text.empty() || text[i]);
+            // The Python gather rejects invalid IDs. Represent those DEAD cells
+            // as masked positions there and feed the originals to the llama oracle.
+            mask[i] = keep.back() && uint32_t(batch[i]) < p.token_map.size();
+            if (!mask[i]) safe[i] = 0;
+            CHECK(state.valid(start + i) == mask[i], "mask at %zu", start + i);
+        }
+        ref.forward(safe.data(), mask.data(), safe.size(), start, want);
+        CHECK(got == want && state.commit_pos() == ids.size(), "RefState at %zu", start);
+        auto llama = engram::hash_sequence_llama(p, ids, keep);
+        CHECK(std::equal(got.begin(), got.end(), llama.begin() + start * 48, llama.end()), "llama at %zu", start);
+    };
+    append({12, 1, 810, 129279, 15}, {1, 1, 1, 1, 0});
+    append({31, 45, 28, 29, 129280}, {0, 0, 1, 1, 1});
+    append({1, 9, -7, 42});
+    append({1234});
+    const auto commit = state.commit_pos();
+    append({2, 7, 15});
+    append({8, 9, 21});
+    state.rewind_to(commit);
+    ids.resize(commit);
+    keep.resize(commit);
+    append({12345});
+    append({42, 5, 9, 6});
+    must_reject([&] { state.rewind_to(state.commit_pos() + 1); }, "history gap");
+    state.reset();
+    ids.clear();
+    keep.clear();
+    append({3, 1, 5, 10});
+}
+
+// Independent GGML reference. Decode two groups per packed byte, using
+// arithmetic binary16 conversion and separate scale and minimum tables.
+std::array<float, 256> dequantize_q5_K(const Block& b) {
+    auto half = [&](int i) {
+        const unsigned h = b[i] + 256u * b[i+1], e = (h >> 10) & 31, f = h & 1023;
+        if (e == 31) throw std::runtime_error("nonfinite Q5_K block scale");
+        const float v = std::ldexp(float(f + (e ? 1024 : 0)), e ? int(e) - 25 : -24);
+        return h & 32768 ? -v : v;
+    };
+    const float d = half(0), dm = half(2);
+    int scale[8], minimum[8];
+    for (int i = 0; i < 4; ++i) {
+        scale[i] = b[4+i] % 64;
+        minimum[i] = b[8+i] % 64;
+        scale[4+i] = b[12+i] % 16 + 16 * (b[4+i] / 64);
+        minimum[4+i] = b[12+i] / 16 + 16 * (b[8+i] / 64);
+    }
+    std::array<float, 256> out;
+    for (int j = 0; j < 128; ++j) {
+        const int g = 2 * (j / 32), lane = j % 32;
+        const int hi = b[16 + lane] >> g;
+        const int lo = b[48 + j];
+        out[g*32 + lane] = (d * scale[g]) * (lo % 16 + (hi & 1 ? 16 : 0)) - dm * minimum[g];
+        out[(g+1)*32 + lane] = (d * scale[g+1]) * (lo / 16 + (hi & 2 ? 16 : 0)) - dm * minimum[g+1];
+    }
+    return out;
+}
+
+struct IndependentFile {
+    int fd;
+    uint64_t base;
+    explicit IndependentFile(const fs::path& path) : fd(-1) {
+        const auto header = gguf::parse_header(path);
+        base = header.data_start + header.tensors.at(0).offset;
+        fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) throw std::runtime_error("reference open");
+    }
+    ~IndependentFile() { ::close(fd); }
+    void check(const Rows& rows, const std::vector<float>& got) const {
+        CHECK(got.size() == rows.size() * 256, "expanded width");
+        for (size_t i = 0; i < rows.size(); ++i) {
+            Block b;
+            const off_t off = base + uint64_t(rows[i]) * 176;
+            size_t n = 0;
+            while (n < b.size()) {
+                const auto r = ::pread(fd, b.data() + n, b.size() - n, off + n);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) throw std::runtime_error("reference pread");
+                n += size_t(r);
+            }
+            const auto want = dequantize_q5_K(b);
+            CHECK(std::memcmp(want.data(), got.data() + i * 256, 256 * sizeof(float)) == 0,
+                  "Q5_K mismatch at position %zu column %zu row %d", i / 24, i % 24, rows[i]);
+        }
+    }
+};
+
+void consume(ds::DeepSeek41EngramReader& reader, const IndependentFile& file,
+             uint64_t gen, int module, const Rows& rows) {
+    std::vector<float> out(rows.size() * 256, NAN);
+    uint64_t wait = UINT64_MAX;
+    reader.consume_or_read(gen, module, rows.data(), rows.size() / 24, out.data(), &wait);
+    CHECK(wait != UINT64_MAX, "wait time missing");
+    const auto counts = reader.read_counts(module);
+    const std::set<int32_t> unique(rows.begin(), rows.end());
+    CHECK(std::accumulate(counts.begin(), counts.end(), size_t{0}) == unique.size(), "pread dedup");
+    if (unique.size() >= counts.size())
+        CHECK(*std::min_element(counts.begin(), counts.end()) > 0, "all reader threads participated");
+    file.check(rows, out);
+}
+
+// Synthetic split uses full logical geometry but allocates only written
+// filesystem blocks. Exercise non-default alignment and a nonzero tensor offset.
+struct TempDir {
+    fs::path dir;
+    TempDir() {
+        auto path = (fs::temp_directory_path() / "dsv41-XXXXXX").string();
+        if (!::mkdtemp(path.data())) throw std::runtime_error("mkdtemp");
+        dir = path;
+    }
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+};
+
+struct Writer {
+    std::ofstream f;
+    template<class T> void put(T v) { f.write(reinterpret_cast<const char*>(&v), sizeof(v)); }
+    void str(std::string_view s) {
+        put<uint64_t>(s.size());
+        f.write(s.data(), s.size());
+    }
+    void scalar(std::string_view key, uint32_t n) {
+        str(key);
+        put<uint32_t>(gguf::U32);
+        put(n);
+    }
+    template<class T> void array(std::string_view key, uint32_t type, const std::vector<T>& a) {
+        str(key);
+        put<uint32_t>(gguf::ARR);
+        put(type);
+        put<uint64_t>(a.size());
+        f.write(reinterpret_cast<const char*>(a.data()), a.size() * sizeof(T));
+    }
+    Writer(const fs::path& path, bool first) : f(path, std::ios::binary) {
+        f.exceptions(std::ios::badbit | std::ios::failbit);
+        put<uint32_t>(0x46554747);
+        put<uint32_t>(3);
+        put<uint64_t>(first ? 0 : 1);
+        put<uint64_t>(first ? 16 : 4);
+        scalar("split.no", first ? 0 : 5);
+        scalar("split.count", 6);
+        scalar("split.tensors.count", 1043);
+    }
+    void metadata(const engram::Params& p) {
+        str("general.architecture");
+        put<uint32_t>(gguf::STR);
+        str("deepseek41");
+        scalar("deepseek41.block_count", 40);
+        scalar("deepseek41.embedding_length_per_layer_input", 256);
+        scalar("deepseek41.engram.vocab_size", 16000000);
+        scalar("deepseek41.engram.compressed_vocab_size", 99092);
+        scalar("deepseek41.engram.pad_token_id", p.pad_token_id);
+        scalar("deepseek41.ple.ngram_size", p.n_gram);
+        scalar("deepseek41.ple.heads_per_ngram", p.heads_per_ngram);
+        array("deepseek41.ple.layers", gguf::U32, p.layers);
+        array("deepseek41.ple.layer_multipliers", gguf::U64, p.mult);
+        array("deepseek41.ple.head_vocab_sizes", gguf::U64, p.primes);
+        array("deepseek41.ple.head_offsets", gguf::U64, p.offsets);
+        array("deepseek41.engram.token_map", gguf::I32, p.token_map);
+    }
+    uint64_t table(uint64_t offset) {
+        scalar("general.alignment", 128);
+        str("per_layer_token_embd.weight");
+        put<uint32_t>(2);
+        put<uint64_t>(256);
+        put<uint64_t>(768022850);
+        put<uint32_t>(13);
+        put(offset);
+        return (uint64_t(f.tellp()) + 127) / 128 * 128;
+    }
+};
+
+void test_synthetic() {
+    TempDir tmp;
+    const auto first = tmp.dir / "metadata.gguf", last = tmp.dir / "table.gguf";
+    SplitMix64 rng{0x51a7cafe};
+    auto p = engram::synthetic_params(rng, 129280, 99092);
+    p.mult[0] ^= 1;
+    Writer(first, true).metadata(p);
+    must_reject([&] { ds::load_metadata(first); }, "even multiplier");
+    p.mult[0] ^= 1;
+    Writer(first, true).metadata(p);
+
+    Writer(last, false).table(UINT64_MAX - 127);
+    must_reject([&] { ds::EngramTable::open(last); }, "overflowing tensor offset");
+    Rows a(72), b(72);
+    for (size_t i = 0; i < a.size(); ++i) {
+        a[i] = (i * 17) % 31;
+        b[i] = 768022849 - (i * 3) % 29;
+    }
+    uint64_t base;
+    {
+        Writer w(last, false);
+        base = w.table(128) + 128;
+        for (const auto* rows : {&a, &b}) {
+            for (int32_t row : std::set<int32_t>(rows->begin(), rows->end())) {
+                Block block;
+                for (auto& byte : block) byte = uint8_t(rng.next());
+                block[1] = row == 0 ? 0 : 0x29;
+                block[3] = row == 1 ? 0x80 : 0x34;
+                auto expected = dequantize_q5_K(block);
+                std::array<float, 256> direct{};
+                ds::q5_k_dequant_row(block.data(), direct.data());
+                CHECK(std::memcmp(direct.data(), expected.data(), sizeof(direct)) == 0, "direct row %d", row);
+                w.f.seekp(base + uint64_t(row) * 176);
+                w.f.write(reinterpret_cast<const char*>(block.data()), block.size());
+            }
+        }
+    }
+    const auto size = base + 135172021600ULL;
+    CHECK(fs::file_size(last) == size, "sparse table extent");
+    IndependentFile ref(last);
+    auto load = [&] {
+        auto model = ds::EngramModel::open(first, last);
+        test_history(model.metadata, p);
+        CHECK(model.table.table_base_off == base && ref.base == base, "aligned table offset");
+        return ds::DeepSeek41EngramReader(model.table);
+    };
+    auto reader = load();  // model and its mapping owner have gone out of scope
+    const auto g0 = reader.start_prefetch(0, a.data(), 3);
+    const auto g1 = reader.start_prefetch(1, b.data(), 3);
+    CHECK(g1 > g0 && g0 != 0, "distinct prefetch generations");
+    consume(reader, ref, g1, 1, b);
+    consume(reader, ref, g0, 0, a);
+    const auto mismatch = reader.start_prefetch(0, a.data(), 3);
+    std::reverse(a.begin(), a.end());
+    consume(reader, ref, mismatch, 0, a);
+
+    // Cancel both busy slabs and immediately reuse their storage. Consume
+    // with the stale ticket and changed rows, then check a fresh hit.
+    Rows abandoned(24 * 256);
+    std::iota(abandoned.begin(), abandoned.end(), 10000);
+    for (int trial = 0; trial < 8; ++trial) {
+        const auto stale = reader.start_prefetch(0, abandoned.data(), 256);
+        reader.start_prefetch(1, abandoned.data(), 256);
+        reader.invalidate_pending();
+        const auto fresh = reader.start_prefetch(1, b.data(), 3);
+        CHECK(fresh > stale, "generation after rollback");
+        consume(reader, ref, stale, 0, a);
+        consume(reader, ref, fresh, 1, b);
+        std::rotate(b.begin(), b.begin() + 1, b.end());
+    }
+    // With identical IDs, invalidate a completed request and change a row
+    // underneath it. A stale hit would return the old value.
+    const auto old = reader.start_prefetch(0, a.data(), 3);
+    reader.invalidate_pending();
+    {
+        std::fstream edit(last, std::ios::in | std::ios::out | std::ios::binary);
+        edit.exceptions(std::ios::badbit | std::ios::failbit);
+        edit.seekp(base);
+        Block zeros{};
+        edit.write(reinterpret_cast<const char*>(zeros.data()), zeros.size());
+    }
+    consume(reader, ref, old, 0, a);
+    must_reject([&] { reader.start_prefetch(0, a.data(), SIZE_MAX); }, "oversized batch");
+    must_reject([&] { reader.start_prefetch(2, a.data(), 1); }, "unknown module");
+    for (int bad : {-1, 768022850}) {
+        a[0] = bad;
+        must_reject([&] { reader.start_prefetch(0, a.data(), 1); }, "out-of-range row");
+    }
+    fs::resize_file(last, size - 1);
+    must_reject([&] { ds::EngramModel::open(first, last); }, "short table");
+    std::vector<float> out(b.size() * 256);
+    must_reject([&] { reader.consume_or_read(0, 1, b.data(), 3, out.data()); }, "worker EOF");
+    fs::resize_file(last, size);
+    consume(reader, ref, 0, 1, b);
+    std::puts("PASS (d) synthetic split, DEAD/rollback, Q5_K, parallel dedup, double-buffer cancellation and EOF");
+}
+
+void test_real() {
+    const char* env = std::getenv("DSV41_GGUF_SHARD1");
+    const fs::path first = env && *env ? env : ondisk::kDefaultShard1;
+    if (!fs::exists(first)) {
+        std::puts("SKIPPED (d) real Engram rows: no local checkpoint (offline CI)");
+        return;
+    }
+    auto model = ds::EngramModel::open(first);
+    auto name = first.filename().string();
+    name.replace(name.rfind("-00001-of-"), 10, "-00006-of-");
+    IndependentFile ref(first.parent_path() / name);
+    CHECK(model.table.table_base_off == ref.base, "real table base");
+    const auto params = ondisk::engram_from_gguf(gguf::parse_header(first));
+    test_history(model.metadata, params);
+    ds::EngramHistoryState state(model.metadata);
+    const auto& ids = ondisk::fixture;
+    std::vector<uint8_t> text(ids.size(), 1);
+    text[6] = 0;
+    Rows rows;
+    state.push_batch(ids.data(), text.data(), ids.size(), rows);
+    CHECK(rows == engram::hash_sequence_llama(params, ids, std::vector<bool>(text.begin(), text.end())),
+          "real fixture rows");
+    uint64_t fnv = 0xcbf29ce484222325ULL;
+    for (int32_t r : rows) fnv = (fnv ^ uint32_t(r)) * 0x100000001b3ULL;
+    CHECK(fnv == 0x0ce23ef711e441beULL, "fixture fnv1a=%016" PRIx64, fnv);
+    ds::DeepSeek41EngramReader reader(model.table);
+    std::array<Rows, 2> modules;
+    uint64_t tickets[2];
+    for (int e = 0; e < 2; ++e) {
+        // Include even the all-pad masked position for this raw row oracle.
+        for (size_t i = 0; i < ids.size(); ++i) {
+            auto start = rows.begin() + i * 48 + e * 24;
+            modules[e].insert(modules[e].end(), start, start + 24);
+        }
+        tickets[e] = reader.start_prefetch(e, modules[e].data(), ids.size());
+    }
+    for (int e = 0; e < 2; ++e) {
+        consume(reader, ref, tickets[e], e, modules[e]);
+        consume(reader, ref, 0, e, Rows(24, e ? 768022849 : 0));
+    }
+    std::printf("PASS (d) real shard 6: rows 0, 768022849 and %zu fixture rows bit-exact, fnv1a=%016" PRIx64 "\n",
+                rows.size(), fnv);
+}
+} // namespace reader
+
+
 }  // namespace
 
 int main() {
@@ -1153,6 +1504,8 @@ int main() {
         hc::test_sinkhorn();
         hc::test_hc_layer();
         ondisk::test_split_gguf();
+        reader::test_synthetic();
+        reader::test_real();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception: %s\n", e.what());
         return 2;

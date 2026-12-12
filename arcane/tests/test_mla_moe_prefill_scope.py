@@ -25,6 +25,7 @@ def main():
         return match[0]
 
     flag = extract(graph, r"const bool lossless_prefill_xmx\s*=[^;]+;")
+    exact_iquant_flag = extract(graph, r"const bool lossless_exact_iquant_moe\s*=[^;]+;")
     head_flag = extract(graph, r"const bool head_gemm_xmx\s*=[^;]+;")
     attn_flag = extract(graph, r"const bool prefill_dpas\s*=[^;]+;")
     attn_min_wgs_flag = extract(graph, r"const int prefill_dpas_min_wgs\s*=[^;]+;")
@@ -41,8 +42,13 @@ def main():
     verify = extract(forward, r"const bool verify\s*=[^;]+;")
     scope = extract(forward, r"VerifyScope scope\([^;]+;")
     cache_mode = extract(graph, r"key\.quality_mode\s*=[^;]+;")
+    exact_iquant_fn = (
+        "bool use_exact_iquant_moe("
+        + graph.split("bool use_exact_iquant_moe(", 1)[1].split("\n    }\n", 1)[0]
+        + "\n    }"
+    )
     moe_call = ffn.split("launch_moe_ffn(", 1)[1].split(");", 1)[0]
-    exact_policy = moe_call.rsplit(",", 1)[1].strip()
+    assert "use_exact_iquant_moe(l.gate_exps.type, l.down_exps.type)" in moe_call, moe_call
 
     # Exercise the device address expressions on the host. The gather and
     # scatter are emulated with scalar word accesses and checked byte by byte.
@@ -203,13 +209,29 @@ int main() {{
         }}
     }}
     assert(keys.size() == 24);
-    enum {{ GGML_Q8_0, GGML_IQ1_S }};
-    struct Weight {{ int type; }};
-    for (int gate : {{GGML_Q8_0, GGML_IQ1_S}})
-        for (int down : {{GGML_Q8_0, GGML_IQ1_S}}) {{
-            struct {{ Weight gate_exps, down_exps; }} l{{{{gate}}, {{down}}}};
-            assert(({exact_policy}) == (gate == GGML_IQ1_S || down == GGML_IQ1_S));
+    enum {{ GGML_Q4_K, GGML_Q8_0, GGML_IQ3_S, GGML_IQ1_S }};
+    struct MlaPolicyHarness {{
+        QualityMode quality_mode_;
+        bool lossless_exact_iquant_moe;
+        {exact_iquant_fn}
+    }};
+    for (QualityMode qm : {{QualityMode::Lossless, QualityMode::Balanced, QualityMode::Speed}}) {{
+        for (const char* ex_env : {{static_cast<const char*>(nullptr), "0", "1"}}) {{
+            if (ex_env) setenv("B70_MLA_LOSSLESS_EXACT_IQUANT", ex_env, 1);
+            else unsetenv("B70_MLA_LOSSLESS_EXACT_IQUANT");
+            {exact_iquant_flag}
+            const bool ex_on = ex_env && *ex_env == '1';
+            assert(lossless_exact_iquant_moe == ex_on);
+            MlaPolicyHarness pol{{qm, lossless_exact_iquant_moe}};
+            for (int gate : {{GGML_Q4_K, GGML_Q8_0, GGML_IQ3_S, GGML_IQ1_S}}) {{
+                for (int down : {{GGML_Q4_K, GGML_Q8_0, GGML_IQ3_S, GGML_IQ1_S}}) {{
+                    const bool iq1 = (gate == GGML_IQ1_S || down == GGML_IQ1_S);
+                    const bool want = iq1 || (qm == QualityMode::Lossless && ex_on);
+                    assert(pol.use_exact_iquant_moe(gate, down) == want);
+                }}
+            }}
         }}
+    }}
 }}
 """
     with tempfile.TemporaryDirectory() as tmp:

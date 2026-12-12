@@ -67,6 +67,7 @@ class MlaMoeGraph final : public ModelGraph {
     int tp, max_ctx, heads = 0, cur_pos = 0;
     const bool q8_kv;
     const bool lossless_prefill_xmx = env_flag("B70_MLA_LOSSLESS_PREFILL_XMX", true);
+    const bool lossless_exact_iquant_moe = env_flag("B70_MLA_LOSSLESS_EXACT_IQUANT", false);
     const bool head_gemm_xmx = env_flag("B70_MLA_HEAD_GEMM_XMX", true);
     const bool prefill_dpas = env_flag("B70_MLA_PREFILL_DPAS", true);
     const int prefill_dpas_min_wgs = env_int("B70_MLA_PREFILL_DPAS_MIN_WGS", 0);
@@ -504,6 +505,11 @@ private:
         project(q, l.wo, rk.o_v, tp == 1 ? rk.x : rk.partial, M, tp == 1);
     }
 
+    bool use_exact_iquant_moe(uint32_t gate_type, uint32_t down_type) const noexcept {
+        return gate_type == GGML_IQ1_S || down_type == GGML_IQ1_S ||
+               (quality_mode_ == QualityMode::Lossless && lossless_exact_iquant_moe);
+    }
+
     void ffn(int r, const Layer& l, int M, bool bf16) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
@@ -525,7 +531,7 @@ private:
                                l.fused_gu ? nullptr : l.up_exps.ptr, l.down_exps.ptr,
                                rk.norm + row, rk.ids + pair, rk.wts + pair, rk.moe_act, out + row,
                                n, top, cfg.expert_ff_len, cfg.n_embd, direct, r * local, (r + 1) * local,
-                               cfg.expert_count, (l.gate_exps.type == GGML_IQ1_S || l.down_exps.type == GGML_IQ1_S));
+                               cfg.expert_count, use_exact_iquant_moe(l.gate_exps.type, l.down_exps.type));
                 off += n;
             }
         }

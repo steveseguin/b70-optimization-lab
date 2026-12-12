@@ -32,6 +32,7 @@
 #include "xe2_iq12_moe_dpas_m8.hpp"
 #include "xe2_q80p_shexp_dpas_m8.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
+#include "xe2_q8p_qkv_grouped_m8.hpp"
 #include "xe2_shexp_dpas_m8.hpp"
 #include "xe2_xebit4_dpas_m8.hpp"
 #include "xe2_host_cache.hpp"
@@ -1249,6 +1250,7 @@ public:
     const bool hc_up_fwht_dpas = !hc_dpas_bf16 && env_flag("B70_HC_UP_FWHT_DPAS", true);
     const bool q8p_shexp_dpas_enabled = env_flag("B70_Q8P_SHEXP_DPAS_NONLOSSLESS", true);
     const bool q8p_m8_enabled = env_flag("B70_Q8P_DPAS_M8", true);
+    const bool q8p_qkv_grouped_enabled = env_flag("B70_Q8P_QKV_GROUPED_M8", true);
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_NONLOSSLESS", true);
     // Wave-8G TP decode wire request (auto: f32 in lossless, bf16 in balanced / speed); see use_bf16_wire().
     DecodeWire decode_wire_req = DecodeWire::Auto;
@@ -6811,6 +6813,21 @@ private:
                     launch_cur_projection(q, lw.wv, rk.d_cur, rk.d_v, kv_dim_loc, cfg.n_embd, M, wide, true, rot, rot_ready);
                 }
             }
+        } else if (!kv_only && q8p_qkv_grouped_enabled && use_q8p_m8(M, wide) &&
+                   lw.wq.type == GGML_Q8_0_P && lw.wk.type == GGML_Q8_0_P && lw.wv.type == GGML_Q8_0_P &&
+                   lw.wq.N == 2 * q_dim_loc && lw.wk.N == kv_dim_loc && lw.wv.N == kv_dim_loc &&
+                   lw.wq.K == cfg.n_embd && lw.wk.K == cfg.n_embd && lw.wv.K == cfg.n_embd &&
+                   q8p_qkv_grouped::can_launch_q8p_qkv_grouped_m8(
+                       q, lw.wq.type, lw.wq.ptr, rk.d_qfull, 2 * q_dim_loc,
+                       lw.wk.type, lw.wk.ptr, rk.d_k, kv_dim_loc,
+                       lw.wv.type, lw.wv.ptr, rk.d_v, kv_dim_loc,
+                       rk.d_cur, cfg.n_embd, M)) {
+            ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
+            q8p_qkv_grouped::launch_q8p_qkv_grouped_m8(
+                q, lw.wq.type, lw.wq.ptr, rk.d_qfull, 2 * q_dim_loc,
+                lw.wk.type, lw.wk.ptr, rk.d_k, kv_dim_loc,
+                lw.wv.type, lw.wv.ptr, rk.d_v, kv_dim_loc,
+                rk.d_cur, cfg.n_embd, M);
         } else {
             if (!kv_only) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));

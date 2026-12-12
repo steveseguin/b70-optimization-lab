@@ -1,0 +1,153 @@
+{
+  "wave": "Wave-17F",
+  "version": "v1.7f",
+  "status": "ok",
+  "timestamp_utc": "2026-12-12T10:02:37+00:00",
+  "commit": "f30af4aa016e2e59814d8084b51e2e43c8717415",
+  "total_new_gpu_faults": 0,
+  "zebins_spill_audit": {
+    "zebins": 51,
+    "grouped_q8p_qkv_instantiations": 7,
+    "qkv_spills": 0,
+    "mla_spills": 0,
+    "dsv41_hc_kernels": 5,
+    "dsv41_hc_spills": 0
+  },
+  "track_a_deepseek41_phase1": {
+    "status": "ok",
+    "cpu_test": "test_deepseek41_engram_cpu",
+    "cpu_checks_passed": 311496,
+    "cpu_checks_skipped": 0,
+    "shard6_fnv1a": "0ce23ef711e441be",
+    "card5_hc_test": "test_dsv41_hc_gpu",
+    "card5_hc_kernels": 5,
+    "card5_hc_grf": 128,
+    "card5_hc_simd": 16,
+    "card5_hc_spills": 0,
+    "card5_shapes_m": [1, 2, 5, 6, 32, 128],
+    "new_gpu_faults": 0
+  },
+  "track_b_issue_295_q8p_qkv_grouped": {
+    "status": "ok",
+    "issue": 295,
+    "default_env": "B70_Q8P_QKV_GROUPED_M8=1",
+    "lossless_parity_1x_vs_2x": {
+      "exact_token_parity": true,
+      "parity_tokens": 384,
+      "tp1_1x_decode_tps": 194.75,
+      "tp2_2x_decode_tps": 267.83
+    },
+    "balanced_abba_1x": {
+      "cards": "0",
+      "split_mean_tok_s": 257.82,
+      "split_runs": [256.58, 259.06],
+      "grouped_mean_tok_s": 259.72,
+      "grouped_runs": [259.62, 259.81],
+      "speedup_x": 1.007,
+      "exact_token_parity": true
+    },
+    "balanced_abba_2x": {
+      "cards": "0,1",
+      "split_mean_tok_s": 321.61,
+      "split_runs": [321.42, 321.79],
+      "grouped_mean_tok_s": 324.06,
+      "grouped_runs": [325.48, 322.63],
+      "speedup_x": 1.008,
+      "exact_token_parity": true
+    },
+    "b70_prof_cli_1x_balanced": {
+      "cards": "0",
+      "steps": 25,
+      "tokens": 63,
+      "accept_str": "38/94 (40.4%)",
+      "exact_token_parity": true,
+      "grouped_0": {
+        "wall_ms": 12.691,
+        "qsa_qkv_ms": 0.448,
+        "qsa_qkv_calls_per_step": 30.0,
+        "qsa_qkv_bw_gb_s": 447.8,
+        "launches_per_step": 902.5
+      },
+      "grouped_1": {
+        "wall_ms": 12.539,
+        "qsa_qkv_ms": 0.428,
+        "qsa_qkv_calls_per_step": 20.4,
+        "qsa_qkv_bw_gb_s": 468.0,
+        "launches_per_step": 892.9
+      }
+    }
+  },
+  "track_c_issue_334_mla_prefill_scope": {
+    "status": "ok",
+    "issue": 334,
+    "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+    "mode": "lossless",
+    "default_policy": "B70_MLA_LOSSLESS_PREFILL_XMX=1, B70_MLA_LOSSLESS_EXACT_IQUANT=0",
+    "tp1_1x": {
+      "cards": "0",
+      "xmx1_exact0": {
+        "decode_tps": 95.0,
+        "lookup5_decode_tps": 95.13,
+        "p256_prefill_tps": 2562.56,
+        "p256_prefill_ms": 99.9,
+        "p1024_prefill_tps": 2491.18,
+        "p1024_prefill_ms": 411.05,
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      },
+      "xmx0_exact0": {
+        "decode_tps": 104.15,
+        "lookup5_decode_tps": 104.03,
+        "p256_prefill_tps": 327.56,
+        "p256_prefill_ms": 781.53,
+        "p1024_prefill_tps": 298.63,
+        "p1024_prefill_ms": 3428.96,
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      },
+      "xmx0_exact1": {
+        "decode_tps": 103.93,
+        "lookup5_decode_tps": 104.21,
+        "p256_prefill_tps": 326.16,
+        "p256_prefill_ms": 784.9,
+        "p1024_prefill_tps": 296.23,
+        "p1024_prefill_ms": 3456.83,
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      }
+    },
+    "tp2_2x": {
+      "cards": "0,1",
+      "xmx1_exact0": {
+        "decode_tps": 107.82,
+        "lookup5_decode_tps": 107.63,
+        "p256_prefill_tps": 3274.49,
+        "p256_prefill_ms": 78.18,
+        "p1024_prefill_tps": 3205.21,
+        "p1024_prefill_ms": 319.48,
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      },
+      "xmx0_exact0": {
+        "decode_tps": 123.43,
+        "lookup5_decode_tps": 123.98,
+        "p256_prefill_tps": 502.91,
+        "p256_prefill_ms": 509.04,
+        "p1024_prefill_tps": 452.1,
+        "p1024_prefill_ms": 2264.97,
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      },
+      "xmx0_exact1": {
+        "decode_tps": 123.23,
+        "lookup5_decode_tps": 124.11,
+        "p256_prefill_tps": 502.35,
+        "p256_prefill_ms": 509.6,
+        "p1024_prefill_tps": 451.51,
+        "p1024_prefill_ms": 2267.96,
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      }
+    }
+  }
+}

@@ -1,13 +1,13 @@
 {
-  "version": "v1.7e",
-  "wave": "Wave-17E",
-  "timestamp_utc": "2026-12-12T08:58:35.744061+00:00",
-  "commit": "ad95a328a43ba0e9e293c2b35920a0875f706c62",
+  "version": "v1.7f",
+  "wave": "Wave-17F",
+  "timestamp_utc": "2026-12-12T10:02:37+00:00",
+  "commit": "f30af4aa016e2e59814d8084b51e2e43c8717415",
   "date": "2026-12-12",
-  "latest_receipt": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json",
   "latest_recorded_commit": {
-    "path": "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json",
-    "commit": "ad95a328a43ba0e9e293c2b35920a0875f706c62"
+    "path": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json",
+    "commit": "f30af4aa016e2e59814d8084b51e2e43c8717415"
   },
   "sources": [
     {
@@ -161,6 +161,14 @@
       "wave": "Wave-17E",
       "timestamp_utc": "2026-12-12T08:58:35.744061+00:00",
       "commit": "ad95a328a43ba0e9e293c2b35920a0875f706c62"
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json",
+      "sha256": "f38a8beb03b98dac25e7bb71c0b5325a2ff9b1319d0a170af32ba816c83000de",
+      "version": "v1.7f",
+      "wave": "Wave-17F",
+      "timestamp_utc": "2026-12-12T10:02:37+00:00",
+      "commit": "f30af4aa016e2e59814d8084b51e2e43c8717415"
     }
   ],
   "architectures": {
@@ -3183,6 +3191,179 @@
       "checks": {
         "exact_token_parity": true,
         "lossless_2x_repeat_parity_tokens": 17
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_b_issue_295_q8p_qkv_grouped/lossless_parity_1x_vs_2x",
+      "model": null,
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "tp1_1x_decode_tps": 194.75,
+        "tp2_2x_decode_tps": 267.83
+      },
+      "checks": {
+        "exact_token_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_b_issue_295_q8p_qkv_grouped/balanced_abba_1x",
+      "model": null,
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "split_mean_tok_s": 257.82,
+        "grouped_mean_tok_s": 259.72
+      },
+      "checks": {
+        "exact_token_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_b_issue_295_q8p_qkv_grouped/balanced_abba_2x",
+      "model": null,
+      "cards": "2x",
+      "mode": "balanced",
+      "metrics": {
+        "split_mean_tok_s": 321.61,
+        "grouped_mean_tok_s": 324.06
+      },
+      "checks": {
+        "exact_token_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_b_issue_295_q8p_qkv_grouped/b70_prof_cli_1x_balanced/grouped_0",
+      "model": null,
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "wall_ms": 12.691,
+        "qsa_qkv_ms": 0.448
+      },
+      "checks": {
+        "exact_token_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_b_issue_295_q8p_qkv_grouped/b70_prof_cli_1x_balanced/grouped_1",
+      "model": null,
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "wall_ms": 12.539,
+        "qsa_qkv_ms": 0.428
+      },
+      "checks": {
+        "exact_token_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_c_issue_334_mla_prefill_scope/tp1_1x/xmx1_exact0",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "decode_tps": 95.0,
+        "lookup5_decode_tps": 95.13,
+        "p256_prefill_tps": 2562.56,
+        "p256_prefill_ms": 99.9,
+        "p1024_prefill_tps": 2491.18,
+        "p1024_prefill_ms": 411.05
+      },
+      "checks": {
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_c_issue_334_mla_prefill_scope/tp1_1x/xmx0_exact0",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "decode_tps": 104.15,
+        "lookup5_decode_tps": 104.03,
+        "p256_prefill_tps": 327.56,
+        "p256_prefill_ms": 781.53,
+        "p1024_prefill_tps": 298.63,
+        "p1024_prefill_ms": 3428.96
+      },
+      "checks": {
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_c_issue_334_mla_prefill_scope/tp1_1x/xmx0_exact1",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "decode_tps": 103.93,
+        "lookup5_decode_tps": 104.21,
+        "p256_prefill_tps": 326.16,
+        "p256_prefill_ms": 784.9,
+        "p1024_prefill_tps": 296.23,
+        "p1024_prefill_ms": 3456.83
+      },
+      "checks": {
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_c_issue_334_mla_prefill_scope/tp2_2x/xmx1_exact0",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "decode_tps": 107.82,
+        "lookup5_decode_tps": 107.63,
+        "p256_prefill_tps": 3274.49,
+        "p256_prefill_ms": 78.18,
+        "p1024_prefill_tps": 3205.21,
+        "p1024_prefill_ms": 319.48
+      },
+      "checks": {
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_c_issue_334_mla_prefill_scope/tp2_2x/xmx0_exact0",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "decode_tps": 123.43,
+        "lookup5_decode_tps": 123.98,
+        "p256_prefill_tps": 502.91,
+        "p256_prefill_ms": 509.04,
+        "p1024_prefill_tps": 452.1,
+        "p1024_prefill_ms": 2264.97
+      },
+      "checks": {
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7f-dsv41-q8pqkv-mla334-receipts.json#/track_c_issue_334_mla_prefill_scope/tp2_2x/xmx0_exact1",
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "decode_tps": 123.23,
+        "lookup5_decode_tps": 124.11,
+        "p256_prefill_tps": 502.35,
+        "p256_prefill_ms": 509.6,
+        "p1024_prefill_tps": 451.51,
+        "p1024_prefill_ms": 2267.96
+      },
+      "checks": {
+        "parity_lookup0_vs_01": true,
+        "parity_lookup5_vs_01": true
       }
     }
   ],
