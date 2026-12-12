@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the per-package detail pages (models/<id>.html) and models/index.html
-from packages/catalog.json.
+"""Generate package detail pages and check the curated model library index.
 
 Each page shows the package's measured numbers (featured metric, measured
 context-depth profiles drawn as static SVG from the catalog's exact points —
@@ -14,6 +13,8 @@ The ML mapping (which ML Bottleneck preset / quant / runtime / speed-up a
 package corresponds to) lives in PACKAGE_ML below; add an entry when a new
 package lands, or the page simply omits the projection block.
 """
+from collections import Counter
+from html.parser import HTMLParser
 import hashlib
 import html
 import json
@@ -104,42 +105,6 @@ def fmt(value):
 def missing_headline_label(library):
     status = str(library.get("benchmark_status", ""))
     return "strict headline withheld" if "withheld" in status.lower() else "strict headline pending"
-
-
-def axis_span(values):
-    values = list(values or [])
-    if not values:
-        return "—"
-    if len(values) == 1:
-        return str(values[0])
-    return f"{values[0]}–{values[-1]}"
-
-
-def family_topology(family):
-    dimensions = family.get("dimensions") or {}
-    tp = dimensions.get("tp") or []
-    if tp:
-        return "TP " + " / ".join(str(value) for value in tp)
-    cards = dimensions.get("cards") or []
-    return "Cards " + (" / ".join(str(value) for value in cards) if cards else "—")
-
-
-def family_speedup(family):
-    curated = family.get("speedup_label")
-    if isinstance(curated, str) and curated.strip():
-        return curated.strip()
-    dimensions = family.get("dimensions") or {}
-    mtp = dimensions.get("mtp") or []
-    methods = [str(value) for value in dimensions.get("speculative_method") or []]
-    if mtp and max(mtp) > 0:
-        return "MTP " + axis_span(mtp)
-    if any("MTP" in method.upper() for method in methods):
-        return f'{" / ".join(methods)} {axis_span(dimensions.get("draft_depth"))}'
-    if any(method.lower() != "none" for method in methods):
-        depth = dimensions.get("draft_depth") or dimensions.get("dflash_n_max") or []
-        suffix = f" {axis_span(depth)}" if depth else ""
-        return " / ".join(methods) + suffix
-    return "target only"
 
 
 def gb(value):
@@ -784,89 +749,43 @@ def page(pkg, all_pkgs, family=None):
 """
 
 
-def index_page(pkgs, families):
-    family_rows = "".join(
-        f'<a class="guide-card family-card" href="{esc(f["id"])}.html"><div class="gc-top"><div class="gc-n">Model family · {esc(len(f.get("weight_revisions") or []))} revision{"s" if len(f.get("weight_revisions") or []) != 1 else ""} · {esc(len(f.get("packets") or []))} packet{"s" if len(f.get("packets") or []) != 1 else ""}</div><h3>{esc(f.get("display_name") or f.get("name"))}</h3></div>'
-        f'<div class="gc-body"><p>Compare tested sizes and setups.</p><p class="gc-meta"><strong>{esc(family_topology(f))}</strong> · {esc(family_speedup(f))} · reading and writing speeds</p></div><div class="gc-go">Open the model page →</div></a>'
-        for f in sorted(families, key=lambda item: (item.get("display_name") or item.get("name", "")).casefold())
-    )
-    display_pkgs = sorted(
-        pkgs,
-        key=lambda p: (
-            p["library"].get("model_family", "").casefold(),
-            p["library"].get("variant", "").casefold(),
-            int((p.get("hardware") or {}).get("cards", 1)),
-            p["library"].get("quantization", "").casefold(),
-        ),
-    )
-    rows = "".join(
-        f'<a class="guide-card" href="{esc(p["id"])}.html"><div class="gc-top"><div class="gc-n">{esc(STATUS_LABEL.get(p.get("status"), p.get("status", "")))} · {esc(p["library"].get("runtime_label", ""))}</div><h3>{esc(p["name"])}</h3></div>'
-        f'<div class="gc-body"><p>{esc(p["library"].get("public_summary") or (p["library"].get("model_family", "") + " " + p["library"].get("variant", "")))}</p><p class="gc-meta"><strong>{esc(metric_text(p["library"]))}</strong>{" measured" if p["library"].get("featured_metric") else ""} · {esc((p.get("hardware") or {}).get("cards", 1))}× B70 · {esc(p["library"].get("quantization", ""))}</p></div></a>'
-        for p in display_pkgs
-    )
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Model families on Intel Arc Pro B70 — neural.download</title>
-{seo_head(f"{SITE}models/", "Models measured on Intel Arc Pro B70 — neural.download", "Every model the lab has measured on Intel Arc Pro B70 cards: headline speed, deployment packets, and what has been tried, with every number linked to its proof.", depth=1)}
-<script type="application/ld+json">
-{json_for_html_script({"@context": "https://schema.org", "@type": "CollectionPage", "name": "Model families on Intel Arc Pro B70", "url": f"{SITE}models/", "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": SITE}, "inLanguage": "en", "isAccessibleForFree": True})}
-</script>
-<link rel="stylesheet" href="../learn/learn.css">
-<style>
-  .guide-card .gc-body {{ padding: 12px 16px 14px; }}
-  .guide-card .gc-body p {{ margin: 0 0 8px; color: var(--muted); font-size: 13px; }}
-  .guide-card .gc-meta {{ font: 11px var(--mono); color: var(--ink); }}
-  .family-card {{ grid-column: span 2; }}
-  .family-card .gc-top {{ background: var(--spot); color: #fff; }}
-  .family-card .gc-top .gc-n {{ color: rgba(255,255,255,.82); }}
-  .section-title {{ margin: 30px 0 10px; font: 900 22px/1.1 var(--display); text-transform: uppercase; }}
-  .section-note {{ max-width: 72ch; margin: -3px 0 14px; color: var(--muted); font-size: 13px; }}
-  @media (max-width: 720px) {{ .family-card {{ grid-column: span 1; }} }}
-</style>
-</head>
-<body>
-<a class="skip" href="#main">Skip to content</a>
-<div class="site-nav"><div class="wrap">
-  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
-  <nav aria-label="Primary">
-    <a href="../downloads.html">Download</a>
-    <a href="index.html" aria-current="page">Models</a>
-    <a href="../own-runtime.html">Engines</a>
-    <a href="../guides.html">Recipes</a>
-    <a href="../learn.html">Learn</a>
-    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
-  </nav>
-</div></div>
-<header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../index.html">Home</a> / Models</p>
-  <p class="eyebrow">Models and tested setups</p>
-  <h1>Models</h1>
-  <p>Choose a model, then compare the tested setups. See how fast each reads your prompt and writes an answer.</p>
-</div></header>
-<main id="main"><div class="wrap">
-  <h2 class="section-title">Model families</h2>
-  <p class="section-note">Start here to compare sizes and versions of the same model.</p>
-  <div class="guide-cards">{family_rows}</div>
-  <h2 class="section-title">Tested setups</h2>
-  <p class="section-note">Choose the software, model size and number of GPUs that fit your needs. Each setup links to its tests and installation guide.</p>
-  <div class="guide-cards">{rows}</div>
-</div></main>
-<footer><div class="wrap">
-  <span>Unofficial lab, not affiliated with Intel.</span>
-  <span><a href="../learn.html">Learn</a> · <a href="../guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
-</div></footer>
-</body>
-</html>
-"""
+class LibraryCards(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.families = Counter()
+        self.setups = Counter()
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "a":
+            return
+        attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        if "guide-card" not in classes:
+            return
+        cards = self.families if "family-card" in classes else self.setups
+        cards[attrs.get("href") or "(no href)"] += 1
+
+
+def check_library_index(source, pkgs, families):
+    """The index layout and wording are curated; every catalog entry still needs one card."""
+    parser = LibraryCards()
+    parser.feed(source)
+    parser.close()
+    errors = []
+    for label, actual, entries in (
+        ("family", parser.families, families), ("setup", parser.setups, pkgs),
+    ):
+        expected = Counter(f"{entry['id']}.html" for entry in entries)
+        for reason, difference in (("missing", expected - actual), ("unexpected or duplicate", actual - expected)):
+            if difference:
+                errors.append(f"{label} cards {reason}: {', '.join(sorted(difference))}")
+    if errors:
+        raise SystemExit("models/index.html is out of sync with the catalogs: " + "; ".join(errors))
 
 
 def main():
     with open(CATALOG, encoding="utf-8") as handle:
         catalog = json.load(handle)
-    update_featured_picks(catalog)
     pkgs = sorted(
         catalog["packages"],
         key=lambda p: (
@@ -881,6 +800,9 @@ def main():
     for entry in family_catalog.get("families", []):
         with open(os.path.join(ROOT, entry["manifest"]), encoding="utf-8") as handle:
             families.append(json.load(handle))
+    with open(os.path.join(OUT_DIR, "index.html"), encoding="utf-8") as handle:
+        check_library_index(handle.read(), pkgs, families)
+    update_featured_picks(catalog)
     os.makedirs(OUT_DIR, exist_ok=True)
     stamp_bridge_includes(bridge_version())
     written = []
@@ -897,10 +819,8 @@ def main():
             )
             handle.write(page(pkg, pkgs, packet_family))
         written.append(path)
-    with open(os.path.join(OUT_DIR, "index.html"), "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(index_page(pkgs, families))
     unmapped = [p["id"] for p in pkgs if p["id"] not in PACKAGE_ML]
-    print(f"wrote {len(written)} package pages + models/index.html")
+    print(f"wrote {len(written)} package pages; checked curated models/index.html")
     if unmapped:
         print("packages without an ML Bottleneck mapping (no projection block):", ", ".join(unmapped), file=sys.stderr)
 

@@ -163,8 +163,8 @@ def groups(catalog):
         'The lab’s own B70 engine running SC117’s IQ3_S quantization of Flash-Next, with 32-bit activations '
         'and attention cache. Three target cards plus a draft card hold a 262K context; outputs match '
         'CPU-checked reference answers.', research=True)
-    sc117_pair = 'experiments/own-xpu-runtime/research/pp4-review-2026-10-28/dedicated-depth2-gate/full12-r2-paired-summary.json'
-    sc117_long = 'experiments/own-xpu-runtime/research/pp4-review-2026-10-28/equal16-topology-screen/equal16-r1-evidence/summary.json'
+    sc117_pair = 'archive/own-xpu-runtime-legacy/research/pp4-review-2026-10-28/dedicated-depth2-gate/full12-r2-paired-summary.json'
+    sc117_long = 'archive/own-xpu-runtime-legacy/research/pp4-review-2026-10-28/equal16-topology-screen/equal16-r1-evidence/summary.json'
     long_run = read(sc117_long)
     assert long_run['identity']['control_cuts'] == read(sc117_pair)['identity']['boundaries'] == [0, 17, 33, 48]
     prompt = long_run['identity']['prompt_tokens']

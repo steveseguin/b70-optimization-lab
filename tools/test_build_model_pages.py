@@ -83,6 +83,21 @@ class HumanPages(unittest.TestCase):
                     self.assertIn(MODULE.GITHUB + metric['evidence'], output)
         self.assertIn(output, (ROOT / 'index.html').read_text())
 
+    def test_curated_library_cards_detect_catalog_drift(self):
+        families = [{"id": "family"}]
+        setups = [{"id": "setup"}]
+        family = '<a href="family.html" class="guide-card family-card">Curated family label</a>'
+        setup = '<a class="guide-card" href="setup.html">Curated setup label</a>'
+        other = '<a class="chart-image" href="chart.png">Unrelated chart</a>'
+        MODULE.check_library_index(family + setup + other, setups, families)
+        for source, message in (
+            (setup, r"family cards missing: family\.html"),
+            (family + setup + setup, r"setup cards unexpected or duplicate: setup\.html"),
+            (family + setup.replace("setup.html", "old.html"), r"setup cards missing: setup\.html.*old\.html"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(SystemExit, message):
+                MODULE.check_library_index(source, setups, families)
+
     def test_h3_batch_page_does_not_claim_delivery_cadence(self):
         package = json.loads((ROOT / 'packages/minimax-h3-pruned-bf16-tp2-b70-20261004/package.json').read_text())
         output = MODULE.page(package, [package])
