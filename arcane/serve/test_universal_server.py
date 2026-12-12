@@ -1637,10 +1637,26 @@ class SingleSlotServerTest(unittest.TestCase):
                                generate_with_reason=Mock(return_value=(0, "stop")))
         other = server.ReplicaWorker(1, "1", peer, None)
         self.pool.replicas.append(other)
+        released = threading.Event()
+        release = self.pool.release
+
+        def release_and_signal(replica, gen_tokens=0):
+            release(replica, gen_tokens=gen_tokens)
+            released.set()
+
+        self.pool.release = release_and_signal
         self._start_http()
+
+        def request(prompt, stream=False):
+            released.clear()
+            response = self._request("/v1/completions", {"prompt": prompt, "stream": stream})
+            # The client can read the final bytes before the handler updates live counters.
+            self.assertTrue(released.wait(3), "HTTP handler did not release the replica")
+            return response
+
         prompt = "A" * 37
         for text, stream in ((prompt, False), (prompt, True), (prompt + " longer", False)):
-            status, raw, headers = self._request("/v1/completions", {"prompt": text, "stream": stream})
+            status, raw, headers = request(text, stream)
             self.assertEqual(status, 200, raw)
             self.assertEqual(headers["X-Arcane-Replica"], "0")
             if stream:
@@ -1652,7 +1668,7 @@ class SingleSlotServerTest(unittest.TestCase):
         self.assertEqual([r.requests_total for r in self.pool.replicas], [3, 0])
         self.assertEqual([r.tokens_generated for r in self.pool.replicas], [3, 0])
         self.assertEqual(self.pool.health_summary()["in_flight"], 0)
-        status, _, headers = self._request("/v1/completions", {"prompt": "unrelated"})
+        status, _, headers = request("unrelated")
         self.assertEqual((status, headers["X-Arcane-Replica"]), (200, "1"))
 
     def test_engine_quit_and_pipe_close_wait_for_active_generation(self):
