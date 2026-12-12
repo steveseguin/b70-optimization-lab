@@ -8,6 +8,7 @@
 //   - Qwen35Graph : qwen35 (9B/27B) & qwen35moe (35B-A3B)(1x/2x/4x TP/EP, 3:1 GDN+Full Attn, XMX prefill)
 //   - Qwen4Graph  : qwen4exp (Qwen4-35B-A3B)             (1x/2x/4x TP/EP, HC=4, PLE, GDN+QSA, MoE XMX, MTP)
 //   - MlaMoeGraph : deepseek2 / glm4moelite (DeepSeek-Coder-V2-Lite, GLM-4.7-Flash; 1x/2x/4x TP, absorbed MLA)
+//   - DeepSeek41Graph : deepseek41 (DeepSeek-V4.1-Flash 748B-A16B; 6x EP, HC=4, CSA/HCA sparse attention, Engram)
 
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
@@ -210,9 +211,10 @@ public:
             apply_mtp(gguf);
             cfg = gguf.cfg;
 #if defined(__linux__)
-            // Qwen35 VMM checks free memory before committing pages. Request
-            // Sysman before TP discovery, honoring an explicit caller setting.
-            if (cfg.arch == "qwen35" && !q8_kv && cards.size() <= 2 && cfg.n_embd == 5120)
+            // Qwen35 VMM and DeepSeek41 preflight check free memory before committing pages.
+            // Request Sysman before TP discovery, honoring an explicit caller setting.
+            if ((cfg.arch == "qwen35" && !q8_kv && cards.size() <= 2 && cfg.n_embd == 5120) ||
+                cfg.arch == "deepseek41")
                 setenv("ZES_ENABLE_SYSMAN", "1", 0);
 #endif
             // Qwen4 configures its own TP kernels in both standalone loaders.
@@ -232,6 +234,9 @@ public:
                 graph = make_qwen35_graph(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "deepseek2" || cfg.arch == "glm4moelite") {
                 graph = make_mla_moe_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+            } else if (cfg.arch == "deepseek41") {
+                // Wave-17H: exactly six cards, one slot, FP16 KV; DeepSeek41Graph validates and preflights them.
+                graph = make_deepseek41_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
             } else if (cfg.arch == "qwen4exp") {
                 graph = make_qwen4_graph_gguf(gguf, cards, max_ctx, q8_kv, mtp_draft, wide_slots, mtp_adaptive,
                                               dflash_dir, df2_spec);

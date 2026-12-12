@@ -1,0 +1,755 @@
+#pragma once
+// DeepSeek-V4.1-Flash-1017. Graph and layout reference: llama.cpp 7d7f0287530b,
+// deepseek41.cpp::build_attention41, llama-kv-cache-dsv4.cpp::dsv4_build_comp_plan.
+// One sequence, one in-order queue. Compile with -fp-model=precise -ffp-contract=off.
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <limits>
+#include <new>
+#include <stdexcept>
+
+#ifndef B70_SHARED_HOST_ONLY
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#endif
+
+namespace b70::dsv41_attn {
+
+inline constexpr int kDim = 5120, kQLora = 1280, kHeads = 64, kHeadDim = 512, kRopeDim = 64;
+inline constexpr int kOGroups = 8, kOLora = 1024, kIdxHeads = 32, kIdxDim = 128;
+inline constexpr int kSwa = 128, kCompRowHalfs = 640;
+inline constexpr int kTopK = 512, kCandBlockSize = 8, kCandTopKBlocks = 2048;
+
+struct CommitRange {
+    int first_row = 0;
+    int num_rows = 0;
+};
+
+namespace detail {
+inline constexpr int kTile = 2048, kQueries = 256, kWG = 256;
+inline constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+
+inline void require(bool valid, const char* message) {
+    if (!valid) throw std::invalid_argument(message);
+}
+
+inline size_t product(size_t a, size_t b) {
+    require(a && b && a <= SIZE_MAX / b, "DSV41 invalid extent");
+    return a * b;
+}
+
+struct Span {
+    uintptr_t begin, end;
+    template<class T> Span(const T* p, size_t count) : begin(reinterpret_cast<uintptr_t>(p)), end(begin) {
+        if (!count) return; // absent optional argument
+        const size_t bytes = product(count, sizeof(T));
+        require(p && begin % alignof(T) == 0 && bytes <= UINTPTR_MAX - begin,
+                "DSV41 null, misaligned or overflowing buffer");
+        end += bytes;
+    }
+};
+
+inline void check_buffers(std::initializer_list<Span> writes, std::initializer_list<Span> reads = {}) {
+    for (const auto& dst : writes) {
+        if (dst.begin == dst.end) continue;
+        const auto check = [&](const Span& src) {
+            require(src.begin == src.end || dst.end <= src.begin || src.end <= dst.begin,
+                    "DSV41 overlapping output buffer");
+        };
+        for (auto p = writes.begin(); p != &dst; ++p) check(*p);
+        for (const auto& src : reads) check(src);
+    }
+}
+
+inline int end_pos(int pos0, int M) {
+    require(pos0 >= 0 && M > 0 && pos0 <= INT32_MAX - M, "DSV41 invalid token range");
+    return pos0 + M;
+}
+
+inline bool valid_eps(float eps) { return eps > 0 && std::isfinite(eps); }
+inline int ceil_div(int n, int d) { return n / d + (n % d != 0); }
+
+inline CommitRange completed(int pos0, int M, int ratio) {
+    require(ratio == 1 || ratio == 2, "DSV41 invalid compression ratio");
+    return {pos0 / ratio, end_pos(pos0, M) / ratio - pos0 / ratio};
+}
+
+// Resolve once on the host. Even a one-ULP error in theta_step matters at 1M.
+// ggml.c::ggml_rope_yarn_corr_dims (truncate), models.h::dsv4_rope_attn_factor.
+struct Rope {
+    float theta_step, low, high, magnitude;
+    bool yarn;
+
+    float angle(int pos, int pair) const {
+        float theta = float(pos);
+        for (int j = 0; j < pair; ++j) theta *= theta_step;
+        if (!yarn) return theta;
+        const float y = (float(pair) - low) / (high - low);
+        const float ramp = 1.0f - (y < 0 ? 0.0f : y > 1 ? 1.0f : y);
+        return (theta * (1.0f / 16)) * (1.0f - ramp) + theta * ramp;
+    }
+};
+
+inline Rope resolve_rope(int ratio) {
+    require(ratio >= 0 && ratio <= 2, "DSV41 invalid RoPE ratio");
+    const float base = ratio ? 160000.0f : 10000.0f;
+    const float step = std::pow(base, -2.0f / kRopeDim);
+    if (!ratio) return {step, 0, 0, 1, false};
+    const auto corr = [=](float beta) {
+        return kRopeDim * std::log(65536.0f / (beta * 2 * 3.14159265358979323846f))
+               / (2 * std::log(base));
+    };
+    const float scale = 1.0f + 0.1f * std::log(16.0f);
+    return {step, std::max(0.0f, std::floor(corr(32))), std::min(63.0f, std::ceil(corr(1))),
+            (1.0f / scale) * scale, true};
+}
+
+inline void rotate(float* v, float c, float s) {
+    const float x = v[0], y = v[1];
+    v[0] = x * c - y * s;
+    v[1] = x * s + y * c;
+}
+
+inline float pool_pair(float a, float b, float ga, float gb) {
+    const float mx = ga > gb ? ga : gb;
+    const float u = std::exp(ga - mx), v = std::exp(gb - mx);
+    const float inv = 1.0f / (u + v);
+    return a * (u * inv) + b * (v * inv);
+}
+
+// Numeric FP32 ordering with smaller row ID winning ties, including signed zero.
+// Zero key is reserved for an absent candidate, strictly below even masked -inf.
+inline uint64_t key(float score, int id) {
+    const uint32_t bits = std::bit_cast<uint32_t>(score == 0.0f ? 0.0f : score);
+    const uint32_t rank = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+    return (uint64_t(rank) << 32) | ~uint32_t(id);
+}
+
+inline float key_score(uint64_t k) {
+    const uint32_t rank = k >> 32;
+    return std::bit_cast<float>(rank & 0x80000000u ? rank ^ 0x80000000u : ~rank);
+}
+
+inline int key_id(uint64_t k, int missing) { return k ? int(~uint32_t(k)) : missing; }
+
+inline int sort_size(int n) {
+    int size = 1;
+    while (size < n) size *= 2;
+    return size;
+}
+
+// Each comparison owns both operands. The serial host test executes the same
+// network against an independent STL ranking. Device storage is entirely SLM.
+template<class Keys, class Barrier>
+inline void sort_desc(Keys keys, int n, int lane, int stride, Barrier barrier) {
+    for (int size = 2; size <= n; size *= 2) {
+        for (int half = size / 2; half; half /= 2) {
+            for (int t = lane; t < n / 2; t += stride) {
+                const int i = t + (t & -half);
+                const uint64_t a = keys[i], b = keys[i + half];
+                if ((i & size) ? a > b : a < b) {
+                    keys[i] = b;
+                    keys[i + half] = a;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+// Scratch for a query: tile (scores and IDs), retained rows, then retained
+// block maxima or the deduplicated input block IDs. A tile ends on a block
+// boundary except at the end of the context. No per-context score matrix.
+struct Layout {
+    int top, blocks;
+    int block_offset() const { return kTile + top; }
+    int stride() const { return block_offset() + blocks; }
+};
+
+inline Layout layout(int top, int blocks) {
+    require(top > 0 && top <= kTopK && blocks > 0 && blocks <= kCandTopKBlocks,
+            "DSV41 invalid Lightning top-k sizes");
+    return {top, blocks};
+}
+
+// Preserve the fixed list length, marking duplicates and out-of-range blocks
+// with holes. This handles repeated IDs even if they were in different tiles.
+template<class Keys, class Barrier>
+inline void unique_blocks(const int32_t* src, int32_t* dst, int count, int blocks, Keys ids,
+                          int lane, int stride, Barrier barrier) {
+    const int cap = sort_size(count);
+    for (int i = lane; i < cap; i += stride) {
+        const int id = i < count ? src[i] : -1;
+        ids[i] = id >= 0 && id < blocks ? ~uint32_t(id) : 0u;
+    }
+    barrier();
+    sort_desc(ids, cap, lane, stride, barrier);
+    for (int i = lane; i < count; i += stride)
+        dst[i] = ids[i] && (!i || ids[i] != ids[i - 1]) ? int(~ids[i]) : -1;
+}
+
+// A restricted list may contain invalid IDs, duplicates or a partial last
+// block. Keep genuine masked rows and use n_comp for any missing slots so
+// that a visible row outside the candidate set can never leak into attention.
+inline int candidate_row(const int32_t* blocks, int i, int bs, int n_comp) {
+    if (!blocks) return i;
+    const int block = blocks[i / bs];
+    if (block < 0 || block > (n_comp - 1) / bs) return n_comp;
+    const size_t row = size_t(block) * bs + i % bs;
+    return row < size_t(n_comp) ? int(row) : n_comp;
+}
+
+struct Merge {
+    int offset, count, keep, limit, base, bs, visible;
+    bool pooled;
+    int tile_rows;
+
+    uint64_t read(int i, const float* scores, const int32_t* ids) const {
+        if (i >= count) {
+            if (!base || i >= count + keep) return 0;
+            const int slot = offset + (i - count);
+            return ids[slot] < limit ? key(scores[slot], ids[slot]) : 0;
+        }
+        if (!pooled) return ids[i] < limit ? key(scores[i], ids[i]) : 0;
+        float best = neg_inf;
+        for (int t = i * bs; t < (i + 1) * bs && t < tile_rows; ++t)
+            if (scores[t] > best) best = scores[t];
+        const int block = base / bs + i;
+        if (visible && block == (visible - 1) / bs) best += 1e30f;
+        return key(best, block);
+    }
+
+    template<class Keys, class Barrier>
+    void run(float* scores, int32_t* ids, int32_t* out, Keys keys, int lane, int stride,
+             Barrier barrier) const {
+        const int n = sort_size(count + keep);
+        for (int i = lane; i < n; i += stride) keys[i] = read(i, scores, ids);
+        barrier(true); // Retire global reads of the previous carry before reusing it.
+        sort_desc(keys, n, lane, stride, barrier);
+        if (!out) {
+            for (int i = lane; i < keep; i += stride) {
+                const uint64_t k = keys[i];
+                ids[offset + i] = key_id(k, limit);
+                scores[offset + i] = k ? key_score(k) : neg_inf;
+            }
+            return;
+        }
+        if (!pooled) {
+            // Convert just the winning prefix to descending complements.
+            const int p = sort_size(keep);
+            for (int i = lane; i < p; i += stride)
+                keys[i] = i < keep ? ~uint32_t(key_id(keys[i], limit)) : 0u;
+            barrier();
+            sort_desc(keys, p, lane, stride, barrier);
+        }
+        for (int i = lane; i < keep; i += stride) out[i] = key_id(keys[i], limit);
+    }
+};
+
+} // namespace detail
+
+// Element count for EACH buffer (float scores and int32_t IDs). Reuse across
+// query batches of 256. Defaults need at most 4.5 MiB each at any context.
+inline constexpr size_t select_scratch_floats_needed(int M) {
+    return M <= 0 ? 0 : size_t(std::min(M, detail::kQueries)) *
+                          (detail::kTile + kTopK + kCandTopKBlocks);
+}
+
+inline size_t select_scratch_floats(int max_M, int max_ctx, int ratio, int top_k_rows = kTopK,
+                                    int cand_topk_blocks = kCandTopKBlocks) {
+    detail::require(max_M > 0 && max_ctx > 0 && (ratio == 1 || ratio == 2),
+                    "DSV41 invalid Lightning extent");
+    const auto plan = detail::layout(top_k_rows, cand_topk_blocks);
+    return max_ctx < ratio ? 0 : size_t(std::min(max_M, detail::kQueries)) * plan.stride();
+}
+
+#ifndef B70_SHARED_HOST_ONLY
+namespace detail {
+template<class Body>
+struct Kernel {
+    Body body;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const { body(it); }
+};
+
+inline void ordered(sycl::queue& q) {
+    require(q.is_in_order(), "DSV41 requires an in-order queue");
+}
+
+template<class Body>
+inline void elements(sycl::queue& q, size_t n, Body body) {
+    ordered(q);
+    require(n && n <= SIZE_MAX - (kWG - 1), "DSV41 invalid launch extent");
+    q.parallel_for(sycl::nd_range<1>{((n - 1) / kWG + 1) * kWG, kWG},
+                   Kernel{[=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_linear_id();
+        if (i < n) body(i);
+    }});
+}
+
+inline float sum16(sycl::sub_group sg, float v) {
+    v += sycl::permute_group_by_xor(sg, v, 8);
+    v += sycl::permute_group_by_xor(sg, v, 4);
+    v += sycl::permute_group_by_xor(sg, v, 2);
+    v += sycl::permute_group_by_xor(sg, v, 1);
+    return v;
+}
+
+using LocalFloats = sycl::local_accessor<float, 1>;
+inline float sum256(sycl::nd_item<1> it, LocalFloats partial, float x) {
+    const auto sg = it.get_sub_group();
+    const int lane = sg.get_local_linear_id();
+    const float v = sum16(sg, x);
+    if (lane == 0) partial[sg.get_group_linear_id()] = v;
+    it.barrier(sycl::access::fence_space::local_space);
+    return sum16(sg, partial[lane]);
+}
+} // namespace detail
+
+inline void rms_norm_f32(sycl::queue& q, const float* x, const float* w, float* y,
+                         int M, int dim, float eps = 1e-20f) {
+    detail::ordered(q);
+    detail::require(M > 0 && dim > 0 && detail::valid_eps(eps), "DSV41 invalid RMSNorm");
+    const size_t n = detail::product(M, dim);
+    detail::check_buffers({{y, n}}, {{x, x == y ? 0 : n}, {w, size_t(dim)}});
+    q.submit([&](sycl::handler& h) {
+        detail::LocalFloats partial(16, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
+            const size_t lane = it.get_local_linear_id(), off = it.get_group(0) * dim;
+            float ss = 0;
+            for (size_t i = lane; i < size_t(dim); i += 256) ss += x[off + i] * x[off + i];
+            const float r = 1.0f / sycl::sqrt(detail::sum256(it, partial, ss) / dim + eps);
+            for (size_t i = lane; i < size_t(dim); i += 256) y[off + i] = (x[off + i] * r) * w[i];
+        }});
+    });
+}
+
+inline void scale_f32(sycl::queue& q, float* x, size_t n, float scale) {
+    detail::ordered(q);
+    detail::require(n && std::isfinite(scale), "DSV41 invalid scale");
+    detail::check_buffers({{x, n}});
+    detail::elements(q, n, [=](size_t i) { x[i] *= scale; });
+}
+
+inline void matmul_f32_f32acc(sycl::queue& q, const float* W_nk, const float* X_mk, float* Y_mn,
+                               int M, int N, int K, const float* bias_n = nullptr) {
+    detail::ordered(q);
+    detail::require(M > 0 && N > 0 && K > 0, "DSV41 invalid matmul");
+    const size_t outputs = detail::product(M, N);
+    detail::check_buffers({{Y_mn, outputs}}, {{W_nk, detail::product(N, K)}, {X_mk, detail::product(M, K)},
+                                             {bias_n, bias_n ? size_t(N) : 0}});
+    const size_t threads = detail::product(outputs, 16);
+    q.parallel_for(sycl::nd_range<1>{threads, 16}, detail::Kernel{[=](sycl::nd_item<1> it) {
+        const size_t i = it.get_group(0), lane = it.get_local_linear_id();
+        const float* x = X_mk + (i / N) * K;
+        const float* w = W_nk + (i % N) * K;
+        float dot = 0;
+        for (size_t d = lane; d < size_t(K); d += 16) dot += x[d] * w[d];
+        dot = detail::sum16(it.get_sub_group(), dot);
+        if (!lane) Y_mn[i] = bias_n ? dot + bias_n[i % N] : dot;
+    }});
+}
+
+inline void rope_last64_inplace_f32(sycl::queue& q, float* x, int pos0, const int32_t* pos_dev,
+                                     int M, int n_heads, int head_dim, int ratio, bool forward) {
+    detail::ordered(q);
+    detail::require(M > 0 && n_heads > 0 && head_dim >= kRopeDim && head_dim % 2 == 0,
+                    "DSV41 invalid RoPE shape");
+    if (!pos_dev) detail::end_pos(pos0, M);
+    const auto rope = detail::resolve_rope(ratio);
+    const size_t vectors = detail::product(M, n_heads);
+    detail::check_buffers({{x, detail::product(vectors, head_dim)}}, {{pos_dev, pos_dev ? size_t(M) : 0}});
+    detail::elements(q, vectors * 32, [=](size_t i) {
+        const int m = (i / 32) / n_heads;
+        const int pos = pos_dev ? pos_dev[m] : pos0 + m;
+        const float theta = rope.angle(pos, i % 32);
+        const float c = sycl::cos(theta) * rope.magnitude, s = sycl::sin(theta) * rope.magnitude;
+        detail::rotate(x + (i / 32) * head_dim + (head_dim - kRopeDim) + 2 * (i % 32), c, forward ? s : -s);
+    });
+}
+
+struct RawWindowCache {
+    sycl::half* ring_f16 = nullptr;
+    size_t vram_bytes = 0;
+
+    void init(sycl::queue& q) {
+        detail::ordered(q);
+        detail::require(!ring_f16 && !vram_bytes, "DSV41 window already allocated");
+        ring_f16 = sycl::malloc_device<sycl::half>(kSwa * kHeadDim, q);
+        if (!ring_f16) throw std::bad_alloc();
+        vram_bytes = kSwa * kHeadDim * sizeof(sycl::half);
+        try { reset(q); } catch (...) { free(q); throw; }
+    }
+    void free(sycl::queue& q) noexcept {
+        if (!q.is_in_order() || !ring_f16) return;
+        try {
+            q.wait();
+            sycl::free(ring_f16, q);
+            ring_f16 = nullptr;
+            vram_bytes = 0;
+        } catch (...) {}
+    }
+    void reset(sycl::queue& q) {
+        detail::ordered(q);
+        detail::require(ring_f16 && vram_bytes == kSwa * kHeadDim * sizeof(sycl::half),
+                        "DSV41 uninitialized window");
+        q.memset(ring_f16, 0, vram_bytes);
+    }
+};
+
+struct CompressedSourceCache {
+    int ratio = 0;
+    int max_rows = 0;
+    sycl::half* rows_f16 = nullptr;
+    float* pending_kv = nullptr;
+    float* pending_gate = nullptr;
+    size_t vram_bytes = 0;
+
+    void init(sycl::queue& q, int ratio_in, int max_ctx) {
+        detail::ordered(q);
+        detail::require(!rows_f16 && !pending_kv && !pending_gate && !vram_bytes &&
+                        (ratio_in == 1 || ratio_in == 2) && max_ctx > 0, "DSV41 invalid cache init");
+        ratio = ratio_in;
+        max_rows = detail::ceil_div(max_ctx, ratio);
+        const size_t n = detail::product(max_rows, kCompRowHalfs);
+        vram_bytes = n * sizeof(sycl::half);
+        try {
+            rows_f16 = sycl::malloc_device<sycl::half>(n, q);
+            if (!rows_f16) throw std::bad_alloc();
+            if (ratio == 2) {
+                pending_kv = sycl::malloc_device<float>(2 * kHeadDim, q);
+                if (!pending_kv) throw std::bad_alloc();
+                pending_gate = pending_kv + kHeadDim;
+                vram_bytes += 2 * kHeadDim * sizeof(float);
+            }
+            reset(q);
+        } catch (...) { free(q); throw; }
+    }
+    void free(sycl::queue& q) noexcept {
+        if (!q.is_in_order()) return;
+        try {
+            if (rows_f16 || pending_kv) q.wait();
+            if (rows_f16) sycl::free(rows_f16, q);
+            rows_f16 = nullptr;
+            if (pending_kv) sycl::free(pending_kv, q);
+            pending_kv = pending_gate = nullptr;
+            max_rows = ratio = 0;
+            vram_bytes = 0;
+        } catch (...) {}
+    }
+    void reset(sycl::queue& q) {
+        detail::ordered(q);
+        detail::require((ratio == 1 || ratio == 2) && max_rows > 0, "DSV41 invalid cache");
+        const size_t pending = ratio == 2 ? kHeadDim : 0;
+        const size_t n = size_t(max_rows) * kCompRowHalfs;
+        detail::check_buffers({{rows_f16, n}, {pending_kv, pending}, {pending_gate, pending}});
+        q.memset(rows_f16, 0, n * sizeof(sycl::half));
+        if (pending) {
+            q.memset(pending_kv, 0, pending * sizeof(float));
+            q.memset(pending_gate, 0, pending * sizeof(float));
+        }
+    }
+};
+
+// Caller supplies consecutive chunks and retains the pending FP32 pair state
+// across calls. Scratch needs num_rows * (512, 128, 1) elements respectively.
+// The projection callback must enqueue on q and consume the unrotated latent.
+template<class LaunchIdxKFn>
+inline CommitRange commit_compressed_source(
+    sycl::queue& q, CompressedSourceCache& cache, const float* state_kv_dev,
+    const float* state_gate_dev, const float* comp_norm_w, const float* idx_k_norm_w,
+    int pos0, int M, float rms_eps, float* scratch_comp_dev, float* scratch_ik_dev,
+    int32_t* scratch_pos_dev, LaunchIdxKFn&& launch_idx_k) {
+    detail::ordered(q);
+    const int ratio = cache.ratio;
+    const auto range = detail::completed(pos0, M, ratio);
+    detail::require(detail::valid_eps(rms_eps) && detail::ceil_div(pos0 + M, ratio) <= cache.max_rows,
+                    "DSV41 invalid commit range or epsilon");
+    const size_t rows = range.num_rows, n = size_t(M) * kHeadDim;
+    auto* dst = cache.rows_f16;
+    auto* pending_kv = cache.pending_kv;
+    auto* pending_gate = cache.pending_gate;
+    const size_t pending = ratio == 2 ? kHeadDim : 0;
+    detail::check_buffers({{dst, size_t(cache.max_rows) * kCompRowHalfs},
+                           {pending_kv, pending}, {pending_gate, pending},
+                           {scratch_comp_dev, rows * kHeadDim}, {scratch_ik_dev, rows * kIdxDim},
+                           {scratch_pos_dev, rows}},
+                          {{state_kv_dev, n}, {state_gate_dev, ratio == 2 || state_gate_dev ? n : 0},
+                           {comp_norm_w, kHeadDim}, {idx_k_norm_w, kIdxDim}});
+    if (rows) {
+        detail::elements(q, rows * kHeadDim, [=](size_t i) {
+            const int block = i / kHeadDim, d = i % kHeadDim;
+            const int pos = (range.first_row + block) * ratio;
+            if (!d) scratch_pos_dev[block] = pos;
+            if (ratio == 1) {
+                scratch_comp_dev[i] = state_kv_dev[i];
+            } else {
+                const size_t odd = size_t(pos + 1 - pos0) * kHeadDim + d;
+                const float a = pos < pos0 ? pending_kv[d] : state_kv_dev[odd - kHeadDim];
+                const float ga = pos < pos0 ? pending_gate[d] : state_gate_dev[odd - kHeadDim];
+                scratch_comp_dev[i] = detail::pool_pair(a, state_kv_dev[odd], ga, state_gate_dev[odd]);
+            }
+        });
+        rms_norm_f32(q, scratch_comp_dev, comp_norm_w, scratch_comp_dev, range.num_rows, kHeadDim, rms_eps);
+        launch_idx_k(static_cast<const float*>(scratch_comp_dev), scratch_ik_dev, range.num_rows);
+        rms_norm_f32(q, scratch_ik_dev, idx_k_norm_w, scratch_ik_dev, range.num_rows, kIdxDim, rms_eps);
+        rope_last64_inplace_f32(q, scratch_comp_dev, 0, scratch_pos_dev, range.num_rows, 1, kHeadDim, ratio, true);
+        rope_last64_inplace_f32(q, scratch_ik_dev, 0, scratch_pos_dev, range.num_rows, 1, kIdxDim, ratio, true);
+        detail::elements(q, rows * kCompRowHalfs, [=](size_t i) {
+            const size_t row = i / kCompRowHalfs, d = i % kCompRowHalfs;
+            const float v = d < kHeadDim ? scratch_comp_dev[row * kHeadDim + d]
+                                         : scratch_ik_dev[row * kIdxDim + (d - kHeadDim)];
+            dst[size_t(range.first_row) * kCompRowHalfs + i] = sycl::half(v);
+        });
+    }
+    // A chunk can both consume and replace pending state. Write it only after
+    // all readers have finished, including when the chunk completes no row.
+    if (ratio == 2 && (pos0 + M) % 2) {
+        q.memcpy(pending_kv, state_kv_dev + n - kHeadDim, kHeadDim * sizeof(float));
+        q.memcpy(pending_gate, state_gate_dev + n - kHeadDim, kHeadDim * sizeof(float));
+    }
+    return range;
+}
+
+inline void select_lightning_topk(
+    sycl::queue& q, const sycl::half* comp_rows_f16, const float* iq_rot_dev,
+    const float* iw_scaled_dev, int pos0, int M, int ratio, bool pick_cand_blocks,
+    const int32_t* cand_blocks_in, int k_blk_in, int32_t* cand_blocks_out, int& k_blk_out,
+    int32_t* topk_sorted_out, int& k_sel_out, float* scratch_scores_dev, size_t scratch_floats_cap,
+    int32_t* scratch_idx_dev, size_t scratch_idx_cap, int top_k_rows = kTopK,
+    int cand_block_size = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks) {
+    detail::ordered(q);
+    const int end = detail::end_pos(pos0, M), bs = cand_block_size;
+    const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
+    const size_t need = select_scratch_floats(M, end, ratio, top_k_rows, cand_topk_blocks);
+    const int n_comp = end / ratio;
+    detail::require(&k_blk_out != &k_sel_out && bs > 0 && bs <= detail::kTile,
+                    "DSV41 invalid Lightning block size or output lengths");
+    k_blk_out = k_sel_out = 0;
+    if (!n_comp) return;
+    const int blocks = detail::ceil_div(n_comp, bs);
+    const int kb = pick_cand_blocks ? std::min(blocks, cand_topk_blocks) : 0;
+    const int kr = std::min(n_comp, top_k_rows);
+    const bool restricted = cand_blocks_in != nullptr;
+    detail::require((restricted ? !pick_cand_blocks && k_blk_in > 0 && k_blk_in <= cand_topk_blocks
+                                : k_blk_in == 0) &&
+                    scratch_floats_cap >= need && scratch_idx_cap >= need,
+                    "DSV41 invalid candidate list or insufficient selection scratch");
+    detail::check_buffers({{scratch_scores_dev, need}, {scratch_idx_dev, need},
+                           {cand_blocks_out, size_t(M) * kb}, {topk_sorted_out, size_t(M) * kr}},
+                          {{comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
+                           {iq_rot_dev, size_t(M) * kIdxHeads * kIdxDim},
+                           {iw_scaled_dev, size_t(M) * kIdxHeads}, {cand_blocks_in, size_t(M) * k_blk_in}});
+    k_blk_out = kb;
+    k_sel_out = kr;
+    const int tile = detail::kTile / bs * bs;
+    const int total = restricted ? k_blk_in * bs : n_comp;
+    const int stride = layout.stride();
+    for (int first = 0; first < M;) {
+        const int batch = std::min(M - first, detail::kQueries);
+        if (restricted) {
+            // Sort a private copy of each candidate list in SLM. Drop duplicate
+            // and invalid IDs before any dot products, even across tile boundaries.
+            const int cap = detail::sort_size(k_blk_in);
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<uint32_t, 1> ids(cap, h);
+                h.parallel_for(sycl::nd_range<1>{size_t(batch) * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
+                    const int t = it.get_group(0), lane = it.get_local_linear_id();
+                    const auto* src = cand_blocks_in + size_t(t + first) * k_blk_in;
+                    auto* dst = scratch_idx_dev + t * stride + layout.block_offset();
+                    detail::unique_blocks(src, dst, k_blk_in, blocks, ids, lane, 256,
+                                          [&]() { it.barrier(sycl::access::fence_space::local_space); });
+                }});
+            });
+        }
+        for (int base = 0; base < total;) {
+            const int count = std::min(total - base, tile);
+            const bool last = base + count == total;
+            const int tile_blocks = detail::ceil_div(count, bs);
+            // One SG16 per row. Each lane has eight terms per head and the
+            // same fixed tree. ReLU precedes multiplication by the signed iw.
+            q.parallel_for(sycl::nd_range<1>{size_t(batch) * count * 16, 16}, detail::Kernel{[=](sycl::nd_item<1> it) {
+                const int t = it.get_group(0) / count, i = it.get_group(0) % count;
+                const int lane = it.get_local_linear_id(), m = first + t;
+                const int off = t * stride;
+                const auto* list = restricted ? scratch_idx_dev + off + layout.block_offset() : nullptr;
+                const int row = detail::candidate_row(list, base + i, bs, n_comp);
+                float score = detail::neg_inf;
+                if (row < (pos0 + m + 1) / ratio) {
+                    const auto* k = comp_rows_f16 + size_t(row) * kCompRowHalfs + kHeadDim;
+                    const auto* iq = iq_rot_dev + size_t(m) * kIdxHeads * kIdxDim;
+                    score = 0;
+#pragma unroll 1
+                    for (int h = 0; h < kIdxHeads; ++h) {
+                        float dot = 0;
+#pragma unroll
+                        for (int d = 0; d < kIdxDim; d += 16)
+                            dot += iq[h * kIdxDim + d + lane] * float(k[d + lane]);
+                        dot = detail::sum16(it.get_sub_group(), dot);
+                        score += sycl::fmax(dot, 0.0f) * iw_scaled_dev[size_t(m) * kIdxHeads + h];
+                    }
+                }
+                if (!lane) {
+                    scratch_scores_dev[off + i] = score;
+                    scratch_idx_dev[off + i] = row;
+                }
+            }});
+
+            // Row and block reductions read the same untouched tile, with
+            // separate carry regions. At most 4096 uint64_t keys (32 KiB SLM).
+            const int cap = detail::sort_size(std::max(count + kr, kb ? tile_blocks + kb : 0));
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<uint64_t, 1> keys(cap, h);
+                const size_t groups = size_t(batch) * (kb ? 2 : 1);
+                h.parallel_for(sycl::nd_range<1>{groups * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
+                    const int group = it.get_group(0), t = group % batch;
+                    const bool pool = group >= batch;
+                    const int m = t + first;
+                    const detail::Merge op{pool ? layout.block_offset() : detail::kTile,
+                                           pool ? tile_blocks : count, pool ? kb : kr,
+                                           pool ? blocks : n_comp, base, bs, (pos0 + m + 1) / ratio, pool, count};
+                    int32_t* dst = nullptr;
+                    if (last) dst = pool ? cand_blocks_out + size_t(m) * kb : topk_sorted_out + size_t(m) * kr;
+                    op.run(scratch_scores_dev + t * stride, scratch_idx_dev + t * stride, dst,
+                           keys, it.get_local_linear_id(), 256,
+                           [&](bool global = false) {
+                               it.barrier(global ? sycl::access::fence_space::global_and_local
+                                                 : sycl::access::fence_space::local_space);
+                           });
+                }});
+            });
+            base += count;
+        }
+        first += batch;
+    }
+}
+
+// Stage the tail before writing any ring slot, including for chunks >128.
+// Scratch capacity: (128 + M) * 512 halves. One work-group per query head.
+// The sink has a logit but no value, so it participates only in max and sum.
+inline void attend_and_update_window(
+    sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
+    const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
+    int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev) {
+    detail::ordered(q);
+    const int end = detail::end_pos(pos0, M);
+    detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK,
+                    "DSV41 invalid attention arguments");
+    const int selected = ratio ? k_sel : 0;
+    const int n_comp = selected ? end / ratio : 0;
+    const size_t n = size_t(M) * kHeads * kHeadDim;
+    auto* ring = raw_cache.ring_f16;
+    detail::check_buffers({{ring, kSwa * kHeadDim}, {scratch_win_f16, (size_t(M) + kSwa) * kHeadDim},
+                           {attn_derope_out_dev, n}},
+                          {{q_rot_dev, n}, {kv_rot_dev, size_t(M) * kHeadDim}, {attn_sinks_dev, kHeads},
+                           {comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
+                           {topk_sorted_dev, size_t(M) * selected}});
+    const int prev = std::min(pos0, kSwa - 1);
+    detail::elements(q, (size_t(prev) + M) * kHeadDim, [=](size_t i) {
+        const int t = i / kHeadDim;
+        if (t < prev) {
+            const int slot = (pos0 - prev + t) % kSwa;
+            scratch_win_f16[i] = ring[slot * kHeadDim + i % kHeadDim];
+        } else {
+            scratch_win_f16[i] = sycl::half(kv_rot_dev[i - prev * kHeadDim]);
+        }
+    });
+    const float scale = 1.0f / std::sqrt(float(kHeadDim));
+    q.submit([&](sycl::handler& h) {
+        detail::LocalFloats logits(kSwa + selected, h), partial(16, h);
+        sycl::local_accessor<int32_t, 1> rows(std::max(1, selected), h);
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * kHeads * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
+            const size_t head = it.get_group(0);
+            const int m = head / kHeads, lane = it.get_local_linear_id();
+            const auto sg = it.get_sub_group();
+            const int pos = pos0 + m, visible = ratio ? (pos + 1) / ratio : 0;
+            const int len = sycl::min(kSwa, pos + 1), count = len + selected;
+            const auto* raw = scratch_win_f16 + size_t(prev + m + 1 - len) * kHeadDim;
+            const float* query = q_rot_dev + head * kHeadDim;
+            const float sink = attn_sinks_dev[head % kHeads];
+            for (int j = lane; j < selected; j += 256) {
+                const int id = topk_sorted_dev[size_t(m) * selected + j];
+                rows[j] = id >= 0 && id < visible ? id : -1;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const auto value = [&](int j) -> const sycl::half* {
+                if (j < len) return raw + j * kHeadDim;
+                const int id = rows[j - len];
+                return id < 0 ? nullptr : comp_rows_f16 + size_t(id) * kCompRowHalfs;
+            };
+            // One subgroup computes each dot. Do not touch a masked cache row.
+            float mx = sink;
+            for (int j = sg.get_group_linear_id(); j < count; j += 16) {
+                const auto* v = value(j);
+                float score = detail::neg_inf;
+                if (v) {
+                    float dot = 0;
+#pragma unroll 4
+                    for (int d = sg.get_local_linear_id(); d < kHeadDim; d += 16)
+                        dot += query[d] * float(v[d]);
+                    score = detail::sum16(sg, dot) * scale;
+                }
+                if (sg.get_local_linear_id() == 0) logits[j] = score;
+                mx = sycl::fmax(mx, score);
+            }
+            mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+            it.barrier(sycl::access::fence_space::local_space);
+            float sum = 0;
+            for (int j = lane; j < count; j += 256) {
+                const float weight = sycl::exp(logits[j] - mx);
+                logits[j] = weight;
+                sum += weight;
+            }
+            const float inv = 1.0f / (detail::sum256(it, partial, sum) + sycl::exp(sink - mx));
+            float lo = 0, hi = 0;
+            for (int j = 0; j < count; ++j) {
+                const auto* v = value(j);
+                if (v) {
+                    lo += logits[j] * float(v[lane]);
+                    hi += logits[j] * float(v[lane + 256]);
+                }
+            }
+            attn_derope_out_dev[head * kHeadDim + lane] = lo * inv;
+            attn_derope_out_dev[head * kHeadDim + lane + 256] = hi * inv;
+        }});
+    });
+    rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, M, kHeads, kHeadDim, ratio, false);
+    const int retained = std::min(M, kSwa);
+    detail::elements(q, size_t(retained) * kHeadDim, [=](size_t i) {
+        const int m = M - retained + int(i / kHeadDim);
+        ring[((pos0 + m) % kSwa) * kHeadDim + i % kHeadDim] =
+            scratch_win_f16[size_t(prev + m) * kHeadDim + i % kHeadDim];
+    });
+}
+
+inline void extract_wo_a_group_in(sycl::queue& q, const float* attn_32768, float* grp_4096, int M, int g) {
+    detail::ordered(q);
+    detail::require(M > 0 && g >= 0 && g < kOGroups, "DSV41 invalid wo_a input group");
+    constexpr int width = kHeads * kHeadDim / kOGroups;
+    const size_t n = size_t(M) * width;
+    detail::check_buffers({{grp_4096, n}}, {{attn_32768, n * kOGroups}});
+    detail::elements(q, n, [=](size_t i) {
+        grp_4096[i] = attn_32768[(i / width * kOGroups + g) * width + i % width];
+    });
+}
+
+inline void insert_wo_a_group_out(sycl::queue& q, const float* grp_1024, float* cat_8192, int M, int g) {
+    detail::ordered(q);
+    detail::require(M > 0 && g >= 0 && g < kOGroups, "DSV41 invalid wo_a output group");
+    const size_t n = size_t(M) * kOLora;
+    detail::check_buffers({{cat_8192, n * kOGroups}}, {{grp_1024, n}});
+    detail::elements(q, n, [=](size_t i) {
+        cat_8192[(i / kOLora * kOGroups + g) * kOLora + i % kOLora] = grp_1024[i];
+    });
+}
+#endif // B70_SHARED_HOST_ONLY
+
+} // namespace b70::dsv41_attn

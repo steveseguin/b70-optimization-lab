@@ -134,6 +134,17 @@ public:
             throw std::runtime_error("bad integer array " + std::string(key));
         std::memcpy(out.data(), v.data, out.size() * size);
     }
+    // Wave-17H (additive): an F32 array, or false when the key is absent. gguf.hpp skips float arrays.
+    bool floats_if_present(std::string_view key, std::vector<float>& out) const {
+        const auto it = kv_.find(key);
+        if (it == kv_.end()) return false;
+        const Value& v = it->second;
+        if (!v.array || v.type != F32 || !v.data || v.count > (1u << 20))
+            throw std::runtime_error("bad float array " + std::string(key));
+        out.resize(size_t(v.count));
+        if (v.count) std::memcpy(out.data(), v.data, out.size() * sizeof(float));
+        return true;
+    }
     Header(const MappedFile& file, unsigned split) : file_(file) {
         if (get<uint32_t>() != 0x46554747 || get<uint32_t>() != 3 ||
             get<uint64_t>() != (split == 0 ? 0u : 1u))
@@ -209,6 +220,31 @@ inline EngramMetadata load_metadata(const std::filesystem::path& shard1) {
     h.integers("deepseek41.ple.head_offsets", p.offsets);
     p.validate();
     return p;
+}
+
+// Wave-17H (additive): per-layer SwiGLU clamp limits (deepseek41.swiglu_clamp_{exp,shexp}, F32 [block_count]).
+// llama.cpp deepseek4.cpp: a missing shexp array copies exp. A missing exp array falls back to `fallback` for every
+// layer and is reported through exp_from_file = false. Limits <= 1e-6 mean "no clamp" in llama.cpp; the caller
+// decides whether it supports that.
+struct SwigluClampLimits {
+    std::vector<float> exp, shexp;
+    bool exp_from_file = false, shexp_from_file = false;
+};
+
+inline SwigluClampLimits load_swiglu_clamp_limits(const std::filesystem::path& shard1, size_t n_layers,
+                                                  float fallback = 10.0f) {
+    MappedFile file(shard1.string());
+    detail::Header h(file, 0);
+    SwigluClampLimits c;
+    c.exp_from_file = h.floats_if_present("deepseek41.swiglu_clamp_exp", c.exp);
+    c.shexp_from_file = h.floats_if_present("deepseek41.swiglu_clamp_shexp", c.shexp);
+    if (!c.exp_from_file) c.exp.assign(n_layers, fallback);
+    if (!c.shexp_from_file) c.shexp = c.exp;
+    if (c.exp.size() < n_layers || c.shexp.size() < n_layers)
+        throw std::runtime_error("DeepSeek41 SwiGLU clamp arrays are shorter than block_count");
+    c.exp.resize(n_layers);
+    c.shexp.resize(n_layers);
+    return c;
 }
 
 struct EngramTable {

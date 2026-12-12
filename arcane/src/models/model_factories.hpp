@@ -8,7 +8,8 @@
 //   - qwen35_tu.cpp       : Qwen35Graph (Qwen3.5 / Qwen3.8 / Ornith / Bonsai)
 //   - lfm3_tu.cpp         : Lfm3Graph (LFM3 / LFM2 / LFM2-VL)
 //   - other_models_tu.cpp : DenseGraph, Gemma4Graph + the shared XeBit4 runtime switches
-//   - mla_moe_tu.cpp      : MlaMoeGraph (deepseek2 / glm4moelite absorbed-latent MLA + sparse MoE, Wave-16B)
+//   - mla_moe_tu.cpp      : MlaMoeGraph (deepseek2 / glm4moelite absorbed-latent MLA + sparse MoE, Wave-16B) and
+//                           DeepSeek41Graph (deepseek41, six-card EP, Wave-17H)
 // Editing one family's graph header recompiles only that family's object (scripts/build.sh B70_REUSE_OBJ=1).
 //
 // Do NOT include device.hpp, xe2_*.hpp, tp_*.hpp or any *_graph.hpp / inkling2_*.hpp here.
@@ -70,6 +71,11 @@ void engine_apply_xebit4_int8_prefill(QualityMode m);
 // (heads, routed experts, the dense FFN and the vocabulary split across ranks); one sequence slot.
 std::unique_ptr<ModelGraphBase> make_mla_moe_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                                bool use_q8_kv, int num_slots);
+// Wave-17H: DeepSeek-V4.1-Flash (deepseek41, 748B-A16B) on exactly six cards: EP=6 routed experts (64 per card for
+// every block), contiguous block owners 0-7 / 8-13 / 14-19 / 20-27 / 28-31 / 32-39, embedding on rank 4, head on
+// rank 5, Engram rows read from NVMe on the host. Lossless only (FP16 KV); one sequence slot. Also in mla_moe_tu.cpp.
+std::unique_ptr<ModelGraphBase> make_deepseek41_graph(const GGUFFile& gguf, const std::vector<int>& cards,
+                                                  int ctx_limit, bool use_q8_kv, int num_slots);
 
 // ---- inkling2_tu.cpp ----------------------------------------------------------------------------------------------
 // The clean-room Inkling graphs behind the part of b70::UniversalEngine's interface the CLI paths use, so --serve,

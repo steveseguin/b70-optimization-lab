@@ -52,6 +52,9 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash expert parallelism on CPU
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -pthread -DB70_SHARED_HOST_ONLY arcane/tests/test_dsv41_ep_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_ep_cpu" && "$RUNNER_TEMP/test_dsv41_ep_cpu"
+      - name: Test DeepSeek-V4.1-Flash attention oracles on CPU
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY -I arcane/include/runtime arcane/tests/test_dsv41_attn_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_attn_cpu" && "$RUNNER_TEMP/test_dsv41_attn_cpu"
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2

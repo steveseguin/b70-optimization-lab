@@ -383,6 +383,7 @@ public:
             for (int s = 0; s < kEpRanks; ++s) n += (s != d && peer_ok_[d][s]) ? 1 : 0;
         return n;
     }
+    size_t total_exchange_bytes() const noexcept { return region_bytes_ * static_cast<size_t>(kEpRanks); }
     const EpPrimitiveStats& stats(int primitive) const { return stats_.at(static_cast<size_t>(primitive)); }
     enum Primitive { kEmbdHandoff = 0, kOwnerState = 1, kMirror = 2, kExchange = 3 };
 

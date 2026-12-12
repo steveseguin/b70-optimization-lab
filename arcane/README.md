@@ -77,7 +77,7 @@ capabilities for the model and version you actually loaded.
 ## Supported models
 
 The [host CLI](tools/b70_engine.cpp) and [engine](src/engine.hpp) dispatch on
-**17 GGUF architecture keys**. Only Qwen4 also loads a safetensors target directory.
+**18 GGUF architecture keys**. Only Qwen4 also loads a safetensors target directory.
 This table describes the **current source**. Use the [v1.6 sweep](../docs/release-notes/arcane-v1.6-sweep-receipts.json)
 for release measurements and the [tracker](../notes/2026-12-06-master-tracker-and-north-star.md)
 for later changes. A model can have several weight variants and a key can cover
@@ -94,6 +94,7 @@ below are engine limits for compatible shapes with enough VRAM.
 | [Ternary-Bonsai](src/models/ptq10_ops.hpp) · `qwen35` | 2.5-27B with Prism rotations and PTQ1_0 | One card, one slot | Embedded MTP. Reduced-precision [XMX prefill](include/kernels/quant/xe2_ptq1.hpp) is limited to eligible lossy work. |
 | [Gemma-4](src/models/gemma4_graph.hpp) · `gemma4` | 26B-A4B MoE (UD-Q8_K_XL), 12B dense, E4B with per-layer embeddings | TP 1/2/4 for compatible 26B and 12B models on one slot. E4B and wide batches use one card. | Assistant MTP and 12B `gemma4uv` images each need one slot. |
 | [MLA MoE](src/models/mla_moe_graph.hpp) · `glm4moelite`, `deepseek2` | GLM-4.7-Flash UD-Q4_K_XL, DeepSeek-Coder-V2-Lite Q4_K_M | TP 1/2/4, one slot | Absorbed-latent FlashMLA and PromptLookup. |
+| [DeepSeek-V4.1-Flash](src/models/deepseek41_graph.hpp) · `deepseek41` | 748B-A16B UD-IQ2_XXS (6 shards, 279.8 GiB) | EP 6 (`--cards 0,1,2,3,4,5`), one slot, lossless FP16 KV | CSA/HCA/SWA/Lightning attention, F=4 HyperConnection, and Shard-6 Q5_K NVMe Engram. |
 | [LFM](src/models/lfm3_graph.hpp) · `lfm3`, `lfm2`, `lfm2moe` | LFM3 NVFP4, LFM2/2.5 dense or MoE, LFM2-VL Q8_0 or Q2_K | One card, one slot | PromptLookup. LFM2-VL uses an `lfm2` or `lfm2v` image projector. |
 | [DenseGraph](src/models/dense_graph.hpp) · `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Llama, Qwen2/3, Qwen3 MoE, Phi3 and MiniCPM5-2B Q4_K_M | TP 1/2/4, up to 64 slots | PromptLookup on one slot. |
 

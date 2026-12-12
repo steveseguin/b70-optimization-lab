@@ -156,6 +156,7 @@ FAMILIES = (
     ("gemma4", "Gemma-4"), ("ornith", "Ornith"), ("qwen35", "Qwen3.5 family"),
     ("ink_wide", "Inkling-2"),
     ("mla_moe", "MLA MoE"),
+    ("deepseek41", "DeepSeek-V4.1-Flash"),
 )
 
 

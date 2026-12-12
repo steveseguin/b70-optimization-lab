@@ -1303,7 +1303,8 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
-                "                 qwen2, llama, phi3\n"
+                "                 qwen2, llama, phi3, deepseek41 (DeepSeek-V4.1-Flash: exactly 6 cards, --slots 1, lossless\n"
+                "                 FP16 KV)\n"
                 "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
@@ -1931,6 +1932,33 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Wave-17H: DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly six cards (blocks split 8/6/6/8/4/8,
+    // 64 routed experts of every block per card), one sequence, lossless with FP16 KV only. Checked before
+    // --print-dispatch so a wrong topology exits 2 without touching 154 GiB of weights.
+    if (detected_arch == "deepseek41") {
+        if (cards.size() != 6) {
+            std::fprintf(stderr, "ERROR: deepseek41 needs exactly six GPUs (--cards 0,1,2,3,4,5; got %zu)\n",
+                         cards.size());
+            return 2;
+        }
+        if (slots != 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: deepseek41 runs one sequence (--slots 1, no --wide-bench)\n");
+            return 2;
+        }
+        if (q8_kv || quality != b70::QualityMode::Lossless) {
+            std::fprintf(stderr, "ERROR: deepseek41 requires lossless FP16 KV (--mode lossless, no --kv q8_0)\n");
+            return 2;
+        }
+        if (!dflash_dir.empty() || (mtp_explicit && mtp_draft != 0)) {
+            std::fprintf(stderr, "ERROR: deepseek41 does not yet support --dflash or --mtp drafting\n");
+            return 2;
+        }
+#if defined(__linux__)
+        // Live free VRAM on all six cards for the load preflight: Sysman must be on before the first SYCL call.
+        setenv("ZES_ENABLE_SYSMAN", "1", 0);
+#endif
+    }
+
     // Wave-12A: validate Gemma-4 + --draft <gemma4-assistant MTP gguf> BEFORE --print-dispatch so invalid
     // invocations always exit 2. Depth: --spec 1..4, else --mtp 0..4, else 3.
     // Wave-12C: qwen35 + --draft <mtp-Qwen3.8-*.gguf> (official blk.N nextn drafter), one sequence, TP 1/2/4.
@@ -1973,6 +2001,11 @@ int main(int argc, char** argv) {
         gemma_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);
     }
 
+    if (detected_arch == "deepseek41" && !p2p_explicit) {
+        if (const char* ep = std::getenv("B70_DSV41_EP_P2P"); ep && std::strcmp(ep, "0") == 0) {
+            p2p_enabled = false;
+        }
+    }
     const char* p2p_str = p2p_enabled ? "auto" : "off";
     if (print_dispatch) {
         const int disp_spec = !dflash_dir.empty() ? spec_k
@@ -1992,6 +2025,7 @@ int main(int argc, char** argv) {
 #if defined(__linux__)
     if (p2p_explicit) {
         setenv("B70_TP_P2P", p2p_enabled ? "1" : "0", 1);
+        if (detected_arch == "deepseek41") setenv("B70_DSV41_EP_P2P", p2p_enabled ? "auto" : "0", 1);
     }
     if (mtp_min_nd_cli > 0) {
         setenv("B70_MTP_MIN_ND", std::to_string(mtp_min_nd_cli).c_str(), 1);
@@ -2004,8 +2038,12 @@ int main(int argc, char** argv) {
     }
 #endif
     if (cards.size() > 1 && !p2p_enabled) {
-        std::fprintf(stderr, "[b70_engine] TP=%zu P2P disabled (%s); using host-staging AllReduce\n",
-                     cards.size(), p2p_explicit ? "--p2p off / --no-p2p" : "B70_TP_P2P=0");
+        const std::string tag = detected_arch == "deepseek41" ? "EP=6" : ("TP=" + std::to_string(cards.size()));
+        std::fprintf(stderr, "[b70_engine] %s P2P disabled (%s); using %s\n",
+                     tag.c_str(),
+                     p2p_explicit ? "--p2p off / --no-p2p"
+                                  : (detected_arch == "deepseek41" ? "B70_TP_P2P=0 / B70_DSV41_EP_P2P=0" : "B70_TP_P2P=0"),
+                     detected_arch == "deepseek41" ? "host-staged EP transport" : "host-staging AllReduce");
     }
     // TP-aware lossless adaptive MTP defaults (overridden by any explicit CLI/env setting).
     // On TP=2/4, per-step TP AllReduce is fixed overhead while marginal verify cost per extra draft

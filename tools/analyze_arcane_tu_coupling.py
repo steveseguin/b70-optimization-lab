@@ -28,7 +28,7 @@ OWNERS = {
     "qwen4": ("qwen4",),
     "qwen35": ("qwen35", "ptq10"),
     "other_models": ("dense", "gemma4"),
-    "mla_moe": ("mla_moe",),
+    "mla_moe": ("mla_moe", "deepseek41"),
     "lfm3": ("lfm3",),
 }
 TUS = (*(f"{MODELS}{name}_tu.cpp" for name in OWNERS), MAIN)

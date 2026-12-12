@@ -1,0 +1,1179 @@
+#pragma once
+// models/deepseek41_graph.hpp — DeepSeek-V4.1-Flash-1017 (arch deepseek41, 748B-A16B) on six Arc Pro B70 (Wave-17H B).
+// Blueprint: notes/2026-12-12-deepseek41-6xb70-blueprint.md. Graph reference: llama.cpp 7d7f0287530b
+// src/models/deepseek41.cpp (graph::graph, build_attention41, build_engram) and llama-graph.cpp (build_moe_ffn).
+//
+// Placement (runtime/dsv41_ep.hpp): rank r holds routed experts [64r, 64r + 64) of EVERY block (EP=6). Everything else
+// in block i lives on dsv41_ep::block_owner(i): 0-7 -> 0, 8-13 -> 1, 14-19 -> 2, 20-27 -> 3, 28-31 -> 4, 32-39 -> 5.
+// token_embd on rank 4 (embedding rows sent once to rank 0), output_norm + output on rank 5. Every KV / top-k source a
+// block reads is on its own card, except KV source 20 for blocks 28-39, which reads a mirror on ranks 4 / 5 that rank 3
+// fills (with the candidate blocks of source 20) right after block 20 commits and selects.
+//
+// Single-pass hyper-connections with the lagged pre-mix: attention collapses with the previous sublayer's pre (the
+// identity [1,0,0,0] at block 0, which equals copy 0 bit for bit because the four streams are replicas), FFN with this
+// block's attention pre, the head with block 39's FFN pre. Engram injects into the streams before block 1 (module 0,
+// rank 0) and block 14 (module 1, rank 2); the NVMe rows of both modules are prefetched before the embedding.
+//
+// Lossless only: FP16 KV (full 16-bit compressed rows and raw windows), FP32 router logits for every M
+// (dsv41_attn::matmul_f32_f32acc, never the FP16 XMX path), BF16 compressor / indexer weights widened exactly to FP32.
+// Row-invariant by default (B70_DSV41_ROW_INVARIANT=1): projections run under VerifyScope in chunks of at most
+// kVerifyChunkMax rows, routed experts one hit at a time, so a token's arithmetic does not depend on how the prompt
+// was split into chunks. EP6 transport moves bytes only; staged and P2P give the same bits (B70_TP_P2P=0 forces staged).
+//
+// Host memory (15 GiB host): weights stream through one 16 MiB pageable staging vector and each consumed mmap range is
+// released (upload_weight*(..., ti.file_ptr)); every pageable copy is followed by its own wait. No sycl::malloc_host,
+// no mlock. Include this header ONLY from mla_moe_tu.cpp.
+
+#include "model_sampling.hpp"
+#include "device.hpp"
+#include "dispatch_m.hpp"
+#include "xe2_gemv.hpp"
+#include "xe2_dsv41_hc.hpp"
+#include "xe2_dsv41_moe.hpp"
+#include "xe2_dsv41_attn.hpp"
+#include "dsv41_ep.hpp"
+#include "deepseek41_engram.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace b70 {
+
+namespace dsv41_graph_detail {
+
+inline constexpr int kLayers = 40, kEmbd = 5120, kVocab = 129280;
+inline constexpr int kExperts = 384, kTopK = 6, kFf = 2304, kRanks = 6, kLocalExperts = kExperts / kRanks;
+inline constexpr int kQLora = 1280, kHeads = 64, kHeadDim = 512, kRope = 64, kQDim = kHeads * kHeadDim;
+inline constexpr int kOGroups = 8, kOLora = 1024, kOGroupIn = kQDim / kOGroups, kOCat = kOGroups * kOLora;
+inline constexpr int kIdxHeads = 32, kIdxDim = 128, kIdxQ = kIdxHeads * kIdxDim;
+inline constexpr int kHc = 4, kStream = kHc * kEmbd, kMix = (2 + kHc) * kHc;
+inline constexpr int kEngramCols = 24, kEngramWidth = 256, kEngramIn = kEngramCols * kEngramWidth;
+inline constexpr int kEngramOut = (kHc + 1) * kEmbd;
+inline constexpr int kSwa = 128, kTopKRows = 512, kCandBlock = 8, kCandTopKBlocks = 2048, kCandSource = 20;
+inline constexpr int kDefaultChunk = 64, kMaxChunk = 256;
+
+// The frozen Track A contract, the HC / MoE kernels and the EP6 communicator must agree with this graph's geometry.
+static_assert(dsv41_attn::kDim == kEmbd && dsv41_attn::kQLora == kQLora && dsv41_attn::kHeads == kHeads);
+static_assert(dsv41_attn::kHeadDim == kHeadDim && dsv41_attn::kRopeDim == kRope);
+static_assert(dsv41_attn::kOGroups == kOGroups && dsv41_attn::kOLora == kOLora);
+static_assert(dsv41_attn::kIdxHeads == kIdxHeads && dsv41_attn::kIdxDim == kIdxDim && dsv41_attn::kSwa == kSwa);
+static_assert(dsv41_attn::kCompRowHalfs == kHeadDim + kIdxDim && dsv41_attn::kTopK == kTopKRows);
+static_assert(dsv41_attn::kCandBlockSize == kCandBlock && dsv41_attn::kCandTopKBlocks == kCandTopKBlocks);
+static_assert(dsv41_hc::D == uint32_t(kEmbd) && dsv41_hc::S == uint32_t(kHc) && dsv41_hc::MIX_OUT == uint32_t(kMix));
+static_assert(dsv41_ep::kEpRanks == kRanks && dsv41_ep::kNumBlocks == kLayers && dsv41_ep::kTotalExperts == kExperts);
+static_assert(dsv41_ep::kExpertsPerRank == kLocalExperts && dsv41_ep::kTopK == kTopK && dsv41_ep::kEmbd == kEmbd);
+static_assert(dsv41_ep::kStreamFloats == kStream && dsv41_ep::kCompRowHalfs == kHeadDim + kIdxDim);
+static_assert(dsv41_ep::block_owner(kCandSource) == dsv41_ep::kSource20OwnerRank);
+static_assert(dsv41_engram::kCols == size_t(kEngramCols) && dsv41_engram::kWidth == size_t(kEngramWidth));
+
+inline const char* type_name(uint32_t t) {
+    switch (t) {
+        case GGML_F32: return "F32";
+        case GGML_BF16: return "BF16";
+        case GGML_Q8_0: return "Q8_0";
+        case GGML_Q6_K: return "Q6_K";
+        case GGML_Q5_K: return "Q5_K";
+        case GGML_Q2_K: return "Q2_K";
+        case GGML_IQ1_S: return "IQ1_S";
+        case GGML_IQ2_XXS: return "IQ2_XXS";
+        case GGML_IQ2_XS: return "IQ2_XS";
+        case GGML_IQ2_S: return "IQ2_S";
+        case GGML_IQ3_XXS: return "IQ3_XXS";
+        default: return "other";
+    }
+}
+
+// Projection types this graph sends to launch_gemm. Anything else fails at load, not mid-forward.
+inline bool dense_type_ok(uint32_t t) { return t == GGML_Q8_0 || t == GGML_Q6_K || t == GGML_Q5_K; }
+inline bool expert_type_ok(uint32_t t) {
+    return t == GGML_IQ1_S || t == GGML_IQ2_XXS || t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_IQ3_XXS ||
+           t == GGML_Q2_K;
+}
+
+inline std::string shape_str(const TensorInfo& t) {
+    std::string s = "[";
+    for (uint32_t i = 0; i < t.n_dims; ++i) s += (i ? ", " : "") + std::to_string(t.ne[i]);
+    return s + "] " + type_name(t.type);
+}
+
+inline const TensorInfo& tensor(const GGUFFile& g, const std::string& name, std::initializer_list<int64_t> shape) {
+    const TensorInfo* t = g.find(name);
+    if (!t) throw std::invalid_argument("DeepSeek41: missing tensor " + name);
+    if (t->n_dims != shape.size() || !std::equal(shape.begin(), shape.end(), t->ne,
+            [](int64_t want, uint64_t got) { return want > 0 && uint64_t(want) == got; }))
+        throw std::invalid_argument("DeepSeek41: unexpected shape " + shape_str(*t) + " for " + name);
+    if (!t->host_ptr || !t->nbytes) throw std::invalid_argument("DeepSeek41: unmapped tensor " + name);
+    return *t;
+}
+
+inline int64_t meta_int(const GGUFFile& g, const std::string& key) {
+    const auto it = g.meta_i.find(key);
+    if (it == g.meta_i.end()) throw std::invalid_argument("DeepSeek41: missing GGUF key " + key);
+    return it->second;
+}
+
+inline double meta_float(const GGUFFile& g, const std::string& key) {
+    const auto it = g.meta_f.find(key);
+    if (it == g.meta_f.end()) throw std::invalid_argument("DeepSeek41: missing GGUF key " + key);
+    return it->second;
+}
+
+inline std::vector<int64_t> meta_ints(const GGUFFile& g, const std::string& key) {
+    const auto it = g.meta_ia.find(key);
+    if (it == g.meta_ia.end()) throw std::invalid_argument("DeepSeek41: missing GGUF array " + key);
+    return it->second;
+}
+
+inline size_t round_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
+
+inline long long mem_available_mib() {
+#if defined(__linux__)
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    long long kb = -1;
+    while (std::fgets(line, sizeof(line), f))
+        if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
+    std::fclose(f);
+    return kb < 0 ? -1 : kb / 1024;
+#else
+    return -1;
+#endif
+}
+
+} // namespace dsv41_graph_detail
+
+class DeepSeek41Graph final : public ModelGraph {
+    using Clock = std::chrono::steady_clock;
+
+    struct ExpertBank {
+        DevWeight gate, up, down;  // 64 local experts each; gate / up / down types are independent per block
+    };
+    struct Block {
+        int il = 0, owner = 0, ratio = 0, kv_src = -1, topk_src = -1, engram = -1;
+        bool kv_source = false, topk_source = false, cand_source = false;
+        float clamp_exp = 10.0f, clamp_shexp = 10.0f;
+        float *attn_norm = nullptr, *attn_sinks = nullptr, *q_a_norm = nullptr, *kv_norm = nullptr;
+        float* ffn_norm = nullptr;
+        DevWeight wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, engram_kv;
+        float *hc_attn_fn = nullptr, *hc_attn_base = nullptr, *hc_attn_scale = nullptr;
+        float *hc_ffn_fn = nullptr, *hc_ffn_base = nullptr, *hc_ffn_scale = nullptr;
+        float *router = nullptr, *exp_probs_b = nullptr;
+        float *comp_kv = nullptr, *comp_gate = nullptr, *comp_norm = nullptr;  // KV sources
+        float *idx_attn_k = nullptr, *idx_k_norm = nullptr;                    // KV sources
+        float *idx_q_b = nullptr, *idx_proj = nullptr;                         // top-k sources
+        float* engram_gate = nullptr;                                          // Engram blocks
+    };
+    // Per-card runtime buffers, [max_chunk, ...] unless noted.
+    struct Rank {
+        float *streams = nullptr, *pre_prev = nullptr;
+        float *pre_a = nullptr, *post_a = nullptr, *comb_a = nullptr, *pre_f = nullptr, *post_f = nullptr, *comb_f = nullptr;
+        float *cur = nullptr, *qa = nullptr, *qr = nullptr, *q = nullptr, *kv_raw = nullptr, *kv = nullptr;
+        float *attn = nullptr, *grp_in = nullptr, *grp_out = nullptr, *cat = nullptr, *attn_out = nullptr;
+        float *state_kv = nullptr, *state_gate = nullptr;
+        float *scratch_comp = nullptr, *scratch_ik = nullptr;
+        int32_t* scratch_pos = nullptr;
+        float *iq = nullptr, *iw = nullptr, *sel_scores = nullptr;
+        int32_t *cand = nullptr, *sel_idx = nullptr;   // cand [M, 2048]: source 20's blocks on ranks 3, 4, 5
+        size_t sel_cap = 0;
+        sycl::half* win_scratch = nullptr;
+        float *router_logits = nullptr, *route_w = nullptr;
+        int32_t* route_ids = nullptr;
+        float *sh_g = nullptr, *sh_u = nullptr, *sh_a = nullptr, *sh_out = nullptr, *moe_out = nullptr;
+        float *ex_g = nullptr, *ex_u = nullptr, *ex_a = nullptr;   // one routed-expert row [2304]
+        float *engram_in = nullptr, *engram_kv_out = nullptr;      // cards owning an Engram block
+        int32_t* tokens = nullptr;                                 // rank 4
+        float* embd = nullptr;                                     // rank 4 (lookup) and rank 0 (received rows)
+        float *head_in = nullptr, *logits = nullptr;               // rank 5
+        int32_t* argmax = nullptr;                                 // rank 5
+        size_t extra_vram = 0;   // Track A caches allocated outside DeviceContext::alloc_dev
+    };
+
+    // ---- configuration --------------------------------------------------------------------------------------------
+    ModelConfig cfg;
+    int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
+    bool row_invariant = true, trace = false, state_valid = true;
+    float rms_eps = 1e-20f, hc_eps = 1e-6f, weights_scale = 1.5f;
+    int hc_iters = 20;
+    std::vector<Block> blocks;
+    std::vector<std::array<ExpertBank, dsv41_graph_detail::kRanks>> experts;
+
+    // ---- Engram (host) --------------------------------------------------------------------------------------------
+    std::unique_ptr<dsv41_engram::EngramHistoryState> engram_hist;
+    std::unique_ptr<dsv41_engram::DeepSeek41EngramReader> engram_reader;
+    std::vector<int32_t> engram_rows;                     // [M, 2, 24]
+    std::array<std::vector<int32_t>, 2> module_rows;      // [M, 24] per module
+    std::array<uint64_t, 2> engram_gen{};
+    std::vector<float> engram_host;                       // [M, 6144] pageable FP32 rows
+    std::vector<int32_t> host_ids;                        // [M, 6]
+    std::vector<float> host_w;                            // [M, 6]
+    std::vector<std::vector<int32_t>> sample_histories_;
+
+    // ---- telemetry ------------------------------------------------------------------------------------------------
+    uint64_t n_chunks = 0, n_tokens = 0, n_handoffs = 0, n_hits = 0;
+    std::array<uint64_t, 2> engram_wait_ns{};
+    double forward_s = 0.0;
+
+    // ---- device state. Declaration order is destruction order reversed: devs outlive every buffer, cache and the
+    // communicator (ep_comm is declared last, so ~Dsv41Ep6Comm runs before any DeviceContext queue or context dies).
+    std::vector<DeviceContext> devs;
+    std::array<Rank, dsv41_graph_detail::kRanks> ranks{};
+    DevWeight tok_embd, output_w;
+    float* output_norm = nullptr;
+    std::array<dsv41_attn::RawWindowCache, dsv41_graph_detail::kLayers> windows{};
+    std::array<dsv41_attn::CompressedSourceCache, dsv41_graph_detail::kLayers> sources{};  // KV sources only
+    std::array<dsv41_attn::CompressedSourceCache, 2> mirrors{};                              // source 20 on ranks 4, 5
+    std::array<bool, dsv41_graph_detail::kLayers> window_live{}, source_live{};
+    std::array<bool, 2> mirror_live{};
+    std::array<int32_t*, dsv41_graph_detail::kLayers> topk_rows{};  // [M, 512] on the source's owner
+    std::array<int, dsv41_graph_detail::kLayers> k_sel{};
+    int last_k_blk = 0;
+    dsv41_attn::CommitRange last_commit20{};
+    std::unique_ptr<dsv41_ep::Dsv41Ep6Comm> ep_comm;
+
+    // =================================================================================================================
+    // Configuration
+    // =================================================================================================================
+    void validate_and_plan(const GGUFFile& g, size_t n_cards, bool use_q8_kv, int num_slots) {
+        using namespace dsv41_graph_detail;
+        const std::string p = "deepseek41.";
+        if (cfg.arch != "deepseek41") throw std::invalid_argument("DeepSeek41: architecture is " + cfg.arch);
+        if (n_cards != size_t(kRanks))
+            throw std::invalid_argument("DeepSeek41 needs exactly 6 cards (--cards 0,1,2,3,4,5), got " +
+                                        std::to_string(n_cards));
+        if (num_slots != 1) throw std::invalid_argument("DeepSeek41 runs one sequence slot (--slots 1)");
+        if (use_q8_kv) throw std::invalid_argument("DeepSeek41 requires lossless FP16 KV (no --kv q8_0)");
+        if (cfg.n_layers != kLayers || cfg.nextn_predict_layers != 0 || cfg.n_embd != kEmbd ||
+            cfg.n_heads != kHeads || cfg.head_dim != kHeadDim || cfg.rope_dim != kRope || cfg.vocab_size != kVocab ||
+            cfg.expert_count != kExperts || cfg.expert_used_count != kTopK || cfg.expert_ff_len != kFf ||
+            cfg.expert_shared_ff_len != kFf || cfg.hc_mult != kHc || cfg.indexer_n_head != kIdxHeads ||
+            cfg.indexer_head_dim != kIdxDim || cfg.indexer_top_k != kTopKRows ||
+            cfg.compress_ratios.size() < size_t(kLayers))
+            throw std::invalid_argument("DeepSeek41: geometry differs from DeepSeek-V4.1-Flash (40 x 5120, 64 x 512 "
+                                        "heads, 384 x 6 experts of 2304, HC 4, indexer 32 x 128 top 512)");
+        const auto want_i = [&](const char* key, int64_t v) {
+            if (meta_int(g, p + key) != v)
+                throw std::invalid_argument(std::string("DeepSeek41: ") + p + key + " = " +
+                                            std::to_string(meta_int(g, p + key)) + ", expected " + std::to_string(v));
+        };
+        want_i("attention.q_lora_rank", kQLora);
+        want_i("attention.head_count_kv", 1);
+        want_i("attention.value_length", kHeadDim);
+        want_i("attention.sliding_window", kSwa);
+        want_i("attention.output_group_count", kOGroups);
+        want_i("attention.output_lora_rank", kOLora);
+        want_i("expert_gating_func", 4);          // sqrt(softplus(logits))
+        want_i("expert_weights_norm", 1);
+        want_i("expert_shared_count", 1);
+        want_i("attention.indexer.candidate_source_layer", kCandSource);
+        want_i("attention.indexer.candidate_top_k_blocks", kCandTopKBlocks);
+        want_i("attention.indexer.candidate_block_size", kCandBlock);
+        want_i("embedding_length_per_layer_input", kEngramWidth);
+        want_i("rope.scaling.original_context_length", 65536);
+        const auto want_f = [&](const char* key, double v) {
+            const double got = meta_float(g, p + key);
+            if (!(std::abs(got - v) <= 1e-6 * std::abs(v)))
+                throw std::invalid_argument(std::string("DeepSeek41: ") + p + key + " = " + std::to_string(got) +
+                                            ", the attention kernels assume " + std::to_string(v));
+        };
+        want_f("rope.freq_base", 10000.0);
+        want_f("attention.compress_rope_freq_base", 160000.0);
+        want_f("rope.scaling.factor", 16.0);
+        want_f("rope.scaling.yarn_beta_fast", 32.0);
+        want_f("rope.scaling.yarn_beta_slow", 1.0);
+        rms_eps = cfg.rms_eps;
+        weights_scale = cfg.expert_weights_scale;
+        hc_eps = static_cast<float>(meta_float(g, p + "hyper_connection.epsilon"));
+        hc_iters = static_cast<int>(meta_int(g, p + "hyper_connection.sinkhorn_iterations"));
+        if (!(rms_eps > 0.0f) || !std::isfinite(rms_eps) || !(hc_eps > 0.0f) || !std::isfinite(hc_eps) ||
+            hc_iters < 1 || hc_iters > 1000 || !(weights_scale > 0.0f) || !std::isfinite(weights_scale))
+            throw std::invalid_argument("DeepSeek41: invalid RMS / HC epsilon, Sinkhorn iterations or weight scale");
+        if (meta_ints(g, p + "attention.kv_source_layers") != std::vector<int64_t>{2, 8, 14, 20} ||
+            meta_ints(g, p + "attention.indexer.source_layers") != std::vector<int64_t>{2, 8, 14, 20, 24, 28, 32, 36} ||
+            meta_ints(g, p + "ple.layers") != std::vector<int64_t>{1, 14})
+            throw std::invalid_argument("DeepSeek41: KV / indexer source or Engram layers differ from the six-card "
+                                        "placement (KV 2/8/14/20, indexer 2..36 step, Engram 1/14)");
+
+        // llama_model_deepseek41::load_arch_hparams: each compressed block reads the latest source at or before it.
+        const auto kv_list = meta_ints(g, p + "attention.kv_source_layers");
+        const auto idx_list = meta_ints(g, p + "attention.indexer.source_layers");
+        const auto has = [](const std::vector<int64_t>& v, int il) { return std::find(v.begin(), v.end(), il) != v.end(); };
+        blocks.assign(kLayers, Block{});
+        int last_kv = -1, last_idx = -1;
+        for (int il = 0; il < kLayers; ++il) {
+            Block& b = blocks[il];
+            b.il = il;
+            b.owner = dsv41_ep::block_owner(il);
+            b.ratio = cfg.compress_ratios[il];
+            b.kv_source = has(kv_list, il);
+            b.topk_source = has(idx_list, il);
+            b.cand_source = il == kCandSource;
+            if ((b.kv_source || b.topk_source) && b.ratio == 0)
+                throw std::invalid_argument("DeepSeek41: source block " + std::to_string(il) + " has ratio 0");
+            last_kv = b.kv_source ? il : last_kv;
+            last_idx = b.topk_source ? il : last_idx;
+            if (b.ratio == 0) continue;
+            if (b.ratio > 2 || last_kv < 0 || last_idx < last_kv || cfg.compress_ratios[last_kv] != b.ratio ||
+                cfg.compress_ratios[last_idx] != b.ratio)
+                throw std::invalid_argument("DeepSeek41: block " + std::to_string(il) +
+                                            " has a ratio without a matching KV / indexer source");
+            b.kv_src = last_kv;
+            b.topk_src = last_idx;
+            // Card locality: every source a block reads is on its own card, except the source-20 mirror on 4 / 5.
+            const int kv_owner = dsv41_ep::block_owner(b.kv_src);
+            const bool mirror_ok = b.kv_src == kCandSource &&
+                                   (b.owner == dsv41_ep::kSource20MirrorRanks[0] ||
+                                    b.owner == dsv41_ep::kSource20MirrorRanks[1]);
+            if ((kv_owner != b.owner && !mirror_ok) || dsv41_ep::block_owner(b.topk_src) != b.owner)
+                throw std::invalid_argument("DeepSeek41: block " + std::to_string(il) +
+                                            " reads a KV or top-k source on another card");
+        }
+        const Block& c = blocks[kCandSource];
+        if (!c.kv_source || !c.topk_source || c.ratio != 1)
+            throw std::invalid_argument("DeepSeek41: candidate source 20 must be a ratio-1 KV and indexer source");
+        for (int il = kCandSource + 1; il < kLayers; ++il)
+            if (blocks[il].topk_source && blocks[il].ratio != c.ratio)
+                throw std::invalid_argument("DeepSeek41: candidate consumers must share source 20's ratio");
+        blocks[1].engram = 0;
+        blocks[14].engram = 1;
+        if (blocks[1].owner != 0 || blocks[14].owner != 2)
+            throw std::invalid_argument("DeepSeek41: Engram blocks 1 / 14 must be owned by ranks 0 / 2");
+    }
+
+    // =================================================================================================================
+    // Weights. One loader for the preflight byte plan (d == nullptr: count only) and the upload.
+    // =================================================================================================================
+    struct Loader {
+        DeviceContext* d = nullptr;
+        std::vector<uint8_t>* stage = nullptr;
+        size_t bytes = 0;
+
+        DevWeight dense(const TensorInfo& t) {
+            if (!dsv41_graph_detail::dense_type_ok(t.type))
+                throw std::invalid_argument("DeepSeek41: unsupported projection type " +
+                                            dsv41_graph_detail::shape_str(t) + " for " + t.name);
+            bytes += t.nbytes;
+            if (!d) return {};
+            DevWeight w = d->upload_weight(t, *stage, t.file_ptr);
+            if (reinterpret_cast<uintptr_t>(w.ptr) & 63u) throw std::runtime_error("DeepSeek41: unaligned " + t.name);
+            return w;
+        }
+        DevWeight expert_slice(const TensorInfo& t, int rank) {
+            using namespace dsv41_graph_detail;
+            if (!expert_type_ok(t.type))
+                throw std::invalid_argument("DeepSeek41: unsupported routed-expert type " + shape_str(t) + " for " +
+                                            t.name);
+            const size_t expert_bytes = ggml_row_bytes(t.type, t.ne[0]) * size_t(t.ne[1]);
+            if (expert_bytes * size_t(kExperts) != t.nbytes || (expert_bytes & 3u))
+                throw std::invalid_argument("DeepSeek41: routed bank size or alignment mismatch for " + t.name);
+            bytes += expert_bytes * size_t(kLocalExperts);
+            if (!d) return {};
+            return d->upload_weight_expert_slice(t, kLocalExperts * rank, kLocalExperts, *stage, t.file_ptr);
+        }
+        // F32 as stored, BF16 widened exactly to F32 (upload_f32). The mapped range is released afterwards.
+        float* f32(const TensorInfo& t) {
+            if (t.type != GGML_F32 && t.type != GGML_BF16)
+                throw std::invalid_argument("DeepSeek41: expected F32 or BF16 for " + t.name + ", got " +
+                                            dsv41_graph_detail::shape_str(t));
+            const size_t n = size_t(t.ne[0]) * t.ne[1] * t.ne[2] * t.ne[3];
+            bytes += n * sizeof(float);
+            if (!d) return nullptr;
+            float* ptr = d->upload_f32(t);
+            if (t.file_ptr) t.file_ptr->release_pages(t.host_ptr, t.nbytes);
+            return ptr;
+        }
+    };
+
+    static void load_block(const GGUFFile& g, Block& b, Loader& L) {
+        using namespace dsv41_graph_detail;
+        const std::string p = "blk." + std::to_string(b.il) + ".";
+        const auto T = [&](const char* name, std::initializer_list<int64_t> shape) -> const TensorInfo& {
+            return tensor(g, p + name, shape);
+        };
+        b.attn_norm = L.f32(T("attn_norm.weight", {kEmbd}));
+        b.attn_sinks = L.f32(T("attn_sinks.weight", {kHeads}));
+        b.wq_a = L.dense(T("attn_q_a.weight", {kEmbd, kQLora}));
+        b.q_a_norm = L.f32(T("attn_q_a_norm.weight", {kQLora}));
+        b.wq_b = L.dense(T("attn_q_b.weight", {kQLora, kQDim}));
+        b.wkv = L.dense(T("attn_kv.weight", {kEmbd, kHeadDim}));
+        b.kv_norm = L.f32(T("attn_kv_a_norm.weight", {kHeadDim}));
+        // attn_output_a runs as eight contiguous [4096 -> 1024] groups: every group start must stay 4-byte aligned.
+        const TensorInfo& wo_a = T("attn_output_a.weight", {kOGroupIn, kOCat});
+        if ((size_t(kOLora) * ggml_row_bytes(wo_a.type, kOGroupIn)) & 3u)
+            throw std::invalid_argument("DeepSeek41: attn_output_a group offset is not 4-byte aligned: " + wo_a.name);
+        b.wo_a = L.dense(wo_a);
+        b.wo_b = L.dense(T("attn_output_b.weight", {kOCat, kEmbd}));
+        b.hc_attn_fn = L.f32(T("hc_attn_fn.weight", {kStream, kMix}));
+        b.hc_attn_base = L.f32(T("hc_attn_base.weight", {kMix}));
+        b.hc_attn_scale = L.f32(T("hc_attn_scale.weight", {3}));
+        b.hc_ffn_fn = L.f32(T("hc_ffn_fn.weight", {kStream, kMix}));
+        b.hc_ffn_base = L.f32(T("hc_ffn_base.weight", {kMix}));
+        b.hc_ffn_scale = L.f32(T("hc_ffn_scale.weight", {3}));
+        b.ffn_norm = L.f32(T("ffn_norm.weight", {kEmbd}));
+        const TensorInfo& router = T("ffn_gate_inp.weight", {kEmbd, kExperts});
+        if (router.type != GGML_F32) throw std::invalid_argument("DeepSeek41: router must be F32: " + router.name);
+        b.router = L.f32(router);
+        b.exp_probs_b = L.f32(T("exp_probs_b.bias", {kExperts}));
+        b.sh_gate = L.dense(T("ffn_gate_shexp.weight", {kEmbd, kFf}));
+        b.sh_up = L.dense(T("ffn_up_shexp.weight", {kEmbd, kFf}));
+        b.sh_down = L.dense(T("ffn_down_shexp.weight", {kFf, kEmbd}));
+        if (b.kv_source) {
+            b.comp_kv = L.f32(T("attn_compressor_kv.weight", {kEmbd, kHeadDim}));
+            b.comp_norm = L.f32(T("attn_compressor_norm.weight", {kHeadDim}));
+            if (b.ratio > 1) b.comp_gate = L.f32(T("attn_compressor_gate.weight", {kEmbd, kHeadDim}));
+            b.idx_attn_k = L.f32(T("indexer.attn_k.weight", {kHeadDim, kIdxDim}));
+            b.idx_k_norm = L.f32(T("indexer.k_norm.weight", {kIdxDim}));
+        }
+        if (b.topk_source) {
+            b.idx_q_b = L.f32(T("indexer.attn_q_b.weight", {kQLora, kIdxQ}));
+            b.idx_proj = L.f32(T("indexer.proj.weight", {kEmbd, kIdxHeads}));
+        }
+        if (b.engram >= 0) {
+            b.engram_kv = L.dense(T("engram_kv.weight", {kEngramIn, kEngramOut}));
+            const TensorInfo& gate = T("engram_gate.weight", {kEmbd, kHc});
+            if (gate.type != GGML_F32) throw std::invalid_argument("DeepSeek41: engram_gate must be F32");
+            b.engram_gate = L.f32(gate);
+        }
+    }
+
+    // Everything rank r loads, in load order (also the preflight plan).
+    void load_card(const GGUFFile& g, int r, Loader& L, std::vector<Block>& bl,
+                   std::vector<std::array<ExpertBank, dsv41_graph_detail::kRanks>>& ex) {
+        using namespace dsv41_graph_detail;
+        const auto io = [&](const char* name, std::initializer_list<int64_t> shape) -> const TensorInfo& {
+            return tensor(g, name, shape);
+        };
+        if (r == dsv41_ep::kEmbdOwnerRank) {
+            const TensorInfo& emb = io("token_embd.weight", {kEmbd, kVocab});
+            if (emb.type != GGML_Q8_0) throw std::invalid_argument("DeepSeek41: token_embd must be Q8_0");
+            const DevWeight w = L.dense(emb);
+            if (L.d) tok_embd = w;
+        }
+        if (r == dsv41_ep::kHeadOwnerRank) {
+            float* n = L.f32(io("output_norm.weight", {kEmbd}));
+            const DevWeight w = L.dense(io("output.weight", {kEmbd, kVocab}));
+            if (L.d) { output_norm = n; output_w = w; }
+        }
+        const double t0 = now_s();
+        for (int il = 0; il < kLayers; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            ExpertBank& e = ex[il][r];
+            e.gate = L.expert_slice(tensor(g, p + "ffn_gate_exps.weight", {kEmbd, kFf, kExperts}), r);
+            e.up = L.expert_slice(tensor(g, p + "ffn_up_exps.weight", {kEmbd, kFf, kExperts}), r);
+            e.down = L.expert_slice(tensor(g, p + "ffn_down_exps.weight", {kFf, kEmbd, kExperts}), r);
+            if (bl[il].owner == r) load_block(g, bl[il], L);
+            if (!L.d) continue;
+            L.d->q.wait_and_throw();
+            const long long avail = mem_available_mib();
+            static const long long floor_mib = env_int("B70_DSV41_MIN_MEMAVAIL_MB", 1024);
+            if (avail >= 0 && avail < floor_mib)
+                throw std::runtime_error("DeepSeek41: host MemAvailable " + std::to_string(avail) + " MiB fell below " +
+                                         std::to_string(floor_mib) + " MiB while loading block " +
+                                         std::to_string(il) + " on rank " + std::to_string(r));
+            if (trace)
+                std::fprintf(stderr, "[DeepSeek41] rank %d block %2d: gate %s up %s down %s%s | %.2f GiB | "
+                             "MemAvailable %lld MiB\n", r, il, type_name(e.gate.type), type_name(e.up.type),
+                             type_name(e.down.type), bl[il].owner == r ? " + owner weights" : "",
+                             double(L.bytes) / double(1ull << 30), avail);
+        }
+        if (L.d)
+            std::fprintf(stderr, "[DeepSeek41] rank %d (card %d, %s): %.3f GiB weights in %.1f s | MemAvailable %lld MiB\n",
+                         r, L.d->card_idx, L.d->pci_bdf.c_str(), double(L.bytes) / double(1ull << 30), now_s() - t0,
+                         mem_available_mib());
+    }
+
+    // =================================================================================================================
+    // Runtime buffers (count mode with d == nullptr).
+    // =================================================================================================================
+    template <class T>
+    static T* take(DeviceContext* d, size_t count, size_t& bytes) {
+        bytes += dsv41_graph_detail::round_up(count * sizeof(T), 256);
+        return d ? d->alloc_dev<T>(count) : nullptr;
+    }
+
+    size_t select_scratch_cap() const {
+        // Track A's Lightning scratch (each of scores / indices) is context independent: at most 256 queries x
+        // (tile + top-k + candidate blocks), about 4.5 MiB at the defaults.
+        return std::max({dsv41_attn::select_scratch_floats_needed(max_chunk),
+                         dsv41_attn::select_scratch_floats(max_chunk, max_ctx, 1),
+                         dsv41_attn::select_scratch_floats(max_chunk, max_ctx, 2), size_t{1}});
+    }
+
+    static bool holds_cand(int r) {
+        return r == dsv41_ep::kSource20OwnerRank || r == dsv41_ep::kSource20MirrorRanks[0] ||
+               r == dsv41_ep::kSource20MirrorRanks[1];
+    }
+
+    size_t allocate_rank(int r, DeviceContext* d) {
+        using namespace dsv41_graph_detail;
+        Rank tmp;
+        Rank& rk = d ? ranks[r] : tmp;
+        const size_t M = size_t(max_chunk);
+        size_t b = 0;
+        auto F = [&](size_t n) { return take<float>(d, n, b); };
+        auto I = [&](size_t n) { return take<int32_t>(d, n, b); };
+        rk.streams = F(M * kStream);
+        rk.pre_prev = F(M * kHc);
+        rk.pre_a = F(M * kHc);
+        rk.post_a = F(M * kHc);
+        rk.comb_a = F(M * kHc * kHc);
+        rk.pre_f = F(M * kHc);
+        rk.post_f = F(M * kHc);
+        rk.comb_f = F(M * kHc * kHc);
+        rk.cur = F(M * kEmbd);
+        rk.qa = F(M * kQLora);
+        rk.qr = F(M * kQLora);
+        rk.q = F(M * kQDim);
+        rk.kv_raw = F(M * kHeadDim);
+        rk.kv = F(M * kHeadDim);
+        rk.attn = F(M * kQDim);
+        rk.grp_in = F(M * kOGroupIn);
+        rk.grp_out = F(M * kOLora);
+        rk.cat = F(M * kOCat);
+        rk.attn_out = F(M * kEmbd);
+        rk.state_kv = F(M * kHeadDim);
+        rk.state_gate = F(M * kHeadDim);      // ratio 2 only; ratio 1 passes no gate (one row per block)
+        rk.scratch_comp = F(M * kHeadDim);    // a chunk of M tokens completes at most M rows
+        rk.scratch_ik = F(M * kIdxDim);
+        rk.scratch_pos = I(M);
+        rk.iq = F(M * kIdxQ);
+        rk.iw = F(M * kIdxHeads);
+        if (holds_cand(r)) rk.cand = I(M * kCandTopKBlocks);
+        rk.sel_cap = select_scratch_cap();
+        rk.sel_scores = F(rk.sel_cap);
+        rk.sel_idx = I(rk.sel_cap);
+        rk.win_scratch = take<sycl::half>(d, (size_t(kSwa) + M) * kHeadDim, b);
+        rk.router_logits = F(M * kExperts);
+        rk.route_w = F(M * kTopK);
+        rk.route_ids = I(M * kTopK);
+        rk.sh_g = F(M * kFf);
+        rk.sh_u = F(M * kFf);
+        rk.sh_a = F(M * kFf);
+        rk.sh_out = F(M * kEmbd);
+        rk.moe_out = F(M * kEmbd);
+        rk.ex_g = F(kFf);
+        rk.ex_u = F(kFf);
+        rk.ex_a = F(kFf);
+        bool engram = false;
+        for (const Block& bl : blocks) engram |= bl.owner == r && bl.engram >= 0;
+        if (engram) {
+            rk.engram_in = F(M * kEngramIn);
+            rk.engram_kv_out = F(M * kEngramOut);
+        }
+        if (r == dsv41_ep::kEmbdOwnerRank) rk.tokens = I(M);
+        if (r == dsv41_ep::kEmbdOwnerRank || r == 0) rk.embd = F(M * kEmbd);
+        if (r == dsv41_ep::kHeadOwnerRank) {
+            rk.head_in = F(kEmbd);
+            rk.logits = F(kVocab);
+            rk.argmax = I(16);
+        }
+        for (const Block& bl : blocks) {
+            if (bl.owner != r || !bl.topk_source) continue;
+            int32_t* t = I(M * kTopKRows);
+            if (d) topk_rows[size_t(bl.il)] = t;
+        }
+        return b;
+    }
+
+    // Track A caches and the EP6 exchange region, estimated for the preflight (both are allocated outside alloc_dev).
+    size_t cache_and_comm_estimate(int r) const {
+        using namespace dsv41_graph_detail;
+        size_t b = 0;
+        for (const Block& bl : blocks) {
+            if (bl.owner != r) continue;
+            b += size_t(kSwa) * kHeadDim * sizeof(sycl::half) * 2;
+            if (bl.kv_source)
+                b += (size_t(max_ctx) / size_t(bl.ratio) + 1) * (kHeadDim + kIdxDim) * sizeof(sycl::half) +
+                     4 * size_t(bl.ratio) * kHeadDim * sizeof(float);
+        }
+        if (r == dsv41_ep::kSource20MirrorRanks[0] || r == dsv41_ep::kSource20MirrorRanks[1])
+            b += (size_t(max_ctx) + 1) * (kHeadDim + kIdxDim) * sizeof(sycl::half);
+        const size_t M = size_t(max_chunk), hit = size_t(kTopK) * M * kEmbd * sizeof(float);
+        b += 2 * (2 * M * kEmbd * sizeof(float) + M * kStream * sizeof(float) + M * kHc * sizeof(float) + 3 * hit +
+                  size_t(4096) * (kHeadDim + kIdxDim) * sizeof(sycl::half) +
+                  std::max<size_t>(1, M * kCandTopKBlocks) * sizeof(int32_t)) + 64 * 1024;
+        return b;
+    }
+
+    static size_t free_bytes(const DeviceContext& d) {
+        return d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+    }
+    static size_t reserve_bytes(const DeviceContext& d) { return d.total_mem() - d.vram_limit(); }
+    static void check_reserve(const DeviceContext& d, const char* when) {
+        const size_t f = free_bytes(d), need = std::max(reserve_bytes(d), size_t{512} << 20);
+        if (f < need)
+            throw std::runtime_error("DeepSeek41: card " + std::to_string(d.card_idx) + " has " +
+                                     std::to_string(f >> 20) + " MiB free " + when + ", below the " +
+                                     std::to_string(need >> 20) + " MiB reserve");
+    }
+
+    void init_caches() {
+        using namespace dsv41_graph_detail;
+        // Track A's init() zeroes what it allocates (ring, rows, pending pair state).
+        for (const Block& bl : blocks) {
+            const size_t il = size_t(bl.il), r = size_t(bl.owner);
+            auto& q = devs[r].q;
+            windows[il].init(q);
+            window_live[il] = true;
+            ranks[r].extra_vram += windows[il].vram_bytes;
+            if (!bl.kv_source) continue;
+            sources[il].init(q, bl.ratio, max_ctx);
+            source_live[il] = true;
+            ranks[r].extra_vram += sources[il].vram_bytes;
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            const size_t r = size_t(dsv41_ep::kSource20MirrorRanks[i]);
+            mirrors[i].init(devs[r].q, blocks[kCandSource].ratio, max_ctx);
+            mirror_live[i] = true;
+            ranks[r].extra_vram += mirrors[i].vram_bytes;
+        }
+        for (auto& d : devs) d.q.wait_and_throw();
+    }
+
+    // Wait every queue, then drop the communicator, Track A caches, Engram readers and sampler scratch while every
+    // DeviceContext is still alive. Safe after a partial construction.
+    void release_device_state() noexcept {
+        for (auto& d : devs) {
+            try { d.q.wait(); } catch (...) {}
+        }
+        ep_comm.reset();
+        if (devs.size() == size_t(dsv41_graph_detail::kRanks)) {
+            for (const Block& bl : blocks) {
+                auto& q = devs[size_t(bl.owner)].q;
+                if (window_live[bl.il]) windows[bl.il].free(q);
+                if (source_live[bl.il]) sources[bl.il].free(q);
+                window_live[bl.il] = source_live[bl.il] = false;
+            }
+            for (int i = 0; i < 2; ++i)
+                if (mirror_live[size_t(i)]) {
+                    mirrors[size_t(i)].free(devs[size_t(dsv41_ep::kSource20MirrorRanks[size_t(i)])].q);
+                    mirror_live[size_t(i)] = false;
+                }
+        }
+        try { engram_reader.reset(); } catch (...) {}
+        release_sampler_scratch();
+        for (auto& d : devs) {
+            try { d.q.wait(); } catch (...) {}
+        }
+    }
+
+    void construct(const GGUFFile& gguf, const std::vector<int>& cards) {
+        using namespace dsv41_graph_detail;
+        // ---- Engram tables (host): metadata + shard-6 descriptor, history and the four-reader-per-module pool.
+        const auto* ple_ti = gguf.find("per_layer_token_embd.weight");
+        const std::filesystem::path shard6_override =
+            (ple_ti && ple_ti->file_ptr && !ple_ti->file_ptr->path.empty())
+                ? std::filesystem::path(ple_ti->file_ptr->path)
+                : std::filesystem::path{};
+        auto em = dsv41_engram::EngramModel::open(gguf.file.path, shard6_override);
+        engram_hist = std::make_unique<dsv41_engram::EngramHistoryState>(em.metadata);
+        engram_reader = std::make_unique<dsv41_engram::DeepSeek41EngramReader>(em.table);
+        const auto clamps = dsv41_engram::load_swiglu_clamp_limits(gguf.file.path, size_t(kLayers));
+        for (int il = 0; il < kLayers; ++il) {
+            const float e = clamps.exp[size_t(il)], s = clamps.shexp[size_t(il)];
+            // llama.cpp: a limit <= 1e-6 disables the clamp. That branch is not wired here, so fail closed.
+            if (!(e > 1e-6f) || !(s > 1e-6f) || !std::isfinite(e) || !std::isfinite(s))
+                throw std::invalid_argument("DeepSeek41: block " + std::to_string(il) +
+                                            " has an unclamped or invalid SwiGLU limit");
+            blocks[size_t(il)].clamp_exp = e;
+            blocks[size_t(il)].clamp_shexp = s;
+        }
+        if (!clamps.exp_from_file)
+            std::fprintf(stderr, "[DeepSeek41] WARN: deepseek41.swiglu_clamp_exp absent; using 10.0 for every block\n");
+
+        // ---- Six DeviceContexts, one per physical card, with live free-memory reporting.
+#if defined(__linux__)
+        setenv("ZES_ENABLE_SYSMAN", "1", 0);
+#endif
+        const auto gpus = enumerate_intel_gpus();
+        devs.reserve(size_t(kRanks));
+        for (int card : cards) {
+            if (card < 0 || size_t(card) >= gpus.size() || std::count(cards.begin(), cards.end(), card) != 1)
+                throw std::invalid_argument("DeepSeek41: invalid or duplicate card index " + std::to_string(card));
+            devs.emplace_back(gpus[size_t(card)], card);
+            const DeviceContext& d = devs.back();
+            if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
+                throw std::runtime_error("DeepSeek41 needs in-order queues and live free-memory reporting "
+                                         "(ZES_ENABLE_SYSMAN=1 before the first SYCL call)");
+        }
+
+        // ---- Preflight: six distinct BDFs, and per card free >= weights + runtime + caches + reserve.
+        std::array<size_t, kRanks> need{}, weights{}, runtime{};
+        {
+            std::vector<Block> plan_blocks = blocks;
+            std::vector<std::array<ExpertBank, kRanks>> plan_experts(static_cast<size_t>(kLayers));
+            for (int r = 0; r < kRanks; ++r) {
+                Loader L;
+                load_card(gguf, r, L, plan_blocks, plan_experts);
+                weights[size_t(r)] = L.bytes;
+                runtime[size_t(r)] = allocate_rank(r, nullptr) + cache_and_comm_estimate(r) + (size_t{128} << 20);
+                need[size_t(r)] = weights[size_t(r)] + runtime[size_t(r)] +
+                                  std::max(reserve_bytes(devs[size_t(r)]), size_t{512} << 20);
+            }
+        }
+        std::array<DeviceContext*, kRanks> ptrs{};
+        for (int r = 0; r < kRanks; ++r) ptrs[size_t(r)] = &devs[size_t(r)];
+        const auto rep = dsv41_ep::preflight_vram_6cards(ptrs, 0);
+        if (!rep.ok) throw std::runtime_error("DeepSeek41 preflight: " + rep.why);
+        std::string short_cards;
+        for (int r = 0; r < kRanks; ++r) {
+            const size_t f = rep.free_bytes[size_t(r)];
+            std::fprintf(stderr, "[DeepSeek41] preflight rank %d card %d %s: free %.2f GiB, plan %.3f GiB weights + "
+                         "%.3f GiB runtime + reserve = %.3f GiB\n", r, devs[size_t(r)].card_idx,
+                         rep.bdf[size_t(r)].c_str(), double(f) / double(1ull << 30),
+                         double(weights[size_t(r)]) / double(1ull << 30), double(runtime[size_t(r)]) / double(1ull << 30),
+                         double(need[size_t(r)]) / double(1ull << 30));
+            if (f < need[size_t(r)])
+                short_cards += " card " + std::to_string(devs[size_t(r)].card_idx) + " (" + rep.bdf[size_t(r)] +
+                               ") free " + std::to_string(f >> 20) + " MiB < " +
+                               std::to_string(need[size_t(r)] >> 20) + " MiB;";
+        }
+        if (!short_cards.empty())
+            throw std::runtime_error("DeepSeek41 preflight: not enough free VRAM:" + short_cards +
+                                     " nothing was loaded");
+
+        // ---- Weights, card by card (pageable 16 MiB staging; consumed mmap ranges released).
+        experts.assign(size_t(kLayers), {});
+        std::vector<uint8_t> stage(size_t{16} << 20);
+        const double t_load = now_s();
+        for (int r = 0; r < kRanks; ++r) {
+            Loader L;
+            L.d = &devs[size_t(r)];
+            L.stage = &stage;
+            load_card(gguf, r, L, blocks, experts);
+            check_reserve(devs[size_t(r)], "after its weights");
+        }
+        std::vector<uint8_t>().swap(stage);
+
+        // ---- Runtime buffers, Track A caches, then the EP6 communicator.
+        for (int r = 0; r < kRanks; ++r) allocate_rank(r, &devs[size_t(r)]);
+        init_caches();
+        const dsv41_ep::EpP2pMode mode = env_flag("B70_TP_P2P", true) ? dsv41_ep::ep_p2p_mode_from_env()
+                                                                       : dsv41_ep::EpP2pMode::Off;
+        std::array<sycl::queue*, kRanks> queues{};
+        for (int r = 0; r < kRanks; ++r) queues[size_t(r)] = &devs[size_t(r)].q;
+        ep_comm = std::make_unique<dsv41_ep::Dsv41Ep6Comm>(queues, max_chunk, max_chunk * kCandTopKBlocks, 4096, mode,
+                                                           true);
+        for (auto& d : devs) check_reserve(d, "after the runtime buffers");
+
+        const size_t M = size_t(max_chunk);
+        engram_rows.reserve(M * 2 * kEngramCols);
+        for (auto& v : module_rows) v.reserve(M * kEngramCols);
+        engram_host.resize(M * kEngramIn);
+        host_ids.resize(M * kTopK);
+        host_w.resize(M * kTopK);
+        sample_histories_.resize(1);
+        std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
+                     "ep_p2p=%s p2p_edges=%d/30 | VRAM %.2f GiB\n", now_s() - t_load, max_chunk, max_ctx,
+                     row_invariant ? 1 : 0, dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
+                     double(total_vram_bytes()) / double(1ull << 30));
+    }
+
+public:
+    DeepSeek41Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots)
+        : cfg(gguf.cfg) {
+        using namespace dsv41_graph_detail;
+        validate_and_plan(gguf, cards.size(), use_q8_kv, num_slots);
+        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        if (max_ctx <= 0) throw std::invalid_argument("DeepSeek41: invalid context limit");
+        max_chunk = std::clamp(env_int("B70_DSV41_MAX_CHUNK", kDefaultChunk), 1, kMaxChunk);
+        max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
+        row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
+        trace = env_flag("B70_DSV41_TRACE", false);
+        try {
+            construct(gguf, cards);
+        } catch (...) {
+            release_device_state();
+            throw;
+        }
+    }
+
+    ~DeepSeek41Graph() override {
+        if (n_chunks && ep_comm) {
+            std::fprintf(stderr, "[DeepSeek41] %llu chunks, %llu tokens, %.3f s forward | Engram wait %.3f / %.3f ms | "
+                         "handoffs %llu, routed hits %llu\n", (unsigned long long)n_chunks,
+                         (unsigned long long)n_tokens, forward_s, double(engram_wait_ns[0]) * 1e-6,
+                         double(engram_wait_ns[1]) * 1e-6, (unsigned long long)n_handoffs, (unsigned long long)n_hits);
+            static const char* names[] = {"embd_handoff", "owner_state", "mirror", "exchange"};
+            for (int p = 0; p < 4; ++p) {
+                const auto& s = ep_comm->stats(p);
+                std::fprintf(stderr, "[DeepSeek41]   ep %-12s calls %llu  %.3f s  %.1f MiB\n", names[p],
+                             (unsigned long long)s.calls, s.seconds, double(s.bytes) / double(1u << 20));
+            }
+        }
+        release_device_state();
+    }
+
+    DeepSeek41Graph(const DeepSeek41Graph&) = delete;
+    DeepSeek41Graph& operator=(const DeepSeek41Graph&) = delete;
+
+private:
+    // =================================================================================================================
+    // Forward
+    // =================================================================================================================
+    // Row-invariant projections: VerifyScope is active for the whole chunk, so verify_chunk_cap keeps every launch at
+    // <= kVerifyChunkMax rows on the M = 1 kernel family.
+    // verify_chunk_cap returns M - off unchanged when B70_DSV41_ROW_INVARIANT=0 (no VerifyScope).
+    static void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
+        for (int off = 0; off < M;) {
+            const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
+            launch_gemm(q, w.type, w.ptr, x + size_t(off) * size_t(w.K), y + size_t(off) * size_t(w.N), w.N, w.K, n,
+                        nullptr, false, false, false, false);
+            off += n;
+        }
+    }
+
+    void start_engram(const int32_t* tokens, int M) {
+        using namespace dsv41_graph_detail;
+        engram_hist->push_batch(tokens, nullptr, size_t(M), engram_rows);  // [M, 2, 24]
+        for (size_t e = 0; e < 2; ++e) {
+            auto& rows = module_rows[e];
+            rows.resize(size_t(M) * kEngramCols);
+            for (int m = 0; m < M; ++m)
+                std::copy_n(engram_rows.data() + (size_t(m) * 2 + e) * kEngramCols, kEngramCols,
+                            rows.data() + size_t(m) * kEngramCols);
+            engram_gen[e] = engram_reader->start_prefetch(int(e), rows.data(), size_t(M));
+        }
+    }
+
+    void embed(const int32_t* tokens, int M) {
+        using namespace dsv41_graph_detail;
+        constexpr int er = dsv41_ep::kEmbdOwnerRank;
+        auto& d = devs[size_t(er)];
+        Rank& rk = ranks[size_t(er)];
+        InlineTokens8 in{};
+        if (M <= 8) {
+            std::copy_n(tokens, M, in.ids);
+        } else {
+            d.q.memcpy(rk.tokens, tokens, size_t(M) * sizeof(int32_t));
+            d.q.wait_and_throw();  // the caller owns the pageable host buffer
+        }
+        launch_embed_lookup(d.q, tok_embd.type, tok_embd.ptr, M <= 8 ? nullptr : rk.tokens, rk.embd, M, kEmbd, 1.0f, in);
+        ep_comm->handoff_embedding_4_to_0(rk.embd, ranks[0].embd, M);
+        dsv41_hc::launch_dsv41_hc_init_replicate(devs[0].q, ranks[0].embd, ranks[0].streams, ranks[0].pre_prev,
+                                                 uint32_t(M));
+    }
+
+    void engram_inject(const Block& b, int M) {
+        using namespace dsv41_graph_detail;
+        auto& q = devs[size_t(b.owner)].q;
+        Rank& rk = ranks[size_t(b.owner)];
+        const size_t e = size_t(b.engram);
+        uint64_t wait_ns = 0;
+        engram_reader->consume_or_read(std::exchange(engram_gen[e], uint64_t{0}), int(e), module_rows[e].data(),
+                                       size_t(M), engram_host.data(), &wait_ns);
+        engram_wait_ns[e] += wait_ns;
+        q.memcpy(rk.engram_in, engram_host.data(), size_t(M) * kEngramIn * sizeof(float));
+        q.wait_and_throw();
+        project(q, b.engram_kv, rk.engram_in, rk.engram_kv_out, M);
+        dsv41::launch_dsv41_engram_inject(q, rk.streams, rk.engram_kv_out, b.engram_gate, nullptr, rk.streams, M,
+                                          kEmbd, rms_eps);
+    }
+
+    const sycl::half* comp_rows_for(const Block& b) const {
+        if (blocks[size_t(b.kv_src)].owner == b.owner) return sources[size_t(b.kv_src)].rows_f16;
+        return mirrors[b.owner == dsv41_ep::kSource20MirrorRanks[0] ? 0 : 1].rows_f16;  // validated at load
+    }
+
+    void commit_source(const Block& b, int M, int pos0) {
+        using namespace dsv41_graph_detail;
+        auto& q = devs[size_t(b.owner)].q;
+        Rank& rk = ranks[size_t(b.owner)];
+        dsv41_attn::matmul_f32_f32acc(q, b.comp_kv, rk.cur, rk.state_kv, M, kHeadDim, kEmbd);
+        // Ratio 1 pools one row per block, so llama's zero-filled gate never changes a value: Track A takes no gate.
+        const float* gate = nullptr;
+        if (b.ratio > 1) {
+            dsv41_attn::matmul_f32_f32acc(q, b.comp_gate, rk.cur, rk.state_gate, M, kHeadDim, kEmbd);
+            gate = rk.state_gate;
+        }
+        // Index K from the normalized, RoPE-free latent: [rows, 512] -> [rows, 128] (BF16 weight widened to FP32).
+        const float* idx_k_w = b.idx_attn_k;
+        const auto idx_k = [&q, idx_k_w](const float* latent, float* out, int rows) {
+            dsv41_attn::matmul_f32_f32acc(q, idx_k_w, latent, out, rows, kIdxDim, kHeadDim);
+        };
+        const dsv41_attn::CommitRange cr = dsv41_attn::commit_compressed_source(
+            q, sources[size_t(b.il)], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, M, rms_eps,
+            rk.scratch_comp, rk.scratch_ik, rk.scratch_pos, idx_k);
+        if (b.cand_source) last_commit20 = cr;
+    }
+
+    void select_topk(const Block& b, int M, int pos0) {
+        using namespace dsv41_graph_detail;
+        auto& q = devs[size_t(b.owner)].q;
+        Rank& rk = ranks[size_t(b.owner)];
+        dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora);
+        dsv41_attn::rope_last64_inplace_f32(q, rk.iq, pos0, nullptr, M, kIdxHeads, kIdxDim, b.ratio, true);
+        dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd);
+        dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
+        const bool pick = b.cand_source;
+        const bool use = !pick && b.il > kCandSource && last_k_blk > 0;  // level two: score inside source 20's blocks
+        int k_blk_out = 0, ks = 0;
+        dsv41_attn::select_lightning_topk(q, comp_rows_for(b), rk.iq, rk.iw, pos0, M, b.ratio, pick,
+                                          use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
+                                          k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap,
+                                          rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks);
+        if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
+            throw std::runtime_error("DeepSeek41: lightning selection returned an invalid width at block " +
+                                     std::to_string(b.il));
+        k_sel[size_t(b.il)] = ks;
+        if (!pick) return;
+        last_k_blk = k_blk_out;
+        // Newly committed source-20 rows and this chunk's candidate blocks go to the mirrors on ranks 4 and 5.
+        if (last_commit20.num_rows > 0 || k_blk_out > 0)
+            ep_comm->mirror_source20_rows(sources[size_t(b.il)].rows_f16, mirrors[0].rows_f16, mirrors[1].rows_f16,
+                                          last_commit20.first_row, last_commit20.num_rows, rk.cand,
+                                          ranks[size_t(dsv41_ep::kSource20MirrorRanks[0])].cand,
+                                          ranks[size_t(dsv41_ep::kSource20MirrorRanks[1])].cand, M * k_blk_out);
+    }
+
+    void attention(const Block& b, int M, int pos0) {
+        using namespace dsv41_graph_detail;
+        auto& q = devs[size_t(b.owner)].q;
+        Rank& rk = ranks[size_t(b.owner)];
+        project(q, b.wq_a, rk.cur, rk.qa, M);
+        dsv41_attn::rms_norm_f32(q, rk.qa, b.q_a_norm, rk.qr, M, kQLora, rms_eps);
+        project(q, b.wq_b, rk.qr, rk.q, M);
+        dsv41_attn::rope_last64_inplace_f32(q, rk.q, pos0, nullptr, M, kHeads, kHeadDim, b.ratio, true);
+        project(q, b.wkv, rk.cur, rk.kv_raw, M);
+        dsv41_attn::rms_norm_f32(q, rk.kv_raw, b.kv_norm, rk.kv, M, kHeadDim, rms_eps);
+        dsv41_attn::rope_last64_inplace_f32(q, rk.kv, pos0, nullptr, M, 1, kHeadDim, b.ratio, true);
+        if (b.kv_source) commit_source(b, M, pos0);
+        if (b.topk_source) select_topk(b, M, pos0);
+        const sycl::half* comp = b.ratio ? comp_rows_for(b) : nullptr;
+        const int32_t* topk = b.ratio ? topk_rows[size_t(b.topk_src)] : nullptr;
+        const int ks = b.ratio ? k_sel[size_t(b.topk_src)] : 0;
+        dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0,
+                                             M, b.ratio, rk.win_scratch, rk.attn);
+        // attn_output_a: eight [4096 -> 1024] groups (rows g*1024 .. g*1024 + 1023), concatenated, then attn_output_b.
+        for (int g = 0; g < kOGroups; ++g) {
+            DevWeight wg = b.wo_a;
+            wg.ptr = b.wo_a.ptr + size_t(g) * kOLora * b.wo_a.row_bytes;
+            wg.N = kOLora;
+            dsv41_attn::extract_wo_a_group_in(q, rk.attn, rk.grp_in, M, g);
+            project(q, wg, rk.grp_in, rk.grp_out, M);
+            dsv41_attn::insert_wo_a_group_out(q, rk.grp_out, rk.cat, M, g);
+        }
+        project(q, b.wo_b, rk.cat, rk.attn_out, M);
+    }
+
+    // EP6 callback: slot j of out receives hits[j].weight * down(swiglu_clamp(gate x, up x)), one hit at a time.
+    void run_local_experts(const Block& b, int M, int rank, const dsv41_ep::EpRankHit* hits, int n_hits,
+                           const float* x, float* out) {
+        using namespace dsv41_graph_detail;
+        auto& q = devs[size_t(rank)].q;
+        Rank& rk = ranks[size_t(rank)];
+        const ExpertBank& e = experts[size_t(b.il)][size_t(rank)];
+        for (int j = 0; j < n_hits; ++j) {
+            const dsv41_ep::EpRankHit& h = hits[j];
+            if (h.local_expert < 0 || h.local_expert >= kLocalExperts || h.token_idx < 0 || h.token_idx >= M)
+                throw std::runtime_error("DeepSeek41: invalid routed hit at block " + std::to_string(b.il));
+            const float* xt = x + size_t(h.token_idx) * kEmbd;
+            float* o = out + size_t(j) * kEmbd;
+            const size_t le = size_t(h.local_expert);
+            launch_gemm(q, e.gate.type, e.gate.ptr + le * e.gate.expert_bytes, xt, rk.ex_g, kFf, kEmbd, 1,
+                        nullptr, false, false, false, false);
+            launch_gemm(q, e.up.type, e.up.ptr + le * e.up.expert_bytes, xt, rk.ex_u, kFf, kEmbd, 1,
+                        nullptr, false, false, false, false);
+            dsv41::launch_dsv41_swiglu_clamp(q, rk.ex_g, rk.ex_u, rk.ex_a, size_t(kFf), b.clamp_exp);
+            launch_gemm(q, e.down.type, e.down.ptr + le * e.down.expert_bytes, rk.ex_a, o, kEmbd, kFf, 1,
+                        nullptr, false, false, false, false);
+            dsv41_attn::scale_f32(q, o, size_t(kEmbd), h.weight);
+        }
+    }
+
+    void ffn(const Block& b, int M) {
+        using namespace dsv41_graph_detail;
+        auto& q = devs[size_t(b.owner)].q;
+        Rank& rk = ranks[size_t(b.owner)];
+        // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
+        dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd);
+        dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, rk.route_ids, rk.route_w, M, kExperts,
+                                       kTopK, weights_scale, 1e-20f);
+        project(q, b.sh_gate, rk.cur, rk.sh_g, M);
+        project(q, b.sh_up, rk.cur, rk.sh_u, M);
+        dsv41::launch_dsv41_swiglu_clamp(q, rk.sh_g, rk.sh_u, rk.sh_a, size_t(M) * kFf, b.clamp_shexp);
+        project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+        // Routes to pageable host memory, each copy followed by its own wait.
+        q.memcpy(host_ids.data(), rk.route_ids, size_t(M) * kTopK * sizeof(int32_t));
+        q.wait_and_throw();
+        q.memcpy(host_w.data(), rk.route_w, size_t(M) * kTopK * sizeof(float));
+        q.wait_and_throw();
+        const auto plan = ep_comm->exchange_moe_ep6(
+            b.owner, M, rk.cur, host_ids.data(), host_w.data(),
+            [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
+                run_local_experts(b, M, rank, hits, n, x, out);
+            },
+            rk.sh_out, rk.moe_out);
+        n_hits += plan.total_hits();
+    }
+
+    void run_block(const Block& b, int M, int pos0) {
+        using namespace dsv41_graph_detail;
+        if (b.il > 0) {
+            const int prev = blocks[size_t(b.il - 1)].owner;
+            if (prev != b.owner) {
+                ep_comm->handoff_owner_state(prev, b.owner, ranks[size_t(prev)].streams, ranks[size_t(prev)].pre_prev,
+                                             ranks[size_t(b.owner)].streams, ranks[size_t(b.owner)].pre_prev, M);
+                ++n_handoffs;
+            }
+        }
+        auto& q = devs[size_t(b.owner)].q;
+        Rank& rk = ranks[size_t(b.owner)];
+        const uint32_t m = uint32_t(M);
+        if (b.engram >= 0) engram_inject(b, M);
+        // Attention sublayer: own mix, collapse with the lagged pre (identity at block 0), post with own post / C.
+        dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, rk.pre_a,
+                                               rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters);
+        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_prev, b.attn_norm, rk.cur, m, dsv41_hc::D,
+                                                   rms_eps);
+        attention(b, M, pos0);
+        dsv41_hc::launch_dsv41_hc_post_combine(q, rk.attn_out, rk.streams, rk.post_a, rk.comb_a, rk.streams, m);
+        // FFN sublayer: mix on the post-attention streams, collapse with this block's attention pre.
+        dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base, rk.pre_f,
+                                               rk.post_f, rk.comb_f, m, dsv41_hc::D, hc_eps, hc_iters);
+        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_a, b.ffn_norm, rk.cur, m, dsv41_hc::D,
+                                                   rms_eps);
+        ffn(b, M);
+        dsv41_hc::launch_dsv41_hc_post_combine(q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f, rk.streams, m);
+        q.memcpy(rk.pre_prev, rk.pre_f, size_t(M) * kHc * sizeof(float));  // next attention (or the head) lags here
+    }
+
+    // Collapse row M - 1 with block 39's FFN pre, output RMSNorm, 129,280 logits on rank 5.
+    void head(int M) {
+        using namespace dsv41_graph_detail;
+        constexpr int hr = dsv41_ep::kHeadOwnerRank;
+        auto& q = devs[size_t(hr)].q;
+        Rank& rk = ranks[size_t(hr)];
+        const size_t last = size_t(M - 1);
+        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams + last * kStream, rk.pre_prev + last * kHc,
+                                                   output_norm, rk.head_in, 1, dsv41_hc::D, rms_eps);
+        project(q, output_w, rk.head_in, rk.logits, 1);
+        if (!logits_selection_active()) launch_argmax(q, rk.logits, kVocab, rk.argmax);
+    }
+
+    int32_t select_token(int pos) {
+        using namespace dsv41_graph_detail;
+        constexpr int hr = dsv41_ep::kHeadOwnerRank;
+        auto& q = devs[size_t(hr)].q;
+        if (!logits_selection_active()) {
+            int32_t tok = -1;
+            q.memcpy(&tok, ranks[size_t(hr)].argmax, sizeof(tok));
+            q.wait_and_throw();
+            return tok;
+        }
+        std::vector<sampler::RankLogits> shards{{&q, ranks[size_t(hr)].logits, uint32_t(kVocab), 0u}};
+        auto& h = sample_histories_.front();
+        h.clear();
+        if (sampling_.has_rep()) {
+            const int n = sampling_.repetition_last_n;
+            const size_t keep = n < 0 ? sampling_history.size() : std::min(sampling_history.size(), size_t(n));
+            h.assign(sampling_history.end() - std::ptrdiff_t(keep), sampling_history.end());
+        }
+        const uint64_t position = uint64_t(pos);
+        uint32_t pick = sampler::kNoToken;
+        sample_target_rows_tp(shards, 1, &position, sample_histories_, &pick, nullptr, 0);
+        if (json_active()) sampler::check_masked_token(pick);
+        return pick == sampler::kNoToken ? (json_active() ? -1 : 0) : static_cast<int32_t>(pick);
+    }
+
+public:
+    int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        using namespace dsv41_graph_detail;
+        if (json_engine_ && json_engine_->stopped()) return -1;
+        if (!state_valid)
+            throw std::runtime_error("DeepSeek41: the sequence state is invalid after a failed chunk; reset() first");
+        if (!tokens || M <= 0 || M > max_chunk || M > max_ctx - cur_pos)
+            throw std::invalid_argument("DeepSeek41: invalid chunk (M=" + std::to_string(M) + ", max " +
+                                        std::to_string(max_chunk) + ") or context limit exceeded (pos " +
+                                        std::to_string(cur_pos) + " of " + std::to_string(max_ctx) + ")");
+        for (int m = 0; m < M; ++m)
+            if (tokens[m] < 0 || tokens[m] >= kVocab) throw std::out_of_range("DeepSeek41: token outside vocabulary");
+        const double t0 = now_s();
+        const size_t hist0 = engram_hist->commit_pos();
+        const int pos0 = cur_pos;
+        try {
+            VerifyScope scope(row_invariant);
+            k_sel.fill(0);
+            last_k_blk = 0;
+            last_commit20 = {};
+            start_engram(tokens, M);  // NVMe reads for both modules overlap the embedding and blocks 0 / 0-13
+            embed(tokens, M);
+            for (const Block& b : blocks) run_block(b, M, pos0);
+            if (compute_logits) head(M);
+            for (auto& d : devs) d.q.wait_and_throw();
+        } catch (...) {
+            // Window rings, compressed rows and pending compressor state may be partly written: fail closed.
+            state_valid = false;
+            for (auto& d : devs) {
+                try { d.q.wait(); } catch (...) {}
+            }
+            try {
+                engram_reader->invalidate_pending();
+                engram_hist->rewind_to(hist0);
+            } catch (...) {}
+            engram_gen = {};
+            throw;
+        }
+        cur_pos += M;
+        ++n_chunks;
+        n_tokens += uint64_t(M);
+        forward_s += now_s() - t0;
+        if (trace)
+            std::fprintf(stderr, "[DeepSeek41] chunk pos=%d M=%d %.1f ms | Engram wait %.3f / %.3f ms total\n", pos0, M,
+                         (now_s() - t0) * 1e3, double(engram_wait_ns[0]) * 1e-6, double(engram_wait_ns[1]) * 1e-6);
+        // The state already includes this chunk; a JSON dead end below leaves it consistent.
+        return compute_logits ? select_token(cur_pos - 1) : -1;
+    }
+
+    void reset() override {
+        for (auto& d : devs) d.q.wait_and_throw();
+        engram_reader->invalidate_pending();
+        engram_hist->reset();
+        engram_gen = {};
+        for (const Block& b : blocks) {
+            auto& q = devs[size_t(b.owner)].q;
+            windows[size_t(b.il)].reset(q);
+            if (b.kv_source) sources[size_t(b.il)].reset(q);
+        }
+        for (int i = 0; i < 2; ++i)
+            mirrors[size_t(i)].reset(devs[size_t(dsv41_ep::kSource20MirrorRanks[size_t(i)])].q);
+        for (auto& d : devs) d.q.wait_and_throw();
+        cur_pos = 0;
+        k_sel.fill(0);
+        last_k_blk = 0;
+        last_commit20 = {};
+        state_valid = true;
+    }
+
+    bool supports_sampling() const override { return true; }
+    bool supports_json_schema() const override { return true; }
+    int current_pos() const override { return cur_pos; }
+    int slot_ctx_limit() const override { return max_ctx; }
+    int max_prefill_chunk() const override { return max_chunk; }
+    int active_moe_top_k() const override { return cfg.expert_used_count; }
+    // Lossless only: FP16 KV is fixed at load and there is no pruning or relaxed acceptance.
+    bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
+        return mode == static_cast<int>(QualityMode::Lossless);
+    }
+    size_t total_vram_bytes() const override {
+        size_t bytes = ep_comm ? ep_comm->total_exchange_bytes() : 0;
+        for (const auto& d : devs) bytes += d.total_vram_bytes;
+        for (const auto& r : ranks) bytes += r.extra_vram;
+        return bytes;
+    }
+};
+
+} // namespace b70
