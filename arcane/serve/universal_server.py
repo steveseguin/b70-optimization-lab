@@ -2949,24 +2949,71 @@ class _RGBFrame:
     pixels: memoryview
 
 
+def _read_windows_pipe(fd: int, handle: int, size: int) -> bytes | None:
+    """Read only bytes known available. None is idle; b"" is a closed writer."""
+    from _winapi import PeekNamedPipe
+
+    try:
+        available, _ = PeekNamedPipe(handle)
+    except OSError as exc:
+        if exc.winerror == 109:  # ERROR_BROKEN_PIPE: writer closed
+            return b""
+        raise
+    return os.read(fd, min(size, available)) if available else None
+
+
+def _video_pipe_chunks(child: subprocess.Popen, deadline: float):
+    """Yield (is_stderr, bytes) until both pipes close, without unbounded buffering."""
+    if sys.platform == "win32":
+        from msvcrt import get_osfhandle
+
+        # Windows selectors are socket-only. Probe both anonymous pipes once
+        # per pass, sleeping only when both are idle; this also bounds tails
+        # left open after the other stream closes.
+        pipes = {p.fileno(): (p is child.stderr, get_osfhandle(p.fileno()))
+                 for p in (child.stdout, child.stderr)}
+        while pipes:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(child.args, _VIDEO_TIMEOUT)
+            progress = False
+            for fd, (is_stderr, handle) in list(pipes.items()):
+                chunk = _read_windows_pipe(fd, handle, 65536)
+                if chunk is None:
+                    continue
+                progress = True
+                if chunk:
+                    yield is_stderr, chunk
+                else:
+                    del pipes[fd]
+            if not progress:
+                time.sleep(max(0, min(0.010, deadline - time.monotonic())))
+        return
+
+    with selectors.DefaultSelector() as sel:
+        sel.register(child.stdout, selectors.EVENT_READ)
+        sel.register(child.stderr, selectors.EVENT_READ)
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not (events := sel.select(remaining)):
+                raise subprocess.TimeoutExpired(child.args, _VIDEO_TIMEOUT)
+            for key, _ in events:
+                chunk = os.read(key.fd, 65536)
+                if chunk:
+                    yield key.fileobj is child.stderr, chunk
+                else:
+                    sel.unregister(key.fd)
+
+
 def _video_pipe(command: list[str], output: Any, limit: int) -> bytes:
     """Drain both pipes under one deadline, bounding the spool and the side channel."""
     meta = bytearray()
     deadline = time.monotonic() + _VIDEO_TIMEOUT
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, bufsize=0) as child, selectors.DefaultSelector() as sel:
+                          stderr=subprocess.PIPE, bufsize=0) as child:
         try:
-            sel.register(child.stdout, selectors.EVENT_READ)
-            sel.register(child.stderr, selectors.EVENT_READ)
-            while sel.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not (events := sel.select(remaining)):
-                    raise subprocess.TimeoutExpired(command, _VIDEO_TIMEOUT)
-                for key, _ in events:
-                    chunk = os.read(key.fd, 65536)
-                    if not chunk:
-                        sel.unregister(key.fd)
-                    elif key.fileobj is child.stderr:
+            with closing(_video_pipe_chunks(child, deadline)) as chunks:
+                for is_stderr, chunk in chunks:
+                    if is_stderr:
                         if len(meta) + len(chunk) > _VIDEO_METADATA_BYTES:
                             raise ValueError("Excess video metadata")
                         meta.extend(chunk)
@@ -4350,7 +4397,6 @@ class EngineWorker:
         # Windows SelectSelector cannot wait on Popen's anonymous stdout pipe.
         # This worker is the sole reader; never read more than is available.
         # Ordinary decode reads remain blocking and do not poll.
-        from _winapi import PeekNamedPipe
         from msvcrt import get_osfhandle
 
         handle = get_osfhandle(self._out_fd)
@@ -4363,14 +4409,9 @@ class EngineWorker:
                 if remaining <= 0:
                     raise TimeoutError("Engine drain timed out")
                 delay = min(delay, remaining)
-            try:
-                available, _ = PeekNamedPipe(handle)
-            except OSError as exc:
-                if exc.winerror == 109:  # ERROR_BROKEN_PIPE: writer closed
-                    return b""
-                raise
-            if available:
-                return os.read(self._out_fd, min(size, available))
+            chunk = _read_windows_pipe(self._out_fd, handle, size)
+            if chunk is not None:
+                return chunk
             if cancel is not None:
                 cancel.wait(delay)
             else:

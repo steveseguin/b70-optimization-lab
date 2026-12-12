@@ -1,10 +1,13 @@
 """Real anonymous subprocess pipes, with no model, GPU, or FFmpeg dependency."""
+import io
 import subprocess
 import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
+import universal_server
 from universal_server import EngineWorker, _StartupCancelled
 
 
@@ -68,6 +71,36 @@ class EnginePipeWaitTests(unittest.TestCase):
         self.assertEqual(child.wait(timeout=3), 0)
         with self.assertRaisesRegex(EOFError, "Engine terminated during drain"):
             worker._readline_bytes()
+
+
+class VideoPipeWaitTests(unittest.TestCase):
+    def invoke(self, script, limit=150000):
+        output = io.BytesIO()
+        command = [sys.executable, "-u", "-c", script]
+        return universal_server._video_pipe(command, output, limit), output.getvalue()
+
+    def test_drains_large_stdout_and_metadata_with_independent_eof(self):
+        # The second stream stays open after the first closes.
+        meta, pixels = self.invoke(
+            "import os, time; os.write(2, b'm' * 50000); "
+            "os.write(1, b'p' * 100000); os.close(1); "
+            "time.sleep(0.04); os.write(2, b'tail')", limit=100000)
+        self.assertEqual(meta, b"m" * 50000 + b"tail")
+        self.assertEqual(pixels, b"p" * 100000)
+
+    def test_both_stream_caps_are_enforced(self):
+        for fd, message in ((1, "Excess video data"), (2, "Excess video metadata")):
+            with self.subTest(fd=fd), self.assertRaisesRegex(ValueError, message):
+                self.invoke(f"import os; os.write({fd}, b'x' * 70000)", limit=65536)
+
+    def test_timeout_with_open_pipe(self):
+        with patch.object(universal_server, "_VIDEO_TIMEOUT", 0.25):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.invoke("import time; time.sleep(5)")
+
+    def test_reports_child_failure(self):
+        with self.assertRaisesRegex(ValueError, "Video decoder failed"):
+            self.invoke("raise SystemExit(7)")
 
 
 if __name__ == "__main__":
