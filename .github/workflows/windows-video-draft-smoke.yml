@@ -1,0 +1,109 @@
+name: Arcane Windows video draft smoke
+on:
+  push:
+    branches: [dot/windows-video-smoke-20261212]
+permissions:
+  contents: read
+jobs:
+  video:
+    runs-on: windows-latest
+    timeout-minutes: 7
+    steps:
+      - name: Verify and unpack FFmpeg 9.1
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $out = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          Invoke-WebRequest -Uri 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip' -OutFile $zip
+          $expected = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'Unexpected FFmpeg archive checksum'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $out
+          $bin = Get-ChildItem -Path $out -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $bin -or -not (Test-Path (Join-Path $bin.Directory.FullName 'ffprobe.exe'))) {
+            throw 'FFmpeg or ffprobe not found'
+          }
+          $bin.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Verify combined #345 and #346 with synthetic MP4s
+        shell: pwsh
+        run: |
+          @'
+          import base64
+          import hashlib
+          import io
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.request
+          import wave
+
+          BASE = "ad95a328a43ba0e9e293c2b35920a0875f706c62"
+          STAGING = "9238f84348fef299e7d57b16b72b84f57815aee0"
+          PIPE = "430fc5051fb034983ce884d6da8a697fc18f69da"
+          def fetch(commit):
+              url = "https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/" + commit + "/arcane/serve/universal_server.py"
+              with urllib.request.urlopen(url, timeout=20) as result:
+                  data = result.read()
+              print(commit, hashlib.sha256(data).hexdigest(), flush=True)
+              return data
+
+          def run(*args, input=None):
+              return subprocess.run(args, input=input, stdout=subprocess.PIPE,
+                                    check=True, timeout=30).stdout
+
+          print(sys.version)
+          print(run("ffmpeg", "-version").splitlines()[0].decode())
+          print(run("ffprobe", "-version").splitlines()[0].decode())
+          with tempfile.TemporaryDirectory(prefix="arcane-draft-smoke-") as root:
+              d = Path(root)
+              for file, sha in (("base.py", BASE), ("staging.py", STAGING), ("pipe.py", PIPE)):
+                  (d / file).write_bytes(fetch(sha))
+              merged = run("git", "merge-file", "-p", str(d / "pipe.py"), str(d / "base.py"), str(d / "staging.py"))
+              print("combined source", hashlib.sha256(merged).hexdigest())
+              (d / "universal_server.py").write_bytes(merged)
+              sys.dont_write_bytecode = True
+              sys.path.insert(0, root)
+              import universal_server as arcane
+
+              staged = d / "staged"
+              staged.mkdir()
+              arcane._rgb_staging_dir = lambda: str(staged)
+              video = d / "cfr.mp4"
+              audio = d / "audio.mp4"
+              run("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10",
+                  "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video))
+              run("ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-f", "lavfi", "-i",
+                  "sine=frequency=440:sample_rate=16000", "-t", "4", "-c:v", "copy", "-c:a", "aac", str(audio))
+              video_bytes, audio_bytes = video.read_bytes(), audio.read_bytes()
+
+              def extract(data, one_decode):
+                  os.environ["ARCANE_VIDEO_SINGLE_DECODE"] = str(int(one_decode))
+                  return arcane._extract_video_frames("", 4, (data, ".mp4"))
+
+              legacy = extract(video_bytes, False)
+              fast = extract(video_bytes, True)
+              assert len(legacy) == len(fast) == 4
+              assert all(isinstance(row, str) for row, _ in legacy)
+              assert all(isinstance(row, arcane._RGBFrame) for row, _ in fast)
+              for (url, at), (frame, fast_at) in zip(legacy, fast, strict=True):
+                  png = base64.b64decode(url.split(",", 1)[1], validate=True)
+                  rgb = run("ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1",
+                            "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1", input=png)
+                  assert (frame.width, frame.height, fast_at) == (96, 64, at)
+                  assert bytes(frame.pixels) == rgb, (at, hashlib.sha256(rgb).hexdigest(),
+                                                      hashlib.sha256(frame.pixels).hexdigest())
+              print("PASS: ffprobe plus four legacy PNG and single-decode RGB frames match exactly")
+
+              fallback = extract(audio_bytes, True)
+              assert len(fallback) == 4 and all(isinstance(row, str) for row, _ in fallback)
+              soundtrack = arcane._extract_video_audio(audio_bytes, ".mp4")
+              assert soundtrack and arcane._extract_video_audio(video_bytes, ".mp4") is None
+              with wave.open(io.BytesIO(soundtrack), "rb") as wav:
+                  assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 16000)
+                  assert abs(wav.getnframes() - 64000) <= 1024 and any(wav.readframes(wav.getnframes()))
+              assert not list(staged.iterdir())
+              print("PASS: audio-bearing clip uses legacy video, returns non-silent PCM16 WAV, cleans staged inputs")
+          '@ | python -B -
