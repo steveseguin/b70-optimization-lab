@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -57,12 +59,11 @@ QWEN35_EMBEDDED_MTP_ARCHS = frozenset({"qwen35", "qwen35moe"})
 QWEN35_EMBEDDED_MTP_DEFAULT = 2
 
 
-def _gguf_has_tensor(path: Path, name: str) -> bool:
-    """True when the GGUF's tensor table names ``name`` (header scan only; no tensor data is read)."""
-    want = name.encode("utf-8")
+def _gguf_tensor_info(path: Path) -> Iterator[tuple[bytes, int]]:
+    """Yield names and GGML types from the tensor table without reading weight data."""
     with path.open("rb") as fh:
         if _gguf._read_exact(fh, 4) != _gguf.GGUF_MAGIC:
-            return False
+            return
         _version, tensor_count, kv_count = struct.unpack("<IQQ", _gguf._read_exact(fh, 20))
         for _ in range(kv_count):
             _gguf._read_str(fh)
@@ -71,10 +72,16 @@ def _gguf_has_tensor(path: Path, name: str) -> bool:
         for _ in range(tensor_count):
             tname = _gguf._read_str(fh)
             (n_dims,) = struct.unpack("<I", _gguf._read_exact(fh, 4))
-            fh.seek(8 * n_dims + 4 + 8, 1)  # dims, ggml type, data offset
-            if tname == want:
-                return True
-    return False
+            fh.seek(8 * n_dims, 1)
+            ggml_type, _offset = struct.unpack("<IQ", _gguf._read_exact(fh, 12))
+            yield tname, ggml_type
+
+
+def gguf_prism_quants(path: Path) -> set[str]:
+    """Prism uses custom tensor types even in mixed GGUFs with a standard general.file_type."""
+    # arcane/include/loaders/gguf.hpp
+    prism = {142: "PQ2_0", 143: "PTQ1_0"}
+    return {prism[t] for _, t in _gguf_tensor_info(path) if t in prism}
 
 
 def embedded_mtp_layers(entry: "ModelEntry") -> int:
@@ -95,8 +102,9 @@ def embedded_mtp_layers(entry: "ModelEntry") -> int:
             return layers
         n_blocks = int(meta.get("block_count") or 0)
         if n_blocks > 1:
-            last = f"blk.{n_blocks - 1}."
-            if _gguf_has_tensor(path, last + "nextn.eh_proj.weight") and not _gguf_has_tensor(path, last + "attn_norm.weight"):
+            last = f"blk.{n_blocks - 1}.".encode()
+            names = {name for name, _ in _gguf_tensor_info(path) if name.startswith(last)}
+            if last + b"nextn.eh_proj.weight" in names and last + b"attn_norm.weight" not in names:
                 return 1
     except (OSError, ValueError, KeyError, struct.error):
         return 0
@@ -446,23 +454,40 @@ def get_model_search_dirs(extra_dirs: list[str | Path] | None = None) -> list[Pa
     return unique
 
 
-def _find_sidecars(main_gguf: Path) -> tuple[str | None, str | None]:
-    """Find best drafter (preferring dflash2 over dspark) and mmproj in the same directory."""
-    parent = main_gguf.parent
-    drafter: str | None = None
-    dspark: str | None = None
-    vision: str | None = None
-    for p in sorted(parent.glob("*.gguf")):
+def _model_tokens(path: Path) -> set[str]:
+    """Keep model versions and sizes, ignoring sidecar roles, quantization and shard numbers."""
+    stem = re.sub(r"-\d{5}-of-\d{5}$", "", path.stem.casefold())
+    stem = re.sub(r"(?<![a-z0-9])(?:ud[-_])?(?:i?q\d(?:_[a-z0-9]+)*|bf16|fp?16|fp?32)(?![a-z0-9])",
+                  " ", stem)
+    return set(re.findall(r"[a-z0-9]+(?:\.\d+[a-z]*)*", stem)) - {"mmproj", "dflash2", "dflash", "dspark"}
+
+
+def _find_sidecars(main_gguf: Path, files: list[ModelFileSpec] | None = None) -> tuple[str | None, str | None]:
+    """Rank same-directory sidecars by model name before catalog and drafter preferences."""
+    model = _model_tokens(main_gguf)
+    roles = {f.filename.lower(): f.role for f in files or []}
+    drafters, projectors = [], []
+    for p in sorted(main_gguf.parent.glob("*.gguf")):
         if p == main_gguf:
             continue
         low = p.name.lower()
-        if "dflash2" in low or "dflash" in low:
-            drafter = str(p)
-        elif "dspark" in low and dspark is None:
-            dspark = str(p)
-        elif "mmproj" in low and vision is None:
-            vision = str(p)
-    return drafter or dspark, vision
+        if roles.get(low) in ("drafter", "drafter_alt") or "dflash" in low or "dspark" in low:
+            drafters.append(p)
+        elif roles.get(low) == "vision" or "mmproj" in low:
+            projectors.append(p)
+
+    def rank(p: Path) -> tuple[bool, int, int, bool, bool, bool]:
+        tokens = _model_tokens(p)
+        low = p.name.lower()
+        # A generic mmproj is a better fallback than one naming a different model size.
+        return (tokens <= model or model <= tokens, len(tokens & model), -len(tokens - model),
+                "dflash2" in low, "dflash" in low, low in roles)
+
+    def best(candidates: list[Path]) -> str | None:
+        hit = max((p for p in candidates if p.is_file()), key=rank, default=None)
+        return str(hit) if hit else None
+
+    return best(drafters), best(projectors)
 
 
 def _scan_local_ggufs(search_dirs: list[Path]) -> list[Path]:
@@ -508,11 +533,13 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
     for entry in entries:
         shards = [f for f in entry.files if f.role == "shard"]
         for fspec in entry.files:
+            if fspec.role != "main":
+                continue
             candidates = by_name.get(fspec.filename.lower(), [])
             if not candidates:
                 continue
             hit = candidates[-1]
-            if fspec.role == "main" and shards:
+            if shards:
                 # Incomplete copies should not appear as separate installed models.
                 matched_paths.update(str(p.resolve()) for p in candidates)
                 hit = next(
@@ -521,21 +548,11 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
                 )
                 if hit is None:
                     continue
-            if fspec.role == "main" and not entry.local_path:
+            if not entry.local_path:
                 entry.local_path = str(hit)
                 entry.size_bytes = split_shard_total_bytes(hit)
                 matched_paths.add(str(hit.resolve()))
-                drafter, vision = _find_sidecars(hit)
-                if drafter:
-                    entry.drafter_path = drafter
-                if vision:
-                    entry.vision_path = vision
-            elif fspec.role in ("drafter", "drafter_alt") and not entry.drafter_path:
-                if entry.local_path and hit.parent == Path(entry.local_path).parent:
-                    entry.drafter_path = str(hit)
-            elif fspec.role == "vision" and not entry.vision_path:
-                if entry.local_path and hit.parent == Path(entry.local_path).parent:
-                    entry.vision_path = str(hit)
+                entry.drafter_path, entry.vision_path = _find_sidecars(hit, entry.files)
 
     # Add any other discovered local main GGUFs automatically as Tier 1 (if arch matches) or Tier 2
     for p in local_ggufs:

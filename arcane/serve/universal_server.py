@@ -44,7 +44,7 @@ import tempfile
 import threading
 import time
 import uuid
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote_to_bytes, urljoin, urlsplit, urlunsplit
 from urllib.request import url2pathname
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -366,7 +366,7 @@ BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (iss
 """ + _QWEN_CHATML_MACROS + r"""{%- set enable_thinking = enable_thinking | default(none) -%}
 {%- set reasoning_effort = reasoning_effort | default(none) -%}
 {%- if enable_thinking is none -%}
-    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'off' -%}
 {%- elif enable_thinking -%}
     {%- set effort = reasoning_effort if reasoning_effort not in (none, 'off') else 'high' -%}
 {%- else -%}
@@ -406,8 +406,9 @@ BUILTIN_QWEN35_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen3.5 ChatML template (
 {%- endfor -%}
 {%- if add_generation_prompt -%}
     {{- '<|im_start|>assistant\n' -}}
-    {%- if enable_thinking is defined and enable_thinking is false -%}{{- '<think>\n\n</think>\n\n' -}}
-    {%- else -%}{{- '<think>\n' -}}{%- endif -%}
+    {%- set effort = reasoning_effort | default('') | string | trim | lower -%}
+    {%- if enable_thinking | default(effort in ('low', 'medium', 'high', 'on', 'true', '1')) -%}{{- '<think>\n' -}}
+    {%- else -%}{{- '<think>\n\n</think>\n\n' -}}{%- endif -%}
 {%- endif -%}
 """
 
@@ -774,10 +775,13 @@ class ToolCallParser:
     parsed again.
     """
 
-    def __init__(self, dialect: str, template: str = "", tools: list | None = None):
+    def __init__(self, dialect: str, template: str = "", tools: list | None = None, *,
+                 parallel_tool_calls: bool = True):
         self.dialect = dialect
+        self.parallel_tool_calls = parallel_tool_calls
         self.count = 0
         self.rejected = 0
+        self.filtered = 0
         self.frames = {}
         if dialect == "generic_json":
             self.frames = {"{": "", "[": ""}
@@ -794,8 +798,9 @@ class ToolCallParser:
             self.stray_close = _TOOL_FRAMES[dialect][1]
             self.markdown = MarkdownCodeTracker()
         self.starts = [*self.frames, *filter(None, [self.stray_close])]
-        # Declared parameter schemas by tool name; used to keep string-typed
-        # name-tag parameters literal and to admit only declared bare calls.
+        # The selected schemas also define the allowed names for every dialect.
+        # Standalone parsing without a tool list has no name restriction.
+        self.restrict_names = tools is not None
         self.schemas: dict[str, dict] = {}
         for tool in tools or []:
             fn = tool.get("function") if isinstance(tool, dict) else None
@@ -834,9 +839,11 @@ class ToolCallParser:
         return {"content": text}
 
     def warning(self) -> str | None:
-        if not self.rejected:
-            return None
-        return f"{self.rejected} tool-call frame(s) could not be decoded and were returned as text"
+        if self.rejected:
+            return f"{self.rejected} tool-call frame(s) could not be decoded and were returned as text"
+        if self.filtered:
+            return f"{self.filtered} tool call(s) excluded by tools or tool_choice"
+        return None
 
     def _json_end(self, text: str) -> int | None:
         """Find the end of one untagged JSON object/list across arbitrary chunks."""
@@ -904,13 +911,10 @@ class ToolCallParser:
         if self.dialect == "chatml_qwen" and prefix == _BARE_FUNCTION[0]:
             if not _BARE_FUNCTION_NAME.match(body):
                 raise ValueError("invalid bare function name")
-            functions = _tool_call_functions(self.dialect, prefix + body + end, self.schemas, True)
-            if self.schemas and any(fn["name"] not in self.schemas for fn in functions):
-                raise ValueError("bare function block names an undeclared tool")
-            return functions
+            return _tool_call_functions(self.dialect, prefix + body + end, self.schemas, True)
         return _tool_call_functions(self.dialect, body, self.schemas, closed)
 
-    def _complete(self, end: str, closed: bool = True) -> dict:
+    def _complete(self, end: str, closed: bool = True) -> list[dict]:
         prefix = self.start
         body = "".join(self.parts)
         self.start = self.bare = ""
@@ -921,14 +925,25 @@ class ToolCallParser:
         except (ValueError, TypeError, SyntaxError, RecursionError, OverflowError):
             if prefix != _BARE_FUNCTION[0] or self.dialect != "chatml_qwen":
                 self.rejected += 1
-            return self._content(prefix + body + end)
+            return [self._content(prefix + body + end)]
+        if self.restrict_names:
+            selected = [fn for fn in functions if fn["name"] in self.schemas]
+            self.filtered += len(functions) - len(selected)
+            if not selected:
+                return [self._content(prefix + body + end)]
+            functions = selected
+        self.after_call = True
+        # Apply the limit across frames, before assigning IDs or emitting any SSE delta.
+        if not self.parallel_tool_calls:
+            if self.count:
+                return []
+            functions = functions[:1]
         calls = []
         for fn in functions:
             calls.append({"index": self.count, "id": "call_" + uuid.uuid4().hex,
                           "type": "function", "function": fn})
             self.count += 1
-        self.after_call = True
-        return {"tool_calls": calls}
+        return [{"tool_calls": calls}]
 
     def _release_bare(self, text: str) -> dict:
         """A bare <function= opener that is not a call: return what was held as text."""
@@ -979,7 +994,7 @@ class ToolCallParser:
                     break
                 name = text[:size]
                 if (0 < size <= _BARE_NAME_LIMIT and text[size:size + 1] == ">"
-                        and (not self.schemas or name in self.schemas)):
+                        and (not self.restrict_names or name in self.schemas)):
                     self.parts.append(text[:size + 1])
                     self.bare = "args"
                     text = text[size + 1:]
@@ -1020,7 +1035,7 @@ class ToolCallParser:
                 if boundary[0] in ("<tool_call>", "<function="):
                     tail = "".join(self.parts[self.deferred + 1:])
                     del self.parts[self.deferred:]
-                    events.append(self._complete(end))
+                    events.extend(self._complete(end))
                     text = tail + text
                     continue
                 self.parts.append(text[:boundary.end()])
@@ -1056,7 +1071,7 @@ class ToolCallParser:
                     self.parts.append(text)
                     break
             self.parts.append(text[:pos])
-            events.append(self._complete(end))
+            events.extend(self._complete(end))
             text = text[pos + len(end):]
         return events
 
@@ -1076,12 +1091,12 @@ class ToolCallParser:
             if self.deferred is None:
                 self.parts.append(self.pending)
                 self.pending = ""
-                events.append(self._complete("", closed=False))
+                events.extend(self._complete("", closed=False))
                 return events
             tail = "".join(self.parts[self.deferred + 1:]) + self.pending
             del self.parts[self.deferred:]
             self.pending = ""
-            events.append(self._complete(close))
+            events.extend(self._complete(close))
             events.extend(self.feed(tail))
         tail = self.start + "".join(self.parts) + self.pending
         self.parts.clear()
@@ -1118,23 +1133,29 @@ class _StopStrings:
     """Hold a possible stop prefix until the following token resolves it."""
 
     def __init__(self, stops: list[str]) -> None:
-        self.stops = [s.encode("utf-8") for s in stops]
+        self.stops: list[tuple[bytes, str | None]] = [(s.encode("utf-8"), s) for s in stops]
         self.pending = b""
         self.matched = False
+        self.stop_sequence: str | None = None
+
+    def add_delimiter(self, text: str) -> None:
+        # Template delimiters end the turn without reporting a client stop sequence.
+        self.stops.append((text.encode("utf-8"), None))
 
     def push(self, piece: bytes) -> bytes:
         data = self.pending + piece
         keep_from = len(data)
-        for stop in self.stops:
+        for stop, sequence in self.stops:
             pos = data.find(stop)
-            if pos >= 0:
-                keep_from = min(keep_from, pos)
+            if 0 <= pos < keep_from:
+                keep_from = pos
                 self.matched = True
+                self.stop_sequence = sequence
         if self.matched:
             self.pending = b""
             return data[:keep_from]
 
-        for stop in self.stops:
+        for stop, _ in self.stops:
             # Only a proper prefix at the end can complete in a later token.
             start = max(0, len(data) - len(stop) + 1)
             pos = data.find(stop[:1], start, keep_from)
@@ -1324,7 +1345,7 @@ class TokHelper:
             self.pieces = []
             for tid in range(n):
                 line = self.p.stdout.readline()
-                if not line:
+                if not line.endswith(b"\n"):
                     raise RuntimeError(f"tokhelper vocabulary ended before piece {tid} of {n}")
                 self.pieces.append(bytes.fromhex(line.strip().decode()))
         except BaseException:
@@ -1561,7 +1582,8 @@ class NativeEngineTokenizer:
             return []
         if len(text) <= 64:
             key = (text, parse_special)
-            cached = self._short_cache.get(key)
+            with self._short_cache_lock:
+                cached = self._short_cache.get(key)
             if cached is not None:
                 return list(cached)
             target = worker if worker is not None else self.worker
@@ -1599,7 +1621,10 @@ class NativeEngineTokenizer:
             if not text:
                 out[i] = []
                 continue
-            cached = self._short_cache.get((text, parse_special)) if len(text) <= 64 else None
+            cached = None
+            if len(text) <= 64:
+                with self._short_cache_lock:
+                    cached = self._short_cache.get((text, parse_special))
             if cached is not None:
                 out[i] = list(cached)
             else:
@@ -1687,16 +1712,23 @@ def parse_replica_card_groups(
         parts = [c.strip() for c in spec.split(",") if c.strip()]
         groups = [",".join(parts) if parts else str(card)]
 
-    # Verify disjoint card indices across groups
-    seen: set[str] = set()
-    for g in groups:
-        for c in g.split(","):
-            if c in seen:
+    # Compare the indices the engine will use, so e.g. 1 and 01 cannot overlap.
+    seen: set[int] = set()
+    canonical = []
+    for group in groups:
+        indices = []
+        for raw in group.split(","):
+            if not raw.isascii() or not raw.isdecimal():
+                raise ValueError(f"Expected a nonnegative card index, got {raw!r}")
+            index = int(raw)
+            if index in seen:
                 raise ValueError(
-                    f"Duplicate card '{c}' across replica groups {groups}; each replica must use disjoint cards"
+                    f"Duplicate card '{index}' across replica groups {groups}; each replica must use disjoint cards"
                 )
-            seen.add(c)
-    return groups
+            seen.add(index)
+            indices.append(str(index))
+        canonical.append(",".join(indices))
+    return canonical
 
 
 # Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) GGUFs run the native LFM3 graph (one card, one slot)
@@ -1737,6 +1769,15 @@ class ChatRequestError(ValueError):
     """A malformed chat request (unknown reasoning effort or message role): answered with HTTP 400."""
 
 
+_MAX_GENERATION_TOKENS = (1 << 31) - 1
+
+
+def _check_request_error(reply: bytes) -> None:
+    fields = reply.split(None, 2)
+    if len(fields) >= 2 and fields[0] == b"@@ERR" and fields[1] in (b"bad_request", b"bad_sampling"):
+        raise ChatRequestError(reply.decode("utf-8", errors="replace").strip())
+
+
 TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
                         "mistral_deepseek", "generic_json", "off")
 
@@ -1773,7 +1814,7 @@ class ToolPrompt:
         self.dialect = dialect
         self.template = template
         self.markers: dict[str, str] = {}
-        self.parse_calls = False
+        self.call_tools: list[dict] = []
         self.inkling_tools = []
 
     def marker(self, text: str) -> str:
@@ -1857,6 +1898,8 @@ class ToolPrompt:
             name = _tool_function(choice)["name"]
             if name not in names:
                 raise ChatRequestError("tool_choice names an undeclared function")
+            # Keep the original declaration, including its argument schema.
+            tools = [tool for tool in tools if tool["function"]["name"] == name]
             instruction = "Call the function " + name + "."
         elif choice == "required" and names:
             instruction = "Call at least one of the listed functions."
@@ -1866,7 +1909,7 @@ class ToolPrompt:
             instruction = "Answer directly without calling a function."
         else:
             raise ChatRequestError("tool_choice must select an available function, auto, required or none")
-        self.parse_calls = bool(names) and choice != "none"
+        self.call_tools = tools if choice != "none" else []
         inkling_native = self.dialect == "inkling2" and arch in INKLING2_ARCHS
         out = []
         id_names = {}
@@ -1966,8 +2009,8 @@ class ToolPrompt:
                 elif self.dialect == "mistral_deepseek" and "tool▁call▁begin" not in self.template:
                     schemas = self.marker("[AVAILABLE_TOOLS]") + schemas + self.marker("[/AVAILABLE_TOOLS]")
                 system = "Available functions:\n" + schemas + "\n" + instruction
-            if self.parse_calls:
-                example_name = choice["function"]["name"] if isinstance(choice, dict) else names[0]
+            if self.call_tools:
+                example_name = self.call_tools[0]["function"]["name"]
                 system += "\nFunction call format:\n" + self.call(example_name, {}, example=True)
             if out and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
                 out[0] = {**out[0], "content": out[0]["content"] + "\n\n" + system}
@@ -2037,9 +2080,9 @@ def _sampling_command(req: dict[str, Any]) -> bytes | None:
     temp = number("temperature", 1.0 if filters else 0.0)
     if temp < 0:
         raise ChatRequestError("temperature must be nonnegative")
-    if temp == 0:
+    if temp == 0 and rep == 1.0:
         return None
-    if req.get("seed") is None:
+    if temp > 0 and req.get("seed") is None:
         seed = secrets.randbits(63)
     return (f"S temp={temp} top_p={top_p} top_k={top_k} min_p={min_p} "
             f"rep={rep} rep_n={rep_n} seed={seed}\n").encode("ascii")
@@ -2381,7 +2424,7 @@ def format_chat_segments(
             for item in c:
                 if isinstance(item, str):
                     parts.append(item)
-                elif isinstance(item, dict) and item.get("type") == "text":
+                elif isinstance(item, dict) and item.get("type") in ("text", "input_text"):
                     parts.append(str(item.get("text") or ""))
             return "".join(parts)
         return str(c or "")
@@ -2667,6 +2710,11 @@ _VIDEO_SUBTYPES = {"mp4": ".mp4", "webm": ".webm", "x-matroska": ".mkv", "mkv": 
 _FFMPEG_VIDEO_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 _AUDIO_FORMATS = ("wav", "mp3", "ogg", "flac", "m4a", "webm", "aac")
 _AUDIO_BYTES = 32 * 1024 * 1024
+_TRANSCRIPTION_BODY_BYTES = 64 * 1024 * 1024
+_AUDIO_HELPER_HINT = (
+    "Audio input requires --audio-helper asr (managed XPU/CPU Whisper or Qwen3-ASR), "
+    "--audio-helper whisper:<model.bin>, or --audio-helper http://HOST:PORT/v1/audio/transcriptions"
+)
 # data:audio/<subtype> and URL suffixes -> the input_audio format name the helper receives.
 _AUDIO_SUBTYPES = {"wav": "wav", "x-wav": "wav", "wave": "wav", "vnd.wave": "wav", "mpeg": "mp3", "mp3": "mp3",
                    "ogg": "ogg", "opus": "ogg", "flac": "flac", "x-flac": "flac", "mp4": "m4a", "m4a": "m4a",
@@ -2692,6 +2740,23 @@ def _vision_enabled(engine: Any) -> bool:
     # explicit capability always takes precedence over the launch argument.
     caps = getattr(engine, "capabilities", {})
     return caps["vision"] == "1" if "vision" in caps else bool(getattr(engine, "vision", ""))
+
+
+def _vision_hint(engine: Any) -> str:
+    import shlex
+
+    message = "Image input requires a worker with vision=1. "
+    model = getattr(engine, "model_path", None)
+    if model:
+        path = Path(model).expanduser()
+        folder = path if path.is_dir() else path.parent
+        try:
+            projector = min((p for p in folder.glob("*mmproj*.gguf") if p != path and p.is_file()), default=None)
+        except OSError:
+            projector = None
+        if projector:
+            return message + f"Pass --vision {shlex.quote(str(projector))} or launch via 'b70 serve <model>'."
+    return message + "Run 'b70 pull <model> --vision' or pass --vision-helper qwen3.5-4b."
 
 
 def _native_video_enabled(engine: Any) -> bool:
@@ -2904,13 +2969,12 @@ def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = No
             for part in content:
                 kind = part.get("type") if isinstance(part, dict) else None
                 if kind in ("input_audio", "audio_url", "audio"):
-                    raise ChatRequestError("Audio input requires --audio-helper (an OpenAI-compatible "
-                                           "/v1/audio/transcriptions endpoint)")
+                    raise ChatRequestError(_AUDIO_HELPER_HINT)
                 if kind not in ("image_url", "input_image", "image", "video_url", "video"):
                     parts.append(part)
                     continue
                 if not _vision_enabled(engine) and vision_helper is None:
-                    raise ChatRequestError("Image input requires a worker with vision=1 or --vision-helper")
+                    raise ChatRequestError(_vision_hint(engine))
                 if kind in ("video_url", "video"):
                     frames, soundtrack = _video_frames_and_audio(part, want_audio=bool(video_audio and audio_helper))
                     if soundtrack is not None:
@@ -3075,8 +3139,7 @@ def _transcribe_chat_audio(messages: list[dict], audio_helper: Any) -> list[dict
                     parts.append(part)
                     continue
                 if not audio_helper:
-                    raise ChatRequestError("Audio input requires --audio-helper (an OpenAI-compatible "
-                                           "/v1/audio/transcriptions endpoint, whisper:<model.bin> or cmd:<template>)")
+                    raise ChatRequestError(_AUDIO_HELPER_HINT)
                 data, fmt = _read_audio_part(part)
                 parts.append({"type": "text", "text": f"[Audio Transcript]: {audio_helper.transcribe(data, fmt)}"})
             out.append({**message, "content": parts})
@@ -3087,7 +3150,7 @@ def _transcribe_chat_audio(messages: list[dict], audio_helper: Any) -> list[dict
 
 
 def _helper_base(url: str) -> str:
-    base = url.rstrip("/")
+    base = url.rstrip("/").removesuffix("/audio/transcriptions")
     return base if base.endswith("/v1") else base + "/v1"
 
 
@@ -3110,30 +3173,93 @@ def _audio_multipart(fields: tuple[tuple[str, str], ...], data: bytes, fmt: str)
     return body.getvalue(), f"multipart/form-data; boundary={boundary}"
 
 
-def _transcript_text(raw: bytes) -> str:
+def _transcription_upload(body: bytes, content_type: str) -> tuple[bytes, str, str]:
+    """Parse MIME headers only, keeping the uploaded audio binary and the filename off disk."""
+    from email.message import Message
+    from email.parser import BytesHeaderParser
+
+    form = Message()
+    form["Content-Type"] = content_type
+    boundary = form.get_boundary()
+    if (form.get_content_type() != "multipart/form-data" or not boundary
+            or not re.fullmatch(r"[ -~]{1,70}", boundary)):
+        raise ChatRequestError("Expected multipart/form-data with a boundary")
+    delimiter = rb"(?:\A|\r\n)--" + re.escape(boundary.encode("ascii")) + rb"(--)?[ \t]*(?:\r\n|\Z)"
+    start = None
+    data = None
+    fmt = None
+    response_format = "json"
+    for marker in re.finditer(delimiter, body):
+        if start is not None:
+            end = marker.start()
+            split = body.find(b"\r\n\r\n", start, min(end, start + 16384))
+            if split < 0:
+                raise ChatRequestError("Malformed multipart headers")
+            headers = BytesHeaderParser().parsebytes(body[start:split])
+            name = headers.get_param("name", header="content-disposition")
+            if name == "file":
+                if data is not None:
+                    raise ChatRequestError("Expected a single file upload")
+                data = body[split + 4:end]
+                suffix = Path(headers.get_filename() or "").suffix.lower().lstrip(".")
+                fmt = (_AUDIO_SUBTYPES.get(suffix) or _AUDIO_SUBTYPES.get(headers.get_content_subtype())
+                       or _sniff_audio_format(data))
+            elif name == "response_format":
+                response_format = body[split + 4:end].decode("utf-8").strip()
+                if response_format not in ("json", "text", "verbose_json"):
+                    raise ChatRequestError("response_format must be json, text or verbose_json")
+        if marker.group(1):
+            break
+        start = marker.end()
+    else:
+        raise ChatRequestError("Missing multipart closing boundary")
+    if not data:
+        raise ChatRequestError("Expected a nonempty multipart 'file' upload")
+    if not fmt:
+        raise ChatRequestError("Unsupported audio format, expected " + ", ".join(_AUDIO_FORMATS))
+    return data, fmt, response_format
+
+
+class _AudioHelperUpstreamError(ChatRequestError):
+    """HTTP 502 for transcription uploads, retaining HTTP 400 for chat audio."""
+
+
+def _audio_request_error(exc: Exception) -> ChatRequestError:
+    import urllib.error
+
+    message = f"Audio helper request failed: {exc}"
+    if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
+        return ChatRequestError(message)
+    return _AudioHelperUpstreamError(message)
+
+
+def _transcript_text(raw: bytes, *, command_stdout: bool = False) -> str:
+    text = raw.decode("utf-8-sig", errors="replace").strip()
     try:
-        reply = json.loads(raw.decode("utf-8"))
-        text = reply["text"] if isinstance(reply, dict) else None
-    except (ValueError, KeyError):
-        text = raw.decode("utf-8", errors="replace")
-    if not isinstance(text, str):
-        raise ChatRequestError("Audio helper returned no transcript")
-    return text.strip()
+        reply = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    if isinstance(reply, dict) and "error" in reply:
+        raise _AudioHelperUpstreamError("Audio helper returned an error")
+    if command_stdout:  # A command's stdout is the transcript, even if it looks like a JSON value.
+        return text
+    if not isinstance(reply, dict) or not isinstance(reply.get("text"), str):
+        raise _AudioHelperUpstreamError("Audio helper returned no transcript")
+    return reply["text"].strip()
 
 
 def _whisper_inference(helper: str, data: bytes, fmt: str, timeout: float = 300.0) -> str:
     """whisper.cpp ``whisper-server``: POST /inference (multipart file) -> {"text": "..."}."""
     import urllib.request
 
-    base = helper.rstrip("/")
-    base = base[:-len("/v1")] if base.endswith("/v1") else base
+    base = _helper_base(helper).removesuffix("/v1")
     body, ctype = _audio_multipart((("temperature", "0.0"), ("response_format", "json")), data, fmt)
     request = urllib.request.Request(base + "/inference", data=body, headers={"Content-Type": ctype})
     try:
         with _helper_opener().open(request, timeout=timeout) as response:
             raw = response.read(_AUDIO_BYTES)
-    except Exception as exc:
-        raise ChatRequestError(f"Audio helper request failed: {exc}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise _audio_request_error(exc) from exc
     return _transcript_text(raw)
 
 
@@ -3148,17 +3274,16 @@ def _audio_helper_transcribe(helper: str, data: bytes, fmt: str, timeout: float 
     try:
         with _helper_opener().open(request, timeout=timeout) as response:
             raw = response.read(_AUDIO_BYTES)
-    except urllib.error.HTTPError as exc:
-        if exc.code in (404, 405):
+    except (OSError, http.client.HTTPException) as exc:
+        if isinstance(exc, urllib.error.HTTPError) and exc.code in (404, 405):
             return _whisper_inference(helper, data, fmt, timeout=timeout)
-        raise ChatRequestError(f"Audio helper request failed: {exc}") from exc
-    except Exception as exc:
-        raise ChatRequestError(f"Audio helper request failed: {exc}") from exc
+        raise _audio_request_error(exc) from exc
     return _transcript_text(raw)
 
 
 _IMAGE_BYTES = 32 * 1024 * 1024
 _IMAGE_PIXELS = 16 * 1024 * 1024
+_SVG_BYTES = 4 * 1024 * 1024
 
 
 def _fetch_image(url: str) -> bytes:
@@ -3243,6 +3368,76 @@ def _fit_side(width: int, height: int, max_side: int) -> tuple[int, int]:
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
+def _rasterize_svg(data: bytes, max_side: int = 2048):
+    """Render a self-contained UTF-8 SVG into a bounded white RGB canvas."""
+    from xml.etree import ElementTree
+    from PIL import Image
+
+    if len(data) > _SVG_BYTES:
+        raise ChatRequestError("SVG exceeds 4 MiB")
+    text = data.decode("utf-8-sig")
+    if re.search(r"<!\s*(?:ENTITY|DOCTYPE)|<\?xml-stylesheet|\x00", text, re.I):
+        raise ChatRequestError("SVG entities, document types and external stylesheets are not allowed")
+    # Give both XML readers the same UTF-8 document, regardless of a declared encoding.
+    text = re.sub(r"\A<\?xml\s+.*?\?>", "", text, count=1, flags=re.S)
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError as exc:
+        raise ChatRequestError("Invalid SVG document") from exc
+    if root.tag.rsplit("}", 1)[-1] != "svg":
+        raise ChatRequestError("Expected an SVG document")
+    # Inspect parsed values so character references and alternate namespace prefixes cannot hide a link.
+    external_css = re.compile(r"""@import|url\s*\((?!\s*['"]?#)""", re.I)
+    for node in root.iter():
+        tag = node.tag.rsplit("}", 1)[-1].lower()
+        if tag in {"script", "foreignobject"}:
+            raise ChatRequestError("SVG scripts and foreign objects are not allowed")
+        for name, value in node.items():
+            attr = name.rsplit("}", 1)[-1].lower()
+            if attr.startswith("on"):
+                raise ChatRequestError("SVG event handlers are not allowed")
+            # librsvg also interprets CSS escapes in presentation attributes such as fill.
+            if (attr == "base" or (attr == "href" and not value.strip().startswith("#"))
+                    or "\\" in value or external_css.search(value)):
+                raise ChatRequestError("External SVG references are not allowed")
+        if tag == "style":
+            css = "".join(node.itertext())
+            if external_css.search(css) or "\\" in css:
+                raise ChatRequestError("External SVG references are not allowed")
+
+    # Bound the decoder itself, before it allocates pixels. Use viewBox for scalable documents.
+    box = re.split(r"[\s,]+", root.get("viewBox", "").strip())
+    size = []
+    for i, key in enumerate(("width", "height")):
+        value = root.get(key, "").strip().removesuffix("px")
+        if not value or value.endswith("%"):
+            value = box[i + 2] if len(box) == 4 else "512"
+        length = float(value)
+        if not 0 < length < float("inf"):
+            raise ChatRequestError("Invalid SVG dimensions")
+        size.append(max(1, round(length)))
+    width, height = size
+    limit = min(2048, max_side)
+    if max(size) > limit:
+        width, height = _fit_side(width, height, limit)
+    data = text.encode("utf-8")
+    cmd = ["/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
+           "-f", "svg_pipe", "-frame_size", str(len(data)), "-c:v", "librsvg",
+           "-width", str(width), "-height", str(height), "-keep_ar", "0", "-i", "pipe:0",
+           "-frames:v", "1", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]
+    try:
+        pixels = subprocess.run(cmd, input=data, capture_output=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ChatRequestError("Could not render SVG with ffmpeg/librsvg") from exc
+    if len(pixels) != width * height * 4:
+        raise ChatRequestError("Invalid SVG raster dimensions")
+    # librsvg's Cairo output is premultiplied. Undo that before applying the alpha mask.
+    layer = Image.frombytes("RGBa", (width, height), pixels).convert("RGBA")
+    rgb = Image.new("RGB", layer.size, "white")
+    rgb.paste(layer, mask=layer.getchannel("A"))
+    return rgb
+
+
 def _read_image(url: str, detail: str | None = None) -> tuple[int, int, bytes]:
     """Decode a bounded raster to packed 8-bit RGB, with P6 support on stdlib-only installs.
 
@@ -3255,12 +3450,20 @@ def _read_image(url: str, detail: str | None = None) -> tuple[int, int, bytes]:
     try:
         if url.startswith("data:"):
             header, comma, body = url.partition(",")
-            if (not comma or not header.lower().startswith("data:image/")
-                    or not header.lower().endswith(";base64") or len(body) > 4 * ((_IMAGE_BYTES + 2) // 3)):
+            header = header.lower()
+            svg = header.split(";", 1)[0] == "data:image/svg+xml"
+            if svg and comma:
+                if len(body) > 3 * _SVG_BYTES:
+                    raise ChatRequestError("SVG exceeds 4 MiB")
+                data = base64.b64decode(body, validate=True) if header.endswith(";base64") else unquote_to_bytes(body)
+            elif (not comma or not header.startswith("data:image/") or not header.endswith(";base64")
+                  or len(body) > 4 * ((_IMAGE_BYTES + 2) // 3)):
                 raise ChatRequestError("Expected a base64 image data URL of at most 32 MiB")
-            data = base64.b64decode(body, validate=True)
+            else:
+                data = base64.b64decode(body, validate=True)
         else:
             parsed = urlsplit(url)
+            svg = parsed.path.lower().endswith(".svg")
             if parsed.scheme in ("http", "https"):
                 data = _fetch_image(url)
             elif not parsed.scheme or (parsed.scheme == "file" and parsed.netloc in ("", "localhost")):
@@ -3285,6 +3488,9 @@ def _read_image(url: str, detail: str | None = None) -> tuple[int, int, bytes]:
                 return new_w, new_h, _resize_rgb_nearest(width, height, pixels, new_w, new_h)
             return width, height, pixels
         try:
+            if svg or data[:256].lstrip(b"\xef\xbb\xbf \r\n\t").startswith(b"<"):
+                rgb = _rasterize_svg(data, max_side or 2048)
+                return rgb.width, rgb.height, rgb.tobytes()
             with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "PPM", "GIF", "BMP", "WEBP", "TIFF")) as image:
                 width, height = image.size
                 if width * height > _IMAGE_PIXELS:
@@ -3538,10 +3744,17 @@ def _exchange_line(worker: "EngineWorker", command: bytes) -> bytes:
         return worker._readline_bytes()
 
 
+class WorkerPipeError(RuntimeError):
+    """A native engine pipe failed independently of the HTTP client socket."""
+
+
 class EngineWorker:
     has_g2 = False
     supports_sampling = False
     _sampling_active = False
+    broken = False
+    _drain_deadline: float | None = None
+    _drain_timeout = 30.0
 
     def __init__(
         self,
@@ -3787,15 +4000,50 @@ class EngineWorker:
             f"spec={self.observed_spec_kind!r} mtp={self.observed_spec_depth!r}); rebuild b70_engine with "
             "prompt-lookup support or drop --lookup")
 
+    def _pipe_error(self, message: str) -> WorkerPipeError:
+        # A partial command or reply leaves the untagged pipe unsafe for reuse.
+        self.ready, self.broken = False, True
+        return WorkerPipeError(message)
+
     def _write_all(self, data: bytes) -> None:
+        if self.broken and data != b"Q\n":
+            raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
         mv = memoryview(data)
         total = 0
         n = len(mv)
         while total < n:
-            written = os.write(self._in_fd, mv[total:])
+            try:
+                written = os.write(self._in_fd, mv[total:])
+            except OSError as exc:
+                raise self._pipe_error("b70_engine stdin write failed") from exc
             if written <= 0:
-                raise BrokenPipeError("b70_engine stdin closed")
+                raise self._pipe_error("b70_engine stdin closed")
             total += written
+
+    def _read_pipe(self, size: int) -> bytes:
+        # Only recovery is timed. A partial line must not bypass the drain deadline.
+        if self._drain_deadline is not None:
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(self._out_fd, selectors.EVENT_READ)
+                    left = self._drain_deadline - time.monotonic()
+                    readable = left > 0 and sel.select(left)
+            except OSError as exc:
+                raise self._pipe_error("b70_engine stdout wait failed") from exc
+            if not readable:
+                raise TimeoutError("Engine drain timed out")
+        try:
+            chunk = os.read(self._out_fd, size)
+        except OSError as exc:
+            raise self._pipe_error("b70_engine stdout read failed") from exc
+        if not chunk:
+            if self._drain_deadline is not None:
+                raise EOFError("Engine terminated during drain")
+            # Startup reports the exit code itself. Once ready, even a partial
+            # final line (e.g. @@FED without a newline) is a lost reply.
+            if getattr(self, "ready", False):
+                raise self._pipe_error("b70_engine stdout closed")
+        return chunk
 
     def _readline_bytes(self) -> bytes:
         buf = self._rx_buf
@@ -3808,7 +4056,7 @@ class EngineWorker:
                 line = bytes(buf[: nl + 1])
                 del buf[: nl + 1]
                 return line
-            chunk = os.read(self._out_fd, 65536)
+            chunk = self._read_pipe(65536)
             if not chunk:
                 if buf:
                     line = bytes(buf)
@@ -3828,7 +4076,7 @@ class EngineWorker:
                 block = bytes(buf[: nl + 1])
                 del buf[: nl + 1]
                 return block.splitlines()
-            chunk = os.read(self._out_fd, 4096)
+            chunk = self._read_pipe(4096)
             if not chunk:
                 if buf:
                     rem = bytes(buf)
@@ -3845,7 +4093,14 @@ class EngineWorker:
             if not hdr or hdr[0] != "@@VOCAB":
                 raise RuntimeError(f"b70_engine native vocab dump failed: {hdr!r}")
             n = int(hdr[1])
-            return [bytes.fromhex(self._readline_bytes().strip().decode("ascii")) for _ in range(n)]
+            pieces = []
+            for tid in range(n):
+                line = self._readline_bytes()
+                # Blank lines encode empty special tokens. EOF is never a piece.
+                if not line.endswith(b"\n"):
+                    raise self._pipe_error(f"b70_engine native vocab truncated at piece {tid} of {n}")
+                pieces.append(bytes.fromhex(line.decode("ascii")))
+            return pieces
 
     def encode_text(self, text: str, parse_special: bool = True) -> list[int]:
         hx = text.encode("utf-8").hex()
@@ -3945,20 +4200,30 @@ class EngineWorker:
             self._write_all(command or b"S reset\n")
             reply = self._readline_bytes().strip()
             if reply != b"@@OK":
+                _check_request_error(reply)
                 raise RuntimeError(f"b70_engine sampling configuration failed: {reply!r}")
             self._sampling_active = command is not None
 
-    def _drain_request(self, f_pending: bool) -> None:
-        """After a failed R or F of a pipelined R/F/G request, read the replies the engine still sends for it (F's one
-        line, then G's lines up to @@DONE or @@ERR), so the next request reads its own replies."""
-        if f_pending and not self._readline_bytes():
-            raise RuntimeError("Engine terminated during a failed request")
-        while True:
-            raw = self._readline_bytes()
-            if not raw:
-                raise RuntimeError("Engine terminated during a failed request")
-            if raw.startswith(b"@@DONE") or raw.startswith(b"@@ERR"):
-                return
+    def _drain_request(self, f_pending: bool, batch: list[bytes] | None = None) -> None:
+        """Still under lock, account for the whole failed R/F/G transaction, including buffered lines."""
+        self._drain_deadline = time.monotonic() + self._drain_timeout
+        try:
+            if f_pending and not self._readline_bytes():
+                raise EOFError("Missing prefill reply")
+            # A callback can fail in a batch that already includes the terminal line.
+            while not any(line.startswith((b"@@DONE", b"@@ERR")) for line in batch or ()):
+                if time.monotonic() >= self._drain_deadline:
+                    raise TimeoutError("Engine drain timed out")
+                batch = self._read_lines_batch()
+                if not batch:
+                    raise EOFError("Missing generation reply")
+        except Exception as exc:
+            # Preserve the original callback/request error. Never hand a partial reply to another client.
+            self.ready, self.broken = False, True
+            print(f"[universal_server] engine drain failed ({type(exc).__name__}), worker needs restart",
+                  file=sys.stderr, flush=True)
+        finally:
+            self._drain_deadline = None
 
     def hint_wide_prefill_end(self, slot: int, end: int) -> None:
         """Let the DFlash-2 graph skip prompt taps older than its attention window."""
@@ -4050,7 +4315,9 @@ class EngineWorker:
         on_prefill: Callable[[int | None], None] | None = None,
         sampling: bytes | None = None,
     ) -> tuple[int, str]:
-        if max_tokens <= 0:
+        if not 0 <= max_tokens <= _MAX_GENERATION_TOKENS:
+            raise ChatRequestError(f"max_tokens must be between 0 and {_MAX_GENERATION_TOKENS}")
+        if max_tokens == 0:
             return 0, "length"
         if not prompt_ids:
             prompt_ids = [0]
@@ -4067,6 +4334,8 @@ class EngineWorker:
         # transaction together through DONE so another request's E or TC
         # cannot consume its replies.
         with self.lock:
+            if self.broken:
+                raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
             # R clears sequence state. Set S after R and confirm it before F
             # so a rejected configuration can never generate a wrong answer.
             configure = self.supports_sampling and (sampling is not None or self._sampling_active)
@@ -4079,50 +4348,46 @@ class EngineWorker:
             if configure:
                 self._set_sampling_locked(sampling)
                 self._write_all(req_wire[2:])
-            fed = self._readline_bytes().decode("ascii", errors="replace").strip()
-            if not fed.startswith("@@FED"):
+            fed = self._readline_bytes().strip()
+            if not fed.startswith(b"@@FED"):
                 self._drain_request(f_pending=False)
-                raise RuntimeError(f"Unexpected prefill reply: {fed}")
-
-            if on_prefill is not None:
-                on_prefill(fed_cached_tokens(fed, len(prompt_ids)))
+                _check_request_error(fed)
+                raise RuntimeError(f"Unexpected prefill reply: {fed!r}")
 
             gen_n = 0
             saw_eos = False
             context_limit = False
             done = False
-            client_err: Exception | None = None
-            while not done:
-                lines = self._read_lines_batch()
-                if not lines:
-                    raise RuntimeError("Engine terminated during generation")
-                batch_emitted = False
-                for raw in lines:
-                    if raw.startswith(b"@@TOK "):
-                        tid = int(raw[6:])
-                        gen_n += 1
-                        if client_err is None:
-                            try:
-                                on_token(tid)
-                                batch_emitted = True
-                            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-                                client_err = exc
-                    elif raw.startswith(b"@@EOS"):
-                        saw_eos = True
-                    elif raw.startswith(b"@@DONE"):
-                        if self.has_g2:
-                            context_limit = raw.split()[3:] == [b"reason=context"]
-                        done = True
-                        break
-                    elif raw.startswith(b"@@ERR"):
-                        raise RuntimeError(raw.decode("utf-8", errors="replace"))
-                if batch_emitted and on_flush is not None and client_err is None:
-                    try:
+            lines = []
+            try:
+                if on_prefill is not None:
+                    on_prefill(fed_cached_tokens(fed.decode("ascii", errors="replace"), len(prompt_ids)))
+                while not done:
+                    lines = self._read_lines_batch()
+                    if not lines:
+                        raise self._pipe_error("b70_engine stdout closed during generation")
+                    batch_emitted = False
+                    for raw in lines:
+                        if raw.startswith(b"@@TOK "):
+                            gen_n += 1
+                            on_token(int(raw[6:]))
+                            batch_emitted = True
+                        elif raw.startswith(b"@@EOS"):
+                            saw_eos = True
+                        elif raw.startswith(b"@@DONE"):
+                            if self.has_g2:
+                                context_limit = raw.split()[3:] == [b"reason=context"]
+                            done = True
+                            break
+                        elif raw.startswith(b"@@ERR"):
+                            _check_request_error(raw)
+                            raise RuntimeError(raw.decode("utf-8", errors="replace"))
+                    if batch_emitted and on_flush is not None:
                         on_flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-                        client_err = exc
-            if client_err is not None:
-                raise client_err
+            except BaseException:
+                if not self.broken:
+                    self._drain_request(f_pending=False, batch=lines)
+                raise
             finish_reason = "length" if not saw_eos and (context_limit or gen_n >= max_tokens) else "stop"
             return gen_n, finish_reason
 
@@ -4699,13 +4964,27 @@ class ReplicaPool:
     def primary(self) -> ReplicaWorker:
         return self.replicas[0]
 
+    @staticmethod
+    def _usable(replica: ReplicaWorker) -> bool:
+        """Poll under the pool lock. Keep retired workers for diagnostics and shutdown."""
+        engine = replica.engine
+        proc = getattr(engine, "proc", None)
+        # Popen returns an integer for every exit, including success and signals.
+        if getattr(engine, "broken", False) is True or (proc is not None and isinstance(proc.poll(), int)):
+            engine.ready, engine.broken = False, True
+            return False
+        return bool(getattr(engine, "ready", True))
+
     def acquire(self) -> ReplicaWorker:
         """Select the least-in-flight replica (tie-broken by total requests, then index)."""
         with self.lock:
             chosen = min(
-                self.replicas,
+                (r for r in self.replicas if self._usable(r)),
                 key=lambda r: (r.in_flight, r.requests_total, r.index),
+                default=None,
             )
+            if chosen is None:
+                raise RuntimeError("No usable replicas remain, restart the worker")
             chosen.in_flight += 1
             chosen.requests_total += 1
             return chosen
@@ -4718,20 +4997,22 @@ class ReplicaPool:
     def health_summary(self) -> dict[str, Any]:
         # A routed request can land on any replica. Advertise shared values
         # here and retain each worker's full advertisement in replica_status.
-        raw_caps = [getattr(r.engine, "capabilities", {}) for r in self.replicas]
-        common_caps = {k: v for k, v in raw_caps[0].items()
-                       if all(caps.get(k) == v for caps in raw_caps[1:])}
         with self.lock:
             rep_status = []
+            live_caps = []
             total_in_flight = 0
             total_slots = 0
-            for r, caps in zip(self.replicas, raw_caps):
+            for r in self.replicas:
+                ready = self._usable(r)
+                caps = getattr(r.engine, "capabilities", {})
+                if ready:
+                    live_caps.append(caps)
+                    total_slots += r.engine.slots
                 total_in_flight += r.in_flight
-                total_slots += r.engine.slots
                 st: dict[str, Any] = {
                     "index": r.index,
                     "cards": r.card_spec,
-                    "ready": r.engine.ready,
+                    "ready": ready,
                     "capabilities": _health_capabilities(caps),
                     "slots": r.engine.slots,
                     "in_flight": r.in_flight,
@@ -4742,13 +5023,16 @@ class ReplicaPool:
                 if r.scheduler is not None:
                     st.update(r.scheduler.stats())
                 rep_status.append(st)
+        common_caps = {k: v for k, v in live_caps[0].items()
+                       if all(caps.get(k) == v for caps in live_caps[1:])} if live_caps else {}
         return {
             "capabilities": _health_capabilities(common_caps),
             "replicas": len(self.replicas),
+            "ready_replicas": len(live_caps),
             "total_slots": total_slots,
             "in_flight": total_in_flight,
-            "continuous_batching": any(r.scheduler is not None for r in self.replicas),
-            "wide_mtp": any(st.get("wide_mtp", False) for st in rep_status),
+            "continuous_batching": any(st["ready"] and st["continuous_batching"] for st in rep_status),
+            "wide_mtp": any(st["ready"] and st.get("wide_mtp", False) for st in rep_status),
             "wide_mtp_steps": sum(st.get("wide_mtp_steps", 0) for st in rep_status),
             "wide_mtp_rows": sum(st.get("wide_mtp_rows", 0) for st in rep_status),
             "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
@@ -5166,6 +5450,13 @@ def parse_audio_helper_spec(spec: str) -> tuple[str, Any]:
                      "cmd:<template with {wav}> or an executable taking a WAV path")
 
 
+def _audio_idle_ttl(value: str | float) -> float:
+    seconds = float(value)
+    if not 0 <= seconds <= threading.TIMEOUT_MAX:
+        raise ValueError("--audio-helper-idle-ttl must be a finite, nonnegative duration")
+    return seconds
+
+
 class AudioHelper:
     """Transcribes audio for every Arcane model: 16 kHz mono WAV normalization + SHA-256 LRU transcript cache.
 
@@ -5185,33 +5476,46 @@ class AudioHelper:
         self._cache: collections.OrderedDict[str, str] = collections.OrderedDict()
         self._cache_lock = threading.Lock()
         self.hits = self.misses = 0
+        self.idle_ttl = 0.0
+        self._child_lock = threading.Lock()
+        self._idle_timer: threading.Timer | None = None
+        self._active = 0
+        self._closed = False
 
     @classmethod
     def from_spec(cls, spec: str, *, popen: Callable[..., Any] = subprocess.Popen,
-                  start_timeout: float | None = None) -> "AudioHelper":
+                  start_timeout: float | None = None, idle_ttl: float | None = None) -> "AudioHelper":
         kind, target = parse_audio_helper_spec(spec)
+        helper = cls(kind, target, popen=popen)
         if kind not in ("whisper", "asr"):
-            return cls(kind, target, popen=popen)
+            return helper
+        helper._launch_target = target
+        helper.idle_ttl = _audio_idle_ttl(os.environ.get("ARCANE_AUDIO_HELPER_IDLE_TTL", "0")
+                                          if idle_ttl is None else idle_ttl)
+        default_timeout = "900" if kind == "asr" else "300"
+        helper._start_timeout = (start_timeout if start_timeout is not None
+                                 else float(os.environ.get("ARCANE_AUDIO_HELPER_START_TIMEOUT", default_timeout)))
+        if not helper.idle_ttl:
+            helper._start_child()
+        return helper
+
+    def _start_child(self) -> None:
         port = _free_local_port()
-        if kind == "asr":
-            py_bin, script, model, card = target
+        if self.kind == "asr":
+            py_bin, script, model, card = self._launch_target
             cmd = [py_bin, script, "--host", "127.0.0.1", "--port", str(port), "--model", model]
             if card:
                 cmd += ["--card", card]
-            default_timeout = "900"  # first use may download the checkpoint before the XPU warm-load
         else:
-            server_bin, model = target
+            server_bin, model = self._launch_target
             cmd = [server_bin, "-m", model, "--host", "127.0.0.1", "--port", str(port)]
-            default_timeout = "300"
-        process = popen(cmd, stdin=subprocess.DEVNULL)
-        helper = cls(kind, f"http://127.0.0.1:{port}", process=process, popen=popen)
+        self.target = f"http://127.0.0.1:{port}"
+        self.process = self._popen(cmd, stdin=subprocess.DEVNULL)
         try:
-            helper.wait_ready(start_timeout if start_timeout is not None
-                              else float(os.environ.get("ARCANE_AUDIO_HELPER_START_TIMEOUT", default_timeout)))
+            self.wait_ready(self._start_timeout)
         except BaseException:
-            helper.close()
+            self._stop_child()
             raise
-        return helper
 
     def wait_ready(self, timeout: float) -> None:
         """whisper-server: the port accepts connections. asr: GET /health reports status "ready"."""
@@ -5236,9 +5540,44 @@ class AudioHelper:
                 time.sleep(0.25)
         raise RuntimeError("audio helper did not become ready before the startup timeout")
 
-    def close(self) -> None:
+    def _stop_child(self) -> None:
         process, self.process = self.process, None
         VisionHelper._reap(process)
+
+    def close(self) -> None:
+        with self._child_lock:
+            self._closed = True
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            self._stop_child()
+
+    def _reap_idle(self) -> None:
+        with self._child_lock:
+            # A cancelled timer may already be waiting on this lock when the next clip arrives.
+            if self._idle_timer is threading.current_thread():
+                self._idle_timer = None
+                self._stop_child()
+
+    def _run_lazy(self, data: bytes, fmt: str) -> str:
+        with self._child_lock:
+            if self._closed:
+                raise RuntimeError("Audio helper is closed")
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            if self.process is None:
+                self._start_child()
+            self._active += 1
+        try:
+            return self._run(data, fmt)
+        finally:
+            with self._child_lock:
+                self._active -= 1
+                if not self._active and not self._closed:
+                    self._idle_timer = threading.Timer(self.idle_ttl, self._reap_idle)
+                    self._idle_timer.daemon = True
+                    self._idle_timer.start()
 
     def __bool__(self) -> bool:
         return True
@@ -5253,7 +5592,7 @@ class AudioHelper:
                 return self._cache[key]
             self.misses += 1
         wav, wav_fmt = _normalize_audio_wav(data, fmt)
-        text = self._run(wav, wav_fmt)
+        text = self._run_lazy(wav, wav_fmt) if self.idle_ttl else self._run(wav, wav_fmt)
         with self._cache_lock:
             self._cache[key] = text
             self._cache.move_to_end(key)
@@ -5321,7 +5660,7 @@ class AudioHelper:
             if process.returncode != 0:
                 detail = (err or b"").decode("utf-8", errors="replace").strip()[-200:]
                 raise ChatRequestError(f"Audio helper command exited {process.returncode}: {detail}")
-            return (out or b"").decode("utf-8", errors="replace").strip()
+            return _transcript_text(out or b"", command_stdout=True)
         finally:
             try:
                 os.unlink(name)
@@ -5396,6 +5735,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "whisper-base.en, whisper-small, qwen3-asr-0.6b; $ARCANE_ASR_PYTHON, "
                          "$ARCANE_AUDIO_HELPER_CARD), a managed 'whisper:[<server-bin>::]<model.bin>', "
                          "or 'cmd:<template with {wav}>'")
+    ap.add_argument("--audio-helper-idle-ttl", type=_audio_idle_ttl, metavar="SECONDS",
+                    default=os.environ.get("ARCANE_AUDIO_HELPER_IDLE_TTL", "0"),
+                    help="Start managed ASR/Whisper on demand and unload after this many idle seconds "
+                         "(ARCANE_AUDIO_HELPER_IDLE_TTL, default 0 starts immediately and stays loaded)")
     ap.add_argument("--video-audio", action="store_true",
                     help="Transcribe each video_url soundtrack via --audio-helper and prepend [Video Audio]")
     return ap
@@ -5405,10 +5748,7 @@ def _ollama_chat_request(body: dict) -> dict:
     options = body.get("options", {})
     if not isinstance(options, dict):
         raise ChatRequestError("options must be an object")
-    stream = body.get("stream", True)
-    if not isinstance(stream, bool):
-        raise ChatRequestError("stream must be a boolean")
-    req = {"stream": stream}
+    req = {"stream": _parse_strict_bool(body.get("stream", True), "stream")}
     # Ollama's boolean thinking switch (#290) maps onto the existing architecture-specific
     # enable_thinking flag. Omitted/null and named levels ("low"/"medium"/"high") keep the
     # model's default path; any other JSON type is a client error, not a silent drop.
@@ -5424,8 +5764,9 @@ def _ollama_chat_request(body: dict) -> dict:
                          ("num_predict", "max_tokens")):
         if name in options:
             req[target] = options[name]
-    if "max_tokens" in req and (type(req["max_tokens"]) is not int or req["max_tokens"] < -2):
-        raise ChatRequestError("num_predict must be an integer greater than or equal to -2")
+    if "max_tokens" in req and (type(req["max_tokens"]) is not int
+                                or not -1 <= req["max_tokens"] <= _MAX_GENERATION_TOKENS):
+        raise ChatRequestError(f"num_predict must be an integer between -1 and {_MAX_GENERATION_TOKENS}")
     if req.get("seed") == -1:
         req.pop("seed")  # Ollama's random seed convention
     messages = body.get("messages", [])
@@ -5459,6 +5800,9 @@ def _ollama_chat_request(body: dict) -> dict:
     req["messages"] = converted
     if body.get("tools") is not None and body["tools"] != []:
         req["tools"] = body["tools"]
+        for field in ("tool_choice", "parallel_tool_calls"):
+            if field in body:
+                req[field] = body[field]
     return req
 
 
@@ -5502,6 +5846,8 @@ def _ollama_generate_request(body: dict) -> dict:
     if body.get("images") is not None:
         user["images"] = body["images"]
     messages = ([{"role": "system", "content": system}] if system else []) + [user]
+    if not prompt and not user.get("images"):
+        messages = []  # Same lifecycle probe as /api/chat with no messages.
     chat = {k: v for k, v in body.items() if k in ("options", "stream", "think", "model")}
     return _ollama_chat_request({**chat, "messages": messages})
 
@@ -5560,8 +5906,11 @@ def _anthropic_tool_result(block: dict) -> dict:
             content = parts
     elif not isinstance(content, str):
         raise ChatRequestError("tool_result content must be a string or a list of blocks")
-    if block.get("is_error") and isinstance(content, str):
-        content = "Error: " + content
+    if block.get("is_error"):
+        if isinstance(content, str):
+            content = "Error: " + content
+        else:
+            content.insert(0, {"type": "text", "text": "Error: "})
     tool_id = block.get("tool_use_id")
     if not isinstance(tool_id, str) or not tool_id:
         raise ChatRequestError("tool_result blocks need a tool_use_id")
@@ -5570,12 +5919,17 @@ def _anthropic_tool_result(block: dict) -> dict:
 
 def _anthropic_chat_request(body: dict) -> dict:
     """Map an Anthropic Messages API request onto Arcane's chat pipeline."""
+    config = body.get("output_config")
+    if config is not None:
+        if not isinstance(config, dict):
+            raise ChatRequestError("output_config must be an object")
+        if config.get("format") is not None:
+            raise ChatRequestError("Anthropic output_config.format is not supported: JSON/JSON-schema "
+                                   "constrained decoding is not implemented yet")
     max_tokens = body.get("max_tokens")
     if type(max_tokens) is not int or max_tokens < 1:
         raise ChatRequestError("max_tokens must be a positive integer")
-    stream = body.get("stream", False)
-    if not isinstance(stream, bool):
-        raise ChatRequestError("stream must be a boolean")
+    stream = _parse_strict_bool(body.get("stream", False), "stream")
     req: dict[str, Any] = {"max_tokens": max_tokens, "stream": stream}
     for name in ("temperature", "top_p", "top_k"):
         if body.get(name) is not None:
@@ -5662,11 +6016,19 @@ def _anthropic_chat_request(body: dict) -> dict:
             req["tool_choice"] = {"auto": "auto", "any": "required", "none": "none"}[kind]
         else:
             raise ChatRequestError("tool_choice.type must be auto, any, tool or none")
+        if choice.get("disable_parallel_tool_use") is True:
+            req["parallel_tool_calls"] = False
     req["messages"] = messages
     return req
 
 
-def _anthropic_message(msg_id: str, model: str, msg: dict, finish_reason: str, usage: dict) -> dict:
+def _anthropic_stop(finish_reason: str, stop_sequence: str | None) -> dict:
+    reason = "stop_sequence" if stop_sequence is not None else _ANTHROPIC_STOP.get(finish_reason, "end_turn")
+    return {"stop_reason": reason, "stop_sequence": stop_sequence}
+
+
+def _anthropic_message(msg_id: str, model: str, msg: dict, finish_reason: str, usage: dict,
+                       stop_sequence: str | None = None) -> dict:
     content: list[dict] = []
     if msg.get("reasoning_content"):
         content.append({"type": "thinking", "thinking": msg["reasoning_content"], "signature": ""})
@@ -5680,7 +6042,7 @@ def _anthropic_message(msg_id: str, model: str, msg: dict, finish_reason: str, u
         content.append({"type": "tool_use", "id": call.get("id") or "toolu_" + uuid.uuid4().hex,
                         "name": call["function"]["name"], "input": args})
     return {"id": msg_id, "type": "message", "role": "assistant", "model": model, "content": content,
-            "stop_reason": _ANTHROPIC_STOP.get(finish_reason, "end_turn"), "stop_sequence": None,
+            **_anthropic_stop(finish_reason, stop_sequence),
             "usage": {"input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"]}}
 
 
@@ -5739,10 +6101,11 @@ class _AnthropicStream:
                                                    "delta": {"type": "input_json_delta", "partial_json": partial}})
             self.close_block()
 
-    def finish(self, finish_reason: str, output_tokens: int, warning: str | None = None) -> None:
+    def finish(self, finish_reason: str, output_tokens: int, warning: str | None = None,
+               stop_sequence: str | None = None) -> None:
         self.close_block()
         delta = {"type": "message_delta",
-                 "delta": {"stop_reason": _ANTHROPIC_STOP.get(finish_reason, "end_turn"), "stop_sequence": None},
+                 "delta": _anthropic_stop(finish_reason, stop_sequence),
                  "usage": {"output_tokens": output_tokens}}
         if warning:
             delta["x_arcane_warning"] = warning
@@ -5772,9 +6135,9 @@ class _GenerationClock:
 
     total_duration covers the whole HTTP request. The prefill boundary is the native single-slot @@FED reply when
     one arrives, otherwise the first committed token (continuous-batching replicas announce no per-stream prefill
-    end). eval_duration runs from that boundary to the last token counted in eval_count and is reported only when
-    the timed tokens are exactly the counted ones. prompt_eval_duration is reported only for a fully evaluated
-    prompt: after a prefix restore prompt_eval_count still reports the whole prompt, and dividing it by the
+    end). In wide mode the first token closes prefill, so only subsequent tokens count toward the timed
+    decode rate. Only fully evaluated prompts get a prompt_eval_duration. After a prefix restore
+    prompt_eval_count still reports the whole prompt, and dividing it by the
     shorter restore time would overstate the prompt rate. An unmeasurable duration is omitted, never invented.
     """
 
@@ -5822,6 +6185,8 @@ class _GenerationClock:
             eval_ns = self.last_token - boundary
             if eval_ns > 0:
                 out["eval_duration"] = eval_ns
+                if not native_prefill:
+                    out["eval_count"] = eval_count - 1
         return out
 
 
@@ -5830,24 +6195,27 @@ def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict 
     message = {"role": "assistant", "content": msg.get("content") or ""}
     if msg.get("reasoning_content"):
         message["thinking"] = msg["reasoning_content"]
-    if msg.get("tool_calls"):
-        message["tool_calls"] = [
-            {"function": {"name": call["function"]["name"], "arguments": _history_arguments(call["function"])}}
-            for call in msg["tool_calls"]
-        ]
+    calls = msg.get("tool_calls")
+    if calls:
+        message["tool_calls"] = []
+        for i, call in enumerate(calls):
+            fn = call["function"]
+            entry = {"function": {"name": fn["name"], "arguments": _history_arguments(fn)}}
+            # Keep the single-call shape. Open WebUI groups parallel calls by function.index.
+            if len(calls) > 1:
+                entry["function"]["index"] = call.get("index", i)
+                if "id" in call:
+                    entry["id"] = call["id"]
+            message["tool_calls"].append(entry)
     event = {"model": model, "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
              "message": message, "done": finish is not None}
     if finish is not None:
-        event["done_reason"] = "length" if finish == "length" else "stop"
-        if timings:
-            event["total_duration"] = timings["total_duration"]
-            event["load_duration"] = timings["load_duration"]
+        event["done_reason"] = finish if finish in ("length", "load", "unload") else "stop"
         event["prompt_eval_count"] = usage["prompt_tokens"]
-        if timings and "prompt_eval_duration" in timings:
-            event["prompt_eval_duration"] = timings["prompt_eval_duration"]
         event["eval_count"] = usage["completion_tokens"]
-        if timings and "eval_duration" in timings:
-            event["eval_duration"] = timings["eval_duration"]
+        if timings:
+            # The clock supplies the matching count when it measures a wide decode interval.
+            event.update(timings)
     return event
 
 
@@ -5868,7 +6236,7 @@ def make_http_handler(
     primary_eng = pool.primary.engine
     if isinstance(audio_helper, str):
         audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
-        if audio_helper is not None and audio_helper.process is not None:
+        if audio_helper is not None and audio_helper.kind in ("asr", "whisper"):
             import atexit
             atexit.register(audio_helper.close)
     active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else (tool_dialect or "none")
@@ -5899,15 +6267,22 @@ def make_http_handler(
 
         def _json(self, code: int, obj: Any, extra_headers: dict[str, str] | None = None) -> None:
             raw = (json.dumps(obj) + "\n").encode("utf-8")
+            self._send_body(code, raw, "application/json", extra_headers)
+
+        def _send_body(self, code: int, raw: bytes, content_type: str,
+                       extra_headers: dict[str, str] | None = None) -> None:
             self.send_response(code)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
             self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
         def do_GET(self) -> None:
             if self.path == "/api/version":
@@ -5922,9 +6297,14 @@ def make_http_handler(
                 return
             if self.path == "/health":
                 phealth = pool.health_summary()
+                ready = phealth.get("ready_replicas")
+                if ready is None:
+                    # Older single-worker adapters omit pool counts.
+                    ready = int(ReplicaPool._usable(pool.primary))
+                status = "error" if not ready else "ready" if ready == phealth.get("replicas", 1) else "degraded"
                 cards_display = ";".join(card_groups) if len(card_groups) > 1 else card_groups[0]
-                self._json(200, {
-                    "status": "ready" if all(r.engine.ready for r in pool.replicas) else "loading",
+                self._json(200 if ready else 503, {
+                    "status": status,
                     "model": model_name,
                     "version": ARCANE_API_VERSION,
                     "arch": primary_eng.arch,
@@ -5973,8 +6353,10 @@ def make_http_handler(
             clock = _GenerationClock(time.perf_counter_ns())
             ollama = self.path in ("/api/chat", "/api/show", "/api/generate")
             ollama_generate = self.path == "/api/generate"
-            anthropic = urlsplit(self.path).path == "/v1/messages"
-            if not ollama and not anthropic and self.path not in ("/v1/chat/completions", "/v1/completions"):
+            path = urlsplit(self.path).path
+            anthropic = path == "/v1/messages"
+            transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
+            if not (ollama or anthropic or transcription or self.path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
 
@@ -5990,6 +6372,26 @@ def make_http_handler(
                 length = int(self.headers.get("Content-Length") or 0)
                 if length < 0:
                     raise ChatRequestError("Content-Length must be nonnegative")
+                if transcription:
+                    if length > _TRANSCRIPTION_BODY_BYTES:
+                        self._json(413, error_body("Transcription upload exceeds 64 MiB"))
+                        return
+                    if not audio_helper:
+                        raise ChatRequestError(_AUDIO_HELPER_HINT)
+                    data, fmt, response_format = _transcription_upload(
+                        self.rfile.read(length), self.headers.get("Content-Type", ""))
+                    try:
+                        text = audio_helper.transcribe(data, fmt)
+                    except (_AudioHelperUpstreamError, OSError, RuntimeError) as exc:
+                        self._json(502, error_body(f"Audio helper unavailable: {exc}", "server_error"))
+                        return
+                    if response_format == "text":
+                        self._send_body(200, text.encode("utf-8"), "text/plain; charset=utf-8")
+                    elif response_format == "verbose_json":
+                        self._json(200, {"text": text, "task": "transcribe"})
+                    else:
+                        self._json(200, {"text": text})
+                    return
                 req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 if not isinstance(req, dict):
                     raise ChatRequestError("Request must be a JSON object")
@@ -6019,19 +6421,38 @@ def make_http_handler(
                 if structured:
                     raise ChatRequestError(structured)
                 if ollama:
+                    keep_alive = req.get("keep_alive")
                     req = _ollama_generate_request(req) if ollama_generate else _ollama_chat_request(req)
                 elif anthropic:
                     req = _anthropic_chat_request(req)
-                max_tokens = int(512 if req.get("max_tokens") is None else req["max_tokens"])
+                else:
+                    if "n" in req and (type(req["n"]) is not int or req["n"] != 1):
+                        raise ChatRequestError("Only n=1 is supported")
+                    req["stream"] = _parse_strict_bool(req.get("stream", False), "stream")
+                limit_field = "max_completion_tokens" if req.get("max_completion_tokens") is not None else "max_tokens"
+                max_tokens = 512 if req.get(limit_field) is None else req[limit_field]
+                if not ollama and (type(max_tokens) is not int or not 0 <= max_tokens <= _MAX_GENERATION_TOKENS):
+                    raise ChatRequestError(f"{limit_field} must be an integer between 0 and {_MAX_GENERATION_TOKENS}")
             except (ValueError, TypeError, OverflowError) as exc:
-                self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}}
-                           if anthropic else {"error": str(exc) if ollama else {"message": str(exc)}})
+                self._json(400, error_body(str(exc)))
                 return
-            stream = bool(req.get("stream", False))
+            stream = req["stream"]
             stream_opts = req.get("stream_options")
             include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage", False))
             req_id = self.headers.get("X-Request-Id")
             extra_hdrs = {"X-Request-Id": req_id} if req_id else {}
+
+            if ollama and not req["messages"]:
+                # Arcane's workers live for the server's lifetime. Acknowledge Ollama
+                # load/unload probes without acquiring a replica or generating a turn.
+                unload = re.fullmatch(r"0+(?:\.0+)?(?:ns|us|µs|ms|s|m|h)?", str(keep_alive).strip())
+                event = ollama_event(model_name, {}, "unload" if unload else "load",
+                                     {"prompt_tokens": 0, "completion_tokens": 0})
+                if stream:
+                    self._send_body(200, (json.dumps(event) + "\n").encode(), "application/x-ndjson", extra_hdrs)
+                else:
+                    self._json(200, event, extra_hdrs)
+                return
 
             replica = None
             gen_n = 0
@@ -6111,12 +6532,14 @@ def make_http_handler(
                     text_stops = [text_stops]
                 if not isinstance(text_stops, list) or any(not isinstance(s, str) or not s for s in text_stops):
                     raise ChatRequestError("stop must be a nonempty string or a list of nonempty strings")
+                matcher = _StopStrings(text_stops)
                 extra_ids = req.get("stop_token_ids", [])
                 if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
                     raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
                 if is_chat:
-                    if tool_prompt.parse_calls:
-                        tool_parser = ToolCallParser(active_dialect, chat_template, req.get("tools"))
+                    if tool_prompt.call_tools:
+                        tool_parser = ToolCallParser(active_dialect, chat_template, tool_prompt.call_tools,
+                                                     parallel_tool_calls=req.get("parallel_tool_calls") is not False)
                     if images:
                         image_request.enter_context(replica.image_lock)
                     if eng.arch in LFM_NATIVE_ARCHS and not native_chat:
@@ -6174,8 +6597,8 @@ def make_http_handler(
                 # Legacy single-slot workers may lack a native ctx field; do not
                 # enforce the requested launch value as an observed capacity.
                 known_context = replica.scheduler is not None or getattr(eng, "has_native_ctx", False)
-                if ollama and max_tokens < 0:
-                    max_tokens = max(0, eng.ctx - len(prompt_ids))
+                if ollama and max_tokens == -1:
+                    max_tokens = min(_MAX_GENERATION_TOKENS, max(0, eng.ctx - len(prompt_ids)))
                 if known_context and len(prompt_ids) > eng.ctx:
                     raise ChatRequestError(
                         f"Encoded prompt has {len(prompt_ids)} tokens, exceeding this replica's "
@@ -6195,7 +6618,7 @@ def make_http_handler(
                     if len(enc) == 1 and enc[0] not in stop_ids:
                         stop_ids.append(enc[0])
                     elif len(enc) > 1:
-                        text_stops.append(ss)
+                        matcher.add_delimiter(ss)
 
                 marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
                 if tool_parser is not None:
@@ -6233,7 +6656,6 @@ def make_http_handler(
                     nonlocal phase
                     phase = "generate-before-prefill-marker"
                     # Match decoded pieces so a stop can begin inside one token and end in a later WM reply.
-                    matcher = _StopStrings(text_stops)
                     consumed = 0
 
                     def filter_token(tid: int) -> None:
@@ -6247,7 +6669,7 @@ def make_http_handler(
                         if matcher.matched:
                             cancel_ev.set()
 
-                    deliver = filter_token if text_stops else on_token
+                    deliver = filter_token if matcher.stops else on_token
 
                     def timed_token(tid: int) -> None:
                         # A token counts unless an earlier one already completed a stop string.
@@ -6277,9 +6699,9 @@ def make_http_handler(
                     return count, reason
 
                 def ollama_timings(completed: int) -> dict[str, int]:
-                    # Only the single-slot worker's prefill callback marks a real per-stream prefill end.
-                    return clock.fields(len(prompt_ids), completed, cached_tokens,
-                                        native_prefill=getattr(replica, "scheduler", None) is None)
+                    # Sampled and image requests use F/G even on a scheduler-backed replica.
+                    native_prefill = replica.scheduler is None or sampling is not None or bool(images)
+                    return clock.fields(len(prompt_ids), completed, cached_tokens, native_prefill)
 
                 def usage_for(completed: int) -> dict[str, Any]:
                     usage: dict[str, Any] = {
@@ -6292,25 +6714,31 @@ def make_http_handler(
                     return usage
 
                 if stream:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/x-ndjson" if ollama else "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("X-Arcane-Trace-Id", cid)
-                    for name, value in extra_hdrs.items():
-                        self.send_header(name, value)
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    anth = _AnthropicStream(self.wfile.write, cid, model_name, len(prompt_ids)) if anthropic else None
-                    if anth is not None:
-                        anth.start()
-                        self.wfile.flush()
+                    # Keep the status open until the first flush. S, F or G2 can still reject the request.
+                    stream_started = False
+
+                    def start_stream() -> None:
+                        nonlocal stream_started
+                        if stream_started:
+                            return
+                        stream_started = True
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/x-ndjson" if ollama else "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("X-Arcane-Trace-Id", cid)
+                        for name, value in extra_hdrs.items():
+                            self.send_header(name, value)
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+
                     utf8_dec = Utf8StreamDecoder()
                     think_split: Any = (
                         InklingStreamSplitter(tool_parser is not None) if inkling_chat else ThinkStreamSplitter(started_in_think)
                     )
                     frame_buf: list[bytes] = []
+                    anth = _AnthropicStream(frame_buf.append, cid, model_name, len(prompt_ids)) if anthropic else None
                     if anth is not None:
-                        anth.write = frame_buf.append
+                        anth.start()
                     ollama_calls: list[dict] = []
                     piece_json_tbl = getattr(tok, "piece_json_bytes", None)
                     piece_json_len = len(piece_json_tbl) if piece_json_tbl is not None else 0
@@ -6336,6 +6764,7 @@ def make_http_handler(
                         sse_suf = b',"finish_reason":null}]}\n\n'
 
                     def _flush_frames() -> None:
+                        start_stream()
                         if frame_buf:
                             self.wfile.write(b"".join(frame_buf))
                             self.wfile.flush()
@@ -6431,7 +6860,7 @@ def make_http_handler(
                         usage_obj = usage_for(gen_n)
                         if anth is not None:
                             anth.write = self.wfile.write
-                            anth.finish(finish_reason, gen_n, stream_warning)
+                            anth.finish(finish_reason, gen_n, stream_warning, matcher.stop_sequence)
                             self.wfile.flush()
                             return
                         if ollama:
@@ -6460,16 +6889,22 @@ def make_http_handler(
                             end_ev["x_arcane_warning"] = stream_warning
                         self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                         self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
+                    except OSError:
+                        self.close_connection = True
                         cancel_ev.set()
                     except Exception as exc:
                         cancel_ev.set()
-                        log_request_failure(exc)
-                        error = {"error": {"message": str(exc), "type": "server_error"}}
+                        invalid = isinstance(exc, ChatRequestError)
+                        if not stream_started and isinstance(exc, (ChatRequestError, WorkerPipeError)):
+                            raise
+                        if not invalid:
+                            log_request_failure(exc)
+                        error = error_body(str(exc), "invalid_request_error" if invalid else "server_error")
                         try:
+                            start_stream()
                             if anth is not None:
                                 anth.write = self.wfile.write
-                                anth.event("error", error_body(str(exc), "api_error"))
+                                anth.event("error", error if invalid else error_body(str(exc), "api_error"))
                             elif ollama:
                                 self.wfile.write((json.dumps({"error": str(exc)}) + "\n").encode())
                             else:
@@ -6503,7 +6938,7 @@ def make_http_handler(
                                 msg["content"] = ""
                         if tool_parser is not None:
                             deltas = tool_parser.feed(msg["content"]) + tool_parser.finish(finish_reason)
-                            calls = [{k: v for k, v in call.items() if k != "index"}
+                            calls = [call if ollama else {k: v for k, v in call.items() if k != "index"}
                                      for delta in deltas for call in delta.get("tool_calls", [])]
                             if calls:
                                 msg["tool_calls"] = calls
@@ -6521,7 +6956,8 @@ def make_http_handler(
                                                          ollama_timings(gen_n)), extra_hdrs)
                             return
                         if anthropic:
-                            self._json(200, _anthropic_message(cid, model_name, msg, finish_reason, usage_obj),
+                            self._json(200, _anthropic_message(cid, model_name, msg, finish_reason, usage_obj,
+                                                               matcher.stop_sequence),
                                        extra_headers=extra_hdrs)
                             return
                         self._json(200, {
@@ -6557,9 +6993,14 @@ def make_http_handler(
             except Exception as exc:
                 try:
                     trace_id = log_request_failure(exc)
-                    self._json(500, error_body(str(exc), "api_error") if anthropic
-                               else {"error": str(exc) if ollama else {"message": str(exc)}},
-                               extra_headers={**extra_hdrs, "X-Arcane-Trace-Id": trace_id})
+                    headers = {**extra_hdrs, "X-Arcane-Trace-Id": trace_id}
+                    if isinstance(exc, WorkerPipeError):
+                        self._json(502, error_body(str(exc), "api_error" if anthropic else "server_error"),
+                                   extra_headers=headers)
+                    else:
+                        self._json(500, error_body(str(exc), "api_error") if anthropic
+                                   else {"error": str(exc) if ollama else {"message": str(exc)}},
+                                   extra_headers=headers)
                 except Exception:
                     pass
             finally:
@@ -6596,6 +7037,9 @@ def main(argv: list[str] | None = None) -> int:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots)
         validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
+        card_groups = parse_replica_card_groups(
+            card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards,
+        )
     except ValueError as exc:
         ap.error(str(exc))
     if args.audio_helper:
@@ -6614,13 +7058,6 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error(str(exc))
     if args.vision_helper_card is not None and args.vision_helper_card < 0:
         ap.error("--vision-helper-card must be a nonnegative card index")
-
-    card_groups = parse_replica_card_groups(
-        card=args.card,
-        cards=args.cards,
-        replicas=args.replicas,
-        replica_cards=args.replica_cards,
-    )
 
     eff_mode = args.mode
     eff_kv = args.kv
@@ -6718,7 +7155,7 @@ def main(argv: list[str] | None = None) -> int:
                 _register_close(resources, "vision helper", vision_helper.close)
         audio_helper = None
         if args.audio_helper:
-            audio_helper = AudioHelper.from_spec(args.audio_helper)
+            audio_helper = AudioHelper.from_spec(args.audio_helper, idle_ttl=args.audio_helper_idle_ttl)
             _register_close(resources, "audio helper", audio_helper.close)
         chat_template, template_source = resolve_chat_template(args.model, eng.arch)
         if template_source.startswith("builtin:"):

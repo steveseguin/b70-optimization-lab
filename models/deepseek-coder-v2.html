@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DeepSeek Coder V2 · Lite Instruct on Intel Arc Pro B70 — neural.download</title>
-<meta name="description" content="DeepSeek&#x27;s coding model in its small mixture-of-experts form: 16B parameters total, about 2.4B active per word, built for code completion and programming help. Fits one Arc Pro B70 with room to spare. Every number links to its measured proof.">
+<meta name="description" content="DeepSeek-Coder-V2 Lite Instruct uses about 2.4B of its 16B parameters per token. The headline is a one-card llama.cpp snapshot. Later Arcane tests used Q4_K_M weights on one, two and four B70s. Every number links to its measured proof.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -16,7 +16,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/models/deepseek-coder-v2.html">
 <meta property="og:title" content="DeepSeek Coder V2 · Lite Instruct on Intel Arc Pro B70 — neural.download">
-<meta property="og:description" content="DeepSeek&#x27;s coding model in its small mixture-of-experts form: 16B parameters total, about 2.4B active per word, built for code completion and programming help. Fits one Arc Pro B70 with room to spare. Every number links to its measured proof.">
+<meta property="og:description" content="DeepSeek-Coder-V2 Lite Instruct uses about 2.4B of its 16B parameters per token. The headline is a one-card llama.cpp snapshot. Later Arcane tests used Q4_K_M weights on one, two and four B70s. Every number links to its measured proof.">
 <meta property="og:image" content="https://neural.download/models/cards/deepseek-coder-v2.png">
 <meta property="og:image:secure_url" content="https://neural.download/models/cards/deepseek-coder-v2.png">
 <meta property="og:image:type" content="image/png">
@@ -28,10 +28,10 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/models/deepseek-coder-v2.html">
 <meta name="twitter:title" content="DeepSeek Coder V2 · Lite Instruct on Intel Arc Pro B70 — neural.download">
-<meta name="twitter:description" content="DeepSeek&#x27;s coding model in its small mixture-of-experts form: 16B parameters total, about 2.4B active per word, built for code completion and programming help. Fits one Arc Pro B70 with room to spare. Every number links to its measured proof.">
+<meta name="twitter:description" content="DeepSeek-Coder-V2 Lite Instruct uses about 2.4B of its 16B parameters per token. The headline is a one-card llama.cpp snapshot. Later Arcane tests used Q4_K_M weights on one, two and four B70s. Every number links to its measured proof.">
 <meta name="twitter:image" content="https://neural.download/models/cards/deepseek-coder-v2.png">
 <meta name="twitter:image:alt" content="DeepSeek Coder V2 · Lite Instruct measured on Intel Arc Pro B70 — neural.download">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "Dataset", "name": "DeepSeek Coder V2 · Lite Instruct", "description": "DeepSeek's coding model in its small mixture-of-experts form: 16B parameters total, about 2.4B active per word, built for code completion and programming help. Fits one Arc Pro B70 with room to spare.", "url": "https://neural.download/models/deepseek-coder-v2.html", "dateModified": "2026-08-28", "creator": {"@type": "Organization", "name": "neural.download lab"}, "isAccessibleForFree": true}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "Dataset", "name": "DeepSeek Coder V2 · Lite Instruct", "description": "DeepSeek-Coder-V2 Lite Instruct uses about 2.4B of its 16B parameters per token. The headline is a one-card llama.cpp snapshot. Later Arcane tests used Q4_K_M weights on one, two and four B70s.", "url": "https://neural.download/models/deepseek-coder-v2.html", "dateModified": "2026-08-28", "creator": {"@type": "Organization", "name": "neural.download lab"}, "isAccessibleForFree": true}</script>
 <link rel="stylesheet" href="../learn/learn.css">
 <link rel="preconnect" href="https://mlbottleneck.com">
 <style>
@@ -225,11 +225,12 @@
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="index.html">Models</a> / DeepSeek Coder V2 · Lite Instruct</p>
   <h1>DeepSeek Coder V2 · Lite Instruct</h1>
-  <p>DeepSeek&#x27;s coding model in its small mixture-of-experts form: 16B parameters total, about 2.4B active per word, built for code completion and programming help. Fits one Arc Pro B70 with room to spare.</p>
+  <p>DeepSeek-Coder-V2 Lite Instruct uses about 2.4B of its 16B parameters per token. The headline is a one-card llama.cpp snapshot. Later Arcane tests used Q4_K_M weights on one, two and four B70s.</p>
   <a class="hero-headline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/data/rapid-model-snapshots-b70/deepseek-coder-v2-lite-q4km-llamacpp-faon-cacheoff-ctx2048-confirm-realistic128-20260704T231049Z.json" title="rapid-deepseek-coder-v2-lite-q4km · 12 unique cold prompts, 128 output tokens, median tokens 1-100 after TTFT, server and request prompt caches disabled"><span class="big">57.1</span><span class="unit">tok/s<br>measured</span><span class="gloss">&asymp; 43 words a second</span><small>deepseek-coder-v2-lite-instruct · Q4_K_M · llama.cpp SYCL fdb1db877 · 1× B70 · Evidence D of A–D</small></a>
   <div class="lineage"><span>DeepSeek-Coder-V2 Lite Instruct · base post-trained weights</span><details class="artifact-disclosure"><summary>1 exact artifacts · 1 quantizations</summary><ul><li><code>deepseek-coder-v2-lite-instruct-8f248fa</code> · Q4_K_M · bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF@8f248fa2072348f77a8bc37754e470de1f61866e</li></ul></details></div>
 </div></header>
 <main id="main"><div class="wrap family-main">
+  <aside class="callout key prose" aria-labelledby="runtime-notes"><strong class="tag" id="runtime-notes">After Arcane v1.6 · Lossless lab checks</strong><p>In the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L596">Wave-16F test</a>, Q4_K_M decode reached 150.73 tok/s on one B70, 175.19 tok/s on two and 208.35 tok/s on four. With direct GPU transfers, both multi-card runs matched all 128 tokens from one card.</p><p>A separate <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L604">Wave-16G test on four B70s</a> measured 204.31 tok/s with prompt lookup off and 308.60 tok/s with <code>--lookup 5</code>. The target model verified the proposed tokens. All 128 output tokens matched.</p></aside>
 <div class="family-cta"><a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/rapid-model-snapshots-b70/deepseek-coder-v2-lite-q4km/README.md">Read the lab report</a><a class="inline" href="#packets">All packets and recipes</a><span class="cta-note">No step-by-step install guide is published for this model yet.</span></div>
   <dl class="meta-strip" aria-label="Family signals">
     <div title="Q4_K_M short-context rapid lane, reviewed 2026-08-24"><dt>B70 fit</dt><dd>Runs on 1 card (measured)</dd></div>
@@ -261,8 +262,7 @@
 </figure></div>
   <details class="fine"><summary>Fine print</summary><p>DeepSeek-Coder-V2 Lite sparse MoE. The measured Q4_K_M GGUF is a quantized child artifact of DeepSeek-Coder-V2 Lite Instruct, not a separate model. Measurements, artifact hashes, outputs, quality decisions, and speed stay pinned to their exact recorded identity.</p></details>
 
-  <div class="section-head"><div><h2 id="multi-user">Many people at once <span class="badge todo">Not measured</span></h2></div></div>
-  <div class="placeholder"><p>Multi-user (aggregate) throughput has not been measured for this family. The lab’s one measured sweep so far is in <a class="inline" href="../learn/multi-user.html">the multi-user report</a>; the projection block below includes a projected users curve where a projection exists.</p></div>
+  <div class="section-head"><div><h2 id="multi-user">Many people at once <span class="badge todo">Sweep pending</span></h2><p>The single-user results above do not establish throughput for simultaneous requests. See <a class="inline" href="../learn/multi-user.html">how the lab measures combined throughput</a>.</p></div></div>
 
   <div class="section-head"><div><h2 id="projection">How much faster could this get? <span class="badge todo">No projection</span></h2></div></div>
   <div class="placeholder"><p>No projection is shown: this model is not in the ML Bottleneck catalog yet. The measured numbers above stand on their own.</p></div>

@@ -33,6 +33,8 @@ OUT_DIR = ROOT / "models"
 BRIDGE = ROOT / "learn" / "assets" / "mlbottleneck-bridge.js"
 SITE = "https://neural.download/"
 GITHUB = "https://github.com/steveseguin/b70-optimization-lab/blob/main/"
+ARCANE_SWEEP = "docs/release-notes/arcane-v1.6-sweep-receipts.json"
+ARCANE_TRACKER = "notes/2026-12-06-master-tracker-and-north-star.md"
 
 METRICS = {
     "decode_tok_s": ("Decode", "tok/s"),
@@ -3145,10 +3147,17 @@ def packet_cards(family: dict[str, Any]) -> str:
             promise = f'Measured evidence: <b>{esc(value)} {esc(unit)}</b>' + (
                 f' on {esc(cards_n)}\u00d7 B70' if cards_n else ""
             )
+        label = packet.get("label")
+        evidence_level = packet.get("evidence_level")
+        if packet.get("id") == "inkling-2-mini-iq4xs-ownrt-b70":
+            # The linked packet covers the standalone engine. Its old family
+            # label names a superseded binary and submission count.
+            label = "Inkling-2-Mini UD-IQ4_XS · Plain, DSpark and DFlash2"
+            evidence_level = "Standalone runtime · strict headline pending"
         cards.append(
             f'''<a class="packet-card" href="{esc(href)}"{attrs}>
-  <div class="packet-top"><span>{esc(packet.get('revision'))}</span><span class="packet-badges"><b>{esc(packet.get('evidence_level'))}</b>{headroom}</span></div>
-  <h3 title="{esc(packet.get('label'))}">{esc(plain_label(packet.get('label')))}</h3>
+  <div class="packet-top"><span>{esc(packet.get('revision'))}</span><span class="packet-badges"><b>{esc(evidence_level)}</b>{headroom}</span></div>
+  <h3 title="{esc(label)}">{esc(plain_label(label))}</h3>
   <p class="packet-promise">{promise} · {esc(status_text)}</p>{workload_html}{report_note}
   <div class="grade-rail">{grade_rail}</div>
   <div class="coverage-rail">{coverage}</div>
@@ -3157,8 +3166,149 @@ def packet_cards(family: dict[str, Any]) -> str:
     return "".join(cards)
 
 
+def arcane_wave_href(wave: str) -> str:
+    """The tracker grows over time. Link the named experiment, not a fixed line."""
+    with (ROOT / ARCANE_TRACKER).open(encoding="utf-8") as tracker:
+        for line, row in enumerate(tracker, 1):
+            if row.startswith(f"| **{wave}** |"):
+                return f"{evidence_href(ARCANE_TRACKER)}#L{line}"
+    raise ValueError(f"{ARCANE_TRACKER}: missing {wave}")
+
+
+def family_intro(family: dict[str, Any]) -> tuple[str, str]:
+    """Keep newer runtime checks separate from the manifest's curated results.
+
+    The v1.6 release sweep and subsequent development builds used different
+    workloads. Neither supplies packet metrics, chart points or projections.
+    """
+    family_id = family["id"]
+    if family_id == "inkling-2-mini":
+        summary = (
+            "Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. "
+            "In Arcane v1.6, DFlash-2 proposes tokens and Inkling verifies them. "
+            "Lossless mode keeps the KV cache in FP16."
+        )
+        sweep = load_json(ROOT / ARCANE_SWEEP)
+        runs = {row["run_id"]: row for row in sweep["receipts"]}
+
+        def sweep_rate(cards: int) -> str:
+            run = runs[f"arcane-v16-sweep-20261211T021321/inkling-{cards}x/lossless"]
+            expected = {"mode": "lossless", "kv": "f16", "tp": cards, "spec": "mtp=7"}
+            if run["status"] != "ok" or run["expected"] != expected:
+                raise ValueError(f"Unexpected Inkling release receipt: {run['run_id']}")
+            return f'{run["mean_tps"]:.2f}'
+
+        path = "docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json"
+        peer = load_json(ROOT / path)["track_b_inkling2_esimd_p2p"]["lossless"]
+        if not all(peer[tp]["0ulp_exact_eq_1x"] is True for tp in ("2x", "4x")):
+            raise ValueError(f"{path}: Inkling output differs from one card")
+        title = "Arcane v1.6 · Single-user decode"
+        notes = (
+            f'<p>In Lossless mode, the <a href="../{ARCANE_SWEEP}">release sweep</a> averaged '
+            f'{sweep_rate(1)} tok/s on one B70 and {sweep_rate(4)} tok/s on four. '
+            'Each of three fixed prompts (code, math and prose) ran in a fresh process '
+            'with 256 output tokens, an 8,192-token context and temperature zero. '
+            '<a href="../downloads.html#universal-release">Download the tested release</a>.</p>'
+            f'<p>After release, the <a href="../{path}">Wave-16X transfer test</a> measured '
+            f'Lossless decode at {peer["2x"]["esimd0_tok_s"]:.2f} tok/s '
+            f'on two B70s and {peer["4x"]["esimd0_tok_s"]:.2f} tok/s on four. '
+            f'Both used the <a href="{arcane_wave_href("16X-B")}">original transfer path</a> (ESIMD off) '
+            'and matched the one-card output bit for bit. Balanced mode is lossy.</p>'
+        )
+    elif family_id in {"deepseek-coder-v2", "glm-4-7"}:
+        if family_id == "deepseek-coder-v2":
+            summary = (
+                "DeepSeek-Coder-V2 Lite Instruct uses about 2.4B of its 16B parameters per token. "
+                "The headline is a one-card llama.cpp snapshot. Later Arcane tests used "
+                "Q4_K_M weights on one, two and four B70s."
+            )
+            first = (
+                f'<p>In the <a href="{arcane_wave_href("16F-A")}">Wave-16F test</a>, Q4_K_M decode '
+                'reached 150.73 tok/s on one B70, 175.19 tok/s on two and 208.35 tok/s on four. '
+                'With direct GPU transfers, both multi-card runs matched all 128 tokens '
+                'from one card.</p>'
+            )
+            plain, assisted = "204.31", "308.60"
+        else:
+            summary = (
+                "GLM-4.7-Flash uses about 3B of its 30B parameters per token. "
+                "The headline is a one-card llama.cpp snapshot. Arcane tested "
+                "prompt reading and generation separately with UD-Q4_K_XL weights."
+            )
+            path = "docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json"
+            mla = load_json(ROOT / path)["track_a_mla_moe_prefill"]
+            one, two = mla["1x"], mla["2x"]
+            first = (
+                f'<p>In <a href="{arcane_wave_href("16W-A")}">Wave-16W</a>, GLM-4.7-Flash read a '
+                f'256-token prompt with <a href="../{path}">XMX prefill</a> at '
+                f'{one["p256_xmx_tok_s"]:,.1f} tok/s on one B70 and '
+                f'{two["p256_xmx_tok_s"]:,.1f} tok/s on two. Decode ran at '
+                f'{one["decode_tok_s"]:.2f} and {two["decode_tok_s"]:.2f} tok/s respectively.</p>'
+            )
+            plain, assisted = "135.78", "227.10"
+        title = "After Arcane v1.6 · Lossless lab checks"
+        notes = first + (
+            f'<p>A separate <a href="{arcane_wave_href("16G-B")}">Wave-16G test on four B70s</a> '
+            f'measured {plain} tok/s with prompt lookup off and {assisted} tok/s with '
+            '<code>--lookup 5</code>. The target model verified the proposed tokens. '
+            'All 128 output tokens matched.</p>'
+        )
+    elif family_id == "ornith-1-5":
+        summary = (
+            "Ornith 1.5 includes a dense 9B model and a 35B mixture of experts with 3B active "
+            "parameters per token. Both fit on one B70. The Arcane tests cover only the "
+            "35B-A3B model with Q4_K_M weights."
+        )
+        path = "docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json"
+        expert = load_json(ROOT / path)["track_a_qwen35_shexp"]
+        one, two, four = expert["tp1_stack_0ulp"], expert["tp2_abba"], expert["tp4_spread_ep"]
+        if one["zero_ulp_exact"] is not True:
+            raise ValueError(f"{path}: Ornith one-card output changed")
+        if not all(row["mtp0_eq_mtp2_0ulp"] is True for row in (two, four)):
+            raise ValueError(f"{path}: Ornith MTP output differs from plain decode")
+        stacked = four["sharded_stacked"]
+        title = "After Arcane v1.6 · Lossless lab checks"
+        notes = (
+            f'<p>On one B70, <a href="../{path}">Wave-16U</a> measured '
+            f'<a href="{arcane_wave_href("16U-A")}">Ornith 1.5 35B-A3B</a> decode at '
+            f'{one["unstacked_tok_s"]:.2f} tok/s with separate shared expert operations and '
+            f'{one["stacked_tok_s"]:.2f} tok/s with them combined. All 96 output tokens matched.</p>'
+            f'<p>On two B70s, plain decode ran at {two["mtp0_new_tok_s"]:.2f} tok/s '
+            f'and two-token prediction (MTP=2) at {two["mtp2_new_tok_s"]:.2f} tok/s. '
+            f'On four, the rates were {stacked["mtp0_tok_s"]:.2f} and '
+            f'{stacked["mtp2_tok_s"]:.2f} tok/s. MTP matched plain output bit for bit '
+            'on each setup.</p>'
+            '<p>The older llama.cpp packages still lack repeatable full responses across '
+            'fresh servers. Their strict speed headlines remain withheld.</p>'
+        )
+    elif family_id == "qwen-flash-next":
+        summary = (
+            "Qwen3.8 Flash-Next uses about 6B of its 125B parameters per token. "
+            "The four-card result uses official FP8 weights, BF16 KV and target-verified "
+            "MTP1 in vLLM. Historical tests cover all 25 practical four-card eager-text "
+            "drafting and context combinations through 8K."
+        )
+        title = "Which Qwen results apply here?"
+        audit = "archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md"
+        notes = (
+            f'<p>The <a href="../{ARCANE_SWEEP}">Arcane v1.6 sweep</a> measured '
+            'Qwen3.8-27B and Qwen4-35B-A3B. It has no result for Flash-Next 125B-A6B.</p>'
+            '<p>The earlier one- and two-card UD-IQ3_XXS tests used a separate Xe runtime. '
+            f'Their <a href="{evidence_href(audit)}">BF16 recurrent-state checks</a> covered '
+            'the first 128 output tokens. Full-output quality and agreement with the FP32 '
+            'reference remain unverified.</p>'
+        )
+    else:
+        return family.get("summary"), ""
+    return summary, (
+        '  <aside class="callout key prose" aria-labelledby="runtime-notes">'
+        f'<strong class="tag" id="runtime-notes">{esc(title)}</strong>{notes}</aside>\n'
+    )
+
+
 def family_page(family: dict[str, Any]) -> str:
     source = f"../families/{family['id']}.json"
+    summary, runtime_notes = family_intro(family)
     signals = family.get("model_signals") or {}
     popularity = signals.get("popularity") or {}
     architecture = family.get("architecture") or {}
@@ -3166,6 +3316,10 @@ def family_page(family: dict[str, Any]) -> str:
     fit = signals.get("b70_fit") or {}
     revisions = family.get("weight_revisions") or []
     transfer = family.get("transfer_scope") or {}
+    if family["id"] == "inkling-2-mini":
+        # The submission counts in the December 1 manifest belong to the earlier engine.
+        quality = dict(quality, scope="Standalone runtime checks cover Plain, DSpark and DFlash2.")
+        transfer = {"status": "The standalone engine and Arcane used different builds and prompt suites"}
     all_views = family.get("views") or []
     initial_view_ids = family.get("initial_view_ids")
     if initial_view_ids:
@@ -3341,8 +3495,21 @@ def family_page(family: dict[str, Any]) -> str:
     if aggregate_series:
         best_series = max(aggregate_series, key=lambda m: max(p.get("aggregate_tok_s") or 0 for p in m.get("points") or []))
         top = max((p for p in best_series.get("points") or []), key=lambda p: p.get("aggregate_tok_s") or 0)
-        multiuser_html = f'''
+        if best_series["id"] == "ornith-35b-accepted-stack-concurrency":
+            multiuser_html = f'''
+  <div class="section-head"><div><h2 id="multi-user">Batched generation <span class="badge lab">Lab-measured</span></h2><p>On one B70, <a class="inline" href="{esc(evidence_href(best_series["evidence"]))}">llama-batched-bench</a> measured <b>{top["aggregate_tok_s"]:.2f} combined tok/s</b> across {esc(fmt_x(top["x"]))} parallel sequences on Ornith 35B-A3B Q4_K_M. HTTP serving was outside this test.</p></div></div>
+'''
+        else:
+            multiuser_html = f'''
   <div class="section-head"><div><h2 id="multi-user">Many people at once <span class="badge lab">Lab-measured</span></h2><p>{esc(fmt_x(top.get("x")))} simultaneous users share <b>{top["aggregate_tok_s"]:,.0f} combined tok/s</b> on {esc((best_series.get("config") or {}).get("tp") or 1)} card{"s" if ((best_series.get("config") or {}).get("tp") or 1) != 1 else ""} ({esc(best_series.get("variant") or "")}); the full curve is under Measured results and in <a class="inline" href="../learn/multi-user.html">the multi-user report</a>.</p></div></div>
+'''
+    elif family["id"] == "inkling-2-mini":
+        multiuser_html = f'''
+  <div class="section-head"><div><h2 id="multi-user">Batched generation</h2><p>The <a class="inline" href="{evidence_href("results/inkling-2-mini-iq4xs-ownrt-b70/README.md")}">standalone engine report</a> includes batched measurements. The Arcane v1.6 release sweep measured one user at a time.</p></div></div>
+'''
+    elif runtime_notes:
+        multiuser_html = '''
+  <div class="section-head"><div><h2 id="multi-user">Many people at once <span class="badge todo">Sweep pending</span></h2><p>The single-user results above do not establish throughput for simultaneous requests. See <a class="inline" href="../learn/multi-user.html">how the lab measures combined throughput</a>.</p></div></div>
 '''
     else:
         multiuser_html = '''
@@ -3381,6 +3548,8 @@ def family_page(family: dict[str, Any]) -> str:
     preferred = preferred_packet(family)
     if preferred:
         cta_href, cta_label = packet_manifest_target(preferred)
+        if preferred["id"] == "inkling-2-mini-iq4xs-ownrt-b70":
+            cta_label = "Open standalone runtime guide"
         cta_note = ""
         if packet_link_kind(family, preferred) != "guide":
             cta_note = '<span class="cta-note">No step-by-step install guide is published for this model yet.</span>'
@@ -3466,7 +3635,7 @@ def family_page(family: dict[str, Any]) -> str:
         "@context": "https://schema.org",
         "@type": "Dataset",
         "name": family.get("display_name"),
-        "description": family.get("summary"),
+        "description": summary,
         "url": url,
         "dateModified": family.get("updated_at"),
         "creator": {"@type": "Organization", "name": "neural.download lab"},
@@ -3478,7 +3647,7 @@ def family_page(family: dict[str, Any]) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(family.get('display_name'))} on Intel Arc Pro B70 — neural.download</title>
-{seo_head(url, f"{family.get('display_name')} on Intel Arc Pro B70 — neural.download", f"{family.get('summary')} Every number links to its measured proof.", image=f"{SITE}models/cards/{family['id']}.png", image_alt=f"{family.get('display_name')} measured on Intel Arc Pro B70 — neural.download", depth=1)}
+{seo_head(url, f"{family.get('display_name')} on Intel Arc Pro B70 — neural.download", f"{summary} Every number links to its measured proof.", image=f"{SITE}models/cards/{family['id']}.png", image_alt=f"{family.get('display_name')} measured on Intel Arc Pro B70 — neural.download", depth=1)}
 <script type="application/ld+json">{json_for_html_script(ld)}</script>
 <link rel="stylesheet" href="../learn/learn.css">
 <link rel="preconnect" href="https://mlbottleneck.com">
@@ -3673,11 +3842,11 @@ def family_page(family: dict[str, Any]) -> str:
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="index.html">Models</a> / {esc(family.get('display_name'))}</p>
   <h1>{esc(family.get('display_name'))}</h1>
-  <p>{esc(family.get('summary'))}</p>
+  <p>{esc(summary)}</p>
 {headline_html}  <div class="lineage">{lineage}</div>
 </div></header>
 <main id="main"><div class="wrap family-main">
-{strip_html}{cta_html}
+{strip_html}{runtime_notes}{cta_html}
   <dl class="meta-strip" aria-label="Family signals">{signal_cards}</dl>
 
   <div class="section-head" id="packets"><div><h2>Packets and recipes</h2><p>The deployment variants of this family, at every maturity.</p></div></div>

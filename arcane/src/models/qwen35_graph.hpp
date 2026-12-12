@@ -2261,8 +2261,10 @@ public:
         const size_t bytes = elements * sizeof(float);
         if (bytes > picture_host_cap_)
             throw std::invalid_argument("picture rows exceed B70_QWEN35_VISION_HOST_MB");
+        // Keep the projector field of read_rgb's geometry footer constant across precision changes.
         const auto rgb = q35_vision::read_rgb(path, size_t(n_frames) * geo.rgb_bytes,
-                                              vision_->projector_identity(), n_frames, w, h, pic.content);
+                                              0, n_frames, w, h, pic.raw_content);
+        pic.projector_id = vision_->projector_identity();
         const uint32_t ukey = uint32_t(key);
         auto format_reply = [&](const Pic& pic, bool cached) {
             char b[160];
@@ -2270,27 +2272,48 @@ public:
                           cached ? 0.0 : vision_->last_seconds(), cached ? " cached" : "");
             return std::string(b);
         };
-        if (const auto it = pics_.find(ukey); it != pics_.end()) {
-            if (it->second.content != pic.content)
+        const auto it = pics_.find(ukey);
+        Pic* refresh = it == pics_.end() ? nullptr : &it->second;
+        if (refresh) {
+            if (refresh->raw_content != pic.raw_content)
                 throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
-            reply = format_reply(it->second, true);
-            it->second.used = ++picture_clock_;
-            return;
-        }
-        if (int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max()))
+            if (refresh->projector_id == pic.projector_id) {
+                reply = format_reply(*refresh, true);
+                refresh->used = ++picture_clock_;
+                return;
+            }
+            if (refresh->count != pic.count)
+                throw std::logic_error("Qwen35Graph: picture row count changed on mode switch");
+        } else if (int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max())) {
             throw std::runtime_error("Qwen35Graph: picture ID space exhausted");
+        }
         std::vector<Pic*> victims;
-        pic.d_rows = plan_picture_rows(elements, victims);
+        pic.d_rows = refresh ? refresh->d_rows : plan_picture_rows(elements, victims);
         float* encoded = pic.d_rows;
-        // Stage occupied slab replacements before demoting their owners. A long clip may exceed
+        // Stage occupied slab replacements before touching their owners. A long clip may exceed
         // the encoder's single-plane device scratch, in which case encode_video stages in pic.rows.
-        if (!victims.empty())
+        if ((refresh && pic.d_rows) || !victims.empty())
             encoded = pic.count <= vision_->max_picture_rows() ? vision_->device_output_scratch() : nullptr;
         if (vision_->encode_video(rgb.data(), rgb.size(), n_frames, w, h, pic.rows, encoded) != pic.count)
             throw std::logic_error("Qwen35Graph: encoder row count changed");
-        pic.first_id = next_picture_id_;
+        pic.first_id = refresh ? refresh->first_id : next_picture_id_;
         auto result = format_reply(pic, false);
         for (auto& dv : devs) dv.q.wait_and_throw();
+
+        if (refresh) {
+            // Reuse the registered addresses and byte charge. Discard any stale TP shadow.
+            if (refresh->d_rows) {
+                devs[0].q.memcpy(refresh->d_rows, encoded ? encoded : pic.rows.data(), bytes);
+                devs[0].q.wait_and_throw();
+                if (tp > 1) refresh->rows = std::move(pic.rows);
+            } else {
+                std::memcpy(refresh->rows.data(), pic.rows.data(), bytes);
+            }
+            refresh->projector_id = pic.projector_id;
+            refresh->used = ++picture_clock_;
+            reply = std::move(result);
+            return;
+        }
 
         // Publish the whole row range or roll back. Eviction and accounting only follow a successful insertion.
         const auto entry = pics_.emplace(ukey, std::move(pic)).first;
@@ -2343,7 +2366,8 @@ private:
         int32_t first_id = 0;
         int count = 0;
         int grid_t = 1, grid_h = 0, grid_w = 0;   // merged rows in (t, h, w) raster order
-        std::string content;
+        std::string raw_content;
+        uint64_t projector_id = 0;
         uint64_t used = 0;
     };
     std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]

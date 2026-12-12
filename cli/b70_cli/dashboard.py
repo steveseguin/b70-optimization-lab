@@ -16,7 +16,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   header .meta { font:12px var(--mono); opacity:.85; }
   main { max-width:1280px; margin:0 auto; padding:18px 20px 40px; display:grid; gap:18px; }
   .grid-2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(360px, 1fr)); gap:18px; }
-  .panel { border:2px solid var(--ink); background:var(--surface); padding:16px 18px; }
+  .panel { min-width:0; border:2px solid var(--ink); background:var(--surface); padding:16px 18px; }
   .panel h2 { margin:0 0 12px; font:900 13px/1.1 var(--mono); text-transform:uppercase; letter-spacing:.06em; display:flex; justify-content:space-between; align-items:center; }
   .badge { display:inline-block; padding:3px 7px; border:1.5px solid var(--ink); font:700 10px/1 var(--mono); text-transform:uppercase; }
   .badge.blue { background:var(--spot); border-color:var(--spot); color:#fff; }
@@ -36,6 +36,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   button.ghost { background:transparent; color:var(--ink); }
   button.ghost:hover { background:var(--ink); color:var(--paper); }
   button.sm { padding:5px 8px; font-size:10px; }
+  button:disabled { opacity:.55; cursor:wait; }
   .kpi-row { display:grid; grid-template-columns:repeat(auto-fit, minmax(125px, 1fr)); gap:8px; margin-bottom:12px; }
   .kpi { border:2px solid var(--ink); background:var(--paper); padding:8px 10px; }
   .kpi b { display:block; font:900 20px/1.1 var(--mono); }
@@ -49,6 +50,19 @@ DASHBOARD_HTML = r"""<!doctype html>
   fieldset:disabled input { color:var(--muted); background:var(--paper); }
   .capabilities { display:flex; flex-wrap:wrap; gap:5px; margin:8px 0; }
   .capabilities .badge { text-transform:none; }
+  .modalities, .mm-actions, #mm-chip { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .modalities { width:100%; margin-bottom:4px; }
+  .modalities .badge { border-radius:20px; padding:5px 9px; font-size:11px; }
+  .modalities .badge:not(.ok) { background:var(--paper); color:var(--muted); border-color:#d6d0c2; }
+  #mm-dropzone { position:relative; align-items:center; text-align:center; border:2px dashed #a29c8e;
+    background:var(--paper); padding:14px 8px; cursor:pointer; font-size:12px; text-transform:none; }
+  #mm-dropzone:hover, #mm-dropzone:focus-within, #mm-dropzone.drag { border-color:var(--spot); background:#eef5ff; }
+  #mm-dropzone span { font-weight:400; font-size:11px; }
+  #mm-file { position:absolute; width:1px; height:1px; padding:0; border:0; opacity:0; }
+  #mm-chip { margin-top:8px; font:12px var(--mono); }
+  #mm-name { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; flex:1; min-width:80px; }
+  #mm-preview > * { display:block; margin:8px auto 0; max-width:100%; max-height:150px; }
+  #mm-preview audio { height:36px; width:100%; }
   input, select, fieldset { min-width:0; }
   [hidden] { display:none !important; }
   @media (max-width:480px) { .grid-2 { grid-template-columns:minmax(0,1fr); } }
@@ -77,7 +91,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <form id="launch-form">
       <div class="form-row">
         <label style="grid-column:1 / -1;">Model
-          <select id="f-model"></select>
+          <select id="f-model" required></select>
         </label>
         <label>Quality
           <select id="f-quality">
@@ -129,6 +143,32 @@ DASHBOARD_HTML = r"""<!doctype html>
           <label data-drafter="mtp" hidden>MTP weights<input id="f-mtp_weights" placeholder="Optional path on host" disabled></label>
         </div>
       </details>
+      <fieldset>
+        <legend>Multimodal</legend>
+        <div class="form-row">
+          <label>Native vision
+            <select id="f-use_vision">
+              <option value="auto">Auto · mmproj</option><option value="on">On</option><option value="off">Off</option>
+            </select>
+          </label>
+          <label>Vision helper<input id="f-vision_helper" placeholder="Model ID or URL"></label>
+          <label>Audio helper<input id="f-audio_helper" placeholder="asr or URL"></label>
+        </div>
+        <div class="mm-actions">
+          <label style="flex-direction:row;align-items:center;">Helper mode
+            <select id="f-vision_helper_mode" disabled>
+              <option value="auto">Auto</option><option value="ocr">OCR</option>
+              <option value="ui">UI</option><option value="describe">Describe</option>
+            </select>
+          </label>
+          <label style="flex-direction:row;align-items:center;"><input type="checkbox" id="f-video_audio" disabled> Transcribe video soundtrack</label>
+        </div>
+        <p class="status-line">Presets load the selected model immediately. OCR uses a spare card.</p>
+        <div class="mm-actions">
+          <button type="button" class="sm ghost" id="btn-ocr">Enable OCR Helper (qwen3.5-4b)</button>
+          <button type="button" class="sm ghost" id="btn-asr">Enable ASR Mic (asr)</button>
+        </div>
+      </fieldset>
       <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:10px;font:12px var(--mono);">
         <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="f-keep"> Keep existing slots (multi-card)</label>
         <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="f-ctxk"> Enable ctxkeeper (+ctx)</label>
@@ -142,7 +182,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <button id="btn-unload-all" type="button" class="ghost">Unload All</button>
       </div>
       </form>
-      <div class="status-line" id="load-status"></div>
+      <div class="status-line" id="load-status" role="status"></div>
     </section>
   </div>
 
@@ -183,7 +223,29 @@ DASHBOARD_HTML = r"""<!doctype html>
           <span class="status-line" id="sampling-status">Waiting for engine health.</span>
         </fieldset>
       </div>
-      <textarea id="c-prompt" rows="2" style="width:100%;" placeholder="Ask anything...">Write a one-sentence summary of Intel Arc Pro B70.</textarea>
+      <fieldset id="mm-attachment">
+        <legend>Multimodal Quick-Test</legend>
+        <label id="mm-dropzone" for="mm-file">
+          Drop an image, video or audio file here, or click to browse
+          <span>PNG · JPEG · WebP · SVG · MP4 · WebM · WAV · MP3 · OGG &nbsp; / &nbsp; 32 MiB max</span>
+          <input id="mm-file" type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,video/mp4,video/webm,audio/wav,audio/x-wav,audio/mpeg,audio/mp3,audio/ogg,audio/webm,.mp3,.webm">
+        </label>
+        <div id="mm-chip" hidden>
+          <span class="badge blue" id="mm-kind"></span>
+          <span id="mm-name" aria-live="polite"></span>
+          <select id="mm-webm" aria-label="WebM content" hidden>
+            <option value="video/webm">Video</option><option value="audio/webm">Audio</option>
+          </select>
+          <button id="mm-remove" type="button" class="sm ghost">Remove</button>
+        </div>
+        <div id="mm-preview"></div>
+        <div class="mm-actions" id="mm-audio" hidden>
+          <button id="mm-transcribe" type="button" class="sm">Transcribe Audio</button>
+          <span class="status-line">Uses the active slot</span>
+        </div>
+        <div id="mm-error" role="alert" hidden></div>
+      </fieldset>
+      <textarea id="c-prompt" rows="2" aria-label="Prompt" style="width:100%;" placeholder="Ask anything...">Write a one-sentence summary of Intel Arc Pro B70.</textarea>
       <div style="display:flex;gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap;">
         <button id="btn-chat" type="submit">Send Prompt</button>
         <label style="flex-direction:row;align-items:center;gap:6px;"><input type="checkbox" id="c-plusctx"> Route via +ctx (ctxkeeper)</label>
@@ -222,8 +284,14 @@ function showEngineHealth(health, status) {
   const caps = health?.capabilities || {};
   const badges = $('engine-capabilities');
   badges.replaceChildren();
+  // Earlier bundles expose helper status at the top level of /health.
+  const modalities = [
+    ['Vision', caps.vision], ['Video', caps.video ?? health?.native_video],
+    ['Audio', caps.audio_helper ?? health?.audio_helper],
+    ['Vision Helper', caps.vision_helper ?? health?.vision_helper],
+  ];
   const fields = [
-    ['Sampling', caps.sampling], ['Vision', caps.vision], ['Host cache', caps.host_cache],
+    ['Sampling', caps.sampling], ['Host cache', caps.host_cache],
     ['G2', caps.g2], ['Tool dialect', health?.tool_dialect ?? caps.tool_dialect],
     ['Context', health?.max_context ?? health?.ctx ?? caps.ctx], ['Slots', health?.slots ?? caps.slots],
     ['KV', health?.kv ?? caps.kv], ['Mode', health?.mode ?? caps.mode], ['P2P', health?.p2p ?? caps.p2p],
@@ -231,12 +299,16 @@ function showEngineHealth(health, status) {
     ['Arch', health?.arch], ['Engine', health?.version],
   ];
   if (health) {
+    const pills = element('div', null, 'modalities');
+    for (const [label, value] of modalities) {
+      const on = [true, 1, '1'].includes(value);
+      const state = value == null ? 'unknown' : on ? 'on' : 'off';
+      pills.append(element('span', label + ' · ' + state, on ? 'badge ok' : 'badge'));
+    }
+    badges.append(pills);
     for (const [label, value] of fields) {
-      const el = document.createElement('span');
-      el.className = value === true ? 'badge ok' : 'badge';
       const display = typeof value === 'boolean' ? (value ? 'on' : 'off') : (value ?? 'unknown');
-      el.textContent = label + ' · ' + display;
-      badges.appendChild(el);
+      badges.append(element('span', label + ' · ' + display, value === true ? 'badge ok' : 'badge'));
     }
   } else {
     badges.textContent = status;
@@ -417,8 +489,33 @@ $('f-kv').addEventListener('change', () => {
   if ($('f-kv').value === 'q8_0' && $('f-quality').value === 'lossless') $('f-quality').value = 'balanced';
 });
 
+function syncHelpers() {
+  const mode = $('f-vision_helper_mode');
+  mode.disabled = !$('f-vision_helper').value.trim();
+  if (mode.disabled) mode.value = 'auto';
+  const checkbox = $('f-video_audio');
+  checkbox.disabled = !$('f-audio_helper').value.trim();
+  if (checkbox.disabled) checkbox.checked = false;
+}
+$('f-vision_helper').addEventListener('input', syncHelpers);
+$('f-audio_helper').addEventListener('input', syncHelpers);
+$('btn-ocr').addEventListener('click', () => {
+  $('f-use_vision').value = 'auto';
+  $('f-vision_helper').value = 'qwen3.5-4b';
+  $('f-vision_helper_mode').value = 'ocr';
+  syncHelpers();
+  $('launch-form').requestSubmit();
+});
+$('btn-asr').addEventListener('click', () => {
+  $('f-audio_helper').value = 'asr';
+  syncHelpers();
+  $('launch-form').requestSubmit();
+});
+
 $('launch-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if ($('btn-load').disabled) return;
+  const vision = $('f-use_vision').value;
   const cardsRaw = $('f-cards').value.trim();
   const payload = {
     model: $('f-model').value,
@@ -426,33 +523,165 @@ $('launch-form').addEventListener('submit', async event => {
     profile: $('f-profile').value,
     keep_existing: $('f-keep').checked,
     ctxkeeper: $('f-ctxk').checked,
+    use_vision: vision === 'auto' ? 'auto' : vision === 'on',
+    video_audio: $('f-video_audio').checked,
   };
   const drafter = $('f-drafter').value;
   if (drafter !== 'auto') payload.use_drafter = drafter !== 'off';
   for (const field of ['kv', 'p2p', 'tool_dialect', 'ctx', 'slots', 'host_cache_mb', 'dflash', 'dflash_spec',
-                       'mtp', 'mtp_weights', 'ctxkeeper_budget', 'ctxkeeper_recipe']) {
+                       'mtp', 'mtp_weights', 'ctxkeeper_budget', 'ctxkeeper_recipe',
+                       'vision_helper', 'vision_helper_mode', 'audio_helper']) {
     const input = $('f-' + field);
     if (!input.disabled && input.value.trim() !== '') {
       payload[field] = input.type === 'number' ? input.valueAsNumber : input.value.trim();
     }
   }
   if (payload.profile === 'concurrent' && payload.ctx !== undefined) payload.ctx_per_session = payload.ctx;
-  if (cardsRaw) payload.cards = cardsRaw.split(',').map(x => parseInt(x.trim(), 10)).filter(n => !isNaN(n));
+  if (cardsRaw) {
+    const tokens = cardsRaw.split(',').map(token => token.trim());
+    const cards = tokens.map(Number);
+    if (!tokens.every(token => /^\d+$/.test(token)) || !cards.every(Number.isSafeInteger)
+        || new Set(cards).size !== cards.length) {
+      $('load-status').textContent = 'Invalid card list. Enter distinct non-negative integers separated by commas (e.g. 0,1), or leave blank for auto.';
+      return;
+    }
+    payload.cards = cards;
+  }
   if ($('f-slot').value.trim()) payload.slot = $('f-slot').value.trim();
   $('load-status').textContent = `Loading ${payload.model}...`;
+  const actions = $('launch-form').querySelectorAll('button');
+  for (const button of actions) button.disabled = true;
   try {
-    const r = await fetch('/admin/models/load', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
+    const r = await fetch('/v1/admin/load', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
     const d = await r.json();
     $('load-status').textContent = r.ok ? `Loaded ${payload.model}.` : `Error: ${d.error || r.status}`;
   } catch (e) { $('load-status').textContent = `Error: ${e}`; }
+  finally { for (const button of actions) button.disabled = false; }
 });
 
 $('btn-unload-all').addEventListener('click', () =>
   submitUnload({all:true}, 'Unloading all...', 'All slots unloaded.')
 );
 
+const mediaTypes = {
+  png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', webp:'image/webp', svg:'image/svg+xml',
+  mp4:'video/mp4', webm:'video/webm', wav:'audio/wav', mp3:'audio/mpeg', ogg:'audio/ogg',
+};
+let attachment = null;
+const dropzone = $('mm-dropzone');
+const textExample = $('c-prompt').defaultValue;
+
+function setAttachment(file, override) {
+  if (attachment) URL.revokeObjectURL(attachment.url);
+  attachment = null;
+  $('mm-file').value = '';
+  $('mm-preview').replaceChildren();
+  $('mm-chip').hidden = $('mm-audio').hidden = $('mm-error').hidden = true;
+  // Updating the default leaves any prompt the user has typed alone.
+  $('c-prompt').defaultValue = textExample;
+  if (!file) return;
+
+  const ext = file.name.split('.').pop().toLowerCase();
+  const mime = file.type.toLowerCase().split(';')[0];
+  const canonical = mime === 'audio/x-wav' ? 'audio/wav' : mime === 'audio/mp3' ? 'audio/mpeg' : mime;
+  // File pickers often label audio-only WebM as video. Let the user override it.
+  const type = override || (canonical === 'audio/webm' || Object.values(mediaTypes).includes(canonical)
+    ? canonical : Object.hasOwn(mediaTypes, ext) && mediaTypes[ext]);
+  if (!type || !file.size || file.size > 32 * 1024 * 1024) {
+    $('mm-error').textContent = 'Choose a supported, non-empty file up to 32 MiB.';
+    $('mm-error').hidden = false;
+    return;
+  }
+  const kind = type.split('/')[0];
+  $('c-prompt').defaultValue = kind === 'audio' ? 'Transcribe this recording.' : `Describe this ${kind}.`;
+  const blob = file.slice(0, file.size, type);
+  const url = URL.createObjectURL(blob);
+  attachment = {file, blob, kind, type, url};
+  $('mm-chip').hidden = false;
+  $('mm-kind').textContent = kind;
+  $('mm-name').textContent = file.name;
+  $('mm-webm').hidden = !type.endsWith('/webm');
+  $('mm-webm').value = type;
+  $('mm-audio').hidden = kind !== 'audio';
+  const preview = element(kind === 'image' ? 'img' : kind);
+  if (kind === 'image') preview.alt = file.name;
+  else {
+    preview.controls = true;
+    preview.preload = 'metadata';
+  }
+  preview.src = url;
+  $('mm-preview').append(preview);
+}
+
+$('mm-file').addEventListener('change', event => setAttachment(event.target.files[0]));
+$('mm-webm').addEventListener('change', event => setAttachment(attachment.file, event.target.value));
+$('mm-remove').addEventListener('click', () => setAttachment(null));
+dropzone.addEventListener('dragover', event => {
+  event.preventDefault();
+  dropzone.classList.add('drag');
+});
+dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
+dropzone.addEventListener('drop', event => {
+  event.preventDefault();
+  dropzone.classList.remove('drag');
+  if (!$('mm-attachment').disabled) setAttachment(event.dataTransfer.files[0]);
+});
+
+async function mediaPart({blob, kind, type}) {
+  if (type === 'image/svg+xml') {
+    // Rasterize through an image element. The worker accepts PNG, and SVG markup stays out of the page.
+    const image = $('mm-preview').firstElementChild;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 1920 / Math.max(image.naturalWidth, image.naturalHeight));
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return {type:'image_url', image_url:{url:canvas.toDataURL('image/png')}};
+  }
+  const url = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+  if (kind === 'audio') {
+    const format = type === 'audio/mpeg' ? 'mp3' : type.split('/')[1];
+    return {type:'input_audio', input_audio:{data:url.split(',')[1], format}};
+  }
+  return kind === 'video' ? {type:'video_url', video_url:{url}} : {type:'image_url', image_url:{url}};
+}
+
+function setChatBusy(busy) {
+  $('mm-attachment').disabled = $('btn-chat').disabled = busy;
+}
+
+$('mm-transcribe').addEventListener('click', async () => {
+  if (!activeSlot) { $('chat-status').textContent = 'Load a model first.'; return; }
+  const form = new FormData();
+  form.append('file', attachment.blob, attachment.file.name);
+  form.append('model', activeSlot);
+  setChatBusy(true);
+  $('chat-status').textContent = `Transcribing on ${activeSlot}…`;
+  $('chat-out').textContent = '';
+  try {
+    const r = await fetch('/v1/audio/transcriptions', {method:'POST', body:form});
+    if (r.status === 404) throw Error('This worker lacks the transcription endpoint. Try Send Prompt with an audio helper.');
+    const data = await r.json();
+    if (!r.ok || typeof data.text !== 'string') throw Error(data.error?.message || data.error || 'HTTP ' + r.status);
+    $('chat-out').textContent = data.text;
+    $('chat-status').textContent = 'Transcription complete.';
+  } catch (e) { $('chat-status').textContent = `Error: ${e.message}`; }
+  finally { setChatBusy(false); }
+});
+
+let chatRequest;
 $('chat-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if ($('btn-chat').disabled && !chatRequest) return; // Transcription owns the output.
   const baseModel = $('c-model').value.trim() || activeSlot;
   if (!baseModel) { $('chat-status').textContent = 'Select a model first.'; return; }
   const model = $('c-plusctx').checked && !baseModel.endsWith('+ctx') ? `${baseModel}+ctx` : baseModel;
@@ -463,21 +692,41 @@ $('chat-form').addEventListener('submit', async event => {
       if (input.value !== '') payload[input.name] = input.valueAsNumber;
     }
   }
+  // Only the newest submission may update the transcript or release the controls.
+  if (chatRequest) chatRequest.abort();
+  const request = new AbortController();
+  chatRequest = request;
+  const {signal} = request;
   $('chat-out').textContent = '';
   $('chat-status').textContent = `Streaming from ${model}...`;
+  setChatBusy(true);
   const t0 = performance.now();
   try {
+    if (attachment) {
+      const message = payload.messages[0];
+      message.content = [await mediaPart(attachment), {type:'text', text:message.content}];
+      if (signal.aborted) return;
+    }
     const r = await fetch('/v1/chat/completions', {
       method:'POST',
+      signal,
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify(payload),
     });
-    if (!r.ok) { $('chat-out').textContent = await r.text(); $('chat-status').textContent = `HTTP ${r.status}`; return; }
+    if (signal.aborted) return;
+    if (!r.ok) {
+      const message = await r.text();
+      if (signal.aborted) return;
+      $('chat-out').textContent = message;
+      $('chat-status').textContent = `HTTP ${r.status}`;
+      return;
+    }
     const reader = r.body.getReader();
     const dec = new TextDecoder();
     let buf = '', chunks = 0, completed = false;
     while (true) {
       const {done, value} = await reader.read();
+      if (signal.aborted) return;
       if (done) break;
       buf += dec.decode(value, {stream:true});
       const lines = buf.split('\n');
@@ -495,7 +744,7 @@ $('chat-form').addEventListener('submit', async event => {
             return;
           }
           const d = (ev.choices && ev.choices[0] && ev.choices[0].delta) || {};
-          const txt = d.content || d.reasoning_content || '';
+          const txt = (d.reasoning_content || '') + (d.content || '');
           if (txt) { chunks++; $('chat-out').textContent += txt; }
         } catch (_) {}
       }
@@ -504,7 +753,14 @@ $('chat-form').addEventListener('submit', async event => {
     $('chat-status').textContent = completed
       ? `Done: ${chunks} chunks in ${dt.toFixed(2)}s`
       : 'Incomplete: connection closed before the response finished.';
-  } catch (e) { $('chat-status').textContent = `Error: ${e}`; }
+  } catch (e) {
+    if (!signal.aborted) $('chat-status').textContent = `Error: ${e}`;
+  } finally {
+    if (chatRequest === request) {
+      chatRequest = undefined;
+      setChatBusy(false);
+    }
+  }
 });
 
 loadCatalog();

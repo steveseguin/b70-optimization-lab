@@ -2738,8 +2738,12 @@ class Inkling2Graph final : public ModelGraph {
     // (the ranks read picture_rows; see Inkling2Rank::pictures), with each row's digest by id.
     std::unique_ptr<ink_vision::Encoder> vision;
     std::string vision_path;
-    // content: XXH64 of (w, h, RGB bytes) seeded with the encoder's projector identity (or of the rows themselves).
-    struct Picture { PageAlignedBuffer<float> rows; int count = 0, w = 0, h = 0; uint64_t used = 0, content = 0; };
+    struct Picture {
+        PageAlignedBuffer<float> rows;
+        int count = 0, w = 0, h = 0;
+        uint64_t used = 0, raw_content = 0;
+        std::optional<uint64_t> projector_id;   // absent for externally supplied rows
+    };
     std::map<uint32_t, Picture> pics;
     std::unordered_map<int32_t, const float*> picture_rows;
     std::unordered_map<int32_t, uint64_t> picture_digests;   // id -> XXH64 of its row's floats
@@ -3110,10 +3114,9 @@ public:
         const auto it = picture_digests.find(id);
         return it == picture_digests.end() ? std::nullopt : std::optional<uint64_t>(it->second);
     }
-    // The identity of a picture for the encoder attached: XXH64 of (w, h, RGB bytes) seeded with its projector identity.
+    // Source identity stays the same when the projector changes precision.
     uint64_t picture_content(const uint8_t* rgb, size_t rgb_len, int w, int h) const {
-        if (!vision) throw std::logic_error("Inkling2Graph: no image encoder (attach_vision)");
-        ink_state::Xxh64 x(vision->projector_identity());
+        ink_state::Xxh64 x;
         const int32_t dims[2] = {w, h};
         x.update(dims, sizeof(dims));
         x.update(rgb, rgb_len);
@@ -3127,8 +3130,7 @@ public:
         vision->encode(rgb, rgb_len, w, h, rows, count);
         return count;
     }
-    // Encode and register a picture under key. A picture already held under that key with the same content (pixels,
-    // size, encoder) is reused (*cached = true); other content under a held key is refused (image-id-collision).
+    // A key fixes the pixels and dimensions. Reuse its rows only for the same projector mode.
     // Geometry and the id range are checked before anything is encoded or changed.
     int add_picture(uint32_t key, const uint8_t* rgb, size_t rgb_len, int w, int h, bool* cached = nullptr) {
         if (!vision) throw std::logic_error("Inkling2Graph: no image encoder (attach_vision)");
@@ -3138,25 +3140,43 @@ public:
             throw std::invalid_argument("image key " + std::to_string(key) + " with " + std::to_string(geo.rows) +
                                         " rows leaves the picture id range (key + rows <= " + std::to_string(picture_span) +
                                         ")");
-        const uint64_t content = picture_content(rgb, rgb_len, w, h);
-        if (const auto it = pics.find(key); it != pics.end()) {
-            if (it->second.content != content || it->second.w != w || it->second.h != h)
+        const uint64_t raw_content = picture_content(rgb, rgb_len, w, h);
+        const uint64_t projector_id = vision->projector_identity();
+        const auto it = pics.find(key);
+        if (it != pics.end()) {
+            if (it->second.raw_content != raw_content || it->second.w != w || it->second.h != h)
                 throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
-            it->second.used = ++picture_clock;
-            if (cached) *cached = true;
-            return it->second.count;
+            if (it->second.projector_id == projector_id) {
+                it->second.used = ++picture_clock;
+                if (cached) *cached = true;
+                return it->second.count;
+            }
         }
         PageAlignedBuffer<float> rows;
         const int count = encode_picture(rgb, rgb_len, w, h, rows);
-        add_picture_rows(key, std::move(rows), count, w, h, content);
+        if (it == pics.end()) {
+            add_picture_rows(key, std::move(rows), count, w, h, raw_content, projector_id);
+        } else {
+            // Keep all registered row pointers and the byte charge. Prefix snapshots check the row digests.
+            Picture& held = it->second;
+            if (count != held.count || rows.count != held.rows.count)
+                throw std::logic_error("Inkling2Graph: encoder row count changed");
+            std::memcpy(held.rows.data(), rows.data(), rows.count * sizeof(float));
+            for (int r = 0; r < count; ++r)
+                picture_digests.at(picture_id(key, r)) =
+                    ink_state::Xxh64::of(held.rows.data() + size_t(r) * width, size_t(width) * sizeof(float));
+            held.projector_id = projector_id;
+            held.used = ++picture_clock;
+        }
         if (cached) *cached = false;
         return count;
     }
-    // Register rows computed elsewhere (content: the picture's identity; 0 = the rows' own digest). Held rows stay
+    // Externally computed rows with no source identity use the rows' own digest. Held rows stay
     // within INK_VISION_HOST_MB (default 256) MiB: a picture larger than that is refused before anything changes; the
     // new picture's maps and accounting are committed together (or not at all); then the least recently registered or
     // reused other pictures go until the held rows fit.
-    void add_picture_rows(uint32_t key, PageAlignedBuffer<float>&& rows, int count, int w, int h, uint64_t content = 0) {
+    void add_picture_rows(uint32_t key, PageAlignedBuffer<float>&& rows, int count, int w, int h,
+                          uint64_t raw_content = 0, std::optional<uint64_t> projector_id = std::nullopt) {
         if (count < 1 || rows.count != size_t(count) * width) throw std::invalid_argument("Inkling picture rows");
         if (!picture_key_fits(key, count))
             throw std::invalid_argument("image key " + std::to_string(key) + " with " + std::to_string(count) +
@@ -3172,7 +3192,7 @@ public:
         std::vector<uint64_t> digests(static_cast<size_t>(count));
         for (int r = 0; r < count; ++r)
             digests[size_t(r)] = ink_state::Xxh64::of(rows.data() + size_t(r) * width, size_t(width) * sizeof(float));
-        if (!content) content = ink_state::Xxh64::of(rows.data(), nb);
+        if (!projector_id && !raw_content) raw_content = ink_state::Xxh64::of(rows.data(), nb);
         picture_rows.reserve(picture_rows.size() + size_t(count));
         picture_digests.reserve(picture_digests.size() + size_t(count));
         const auto [it, fresh] = pics.try_emplace(key);
@@ -3183,7 +3203,8 @@ public:
             p.count = count;
             p.w = w;
             p.h = h;
-            p.content = content;
+            p.raw_content = raw_content;
+            p.projector_id = projector_id;
             p.used = ++picture_clock;
             for (int r = 0; r < count; ++r) {
                 const int32_t id = picture_id(key, r);

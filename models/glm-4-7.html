@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GLM 4.7 · Flash 30B-A3B on Intel Arc Pro B70 — neural.download</title>
-<meta name="description" content="Zhipu&#x27;s GLM-4.7 Flash, a 30B mixture-of-experts with about 3B active per word. A fast general assistant that fits one Arc Pro B70 in 4-bit form. Every number links to its measured proof.">
+<meta name="description" content="GLM-4.7-Flash uses about 3B of its 30B parameters per token. The headline is a one-card llama.cpp snapshot. Arcane tested prompt reading and generation separately with UD-Q4_K_XL weights. Every number links to its measured proof.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -16,7 +16,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/models/glm-4-7.html">
 <meta property="og:title" content="GLM 4.7 · Flash 30B-A3B on Intel Arc Pro B70 — neural.download">
-<meta property="og:description" content="Zhipu&#x27;s GLM-4.7 Flash, a 30B mixture-of-experts with about 3B active per word. A fast general assistant that fits one Arc Pro B70 in 4-bit form. Every number links to its measured proof.">
+<meta property="og:description" content="GLM-4.7-Flash uses about 3B of its 30B parameters per token. The headline is a one-card llama.cpp snapshot. Arcane tested prompt reading and generation separately with UD-Q4_K_XL weights. Every number links to its measured proof.">
 <meta property="og:image" content="https://neural.download/models/cards/glm-4-7.png">
 <meta property="og:image:secure_url" content="https://neural.download/models/cards/glm-4-7.png">
 <meta property="og:image:type" content="image/png">
@@ -28,10 +28,10 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/models/glm-4-7.html">
 <meta name="twitter:title" content="GLM 4.7 · Flash 30B-A3B on Intel Arc Pro B70 — neural.download">
-<meta name="twitter:description" content="Zhipu&#x27;s GLM-4.7 Flash, a 30B mixture-of-experts with about 3B active per word. A fast general assistant that fits one Arc Pro B70 in 4-bit form. Every number links to its measured proof.">
+<meta name="twitter:description" content="GLM-4.7-Flash uses about 3B of its 30B parameters per token. The headline is a one-card llama.cpp snapshot. Arcane tested prompt reading and generation separately with UD-Q4_K_XL weights. Every number links to its measured proof.">
 <meta name="twitter:image" content="https://neural.download/models/cards/glm-4-7.png">
 <meta name="twitter:image:alt" content="GLM 4.7 · Flash 30B-A3B measured on Intel Arc Pro B70 — neural.download">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "Dataset", "name": "GLM 4.7 · Flash 30B-A3B", "description": "Zhipu's GLM-4.7 Flash, a 30B mixture-of-experts with about 3B active per word. A fast general assistant that fits one Arc Pro B70 in 4-bit form.", "url": "https://neural.download/models/glm-4-7.html", "dateModified": "2026-08-24", "creator": {"@type": "Organization", "name": "neural.download lab"}, "isAccessibleForFree": true}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "Dataset", "name": "GLM 4.7 · Flash 30B-A3B", "description": "GLM-4.7-Flash uses about 3B of its 30B parameters per token. The headline is a one-card llama.cpp snapshot. Arcane tested prompt reading and generation separately with UD-Q4_K_XL weights.", "url": "https://neural.download/models/glm-4-7.html", "dateModified": "2026-08-24", "creator": {"@type": "Organization", "name": "neural.download lab"}, "isAccessibleForFree": true}</script>
 <link rel="stylesheet" href="../learn/learn.css">
 <link rel="preconnect" href="https://mlbottleneck.com">
 <style>
@@ -225,11 +225,12 @@
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="index.html">Models</a> / GLM 4.7 · Flash 30B-A3B</p>
   <h1>GLM 4.7 · Flash 30B-A3B</h1>
-  <p>Zhipu&#x27;s GLM-4.7 Flash, a 30B mixture-of-experts with about 3B active per word. A fast general assistant that fits one Arc Pro B70 in 4-bit form.</p>
+  <p>GLM-4.7-Flash uses about 3B of its 30B parameters per token. The headline is a one-card llama.cpp snapshot. Arcane tested prompt reading and generation separately with UD-Q4_K_XL weights.</p>
   <a class="hero-headline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/data/rapid-model-snapshots-b70/glm-4.7-flash-udq4-llamacpp-faon-cacheoff-poll100-confirm-ctx4096-realistic128-20260704T221455Z.json" title="rapid-glm-4-7-flash-udq4 · 12 unique cold prompts, 128 output tokens, median tokens 1-100 after TTFT, server and request prompt caches disabled"><span class="big">40.77</span><span class="unit">tok/s<br>measured</span><span class="gloss">&asymp; 31 words a second</span><small>glm-4.7-flash-0d32489 · UD-Q4_K_XL · llama.cpp SYCL fdb1db877 · 1× B70 · Evidence D of A–D</small></a>
   <div class="lineage"><span>GLM-4.7-Flash · measured GGUF weights</span></div>
 </div></header>
 <main id="main"><div class="wrap family-main">
+  <aside class="callout key prose" aria-labelledby="runtime-notes"><strong class="tag" id="runtime-notes">After Arcane v1.6 · Lossless lab checks</strong><p>In <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L714">Wave-16W</a>, GLM-4.7-Flash read a 256-token prompt with <a href="../docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json">XMX prefill</a> at 1,089.5 tok/s on one B70 and 1,481.6 tok/s on two. Decode ran at 92.58 and 113.78 tok/s respectively.</p><p>A separate <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L604">Wave-16G test on four B70s</a> measured 135.78 tok/s with prompt lookup off and 227.10 tok/s with <code>--lookup 5</code>. The target model verified the proposed tokens. All 128 output tokens matched.</p></aside>
 <div class="family-cta"><a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/rapid-model-snapshots-b70/glm-4.7-flash-udq4/README.md">Read the lab report</a><a class="inline" href="#packets">All packets and recipes</a><span class="cta-note">No step-by-step install guide is published for this model yet.</span></div>
   <dl class="meta-strip" aria-label="Family signals">
     <div title="UD-Q4_K_XL short-context rapid lane, reviewed 2026-08-24"><dt>B70 fit</dt><dd>Runs on 1 card (measured)</dd></div>
@@ -261,8 +262,7 @@
 </figure></div>
   <details class="fine"><summary>Fine print</summary><p>Glm4MoeLiteForCausalLM. one measured GLM-4.7-Flash GGUF revision. Measurements, artifact hashes, outputs, quality decisions, and speed stay pinned to their exact recorded identity.</p></details>
 
-  <div class="section-head"><div><h2 id="multi-user">Many people at once <span class="badge todo">Not measured</span></h2></div></div>
-  <div class="placeholder"><p>Multi-user (aggregate) throughput has not been measured for this family. The lab’s one measured sweep so far is in <a class="inline" href="../learn/multi-user.html">the multi-user report</a>; the projection block below includes a projected users curve where a projection exists.</p></div>
+  <div class="section-head"><div><h2 id="multi-user">Many people at once <span class="badge todo">Sweep pending</span></h2><p>The single-user results above do not establish throughput for simultaneous requests. See <a class="inline" href="../learn/multi-user.html">how the lab measures combined throughput</a>.</p></div></div>
 
   <div class="section-head"><div><h2 id="projection">How much faster could this get? <span class="badge spec">Projected — not measured</span></h2><p>The <a class="inline" href="https://mlbottleneck.com/">ML Bottleneck</a> physics engine projects a tuned-run target and the physical ceiling for the headline setup (glm-4.7-flash- · UD-Q4_K_XL · llama.cpp SYCL · 1× B70). The grade is optimization headroom against the tuned-run target, not model quality.</p></div></div>
   <div id="package-page" data-ml-model="glm4.7_flash" data-ml-quant="UD-Q4_K_XL" data-ml-quant-label="UD-Q4_K_XL" data-ml-runtime="llama_cpp" data-ml-runtime-label="llama.cpp SYCL fdb1db877" data-ml-cards="1" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="none" data-ml-prompt="128" data-ml-output="128" data-ml-measured="40.7691297367011">

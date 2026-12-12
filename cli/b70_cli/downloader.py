@@ -1,9 +1,11 @@
 """Resumable HTTP downloader, SHA-256 verifier, and GitHub Release engine plugin installer."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -35,6 +37,31 @@ def _format_bytes(n: int) -> str:
     return f"{n} B"
 
 
+def _resume_total(
+    dest: Path,
+    existing: int,
+    content_range: str | None,
+    content_length: str | None,
+    expected_sha256: str,
+) -> int:
+    """Validate the response to an open-ended range before appending any bytes."""
+    if content_length is not None and not re.fullmatch(r"[0-9]+", content_length.strip()):
+        raise OSError(f"Invalid HTTP 206 Content-Length for {dest.name}")
+    # Some servers omit Content-Range. Only a pinned digest can independently
+    # verify the assembled file in that case.
+    if content_range is None and expected_sha256 and content_length is not None:
+        return existing + int(content_length)
+    match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", (content_range or "").strip(), re.IGNORECASE)
+    if not match:
+        raise OSError(f"Missing or invalid HTTP 206 Content-Range for {dest.name}")
+    start, end, total = map(int, match.groups())
+    if start != existing or end < start or end + 1 != total:
+        raise OSError(f"Unexpected HTTP 206 Content-Range for {dest.name}: {content_range}")
+    if content_length is not None and existing + int(content_length) != total:
+        raise OSError(f"HTTP 206 Content-Length disagrees with Content-Range for {dest.name}")
+    return total
+
+
 def download_file(
     url: str,
     dest: Path,
@@ -44,6 +71,19 @@ def download_file(
 ) -> Path:
     """Resumable download to dest via dest.part with optional SHA-256 verification."""
     dest.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lockfile in place so waiters and new callers lock the same inode.
+    with dest.with_name(dest.name + ".lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _download_file_locked(url, dest, expected_sha256, headers, progress_cb)
+
+
+def _download_file_locked(
+    url: str,
+    dest: Path,
+    expected_sha256: str,
+    headers: dict[str, str] | None,
+    progress_cb: Callable[[int, int], None] | None,
+) -> Path:
     if dest.exists():
         if not expected_sha256 or sha256_file(dest) == expected_sha256.lower():
             return dest
@@ -60,12 +100,14 @@ def download_file(
     try:
         resp = urllib.request.urlopen(req, timeout=60)
     except urllib.error.HTTPError as exc:
-        if exc.code == 416 and part.exists():
-            # Already fully downloaded in .part
-            existing = part.stat().st_size
-            resp = None
-        else:
+        if exc.code != 416 or not existing:
             raise
+        with exc:
+            content_range = (exc.headers or {}).get("Content-Range", "").strip()
+            match = re.fullmatch(r"bytes \*/([0-9]+)", content_range, re.IGNORECASE)
+            if not match or int(match[1]) != existing:
+                raise OSError(f"HTTP 416 Content-Range does not confirm {existing} bytes for {dest.name}") from exc
+        resp = None
 
     if resp is not None:
         with resp:
@@ -73,7 +115,7 @@ def download_file(
             content_length = resp.headers.get("Content-Length")
             if status == 206:
                 mode = "ab"
-                total = existing + int(content_length or 0)
+                total = _resume_total(dest, existing, resp.headers.get("Content-Range"), content_length, expected_sha256)
             else:
                 mode = "wb"
                 existing = 0
@@ -95,7 +137,7 @@ def download_file(
                         last_report = done
             if not progress_cb:
                 print("", file=sys.stderr)
-            if content_length is not None and done != total:
+            if (status == 206 or content_length is not None) and done != total:
                 raise OSError(
                     f"Incomplete download for {dest.name}: received {done - existing} "
                     f"of {total - existing} bytes; retry to resume"

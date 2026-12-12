@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Recipes — neural.download</title>
-<meta name="description" content="Step-by-step recipes for running open AI models on Intel Arc Pro B70 cards: search by model, quantization, card count, operating system, runtime, and how far each one has been tested.">
+<title>Recipes for Intel Arc Pro B70 — neural.download</title>
+<meta name="description" content="Set up Arcane v1.6 or find a tested Intel Arc Pro B70 recipe by model, card count and runtime. Check the exact settings and validation limits for each result.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -15,8 +15,8 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/guides.html">
-<meta property="og:title" content="Recipes — neural.download">
-<meta property="og:description" content="Step-by-step recipes for running open AI models on Intel Arc Pro B70 cards: search by model, quantization, card count, operating system, runtime, and how far each one has been tested.">
+<meta property="og:title" content="Recipes for Intel Arc Pro B70 — neural.download">
+<meta property="og:description" content="Set up Arcane v1.6 or find a tested Intel Arc Pro B70 recipe by model, card count and runtime. Check the exact settings and validation limits for each result.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -27,11 +27,11 @@
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/guides.html">
-<meta name="twitter:title" content="Recipes — neural.download">
-<meta name="twitter:description" content="Step-by-step recipes for running open AI models on Intel Arc Pro B70 cards: search by model, quantization, card count, operating system, runtime, and how far each one has been tested.">
+<meta name="twitter:title" content="Recipes for Intel Arc Pro B70 — neural.download">
+<meta name="twitter:description" content="Set up Arcane v1.6 or find a tested Intel Arc Pro B70 recipe by model, card count and runtime. Check the exact settings and validation limits for each result.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "CollectionPage", "name": "Recipes — neural.download", "headline": "Recipes — neural.download", "description": "Step-by-step recipes for running open AI models on Intel Arc Pro B70 cards: search by model, quantization, card count, operating system, runtime, and how far each one has been tested.", "url": "https://neural.download/guides.html", "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download lab", "url": "https://neural.download/"}, "isAccessibleForFree": true}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "CollectionPage", "name": "Recipes for Intel Arc Pro B70 — neural.download", "headline": "Recipes for Intel Arc Pro B70 — neural.download", "description": "Set up Arcane v1.6 or find a tested Intel Arc Pro B70 recipe by model, card count and runtime. Check the exact settings and validation limits for each result.", "url": "https://neural.download/guides.html", "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download lab", "url": "https://neural.download/"}, "isAccessibleForFree": true, "dateModified": "2026-12-11"}</script>
 <style>
   :root {
     --paper: #f6f1e5; --surface: #ece7db; --ink: #14120e; --muted: #4a463f;
@@ -175,12 +175,12 @@
 <header><div class="wrap">
   <p class="kicker">Run AI on Intel Arc Pro B70</p>
   <h1>Find a recipe for your machine.</h1>
-  <p>Choose a model and the number of cards you have. Open a recipe for setup instructions, or expand its test results to learn more.</p>
+  <p>For Arcane v1.6, start with the <a href="downloads.html#cli-install"><strong>b70 CLI</strong></a> or the <a href="downloads.html#universal-release"><strong>Linux download</strong></a>. The unified Xe2 runtime needs a GPU driver and model weights. The bundle includes the Intel libraries, so you can skip the oneAPI install.</p>
 </div></header>
 
 <main id="main"><div class="wrap">
   <div class="library-intro">
-    <div><h2>Recipes</h2><p class="sub">Each card is a different setup. Speeds apply to that setup's tests, not every task. Recipes marked “Expert recipe” work in the lab but have not yet been tested on a fresh PC; follow each guide carefully.</p></div>
+    <div><h2>Recipes</h2><p class="sub">Choose a model and card count. Each result belongs to the runtime, weights and settings on that card. Open “Test details” for the workload and any checks still pending. An “Expert recipe” may still need testing on a fresh PC.</p></div>
     <div class="summary" id="catalog-summary">Loading catalog…</div>
   </div>
 
@@ -199,8 +199,8 @@
   </section>
 
   <aside class="boundary">
-    <h2>Why some experiments are absent</h2>
-    <p>Some experiments don't have a complete setup guide yet. You can find them in the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/guide-catalog.json">lab records</a>. A fast test alone doesn't make a recipe ready to use.</p>
+    <h2>Where to find Arcane results</h2>
+    <p>The <a href="downloads.html#release-results">Arcane v1.6 tests</a> separate the default Lossless mode (FP16 KV) from Balanced and Speed, both of which can change answers. See <a href="own-runtime.html">how Arcane works</a> for drafting and long context. The <a href="downloads.html#multimodal">image, video and speech setup</a> uses a newer source build. Experiments without a complete recipe stay in the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/guide-catalog.json">lab records</a>.</p>
   </aside>
 </div></main>
 

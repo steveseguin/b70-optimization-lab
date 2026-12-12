@@ -1,76 +1,255 @@
-# `b70_engine` — Single-Binary Unified Xe2 SYCL/ESIMD/XMX GGUF Engine (`v0.9-universal`)
+# Arcane on Intel Arc Pro B70
 
-One single native Xe2 SYCL/ESIMD/XMX executable (`bin/b70_engine`, strict-IEEE `-fp-model=precise -ffp-contract=off`, `intel_gpu_bmg_g31` AOT) running **every** native Arc Pro B70 model architecture — **zero `llama.cpp`, zero Intel oneAPI install required** — shipped in the `89.2 MiB` zero-oneAPI release ([`b70-runtime-v0.9-universal`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/b70-runtime-v0.9-universal)).
+Arcane runs local models on Intel Xe2 using SYCL, ESIMD and XMX. One executable,
+`b70_engine` (also called `arcane`), loads the model, runs inference and can stay open
+as a token worker. The [HTTP server](serve/universal_server.py) handles chat, streaming,
+media and batching. The architecture guide maps models to the
+[five engine translation units](ARCHITECTURE.md#dispatch-and-translation-units)
+and specifies the [worker protocol](ARCHITECTURE.md#worker-pipe-protocol).
 
-## Unified Architectures in One Binary (`b70_engine`)
-- **Qwen4-35B-A3B (`qwen4exp`, Wave-4):** Hyper-Connections (`HC=4`), lazy-`mmap` + multi-threaded `pread()` PLE, hybrid GDN + QSA, planar `Q6_K_P` + 2×-occupancy `grf_size<128>` 256×8 MoE XMX DPAS, extended `--mtp 0..7` + 100% lossless confidence-gated `--mtp-adaptive`, replicated local `blk.40` MTP, dedicated hardware Level Zero BCS||CCS pipelined TP=1/2/4 prefill, and continuous wide-batching (`--slots 1..32`).
-- **Inkling-2-Mini (`inkling2` / `inkling2_loop`, Mega-Win #62 embedded):** Both `ink_run` (1×/TP2/TP4, DFlash2, DSpark, Vision, Cache, Split) and `ink_run_multi` (Wide `B=1..32`, Ring9, 2× Split+Pipe, `-multi-bench`) compiled directly into `b70_engine` via `-fsycl-device-code-split=per_source` (0 codegen drift across all 7,993 `.ze_info` kernels), with auto-dispatch on GGUF architecture plus compatibility symlinks `ink_run`, `ink_run_multi`, `inkling2` -> `b70_engine`.
-- **Universal Shared Xe2 Core:** `gemma4` (dense & 128-expert MoE), `qwen35` / `qwen35moe` / `qwen3.8` (hybrid Gated DeltaNet), `qwen3` / `qwen3moe`, `qwen2`, `llama`, and `phi3` with native zero-dependency GGUF BPE tokenizer, FP16 (`lossless`) & Q8_0 (`balanced`, `-47%` KV VRAM) KV caches, 1×/2×/4× TP, and Grouped MoE exact-split Xe2 XMX DPAS prefill.
-- **Zero-oneAPI & Zero-Python-Dependency Serving:** Bundles all 9 redistributable Intel SYCL + Level Zero UR + UMF libraries in `lib/`, plus Python stdlib-only `serve/universal_server.py` (continuous wide-batching `--slots 2..32`, multi-replica DP `--replicas`, `--mtp 0..7 --mtp-adaptive`) and `server.py`.
+This guide describes the **current source tree**. The [v1.6 release](../docs/release-notes/arcane-v1.6-universal.md)
+bundles the Intel runtime libraries and predates several features below. Use the
+[release sweep](../docs/release-notes/arcane-v1.6-sweep-receipts.json) for measurements
+of that binary and the [Arcane tracker](../notes/2026-12-06-master-tracker-and-north-star.md)
+for subsequent work. Check the running worker's capabilities before using an optional feature.
 
-## Verified Hardware Highlights (`b70_engine v0.9-universal`, Intel Arc Pro B70)
+## Quick start
 
-| Model | Topology | Decode / Prefill (FP16 KV) | Parity & Receipts |
-| --- | --- | --- | --- |
-| **Qwen4-35B-A3B** (`UD-Q4_K_XL`) | `1× B70` | **120.5** plain / **182.6** MTP (`190.5` Adapt5) · **2,952–2,998** P256 · **643.9** Wide-32 | **161.76 tok/s LMX #5** (beats RTX PRO 6000 Blackwell @ `152.50`! `cmx97auu201dwmf01vpe87791`); 128/128 & 32/32 exact |
-| **Qwen4-35B-A3B** (`UD-Q4_K_XL`) | `2× B70 TP=2` | **213.2** Adapt5 · **4,065** warm P512 | **190.06 tok/s LMX #4** (`cmx97av2p01e1mf01fkcqzi8b`); exact |
-| **Qwen4-35B-A3B** (`UD-Q4_K_XL`) | `4× B70 TP=4` | **253.0–267.1** Adapt5 · **3,743–4,027** P512 | **221.28 tok/s LMX #1 OVERALL** (`cmx97avch01e6mf01uu5t8q0q`); 128/128 & 32/32 exact |
-| **Inkling-2-Mini** (`UD-IQ4_XS`+DF2) | `1× / 4× / Wide` | **110.5** 1× Plain / **254.8** 1× DF2 / **338.9** 4× DF2 / **697.9** 1× `W=32` (`806.6` 2×) | 128/128 & 319/319 bit-exact + `W=32` `IDENTICAL` vs frozen Win #19 oracle |
-| **Gemma 4 26B-A4B** (`UD-Q8_K_XL`) | `1× B70` | **62.2–68.3 tok/s** dec · **854.1 tok/s** 256t Grouped MoE XMX pref | 32/32 exact |
-| **Qwen3.8-27B** (`Q4_K_M`) | `1× / 2× B70` | **16.6–23.7** (1×) / **23.6** (2× TP=2) · **291.6 tok/s** 256t XMX pref | 96/96 exact |
+### With the b70 CLI
 
-## Quick Start
+For a catalog model, fetch the matching image projector once. Later launches can use it
+without a vision flag. These commands start a foreground server on the loopback interface.
 
 ```bash
-# Via b70 CLI (auto-downloads b70-runtime-v0.9-universal with SHA-256 verification)
-b70 run qwen4-35b-a3b                          # 1x B70 (or --gpus 2 / --gpus 4)
-b70 run inkling-2-mini                         # Embedded Mega-Win #62 single/TP/wide
-b70 serve /path/to/any-model.gguf              # Gemma 4, Qwen 3.5/3.6/3.8, Llama, Qwen2/3, Phi-3/4
-
-# Or build from source (requires Intel oneAPI icpx)
-bash arcane/scripts/build.sh arcane/build/b70_engine
+b70 pull qwen3.5-4b --vision
+b70 serve qwen3.5-4b --slots 1 --port 8001
 ```
 
+In another terminal, run `b70 ui --port 8001` to print the dashboard URL, or open
+`http://127.0.0.1:8001/ui`. Check `curl -fsS http://127.0.0.1:8001/health` for the loaded
+model. Stop the foreground server with Ctrl+C. For one prompt, use
+`b70 run qwen3.5-4b --prompt "What is a solar eclipse?"`.
 
-## Qwen4: replay a full prompt or append new tokens
+### From this checkout
 
-For direct single-slot `arcane --serve` clients, the two operations are different:
+Run from the repository root with Intel oneAPI `icpx`, the Level Zero GPU driver and a
+supported local checkpoint. The explicit output path keeps the build in `arcane/build/`.
+The CLI above selects its installed bundle independently. Use the direct launch below
+to try features such as native video and managed audio from this checkout.
 
-| What the client is sending | Worker sequence |
+```bash
+source /opt/intel/oneapi/setvars.sh
+bash arcane/scripts/build.sh arcane/build/b70_engine
+MODEL=/path/to/Qwen3.5-4B-Q4_K_M.gguf
+arcane/build/arcane --model "$MODEL" --print-dispatch
+arcane/build/arcane --model "$MODEL" --chat "What is a solar eclipse?" --gen 64
+```
+
+For HTTP, start [universal_server.py](serve/universal_server.py) directly. The example
+uses a matching local projector and the optional [CPU tokenizer](tools/arcane_tokenizer.cpp).
+Omit `--vision` for text only. Stop with Ctrl+C when finished.
+
+```bash
+python3 -B arcane/serve/universal_server.py \
+  --engine-bin arcane/build/arcane --model "$MODEL" --model-name qwen3.5-4b \
+  --native-tokenizer-helper arcane/build/arcane_tokenizer \
+  --vision /path/to/mmproj-BF16.gguf --slots 1 --host 127.0.0.1 --port 8001
+```
+
+With a host C++20 compiler (`CXX_HOST`, default `g++`), the build also produces
+`arcane/build/arcane_tokenizer`. This CPU sidecar can encode prompts while the GPU
+worker decodes. The CLI detects it beside the engine automatically. The server
+checks its vocabulary against the worker's and falls back to the worker on failure.
+An active sidecar appears as `"tokenizer": "native-cpu"` in `/health`.
+
+## Supported models
+
+The engine selects a graph from checkpoint metadata. The table uses **engine flags**.
+TP means tensor parallelism across cards. A slot holds one sequence. Limits depend on
+checkpoint dimensions, available memory and the selected features.
+
+| Model and architecture key | Execution and optional features |
 | --- | --- |
-| A fresh, identical, or growing **full prompt** | `R`, wait for `@@OK`, then `F <all prompt IDs>`, wait for `@@FED`, then `G <limit>`. |
-| More unprocessed IDs for the **same live sequence** | `F <new IDs only>`. Without `R`, `F` appends at the current position, subject to the remaining context limit. |
+| [Qwen4-35B-A3B](src/models/qwen4_graph.hpp) · `qwen4exp` | GGUF or safetensors directory, including XeBit4. TP 1/2/4, up to 64 plain slots. Choose DFlash-2 (`--dflash DIR --spec 1..7`, 1–8 slots) or block 40 MTP (`--mtp 0..7`, optional `--mtp-adaptive` on one slot). Wide MTP uses depth 1–3 with 2–8 slots. Native images and video. |
+| [Inkling-2-Mini](src/models/inkling2_graph.hpp) · `inkling2`, `inkling2_loop` | Single sequence on 1/2/4 cards with optional DFlash-2 (`--draft FILE.gguf --spec 1..7`), images and prefix files. [Wide mode](src/models/inkling2_wide.hpp) uses one card, 1–32 sequences, text only, no drafter or prefix files. |
+| [Qwen3.5, Qwen3.6, Qwen3.8 and Ornith-1.5](src/models/qwen35_graph.hpp) · `qwen35`, `qwen35moe` | Single sequence, TP 1/2/4 where supported. Includes Ornith-1.5-9B and 35B-A3B. Use `--draft FILE.gguf --spec 1..4` for an external MTP head or `--mtp 1..4` for embedded `nextn`. Native images and video with a matching projector. |
+| [Ternary-Bonsai-2.5-27B](src/models/ptq10_ops.hpp) · `qwen35`, `PTQ1_0` | Dense ternary projections with Prism Hadamard transforms on one card. Supports embedded MTP. The [XMX prefill path](include/kernels/quant/xe2_ptq1.hpp) is restricted to eligible non-lossless work. |
+| [Gemma-4](src/models/gemma4_graph.hpp) · `gemma4` | 26B-A4B MoE, 12B dense and E4B with per-layer embeddings. Compatible 26B/12B layouts support TP 2/4 with one slot. E4B and wide batches use one card. Matching assistant MTP (`--draft FILE.gguf --spec 1..4`) and 12B `gemma4uv` images each require one slot. |
+| [MlaMoe](src/models/mla_moe_graph.hpp) · `glm4moelite`, `deepseek2` | GLM-4.7-Flash and DeepSeek-Coder-V2-Lite. One slot, TP 1/2/4, multi-head latent attention and sparse experts. |
+| [LFM3 and LFM2 family](src/models/lfm3_graph.hpp) · `lfm3`, `lfm2`, `lfm2moe` | One card, one slot. Includes LFM2.5 and LFM2-VL with an `lfm2` or `lfm2v` image projector. |
+| [DenseGraph](src/models/dense_graph.hpp) · `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Llama, Qwen2, Qwen3 including MoE, Phi3 and MiniCPM5-2B. TP 1/2/4 for compatible shapes, up to 64 slots. |
 
-A bare `F` is not a prefix-match or rewind request. `@@FED` means that the submitted IDs were accepted. It does not establish that they replaced the previous prompt. Do not send the full transcript again without resetting, even if the worker accepts it.
+- **Quality.** The default `--mode lossless` keeps FP16 KV and verifies speculative tokens
+  against the target. `balanced` and `speed` are lossy options. They normally select
+  Q8_0 KV. Inkling always keeps FP16 KV, though its optional partial TP sums can change
+  output. Check the effective `mode` and `kv` in `@@READY` or `/health`.
+- **Drafting.** Qwen4 accepts `--ple FILE.gguf` for a separate n-gram table and
+  `--mtp-weights PATH` for a block 40 override. Omit the override and any positive
+  MTP depth when using DFlash-2. MlaMoe, LFM and DenseGraph offer target-verified
+  n-gram drafting with `--lookup 1..7` on one slot. Prompt lookup is mutually
+  exclusive with `--draft`, `--dflash` and positive MTP. Use `--lookup 0` to disable it.
+- **Concurrency.** `--cards 0,1` splits one model where supported. `--slots 2` or more
+  enables continuous batching on wide graphs. For independent copies the direct server
+  accepts, for example, `--replicas 2 --replica-cards '0;1'`. Inspect the engine's
+  `Loaded` line on stderr for the [physical PCI BDFs](ARCHITECTURE.md#device-identity)
+  corresponding to the selected card indices.
 
-[Arcane v1.5’s Qwen4 graph](https://github.com/steveseguin/b70-optimization-lab/blob/fcfd381a4cd166694fe929e71caaf9abd6d8f1d5/experiments/own-xpu-runtime/b70-engine/src/models/qwen4_graph.hpp#L4489-L4546) can match a retained prefix **after** `R` clears the live sequence. This is the in-process pageable host cache, not Inkling’s `--cache-load` / `--cache-save` file format. On builds with this cache, `B70_HOST_CACHE=auto` enables it for single-slot serving, `B70_HOST_CACHE=0` is the control, and `B70_HOST_CACHE_MB` caps its budget (default 1,024 MiB). It does not persist across worker restarts. Do not assume older binaries have the same cache support.
+## HTTP and multimodal inputs
 
-Check `@@FED ... restored=N eval=M` for each request. A hit has `N > 0`; `N + M` should equal the submitted count. A miss evaluates the prompt normally. Budget, a compatible retained token prefix, and the model/worker settings all matter. For a first test, use one greedy worker and the same model and flags for all runs. Compare cold, identical, and growing **reset** requests, then repeat with cache disabled. With sampling, Qwen4 can reuse an eligible prefix but still evaluates at least the last prompt token and does not save a sampled next token.
+| Request | What it does |
+| --- | --- |
+| `GET /health`, `GET /v1/models` | Inspect effective settings, `capabilities`, `replica_status` and available model IDs. Look for `capabilities.vision`, `native_video`, `vision_helper` and `audio_helper`. |
+| `POST /v1/chat/completions`, `POST /v1/completions` | OpenAI-style chat with content parts, or prompt-based text completion. Streaming uses server-sent events. |
+| `POST /api/chat`, `POST /api/generate` | Ollama chat and generation. Discovery uses `GET /api/version`, `GET /api/tags` and `POST /api/show`. |
+| `POST /v1/messages` | Anthropic-style messages, including image blocks. |
+| `POST /v1/audio/transcriptions`, `POST /audio/transcriptions` | Transcribe a multipart upload on the main HTTP port with a configured audio helper. |
+| `GET /ui` | The [b70d dashboard](../cli/b70_cli/dashboard.py) served by `b70 serve` shows model capabilities, helper presets and a drag-and-drop media tester. Direct `universal_server.py` launches expose the APIs only. |
+
+### Images and video
+
+**Zero-flag vision** works through `b70 run`, `b70 serve` and `b70d`. The
+[catalog](../cli/b70_cli/catalog.py) looks beside the model for a projector such as
+`mmproj-BF16.gguf`. The [planner](../cli/b70_cli/planner.py) attaches the local file
+for a compatible one-slot launch unless a vision helper was requested. Use
+`--no-vision` to opt out or `--vision` to request it explicitly. Automatic attachment
+doesn't download a missing file. Direct engine and Python server launches take
+`--vision /path/to/mmproj.gguf`. For a text-only model, `--vision-helper qwen3.5-4b`
+or a helper URL supplies OCR or descriptions as text.
+
+For OpenAI chat, send this body to `POST /v1/chat/completions` with the media in the
+user's `content` array. The example assumes `start.png` and `clip.mp4` are under
+`ARCANE_IMAGE_ROOT`. Remove either media part to send just the other.
+
+```json
+{
+  "model": "qwen3.5-4b",
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "image_url", "image_url": {"url": "start.png", "detail": "auto"}},
+      {"type": "video_url", "video_url": {"url": "clip.mp4"}},
+      {"type": "text", "text": "What changed after the first frame?"}
+    ]
+  }]
+}
+```
+
+- **Ollama.** Send base64 stills in `messages[].images` for `/api/chat` or top-level
+  `images` for `/api/generate`. An ordered list of stills works for sampled frames.
+  To send a clip to `/api/chat`, omit `images` and use the `video_url` content part
+  above as an Arcane extension. Keep encoded video out of the `images` array.
+- **Sources.** Use base64 data URLs, public HTTP(S) URLs or files under
+  `ARCANE_IMAGE_ROOT` (default server working directory). The server limits each
+  image or clip to 32 MiB and raster images to 16 megapixels. Install Pillow for
+  common image formats. P6 PPM also works with the Python standard library.
+  `detail` caps the long edge at 512 pixels for `low` and 1920 for `auto` or `high`.
+- **Safe SVG rasterization.** Send a local `.svg` or a base64 or percent-encoded
+  `data:image/svg+xml` URL. The server checks self-contained UTF-8 input up to 4 MiB
+  and rejects scripts, event handlers, foreign objects, DTDs, entity declarations
+  and external references. Pipe-only `/usr/bin/ffmpeg` with `librsvg` renders one
+  frame with a 10-second timeout. Pillow composites it on white. The long edge is
+  limited to 2048 pixels or the smaller `detail` cap.
+- **Video.** Install `ffmpeg` and `ffprobe` for clips, or use
+  `{"type":"video_url","video_url":{"frames":["a.png","b.png"]}}`.
+  `ARCANE_VIDEO_MAX_FRAMES` defaults to 8 and accepts 1–64. The server samples
+  uniformly. Qwen4 and Qwen3.5-family workers (including Qwen3.8 and Ornith) with
+  `video=1` encode the frames together. Image-only workers and helpers get labeled
+  frames. `ARCANE_VIDEO_NATIVE=0`
+  selects this fallback explicitly.
+
+### Audio on the main port
+
+Add `--audio-helper asr:whisper-tiny.en` to the server command for the managed
+[XPU/CPU speech helper](serve/audio_helper_server.py). It requires PyTorch, Transformers
+and NumPy and also supports Qwen3-ASR. Alternatives
+include `whisper:<model.bin>`, an OpenAI-compatible transcription URL or
+`cmd:<template with {wav}>`. The server uses FFmpeg to normalize audio when needed.
+
+With a helper enabled, send one `file` field to the same port as chat. The
+[daemon](../cli/b70_cli/daemon.py) forwards uploads to the active worker.
+
+```bash
+curl -fsS http://127.0.0.1:8001/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=json
+```
+
+The default response is `{"text":"…"}`. `text` and `verbose_json` are also supported.
+For chat, send `input_audio` with base64 `data` and a `format` such as `wav`, or
+`audio_url` with a data URL or public HTTP(S) URL. Add `--video-audio` to transcribe
+a clip's soundtrack and include the transcript with its frames.
+
+On `universal_server.py`, `--audio-helper-idle-ttl 60` starts a managed ASR or Whisper
+process on demand and unloads it after 60 idle seconds. The default `0` starts it at
+launch and keeps it until shutdown. With the CLI, set `ARCANE_AUDIO_HELPER_IDLE_TTL`
+when starting the daemon, for example
+`ARCANE_AUDIO_HELPER_IDLE_TTL=60 b70 serve qwen3.5-4b --audio-helper asr:whisper-tiny.en`.
+
+## Full prompt replay and incremental input on Qwen4
+
+For direct clients, `arcane/build/arcane --model "$MODEL" --slots 1 --serve` opens a
+line-oriented pipe. Wait for `@@CAP` and `@@READY`. The distinction in
+[Issue #272](https://github.com/steveseguin/b70-optimization-lab/issues/272) and
+[PR #274](https://github.com/steveseguin/b70-optimization-lab/pull/274) matters for every
+request that resends history.
+
+| Input | Worker sequence |
+| --- | --- |
+| Fresh, repeated or growing **full prompt** | `R` → `@@OK`, then `F <all IDs>` → `@@FED`, then `G <limit>`. This `R+F` sequence lets `HostPrefixCache` match a retained prefix at position zero. |
+| **Incremental append** to the live sequence | Bare `F <unprocessed IDs only>` adds tokens at the current position. Resending the full transcript duplicates history or exceeds the remaining context. |
+
+`@@FED <count> <next> <ms> restored=N eval=M restore_ms=T` acknowledges the feed.
+A hit requires `N > 0` and `N + M` should equal the submitted count. Only `M` tokens
+were evaluated. `G` streams `@@TOK` lines, an optional `@@EOS` and `@@DONE`.
+Send `Q` for `@@BYE`. See the [pipe reference](ARCHITECTURE.md#worker-pipe-protocol)
+for `S` seeded Gumbel-max sampling, `O mode` live switching, `I`/`V` registration and
+the `WN` zero-demand wide tick.
 
 ### Qwen4 prefix reuse over HTTP
 
-Start with one replica and one slot. Send a cold prompt, the same full prompt again, then a growing full prompt, with the same model, flags, and greedy settings. Compare with a fresh process using `B70_HOST_CACHE=0`. Check [`usage.prompt_tokens_details.cached_tokens` in the v1.5 HTTP server](https://github.com/steveseguin/b70-optimization-lab/blob/fcfd381a4cd166694fe929e71caaf9abd6d8f1d5/experiments/own-xpu-runtime/b70-engine/serve/universal_server.py#L3536-L3544). For OpenAI-style streaming, send `"stream_options": {"include_usage": true}` and read usage from the final frame. Do not count an initial SSE metadata frame as the first generated token. Missing cache accounting is not a confirmed miss.
+The server sends the full prompt for each single-slot request. To check reuse, run
+one replica and one slot with greedy settings. Send a cold prompt, an identical replay
+and a growing replay. Compare with a fresh worker using `B70_HOST_CACHE=0`.
+Read `usage.prompt_tokens_details.cached_tokens`. For streaming, request
+`"stream_options": {"include_usage": true}` and inspect the final usage event.
+Missing accounting leaves the hit status unknown. Count time to the first generated
+token from content, excluding initial metadata events.
 
-[Contributor report on v1.5](https://github.com/steveseguin/b70-optimization-lab/issues/272#issuecomment-7601540615): one Arc Pro B70, one slot, Qwen4-35B-A3B UD-Q4_K_XL, Q8_0 KV, balanced mode, 4,096 MiB host-cache budget. Reported time to first token was **11.70 s cold**, **0.20 s for an identical 22,334-token replay** (22,334 cached tokens), and **0.24 s for a growing replay**. These are the contributor’s measurements for that workload, not fresh-prompt performance or a 44K measurement.
+The [host cache](include/runtime/xe2_host_cache.hpp) defaults to `B70_HOST_CACHE=auto`
+for single-slot serving, `B70_HOST_CACHE_MB=1024` and `B70_HOST_CACHE_MIN=16`.
+It lives in each worker's pageable RAM until eviction or exit. Replicas route by load,
+so a follow-up can reach a cold cache. With sampling, Qwen4 evaluates at least the last
+prompt token and never saves a sampled prediction. Inkling uses separate snapshots and
+`--cache-load` / `--cache-save` files.
 
-The cache is per worker. An identical follow-up can go to a different, still-cold replica because [v1.5 routing does not look at cached prefixes](https://github.com/steveseguin/b70-optimization-lab/blob/fcfd381a4cd166694fe929e71caaf9abd6d8f1d5/experiments/own-xpu-runtime/b70-engine/serve/universal_server.py#L2925-L2952). Test multiple replicas separately and check at least the first three identical requests from a cold start.
+The [original v1.5 contributor report](https://github.com/steveseguin/b70-optimization-lab/issues/272#issuecomment-7601540615)
+covers a 22,334-token Qwen4 replay in balanced mode with Q8_0 KV and a 4,096 MiB cache.
+Keep replay latency separate from fresh-prompt performance.
 
 ## Experimental Arc B580/B570 developer build (Battlemage G21)
 
-The released Arc Pro B70 build still defaults to `intel_gpu_bmg_g31`. For kernel development on Intel's [Arc B580/B570 G21 target](https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2025-1/ahead-of-time-compilation.html), use an installed oneAPI toolchain that advertises `intel_gpu_bmg_g21`:
+The Arc Pro B70 build defaults to `intel_gpu_bmg_g31`. For kernel development on
+Intel's [Arc B580/B570 G21 target](https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2025-1/ahead-of-time-compilation.html),
+use a oneAPI toolchain that advertises `intel_gpu_bmg_g21`.
 
 ```bash
 B70_AOT_TARGET=intel_gpu_bmg_g21 B70_REUSE_OBJ=0 \
   bash arcane/scripts/build.sh
 ```
 
-That builds `/tmp/arcane-g21-build/arcane-g21` with a separate `obj-g21` directory. For a custom output path use a separate directory from B70 builds. Use `B70_AOT_TARGET`, not `-fsycl-targets` in the compile-only `B70_CFLAGS`. G21 uses the active oneAPI toolchain by default instead of automatically selecting the project's staged G31-tuned ocloc; explicitly set `B70_USE_NEO2644_OCLOC=1` only for a separately pinned comparison. This mode does not change release packaging, the CLI's installed engine, or GPU selection.
+That builds `/tmp/arcane-g21-build/arcane-g21` with a separate `obj-g21` directory.
+Keep custom paths separate from B70 output. Use `B70_AOT_TARGET` so both compilation
+and linking see the target. The build rejects `-fsycl-targets` in `B70_CFLAGS`.
+G21 uses the active oneAPI toolchain by default. Set `B70_USE_NEO2644_OCLOC=1` only
+for a separately pinned comparison with the staged G31 toolchain. GPU selection,
+release packaging and the CLI's installed engine stay unchanged.
 
 Before relying on this build, verify the embedded device image targets G21, isolate one G21 device, and compare the same small GGUF, flags, prompt, and generated token IDs against a known-good B70 build. Include one kernel canary relevant to the code you plan to develop, with device faults and build spill/scratch diagnostics recorded. A successful host option test does not establish compatibility or performance on the card.
 
 ### Fast iteration vs. G21 AOT validation
 
-For kernel iteration, the existing `build_dev.sh` is a separate, portable SPIR-V JIT path. It doesn't need `B70_AOT_TARGET`; the selected card and driver compile the kernels at runtime. A successful JIT test is useful, but it does not validate the G21 ahead-of-time (AOT) image or its spill/scratch behavior.
+For kernel iteration, [`build_dev.sh`](scripts/build_dev.sh) uses portable SPIR-V.
+The selected card and driver compile the kernels at runtime without `B70_AOT_TARGET`.
+Check the ahead-of-time (AOT) image and its spill and scratch usage separately.
 
 ```bash
 bash arcane/scripts/build_dev.sh /tmp/arcane-g21-dev/arcane_dev

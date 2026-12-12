@@ -9,7 +9,8 @@
 //   - launch_mla_moe_route: llama.cpp's weight normalisation, w / max(sum, clamp) then * scale (clamp 2^-14,
 //     llama.cpp build_moe_ffn), instead of w * (scale / (sum + eps));
 //   - launch_mla_head_gemv: ONE launch for all H_local per-head absorption GEMVs (q_nope @ W_kb -> q_lat,
-//     o_lat @ W_vb -> o_v), F32 or raw Q8_0 weights, exact FP32 accumulation in an M-invariant order;
+//     o_lat @ W_vb -> o_v), F32 or raw Q8_0 weights. Decode and verification retain the FP32 GEMV order.
+//   - Wave-16Z: XMX head projections and single-launch causal attention for non-verify prefill.
 //   - mla_attn_chunk_rows: the row count per absorbed-attention launch that keeps every row on the split schedule
 //     it gets as an M = 1 decode (prefill and decode produce the same bits).
 //
@@ -25,6 +26,9 @@
 //                                     - sigmoid + exp_probs_b noaux_tc (gating_func=2, GLM-4.7-Flash / DS-V3)
 //                                     - softmax_weight (gating_func=3)
 //                                     - sqrtsoftplus + exp_probs_b (gating_func=4, Phase-2 DeepSeek-V4.1)
+
+#include "dispatch_m.hpp"
+#include "platform.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -825,11 +829,7 @@ struct MlaAbsorbedDecodeDpasPartKernel {
     static constexpr uint32_t SLM_PHI_OFF    = SLM_SCORE_OFF + SLM_SCORE_BYTES;
     static constexpr uint32_t SLM_PHI_BYTES  = static_cast<uint32_t>(WG_Q) * 256u;
     static constexpr uint32_t SLM_PLO_OFF    = SLM_PHI_OFF + SLM_PHI_BYTES;
-    static constexpr uint32_t SLM_PLO_BYTES  = static_cast<uint32_t>(WG_Q) * 256u;
-    static constexpr uint32_t SLM_ALPHA_OFF  = SLM_PLO_OFF + SLM_PLO_BYTES;
     static constexpr uint32_t SLM_ALPHA_BYTES = static_cast<uint32_t>(WG_Q) * 32u;
-    static constexpr uint32_t SLM_TOTAL_BYTES = SLM_ALPHA_OFF + SLM_ALPHA_BYTES;
-    static_assert(SLM_TOTAL_BYTES <= 131072u, "DPAS SLM exceeded 128 KiB");
 
     const float*      Q;
     const sycl::half* kv_lat_f16;
@@ -853,16 +853,24 @@ struct MlaAbsorbedDecodeDpasPartKernel {
     }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int group = static_cast<int>(it.get_group(0));
+        run<true>(static_cast<int>(it.get_local_id(1)), group / n_splits, 0, group % n_splits);
+    }
+
+    // Decode packs the head groups into the WG and splits K. Prefill puts
+    // the head group on the grid and visits the full causal prefix once.
+    template <bool EXACT2>
+    ESIMD_INLINE void run(int tid, int m_blk, int hg_base, int sp) const SYCL_ESIMD_FUNCTION {
         using hf = sycl::half;
+        constexpr uint32_t SLM_ALPHA_OFF = SLM_PLO_OFF + (EXACT2 ? SLM_PHI_BYTES : 0u);
+        constexpr uint32_t SLM_TOTAL_BYTES = SLM_ALPHA_OFF + SLM_ALPHA_BYTES;
+        static_assert(SLM_TOTAL_BYTES <= 72u * 1024u);
         es::slm_init<SLM_TOTAL_BYTES>();
 
-        const int tid    = static_cast<int>(it.get_local_id(1));
         const int qg     = tid >> 3;
         const int ds     = tid & 7;
         const int mr     = qg / H_GROUPS;
-        const int hg     = qg - mr * H_GROUPS;
-        const int sp     = static_cast<int>(it.get_group(0)) % n_splits;
-        const int m_blk  = static_cast<int>(it.get_group(0)) / n_splits;
+        const int hg     = hg_base + qg - mr * H_GROUPS;
         const int m_base = m_blk * M_ROWS;
         const int m_cnt  = (M - m_base < M_ROWS) ? (M - m_base) : M_ROWS;
 
@@ -914,12 +922,12 @@ struct MlaAbsorbedDecodeDpasPartKernel {
                     if (h < H_local) {
                         const es::simd<float, 16> qf = es::block_load<float, 16>(q_m + static_cast<size_t>(h) * D_TOTAL + d);
                         const es::simd<hf, 16> qh(qf);
-                        const es::simd<hf, 16> ql(qf - es::simd<float, 16>(qh));
                         qn_hi[dt].template select<16, 1>(r * 16) = qh;
-                        qn_lo[dt].template select<16, 1>(r * 16) = ql;
+                        if constexpr (EXACT2)
+                            qn_lo[dt].template select<16, 1>(r * 16) = es::simd<hf, 16>(qf - es::simd<float, 16>(qh));
                     } else {
                         qn_hi[dt].template select<16, 1>(r * 16) = hf(0.0f);
-                        qn_lo[dt].template select<16, 1>(r * 16) = hf(0.0f);
+                        if constexpr (EXACT2) qn_lo[dt].template select<16, 1>(r * 16) = hf(0.0f);
                     }
                 }
             }
@@ -931,12 +939,12 @@ struct MlaAbsorbedDecodeDpasPartKernel {
                     if (h < H_local) {
                         const es::simd<float, 16> qf = es::block_load<float, 16>(q_m + static_cast<size_t>(h) * D_TOTAL + d);
                         const es::simd<hf, 16> qh(qf);
-                        const es::simd<hf, 16> ql(qf - es::simd<float, 16>(qh));
                         qr_hi.template select<16, 1>(r * 16) = qh;
-                        qr_lo.template select<16, 1>(r * 16) = ql;
+                        if constexpr (EXACT2)
+                            qr_lo.template select<16, 1>(r * 16) = es::simd<hf, 16>(qf - es::simd<float, 16>(qh));
                     } else {
                         qr_hi.template select<16, 1>(r * 16) = hf(0.0f);
-                        qr_lo.template select<16, 1>(r * 16) = hf(0.0f);
+                        if constexpr (EXACT2) qr_lo.template select<16, 1>(r * 16) = hf(0.0f);
                     }
                 }
             }
@@ -988,7 +996,7 @@ struct MlaAbsorbedDecodeDpasPartKernel {
             }
             es::barrier();
 
-            // 2. Q.K^T with 2-term XMX DPAS (Q_hi + Q_lo)
+            // 2. Q.K^T, with a second DPAS for Q_lo in split precision.
             if (mr < m_cnt) {
                 es::simd<float, RC * 16> sc = 0.0f;
                 #pragma unroll
@@ -997,14 +1005,14 @@ struct MlaAbsorbedDecodeDpasPartKernel {
                     const es::simd<hf, 256> kb = es::slm_block_load<hf, 256>(
                         SLM_K_OFF + static_cast<uint32_t>(tile * 512));
                     sc = xmx::dpas<8, RC, float>(sc, kb, qn_hi[dt]);
-                    sc = xmx::dpas<8, RC, float>(sc, kb, qn_lo[dt]);
+                    if constexpr (EXACT2) sc = xmx::dpas<8, RC, float>(sc, kb, qn_lo[dt]);
                 }
                 if (ds < 4) {
                     const int tile = 32 + ds;
                     const es::simd<hf, 256> kb = es::slm_block_load<hf, 256>(
                         SLM_K_OFF + static_cast<uint32_t>(tile * 512));
                     sc = xmx::dpas<8, RC, float>(sc, kb, qr_hi);
-                    sc = xmx::dpas<8, RC, float>(sc, kb, qr_lo);
+                    if constexpr (EXACT2) sc = xmx::dpas<8, RC, float>(sc, kb, qr_lo);
                 }
                 #pragma unroll
                 for (int r = 0; r < RC; ++r) {
@@ -1072,15 +1080,16 @@ struct MlaAbsorbedDecodeDpasPartKernel {
                     my_m_run = new_max;
 
                     p_hi_row = es::simd<hf, 16>(p_vec);
-                    p_lo_row = es::simd<hf, 16>(p_vec - es::simd<float, 16>(p_hi_row));
+                    if constexpr (EXACT2) p_lo_row = es::simd<hf, 16>(p_vec - es::simd<float, 16>(p_hi_row));
                 }
                 es::slm_block_store<hf, 16>(SLM_PHI_OFF + static_cast<uint32_t>((qg * RC + ds) * 32), p_hi_row);
-                es::slm_block_store<hf, 16>(SLM_PLO_OFF + static_cast<uint32_t>((qg * RC + ds) * 32), p_lo_row);
+                if constexpr (EXACT2)
+                    es::slm_block_store<hf, 16>(SLM_PLO_OFF + static_cast<uint32_t>((qg * RC + ds) * 32), p_lo_row);
                 es::slm_scalar_store<float>(SLM_ALPHA_OFF + static_cast<uint32_t>((qg * RC + ds) * 4), alpha);
             }
             es::barrier();
 
-            // 4. P.V with 2-term XMX DPAS (P_hi + P_lo)
+            // 4. P.V, with a second DPAS for P_lo in split precision.
             if (mr < m_cnt) {
                 const int row_end = pos0 + (m_base + mr) + 1;
                 if (row_end > k_base) {
@@ -1088,8 +1097,9 @@ struct MlaAbsorbedDecodeDpasPartKernel {
                         SLM_ALPHA_OFF + static_cast<uint32_t>(qg * 32));
                     const es::simd<hf, RC * 16> p_hi = es::slm_block_load<hf, RC * 16>(
                         SLM_PHI_OFF + static_cast<uint32_t>(qg * 256));
-                    const es::simd<hf, RC * 16> p_lo = es::slm_block_load<hf, RC * 16>(
-                        SLM_PLO_OFF + static_cast<uint32_t>(qg * 256));
+                    es::simd<hf, RC * 16> p_lo;
+                    if constexpr (EXACT2)
+                        p_lo = es::slm_block_load<hf, RC * 16>(SLM_PLO_OFF + static_cast<uint32_t>(qg * 256));
 
                     #pragma unroll
                     for (int r = 0; r < RC; ++r) {
@@ -1106,7 +1116,7 @@ struct MlaAbsorbedDecodeDpasPartKernel {
                         const es::simd<hf, 256> vb = es::slm_block_load<hf, 256>(
                             SLM_V_OFF + static_cast<uint32_t>(tile * 512));
                         acc[dt] = xmx::dpas<8, RC, float>(acc[dt], vb, p_hi);
-                        acc[dt] = xmx::dpas<8, RC, float>(acc[dt], vb, p_lo);
+                        if constexpr (EXACT2) acc[dt] = xmx::dpas<8, RC, float>(acc[dt], vb, p_lo);
                     }
                 }
             }
@@ -1165,6 +1175,16 @@ struct MlaAbsorbedDecodeDpasPartKernel {
                 }
             }
         }
+    }
+};
+
+// Eight D slices per row fill the 64-thread WG at M_BLOCK=8. Two rows per
+// thread would keep 104 GRFs live for Q and O alone even in one-pass mode.
+template <MlaKvFormat KV_FMT, bool EXACT2, int M_BLOCK>
+struct MlaAbsorbedPrefillDpasKernel : MlaAbsorbedDecodeDpasPartKernel<KV_FMT, 1, M_BLOCK, true> {
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int hg = static_cast<int>(it.get_group(1));
+        this->template run<EXACT2>(static_cast<int>(it.get_local_id(1)), static_cast<int>(it.get_group(0)), hg, 0);
     }
 };
 
@@ -1571,6 +1591,132 @@ struct MlaHeadGemvKernel {
     }
 };
 
+// One head per grid plane. Each thread computes four 8x16 output tiles.
+// The WG shares B in DPAS order [N/16][K/2][16][2] for one 32-wide K block.
+template <bool Q8, bool EXACT2, int M_WG>
+struct MlaHeadGemmXmxKernel {
+    static constexpr int WG_N = 2, N_WG = WG_N * 16, BK = 32, MT = 4;
+    static constexpr int WG_M = M_WG / (MT * 8), WG_THREADS = WG_N * WG_M;
+    static_assert(M_WG == 64 || M_WG == 128);
+    static constexpr uint32_t W_BYTES = N_WG * BK * sizeof(sycl::half);
+    static constexpr uint32_t SLM_BYTES = W_BYTES + (Q8 ? N_WG * sizeof(float) : (EXACT2 ? W_BYTES : 0));
+
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    int M, N, K;
+    size_t w_row_bytes;
+    int x_row_stride, x_head_stride, y_row_stride, y_head_stride;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<1>};
+    }
+
+    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
+        using hf = sycl::half;
+        es::slm_init<SLM_BYTES>();
+        const int tid = int(it.get_local_id(0));
+        const int m0 = int(it.get_group(0)) * M_WG + (tid / WG_N) * MT * 8;
+        const int n_base = int(it.get_group(1)) * N_WG;
+        const int n0 = n_base + (tid % WG_N) * 16;
+        const int h = int(it.get_group(2));
+        const uint8_t* bank = W + size_t(h) * N * w_row_bytes;
+        const unsigned xp = unsigned(x_row_stride) * 4u - 1u;
+        const uint32_t b_off = (tid % WG_N) * (W_BYTES / WG_N);
+        es::simd<float, 128> tot_acc[MT];
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi) tot_acc[mi] = 0.0f;
+
+        for (int k = 0; k < K; k += BK) {
+            // All threads stage B, even when their own output tile is out of bounds.
+            for (int col = tid; col < N_WG; col += WG_THREADS) {
+                es::simd<hf, BK> w_hi = hf(0), w_lo = hf(0);
+                float scale = 0.0f;
+                if (n_base + col < N) {
+                    const uint8_t* row = bank + size_t(n_base + col) * w_row_bytes;
+                    if constexpr (Q8) {
+                        // A GGUF block has only 2-byte alignment. OWord loads
+                        // would round down the address of an odd 34-byte block.
+                        const auto* blk = reinterpret_cast<const uint16_t*>(row + size_t(k / BK) * 34u);
+                        scale = float(sycl::bit_cast<hf>(blk[0]));
+                        auto pairs = es::gather<uint16_t, 16>(blk + 1, es::simd<uint32_t, 16>(0u, 2u));
+                        const es::simd<int8_t, BK> codes = pairs.template bit_cast_view<int8_t>();
+                        w_hi = es::simd<hf, BK>(codes);
+                    } else {
+                        const float* wf = reinterpret_cast<const float*>(row) + k;
+                        constexpr auto a4 = es::properties{es::alignment<4>};
+                        es::simd<float, BK> w = 0.0f;
+                        w.template select<16, 1>(0) = es::block_load<float, 16>(wf, a4);
+                        if (k + 16 < K)
+                            w.template select<16, 1>(16) = es::block_load<float, 16>(wf + 16, a4);
+                        w_hi = es::simd<hf, BK>(w);
+                        if constexpr (EXACT2) w_lo = es::simd<hf, BK>(w - es::simd<float, BK>(w_hi));
+                    }
+                }
+                const uint32_t first = (col / 16 * (BK / 2) * 16 + col % 16) * 4u;
+                const es::simd<uint32_t, 16> offsets(first, 16u * 4u);
+                es::slm_scatter<uint32_t, 16>(offsets, w_hi.template bit_cast_view<uint32_t>().read());
+                if constexpr (Q8)
+                    es::slm_scalar_store<float>(W_BYTES + col * 4u, scale);
+                else if constexpr (EXACT2)
+                    es::slm_scatter<uint32_t, 16>(offsets + W_BYTES, w_lo.template bit_cast_view<uint32_t>().read());
+            }
+            es::barrier();
+
+            if (m0 < M && n0 < N) {
+                es::simd<float, 16> d_w;
+                if constexpr (Q8)
+                    d_w = es::slm_block_load<float, 16>(W_BYTES + (tid % WG_N) * 64u);
+                #pragma unroll
+                for (int mi = 0; mi < MT; ++mi) {
+                    // One 8-GRF temporary covers both halves of this Q8 block.
+                    es::simd<float, 128> sub_acc = 0.0f;
+                    if constexpr (!Q8) sub_acc = tot_acc[mi];
+                    #pragma unroll
+                    for (int kk = 0; kk < BK; kk += 16) {
+                        if (!Q8 && k + kk >= K) continue;
+                        const auto x = esx::lsc_load_2d<float, 16, 8>(
+                            X, xp, M - 1, xp, h * x_head_stride + k + kk, m0 + mi * 8);
+                        const es::simd<hf, 128> x_hi(x);
+                        const uint32_t off = b_off + kk * 16u * sizeof(hf);
+                        const auto b = es::slm_block_load<hf, 256>(off);
+                        sub_acc = xmx::dpas<8, 8, float>(sub_acc, b, x_hi);
+                        if constexpr (EXACT2) {
+                            const es::simd<hf, 128> x_lo(x - es::simd<float, 128>(x_hi));
+                            sub_acc = xmx::dpas<8, 8, float>(sub_acc, b, x_lo);
+                            if constexpr (!Q8) {
+                                const auto lo = es::slm_block_load<hf, 256>(W_BYTES + off);
+                                sub_acc = xmx::dpas<8, 8, float>(sub_acc, lo, x_hi);
+                                sub_acc = xmx::dpas<8, 8, float>(sub_acc, lo, x_lo);
+                            }
+                        }
+                    }
+                    if constexpr (Q8) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i)
+                            tot_acc[mi].template select<16, 1>(i * 16) +=
+                                sub_acc.template select<16, 1>(i * 16).read() * d_w;
+                    } else {
+                        tot_acc[mi] = sub_acc;
+                    }
+                }
+            }
+            es::barrier();
+        }
+
+        // Clip the 2D surface at the end of this head, including a partial N tile.
+        const unsigned yw = unsigned(h * y_head_stride + N) * 4u - 1u;
+        const unsigned yp = unsigned(y_row_stride) * 4u - 1u;
+        if (n0 < N) {
+            #pragma unroll
+            for (int mi = 0; mi < MT; ++mi)
+                esx::lsc_store_2d<float, 16, 8>(Y, yw, M - 1, yp, h * y_head_stride + n0, m0 + mi * 8, tot_acc[mi]);
+        }
+    }
+};
+
 } // namespace detail
 
 // -----------------------------------------------------------------------------
@@ -1811,6 +1957,38 @@ inline bool launch_mla_absorbed_decode(
     return true;
 }
 
+// Dense [M, H_local, 576] queries and [M, H_local, 512] output. One
+// unsplit prefix per WG, with the last tile clipped to its last causal row.
+inline bool launch_mla_absorbed_prefill_dpas(
+    sycl::queue& q, const float* Q, MlaKvFormat kv_fmt, const sycl::half* kv_lat_f16,
+    const int8_t* kv_lat_q8, const sycl::half* kv_lat_sc, float* out,
+    int M, int pos0, int H_local, float scale, bool exact2
+) {
+    const auto aligned = [](const void* p) { return p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0u; };
+    if (!q.is_in_order() || !aligned(Q) || !aligned(out) || M < 16 || verify_mode_on() ||
+        pos0 < 0 || H_local < 1 || H_local > 20) return false;
+    if (kv_fmt == MlaKvFormat::FP16 ? !aligned(kv_lat_f16) : (!aligned(kv_lat_q8) || !kv_lat_sc))
+        return false;
+
+    auto launch = [&]<MlaKvFormat FMT, bool EXACT2>() {
+        constexpr int M_BLOCK = 8;
+        using Kernel = detail::MlaAbsorbedPrefillDpasKernel<FMT, EXACT2, M_BLOCK>;
+        constexpr size_t wg = Kernel::WG_THREADS;
+        const size_t rows = (M + M_BLOCK - 1) / M_BLOCK;
+        const size_t groups = (H_local + Kernel::RC - 1) / Kernel::RC;
+        q.parallel_for(sycl::nd_range<2>({rows, groups * wg}, {1u, wg}),
+            Kernel{{Q, kv_lat_f16, kv_lat_q8, kv_lat_sc, out, nullptr,
+                    M, pos0, H_local, 1, pos0 + M, 576, 18, scale}});
+    };
+    auto dispatch = [&]<MlaKvFormat FMT>() {
+        if (exact2) launch.template operator()<FMT, true>();
+        else        launch.template operator()<FMT, false>();
+    };
+    if (kv_fmt == MlaKvFormat::FP16) dispatch.template operator()<MlaKvFormat::FP16>();
+    else                             dispatch.template operator()<MlaKvFormat::Q8_0>();
+    return true;
+}
+
 // 3. Unified noaux_tc / Softmax / SqrtSoftplus MoE Router.
 //    - Outputs (out_ids[M, top_k], out_wts[M, top_k]) directly compatible with launch_moe_ffn / kquant_moe_dpas_m8.
 inline bool launch_mla_moe_route(
@@ -1874,7 +2052,7 @@ inline bool launch_mla_moe_route(
 }
 
 
-// 4. Batched per-head absorption GEMV (one launch for every local head; see detail::MlaHeadGemvKernel).
+// 4. Batched per-head projections. Only non-verify prefill can select XMX.
 //    W: H_local consecutive per-head matrices [N, K] (F32, or raw GGUF Q8_0 rows when w_q8 with K % 32 == 0).
 //    X[m, h, k] at X + m * x_row_stride + h * x_head_stride + k; Y[m, h, n] likewise with y_*.
 inline bool launch_mla_head_gemv(
@@ -1890,18 +2068,46 @@ inline bool launch_mla_head_gemv(
     int            x_row_stride,
     int            x_head_stride,
     int            y_row_stride,
-    int            y_head_stride
+    int            y_head_stride,
+    bool           exact2 = true,
+    bool           head_gemm_xmx = env_flag("B70_MLA_HEAD_GEMM_XMX", true)
 ) {
     if (!q.is_in_order() || !W || !X || !Y || M <= 0 || H_local <= 0 || N <= 0 || K <= 0 ||
         (w_q8 && (K % 32) != 0) || (!w_q8 && (reinterpret_cast<uintptr_t>(W) & 3u) != 0u)) {
         return false;
+    }
+    const size_t row_bytes = w_q8 ? static_cast<size_t>(K / 32) * 34u : static_cast<size_t>(K) * sizeof(float);
+    const bool use_head_xmx = M > 8 && !verify_mode_on() && K % 16 == 0 && head_gemm_xmx;
+    // The 2D activation surfaces require aligned bases and pitches. Keep
+    // the byte-wise GEMV fallback for callers with even less aligned W.
+    if (use_head_xmx && (reinterpret_cast<uintptr_t>(W) & 1u) == 0 &&
+        ((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(Y)) & 63u) == 0 &&
+        x_row_stride % 4 == 0 && y_row_stride % 4 == 0) {
+        auto gemm = [&]<bool Q8, bool EXACT2, int M_WG>() {
+            using Kernel = detail::MlaHeadGemmXmxKernel<Q8, EXACT2, M_WG>;
+            constexpr size_t wg = Kernel::WG_THREADS;
+            const size_t rows = (M + M_WG - 1) / M_WG;
+            const size_t cols = (N + Kernel::N_WG - 1) / Kernel::N_WG;
+            q.parallel_for(sycl::nd_range<3>({rows * wg, cols, size_t(H_local)}, {wg, 1u, 1u}),
+                Kernel{W, X, Y, M, N, K, row_bytes, x_row_stride, x_head_stride, y_row_stride, y_head_stride});
+        };
+        auto tile = [&]<bool Q8, bool EXACT2>() {
+            if (M <= 64) gemm.template operator()<Q8, EXACT2, 64>();
+            else         gemm.template operator()<Q8, EXACT2, 128>();
+        };
+        auto dispatch = [&]<bool Q8>() {
+            if (exact2) tile.template operator()<Q8, true>();
+            else        tile.template operator()<Q8, false>();
+        };
+        if (w_q8) dispatch.template operator()<true>();
+        else      dispatch.template operator()<false>();
+        return true;
     }
     constexpr int NB = 4;
     constexpr size_t SG_PER_WG = 4u;
     const int n_blocks = (N + NB - 1) / NB;
     const size_t tasks = static_cast<size_t>(H_local) * static_cast<size_t>(n_blocks);
     const size_t n_wgs = (tasks + SG_PER_WG - 1u) / SG_PER_WG;
-    const size_t row_bytes = w_q8 ? static_cast<size_t>(K / 32) * 34u : static_cast<size_t>(K) * sizeof(float);
     const size_t head_bytes = row_bytes * static_cast<size_t>(N);
     auto launch = [&]<bool Q8>() {
         q.parallel_for(

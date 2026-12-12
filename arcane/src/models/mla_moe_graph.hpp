@@ -67,6 +67,8 @@ class MlaMoeGraph final : public ModelGraph {
     int tp, max_ctx, heads = 0, cur_pos = 0;
     const bool q8_kv;
     const bool lossless_prefill_xmx = env_flag("B70_MLA_LOSSLESS_PREFILL_XMX", true);
+    const bool head_gemm_xmx = env_flag("B70_MLA_HEAD_GEMM_XMX", true);
+    const bool prefill_dpas = env_flag("B70_MLA_PREFILL_DPAS", true);
     QualityMode quality_mode_ = QualityMode::Lossless;
     DecodeWire decode_wire_ = DecodeWire::Auto;
     bool in_prefill = false;
@@ -393,6 +395,8 @@ private:
     void attention(sycl::queue& q, Rank& rk, const Layer& l, int M, int pos0) const {
         const int qk = cfg.key_length_mla, nope = qk - rope, value = cfg.value_length_mla;
         const auto fmt = q8_kv ? mla::MlaKvFormat::Q8_0 : mla::MlaKvFormat::FP16;
+        const bool exact2 = quality_mode_ == QualityMode::Lossless;
+        const bool use_prefill_dpas = M >= 16 && !verify_mode_on() && prefill_dpas;
         launch_rmsnorm(q, rk.x, l.attn_norm, rk.norm, M, cfg.n_embd, cfg.rms_eps);
         const float* q_input = rk.norm;
         if (cfg.q_lora_rank) {
@@ -403,24 +407,31 @@ private:
         project(q, l.wq, q_input, rk.q_raw, M);
         project(q, l.wkv, rk.norm, rk.kv, M);
         require_launch(mla::launch_mla_head_gemv(q, l.wk_b_q8, l.wk_b, rk.q_raw, rk.q_absorbed,
-                       M, heads, latent, nope, heads * qk, qk, heads * kv_width, kv_width), "Q absorption");
+                       M, heads, latent, nope, heads * qk, qk, heads * kv_width, kv_width,
+                       exact2, head_gemm_xmx), "Q absorption");
         require_launch(mla::launch_mla_rope_kv_write(q, rk.q_raw, rk.q_absorbed, rk.kv, rk.kv + latent,
                        fmt, l.kv_f16, l.kv_q8, l.kv_sc, M, heads, latent, rope, pos0, yarn,
                        kv_width, latent, kv_width, kv_width, kv_width, scale_width, l.kv_norm, cfg.rms_eps,
                        nullptr, 0u, nullptr, nullptr, qk, nope), "RoPE and latent KV write");
-        for (int off = 0; off < M;) {
-            const int step = mla::mla_attn_chunk_rows(pos0 + off, M - off);
-            const size_t head_offset = size_t(off) * heads;
-            require_launch(mla::launch_mla_absorbed_decode(q, rk.q_absorbed + head_offset * kv_width,
-                           fmt, l.kv_f16, l.kv_q8, l.kv_sc, rk.o_lat + head_offset * latent,
-                           step, pos0 + off, heads, latent, rope, cfg.mla_attn_scale, kv_width, scale_width,
-                           rk.attn_scratch, scratch_floats,
-                           quality_mode_ != QualityMode::Lossless && (step >= 2 || pos0 + off >= 2048)),
-                           "latent attention");
-            off += step;
+        if (use_prefill_dpas) {
+            require_launch(mla::launch_mla_absorbed_prefill_dpas(q, rk.q_absorbed, fmt,
+                           l.kv_f16, l.kv_q8, l.kv_sc, rk.o_lat, M, pos0, heads, cfg.mla_attn_scale, exact2),
+                           "latent prefill attention");
+        } else {
+            for (int off = 0; off < M;) {
+                const int step = mla::mla_attn_chunk_rows(pos0 + off, M - off);
+                const size_t head_offset = size_t(off) * heads;
+                require_launch(mla::launch_mla_absorbed_decode(q, rk.q_absorbed + head_offset * kv_width,
+                               fmt, l.kv_f16, l.kv_q8, l.kv_sc, rk.o_lat + head_offset * latent,
+                               step, pos0 + off, heads, latent, rope, cfg.mla_attn_scale, kv_width, scale_width,
+                               rk.attn_scratch, scratch_floats, !exact2 && (step >= 2 || pos0 + off >= 2048)),
+                               "latent attention");
+                off += step;
+            }
         }
         require_launch(mla::launch_mla_head_gemv(q, l.wv_b_q8, l.wv_b, rk.o_lat, rk.o_v, M, heads,
-                       value, latent, heads * latent, latent, heads * value, value), "value projection");
+                       value, latent, heads * latent, latent, heads * value, value,
+                       exact2, head_gemm_xmx), "value projection");
         project(q, l.wo, rk.o_v, tp == 1 ? rk.x : rk.partial, M, tp == 1);
     }
 
@@ -647,8 +658,9 @@ public:
     sycl::queue& hc_queue(int r) { return devs[r].q; }
     HostCacheKey hc_key() const {
         auto key = hc_glue::make_key(q8_kv);
-        // Modes occupy bits 0-1. Bit 2 distinguishes snapshots made with the MLA prefill opt-out.
-        key.quality_mode = int(quality_mode_) | (lossless_prefill_xmx ? 0 : 4);
+        // Modes occupy bits 0-1. Keep snapshots separate across prefill arithmetic choices.
+        key.quality_mode = int(quality_mode_) | (lossless_prefill_xmx ? 0 : 4)
+                           | (head_gemm_xmx ? 8 : 0) | (prefill_dpas ? 16 : 0);
         key.moe_top_k = active_moe_top_k();
         key.decode_wire_req = static_cast<int32_t>(decode_wire_);
         key.bf16_wire = decode_uses_bf16();

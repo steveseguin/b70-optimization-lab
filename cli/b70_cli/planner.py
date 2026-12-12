@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import http.client
 import json
 import mmap
 import os
@@ -17,7 +18,7 @@ import urllib.request
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .catalog import (
     B70_UNIVERSAL_ARCHS,
@@ -27,6 +28,7 @@ from .catalog import (
     QWEN35_EMBEDDED_MTP_DEFAULT,
     ModelEntry,
     embedded_mtp_layers,
+    gguf_prism_quants,
 )
 from .downloader import (
     find_installed_inkling2_engine,
@@ -52,6 +54,7 @@ TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
 VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
 # Wave-16P: LFM2-VL (lfm2 text + clip.projector_type lfm2) attaches its mmproj to the native Lfm3Graph.
 NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({"qwen35", "qwen35moe", "qwen4exp", "gemma4", "lfm2", "lfm2moe", "lfm3"})
+BUNDLE_UPGRADE = "Run 'b70 update' with an updated CLI or rebuild Arcane and select it with B70_ENGINE_DIR."
 
 
 def _engine_supports_embedded_mtp(engine_bin: Path) -> bool:
@@ -114,7 +117,7 @@ class LaunchOptions:
     host: str = "127.0.0.1"
     port: int = 8001
     use_drafter: bool = True
-    use_vision: bool = False
+    use_vision: bool | str = False  # CLI and daemon opt into "auto".
     ctxkeeper: bool = False
     ctxkeeper_port: int | None = None
     ctxkeeper_budget: int = 24576
@@ -252,6 +255,73 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
             if any(isinstance(arg, ast.Constant) and arg.value == flag for arg in node.args):
                 return True
     return False
+
+
+def _preflight_universal_bundle(
+    entry: ModelEntry, engine_bin: Path, server_py: Path, *, vision: bool, video_audio: bool,
+) -> None:
+    """Probe the selected bundle, which can be older than the catalog or a local build."""
+    arch = entry.architecture.lower()
+    engine: dict[str, tuple[bytes, ...]] = {}
+    server: dict[str, str] = {}
+    if arch in ("deepseek2", "glm4moelite"):
+        engine[f"MLA ({arch})"] = (b"MlaMoeGraph", b"MLA-MoE", arch.encode())
+    elif arch in B70_UNIVERSAL_LFM_ARCHS or arch == "minicpm5":
+        engine[arch] = (arch.encode(),)
+        server[arch] = arch  # Native text-chat dispatch in universal_server.py
+    elif arch in QWEN35_EMBEDDED_MTP_ARCHS and entry.local_path:
+        for quant in sorted(gguf_prism_quants(Path(entry.local_path))):
+            engine[quant] = (quant.encode(),)
+
+    if vision:
+        if arch in B70_UNIVERSAL_LFM_ARCHS:
+            engine["LFM2-VL vision"] = (b"B70_LFM_VISION_PATH", b"lfm2 vision:")
+        elif arch == "qwen4exp":
+            engine["Qwen4 vision"] = (b"B70_QWEN4_VISION_PATH",)
+        # Soundtrack extraction alone is server-side. Only a native Qwen vision
+        # worker uses the V command for the accompanying video frames.
+        if video_audio and arch in ("qwen35", "qwen35moe", "qwen4exp"):
+            engine["native video"] = (b"video=%d", b"video=1")
+            server["native video"] = "_native_video_enabled"
+    if not engine:
+        return
+
+    # Only a native ELF image can be probed this way. Avoid copying a large AOT
+    # binary into Python, or treating a launcher script as the executable image.
+    if not engine_bin.is_file() or not engine_bin.stat().st_size:
+        return
+    try:
+        with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            if image[:4] != b"\x7fELF":
+                return
+            for name, markers in engine.items():
+                if not any(image.find(marker) >= 0 for marker in markers):
+                    raise ValueError(f"Installed Arcane engine {engine_bin} lacks {name} support. {BUNDLE_UPGRADE}")
+        if server:
+            source = server_py.read_text(encoding="utf-8")
+            for name, marker in server.items():
+                if marker not in source:
+                    raise ValueError(f"Installed Arcane server {server_py} lacks {name} support. {BUNDLE_UPGRADE}")
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect installed Arcane bundle for {entry.id} ({exc}). {BUNDLE_UPGRADE}") from exc
+
+
+def _vision_projector(entry: ModelEntry, opts: LaunchOptions, *, eligible: bool) -> Path | None:
+    """Auto mode yields to a helper. Explicit vision retains each adapter's strict checks."""
+    if opts.use_vision == "auto":
+        if not eligible or (opts.vision_helper or "").strip():
+            return None
+    elif opts.use_vision is not True:
+        return None
+    if entry.vision_path and Path(entry.vision_path).is_file():
+        return Path(entry.vision_path)
+    if opts.use_vision is True:
+        raise FileNotFoundError(
+            f"--vision needs a vision projector (mmproj GGUF) next to the model for '{entry.id}'"
+            + (f"; not found: {entry.vision_path}" if entry.vision_path else "")
+            + f". Run 'b70 pull {entry.id} --vision' or place the mmproj beside the model."
+        )
+    return None
 
 
 def _maybe_native_tokenizer_helper(engine_bin: Path, server_py: Path, tok_arg: str = "native") -> list[str]:
@@ -470,12 +540,12 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
             raise ValueError("Tool, sampling, and multimodal helper flags require a native Arcane serving bundle")
     else:
         raise ValueError("Tool, sampling, and multimodal helper flags require an Arcane serving bundle")
-    if vhelper and not opts.use_vision and urlsplit(vhelper).scheme not in ("http", "https"):
+    if vhelper and opts.use_vision is not True and urlsplit(vhelper).scheme not in ("http", "https"):
         if "--vision-helper-card" not in check_flags:
             check_flags.append("--vision-helper-card")
     for flag in check_flags:
         if not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
-            raise ValueError(f"Installed Arcane bundle does not support {flag}")
+            raise ValueError(f"Installed Arcane bundle does not support {flag}. {BUNDLE_UPGRADE}")
     for name in check_files:
         if not (bundle / "serve" / name).is_file():
             raise ValueError(f"Installed Arcane bundle does not include serve/{name} (needed for --audio-helper asr)")
@@ -506,6 +576,10 @@ class LaunchPlan:
     ctxkeeper_command: list[str] | None = None
     ctxkeeper_port: int | None = None
     vision_helper_card: int | None = None
+
+    def cleanup_temp_files(self) -> None:
+        for filename in self.temp_files:
+            Path(filename).unlink(missing_ok=True)
 
     @property
     def reserved_cards(self) -> set[int]:
@@ -754,7 +828,7 @@ class Inkling2Adapter:
             elif opts.use_drafter and entry.drafter_path and Path(entry.drafter_path).is_file():
                 engine_env["INK_DRAFT"] = str(Path(entry.drafter_path).resolve())
                 engine_env["INK_SPEC"] = "7"
-            if opts.use_vision and entry.vision_path and Path(entry.vision_path).is_file():
+            if opts.use_vision is True and entry.vision_path and Path(entry.vision_path).is_file():
                 engine_env["INK_VISION"] = str(Path(entry.vision_path).resolve())
 
             n_cards = len(cards)
@@ -805,17 +879,11 @@ class Inkling2Adapter:
                 eff_ctx = default_tiers[0]
             eff_conc = 1
 
-        cfg_dir = get_b70_home() / "run"
-        cfg_dir.mkdir(parents=True, exist_ok=True)
-        tmp_cfg = Path(tempfile.mkstemp(prefix="inkling2-cfg-", suffix=".json", dir=str(cfg_dir))[1])
-        tmp_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-
         env = build_sycl_env()
         bundled_lib = engine_dir / "lib"
         if bundled_lib.is_dir():
             cur_ld = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = f"{bundled_lib}" + (f":{cur_ld}" if cur_ld else "")
-        env["INK_SERVE_CONFIG"] = str(tmp_cfg)
         env["INK_LOCKS"] = str(get_locks_dir())
 
         drafter_label = Path(engine_env["INK_DRAFT"]).name if "INK_DRAFT" in engine_env else "plain"
@@ -826,7 +894,7 @@ class Inkling2Adapter:
 
         ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
 
-        return LaunchPlan(
+        plan = LaunchPlan(
             model_id=entry.id,
             model_path=str(Path(entry.local_path).resolve()),
             backend=self.name,
@@ -845,10 +913,21 @@ class Inkling2Adapter:
             command=[srv_py, str(engine_dir / "server.py")],
             env=env,
             cwd=str(engine_dir),
-            temp_files=[str(tmp_cfg)],
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
         )
+        cfg_dir = get_b70_home() / "run"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_cfg = tempfile.mkstemp(prefix="inkling2-cfg-", suffix=".json", dir=str(cfg_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as config_file:
+                config_file.write(json.dumps(cfg, indent=2) + "\n")
+            plan.temp_files.append(tmp_cfg)
+            env["INK_SERVE_CONFIG"] = tmp_cfg
+            return plan
+        except BaseException:
+            Path(tmp_cfg).unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def _inkling_tp(cards: list[int]) -> tuple[list[int], list[int], int]:
@@ -1012,21 +1091,16 @@ class Inkling2Adapter:
             # Concurrent profile on the one-sequence worker (--slots 1): the explicit drafter still applies.
             draft_path = draft_override
             cmd += ["--draft", draft_path, "--spec", "7"]
-        if opts.use_vision:
+        projector = _vision_projector(entry, opts, eligible=not wide)
+        if projector:
             # Native Inkling-2 encodes images on the one-sequence worker (universal_server.py routes image parts
             # when the worker reports vision=1); the wide worker protocol has no image command.
-            if not entry.vision_path or not Path(entry.vision_path).is_file():
-                raise FileNotFoundError(
-                    f"--vision needs a vision projector (mmproj GGUF) next to the model for '{entry.id}'"
-                    + (f"; not found: {entry.vision_path}" if entry.vision_path else "")
-                    + f". Run 'b70 pull {entry.id} --vision' or place the mmproj beside the model."
-                )
             if wide:
                 notes.append("vision mmproj not loaded: the native Inkling-2 wide worker has no image command "
                              "(text-only); use --profile single/long-ctx or --slots 1 for images")
             elif _server_supports_flag(server_py, "--vision"):
-                cmd += ["--vision", str(Path(entry.vision_path).resolve())]
-            else:
+                cmd += ["--vision", str(projector.resolve())]
+            elif opts.use_vision is True:
                 notes.append("vision mmproj not loaded: the installed universal_server.py predates --vision (text-only)")
         # Native Inkling-2 always keeps FP16 KV. An explicit --quality balanced|speed is forwarded only where the
         # bundled engine implements it for this topology; otherwise the plan falls back honestly to lossless.
@@ -1247,7 +1321,8 @@ class B70UniversalAdapter:
             else:
                 cards = cards[:1]
 
-        default_ctx = 32768 if opts.profile == "long-ctx" else 8192
+        # The universal worker takes --ctx per slot, including on each replica.
+        default_ctx = {"single": 8192, "concurrent": opts.ctx_per_session, "long-ctx": 32768}[opts.profile]
         eff_ctx = opts.ctx or default_ctx
 
         if opts.mtp is not None and (opts.mtp < 0 or opts.mtp > 7):
@@ -1264,6 +1339,13 @@ class B70UniversalAdapter:
             # LFM3 / LFM2.5 (lfm2, lfm2moe) support parallel requests via replicas, not wide slots.
             eff_slots = 1
         engine_bin = engine_dir / "bin" / "b70_engine"
+        if eff_mtp and draft_path is None and arch_low != "qwen4exp" and not opts.lookup:
+            if arch_low not in QWEN35_EMBEDDED_MTP_ARCHS or not embedded_mtp_layers(entry):
+                raise ValueError("MTP requires a qwen4exp model, embedded Qwen3.5 nextn layers or --draft")
+            if eff_mtp > DRAFT_MTP_MAX or eff_slots != 1:
+                raise ValueError(f"Embedded Qwen3.5 MTP requires --mtp 1..{DRAFT_MTP_MAX} and --slots 1")
+            if not _engine_supports_embedded_mtp(engine_bin):
+                raise ValueError(f"Installed Arcane engine lacks embedded-nextn MTP support. {BUNDLE_UPGRADE}")
         # Wave-16D: a Qwen3.5-family GGUF with its own nextn MTP block (Ornith-1.5 blk.40) self-speculates out of the
         # box on one-sequence launches when the engine bundle supports embedded nextn MTP (Wave-16C+, identified by
         # "embedded-nextn" in non-empty real binaries; 0-byte unit-test stubs default true).
@@ -1366,26 +1448,26 @@ class B70UniversalAdapter:
             if not _server_supports_flag(server_py, "--draft"):
                 raise ValueError("Installed Arcane bundle does not support --draft; update the B70 runtime release.")
             cmd.extend(["--draft", draft_path])
-        if opts.use_vision:
-            if arch_low not in NATIVE_VISION_UNIVERSAL_ARCHS:
-                raise ValueError(
-                    f"--vision requires a native multimodal model (Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4 or LFM2-VL); "
-                    f"got arch='{arch_low}' for '{entry.id}'. Use --vision-helper for text-only models."
-                )
-            if not entry.vision_path or not Path(entry.vision_path).is_file():
-                raise FileNotFoundError(
-                    f"--vision needs a vision projector (mmproj GGUF) next to the model for '{entry.id}'"
-                    + (f"; not found: {entry.vision_path}" if entry.vision_path else "")
-                    + f". Run 'b70 pull {entry.id} --vision' or place the mmproj beside the model."
-                )
+        native_vision = arch_low in NATIVE_VISION_UNIVERSAL_ARCHS
+        if opts.use_vision is True and not native_vision:
+            raise ValueError(
+                f"--vision requires a native multimodal model (Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4 or LFM2-VL); "
+                f"got arch='{arch_low}' for '{entry.id}'. Use --vision-helper for text-only models."
+            )
+        projector = _vision_projector(entry, opts, eligible=native_vision and eff_slots == 1)
+        if projector:
             if eff_slots != 1:
                 raise ValueError(
                     f"--vision runs one sequence per replica (--slots 1); got {eff_slots} slots. "
                     "Use --profile single/long-ctx, or --slots 1 (with --replicas for parallel requests)."
                 )
-            if not _server_supports_flag(server_py, "--vision"):
-                raise ValueError("Installed Arcane bundle does not support --vision; update the B70 runtime release.")
-            cmd.extend(["--vision", str(Path(entry.vision_path).resolve())])
+            if _server_supports_flag(server_py, "--vision"):
+                cmd.extend(["--vision", str(projector.resolve())])
+            elif opts.use_vision is True:
+                raise ValueError(f"Installed Arcane bundle does not support --vision. {BUNDLE_UPGRADE}")
+        _preflight_universal_bundle(
+            entry, engine_bin, server_py, vision="--vision" in cmd, video_audio=opts.video_audio,
+        )
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
             cmd.extend(["--p2p", p2p_opt])
@@ -1620,116 +1702,108 @@ def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[i
                 helper_card = min(choices)
                 flags.extend(["--vision-helper-card", str(helper_card)])
             plan.vision_helper_card = helper_card
-    except ValueError:
-        for filename in plan.temp_files:
-            Path(filename).unlink(missing_ok=True)
+        plan.command.extend(flags)
+        return plan
+    except BaseException:
+        plan.cleanup_temp_files()
         raise
-    plan.command.extend(flags)
-    return plan
 
 
-def start_worker(plan: LaunchPlan, wait_ready_s: float = 300.0) -> WorkerHandle:
-    """Start the planned engine subprocess (and optional ctxkeeper sidecar) and wait for /health."""
-    log_dir = get_b70_home() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    log_path = log_dir / f"{plan.backend}-{plan.model_id}-{ts}.log"
+def start_worker(
+    plan: LaunchPlan, wait_ready_s: float = 300.0, *, check_cancelled: Callable[[], None] = lambda: None,
+) -> WorkerHandle:
+    """Own both process groups and the plan's files until the caller gets a ready handle."""
+    proc = handle = None
+    try:
+        log_dir = get_b70_home() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        log_path = log_dir / f"{plan.backend}-{plan.model_id}-{ts}.log"
+        with log_path.open("wb") as log_fh:
+            check_cancelled()
+            proc = subprocess.Popen(
+                plan.command, cwd=plan.cwd, env=plan.env, stdout=log_fh,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            handle = WorkerHandle(plan=plan, process=proc, log_path=log_path, started_at=time.time())
 
-    log_fh = log_path.open("wb")
-    proc = subprocess.Popen(
-        plan.command,
-        cwd=plan.cwd,
-        env=plan.env,
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    log_fh.close()
+        _wait_for_worker(handle, wait_ready_s, check_cancelled)
+        if plan.ctxkeeper_command and plan.ctxkeeper_port:
+            ck_log = log_dir / f"ctxkeeper-{plan.model_id}-{ts}.log"
+            handle.ctxkeeper_log_path = ck_log
+            with ck_log.open("wb") as ck_fh:
+                check_cancelled()
+                handle.ctxkeeper_process = subprocess.Popen(
+                    plan.ctxkeeper_command, stdout=ck_fh, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            for _ in range(20):
+                check_cancelled()
+                if handle.ctxkeeper_process.poll() is not None:
+                    raise RuntimeError(f"ctxkeeper exited early. See {ck_log}")
+                try:
+                    with socket.create_connection(("127.0.0.1", plan.ctxkeeper_port), timeout=0.25):
+                        break
+                except OSError:
+                    time.sleep(0.15)
+            else:
+                raise TimeoutError(f"Timed out waiting for ctxkeeper on port {plan.ctxkeeper_port}. See {ck_log}")
+        check_cancelled()
+        return handle
+    except BaseException:
+        if handle is not None:
+            stop_worker(handle)
+        else:
+            try:
+                if proc is not None:
+                    _terminate_pg(proc, timeout_s=10.0)
+            finally:
+                plan.cleanup_temp_files()
+        raise
 
-    handle = WorkerHandle(plan=plan, process=proc, log_path=log_path, started_at=time.time())
 
-    # Wait until /health reports ready/ok (fall back to /v1/models only if /health is 404)
-    deadline = time.time() + wait_ready_s
+def _wait_for_worker(handle: WorkerHandle, wait_ready_s: float, check_cancelled: Callable[[], None]) -> None:
+    plan, proc, log_path = handle.plan, handle.process, handle.log_path
+    deadline = time.monotonic() + wait_ready_s
     health_url = f"{handle.base_url()}/health"
     models_url = f"{handle.base_url()}/v1/models"
-    ready = False
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
+        check_cancelled()
         if proc.poll() is not None:
-            tail = _tail_file(log_path, 40)
-            stop_worker(handle)
             raise RuntimeError(
-                f"Engine '{plan.backend}' exited early (rc={proc.returncode}). Log ({log_path}):\n{tail}"
+                f"Engine '{plan.backend}' exited early (rc={proc.returncode}). Log ({log_path}):\n{_tail_file(log_path)}"
             )
-        health_404 = False
         try:
             with urllib.request.urlopen(health_url, timeout=2.0) as resp:
                 if resp.status == 200:
-                    body = resp.read().decode("utf-8", errors="replace")
                     try:
-                        data = json.loads(body)
-                        st = str(data.get("status", "")).lower()
-                        if st == "fault":
-                            detail = ""
-                            if data.get("cards"):
-                                detail = str(data["cards"][0].get("detail", ""))
-                            tail = _tail_file(log_path, 40)
-                            stop_worker(handle)
-                            raise RuntimeError(
-                                f"Engine '{plan.backend}' reported fault ({detail}). Log ({log_path}):\n{tail}"
-                            )
-                        if st in ("ready", "ok"):
-                            ready = True
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
                     except json.JSONDecodeError:
-                        ready = True
+                        return  # Legacy plain-text health response
+                    st = str(data.get("status", "")).lower()
+                    if st == "fault":
+                        detail = (data.get("cards") or [{}])[0].get("detail", "")
+                        raise RuntimeError(
+                            f"Engine '{plan.backend}' reported fault ({detail}). Log ({log_path}):\n{_tail_file(log_path)}"
+                        )
+                    if st in ("ready", "ok"):
+                        return
         except urllib.error.HTTPError as exc:
+            # Only older servers without /health may fall back to /v1/models.
             if exc.code == 404:
-                health_404 = True
-        except Exception:
+                try:
+                    with urllib.request.urlopen(models_url, timeout=2.0) as resp:
+                        if resp.status == 200:
+                            return
+                except (OSError, http.client.HTTPException):
+                    pass
+        except (OSError, http.client.HTTPException):
             pass
-
-        if not ready and health_404:
-            try:
-                with urllib.request.urlopen(models_url, timeout=2.0) as resp:
-                    if resp.status == 200:
-                        ready = True
-            except Exception:
-                pass
-        if ready:
-            break
         time.sleep(0.5)
 
-    if not ready:
-        tail = _tail_file(log_path, 40)
-        stop_worker(handle)
-        raise TimeoutError(
-            f"Timed out after {wait_ready_s:.0f}s waiting for {plan.backend} on {handle.base_url()}.\n"
-            f"Log ({log_path}):\n{tail}"
-        )
-
-    # Start opt-in ctxkeeper proxy sidecar if enabled
-    if plan.ctxkeeper_command and plan.ctxkeeper_port:
-        ck_log = log_dir / f"ctxkeeper-{plan.model_id}-{ts}.log"
-        ck_fh = ck_log.open("wb")
-        ck_proc = subprocess.Popen(
-            plan.ctxkeeper_command,
-            stdout=ck_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        ck_fh.close()
-        handle.ctxkeeper_process = ck_proc
-        handle.ctxkeeper_log_path = ck_log
-        # Brief wait for ctxkeeper port bind
-        for _ in range(20):
-            if ck_proc.poll() is not None:
-                break
-            try:
-                with socket.create_connection(("127.0.0.1", plan.ctxkeeper_port), timeout=0.25):
-                    break
-            except OSError:
-                time.sleep(0.15)
-
-    return handle
+    raise TimeoutError(
+        f"Timed out after {wait_ready_s:.0f}s waiting for {plan.backend} on {handle.base_url()}.\n"
+        f"Log ({log_path}):\n{_tail_file(log_path)}"
+    )
 
 
 def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None:
@@ -1764,10 +1838,14 @@ def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None
 
 def stop_worker(handle: WorkerHandle) -> None:
     """Cleanly stop ctxkeeper sidecar + engine process group and remove temp config files."""
-    _terminate_pg(handle.ctxkeeper_process, timeout_s=4.0)
-    _terminate_pg(handle.process, timeout_s=10.0)
-    for tmp in handle.plan.temp_files:
-        Path(tmp).unlink(missing_ok=True)
+    try:
+        if handle.ctxkeeper_process is not None:
+            _terminate_pg(handle.ctxkeeper_process, timeout_s=4.0)
+    finally:
+        try:
+            _terminate_pg(handle.process, timeout_s=10.0)
+        finally:
+            handle.plan.cleanup_temp_files()
 
 
 def _tail_file(path: Path, lines: int = 40) -> str:

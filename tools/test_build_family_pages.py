@@ -1682,6 +1682,78 @@ class FamilyCoverageTest(unittest.TestCase):
         self.assertNotIn(script_payload, rendered)
         self.assertNotIn("</script><script>alert(1)</script>", rendered)
 
+    def test_runtime_notes_leave_curated_headlines_and_source_data_intact(self) -> None:
+        expected = {
+            "inkling-2-mini": ([], "165.44", "244.19", "251.48", "293.75"),
+            "deepseek-coder-v2": (["57.1"], "150.73", "175.19", "208.35", "204.31", "308.60"),
+            "glm-4-7": (["40.77"], "1,089.5", "1,481.6", "92.58", "113.78", "135.78", "227.10"),
+            "ornith-1-5": ([], "141.33", "145.39", "165.13", "220.29", "185.02", "237.54"),
+            "qwen-flash-next": (["46.85"],),
+        }
+        for slug, (headlines, *rates) in expected.items():
+            with self.subTest(slug=slug):
+                family = MODULE.load_json(MODULE.ROOT / f"families/{slug}.json")
+                original = deepcopy(family)
+                page = MODULE.family_page(family)
+                self.assertEqual(family, original)
+                self.assertEqual(re.findall(r'<span class="big">([^<]+)</span>', page), headlines)
+                summary, notes = MODULE.family_intro(family)
+                self.assertIn(notes, page)
+                self.assertIn("Arcane v1.6", notes)
+                self.assertNotIn("data-ml-", notes)
+                self.assertNotIn("hero-headline", notes)
+                for rate in rates:
+                    self.assertIn(rate, notes)
+                # The same introduction must reach search, social previews and JSON-LD.
+                self.assertIn(f"<p>{MODULE.esc(summary)}</p>", page)
+                self.assertEqual(page.count(f'content="{MODULE.esc(summary)}'), 3)
+                dataset = re.search(r'<script type="application/ld\+json">(.*?)</script>', page)
+                self.assertEqual(json.loads(dataset[1])["description"], summary)
+                if slug == "inkling-2-mini":
+                    for stale in ("Mega-Win #56", "253.09", "78/78", "engine-inkling2-win56"):
+                        self.assertNotIn(stale, page)
+                    self.assertIn("FP16", summary)
+                    self.assertIn("three fixed prompts", notes)
+                    self.assertIn("Balanced mode is lossy", notes)
+                    self.assertIn("strict headline pending", page)
+                elif slug == "ornith-1-5":
+                    self.assertNotIn("fastest single-card", page)
+                    self.assertIn("32 parallel sequences", page)
+                    self.assertNotIn("32 simultaneous users", page)
+                elif slug == "qwen-flash-next":
+                    self.assertIn("no result for Flash-Next", notes)
+                    self.assertIn("BF16 recurrent-state", notes)
+                    self.assertNotIn("tok/s", notes)
+
+    def test_arcane_notes_cite_the_matching_tracker_rows_and_receipts(self) -> None:
+        tracker = (MODULE.ROOT / MODULE.ARCANE_TRACKER).read_text().splitlines()
+        for slug, wave, model, values in (
+            ("deepseek-coder-v2", "16F-A", "DeepSeek-Coder-V2-Lite-Q4_K_M", ("150.73", "175.19", "208.35")),
+            ("deepseek-coder-v2", "16G-B", "DeepSeek-Coder-V2-Lite-Q4_K_M", ("204.31", "308.60")),
+            ("glm-4-7", "16G-B", "GLM-4.7-Flash-UD-Q4_K_XL", ("135.78", "227.10")),
+            ("glm-4-7", "16W-A", "GLM-4.7-Flash UD-Q4_K_XL", ("arcane-v1.6w-mla-bonsai-receipts.json",)),
+            ("ornith-1-5", "16U-A", "Ornith-1.5-35B-A3B Q4_K_M", ("arcane-v1.6u-shexp-vit-fp16-receipts.json",)),
+            ("inkling-2-mini", "16X-B", "Inkling-2-Mini", ("251.48", "293.75")),
+        ):
+            with self.subTest(slug=slug, wave=wave):
+                _, notes = MODULE.family_intro({"id": slug})
+                links = re.findall(re.escape(MODULE.ARCANE_TRACKER) + r"#L(\d+)", notes)
+                rows = [tracker[int(line) - 1] for line in links]
+                row, = [row for row in rows if row.startswith(f"| **{wave}** |")]
+                self.assertIn(model, row)
+                for value in values:
+                    self.assertIn(value, row)
+                    self.assertIn(value, notes)
+
+    def test_failed_exactness_check_cannot_render_as_lossless(self) -> None:
+        receipt = MODULE.load_json(
+            MODULE.ROOT / "docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json"
+        )
+        receipt["track_a_qwen35_shexp"]["tp4_spread_ep"]["mtp0_eq_mtp2_0ulp"] = False
+        with patch.object(MODULE, "load_json", return_value=receipt):
+            with self.assertRaisesRegex(ValueError, "Ornith MTP"):
+                MODULE.family_intro({"id": "ornith-1-5"})
+
     def test_featured_results_are_exact_and_never_infer_full_quality(self) -> None:
         family = self._family()
         family["featured_results"] = [

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shlex
@@ -17,7 +18,9 @@ from typing import Any
 from . import __version__
 from .catalog import discover_models, entry_to_dict, resolve_model
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
-from .daemon import daemon_api_key, daemon_bind_allowed, daemon_state_path, run_daemon
+from .daemon import (
+    daemon_api_key, daemon_bind_allowed, daemon_state_path, process_start_ticks, remove_daemon_state, run_daemon,
+)
 from .gguf import read_gguf_meta, split_shard_total_bytes
 from .tokenizer import GGUFTokenizer
 from .downloader import (
@@ -170,7 +173,11 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         const="off",
         help="Disable direct GPU P2P on TP>1 (alias for --p2p off).",
     )
-    p.add_argument("--vision", action="store_true", help="Enable vision projector (mmproj) if present.")
+    vision = p.add_mutually_exclusive_group()
+    vision.add_argument("--vision", action="store_true", default="auto",
+                        help="Request native vision (default: auto-attach a local mmproj when compatible).")
+    vision.add_argument("--no-vision", dest="vision", action="store_false",
+                        help="Disable the native vision projector.")
     p.add_argument(
         "--vision-helper",
         default=None,
@@ -262,7 +269,7 @@ def _is_local_model_path(query: str) -> bool:
     return p.is_file() or is_safetensors_model_dir(p)
 
 
-def _ensure_model_present(model_query: str, yes: bool = False):
+def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOptions | None = None):
     entry = resolve_model(model_query)
     if entry.local_path:
         return entry
@@ -276,7 +283,9 @@ def _ensure_model_present(model_query: str, yes: bool = False):
         ans = input(f"Model '{entry.id}' not found locally ({size_str}). Download now? [Y/n] ").strip().lower()
         if ans and ans not in ("y", "yes"):
             raise SystemExit(1)
-    return pull_model(entry)
+    if opts is None:
+        return pull_model(entry)
+    return pull_model(entry, include_drafter=opts.use_drafter, include_vision=bool(opts.use_vision is True))
 
 
 def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_tokens: int = 512) -> tuple[str, dict[str, Any]]:
@@ -454,23 +463,25 @@ def cmd_pull(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    entry = _ensure_model_present(args.model, yes=args.yes)
-    port = args.port if args.port != 8001 else pick_free_port("127.0.0.1")
-    opts = _opts_from_args(args, port=port)
-    plan = build_launch_plan(entry, opts)
-
-    if plan.quality_warning:
-        print(f"WARNING: {plan.quality_warning}", file=sys.stderr)
-    print(
-        f"Starting {plan.model_id} [{plan.backend}, Tier {plan.tier}] | {plan.topology_label} | ctx={plan.ctx}",
-        file=sys.stderr,
-    )
-    print(f"  Fidelity : [{plan.fidelity_badge}]", file=sys.stderr)
-
-    handle = start_worker(plan)
-    target_url = handle.ctxkeeper_url() or handle.base_url()
-    chat_model = f"{plan.model_id}-chat" if (plan.backend == "inkling2" and args.no_thinking) else plan.model_id
+    opts = _opts_from_args(args)
+    entry = _ensure_model_present(args.model, yes=args.yes, opts=opts)
+    if opts.port == 8001:
+        opts.port = pick_free_port("127.0.0.1")
+    plan = handle = None
     try:
+        plan = build_launch_plan(entry, opts)
+
+        if plan.quality_warning:
+            print(f"WARNING: {plan.quality_warning}", file=sys.stderr)
+        print(
+            f"Starting {plan.model_id} [{plan.backend}, Tier {plan.tier}] | {plan.topology_label} | ctx={plan.ctx}",
+            file=sys.stderr,
+        )
+        print(f"  Fidelity : [{plan.fidelity_badge}]", file=sys.stderr)
+
+        handle = start_worker(plan)
+        target_url = handle.ctxkeeper_url() or handle.base_url()
+        chat_model = f"{plan.model_id}-chat" if (plan.backend == "inkling2" and args.no_thinking) else plan.model_id
         if args.prompt:
             _, stats = _stream_chat(
                 target_url,
@@ -507,7 +518,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"  [ttft {stats['ttft_ms']} ms | {stats['total_s']} s]", file=sys.stderr)
         return 0
     finally:
-        stop_worker(handle)
+        if handle is not None:
+            stop_worker(handle)
+        elif plan is not None:
+            plan.cleanup_temp_files()
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -540,7 +554,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise ValueError("--tool-dialect, --strict-params, and multimodal helper flags apply to a model load; supply a model for serve")
     initial_load = None
     if args.model:
-        entry = _ensure_model_present(args.model, yes=args.yes)
+        opts = _opts_from_args(args)
+        entry = _ensure_model_present(args.model, yes=args.yes, opts=opts)
         initial_load = {
             "model": entry.local_path if _is_local_model_path(args.model) else entry.id,
             "quality": args.quality,
@@ -549,12 +564,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "strict_params": args.strict_params,
             "profile": args.profile,
             "gpus": args.gpus,
-            "cards": _parse_cards(args.cards),
+            "cards": opts.cards,
             "ctx": args.ctx,
             "concurrency": args.concurrency,
             "ctx_per_session": args.ctx_per_session,
-            "use_drafter": not args.no_drafter,
-            "use_vision": args.vision,
+            "use_drafter": opts.use_drafter,
+            "use_vision": opts.use_vision,
             "ctxkeeper": args.ctxkeeper,
             "ctxkeeper_port": args.ctxkeeper_port,
             "ctxkeeper_budget": args.ctxkeeper_budget,
@@ -625,8 +640,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--replica-cards", args.replica_cards])
         if getattr(args, "p2p", None) is not None:
             cmd.extend(["--p2p", args.p2p])
-        if args.vision:
-            cmd.append("--vision")
+        if args.vision != "auto":
+            cmd.append("--vision" if args.vision else "--no-vision")
         if getattr(args, "vision_helper", None) is not None:
             cmd.extend(["--vision-helper", args.vision_helper])
         if getattr(args, "vision_helper_card", None) is not None:
@@ -653,17 +668,22 @@ def cmd_serve(args: argparse.Namespace) -> int:
             env["B70_API_KEY"] = key
         cli_root = str(Path(__file__).resolve().parents[1])
         env["PYTHONPATH"] = cli_root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        fh = dlog.open("ab")
-        proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True, env=env)
-        fh.close()
-
-        url = f"{_daemon_base_url(args.host, args.port)}/admin/status"
-        deadline = time.time() + 300.0
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(f"Daemon exited early (rc={proc.returncode}). See {dlog}")
-            try:
-                st = _http_json(url, timeout=2.0, api_key=key)
+        proc = None
+        try:
+            with dlog.open("ab") as fh:
+                proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+            url = f"{_daemon_base_url(args.host, args.port)}/admin/status"
+            deadline = time.monotonic() + 300.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Daemon exited early (rc={proc.returncode}). See {dlog}")
+                try:
+                    st = _http_json(url, timeout=2.0, api_key=key)
+                except (OSError, RuntimeError, ValueError):
+                    time.sleep(0.5)
+                    continue
+                if st.get("daemon", {}).get("pid", proc.pid) != proc.pid:
+                    raise RuntimeError(f"A different daemon is listening at {url}")
                 if not args.model or st.get("active"):
                     print(f"b70d running (pid={proc.pid}) at http://{args.host}:{args.port} (log: {dlog})")
                     if st.get("active"):
@@ -671,10 +691,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
                         print(f"  Active   : {a['model']} ({a['backend']}, {a['topology']})")
                         print(f"  Fidelity : [{a['fidelity_badge']}]")
                     return 0
-            except Exception:
-                pass
-            time.sleep(0.5)
-        raise TimeoutError(f"Timed out waiting for b70d at {url}. See {dlog}")
+                time.sleep(0.5)
+            raise TimeoutError(f"Timed out waiting for b70d at {url}. See {dlog}")
+        except BaseException:
+            if proc is not None and proc.poll() is None:
+                # The daemon owns its workers' separate sessions. Let it unwind them on SIGTERM.
+                proc.terminate()
+                proc.wait(timeout=30)
+            raise
 
     return run_daemon(
         host=args.host,
@@ -923,29 +947,46 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
-    sf = daemon_state_path()
-    url = _daemon_url(args.port)
-    try:
-        _http_json(f"{url}/admin/models/unload", payload={}, timeout=15.0)
-    except Exception:
-        pass
-    if sf.is_file():
-        try:
-            st = json.loads(sf.read_text(encoding="utf-8"))
-            pid = int(st["pid"])
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(30):
-                try:
-                    os.kill(pid, 0)
-                    time.sleep(0.2)
-                except ProcessLookupError:
-                    break
-            print(f"Stopped b70d (pid={pid}).")
-        except Exception as exc:
-            print(f"Cleaned daemon state ({exc}).")
-        sf.unlink(missing_ok=True)
-    else:
+    port = args.port
+    sf = daemon_state_path(port)
+    if port is not None and not sf.is_file():
+        sf = daemon_state_path()  # Older b70d wrote only daemon.json.
+    if not sf.is_file():
         print("No running b70d state file found.")
+        return 0
+
+    state = json.loads(sf.read_text(encoding="utf-8"))
+    pid, recorded_port = state["pid"], state["port"]
+    if type(recorded_port) is not int or not 1 <= recorded_port <= 65535:
+        raise ValueError(f"Invalid daemon port in {sf}")
+    if port is not None and recorded_port != port:
+        raise RuntimeError(f"No matching daemon state for port {port} ({sf} is for port {recorded_port})")
+    if type(pid) is not int or pid <= 1 or pid == os.getpid():
+        raise ValueError(f"Invalid daemon PID in {sf}")
+
+    try:
+        ticks = process_start_ticks(pid)
+        if "start_ticks" in state:
+            if state["start_ticks"] != ticks:
+                raise RuntimeError(f"Stale daemon state for port {recorded_port}, PID {pid} was reused")
+        else:
+            # A legacy PID alone cannot establish that the process still owns this port.
+            url = _daemon_base_url(state.get("host", "127.0.0.1"), recorded_port)
+            live = _http_json(f"{url}/admin/status", timeout=5.0).get("daemon", {})
+            if live.get("pid") != pid or live.get("port") != recorded_port or process_start_ticks(pid) != ticks:
+                raise RuntimeError(f"Cannot verify daemon PID {pid} on port {recorded_port}")
+        # SIGTERM closes admission and unloads all slots. A separate HTTP unload races new loads.
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(150):
+            time.sleep(0.2)
+            if process_start_ticks(pid) != ticks:
+                break
+        else:
+            raise TimeoutError(f"b70d (pid={pid}) on port {recorded_port} is still running after 30 seconds")
+    except ProcessLookupError:
+        pass
+    remove_daemon_state(state)
+    print(f"Stopped b70d (pid={pid}) on port {recorded_port}.")
     return 0
 
 
@@ -955,13 +996,18 @@ def cmd_bench(args: argparse.Namespace) -> int:
             "Benchmarks default strictly to --quality lossless so lossy runs are never mislabeled. "
             "Pass --allow-lossy-bench to explicitly benchmark balanced/speed."
         )
-    entry = _ensure_model_present(args.model, yes=args.yes)
-    port = pick_free_port("127.0.0.1")
-    opts = _opts_from_args(args, port=port)
-    plan = build_launch_plan(entry, opts)
-    print(f"Benchmarking {plan.model_id} ({plan.backend}, {plan.topology_label}) [{plan.fidelity_badge}]...")
-    handle = start_worker(plan)
+    opts = _opts_from_args(args)
+    progress = sys.stderr if args.json else sys.stdout
+    # The interactive download prompt also writes to stdout by default.
+    with contextlib.redirect_stdout(progress):
+        entry = _ensure_model_present(args.model, yes=args.yes, opts=opts)
+    opts.port = pick_free_port("127.0.0.1")
+    plan = handle = None
     try:
+        plan = build_launch_plan(entry, opts)
+        print(f"Benchmarking {plan.model_id} ({plan.backend}, {plan.topology_label}) [{plan.fidelity_badge}]...",
+              file=progress)
+        handle = start_worker(plan)
         if args.lmx:
             cmd = [
                 "lmx", "speed-test", "run", "custom",
@@ -970,6 +1016,11 @@ def cmd_bench(args: argparse.Namespace) -> int:
             ]
             if args.submit:
                 cmd.append("--submit")
+            if args.json:
+                # lmx owns its progress output and does not produce the built-in benchmark's metrics.
+                code = subprocess.run(cmd, stdout=sys.stderr).returncode
+                print(json.dumps({"model": plan.model_id, "lmx_returncode": code}, indent=2))
+                return code
             return subprocess.run(cmd).returncode
 
         prompts = [
@@ -1002,7 +1053,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
             prompt_toks = int(usage.get("prompt_tokens") or 0)
             tps = round(comp_toks / max(dt, 1e-6), 2)
             results.append({"prompt": idx, "prompt_tokens": prompt_toks, "completion_tokens": comp_toks, "wall_s": round(dt, 3), "tok_s": tps})
-            print(f"  Prompt {idx}: {comp_toks} tok in {dt:.2f}s -> {tps:.2f} tok/s (prompt={prompt_toks}t)")
+            print(f"  Prompt {idx}: {comp_toks} tok in {dt:.2f}s -> {tps:.2f} tok/s (prompt={prompt_toks}t)",
+                  file=progress)
 
         avg_tps = round(sum(r["tok_s"] for r in results) / len(results), 2)
         summary = {
@@ -1014,12 +1066,15 @@ def cmd_bench(args: argparse.Namespace) -> int:
             "avg_tok_s": avg_tps,
             "runs": results,
         }
-        print(f"\nAverage: {avg_tps:.2f} tok/s  [{plan.fidelity_badge}]")
+        print(f"\nAverage: {avg_tps:.2f} tok/s  [{plan.fidelity_badge}]", file=progress)
         if args.json:
             print(json.dumps(summary, indent=2))
         return 0
     finally:
-        stop_worker(handle)
+        if handle is not None:
+            stop_worker(handle)
+        elif plan is not None:
+            plan.cleanup_temp_files()
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
@@ -1117,6 +1172,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--tarball", default=None, help="Stage a local release separately (requires --engine-only; select with B70_ENGINE_DIR).")
     p_pull.add_argument("--force", action="store_true", help="Re-unpack an installed engine bundle (requires --engine-only).")
     p_pull.set_defaults(func=cmd_pull)
+
+    p_update = sub.add_parser("update", help="Install this CLI's pinned Arcane engine (same as pull --engine-only).")
+    p_update.set_defaults(func=cmd_pull, engine_only=True, force=False, tarball=None)
 
     p_run = sub.add_parser("run", help="Start a model and chat interactively (or run a one-shot --prompt).")
     p_run.add_argument("model", help="Model ID, alias, or path to any .gguf file.")

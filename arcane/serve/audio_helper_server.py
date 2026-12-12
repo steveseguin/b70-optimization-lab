@@ -43,6 +43,7 @@ FRAME_SAMPLES = SAMPLE_RATE // 50           # 20 ms energy frames
 MAX_BODY_BYTES = 32 * 1024 * 1024 + 65536   # 32 MiB audio + multipart framing headroom
 DEFAULT_MAX_AUDIO_SECONDS = 2 * 3600        # decoded-PCM cap (host-memory guard for long compressed clips)
 FFMPEG_TIMEOUT = 120
+_FFMPEG_STDERR_LIMIT = 64 * 1024
 _FFMPEG_AUDIO_FORMAT_WHITELIST = "wav,mp3,ogg,flac,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,aac"
 _ACTIVE_FFMPEG_LOCK = threading.Lock()
 _ACTIVE_FFMPEG: set[subprocess.Popen[bytes]] = set()
@@ -147,7 +148,7 @@ def ffmpeg_pcm16(data: bytes, ffmpeg: str | None = None,
         raise AudioError(f"ffmpeg could not be run: {exc}", status=500) from exc
     with _ACTIVE_FFMPEG_LOCK:
         _ACTIVE_FFMPEG.add(proc)
-    stderr_chunks: list[bytes] = []
+    stderr_tail = bytearray()
 
     def _feed_stdin() -> None:
         assert proc.stdin is not None
@@ -168,7 +169,11 @@ def ffmpeg_pcm16(data: bytes, ffmpeg: str | None = None,
     def _drain_stderr() -> None:
         assert proc.stderr is not None
         try:
-            stderr_chunks.append(proc.stderr.read(65536))
+            # Keep reading through EOF even after the diagnostic buffer fills.
+            with proc.stderr:
+                while chunk := proc.stderr.read(_FFMPEG_STDERR_LIMIT):
+                    stderr_tail.extend(chunk)
+                    del stderr_tail[:-_FFMPEG_STDERR_LIMIT]
         except OSError:
             pass
 
@@ -204,6 +209,8 @@ def ffmpeg_pcm16(data: bytes, ffmpeg: str | None = None,
         timer.cancel()
         with _ACTIVE_FFMPEG_LOCK:
             _ACTIVE_FFMPEG.discard(proc)
+        if proc.stdout is not None:
+            proc.stdout.close()
         t_in.join(timeout=2)
         t_err.join(timeout=2)
     if timed_out or getattr(proc, "_arcane_timed_out", False):
@@ -212,7 +219,7 @@ def ffmpeg_pcm16(data: bytes, ffmpeg: str | None = None,
         raise AudioError(f"Audio is longer than {max_seconds:g} s", status=413)
     out = b"".join(chunks)
     if proc.returncode != 0 or not out:
-        detail = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip().splitlines()
+        detail = stderr_tail.decode("utf-8", errors="replace").strip().splitlines()
         raise AudioError("Unsupported or unreadable audio" + (f": {detail[-1][:200]}" if detail else ""))
     return out
 

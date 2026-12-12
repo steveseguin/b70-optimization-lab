@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DFlash vs MTP vs no speculation vs draft-model — neural.download</title>
-<meta name="description" content="A plain comparison of decode acceleration methods: no speculation, MTP/nextn, DFlash, separate draft-model speculation, and ReplaySSM — what each buys and what it can cost in determinism.">
+<title>DFlash-2, MTP and PromptLookup in Arcane — neural.download</title>
+<meta name="description" content="Learn how Arcane verifies draft tokens, when to use Qwen4 “1207” MTP weights and how seeded Philox Gumbel-max sampling makes target choices repeatable.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -15,8 +15,8 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/speculative-methods.html">
-<meta property="og:title" content="DFlash vs MTP vs no speculation vs draft-model — neural.download">
-<meta property="og:description" content="A plain comparison of decode acceleration methods: no speculation, MTP/nextn, DFlash, separate draft-model speculation, and ReplaySSM — what each buys and what it can cost in determinism.">
+<meta property="og:title" content="DFlash-2, MTP and PromptLookup in Arcane — neural.download">
+<meta property="og:description" content="Learn how Arcane verifies draft tokens, when to use Qwen4 “1207” MTP weights and how seeded Philox Gumbel-max sampling makes target choices repeatable.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -27,15 +27,15 @@
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/speculative-methods.html">
-<meta name="twitter:title" content="DFlash vs MTP vs no speculation vs draft-model — neural.download">
-<meta name="twitter:description" content="A plain comparison of decode acceleration methods: no speculation, MTP/nextn, DFlash, separate draft-model speculation, and ReplaySSM — what each buys and what it can cost in determinism.">
+<meta name="twitter:title" content="DFlash-2, MTP and PromptLookup in Arcane — neural.download">
+<meta name="twitter:description" content="Learn how Arcane verifies draft tokens, when to use Qwen4 “1207” MTP weights and how seeded Philox Gumbel-max sampling makes target choices repeatable.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"DFlash vs MTP vs no speculation vs draft-model","description":"A plain comparison of decode acceleration methods: no speculation, MTP/nextn, DFlash, separate draft-model speculation, and ReplaySSM \u2014 what each buys and what it can cost in determinism.","url":"https://neural.download/learn/speculative-methods.html","dateModified":"2026-10-22","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","tokens per second"]}
+{"@context":"https://schema.org","@type":"TechArticle","headline":"DFlash-2, MTP and PromptLookup in Arcane","description":"Learn how Arcane verifies draft tokens, when to use Qwen4 “1207” MTP weights and how seeded Philox Gumbel-max sampling makes target choices repeatable.","url":"https://neural.download/learn/speculative-methods.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","Arcane v1.6"]}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"DFlash vs MTP vs no speculation vs draft-model","item":"https://neural.download/learn/speculative-methods.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"DFlash-2, MTP and PromptLookup in Arcane","item":"https://neural.download/learn/speculative-methods.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
 </head>
@@ -56,8 +56,8 @@
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 06b</p>
   <p class="eyebrow">Tune for speed</p>
-  <h1>DFlash vs MTP vs no speculation</h1>
-  <p>Speculative decoding has set several of this lab's per-lane records. "Speculation" is a family of methods, not one switch. This is the map: what each one is, when it wins, and the determinism cost you must watch.</p>
+  <h1>How speculative decoding works</h1>
+  <p>What if the model could check several likely words at once? Arcane v1.6 can use DFlash-2 or multi-token prediction (MTP) to draft ahead. Newer builds also support PromptLookup on selected models. The target model decides which tokens make it into the answer.</p>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col prose">
@@ -65,96 +65,96 @@
   <div class="tldr">
     <h2>The short version</h2>
     <ul>
-      <li><strong>No speculation</strong> (target-only): one token per pass. The slowest, but the gold standard for determinism and quality checks.</li>
-      <li><strong>MTP / nextn (the checkpoint’s built-in next-tokens head)</strong>: a draft head built into the model. The easiest big win when the model ships it. See the <a href="mtp-ladder.html">MTP ladder</a>.</li>
-      <li><strong>DFlash</strong>: a fast pretrained draft mechanism run at depth — behind our highest multi-card records.</li>
-      <li><strong>Draft-model</strong>: a separate small model does the guessing. Flexible; needs a matching drafter.</li>
-      <li>All speculative methods should be <strong>lossless</strong> if implemented correctly — but a broken one silently changes output, so verify.</li>
+      <li><strong>Target-only</strong> generates one token at a time. Use this as your reference.</li>
+      <li><strong>DFlash-2</strong> uses a separate drafter trained for the target model.</li>
+      <li><strong>MTP</strong> uses a prediction head. It can ship with the model or come in a matching file. For Qwen4-35B-A3B, <code>--mtp-weights</code> can load the official <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L166-L169">“1207” weights</a>. Only the MTP head changes.</li>
+      <li><strong>PromptLookup</strong> finds text that follows an earlier occurrence of the same phrase. It needs no extra weights.</li>
+      <li><strong>Seeded sampling</strong> lets you compare the answer with and without drafting using the same random draws.</li>
     </ul>
   </div>
 
-  <h2>The core idea, one more time</h2>
-  <p>Plain decoding writes one token per pass through the model, and each pass wastes most of its time <a href="prefill-vs-clockrate.html">waiting on memory</a>. Every speculative method fills that idle time the same way: something cheap <em>guesses</em> the next few tokens, the full model <em>verifies</em> them in a single pass, and correct guesses become near-free tokens. The methods differ only in <strong>who does the guessing</strong>.</p>
+  <h2>What happens to a wrong guess?</h2>
+  <p>Suppose the draft says <em>the red door</em> and the target chooses <em>the red car</em>. The engine accepts the matching tokens through <em>red</em>, writes the target’s choice <em>car</em> and discards the rest of that draft. Checking several tokens in one pass saves time only when enough guesses match to pay for drafting and verification.</p>
 
   <figure class="chart">
     <h4>Speculation vs none — same model, same card</h4>
     <img src="assets/spec-none.svg" alt="Bar chart: no speculation 33.2 tokens per second versus MTP 2 at 52.2 tokens per second on the same model and card.">
-    <figcaption>The clean apples-to-apples: turning on speculation (here MTP 2) lifted the same model on the same card from 33.2 to 52.2 tok/s (+57%). <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/community/field-reports/reddit-arc-b70-vllm-52tps/README.md">Field report</a> <span class="badge comm">Community</span></figcaption>
+    <figcaption>One reader reported median decode of 33.2 tok/s with MTP off and 52.2 with MTP at depth two, over five runs each. This was Qwen3.8-27B GPTQ INT4 on one B70 with vLLM XPU, FP8 KV and prefix caching enabled. The lab hasn’t reproduced that setup. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/community/field-reports/reddit-arc-b70-vllm-52tps/README.md">Field report</a> <span class="badge comm">Community</span></figcaption>
   </figure>
 
-  <h2>The methods</h2>
+  <h2>Which method fits?</h2>
   <div class="scroller"><table class="data">
-    <thead><tr><th>Method</th><th>Who guesses</th><th>Best for</th><th>Watch out for</th></tr></thead>
+    <thead><tr><th>Method</th><th>Who guesses</th><th>Example</th><th>What to check</th></tr></thead>
     <tbody>
       <tr>
-        <td class="best">None (target-only)</td>
-        <td>nobody — one token/pass</td>
-        <td>Determinism, quality baselines, quantization checks; any runtime without speculation</td>
-        <td>Slowest option; it's the reference, not the race car</td>
+        <td class="best">Target-only</td>
+        <td>No draft</td>
+        <td>Reference run</td>
+        <td>Keep model and sampler fixed</td>
+      </tr>
+      <tr>
+        <td>DFlash-2</td>
+        <td>Separate drafter</td>
+        <td>Qwen4 or Inkling-2-Mini</td>
+        <td>Each needs its own drafter</td>
       </tr>
       <tr>
         <td>MTP / nextn</td>
-        <td>a draft head trained <em>inside</em> the model</td>
-        <td>Models that ship MTP heads (Qwen3-Next family); the easiest single-knob win</td>
-        <td>Only where the runtime + weights support it; concurrency crash on some hybrids</td>
+        <td>Prediction head</td>
+        <td>Qwen3.8 or Gemma 4</td>
+        <td>Match the head and <a href="mtp-ladder.html">depth</a></td>
       </tr>
       <tr>
-        <td>DFlash</td>
-        <td>a fast pretrained draft, run several tokens deep</td>
-        <td>Squeezing the ceiling on tuned multi-card lanes</td>
-        <td>Setup-heavy; depth must be tuned; part of our expert records, not a one-click toggle</td>
+        <td>Qwen4 MTP</td>
+        <td>Optional “1207” head</td>
+        <td>Qwen4-35B-A3B</td>
+        <td>Use instead of DFlash-2</td>
       </tr>
       <tr>
-        <td>Draft-model</td>
-        <td>a separate small model</td>
-        <td>Base models with no built-in draft head but a good small sibling</td>
-        <td>Needs a well-matched, aligned drafter; two models to fit in VRAM</td>
-      </tr>
-      <tr>
-        <td>ReplaySSM</td>
-        <td>a replay/state-space draft variant</td>
-        <td>Research configurations; historical Qwen3.6 lane</td>
-        <td>Specialized; results are config-specific</td>
+        <td>PromptLookup</td>
+        <td>Earlier tokens in this request</td>
+        <td>GLM-4.7-Flash or LFM3</td>
+        <td>Needs a lookup-capable build</td>
       </tr>
     </tbody>
   </table></div>
 
-  <h2>What each reached in this lab</h2>
-  <p>These are <strong>not</strong> comparable to each other — different models, different card counts. They show the <em>ceiling</em> each method reached on its own lane, not a head-to-head. <span class="badge lab">Lab</span></p>
+  <h2>Arcane v1.6 release measurements</h2>
+  <p><span class="badge lab">Lab</span> These <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">Lossless runs</a> used FP16 KV and temperature zero. Each rate averages three single-user tests (code, math and prose), each in a fresh process with 48–89 input tokens, an 8,192-token window and 256 output tokens. Read measures prompt processing (prefill). Write measures answer generation (decode). The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/scripts/bench_arcane_v16_chart_sweep.py#L126-L178">test settings</a> give the draft depth for each model. Inkling varies it up to seven tokens.</p>
   <div class="scroller"><table class="data">
-    <thead><tr><th>Record</th><th>Method</th><th class="num">Cards</th><th class="num">tok/s</th></tr></thead>
+    <thead><tr><th>Model and weights</th><th>Cards · draft · depth</th><th class="num">Read (tok/s)</th><th class="num">Write (tok/s)</th></tr></thead>
     <tbody>
-      <tr><td>Poolside Laguna S 2.1 INT4</td><td>DFlash (depth 11)</td><td class="num">4× B70</td><td class="num">125.46</td></tr>
-      <tr><td>Muse-Glimmer-30B Q8/WOQ (weight-only quantization)</td><td>pretrained DFlash</td><td class="num">4× B70</td><td class="num">100.37</td></tr>
-      <tr><td>DeepSeek-V4-Flash</td><td>DSpark7 (flash draft)</td><td class="num">4× B70</td><td class="num">80.8 <span class="muted">(record-suite high; 78.3 three-suite center, research)</span></td></tr>
-      <tr><td>Qwen3.8-27B AutoRound INT4</td><td>MTP 4</td><td class="num">2× B70</td><td class="num">117.53</td></tr>
-      <tr><td>Qwen3.8-27B AutoRound INT4</td><td>MTP 4</td><td class="num">1× B70</td><td class="num">81.16</td></tr>
-      <tr><td>Qwen3.8-27B official FP8</td><td>MTP 5</td><td class="num">1× B70</td><td class="num">54.04</td></tr>
-      <tr><td>Ornith 1.5 35B-A3B Q4_K_M</td><td>none (target-only)</td><td class="num">1× B70</td><td class="num">— <span class="muted">(withheld: complete answers differed between fresh servers)</span></td></tr>
-      <tr><td>Gemma-4-26B UD-Q8_K_XL</td><td>MTP 3</td><td class="num">1× B70</td><td class="num">122.16</td></tr>
+      <tr><td>Qwen4-35B-A3B · XeBit4</td><td>1× B70 · DFlash-2 · 7</td><td class="num">1,003.9</td><td class="num">306.1</td></tr>
+      <tr><td>Qwen3.8-27B · Q4_K_M</td><td>1× B70 · MTP · 3</td><td class="num">199.8</td><td class="num">54.3</td></tr>
+      <tr><td>Inkling-2-Mini · UD-IQ4_XS</td><td>1× B70 · DFlash-2 · up to 7</td><td class="num">541.4</td><td class="num">165.4 <span class="muted">(adaptive)</span></td></tr>
+      <tr><td>Gemma 4 26B-A4B · UD-Q8_K_XL</td><td>1× B70 · MTP · 3</td><td class="num">328.0</td><td class="num">122.1</td></tr>
+      <tr><td>Qwen4-35B-A3B · XeBit4</td><td>4× B70 · DFlash-2 · 7</td><td class="num">1,285.5</td><td class="num">473.4</td></tr>
+      <tr><td>Qwen3.8-27B · Q4_K_M</td><td>2× B70 · MTP · 3</td><td class="num">224.3</td><td class="num">84.5</td></tr>
+      <tr><td>Inkling-2-Mini · UD-IQ4_XS</td><td>4× B70 · DFlash-2 · up to 7</td><td class="num">566.8</td><td class="num">244.2 <span class="muted">(adaptive)</span></td></tr>
+      <tr><td>Gemma 4 26B-A4B · UD-Q8_K_XL</td><td>2× B70 · MTP · 3</td><td class="num">293.2</td><td class="num">151.1</td></tr>
     </tbody>
   </table></div>
-  <p>The pattern that <em>does</em> transfer: speculation wins <em>within a lane</em> — same model, same cards, draft on vs off — and the biggest per-lane jumps here came from a tuned <strong>DFlash</strong> draft. Speculation's ceiling also comes with the most setup and the most careful verification.</p>
+  <p>The <a href="../downloads.html#release-results">release tests</a> used different models for DFlash-2 and MTP, so they can’t tell you which method wins on the same model. Older research also used different scoring rules. For example, the <a href="../models/deepseek-v4.html">DeepSeek V4 Flash K160 experiment</a> with DSpark7 and FP8 KV on four B70s reached 80.8 tok/s in its best suite. Its 78.3 three-suite center was the median of the three decode rates in tok/s.</p>
 
   <div class="callout key">
-    <span class="tag">Lossless — if you check</span>
-    <p>A correct speculative method returns exactly what plain decoding would. That's the whole appeal: speed with no quality tax. The risk is subtle — a mismatched margin, an off-by-one draft, or a runtime bug can make speculation quietly change the output. Our Qwen3.8 MTP numbers above count only because every test answer matched plain decoding; earlier results that could not show this stayed in the <em>research</em> lane. Treat "lossless" as a claim you verify, not one you assume.</p>
+    <span class="tag">How seeded sampling survives a wrong guess</span>
+    <p>At temperature zero, Arcane picks the highest-scoring token. For <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/kernels/sampling/xe2_sampler.hpp">seeded Philox Gumbel-max sampling</a>, it adds a random value to each eligible token’s score and picks the winner. Philox keys that value to the seed, absolute position and token ID. Discarding a guess leaves future draws in place. In a separate <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L639">Qwen4 XeBit4 check</a> with seed 424242 and temperature 0.6, all 97 tokens matched between one-card plain decoding and two-card DFlash-2.</p>
   </div>
 
   <div class="callout warn">
-    <span class="tag">What to be aware of</span>
-    <p>More speculation depth is not always more speed — acceptance has to keep up with the added draft cost (the <a href="mtp-ladder.html">MTP ladder</a> shows the plateau). And speculation interacts badly with some features: concurrency crashes on certain hybrid models, and it can conflict with structured-output/grammar backends. Enable one accelerator at a time and re-check output each time.</p>
+    <span class="tag">Draft verification and model quality</span>
+    <p>Arcane verifies guesses against the target in the selected mode. Use <strong>Lossless</strong> for 0-ULP agreement with the same weights and FP16 KV. <strong>Balanced</strong> and <strong>Speed</strong> can change the target’s scores, so even a correctly verified draft can produce a different answer.</p>
   </div>
 
   <div class="callout good">
-    <span class="tag">Recommendation</span>
-    <p>Ranked by effort-to-reward for most people: <strong>1)</strong> if your model+runtime has <strong>MTP</strong>, turn it on (start at depth 2). <strong>2)</strong> If not, keep <strong>no speculation</strong> and win speed elsewhere (smaller quant, f16 KV, more bandwidth). <strong>3)</strong> Reach for <strong>DFlash or a draft-model</strong> only when you're chasing the ceiling and willing to tune and verify. Whatever you pick, keep a target-only run around as your quality reference.</p>
+    <span class="tag">Try a matched comparison</span>
+    <p>On a <a href="../downloads.html#lab-results">newer build with PromptLookup</a>, use one slot and no other drafter. Try the same code edit with <code>--lookup 0</code> and <code>--lookup 5</code>. Keep the weights, cards, prompt, seed and sampling settings fixed. Start each run cold and compare the tokens before timing. In the lab’s <a href="../docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json">GLM-4.7-Flash test</a>, lookup at depth five matched plain decoding. Repeated code gives the drafter more to work with than fresh prose.</p>
   </div>
 
   <div class="related">
     <h2>Keep going</h2>
     <div class="related-grid">
-      <a href="mtp-ladder.html"><b>MTP 1·2·3·4</b><span>The most accessible speculative win</span></a>
+      <a href="mtp-ladder.html"><b>MTP 1·2·3·4</b><span>How draft depth affects speed</span></a>
       <a href="runtimes.html"><b>Runtimes</b><span>Which backend supports which method</span></a>
       <a href="models.html"><b>Models</b><span>Which models ship a draft head</span></a>
       <a href="../learn.html"><b>All guides</b><span>Back to the Learn index</span></a>

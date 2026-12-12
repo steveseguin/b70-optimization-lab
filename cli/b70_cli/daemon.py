@@ -38,9 +38,15 @@ from .planner import (
     validate_mtp_weights,
 )
 
+MAX_BODY_BYTES = 64 << 20
+_HOP_BY_HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+    "te", "trailer", "trailers", "transfer-encoding", "upgrade",
+}
+
 
 def _payload_bool(value: Any, field: str) -> bool:
-    """A JSON boolean (or absent/null) admin-load field; strings such as "false" are rejected, not coerced."""
+    """Accept a JSON boolean or absent/null admin field and reject strings such as "false"."""
     if value is None:
         return False
     if type(value) is not bool:
@@ -48,10 +54,42 @@ def _payload_bool(value: Any, field: str) -> bool:
     return value
 
 
-def daemon_state_path() -> Path:
+def daemon_state_path(port: int | None = None) -> Path:
     d = get_b70_home() / "run"
     d.mkdir(parents=True, exist_ok=True)
-    return d / "daemon.json"
+    return d / ("daemon.json" if port is None else f"daemon-{port}.json")
+
+
+def process_start_ticks(pid: int) -> int:
+    """Linux process identity, including PID reuse and exited but unreaped children."""
+    try:
+        # comm (field 2) can contain spaces and parentheses. starttime is field 22.
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+    except FileNotFoundError:
+        raise ProcessLookupError(pid) from None
+    if fields[0] in (b"Z", b"X"):
+        raise ProcessLookupError(pid)
+    return int(fields[19])
+
+
+def _write_daemon_state(state: dict[str, Any]) -> None:
+    # The last-started daemon remains the default for clients that omit --port.
+    for path in (daemon_state_path(state["port"]), daemon_state_path()):
+        tmp = path.with_suffix(f".{state['pid']}.tmp")
+        try:
+            tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def remove_daemon_state(state: dict[str, Any]) -> None:
+    for path in (daemon_state_path(state["port"]), daemon_state_path()):
+        try:
+            if json.loads(path.read_text(encoding="utf-8")) == state:
+                path.unlink(missing_ok=True)
+        except (FileNotFoundError, ValueError):
+            pass
 
 
 @dataclass
@@ -63,6 +101,10 @@ class ManagedSlot:
 
 class SlotBusyError(RuntimeError):
     """A requested slot cannot be replaced while it is serving a completion."""
+
+
+class DaemonClosingError(RuntimeError):
+    """The daemon has stopped accepting new workers."""
 
 
 def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch: str) -> None:
@@ -145,6 +187,7 @@ class DaemonController:
         self.port = port
         self.auto_switch = auto_switch
         self.lock = threading.RLock()
+        self.closing = threading.Event()
         self.slots: dict[str, ManagedSlot] = {}
         self.primary_slot: str | None = None
         self.started_at = time.time()
@@ -161,10 +204,14 @@ class DaemonController:
         self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=12)
         self._prev_gpu_energy: dict[str, tuple[float, int]] = {}
 
+    def _ensure_open(self) -> None:
+        if self.closing.is_set():
+            raise DaemonClosingError("Daemon is shutting down")
+
     def _prune_dead_locked(self) -> None:
         dead = [k for k, s in self.slots.items() if not s.handle.alive]
         for k in dead:
-            self.slots.pop(k, None)
+            stop_worker(self.slots.pop(k).handle)
         if self.primary_slot not in self.slots:
             self.primary_slot = next(iter(self.slots), None)
 
@@ -325,8 +372,8 @@ class DaemonController:
                 cands = [s for s in self.slots.values() if s.handle.plan.model_id.removesuffix(":latest") == base]
                 if cands:
                     return min(cands, key=lambda s: s.in_flight)
-            # 3. Single-slot convenience fallback
-            if len(self.slots) == 1:
+            # Leave an explicit miss for the auto-switch path to resolve.
+            if len(self.slots) == 1 and not self.auto_switch:
                 return next(iter(self.slots.values()))
             return None
 
@@ -384,11 +431,16 @@ class DaemonController:
         return {"models": list(models.values())}
 
     def load_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._ensure_open()
         model_query = str(payload.get("model") or "").strip()
         if not model_query:
             raise ValueError("Missing 'model' field")
+        use_vision = payload.get("use_vision", "auto")
+        if type(use_vision) is not bool and use_vision != "auto":
+            raise ValueError("use_vision must be a boolean or 'auto'")
 
         entry = resolve_model(model_query)
+        self._ensure_open()
         if not entry.local_path:
             raise FileNotFoundError(
                 f"Model '{entry.id}' is not installed locally. Run 'b70 pull {entry.id}' first."
@@ -454,7 +506,7 @@ class DaemonController:
             host="127.0.0.1",
             port=upstream_port,
             use_drafter=bool(payload.get("use_drafter", True)),
-            use_vision=bool(payload.get("use_vision", False)),
+            use_vision=use_vision,
             ctxkeeper=ck_enabled,
             ctxkeeper_port=ck_port,
             ctxkeeper_budget=int(payload.get("ctxkeeper_budget") or 24576),
@@ -477,15 +529,14 @@ class DaemonController:
             audio_helper=payload.get("audio_helper"),
             video_audio=_payload_bool(payload.get("video_audio", False), "video_audio"),
         )
+        if opts.vision_helper is not None and not isinstance(opts.vision_helper, str):
+            raise ValueError("vision_helper must be a string")
         if opts.audio_helper is not None and not isinstance(opts.audio_helper, str):
             raise ValueError("audio_helper must be a string")
         if opts.ctxkeeper and (opts.ctxkeeper_budget < 1 or opts.ctxkeeper_recipe not in ("agent", "qwen")):
             raise ValueError("ctxkeeper requires a positive budget and an agent or qwen recipe")
-        # With an explicit --draft, --mtp is the external MTP drafter's depth (Gemma-4 / Qwen3.5-3.8).
-        if opts.mtp not in (None, 0) and (entry.architecture or "").lower() != "qwen4exp" and opts.draft is None:
-            raise ValueError("MTP requires a qwen4exp model")
-
         with self.lock:
+            self._ensure_open()
             serving_flags(entry, opts)  # Validate the replacement before stopping a loaded model.
             if opts.mtp_weights is not None:
                 preflight_mtp_weights_bundle(entry)
@@ -498,55 +549,63 @@ class DaemonController:
             retained_cards = {c for s in self.slots.values() if keep_existing and s.name != slot_name
                               for c in s.handle.plan.reserved_cards}
             available = (set(run_doctor().free_b70_cards) | released_cards) - retained_cards
-            plan = build_launch_plan(entry, opts, free_cards=sorted(available))
+            plan = handle = None
             try:
+                plan = build_launch_plan(entry, opts, free_cards=sorted(available))
                 if opts.mtp not in (None, 0) and plan.backend != "b70-universal":
-                    raise ValueError("MTP requires a native Arcane qwen4exp model (or --draft on Gemma-4 / Qwen3.5-3.8)")
+                    raise ValueError("MTP requires a native Arcane universal model")
                 if retained_cards.intersection(plan.reserved_cards):
                     raise ValueError("Selected cards are in use by another loaded slot")
                 _configure_dashboard_launch(plan, payload, entry.architecture or "")
-            except ValueError:
-                for filename in plan.temp_files:
-                    Path(filename).unlink(missing_ok=True)
-                raise
-            if not keep_existing:
-                for old in list(self.slots.values()):
+                wait_ready_s = float(payload.get("timeout_s") or 300.0)
+                self._ensure_open()
+                for old in replacing:
                     stop_worker(old.handle)
-                self.slots.clear()
-                self.primary_slot = None
-                time.sleep(0.3)
-            elif slot_name in self.slots:
-                stop_worker(self.slots.pop(slot_name).handle)
-                time.sleep(0.3)
+                    del self.slots[old.name]
+                if replacing:
+                    time.sleep(0.3)
 
-            if plan.quality_warning:
-                print(f"[b70d] WARNING: {plan.quality_warning}", file=sys.stderr, flush=True)
-            print(
-                f"[b70d] Loading slot '{slot_name}' ({plan.model_id}) via {plan.backend} "
-                f"({plan.topology_label}) [{plan.fidelity_badge}]...",
-                file=sys.stderr,
-                flush=True,
-            )
-            handle = start_worker(plan, wait_ready_s=float(payload.get("timeout_s") or 300.0))
-            self.slots[slot_name] = ManagedSlot(name=slot_name, handle=handle)
+                if plan.quality_warning:
+                    print(f"[b70d] WARNING: {plan.quality_warning}", file=sys.stderr, flush=True)
+                print(
+                    f"[b70d] Loading slot '{slot_name}' ({plan.model_id}) via {plan.backend} "
+                    f"({plan.topology_label}) [{plan.fidelity_badge}]...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._ensure_open()
+                handle = start_worker(plan, wait_ready_s=wait_ready_s, check_cancelled=self._ensure_open)
+                self._ensure_open()
+                print(
+                    f"[b70d] Ready slot '{slot_name}' on upstream {handle.base_url()}"
+                    + (f" (ctxkeeper: {handle.ctxkeeper_url()}, inline: {slot_name}+ctx)" if handle.ctxkeeper_url() else ""),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self.slots[slot_name] = ManagedSlot(name=slot_name, handle=handle)
+            except BaseException:
+                if self.primary_slot not in self.slots:
+                    self.primary_slot = next(iter(self.slots), None)
+                if handle is not None:
+                    stop_worker(handle)
+                elif plan is not None:
+                    plan.cleanup_temp_files()
+                raise
             if self.primary_slot is None or not keep_existing:
                 self.primary_slot = slot_name
-            print(
-                f"[b70d] Ready slot '{slot_name}' on upstream {handle.base_url()}"
-                + (f" (ctxkeeper: {handle.ctxkeeper_url()}, inline: {slot_name}+ctx)" if handle.ctxkeeper_url() else ""),
-                file=sys.stderr,
-                flush=True,
-            )
         return self.status()
+
+    def _unload_all_locked(self) -> None:
+        for s in list(self.slots.values()):
+            print(f"[b70d] Unloading slot '{s.name}' ({s.handle.plan.model_id})...", file=sys.stderr, flush=True)
+            stop_worker(s.handle)
+            del self.slots[s.name]
+        self.primary_slot = None
 
     def unload_model(self, slot: str | None = None, unload_all: bool = False) -> dict[str, Any]:
         with self.lock:
             if unload_all or not slot:
-                for s in list(self.slots.values()):
-                    print(f"[b70d] Unloading slot '{s.name}' ({s.handle.plan.model_id})...", file=sys.stderr, flush=True)
-                    stop_worker(s.handle)
-                self.slots.clear()
-                self.primary_slot = None
+                self._unload_all_locked()
             else:
                 target = self.slots.pop(slot, None)
                 if target is None:
@@ -564,7 +623,10 @@ class DaemonController:
         return self.status()
 
     def shutdown(self) -> None:
-        self.unload_model(unload_all=True)
+        # Wake a load polling readiness while holding the slot lock.
+        self.closing.set()
+        with self.lock:
+            self._unload_all_locked()
 
 
 def _parse_ctxkeeper_intent(body: bytes | None, header_val: str | None, *, ollama: bool = False) -> tuple[bool, bytes | None, str]:
@@ -615,7 +677,8 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
         def end_headers(self) -> None:
             # The browser inference API is cross-origin. Model management is same-origin.
             path = getattr(self, "path", "")
-            if path.startswith(("/v1/", "/api/")) or path.partition("?")[0] == "/health":
+            if ((path.startswith(("/v1/", "/api/")) and not path.startswith("/v1/admin/"))
+                    or path.partition("?")[0] == "/health"):
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
@@ -648,9 +711,32 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_body(self) -> bytes:
-            length = int(self.headers.get("Content-Length") or 0)
-            return self.rfile.read(length) if length > 0 else b""
+        def handle_expect_100(self) -> bool:
+            # Defer POST's Continue until after authentication and length checks.
+            return self.command == "POST" or super().handle_expect_100()
+
+        def _read_body(self) -> bytes | None:
+            if "Transfer-Encoding" in self.headers:
+                self._send_json(400, {"error": "Unsupported Transfer-Encoding. Send Content-Length instead."})
+                return None
+            lengths = self.headers.get_all("Content-Length", [])
+            value = lengths[0].strip(" \t") if lengths else "0"
+            if len(lengths) > 1 or not value.isascii() or not value.isdecimal():
+                self._send_json(400, {"error": "Content-Length must be a single nonnegative integer"})
+                return None
+            # Bound the decimal conversion even for very long numeric headers.
+            digits = value.lstrip("0") or "0"
+            if len(digits) > len(str(MAX_BODY_BYTES)) or int(digits) > MAX_BODY_BYTES:
+                self._send_json(413, {"error": "Request body exceeds the 64 MiB limit"})
+                return None
+            length = int(digits)
+            if self.request_version >= "HTTP/1.1" and self.headers.get("Expect", "").lower() == "100-continue":
+                super().handle_expect_100()
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self._send_json(400, {"error": "Truncated request body. Received fewer bytes than Content-Length."})
+                return None
+            return raw
 
         def _stream_stats_sse(self) -> None:
             self.send_response(200)
@@ -674,6 +760,10 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             is_completion = method == "POST" and path_only in (
                 "/v1/chat/completions", "/v1/completions", "/v1/messages", "/api/chat", "/api/generate",
             )
+            # Transcriptions use the primary worker and carry opaque multipart data.
+            track_request = is_completion or (method == "POST" and path_only in (
+                "/v1/audio/transcriptions", "/audio/transcriptions",
+            ))
             ollama = path_only.startswith("/api/")
             model_route = is_completion or (method == "POST" and path_only == "/api/show")
             want_ck, body, req_model = (
@@ -691,12 +781,20 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
 
             # Optional auto-switch when requested model isn't currently loaded
             if is_completion and req_model and slot is None and ctrl.auto_switch:
-                req_base = req_model.removesuffix("-chat")
+                req_base = req_model.removesuffix(":latest" if ollama else "-chat")
                 try:
                     entry = resolve_model(req_base)
                     if entry.local_path:
-                        ctrl.load_model({"model": entry.id})
-                        slot = ctrl.route_slot(req_model)
+                        slot = ctrl.route_slot(entry.id)
+                        if slot is None:
+                            ctrl.load_model({"model": entry.id})
+                            slot = ctrl.route_slot(entry.id)
+                except SlotBusyError as exc:
+                    self._send_json(409, {"error": str(exc)})
+                    return
+                except DaemonClosingError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                    return
                 except Exception:
                     pass
 
@@ -756,21 +854,23 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             prompt_toks = 0
             comp_toks = 0
             resp_status = 502
-            if is_completion and ctrl.begin_request(slot) is False:
+            if track_request and ctrl.begin_request(slot) is False:
                 self._send_json(409, {"error": "The requested slot changed during routing"})
                 return
 
-            conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=600)
+            conn = None
             headers_sent = False
             try:
+                conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=600)
+                drop = _HOP_BY_HOP_HEADERS | {"host", "expect", "content-length", "x-b70-ctxkeeper"}
+                for value in self.headers.get_all("Connection", []):
+                    drop.update(name.strip().lower() for name in value.split(","))
+                if expected_key is not None:
+                    drop.add("authorization")
                 fwd_headers = {}
                 for k, v in self.headers.items():
-                    kl = k.lower()
-                    if kl == "authorization" and expected_key is not None:
-                        continue
-                    if kl in ("host", "connection", "transfer-encoding", "content-length", "x-b70-ctxkeeper"):
-                        continue
-                    fwd_headers[k] = v
+                    if k.lower() not in drop:
+                        fwd_headers[k] = v
                 if body is not None:
                     fwd_headers["Content-Length"] = str(len(body))
                 conn.request(method, upstream_path or self.path, body=body, headers=fwd_headers)
@@ -778,12 +878,11 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 resp_status = resp.status
 
                 self.send_response(resp.status, resp.reason)
-                hop = {"connection", "keep-alive", "transfer-encoding", "proxy-authenticate", "proxy-authorization", "te", "trailers", "upgrade"}
                 ct = ""
                 has_cl = False
                 for k, v in resp.getheaders():
                     kl = k.lower()
-                    if kl in hop or kl.startswith("access-control-"):
+                    if kl in _HOP_BY_HOP_HEADERS or kl.startswith("access-control-"):
                         continue
                     if kl == "content-type":
                         ct = v.lower()
@@ -856,8 +955,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 if not headers_sent:
                     self._send_json(502, {"error": {"message": f"Upstream proxy error: {exc}", "type": "bad_gateway"}})
             finally:
-                conn.close()
-                if is_completion:
+                if conn is not None:
+                    conn.close()
+                if track_request:
                     t1 = time.perf_counter()
                     wall_s = max(1e-6, t1 - t0)
                     ttft_ms = ((first_byte_t or t1) - t0) * 1000.0
@@ -868,7 +968,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         model=req_model or active_model,
                         prompt_tokens=prompt_toks,
                         completion_tokens=eff_toks,
-                        ttft_ms=ttft_ms,
+                        ttft_ms=ttft_ms if is_completion else None,
                         decode_tps=decode_tps,
                         wall_s=wall_s,
                         via_ctxkeeper=via_ck,
@@ -924,7 +1024,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
 
         def do_POST(self) -> None:
             body = self._read_body()
-            if self.path == "/admin/models/load":
+            if body is None:
+                return
+            if self.path in ("/admin/models/load", "/v1/admin/load"):
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     res = ctrl.load_model(payload)
@@ -933,6 +1035,8 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     self._send_json(404, {"error": str(exc)})
                 except SlotBusyError as exc:
                     self._send_json(409, {"error": str(exc)})
+                except DaemonClosingError as exc:
+                    self._send_json(503, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -941,7 +1045,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     payload = json.loads(body.decode("utf-8") or "{}")
                     res = ctrl.unload_model(
                         slot=payload.get("slot") or payload.get("model"),
-                        unload_all=bool(payload.get("all", False)),
+                        unload_all=_payload_bool(payload.get("all"), "all"),
                     )
                     self._send_json(200, res)
                 except KeyError as exc:
@@ -1002,24 +1106,21 @@ def run_daemon(
     server = server_type((host, port), make_handler(ctrl, key))
     server.daemon_threads = True
 
-    state_file = daemon_state_path()
-    state_file.write_text(
-        json.dumps({"pid": os.getpid(), "host": host, "port": port, "started_at": time.time()}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-
-    stopping = threading.Event()
-
     def _sig_handler(signum, _frame):
-        if stopping.is_set():
+        if ctrl.closing.is_set():
             return
-        stopping.set()
+        ctrl.closing.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, _sig_handler)
-    signal.signal(signal.SIGINT, _sig_handler)
-
+    state = None
     try:
+        signal.signal(signal.SIGTERM, _sig_handler)
+        signal.signal(signal.SIGINT, _sig_handler)
+        if port == 0:
+            ctrl.port = port = server.server_port
+        state = {"pid": os.getpid(), "host": host, "port": port, "started_at": time.time(),
+                 "start_ticks": process_start_ticks(os.getpid())}
+        _write_daemon_state(state)
         if initial_load:
             ctrl.load_model(initial_load)
         print(
@@ -1029,8 +1130,14 @@ def run_daemon(
             flush=True,
         )
         server.serve_forever(poll_interval=0.5)
+    except DaemonClosingError:
+        # SIGTERM can arrive while resolving or starting the initial model.
+        pass
     finally:
-        ctrl.shutdown()
-        server.server_close()
-        state_file.unlink(missing_ok=True)
+        try:
+            ctrl.shutdown()
+        finally:
+            server.server_close()
+            if state is not None:
+                remove_daemon_state(state)
     return 0

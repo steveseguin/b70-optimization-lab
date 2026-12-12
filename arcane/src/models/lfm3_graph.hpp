@@ -781,11 +781,11 @@ public:
         const auto geo = vision_->geometry(w, h);   // std::invalid_argument for a bad size
         const auto rgb = lfm3_vision::read_rgb(path, geo.rgb_bytes);
         lfm3_vision::Sha256 sha;
-        sha.update(vision_->projector_identity().data(), vision_->projector_identity().size());
         const int32_t wh[2] = {w, h};
         sha.update(wh, sizeof(wh));
         sha.update(rgb.data(), rgb.size());
-        const auto digest = sha.digest();
+        const auto raw_content = sha.digest();
+        const auto projector_id = vision_->projector_identity();
         auto format_reply = [&](const Pic& pic, bool cached) {
             char b[160];
             std::snprintf(b, sizeof(b), "@@IMG %d %d %d %.3f%s", key, pic.count, pic.first_id,
@@ -793,14 +793,31 @@ public:
             return std::string(b);
         };
         const uint32_t ukey = uint32_t(key);
+        const size_t count = elems(geo.rows, cfg.n_embd);
         if (const auto it = pics_.find(ukey); it != pics_.end()) {
-            if (it->second.digest != digest || it->second.w != w || it->second.h != h)
+            Pic& held = it->second;
+            if (held.raw_content != raw_content || held.w != w || held.h != h)
                 throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
-            it->second.used = ++picture_clock_;
-            reply = format_reply(it->second, true);
+            if (held.projector_id == projector_id) {
+                reply = format_reply(held, true);
+            } else {
+                // place_picture can evict the old entry. Keep its slice intact until encoding succeeds.
+                if (held.count != geo.rows)
+                    throw std::logic_error("Lfm3Graph: picture row count changed on mode switch");
+                vit_preproc::DeviceBytes staging;
+                const size_t bytes = count * sizeof(float);
+                auto* rows = reinterpret_cast<float*>(staging.reserve(*dev, bytes));
+                if (vision_->encode(rgb.data(), rgb.size(), w, h, rows) != held.count)
+                    throw std::logic_error("Lfm3Graph: encoder row count changed");
+                auto result = format_reply(held, false);
+                dev->q.memcpy(picture_slab_ + held.offset, rows, bytes);
+                dev->q.wait_and_throw();
+                held.projector_id = projector_id;
+                reply = std::move(result);
+            }
+            held.used = ++picture_clock_;
             return;
         }
-        const size_t count = elems(geo.rows, cfg.n_embd);
         if (count > picture_slab_count_) throw std::invalid_argument("picture rows exceed B70_LFM_VISION_DEV_MB");
         if (int64_t(next_picture_id_) + geo.rows > int64_t(std::numeric_limits<int32_t>::max()))
             throw std::runtime_error("Lfm3Graph: picture ID space exhausted");
@@ -813,7 +830,8 @@ public:
         pic.count = geo.rows;
         pic.w = w;
         pic.h = h;
-        pic.digest = digest;
+        pic.raw_content = raw_content;
+        pic.projector_id = projector_id;
         pic.used = ++picture_clock_;
         auto result = format_reply(pic, false);
         pics_.emplace(ukey, pic);
@@ -1464,7 +1482,7 @@ private:
         size_t offset = 0;   // floats into picture_slab_
         int32_t first_id = 0;
         int count = 0, w = 0, h = 0;
-        std::array<uint8_t, 32> digest{};
+        std::array<uint8_t, 32> raw_content{}, projector_id{};
         uint64_t used = 0;
     };
     std::unique_ptr<lfm3_vision::Encoder> vision_;   // device buffers belong to dev

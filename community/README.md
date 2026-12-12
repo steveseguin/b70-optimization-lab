@@ -161,3 +161,51 @@ For the wider ecosystem, including Intel’s vLLM stack and independent Arc engi
 | [TRX50 with Arc Pro B70/B60](field-reports/bosd/trx50-2xb70/README.md) | bosd | [PR #16](https://github.com/steveseguin/b70-optimization-lab/pull/16), [PR #17](https://github.com/steveseguin/b70-optimization-lab/pull/17) | `community-reported` | Documentation, links, semantics, and arithmetic only; benchmarks not reproduced |
 | [Qwen3.8 on Arc Pro B65](field-reports/boyter/arc-pro-b65-qwen38/README.md) | boyter | X post relayed by maintainer; source URL/raw logs not captured | `community-reported` | Hardware specifications cross-checked; benchmark not reproduced and comparison identity incomplete |
 | [mlx.fast Qwen3.8 27B Apple Silicon challenge](field-reports/kydo/mlxfast-qwen38-27b-mlx-challenge/README.md) | Kydo (`@0xkydo`) | X post relayed by maintainer 2026-08-21; original URL not captured | `community-reported` | Reviewed for transferable spec-decode ideas and scoring/gate design; Apple Silicon numbers not reproduced and not B70-applicable |
+
+## External Xe2 / B70 & LLM Inference Optimization Sources Radar
+
+We monitor these sources for ideas, implementation comparisons and attribution.
+Contributor results remain `community-reported`. Each linked `STATUS.md` records
+what the lab tested separately. For lab-verified Arcane measurements, see the
+[Arcane v1.6 results and verification records](../docs/release-notes/arcane-v1.6-universal.md#how-to-read-the-numbers).
+Credit any technique we adopt at the point of use, with the source revision
+and the matching lab comparison.
+
+### Runtimes and forks
+
+| Source | What to compare |
+| --- | --- |
+| [SergiioB/xe-serve](https://github.com/SergiioB/xe-serve) | OpenCL C and Level Zero serving on Intel Arc Battlemage B50, B580, B60 and B70. Collaborators include [Danmoreng](https://github.com/SergiioB/xe-serve/issues/25) (paged KV pool proposal) and [vogeligor](https://github.com/SergiioB/xe-serve/issues/43) (B580 measurements as `@vogeligor-oss`). |
+| [ashhart/TensorFold](https://github.com/ashhart/TensorFold) | Qwen4 Flash Next on Xe2/B70 using OpenCL and Level Zero. Compare command-list replay and multi-GPU peer-to-peer (P2P) transfers across the two active forks below. |
+| [tolewis/TensorFold](https://github.com/tolewis/TensorFold) | [Fused Gated DeltaNet (GDN) decode](https://github.com/ashhart/TensorFold/pull/6769), [DFlash-2 drafting](https://github.com/ashhart/TensorFold/pull/6796) and [host-cache snapshots](https://github.com/ashhart/TensorFold/pull/6767). |
+| [supernovae/TensorFold](https://github.com/supernovae/TensorFold) | [QSA sparse index selection across four B70s](https://github.com/ashhart/TensorFold/pull/6432) and [GDN prefill](https://github.com/ashhart/TensorFold/pull/6433). |
+| [ljedrz/llama.cpp](https://github.com/ljedrz/llama.cpp) | Generic and Inkling SYCL branches for Q8_0 decode and long-prompt attention. The [pinned review](ljedrz-inkling2-sycl/STATUS.md) covers source and tensor headers only. |
+| [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) | Quantized weight layouts, repacking and CPU/GPU expert placement. |
+| [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | Upstream SYCL backend for comparing GGUF kernels and dispatch changes in forks. |
+| [vllm-project/vllm](https://github.com/vllm-project/vllm) | Upstream XPU backend for comparing batching, prefix caching and tensor parallelism. |
+
+### Technique lookup
+
+[lxe/inference-optimization](https://github.com/lxe/inference-optimization) is a
+CC0 encyclopedia of LLM inference optimizations. The [2026-12-10 source survey](../suggestions/findings/sources.md#b70--inference-optimization-community-sources-added-2026-12-10)
+recorded 824 technique writeups. Agents can query the
+[FTS5 JSON API](https://inference-optimization.lxe.co/api/techniques) for
+successful and failed experiments, then follow each entry to the original work.
+
+### B70 recipes and field reports
+
+- [dominick253/b70-benchmark-lab](https://github.com/dominick253/b70-benchmark-lab)
+  and [dominick253/vLLM](https://github.com/dominick253/vllm) cover B70 benchmarking and XPU work.
+  - **vLLM XPU** · Qwen3.6 [27B FP8 TP2](dominick253-qwen36-27b-fp8-tp2-docker/STATUS.md), [35B dynamic FP8](dominick253-qwen36-35b-vllm-fp8/STATUS.md), [35B offline FP8](dominick253-qwen36-35b-fp8-b2-tp2/STATUS.md) and [INT4](dominick253-qwen36-int4-b2-1gpu/STATUS.md) · [Qwen3.8 decode dispatch](dominick253-qwen38-27b-fp8-uniform-decode-alias/STATUS.md) · [Qwen4 FP8 TP2](dominick253-qwen4-35b-a3b-fp8-vllm-xpu-tp2/STATUS.md)
+  - **llama.cpp SYCL** · Qwen3.6 [27B Q4_K_M](dominick253-qwen36-27b-llamacpp-sycl/STATUS.md) and [35B UD-Q8_K_XL](dominick253-qwen36-35b-llamacpp-sycl/STATUS.md) · [Qwen3.8 Cold Fusion MTP](dominick253-qwen38-27b-coldfusion-mtp-llamacpp-sycl/STATUS.md)
+- [bosd](https://github.com/bosd) contributed the `bosd-*` lanes for
+  [OpenVINO GenAI](bosd-openvino-genai-b70/STATUS.md),
+  [vLLM TP2](bosd-qwen36-35b-a3b-tp2/STATUS.md) and
+  [uniform-decode aliasing](bosd-qwen36-35b-a3b-uniform-decode-alias/STATUS.md),
+  plus the [TRX50 B70/B60 field reports](field-reports/bosd/trx50-2xb70/README.md).
+- [thebaronofsd’s Arcane tool-calling recipe](https://github.com/thebaronofsd/arcane-tool-calling-recipe)
+  accompanies reports on [Qwen4 prefix-cache restoration (#272)](https://github.com/steveseguin/b70-optimization-lab/issues/272),
+  [`chatml_qwen` name-tag parsing (#278)](https://github.com/steveseguin/b70-optimization-lab/issues/278)
+  and [dual-B70 serving and agent errors (#327)](https://github.com/steveseguin/b70-optimization-lab/issues/327).
+  For Open WebUI integration, compare [Arcane’s model discovery and tool-call handling](../docs/release-notes/arcane-v1.6-universal.md#sampling-serving-and-tools).
+  Keep prefix-cache replay timings separate from cold prompts.

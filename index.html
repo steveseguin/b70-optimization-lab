@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Intel Arc B70 LLM Optimization Lab — Recipes, Benchmarks, and Reproducible Inference</title>
-<meta name="description" content="Community optimization lab for local AI on Intel Arc Pro B-series GPUs: reproducible vLLM XPU and llama.cpp SYCL recipes, verified benchmark records, and contribution guides.">
+<meta name="description" content="Run local AI on Intel Arc Pro B70 with Arcane and the b70 CLI. Compare measured prompt and reply speeds, explore multimodal support and find reproducible recipes.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -16,7 +16,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/">
 <meta property="og:title" content="Intel Arc B70 LLM Optimization Lab — Recipes, Benchmarks, and Reproducible Inference">
-<meta property="og:description" content="Community optimization lab for local AI on Intel Arc Pro B-series GPUs: reproducible vLLM XPU and llama.cpp SYCL recipes, verified benchmark records, and contribution guides.">
+<meta property="og:description" content="Run local AI on Intel Arc Pro B70 with Arcane and the b70 CLI. Compare measured prompt and reply speeds, explore multimodal support and find reproducible recipes.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -28,7 +28,7 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/">
 <meta name="twitter:title" content="Intel Arc B70 LLM Optimization Lab — Recipes, Benchmarks, and Reproducible Inference">
-<meta name="twitter:description" content="Community optimization lab for local AI on Intel Arc Pro B-series GPUs: reproducible vLLM XPU and llama.cpp SYCL recipes, verified benchmark records, and contribution guides.">
+<meta name="twitter:description" content="Run local AI on Intel Arc Pro B70 with Arcane and the b70 CLI. Compare measured prompt and reply speeds, explore multimodal support and find reproducible recipes.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
 <link rel="preconnect" href="https://mlbottleneck.com">
@@ -45,7 +45,7 @@ Style genome (duotone-hixffp):
   "name": "Unofficial Intel XPU Optimization Lab",
   "alternateName": "neural.download",
   "url": "https://neural.download/",
-  "description": "Community lab notebook for reproducible local LLM inference on Intel Arc Pro B-series GPUs: recipes, kernel patches, speculative-decoding lanes, and evidence-labeled benchmarks.",
+  "description": "Community lab for local AI on Intel Arc Pro B70 with Arcane, vLLM XPU and llama.cpp SYCL. Explore model recipes, kernel patches and measured results.",
   "sameAs": ["https://github.com/steveseguin/b70-optimization-lab"],
   "isAccessibleForFree": true
 }
@@ -143,7 +143,8 @@ Style genome (duotone-hixffp):
   .button.secondary { background: transparent; color: var(--ink); }
   .button.secondary:hover { background: var(--ink); color: var(--paper); }
 
-  main section { padding: 36px 0 9px; scroll-margin-top: 70px; }
+  main section { padding: 36px 0 9px; }
+  :target { scroll-margin-top: 70px; }
   h2 {
     font-family: var(--display); font-weight: 900; text-transform: uppercase;
     letter-spacing: -0.005em; font-size: 20px; margin: 0 0 9px;
@@ -483,7 +484,9 @@ Style genome (duotone-hixffp):
   .engine-table { width: 100%; border-collapse: collapse; border-top: 2px solid var(--ink); border-bottom: 2px solid var(--ink); font-size: 13.5px; background: #fff; }
   .engine-table th, .engine-table td { padding: 12px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid rgba(20,18,14,.12); line-height: 1.45; }
   .engine-table thead th { font: 700 10.5px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); background: var(--surface2); border-bottom: 1.5px solid var(--ink); }
-  .engine-table tbody tr:last-child td { border-bottom: 0; }
+  .engine-table tbody tr:last-child > * { border-bottom: 0; }
+  .engine-table th[scope="row"] small { font-weight: 400; color: var(--muted); }
+  .engine-table a, .install-note a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
   .scope-pill { display: inline-block; margin-top: 4px; padding: 2px 7px; font: 700 10px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .04em; border: 1px solid var(--ink); }
   .scope-pill.multi { background: var(--spot); border-color: var(--spot); color: #fff; }
   .scope-pill.custom { background: var(--ink); border-color: var(--ink); color: var(--paper); }
@@ -491,6 +494,8 @@ Style genome (duotone-hixffp):
   .install-box { border: 2px solid var(--ink); background: #fff; padding: 20px 22px; }
   .install-box .eyebrow { margin: 0 0 10px; color: var(--ink); font: 700 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .06em; }
   .release-code { position: relative; border: 1.5px solid var(--ink); background: #14120e; color: #f6f1e5; padding: 14px 66px 14px 14px; font: 500 12.5px/1.6 var(--mono); overflow-x: auto; margin: 0 0 14px; }
+  .release-code pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .install-note code { overflow-wrap: anywhere; }
   .release-copy { position: absolute; top: 8px; right: 8px; padding: 5px 9px; border: 1px solid rgba(246,241,229,.45); background: rgba(246,241,229,.1); color: #f6f1e5; font: 700 10px/1 var(--mono); text-transform: uppercase; cursor: pointer; }
   .release-copy:hover { background: var(--spot); border-color: var(--spot); color: #fff; }
   .install-note { margin: 0 0 14px; font-size: 13px; line-height: 1.55; color: var(--muted); }
@@ -535,9 +540,10 @@ Style genome (duotone-hixffp):
   details.archive-drawer .drawer-body > section > .wrap { padding: 0; max-width: none; }
 
   @media (max-width: 900px) {
-    .launcher-grid, .tier-grid { grid-template-columns: 1fr; gap: 18px; }
+    .launcher-grid, .tier-grid { grid-template-columns: minmax(0, 1fr); gap: 18px; }
   }
   @media (max-width: 430px) {
+    .engine-table th, .engine-table td { padding: 10px 6px; }
     .brand { font-family: var(--mono); font-size: 11px; letter-spacing: -.03em; }
     .site-nav nav { font-size: 10.5px; }
   }
@@ -566,8 +572,8 @@ Style genome (duotone-hixffp):
     <p class="kicker">Unofficial Intel XPU Optimization Lab &middot; community-run, not affiliated with Intel</p>
     <h1>Run AI at home.<br>We make it faster.</h1>
     <p class="sub">
-      Fast local LLM inference for <strong>Intel Arc Pro B70</strong> GPUs. One install (<code>b70</code>),
-      zero Intel oneAPI setup, and proof-linked benchmarks for every model we test.
+      Run local AI on <strong>Intel Arc Pro B70</strong> with Arcane and the <code>b70</code> CLI.
+      Compare measured speeds and see what fits your cards. No oneAPI install needed for the Linux release.
     </p>
     <div class="hero-actions">
       <a class="button light" href="downloads.html">Get Started (b70 CLI)</a>
@@ -580,71 +586,88 @@ Style genome (duotone-hixffp):
 
 <section id="download-now" aria-labelledby="t-download-now">
   <div class="wrap">
-    <h2 id="t-download-now">Run AI models on Arc Pro B70</h2>
-    <p class="launcher-lead">Install <code>b70</code> once on Linux (no Intel oneAPI compiler or runtime required) and pass any GGUF model. Supported models run natively on our B70 engine, with automatic <code>llama.cpp</code> fallback for architectures not built in yet:</p>
+    <h2 id="t-download-now">Arcane on Intel Arc Pro B70</h2>
+    <p class="launcher-lead">Arcane is our native Xe2 engine. <strong>Prefill</strong> is how fast it reads a prompt. <strong>Decode</strong> is how fast it writes the reply. Rates are in tokens per second (tok/s). Timings are in milliseconds (ms). Each row links to its own test.</p>
 
     <div class="launcher-grid">
       <div class="scroller">
-        <table class="engine-table" aria-label="Models supported by b70 on Intel Arc Pro B70">
+        <table class="engine-table" aria-label="Arcane on B70, measured tokens per second by model and test">
           <thead>
             <tr>
-              <th scope="col">Model family</th>
-              <th scope="col">Verified B70 speed</th>
-              <th scope="col">Notes</th>
+              <th scope="col">Model &amp; test</th>
+              <th scope="col">Prefill</th>
+              <th scope="col">Decode</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td><strong>Qwen4-35B-A3B</strong> <small style="color:var(--muted);">(XeBit4 / UD-Q4_K_XL / IQ3_S / BF16)</small></td>
-              <td><strong>306.1 / 395.9 / 473.4</strong> (1&times;/2&times;/4&times; XeBit4 + DFlash-2, lossless, v1.6 sweep) &middot; 305.9 (4&times; XeBit4 LMX) &middot; 614.6 agg tok/s (4&times; C=4 MTP)</td>
-              <td>Single 113 MiB <code>Arcane v1.6</code> &middot; lossy Balanced / Speed up to 510.2 / 592.3 tok/s (4&times;) &middot; 4&times; P2P M=2048 Prefill (5,293 tok/s) &middot; Universal Speculative Sampling &middot; Tool Calling &middot; Ollama/Open WebUI &middot; 0 B VRAM HostPrefixCache &middot; 2 MiB VMM KV</td>
+              <th scope="row"><a href="downloads.html#release-results">Qwen4-35B-A3B</a><br><small>XeBit4 + DFlash-2 · 4× · v1.6</small></th>
+              <td>1,285.5<br><small>3 short prompts</small></td>
+              <td><strong>473.4 Lossless</strong><br><small>510.2 Balanced · 592.3 Speed</small></td>
             </tr>
             <tr>
-              <td><strong>Inkling-2-Mini</strong> <small style="color:var(--muted);">(UD-IQ4_XS / IQ2_S)</small></td>
-              <td><strong>165.4 / 244.2</strong> (1&times;/4&times; lossless, v1.6 sweep) &middot; 222 / 279 / 295 (1&times;/2&times;/4&times; LMX) &middot; 807 tok/s (wide)</td>
-              <td>Unified native graph + HTTP &middot; <strong>512K ctx on 1&times; B70</strong> (16.1 GiB VMM) &middot; IQ2_S (9.18 GiB, 40.3 tok/s)</td>
+              <th scope="row"><a href="docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Qwen4-35B-A3B</a><br><small>XeBit4 + DFlash-2 · 4× · lab</small></th>
+              <td>6,341.5<br><small>10,240 tokens</small></td>
+              <td><strong>454.5 Lossless</strong><br><small>Direct GPU transfers</small></td>
             </tr>
             <tr>
-              <td><strong>MiniCPM5-2B, LFM3-1.7B &amp; Gemma-4 E4B</strong></td>
-              <td><strong>181.0</strong> &middot; <strong>113.8</strong> (<a href="https://github.com/steveseguin/b70-optimization-lab/issues/212">1.23 GiB reported with 256K configured; occupied context unreported</a>) &middot; <strong>86.3 tok/s</strong> (3.00 GiB)</td>
-              <td><code>Arcane v1.6</code> lossless sweep: Gemma-4 26B-A4B + MTP 122.1 / 151.1 tok/s (1&times;/2&times;) &middot; Qwen3.8-27B Q4_K_M + MTP 54.3 / 84.5 tok/s (1&times;/2&times;) &middot; All-Graph HostPrefixCache &middot; 12.3&times; LFM3-NVFP4</td>
+              <th scope="row"><a href="docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Inkling-2-Mini</a><br><small>DFlash-2 · 4× · lab</small></th>
+              <td>Not measured</td>
+              <td><strong>293.8 Lossless</strong><br><small>347.5 Balanced</small></td>
             </tr>
             <tr>
-              <td><strong>Qwen3.5-9B &amp; Phi-4-mini</strong> <small style="color:var(--muted);">(Q8_0)</small></td>
-              <td><strong>45.0</strong> &middot; <strong>59.7 tok/s</strong> (1&times;)</td>
-              <td>Native B70 &middot; FP16 &amp; Q8 KV &middot; up to 4&times; TP</td>
+              <th scope="row"><a href="docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json">Ornith-1.5-35B-A3B</a><br><small>Q4_K_M + MTP=2 · lab</small></th>
+              <td>70.95 ms (2×)<br>79.4 ms (4×)</td>
+              <td><strong>220.3</strong> (2×) · <strong>237.5</strong> (4×)<br><small>Lossless</small></td>
             </tr>
             <tr>
-              <td><strong>Gemma 4 12B &amp; Qwen3-14B</strong> <small style="color:var(--muted);">(Q8_0 / Q4_K_M)</small></td>
-              <td><strong>30.7</strong> &middot; <strong>33.7 tok/s</strong> (1&times;)</td>
-              <td>Native B70 &middot; FP16 &amp; Q8 KV</td>
+              <th scope="row"><a href="docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json">GLM-4.7-Flash</a><br><small>MLA + PromptLookup · lab</small></th>
+              <td><strong>1,089.5</strong> (1×)<br><strong>1,481.6</strong> (2×)<br><small>256 tokens</small></td>
+              <td>106.8 on code (1×)<br><small>Lossless · lookup depth 5</small></td>
             </tr>
             <tr>
-              <td><strong>Qwen3.8-27B &amp; Mistral-24B</strong> <small style="color:var(--muted);">(Q4_K_M / Q8_0)</small></td>
-              <td><strong>16.6&ndash;19.8</strong> (1&times;) &middot; <strong>23.6 tok/s</strong> (2&times;)</td>
-              <td>Native B70 &middot; 1&times;/2&times;/4&times; TP &middot; 96/96 exact</td>
+              <th scope="row"><a href="downloads.html#lab-results">Ternary-Bonsai-2.5-27B</a><br><small>PTQ1_0 · 5.8 GiB · 1× · lab</small></th>
+              <td>125.8 Lossless<br><small>678.3 Balanced (XMX)<br>256 tokens</small></td>
+              <td><strong>43.9 Lossless</strong><br><small>MTP=3</small></td>
             </tr>
             <tr>
-              <td><strong>Other GGUF models</strong> <small style="color:var(--muted);">(Gemma 4 26B MoE, LFM2.5, &hellip;)</small></td>
-              <td>Gemma 4 26B <strong>122</strong> &middot; LFM2.5 <strong>138 tok/s</strong></td>
-              <td>Automatic <code>llama.cpp</code> fallback</td>
+              <th scope="row"><a href="downloads.html#lab-results">LFM3-1.7B</a><br><small>NVFP4 · 1× · lab</small></th>
+              <td>Not measured</td>
+              <td>199.6 on code<br>137.8 on refactoring<br><small>Lossless · lookup depth 5</small></td>
+            </tr>
+            <tr>
+              <th scope="row"><a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">LFM2-VL-1.6B</a><br><small>Q8_0 · 1× · lab</small></th>
+              <td>323.7 ms<br><small>To first token after image encoding</small></td>
+              <td>219.5 on a table image<br><small>Lossless · 1024 × 1024</small></td>
             </tr>
           </tbody>
         </table>
-        <p style="margin:10px 0 0;font-size:.9em;color:var(--muted);">v1.6 numbers: single-user decode, mean of 3 fixed prompts, gen 256, ctx 8K, fresh process per prompt, 0 new GPU faults (<a href="docs/release-notes/arcane-v1.6-sweep-receipts.json">receipt</a> &middot; <a href="docs/release-notes/arcane-v1.6-universal.md">release notes</a>). <strong>Lossless</strong> is bit-exact with an FP16 KV cache; Balanced and Speed are lossy options and never the headline.</p>
-        <p style="margin:8px 0 0;"><img src="docs/assets/arcane-v1.6-b70-qwen4-chart.png" alt="Arcane v1.6 on Intel Arc Pro B70: single-user decode tok/s, Lossless vs Balanced vs Speed" style="max-width:100%;height:auto;" loading="lazy"></p>
+        <p class="install-note" style="margin-top:10px;"><strong>Lossless</strong> keeps the full 16-bit KV cache and checks draft tokens against the same model. Balanced and Speed are opt-in, lossy modes. The <a href="docs/release-notes/arcane-v1.6-sweep-receipts.json">v1.6 release test</a> averages three single-user runs. Lab rows use newer builds and different prompts. “Not measured” applies only to the linked test.</p>
+        <div class="install-links">
+          <a href="downloads.html#release-results">Release numbers &rarr;</a>
+          <a href="downloads.html#lab-results">Lab results &amp; test details &rarr;</a>
+        </div>
       </div>
 
       <div class="install-box">
-        <p class="eyebrow">Quick start on Linux x86_64 · Zero oneAPI</p>
-        <div class="release-code"><button class="release-copy" type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(this.nextElementSibling.textContent.trim()).then(()=>{this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1500)})">Copy</button><pre style="margin:0;font:inherit;background:transparent;color:inherit;border:0;padding:0;">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
-b70 run inkling-2-mini
-b70 serve /path/to/any-model.gguf</pre></div>
-        <p class="install-note">Auto-downloads the zero-oneAPI B70 runtime with SHA-256 verification, exposes an OpenAI API (<code>:8001</code>) across multiple cards, and includes a live terminal monitor (<code>b70 top</code>) plus Web Dashboard (<code>b70 ui</code>).</p>
+        <p class="eyebrow">Quick start · Linux x86_64</p>
+        <div class="release-code"><button class="release-copy" type="button" aria-controls="quick-start">Copy</button><pre id="quick-start" style="margin:0;font:inherit;background:transparent;color:inherit;border:0;padding:0;">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+b70 doctor
+b70 run inkling-2-mini</pre></div>
+        <p class="install-note">The CLI checks the Arcane v1.6 download against its SHA-256 hash. You’ll need the Intel GPU driver. The bundle includes the SYCL runtime.</p>
         <div class="install-links">
-          <a href="downloads.html">Downloads &amp; CLI guide &rarr;</a>
-          <a href="own-runtime.html">How the engine works &rarr;</a>
+          <a href="downloads.html#cli-install">CLI &amp; local API &rarr;</a>
+          <a href="downloads.html#universal-release">Get the binary &rarr;</a>
         </div>
+        <p class="eyebrow" style="margin-top:20px;">Multimodal · current source</p>
+        <p class="install-note">Read screenshots with <strong>LFM2-VL-1.6B</strong> or ask Qwen4 about a video. Arcane uses Xe2 XMX DPAS for its vision transformer (ViT) and 3D M-RoPE to keep track of multiple frames.</p>
+        <p class="install-note">On compatible single-slot launches, the CLI automatically attaches a matching <code>mmproj</code> from disk. Drop media into the built-in playground at <code>GET /ui</code>. With a speech helper, Open WebUI can send microphone audio to <code>POST /v1/audio/transcriptions</code> on the same port.</p>
+        <div class="install-links">
+          <a href="downloads.html#multimodal">Set up images, video &amp; audio &rarr;</a>
+        </div>
+        <p class="eyebrow" style="margin-top:20px;">Qwen4 · v1.6 single-user decode</p>
+        <a href="docs/assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png"><img src="docs/assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png" alt="Enlarge the Qwen4 chart comparing Lossless, Balanced and Speed decode on one, two and four B70s" style="max-width:100%;height:auto;" loading="lazy"></a>
       </div>
     </div>
   </div>
@@ -653,41 +676,39 @@ b70 serve /path/to/any-model.gguf</pre></div>
 <section id="by-cards" aria-labelledby="t-by-cards">
   <div class="wrap">
     <h2 id="t-by-cards">Start by how many B70 cards you have</h2>
-    <p class="sub">Each Arc Pro B70 has 32&nbsp;GB of VRAM. Pick the lane that matches your machine, or expand the full benchmark archive below.</p>
+    <p class="sub">Each Arc Pro B70 has 32&nbsp;GB of VRAM. The Arcane speeds below are single-user Lossless results from the v1.6 release.</p>
     <div class="tier-grid">
       <article class="tier-card">
-        <p class="eyebrow">1 Card &middot; 32 GB VRAM</p>
-        <h3>Everyday fast local chat</h3>
+        <p class="eyebrow">1 card &middot; 32 GB VRAM</p>
+        <h3>Everyday local chat</h3>
         <ul>
-          <li><strong>Qwen4-35B-A3B</strong> &mdash; <strong>263&ndash;320 tok/s</strong> XeBit4 / <strong>215 tok/s</strong> UD-Q4_K_XL (165.1 LMX) / <strong>154&ndash;165 tok/s</strong> 16.8 GiB IQ3_S (<code>b70 run qwen4-35b-a3b</code>)</li>
-          <li><strong>Inkling-2-Mini</strong> &mdash; 195&ndash;255 tok/s (<code>b70 run inkling-2-mini</code>)</li>
-          <li><strong>Qwen3.5-9B / Gemma 4 12B &amp; 26B MoE / Qwen3-14B / Phi-4</strong> &mdash; 31&ndash;68 tok/s native B70</li>
-          <li><strong>Qwen3.8-27B</strong> (14.5&ndash;16.6 tok/s 1&times;, 21&ndash;24 tok/s 2&times;) &middot; <strong>Gemma 4 26B</strong> (854 tok/s XMX pref)</li>
+          <li><strong>Inkling-2-Mini</strong> with DFlash-2 wrote 165.4 tok/s. Try the quick start above.</li>
+          <li><strong>Qwen4-35B-A3B</strong> with DFlash-2 wrote 306.1 tok/s on XeBit4, 252.8 on UD-Q4_K_XL and 197.9 on IQ3_S.</li>
+          <li><strong>Gemma 4 26B-A4B</strong> wrote 122.1 tok/s and <strong>Qwen3.8-27B</strong> wrote 54.3 with MTP.</li>
         </ul>
-        <div class="tier-link"><a href="guides.html">Filter 1-card recipes &rarr;</a></div>
+        <div class="tier-link"><a href="downloads.html#release-results">Compare the weights &rarr;</a></div>
       </article>
 
       <article class="tier-card">
-        <p class="eyebrow">2&ndash;4 Cards &middot; 64&ndash;128 GB VRAM</p>
-        <h3>Multi-card speed &amp; big models</h3>
+        <p class="eyebrow">2&ndash;4 cards &middot; 64&ndash;128 GB VRAM</p>
+        <h3>Faster replies or shared chat</h3>
         <ul>
-          <li><strong>Qwen4-35B-A3B TP=2 / TP=4</strong> &mdash; <strong>305.9 tok/s</strong> 4&times; XeBit4 &amp; <strong>262.3</strong> 4&times; UD-Q4_K_XL LMX; <strong>432&ndash;445 tok/s</strong> 4&times; XeBit4, <strong>314&ndash;328</strong> 4&times; Q4, <strong>269&ndash;326</strong> 4&times; Full BF16</li>
-          <li><strong>Inkling-2-Mini TP=2 / TP=4</strong> &mdash; 246&ndash;339 tok/s (278.5 2&times; / 295.4 4&times; LMX), live 1M&ndash;2M context</li>
-          <li><strong>Qwen3.8 27B FP8 shared chat</strong> &mdash; 875 tok/s combined across 64 users (2&times;)</li>
-          <li><strong>Flash-Next 125B</strong> (94 tok/s) &middot; <strong>Laguna S 2.1</strong> code (125 tok/s, 4&times;)</li>
+          <li><strong>Qwen4 XeBit4 + DFlash-2</strong> wrote 395.9 tok/s on two cards and 473.4 on four.</li>
+          <li><strong>Inkling-2-Mini + DFlash-2</strong> wrote 244.2 tok/s on four cards in the release test.</li>
+          <li><strong>Sharing a server?</strong> See the separate Qwen3.8 FP8 test with 64 users on two cards.</li>
         </ul>
-        <div class="tier-link"><a href="own-runtime.html">Multi-card engine details &rarr;</a></div>
+        <div class="tier-link"><a href="#multi-user">See shared throughput &rarr;</a></div>
       </article>
 
       <article class="tier-card" id="deepseek-v41-highlight">
-        <p class="eyebrow">Long tasks &amp; 6 Cards</p>
-        <h3>Past the context limit</h3>
+        <p class="eyebrow">Long prompts &amp; six cards</p>
+        <h3>Room for more context</h3>
         <ul>
-          <li><strong>ctxkeeper</strong> &mdash; keeps 1M+ token coding agents sharp inside a 24K&ndash;32K window (226/228 accuracy; built into <code>b70 --ctxkeeper</code>)</li>
-          <li><strong>DeepSeek V4.1 Flash (6&times;B70)</strong> &mdash; 194K prompt in 302 s, then 130.3 tok/s lossless</li>
-          <li><strong>New to local AI?</strong> Plain-English hardware and quant guides</li>
+          <li><strong>Qwen4</strong> uses hardware-MMU paged KV in 2 MiB pages. The lab checked 128K on four cards and 262,144 tokens (about 262K) on one. These are configured limits.</li>
+          <li><strong>DeepSeek V4.1 Flash</strong> on six B70s read a 194,000-token prompt in 302 seconds, then wrote 130.3 tok/s.</li>
+          <li><a href="#long-tasks"><strong>ctxkeeper</strong></a> keeps older turns searchable outside the live window.</li>
         </ul>
-        <div class="tier-link"><a href="learn.html">Beginner guides &rarr;</a></div>
+        <div class="tier-link"><a href="downloads.html#context">Context tests &rarr;</a> &middot; <a href="own-runtime.html#deepseek-v41">Six-card run &rarr;</a></div>
       </article>
     </div>
   </div>
@@ -696,13 +717,13 @@ b70 serve /path/to/any-model.gguf</pre></div>
 <section id="benchmarks-archive" aria-labelledby="t-archive">
   <div class="wrap">
     <h2 id="t-archive">Benchmarks, comparisons &amp; research archive</h2>
-    <p class="sub">Every measurement links directly to its raw receipt and test conditions. Open any section below to inspect the full numbers.</p>
+    <p class="sub">Open a section to compare earlier tests, check the hardware and read the evidence for each setup.</p>
 
     <div class="archive-stack">
       <details class="archive-drawer" id="drawer-featured">
         <summary>
           <span class="drawer-title">Curated model picks &amp; speed bars</span>
-          <span class="drawer-sub">7 task-by-task picks (chat, code, long docs, shared chat, video) plus smaller models</span>
+          <span class="drawer-sub">8 task-by-task picks (chat, code, long docs, shared chat, video) plus smaller models</span>
         </summary>
         <div class="drawer-body">
 <!-- BEGIN GENERATED FEATURED PICKS -->
@@ -1760,7 +1781,7 @@ b70 serve /path/to/any-model.gguf</pre></div>
       if (!copied) throw new Error("Clipboard copy was rejected");
     };
 
-    document.querySelectorAll("[data-copy-markdown]").forEach((button) => {
+    document.querySelectorAll("[data-copy-markdown], .release-copy").forEach((button) => {
       button.addEventListener("click", async () => {
         const original = button.textContent;
         button.disabled = true;
@@ -1768,9 +1789,13 @@ b70 serve /path/to/any-model.gguf</pre></div>
         button.textContent = "Copying…";
 
         try {
-          const response = await fetch(button.dataset.copyMarkdown, { cache: "no-store" });
-          if (!response.ok) throw new Error(`Markdown fetch failed: ${response.status}`);
-          await copyText(await response.text());
+          if (button.dataset.copyMarkdown) {
+            const response = await fetch(button.dataset.copyMarkdown, { cache: "no-store" });
+            if (!response.ok) throw new Error(`Markdown fetch failed: ${response.status}`);
+            await copyText(await response.text());
+          } else {
+            await copyText(document.getElementById(button.getAttribute("aria-controls")).textContent.trim());
+          }
           button.textContent = "Copied";
           button.classList.add("copied");
         } catch (error) {
@@ -1786,20 +1811,6 @@ b70 serve /path/to/any-model.gguf</pre></div>
         }, 1800);
       });
     });
-  })();
-</script>
-
-<script>
-  (() => {
-    const all = document.getElementById("all-models");
-    if (!all) return;
-    const openFor = () => {
-      const id = decodeURIComponent(location.hash.slice(1));
-      const target = id && document.getElementById(id);
-      if (target && (target === all || all.contains(target) || target.id === "pick")) all.open = true;
-    };
-    window.addEventListener("hashchange", openFor);
-    openFor();
   })();
 </script>
 
@@ -1840,8 +1851,10 @@ b70 serve /path/to/any-model.gguf</pre></div>
   })();
   (() => {
     const openForHash = () => {
-      const id = (location.hash || '').slice(1);
-      if (!id) return;
+      if (!location.hash) return;
+      let id;
+      try { id = decodeURIComponent(location.hash.slice(1)); }
+      catch { return; }
       const target = document.getElementById(id);
       if (!target) return;
       let el = target;

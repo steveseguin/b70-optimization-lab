@@ -2123,11 +2123,15 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
 
     def test_failed_reset_prefill_or_generation_keeps_the_stream_in_step(self):
         # Every failure is raised to the caller, and the next request reads its own replies (no leftover lines).
-        for fail, expect in (("R:1", "reset failed"), ("F:1", "prefill reply"), ("G:1", "failed G")):
+        for fail, err_cls, expect in (
+            ("R:1", RuntimeError, "reset failed"),
+            ("F:1", self.us.ChatRequestError, "bad_request"),
+            ("G:1", RuntimeError, "failed G"),
+        ):
             with self.subTest(fail=fail), tempfile.TemporaryDirectory() as td:
                 w, log = self._worker(Path(td), fail)
                 try:
-                    with self.assertRaises(RuntimeError) as cm:
+                    with self.assertRaises(err_cls) as cm:
                         self._generate(w)
                     self.assertIn(expect, str(cm.exception))
                     gen_n, reason, toks = self._generate(w)

@@ -1,17 +1,26 @@
 """CPU-only tests for Arcane replica startup and wide serving."""
+import base64
 import concurrent.futures
 import contextlib
 import http.client
 import io
 import json
 import os
+from pathlib import Path
+import sys
+import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 
 if __package__:
+    from . import audio_helper_server as audio_server
     from . import universal_server as server
 else:
+    import audio_helper_server as audio_server
     import universal_server as server
 
 
@@ -36,6 +45,23 @@ class FakeEngine:
 
 
 class ReplicaStartupTest(unittest.TestCase):
+    def test_card_groups_use_disjoint_integer_indices(self):
+        parse = server.parse_replica_card_groups
+        self.assertEqual(parse(replica_cards="00, 01; 02,3"), ["0,1", "2,3"])
+        for args in (dict(replica_cards="1;01"), dict(replica_cards="0,01;1,2"),
+                     dict(cards="01,1", replicas=2), dict(cards="1,001")):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "Duplicate card '1'"):
+                parse(**args)
+
+    def test_duplicate_replica_cli_error_precedes_worker_launch(self):
+        with (patch.object(server, "_spawn_replicas", side_effect=AssertionError) as spawn,
+              contextlib.redirect_stderr(io.StringIO()) as err,
+              self.assertRaises(SystemExit) as exit_code):
+            server.main(["--engine-bin", "fake", "--model", "fake.gguf", "--replica-cards", "1;01"])
+        self.assertEqual(exit_code.exception.code, 2)
+        self.assertIn("Duplicate card '1'", err.getvalue())
+        spawn.assert_not_called()
+
     def test_closes_workers_that_finish_after_a_failure(self):
         early = FakeEngine(fail_on_close=True)
         late = FakeEngine()
@@ -337,6 +363,64 @@ class WidePipe(server.EngineWorker):
         return [f"@@TOK {self.next_token}".encode(), b"@@DONE"]
 
 
+class ReplicaHealthTest(unittest.TestCase):
+    def setUp(self):
+        self.first, self.second = WidePipe(), WidePipe()
+        self.first.proc.poll.return_value = self.second.proc.poll.return_value = None
+        self.pool = server.ReplicaPool([server.ReplicaWorker(0, "0", self.first, None),
+                                        server.ReplicaWorker(1, "1", self.second, None)])
+        handler = server.make_http_handler(self.pool, None, "mock", "model", ["0", "1"], 0)
+        self.request = handler.__new__(handler)
+        self.request.path = "/health"
+        self.request._json = Mock()
+
+    def health(self):
+        self.request.do_GET()
+        return self.request._json.call_args.args
+
+    def test_health_without_pool_counts_checks_primary_liveness(self):
+        replica = SimpleNamespace(engine=self.first)
+        pool = SimpleNamespace(primary=replica, replicas=[replica], health_summary=lambda: {})
+        handler = server.make_http_handler(pool, None, "native", "model", ["0"], 0)
+        self.request = handler.__new__(handler)
+        self.request.path = "/health"
+        self.request._json = Mock()
+        code, health = self.health()
+        self.assertEqual((code, health["status"]), (200, "ready"))
+        self.first.proc.poll.return_value = 0
+        code, health = self.health()
+        self.assertEqual((code, health["status"]), (503, "error"))
+
+    def test_acquire_skips_clean_exit_and_broken_peer(self):
+        self.first.proc.poll.return_value = 0
+        chosen = self.pool.acquire()
+        self.assertIs(chosen.engine, self.second)
+        self.assertFalse(self.first.ready)
+        self.assertTrue(self.first.broken)
+        self.assertEqual(self.pool.primary.requests_total, 0)
+        self.pool.release(chosen)
+        self.second.broken = True
+        with self.assertRaisesRegex(RuntimeError, "restart"):
+            self.pool.acquire()
+        self.assertEqual(self.health()[0], 503)
+
+    def test_health_detects_failures_even_without_traffic(self):
+        code, health = self.health()
+        self.assertEqual((code, health["status"]), (200, "ready"))
+        self.first.broken = True
+        code, health = self.health()
+        self.assertEqual((code, health["status"]), (200, "degraded"))
+        self.assertEqual([r["ready"] for r in health["replica_status"]], [False, True])
+        self.assertEqual(health["total_slots"], self.second.slots)
+        self.second.proc.poll.return_value = -9
+        code, health = self.health()
+        self.assertEqual((code, health["status"]), (503, "error"))
+        self.assertEqual(health["total_slots"], 0)
+        self.assertFalse(any(r["ready"] for r in health["replica_status"]))
+        with self.assertRaisesRegex(RuntimeError, "restart"):
+            self.pool.acquire()
+
+
 class WideMtpServingTest(unittest.TestCase):
     def setUp(self):
         self.worker = WidePipe()
@@ -385,6 +469,21 @@ class WideMtpServingTest(unittest.TestCase):
         if response_headers is not None:
             response_headers.update(call.args for call in h.send_header.call_args_list)
         return h.wfile.getvalue()
+
+    def test_api_show_qwen_fallback_defaults_match_chat_prompt(self):
+        try:
+            import jinja2
+        except ImportError:
+            self.skipTest("jinja2 not installed")
+        messages = [{"role": "user", "content": "Hello"}]
+        for arch in ("qwen4exp", "qwen35", "qwen35moe"):
+            with self.subTest(arch=arch):
+                self.worker.arch = arch
+                template, _ = server.resolve_chat_template(self.worker.model_path, arch)
+                show = json.loads(self.http("/api/show", {}, chat_template=template))
+                rendered = jinja2.Template(show["template"]).render(messages=messages, add_generation_prompt=True)
+                segments, _, _ = server.format_chat_segments(arch, messages, "fake-model")
+                self.assertEqual(rendered, "".join(text for text, _ in segments))
 
     def test_image_chat_vision_delimiters(self):
         pic_ids = [9002, 9003]
@@ -971,7 +1070,25 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertEqual(self.result(sched.submit([70], 1, [])), ([71], "length"))
 
 
+class ChatContentTest(unittest.TestCase):
+    def test_input_text_and_text_preserve_turn_order(self):
+        parts = [{"type": "input_text", "text": "Look "}, {"type": "text", "text": "here"},
+                 {"type": "input_image", "text": "ignored"}, {"type": "input_text", "text": " café"}]
+        for arch in ("qwen35", "qwen4exp", "gemma4"):
+            with self.subTest(arch=arch):
+                actual = server.format_chat_segments(arch, [{"role": "user", "content": parts}])
+                expected = server.format_chat_segments(arch, [{"role": "user", "content": "Look here café"}])
+                self.assertEqual(actual, expected)
+
+
 class ToolRequestValidationTest(unittest.TestCase):
+    def test_ollama_preserves_explicit_parallel_indexes_and_ids(self):
+        calls = [{"index": i, "id": f"call_{i}", "function": {"name": "weather", "arguments": "{}"}}
+                 for i in (4, 7)]
+        message = server._ollama_event("mock", {"tool_calls": calls})["message"]
+        self.assertEqual([(c["id"], c["function"]["index"]) for c in message["tool_calls"]],
+                         [("call_4", 4), ("call_7", 7)])
+
     def assert_rejected_before_routing(self, dialect, path, fields):
         pool = Mock()
         pool.primary.engine = FakeEngine()
@@ -1090,19 +1207,46 @@ class HttpTokenizerLockTest(unittest.TestCase):
 
 
 
+class VocabularyHandshakeTest(unittest.TestCase):
+    def load(self, reply):
+        worker = server.EngineWorker.__new__(server.EngineWorker)
+        worker.lock, worker._rx_buf, worker._out_fd = threading.Lock(), bytearray(reply), 101
+        worker._write_all = Mock()
+        with patch.object(server.os, "read", return_value=b""):
+            return worker.load_vocab_pieces()
+
+    def test_blank_line_is_a_valid_empty_piece(self):
+        self.assertEqual(self.load(b"@@VOCAB 3\n41\n\nc3a9\n"), [b"A", b"", "é".encode()])
+
+    def test_eof_and_unterminated_hex_are_truncated_entries(self):
+        for tail in (b"", b"42"):
+            with self.subTest(tail=tail), self.assertRaisesRegex(RuntimeError, "vocab.*piece 1 of 2"):
+                self.load(b"@@VOCAB 2\n41\n" + tail)
+
+    def test_legacy_helper_also_requires_a_complete_piece(self):
+        with patch.object(server.subprocess, "Popen") as popen:
+            popen.return_value.stdout.readline.side_effect = [b"V 2\n", b"41\n", b"42"]
+            with self.assertRaisesRegex(RuntimeError, "vocabulary ended before piece 1 of 2"):
+                server.TokHelper("fake", "fake.gguf")
+            popen.return_value.stdout.close.assert_called_once()
+
+
 class HttpRequestFailureTraceTest(unittest.TestCase):
-    def _post(self, *, stream=False, prefill=False, fail=True, encode_fail=False, invalid=False):
+    WIRE_SIZE = len(b"R\nF 11\nG 42\n")
+
+    def _post(self, *, stream=False, prefill=False, fail=True, encode_fail=False, invalid=False,
+              disconnect=None, native=False):
         worker = server.EngineWorker.__new__(server.EngineWorker)
         worker.arch, worker.eos_id = "phi3", -1
         replica = server.ReplicaWorker(0, "0", worker, None)
-        pool = server.ReplicaPool([replica])
+        self.pool = server.ReplicaPool([replica])
         helper = server.TokHelper.__new__(server.TokHelper)
         helper.lock = threading.Lock()
         helper.p = Mock()
         helper.p.stdout.readline.return_value = b"I 11\n"
         if encode_fail:
             helper.p.stdout.readline.side_effect = RuntimeError("private encoder detail")
-        handler = server.make_http_handler(pool, helper, "tokhelper", "mock", ["0"], 0)
+        handler = server.make_http_handler(self.pool, helper, "tokhelper", "mock", ["0"], 0)
 
         def generate(prompt_ids, *_args, on_prefill, **_kwargs):
             self.assertEqual(prompt_ids, [11])
@@ -1112,13 +1256,20 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
                 raise RuntimeError("private worker detail")
             return 0, "stop"
 
-        worker.generate_with_reason = generate
+        if native:
+            worker.lock, worker.ready = threading.Lock(), True
+            worker._in_fd, worker._out_fd, worker._rx_buf = 101, 102, bytearray()
+            helper.pieces = [b"A"]
+        else:
+            worker.generate_with_reason = generate
         h = handler.__new__(handler)
         req = {"prompt": "private prompt", "max_tokens": 42, "stream": stream}
         if invalid:
             req["stop"] = [0]
         raw = json.dumps(req).encode()
         h.path, h.rfile, h.wfile = "/v1/completions", io.BytesIO(raw), io.BytesIO()
+        if disconnect:
+            h.wfile.write = Mock(side_effect=disconnect)
         h.headers = {"Content-Length": str(len(raw)), "X-Request-Id": "private header"}
         h.send_response = Mock()
         h.send_header, h.end_headers = Mock(), Mock()
@@ -1128,12 +1279,12 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
         self.assertEqual(replica.in_flight, 0)
         return h, stderr.getvalue()
 
-    def _assert_trace(self, h, log, phase, prompt, output):
+    def _assert_trace(self, h, log, phase, prompt, output, error="RuntimeError"):
         headers = dict(call.args for call in h.send_header.call_args_list)
         trace_id = headers["X-Arcane-Trace-Id"]
-        self.assertIn(f"id={trace_id} api=openai", log)
+        self.assertIn(f"request_failure id={trace_id} api=openai", log)
         self.assertIn(f"phase={phase} replica=0 prompt_tokens={prompt} max_tokens={output}", log)
-        self.assertIn("error=RuntimeError", log)
+        self.assertIn(f"error={error}", log)
         self.assertEqual(len(log.splitlines()), 1)
         self.assertEqual(headers["X-Request-Id"], "private header")
         self.assertNotIn("private", log)
@@ -1151,6 +1302,67 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
         self.assertTrue(h.wfile.getvalue().endswith(b"data: [DONE]\n\n"))
         self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42)
 
+    def test_native_pipe_failure_before_first_flush_returns_http_error(self):
+        for op, writes, reads, phase in (
+            ("partial write", [2, BrokenPipeError("private detail")], [], "before"),
+            ("closed stdin", [0], [], "before"),
+            ("reset read", [self.WIRE_SIZE], [OSError("private detail")], "before"),
+            ("reset EOF", [self.WIRE_SIZE], [b""], "before"),
+            ("prefill EOF", [self.WIRE_SIZE], [b"@@OK\n@@FED 1", b""], "before"),
+            ("first batch", [self.WIRE_SIZE], [b"@@OK\n@@FED 1\n", ConnectionResetError("private detail")], "after"),
+            ("generation EOF", [self.WIRE_SIZE], [b"@@OK\n@@FED 1\n", b""], "after"),
+        ):
+            with (self.subTest(op=op),
+                  patch.object(server.os, "write", side_effect=writes),
+                  patch.object(server.os, "read", side_effect=reads)):
+                h, log = self._post(stream=True, native=True)
+                h.send_response.assert_called_once_with(502)
+                body = h.wfile.getvalue()
+                self.assertEqual(json.loads(body)["error"]["type"], "server_error")
+                self.assertNotIn(b"private", body)
+                self._assert_trace(h, log, f"generate-{phase}-prefill-marker", 1, 42, "WorkerPipeError")
+                self.assertFalse(self.pool.primary.engine.ready)
+                with self.assertRaisesRegex(RuntimeError, "restart"):
+                    self.pool.acquire()
+
+    def test_native_pipe_failure_after_token_sends_one_sse_error(self):
+        with (patch.object(server.os, "write", return_value=self.WIRE_SIZE),
+              patch.object(server.os, "read", side_effect=[
+                  b"@@OK\n@@FED 1\n@@TOK 0\n", OSError("private detail")])):
+            h, log = self._post(stream=True, native=True)
+        h.send_response.assert_called_once_with(200)
+        token, error, done, trailing = h.wfile.getvalue().split(b"\n\n")
+        self.assertEqual(json.loads(token.removeprefix(b"data: "))["choices"][0]["text"], "A")
+        self.assertEqual(json.loads(error.removeprefix(b"data: "))["error"]["type"], "server_error")
+        self.assertNotIn(b"private", error)
+        self.assertEqual((done, trailing), (b"data: [DONE]", b""))
+        self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42, "WorkerPipeError")
+        self.assertTrue(self.pool.primary.engine.broken)
+
+    def test_stream_client_disconnect_is_quiet_and_drains_worker(self):
+        for error in (BrokenPipeError, ConnectionResetError, OSError):
+            with (self.subTest(error=error), patch.object(server.os, "write", return_value=self.WIRE_SIZE),
+                  patch.object(server.os, "read", return_value=b"@@OK\n@@FED 1\n@@TOK 0\n@@DONE 1 0\n")):
+                h, log = self._post(stream=True, native=True, disconnect=error)
+                h.send_response.assert_called_once_with(200)
+                h.wfile.write.assert_called_once()
+                self.assertEqual(log, "")
+                self.assertFalse(self.pool.primary.engine.broken)
+
+    def test_client_disconnect_with_failed_drain_retires_worker(self):
+        with (patch.object(server.os, "write", return_value=self.WIRE_SIZE),
+              patch.object(server.selectors, "DefaultSelector"),
+              patch.object(server.os, "read", side_effect=[
+                  b"@@OK\n@@FED 1\n@@TOK 0\n", OSError("private detail")])):
+            h, log = self._post(stream=True, native=True, disconnect=BrokenPipeError)
+        h.send_response.assert_called_once_with(200)
+        h.wfile.write.assert_called_once()
+        self.assertIn("engine drain failed (WorkerPipeError)", log)
+        self.assertNotIn("private", log)
+        self.assertIsNone(self.pool.primary.engine._drain_deadline)
+        with self.assertRaisesRegex(RuntimeError, "restart"):
+            self.pool.acquire()
+
     def test_preparation_failure_has_trace_without_inventing_token_counts(self):
         h, log = self._post(encode_fail=True, stream=True)
         h.send_response.assert_called_once_with(500)
@@ -1162,6 +1374,645 @@ class HttpRequestFailureTraceTest(unittest.TestCase):
                 h, log = self._post(fail=False, invalid=invalid)
                 h.send_response.assert_called_once_with(status)
                 self.assertEqual(log, "")
+
+    def test_nonstream_client_disconnect_does_not_log_or_send_a_second_response(self):
+        for error in (BrokenPipeError, ConnectionResetError):
+            with self.subTest(error=error):
+                h, log = self._post(fail=False, disconnect=error)
+                h.send_response.assert_called_once_with(200)
+                h.wfile.write.assert_called_once()
+                self.assertEqual(log, "")
+                self.assertTrue(h.close_connection)
+
+
+class SingleSlotServerTest(unittest.TestCase):
+    """Real HTTP threads and native pipe codec with synthetic engine replies."""
+
+    def setUp(self):
+        engine = self.engine = server.EngineWorker.__new__(server.EngineWorker)
+        engine.arch, engine.eos_id, engine.ctx, engine.slots = "phi3", -1, 1024, 1
+        engine.has_g2 = engine.supports_sampling = engine.ready = True
+        engine.capabilities = {"vision": "0"}
+        engine.lock, engine._rx_buf = threading.Lock(), bytearray()
+        engine.load_vocab_pieces = lambda: [bytes([i]) for i in range(256)]
+        engine._write_all = self._reply
+        self.commands, self.overrides = [], {}
+        self.tok = server.NativeEngineTokenizer(engine)
+        self.replica = server.ReplicaWorker(0, "0", engine, None)
+        self.pool = server.ReplicaPool([self.replica])
+
+    def _reply(self, wire):
+        self.assertTrue(self.engine.lock.locked())
+        self.assertEqual(self.engine._rx_buf, b"", "previous transaction left unread replies")
+        for line in wire.splitlines():
+            self.commands.append(line)
+            cmd, *args = line.split()
+            if cmd in self.overrides:
+                reply = self.overrides[cmd]
+            elif cmd in (b"E", b"E0"):
+                reply = b"@@IDS " + b" ".join(str(i).encode() for i in bytes.fromhex(args[0].decode()))
+            elif cmd in (b"R", b"S"):
+                reply = b"@@OK"
+            elif cmd == b"I":
+                key, width, height, filename = args
+                self.image = int(width), int(height), Path(os.fsdecode(filename)).read_bytes()
+                reply = b"@@IMG " + key + b" 1 9000"
+            elif cmd == b"F":
+                self.prompt = args
+                reply = b"@@FED 1"
+            elif cmd == b"G2":
+                reply = b"@@TOK " + (b"66" if b"66" in self.prompt else b"65") + b"\n@@DONE 1 0"
+            else:
+                self.fail(f"Unexpected command {cmd!r}")
+            self.engine._rx_buf.extend(reply + b"\n")
+
+    def _start_http(self, **kwargs):
+        handler = server.make_http_handler(self.pool, self.tok, "native", "mock", ["0"], 0, **kwargs)
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(httpd.server_close)
+        thread = threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(httpd.shutdown)
+        self.address = httpd.server_address
+
+    def _request(self, path, body, content_type="application/json", method="POST", **headers):
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+        with contextlib.closing(http.client.HTTPConnection(*self.address, timeout=5)) as conn:
+            conn.request(method, path, body, {"Content-Type": content_type, **headers})
+            response = conn.getresponse()
+            return response.status, response.read(), response.headers
+
+    def _generate_text(self, text):
+        output = text.encode()
+        self.overrides[b"G2"] = b"".join(b"@@TOK %d\n" % t for t in output) + b"@@DONE %d 0" % len(output)
+
+    def test_tool_selection_filters_before_indexing_and_limiting(self):
+        self._start_http(tool_dialect="chatml_qwen")
+        tools = [{"type": "function", "function": {"name": name}} for name in ("weather", "clock")]
+        grouped = ('<tool_call>[{"name":"unknown"},{"name":"weather"},'
+                   '{"name":"clock","arguments":{"zone":"UTC"}}]</tool_call>')
+        bare = "<function=clock></function>"
+        wrong = '<tool_call>{"name":"weather"}</tool_call><function=weather></function>'
+        cases = [
+            (grouped + bare, {}, ["weather", "clock", "clock"]),
+            (grouped + bare, {"parallel_tool_calls": False}, ["weather"]),
+            (grouped + bare, {"tool_choice": tools[1], "parallel_tool_calls": False}, ["clock"]),
+            (wrong, {"tool_choice": tools[1]}, []),
+            ('<tool_call>{"name":"unknown"}</tool_call><function=unknown></function>', {}, []),
+        ]
+        for output, fields, expected in cases:
+            self._generate_text(output)
+            for stream in (False, True):
+                with self.subTest(output=output, fields=fields, stream=stream):
+                    status, raw, _ = self._request("/v1/chat/completions", {
+                        "messages": [{"role": "user", "content": "Check"}], "tools": tools,
+                        "stream": stream, **fields})
+                    self.assertEqual(status, 200, raw)
+                    if stream:
+                        choices = [json.loads(line[6:])["choices"][0] for line in raw.splitlines()
+                                   if line.startswith(b"data: {")]
+                        parts = [choice["delta"] for choice in choices]
+                    else:
+                        choices = json.loads(raw)["choices"]
+                        parts = [choices[0]["message"]]
+                    calls = [call for part in parts for call in part.get("tool_calls", [])]
+                    self.assertEqual([c["function"]["name"] for c in calls], expected)
+                    self.assertEqual(choices[-1]["finish_reason"], "tool_calls" if expected else "stop")
+                    self.assertEqual("".join(p.get("content") or "" for p in parts), "" if expected else output)
+                    if stream:
+                        self.assertEqual([c["index"] for c in calls], list(range(len(expected))))
+                    if expected == ["clock"]:
+                        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"zone": "UTC"})
+
+    def test_named_single_call_through_anthropic_and_ollama_adapters(self):
+        self._start_http(tool_dialect="generic_json")
+        self._generate_text('[{"name":"other"},{"name":"weather"},{"name":"clock"},{"name":"clock"}]')
+        messages = [{"role": "user", "content": "Check"}]
+        tools = [{"name": "weather"}, {"name": "clock"}]
+        status, raw, _ = self._request("/v1/messages", {
+            "messages": messages, "max_tokens": 128, "tools": tools,
+            "tool_choice": {"type": "tool", "name": "clock", "disable_parallel_tool_use": True}})
+        self.assertEqual(status, 200, raw)
+        reply = json.loads(raw)
+        self.assertEqual(reply["stop_reason"], "tool_use")
+        self.assertEqual([(b["type"], b["name"]) for b in reply["content"]], [("tool_use", "clock")])
+
+        functions = [{"type": "function", "function": tool} for tool in tools]
+        status, raw, _ = self._request("/api/chat", {
+            "messages": messages, "tools": functions, "tool_choice": functions[1], "parallel_tool_calls": False})
+        self.assertEqual(status, 200, raw)
+        rows = [json.loads(line) for line in raw.splitlines()]
+        calls = [c for row in rows for c in row["message"].get("tool_calls", [])]
+        self.assertEqual([c["function"]["name"] for c in calls], ["clock"])
+
+    def test_openai_completion_limits_and_single_choice_only(self):
+        self._start_http()
+        for path, body in (("/v1/completions", {"prompt": "hi"}),
+                           ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})):
+            before = self.replica.requests_total
+            for field, values in (("n", [0, 2, True, "1", None]),
+                                  ("max_completion_tokens", [-1, 2**31, 1.5, False, "3"])):
+                for value in values:
+                    with self.subTest(path=path, field=field, value=value):
+                        status, raw, headers = self._request(path, {**body, field: value, "stream": True})
+                        self.assertEqual(status, 400, raw)
+                        self.assertEqual(headers.get_content_type(), "application/json")
+                        self.assertIn(field, json.loads(raw)["error"]["message"])
+            self.assertEqual(self.replica.requests_total, before)
+            for limits, expected in (({"max_completion_tokens": 7}, 7),
+                                     ({"max_completion_tokens": 3, "max_tokens": 9}, 3),
+                                     ({"max_completion_tokens": None, "max_tokens": 5}, 5)):
+                status, raw, _ = self._request(path, {**body, "n": 1, **limits})
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(self.commands[-1].split()[:2], [b"G2", str(expected).encode()])
+            status, raw, _ = self._request(path, {**body, "max_completion_tokens": 0, "max_tokens": 9})
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw)["usage"]["completion_tokens"], 0)
+
+    def test_stream_values_on_all_generation_routes(self):
+        self._start_http()
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
+        for path, body in (("/v1/completions", {"prompt": "hi"}), ("/v1/chat/completions", chat),
+                           ("/v1/messages", {**chat, "max_tokens": 3}), ("/api/chat", chat),
+                           ("/api/generate", {"prompt": "hi"})):
+            for value in ("false", "0", "true", "maybe", 2, [], None):
+                with self.subTest(path=path, stream=value):
+                    before = self.replica.requests_total
+                    status, raw, headers = self._request(path, {**body, "stream": value})
+                    if value == "true":
+                        self.assertEqual(status, 200, raw)
+                        expected = "application/x-ndjson" if path.startswith("/api/") else "text/event-stream"
+                        self.assertEqual(headers.get_content_type(), expected)
+                    else:
+                        self.assertEqual(headers.get_content_type(), "application/json")
+                        if value in ("false", "0"):
+                            self.assertEqual(status, 200, raw)
+                            self.assertNotIn("error", json.loads(raw))
+                        else:
+                            self.assertEqual(status, 400, raw)
+                            self.assertIn("stream", str(json.loads(raw)["error"]))
+                            self.assertEqual(self.replica.requests_total, before)
+
+    def test_ollama_lifecycle_probes_skip_worker_but_image_only_prompts_generate(self):
+        self.engine.capabilities["vision"] = "1"
+        self._start_http()
+        for path, empty in (("/api/chat", {"messages": []}), ("/api/generate", {"prompt": ""})):
+            for body, reason in (({}, "load"), ({**empty, "keep_alive": "5m"}, "load"),
+                                 ({"keep_alive": 0}, "unload"), ({**empty, "keep_alive": "0s"}, "unload")):
+                for stream in (False, True):
+                    with self.subTest(path=path, body=body, stream=stream):
+                        status, raw, headers = self._request(path, {"model": "mock", "stream": stream, **body})
+                        self.assertEqual(status, 200, raw)
+                        self.assertEqual(headers.get_content_type(),
+                                         "application/x-ndjson" if stream else "application/json")
+                        event = json.loads(raw)
+                        self.assertEqual((event["done"], event["done_reason"], event["eval_count"]), (True, reason, 0))
+                        self.assertEqual(event["message"]["content"] if path == "/api/chat" else event["response"], "")
+            self.assertEqual(self._request(path, {"model": "missing", **empty})[0], 404)
+            self.assertEqual(self._request(path, {"stream": "invalid", **empty})[0], 400)
+        self.assertEqual(self.replica.requests_total, 0)
+        self.assertFalse(self.commands)
+        image = base64.b64encode(b"P6\n1 1\n255\n\xff\x00\x00").decode()
+        status, raw, _ = self._request("/api/generate", {"images": [image], "stream": False, "keep_alive": 0})
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)["eval_count"], 1)
+        self.assertIn(b"9000", self.prompt)
+
+    def test_anthropic_stop_sequence_or_internal_delimiter(self):
+        self._start_http()
+        body = {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}],
+                "stop_sequences": ["later", "éEND"]}
+        for delimiter, reason, sequence in (("éEND", "stop_sequence", "éEND"), ("<|end|>", "end_turn", None)):
+            self._generate_text("hello" + delimiter + "later")
+            for stream in (False, True):
+                with self.subTest(delimiter=delimiter, stream=stream):
+                    status, raw, _ = self._request("/v1/messages", {**body, "stream": stream})
+                    self.assertEqual(status, 200, raw)
+                    if stream:
+                        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: ")]
+                        self.assertEqual([e["type"] for e in events[-2:]], ["message_delta", "message_stop"])
+                        text = "".join(e["delta"]["text"] for e in events if e["type"] == "content_block_delta")
+                        final = events[-2]["delta"]
+                    else:
+                        final = json.loads(raw)
+                        text = final["content"][0]["text"]
+                    self.assertEqual(text, "hello")
+                    self.assertEqual((final["stop_reason"], final["stop_sequence"]), (reason, sequence))
+
+    def test_anthropic_schema_rejected_before_routing(self):
+        self._start_http()
+        for stream in (False, True):
+            status, raw, headers = self._request("/v1/messages", {
+                "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "stream": stream,
+                "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}})
+            self.assertEqual(status, 400, raw)
+            self.assertEqual(headers.get_content_type(), "application/json")
+            error = json.loads(raw)["error"]
+            self.assertEqual(error["type"], "invalid_request_error")
+            self.assertIn("output_config.format", error["message"])
+        self.assertEqual(self.replica.requests_total, 0)
+
+    def test_anthropic_multimodal_tool_result_keeps_error_prefix(self):
+        image = {"type": "image", "source": {"type": "url", "url": "https://example.test/error.png"}}
+        text = {"type": "text", "text": "failure"}
+        for content in ([image], [text, image], [image, text]):
+            result = {"type": "tool_result", "tool_use_id": "id1", "content": content}
+            parts = server._anthropic_tool_result(result)["content"]
+            self.assertIn({"type": "image_url", "image_url": {"url": image["source"]["url"]}}, parts)
+            failed = server._anthropic_tool_result({**result, "is_error": True})
+            self.assertEqual(failed["content"], [{"type": "text", "text": "Error: "}, *parts])
+        for content in ("failure", [text]):
+            failed = server._anthropic_tool_result({"tool_use_id": "id1", "is_error": True, "content": content})
+            self.assertEqual(failed["content"], "Error: failure")
+
+    def test_ollama_parallel_tool_calls_have_distinct_indexes_and_ids(self):
+        self._start_http(tool_dialect="chatml_qwen", chat_template="<tool_call>")
+        output = b''.join(b'<tool_call>{"name":"weather","arguments":{"city":"' + city + b'"}}</tool_call>'
+                          for city in (b"Paris", b"Rome"))
+        self.overrides[b"G2"] = b"".join(b"@@TOK %d\n" % t for t in output) + b"@@DONE %d 0" % len(output)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                status, raw, _ = self._request("/api/chat", {
+                    "model": "mock", "messages": [{"role": "user", "content": "Check both cities"}],
+                    "tools": [{"type": "function", "function": {"name": "weather"}}], "stream": stream})
+                self.assertEqual(status, 200, raw)
+                rows = [json.loads(line) for line in raw.splitlines()] if stream else [json.loads(raw)]
+                calls = [c for row in rows for c in row["message"].get("tool_calls", [])]
+                self.assertEqual([c["function"] for c in calls], [
+                    {"index": 0, "name": "weather", "arguments": {"city": "Paris"}},
+                    {"index": 1, "name": "weather", "arguments": {"city": "Rome"}}])
+                self.assertEqual(len({c["id"] for c in calls}), 2)
+                self.assertTrue(all(c["id"].startswith("call_") for c in calls))
+
+    def test_greedy_repetition_penalty_reaches_worker_and_resets(self):
+        self._start_http()
+        for penalty in (1.15, 1.0):
+            status, raw, _ = self._request("/v1/completions", {
+                "prompt": "A", "temperature": 0, "repetition_penalty": penalty,
+                "repetition_last_n": 12, "seed": 42})
+            self.assertEqual(status, 200, raw)
+        self.assertEqual([cmd for cmd in self.commands if cmd.startswith(b"S ")], [
+            b"S temp=0.0 top_p=1.0 top_k=0 min_p=0.0 rep=1.15 rep_n=12 seed=42", b"S reset"])
+
+    def test_overlapping_chat_and_completion_share_one_slot_and_locked_cache(self):
+        first_decoding, both_routed = threading.Event(), threading.Event()
+        read_batch = self.engine._read_lines_batch
+        acquire = self.pool.acquire
+        cache_lock = self.tok._short_cache_lock
+
+        class CheckedCache(dict):
+            def get(self, key):
+                if not cache_lock.locked():
+                    raise AssertionError("unlocked cache lookup")
+                return super().get(key)
+
+        def acquire_replica():
+            replica = acquire()
+            if replica.in_flight == 2:
+                both_routed.set()
+            return replica
+
+        def read_after_overlap():
+            first_decoding.set()
+            self.assertTrue(both_routed.wait(2))
+            return read_batch()
+
+        self.tok._short_cache = CheckedCache()
+        self.engine._read_lines_batch = read_after_overlap
+        self.pool.acquire = acquire_replica
+        self._start_http()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(self._request, "/v1/completions", {"prompt": "A"})
+            self.assertTrue(first_decoding.wait(2))
+            second = executor.submit(self._request, "/v1/chat/completions",
+                                     {"messages": [{"role": "user", "content": "B"}]})
+            for request, expected in ((first, "A"), (second, "B")):
+                status, body, _ = request.result(timeout=5)
+                self.assertEqual(status, 200, body)
+                choice = json.loads(body)["choices"][0]
+                self.assertEqual(choice.get("text") or choice["message"]["content"], expected)
+        self.assertTrue(both_routed.is_set())
+        self.assertFalse(self.engine._rx_buf)
+
+    def test_bounds_before_routing_and_ollama_remaining_context(self):
+        self._start_http()
+        for value in (-1, -0.5, 2**31, 2**63):
+            status, raw, _ = self._request("/v1/completions", {"prompt": "A", "max_tokens": value, "stream": True})
+            self.assertEqual(status, 400)
+            self.assertIn("max_tokens", json.loads(raw)["error"]["message"])
+        self.assertEqual(self.replica.requests_total, 0)
+        self.assertFalse(self.commands)
+        self.assertEqual(self._request("/v1/completions", {"prompt": "A", "max_tokens": 2**31 - 1})[0], 200)
+        self.assertEqual(self.commands[-1], b"G2 2147483647")
+        for path in ("/api/chat", "/api/generate"):
+            body = {"stream": False, "prompt": "A", "messages": [{"role": "user", "content": "A"}]}
+            for value in (-2, 2**31):
+                self.assertEqual(self._request(path, {**body, "options": {"num_predict": value}})[0], 400)
+            self.assertEqual(self._request(path, {**body, "options": {"num_predict": -1}})[0], 200)
+            self.assertEqual(int(self.commands[-1].split()[1]), self.engine.ctx - len(self.prompt))
+
+    def test_request_rejections_do_not_poison_next_stream_or_return_500(self):
+        self._start_http()
+        for cmd, reason in ((b"S", b"bad_sampling"), (b"F", b"bad_request"), (b"G2", b"bad_request")):
+            for stream in (True, False):
+                with self.subTest(cmd=cmd, stream=stream):
+                    self.overrides[cmd] = b"@@ERR " + reason + b" rejected"
+                    status, raw, _ = self._request("/v1/completions",
+                                                   {"prompt": "A", "temperature": 0.7, "stream": stream})
+                    self.assertEqual(status, 400, raw)
+                    self.assertEqual(json.loads(raw)["error"]["type"], "invalid_request_error")
+                    self.assertIn(reason, raw)
+                    self.overrides.clear()
+                    self.assertEqual(self._request("/v1/completions", {"prompt": "B"})[0], 200)
+
+    def test_callback_failure_drains_current_and_later_batches_before_reuse(self):
+        for same_batch in (False, True):
+            with self.subTest(same_batch=same_batch):
+                tail = b"@@TOK 3\n@@DONE 3 0"
+                self.overrides[b"G2"] = b"@@TOK 1\n@@TOK 2" + (b"\n" + tail if same_batch else b"")
+                callback = Mock(side_effect=ValueError("client callback failed"))
+                with patch.object(self.engine, "_read_pipe", return_value=tail + b"\n") as read:
+                    with self.assertRaisesRegex(ValueError, "client callback failed"):
+                        self.engine.generate_with_reason([65], 3, [], callback)
+                self.assertEqual(read.call_count, 0 if same_batch else 1)
+                callback.assert_called_once_with(1)
+                self.overrides.clear()
+                tokens = []
+                self.engine.generate_with_reason([66], 1, [], tokens.append)
+                self.assertEqual(tokens, [66])
+
+    def test_callback_drain_eof_or_partial_line_timeout_disables_worker(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.engine._out_fd = read_fd
+        self.engine._drain_timeout = 0.05
+        self.overrides[b"G2"] = b"@@TOK 65"
+        with os.fdopen(write_fd, "wb", buffering=0) as writer:
+            for eof in (False, True):
+                self.engine.ready, self.engine.broken = True, False
+                if eof:
+                    writer.close()
+                else:
+                    writer.write(b"@@DO")
+                with contextlib.redirect_stderr(io.StringIO()) as log, self.assertRaisesRegex(ValueError, "callback"):
+                    self.engine.generate_with_reason([65], 2, [], Mock(side_effect=ValueError("callback")))
+                self.assertIn("EOFError" if eof else "TimeoutError", log.getvalue())
+                self.assertFalse(self.engine.ready)
+                with self.assertRaisesRegex(RuntimeError, "restart"):
+                    self.pool.acquire()
+                self.engine._rx_buf.clear()
+
+    def test_main_port_transcriptions_and_preflight(self):
+        helper = Mock()
+        helper.transcribe.return_value = "café"
+        self._start_http(audio_helper=helper)
+        audio = b"RIFF\x00\xff\r\nWAVE\r\n--not-a-delimiter\r\n"
+        for path in ("/v1/audio/transcriptions", "/audio/transcriptions"):
+            status, _, headers = self._request(path, b"", method="OPTIONS")
+            self.assertEqual(status, 204)
+            self.assertEqual(headers["Access-Control-Allow-Origin"], "*")
+            self.assertIn("POST", headers["Access-Control-Allow-Methods"])
+            for fmt in (None, "json", "text", "verbose_json"):
+                fields = (("model", "whisper-1"),) + ((("response_format", fmt),) if fmt else ())
+                payload, mime = server._audio_multipart(fields, audio, "wav")
+                status, raw, headers = self._request(path, payload, mime)
+                self.assertEqual(status, 200, raw)
+                helper.transcribe.assert_called_with(audio, "wav")
+                if fmt == "text":
+                    self.assertEqual(headers.get_content_type(), "text/plain")
+                    self.assertEqual(raw.decode(), "café")
+                else:
+                    self.assertEqual(headers.get_content_type(), "application/json")
+                    expected = {"text": "café"}
+                    if fmt == "verbose_json":
+                        expected["task"] = "transcribe"
+                    self.assertEqual(json.loads(raw), expected)
+        self.assertEqual(self.replica.requests_total, 0)
+
+    def test_upload_mime_fallback_size_and_format_errors(self):
+        helper = Mock()
+        helper.transcribe.return_value = "ok"
+        self._start_http(audio_helper=helper)
+        path = "/v1/audio/transcriptions"
+        body, mime = server._audio_multipart((), b"\x1aE\xdf\xa3clip", "webm")
+        self.assertEqual(self._request(path, body.replace(b"audio.webm", b"blob"), mime)[0], 200)
+        helper.transcribe.assert_called_once_with(b"\x1aE\xdf\xa3clip", "webm")
+        bad = server._audio_multipart((("response_format", "srt"),), b"clip", "wav")
+        for payload, ctype in (bad, (body, "application/json"), (body[:-6], mime),
+                               (body.replace(b'name="file"', b'name="other"'), mime)):
+            self.assertEqual(self._request(path, payload, ctype)[0], 400)
+        status, _, _ = self._request(path, b"", mime, **{"Content-Length": str(64 * 1024**2 + 1)})
+        self.assertEqual(status, 413)
+        helper.transcribe.assert_called_once()
+
+    def _chat_part(self, kind, value):
+        msg = {"role": "user", "content": [{"type": kind, kind: value}]}
+        return self._request("/v1/chat/completions", {"messages": [msg], "max_tokens": 1})
+
+    def test_audio_helper_full_endpoint_and_whisper_fallback_paths(self):
+        root = "https://helper.invalid/speech"
+        endpoint = root + "/v1/audio/transcriptions"
+        for suffix in ("", "/v1/", "/v1/audio/transcriptions", "/audio/transcriptions/"):
+            with self.subTest(suffix=suffix), patch.object(server, "_helper_opener") as opener:
+                self.assertEqual(server._helper_base(root + suffix), root + "/v1")
+                send = opener.return_value.open
+                send.side_effect = [HTTPError(endpoint, 405, "Method Not Allowed", {}, None),
+                                    io.BytesIO(b'{"text":" hello "}')]
+                self.assertEqual(server._audio_helper_transcribe(root + suffix, b"clip", "wav"), "hello")
+                self.assertEqual([call.args[0].full_url for call in send.call_args_list],
+                                 [endpoint, root + "/inference"])
+
+    def test_transcription_helper_failures_and_chat_compatibility(self):
+        path = "/v1/audio/transcriptions"
+        endpoint = "https://helper.invalid" + path
+        self._start_http(audio_helper=endpoint)
+        audio = b"RIFF0000WAVE"
+        upload = server._audio_multipart((), audio, "wav")
+        with (patch.object(server, "_normalize_audio_wav", return_value=(audio, "wav")),
+              patch.object(server, "_helper_opener") as opener):
+            send = opener.return_value.open
+            for failure, expected in ((URLError("connection refused"), 502),
+                                      (HTTPError(endpoint, 503, "Unavailable", {}, None), 502),
+                                      (HTTPError(endpoint, 400, "Invalid audio", {}, None), 400)):
+                with self.subTest(failure=str(failure)):
+                    send.side_effect = failure
+                    status, raw, _ = self._request(path, *upload)
+                    self.assertEqual(status, expected, raw)
+                    self.assertEqual(json.loads(raw)["error"]["type"],
+                                     "server_error" if expected == 502 else "invalid_request_error")
+            send.side_effect = [HTTPError(endpoint, 404, "Not Found", {}, None), TimeoutError()]
+            self.assertEqual(self._request(path, *upload)[0], 502)
+            send.side_effect = URLError("connection refused")
+            part = {"data": base64.b64encode(audio).decode(), "format": "wav"}
+            status, raw, _ = self._chat_part("input_audio", part)
+            self.assertEqual(status, 400, raw)
+            self.assertEqual(json.loads(raw)["error"]["type"], "invalid_request_error")
+        self.assertEqual(self.replica.requests_total, 0)
+
+    def test_audio_helper_json_errors_are_never_cached_as_transcripts(self):
+        self._start_http(audio_helper="https://helper.invalid")
+        upload = server._audio_multipart((), b"clip", "wav")
+        with (patch.object(server, "_normalize_audio_wav", return_value=(b"clip", "wav")),
+              patch.object(server, "_helper_opener") as opener):
+            opener.return_value.open.side_effect = [
+                io.BytesIO(b'{"error":{"message":"failed"}}'),
+                io.BytesIO(b'{"error":"failed","text":"ignore"}'),
+                io.BytesIO(b" plain transcript\n"),
+            ]
+            for expected in (502, 502, 200):
+                status, raw, _ = self._request("/v1/audio/transcriptions", *upload)
+                self.assertEqual(status, expected, raw)
+            self.assertEqual(json.loads(raw), {"text": "plain transcript"})
+
+    def test_command_audio_helper_rejects_json_errors_but_preserves_stdout(self):
+        process = Mock(returncode=0)
+        process.communicate.side_effect = [(b'{"error":"failed"}', b""), (b" 123\n", b"")]
+        helper = server.AudioHelper("cmd", ["transcribe", "{wav}"], popen=Mock(return_value=process))
+        with self.assertRaises(server.ChatRequestError):
+            helper._run_command(b"clip", "wav")
+        self.assertEqual(helper._run_command(b"clip", "wav"), "123")
+
+    def test_missing_audio_helper_suggestions(self):
+        self._start_http()
+        upload = server._audio_multipart((), b"clip", "mp3")
+        for status, raw, _ in (self._request("/v1/audio/transcriptions", *upload),
+                               self._chat_part("audio_url", "clip.wav"), self._chat_part("input_audio", {})):
+            self.assertEqual(status, 400)
+            error = json.loads(raw)["error"]
+            self.assertEqual(error["type"], "invalid_request_error")
+            for hint in ("--audio-helper asr", "--audio-helper whisper:<model.bin>", "/v1/audio/transcriptions"):
+                self.assertIn(hint, error["message"])
+        self.assertEqual(self.replica.requests_total, 0)
+
+    def test_sibling_projector_hint_before_image_or_video_load(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.engine.model_path = str(Path(root) / "mock.gguf")
+            self._start_http()
+            status, raw, _ = self._chat_part("image_url", "unused.png")
+            self.assertEqual(status, 400)
+            self.assertIn(b"--vision-helper qwen3.5-4b", raw)
+            projector = Path(root) / "mock-mmproj-f16.gguf"
+            projector.touch()
+            for kind in ("image_url", "video_url"):
+                status, raw, _ = self._chat_part(kind, "unused")
+                self.assertEqual(status, 400)
+                self.assertIn(f"--vision {projector}", json.loads(raw)["error"]["message"])
+            self.assertEqual(self.replica.requests_total, 0)
+
+    def test_svg_forms_render_through_the_rgb_vision_path(self):
+        self.engine.capabilities["vision"] = "1"
+        self._start_http()
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 1">'
+               '<rect width="2" height="1" fill="red"/></svg>')
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"ARCANE_IMAGE_ROOT": root}):
+            (Path(root) / "sample.svg").write_text(svg, encoding="utf-8")
+            for source in ("data:image/svg+xml," + quote(svg), "sample.svg",
+                           "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()):
+                status, raw, _ = self._chat_part("image_url", {"url": source})
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(self.image, (4, 1, bytes.fromhex("ff0000 ff0000 ffffff ffffff")))
+                self.assertIn(b"9000", self.prompt)
+        big = svg.replace('viewBox=', 'width="8192" height="2048" viewBox=')
+        self.assertEqual(server._read_image("data:image/svg+xml," + quote(big))[:2], (2048, 512))
+
+    def test_unsafe_svg_is_400_before_ffmpeg_or_engine(self):
+        self.engine.capabilities["vision"] = "1"
+        self._start_http()
+        with patch.object(server.subprocess, "run") as render:
+            for svg in ('<!ENTITY name "text"><svg/>', '<!DOCTYPE svg><svg/>',
+                        '<svg><image href="file:///etc/passwd"/></svg>',
+                        '<svg xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="https://example.org/"/></svg>',
+                        '<svg><image href="&#104;ttp://example.org/"/></svg>',
+                        '<svg><style>rect {fill:url(file:///tmp/a)}</style></svg>',
+                        r'<svg><rect fill="\75rl(https://example.org/)"/></svg>',
+                        '<svg><g id="a&#92;b"/></svg>',
+                        '<svg><script/></svg>', '<svg><foreignObject/></svg>',
+                        '<svg xmlns:s="http://www.w3.org/2000/svg"><g><s:SCRIPT/></g></svg>',
+                        '<svg onload="x"/>', '<svg xmlns:e="urn:test"><rect e:OnClick="x"/></svg>'):
+                with self.subTest(svg=svg):
+                    status, raw, _ = self._chat_part("image_url", "data:image/svg+xml," + quote(svg))
+                    self.assertEqual(status, 400, raw)
+                    self.assertEqual(json.loads(raw)["error"]["type"], "invalid_request_error")
+            with self.assertRaisesRegex(server.ChatRequestError, "4 MiB"):
+                server._read_image("data:image/svg+xml,<svg/>" + " " * (4 * 1024**2))
+            render.assert_not_called()
+        self.assertEqual(self.replica.requests_total, 0)
+
+
+class AudioDecodeTest(unittest.TestCase):
+    def test_verbose_ffmpeg_drains_stderr_and_keeps_only_last_64_kib(self):
+        # Use real pipes. The child must finish writing stderr before it can emit PCM.
+        popen = audio_server.subprocess.Popen
+        noisy = "import sys\nsys.stderr.buffer.write(b'x' * (2 * 1024 * 1024))\n"
+
+        def decode(script):
+            def start(_cmd, **kwargs):
+                return popen([sys.executable, "-c", noisy + script], **kwargs)
+
+            with (patch.object(audio_server.subprocess, "Popen", side_effect=start),
+                  patch.object(audio_server, "FFMPEG_TIMEOUT", 3)):
+                return audio_server.ffmpeg_pcm16(b"audio", ffmpeg="fake")
+
+        self.assertEqual(decode("sys.stdout.buffer.write(b'pcm!')"), b"pcm!")
+        # Put the diagnostic exactly at the tail boundary without a preceding newline.
+        with self.assertRaisesRegex(audio_server.AudioError, "unreadable audio: final diagnostic$"):
+            decode("sys.stderr.buffer.write(b'final diagnostic'.ljust(65536))\nsys.exit(1)")
+
+
+class AudioIdleTest(unittest.TestCase):
+    def test_ttl_configuration_and_spec_validation_before_launch(self):
+        args = ["--engine-bin", "engine", "--model", "model"]
+        with patch.dict(os.environ, {"ARCANE_AUDIO_HELPER_IDLE_TTL": "1.5"}):
+            parser = server.build_arg_parser()
+            self.assertEqual(parser.parse_args(args).audio_helper_idle_ttl, 1.5)
+            self.assertEqual(parser.parse_args(args + ["--audio-helper-idle-ttl", "0"]).audio_helper_idle_ttl, 0)
+            popen = Mock()
+            with self.assertRaisesRegex(ValueError, "model file not found"):
+                server.AudioHelper.from_spec("whisper:/nonexistent/model.bin", popen=popen)
+            popen.assert_not_called()
+            for value in ("-1", "inf", "nan"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parser.parse_args(args + ["--audio-helper-idle-ttl", value])
+
+    def test_lazy_start_idle_reap_and_restart_after_concurrent_use(self):
+        entered, release, reaped = threading.Event(), threading.Event(), threading.Event()
+        first, second = (Mock(poll=Mock(return_value=None)) for _ in range(2))
+        first.wait.side_effect = lambda **kwargs: reaped.set()
+        popen = Mock(side_effect=[first, second])
+
+        def transcribe(target, data, fmt):
+            if data == b"first":
+                entered.set()
+                self.assertTrue(release.wait(3))
+            return data.decode()
+
+        with (patch.object(server.AudioHelper, "wait_ready") as ready,
+              patch.object(server, "_normalize_audio_wav", side_effect=lambda data, fmt: (data, fmt)),
+              patch.object(server, "_audio_helper_transcribe", side_effect=transcribe)):
+            helper = server.AudioHelper.from_spec("asr", idle_ttl=0.05, popen=popen)
+            self.addCleanup(helper.close)
+            popen.assert_not_called()
+            ready.assert_not_called()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                ongoing = executor.submit(helper.transcribe, b"first", "wav")
+                try:
+                    self.assertTrue(entered.wait(2))
+                    self.assertEqual(helper.transcribe(b"second", "wav"), "second")
+                    self.assertFalse(reaped.wait(0.12), "idle timer interrupted an active request")
+                finally:
+                    release.set()
+                self.assertEqual(ongoing.result(timeout=2), "first")
+            self.assertTrue(reaped.wait(2))
+            self.assertIsNone(helper.process)
+            first.terminate.assert_called_once()
+            self.assertEqual(helper.transcribe(b"first", "wav"), "first")
+            popen.assert_called_once()
+            self.assertEqual(helper.transcribe(b"third", "wav"), "third")
+            self.assertEqual((popen.call_count, ready.call_count), (2, 2))
+            helper.close()
+            second.terminate.assert_called_once()
 
 
 class PromptLookupWorkerTest(unittest.TestCase):
@@ -1261,6 +2112,49 @@ class MultimodalServingTest(unittest.TestCase):
             reply = json.loads(self.http("/api/generate", {"model": "fake-model", "prompt": "hi", "stream": False}))
             self.assertEqual((reply["response"], reply["done"], reply["done_reason"]), ("", True, "stop"))
         self.http("/api/generate", {"model": "other", "prompt": "hi"}, status=404)
+
+    def test_wide_ollama_rate_counts_only_tokens_after_prefill(self):
+        self.worker.ctx = 8192
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
+        for path, body in (("/api/chat", chat), ("/api/generate", {"prompt": "hi"})):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    # Request, generation, pre-submit notice, three tokens 10 ms apart, finish.
+                    times = [t * 1_000_000 for t in (0, 1, 2, 51, 61, 71, 75)]
+                    with patch.object(server.time, "perf_counter_ns", side_effect=times):
+                        raw = self.http(path, {**body, "stream": stream, "options": {"num_predict": 3}})
+                    rows = [json.loads(line) for line in raw.splitlines()]
+                    content = "".join(r["message"]["content"] if path == "/api/chat" else r["response"]
+                                      for r in rows)
+                    self.assertEqual(len(content), 3)
+                    final = rows[-1]
+                    self.assertEqual(final["prompt_eval_duration"], 50_000_000)
+                    self.assertEqual((final["eval_count"], final["eval_duration"]), (2, 20_000_000))
+                    self.assertEqual(final["eval_count"] * 1e9 / final["eval_duration"], 100)
+        single = json.loads(self.http("/api/chat", {**chat, "stream": False, "options": {"num_predict": 1}}))
+        self.assertNotIn("eval_duration", single)
+        usage = json.loads(self.http("/v1/chat/completions", {**chat, "max_completion_tokens": 3}))["usage"]
+        self.assertEqual(usage["completion_tokens"], 3)
+
+    def test_wide_anthropic_stop_uses_first_match_in_piece_on_cancellation(self):
+        tok = Mock(piece_json_bytes=None)
+        tok.encode.return_value = [64]
+        tok.piece_bytes.side_effect = {65: b"okST", 66: b"OP later", 67: b"ignored"}.__getitem__
+        body = {"max_tokens": 3, "messages": [{"role": "user", "content": "hi"}],
+                "stop_sequences": ["later", "STOP"]}
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                raw = self.http("/v1/messages", {**body, "stream": stream}, tokenizer=tok)
+                if stream:
+                    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: ")]
+                    final = events[-2]["delta"]
+                    self.assertEqual(events[-2]["usage"]["output_tokens"], 2)
+                    self.assertEqual(events[2]["delta"]["text"], "ok")
+                else:
+                    final = json.loads(raw)
+                    self.assertEqual(final["usage"]["output_tokens"], 2)
+                    self.assertEqual(final["content"], [{"type": "text", "text": "ok"}])
+                self.assertEqual((final["stop_reason"], final["stop_sequence"]), ("stop_sequence", "STOP"))
 
     def test_helper_flags_parse_and_validate(self):
         ap = server.build_arg_parser()
@@ -1368,9 +2262,11 @@ class BuiltinChatTemplateFallbackTest(unittest.TestCase):
                 self.assertEqual(rendered.endswith("<think></think>"), effort == "off")
         qwen35 = env.from_string(server.BUILTIN_QWEN35_CHAT_TEMPLATE)
         msgs35 = [m for m in self.MESSAGES if m["role"] != "assistant"]
-        for enable_thinking in (False, True):
-            with self.subTest(arch="qwen35", enable_thinking=enable_thinking):
-                rendered = qwen35.render(messages=msgs35, add_generation_prompt=True, enable_thinking=enable_thinking)
+        for kwargs in ({"enable_thinking": False}, {"enable_thinking": True}, {"reasoning_effort": "high"},
+                       {"reasoning_effort": "off"}, {"enable_thinking": False, "reasoning_effort": "high"}):
+            with self.subTest(arch="qwen35", **kwargs):
+                rendered = qwen35.render(messages=msgs35, add_generation_prompt=True, **kwargs)
+                enable_thinking = server._resolve_thinking("qwen35", kwargs, "q")
                 segs, _, _ = server.format_chat_segments("qwen35", msgs35, "q", enable_thinking=enable_thinking)
                 self.assertEqual(rendered, "".join(text for text, _ in segs))
         tools = [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]

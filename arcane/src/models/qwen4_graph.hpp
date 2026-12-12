@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2011,18 +2012,9 @@ public:
             throw std::runtime_error("Qwen4Graph invalid QSA indexer kpool=" + std::to_string(kpool) +
                                      " / top_k=" + std::to_string(top_k));
         }
-        if (wide_slots > 1 && max_ctx > top_k + kpool - 1) {
-            std::fprintf(stderr,
-                         "[Qwen4Graph] Wide-batch mode (slots=%d): clamping slot_ctx from %d to %d (dense QSA wide limit)\n",
-                         wide_slots, max_ctx, top_k);
-            max_ctx = top_k;
-        }
-        slot_ctx = max_ctx;
+        configure_slot_context();
         n_top_pool = top_k / kpool;
         max_blocks = max_ctx / kpool + 1;
-        // Sparse attention can only trigger once seq_len >= top_k + kpool (nv_blocks > top_k / kpool).
-        // When max_ctx <= top_k + kpool - 1 (<= 2051), skip indexer projection/pooling completely!
-        qsa_can_trigger = (max_ctx > top_k + kpool - 1);
         raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
         // Setup lazy-mmap PLE table (re-open its own MappedFile so it outlives the temporary GGUFFile!)
@@ -3097,11 +3089,9 @@ public:
         idx_dim    = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : 128;
         kpool      = cfg.indexer_kpool > 0 ? cfg.indexer_kpool : 4;
         top_k      = cfg.indexer_top_k > 0 ? cfg.indexer_top_k : 2048;
-        if (wide_slots > 1 && max_ctx > top_k + kpool - 1) max_ctx = top_k;
-        slot_ctx   = (wide_slots > 1) ? std::min(max_ctx, top_k + (kpool - 1)) : max_ctx;
+        configure_slot_context();
         n_top_pool = std::max(1, top_k / kpool);
         max_blocks = (max_ctx + kpool - 1) / kpool + 1;
-        qsa_can_trigger = (wide_slots == 1) && (max_ctx > top_k + (kpool - 1));
         raw_ring_cap = std::max(RAW_RING, prefill_mb_cap + kpool + MAX_MTP_DRAFT + 64);
 
         // PLE table initialization: external INT8+BF16 binary (XeBit4) OR direct 128-shard BF16 PLE (io_uring + pread + PLERowCache!)
@@ -3951,6 +3941,29 @@ public:
     }
 
 private:
+    void configure_slot_context() {
+        // Validate before env_int's atoi, which accepts partial numbers and cannot report overflow.
+        const char* value = std::getenv("B70_WIDE_SLOT_CTX");
+        if (value) {
+            const char* end = value + std::strlen(value);
+            int parsed = 0;
+            const auto [ptr, ec] = std::from_chars(value, end, parsed);
+            if (ec != std::errc{} || ptr != end || parsed <= 0)
+                throw std::invalid_argument("B70_WIDE_SLOT_CTX must be a positive integer");
+        }
+        const int wide_ctx_env = env_int("B70_WIDE_SLOT_CTX", 0);
+        if (wide_slots > 1) {
+            const int requested = max_ctx;
+            max_ctx = std::min(max_ctx, wide_ctx_env > 0 ? std::min(wide_ctx_env, 131072) : top_k);
+            std::fprintf(stderr, "[Qwen4Graph] Wide-batch (slots=%d, dense): B70_WIDE_SLOT_CTX=%s, "
+                         "context=%d, slot_ctx=%d (%s)\n", wide_slots, value ? value : "unset", requested, max_ctx,
+                         max_ctx < requested || max_ctx < wide_ctx_env ? "clamped" : "honored");
+        }
+        slot_ctx = max_ctx;
+        // The sparse indexer only supports a single sequence. Wide slots always use dense attention.
+        qsa_can_trigger = (wide_slots == 1) && (max_ctx > top_k + kpool - 1);
+    }
+
     // Wave-8B: --dflash <dir> --spec k request. DFlash-2 replaces blk.40 MTP.
     // A wide drafter shares its transient device scratch across slots.
     void apply_spec_request(int req_mtp_draft, const std::string& req_dflash_dir, int req_spec_k, bool mtp_weights) {
@@ -4669,8 +4682,10 @@ public:
         const size_t bytes = elements * sizeof(float);
         if (bytes > picture_host_cap_)
             throw std::invalid_argument("picture rows exceed B70_QWEN4_VISION_HOST_MB");
+        // Keep the projector field of read_rgb's geometry footer constant across precision changes.
         const auto rgb = q35_vision::read_rgb(path, size_t(n_frames) * geo.rgb_bytes,
-                                              vision_->projector_identity(), n_frames, w, h, pic.content);
+                                              0, n_frames, w, h, pic.raw_content);
+        pic.projector_id = vision_->projector_identity();
         const uint32_t ukey = uint32_t(key);
         auto format_reply = [&](const Pic& pic, bool cached) {
             char b[160];
@@ -4678,27 +4693,48 @@ public:
                           cached ? 0.0 : vision_->last_seconds(), cached ? " cached" : "");
             return std::string(b);
         };
-        if (const auto it = pics_.find(ukey); it != pics_.end()) {
-            if (it->second.content != pic.content)
+        const auto it = pics_.find(ukey);
+        Pic* refresh = it == pics_.end() ? nullptr : &it->second;
+        if (refresh) {
+            if (refresh->raw_content != pic.raw_content)
                 throw std::invalid_argument("image-id-collision: key " + std::to_string(key) + " holds another picture");
-            reply = format_reply(it->second, true);
-            it->second.used = ++picture_clock_;
-            return;
-        }
-        if (int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max()))
+            if (refresh->projector_id == pic.projector_id) {
+                reply = format_reply(*refresh, true);
+                refresh->used = ++picture_clock_;
+                return;
+            }
+            if (refresh->count != pic.count)
+                throw std::logic_error("Qwen4Graph: picture row count changed on mode switch");
+        } else if (int64_t(next_picture_id_) + int64_t(pic.count) > int64_t(std::numeric_limits<int32_t>::max())) {
             throw std::runtime_error("Qwen4Graph: picture ID space exhausted");
+        }
         std::vector<Pic*> victims;
-        pic.d_rows = plan_picture_rows(elements, victims);
+        pic.d_rows = refresh ? refresh->d_rows : plan_picture_rows(elements, victims);
         float* encoded = pic.d_rows;
-        // Stage occupied slab replacements before demoting their owners. A long clip may exceed
+        // Stage occupied slab replacements before touching their owners. A long clip may exceed
         // the encoder's single-plane device scratch, in which case encode_video stages in pic.rows.
-        if (!victims.empty())
+        if ((refresh && pic.d_rows) || !victims.empty())
             encoded = pic.count <= vision_->max_picture_rows() ? vision_->device_output_scratch() : nullptr;
         if (vision_->encode_video(rgb.data(), rgb.size(), n_frames, w, h, pic.rows, encoded) != pic.count)
             throw std::logic_error("Qwen4Graph: encoder row count changed");
-        pic.first_id = next_picture_id_;
+        pic.first_id = refresh ? refresh->first_id : next_picture_id_;
         auto result = format_reply(pic, false);
         for (auto& dv : devs) dv.q.wait_and_throw();
+
+        if (refresh) {
+            // Reuse the registered addresses and byte charge. Discard any stale TP shadow.
+            if (refresh->d_rows) {
+                devs[0].q.memcpy(refresh->d_rows, encoded ? encoded : pic.rows.data(), bytes);
+                devs[0].q.wait_and_throw();
+                if (tp > 1) refresh->rows = std::move(pic.rows);
+            } else {
+                std::memcpy(refresh->rows.data(), pic.rows.data(), bytes);
+            }
+            refresh->projector_id = pic.projector_id;
+            refresh->used = ++picture_clock_;
+            reply = std::move(result);
+            return;
+        }
 
         // Publish the whole row range or roll back. Eviction and accounting only follow a successful insertion.
         const auto entry = pics_.emplace(ukey, std::move(pic)).first;
@@ -4751,7 +4787,8 @@ private:
         int32_t first_id = 0;
         int count = 0;
         int grid_t = 1, grid_h = 0, grid_w = 0;   // merged rows in (t, h, w) raster order
-        std::string content;
+        std::string raw_content;
+        uint64_t projector_id = 0;
         uint64_t used = 0;
     };
     std::unique_ptr<DeviceContext> vision_device_;  // optional event-producing queue in devs[0].ctx
@@ -10455,7 +10492,6 @@ private:
         }
         validate_token_ids(tokens, B, cfg.vocab_size);
 
-        const int max_wide_pos = std::min(slot_ctx, top_k + kpool - 1);
         uint64_t seen_slots = 0u;
         for (int b = 0; b < B; ++b) {
             const int s = slots[b];
@@ -10468,9 +10504,9 @@ private:
                 throw std::invalid_argument("Duplicate slot ID in Qwen4Graph::forward_wide_batch: " + std::to_string(s));
             }
             seen_slots |= bit;
-            if (p < 0 || p >= max_wide_pos) {
+            if (p < 0 || p >= slot_ctx) {
                 throw std::out_of_range("Qwen4 wide position out of bounds: " + std::to_string(p) +
-                                        " (limit " + std::to_string(max_wide_pos) + ")");
+                                        " (limit " + std::to_string(slot_ctx) + ")");
             }
             if (wide_spec_layout() && p != 0 && static_cast<size_t>(p) != slot_token_history[s].size()) {
                 throw std::invalid_argument("Qwen4 wide speculative position must continue the slot or restart at zero");
@@ -10769,10 +10805,9 @@ public:
         if (!tokens || M <= 0) throw std::invalid_argument("Qwen4 slot prefill: empty chunk");
         if (slot < 0 || slot >= wide_slots)
             throw std::out_of_range("Qwen4 slot prefill: slot out of bounds: " + std::to_string(slot));
-        const int max_wide_pos = std::min(slot_ctx, top_k + kpool - 1);
-        if (pos0 < 0 || M > max_wide_pos - pos0)
+        if (pos0 < 0 || M > slot_ctx - pos0)
             throw std::out_of_range("Qwen4 slot prefill: rows [" + std::to_string(pos0) + ", " +
-                                    std::to_string(pos0 + M) + ") exceed limit " + std::to_string(max_wide_pos));
+                                    std::to_string(pos0 + M) + ") exceed limit " + std::to_string(slot_ctx));
         if (pos0 != 0 && static_cast<size_t>(pos0) != slot_token_history[slot].size())
             throw std::invalid_argument("Qwen4 slot prefill must continue the slot or restart at zero");
         validate_token_ids(tokens, M, cfg.vocab_size);
@@ -10865,7 +10900,6 @@ public:
         std::array<int, MAX_WIDE_MTP_SLOTS + 1> offsets{};
         std::array<int, MAX_WIDE_MTP_SLOTS> depths{}, accepted{};
         std::array<int32_t, MAX_WIDE_SLOTS> tokens{}, row_slots{}, row_pos{}, predicted{};
-        const int limit = std::min(slot_ctx, top_k + kpool - 1);
         for (int b = 0; b < B; ++b)
             if (max_new[b] < 0) throw std::invalid_argument("Negative wide speculative output budget");
         const double draft_t0 = profile.owns ? now_s() : 0.0;
@@ -10877,7 +10911,7 @@ public:
         for (int b = 0; b < B; ++b) {
             if (max_new[b] == 0) continue;
             const int slot = slots[b], pos = positions[b];
-            const int budget = std::min(max_new[b] - 1, limit - pos - 1);
+            const int budget = std::min(max_new[b] - 1, slot_ctx - pos - 1);
             if (dflash) {
                 prepare_wide_df2_slot(slot, pos, false);
                 const auto& state = df2_slots[slot];

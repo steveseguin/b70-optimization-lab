@@ -1,109 +1,179 @@
 # Intel Arc Pro B70 Optimization Lab
 
-**How fast can a local model run on Intel Arc while producing the same answer?** We build and tune inference engines on 32 GB Arc Pro B70 cards, from single-card chat to long-context runs across six GPUs. This is an independent community lab maintained by Steve Seguin.
+**Arcane** runs local AI models on 32 GB Intel Arc Pro B70 cards. Our native Xe2 engine uses SYCL and ESIMD kernels. The `b70` CLI downloads the weights and serves an OpenAI-compatible API and a multimodal dashboard on one port.
 
-[Download Prebuilt Binaries & `b70` CLI](https://neural.download/downloads.html) · [Browse model guides](https://neural.download/guides.html) · [Compare results](results/scoreboard.md) · [Meet the contributors](community/README.md#runnable-contribution-index)
+On the [v1.6 release benchmark](#intel-arc-pro-b70-benchmarks), Qwen4-35B-A3B XeBit4 with DFlash-2 averaged **306.1 tokens/s on one B70** and **473.4 tokens/s on four** in Lossless mode.
 
-## Quick Start (Zero-oneAPI B70 Runtime & `b70` CLI)
+[Download Arcane](https://neural.download/downloads.html) · [Model guides](https://neural.download/guides.html) · [Supported architectures](#supported-architectures) · [Engine source](arcane/ARCHITECTURE.md) · [Contribute](CONTRIBUTING.md)
 
-**Choose the entry point by model format.** The `b70` CLI now downloads **[Arcane v1.6-universal](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.6-universal)** (`48.5 MiB` tarball / `113 MiB` unified binary, 38 zebins / 5,079 kernels with `0` spills, zero-oneAPI) by default for all GGUF models (including `UD-Q4_K_XL`, `GSQ-RCO-IQ3_S`, `LFM3-1.7B-NVFP4`, `Gemma-4 E4B` & `26B-A4B`, `Qwen3.8-27B`, `MiniCPM5-2B`, `Inkling-2-Mini IQ2_S`, and `Ternary-Bonsai 27B PTQ1_0`). For a Qwen4 XeBit4 or Full BF16 Safetensors checkpoint directory, pass the checkpoint directory (not an individual shard) directly to `bin/arcane --model <dir>`.
+## 30-second Quickstart
 
-From the extracted Arcane archive, check that the native tokenizer can open the directory without loading model weights or using a GPU:
-
-```bash
-LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
-  --model /path/to/qwen4-checkpoint --tokenize-only --prompt "Hello"
-```
-
-This should print `TOKENS` followed by token IDs. It checks tokenizer discovery, not weight loading, inference speed, or BF16/PLE configuration. The model timings below are tied to the builds in their linked results.
-
-### Arcane v1.6-universal (latest release)
-
-[`arcane-v1.6-universal`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.6-universal) (commit `ac6d3d9e0e`, Waves 15F–15S): one `48.5 MiB` zero-oneAPI tarball, `arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz`, SHA-256 `c5159bd10aa5ab5805612b23eb2fb07b8941570e4b9eda45924a5e2577d464d5`. Full notes, receipts and per-wave changes: [docs/release-notes/arcane-v1.6-universal.md](docs/release-notes/arcane-v1.6-universal.md).
-
-Single-user decode tok/s from the idle-box sweep [receipt](docs/release-notes/arcane-v1.6-sweep-receipts.json) (`arcane-v16-sweep-20261211T013343` plus two follow-up sweeps on the same binary; mean of 3 fixed prompts, `gen=256`, `ctx=8192`, `temp=0`, fresh process per prompt; 33/33 lane-modes OK, 0 new GPU faults). **Lossless** is bit-exact with an FP16 KV cache and is the headline. **Balanced** and **Speed** are lossy options (Q8_0 KV for Qwen4/Qwen3.8/Gemma-4; Inkling Balanced keeps FP16 KV but uses partial TP sums / NVFP4 DPAS).
-
-| Model · cards | Lossless | Balanced (lossy) | Speed (lossy) |
-| --- | --- | --- | --- |
-| Qwen4-35B-A3B XeBit4 + DFlash-2 · 1× / 2× / 4× | **306.1 / 395.9 / 473.4** | 333.2 / 416.3 / 510.2 | 387.1 / 525.1 / 592.3 |
-| Qwen4-35B-A3B UD-Q4_K_XL + DFlash-2 · 1× / 2× | **252.8 / 329.5** | 274.0 / 385.8 | 315.1 / 457.9 |
-| Qwen4-35B-A3B GSQ-RCO-IQ3_S + DFlash-2 · 1× / 2× | **197.9 / 279.6** | 341.2 / 423.2 | 333.1 / 426.0 |
-| Inkling-2-Mini UD-IQ4_XS · 1× / 4× | **165.4 / 244.2** | 175.3 / 275.7 | — |
-| Qwen3.8-27B Q4_K_M + MTP · 1× / 2× | **54.3 / 84.5** | 73.2 / 104.7 | — |
-| Gemma-4 26B-A4B Q8_K_XL + MTP · 1× / 2× | **122.1 / 151.1** | 122.3 / 145.6 | — |
-
-The 4× Qwen4 full-BF16 row was not measured: the 105 GiB checkpoint is on external USB cold storage and was skipped to avoid USB I/O timeouts.
-
-![Arcane v1.6 on Intel Arc Pro B70: single-user decode, Lossless vs Balanced vs Speed](docs/assets/arcane-v1.6-b70-qwen4-chart.png)
-
-The previous `45.4 MiB` zero-oneAPI Linux release ([`arcane-v1.5-universal`](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.5-universal)) shipped **ONE single unified `100 MiB` native Xe2 SYCL/ESIMD/XMX binary (`bin/arcane`, with `b70_engine` / `ink_run` compat symlinks, `0` spilling kernels)** — zero `llama.cpp`, zero Intel oneAPI install required — with **`4×` Qwen4 Direct GPU P2P Full `M=2048` Prefill (`5,293 tok/s` XeBit4, `4,726 tok/s` GGUF, `+16.5–28.4%`)**, **Official `Gemma-4 26B-A4B` `TP=2` Direct GPU P2P + 4-Layer MTP (`157.6 tok/s` greedy [`2.02×`] / `155.9 tok/s` sampled, `14.15 GiB/card`; `1×` `130.3 tok/s`, `30/30` ESIMD MoE)**, **Official `Qwen3.8-27B` `TP=2` Direct GPU P2P + `nextn` MTP (`78.1 tok/s` [`2.45×`], `98.0%` GPU-busy; `1×` `44.8 tok/s`)**, **Universal Seeded Philox Gumbel-Max Speculative Sampling** across all 6 graphs (`0.0%` greedy overhead), **Clean-Room OpenAI Tool Calling (`tools`, `tool_choice`, SSE `delta.tool_calls`)**, **Open WebUI / Ollama Drop-In API (`/api/version`, `/api/tags`, `/api/show`, `/api/chat` NDJSON, CORS)**, **Model-Agnostic Vision (`ModelGraph::add_picture()` / `vision=1`)**, **Capability-Driven `/ui` Dashboard**, **`0 B` VRAM Pageable `HostPrefixCache` across ALL 5 architectures**, and **Hardware-MMU `2 MiB` Unified Paged KV (`0-ULP`)**:
-
-**LFM3 memory:** The [Wave-9J canary](https://github.com/steveseguin/b70-optimization-lab/commit/62b642c357bba9d678f9572f4403dd79024a850a) reported 6.73 GiB without paged KV and 1.23 GiB with it while configured for 262,144 positions. The receipt does not record occupied positions or when memory was sampled. This is not a filled-256K VRAM measurement. On the reported FP16 geometry, filling all 262,144 positions would commit 5.50 GiB for K/V alone, before weights and other buffers (source-derived, not measured). [Full-context measurement and sliding-window follow-up](https://github.com/steveseguin/b70-optimization-lab/issues/212).
-
-![Arcane v1.2 Intel Arc Pro B70 Qwen4-35B-A3B + Multi-User & New Models Benchmark](docs/assets/arcane-v1.2-b70-qwen4-chart.png)
+The [prebuilt Arcane v1.6 bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.6-universal) runs **without a oneAPI install**. Start with one B70 on Ubuntu 24.04 x86-64, an Intel GPU driver with Level Zero, Python 3 and `curl`. For PNG and JPEG input, install Pillow (`python3-pil`). Allow extra time for the first download.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
-b70 run qwen4-35b-a3b                      # 1x B70 (161.8 LMX / 182.6 CLI Adapt5) or --gpus 4 (221.3 LMX #1!)
-b70 run inkling-2-mini                     # Embedded Mega-Win #62 (195-255 1x, 246-308 2x, 262-339 4x, 807 wide)
-b70 serve qwen3.8-27b-q4km --gpus 2        # 2x B70 TP=2 (23.6 tok/s, 291.6 tok/s XMX prefill)
-b70 serve /path/to/any-model.gguf          # Gemma 4 (dense & MoE 854 tok/s XMX), Qwen 3.5/3.6/3.8, Qwen 2/3, Llama, Phi-3/4
-b70 top     # Live per-card B70 temps, watts, tok/s & TTFT
-# For native Gemma 4 MoE or Qwen3/3.5 MoE, see the direct server example below.
-b70 ui      # Built-in live Web Dashboard at http://127.0.0.1:8001/ui
+b70 pull qwen3.5-4b --vision
+b70 serve qwen3.5-4b
 ```
 
-Or download the single self-contained Linux `x86_64` tarball directly from [GitHub Releases (`arcane-v1.6-universal`)](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.6-universal) or [neural.download/downloads.html](https://neural.download/downloads.html).
+Open **[http://127.0.0.1:8001/ui](http://127.0.0.1:8001/ui)**. Drop a screenshot into **Multimodal Quick-Test** and ask “What text do you see?” The built-in dashboard (`GET /ui`) shows live GPU metrics and badges for vision, video and audio. Press **Ctrl+C** in the terminal to stop the server.
 
-**Upgrading an existing installation?** After updating the CLI, run `b70 pull --engine-only` before trying new models or multi-card options. Updating `b70` alone can leave it using an older runtime. This command updates the runtime without downloading model weights again. Run `b70 doctor` to verify the bundle name matches the linked release.
+**Already have a GGUF?** Run `b70 serve /path/to/model.gguf`. The CLI automatically attaches a local vision projector (`mmproj-*.gguf`) for compatible single-slot models. Keep one matching projector beside the weights. For catalog models, `b70 pull <model> --vision` downloads it. Use `--no-vision` to opt out.
 
-## Model highlights
+### Connect Open WebUI
 
-### Serve a native MoE model directly
+Add either connection in Open WebUI. These URLs assume both programs share the host network. The default loopback server needs no API key.
 
-With CLI 0.8.0, `b70 serve` still selects `llama-server` for Gemma 4 MoE, Qwen3-MoE and Qwen3.5-MoE GGUFs, including the `gemma4` catalog alias for Gemma 4 26B-A4B. The native Gemma 4 prefill result below does not apply to that fallback. Qwen4-35B-A3B is a separate case: the CLI selects the native engine for it. To serve Gemma 4 26B-A4B natively, run this example from the extracted `v0.9-universal` release directory with the GGUF already downloaded and card 0 available:
+| Connection | Base URL | How to use it |
+| --- | --- | --- |
+| OpenAI-compatible | `http://127.0.0.1:8001/v1` | Select the model listed by `GET /v1/models`. Choose **Native** function calling for tool-capable models. |
+| Ollama-compatible | `http://127.0.0.1:8001` | Discover models via `/api/tags` and `/api/show`, then stream chat via `/api/chat`. |
+
+**Native tool calling** uses the model’s chat template. Arcane accepts `tools` and `tool_choice` on `POST /v1/chat/completions` and streams `delta.tool_calls` for the client to execute. Check `tool_dialect` and `vision` at [`GET /health`](http://127.0.0.1:8001/health).
+
+**Microphone input** requires the [current server](arcane/serve/universal_server.py) and an audio helper such as `--audio-helper asr`. Set Open WebUI’s OpenAI speech-to-text base URL to `http://127.0.0.1:8001/v1`. The server accepts `POST /v1/audio/transcriptions` on the main port. The pinned v1.6 download predates this route and native video.
+
+<details>
+<summary>Enable speech and video with a current Arcane build</summary>
+
+Stop the first server. The [speech helper](arcane/serve/audio_helper_server.py) needs PyTorch, Transformers and NumPy. Install FFmpeg for browser audio and video.
+
+If you have a current bundle, export `B70_ENGINE_DIR` pointing to its extracted directory. To use the source tree instead, run these commands from the repository root with the Intel oneAPI compiler installed.
 
 ```bash
-python3 serve/universal_server.py \
-  --engine-bin bin/b70_engine --tokhelper bin/tokhelper \
-  --model /path/to/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf \
-  --card 0 --host 127.0.0.1 --port 8001
+export B70_ENGINE_DIR="$(mktemp -d)"
+bash arcane/scripts/build.sh "$B70_ENGINE_DIR/bin/b70_engine"
+ln -s "$PWD/arcane/serve" "$B70_ENGINE_DIR/serve"
 ```
 
-Send OpenAI-compatible requests directly to `http://127.0.0.1:8001/v1`, without the `b70` daemon.
+Start the server with the speech helper on the first card.
 
-| Model | B70s | What we measured |
-| --- | ---: | --- |
-| **Qwen4-35B-A3B** · XeBit4 / UD-Q4_K_XL / IQ3_S / Full BF16 | 1–4 | **Pure native single-binary `Arcane v1.2-universal` (`94 MiB` binary / `43.9 MiB` zero-oneAPI tarball · IGC 2.43.9 AOT · Direct GPU P2P + Fused P2P-HC + 2 MiB VMM Paged KV + Batched MTP/DFlash-2 + Priority Prefill Preemption):** **8K-ctx DFlash-2 means (Lossless / Balanced / Speed):** `XeBit4` 1× **263.6 / 282.5 / 307.8**, 2× **337.2 / 340.2 / 349.7**, 4× **402.7 tok/s** (`473–503` maths); `UD-Q4_K_XL` 1× **221.1 / 216.5 / 230.4**, 2× **281.6 / 251.1 / 296.5**, 4× **292.4 / 277.4 / 305.2**; `GSQ-RCO-IQ3_S (16.8 GiB)` 1× **174.8 / 168.6 / 184.0** (`+13.7%` vs v1.1, `8.65×` XMX pref `3,702 tok/s`); `Full Unquantized BF16 (KL=0.000)` 4× **271.9 / 277.0 / 302.8 tok/s**. **Multi-user 100% lossless serving:** Batched MTP (`1207` weights) 1× **296.2** (C=2) / **378.1** (C=4), 4× **469.4** (C=2) / **614.6 agg tok/s** (C=4); Batched DFlash-2 1× **264.2** (C=2), 4× **420.7** (C=2) / **453.6 agg tok/s** (C=4); **`25.9×` faster short-turn HTTP TTFT** (`0.32s` vs `8.27s`); **`-5.45` to `-5.82 GiB`** VRAM saved via 2 MiB VMM Paged KV; **APPROVED LocalMaxxing:** `4× XeBit4 305.94`, `4× UD-Q4_K_XL 262.27`, `1× UD-Q4_K_XL 165.13`. [4× XeBit4 Receipt](data/localmaxxing-qwen4-35b-a3b-xebit4-b70-4x-tp4-v11-20261207.json) · [4× UD-Q4_K_XL Receipt](data/localmaxxing-qwen4-35b-a3b-ud-q4kxl-b70-4x-tp4-v11-20261207.json) · [Downloads](https://neural.download/downloads.html) |
-| **MiniCPM5-2B, LFM3-1.7B, Gemma-4 E4B, Inkling IQ2_S & Ternary-Bonsai 27B** | 1 | **NEW in `Arcane v1.2-universal` (native 1× B70 lossless + 2 MiB VMM Paged KV):** `MiniCPM5-2B` **181.0 tok/s**, `LFM3-1.7B-NVFP4` **113.8 tok/s** (`1.23 GiB` reported with a `256K` configured limit; occupied positions unreported), `Qwen3.5-4B` **108.0 tok/s**, `Gemma-4 E4B` / `Nemotron-3.5-Bolt-E4B` **86.3 tok/s** (`3.00 GiB` @ `64K` VMM, fused 0-ULP PLE), `Inkling-2-Mini IQ2_S` **40.3 tok/s** (`9.18 GiB`, 12 GB-ready), `Ternary-Bonsai-2.5-27B PTQ1_0` **16.7 tok/s** (`5.99 GiB`, native Prism FWHT). |
-| **Inkling-2-Mini** · UD-IQ4_XS | 1–4 | **1×B70:** **102.94–103.67** plain (**109.93** CLI), **138.59–141.44** DSpark, **191.13–195.23 tok/s** CB100 (**ALL 5 NEW/TIED 1×B70 c3 RECORDS: FIRST 195+ CB100 / 196.30 med100 / FIRST 160+ full `160.26` / 149.17 wall / `225.4 ms` TTFT & FIRST 191+ c1 `191.13`** Mega-Win #62, all 6,144 tokens bit-identical; **250.02** peak code, **222.1 `reasoning-v1` [NEW ALL-TIME 1×B70 WORLD RECORD — FIRST 220+ & `367.73 ms` TTFT!] / 219.8 `code-v1` [NEW 1× code RECORD `+7.2`!]** 1024t LocalMaxxing, **692.89** `W=32` / **669.14+** `c=32`). **2×B70 TP=2:** **245.89 tok/s** cold (**FIRST 245+ TP=2 RECORD `+5.05` & ALL 4 NEW TP=2 DECODE RECORDS: 237.05 med100 / 187.71 full / 174.69 wall**, `166.6 ms` TTFT), **306.71 / peak 307.85** code, **278.5 `code-v1` (Win #62 `276.0`) / 259.8 `reasoning-v1`** 1024t, **1M ctx live**. **4×B70 TP=4 (`INK_TP4`):** **262.16 tok/s** CB100 peak (`259.04` Win #62 `+2.79` vs Win #61), **125.43 tok/s** Plain `M=1` (**`+3.35%` NEW ALL-TIME M=1 WORLD RECORD!**), **336.19 / peak 336.64** code (**ALL-TIME RECORD!**), **257.89** DSpark, **295.4 `code-v1` / 286.5 `reasoning-v1`** (Win #62 `283.3` / `267.3`) 1024t & **326.3** 256t LocalMaxxing (**128/128** verified!), **806.59 tok/s** `2× Split+Pipe W=32` (**NEW ALL-TIME 2× WIDE RECORD!**), **1,524.1** 3K / **1,442.0** 100K prefill, **339.78** @ 60K, **299.95** @ 100K, and **2M context live on 4×B70**! [Quickstart](experiments/own-xpu-runtime/inkling2/QUICKSTART.md) · [Recipe and measurements](repro/inkling-2-mini-iq4xs-ownrt-b70/README.md) |
-| **Qwen3.5 4B** · W4A16 | 1 | **191.7 tok/s** on the single-user suite with vLLM XPU. The model’s own draft head proposed three tokens at a time using a 67K-token shortlist. [Recipe and measurements](repro/qwen35-4b-w4a16-b70/README.md) |
-| **Gemma 4 26B-A4B** · UD-Q8_K_XL | 1 | **122.2 tok/s** across six prompt classes with a Q4 draft and patched llama.cpp SYCL; **62.15 tok/s** (`f16`) / **61.71 tok/s** (`q8_0`) target-only & **854.1 tok/s** steady / `729.2` cold (**`4.30×`** vs v0.7, **`7.06×`** vs scalar; 77t `641.5 tok/s` `3.22×`) 256t Grouped MoE exact-split XMX prefill natively in `b70_engine v0.8`. [Result and reconstruction guide](repro/gemma4-26b-a4b-q8-b70-125tps-20260701/README.md) |
-| **Qwen3.8 27B** · AutoRound INT4 | 2 | **117.5 tok/s** with four-token speculative decoding on vLLM XPU (native `b70_engine v0.8` Q4_K_M exact-split XMX prefill **291.6 tok/s** steady / `276.5` cold, **`+24.0%`** vs v0.7 / **`13.31×`** vs scalar). The guide also reports how speed changes with context and concurrent users. [Recipe and measurements](repro/qwen38-27b-autoround-int4-b70/README.md) |
-| **Qwen3.8 Flash-Next** · SC117 IQ3_S | 4 | Compiling the kernels ahead of time brought two fresh servers online **142 seconds sooner** in each matched pair. Decode held at **94.3 tok/s** with 64K context capacity. [Startup and decode measurements](experiments/own-xpu-runtime/research/aot-tp-2026-10-31/RESULT.md) |
-| **DeepSeek V4.1 Flash** · UD-IQ2_XXS | 6 | After reading a **194,000-token prompt** in 302 seconds, our engine generated 1,024 tokens at **130.3 tok/s** on that request. Every token matched plain decoding. [Run log](experiments/own-xpu-runtime/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt) |
+```bash
+ARCANE_AUDIO_HELPER_CARD=0 b70 serve qwen3.5-4b --audio-helper asr
+```
 
-On a shorter **Inkling** code prompt (`code 319t`–`320t` full EOS), the finale Mega-Win #62 engine (`d2d1c7db82`, 8 hardware-verified `0-ULP` levers `#62A-1`–`#62C-4`: `XSmall3SlmDnStripTail<1,{0,4},2>` TP=4 `M=5..8`, `XWideWoTailK<4,1>` `grf_size<128>` `+35%` `w:attn_output`, Direct-B `XSmallQWideD` L20–23 `XQ`, K-only L3 entry prefetch for Wide `W<=32`, fused single-seq SWA `attn_prep+attn_win` `-40L/step`, coalesced `xlane`+512B DF2 injection, full-chain DPAS-packed DF2 + 1-bar `Conv1Resid` + `3.68×` `sel_score`, and `M=1` parallel router sigmoid+bias fusion, plus `step_local` `-2.7 KiB` outlining; `71/71` new kernels `0 B priv/spill`) sweeps **`15/15` SOLO `ABBAAB` wins** over Win #61 across every topology: `4× B70 TP=4` `Plain M=1` **`125.43 tok/s`** (**`+3.35%` — NEW ALL-TIME `M=1` WORLD RECORD!**), `DF2 code` **`336.19 tok/s`** (`+3.05%`, peak `336.64`), `DF2 p300` **`316.88 tok/s`** (`+3.64%`), `long3k` **`168.25 / pk 169.09`**, `DSpark` **`256.85 / pk 257.89`**, `0.0%` idle CPU, **1,524.1 / 1,506.2 / 1,442.0 tok/s** prefill, **339.78** @ 60K, **299.95** @ 100K, and **live 2M context on 4× B70**; **2× B70 TP=2** **`300.76`** (`+0.66%` SOLO, peak `307.85`), `DSpark` `235.95 / pk 242.64`, **live 1M context**; and `1×B70` `DF2` **`248.90`** (peak `250.02`), `Plain M=1` peak `109.93`, alongside **128/128 LocalMaxxing `verifiedRun: true` submissions** (1×B70 **NEW ALL-TIME WORLD RECORDS** **222.1** `reasoning-v1` [FIRST 220+ ON 1×B70! `367.73 ms` TTFT RECORD!] / **219.8** `code-v1` [`+7.2`!]; 2×B70 TP=2 records **278.5** `code-v1` [Win #62 `276.0`] / **259.8** `reasoning-v1`; 4×B70 TP=4 records **295.4** `code-v1` [**ALL-TIME WORLD RECORD!**] / **286.5** `reasoning-v1` [Win #62 `283.3` / `267.3`] 1024t, **326.3** 256t). The promoted Mega-Win #62 wide engine (`ink_run_multi` `d2d1c7db82`, `6/6` widths `IDENTICAL` vs frozen Win #19 oracle) hits **`806.59 tok/s`** (**`+0.64%` — NEW ALL-TIME `2×B70` WIDE RECORD!**) on `2×B70 Split+Pipe W=32` and **`692.89 tok/s`** (`+1.17%`) on `1×B70 W=32`, building on **669.14+ tok/s** `c=32 @ code/2K` / **596.0 tok/s** HTTP SSE `lmx` matrix, scaling to `~1,338+ tok/s` on 2× B70 DP `c=64`, **460.67 tok/s** `c=16`, **506.90 tok/s** `1600t/2K`, **499.94 tok/s** `3000t/8K RING9=1`, and **1,622.3–1,633 tok/s** wide prefill. [Inkling quickstart](experiments/own-xpu-runtime/inkling2/QUICKSTART.md) · [Inkling scoreboard](experiments/own-xpu-runtime/inkling2/SCOREBOARD.md)
+Check `audio_helper` and `native_video` at `/health`. Drop a recording into the dashboard and choose **Transcribe Audio**. Add `--video-audio` at launch to transcribe video soundtracks too.
 
-For **video**, our four-card LTX 2.5 setup generated six seconds of new 256 × 256 footage in **5.24 seconds** per continuation, measured in two early, unthrottled windows. [LTX measurements](repro/ltx25-continuation-stream-b70-145f-20261010/README.md) · [MiniMax-H3 video with audio](repro/minimax-h3-pruned-bf16-tp2-b70-20261004/README.md)
+</details>
 
-The text rates above measure output tokens per second. The linked runs specify the weights, prompt lengths, runtime, and output checks. For installation, each guide says whether someone has reproduced it on a clean machine. [Full package catalog](packages/README.md#model-packages) · [Guide classifications](repro/README.md)
+<details>
+<summary>Try another model, update the runtime or test the API</summary>
+
+- Run `b70 list` to see the [catalog](cli/b70_cli/catalog.py) and local models. Try `b70 run inkling-2-mini` for terminal chat or `b70 serve qwen4-35b-a3b --gpus 2` for a two-card server.
+- For Qwen4 XeBit4 or full BF16 safetensors, pass the complete checkpoint directory to `b70 serve /path/to/qwen4-checkpoint`.
+- Use `b70 ui` to print the dashboard URL and `b70 top` for per-card statistics in the terminal.
+- After updating the [CLI](scripts/install-b70.sh), run `b70 pull --engine-only` to refresh the pinned runtime without downloading weights again. Check the bundle name with `b70 doctor`.
+
+With the Quickstart server running, send a request from a second terminal.
+
+```bash
+curl -fsS http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"What is 17 × 23?"}],"max_tokens":128}'
+```
+
+</details>
+
+## Intel Arc Pro B70 benchmarks
+
+**Arcane v1.6-universal · Lossless · single-user decode in tokens/s**
+
+Each value averages three fixed prompts (code, math and prose), with a fresh process per prompt, a 256-token output cap and temperature 0. The prompts used 48–89 tokens of the 8,192-token context window. A dash marks an unmeasured configuration.
+
+| Model | Weights | Draft method | 1× B70 | 2× B70 | 4× B70 |
+| --- | --- | --- | ---: | ---: | ---: |
+| Qwen4-35B-A3B | XeBit4 | DFlash-2 | **306.1** | **395.9** | **473.4** |
+| Qwen4-35B-A3B | UD-Q4_K_XL | DFlash-2 | 252.8 | 329.5 | — |
+| Qwen4-35B-A3B | GSQ-RCO-IQ3_S | DFlash-2 | 197.9 | 279.6 | — |
+| Inkling-2-Mini | UD-IQ4_XS | DFlash-2 | 165.4 | — | 244.2 |
+| Qwen3.8-27B | Q4_K_M | MTP | 54.3 | 84.5 | — |
+| Gemma-4 26B-A4B | UD-Q8_K_XL | MTP | 122.1 | 151.1 | — |
+
+All 33 combinations tested across the three quality modes completed with zero new GPU faults. The sweep skipped four-card Qwen4 BF16 because the checkpoint was unavailable. The [benchmark script](scripts/bench_arcane_v16_chart_sweep.py) lists the exact drafts and flags.
+
+[Per-prompt measurements](docs/release-notes/arcane-v1.6-sweep-receipts.json) · [Release notes and checksums](docs/release-notes/arcane-v1.6-universal.md) · [Lab scoreboard](results/scoreboard.md)
+
+### Choose a quality mode
+
+- **Lossless** (`--quality lossless`, the default) keeps FP16 KV and uses IEEE-strict arithmetic. The unchanged target verifies DFlash-2 and multi-token prediction (MTP) drafts. We check kernels for 0-ULP parity and compare token IDs with plain decoding at the same quantization.
+- **Balanced** (`--quality balanced`) is lossy. Qwen4, Qwen3.8 and Gemma-4 use Q8_0 KV. Inkling keeps FP16 KV but uses NVFP4 expert kernels and partial sums across cards.
+- **Speed** (`--quality speed`) adds further lossy shortcuts. On Qwen4 with DFlash-2 it relaxes the rule for accepting draft tokens. Use `--strict-quality` to reject a fallback on unsupported models.
+
+<details>
+<summary>Compare Balanced and Speed on the same v1.6 prompts and view the full chart</summary>
+
+Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed only for Qwen4. Two IQ3_S math responses in Speed mode ended early (250 tokens on one card and 239 on two).
+
+| Model and weights | 1× B70 | 2× B70 | 4× B70 |
+| --- | ---: | ---: | ---: |
+| Qwen4 XeBit4 | 333.2 / 387.1 | 416.3 / 525.1 | 510.2 / 592.3 |
+| Qwen4 UD-Q4_K_XL | 274.0 / 315.1 | 385.8 / 457.9 | — |
+| Qwen4 GSQ-RCO-IQ3_S | 341.2 / 333.1 | 423.2 / 426.0 | — |
+| Inkling-2-Mini UD-IQ4_XS | 175.3 / — | — | 275.7 / — |
+| Qwen3.8-27B Q4_K_M | 73.2 / — | 104.7 / — | — |
+| Gemma-4 26B-A4B UD-Q8_K_XL | 122.3 / — | 145.6 / — | — |
+
+The middle panel shows a separate long-context test with 128,000 input tokens and a 192-token output cap.
+
+![Arcane v1.6 single-user decode by model, quality mode and B70 count, including the separate 128K test](docs/assets/arcane-v1.6-b70-qwen4-chart.png)
+
+</details>
+
+## Supported architectures
+
+The [current source](arcane/src/models/) includes models and features added after v1.6. The 16-series tests below used development builds and different prompts. Look up each test ID in the [experiment tracker](notes/2026-12-06-master-tracker-and-north-star.md). Rates are Lossless decode unless labeled otherwise.
+
+| Model | Native architecture | B70 evidence |
+| --- | --- | --- |
+| Qwen4-35B-A3B | Hybrid attention and four hyper-connection streams | [16X](docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json) · 4× XeBit4 processed a 10,240-token prompt at 6,341.5 tok/s **prefill**. |
+| Inkling-2-Mini | Looped mixture of experts (MoE) | [16V](docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json) · With DFlash-2, all 128 tokens matched across 1, 2 and 4 cards. |
+| Ornith-1.5-35B-A3B | Qwen3.5 MoE with embedded MTP | [16U](docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json) · Q4_K_M, MTP depth 2, 220.29 tok/s on 2× and 237.54 on 4×. |
+| Qwen3.8-27B | Gated DeltaNet and full attention | [16T](docs/release-notes/arcane-v1.6t-p2p-push-receipts.json) · 4× Q4_K_M + MTP averaged 122.62 tok/s on code and math with P2P push off. |
+| Gemma-4 26B-A4B, 12B, E4B | MoE and dense models | [15A–15S](docs/release-notes/arcane-v1.6-universal.md) · 26B MTP, 12B image input and bit-exact E4B per-layer embedding fusion. |
+| GLM-4.7-Flash | Multi-head latent attention (MLA) MoE | 16F · 4× UD-Q4_K_XL, 137.84 tok/s over 128 tokens. [16W](docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json) · 1×, 1,089.5 tok/s **prefill** at 256 tokens. |
+| DeepSeek-Coder-V2-Lite | [MLA MoE](arcane/src/models/mla_moe_graph.hpp) | 16F · 4× Q4_K_M, 208.35 tok/s. All 128 tokens matched one-card decoding. |
+| Ternary-Bonsai-2.5-27B | PTQ1_0 ternary weights | [16W](docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json) · 1×, 21.09 tok/s plain and 43.89 with MTP depth 3. [16Y](docs/release-notes/arcane-v1.6y-ptq1-xmx-serving-receipts.json) measured 678.3 tok/s **Balanced prefill** at 256 tokens. |
+| LFM3-1.7B | NVFP4, short convolution and attention | 16K · 1× with `--lookup 5`, 199.60 tok/s on code and 137.78 on refactoring. Both matched 129/129 tokens. |
+| LFM2-VL-1.6B | SigLIP2 vision encoder | [16S](docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json) · 1× cold image encoding took 121 ms with Q8_0 and 96 ms with Q2_K. Both read the 512 × 512 OCR sample exactly. |
+| MiniCPM5-2B | Dense transformer | 16I · 2× Q4_K_M with peer transfers, 154.28 tok/s. All 128 tokens matched one-card decoding. |
+| Llama, Qwen3, Phi | [Dense GGUF](arcane/src/models/dense_graph.hpp) | Native dispatch for `llama`, `qwen3` and `phi3`. No comparable release sweep. |
+
+## How Arcane uses Xe2
+
+**Direct GPU peer-to-peer (P2P) transfers** use Level Zero to read peer memory over PCIe. On Qwen4, one [fused kernel](arcane/include/runtime/tp_p2p_hc_fused.hpp) sums the cards’ partial results, combines four hyper-connection (HC) streams and applies RMS normalization without a round trip through host RAM.
+
+**Unified paged KV** reserves a contiguous address range for the key/value cache. The [hardware MMU maps 2 MiB pages](arcane/include/runtime/xe2_vmm_kv.hpp) as the sequence grows. Single-card tests configured 262,144 positions for Qwen4 and LFM3 and 524,288 (512K) for Inkling. The [LFM3 test](https://github.com/steveseguin/b70-optimization-lab/commit/62b642c357bba9d678f9572f4403dd79024a850a) recorded 1.23 GiB without reporting how many positions were occupied. [Memory use at full context remains open.](https://github.com/steveseguin/b70-optimization-lab/issues/212)
+
+**Multimodal inference** uses Xe2 XMX matrix engines and DPAS instructions for the [vision transformer (ViT)](arcane/include/kernels/dpas/xe2_vit_ops.hpp). [Native video](docs/release-notes/arcane-v1.6q-video-receipts.json) encodes frame pairs and preserves their order with 3D rotary positions. A separate [automatic speech recognition (ASR) helper](docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json) runs Whisper or Qwen3-ASR on Intel XPU or CPU and passes the transcript to the language model.
 
 ## Find your way around
 
-| If you want to… | Start here |
+| Goal | Start here |
 | --- | --- |
-| Run a model on your hardware | [Model guides by card count and runtime](https://neural.download/guides.html) · [Packages in Git](packages/README.md#model-packages) · [Hardware FAQ](docs/faq.md) |
-| Explore the lab’s own engines | [Xe engine source and build instructions](experiments/own-xpu-runtime/engine/) · [Inkling performance by context and card count](experiments/own-xpu-runtime/inkling2/SCOREBOARD.md) · [DeepSeek server](https://github.com/steveseguin/deepseek-v4.1-flash-b70) |
-| Trace a result back to its evidence | [Model effort index](docs/model-effort-index.md) · [Results and measurements](results/README.md) · [Retained patches](patches/README.md) |
-| Pick an experiment | [Model intake queue](model-intake/README.md) · [Optimization guide](docs/model-optimization-guide.md) · [Ideas to investigate](suggestions/README.md) · [External B70, Arc and XPU repositories](suggestions/findings/sources.md#b70-arc-and-xpu-repository-directory) |
-| Resume work as a contributor or agent | [Working rules](AGENTS.md) · [Current lab handoff](CURRENT.md) · [Experiment index](experiments/README.md). Check the model’s recorded negative results before retrying an idea. [Inkling example](experiments/own-xpu-runtime/inkling2/DO-NOT-REPEAT.md) |
-| Find documentation or machine-readable data | [Documentation index](docs/README.md) · [Package catalog JSON](packages/catalog.json) · [Guide classifications JSON](repro/guide-catalog.json) |
+| Run a model | [Hardware FAQ](docs/faq.md) · [Model packages](packages/README.md#model-packages) · [Reproduction guides](repro/README.md) |
+| Build or extend Arcane | [Architecture](arcane/ARCHITECTURE.md) · [Build script](arcane/scripts/build.sh) · [Kernels](arcane/include/kernels/) · [CLI](cli/b70_cli/) |
+| Verify a result | [Results](results/README.md) · [Model effort index](docs/model-effort-index.md) · [Patches](patches/README.md) · [Documentation](docs/README.md) |
+| Work on an experiment | [Current handoff](CURRENT.md) · [Working rules](AGENTS.md) · [Experiments](experiments/README.md) · [Optimization guide](docs/model-optimization-guide.md) |
+| Suggest a model or technique | [Intake queue](model-intake/README.md) · [Ideas](suggestions/README.md) · [External B70, Arc and XPU repositories](suggestions/findings/sources.md#b70-arc-and-xpu-repository-directory) |
+| Use the data | [Package catalog JSON](packages/catalog.json) · [Guide classifications JSON](repro/guide-catalog.json) |
+
+<details>
+<summary>Earlier releases, result packets and other lab runtimes</summary>
+
+- **Arcane** · [v1.5 release](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.5-universal) · [v1.2 chart](docs/assets/arcane-v1.2-b70-qwen4-chart.png) · [Earlier Xe engine](experiments/own-xpu-runtime/engine/)
+- **Qwen4 LocalMaxxing** · [4× XeBit4](data/localmaxxing-qwen4-35b-a3b-xebit4-b70-4x-tp4-v11-20261207.json) · [4× UD-Q4_K_XL](data/localmaxxing-qwen4-35b-a3b-ud-q4kxl-b70-4x-tp4-v11-20261207.json)
+- **Inkling-2-Mini** · [Quickstart](experiments/own-xpu-runtime/inkling2/QUICKSTART.md) · [Recipe](repro/inkling-2-mini-iq4xs-ownrt-b70/README.md) · [Scoreboard](experiments/own-xpu-runtime/inkling2/SCOREBOARD.md) · [Negative results](experiments/own-xpu-runtime/inkling2/DO-NOT-REPEAT.md)
+- **Other text benchmarks** · [Qwen3.5 4B W4A16](repro/qwen35-4b-w4a16-b70/README.md) · [Qwen3.8 27B INT4](repro/qwen38-27b-autoround-int4-b70/README.md) · [Flash-Next startup](experiments/own-xpu-runtime/research/aot-tp-2026-10-31/RESULT.md) · [Gemma 4 26B Q8](repro/gemma4-26b-a4b-q8-b70-125tps-20260701/README.md)
+- **DeepSeek V4.1 Flash** · [Six-card run](experiments/own-xpu-runtime/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt) · [Server](https://github.com/steveseguin/deepseek-v4.1-flash-b70)
+- **Video generation** · [LTX 2.5](repro/ltx25-continuation-stream-b70-145f-20261010/README.md) · [MiniMax-H3](repro/minimax-h3-pruned-bf16-tp2-b70-20261004/README.md)
+
+</details>
 
 ## Community
 
-A rerun on another Intel GPU, a patch, or a well-documented failed experiment is welcome. Include the card, model and quantization, runtime version, exact command, and what you compared. The contribution index credits the people behind each entry and records what the lab has verified.
+Steve Seguin maintains this independent community lab. Reruns on other Intel GPUs, patches and failed experiments are welcome. Include the GPU count, model and quantization, runtime version, exact command and what you compared.
 
 [How to contribute](CONTRIBUTING.md) · [Contributors and their work](community/README.md#runnable-contribution-index) · [Field reports](community/README.md#field-report-index) · [Community build photos](docs/community-results.md#build-photos)
 

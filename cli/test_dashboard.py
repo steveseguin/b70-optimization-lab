@@ -6,18 +6,23 @@ from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
+import subprocess
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
 from b70_cli import catalog, daemon, planner
+from b70_cli.dashboard import DASHBOARD_HTML
 from test_b70_daemon_stream import serve
 
 
 def request(port, method, path, payload=None, headers=None):
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as conn:
-        conn.request(method, path, json.dumps(payload) if payload is not None else None,
+        body = payload if payload is None or isinstance(payload, bytes) else json.dumps(payload)
+        conn.request(method, path, body,
                      {"Content-Type": "application/json", **(headers or {})})
         with conn.getresponse() as resp:
             raw = resp.read()
@@ -39,7 +44,140 @@ class Controls(HTMLParser):
             self.external.append(attrs)
 
 
+@unittest.skipUnless(shutil.which("node"), "SKIPPED: Node.js is needed to exercise the dashboard JavaScript")
+class DashboardScriptTests(unittest.TestCase):
+    def run_dashboard(self, test):
+        """Exercise the actual form listeners with a small DOM stub and no network."""
+        script = DASHBOARD_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+        setup = """
+            import assert from 'node:assert/strict';
+            const fields = {};
+            const document = {getElementById(id) {
+              return fields[id] ??= {
+                value:'', disabled:false, querySelectorAll:() => [], replaceChildren() {},
+                addEventListener(type, callback) { this[type] = callback; },
+              };
+            }};
+            class EventSource {}
+            let fetch = async () => ({json:() => ({})}); // initial catalog
+            const submit = id => document.getElementById(id).submit({preventDefault() {}});
+        """
+        result = subprocess.run(["node", "--input-type=module", "-"], input=setup + script + test,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_malformed_cards_block_the_entire_load(self):
+        self.run_dashboard("""
+            const loads = [];
+            fetch = async (url, options) => {
+              loads.push(JSON.parse(options.body));
+              return {ok:true, json:() => ({})};
+            };
+            for (const value of ['x', '0,x', '0,1x', '1.5', '-1', '1e2', '1,,2', ',1', '1,', '0,00', '9007199254740993']) {
+              $('f-cards').value = value;
+              $('load-status').textContent = '';
+              await submit('launch-form');
+              assert.match($('load-status').textContent, /invalid.*card/i, value);
+              assert.equal(loads.length, 0, value);
+              assert.equal($('btn-load').disabled, false);
+            }
+            $('f-cards').value = ' 2, 0 ';
+            await submit('launch-form');
+            assert.deepEqual(loads[0].cards, [2, 0]);
+            $('f-cards').value = ' ';
+            await submit('launch-form');
+            assert.equal('cards' in loads[1], false);
+        """)
+
+    def test_reasoning_and_content_in_one_delta_are_both_rendered(self):
+        self.run_dashboard(r"""
+            $('c-model').value = 'fixture';
+            const deltas = [{reasoning_content:'a'}, {reasoning_content:'b', content:'c'}, {content:'d'}];
+            const events = deltas.map(delta => 'data: ' + JSON.stringify({choices:[{delta}]}) + '\n\n');
+            fetch = async () => new Response(events.join('') + 'data: [DONE]\n\n');
+            await submit('chat-form');
+            assert.equal($('chat-out').textContent, 'abcd');
+            assert.match($('chat-status').textContent, /^Done: 3 chunks/);
+        """)
+
+    def test_superseded_chat_cannot_write_or_unlock_the_latest_chat(self):
+        self.run_dashboard(r"""
+            const streams = [];
+            // Deliberately allow queued data to arrive after abort.
+            fetch = async (url, {signal}) => new Response(new ReadableStream({
+              start(controller) { streams.push({signal, controller}); },
+            }));
+            function finish({controller}, content) {
+              const event = JSON.stringify({choices:[{delta:{content}}]});
+              controller.enqueue(Buffer.from('data: ' + event + '\n\ndata: [DONE]\n\n'));
+              controller.close();
+            }
+            $('c-model').value = 'first';
+            const first = submit('chat-form');
+            await new Promise(setImmediate);
+            $('c-model').value = 'second';
+            const second = submit('chat-form');
+            assert.equal(streams.length, 2);
+            assert.ok(streams[0].signal.aborted);
+            finish(streams[0], 'stale');
+            await first;
+            assert.equal($('chat-out').textContent, '');
+            assert.match($('chat-status').textContent, /Streaming from second/);
+            assert.equal($('btn-chat').disabled, true);
+            finish(streams[1], 'current');
+            await second;
+            assert.equal($('chat-out').textContent, 'current');
+            assert.match($('chat-status').textContent, /^Done:/);
+            assert.equal($('btn-chat').disabled, false);
+        """)
+
+
 class DashboardTests(unittest.TestCase):
+    def test_post_rejects_invalid_framing_before_dispatch(self):
+        ctrl = mock.Mock()
+        ctrl.unload_model.return_value = {}
+        limit = 64 * 1024 * 1024
+        # Leave the write side open for header errors. Waiting for a body here
+        # would time out, and sending 100 Continue first would fail the status check.
+        cases = (
+            (f"Content-Length: {limit + 1}\r\nExpect: 100-continue", None, 413),
+            ("Content-Length: " + "9" * 5000, None, 413),
+            ("Content-Length: invalid", None, 400),
+            ("Content-Length: -1", None, 400),
+            ("Content-Length: +2", None, 400),
+            ("Content-Length: 0\r\nContent-Length: 2", None, 400),
+            ("Transfer-Encoding: chunked", None, 400),
+            ("Transfer-Encoding: chunked\r\nContent-Length: 2", None, 400),
+            ("Content-Length: 4", b"{}", 400),
+            (f"Content-Length: {limit}", b"{}", 400),
+        )
+        with serve(daemon.make_handler(ctrl)) as port:
+            for fields, body, expected in cases:
+                with self.subTest(fields=fields[:60]), socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+                    sock.sendall(f"POST /admin/models/unload HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n\r\n".encode())
+                    if body is not None:
+                        sock.sendall(body)
+                        sock.shutdown(socket.SHUT_WR)
+                    with sock.makefile("rb") as stream:
+                        self.assertEqual(int(stream.readline().split()[1]), expected)
+                        headers = http.client.parse_headers(stream)
+                        self.assertEqual(headers.get_content_type(), "application/json")
+                        self.assertIn("error", json.loads(stream.read(int(headers["Content-Length"]))))
+        ctrl.unload_model.assert_not_called()
+
+    def test_unload_all_requires_a_boolean(self):
+        ctrl = mock.Mock()
+        ctrl.unload_model.return_value = {}
+        with serve(daemon.make_handler(ctrl)) as port:
+            for value in ("false", "true", 0, 1):
+                status, _, data = request(port, "POST", "/admin/models/unload", {"slot": "one", "all": value})
+                self.assertEqual(status, 400)
+                self.assertIn("all must be a boolean", data["error"])
+            ctrl.unload_model.assert_not_called()
+            for value in (False, True):
+                self.assertEqual(request(port, "POST", "/admin/models/unload", {"slot": "one", "all": value})[0], 200)
+                ctrl.unload_model.assert_called_with(slot="one", unload_all=value)
+
     def test_dashboard_http_contains_launch_controls_and_gated_sampling_fields(self):
         with serve(daemon.make_handler(mock.Mock())) as port:
             status, headers, raw = request(port, "GET", "/ui")
@@ -64,6 +202,71 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("caps.sampling === true", html)
         for key in ("sampling", "vision", "host_cache", "g2", "tool_dialect", "ctx", "slots", "kv", "mode", "p2p"):
             self.assertIn("caps." + key, html)
+
+    def test_multimodal_controls_and_quick_test_are_self_contained(self):
+        with serve(daemon.make_handler(mock.Mock())) as port:
+            status, _, raw = request(port, "GET", "/ui")
+        self.assertEqual(status, 200)
+        html = raw.decode()
+        controls = Controls()
+        controls.feed(html)
+        self.assertFalse(controls.external)
+        for label, key in (("Vision", "vision"), ("Video", "video"), ("Audio", "audio_helper"),
+                           ("Vision Helper", "vision_helper")):
+            self.assertIn(f"['{label}', caps.{key}", html)
+        for name in ("f-use_vision", "f-vision_helper", "f-vision_helper_mode", "f-audio_helper", "f-video_audio", "btn-ocr",
+                     "btn-asr", "mm-dropzone", "mm-chip", "mm-preview", "mm-remove", "mm-transcribe"):
+            self.assertIn(name, controls.elements)
+        _, attrs = controls.elements["mm-file"]
+        self.assertEqual(attrs["type"], "file")
+        for mime in ("image/png", "image/jpeg", "image/webp", "image/svg+xml", "video/mp4", "video/webm",
+                     "audio/wav", "audio/mpeg", "audio/ogg", "audio/webm"):
+            self.assertIn(mime, attrs["accept"].split(","))
+        for needle in ("addEventListener('drop'", "image_url", "video_url", "input_audio", "Transcribe Audio",
+                       "/v1/admin/load", "/v1/chat/completions", "/v1/audio/transcriptions", "qwen3.5-4b", "asr"):
+            self.assertIn(needle, html)
+
+    def test_transcription_preserves_multipart_bytes_and_boundary_on_active_slot(self):
+        seen = []
+
+        class Worker(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, self.headers, body))
+                raw = b'{"text":"hello"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        ctrl = daemon.DaemonController("127.0.0.1", 8001)
+        content_type = "multipart/form-data; boundary=wave16z"
+        hop_headers = {
+            "Expect": "100-continue", "Connection": "keep-alive, X-Local", "X-Local": "private",
+            "Keep-Alive": "timeout=5", "Proxy-Authorization": "test", "Proxy-Authenticate": "test",
+            "TE": "trailers", "Trailer": "Digest", "Trailers": "Digest", "Upgrade": "test",
+        }
+        upload = (b'--wave16z\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n'
+                  b'--wave16z\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
+                  b'Content-Type: audio/wav\r\n\r\nRIFF\x00\xff\x80\x00WAVE\r\n--wave16z--\r\n')
+        with serve(Worker) as upstream, serve(daemon.make_handler(ctrl)) as port:
+            ctrl.slots["other"] = daemon.ManagedSlot("other", mock.Mock(alive=True))
+            active = mock.Mock(alive=True)
+            active.plan.model_id, active.plan.port = "fixture", upstream
+            ctrl.slots["active"] = daemon.ManagedSlot("active", active)
+            ctrl.primary_slot = "active"
+            for path in ("/v1/audio/transcriptions", "/audio/transcriptions"):
+                status, headers, data = request(port, "POST", path, upload, {"Content-Type": content_type, **hop_headers})
+                self.assertEqual((status, data, headers["X-B70-Slot"]), (200, {"text": "hello"}, "active"))
+                route, forwarded, body = seen[-1]
+                self.assertEqual((route, forwarded["Content-Type"], body), (path, content_type, upload))
+                self.assertEqual(forwarded["Content-Length"], str(len(upload)))
+                for name in hop_headers:
+                    self.assertNotIn(name, forwarded)
 
     def test_idle_discovery_and_authenticated_ollama_cors(self):
         ctrl = daemon.DaemonController("127.0.0.1", 8001)
@@ -172,10 +375,14 @@ class LaunchControlTests(unittest.TestCase):
         model.touch()
         script = bundle / "serve" / "universal_server.py"
         script.parent.mkdir()
-        flags = ("--tool-dialect", "--mtp-weights", "--dflash", "--dflash-spec", "--p2p", "--mode")
+        flags = ("--tool-dialect", "--mtp-weights", "--dflash", "--dflash-spec", "--p2p", "--mode",
+                 "--vision", "--vision-helper", "--vision-helper-card", "--vision-helper-mode",
+                 "--audio-helper", "--video-audio")
         script.write_text("\n".join(f"ap.add_argument('{flag}')" for flag in flags))
+        (script.parent / "audio_helper_server.py").touch()
+        self.projector = bundle / "mmproj.gguf"
         entry = catalog.ModelEntry(id="fixture", name="Fixture", tier=1, engine="b70-universal",
-                                   architecture="qwen4exp", local_path=str(model))
+                                   architecture="qwen4exp", local_path=str(model), vision_path=str(self.projector))
         self.ctrl = daemon.DaemonController("127.0.0.1", 8001)
         stack.enter_context(mock.patch.object(daemon, "resolve_model", return_value=entry))
         stack.enter_context(mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle))
@@ -189,6 +396,106 @@ class LaunchControlTests(unittest.TestCase):
 
     def load(self, **settings):
         return request(self.port, "POST", "/admin/models/load", {"model": "fixture", **settings})
+
+    def test_active_transcription_prevents_worker_replacement_until_finished(self):
+        release = threading.Event()
+
+        class Worker(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+                release.wait(5)
+
+        with serve(Worker) as upstream:
+            handle = mock.Mock(alive=True)
+            handle.plan.model_id, handle.plan.port = "fixture", upstream
+            slot = daemon.ManagedSlot("fixture", handle)
+            self.ctrl.slots[slot.name] = slot
+            self.ctrl.primary_slot = slot.name
+            for path in ("/v1/audio/transcriptions", "/audio/transcriptions"):
+                release.clear()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as conn:
+                    conn.request("POST", path, b"audio")
+                    with conn.getresponse() as resp:
+                        try:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(slot.in_flight, 1)
+                            self.assertEqual(self.ctrl.metrics_snapshot()["requests_active"], 1)
+                            self.assertEqual(self.load()[0], 409)
+                        finally:
+                            release.set()
+                        resp.read()  # Close-delimited response ends after finish_request.
+                self.assertEqual(slot.in_flight, 0)
+                self.assertEqual(self.ctrl.metrics_snapshot()["requests_active"], 0)
+            self.assertEqual(self.ctrl.metrics_snapshot()["requests_total"], 2)
+            self.stop.assert_not_called()
+            self.start.assert_not_called()
+
+    def test_auto_switch_resolves_explicit_miss_even_with_one_worker(self):
+        class Worker(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+
+        with serve(Worker) as upstream, mock.patch.object(daemon.time, "sleep"):
+            old = mock.Mock(alive=True)
+            old.plan.model_id, old.plan.port, old.plan.reserved_cards = "old", upstream, {0}
+            self.ctrl.slots["alias"] = daemon.ManagedSlot("alias", old)
+            self.ctrl.primary_slot = "alias"
+            self.assertIs(self.ctrl.route_slot("fixture").handle, old)
+            self.ctrl.auto_switch = True
+            for query in (None, "alias", "old", "old-chat"):
+                self.assertIs(self.ctrl.route_slot(query).handle, old)
+            path = "/v1/chat/completions"
+            with mock.patch.object(daemon, "resolve_model", side_effect=KeyError("missing")):
+                self.assertEqual(request(self.port, "POST", path, {"model": "missing"})[0], 404)
+            self.stop.assert_not_called()
+
+            self.start.side_effect = lambda plan, **kw: mock.Mock(plan=plan, alive=True)
+            with mock.patch.object(daemon, "pick_free_port", return_value=upstream):
+                status, headers, _ = request(self.port, "POST", path, {"model": "fixture"})
+            self.assertEqual((status, headers["X-B70-Model"]), (200, "fixture"))
+            self.stop.assert_called_once_with(old)
+            self.start.assert_called_once()
+
+    def test_admin_load_vision_default_and_boolean_validation(self):
+        self.projector.touch()
+        for value in (0, 1, "true", "false", "off", None, [], {}):
+            with self.subTest(value=value):
+                status, _, data = self.load(use_vision=value)
+                self.assertEqual(status, 400)
+                self.assertIn("use_vision", data["error"])
+        self.start.assert_not_called()
+        self.start.side_effect = lambda plan, **kw: mock.Mock(plan=plan, alive=True)
+        with mock.patch.object(daemon.time, "sleep"):
+            for settings, enabled in (({}, True), ({"use_vision": "auto"}, True),
+                                      ({"use_vision": False}, False), ({"use_vision": True}, True)):
+                status, _, data = self.load(**settings)
+                self.assertEqual(status, 200, data)
+                self.assertEqual("--vision" in self.start.call_args.args[0].command, enabled)
+
+    def test_dashboard_load_alias_applies_helpers_instead_of_auto_vision(self):
+        self.projector.touch()
+        payload = dict(model="fixture", use_vision="auto", vision_helper="qwen3.5-4b", vision_helper_mode="ocr",
+                       audio_helper="asr", video_audio=True, keep_existing=True)
+        with mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0, 1])):
+            status, headers, data = request(self.port, "POST", "/v1/admin/load", payload)
+        self.assertEqual(status, 200, data)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+        plan = self.start.call_args.args[0]
+        self.assertNotIn("--vision", plan.command)
+        self.assertEqual(plan.vision_helper_card, 1)
+        for flag, value in (("--vision-helper", "qwen3.5-4b"), ("--vision-helper-mode", "ocr"), ("--audio-helper", "asr")):
+            self.assertEqual(plan.command[plan.command.index(flag) + 1], value)
+        self.assertIn("--video-audio", plan.command)
 
     def test_dashboard_settings_reach_worker_and_ctxkeeper(self):
         status, _, result = self.load(keep_existing=True, use_drafter=True, mtp=3, mtp_weights=str(self.weights),
