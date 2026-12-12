@@ -38,6 +38,40 @@ def receipts(rows):
     return [(at, w, h, digest(pixels)) for at, w, h, pixels in rows]
 
 
+class ClipStaging(unittest.TestCase):
+    def test_writer_is_closed_before_consumer_and_private_path_is_removed(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                writers = []
+                original_open = Path.open
+
+                def remember_writer(path, mode="r", *args, **kwargs):
+                    handle = original_open(path, mode, *args, **kwargs)
+                    if mode == "wb":
+                        writers.append(handle)
+                    return handle
+
+                def consume():
+                    with server._staged_video_clip(b"clip bytes", ".mp4") as staged:
+                        path = Path(staged)
+                        self.assertEqual(path.suffix, ".mp4")
+                        self.assertEqual(path.parent.parent, Path(directory))
+                        self.assertEqual(len(writers), 1)
+                        self.assertTrue(writers[0].closed)
+                        self.assertEqual(path.read_bytes(), b"clip bytes")
+                        if fail:
+                            raise ValueError("consumer failed")
+
+                with patch.object(server, "_rgb_staging_dir", return_value=directory), \
+                        patch.object(Path, "open", remember_writer):
+                    if fail:
+                        with self.assertRaisesRegex(ValueError, "consumer failed"):
+                            consume()
+                    else:
+                        consume()
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+
 class SingleDecode(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -19,7 +19,7 @@ import bisect
 import codecs
 import collections
 import concurrent.futures
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import datetime, timezone
 from fractions import Fraction
 import hashlib
@@ -3058,6 +3058,15 @@ def _sample_rgb(ffmpeg: str, inputs: list[str], path: str, geometry: tuple[int, 
     return frames
 
 
+@contextmanager
+def _staged_video_clip(data: bytes, suffix: str):
+    """Keep a private path until the child exits, but close the writer before launch."""
+    with tempfile.TemporaryDirectory(prefix="arcane-clip-", dir=_rgb_staging_dir()) as directory:
+        clip_path = Path(directory) / ("input" + suffix)
+        clip_path.write_bytes(data)
+        yield str(clip_path)
+
+
 def _extract_video_frames(url: str, limit: int,
                           clip: tuple[bytes, str] | None = None) -> list[tuple[str | _RGBFrame, float]]:
     """Uniformly sample (image URL or private RGB frame, original midpoint in seconds)."""
@@ -3073,14 +3082,12 @@ def _extract_video_frames(url: str, limit: int,
     if len(data) > _IMAGE_BYTES or not 1 <= limit <= 64:
         raise ChatRequestError("Video exceeds 32 MiB or invalid frame count")
     inputs = ["-protocol_whitelist", "file,pipe", "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST]
-    with tempfile.NamedTemporaryFile(suffix=suffix, dir=_rgb_staging_dir()) as clip_file:
-        clip_file.write(data)
-        clip_file.flush()
+    with _staged_video_clip(data, suffix) as clip_path:
         try:
             info = io.BytesIO()
             _video_pipe([ffprobe, "-v", "error", *inputs, "-show_entries",
                          "format=duration,start_time:stream=codec_name,width,height,pix_fmt,time_base,start_pts"
-                         ":stream_side_data=rotation:stream_tags=rotate", "-of", "json", clip_file.name],
+                         ":stream_side_data=rotation:stream_tags=rotate", "-of", "json", clip_path],
                         info, _VIDEO_METADATA_BYTES)
             probe = json.loads(info.getvalue())
             duration = float(probe["format"]["duration"])
@@ -3093,14 +3100,14 @@ def _extract_video_frames(url: str, limit: int,
             geometry = _video_rgb_stream(probe)
             if geometry is not None:
                 try:
-                    return _sample_rgb(ffmpeg, inputs, clip_file.name, geometry, labels)
+                    return _sample_rgb(ffmpeg, inputs, clip_path, geometry, labels)
                 except (subprocess.SubprocessError, ValueError, OSError) as exc:
                     raise ChatRequestError("Could not extract frames from the video") from exc
         frames = []
         for at in labels:
             try:
                 out = subprocess.run([ffmpeg, "-v", "error", *inputs, "-ss", f"{at:.3f}",
-                                      "-i", clip_file.name, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                                      "-i", clip_path, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
                                      capture_output=True, timeout=30, check=True).stdout
             except (subprocess.SubprocessError, OSError) as exc:
                 raise ChatRequestError("Could not extract frames from the video") from exc
@@ -3136,13 +3143,11 @@ def _extract_video_audio(data: bytes, suffix: str) -> bytes | None:
         raise ChatRequestError("--video-audio requires ffmpeg on the server")
     if suffix not in _VIDEO_EXTENSIONS:
         raise ChatRequestError("Unsupported video format: send mp4/webm/mkv/mov/avi or a list of frame images")
-    with tempfile.NamedTemporaryFile(suffix=suffix, dir=_rgb_staging_dir()) as clip_file:
-        clip_file.write(data)
-        clip_file.flush()
+    with _staged_video_clip(data, suffix) as clip_path:
         try:
             out = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
                                   "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST,
-                                  "-i", clip_file.name, "-vn", "-ar", str(_WAV_RATE),
+                                  "-i", clip_path, "-vn", "-ar", str(_WAV_RATE),
                                   "-ac", "1", "-f", "wav", "pipe:1"],
                                  capture_output=True, timeout=120, check=True).stdout
         except (subprocess.SubprocessError, OSError):
