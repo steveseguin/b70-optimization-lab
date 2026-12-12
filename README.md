@@ -1,80 +1,80 @@
 # Intel Arc Pro B70 Optimization Lab
 
-**Arcane** runs local AI models on 32 GB Intel Arc Pro B70 cards. Our native Xe2 engine uses SYCL and ESIMD kernels. The `b70` CLI downloads the weights and serves an OpenAI-compatible API and a multimodal dashboard on one port.
+**Arcane** runs local AI models on 32 GB Intel Arc Pro B70 cards. Use `b70` to download weights, chat in a terminal or serve a model and a multimodal dashboard on one port. The [native Xe2 engine](arcane/README.md) uses SYCL, ESIMD and XMX.
+
+[Quickstart](#60-second-quickstart) · [API examples](#try-the-apis) · [Supported architectures](#supported-architectures) · [Quality modes](#choose-a-quality-mode) · [Build from source](arcane/README.md#from-this-checkout) · [Contribute](CONTRIBUTING.md)
 
 On the [v1.6 release benchmark](#intel-arc-pro-b70-benchmarks), Qwen4-35B-A3B XeBit4 with DFlash-2 averaged **306.1 tokens/s on one B70** and **473.4 tokens/s on four** in Lossless mode.
 
-[Download Arcane](https://neural.download/downloads.html) · [Model guides](https://neural.download/guides.html) · [Supported architectures](#supported-architectures) · [Engine source](arcane/ARCHITECTURE.md) · [Contribute](CONTRIBUTING.md)
+## 60-second quickstart
 
-## 30-second Quickstart
-
-The [prebuilt Arcane v1.6 bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.6-universal) runs **without a oneAPI install**. Start with one B70 on Ubuntu 24.04 x86-64, an Intel GPU driver with Level Zero, Python 3 and `curl`. For PNG and JPEG input, install Pillow (`python3-pil`). Allow extra time for the first download.
+Start with one B70 on Ubuntu 24.04 x86-64, an Intel GPU driver with Level Zero, Python 3 and `curl`. The [installer](scripts/install-b70.sh) sets up the CLI. The [prebuilt v1.6 bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.6-universal) includes the runtime libraries, so you can skip oneAPI. Allow extra time for the first download.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
 b70 pull qwen3.5-4b --vision
-b70 serve qwen3.5-4b
+b70 run qwen3.5-4b --prompt "Explain a solar eclipse in one sentence."
+b70 serve qwen3.5-4b --port 8001
 ```
 
-Open **[http://127.0.0.1:8001/ui](http://127.0.0.1:8001/ui)**. Drop a screenshot into **Multimodal Quick-Test** and ask “What text do you see?” The built-in dashboard (`GET /ui`) shows live GPU metrics and badges for vision, video and audio. Press **Ctrl+C** in the terminal to stop the server.
+`pull` fetches the runtime, Q4_K_M weights and matching vision projector. `run` answers once and exits. Omit `--prompt` for interactive chat and type `/exit` when done. `serve` stays in the foreground until you press **Ctrl+C**.
 
-**Already have a GGUF?** Run `b70 serve /path/to/model.gguf`. The CLI automatically attaches a local vision projector (`mmproj-*.gguf`) for compatible single-slot models. Keep one matching projector beside the weights. For catalog models, `b70 pull <model> --vision` downloads it. Use `--no-vision` to opt out.
+Open the [dashboard](http://127.0.0.1:8001/ui) and check [worker health](http://127.0.0.1:8001/health). For a first image test, install Pillow (`python3-pil`), drop a screenshot into **Multimodal Quick-Test** and ask “What text do you see?” In a second terminal, `b70 ui` prints the URL and `b70 top` shows per-card statistics.
+
+**Already have weights?** Use `b70 serve /path/to/model.gguf` or, for Qwen4 XeBit4 or full BF16, `b70 serve /path/to/qwen4-checkpoint`. Run `b70 list` for the [catalog](cli/b70_cli/catalog.py) and local models.
+
+### Try the APIs
+
+In a second terminal, run `curl -fsS http://127.0.0.1:8001/health` and check that the model is ready. The default loopback server needs no API key. **OpenAI and Ollama chat work with v1.6.**
+
+```bash
+# OpenAI chat
+curl -fsS http://127.0.0.1:8001/v1/chat/completions --json '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"Say hello."}],"max_tokens":128}'
+# Ollama chat
+curl -fsS http://127.0.0.1:8001/api/chat --json '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
+```
+
+**Anthropic Messages** requires the [current engine and server](arcane/README.md#use-your-build-with-b70), as do Ollama `/api/generate`, native video and audio transcription.
+
+```bash
+curl -fsS http://127.0.0.1:8001/v1/messages --json '{"model":"qwen3.5-4b","max_tokens":128,"messages":[{"role":"user","content":"Say hello."}]}'
+```
 
 ### Connect Open WebUI
 
-Add either connection in Open WebUI. These URLs assume both programs share the host network. The default loopback server needs no API key.
+These URLs assume both programs share the host network.
 
-| Connection | Base URL | How to use it |
+| Connection | Base URL | Client settings |
 | --- | --- | --- |
-| OpenAI-compatible | `http://127.0.0.1:8001/v1` | Select the model listed by `GET /v1/models`. Choose **Native** function calling for tool-capable models. |
-| Ollama-compatible | `http://127.0.0.1:8001` | Discover models via `/api/tags` and `/api/show`, then stream chat via `/api/chat`. |
+| OpenAI | `http://127.0.0.1:8001/v1` | Select the ID from `GET /v1/models`. Choose **Native** function calling on tool-capable models. |
+| Ollama | `http://127.0.0.1:8001` | Discover models with `GET /api/tags` and `POST /api/show`. Chat streams by default. |
+| Speech to text | `http://127.0.0.1:8001/v1` | Choose OpenAI transcription with an [audio helper](arcane/README.md#audio-on-the-main-port) on the current server. |
 
-**Native tool calling** uses the model’s chat template. Arcane accepts `tools` and `tool_choice` on `POST /v1/chat/completions` and streams `delta.tool_calls` for the client to execute. Check `tool_dialect` and `vision` at [`GET /health`](http://127.0.0.1:8001/health).
+OpenAI chat accepts `tools` and `tool_choice`. The client executes calls streamed as `delta.tool_calls`. Check `tool_dialect` at `/health`.
 
-**Microphone input** requires the [current server](arcane/serve/universal_server.py) and an audio helper such as `--audio-helper asr`. Set Open WebUI’s OpenAI speech-to-text base URL to `http://127.0.0.1:8001/v1`. The server accepts `POST /v1/audio/transcriptions` on the main port. The pinned v1.6 download predates this route and native video.
+### Multimodal inputs
 
-<details>
-<summary>Enable speech and video with a current Arcane build</summary>
+| Input | How to enable it | What reaches the model |
+| --- | --- | --- |
+| Images | Keep the matching `mmproj-*.gguf` beside the weights. On a compatible single slot, the CLI attaches it automatically. Use `--no-vision` to disable it. | Native image embeddings, or OCR and descriptions via `--vision-helper` on a text model. |
+| Video | Install FFmpeg and send `video_url`. Check `native_video` at `/health`. | Qwen4 and Qwen3.5-family video workers encode ordered frame pairs. Other vision paths get labeled stills. |
+| Audio | Start the current server with `--audio-helper asr`. Send `input_audio` in chat or upload a file to `POST /v1/audio/transcriptions`. | A speech helper supplies text. Add `--video-audio` to include the soundtrack of a clip. |
 
-Stop the first server. The [speech helper](arcane/serve/audio_helper_server.py) needs PyTorch, Transformers and NumPy. Install FFmpeg for browser audio and video.
+[Media formats and request bodies](arcane/README.md#http-and-multimodal-inputs) · [Troubleshooting](arcane/README.md#troubleshooting) · [Downloads](https://neural.download/downloads.html) · [Model guides](https://neural.download/guides.html)
 
-If you have a current bundle, export `B70_ENGINE_DIR` pointing to its extracted directory. To use the source tree instead, run these commands from the repository root with the Intel oneAPI compiler installed.
+## Choose a quality mode
 
-```bash
-export B70_ENGINE_DIR="$(mktemp -d)"
-bash arcane/scripts/build.sh "$B70_ENGINE_DIR/bin/b70_engine"
-ln -s "$PWD/arcane/serve" "$B70_ENGINE_DIR/serve"
-```
+Use `--quality` with `b70 run` or `b70 serve`. Lossless compares against plain decoding of the **same checkpoint and quantization**. Changing the weights changes the reference.
 
-Start the server with the speech helper on the first card.
+| Mode | KV cache | Effect on output |
+| --- | --- | --- |
+| **Lossless** · `--quality lossless` | Full FP16 | Default. The unchanged target verifies draft tokens using strict arithmetic. Use this mode for exact-token comparisons. |
+| **Balanced** · `--quality balanced` | Usually Q8_0 | Lossy. Reduces cache memory. Inkling keeps FP16 KV but can change expert arithmetic and multi-card sums. |
+| **Speed** · `--quality speed` | As in Balanced | Lossy. Qwen4 can relax draft acceptance or prune experts. Throughput depends on the prompt. |
 
-```bash
-ARCANE_AUDIO_HELPER_CARD=0 b70 serve qwen3.5-4b --audio-helper asr
-```
-
-Check `audio_helper` and `native_video` at `/health`. Drop a recording into the dashboard and choose **Transcribe Audio**. Add `--video-audio` at launch to transcribe video soundtracks too.
-
-</details>
-
-<details>
-<summary>Try another model, update the runtime or test the API</summary>
-
-- Run `b70 list` to see the [catalog](cli/b70_cli/catalog.py) and local models. Try `b70 run inkling-2-mini` for terminal chat or `b70 serve qwen4-35b-a3b --gpus 2` for a two-card server.
-- For Qwen4 XeBit4 or full BF16 safetensors, pass the complete checkpoint directory to `b70 serve /path/to/qwen4-checkpoint`.
-- Use `b70 ui` to print the dashboard URL and `b70 top` for per-card statistics in the terminal.
-- After updating the [CLI](scripts/install-b70.sh), run `b70 pull --engine-only` to refresh the pinned runtime without downloading weights again. Check the bundle name with `b70 doctor`.
-
-With the Quickstart server running, send a request from a second terminal.
-
-```bash
-curl -fsS http://127.0.0.1:8001/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"What is 17 × 23?"}],"max_tokens":128}'
-```
-
-</details>
+Use `--strict-quality` to reject a fallback. Check `mode` and `kv` at `/health` for the effective settings.
 
 ## Intel Arc Pro B70 benchmarks
 
@@ -94,12 +94,6 @@ Each value averages three fixed prompts (code, math and prose), with a fresh pro
 All 33 combinations tested across the three quality modes completed with zero new GPU faults. The sweep skipped four-card Qwen4 BF16 because the checkpoint was unavailable. The [benchmark script](scripts/bench_arcane_v16_chart_sweep.py) lists the exact drafts and flags.
 
 [Per-prompt measurements](docs/release-notes/arcane-v1.6-sweep-receipts.json) · [Release notes and checksums](docs/release-notes/arcane-v1.6-universal.md) · [Lab scoreboard](results/scoreboard.md)
-
-### Choose a quality mode
-
-- **Lossless** (`--quality lossless`, the default) keeps FP16 KV and uses IEEE-strict arithmetic. The unchanged target verifies DFlash-2 and multi-token prediction (MTP) drafts. We check kernels for 0-ULP parity and compare token IDs with plain decoding at the same quantization.
-- **Balanced** (`--quality balanced`) is lossy. Qwen4, Qwen3.8 and Gemma-4 use Q8_0 KV. Inkling keeps FP16 KV but uses NVFP4 expert kernels and partial sums across cards.
-- **Speed** (`--quality speed`) adds further lossy shortcuts. On Qwen4 with DFlash-2 it relaxes the rule for accepting draft tokens. Use `--strict-quality` to reject a fallback on unsupported models.
 
 <details>
 <summary>Compare Balanced and Speed on the same v1.6 prompts and view the full chart</summary>
@@ -123,6 +117,26 @@ The middle panel shows a separate long-context test with 128,000 input tokens an
 
 ## Supported architectures
 
+The [current engine](arcane/README.md#supported-models) recognizes **17 GGUF architecture keys**. Several models share a key. Only `qwen4exp` also loads a **safetensors** target directory. The table covers source builds, including features added after v1.6. Weights are examples, and available features depend on the checkpoint.
+
+| Model family | GGUF architecture keys | Weights | Drafting and native media |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B | `qwen4exp` | UD-Q4_K_XL, GSQ-RCO-IQ3_S, or XeBit4 / BF16 safetensors | Block 40 with optional 1207 MTP weights, or DFlash-2 + DDTree. Images and video. |
+| Inkling-2-Mini | `inkling2`, `inkling2_loop` | UD-IQ4_XS, IQ2_S, mixed NVFP4 experts | DFlash-2 and images on one slot. |
+| Qwen3.5 / 3.6 / 3.8, Ornith-1.5 | `qwen35`, `qwen35moe` | Q4_K_M, Q8_0 | Embedded `nextn` or external MTP. Images and video with a compatible projector. |
+| Ternary-Bonsai-2.5-27B | `qwen35` | Prism PTQ1_0 and PQ2_0 | Embedded MTP on one card. |
+| Gemma-4 26B-A4B, 12B, E4B | `gemma4` | Mixed GGUF including UD-Q8_K_XL | Matching assistant MTP. 12B supports images. |
+| GLM-4.7-Flash, DeepSeek-Coder-V2-Lite | `glm4moelite`, `deepseek2` | UD-Q4_K_XL, Q4_K_M | [Absorbed-latent FlashMLA](arcane/include/kernels/attention/xe2_mla_attn.hpp) and PromptLookup. |
+| LFM3, LFM2 / 2.5, LFM2-VL | `lfm3`, `lfm2`, `lfm2moe` | NVFP4, Q8_0, Q2_K | PromptLookup. LFM2-VL supports images. |
+| Llama, Qwen2, Qwen3, Qwen3 MoE, Phi3, MiniCPM5 | `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Dense and MoE GGUF, including Q4_K_M | PromptLookup on one slot. |
+
+**Quantization.** The [tensor format table](arcane/README.md#weight-formats) lists standard blocks, K-quants (`Q2_K` through `Q6_K`), I-quants (`IQ1` through `IQ4`), NVFP4, Prism and XeBit4. A filename such as `Q4_K_M` describes a mix of tensor formats.
+
+**Drafting.** [PromptLookup, multi-token prediction (MTP) and DFlash-2](arcane/README.md#drafting) propose tokens from repeated text, a prediction head or a separate model. Choose one method. On eligible Qwen4 text requests DDTree lets the target check multiple DFlash-2 continuations at once.
+
+<details>
+<summary>See model-specific B70 measurements and exactness checks</summary>
+
 The [current source](arcane/src/models/) includes models and features added after v1.6. The 16-series tests below used development builds and different prompts. Look up each test ID in the [experiment tracker](notes/2026-12-06-master-tracker-and-north-star.md). Rates are Lossless decode unless labeled otherwise.
 
 | Model | Native architecture | B70 evidence |
@@ -139,6 +153,20 @@ The [current source](arcane/src/models/) includes models and features added afte
 | LFM2-VL-1.6B | SigLIP2 vision encoder | [16S](docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json) · 1× cold image encoding took 121 ms with Q8_0 and 96 ms with Q2_K. Both read the 512 × 512 OCR sample exactly. |
 | MiniCPM5-2B | Dense transformer | 16I · 2× Q4_K_M with peer transfers, 154.28 tok/s. All 128 tokens matched one-card decoding. |
 | Llama, Qwen3, Phi | [Dense GGUF](arcane/src/models/dense_graph.hpp) | Native dispatch for `llama`, `qwen3` and `phi3`. No comparable release sweep. |
+
+</details>
+
+## Build and contribute
+
+Start with [CPU-only tests](CONTRIBUTING.md#cpu-only-checks) on a machine with Python 3, Git and a C++20 compiler. For engine work, choose a build from the repository root with Intel oneAPI installed.
+
+```bash
+source /opt/intel/oneapi/setvars.sh
+bash arcane/scripts/build_dev.sh  # portable spir64 for quick iteration
+B70_REUSE_OBJ=1 bash arcane/scripts/build.sh arcane/build/b70_engine  # B70 validation
+```
+
+The [seven translation units](arcane/ARCHITECTURE.md#dispatch-and-translation-units) let the B70 build reuse unchanged model code. Follow the [developer workflow](CONTRIBUTING.md#develop-arcane) to check kernels and [try your build with the CLI](arcane/README.md#use-your-build-with-b70).
 
 ## How Arcane uses Xe2
 

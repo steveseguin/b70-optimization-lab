@@ -38,6 +38,11 @@
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"DFlash-2, MTP and PromptLookup in Arcane","item":"https://neural.download/learn/speculative-methods.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
+<style>
+  [id] { scroll-margin-top: 86px; }
+  .prose { overflow-wrap: anywhere; }
+  .chart img { max-width: 100%; height: auto; }
+</style>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -57,67 +62,76 @@
   <p class="breadcrumb"><a href="../learn.html">Learn</a> / Guide 06b</p>
   <p class="eyebrow">Tune for speed</p>
   <h1>How speculative decoding works</h1>
-  <p>What if the model could check several likely words at once? Arcane v1.6 can use DFlash-2 or multi-token prediction (MTP) to draft ahead. Newer builds also support PromptLookup on selected models. The target model decides which tokens make it into the answer.</p>
+  <p>A drafter proposes the next few tokens. In Lossless mode the target checks every guess, so it can write several tokens in one pass while keeping the answer it would have written alone.</p>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col prose">
 
   <div class="tldr">
-    <h2>The short version</h2>
+    <h2>Choose one method per request</h2>
     <ul>
-      <li><strong>Target-only</strong> generates one token at a time. Use this as your reference.</li>
-      <li><strong>DFlash-2</strong> uses a separate drafter trained for the target model.</li>
-      <li><strong>MTP</strong> uses a prediction head. It can ship with the model or come in a matching file. For Qwen4-35B-A3B, <code>--mtp-weights</code> can load the official <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L166-L169">“1207” weights</a>. Only the MTP head changes.</li>
-      <li><strong>PromptLookup</strong> finds text that follows an earlier occurrence of the same phrase. It needs no extra weights.</li>
-      <li><strong>Seeded sampling</strong> lets you compare the answer with and without drafting using the same random draws.</li>
+      <li>Have a matching Qwen4 drafter? Try <a href="#dflash">DFlash-2 with DDTree</a> to check several possible continuations.</li>
+      <li>Have a prediction head? Use <a href="#mtp-1207">multi-token prediction (MTP)</a> with the built-in head or the Qwen4 “1207” override.</li>
+      <li>Editing repetitive code on a supported model? Try <a href="#promptlookup">PromptLookup</a> without downloading draft weights.</li>
+      <li>Need an exact answer? Start with the <a href="#field-guide">target alone</a> and keep <a href="#quality">Lossless mode</a> for both runs.</li>
     </ul>
   </div>
 
   <h2>What happens to a wrong guess?</h2>
   <p>Suppose the draft says <em>the red door</em> and the target chooses <em>the red car</em>. The engine accepts the matching tokens through <em>red</em>, writes the target’s choice <em>car</em> and discards the rest of that draft. Checking several tokens in one pass saves time only when enough guesses match to pay for drafting and verification.</p>
 
-  <figure class="chart">
-    <h4>Speculation vs none — same model, same card</h4>
-    <img src="assets/spec-none.svg" alt="Bar chart: no speculation 33.2 tokens per second versus MTP 2 at 52.2 tokens per second on the same model and card.">
-    <figcaption>One reader reported median decode of 33.2 tok/s with MTP off and 52.2 with MTP at depth two, over five runs each. This was Qwen3.8-27B GPTQ INT4 on one B70 with vLLM XPU, FP8 KV and prefix caching enabled. The lab hasn’t reproduced that setup. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/community/field-reports/reddit-arc-b70-vllm-52tps/README.md">Field report</a> <span class="badge comm">Community</span></figcaption>
-  </figure>
+  <h2 id="field-guide">Speculative decoding field guide</h2>
+  <p>Use a <a href="runtimes.html#current-build">current Arcane build</a> in Bash. These examples call the engine directly. Set the paths to your local files. Each invocation starts a fresh process, generates up to 128 tokens and exits. Compare the complete <code>TOKENS</code> lines before looking at <code>DECODE</code> tokens per second or the fraction of guesses accepted.</p>
 
-  <h2>Which method fits?</h2>
-  <div class="scroller"><table class="data">
-    <thead><tr><th>Method</th><th>Who guesses</th><th>Example</th><th>What to check</th></tr></thead>
-    <tbody>
-      <tr>
-        <td class="best">Target-only</td>
-        <td>No draft</td>
-        <td>Reference run</td>
-        <td>Keep model and sampler fixed</td>
-      </tr>
-      <tr>
-        <td>DFlash-2</td>
-        <td>Separate drafter</td>
-        <td>Qwen4 or Inkling-2-Mini</td>
-        <td>Each needs its own drafter</td>
-      </tr>
-      <tr>
-        <td>MTP / nextn</td>
-        <td>Prediction head</td>
-        <td>Qwen3.8 or Gemma 4</td>
-        <td>Match the head and <a href="mtp-ladder.html">depth</a></td>
-      </tr>
-      <tr>
-        <td>Qwen4 MTP</td>
-        <td>Optional “1207” head</td>
-        <td>Qwen4-35B-A3B</td>
-        <td>Use instead of DFlash-2</td>
-      </tr>
-      <tr>
-        <td>PromptLookup</td>
-        <td>Earlier tokens in this request</td>
-        <td>GLM-4.7-Flash or LFM3</td>
-        <td>Needs a lookup-capable build</td>
-      </tr>
-    </tbody>
-  </table></div>
+  <h3>Start with Qwen4 alone</h3>
+  <p>Keep both UD-Q4_K_XL shards in the same folder and point at the first one. The Bash array keeps the target, two cards, prompt, context and greedy sampler fixed across the next three tests. Run the Qwen4 examples in the same terminal.</p>
+  <pre class="command"><code>models="$HOME/models"
+target="$models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+qwen=("$B70_ENGINE_DIR/bin/b70_engine" --model "$target"
+      --cards 0,1 --slots 1 --ctx 8192 --mode lossless --temp 0 --gen 128
+      --chat "Write a Python function to merge two sorted lists.")
+"${qwen[@]}" --mtp 0</code></pre>
+
+  <h3 id="dflash">DFlash-2 + DDTree</h3>
+  <p>Point <code>--dflash</code> at the matching Qwen4 drafter directory containing <code>config.json</code> and <code>model.safetensors</code>. The engine and direct Python server accept this flag. <code>--spec 7</code> sets the maximum number of proposals per step, from one to seven.</p>
+  <pre class="command"><code>draft="$models/Qwen4-35B-A3B-Dflash2"
+B70_DDTREE=1 "${qwen[@]}" --dflash "$draft" --spec 7</code></pre>
+  <p>On eligible single-slot text requests, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/src/models/qwen4_graph.hpp#L4113-L4159">DDTree</a> is on by default. It checks branches together and commits only the path the target chose. Look for <code>ddtree=on</code> in the startup log. Use <code>B70_DDTREE=0</code> for a single chain. Picture prompts use the chain.</p>
+  <p>The Lossless goal is <strong>0-ULP</strong> agreement with the same target arithmetic. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L364">Qwen4 XeBit4 DDTree checks</a> matched token IDs on code, math and seeded sampling. A token match checks the answer, while proving zero units in the last place for a numerical result requires comparing the values themselves.</p>
+  <p>For Inkling-2-Mini, use its own GGUF with <code>--draft dflash2-Inkling-2-Mini-Q8_0.gguf --spec 7 --slots 1</code> on the engine. The Qwen4 drafter is model-specific.</p>
+
+  <h3 id="mtp-1207">Qwen4 MTP and the 1207 override</h3>
+  <p>Run the built-in head first, then replace only block 40 with the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L169">official 1207 head</a>. The target weights stay fixed. <code>--mtp-weights</code> accepts a compatible GGUF, safetensors file or shard directory. Omit DFlash-2 for both runs.</p>
+  <pre class="command"><code>"${qwen[@]}" --mtp 2
+"${qwen[@]}" --mtp 2 --mtp-weights "$models/Qwen4-35B-A3B-MTP-1207"</code></pre>
+  <p>One slot supports <code>--mtp 1</code> through <code>--mtp 7</code> with optional <code>--mtp-adaptive</code>. For 2–8 slots use depth 1–3. The <a href="mtp-ladder.html">depth guide</a> explains when longer drafts cost more than they save. Other families have <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#drafting">different heads and limits</a>.</p>
+
+  <h3 id="promptlookup">PromptLookup for code edits</h3>
+  <p>When a phrase repeats, PromptLookup proposes the tokens that followed it earlier in the same request. The target verifies them. Use one slot on a supported MLA, LFM or DenseGraph model. Leave out <code>--draft</code>, <code>--dflash</code>, <code>--mtp-weights</code> and positive <code>--mtp</code>. Depth 0 disables lookup and 1–7 enables it.</p>
+  <pre class="command"><code>glm="$HOME/models/GLM-4.7-Flash-UD-Q4_K_XL.gguf"
+for depth in 0 5; do
+  "$B70_ENGINE_DIR/bin/b70_engine" --model "$glm" --card 0 --slots 1 \
+    --mode lossless --temp 0 --gen 128 --lookup "$depth" \
+    --chat "Rename price to cost in: def total(price, qty): return price * qty"
+done</code></pre>
+  <p>For HTTP, start a current server with the catalog weights and check <code>/health</code> for <code>capabilities.lookup</code>, <code>observed_spec_kind</code> set to <code>lookup</code> and <code>observed_spec_depth</code> equal to 5. Use the <a href="../guides.html#openai">chat recipe</a> with the model ID below. Stop with Ctrl+C.</p>
+  <pre class="command"><code>b70 pull glm-4.7-flash-ud-q4-k-xl --no-engine
+b70 serve glm-4.7-flash-ud-q4-k-xl --cards 0 --slots 1 \
+  --quality lossless --lookup 5 --port 8001</code></pre>
+
+  <div class="callout key">
+    <span class="tag">How to check a 1.5×–2.3× claim</span>
+    <p>Divide decode tok/s at <code>--lookup 5</code> by decode tok/s at <code>--lookup 0</code> for the same input. In <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L604">four-B70 Lossless checks</a>, DeepSeek-Coder-V2-Lite Q4_K_M went from 204.31 to 308.60 tok/s (1.51×) and GLM-4.7-Flash UD-Q4_K_XL from 135.78 to 227.10 (1.67×). Both matched all 128 tokens.</p>
+    <p>Gains depend on repetition. On <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L631">one B70 with LFM3-1.7B NVFP4</a>, code gained 1.77× and refactoring 1.23×. The <a href="../docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json">v1.6z receipt</a> confirms GLM lookup parity. Its 2.346× result measures FlashMLA <strong>prefill</strong> at 256 tokens. A 2.3× PromptLookup decode gain remains unverified.</p>
+  </div>
+
+  <h2 id="quality">What changes with quality mode?</h2>
+  <p>Use <code>--quality</code> with <code>b70</code> and <code>--mode</code> with the direct engine. Check the effective <code>mode</code> and <code>kv</code> fields in <code>/health</code> when serving.</p>
+  <ul>
+    <li><strong>Lossless</strong> (default, <code>--mode lossless</code>) keeps FP16 KV and strict target verification. Compare against plain decoding at the same weight precision.</li>
+    <li><strong>Balanced</strong> (<code>--mode balanced</code>) is lossy. It usually uses Q8_0 KV. Inkling keeps FP16 KV but can change expert arithmetic and partial sums across cards.</li>
+    <li><strong>Speed</strong> (<code>--mode speed</code>) is also lossy. Qwen4 can relax draft acceptance or prune experts. With DFlash-2, all experts remain eligible by default. See the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/tools/b70_engine.cpp#L1236-L1248">engine settings</a>.</li>
+  </ul>
 
   <h2>Arcane v1.6 release measurements</h2>
   <p><span class="badge lab">Lab</span> These <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">Lossless runs</a> used FP16 KV and temperature zero. Each rate averages three single-user tests (code, math and prose), each in a fresh process with 48–89 input tokens, an 8,192-token window and 256 output tokens. Read measures prompt processing (prefill). Write measures answer generation (decode). The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/scripts/bench_arcane_v16_chart_sweep.py#L126-L178">test settings</a> give the draft depth for each model. Inkling varies it up to seven tokens.</p>
@@ -141,15 +155,11 @@
     <p>At temperature zero, Arcane picks the highest-scoring token. For <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/kernels/sampling/xe2_sampler.hpp">seeded Philox Gumbel-max sampling</a>, it adds a random value to each eligible token’s score and picks the winner. Philox keys that value to the seed, absolute position and token ID. Discarding a guess leaves future draws in place. In a separate <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L639">Qwen4 XeBit4 check</a> with seed 424242 and temperature 0.6, all 97 tokens matched between one-card plain decoding and two-card DFlash-2.</p>
   </div>
 
-  <div class="callout warn">
-    <span class="tag">Draft verification and model quality</span>
-    <p>Arcane verifies guesses against the target in the selected mode. Use <strong>Lossless</strong> for 0-ULP agreement with the same weights and FP16 KV. <strong>Balanced</strong> and <strong>Speed</strong> can change the target’s scores, so even a correctly verified draft can produce a different answer.</p>
-  </div>
-
-  <div class="callout good">
-    <span class="tag">Try a matched comparison</span>
-    <p>On a <a href="../downloads.html#lab-results">newer build with PromptLookup</a>, use one slot and no other drafter. Try the same code edit with <code>--lookup 0</code> and <code>--lookup 5</code>. Keep the weights, cards, prompt, seed and sampling settings fixed. Start each run cold and compare the tokens before timing. In the lab’s <a href="../docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json">GLM-4.7-Flash test</a>, lookup at depth five matched plain decoding. Repeated code gives the drafter more to work with than fresh prose.</p>
-  </div>
+  <figure class="chart">
+    <h4>Speculation vs none — same model, same card</h4>
+    <img src="assets/spec-none.svg" alt="Bar chart: no speculation 33.2 tokens per second versus MTP 2 at 52.2 tokens per second on the same model and card.">
+    <figcaption>One reader reported median decode of 33.2 tok/s with MTP off and 52.2 with MTP at depth two, over five runs each. This was Qwen3.8-27B GPTQ INT4 on one B70 with vLLM XPU, FP8 KV and prefix caching enabled. The lab hasn’t reproduced that setup. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/community/field-reports/reddit-arc-b70-vllm-52tps/README.md">Field report</a> <span class="badge comm">Community</span></figcaption>
+  </figure>
 
   <div class="related">
     <h2>Keep going</h2>

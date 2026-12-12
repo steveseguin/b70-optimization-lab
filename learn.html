@@ -53,10 +53,37 @@
 <header class="hero"><div class="wrap">
   <p class="eyebrow">Learn · concept guides</p>
   <h1>What sets your tokens per second?</h1>
-  <p>How quickly can a model read a document, and how fast can it write back? Start with Arcane v1.6 on Intel Arc Pro B70, then explore how the model, memory and decoding settings change each answer.</p>
+  <p>How quickly can a model read a document, and how fast can it write back? Start with an Arcane recipe for your B70 or explore how the model, memory and decoding settings affect each step.</p>
 </div></header>
 
 <main id="main"><div class="wrap">
+
+  <section aria-labelledby="cookbook">
+    <h2 id="cookbook" style="margin-top:0;scroll-margin-top:86px">Arcane cookbook</h2>
+    <p class="prose">For the full set of examples, use the <a href="learn/runtimes.html#current-build">current CLI and matching source build</a>. The <a href="downloads.html#universal-release">v1.6 download</a> supports OpenAI and Ollama chat. Native video, microphone uploads, Ollama generation and Anthropic Messages need newer code.</p>
+    <div class="guide-cards">
+      <a class="guide-card" href="guides.html#multimodal">
+        <div class="gc-top"><span class="gc-n">Open WebUI</span><h3>Vision, video &amp; audio</h3></div>
+        <div class="gc-body">Attach a local mmproj automatically, compare a still with a clip and transcribe a recording on the chat port.</div>
+        <div class="gc-go">Set up media →</div>
+      </a>
+      <a class="guide-card" href="guides.html#api">
+        <div class="gc-top"><span class="gc-n">Local API</span><h3>Connect a client</h3></div>
+        <div class="gc-body">Try OpenAI, Ollama and Anthropic requests against one model. Check thinking controls, tool calls and Claude Code settings.</div>
+        <div class="gc-go">Copy a request →</div>
+      </a>
+      <a class="guide-card" href="learn/runtimes.html#multi-gpu">
+        <div class="gc-top"><span class="gc-n">Two or four B70s</span><h3>Multi-GPU P2P</h3></div>
+        <div class="gc-body">Verify PCIe Resizable BAR, confirm the transfer path in the worker log and separate fresh prompts from cached replies.</div>
+        <div class="gc-go">Check the cards →</div>
+      </a>
+      <a class="guide-card" href="learn/speculative-methods.html#field-guide">
+        <div class="gc-top"><span class="gc-n">Lossless decoding</span><h3>Choose a drafter</h3></div>
+        <div class="gc-body">Compare DFlash-2 with DDTree, the Qwen4 1207 MTP head and PromptLookup. Check token IDs against a plain run.</div>
+        <div class="gc-go">Open the field guide →</div>
+      </a>
+    </div>
+  </section>
 
   <div class="col">
     <div class="tldr">
@@ -66,7 +93,7 @@
       <span class="badge comm">Community</span> means we checked a contributor’s report for consistency without repeating the test.
       <span class="badge spec">Spec / vendor</span> marks a published figure we haven’t benchmarked.</p>
     </div>
-    <p class="lede">New to Arcane? The <a href="learn/runtimes.html"><strong>runtime guide</strong></a> explains the unified Xe2 engine and its prebuilt Linux bundle. Start with Lossless for bit-exact output at your chosen weight precision. It keeps the full FP16 KV cache. Balanced and Speed are optional and can change the answer.</p>
+    <p class="lede prose">Start with <a href="learn/speculative-methods.html#quality">Lossless</a> for exact output at your chosen weight precision. It keeps the full FP16 KV cache. Balanced and Speed are optional and can change the answer.</p>
   </div>
 
   <h2 class="prose" style="margin-top:30px">Pick your setup</h2>

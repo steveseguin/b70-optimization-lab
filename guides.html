@@ -65,6 +65,25 @@
   h1 { max-width: 900px; margin: 0; font: 900 clamp(31px,5vw,54px)/1.04 var(--display); text-transform: uppercase; letter-spacing: -.01em; }
   header p:last-child { max-width: 72ch; margin: 14px 0 0; font-size: 15px; }
   main { padding: 30px 0 20px; }
+  [id] { scroll-margin-top: 74px; }
+  .cookbook { margin-bottom: 30px; border: 2px solid var(--ink); overflow-wrap: anywhere; }
+  .book-head, .book-links { padding: 13px 17px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 22px; }
+  .book-head { background: var(--surface); justify-content: space-between; }
+  .book-head h2 { margin: 0; }
+  .cookbook a { color: var(--spot-dark); border-bottom: 1px solid currentColor; }
+  .cookbook details { margin: 0; padding: 0; }
+  .cookbook summary, .book-links { padding: 13px 17px; font: 700 15px/1.4 var(--body); text-transform: none; }
+  .cookbook summary:hover, .cookbook details[open] summary { color: var(--spot-dark); }
+  .book-links { border-top: 1px solid var(--ink); }
+  .recipe { max-width: 830px; padding: 0 17px 20px; font-size: 15px; }
+  .recipe h3 { margin: 22px 0 6px; font-size: 17px; }
+  .recipe p { margin: 0 0 10px; }
+  .recipe ol { padding-left: 20px; margin: 0; }
+  .recipe li + li { margin-top: 6px; }
+  .recipe code { font: 13px var(--mono); background: var(--surface); }
+  .recipe pre { display: flex; align-items: start; gap: 12px; margin: 10px 0 14px; padding: 14px; border: 1px solid var(--ink); background: var(--surface); }
+  .recipe pre code { flex: 1; overflow-x: auto; font: 13px/1.6 var(--mono); }
+  .recipe .copy { min-height: 32px; user-select: none; }
   .library-intro { display: grid; grid-template-columns: 1fr auto; gap: 18px; align-items: end; }
   h2 { margin: 0 0 7px; font: 900 21px var(--display); text-transform: uppercase; }
   .sub { max-width: 76ch; margin: 0; color: var(--muted); }
@@ -149,6 +168,8 @@
     .grid { grid-template-columns: 1fr; }
   }
   @media (max-width: 520px) {
+    .recipe pre { flex-direction: column; }
+    .recipe pre code { width: 100%; }
     .filters { grid-template-columns: 1fr 1fr; padding: 12px; }
     .filters label:first-child { grid-column: 1/-1; }
     .package-head { grid-template-columns: 1fr; }
@@ -179,7 +200,132 @@
 </div></header>
 
 <main id="main"><div class="wrap">
-  <div class="library-intro">
+  <section class="cookbook" aria-labelledby="cookbook">
+    <div class="book-head">
+      <h2 id="cookbook">Arcane cookbook</h2>
+      <a href="#catalog">Skip to model recipes ↓</a>
+    </div>
+    <details id="multimodal">
+      <summary>Vision, video &amp; audio with Open WebUI</summary>
+      <div class="recipe">
+        <p>Use the <a href="downloads.html#cli-install">current b70 CLI</a> with a <a href="downloads.html#multimodal">matching source build</a>. The v1.6 download predates native video and main-port transcription. Set <code>B70_ENGINE_DIR</code> to the current bundle containing <code>bin/b70_engine</code> and <code>serve/universal_server.py</code>.</p>
+
+        <h3>1. Attach the projector once</h3>
+        <p>On one B70, fetch the Qwen3.5-4B Q4_K_M weights and matching image projector. Put <code>start.png</code> and <code>clip.mp4</code> in a <code>media</code> directory under your current directory. Install Pillow for PNG and FFmpeg with ffprobe for video.</p>
+        <pre><code>b70 pull qwen3.5-4b --vision --no-engine
+ARCANE_IMAGE_ROOT="$PWD/media" ARCANE_AUDIO_HELPER_CARD=0 \
+  b70 serve qwen3.5-4b --slots 1 --quality lossless --port 8001</code></pre>
+        <p><strong>Zero-flag vision.</strong> On compatible single-slot launches, <code>b70 run</code>, <code>b70 serve</code> and <code>b70d</code> auto-attach an on-disk <code>mmproj-*.gguf</code> beside the model. Keep just the matching file there. Auto-attach never downloads it. Use <code>--no-vision</code> to opt out. The direct Python server takes an explicit path such as <code>--vision /models/mmproj-BF16.gguf</code>.</p>
+
+        <h3>2. Compare a still with a clip</h3>
+        <p>In a second terminal, check <code>capabilities.vision</code> and <code>native_video</code> in the health response. Each filename is relative to the server’s <code>ARCANE_IMAGE_ROOT</code>. Remove either media part to test just the other one.</p>
+        <pre><code>curl -fsS http://127.0.0.1:8001/health
+curl -fsS http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model":"qwen3.5-4b", "max_tokens":128, "temperature":0,
+    "messages":[{"role":"user","content":[
+      {"type":"image_url","image_url":{"url":"start.png"}},
+      {"type":"video_url","video_url":{"url":"clip.mp4"}},
+      {"type":"text","text":"What changed between the still and the last frame?"}
+    ]}]
+  }'</code></pre>
+        <p>Qwen4 and the Qwen3.5 family can read sampled frames together. Image-only workers receive labeled stills. The server samples up to eight frames by default. Set <code>ARCANE_VIDEO_MAX_FRAMES</code> at launch to change the cap (1–64).</p>
+
+        <h3 id="audio">3. Transcribe speech on the chat port</h3>
+        <p>Stop the first foreground server with Ctrl+C. The managed Whisper helper needs PyTorch, Transformers and NumPy. This launch uses XPU 0 for speech, loads the helper on first use and frees it after 60 idle seconds. Omit <code>--video-audio</code> if you only want the frames from videos.</p>
+        <pre><code>ARCANE_IMAGE_ROOT="$PWD/media" ARCANE_AUDIO_HELPER_CARD=0 \
+  ARCANE_AUDIO_HELPER_IDLE_TTL=60 b70 serve qwen3.5-4b \
+  --slots 1 --port 8001 --audio-helper asr:whisper-tiny.en --video-audio</code></pre>
+        <p>Wait for <code>audio_helper</code> in <code>/health</code>. From the folder containing <code>speech.wav</code>, upload one multipart file. The daemon proxies <code>POST /v1/audio/transcriptions</code> to the primary worker and returns <code>{"text":"…"}</code>. Clients only need port 8001.</p>
+        <pre><code>curl -fsS http://127.0.0.1:8001/v1/audio/transcriptions \
+  -F 'file=@speech.wav' -F 'response_format=json'</code></pre>
+        <p>With <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/universal_server.py">universal_server.py</a> directly, pass <code>--audio-helper asr:whisper-tiny.en --audio-helper-idle-ttl 60</code>. The CLI reads the environment variable above when the daemon starts. The default of <code>0</code> loads managed ASR or Whisper immediately and keeps it resident. An external transcription URL manages its own lifetime.</p>
+
+        <h3 id="vision-helper">Give a text model OCR on a second card</h3>
+        <p>Stop the previous server first. Keep the Qwen weights and projector from step 1. This runs GLM on card 0 and a vision helper on card 1. The helper starts with the model and passes extracted text to GLM. Selecting a helper suppresses native auto-attach. The audio idle timer only controls speech.</p>
+        <pre><code>b70 pull glm-4.7-flash-ud-q4-k-xl --no-engine
+b70 serve glm-4.7-flash-ud-q4-k-xl --cards 0 --slots 1 --port 8001 \
+  --vision-helper qwen3.5-4b --vision-helper-card 1 --vision-helper-mode ocr</code></pre>
+        <p>Check <code>vision_helper</code> in <code>/health</code>. For scene descriptions use <code>--vision-helper-mode describe</code>. An existing helper can also be reached with <code>--vision-helper http://127.0.0.1:8002/v1</code> in place of the model and card flags.</p>
+
+        <h3 id="open-webui">Open WebUI and one-click helper setup</h3>
+        <ol>
+          <li>With <code>b70 serve</code> running, open <code>http://127.0.0.1:8001/ui</code>. Select the model in Arcane’s dashboard. Click <strong>Enable ASR Mic (asr)</strong> or <strong>Enable OCR Helper (qwen3.5-4b)</strong> to load that preset immediately. OCR needs a spare card. If the helper is already enabled, go straight to the drag-and-drop test.</li>
+          <li>In Open WebUI on the same host network, open admin <a href="https://docs.openwebui.com/getting-started/quick-start/connect-a-provider/">Settings → Connections</a>. Add OpenAI-compatible chat at <code>http://127.0.0.1:8001/v1</code> or Ollama at <code>http://127.0.0.1:8001</code>. Save and select the loaded model.</li>
+          <li>For the mic, set <a href="https://docs.openwebui.com/features/chat-conversations/audio/speech-to-text/stt-config/">Settings → Audio → Speech-to-Text</a> to OpenAI, use <code>http://127.0.0.1:8001/v1</code> and choose multipart upload. Record a short sentence and check the transcript before sending. Stop the foreground server with Ctrl+C when finished.</li>
+        </ol>
+      </div>
+    </details>
+    <details id="api">
+      <summary>OpenAI, Ollama, Anthropic &amp; Claude Code</summary>
+      <div class="recipe">
+        <p>Use the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md">current Arcane server</a> on loopback. If Qwen3.5-4B is already serving on port 8001, keep it running. Otherwise, start this text-only server with the current bundle selected in <code>B70_ENGINE_DIR</code>.</p>
+        <pre><code>b70 pull qwen3.5-4b --no-engine
+b70 serve qwen3.5-4b --quality lossless --slots 1 --no-vision --port 8001</code></pre>
+        <p>Use another terminal for requests. Confirm <code>status</code> is <code>ready</code> and use the loaded ID in every request. These examples assume default local access. If you enabled <code>B70_API_KEY</code>, add <code>-H "Authorization: Bearer $B70_API_KEY"</code> to curl.</p>
+        <pre><code>curl -fsS http://127.0.0.1:8001/health
+curl -fsS http://127.0.0.1:8001/v1/models
+curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
+
+        <h3 id="openai">OpenAI chat completions</h3>
+        <pre><code>curl -fsS http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model":"qwen3.5-4b", "max_tokens":64, "temperature":0,
+    "messages":[{"role":"user","content":"What is 17 times 23?"}],
+    "enable_thinking":false, "stream":false
+  }'</code></pre>
+        <p>Read <code>choices[0].message.content</code>. For server-sent events, set <code>"stream":true</code> and add <code>-N</code> to curl. On Qwen4, replace <code>enable_thinking</code> with <code>"reasoning_effort":"high"</code> to choose effort. Qwen4 accepts <code>off</code>, <code>low</code>, <code>high</code> and <code>xhigh</code>. An explicit <code>enable_thinking:false</code> turns thinking off.</p>
+
+        <h3 id="ollama">Ollama chat and generation</h3>
+        <p>Use the server root as the Ollama base URL. Both routes stream newline-delimited JSON by default. These requests return a single JSON object each. Read <code>message.content</code> for chat and <code>response</code> for generation.</p>
+        <pre><code>curl -fsS http://127.0.0.1:8001/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model":"qwen3.5-4b", "stream":false, "think":false,
+    "messages":[{"role":"user","content":"What is 17 times 23?"}],
+    "options":{"temperature":0,"num_predict":64}
+  }'</code></pre>
+        <pre><code>curl -fsS http://127.0.0.1:8001/api/generate \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model":"qwen3.5-4b", "stream":false, "think":false,
+    "prompt":"What is 17 times 23?",
+    "options":{"temperature":0,"num_predict":64}
+  }'</code></pre>
+        <p>Use a boolean <code>think</code> switch. Arcane applies the model’s chat template to <code>prompt</code> and rejects <code>"raw":true</code>. For images, put base64 stills in <code>messages[].images</code> for chat or top-level <code>images</code> for generation.</p>
+
+        <h3 id="anthropic">Anthropic Messages and tool calls</h3>
+        <p>Check <code>tool_dialect</code> in <code>/health</code> before using tools. This request selects one declared client tool. The client supplies the time.</p>
+        <pre><code>curl -fsS http://127.0.0.1:8001/v1/messages \
+  -H 'Content-Type: application/json' -H 'anthropic-version: 2023-06-01' \
+  -d '{
+    "model":"qwen3.5-4b", "max_tokens":256,
+    "messages":[{"role":"user","content":"Get the current UTC time."}],
+    "thinking":{"type":"disabled"},
+    "tools":[{"name":"get_time","description":"Read the UTC clock",
+      "input_schema":{"type":"object","properties":{}}}],
+    "tool_choice":{"type":"tool","name":"get_time","disable_parallel_tool_use":true}
+  }'</code></pre>
+        <p>On <code>stop_reason:"tool_use"</code>, keep the assistant’s content, run the requested tool in your client and send a user <code>tool_result</code> with <code>tool_use_id</code> set to the returned ID. Switch <code>tool_choice</code> to <code>{"type":"auto"}</code> for the follow-up. Other choices are <code>any</code> and <code>none</code>.</p>
+        <p>The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/universal_server.py#L6037-L6139">Messages adapter</a> maps <code>thinking.type</code> values <code>enabled</code> and <code>adaptive</code> to thinking on, and <code>disabled</code> to off. It ignores <code>thinking.budget_tokens</code> and <code>output_config.effort</code>. For graded Qwen4 effort use <a href="#openai">OpenAI chat</a>.</p>
+
+        <h3 id="claude-code">Claude Code connection check</h3>
+        <p>Point the <a href="https://code.claude.com/docs/en/llm-gateway-connect">Claude Code CLI</a> at the root URL. It appends <code>/v1/messages</code>. The placeholder token is for unkeyed loopback only. This checks local compatibility. <a href="https://code.claude.com/docs/en/llm-gateway">Anthropic does not support routing to non-Claude models</a>.</p>
+        <pre><code>ANTHROPIC_BASE_URL=http://127.0.0.1:8001 \
+  ANTHROPIC_AUTH_TOKEN="${B70_API_KEY:-local}" \
+  claude --model qwen3.5-4b -p 'What is 17 times 23?'</code></pre>
+        <p>For a missing model, compare the requested ID with <code>/v1/models</code>. For an authorization error, check the bearer token. Stop the foreground server with Ctrl+C when finished.</p>
+      </div>
+    </details>
+    <div class="book-links">
+      <a href="learn/runtimes.html#multi-gpu">Multi-GPU P2P &amp; PCIe BAR checks →</a>
+      <a href="learn/speculative-methods.html#field-guide">Speculative decoding field guide →</a>
+    </div>
+  </section>
+
+  <div class="library-intro" id="catalog">
     <div><h2>Recipes</h2><p class="sub">Choose a model and card count. Each result belongs to the runtime, weights and settings on that card. Open “Test details” for the workload and any checks still pending. An “Expert recipe” may still need testing on a fresh PC.</p></div>
     <div class="summary" id="catalog-summary">Loading catalog…</div>
   </div>
@@ -263,6 +409,40 @@
     if (!copied) throw new Error("Clipboard copy was rejected");
   };
 
+  const recipeBlocks = typeof document.querySelectorAll === "function"
+    ? document.querySelectorAll(".recipe pre code")
+    : [];
+  recipeBlocks.forEach(code => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "copy";
+    button.textContent = "Copy";
+    button.setAttribute("aria-live", "polite");
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await copyText(code.textContent);
+        button.textContent = "Copied";
+      } catch {
+        button.textContent = "Copy failed";
+      }
+      window.setTimeout(() => { button.textContent = "Copy"; button.disabled = false; }, 1800);
+    });
+    code.after(button);
+  });
+
+  const showRecipe = () => {
+    if (!location.hash) return;
+    const target = document.getElementById(location.hash.slice(1));
+    const panel = target?.closest(".cookbook details");
+    if (panel) {
+      panel.open = true;
+      target.scrollIntoView();
+    }
+  };
+  window.addEventListener?.("hashchange", showRecipe);
+  showRecipe();
+
   const card = item => {
     const lib = item.library;
     const metric = lib.featured_metric;
@@ -331,7 +511,7 @@
     grid.innerHTML = visible.length ? visible.map(card).join("") : `<p class="empty"><strong>No package matches those filters.</strong><br>Clear a filter or submit the deployment you want us to validate.</p>`;
     const params = new URLSearchParams();
     controls.forEach(control => { if (control.value && !(control.id === "sort" && control.value === "newest")) params.set(control.name, control.value); });
-    history.replaceState(null, "", `${location.pathname}${params.size ? `?${params}` : ""}`);
+    history.replaceState(null, "", `${location.pathname}${params.size ? `?${params}` : ""}${location.hash || ""}`);
   };
 
   grid.addEventListener("click", async event => {

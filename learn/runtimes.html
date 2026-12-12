@@ -38,6 +38,11 @@
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Arcane v1.6, llama.cpp and vLLM on Intel Arc","item":"https://neural.download/learn/runtimes.html"}]}
 </script>
 <link rel="stylesheet" href="learn.css">
+<style>
+  [id] { scroll-margin-top: 86px; }
+  .prose { overflow-wrap: anywhere; }
+  .chart img { max-width: 100%; height: auto; }
+</style>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -71,18 +76,68 @@
       <li><strong>XPU</strong> is the Intel GPU target in PyTorch. Some older guides also mention IPEX-LLM, a separate Intel acceleration library.</li>
     </ul>
   </div>
+  <p><strong>Running Arcane?</strong> Jump to the <a href="#current-build">current build</a>, <a href="#multi-gpu">multi-GPU checks</a>, <a href="../guides.html#multimodal">vision, video and audio setup</a> or <a href="../guides.html#api">client recipes</a>.</p>
 
   <h2>Which runtime fits your model?</h2>
   <h3>Arcane v1.6</h3>
   <p>The lab’s <a href="../own-runtime.html">unified Xe2 runtime</a> uses C++20, SYCL and explicit SIMD (ESIMD). Model families such as Qwen4, Inkling-2-Mini and Gemma 4 share the same GPU kernels. The <a href="../downloads.html#universal-release">prebuilt Linux bundle</a> ships SYCL and Level Zero with <code>bin/arcane</code>, so you can run it without installing oneAPI.</p>
   <p>For a long chat, Arcane’s <strong>Unified Paged KV</strong> uses the GPU’s hardware memory management unit (MMU) to map 2 MiB pages as the cache grows. The lab checked Qwen4 XeBit4 with 128K and 262,144-token windows and Inkling with 512K configured. A separate <a href="../downloads.html#context">four-card Qwen4 test</a> actually read 128,000 tokens.</p>
-  <p>On compatible multi-card setups, direct Level Zero peer-to-peer (P2P) transfers let the GPUs exchange results without a round trip through host memory. On Qwen4 the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/runtime/tp_p2p_hc_fused.hpp">fused Hyper-Connection (HC) combine</a> adds the cards’ contributions and mixes the model’s streams in one GPU kernel.</p>
 
   <h3>llama.cpp with SYCL</h3>
   <p>Choose a <a href="../guides.html?q=llama.cpp">GGUF recipe</a> that matches your card count and weight format. Some recipes use the target model alone. Others add a matching draft file or <a href="mtp-ladder.html">multi-token prediction (MTP)</a> head. Check which files the recipe tested before switching on drafting.</p>
 
   <h3>vLLM with XPU</h3>
   <p>Continuous batching lets requests join and leave while the server is running. Tensor parallelism lets cards share the work inside each layer. The <a href="../guides.html?q=vLLM">vLLM recipes</a> pin the software and settings used for each measurement, including the cache precision and any draft model.</p>
+
+  <h2 id="current-build">Use a matching engine and server</h2>
+  <p>The v1.6 bundle is the reference for the release tables. Native video, the audio proxy and standalone PromptLookup need newer code. With the <a href="../downloads.html#cli-install">current CLI</a>, set <code>B70_ENGINE_DIR</code> to a current extracted bundle. To build one from the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/README.md#connect-open-webui">source checkout</a> instead, run this in Bash from the repository root with Intel oneAPI installed.</p>
+  <pre class="command"><code>source /opt/intel/oneapi/setvars.sh
+export B70_ENGINE_DIR="$(mktemp -d)"
+bash arcane/scripts/build.sh "$B70_ENGINE_DIR/bin/b70_engine" &amp;&amp;
+  ln -s "$PWD/arcane/serve" "$B70_ENGINE_DIR/serve"</code></pre>
+  <p>Keep this shell for the launch. The CLI looks for <code>bin/b70_engine</code> and <code>serve/universal_server.py</code> together. Use <code>--no-engine</code> on model pulls when you already have the matching engine.</p>
+
+  <h2 id="multi-gpu">Multi-GPU P2P &amp; PCIe BAR checks</h2>
+  <p>Tensor parallelism (TP) splits one model across cards. TP2 uses two cards and TP4 uses four. Each layer needs results from its peers. Direct peer-to-peer (P2P) access lets cards exchange those results over PCIe. Host staging copies them through system RAM.</p>
+
+  <h3 id="rebar">1. Verify Resizable BAR on every selected card</h3>
+  <p>List the display devices on Linux. Replace the example PCI addresses in the loop with the full addresses of your B70s. Run it once with <code>pciutils</code> installed.</p>
+  <pre class="command"><code>lspci -Dnn | grep -Ei 'VGA|3D controller|Display controller'
+for device in 0000:03:00.0 0000:23:00.0; do
+  echo "$device"
+  sudo lspci -s "$device" -vv |
+    grep -Ei 'Resizable BAR|current size|prefetchable|LnkSta:'
+done</code></pre>
+  <p>Look for the large prefetchable memory region. On a 32 GiB B70 with a full mapping, expect <code>[size=32G]</code> and a Resizable BAR <strong>current size</strong> of 32 GB. A list of supported sizes alone proves nothing about the active mapping. If you see 256 MB, check the platform’s Resizable BAR configuration. A full BAR still needs a working peer path.</p>
+
+  <h3 id="p2p">2. Check the path Arcane actually used</h3>
+  <p>Start Qwen4-35B-A3B UD-Q4_K_XL on two B70s. This diagnostic turns off drafting, vision and prefix reuse to isolate card communication. The default <code>--p2p auto</code> tries Level Zero peer access and falls back to host staging if necessary.</p>
+  <pre class="command"><code>b70 pull qwen4-35b-a3b --no-engine
+B70_HOST_CACHE=0 b70 serve qwen4-35b-a3b --cards 0,1 --slots 1 \
+  --quality lossless --no-drafter --no-vision --p2p auto --port 8001</code></pre>
+  <p>In another terminal, check the current worker’s log. Match the <code>Loaded</code> line’s PCI addresses to the cards you checked above. The <code>p2p</code> field in <code>/health</code> reports the requested policy. The log tells you whether direct transfers were enabled.</p>
+  <pre class="command"><code>curl -fsS http://127.0.0.1:8001/health
+log=$(b70 ps --port 8001 --json |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["active"]["log_path"])')
+grep -E 'Loaded|Direct GPU P2P|P2P disabled' "$log"</code></pre>
+  <ul>
+    <li><code>Direct GPU P2P AllReduce enabled</code> confirms peer access. On eligible Qwen4 TP2 and TP4 layers, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/runtime/tp_p2p_hc_fused.hpp">fused P2P reduction, Hyper-Connection (HC) combine and grouped RMSNorm</a> run in one kernel. It keeps the same summation order and avoids writing and rereading intermediate values. No extra flag is needed.</li>
+    <li><code>Direct GPU P2P AllReduce unavailable</code> gives the fallback reason. Save that line with the PCI addresses and compare with the host path below.</li>
+  </ul>
+
+  <h3>3. Compare with host staging</h3>
+  <p>Send a <a href="../guides.html#openai">greedy chat request</a> using <code>"model":"qwen4-35b-a3b"</code>. Stop the first server with Ctrl+C. Restart with <code>--p2p off</code> (alias <code>--no-p2p</code>) and look for <code>P2P disabled</code>.</p>
+  <pre class="command"><code>B70_HOST_CACHE=0 b70 serve qwen4-35b-a3b --cards 0,1 --slots 1 \
+  --quality lossless --no-drafter --no-vision --p2p off --port 8001</code></pre>
+  <p>Repeat the same request on the fresh worker. Check output agreement before comparing latency. For TP4, stop the worker and use <code>--cards 0,1,2,3</code> in both commands. To isolate just the fused kernel, keep <code>--p2p auto</code> on a confirmed direct path and add <code>B70_TP_P2P_HC_FUSED=0</code> before <code>b70 serve</code>. See the <a href="../docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">two- and four-card checks</a>.</p>
+
+  <h3 id="prefix-cache">TP2 and TP4 cache isolation</h3>
+  <p>For regular single-slot Qwen4 chat, omit <code>B70_HOST_CACHE=0</code> to allow <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#qwen4-prefix-reuse-over-http">HostPrefixCache</a>. Each worker keeps its own snapshots in host RAM, with separate state for each card. A new TP4 worker starts cold even if a TP2 worker just saw the same conversation. Separate replicas also have independent caches.</p>
+  <p>To test reuse, send the full conversation twice to one worker. Read <code>usage.prompt_tokens_details.cached_tokens</code> in the second response. A positive value confirms a hit. Missing accounting leaves reuse unknown. Keep replay timing separate from fresh-prompt tests. Stop the server with Ctrl+C when done.</p>
+  <div class="callout warn">
+    <span class="tag">Measuring idle power on drm/xe</span>
+    <p>Avoid tight polling loops over <code>/proc/&lt;pid&gt;/fdinfo</code> or <code>hwmon</code>. Reading telemetry can wake an idle GPU or keep it awake. Close live dashboards and stop pollers, let the system settle, then use an external meter for <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/common/README.md#measuring-idle-power">whole-system idle power</a>.</p>
+  </div>
 
   <h2>What a same-card test can tell you</h2>
   <p>One reader tested two Qwen3.8-27B setups on the same B70. Both used MTP at depth two. <span class="badge comm">Community</span></p>
@@ -108,12 +163,12 @@
 
   <div class="callout warn">
     <span class="tag">When the answer must match</span>
-    <p>Use <code>--quality lossless</code> with the b70 CLI or <code>--mode lossless</code> with Arcane directly. Zero units in the last place (0-ULP) means exact agreement with the reference at the same weight precision. In the <a href="../docs/release-notes/arcane-v1.6-universal.md">release tests</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling kept FP16 KV but changed expert calculations and multi-card sums. Both Balanced and Speed can change answers, even with <a href="speculative-methods.html">target-verified drafts</a>.</p>
+    <p>Use <code>--quality lossless</code> with the b70 CLI or <code>--mode lossless</code> with Arcane directly. Zero units in the last place (0-ULP) means exact agreement with the reference at the same weight precision. In the <a href="../docs/release-notes/arcane-v1.6-universal.md">release tests</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling kept FP16 KV but changed expert calculations and multi-card sums. Both Balanced and Speed can change answers. The <a href="speculative-methods.html#field-guide">speculative decoding field guide</a> shows how to compare each method with the target alone.</p>
   </div>
 
   <div class="callout good">
     <span class="tag">Using images, video or speech</span>
-    <p>For the <a href="../downloads.html#multimodal">full multimodal setup</a>, use the current CLI and a matching source build newer than the v1.6 download. With a matching vision projector, the native Xe2 XMX DPAS vision transformer (ViT) reads images. Supported video models use 3D M-RoPE to track position and time across frames. Connect Open WebUI or open the built-in dashboard at <code>GET /ui</code>. With a speech helper enabled, the main API port accepts <code>POST /v1/audio/transcriptions</code>.</p>
+    <p>Use the <a href="../guides.html#multimodal">multimodal cookbook</a> for automatic projector loading, lazy speech transcription and Open WebUI. The <code>b70 serve</code> dashboard lives at <code>/ui</code>. Direct Python launches expose the APIs only. The <a href="../guides.html#api">client examples</a> use the same port for OpenAI, Ollama and Anthropic requests.</p>
   </div>
 
   <div class="related">

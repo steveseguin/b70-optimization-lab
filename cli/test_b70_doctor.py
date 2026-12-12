@@ -28,6 +28,10 @@ class TestDoctorRuntime(TestCase):
                 mock.patch.object(hardware, "ONEAPI_LIB_CANDIDATES", ()),
                 mock.patch.object(hardware.subprocess, "check_output", return_value=ldconfig),
                 mock.patch.object(hardware, "parse_glibc_version", return_value=("2.39", True)),
+                mock.patch.object(hardware, "_read_meminfo_gib", return_value={
+                    "MemTotal": 16.0, "MemAvailable": 12.0, "SwapTotal": 0.0, "SwapFree": 0.0,
+                }),
+                mock.patch.object(hardware, "_neo_version", return_value=None),
                 mock.patch.object(hardware, "detect_intel_gpus", return_value=[
                     hardware.GpuInfo(0, "0000:01:00.0", "0x8086", "0xe223", "B70", True, 32),
                 ]),

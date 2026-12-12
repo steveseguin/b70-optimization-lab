@@ -173,24 +173,43 @@ and the matching lab comparison.
 
 ### Runtimes and forks
 
-| Source | What to compare |
+The [December 12 Xe2 deep dive](../notes/2026-12-12-xe2-competitor-deep-dive.md)
+compares source, launch geometry and offline BMG-G31 compiler metadata against Arcane.
+The [engineering matrix](../notes/2026-12-12-xe2-competitor-deep-dive.md#ranked-engineering-matrix)
+separates experiments worth screening from work Arcane already covers. No model ran in this review.
+
+| Source | Revision reviewed | Status and useful comparison |
+| --- | --- | --- |
+| [SergiioB/xe-serve](https://github.com/SergiioB/xe-serve) | [`7673686f5c`](https://github.com/SergiioB/xe-serve/blob/7673686f5c70dc4375b8d9001a13ad379e3b026d/src/version.hpp) | v0.14.1 with the v0.14.0 pack. Follow [paged KV admission](https://github.com/SergiioB/xe-serve/blob/7673686f5c70dc4375b8d9001a13ad379e3b026d/src/kv_pool_admission.hpp), [long-row QSA](https://github.com/SergiioB/xe-serve/blob/7673686f5c70dc4375b8d9001a13ad379e3b026d/src/qwen4_qsa_topk.hpp), [host COW](https://github.com/SergiioB/xe-serve/blob/7673686f5c70dc4375b8d9001a13ad379e3b026d/src/qwen4_prefix_cache.hpp) and [Gemma-4 reuse](https://github.com/SergiioB/xe-serve/blob/7673686f5c70dc4375b8d9001a13ad379e3b026d/src/gemma4_prefix_cache.hpp). The [v0.9.0 release](https://github.com/SergiioB/xe-serve/releases/tag/v0.9.0) is the historical starting point. |
+| [ashhart/TensorFold](https://github.com/ashhart/TensorFold) | [`a834609124`](https://github.com/ashhart/TensorFold/blob/a834609124c43dba0c854c0fced66268fd63c61f/zig/src/native/xpu_flashnext.zig#L154-L164) | Upstream OpenCL/Level Zero dispatch. Both tolewis series below merged. Several paths remain opt-in. [Recorded command lists #6771](https://github.com/ashhart/TensorFold/pull/6771) remained open at review. |
+| [tolewis/TensorFold](https://github.com/tolewis/TensorFold) | [`cc4d03a2fe`](https://github.com/tolewis/TensorFold/blob/cc4d03a2feac8f7720fa2b0182061b5b8d4d2cb2/zig/kernels/xpu/flashnext/fn_hc_prefill.cl#L337) | Fork-specific HC kernels coexist with earlier and later selectors. Trace [exact GDN #6769](https://github.com/ashhart/TensorFold/pull/6769), [DF2 #6796](https://github.com/ashhart/TensorFold/pull/6796) and [host snapshots #6767](https://github.com/ashhart/TensorFold/pull/6767) through the upstream PRs. |
+| [supernovae/TensorFold](https://github.com/supernovae/TensorFold) | [`6bc82acac4`](https://github.com/supernovae/TensorFold/tree/6bc82acac41737e7159f2b597b562d12bf437291) | Main predates the B70 work. Use merged [four-card sparse-index exchange #6432](https://github.com/ashhart/TensorFold/pull/6432) and [FP8 GDN prefill #6433](https://github.com/ashhart/TensorFold/pull/6433) for implementation and negative controls. |
+| [vllm-project/vllm](https://github.com/vllm-project/vllm) | [`8498899ac1`](https://github.com/vllm-project/vllm/blob/8498899ac1ddb5e1a2910d3e0fbf0c01d6006b13/vllm/models/qwen4_exp/xpu/ops/qsa.py#L658-L698) | [Artur Fierka’s XPU #71939](https://github.com/vllm-project/vllm/pull/71939) merged December 8. Compare BF16 QSA splits and PLE staging separately from [dominick253’s earlier fork packet](dominick253-qwen4-35b-a3b-fp8-vllm-xpu-tp2/STATUS.md). |
+| [ljedrz/llama.cpp](https://github.com/ljedrz/llama.cpp) | [Pinned review](ljedrz-inkling2-sycl/STATUS.md) | Inkling long-prompt attention and Q8_0 decode. Source and tensor headers only. |
+| [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) | Discovery | Weight layouts, repacking and CPU/GPU expert placement. |
+| [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | Upstream SYCL | Use a matched upstream control for forks. [mndodd’s review](mndodd-qwen36-27b-llamacpp-sycl/STATUS.md) separates verified target-only TP1/TP2 from tested speculation. |
+
+### Contributor and patch index
+
+| Contributor | Specific work and evidence limits |
 | --- | --- |
-| [SergiioB/xe-serve](https://github.com/SergiioB/xe-serve) | OpenCL C and Level Zero serving on Intel Arc Battlemage B50, B580, B60 and B70. Collaborators include [Danmoreng](https://github.com/SergiioB/xe-serve/issues/25) (paged KV pool proposal) and [vogeligor](https://github.com/SergiioB/xe-serve/issues/43) (B580 measurements as `@vogeligor-oss`). |
-| [ashhart/TensorFold](https://github.com/ashhart/TensorFold) | Qwen4 Flash Next on Xe2/B70 using OpenCL and Level Zero. Compare command-list replay and multi-GPU peer-to-peer (P2P) transfers across the two active forks below. |
-| [tolewis/TensorFold](https://github.com/tolewis/TensorFold) | [Fused Gated DeltaNet (GDN) decode](https://github.com/ashhart/TensorFold/pull/6769), [DFlash-2 drafting](https://github.com/ashhart/TensorFold/pull/6796) and [host-cache snapshots](https://github.com/ashhart/TensorFold/pull/6767). |
-| [supernovae/TensorFold](https://github.com/supernovae/TensorFold) | [QSA sparse index selection across four B70s](https://github.com/ashhart/TensorFold/pull/6432) and [GDN prefill](https://github.com/ashhart/TensorFold/pull/6433). |
-| [ljedrz/llama.cpp](https://github.com/ljedrz/llama.cpp) | Generic and Inkling SYCL branches for Q8_0 decode and long-prompt attention. The [pinned review](ljedrz-inkling2-sycl/STATUS.md) covers source and tensor headers only. |
-| [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) | Quantized weight layouts, repacking and CPU/GPU expert placement. |
-| [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | Upstream SYCL backend for comparing GGUF kernels and dispatch changes in forks. |
-| [vllm-project/vllm](https://github.com/vllm-project/vllm) | Upstream XPU backend for comparing batching, prefix caching and tensor parallelism. |
+| [Danmoreng](https://github.com/Danmoreng) | [xe-serve pool proposal #25](https://github.com/SergiioB/xe-serve/issues/25) and [Qwen4 kernels #53](https://github.com/SergiioB/xe-serve/pull/53). The reported XeBit4 bundle uses INT8 KV. |
+| [vogeligor-oss](https://github.com/SergiioB/xe-serve/issues/43) and [timnevits](https://github.com/SergiioB/xe-serve/issues/55) | B580 observations, [mixed B70 workload](https://github.com/SergiioB/xe-serve/issues/25) and B65 concurrency and cache-miss reports. Keep device identities separate. |
+| [jonasrodrigues93](https://github.com/SergiioB/xe-serve/pull/105) | [Gemma-4 E4B #76](https://github.com/SergiioB/xe-serve/pull/76) and mmap-backed Tier-2 block release in #105. Eviction accounting and resident host memory can diverge. |
+| [tolewis](https://github.com/tolewis) · #7348–7353 | [Shared expert](https://github.com/ashhart/TensorFold/pull/7348), [phase arena and PLE](https://github.com/ashhart/TensorFold/pull/7349), [single-launch QSA](https://github.com/ashhart/TensorFold/pull/7350), [shortlist and TP top-16](https://github.com/ashhart/TensorFold/pull/7351), [async DF2](https://github.com/ashhart/TensorFold/pull/7352), [TP2 spin and HC](https://github.com/ashhart/TensorFold/pull/7353). The offline [spill comparison](../notes/2026-12-12-xe2-competitor-deep-dive.md#router-and-experts) found higher SLM and no reported spill on either build. |
+| tolewis · #7480–7485 | [Compaction barrier](https://github.com/ashhart/TensorFold/pull/7480), [host-cache DMA](https://github.com/ashhart/TensorFold/pull/7481), [PLE lookahead](https://github.com/ashhart/TensorFold/pull/7482), [WY and norm](https://github.com/ashhart/TensorFold/pull/7483), [upmix, router and combine](https://github.com/ashhart/TensorFold/pull/7484), [sequence-parallel HC](https://github.com/ashhart/TensorFold/pull/7485). The enabled WY run reported 199/320 matching positions. It fails the lossless gate. |
+| [SergiioB](https://github.com/SergiioB) | The [INT4 G16 sweep](sergiiob-vllm-hf-int4-g16-xpu/STATUS.md) and [GPTQ MTP quality decision](sergiiob-qwen38-27b-vllm-xpu/STATUS.md) have separate lab records. Neither validates xe-serve performance. |
 
 ### Technique lookup
 
-[lxe/inference-optimization](https://github.com/lxe/inference-optimization) is a
-CC0 encyclopedia of LLM inference optimizations. The [2026-12-10 source survey](../suggestions/findings/sources.md#b70--inference-optimization-community-sources-added-2026-12-10)
-recorded 824 technique writeups. Agents can query the
-[FTS5 JSON API](https://inference-optimization.lxe.co/api/techniques) for
-successful and failed experiments, then follow each entry to the original work.
+[lxe/inference-optimization](https://github.com/lxe/inference-optimization) is a CC0 discovery index.
+[`eae24f7053`](https://github.com/lxe/inference-optimization/tree/eae24f705385ac425f33048988bb196db53dc083/techniques)
+contained 824 Markdown entries, consistent with the [December 10 survey](../suggestions/findings/sources.md#b70--inference-optimization-community-sources-added-2026-12-10).
+Search the [FTS5 JSON API](https://inference-optimization.lxe.co/api/techniques) or follow
+[unread final-layer work](https://github.com/lxe/inference-optimization/blob/eae24f705385ac425f33048988bb196db53dc083/techniques/prefill-batching/unread-last-layer-skip-breakable-cuda-graph.md),
+[rejected-row proposals](https://github.com/lxe/inference-optimization/blob/eae24f705385ac425f33048988bb196db53dc083/techniques/speculative/reanchor-drafts-from-rejected-rows.md) and
+[draft index reuse](https://github.com/lxe/inference-optimization/blob/eae24f705385ac425f33048988bb196db53dc083/techniques/attention-kernels/sparse-indexer-reuse-across-draft-steps.md).
+Follow each entry’s lineage to the original author before assigning credit.
 
 ### B70 recipes and field reports
 

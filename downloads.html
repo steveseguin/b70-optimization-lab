@@ -83,6 +83,90 @@
   .prose code, .dl-btn, .axis-card { overflow-wrap:anywhere; }
   .prose summary { cursor:pointer; font-weight:700; }
   .prose details[open] > summary { margin-bottom:10px; }
+  .run-links { display:flex; align-items:center; flex-wrap:wrap; gap:10px 22px; margin-top:20px; font:700 12px var(--mono); }
+  .run-links a { padding:5px 0; border-color:#fff; }
+  .run-links a:first-child, .run-links a:hover { color:var(--spot-dark); background:white; }
+  .run-links a:first-child { padding:12px 15px; text-transform:uppercase; }
+  .hero a:focus-visible { outline-color:white; }
+  #configurator { margin-bottom:32px; font-size:14px; line-height:1.45; overflow-wrap:anywhere; }
+  #configurator h2 { margin:0; }
+  .cfg-top, .cfg-line { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px 16px; align-items:baseline; }
+  .cfg-top { margin-bottom:14px; }
+  .cfg-top a, .cfg-k, .cfg-fields legend, .cfg-fields > label { font:700 11.5px/1.35 var(--mono); text-transform:uppercase; letter-spacing:.045em; }
+  .cfg-shell { display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 3fr); border:2px solid var(--ink); background:white; }
+  .cfg-fields, .cfg-plan { min-width:0; padding:clamp(16px,2.4vw,24px); }
+  .cfg-fields { background:var(--surface); border-right:2px solid var(--ink); }
+  .cfg-fields fieldset { min-width:0; padding:0; border:0; margin:0 0 17px; }
+  .cfg-fields legend, .cfg-fields > label { padding:0; display:block; margin-bottom:6px; }
+  .cfg-fields select { width:100%; border-radius:0; padding:8px; min-height:44px; font:700 16px var(--body); color:var(--ink); background:white; border:1px solid var(--ink); cursor:pointer; margin:0 0 17px; }
+  .cfg-fields select:disabled { color:var(--ink); opacity:1; background:var(--paper); border-color:var(--line); cursor:default; appearance:none; }
+  #cfg-client { margin:0; }
+  .cfg-choice { display:grid; grid-auto-flow:column; grid-auto-columns:1fr; gap:5px; }
+  .cfg-choice label { position:relative; }
+  .cfg-choice input { position:absolute; margin:0; width:100%; height:100%; inset:0; opacity:0; cursor:pointer; }
+  .cfg-choice span { display:flex; justify-content:center; align-items:center; min-height:44px; background:white; border:1px solid var(--ink); font-weight:700; }
+  #cfg-cards span { font:700 17px var(--mono); }
+  .cfg-choice input:hover + span { color:var(--spot-dark); border-color:var(--spot); }
+  .cfg-choice input:checked + span { color:white; background:var(--spot); border-color:var(--spot); }
+  .cfg-choice input:focus-visible + span, .cfg-fields select:focus-visible, #configurator summary:focus-visible { outline:3px solid var(--ink); outline-offset:2px; }
+  #cfg-override { margin-top:12px; }
+  #cfg-override :is(input,label) { cursor:pointer; vertical-align:middle; }
+  #cfg-override input { width:18px; height:18px; accent-color:var(--spot); margin:0 6px 0 0; }
+  #configurator p { margin:6px 0 0; }
+  #configurator .cfg-note { font-size:13px; color:var(--muted); }
+  #configurator [data-warning] { color:var(--warn); font-weight:700; }
+  .cfg-plan .cfg-k { color:var(--muted); }
+  .cfg-line b { font-size:17px; }
+  #cfg-budget { font-variant-numeric:tabular-nums; }
+  .cfg-bar { height:13px; margin:8px 0; background:var(--surface); position:relative; }
+  .cfg-bar::after { content:""; position:absolute; inset:0; background:repeating-linear-gradient(to right,transparent 0 calc(25% - 2px),white calc(25% - 2px) 25%); }
+  #cfg-used { background:var(--spot); height:100%; }
+  #cfg-used[data-warning] { background:var(--warn); }
+  .cfg-reference { border-block:1px solid var(--line); padding:12px 0; margin:15px 0; }
+  #cfg-rates { display:flex; align-items:baseline; flex-wrap:wrap; gap:3px 18px; margin-top:5px; }
+  #cfg-rates b { font:900 24px/1.1 var(--display); letter-spacing:-.02em; }
+  #cfg-rates span { color:var(--muted); font-size:13px; }
+  #cfg-rates b, #cfg-source { color:var(--spot-dark); }
+  .cfg-terminal { background:var(--ink); color:var(--paper); margin-top:10px; }
+  .cfg-terminal .cfg-line { border-bottom:1px solid #565550; align-items:center; padding:7px 10px 7px 14px; }
+  .cfg-terminal .cfg-k { color:var(--paper); }
+  .cfg-terminal .copy-btn { position:static; min-height:34px; padding:5px 12px; font-size:11px; background:var(--spot); border-color:var(--spot); color:white; }
+  .cfg-terminal .copy-btn:is(:hover,:focus-visible) { background:white; color:var(--spot-dark); border-color:white; }
+  .cfg-terminal pre { margin:0; padding:12px 14px; font:500 13px/1.55 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; }
+  #cfg-alert { padding:12px 14px; background:var(--warn-bg); border-left:4px solid var(--warn); }
+  #cfg-alert button { margin-top:9px; padding:8px 11px; font:700 13px var(--body); cursor:pointer; border:0; background:var(--ink); color:white; }
+  .cfg-info { border:2px solid var(--ink); border-top:0; padding:12px 18px; }
+  .cfg-info summary { color:var(--spot-dark); }
+  .cfg-info ul { margin:0; }
+  @media (max-width:900px) {
+    .site-nav nav a { padding:0 8px; }
+    .site-nav nav .github { display:none; }
+    .cfg-choice span { font-size:13px; }
+  }
+  @media (max-width:780px) {
+    .cfg-shell { grid-template-columns:minmax(0,1fr); }
+    .cfg-fields { border:0; border-bottom:2px solid var(--ink); }
+    .cfg-fields select, .cfg-fields fieldset { margin-bottom:12px; }
+    .cfg-info { padding:12px; }
+    .dl-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .dl-stat { padding:12px; overflow-wrap:anywhere; }
+    .dl-stat .v { font-size:22px; }
+    .axis-grid { grid-template-columns:minmax(0,1fr); }
+    .dl-card { padding:15px; overflow-wrap:anywhere; }
+  }
+  @media (max-width:720px) {
+    .site-nav .wrap { padding:6px 10px 0; }
+    .site-nav nav { flex-basis:100%; justify-content:space-between; margin:0; font-size:10px; letter-spacing:.02em; }
+    .site-nav nav a { min-height:36px; padding:0 3px; }
+    :target { scroll-margin-top:80px; }
+    .cfg-terminal .cfg-line { gap:6px; }
+    .cfg-terminal .copy-btn { padding:5px 8px; }
+    .cfg-terminal .cfg-k { font-size:11px; }
+  }
+  @media (forced-colors: active) {
+    .cfg-choice input:checked + span { outline:3px solid Highlight; outline-offset:-4px; }
+    #cfg-used { background:Highlight; forced-color-adjust:none; }
+  }
 </style>
 </head>
 <body>
@@ -91,6 +175,7 @@
   <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
   <nav aria-label="Primary">
     <a href="downloads.html" aria-current="page">Download</a>
+    <a href="#configurator">Configure</a>
     <a href="models/">Models</a>
     <a href="own-runtime.html">Engines</a>
     <a href="guides.html">Recipes</a>
@@ -104,9 +189,125 @@
   <p class="eyebrow">Arcane v1.6-universal · Linux x86_64</p>
   <h1>Download &amp; Run on Arc Pro B70</h1>
   <p>Install the <strong>b70 CLI</strong> for local chat and an OpenAI-compatible API, or download the Arcane binary directly. The Linux bundle includes the Intel runtime. Bring your GPU driver and model weights.</p>
+  <div class="run-links">
+    <a href="#configurator">Build a command &darr;</a>
+    <a href="#cli-install">Install b70</a>
+    <a href="#universal-release">Download Arcane</a>
+    <a href="#release-results">Benchmarks</a>
+    <a href="#multimodal">Images &amp; audio</a>
+  </div>
 </div></header>
 
 <main id="main"><div class="wrap"><div class="col wide-col prose">
+
+  <section id="configurator" aria-labelledby="t-configurator">
+    <div class="cfg-top">
+      <h2 id="t-configurator">B70 command builder</h2>
+      <a id="cfg-link" href="#configurator" hidden>Link to this setup ↗</a>
+    </div>
+    <noscript>Turn on JavaScript to generate a command, or follow the <a href="#cli-install">CLI examples</a> and <a href="#release-results">benchmark tables</a> below.</noscript>
+    <div id="cfg-builder" hidden>
+      <div class="cfg-shell">
+        <div class="cfg-fields">
+          <label for="cfg-model">Model family</label>
+          <select id="cfg-model"></select>
+          <label for="cfg-quant">Quantization</label>
+          <select id="cfg-quant"></select>
+          <fieldset id="cfg-cards">
+            <legend>Intel Arc Pro B70 cards</legend>
+            <div class="cfg-choice">
+              <label><input type="radio" name="cards" value="1" checked><span>1×</span></label>
+              <label><input type="radio" name="cards" value="2"><span>2×</span></label>
+              <label><input type="radio" name="cards" value="4"><span>4×</span></label>
+              <label><input type="radio" name="cards" value="6"><span>6×</span></label>
+            </div>
+          </fieldset>
+          <fieldset aria-describedby="cfg-fidelity">
+            <legend>Quality mode</legend>
+            <div class="cfg-choice">
+              <label><input type="radio" name="quality" value="lossless" checked><span>Lossless</span></label>
+              <label><input type="radio" name="quality" value="balanced"><span>Balanced</span></label>
+              <label><input type="radio" name="quality" value="speed"><span>Speed</span></label>
+            </div>
+            <p class="cfg-note" id="cfg-fidelity"></p>
+          </fieldset>
+          <label for="cfg-client">Command or API client</label>
+          <select id="cfg-client">
+            <optgroup label="Launch">
+              <option value="serve">b70 serve</option>
+              <option value="arcane">Direct Arcane CLI</option>
+            </optgroup>
+            <optgroup label="Launch + connect">
+              <option value="python">OpenAI Python SDK</option>
+              <option value="ollama">Ollama</option>
+              <option value="anthropic">Anthropic Messages API</option>
+              <option value="webui">Open WebUI</option>
+              <option value="claude">Claude Code</option>
+            </optgroup>
+          </select>
+          <div id="cfg-override" hidden>
+            <label><input type="checkbox" id="cfg-1207">Use local 1207 MTP weights</label>
+          </div>
+        </div>
+        <div class="cfg-plan">
+          <div role="status" aria-atomic="true">
+            <div class="cfg-line">
+              <b id="cfg-fit"></b>
+              <span class="cfg-k">Estimated VRAM / rank</span>
+            </div>
+            <div class="cfg-bar" aria-hidden="true"><div id="cfg-used"></div></div>
+            <div id="cfg-budget"></div>
+            <p id="cfg-layout" class="cfg-note"></p>
+            <div class="cfg-reference">
+              <div class="cfg-line">
+                <span class="cfg-k">Benchmark reference</span>
+                <a id="cfg-source" href="#release-results"></a>
+              </div>
+              <div id="cfg-rates"></div>
+              <p id="cfg-scope" class="cfg-note"></p>
+            </div>
+            <div id="cfg-alert" hidden>
+              <div id="cfg-reason"></div>
+              <button type="button" id="cfg-fix"></button>
+            </div>
+          </div>
+          <div id="cfg-launch">
+            <b id="cfg-draft"></b>
+            <p class="cfg-note"><a id="cfg-build" href="#cli-install"></a> <span id="cfg-needs"></span></p>
+            <div class="cfg-terminal">
+              <div class="cfg-line">
+                <span class="cfg-k" id="cfg-action"></span>
+                <button class="copy-btn" type="button" data-copy-target="cfg-command" aria-controls="cfg-command" aria-live="polite">Copy command</button>
+              </div>
+              <pre id="cfg-command" aria-labelledby="cfg-action"></pre>
+            </div>
+            <div id="cfg-connect" hidden>
+              <p id="cfg-instruction" class="cfg-note"></p>
+              <div class="cfg-terminal">
+                <div class="cfg-line">
+                  <span class="cfg-k" id="cfg-language"></span>
+                  <button class="copy-btn" type="button" data-copy-target="cfg-snippet" aria-controls="cfg-snippet" aria-live="polite">Copy snippet</button>
+                </div>
+                <pre id="cfg-snippet" aria-labelledby="cfg-language"></pre>
+              </div>
+            </div>
+            <p class="cfg-note" id="cfg-stop">Check the server with <code>b70 ps</code>. Free the cards with <code>b70 stop</code>.</p>
+          </div>
+        </div>
+      </div>
+      <details class="cfg-info">
+        <summary>Server features &amp; memory estimates</summary>
+        <p>Use the <a href="#multimodal">current CLI and matching Arcane build</a> for media. Check the loaded worker at <code>GET /health</code>.</p>
+        <ul>
+          <li><strong>Vision.</strong> <span id="cfg-vision"></span></li>
+          <li><strong>Audio.</strong> Add <code>--audio-helper asr</code> to <code>b70 serve</code> for <code>POST /v1/audio/transcriptions</code>. The separate speech model needs its own memory.</li>
+          <li><strong>HostPrefixCache.</strong> <span id="cfg-cache"></span></li>
+          <li><strong>Structured Outputs.</strong> The current server rejects constrained JSON and JSON Schema requests. Omit <code>response_format</code> for regular chat. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/universal_server.py#L6233-L6247">Server checks</a></li>
+        </ul>
+        <p><strong>Estimated fit.</strong> <span id="cfg-basis"></span> We divide the model budget evenly across the cards in one copy. Each rank gets one 32 GiB card. The remainder is an upper estimate for KV before scratch space, uneven splits, replicated tensors, drafters and media. Actual free memory varies. <a href="#context">Context checks</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/cli/b70_cli/catalog.py">Model files</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#supported-models">Supported layouts</a></p>
+      </details>
+    </div>
+  </section>
 
   <div class="dl-grid" role="group" aria-label="Arcane release and lab highlights">
     <div class="dl-stat accent">
@@ -226,67 +427,67 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
           </tr>
         </thead>
         <tbody>
-          <tr>
+          <tr data-release="xebit4-1">
             <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
             <td>1×</td><td>1,003.9</td>
             <td><strong>306.1</strong></td><td>333.2</td><td>387.1</td>
           </tr>
-          <tr>
+          <tr data-release="xebit4-2">
             <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
             <td>2×</td><td>1,383.7</td>
             <td><strong>395.9</strong></td><td>416.3</td><td>525.1</td>
           </tr>
-          <tr>
+          <tr data-release="xebit4-4">
             <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
             <td>4×</td><td>1,285.5</td>
             <td><strong>473.4</strong></td><td>510.2</td><td>592.3</td>
           </tr>
-          <tr>
+          <tr data-release="ud4-1">
             <th scope="row">Qwen4-35B-A3B<br><small>UD-Q4_K_XL + DFlash-2</small></th>
             <td>1×</td><td>1,155.0</td>
             <td><strong>252.8</strong></td><td>274.0</td><td>315.1</td>
           </tr>
-          <tr>
+          <tr data-release="ud4-2">
             <th scope="row">Qwen4-35B-A3B<br><small>UD-Q4_K_XL + DFlash-2</small></th>
             <td>2×</td><td>1,340.0</td>
             <td><strong>329.5</strong></td><td>385.8</td><td>457.9</td>
           </tr>
-          <tr>
+          <tr data-release="iq3-1">
             <th scope="row">Qwen4-35B-A3B<br><small>GSQ-RCO-IQ3_S + DFlash-2</small></th>
             <td>1×</td><td>878.4</td>
             <td><strong>197.9</strong></td><td>341.2</td><td>333.1</td>
           </tr>
-          <tr>
+          <tr data-release="iq3-2">
             <th scope="row">Qwen4-35B-A3B<br><small>GSQ-RCO-IQ3_S + DFlash-2</small></th>
             <td>2×</td><td>1,126.8</td>
             <td><strong>279.6</strong></td><td>423.2</td><td>426.0</td>
           </tr>
-          <tr>
+          <tr data-release="inkling-1">
             <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS + DFlash-2</small></th>
             <td>1×</td><td>541.4</td>
             <td><strong>165.4</strong></td><td>175.3</td><td>—</td>
           </tr>
-          <tr>
+          <tr data-release="inkling-4">
             <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS + DFlash-2</small></th>
             <td>4×</td><td>566.8</td>
             <td><strong>244.2</strong></td><td>275.7</td><td>—</td>
           </tr>
-          <tr>
+          <tr data-release="qwen38-1">
             <th scope="row">Qwen3.8-27B<br><small>Q4_K_M + MTP=3</small></th>
             <td>1×</td><td>199.8</td>
             <td><strong>54.3</strong></td><td>73.2</td><td>—</td>
           </tr>
-          <tr>
+          <tr data-release="qwen38-2">
             <th scope="row">Qwen3.8-27B<br><small>Q4_K_M + MTP=3</small></th>
             <td>2×</td><td>224.3</td>
             <td><strong>84.5</strong></td><td>104.7</td><td>—</td>
           </tr>
-          <tr>
+          <tr data-release="gemma-1">
             <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL + MTP=3</small></th>
             <td>1×</td><td>328.0</td>
             <td><strong>122.1</strong></td><td>122.3</td><td>—</td>
           </tr>
-          <tr>
+          <tr data-release="gemma-2">
             <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL + MTP=3</small></th>
             <td>2×</td><td>293.2</td>
             <td><strong>151.1</strong></td><td>145.6</td><td>—</td>
@@ -351,6 +552,25 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
             <td>79.4 ms</td>
             <td><strong>237.5 tok/s</strong></td>
           </tr>
+          <tr data-flashmla="1-lossless">
+            <th scope="row">GLM-4.7-Flash<br><small>UD-Q4_K_XL · FlashMLA</small></th>
+            <td>1× Lossless</td>
+            <td>2,573.1 / 2,465.4 tok/s</td>
+            <td><strong>231.3 tok/s</strong></td>
+            <td rowspan="3"><a href="docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json">Wave 16Z</a> tested 256 / 1,024 input tokens and PromptLookup depth 5. Lossless matched lookup off. Balanced can change answers. <a href="downloads.html?model=glm&amp;cards=1#configurator">Configure GLM</a></td>
+          </tr>
+          <tr data-flashmla="1-balanced">
+            <th scope="row">GLM-4.7-Flash<br><small>UD-Q4_K_XL · FlashMLA</small></th>
+            <td>1× Balanced</td>
+            <td>2,623.8 / 2,514.5 tok/s</td>
+            <td>295.09 tok/s</td>
+          </tr>
+          <tr data-flashmla="2-balanced">
+            <th scope="row">GLM-4.7-Flash<br><small>UD-Q4_K_XL · FlashMLA</small></th>
+            <td>2× Balanced</td>
+            <td>3,396.1 / 3,241.5 tok/s</td>
+            <td>369.59 tok/s</td>
+          </tr>
           <tr>
             <th scope="row">GLM-4.7-Flash<br><small>UD-Q4_K_XL · MLA</small></th>
             <td>1×</td>
@@ -381,7 +601,8 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
         </tbody>
       </table>
     </div>
-    <p>PromptLookup proposes text already in the input. DFlash-2 and multi-token prediction (MTP) use a draft model or prediction head. In each case the target model verifies the proposed tokens. Compare <code>b70 run glm-4.7-flash-ud-q4-k-xl --lookup 5</code> with lookup disabled, or try <code>b70 run ornith-1.5-35b-a3b-q4-k-m --mtp 2</code> on a compatible build.</p>
+    <p>PromptLookup proposes text already in the input. DFlash-2 and multi-token prediction (MTP) use a draft model or prediction head. In Lossless mode the target model verifies the proposed tokens. Compare <code>b70 run glm-4.7-flash-ud-q4-k-xl --lookup 5</code> with lookup disabled, or try <code>b70 run ornith-1.5-35b-a3b-q4-k-m --mtp 2</code> on a compatible build.</p>
+    <p>For four-card Qwen3.8-27B, the <a href="docs/release-notes/arcane-v1.6t-p2p-push-receipts.json">Wave 16T transfer test</a> compared two P2P paths on code and math prompts. The standard path averaged 122.62 tok/s with Q4_K_M and MTP in Lossless mode.</p>
 
     <h3 id="context">How much context can you configure?</h3>
     <p>Arcane uses the GPU’s hardware MMU to allocate KV cache memory in <strong>2 MiB pages</strong> as needed. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L222-L233">paged KV checks</a> verified matching output at these window settings. They did not measure full-window memory use or throughput at those lengths.</p>
@@ -461,6 +682,356 @@ b70 ui</pre>
 </div></footer>
 
 <script>
+(() => {
+  const field = key => document.getElementById(`cfg-${key}`);
+  const set = (key, text) => { field(key).textContent = text; };
+  const choice = name => field('builder').querySelector(`input[name="${name}"]:checked`).value;
+  const tracker = 'https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md';
+  const notes = 'docs/release-notes/arcane-v1.6';
+  const video = 'Images + video';
+  const images = 'Images';
+  // GiB per copy, before sharding. Catalog file sizes are proxies, not allocations.
+  // Local filenames also determine b70d's model ID when there is no catalog ID.
+  const families = {
+    inkling: {name:'Inkling-2-Mini', media:images, weights:{
+      inkling:{label:'UD-IQ4_XS / NVFP4 experts', gib:14.65, id:'inkling-2-mini', file:'Inkling-2-Mini-UD-IQ4_XS.gguf',
+        basis:'One mixed GGUF contains NVFP4 experts and IQ4_XS weights.'}
+    }},
+    qwen4: {name:'Qwen4-35B-A3B', media:video, weights:{
+      ud4:{label:'UD-Q4_K_XL', gib:23.02, id:'qwen4-35b-a3b', file:'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
+        basis:'The first shard is 23 GiB. The second holds a streamed embedding table.'},
+      xebit4:{label:'XeBit4', gib:20.17, file:'Qwen4-35B-A3B-XeBit4',
+        basis:'The XeBit4 estimate uses the lab’s 20.17 GiB single-card footprint with DFlash-2 and 256K configured as a rough budget.'},
+      iq3:{label:'GSQ-RCO-IQ3_S', gib:16.77, file:'Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf',
+        basis:'The IQ3_S estimate uses the lab’s 16.77 GiB single-card footprint with DFlash-2.'},
+      bf16:{label:'BF16', gib:66, file:'Qwen4-35B-A3B-BF16',
+        basis:'The 105 GiB BF16 checkpoint includes roughly 39 GiB of streamed embeddings. Allow space for the full download.'}
+    }},
+    qwen38: {name:'Qwen3.8-27B', media:video, draft:'mtp-Qwen3.8-27B-Q4_0.gguf', weights:{
+      qwen38:{label:'Q4_K_M', gib:17.67, id:'qwen3.8-27b-q4km', file:'Qwen3.8-27B-Q4_K_M.gguf'}
+    }},
+    'qwen35-4': {name:'Qwen3.5-4B', media:video, weights:{
+      q4km:{label:'Q4_K_M', gib:2.92, id:'qwen3.5-4b', file:'Qwen3.5-4B-Q4_K_M.gguf'}
+    }},
+    'qwen35-9': {name:'Qwen3.5-9B', media:video, weights:{
+      q8:{label:'Q8_0', gib:8.87, id:'qwen3.5-9b', file:'Qwen3.5-9B-Q8_0.gguf'}
+    }},
+    glm: {name:'GLM-4.7-Flash · FlashMLA', source:true, lookup:true, weights:{
+      glm:{label:'UD-Q4_K_XL', gib:16.32, id:'glm-4.7-flash-ud-q4-k-xl', file:'GLM-4.7-Flash-UD-Q4_K_XL.gguf'}
+    }},
+    coder: {name:'DeepSeek-Coder-V2-Lite', source:true, weights:{
+      coder:{label:'Q4_K_M', gib:9.65, id:'deepseek-coder-v2-lite-q4-k-m', file:'DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf'}
+    }},
+    lfm2: {name:'LFM2-VL-1.6B', media:images, source:true, single:true, weights:{
+      lfm2:{label:'Q8_0', gib:1.2, id:'lfm2-vl-1.6b', file:'LFM2-VL-1.6B-Q8_0.gguf'}
+    }},
+    lfm3: {name:'LFM3-1.7B', source:true, lookup:true, single:true, weights:{
+      lfm3:{label:'NVFP4', gib:1.19, file:'LFM3-1.7B-NVFP4.gguf'}
+    }},
+    bonsai: {name:'Ternary-Bonsai-2.5-27B', source:true, single:true, weights:{
+      bonsai:{label:'PTQ1_0', gib:5.8, file:'Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf'}
+    }},
+    gemma: {name:'Gemma-4-26B-A4B', draft:'gemma-4-26B-A4B-it-Q4_0-MTP.gguf', weights:{
+      gemma:{label:'UD-Q8_K_XL', gib:25.74, id:'gemma-4-26b-a4b', file:'gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf'}
+    }}
+  };
+
+  function fillQuantizations() {
+    const weights = families[field('model').value].weights;
+    const options = Object.entries(weights).map(([id, w]) => new Option(w.label, id));
+    field('quant').replaceChildren(...options);
+    field('quant').disabled = options.length === 1;
+  }
+
+  // Read the two static tables so their accessible, script-free values stay authoritative.
+  function showBenchmark(model, quant, cards, quality, replicas, usingMTP) {
+    const rates = field('rates');
+    rates.replaceChildren();
+    function rate(value, label) {
+      const item = document.createElement('span');
+      const number = document.createElement('b');
+      number.textContent = value;
+      item.append(number, ` tok/s ${label}`);
+      rates.append(item);
+    }
+    function source(title, href, scope) {
+      set('source', title);
+      field('source').href = href;
+      set('scope', scope);
+    }
+    const release = document.querySelector(`[data-release="${quant}-${cards}"]`);
+    const flash = document.querySelector(`[data-flashmla="${cards}-${quality}"]`);
+    const lossless = quality === 'lossless';
+    if (replicas === 1 && release) {
+      const column = {lossless:3, balanced:4, speed:5}[quality];
+      const decode = release.cells[column].textContent.trim();
+      if (decode !== '—') {
+        rate(decode, 'decode');
+        if (lossless) rate(release.cells[2].textContent, 'prefill');
+        const draft = model === 'inkling' || model === 'qwen4' ? 'DFlash-2' : 'MTP depth 3';
+        const difference = usingMTP ? ' The MTP command below uses a different drafter.' : '';
+        return source('v1.6 release ↗', notes + '-sweep-receipts.json',
+          `${draft} · Mean of three short prompts, 256 output tokens each.${difference}`);
+      }
+    }
+    if (model === 'glm' && flash) {
+      rate(flash.cells[3].textContent.split(' ')[0], 'decode');
+      const [p256, p1024] = flash.cells[2].textContent.split(' tok/s')[0].split(' / ');
+      rate(p256, 'prefill');
+      return source('Lab · Wave 16Z ↗', notes + 'z-flashmla-multimodal-ux-receipts.json',
+        `PromptLookup depth 5 · 256 input tokens. Prefill at 1,024 tokens reached ${p1024} tok/s.`);
+    }
+    if (model === 'coder' && lossless && cards <= 4) {
+      rate({1:'150.73', 2:'175.19', 4:'208.35'}[cards], 'decode');
+      return source('Lab · Wave 16F ↗', tracker + '#L596', 'Plain decode · 128 tokens matched across 1, 2 and 4 cards.');
+    }
+    if (model === 'inkling' && cards === 2 && quality !== 'speed') {
+      rate(lossless ? '251.48' : '285.61', 'decode');
+      return source('Lab · Wave 16X ↗', notes + 'x-qwen4-ink-p2p-receipts.json',
+        `DFlash-2 · Two-card transfer test with ESIMD ${lossless ? 'off' : 'on'}.`);
+    }
+    if (model === 'qwen38' && cards === 4 && lossless) {
+      rate('122.62', 'decode');
+      return source('Lab · Wave 16T ↗', notes + 't-p2p-push-receipts.json', 'MTP · Code and math mean, P2P push off.');
+    }
+    if (model === 'bonsai' && cards === 1 && quality !== 'speed') {
+      rate(lossless ? '43.89' : '38.91', 'decode');
+      rate(lossless ? '127.8' : '678.3', 'prefill');
+      return source(lossless ? 'Lab · Wave 16W ↗' : 'Lab · Wave 16Y ↗',
+        notes + (lossless ? 'w-mla-bonsai-receipts.json' : 'y-ptq1-xmx-serving-receipts.json'),
+        'Embedded MTP depth 3 · 256 input tokens for prefill.');
+    }
+    if (cards === 1 && lossless && (model === 'lfm2' || model === 'qwen35-4')) {
+      rate(model === 'lfm2' ? '219.5' : '120.37', 'decode');
+      return source('Lab · Wave 16S ↗', notes + 's-vit-gdn-receipts.json',
+        'Vision test with a 1024 × 1024 table image and XMX. Requires a matching projector.');
+    }
+    if (cards === 1 && lossless && model === 'lfm3') {
+      rate('199.6', 'on code');
+      rate('137.78', 'on refactoring');
+      return source('Lab · Wave 16K ↗', tracker + '#L631', 'PromptLookup depth 5 · Two decode tests, 129 matching tokens each.');
+    }
+    set('rates', 'No matching measurement');
+    source('Browse tests →', '#release-results', replicas > 1
+      ? 'Replica throughput is unmeasured. Single-copy results apply to a different layout.'
+      : quant === 'bf16' ? 'The v1.6 sweep skipped BF16 because the checkpoint was unavailable.'
+        : 'No rate is listed for this combination of weights, cards and quality.');
+  }
+
+  function showClient(client, id) {
+    const base = 'http://127.0.0.1:8001';
+    const messages = [{role:'user', content:'What causes a solar eclipse?'}];
+    function snippet(language, instruction, text) {
+      set('language', language);
+      set('instruction', instruction);
+      set('snippet', text);
+    }
+    field('connect').hidden = ['serve', 'arcane'].includes(client);
+    set('snippet', '');
+    if (client === 'python') {
+      snippet('OpenAI · Python', 'With the openai package installed, run this in Python after the server starts.',
+`import os
+from openai import OpenAI
+
+client = OpenAI(base_url="${base}/v1",
+                api_key=os.getenv("B70_API_KEY") or "local")
+reply = client.chat.completions.create(
+    model="${id}", max_tokens=256,
+    messages=${JSON.stringify(messages)}
+)
+print(reply.choices[0].message.content)`);
+    } else if (client === 'ollama' || client === 'anthropic') {
+      const ollama = client === 'ollama';
+      const payload = {model:id, messages, stream:false};
+      if (!ollama) payload.max_tokens = 256;
+      snippet(ollama ? 'Ollama · Shell' : 'Anthropic Messages · Shell', 'Once the server is ready, send a local chat request.',
+`curl -fsS ${base}/${ollama ? 'api/chat' : 'v1/messages'} \\
+  -H "Authorization: Bearer \${B70_API_KEY:-local}" \\
+  -H 'Content-Type: application/json' \\
+  -d '${JSON.stringify(payload)}'`);
+    } else if (client === 'webui') {
+      snippet('Open WebUI · Base URL', `On the same host network, add an OpenAI connection with this URL. Select ${id} and use your server key if configured.`, base + '/v1');
+    } else if (client === 'claude') {
+      snippet('Claude Code · Shell', 'Try the local Messages endpoint. Tool support varies by model and full Claude Code compatibility is unverified.',
+`ANTHROPIC_BASE_URL=${base} \\
+ANTHROPIC_AUTH_TOKEN="\${B70_API_KEY:-local}" \\
+claude --model ${id}`);
+    }
+  }
+
+  // b70 serve and the standalone engine use different flags and drafter formats.
+  function drafting(model, family, direct, override, copies) {
+    if (model === 'qwen4') {
+      if (override) return ['1207 MTP · depth 3', '--mtp 3 --mtp-weights "$HOME/models/Qwen4-35B-A3B-MTP-1207"'];
+      if (direct) return ['DFlash-2 + DDTree when eligible', '--dflash "$HOME/models/Qwen4-35B-A3B-Dflash2" --spec 7'];
+      return ['Built-in MTP · depth 2', '--mtp 2'];
+    }
+    if (model === 'inkling') {
+      const drafter = 'dflash2-Inkling-2-Mini-Q8_0.gguf';
+      if (direct) return ['DFlash-2 · depth 7', `--draft "$HOME/models/${drafter}" --spec 7`];
+      if (copies > 1) return ['DFlash-2 · depth 7', `--draft "\${B70_HOME:-$HOME/.local/share/b70}/models/unsloth--Inkling-2-Mini-GGUF/${drafter}"`];
+      return ['DFlash-2 · auto with installed drafter', ''];
+    }
+    if (family.draft) return ['MTP · separate Q4_0 head', `--draft "$HOME/models/${family.draft}" ${direct ? '--spec' : '--mtp'} 3`];
+    if (model === 'bonsai') return ['Embedded MTP · depth 3', '--mtp 3'];
+    if (family.lookup) return ['PromptLookup · depth 5', '--lookup 5'];
+    if (model === 'coder' || model === 'lfm2') return ['Plain decode · PromptLookup available', '--lookup 0'];
+    return ['Plain decode · optional MTP head', '--mtp 0'];
+  }
+
+  function showCommand(model, family, weight, quant, client, quality, ranks, copies, override) {
+    const direct = client === 'arcane';
+    const [method, flags] = drafting(model, family, direct, override, copies);
+    set('draft', method);
+    const needs = [];
+    const local = `"$HOME/models/${weight.file}"`;
+    const id = weight.id || weight.file.replace(/\.gguf$/, '').toLowerCase().replaceAll('_', '-');
+    const source = family.source || client === 'anthropic' || client === 'claude';
+    if (source) {
+      set('build', 'Current build required.');
+      field('build').href = '#multimodal';
+      if (!direct) needs.push('Set B70_ENGINE_DIR to your local bundle.');
+    } else {
+      set('build', direct ? 'Unpack Arcane v1.6.' : 'Install b70.');
+      field('build').href = direct ? '#universal-release' : '#cli-install';
+    }
+    if (direct || !weight.id || flags.includes('$HOME/models/')) needs.push('Put the listed files or folders in ~/models.');
+    if (quant === 'xebit4') needs.push('Include ngram_bf16.gguf inside the XeBit4 folder.');
+    if ((direct || !weight.id) && weight.file.includes('00001-of-00002')) needs.push('Keep both shards together.');
+    if (model === 'inkling' && copies > 1) needs.push('Use the DFlash-2 file from the default b70 pull location.');
+    if (model === 'lfm2' && !direct) needs.push('Use the dashboard to send images.');
+    set('needs', needs.join(' '));
+    set('action', direct ? 'Terminal · single prompt' : 'Terminal · start server');
+    field('stop').hidden = direct;
+    const parts = [];
+    if (direct) {
+      const cards = Array.from({length:ranks}, (_, i) => i).join(',');
+      const binary = source ? 'arcane/build/arcane' : './bin/arcane';
+      parts.push(`${binary} --model ${local}`, `--cards ${cards} --ctx 8192 --mode ${quality}`);
+      if (quant === 'xebit4') parts.push('--ple "$HOME/models/Qwen4-35B-A3B-XeBit4/ngram_bf16.gguf"');
+      if (flags) parts.push(flags);
+      parts.push('--temp 0 --gen 256 --chat "What causes a solar eclipse?"');
+    } else {
+      parts.push(`b70 serve ${weight.id || local} --gpus ${ranks}`);
+      if (copies > 1) parts.push(`--replicas ${copies} --slots 1${model === 'inkling' ? ' --profile concurrent --ctx-per-session 8k' : ''}`);
+      parts.push(`--ctx 8192 --quality ${quality} --strict-quality`);
+      if (flags) parts.push(flags);
+      parts.push('--port 8001 -d');
+    }
+    const pullFlags = source ? ' \\\n  --no-engine' + (model === 'lfm2' ? ' --vision' : '') : '';
+    const pull = !direct && weight.id ? `b70 pull ${weight.id}${pullFlags} &&\n` : '';
+    set('command', pull + parts.join(' \\\n  '));
+    showClient(client, id);
+  }
+
+  function render() {
+    const model = field('model').value;
+    const family = families[model];
+    const quant = field('quant').value;
+    const weight = family.weights[quant];
+    const cards = Number(choice('cards'));
+    const quality = choice('quality');
+    const client = field('client').value;
+    const direct = client === 'arcane';
+    const override = model === 'qwen4' && field('1207').checked;
+    field('override').hidden = model !== 'qwen4';
+    const query = new URLSearchParams({model, quant, cards, quality, client});
+    if (override) query.set('mtp', '1207');
+    field('link').href = `downloads.html?${query}#configurator`;
+
+    // The CLI caps single-worker TP at four and uses one rank per Gemma replica.
+    const single = family.single || (model === 'gemma' && !direct);
+    const ranks = single || (model === 'inkling' && cards === 6) ? 1 : cards === 6 ? 2 : cards;
+    const copies = cards / ranks;
+    // Round the model budget up once so the displayed split always totals 32 GiB.
+    const budget = Math.ceil(weight.gib * 10 / ranks) / 10;
+    const remaining = 32 - budget;
+    const tooBig = remaining < 0;
+    const lossy = quality !== 'lossless';
+    const kv = lossy && model !== 'inkling' ? 'Q8_0' : 'FP16';
+    set('fidelity', lossy ? `Lossy · ${kv} KV. Answers can change.` : 'FP16 KV · Verified drafts at the chosen precision.');
+    field('fidelity').toggleAttribute('data-warning', lossy);
+    set('fit', `${tooBig ? 'Over capacity' : 'Likely fits'} · ${budget.toFixed(1)} / 32 GiB`);
+    field('used').style.width = `${Math.min(100, budget / 32 * 100)}%`;
+    for (const key of ['fit','used']) field(key).toggleAttribute('data-warning', tooBig);
+    set('budget', tooBig ? `About ${(-remaining).toFixed(1)} GiB over budget per rank before KV.`
+      : `KV headroom up to ${remaining.toFixed(1)} GiB per rank before overhead.`);
+    set('basis', weight.basis || 'The weight file size approximates the model budget.');
+    const layout = copies > 1 ? `${copies} independent replicas × ${ranks} B70${ranks > 1 ? 's' : ''}`
+      : ranks === 1 ? 'Single B70' : `${cards}× B70 · Tensor parallel`;
+    const transfer = ranks > 1 ? 'P2P TP on compatible systems' : 'No P2P TP';
+    set('layout', [layout, transfer, family.media || 'Text'].join(' · '));
+    const projector = weight.id ? `Run b70 pull ${weight.id} --vision --no-engine once.` : 'Keep a matching mmproj beside the GGUF.';
+    if (!family.media) {
+      set('vision', 'This configuration uses text input. Use a separate vision helper to describe pictures.');
+    } else if (!weight.file.endsWith('.gguf')) {
+      set('vision', 'For Qwen4 safetensors, supply the matching projector to the direct engine with --vision /path/to/mmproj.gguf.');
+    } else {
+      set('vision', `${family.media}. ${projector} Compatible single-slot b70 launches auto-attach a local mmproj. The direct CLI needs --vision with a projector path.`);
+    }
+    set('cache', model === 'inkling'
+      ? 'Inkling uses its own snapshots instead.'
+      : 'Single-slot text servers can reuse prefixes in host RAM. Each replica keeps a separate cache.');
+    showBenchmark(model, quant, cards, quality, copies, model === 'qwen4' && (!direct || override));
+
+    // Never emit a launch that silently drops cards or substitutes a different mode.
+    function unavailable(reason, fix, target) {
+      field('alert').hidden = false;
+      field('launch').hidden = true;
+      set('command', '');
+      set('snippet', '');
+      set('reason', reason);
+      set('fix', fix);
+      field('fix').onclick = () => {
+        if (target === field('client')) target.value = 'serve';
+        else target.checked = true;
+        render();
+        target.focus();
+      };
+    }
+    if (tooBig) {
+      const why = cards === 6 ? 'A six-card server would form three two-card copies, each too small.' : 'The estimated weights alone exceed the available VRAM.';
+      return unavailable(`BF16 needs a four-card split. ${why}`,
+        'Select 4× B70', field('cards').querySelector('[value="4"]'));
+    }
+    if (direct && copies > 1) {
+      return unavailable('A direct Arcane process cannot span these cards. Use the server to run independent copies.',
+        'Switch to b70 serve', field('client'));
+    }
+    const supportsSpeed = ['inkling', 'qwen4'].includes(model) || (direct && !['lfm2', 'lfm3', 'gemma'].includes(model));
+    if (quality === 'speed' && !supportsSpeed) {
+      return unavailable('Speed falls back to Balanced on this launch path. Choose Lossless or explicitly select Balanced.',
+        'Use Lossless', field('builder').querySelector('[value="lossless"]'));
+    }
+    field('alert').hidden = true;
+    field('launch').hidden = false;
+    showCommand(model, family, weight, quant, client, quality, ranks, copies, override);
+  }
+
+  // Only values from the controls can reach the command and client templates.
+  const params = new URLSearchParams(location.search);
+  for (const [key, family] of Object.entries(families)) field('model').add(new Option(family.name, key));
+  for (const key of ['model', 'quant', 'client']) {
+    const select = field(key);
+    if ([...select.options].some(option => option.value === params.get(key))) select.value = params.get(key);
+    if (key === 'model') fillQuantizations();
+  }
+  for (const radio of field('builder').querySelectorAll('input[type="radio"]')) {
+    if (params.get(radio.name) === radio.value) radio.checked = true;
+  }
+  field('1207').checked = params.get('mtp') === '1207';
+  field('builder').addEventListener('change', event => {
+    if (event.target === field('model')) {
+      field('1207').checked = false;
+      fillQuantizations();
+    }
+    render();
+  });
+  render();
+  field('builder').hidden = false;
+  field('link').hidden = false;
+})();
+
 document.querySelectorAll('.copy-btn').forEach(btn => {
   btn.addEventListener('click', async () => {
     const el = document.getElementById(btn.dataset.copyTarget);

@@ -1,4 +1,4 @@
-"""b70 CLI entrypoint: doctor, list, pull, run, serve, switch, ps, stop, bench."""
+"""b70 CLI entrypoint: doctor, info, list, pull, run, serve, switch, ps, stop, bench."""
 from __future__ import annotations
 
 import argparse
@@ -29,13 +29,14 @@ from .downloader import (
     install_inkling2_release,
     pull_model,
 )
-from .hardware import get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
+from .hardware import check_asr_helper, get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
 from .planner import (
     TOOL_DIALECTS,
     VALID_PROFILES,
     VALID_QUALITIES,
     LaunchOptions,
     build_launch_plan,
+    estimate_model_info,
     is_safetensors_model_dir,
     normalize_draft,
     normalize_mtp_weights,
@@ -366,6 +367,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             check=True,
         )
         rep = run_doctor()
+    # Only the explicit doctor command needs the optional ASR Python probe.
+    # Daemon status requests also use run_doctor().
+    ink_dir = find_installed_inkling2_engine()
+    univ_dir = find_installed_universal_engine()
+    rep.asr_helper = check_asr_helper(univ_dir or ink_dir)
     if args.json:
         print(json.dumps(report_to_dict(rep), indent=2))
         return 0
@@ -374,10 +380,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"OS / Kernel   : {rep.os_name}")
     print(f"glibc         : {rep.glibc_version} ({'OK >= 2.39' if rep.glibc_ok else 'WARN < 2.39'})")
     print(f"Host RAM      : {rep.ram_avail_gib:.1f} GiB available / {rep.ram_total_gib:.1f} GiB total")
+    if rep.swap_free_gib is None or rep.swap_total_gib is None:
+        print("Host swap     : unknown")
+    elif not rep.swap_total_gib:
+        print("Host swap     : disabled")
+    else:
+        print(f"Host swap     : {rep.swap_free_gib:.1f} GiB free / {rep.swap_total_gib:.1f} GiB total")
     print(f"Disk Free     : {rep.disk_free_gib:.1f} GiB in {get_b70_home()}")
     print(f"SYCL Runtime  : {'OK (' + str(rep.sycl_lib_path) + ')' if rep.sycl_ok else 'not found (included in the B70 runtime download)'}")
-    ink_dir = find_installed_inkling2_engine()
-    univ_dir = find_installed_universal_engine()
+    print(f"Level Zero    : {rep.ze_loader or 'loader not found'}")
+    print(f"Intel GPU     : {rep.ze_intel_gpu or 'driver library not found'} (NEO package {rep.neo_version or 'unknown'})")
     if ink_dir and univ_dir and ink_dir.resolve() == univ_dir.resolve():
         print(f"B70 Runtime   : OK ({ink_dir.name})")
     else:
@@ -385,10 +397,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"Server Python : {rep.server_python or 'not installed (only needed for pre-M9 inkling2 bundles with bin/ink_run; universal_server.py uses pure stdlib)'}")
     print(f"llama-server  : {rep.llama_server or 'not found (Tier-2 universal fallback optional)'}")
     print(f"ctxkeeper     : {rep.ctxkeeper_path or 'not found (optional)'}")
+    print(f"FFmpeg        : {rep.ffmpeg or 'not found'} | ffprobe {rep.ffprobe or 'not found'} (optional)")
+    print(f"ASR helper    : {rep.asr_helper['detail']} (optional)")
     print(f"Intel GPUs    : {len(rep.gpus)} detected ({rep.b70_count} Arc Pro B70, {len(rep.free_b70_cards)} free)")
     for g in rep.gpus:
         state = f"BUSY ({g.owner})" if g.busy else "FREE"
         print(f"  [{g.index}] {g.pci_slot}  {g.name}  — {state}")
+        aperture = "unknown"
+        if g.bar_aperture_bytes:
+            aperture = f"{g.bar_aperture_bytes / 1024**3:g} GiB"
+            if g.full_bar is not None:
+                aperture += " (full VRAM)" if g.full_bar else " (limited)"
+        print(f"      PCIe Resizable BAR aperture  {aperture}")
     if rep.warnings:
         print("\nWarnings:")
         for w in rep.warnings:
@@ -1077,6 +1097,57 @@ def cmd_bench(args: argparse.Namespace) -> int:
             plan.cleanup_temp_files()
 
 
+def cmd_info(args: argparse.Namespace) -> int:
+    if args.cards is not None and not all(s.strip().isdecimal() for s in args.cards.split(",")):
+        raise ValueError("--cards expects comma-separated non-negative indices, e.g. 0,1")
+    try:
+        ctx = parse_ctx_size(args.ctx)
+        if args.ctx is not None and ctx is None:
+            raise ValueError
+    except (ValueError, OverflowError):
+        raise ValueError("--ctx expects a positive token count, e.g. 8192 or 64k") from None
+    opts = LaunchOptions(cards=_parse_cards(args.cards), ctx=ctx, quality=args.mode, use_vision="auto")
+    entry = resolve_model(args.model)
+    info = estimate_model_info(entry, opts)
+    info["model"] = entry_to_dict(entry)
+    cards = ",".join(map(str, info["cards"]))
+    target = str(Path(args.model).expanduser().absolute()) if _is_local_model_path(args.model) else args.model
+    cmd = ["b70", "run", target, "--quality", args.mode, "--ctx", str(info["ctx"])]
+    cmd.extend(["--cards", cards] if cards else ["--gpus", str(info["rank_count"])])
+    draft = info["drafter"]
+    if draft["path"]:
+        cmd.extend(["--draft", draft["path"]])
+    elif draft["kind"] == "PromptLookup":
+        cmd.extend(["--lookup", "4"])
+    info["launch_command"] = shlex.join(cmd)
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+
+    def gib(value: float | None) -> str:
+        return f"{value:.2f} GiB" if value is not None else "unknown"
+
+    print(f"{entry.name} ({entry.id})")
+    print(f"  {entry.architecture} | {info['backend']} | {entry.local_path or 'catalog only'}")
+    print(f"  Context       {info['ctx']:,} tokens | requested mode {args.mode}")
+    print(f"  Recommended   {info['recommended_cards'] or 'no supported'} B70 card(s)")
+    print(f"  VRAM estimate per rank ({info['rank_count']} × {info['capacity_per_rank_gib']} GiB"
+          + (f", cards {cards}" if cards else "") + ")")
+    print(f"    Weights     {gib(info['weights_per_rank_gib'])}")
+    print(f"    KV cache    {gib(info['kv_per_rank_gib'])} ({info['kv_dtype']})")
+    if info["companions_gib"]:
+        print(f"    Companions  {gib(info['companions_gib'])}")
+    print(f"    Headroom    {gib(info['headroom_per_rank_gib'])}")
+    print(f"  {info['assumptions']}")
+    detail = draft["path"] or ("needs a matching GGUF" if draft["source"] == "external" else draft["source"])
+    print(f"  Drafter       {draft['kind'] or 'none'}" + (f" ({detail})" if detail else ""))
+    print(f"  Vision mmproj {info['vision_path'] or 'none detected'}")
+    for note in info["warnings"]:
+        print(f"  ! {note}")
+    print(f"\n{info['launch_command']}")
+    return 0
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     """CPU-only GGUF metadata, engine routing, and native tokenizer inspector."""
     entry = resolve_model(args.model)
@@ -1145,7 +1216,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"b70 {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Inspect OS, glibc, Intel Arc Pro B70 GPUs, SYCL runtime, and tools.")
+    p_doc = sub.add_parser("doctor", help="Inspect host memory, B70 GPUs, PCIe BARs, runtime libraries and tools.")
     p_doc.add_argument("--fix", action="store_true", help="Auto-bootstrap server Python venv if aiohttp/jinja2 missing.")
     p_doc.add_argument("--json", action="store_true", help="Output JSON.")
     p_doc.set_defaults(func=cmd_doctor)
@@ -1153,6 +1224,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list", help="List B70-optimized Tier-1 models and discovered local GGUF models.")
     p_list.add_argument("--json", action="store_true", help="Output JSON.")
     p_list.set_defaults(func=cmd_list)
+
+    p_info = sub.add_parser("info", help="Estimate VRAM, card count and launch options without loading a model.")
+    p_info.add_argument("model", help="Catalog ID, alias, GGUF path or local safetensors directory.")
+    p_info.add_argument("--cards", help="Comma-separated card indices (e.g. 0,1). Defaults to the recommended count.")
+    p_info.add_argument("--ctx", help="Context tokens (e.g. 8192, 64k, 1m). Defaults to the single-sequence preset.")
+    p_info.add_argument("--mode", choices=VALID_QUALITIES, default="lossless", help="Requested quality (default lossless).")
+    p_info.add_argument("--json", action="store_true", help="Output JSON.")
+    p_info.set_defaults(func=cmd_info)
 
     p_insp = sub.add_parser("inspect", help="Inspect GGUF metadata, routing, and native tokenizer (CPU-only).")
     p_insp.add_argument("model", help="Model ID, alias, or path to any .gguf file.")

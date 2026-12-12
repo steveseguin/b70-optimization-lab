@@ -6,6 +6,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,8 @@ from typing import Any
 
 B70_PCI_VENDOR = "0x8086"
 B70_PCI_DEVICE = "0xe223"  # Intel Arc Pro B70 32 GiB (Battlemage BMG-G31)
+B70_VRAM_GIB = 32
+PCI_DEVICES = Path("/sys/bus/pci/devices")
 
 UNIFIED_ENGINE_DIR_PATTERNS = ("arcane-v*-universal-*", "b70-runtime-*")
 
@@ -35,6 +38,14 @@ class GpuInfo:
     vram_gib: float
     busy: bool = False
     owner: str = ""
+    bar_aperture_bytes: int | None = None
+
+    @property
+    def full_bar(self) -> bool | None:
+        # Non-B70 devices have only a placeholder VRAM size.
+        if self.bar_aperture_bytes is None or not self.is_b70:
+            return None
+        return self.bar_aperture_bytes >= self.vram_gib * 1024**3
 
 
 @dataclass
@@ -55,6 +66,14 @@ class DoctorReport:
     ctxkeeper_path: str | None = None
     warnings: list[str] = field(default_factory=list)
     fixes: list[str] = field(default_factory=list)
+    swap_total_gib: float | None = None
+    swap_free_gib: float | None = None
+    ze_loader: str | None = None
+    ze_intel_gpu: str | None = None
+    neo_version: str | None = None
+    ffmpeg: str | None = None
+    ffprobe: str | None = None
+    asr_helper: dict[str, Any] | None = None
 
 
 def get_b70_home() -> Path:
@@ -81,17 +100,35 @@ def parse_glibc_version() -> tuple[str, bool]:
         return "unknown", False
 
 
-def read_mem_gib() -> tuple[float, float]:
-    total_kb = avail_kb = 0
+def _read_meminfo_gib() -> dict[str, float]:
+    values = {}
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemTotal:"):
-                total_kb = int(line.split()[1])
-            elif line.startswith("MemAvailable:"):
-                avail_kb = int(line.split()[1])
-    except OSError:
+            key, _, rest = line.partition(":")
+            if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                parts = rest.split()
+                if parts and parts[0].isdecimal():
+                    values[key] = round(int(parts[0]) / 1024**2, 1)
+    except (OSError, UnicodeError):
         pass
-    return round(total_kb / (1024 * 1024), 1), round(avail_kb / (1024 * 1024), 1)
+    return values
+
+
+def read_mem_gib(meminfo: dict[str, float] | None = None) -> tuple[float, float]:
+    if meminfo is None:
+        meminfo = _read_meminfo_gib()
+    return meminfo.get("MemTotal", 0.0), meminfo.get("MemAvailable", 0.0)
+
+
+def read_bar_aperture_bytes(pci_slot: str) -> int | None:
+    """Stat the PCI resources once. Never open MMIO or sample fdinfo/hwmon (drm/xe #9462)."""
+    largest = 0
+    for name in ("resource0", "resource2"):
+        try:
+            largest = max(largest, (PCI_DEVICES / pci_slot / name).stat().st_size)
+        except OSError:
+            continue
+    return largest or None
 
 
 def find_sycl_lib_dirs() -> list[str]:
@@ -105,7 +142,21 @@ def find_sycl_lib_dirs() -> list[str]:
     return dirs
 
 
-def find_sycl_runtime() -> str | None:
+def _ldconfig_libraries() -> dict[str, str]:
+    """Inspect the loader cache without loading a driver or enumerating devices."""
+    libs = {}
+    try:
+        out = subprocess.check_output(["ldconfig", "-p"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return libs
+    for line in out.splitlines():
+        name, _, path = line.partition("=>")
+        if name.strip() and path.strip():
+            libs.setdefault(name.split()[0], path.strip())
+    return libs
+
+
+def find_sycl_runtime(libs: dict[str, str] | None = None) -> str | None:
     # Check self-contained Arcane and b70-runtime bundles first, then legacy dirs.
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
@@ -117,14 +168,65 @@ def find_sycl_runtime() -> str | None:
         cand = Path(d) / "libsycl.so.9"
         if cand.exists():
             return str(cand)
+    return (libs if libs is not None else _ldconfig_libraries()).get("libsycl.so.9")
+
+
+def _level_zero_library(name: str, libs: dict[str, str], sycl: str | None) -> str | None:
+    dirs = [Path(d) for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d]
+    if sycl:
+        dirs.insert(0, Path(sycl).parent)
+    for directory in dirs:
+        for soname in (name + ".1", name):
+            path = directory / soname
+            if path.is_file():
+                return str(path)
+    return libs.get(name + ".1") or libs.get(name)
+
+
+def _neo_version() -> str | None:
+    """Installed Intel compute-runtime package version, independent of the loader ABI."""
+    packages = ("libze-intel-gpu1", "intel-level-zero-gpu", "intel-opencl-icd")
     try:
-        out = subprocess.check_output(["ldconfig", "-p"], text=True, stderr=subprocess.DEVNULL)
-        for line in out.splitlines():
-            if "libsycl.so.9" in line and "=>" in line:
-                return line.split("=>", 1)[1].strip()
-    except Exception:
-        pass
-    return None
+        # Missing alternative packages can give a nonzero exit alongside valid rows.
+        result = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Package} ${db:Status-Status} ${Version}\\n", *packages],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    versions = {}
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[1] == "installed":
+            versions[fields[0]] = fields[2]
+    return next((versions[p] for p in packages if p in versions), None)
+
+
+def check_asr_helper(bundle: Path | None) -> dict[str, Any]:
+    """Check the managed helper's prerequisites without importing torch or starting ASR."""
+    script = bundle / "serve" / "audio_helper_server.py" if bundle else None
+    if not script or not script.is_file():
+        return {"ok": False, "path": None, "detail": "audio_helper_server.py not installed"}
+    override = os.environ.get("ARCANE_ASR_PYTHON", "").strip()
+    candidates = (override,) if override else (
+        "/mnt/fast-ai/venvs/minimax-h3/bin/python3", "/home/steve/.venvs/vllm-xpu/bin/python3", sys.executable,
+    )
+    python = next((p for c in candidates if (p := shutil.which(c))), None)
+    status = {"ok": False, "path": str(script), "python": python}
+    if not python:
+        return {**status, "detail": "ASR Python interpreter not found"}
+    try:
+        probe = subprocess.run(
+            [python, "-B", "-c", "from importlib.util import find_spec; "
+             "print(', '.join(m for m in ('torch', 'transformers', 'numpy') if find_spec(m) is None))"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3, check=True,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return {**status, "detail": "could not check ASR Python dependencies"}
+    missing = probe.stdout.strip()
+    if missing:
+        return {**status, "detail": f"missing Python modules: {missing}"}
+    return {**status, "ok": True, "detail": "script and Python dependencies found"}
 
 
 def _read_int_file(p: Path) -> int | None:
@@ -244,10 +346,10 @@ def _is_card_locked(locks_dir: Path, card: int) -> tuple[bool, str]:
         os.close(fd)
 
 
-def detect_intel_gpus(locks_dir: Path | None = None) -> list[GpuInfo]:
+def detect_intel_gpus(locks_dir: Path | None = None, *, include_bars: bool = False) -> list[GpuInfo]:
     """Detect Intel discrete GPUs (prioritizing Arc Pro B70 / PCI 8086:e223)."""
     locks = locks_dir or get_locks_dir()
-    pci_root = Path("/sys/bus/pci/devices")
+    pci_root = PCI_DEVICES
     found: list[tuple[str, str, str]] = []
     if pci_root.is_dir():
         for dev in sorted(pci_root.iterdir()):
@@ -265,7 +367,7 @@ def detect_intel_gpus(locks_dir: Path | None = None) -> list[GpuInfo]:
     for idx, (slot, vendor, device) in enumerate(found):
         is_b70 = device == B70_PCI_DEVICE
         name = "Intel Arc Pro B70 32 GiB (BMG-G31)" if is_b70 else f"Intel GPU ({vendor}:{device})"
-        vram_gib = 32.0 if is_b70 else 16.0
+        vram_gib = float(B70_VRAM_GIB) if is_b70 else 16.0
         busy, owner = _is_card_locked(locks, idx)
         gpus.append(
             GpuInfo(
@@ -278,6 +380,7 @@ def detect_intel_gpus(locks_dir: Path | None = None) -> list[GpuInfo]:
                 vram_gib=vram_gib,
                 busy=busy,
                 owner=owner,
+                bar_aperture_bytes=read_bar_aperture_bytes(slot) if include_bars else None,
             )
         )
     return gpus
@@ -376,11 +479,13 @@ def build_sycl_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
 
 def run_doctor(repo_root: Path | None = None) -> DoctorReport:
     glibc_ver, glibc_ok = parse_glibc_version()
-    gpus = detect_intel_gpus()
+    gpus = detect_intel_gpus(include_bars=True)
     b70s = [g for g in gpus if g.is_b70]
     free_b70 = [g.index for g in b70s if not g.busy]
-    sycl = find_sycl_runtime()
-    ram_total, ram_avail = read_mem_gib()
+    libs = _ldconfig_libraries()
+    sycl = find_sycl_runtime(libs)
+    meminfo = _read_meminfo_gib()
+    ram_total, ram_avail = read_mem_gib(meminfo)
     disk_path = get_b70_home()
     disk_path.mkdir(parents=True, exist_ok=True)
     disk_free = round(shutil.disk_usage(disk_path).free / (1024**3), 1)
@@ -390,6 +495,14 @@ def run_doctor(repo_root: Path | None = None) -> DoctorReport:
 
     warnings: list[str] = []
     fixes: list[str] = []
+    for gpu in gpus:
+        if gpu.full_bar is False:
+            warnings.append(f"Card {gpu.index} PCIe Resizable BAR aperture is smaller than its VRAM "
+                            f"({gpu.bar_aperture_bytes / 1024**2:g} MiB vs {gpu.vram_gib:g} GiB)")
+    if "MemAvailable" in meminfo and ram_avail < 2:
+        warnings.append(f"Low host RAM headroom ({ram_avail:.1f} GiB available)")
+    if meminfo.get("SwapTotal", 0) > 0 and meminfo.get("SwapFree", 1) < 0.5:
+        warnings.append(f"Low swap headroom ({meminfo['SwapFree']:.1f} GiB free)")
     if not glibc_ok:
         warnings.append(f"glibc {glibc_ver} < 2.39 (prebuilt bmg_g31 release targets Ubuntu 24.04+)")
     if not b70s:
@@ -422,6 +535,13 @@ def run_doctor(repo_root: Path | None = None) -> DoctorReport:
         sycl_ok=sycl is not None,
         ram_total_gib=ram_total,
         ram_avail_gib=ram_avail,
+        swap_total_gib=meminfo.get("SwapTotal"),
+        swap_free_gib=meminfo.get("SwapFree"),
+        ze_loader=_level_zero_library("libze_loader.so", libs, sycl),
+        ze_intel_gpu=_level_zero_library("libze_intel_gpu.so", libs, sycl),
+        neo_version=_neo_version(),
+        ffmpeg=shutil.which("ffmpeg"),
+        ffprobe=shutil.which("ffprobe"),
         disk_free_gib=disk_free,
         server_python=srv_py,
         llama_server=llama_srv,
@@ -444,13 +564,23 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
                 "vram_gib": g.vram_gib,
                 "busy": g.busy,
                 "owner": g.owner,
+                "rebar": {"aperture_bytes": g.bar_aperture_bytes, "full_vram": g.full_bar},
             }
             for g in rep.gpus
         ],
         "b70_count": rep.b70_count,
         "free_b70_cards": rep.free_b70_cards,
         "sycl_runtime": {"ok": rep.sycl_ok, "path": rep.sycl_lib_path},
+        "level_zero": {
+            "ok": bool(rep.ze_loader and rep.ze_intel_gpu),
+            "loader": rep.ze_loader,
+            "intel_gpu": rep.ze_intel_gpu,
+            "neo_version": rep.neo_version,
+        },
         "ram_gib": {"total": rep.ram_total_gib, "available": rep.ram_avail_gib},
+        "swap_gib": {"total": rep.swap_total_gib, "free": rep.swap_free_gib},
+        "ffmpeg": {"ok": bool(rep.ffmpeg), "path": rep.ffmpeg, "ffprobe": rep.ffprobe},
+        "asr_helper": rep.asr_helper,
         "disk_free_gib": rep.disk_free_gib,
         "server_python": rep.server_python,
         "llama_server": rep.llama_server,

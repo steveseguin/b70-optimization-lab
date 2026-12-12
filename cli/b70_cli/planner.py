@@ -9,17 +9,20 @@ import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from . import gguf
 from .catalog import (
     B70_UNIVERSAL_ARCHS,
     B70_UNIVERSAL_LFM_ARCHS,
@@ -27,6 +30,9 @@ from .catalog import (
     QWEN35_EMBEDDED_MTP_ARCHS,
     QWEN35_EMBEDDED_MTP_DEFAULT,
     ModelEntry,
+    _find_sidecars,
+    _gguf_tensor_info,
+    _model_tokens,
     embedded_mtp_layers,
     gguf_prism_quants,
 )
@@ -38,6 +44,7 @@ from .downloader import (
     install_universal_release,
 )
 from .hardware import (
+    B70_VRAM_GIB,
     build_sycl_env,
     detect_intel_gpus,
     find_ctxkeeper,
@@ -1178,6 +1185,12 @@ class B70UniversalAdapter:
     name = "b70-universal"
 
     @staticmethod
+    def single_cards(arch: str, cards: list[int]) -> list[int]:
+        if arch not in B70_UNIVERSAL_TP_ARCHS:
+            return cards[:1]
+        return cards[:4] if len(cards) >= 4 else cards[:2]
+
+    @staticmethod
     def supports(entry: ModelEntry) -> int:
         if entry.engine == "b70-universal":
             return 80
@@ -1311,15 +1324,7 @@ class B70UniversalAdapter:
             ]
         else:
             cards = select_cards(opts, free_cards, "single", opts.ctx)
-            if arch_low in B70_UNIVERSAL_TP_ARCHS:
-                if len(cards) >= 4:
-                    cards = cards[:4]
-                elif len(cards) >= 2:
-                    cards = cards[:2]
-                else:
-                    cards = cards[:1]
-            else:
-                cards = cards[:1]
+            cards = self.single_cards(arch_low, cards)
 
         # The universal worker takes --ctx per slot, including on each replica.
         default_ctx = {"single": 8192, "concurrent": opts.ctx_per_session, "long-ctx": 32768}[opts.profile]
@@ -1679,6 +1684,283 @@ def _select_adapter(entry: ModelEntry) -> Inkling2Adapter | B70UniversalAdapter 
     if best.supports(entry) <= 0:
         raise RuntimeError(f"No backend adapter supports model '{entry.id}' ({entry.architecture})")
     return best
+
+
+# Offline, single-sequence estimates. The normal adapters may install a bundle,
+# inspect an executable or write a launch configuration, so info never calls plan().
+_GIB = 1024**3
+_GGUF_DIMENSIONS = {
+    "context_length": "max_position_embeddings", "block_count": "num_hidden_layers",
+    "embedding_length": "hidden_size", "attention.head_count": "num_attention_heads",
+    "attention.head_count_kv": "num_key_value_heads", "attention.key_length": "head_dim",
+    "attention.value_length": "value_dim", "attention.key_length_swa": "key_swa",
+    "attention.value_length_swa": "value_swa", "attention.sliding_window": "sliding_window",
+    "attention.sliding_window_pattern": "sliding_pattern", "attention.shared_kv_layers": "shared_kv",
+    "attention.recurrent_layers": "recurrent", "full_attention_interval": "full_attention_interval",
+    "attention.kv_lora_rank": "kv_lora_rank", "rope.dimension_count": "rope_dim",
+    "nextn_predict_layers": "nextn",
+}
+
+
+def _info_metadata(path: Path) -> dict[str, Any]:
+    """Read only the text configuration or GGUF dimensions (including per-layer arrays)."""
+    if path.is_dir():
+        cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        return {**cfg, **(cfg.get("text_config") or {})}
+    dims = {}
+    with path.open("rb") as f:
+        if gguf._read_exact(f, 4) != gguf.GGUF_MAGIC:
+            raise ValueError(f"Not a GGUF file: {path}")
+        _, _, count = struct.unpack("<IQQ", gguf._read_exact(f, 20))
+        for _ in range(count):
+            key = gguf._read_str(f).decode("utf-8", errors="replace")
+            kind, = struct.unpack("<I", gguf._read_exact(f, 4))
+            field_name = _GGUF_DIMENSIONS.get(key.partition(".")[2])
+            if field_name:
+                dims[field_name] = gguf._read_value(f, kind)
+            else:
+                gguf._skip_value(f, kind)
+    return dims
+
+
+def _catalog_dimensions(model_id: str) -> dict[str, Any]:
+    """Known text layouts when only a catalog ID is available. Local headers take priority."""
+    if model_id == "inkling-2-mini":
+        return dict(num_hidden_layers=48, num_key_value_heads=8, head_dim=128,
+                    sliding_window=1024, sliding_pattern=([True] * 5 + [False]) * 8)
+    if model_id == "gemma-4-26b-a4b":
+        return dict(num_hidden_layers=30, num_key_value_heads=([8] * 5 + [2]) * 5, head_dim=512,
+                    sliding_window=1024, sliding_pattern=([True] * 5 + [False]) * 5, key_swa=256)
+    if model_id in ("glm-4.7-flash-ud-q4-k-xl", "deepseek-coder-v2-lite-q4-k-m"):
+        return dict(num_hidden_layers=47 if model_id.startswith("glm") else 28, kv_lora_rank=512, rope_dim=64)
+    if model_id == "lfm2-vl-1.6b":
+        return dict(num_hidden_layers=6, num_key_value_heads=8, head_dim=64)  # six attention layers
+    if model_id in ("qwen4-35b-a3b", "ornith-1.5-35b-a3b-q4-k-m"):
+        return dict(num_hidden_layers=41, num_key_value_heads=2, head_dim=256, full_attention_interval=4, nextn=1)
+    if model_id in ("qwen3.8-27b-q4km", "qwen3.8-27b-q8", "qwen3.5-4b"):
+        return dict(num_hidden_layers=32 if model_id == "qwen3.5-4b" else 64,
+                    num_key_value_heads=4, head_dim=256, full_attention_interval=4)
+    return {}
+
+
+def _weight_bytes(entry: ModelEntry, notes: list[str]) -> int | None:
+    if not entry.local_path:
+        files = [s for s in entry.files if s.role in ("main", "shard")]
+        if files and all(s.bytes_size for s in files):
+            return sum(s.bytes_size for s in files)
+        return entry.size_bytes or None
+    path = Path(entry.local_path)
+    if path.is_dir():
+        return entry.size_bytes or None  # catalog validated the index and summed the shards
+    split = gguf._SPLIT_SHARD_RE.search(path.name)
+    if not split:
+        return entry.size_bytes or path.stat().st_size
+    total = 0
+    count = int(split[2])
+    for i in range(1, count + 1):
+        shard = path.with_name(f"{path.name[:split.start()]}-{i:05d}-of-{count:05d}.gguf")
+        if not shard.is_file():
+            raise FileNotFoundError(f"Incomplete GGUF checkpoint, missing {shard.name}")
+        # Qwen4 can keep the entire n-gram embedding in its own streamed shard.
+        if entry.architecture == "qwen4exp" and i > 1:
+            with closing(_gguf_tensor_info(shard)) as tensors:
+                first = next(tensors, None)
+                if first and first[0] == b"per_layer_token_embd.weight" and next(tensors, None) is None:
+                    notes.append(f"Excluded streamed embedding shard {shard.name} from weight VRAM.")
+                    continue
+        total += shard.stat().st_size
+    return total or None
+
+
+def _kv_rank_bytes(dims: dict[str, Any], ctx: int, ranks: int, dtype: str) -> int | None:
+    """Full-context KV payload on the busiest rank. Q8_0/Q4_0 include the half scale per block."""
+    def layer(key: str, index: int, default: Any = None) -> Any:
+        value = dims.get(key, default)
+        if isinstance(value, list):
+            if index >= len(value):
+                raise ValueError(f"Incomplete layer metadata for {key} at layer {index}")
+            return value[index]
+        return value
+
+    def row(width: int) -> int:
+        if dtype == "FP16":
+            return 2 * width
+        return ((width + 31) // 32) * (34 if dtype == "Q8_0" else 18)
+
+    layers = dims.get("num_hidden_layers")
+    if type(layers) is not int or not 0 < layers <= 1024:
+        return None
+    if dims.get("kv_lora_rank") and dims.get("rope_dim"):
+        # Absorbed MLA stores one latent vector and the RoPE key per layer.
+        return layers * ctx * row(dims["kv_lora_rank"] + dims["rope_dim"])
+    # A GGUF block_count includes nextn blocks. HF numbers them separately.
+    trunk = layers - (dims.get("nextn") or 0)
+    layers += dims.get("mtp_num_hidden_layers") or 0
+    if not 0 < trunk <= layers <= 1024:
+        return None
+    interval = dims.get("full_attention_interval") or 1
+    total = 0
+    for i in range(layers):
+        if i < trunk:
+            if i >= trunk - (dims.get("shared_kv") or 0):
+                continue
+            if "layer_types" in dims:
+                if layer("layer_types", i) in ("linear_attention", "conv"):
+                    continue
+            elif layer("recurrent", i, (i + 1) % interval != 0):
+                continue
+        heads = layer("num_attention_heads", i)
+        kv_heads = layer("num_key_value_heads", i, heads)
+        if kv_heads == 0:  # e.g. LFM convolution blocks
+            continue
+        key = layer("head_dim", i)
+        if not key and heads and dims.get("hidden_size"):
+            key = dims["hidden_size"] // heads
+        value = layer("value_dim", i, key)
+        tokens = ctx
+        if layer("sliding_pattern", i) or (i < trunk and layer("layer_types", i) == "sliding_attention"):
+            tokens = min(ctx, dims.get("sliding_window") or ctx)
+            key = dims.get("key_swa") or key
+            value = dims.get("value_swa") or dims.get("key_swa") or value
+        if not all(type(v) is int and v > 0 for v in (kv_heads, key, value)):
+            return None
+        # With fewer KV heads than ranks each rank still needs a whole head.
+        local_heads = (kv_heads + ranks - 1) // ranks if i < trunk else kv_heads
+        total += tokens * local_heads * (row(key) + row(value))
+    return total or None
+
+
+def _info_drafter(entry: ModelEntry, backend: str, dims: dict[str, Any]) -> dict[str, Any]:
+    """Report model compatibility separately from the presence of a local drafter."""
+    arch = entry.architecture.lower()
+    kind = source = path = None
+    if backend == "inkling2":
+        kind, source = "DFlash-2", "external"
+        if entry.drafter_path and Path(entry.drafter_path).is_file():
+            path = entry.drafter_path
+    elif backend == "b70-universal":
+        if arch == "qwen4exp":
+            kind, source = "MTP", "automatic"
+        elif arch in PROMPT_LOOKUP_ARCHS:
+            kind, source = "PromptLookup", "built-in"
+        elif arch in DRAFT_UNIVERSAL_ARCHS:
+            kind, source = "MTP", "external"
+            if arch in QWEN35_EMBEDDED_MTP_ARCHS and (dims.get("nextn") or embedded_mtp_layers(entry)):
+                source = "embedded"
+            elif entry.local_path:
+                # Catalog sidecar detection handles DFlash, but MTP files require
+                # --draft. Match the model and size, never a neighboring model.
+                model = Path(entry.local_path)
+                target = _model_tokens(model) - {"it"}
+                for candidate in sorted(model.parent.glob("*.gguf")):
+                    tokens = _model_tokens(candidate)
+                    if ("mtp" in tokens and tokens - {"mtp", "it"} == target
+                            and candidate != model and candidate.is_file()):
+                        path = str(candidate)
+                        break
+    return {"kind": kind, "source": source, "path": path}
+
+
+def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any]:
+    """Estimate a single sequence without starting, downloading or probing the engine."""
+    backend = _select_adapter(entry).name
+    arch = entry.architecture.lower()
+    ink = backend == "inkling2"
+    notes = []
+    default_ctx = Inkling2Adapter._inkling_tp([0])[1][0] if ink else 8192
+    ctx = opts.ctx if opts.ctx is not None else default_ctx
+    if ctx <= 0:
+        raise ValueError("--ctx must be a positive token count")
+    if opts.cards is not None and (not opts.cards or min(opts.cards) < 0 or len(set(opts.cards)) != len(opts.cards)):
+        raise ValueError("--cards must contain distinct non-negative card indices")
+
+    model = Path(entry.local_path) if entry.local_path else None
+    dims = _info_metadata(model) if model else _catalog_dimensions(entry.id)
+    weights = _weight_bytes(entry, notes)
+    if not model:
+        notes.append("Catalog estimate only. Run info again after downloading the checkpoint.")
+    limit = dims.get("max_position_embeddings")
+    if limit and ctx > limit:
+        notes.append(f"Requested context exceeds the checkpoint's stated {limit} tokens.")
+    dtype = "FP16"
+    if opts.quality != "lossless":
+        notes.append("This opt-in quality mode can change output tokens.")
+        if not ink:
+            dtype = "Q4_0" if backend == "llama-server" and opts.quality == "speed" else "Q8_0"
+        if backend == "b70-universal" and opts.quality == "speed" and arch != "qwen4exp":
+            notes.append(f"The planner falls back to balanced for {arch}.")
+    if backend == "llama-server":
+        notes.append("Single-card equivalent only. The llama-server fallback may run on CPU.")
+
+    draft = _info_drafter(entry, backend, dims)
+    vision = _vision_projector(entry, opts, eligible=ink or (
+        backend == "b70-universal" and arch in NATIVE_VISION_UNIVERSAL_ARCHS))
+    if not vision and model and model.is_dir():
+        # The catalog currently discovers mmproj automatically only for GGUFs.
+        _, companion = _find_sidecars(model / f"{model.name}.gguf")
+        if companion:
+            vision = Path(companion)
+            notes.append("Found a projector in the checkpoint directory. This launcher only auto-attaches it for GGUF.")
+    extras = sum(Path(p).stat().st_size for p in (draft["path"], entry.vision_path if vision else None) if p)
+
+    def selected(cards: list[int]) -> list[int]:
+        if ink:
+            return Inkling2Adapter._inkling_tp(cards)[0]
+        if backend == "b70-universal":
+            return B70UniversalAdapter.single_cards(arch, cards)
+        return cards[:1]
+
+    def supports_ctx(n: int) -> bool:
+        return not ink or ctx <= Inkling2Adapter._inkling_tp(list(range(n)))[2]
+
+    # Work in bytes until presentation. Count unsharded companions on the
+    # busiest rank and keep a deficit visible instead of rounding it up to zero.
+    estimates = {}
+    for n in (1, 2, 4):
+        if len(selected(list(range(n)))) != n:
+            continue
+        weight = (weights + n - 1) // n if weights else None
+        kv = _kv_rank_bytes(dims, ctx, n, dtype)
+        remaining = B70_VRAM_GIB * _GIB - (weight or 0) - (kv or 0) - extras
+        estimates[n] = (weight, kv, remaining)
+    recommended = next((n for n, (_, _, remaining) in estimates.items()
+                        if n >= entry.min_b70_cards and supports_ctx(n) and remaining >= 0), None)
+    if recommended is None:
+        notes.append("No supported card count covers this estimate. Try a shorter context.")
+    free = [g.index for g in detect_intel_gpus() if g.is_b70 and not g.busy]
+    if opts.cards:
+        cards = selected(opts.cards)
+        ranks = len(cards)
+        if cards != opts.cards:
+            notes.append(f"The single-sequence planner uses only cards {cards} for {arch}.")
+        if set(cards) - set(free):
+            notes.append("Some selected cards are busy or were not detected.")
+    else:
+        ranks = recommended or max(estimates)
+        cards = free[:ranks] if len(free) >= ranks else []
+        if not cards:
+            notes.append(f"Detected {len(free)} free B70 cards. The estimate assumes {ranks}.")
+    weight, kv, remaining = estimates[ranks]
+    if not supports_ctx(ranks):
+        notes.append(f"Requested context exceeds the Inkling limit for {ranks} card(s).")
+    if remaining < 0:
+        notes.append("Estimated VRAM exceeds card capacity.")
+    complete = weight is not None and kv is not None
+    if not complete:
+        notes.append("Missing size or attention dimensions. Card count is a lower bound and headroom is unknown.")
+    return {
+        "backend": backend, "ctx": ctx, "context_length": limit, "mode": opts.quality,
+        "cards": cards, "rank_count": ranks, "recommended_cards": recommended,
+        "capacity_per_rank_gib": B70_VRAM_GIB, "kv_dtype": dtype,
+        "weights_per_rank_gib": weight / _GIB if weight is not None else None,
+        "kv_per_rank_gib": kv / _GIB if kv is not None else None,
+        "companions_gib": extras / _GIB,
+        "headroom_per_rank_gib": remaining / _GIB if complete else None,
+        "fits_vram": remaining >= 0 if complete or remaining < 0 else None,
+        "drafter": draft, "vision_path": str(vision) if vision else None,
+        "assumptions": "Estimates assume evenly split weights and full context. Headroom excludes runtime workspace.",
+        "warnings": notes,
+    }
 
 
 def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[int] | None = None) -> LaunchPlan:

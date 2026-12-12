@@ -45,19 +45,53 @@ class Controls(HTMLParser):
 
 
 @unittest.skipUnless(shutil.which("node"), "SKIPPED: Node.js is needed to exercise the dashboard JavaScript")
-class DashboardScriptTests(unittest.TestCase):
+class DashboardScriptCase(unittest.TestCase):
     def run_dashboard(self, test):
         """Exercise the actual form listeners with a small DOM stub and no network."""
         script = DASHBOARD_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+        controls = Controls()
+        controls.feed(DASHBOARD_HTML)
         setup = """
             import assert from 'node:assert/strict';
+            const markup = """ + json.dumps(controls.elements, ensure_ascii=False) + """;
+            const location = {origin:'http://127.0.0.1:8765'};
             const fields = {};
-            const document = {getElementById(id) {
-              return fields[id] ??= {
-                value:'', disabled:false, querySelectorAll:() => [], replaceChildren() {},
-                addEventListener(type, callback) { this[type] = callback; },
+            const defaults = {'c-response-format':'text', 'c-schema-preset':'entity_extraction', 'export-format':'curl'};
+            function node(tag, attrs = {}) {
+              return {
+                tag, name:attrs.name, value:attrs.value ?? defaults[attrs.id] ?? '', textContent:'',
+                disabled:'disabled' in attrs, hidden:'hidden' in attrs, children:[],
+                get valueAsNumber() { return Number(this.value); },
+                get lastElementChild() { return this.children.at(-1); },
+                get childElementCount() { return this.children.length; },
+                append(...items) {
+                  for (const item of items) {
+                    if (typeof item === 'string') this.textContent += item;
+                    else { item.parentElement = this; this.children.push(item); }
+                  }
+                },
+                prepend(item) { item.parentElement = this; this.children.unshift(item); },
+                remove() { this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1); },
+                replaceChildren(...items) { this.children = []; this.append(...items); },
+                querySelectorAll:() => [],
+                setCustomValidity(error) { this.validationMessage = error; },
+                setAttribute(name, value) { this[name] = value; },
+                checkValidity() { return !this.validationMessage; },
+                showModal() { this.open = true; },
+                close() { this.open = false; this.onclose?.(); },
+                requestSubmit() { return this.submit({preventDefault() {}}); },
+                contains(target) { return target === fields['c-prompt']; },
+                addEventListener(type, callback) { this[type === 'close' ? 'onclose' : type] = callback; },
               };
-            }};
+            }
+            const document = {
+                getElementById(id) {
+                  assert.ok(markup[id], 'Missing dashboard element: ' + id);
+                  return fields[id] ??= node(...markup[id]);
+                },
+                createElement:node,
+                addEventListener(type, callback) { this[type] = callback; },
+            };
             class EventSource {}
             let fetch = async () => ({json:() => ({})}); // initial catalog
             const submit = id => document.getElementById(id).submit({preventDefault() {}});
@@ -65,7 +99,10 @@ class DashboardScriptTests(unittest.TestCase):
         result = subprocess.run(["node", "--input-type=module", "-"], input=setup + script + test,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
 
+
+class DashboardScriptTests(DashboardScriptCase):
     def test_malformed_cards_block_the_entire_load(self):
         self.run_dashboard("""
             const loads = [];
