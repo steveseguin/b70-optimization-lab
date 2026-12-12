@@ -5,7 +5,7 @@
 //
 // Part A (always compiled, also under -DB70_SHARED_HOST_ONLY with zero SYCL / Level Zero includes):
 //   block ownership, route-plan partition (token, slot, local expert, weight) and the exact ordered combine
-//   oracle (((((s0 + s1) + s2) + s3) + s4) + s5) + shexp.
+//   oracles for the target (six slots) and DSpark (three slots), adding shexp last.
 // Part B (SYCL): Dsv41Ep6Comm, four collective primitives. Every primitive moves bytes only (memcpy), so the
 //   staged and P2P transports are 0-ULP identical by construction; the only arithmetic is the owner-side
 //   ordered combine kernel, which is the same kernel on both transports.
@@ -76,6 +76,9 @@ inline constexpr int kNumBlocks = 40;
 inline constexpr int kTotalExperts = 384;
 inline constexpr int kExpertsPerRank = 64;
 inline constexpr int kTopK = 6;
+inline constexpr int kDsparkTotalExperts = 128;
+inline constexpr int kDsparkTopK = 3;
+inline constexpr std::array<int, kEpRanks> kDsparkRankExperts = {22, 22, 21, 21, 21, 21};
 inline constexpr int kEmbd = 5120;
 inline constexpr int kHcStreams = 4;
 inline constexpr int kCompRowHalfs = 640;  // 512 latent + 128 index K, full 16-bit
@@ -87,6 +90,32 @@ inline constexpr int kStreamFloats = kHcStreams * kEmbd;  // 20480 per token
 
 static_assert(kExpertsPerRank * kEpRanks == kTotalExperts);
 static_assert(kTopK == kEpRanks, "combine folds exactly six slots");
+static_assert(kDsparkTopK <= kTopK, "DSpark must fit the existing per-phase exchange buffers");
+static_assert([] {
+    int total = 0;
+    for (int n : kDsparkRankExperts) total += n;
+    return total == kDsparkTotalExperts;
+}());
+
+// From steveseguin, PR #357 (89163f7db0eb, #356): a single waited copy of the
+// [int32 IDs | float weights] router result, with no padding between views.
+constexpr size_t ep6_router_id_bytes(size_t slots) noexcept { return slots * sizeof(int32_t); }
+constexpr size_t ep6_router_packet_bytes(size_t slots) noexcept {
+    return ep6_router_id_bytes(slots) + slots * sizeof(float);
+}
+static_assert(sizeof(int32_t) % alignof(float) == 0);
+
+template <class Queue>
+void read_ep6_router_packet(Queue& q, const std::byte* device, std::byte* pageable,
+                            int32_t* ids, float* weights, size_t slots) {
+    if (!slots || slots > SIZE_MAX / (sizeof(int32_t) + sizeof(float)) ||
+        !device || !pageable || !ids || !weights)
+        throw std::invalid_argument("read_ep6_router_packet: invalid slot count or null pointer");
+    q.memcpy(pageable, device, ep6_router_packet_bytes(slots));
+    q.wait_and_throw();
+    std::memcpy(ids, pageable, ep6_router_id_bytes(slots));
+    std::memcpy(weights, pageable + ep6_router_id_bytes(slots), slots * sizeof(float));
+}
 
 // Exact blueprint split: 0-7 | 8-13 | 14-19 | 20-27 | 28-31 | 32-39.
 constexpr int block_owner_or_neg(int il) noexcept {
@@ -157,13 +186,36 @@ inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float*
     return plan;
 }
 
+inline Ep6RoutePlan build_dspark_ep6_route_plan(const int32_t* expert_ids, const float* weights, int M) {
+    if (M < 1 || !expert_ids || !weights)
+        throw std::invalid_argument("build_dspark_ep6_route_plan: null input or empty shape");
+    Ep6RoutePlan plan;
+    plan.M = M;
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < kDsparkTopK; ++k) {
+            const size_t i = static_cast<size_t>(m) * kDsparkTopK + k;
+            int local = expert_ids[i];
+            if (local < 0 || local >= kDsparkTotalExperts)
+                throw std::invalid_argument("build_dspark_ep6_route_plan: expert outside [0, 128)");
+            // Walk the unequal contiguous partitions once for both rank and local index.
+            size_t rank = 0;
+            while (local >= kDsparkRankExperts[rank]) {
+                local -= kDsparkRankExperts[rank];
+                ++rank;
+            }
+            plan.rank_hits[rank].push_back(EpRankHit{m, k, local, weights[i]});
+        }
+    }
+    return plan;
+}
+
 // Gather visitor and fixture from steveseguin, PR #354 (4cd13951e9c8, #353).
 // The route planner orders each rank's hits by (token, slot), matching the
 // contiguous source rows returned by the local expert callback.
 template<class Emit>
-inline void visit_ep6_gather_copies(const std::vector<EpRankHit>& hits, bool coalesce, Emit&& emit) {
-    const auto slot = [&hits](size_t j) {
-        return static_cast<size_t>(hits[j].token_idx) * kTopK + static_cast<size_t>(hits[j].slot_idx);
+inline void visit_ep6_gather_copies(const std::vector<EpRankHit>& hits, bool coalesce, Emit&& emit, int top_k = kTopK) {
+    const auto slot = [&hits, top_k](size_t j) {
+        return static_cast<size_t>(hits[j].token_idx) * static_cast<size_t>(top_k) + static_cast<size_t>(hits[j].slot_idx);
     };
     if (!coalesce) {
         for (size_t j = 0; j < hits.size(); ++j) emit(j, slot(j), 1);
@@ -198,27 +250,42 @@ inline bool ranges_overlap_bytes(const void* a, size_t na, const void* b, size_t
     return pa < pb + nb && pb < pa + na;
 }
 
-// slot_down_flat is [M, 6, D] (pre-weighted down vectors in slot order); shexp_down is [M, D] or null.
-inline void combine_ep6_slots_cpu(const float* slot_down_flat, const float* shexp_down, float* dst, int M,
-                                  int D = kEmbd) {
-    if (M < 1 || D < 1) throw std::invalid_argument("combine_ep6_slots_cpu: M and D must be >= 1");
-    if (!slot_down_flat || !dst) throw std::invalid_argument("combine_ep6_slots_cpu: null input or output");
-    const size_t n = checked_mul(static_cast<size_t>(M), static_cast<size_t>(D), "combine_ep6_slots_cpu: size overflow");
-    const size_t n_slots = checked_mul(n, kTopK, "combine_ep6_slots_cpu: slot overflow");
-    const size_t n_bytes = checked_mul(n, sizeof(float), "combine_ep6_slots_cpu: byte overflow");
-    const size_t slot_bytes = checked_mul(n_slots, sizeof(float), "combine_ep6_slots_cpu: slot byte overflow");
-    if (ranges_overlap_bytes(slot_down_flat, slot_bytes, dst, n_bytes) ||
-        (shexp_down && ranges_overlap_bytes(shexp_down, n_bytes, dst, n_bytes)))
-        throw std::invalid_argument("combine_ep6_slots_cpu: output overlaps an input");
+namespace detail {
+inline size_t check_combine(const float* slots, const float* shexp, float* dst, int M, int D, int top_k) {
+    if (M < 1 || D < 1 || !slots || !dst)
+        throw std::invalid_argument("EP6 combine: null pointer or empty shape");
+    const size_t n = checked_mul(static_cast<size_t>(M), static_cast<size_t>(D), "EP6 combine: size overflow");
+    const size_t bytes = checked_mul(n, sizeof(float), "EP6 combine: byte overflow");
+    const size_t slot_bytes = checked_mul(bytes, static_cast<size_t>(top_k), "EP6 combine: slot byte overflow");
+    if (ranges_overlap_bytes(slots, slot_bytes, dst, bytes) || ranges_overlap_bytes(shexp, bytes, dst, bytes))
+        throw std::invalid_argument("EP6 combine: output overlaps an input");
+    return n;
+}
+
+// slot_down_flat is [M, TopK, D] (pre-weighted down vectors in slot order); shexp_down is [M, D] or null.
+template <int TopK>
+inline void combine_slots_cpu(const float* slot_down_flat, const float* shexp_down, float* dst, int M, int D) {
+    check_combine(slot_down_flat, shexp_down, dst, M, D, TopK);
     for (int m = 0; m < M; ++m) {
-        const float* s = slot_down_flat + static_cast<size_t>(m) * kTopK * D;
+        const float* s = slot_down_flat + static_cast<size_t>(m) * TopK * D;
         for (int d = 0; d < D; ++d) {
             float acc = s[d];
-            for (int k = 1; k < kTopK; ++k) acc = acc + s[static_cast<size_t>(k) * D + d];
+            for (int k = 1; k < TopK; ++k) acc = acc + s[static_cast<size_t>(k) * D + d];
             const float sh = shexp_down ? shexp_down[static_cast<size_t>(m) * D + d] : 0.0f;
             dst[static_cast<size_t>(m) * D + d] = acc + sh;
         }
     }
+}
+}  // namespace detail
+
+inline void combine_ep6_slots_cpu(const float* slot_down_flat, const float* shexp_down, float* dst, int M,
+                                  int D = kEmbd) {
+    detail::combine_slots_cpu<kTopK>(slot_down_flat, shexp_down, dst, M, D);
+}
+
+inline void combine_dspark_ep6_slots_cpu(const float* slot_down_flat, const float* shexp_down, float* dst, int M,
+                                         int D = kEmbd) {
+    detail::combine_slots_cpu<kDsparkTopK>(slot_down_flat, shexp_down, dst, M, D);
 }
 
 enum class EpP2pMode { Auto, On, Off };
@@ -351,23 +418,54 @@ struct Dsv41EpCombineKernel {
     }
 };
 
+template <bool HasShexp>
+struct Dsv41DsparkEpCombineKernel {
+    const float* gather;  // [M, 3, D]
+    const float* shexp;
+    float* out;
+    size_t n;
+    int D;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i >= n) return;
+        const size_t st = static_cast<size_t>(D);
+        const float* s = gather + (i / st) * kDsparkTopK * st + i % st;
+        float acc = s[0];
+        acc = acc + s[st];
+        acc = acc + s[2 * st];
+        float sh = 0.0f;
+        if constexpr (HasShexp) sh = shexp[i];
+        out[i] = acc + sh;
+    }
+};
+
+namespace detail {
+template <template <bool> class Kernel>
+inline void launch_combine(sycl::queue& q, const float* gather, const float* shexp, float* out, int M, int D, int top_k) {
+    require(q.is_in_order(), "EP6 combine: queue must be in-order");
+    const size_t n = check_combine(gather, shexp, out, M, D, top_k);
+    constexpr size_t wg = 256;
+    require(n <= SIZE_MAX - (wg - 1), "EP6 combine: grid overflow");
+    const sycl::nd_range<1> range{sycl::range<1>{(n + wg - 1) / wg * wg}, sycl::range<1>{wg}};
+    if (shexp) q.parallel_for(range, Kernel<true>{gather, shexp, out, n, D});
+    else q.parallel_for(range, Kernel<false>{gather, nullptr, out, n, D});
+}
+}  // namespace detail
+
 inline void launch_ep6_combine(sycl::queue& q, const float* gather, const float* shexp, float* out, int M,
                                int D = kEmbd) {
-    detail::require(q.is_in_order(), "launch_ep6_combine: queue must be in-order");
-    detail::require(gather && out && M >= 1 && D >= 1, "launch_ep6_combine: null pointer or empty shape");
-    const size_t n = detail::checked_product(static_cast<size_t>(M), static_cast<size_t>(D),
-                                             "launch_ep6_combine: element overflow");
-    const size_t gather_n = detail::checked_product(n, kTopK, "launch_ep6_combine: gather overflow");
-    const size_t out_bytes = detail::checked_product(n, sizeof(float), "launch_ep6_combine: out byte overflow");
-    const size_t gather_bytes = detail::checked_product(gather_n, sizeof(float), "launch_ep6_combine: gather byte overflow");
-    detail::require(!detail::ranges_overlap(out, out_bytes, gather, gather_bytes) &&
-                        !detail::ranges_overlap(out, out_bytes, shexp, shexp ? out_bytes : 0),
-                    "launch_ep6_combine: output overlaps an input");
-    constexpr size_t wg = 256;
-    detail::require(n <= SIZE_MAX - (wg - 1), "launch_ep6_combine: grid overflow");
-    const sycl::nd_range<1> range{sycl::range<1>{(n + wg - 1) / wg * wg}, sycl::range<1>{wg}};
-    if (shexp) q.parallel_for(range, Dsv41EpCombineKernel<true>{gather, shexp, out, n, D});
-    else q.parallel_for(range, Dsv41EpCombineKernel<false>{gather, nullptr, out, n, D});
+    detail::launch_combine<Dsv41EpCombineKernel>(q, gather, shexp, out, M, D, kTopK);
+}
+
+inline void launch_dspark_ep6_combine(sycl::queue& q, const float* gather, const float* shexp, float* out, int M,
+                                      int D = kEmbd) {
+    detail::launch_combine<Dsv41DsparkEpCombineKernel>(q, gather, shexp, out, M, D, kDsparkTopK);
 }
 
 struct EpPrimitiveStats {
@@ -378,12 +476,12 @@ struct EpPrimitiveStats {
 
 class Dsv41Ep6Comm {
 public:
-    // Callback signature for exchange_moe_ep6:
+    // Callback signature for exchange_moe_ep6 and exchange_dspark_ep6:
     //   void(int rank, const EpRankHit* hits, int n_hits, const float* rank_norm_x_dev /*[M, 5120]*/,
     //        float* rank_hit_out_dev /*[n_hits, 5120]*/)
     // It must enqueue its work on queue(rank) (in-order) or finish it before returning. Slot j of
     // rank_hit_out_dev receives the PRE-WEIGHTED down vector of hits[j]: hits[j].weight * expert(token) —
-    // the communicator never multiplies, it only moves bytes and folds the six slots in order.
+    // the communicator never multiplies, it only moves bytes and folds the slots in order.
     Dsv41Ep6Comm(const std::array<sycl::queue*, kEpRanks>& queues, int max_M, int max_cand,
                  int mirror_chunk_rows = 4096, EpP2pMode mode = ep_p2p_mode_from_env(), bool verbose = true)
         : mode_(mode), max_M_(max_M), max_cand_(max_cand), mirror_rows_(mirror_chunk_rows), verbose_(verbose) {
@@ -435,18 +533,24 @@ public:
                                  edge_why_[d][s].empty() ? "" : " (", edge_why_[d][s].empty() ? "" : (edge_why_[d][s] + ")").c_str());
     }
 
-    // 1. Embedding rows [M, 5120] FP32 from rank 4 (token_embd owner) to rank 0 (block 0 owner).
-    void handoff_embedding_4_to_0(const float* src_rank4_dev, float* dst_rank0_dev, int M) {
-        check_M(M, "handoff_embedding_4_to_0");
-        detail::require(src_rank4_dev && dst_rank0_dev, "handoff_embedding_4_to_0: null pointer");
+    // 1. Embedding rows [M, 5120] FP32. The target and DSpark share the export region.
+    void handoff_embedding(int src_rank, int dst_rank, const float* src_dev, float* dst_dev, int M) {
+        check_rank(src_rank, "handoff_embedding");
+        check_rank(dst_rank, "handoff_embedding");
+        check_M(M, "handoff_embedding");
+        detail::require(src_dev && dst_dev, "handoff_embedding: null pointer");
         const size_t bytes = static_cast<size_t>(M) * kEmbd * sizeof(float);
-        detail::require(q(kEmbdOwnerRank).get_device() != q(0).get_device() ||
-                            !detail::ranges_overlap(src_rank4_dev, bytes, dst_rank0_dev, bytes),
-                        "handoff_embedding_4_to_0: overlapping buffers");
+        detail::require(q(src_rank).get_device() != q(dst_rank).get_device() ||
+                            !detail::ranges_overlap(src_dev, bytes, dst_dev, bytes),
+                        "handoff_embedding: overlapping buffers");
         const double t0 = now_s();
         const int ph = flip();
-        copy_edge(kEmbdOwnerRank, 0, src_rank4_dev, dst_rank0_dev, bytes, off_embd_[ph], cap_embd_);
+        copy_edge(src_rank, dst_rank, src_dev, dst_dev, bytes, off_embd_[ph], cap_embd_);
         account(kEmbdHandoff, t0, bytes);
+    }
+
+    void handoff_embedding_4_to_0(const float* src_rank4_dev, float* dst_rank0_dev, int M) {
+        handoff_embedding(kEmbdOwnerRank, 0, src_rank4_dev, dst_rank0_dev, M);
     }
 
     // 2. Owner change: four FP32 HC streams [M, 20480] plus lagged pre-mix weights [M, 4] (pre is optional).
@@ -561,7 +665,7 @@ public:
         account(kMirror, t0, 2 * bytes);
     }
 
-    // 4. EP6 dispatch + ordered combine. host_ids/host_weights are [M, 6] on the host; owner_norm_x_dev and
+    // 4. EP6 dispatch + ordered combine. host_ids/host_weights are [M, 6] (target) or [M, 3] (DSpark); owner_norm_x_dev and
     //    owner_shexp_dev (nullable) are [M, 5120] on owner_rank; owner_out_dev [M, 5120] on owner_rank.
     // on_owner_ready may enqueue formation of owner_shexp_dev on the owner queue,
     // even if that rank has no routed hits. All callbacks finish before return.
@@ -569,15 +673,41 @@ public:
     Ep6RoutePlan exchange_moe_ep6(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                   const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
                                   float* owner_out_dev, OnOwnerReady&& on_owner_ready = []() {}) {
-        check_rank(owner_rank, "exchange_moe_ep6");
-        check_M(M, "exchange_moe_ep6");
-        detail::require(owner_norm_x_dev && owner_out_dev && host_ids && host_weights, "exchange_moe_ep6: null pointer");
+        return exchange_impl<kTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
+                                    owner_shexp_dev, owner_out_dev, on_owner_ready);
+    }
+
+    template <class Fn, class OnOwnerReady = void (*)()>
+    Ep6RoutePlan exchange_dspark_ep6(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
+                                     const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
+                                     float* owner_out_dev, OnOwnerReady&& on_owner_ready = []() {}) {
+        return exchange_impl<kDsparkTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
+                                          owner_shexp_dev, owner_out_dev, on_owner_ready);
+    }
+
+    // Owner-side view of the last gather, packed [M, TopK, 5120] FP32.
+    const float* last_gather_dev(int owner_rank) const {
+        check_rank(owner_rank, "last_gather_dev");
+        return reinterpret_cast<const float*>(own(owner_rank) + off_gather_[last_exchange_phase_]);
+    }
+
+private:
+    template <int TopK, class Fn, class OnOwnerReady>
+    Ep6RoutePlan exchange_impl(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
+                              const float* host_weights, Fn& run_local_experts, const float* owner_shexp_dev,
+                              float* owner_out_dev, OnOwnerReady& on_owner_ready) {
+        static_assert(TopK == kTopK || TopK == kDsparkTopK);
+        const char* name = TopK == kTopK ? "exchange_moe_ep6" : "exchange_dspark_ep6";
+        check_rank(owner_rank, name);
+        check_M(M, name);
+        detail::require(owner_norm_x_dev && owner_out_dev && host_ids && host_weights, "EP6 exchange: null pointer");
         const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
         const size_t nb = static_cast<size_t>(M) * row;
         detail::require(!detail::ranges_overlap(owner_out_dev, nb, owner_norm_x_dev, nb) &&
                             !detail::ranges_overlap(owner_out_dev, nb, owner_shexp_dev, owner_shexp_dev ? nb : 0),
-                        "exchange_moe_ep6: output overlaps norm_x or shexp");
-        Ep6RoutePlan plan = build_ep6_route_plan(host_ids, host_weights, M);
+                        "EP6 exchange: output overlaps norm_x or shexp");
+        Ep6RoutePlan plan = TopK == kDsparkTopK ? build_dspark_ep6_route_plan(host_ids, host_weights, M)
+                                                : build_ep6_route_plan(host_ids, host_weights, M);
         const double t0 = now_s();
         const int ph = flip();
         last_exchange_phase_ = ph;
@@ -661,10 +791,14 @@ public:
                 }
                 visit_ep6_gather_copies(hits, coalesce_gather_, [&](size_t j, size_t slot, size_t count) {
                     qo.memcpy(gather + slot * row, src + j * row, count * row);
-                });
+                }, TopK);
                 if (use_recv || !overlap_) qo.wait_and_throw();
             }
-            launch_ep6_combine(qo, reinterpret_cast<const float*>(gather), owner_shexp_dev, owner_out_dev, M);
+            const auto* slots = reinterpret_cast<const float*>(gather);
+            if constexpr (TopK == kDsparkTopK)
+                launch_dspark_ep6_combine(qo, slots, owner_shexp_dev, owner_out_dev, M);
+            else
+                launch_ep6_combine(qo, slots, owner_shexp_dev, owner_out_dev, M);
             qo.wait_and_throw();
         } catch (...) {
             // Also drain a hitless owner and any outstanding IPC readers.
@@ -678,13 +812,6 @@ public:
         return plan;
     }
 
-    // Owner-side view of the last gather (phase of the last exchange), for tests: [M, 6, 5120] FP32.
-    const float* last_gather_dev(int owner_rank) const {
-        check_rank(owner_rank, "last_gather_dev");
-        return reinterpret_cast<const float*>(own(owner_rank) + off_gather_[last_exchange_phase_]);
-    }
-
-private:
     struct RankBuf {
         uint8_t* base = nullptr;
         bool ze_alloc = false;

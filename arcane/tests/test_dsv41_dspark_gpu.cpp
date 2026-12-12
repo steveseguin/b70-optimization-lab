@@ -1,5 +1,5 @@
-// Wave-17I Phase-3A DSpark gate: MXFP4 expert banks, six-rank expert split, GGUF
-// header, Markov + confidence head and target-tap concat.
+// DSpark gate: MXFP4 expert banks, six-rank expert split, GGUF header, Markov +
+// confidence head, target-tap concat, injected KV and block-uniform attention.
 //
 // CPU / CI (no SYCL):
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -I arcane/include/runtime
@@ -389,6 +389,112 @@ void cpu_markov_chain() {
     check(threw, "markov_head_cpu rejects block_drafts > dflash.block_size (5)");
 }
 
+// ---- Mode 1 injection and Mode 2 block-uniform SWA --------------------------------
+constexpr int kRingElems = ds::kSwa * ds::kHeadDim;
+constexpr int kInjectPos = 127;
+constexpr int kPositions[] = {0, 7, 127, 300};
+constexpr int kBlocks[] = {1, 2, 5};
+constexpr int kInjections[] = {1, 5, 200};
+
+// Scalar commit in token order, including all overwritten rows when M > 128.
+std::vector<uint16_t> commit_reference(const std::vector<float>& kv, int pos0) {
+    std::vector<uint16_t> ring(kRingElems, 0x7e00);
+    for (size_t i = 0; i < kv.size(); ++i)
+        ring[(size_t(pos0) * ds::kHeadDim + i) % kRingElems] = std::bit_cast<uint16_t>(static_cast<_Float16>(kv[i]));
+    return ring;
+}
+
+struct AttentionCase {
+    std::vector<uint16_t> ring;
+    std::vector<float> query, kv, sinks, window, ref;
+
+    AttentionCase(int pos, int B) {
+        SplitMix64 rng{0x5a17u + uint64_t(pos * 7 + B)};
+        auto past = random_f32(rng, size_t(pos) * ds::kHeadDim, -1, 1);
+        ring = commit_reference(past, 0);
+        query = random_f32(rng, size_t(B) * ds::kQDim, -2, 2);
+        kv = random_f32(rng, size_t(B) * ds::kHeadDim, -1, 1);
+        sinks = random_f32(rng, ds::kHeads, -1, 3);
+        // Independent mask on absolute positions, without looking up the ring.
+        for (int t = 0; t < pos + B; ++t) {
+            if (pos - t >= 128) continue;
+            const float* row = t < pos ? past.data() + t * 512 : kv.data() + (t - pos) * 512;
+            for (int d = 0; d < 512; ++d) window.push_back(float(static_cast<_Float16>(row[d])));
+        }
+        ref.resize(query.size());
+        ds::attend_dspark_block_cpu(ring.data(), query.data(), kv.data(), sinks.data(), pos, B, ref.data());
+    }
+
+    // Evaluate the definition in double, with direct sink normalization and
+    // no subgroup reductions. Keep the prescribed FP32 angle recurrence.
+    double max_error(int pos) const {
+        double worst = 0;
+        for (size_t off = 0; off < query.size(); off += 512) {
+            double values[512]{};
+            double denom = std::exp(double(sinks[off / 512 % 64]));
+            for (size_t j = 0; j < window.size(); j += 512) {
+                double dot = 0;
+                for (int d = 0; d < 512; ++d) dot += double(query[off + d]) * window[j + d];
+                const double weight = std::exp(dot / std::sqrt(512.0));
+                denom += weight;
+                for (int d = 0; d < 512; ++d) values[d] += weight * window[j + d];
+            }
+            float theta = float(pos + int(off / ds::kQDim));
+            for (int d = 448; d < 512; d += 2) {
+                const double c = std::cos(double(theta)), s = std::sin(double(theta));
+                const double a = values[d], b = values[d + 1];
+                values[d] = a * c + b * s;
+                values[d + 1] = b * c - a * s;
+                theta *= std::pow(10000.0f, -2.0f / 64);
+            }
+            for (int d = 0; d < 512; ++d) {
+                if (!std::isfinite(ref[off + d])) return INFINITY;
+                worst = std::max(worst, std::abs(ref[off + d] - values[d] / denom));
+            }
+        }
+        return worst;
+    }
+};
+
+template<class Fn>
+bool rejects_argument(Fn&& fn) {
+    try { fn(); } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
+void cpu_attention() {
+    for (int M : kInjections) {
+        SplitMix64 rng{uint64_t(M)};
+        const auto kv = random_f32(rng, size_t(M) * ds::kHeadDim, -1, 1);
+        const auto expected = commit_reference(kv, kInjectPos);
+        std::vector<_Float16> ring(kRingElems, std::bit_cast<_Float16>(uint16_t(0x7e00)));
+        const ds::detail::Injection injection(kInjectPos, M);
+        // Reverse order exposes any dependence on overwriting an earlier row.
+        for (size_t i = size_t(injection.retained) * ds::kHeadDim; i > 0; --i)
+            injection.store(ring.data(), kv.data(), i - 1);
+        check(injection.retained == std::min(M, 128) &&
+                  !std::memcmp(ring.data(), expected.data(), kRingElems * sizeof(uint16_t)),
+              "CPU injected KV vs serial FP16 commit", fmt("M=%.0f", M));
+    }
+    for (int pos : kPositions) for (int B : kBlocks) {
+        const AttentionCase c(pos, B);
+        const double error = c.max_error(pos);
+        check(error < 2e-6, "CPU block attention vs scalar FP64",
+              fmt("pos0=%.0f B=%.0f max_abs=%.3g", pos, B, error));
+    }
+    AttentionCase c(0, 1);
+    auto attend = [&](int pos, int B, float* out) {
+        ds::attend_dspark_block_cpu(c.ring.data(), c.query.data(), c.kv.data(), c.sinks.data(), pos, B, out);
+    };
+    check(rejects_argument([&] { attend(-1, 1, c.ref.data()); }) &&
+          rejects_argument([&] { attend(INT32_MAX, 1, c.ref.data()); }) &&
+          rejects_argument([&] { attend(0, 0, c.ref.data()); }) &&
+          rejects_argument([&] { attend(0, ds::kBlockSize + 1, c.ref.data()); }) &&
+          rejects_argument([&] { attend(0, 1, nullptr); }) &&
+          rejects_argument([&] { attend(0, 1, c.query.data()); }),
+          "CPU block attention rejects invalid positions, sizes and output buffers");
+}
+
 // ---- real checkpoint --------------------------------------------------------------
 struct RealData {
     bool present = false;
@@ -554,6 +660,43 @@ void gpu_mxfp4(sycl::queue& q, const std::vector<uint8_t>& w, int N, int K, cons
     }
 }
 
+void gpu_attention(sycl::queue& q) {
+    Dev<sycl::half> ring(q, kRingElems);
+    for (int M : kInjections) {
+        SplitMix64 rng{uint64_t(M)};
+        const auto kv = random_f32(rng, size_t(M) * ds::kHeadDim, -1, 1);
+        const auto expected = commit_reference(kv, kInjectPos);
+        const auto empty = commit_reference({}, 0);
+        Dev<float> x(q, kv);
+        q.memcpy(ring.p, empty.data(), kRingElems * sizeof(uint16_t)).wait_and_throw();
+        ds::write_dspark_injected_kv(q, ring.p, x.p, kInjectPos, M);
+        check(!std::memcmp(ring.down().data(), expected.data(), kRingElems * sizeof(uint16_t)),
+              "GPU injected KV vs serial FP16 commit", fmt("M=%.0f", M));
+    }
+    for (int pos : kPositions) for (int B : kBlocks) {
+        const AttentionCase c(pos, B);
+        Dev<float> query(q, c.query), kv(q, c.kv), sinks(q, c.sinks), out(q, c.ref.size());
+        Dev<sycl::half> scratch(q, size_t(ds::kSwa + B) * ds::kHeadDim);
+        if (pos == 0 && B == 1) {
+            check(rejects_argument([&] {
+                ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, ring.p, out.p);
+            }) && rejects_argument([&] {
+                ds::write_dspark_injected_kv(q, ring.p, reinterpret_cast<const float*>(ring.p), pos, B);
+            }), "GPU attention and injection reject ring aliases");
+        }
+        out.poison();
+        scratch.poison();
+        q.memcpy(ring.p, c.ring.data(), kRingElems * sizeof(uint16_t)).wait_and_throw();
+        ds::attend_dspark_block(q, ring.p, query.p, kv.p, sinks.p, pos, B, scratch.p, out.p);
+        const auto d = diff(out.down(), c.ref);
+        const auto staged = scratch.down();
+        bool exact = !std::memcmp(ring.down().data(), c.ring.data(), kRingElems * sizeof(uint16_t));
+        for (size_t i = 0; i < c.window.size(); ++i) exact &= float(staged[i]) == c.window[i];
+        check(exact && d.max_abs <= 3e-6, "GPU block attention vs CPU, exact window and unchanged ring",
+              fmt("pos0=%.0f B=%.0f max_abs=%.3g", pos, B, d.max_abs));
+    }
+}
+
 void gpu_concat(sycl::queue& q) {
     SplitMix64 rng{91};
     const int M = 5;
@@ -635,6 +778,7 @@ int run_gpu(const RealData& rd) {
     }
 
     gpu_concat(q);
+    gpu_attention(q);
 
     {
         MarkovCase c = synthetic_markov(0xC0FFEE, ds::kVocab, ds::kBlockSize);
@@ -716,6 +860,7 @@ int main() {
         cpu_partition();
         cpu_argmax_and_concat();
         cpu_markov_chain();
+        cpu_attention();
         cpu_gguf_negative();
         RealData rd;
         cpu_real_checkpoint(rd);

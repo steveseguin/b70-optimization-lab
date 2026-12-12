@@ -1,6 +1,8 @@
 // Standalone Wave-17G gate. Choose the GPU externally (ONEAPI_DEVICE_SELECTOR=level_zero:5).
 // Use the include directories and precise FP flags from arcane/scripts/build.sh.
 #include "../include/kernels/moe/xe2_dsv41_moe.hpp"
+#include "../include/kernels/norm_hc/xe2_dsv41_hc.hpp"
+#include "../include/runtime/dsv41_ep.hpp"
 #include "../include/loaders/gguf.hpp"
 #include "../include/kernels/dpas/xe2_gemv.hpp"
 
@@ -74,49 +76,92 @@ void compare(const char* label, const std::vector<float>& got, const std::vector
     std::printf("  %-24s max_abs=%.9g%s\n", label, worst, exact ? " bit-exact" : "");
 }
 
+template<int N, int K>
 void route(sycl::queue& q, int M) {
-    Buffer<> logits(q, M * 384), bias(q, 384), weights(q, M * 6);
-    Buffer<int32_t> ids(q, M * 6);
+    Buffer<> logits(q, M * N), bias(q, N);
+    const size_t slots = size_t(M) * K;
     for (int test = 0; test < 7; ++test) {
         const bool biased = test == 4 || test == 5;
-        for (int i = 0; i < 384; ++i) {
-            bias.host[i] = test == 5 ? -inf : (i % 53 == 12 ? 2.0f : -9.0f);
+        for (int i = 0; i < N; ++i) {
+            bias.host[i] = !biased ? 0.0f : test == 5 ? -inf : (i % 53 == 12 ? 2.0f : -9.0f);
             for (int m = 0; m < M; ++m) {
                 const float x = float((i * 37 + m * 17) % 127 - 96);
-                logits.host[m * 384 + i] = test == 0 ? -inf : test == 1 ? -3.0f :
-                    test == 2 ? x - 36.0f : test == 3 && i == 383 ? 120.0f :
+                logits.host[m * N + i] = test == 0 ? -inf : test == 1 ? -3.0f :
+                    test == 2 ? x - 36.0f : test == 3 && i == N - 1 ? 120.0f :
                     test == 6 ? -88.0f + float((i + m) % 5) * 0.5f : x;
             }
         }
         logits.upload();
-        if (biased) bias.upload();
-        ids.poison();
-        weights.poison();
-        launch_dsv41_route_top6(q, logits.dev, biased ? bias.dev : nullptr, ids.dev, weights.dev, M);
-        std::vector<int32_t> expected(M * 6);
-        std::vector<float> ref(M * 6);
+        bias.upload();
+        std::vector<int32_t> expected(slots);
+        std::vector<float> ref(slots);
         for (int m = 0; m < M; ++m) {
-            std::array<int, 384> order;
-            std::array<float, 384> score, sel;
+            std::array<int, N> order;
+            std::array<float, N> score, sel;
             std::iota(order.begin(), order.end(), 0);
-            for (int i = 0; i < 384; ++i) {
-                const float x = logits.host[m * 384 + i];
+            for (int i = 0; i < N; ++i) {
+                const float x = logits.host[m * N + i];
                 score[i] = std::sqrt(x > 20.0f ? x : std::log1p(std::exp(x)));
                 sel[i] = score[i] + (biased ? bias.host[i] : 0.0f);
             }
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sel[a] > sel[b]; });
             float sum = score[order[0]];
-            for (int k = 1; k < 6; ++k) sum += score[order[k]];
-            for (int k = 0; k < 6; ++k) {
-                expected[m * 6 + k] = order[k];
-                ref[m * 6 + k] = (score[order[k]] / (sum + 1e-20f)) * 1.5f;
+            for (int k = 1; k < K; ++k) sum += score[order[k]];
+            for (int k = 0; k < K; ++k) {
+                expected[m * K + k] = order[k];
+                ref[m * K + k] = (score[order[k]] / (sum + 1e-20f)) * 1.5f;
             }
         }
-        ids.download();
-        weights.download();
-        if (ids.host != expected) throw std::runtime_error("router IDs differ");
-        compare(biased ? "route VL bias" : "route", weights.host, ref, 1e-6f);
+        if constexpr (N == 384) {
+            Buffer<int32_t> ids(q, slots);
+            Buffer<> weights(q, slots);
+            ids.poison();
+            weights.poison();
+            launch_dsv41_route_top6(q, logits.dev, bias.dev, ids.dev, weights.dev, M);
+            ids.download();
+            weights.download();
+            if (ids.host != expected) throw std::runtime_error("router IDs differ");
+            compare(biased ? "route VL bias" : "route", weights.host, ref, 1e-6f);
+        } else {
+            using namespace b70::dsv41_ep;
+            Buffer<std::byte> packet(q, ep6_router_packet_bytes(slots));
+            packet.poison();
+            auto* ids_dev = reinterpret_cast<int32_t*>(packet.dev);
+            auto* weights_dev = reinterpret_cast<float*>(packet.dev + ep6_router_id_bytes(slots));
+            launch_dsv41_route_topk(q, logits.dev, bias.dev, ids_dev, weights_dev, M, N, K);
+            std::vector<int32_t> ids(slots);
+            std::vector<float> weights(slots);
+            read_ep6_router_packet(q, packet.dev, packet.host.data(), ids.data(), weights.data(), slots);
+            if (ids != expected) throw std::runtime_error("DSpark router IDs differ");
+            compare("DSpark packed route", weights, ref, 1e-6f);
+        }
     }
+}
+
+void dspark_hc(sycl::queue& q, int M) {
+    using namespace b70::dsv41_hc;
+    const size_t n = size_t(M) * D;
+    Buffer<> x(q, n * S), p(q, M * S), w(q, D), mean(q, n), raw(q, n), norm(q, n), target(q, n);
+    Random rng{0x1a2b3cu};
+    for (auto* buf : {&x, &p, &w}) {
+        for (float& v : buf->host) v = rng.sample();
+        buf->upload();
+    }
+    for (auto* buf : {&mean, &raw, &norm, &target}) buf->poison();
+    launch_dsv41_hc_mean(q, x.dev, mean.dev, M);
+    launch_dsv41_hc_collapse_and_rmsnorm(q, x.dev, p.dev, w.dev, raw.dev, norm.dev, M);
+    launch_dsv41_hc_collapse_rmsnorm(q, x.dev, p.dev, w.dev, target.dev, M);
+    std::vector<float> expected_mean(n), expected_raw(n);
+    for (size_t i = 0; i < n; ++i) {
+        const float* v = x.host.data() + (i / D) * D_FLAT + i % D;
+        const float* a = p.host.data() + (i / D) * S;
+        expected_mean[i] = (((v[0] + v[D]) + v[2 * D]) + v[3 * D]) * 0.25f;
+        expected_raw[i] = a[0] * v[0] + a[1] * v[D] + a[2] * v[2 * D] + a[3] * v[3 * D];
+    }
+    for (auto* buf : {&mean, &raw, &norm, &target}) buf->download();
+    compare("DSpark HC mean", mean.host, expected_mean, 0, true);
+    compare("DSpark HC collapse", raw.host, expected_raw, 0, true);
+    compare("DSpark HC RMS parity", norm.host, target.host, 0, true);
 }
 
 void swiglu(sycl::queue& q, int M) {
@@ -353,8 +398,9 @@ void screen_gemm(sycl::queue& q, uint32_t type, int N, int K) {
 }
 
 void negative_tests(sycl::queue& q) {
+    using namespace b70::dsv41_hc;
     sycl::queue unordered(q.get_context(), q.get_device());
-    Buffer<> a(q, 4096), b(q, 4096), c(q, 4096), out(q, 4096);
+    Buffer<> a(q, D_FLAT), b(q, D), c(q, D), out(q, D), raw_hc(q, D);
     Buffer<int32_t> ids(q, 6);
     Buffer<uint8_t> raw(q, 176);
     float* x = a.dev;
@@ -375,6 +421,16 @@ void negative_tests(sycl::queue& q) {
     reject("route top_k", [&] { launch_dsv41_route_top6(q, x, y, ids.dev, dst, 1, 384, 5); });
     reject("route outputs", [&] { launch_dsv41_route_top6(q, x, y, reinterpret_cast<int32_t*>(dst), dst + 1, 1); });
     reject("route bias", [&] { launch_dsv41_route_top6(q, x, y, ids.dev, y + 2, 1); });
+    reject("route null bias", [&] { launch_dsv41_route_topk(q, x, nullptr, ids.dev, dst, 1, 128, 3); });
+    reject("route mismatched k", [&] { launch_dsv41_route_topk(q, x, y, ids.dev, dst, 1, 128, 6); });
+    reject("route logits alias", [&] { launch_dsv41_route_topk(q, x, y, ids.dev, x + 127, 1, 128, 3); });
+    reject("HC mean queue", [&] { launch_dsv41_hc_mean(unordered, x, dst, 1); });
+    reject("HC mean width", [&] { launch_dsv41_hc_mean(q, x, dst, 1, D - 1); });
+    reject("HC mean overlap", [&] { launch_dsv41_hc_mean(q, x, x + 3 * D, 1); });
+    reject("HC mean null", [&] { launch_dsv41_hc_mean(q, x, nullptr, 1); });
+    for (float* alias : {x + 3 * D, y + 1, z, dst + 1})
+        reject("HC collapse overlap", [&] { launch_dsv41_hc_collapse_and_rmsnorm(q, x, y, z, alias, dst, 1); });
+    reject("HC collapse null", [&] { launch_dsv41_hc_collapse_and_rmsnorm(q, x, y, z, nullptr, dst, 1); });
     reject("SwiGLU queue", [&] { launch_dsv41_swiglu_clamp(unordered, x, y, dst, 16); });
     reject("SwiGLU null", [&] { launch_dsv41_swiglu_clamp(q, nullptr, y, dst, 16); });
     reject("SwiGLU length", [&] { launch_dsv41_swiglu_clamp(q, x, y, dst, 0); });
@@ -396,6 +452,7 @@ void negative_tests(sycl::queue& q) {
     for (float bad : {0.0f, -1.0f, inf, std::numeric_limits<float>::quiet_NaN()}) {
         reject("route scale", [&] { launch_dsv41_route_top6(q, x, y, ids.dev, dst, 1, 384, 6, bad); });
         reject("route eps", [&] { launch_dsv41_route_top6(q, x, y, ids.dev, dst, 1, 384, 6, 1.5f, bad); });
+        reject("HC eps", [&] { launch_dsv41_hc_collapse_and_rmsnorm(q, x, y, z, raw_hc.dev, dst, 1, D, bad); });
         reject("SwiGLU limit", [&] { launch_dsv41_swiglu_clamp(q, x, y, dst, 16, bad); });
         reject("Engram eps", [&] { launch_dsv41_engram_inject(q, x, y, z, nullptr, dst, 1, 16, bad); });
     }
@@ -410,7 +467,9 @@ int main() {
         negative_tests(q);
         for (int m : {1, 2, 5, 6, 32}) {
             std::printf("M=%d\n", m);
-            route(q, m);
+            route<384, 6>(q, m);
+            route<128, 3>(q, m);
+            dspark_hc(q, m);
             swiglu(q, m);
             combine(q, m);
             engram(q, m);

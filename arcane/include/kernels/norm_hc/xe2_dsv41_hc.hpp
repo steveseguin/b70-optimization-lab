@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <stdexcept>
 
 namespace b70::dsv41_hc {
@@ -43,6 +44,37 @@ inline void validate(sycl::queue& q, uint32_t m, uint32_t width) {
     if (!m || width != D || size_t(m) > SIZE_MAX / sizeof(float) / D_FLAT)
         throw std::invalid_argument("DSV41 HC expects [M>0, 4, 5120]");
 }
+
+struct FloatRange {
+    const float* ptr;
+    size_t count;
+};
+
+// validate() bounds every count by M * D_FLAT. Check partial aliases too.
+inline void validate_disjoint(std::initializer_list<FloatRange> buffers) {
+    for (auto i = buffers.begin(); i != buffers.end(); ++i) {
+        const uintptr_t x = reinterpret_cast<uintptr_t>(i->ptr);
+        const size_t bytes = i->count * sizeof(float);
+        if (!i->ptr || bytes > UINTPTR_MAX - x)
+            throw std::invalid_argument("invalid DSV41 HC buffer");
+        for (auto j = buffers.begin(); j != i; ++j) {
+            const uintptr_t y = reinterpret_cast<uintptr_t>(j->ptr);
+            if (x < y + j->count * sizeof(float) && y < x + bytes)
+                throw std::invalid_argument("overlapping DSV41 HC buffers");
+        }
+    }
+}
+
+struct Mean : Properties {
+    const float* streams;
+    float* out;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        const float* x = streams + (i / D) * D_FLAT + i % D;
+        out[i] = (((x[0] + x[D]) + x[2 * D]) + x[3 * D]) * 0.25f;
+    }
+};
 
 struct Replicate : Properties {
     const float* x;
@@ -170,9 +202,10 @@ inline float collapse(const float* x, const float* p) {
     return p[0] * x[0] + p[1] * x[D] + p[2] * x[2 * D] + p[3] * x[3 * D];
 }
 
+template<bool SaveCollapse>
 struct CollapseNorm : Properties {
     const float *streams, *pre_prev, *norm_w;
-    float* out;
+    float *out, *unnormed;
     float eps;
     Partials partials;
 
@@ -190,8 +223,11 @@ struct CollapseNorm : Properties {
         const float r = sycl::rsqrt(sum256(it, partials, ss) / D + eps);
         // Recompute each value to avoid a private vector or a full-row SLM tile.
 #pragma unroll 2
-        for (uint32_t d = l; d < D; d += WG)
-            out[m * D + d] = (collapse(x + d, p) * r) * norm_w[d];
+        for (uint32_t d = l; d < D; d += WG) {
+            const float h = collapse(x + d, p);
+            if constexpr (SaveCollapse) unnormed[m * D + d] = h;
+            out[m * D + d] = (h * r) * norm_w[d];
+        }
     }
 };
 
@@ -266,7 +302,35 @@ inline sycl::event launch_dsv41_hc_collapse_rmsnorm(
     return q.submit([&](sycl::handler& h) {
         detail::Partials partials(detail::SG, h);
         h.parallel_for(sycl::nd_range<1>{size_t(M) * detail::WG, detail::WG},
-                       detail::CollapseNorm{{}, x_streams, pre_prev, norm_w, out_normed, rms_eps, partials});
+                       detail::CollapseNorm<false>{{}, x_streams, pre_prev, norm_w, out_normed, nullptr,
+                                                   rms_eps, partials});
+    });
+}
+
+// DSpark input taps at entry to target blocks 37, 38 and 39 (deepseek4.cpp::build_hc_mean).
+inline sycl::event launch_dsv41_hc_mean(
+    sycl::queue& q, const float* x_streams, float* out_mean, uint32_t M, uint32_t width = D) {
+    detail::validate(q, M, width);
+    detail::validate_disjoint({{x_streams, size_t(M) * D_FLAT}, {out_mean, size_t(M) * D}});
+    return q.parallel_for(sycl::nd_range<1>{size_t(M) * D, detail::WG},
+                          detail::Mean{{}, x_streams, out_mean});
+}
+
+// DSpark conf_proj consumes the raw collapse and output_w consumes the normalized row
+// (dflash.cpp:1591-1598). Both come from the same FP32 value in one kernel.
+inline sycl::event launch_dsv41_hc_collapse_and_rmsnorm(
+    sycl::queue& q, const float* x_streams, const float* pre_prev, const float* norm_w,
+    float* out_unnormed, float* out_normed, uint32_t M, uint32_t width = D, float rms_eps = kRmsEps) {
+    detail::validate(q, M, width);
+    detail::validate_disjoint({{x_streams, size_t(M) * D_FLAT}, {pre_prev, size_t(M) * S}, {norm_w, D},
+                               {out_unnormed, size_t(M) * D}, {out_normed, size_t(M) * D}});
+    if (!(rms_eps > 0.0f) || !std::isfinite(rms_eps))
+        throw std::invalid_argument("invalid DSV41 HC RMS epsilon");
+    return q.submit([&](sycl::handler& h) {
+        detail::Partials partials(detail::SG, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * detail::WG, detail::WG},
+                       detail::CollapseNorm<true>{{}, x_streams, pre_prev, norm_w, out_normed, out_unnormed,
+                                                  rms_eps, partials});
     });
 }
 

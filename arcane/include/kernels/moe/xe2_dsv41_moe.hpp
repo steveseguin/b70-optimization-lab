@@ -47,37 +47,38 @@ inline sycl::nd_range<1> padded(size_t n) {
 
 } // namespace moe_detail
 
-inline void launch_dsv41_route_top6(sycl::queue& q, const float* logits, const float* exp_probs_b,
-                                    int32_t* out_ids, float* out_weights, int M, int n_expert = 384,
-                                    int top_k = 6, float w_scale = 1.5f, float norm_eps = 1e-20f) {
-    if (!q.is_in_order() || !logits || !out_ids || !out_weights || M <= 0 || n_expert != 384 ||
-        top_k != 6 || !moe_detail::positive(w_scale) || !moe_detail::positive(norm_eps))
-        throw std::invalid_argument("DSV41 invalid top-6 router arguments");
-    const size_t n = moe_detail::product(M, 384), slots = size_t(M) * 6;
+inline void launch_dsv41_route_topk(sycl::queue& q, const float* logits, const float* exp_probs_b,
+                                    int32_t* out_ids, float* out_weights, int M, int n_expert,
+                                    int top_k, float w_scale = 1.5f, float norm_eps = 1e-20f) {
+    const bool supported = (n_expert == 384 && top_k == 6) || (n_expert == 128 && top_k == 3);
+    if (!q.is_in_order() || !logits || !exp_probs_b || !out_ids || !out_weights || M <= 0 ||
+        !supported || !moe_detail::positive(w_scale) || !moe_detail::positive(norm_eps))
+        throw std::invalid_argument("DSV41 invalid top-k router arguments");
+    const size_t n = moe_detail::product(M, n_expert), slots = moe_detail::product(M, top_k);
     moe_detail::disjoint(out_ids, slots, out_weights, slots);
     const auto check = [&](auto* out) {
         moe_detail::disjoint(out, slots, logits, n);
-        if (exp_probs_b) moe_detail::disjoint(out, slots, exp_probs_b, 384);
+        moe_detail::disjoint(out, slots, exp_probs_b, n_expert);
     };
     check(out_ids);
     check(out_weights);
 
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> chosen(6, h);
-        h.parallel_for(sycl::nd_range<1>{n, 384}, moe_detail::Kernel{[=](sycl::nd_item<1> it) {
+        sycl::local_accessor<float, 1> chosen(top_k, h);
+        h.parallel_for(sycl::nd_range<1>{n, size_t(n_expert)}, moe_detail::Kernel{[=](sycl::nd_item<1> it) {
             const uint32_t i = it.get_local_linear_id();
-            const size_t base = it.get_group(0) * 6;
+            const size_t base = it.get_group(0) * top_k;
             const float x = logits[it.get_global_linear_id()];
             const float sp = x > 20.0f ? x : sycl::log1p(sycl::exp(x));
             const float score = sycl::sqrt(sp);
-            const float sel = score + (exp_probs_b ? exp_probs_b[i] : 0.0f);
+            const float sel = score + exp_probs_b[i];
 
             // Sort FP32 bits numerically (collapse +/-0), then prefer smaller IDs.
             // Even -inf outranks the zero key used for an already selected lane.
             const uint32_t bits = sycl::bit_cast<uint32_t>(sel == 0.0f ? 0.0f : sel);
             const uint32_t rank = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
             uint64_t key = (uint64_t(rank) << 32) | ~i;
-            for (int k = 0; k < 6; ++k) {
+            for (int k = 0; k < top_k; ++k) {
                 const uint64_t best = sycl::reduce_over_group(it.get_group(), key, sycl::maximum<uint64_t>());
                 if (key == best) {
                     out_ids[base + k] = static_cast<int32_t>(i);
@@ -86,12 +87,19 @@ inline void launch_dsv41_route_top6(sycl::queue& q, const float* logits, const f
                 }
             }
             sycl::group_barrier(it.get_group());
-            if (i < 6) {
-                const float sum = chosen[0] + chosen[1] + chosen[2] + chosen[3] + chosen[4] + chosen[5];
+            if (i < uint32_t(top_k)) {
+                float sum = chosen[0];
+                for (int k = 1; k < top_k; ++k) sum = sum + chosen[k];
                 out_weights[base + i] = (chosen[i] / (sum + norm_eps)) * w_scale;
             }
         }});
     });
+}
+
+inline void launch_dsv41_route_top6(sycl::queue& q, const float* logits, const float* exp_probs_b,
+                                    int32_t* out_ids, float* out_weights, int M, int n_expert = 384,
+                                    int top_k = 6, float w_scale = 1.5f, float norm_eps = 1e-20f) {
+    launch_dsv41_route_topk(q, logits, exp_probs_b, out_ids, out_weights, M, n_expert, top_k, w_scale, norm_eps);
 }
 
 inline void launch_dsv41_swiglu_clamp(sycl::queue& q, const float* gate, const float* up,

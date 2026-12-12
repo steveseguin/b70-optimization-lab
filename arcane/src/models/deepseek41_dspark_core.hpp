@@ -1,5 +1,5 @@
 #pragma once
-// DeepSeek-V4.1 DSpark draft core (Wave-17I Phase-3A): standalone, no gguf.hpp /
+// DeepSeek-V4.1 DSpark draft core: standalone, no gguf.hpp /
 // device.hpp / xe2_gemv.hpp coupling. Compiles under -DB70_SHARED_HOST_ONLY (CPU
 // parser, partition and oracles) and under SYCL (adds the device kernels).
 //
@@ -33,6 +33,11 @@
 #else
 #include "../../include/kernels/quant/xe2_dsv41_mxfp4.hpp"
 #endif
+#if __has_include("kernels/attention/xe2_dsv41_attn.hpp")
+#include "kernels/attention/xe2_dsv41_attn.hpp"
+#else
+#include "../../include/kernels/attention/xe2_dsv41_attn.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -59,6 +64,17 @@ inline constexpr int kExperts = 128;
 inline constexpr int kExpertsUsed = 3;
 inline constexpr int kStages = 3;
 inline constexpr int kBlockSize = 5;
+inline constexpr int kSwa = 128;
+inline constexpr int kHeads = 64;
+inline constexpr int kHeadDim = 512;
+inline constexpr int kRopeDim = 64;
+inline constexpr int kQLora = 1280;
+inline constexpr int kQDim = kHeads * kHeadDim;
+inline constexpr int kOGroups = 8;
+inline constexpr int kOLora = 1024;
+inline constexpr int kOGroupIn = kQDim / kOGroups;
+inline constexpr int kOCat = kOGroups * kOLora;
+static_assert(kRopeDim == dsv41_attn::kRopeDim && kHeadDim == 2 * dsv41_attn::detail::kWG);
 inline constexpr int kMarkovRank = 256;
 inline constexpr int kVocab = 129280;
 inline constexpr int kConfIn = kHidden + kMarkovRank;  // 5376
@@ -561,8 +577,157 @@ inline void concat_target_taps_cpu(const float* t0, const float* t1, const float
             std::memcpy(out + size_t(m) * kTaps * D + size_t(t) * D, taps[t] + size_t(m) * D, size_t(D) * sizeof(float));
 }
 
+// Mode 2 uses the anchor's SWA cutoff for the entire non-causal draft block.
+// Each query sees the same 0..127 committed rows followed by all B inline keys.
+namespace detail {
+inline int block_history(int pos0, int B) {
+    dsv41_attn::detail::end_pos(pos0, B);
+    if (B > kBlockSize) throw std::invalid_argument("dspark attention: block exceeds 5 tokens");
+    return std::min(pos0, kSwa - 1);
+}
+
+// Map the launch to the surviving suffix, with exactly one writer per element.
+struct Injection {
+    int pos0, first, retained;
+
+    Injection(int pos, int M) : pos0(pos), first(0), retained(std::min(M, kSwa)) {
+        dsv41_attn::detail::end_pos(pos, M);
+        first = M - retained;
+    }
+    template<class Half>
+    void store(Half* ring, const float* kv, size_t i) const {
+        const int m = first + int(i / kHeadDim);
+        ring[((pos0 + m) % kSwa) * kHeadDim + i % kHeadDim] = Half(kv[size_t(m) * kHeadDim + i % kHeadDim]);
+    }
+};
+}  // namespace detail
+
+inline void attend_dspark_block_cpu(const uint16_t* ring_f16_bits, const float* q_rot, const float* kv_rot,
+                                    const float* sinks, int pos0, int B, float* attn_derope_out) {
+    namespace attn = dsv41_attn::detail;
+    using b70::dsv41_mxfp4::butterfly16;
+    const int prev = detail::block_history(pos0, B), count = prev + B;
+    const size_t n = size_t(B) * kQDim;
+    attn::check_buffers({{attn_derope_out, n}}, {{ring_f16_bits, kSwa * kHeadDim}, {q_rot, n},
+                         {kv_rot, size_t(B) * kHeadDim}, {sinks, kHeads}});
+    std::vector<float> keys(size_t(count) * kHeadDim);
+    for (int t = 0; t < prev; ++t) {
+        const auto* row = ring_f16_bits + ((pos0 - prev + t) % kSwa) * kHeadDim;
+        for (int d = 0; d < kHeadDim; ++d)
+            keys[t * kHeadDim + d] = float(std::bit_cast<_Float16>(row[d]));
+    }
+    for (int i = 0; i < B * kHeadDim; ++i)
+        keys[prev * kHeadDim + i] = float(static_cast<_Float16>(kv_rot[i]));
+
+    const float scale = 1.0f / std::sqrt(float(kHeadDim));
+    const auto rope = attn::resolve_rope(0);
+    static_assert(kSwa - 1 + kBlockSize <= kSubGroup * kSubGroup);
+    for (int head = 0; head < B * kHeads; ++head) {
+        const float* query = q_rot + head * kHeadDim;
+        const float sink = sinks[head % kHeads];
+        float mx = sink, logits[kSwa - 1 + kBlockSize];
+        for (int j = 0; j < count; ++j) {
+            const float* key = keys.data() + j * kHeadDim;
+            float lanes[kSubGroup]{};
+            for (int d = 0; d < kHeadDim; ++d) lanes[d % kSubGroup] += query[d] * key[d];
+            logits[j] = butterfly16(lanes) * scale;
+            mx = std::max(mx, logits[j]);
+        }
+        // Mirror sum256: sum within each SG16, then across the 16 subgroup leaders.
+        float weights[kSubGroup][kSubGroup]{}, partial[kSubGroup];
+        for (int j = 0; j < count; ++j)
+            weights[j / kSubGroup][j % kSubGroup] = std::exp(logits[j] - mx);
+        for (int g = 0; g < kSubGroup; ++g) partial[g] = butterfly16(weights[g]);
+        const float inv = 1.0f / (butterfly16(partial) + std::exp(sink - mx));
+        float* out = attn_derope_out + head * kHeadDim;
+        std::fill_n(out, kHeadDim, 0.0f);
+        for (int j = 0; j < count; ++j) {
+            const float w = weights[j / kSubGroup][j % kSubGroup];
+            for (int d = 0; d < kHeadDim; ++d) out[d] += w * keys[j * kHeadDim + d];
+        }
+        for (int d = 0; d < kHeadDim; ++d) out[d] *= inv;
+        for (int pair = 0; pair < kRopeDim / 2; ++pair) {
+            const float theta = rope.angle(pos0 + head / kHeads, pair);
+            attn::rotate(out + kHeadDim - kRopeDim + 2 * pair, std::cos(theta), -std::sin(theta));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 #ifndef B70_SHARED_HOST_ONLY
+
+// Mode 1 commits injected keys. Only the final writer of each ring slot runs.
+inline void write_dspark_injected_kv(sycl::queue& q, sycl::half* ring_f16, const float* kv_rot_dev, int pos0, int M) {
+    namespace attn = dsv41_attn::detail;
+    attn::ordered(q);
+    const detail::Injection injection(pos0, M);
+    attn::check_buffers({{ring_f16, kSwa * kHeadDim}}, {{kv_rot_dev, attn::product(M, kHeadDim)}});
+    attn::elements(q, size_t(injection.retained) * kHeadDim, [=](size_t i) {
+        injection.store(ring_f16, kv_rot_dev, i);
+    });
+}
+
+// Mode 2 never commits speculative keys. Scratch holds (kSwa + B) FP16 rows.
+inline void attend_dspark_block(sycl::queue& q, const sycl::half* ring_f16, const float* q_rot_dev,
+                                const float* kv_rot_dev, const float* attn_sinks_dev, int pos0, int B,
+                                sycl::half* scratch_win_f16, float* attn_derope_out_dev) {
+    namespace attn = dsv41_attn::detail;
+    attn::ordered(q);
+    const int prev = detail::block_history(pos0, B), count = prev + B;
+    const size_t n = size_t(B) * kQDim;
+    attn::check_buffers({{scratch_win_f16, size_t(kSwa + B) * kHeadDim}, {attn_derope_out_dev, n}},
+                        {{ring_f16, kSwa * kHeadDim}, {q_rot_dev, n}, {kv_rot_dev, size_t(B) * kHeadDim},
+                         {attn_sinks_dev, kHeads}});
+    attn::elements(q, size_t(count) * kHeadDim, [=](size_t i) {
+        const int t = int(i / kHeadDim);
+        if (t < prev)
+            scratch_win_f16[i] = ring_f16[((pos0 - prev + t) % kSwa) * kHeadDim + i % kHeadDim];
+        else
+            scratch_win_f16[i] = sycl::half(kv_rot_dev[i - prev * kHeadDim]);
+    });
+    constexpr int wg = attn::kWG;
+    const float scale = 1.0f / std::sqrt(float(kHeadDim));
+    q.submit([&](sycl::handler& h) {
+        attn::LocalFloats logits(count, h), partial(kSubGroup, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(B) * kHeads * wg, wg}, attn::Kernel{[=](sycl::nd_item<1> it) {
+            const size_t head = it.get_group(0);
+            const int lane = it.get_local_linear_id();
+            const auto sg = it.get_sub_group();
+            const float* query = q_rot_dev + head * kHeadDim;
+            const float sink = attn_sinks_dev[head % kHeads];
+            float mx = sink;
+            for (int j = sg.get_group_linear_id(); j < count; j += kSubGroup) {
+                const auto* key = scratch_win_f16 + j * kHeadDim;
+                float dot = 0;
+#pragma unroll 4
+                for (int d = sg.get_local_linear_id(); d < kHeadDim; d += kSubGroup)
+                    dot += query[d] * float(key[d]);
+                const float score = attn::sum16(sg, dot) * scale;
+                if (sg.get_local_linear_id() == 0) logits[j] = score;
+                mx = sycl::fmax(mx, score);
+            }
+            mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+            it.barrier(sycl::access::fence_space::local_space);
+            float sum = 0;
+            for (int j = lane; j < count; j += wg) {
+                const float weight = sycl::exp(logits[j] - mx);
+                logits[j] = weight;
+                sum += weight;
+            }
+            const float inv = 1.0f / (attn::sum256(it, partial, sum) + sycl::exp(sink - mx));
+            float lo = 0, hi = 0;
+            for (int j = 0; j < count; ++j) {
+                const auto* key = scratch_win_f16 + j * kHeadDim;
+                lo += logits[j] * float(key[lane]);
+                hi += logits[j] * float(key[lane + wg]);
+            }
+            attn_derope_out_dev[head * kHeadDim + lane] = lo * inv;
+            attn_derope_out_dev[head * kHeadDim + lane + wg] = hi * inv;
+        }});
+    });
+    dsv41_attn::rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, B, kHeads, kHeadDim, 0, false);
+}
+
 namespace detail {
 
 using b70::dsv41_mxfp4::detail::Properties;

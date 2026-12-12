@@ -217,6 +217,129 @@ void test_route_plan() {
     verify_plan(ids, w, 1);
 }
 
+// Delayed-copy fixture from steveseguin, PR #357 (89163f7db0eb, #356).
+void test_router_packet() {
+    // The mock writes nothing until the wait, so an early host read fails bit comparison.
+    struct DelayedCopy {
+        void* dst = nullptr;
+        const void* src = nullptr;
+        size_t bytes = 0;
+        int copies = 0, waits = 0;
+        void memcpy(void* d, const void* s, size_t n) {
+            CHECK(dst == nullptr);
+            dst = d;
+            src = s;
+            bytes = n;
+            ++copies;
+        }
+        void wait_and_throw() {
+            CHECK(dst != nullptr);
+            std::memcpy(dst, src, bytes);
+            dst = nullptr;
+            ++waits;
+        }
+    };
+    constexpr size_t capacity = 256 * kTopK;
+    constexpr auto poison = std::byte{0xa5};
+    std::vector<std::byte> device(ep6_router_packet_bytes(capacity)), host(device.size(), poison);
+    std::vector<int32_t> ids(capacity), expected(capacity);
+    std::vector<float> weights(capacity);
+    std::vector<uint32_t> bits(capacity);
+    for (const size_t m : {256, 1, 64, 2, 16, 6, 1, 256}) {
+        const size_t slots = m * kTopK, offset = ep6_router_id_bytes(slots);
+        std::fill(host.begin(), host.end(), poison);
+        std::fill(ids.begin(), ids.end(), -1);
+        std::fill(weights.begin(), weights.end(), -987.0f);
+        for (size_t i = 0; i < slots; ++i) {
+            expected[i] = int32_t((i * 31 + m * 17) % kTotalExperts);
+            // Include signed zero and nonfinite bit patterns: transport is a byte copy.
+            bits[i] = i % 4 == 0 ? 0x80000000u : i % 4 == 1 ? 0x7fc12345u :
+                      i % 4 == 2 ? 0x7f800000u : 0x3f800000u + uint32_t(i);
+        }
+        std::memcpy(device.data(), expected.data(), slots * sizeof(int32_t));
+        std::memcpy(device.data() + offset, bits.data(), slots * sizeof(float));
+        DelayedCopy q;
+        read_ep6_router_packet(q, device.data(), host.data(), ids.data(), weights.data(), slots);
+        CHECK(q.copies == 1 && q.waits == 1);
+        CHECK(q.bytes == slots * (sizeof(int32_t) + sizeof(float)));
+        CHECK(!std::memcmp(ids.data(), expected.data(), slots * sizeof(int32_t)));
+        CHECK(!std::memcmp(weights.data(), bits.data(), slots * sizeof(float)));
+        CHECK(std::all_of(host.begin() + q.bytes, host.end(), [&](auto b) { return b == poison; }));
+        CHECK(std::all_of(ids.begin() + slots, ids.end(), [](auto id) { return id == -1; }));
+        CHECK(std::all_of(weights.begin() + slots, weights.end(), [](auto w) { return w == -987.0f; }));
+    }
+    DelayedCopy q;
+    for (size_t bad : {size_t{0}, SIZE_MAX}) {
+        CHECK(throws<std::invalid_argument>([&] {
+            read_ep6_router_packet(q, device.data(), host.data(), ids.data(), weights.data(), bad);
+        }));
+    }
+    for (int i = 0; i < 4; ++i) {
+        CHECK(throws<std::invalid_argument>([&] {
+            read_ep6_router_packet(q, i == 0 ? nullptr : device.data(), i == 1 ? nullptr : host.data(),
+                                   i == 2 ? nullptr : ids.data(), i == 3 ? nullptr : weights.data(), 1);
+        }));
+    }
+    CHECK(q.copies == 0 && q.waits == 0);
+    std::printf("EP6 router readback: 8 active chunks, exact bytes and single waited copy\n");
+}
+
+constexpr int dspark_begin[] = {0, 22, 44, 65, 86, 107, 128};
+
+void test_dspark_route_plan() {
+    constexpr int M = 43, slots = M * kDsparkTopK;
+    std::array<int32_t, slots> ids;
+    std::array<float, slots> w;
+    for (int i = 0; i < slots; ++i) {
+        ids[i] = std::min(i, 127);  // every expert once, then a duplicate in the last token
+        w[i] = i * 0.01f;
+    }
+    const auto p = build_dspark_ep6_route_plan(ids.data(), w.data(), M);
+    CHECK(p.M == M && p.total_hits() == slots && p.n_active_ranks() == kEpRanks);
+    for (int r = 0; r < kEpRanks; ++r) {
+        const auto& hits = p.rank_hits[r];
+        const size_t first = dspark_begin[r];
+        CHECK(hits.size() == dspark_begin[r + 1] - first + (r == 5));
+        for (size_t j = 0; j < hits.size(); ++j) {
+            const auto& hit = hits[j];
+            const size_t i = first + j;
+            CHECK(hit.token_idx == int(i / 3) && hit.slot_idx == int(i % 3));
+            CHECK(hit.local_expert == ids[i] - dspark_begin[r] && bits(hit.weight) == bits(w[i]));
+        }
+        for (bool merge : {false, true}) {
+            size_t next = 0;
+            visit_ep6_gather_copies(hits, merge, [&](size_t src, size_t slot, size_t count) {
+                CHECK(src == next && slot == first + src && count == (merge ? hits.size() : 1));
+                next += count;
+            }, kDsparkTopK);
+            CHECK(next == hits.size());
+        }
+    }
+    CHECK(throws<std::invalid_argument>([&] { build_dspark_ep6_route_plan(nullptr, w.data(), M); }));
+    CHECK(throws<std::invalid_argument>([&] { build_dspark_ep6_route_plan(ids.data(), nullptr, M); }));
+    CHECK(throws<std::invalid_argument>([&] { build_dspark_ep6_route_plan(ids.data(), w.data(), 0); }));
+    for (int bad : {-1, 128, INT_MAX}) {
+        ids.back() = bad;
+        CHECK(throws<std::invalid_argument>([&] { build_dspark_ep6_route_plan(ids.data(), w.data(), M); }));
+    }
+}
+
+void test_dspark_combine_cpu() {
+    constexpr int M = 2, D = 2;
+    float slots[] = {1e8f, -0.f, -1e8f, -0.f, 1.f, -0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+    float sh[] = {2.f, -0.f, 3.f, 4.f};
+    float out[M * D];
+    combine_dspark_ep6_slots_cpu(slots, sh, out, M, D);
+    CHECK(out[0] == 3.f && bits(out[1]) == 0x80000000u && out[2] == 12.f && out[3] == 16.f);
+    combine_dspark_ep6_slots_cpu(slots, nullptr, out, M, D);
+    CHECK(out[0] == 1.f && bits(out[1]) == 0 && out[2] == 9.f && out[3] == 12.f);
+    CHECK(throws<std::invalid_argument>([&] { combine_dspark_ep6_slots_cpu(slots, sh, slots + 8, M, D); }));
+    CHECK(throws<std::invalid_argument>([&] { combine_dspark_ep6_slots_cpu(slots, sh, sh, M, D); }));
+    CHECK(throws<std::invalid_argument>([&] { combine_dspark_ep6_slots_cpu(slots, sh, out, M, 0); }));
+    CHECK(throws<std::invalid_argument>([&] { combine_dspark_ep6_slots_cpu(nullptr, sh, out, M, D); }));
+    CHECK(throws<std::invalid_argument>([&] { combine_dspark_ep6_slots_cpu(slots, sh, out, INT_MAX, INT_MAX); }));
+}
+
 void test_combine_cpu() {
     SplitMix64 rng{0xc0b1e};
     for (int M : {1, 2, 6, 16}) {
@@ -624,6 +747,65 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
                     static_cast<unsigned long long>(s.calls), s.calls ? 1e6 * s.seconds / double(s.calls) : 0.0,
                     static_cast<unsigned long long>(s.bytes));
     }
+    // Keep the target timing sweep above independent of the draft cases. Reuse
+    // its communicator and allocations, including the most recent gather phases.
+    const size_t exchange_bytes = comm.total_exchange_bytes();
+    const int owner = kHeadOwnerRank;
+    for (int M : {1, 2, 5, Fixture::kMaxM}) {
+        const size_t n = size_t(M) * kEmbd, bytes = n * sizeof(float);
+        std::vector<float> x(n), sh(n), got(n), want(n), slots(n * kDsparkTopK), gather(slots.size());
+        std::vector<int32_t> ids(size_t(M) * kDsparkTopK);
+        std::vector<float> weights(ids.size());
+        for (float& v : x) v = rng.uniform(-2.0f, 2.0f);
+        for (float& v : sh) v = rng.uniform(-1.0f, 1.0f);
+        fx.embd_src.upload(x.data(), bytes);
+        fx.x[owner].poison();
+        comm.handoff_embedding(4, 5, fx.embd_src.as<float>(), fx.x[owner].as<float>(), M);
+        fx.x[owner].download(got.data(), bytes);
+        CHECK(!std::memcmp(x.data(), got.data(), bytes));
+        append(res.bytes, got);
+
+        for (size_t i = 0; i < ids.size(); ++i) {
+            // Both ends of each rank's expert interval, including a cross-token run.
+            const int r = int(i / 2 % kEpRanks);
+            ids[i] = (i & 1) ? dspark_begin[r + 1] - 1 : dspark_begin[r];
+            weights[i] = rng.uniform(0.0f, 1.5f);
+            const float bias = expert_bias(r, ids[i] - dspark_begin[r]);
+            for (int d = 0; d < kEmbd; ++d)
+                slots[i * kEmbd + d] = (x[(i / kDsparkTopK) * kEmbd + d] + bias) * weights[i];
+        }
+        fx.st_src[owner].upload(sh.data(), bytes);
+        for (bool with_sh : {false, true}) {
+            combine_dspark_ep6_slots_cpu(slots.data(), with_sh ? sh.data() : nullptr, want.data(), M);
+            fx.sh[owner].poison();
+            fx.out[owner].poison();
+            int calls = 0;
+            auto on_ready = [&] {
+                ++calls;
+                comm.queue(owner).memcpy(fx.sh[owner].p, fx.st_src[owner].p, bytes);
+            };
+            const auto plan = with_sh
+                ? comm.exchange_dspark_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), weights.data(), run_local,
+                                           fx.sh[owner].as<float>(), fx.out[owner].as<float>(), on_ready)
+                : comm.exchange_dspark_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), weights.data(), run_local,
+                                           nullptr, fx.out[owner].as<float>());
+            CHECK(calls == int(with_sh) && plan.total_hits() == ids.size());
+            fx.out[owner].download(got.data(), bytes);
+            comm.queue(owner).memcpy(gather.data(), comm.last_gather_dev(owner), bytes * kDsparkTopK);
+            comm.queue(owner).wait_and_throw();
+            CHECK(!std::memcmp(want.data(), got.data(), bytes));
+            CHECK(!std::memcmp(slots.data(), gather.data(), bytes * kDsparkTopK));
+            append(res.bytes, got);
+            append(res.bytes, gather);
+        }
+    }
+    CHECK(comm.total_exchange_bytes() == exchange_bytes && comm.p2p_edge_count() == edges);
+    CHECK(throws<std::invalid_argument>([&] {
+        comm.handoff_embedding(4, 4, fx.embd_src.as<float>(), fx.embd_src.as<float>() + 1, 1);
+    }));
+    CHECK(throws<std::invalid_argument>([&] {
+        comm.handoff_embedding(4, 6, fx.embd_src.as<float>(), fx.x[owner].as<float>(), 1);
+    }));
     res.failures = g_fail - fail0;
     return res;
 }
@@ -738,7 +920,10 @@ int main(int argc, char** argv) {
         CHECK(!ep6_gather_runs_enabled(v));
     test_route_plan();
     std::printf("EP6 gather geometry: 42 route cases, both flag arms\n");
+    test_router_packet();
     test_combine_cpu();
+    test_dspark_route_plan();
+    test_dspark_combine_cpu();
     test_mode_parse();
     std::printf("host tests: %s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
 #ifdef B70_SHARED_HOST_ONLY
