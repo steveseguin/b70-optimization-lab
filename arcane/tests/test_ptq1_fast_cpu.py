@@ -26,7 +26,9 @@ HOST_SYCL = r"""
 #include <thread>
 #include <utility>
 #include <vector>
+namespace b70::ptq1 { template<int R, int T, bool GU> struct Ptq1TileKernel; }
 namespace sycl {
+using half = _Float16;
 using std::exp;
 using std::min;
 using std::plus;
@@ -85,8 +87,29 @@ template<int> struct nd_item {
 void group_barrier(std::barrier<>& b) { b.arrive_and_wait(); }
 template<int> struct range { size_t size; range(size_t n):size(n) {} };
 template<int> struct nd_range { size_t global, local; nd_range(size_t g,size_t l):global(g),local(l) {} };
+template<> struct range<2> {
+    size_t x, y;
+    range(size_t x_, size_t y_) : x(x_), y(y_) {}
+};
+template<> struct nd_range<2> {
+    range<2> global, local;
+    nd_range(range<2> g, range<2> l) : global(g), local(l) {}
+};
+template<> struct nd_item<2> {
+    size_t x, y;
+    size_t get_group(int d) const { return d == 0 ? x : y; }
+};
 struct handler {
+    int t8_plain = 0, t8_gu = 0, xmx_tiles = 0;
+    template<class Kernel> void parallel_for(nd_range<2> r, Kernel kernel) {
+        assert(r.local.x == 1 && r.local.y == 1);
+        xmx_tiles += r.global.x*r.global.y;
+        for (size_t x=0; x<r.global.x; ++x)
+            for (size_t y=0; y<r.global.y; ++y) kernel(nd_item<2>{x,y});
+    }
     template<class Kernel> void parallel_for(nd_range<1> range, Kernel kernel) {
+        if constexpr (std::is_same_v<Kernel,b70::ptq1::Ptq1TileKernel<2,8,false>>) ++t8_plain;
+        if constexpr (std::is_same_v<Kernel,b70::ptq1::Ptq1TileKernel<1,8,true>>) ++t8_gu;
         assert(range.local % 16 == 0 && range.local <= 128);
         std::barrier<> barrier(range.local);
         lanes subgroups[8];
@@ -111,6 +134,109 @@ struct queue : handler {
     device get_device() const { return {}; }
     template<class F> void submit(F f) { f(*this); }
 };
+}
+"""
+
+# ESIMD storage and operand layout, with a scalar implementation of 8x16x16
+# DPAS. Tile addressing, trit unpack and epilogues come from the kernel.
+HOST_ESIMD = r"""
+#define SYCL_ESIMD_KERNEL
+#define SYCL_ESIMD_FUNCTION
+namespace sycl::ext::intel::esimd {
+template<class T, int N> struct simd {
+    std::array<T,N> values;
+    simd() = default;
+    simd(T value) { values.fill(value); }
+    simd(T first, T stride) {
+        for (int i=0; i<N; ++i) values[i] = first + i*stride;
+    }
+    template<class U> simd(const simd<U,N>& other) {
+        for (int i=0; i<N; ++i) values[i] = static_cast<T>(other[i]);
+    }
+    T& operator[](int i) { return values.at(i); }
+    const T& operator[](int i) const { return values.at(i); }
+    template<int Count, int Stride> struct slice {
+        simd& base;
+        int start;
+        void operator=(const simd<T,Count>& data) {
+            for (int i=0; i<Count; ++i) base[start+i*Stride] = data[i];
+        }
+        simd<T,Count> read() const {
+            simd<T,Count> out;
+            for (int i=0; i<Count; ++i) out[i] = base[start+i*Stride];
+            return out;
+        }
+        operator simd<T,Count>() const { return read(); }
+    };
+    template<int Count, int Stride> slice<Count,Stride> select(int start) {
+        return {*this,start};
+    }
+    template<class U> auto bit_cast_view() const {
+        constexpr size_t count = sizeof(values)/sizeof(U);
+        return std::bit_cast<simd<U,count>>(values);
+    }
+    simd& operator+=(const simd& b) {
+        for (int i=0; i<N; ++i) values[i] += b[i];
+        return *this;
+    }
+#define PTQ1_HOST_BINARY(OP) friend simd operator OP(simd a, const simd& b) { \
+        for (int i=0; i<N; ++i) { a[i] = a[i] OP b[i]; } return a; }
+    PTQ1_HOST_BINARY(+)
+    PTQ1_HOST_BINARY(-)
+    PTQ1_HOST_BINARY(*)
+    PTQ1_HOST_BINARY(&)
+    PTQ1_HOST_BINARY(>>)
+#undef PTQ1_HOST_BINARY
+};
+template<int N> using simd_mask = simd<uint16_t,N>;
+template<class T, int N> simd_mask<N> operator<(const simd<T,N>& a, T b) {
+    simd_mask<N> result;
+    for (int i=0; i<N; ++i) result[i] = (a[i] < b);
+    return result;
+}
+template<class T, int N> simd<T,N> gather(const T* p, const simd<uint32_t,N>& off,
+                                            const simd_mask<N>& mask) {
+    simd<T,N> result(0);
+    for (int i=0; i<N; ++i) if (mask[i]) {
+        assert(off[i] % sizeof(T) == 0);
+        result[i] = p[off[i]/sizeof(T)];
+    }
+    return result;
+}
+template<class T, int N> void scatter(T* p, const simd<uint32_t,N>& off,
+                                     const simd<T,N>& v, const simd_mask<N>& mask) {
+    for (int i=0; i<N; ++i) if (mask[i]) {
+        assert(off[i] % sizeof(T) == 0);
+        p[off[i]/sizeof(T)] = v[i];
+    }
+}
+namespace xmx {
+template<int Depth, int Repeat, class T>
+simd<T,128> dpas(simd<T,128> acc, const simd<half,256>& b, const simd<half,128>& a) {
+    static_assert(Depth == 8 && Repeat == 8);
+    for (int m=0; m<8; ++m) for (int n=0; n<16; ++n)
+        for (int k=0; k<16; ++k)
+            acc[m*16+n] += float(a[m*16+k]) * float(b[(k/2*16+n)*2+k%2]);
+    return acc;
+}
+}
+}
+namespace sycl::ext::intel::experimental::esimd {
+template<class T, int W, int H, int Blocks, bool Transpose, bool Vnni>
+auto lsc_load_2d(const T* p, unsigned width, unsigned height, unsigned pitch, int x, int y) {
+    static_assert(Blocks == 1 && !Transpose && !Vnni);
+    assert(x >= 0 && y >= 0 && (x+W)*sizeof(T) <= width+1 && unsigned(y+H) <= height+1);
+    sycl::ext::intel::esimd::simd<T,W*H> out;
+    for (int r=0; r<H; ++r) for (int c=0; c<W; ++c)
+        out[r*W+c] = p[(y+r)*((pitch+1)/sizeof(T)) + x+c];
+    return out;
+}
+}
+namespace b70 {
+inline void launch_swiglu(sycl::queue&, const float* g, const float* u, float* y, int m, int n, bool interleaved) {
+    assert(!interleaved);
+    for (int i=0; i<m*n; ++i) y[i]=(g[i]/(1.0f+std::exp(-g[i])))*u[i];
+}
 }
 """
 
@@ -181,11 +307,12 @@ void check_tiles(sycl::queue& q, std::mt19937& rng) {
     };
     auto gw=weights(), uw=weights();
     auto gate=reinterpret_cast<const uint8_t*>(gw.data()), up=reinterpret_cast<const uint8_t*>(uw.data());
-    for (int m:{1,5,9}) {
+    for (int m:{1,5,9,16,19,33}) {
         std::vector<float> x(K*m), bias(N), original(N*m+1);
         for (auto* vec:{&x,&bias,&original})
             for (auto& v:*vec) v=std::uniform_real_distribution<float>(-1,1)(rng);
         auto actual=original, expected=original, g=original, u=original;
+        const int plain_before=q.t8_plain, gu_before=q.t8_gu;
         ptq10::launch_gemm(q,gate,x.data(),expected.data(),N,K,m,bias.data(),true);
         assert(ptq1::try_launch_gemm(q,gate,x.data(),actual.data(),N,K,m,bias.data(),true,GGML_PTQ1_0));
         exact(actual,expected,"tile");
@@ -203,14 +330,96 @@ void check_tiles(sycl::queue& q, std::mt19937& rng) {
         for (int i=0; i<m*N; ++i) expected[i]=(g[i]/(1.0f+std::exp(-g[i])))*u[i];
         assert(ptq1::launch_ptq1_gate_up_swiglu(q,gate,up,x.data(),actual.data(),N,K,m));
         exact(actual,expected,"gate/up SwiGLU");
+        assert(q.t8_plain == plain_before + (m>=8));
+        assert(q.t8_gu == gu_before + (m>=8));
+        assert(q.xmx_tiles == 0);
+        if (m == 16) {
+            VerifyScope verify;
+            std::vector<sycl::half> packed(32*K);
+            std::copy(x.begin(),x.end(),packed.begin());
+            actual=original; expected=original;
+            ptq10::launch_gemm(q,gate,x.data(),expected.data(),N,K,m,bias.data(),true);
+            const int nwide=q.t8_plain;
+            assert(ptq1::try_launch_gemm(q,gate,x.data(),actual.data(),N,K,m,bias.data(),true,
+                                         GGML_PTQ1_0,true,packed.data()));
+            assert(q.t8_plain == nwide && q.xmx_tiles == 0);
+            exact(actual,expected,"verify");
+        }
     }
 }
+// Keep all products and partial sums exactly representable in FP32 so the
+// independent scalar oracle is insensitive to the internal DPAS reduction tree.
+void check_xmx(sycl::queue& q, std::mt19937& rng) {
+    constexpr int K = 256;
+    for (int m : {16, 32, 33}) for (int n : {16, 19}) {
+        std::vector<uint32_t> words(n * (K / 128) * 7);
+        for (auto& w : words) w = rng();
+        for (size_t b = 0; b < words.size() / 7; ++b) {
+            // Vary sign and exponent by block and row.
+            const uint16_t scale[] = {0x3400, 0xbc00, 0x3e00, 0xb800, 0x3000};
+            words[7*b+6] = (words[7*b+6] & 65535u) | (uint32_t(scale[b % 5]) << 16);
+        }
+        const auto* w = reinterpret_cast<const uint8_t*>(words.data());
+        std::vector<float> x(m*K), bias(n), initial(m*n+32, -999.5f);
+        for (auto& v : x) {
+            // Deliberately off the FP16 grid. Every input rounds to a nonzero
+            // signed multiple of 1/8 at magnitude at least one.
+            v = ((rng() & 1u) ? 1.0f : -1.0f) * (1.0f + float(rng()%32)/8) + 0x1p-14f;
+        }
+        std::vector<sycl::half> packed(((m+31)/32)*32*K, 0);
+        std::copy(x.begin(),x.end(),packed.begin());
+        for (auto& v : bias) v = (int(rng()%63)-31)/16.0f;
+        for (int i = 0; i < m*n; ++i) initial[i] = (int(rng()%63)-31)/32.0f;
+        auto project = [&](const uint8_t* weights) {
+            auto out = initial;
+            for (int t = 0; t < m; ++t) for (int r = 0; r < n; ++r) {
+                float sum = 0;
+                for (int k = 0; k < K; ++k) {
+                    const auto* block = weights + 28*(r*(K/128) + k/128);
+                    const float weight = ptq10::trit_at(block, k%128) * ptq10::block_scale<true>(block);
+                    sum += float(sycl::half(x[t*K+k])) * weight;
+                }
+                out[t*n+r] = sum;
+            }
+            return out;
+        };
+        const auto gate_ref = project(w);
+        for (bool add : {false, true}) for (bool has_bias : {false, true}) {
+            auto actual = initial, expected = gate_ref;
+            for (int i=0; i<m*n; ++i) {
+                if (has_bias) expected[i] += bias[i%n];
+                if (add) expected[i] += initial[i];
+            }
+            const int before = q.xmx_tiles;
+            assert(ptq1::try_launch_gemm(q,w,x.data(),actual.data(),n,K,m,
+                                         has_bias ? bias.data() : nullptr,add,GGML_PTQ1_0,true,packed.data()));
+            assert(q.xmx_tiles == before + ((n+15)/16)*((m+31)/32));
+            exact(actual, expected, "XMX");
+        }
+        auto up_words = words;
+        std::rotate(up_words.begin(),up_words.begin()+7,up_words.end());
+        const auto* wu = reinterpret_cast<const uint8_t*>(up_words.data());
+        const auto up_ref = project(wu);
+        auto g=initial, u=initial, act=initial, expected=initial;
+        for (int i=0; i<m*n; ++i)
+            expected[i] = (gate_ref[i]/(1.0f+std::exp(-gate_ref[i])))*up_ref[i];
+        const int before = q.xmx_tiles;
+        assert(ptq1::launch_ptq1_gate_up_swiglu(q,w,wu,x.data(),act.data(),n,K,m,
+                                                 true,packed.data(),g.data(),u.data()));
+        assert(q.xmx_tiles == before + 2*((n+15)/16)*((m+31)/32));
+        exact(g,gate_ref,"XMX gate");
+        exact(u,up_ref,"XMX up");
+        exact(act,expected,"XMX SwiGLU");
+    }
+}
+
 int main() {
     std::mt19937 rng(1616);
     sycl::queue q;
     check_codec();
     check_fwht(q,rng);
     check_tiles(q,rng);
+    check_xmx(q,rng);
 }
 """
 
@@ -219,7 +428,7 @@ class Ptq1FastCPU(unittest.TestCase):
     def test_kernels(self):
         # Compile both real headers, substituting the CPU implementation for SYCL.
         headers = (ARCANE / "src/models/ptq10_ops.hpp", ARCANE / "include/kernels/quant/xe2_ptq1.hpp")
-        code = HOST_SYCL
+        code = HOST_SYCL + HOST_ESIMD
         for path in headers:
             code += f'\n#line 1 "{path}"\n' + "\n".join(
                 "" if line.startswith(("#include <sycl/", "#pragma once")) else line
@@ -227,12 +436,13 @@ class Ptq1FastCPU(unittest.TestCase):
             )
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "ptq1_cpu"
-            subprocess.run([os.getenv("CXX", "c++"), "-std=c++20", "-O1", "-ffp-contract=off",
+            subprocess.run([os.getenv("CXX", "c++"), "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror",
+                            "-Wno-unknown-pragmas", "-ffp-contract=off",
                             "-fno-strict-aliasing", "-pthread", "-DB70_SHARED_HOST_ONLY",
                             "-I", str(ARCANE / "include/loaders"), "-I", str(ARCANE / "include/runtime"),
                             "-x", "c++", "-", "-o", str(exe)], input=code + "\n" + TESTS,
                            text=True, check=True)
-            env = dict(os.environ, B70_PTQ1_FAST="1", B70_PTQ1_FAST_FWHT="1", B70_PTQ1_FUSE_GU="1")
+            env = dict(os.environ, B70_PTQ1_FAST="1", B70_PTQ1_XMX="1", B70_PTQ1_FAST_FWHT="1", B70_PTQ1_FUSE_GU="1")
             subprocess.run([exe], env=env, check=True, timeout=60)
 
 

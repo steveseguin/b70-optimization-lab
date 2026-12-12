@@ -51,6 +51,10 @@ std::unique_ptr<ModelGraph> make_qwen35_graph(const GGUFFile& gguf, const std::v
 // The non-Qwen4 graphs share the XeBit4 / BF16 decode launchers: TP > 1 flag, lifted WG cap when every selected card
 // runs NEO >= 26.44 (xebit4_set_multi_gpu). Qwen4 configures its own in both loaders.
 void engine_set_shared_multi_gpu(const std::vector<int>& cards);
+// Issue #332 (defined in inkling2_tu.cpp, which links into every b70_engine build): " [pci=0000:bb:dd.f,...]" for the
+// cards a model loaded on, "" when Level Zero reports no PCI address. Host-side, never throws; keeps the startup banner
+// in engine.hpp free of device headers.
+std::string engine_cards_pci_tag(const std::vector<int>& cards);
 // set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m)): process-wide (function-local static) switch.
 void engine_apply_xebit4_int8_prefill(QualityMode m);
 
@@ -173,6 +177,12 @@ public:
                                    const std::vector<int32_t>& pos_arr) const;
     void decode_wide(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
                      const std::vector<int32_t>& pos_arr, std::vector<int32_t>& out_next);
+    // Wave-16Y (#128 arm A): WN, decode_wide with a per-row logits mask (needs_logits 0|1, one per row). The same
+    // checks and per-slot reuse resets as decode_wide, then Inkling2WideGraph::forward_wide_batch_masked: a tick whose
+    // rows all have need 0 skips the vocabulary head and returns -1 for every row.
+    void decode_wide_masked(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                            const std::vector<int32_t>& pos_arr, const std::vector<uint8_t>& needs_logits,
+                            std::vector<int32_t>& out_next);
 };
 
 } // namespace b70

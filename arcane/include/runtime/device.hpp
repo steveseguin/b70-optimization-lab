@@ -25,6 +25,7 @@
 #endif
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -2033,6 +2034,73 @@ inline bool l0_driver_at_least_neo_26_44(const sycl::device& dev) noexcept {
         }
     } catch (...) {}
     return false;
+}
+
+// Issue #332: the physical PCI address ("0000:bb:dd.f") of a Level Zero device, so startup logs name the slot each
+// card index maps to (card order follows the Level Zero driver, not the PCI bus). zeDevicePciGetPropertiesExt is
+// resolved at run time (RTLD_DEFAULT, then the already-loaded loader) and its struct is mirrored locally, so neither
+// the build nor the run needs a Level Zero release with the PCI properties extension. "" when unknown; never throws.
+inline std::string l0_device_pci_bdf(const sycl::device& dev) noexcept {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    // ze_pci_ext_properties_t: stype, pNext, ze_pci_address_ext_t {domain, bus, device, function},
+    // ze_pci_speed_ext_t {genVersion, width, maxBandwidth}.
+    struct PciExtProps {
+        uint32_t stype;
+        void* pNext;
+        uint32_t domain, bus, device, function;
+        int32_t gen_version, width;
+        int64_t max_bandwidth;
+    };
+#if defined(ZE_PCI_PROPERTIES_EXT_NAME)
+    static_assert(sizeof(PciExtProps) == sizeof(ze_pci_ext_properties_t) &&
+                      offsetof(PciExtProps, domain) == offsetof(ze_pci_ext_properties_t, address) &&
+                      offsetof(PciExtProps, gen_version) == offsetof(ze_pci_ext_properties_t, maxSpeed),
+                  "PciExtProps must mirror ze_pci_ext_properties_t");
+    static_assert(static_cast<uint32_t>(ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES) == 0x10008u);
+#endif
+    constexpr uint32_t kStypePciExtProperties = 0x10008u;   // ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES (ze_api.h)
+    using FnPciProps = ze_result_t (*)(ze_device_handle_t, PciExtProps*);
+    try {
+        if (dev.get_backend() != sycl::backend::ext_oneapi_level_zero) return {};
+        void* sym = dlsym(RTLD_DEFAULT, "zeDevicePciGetPropertiesExt");
+        if (!sym) {
+            void* h = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
+            if (!h) h = dlopen("libze_loader.so", RTLD_LAZY | RTLD_NOLOAD);
+            if (h) sym = dlsym(h, "zeDevicePciGetPropertiesExt");
+        }
+        if (!sym) return {};
+        const auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev);
+        PciExtProps props{};
+        props.stype = kStypePciExtProperties;
+        if (reinterpret_cast<FnPciProps>(sym)(ze_dev, &props) != ZE_RESULT_SUCCESS) return {};
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", props.domain, props.bus, props.device, props.function);
+        return buf;
+    } catch (...) {}
+#else
+    (void)dev;
+#endif
+    return {};
+}
+
+// Issue #332: " [pci=<bdf>,...]" for the cards (enumerate_intel_gpus() indices) a model loaded on, in card order;
+// "?" stands for a card whose address is unknown, and "" is returned when none is known. Never throws.
+inline std::string cards_pci_tag(const std::vector<int>& cards) noexcept {
+    try {
+        const auto gpus = enumerate_intel_gpus();
+        std::string list;
+        bool any = false;
+        for (size_t i = 0; i < cards.size(); ++i) {
+            const int c = cards[i];
+            std::string bdf;
+            if (c >= 0 && static_cast<size_t>(c) < gpus.size()) bdf = l0_device_pci_bdf(gpus[static_cast<size_t>(c)]);
+            any = any || !bdf.empty();
+            if (i) list += ",";
+            list += bdf.empty() ? std::string("?") : bdf;
+        }
+        return any ? " [pci=" + list + "]" : std::string();
+    } catch (...) {}
+    return {};
 }
 
 } // namespace b70

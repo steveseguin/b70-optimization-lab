@@ -1,7 +1,7 @@
 #pragma once
 // kernels/quant/xe2_ptq1.hpp — Wave-16M/16W Track B: register-tiled PTQ1_0 dense-trit projection.
 //
-// Same arithmetic as ptq10::Ptq1M1Kernel / Ptq1PrefillKernel, bit for bit, for every (row, token):
+// Lossless tiles use the same arithmetic as ptq10::Ptq1M1Kernel / Ptq1PrefillKernel for every (row, token):
 //   lane L owns features j = 8L .. 8L+7 of each 128-feature block;
 //   partial = mac(partial, trit(j), x[j]) for t = 0..7 in order; acc = mac(acc, scale(block), partial)
 //   for blocks 0..K/128-1 in order; y = reduce_over_group(sg, acc, plus); then + bias, then + Y.
@@ -32,12 +32,19 @@
 #include "dispatch_m.hpp"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+
+namespace b70 {
+inline void launch_swiglu(sycl::queue&, const float*, const float*, float*, int, int, bool);
+}
 
 namespace b70::ptq1 {
 
@@ -288,21 +295,130 @@ inline bool shape_ok(const uint8_t* W, const float* X, const float* Y, int N, in
     return !(reinterpret_cast<uintptr_t>(W) & 3u) && !(reinterpret_cast<uintptr_t>(X) & 15u);
 }
 
-// Prefill-wide tile (R = 2 x T = 8) only outside verify mode: a verify block keeps the M = 2..7 tile family.
+// Verify blocks keep the same narrow tile family regardless of proposal count.
 inline bool wide_tokens(int M) { return M >= 8 && !::b70::verify_mode_on(); }
+
+inline bool xmx_eligible(bool allow_xmx, int N, int K, int M) {
+    static const bool enabled = env_flag("B70_PTQ1_XMX", true);
+    constexpr int max_surface = 1 << 24;  // LSC 2D surface height and byte pitch
+    return allow_xmx && !::b70::verify_mode_on() && fast_enabled() && enabled &&
+           M >= 16 && M <= max_surface && N >= 16 && K > 0 && K % 128 == 0 &&
+           K <= max_surface / static_cast<int>(sizeof(sycl::half));
+}
+
+// One ESIMD work-item computes 32 tokens x 16 output rows. P has a full,
+// zero-padded final token tile from launch_xmx_split_x<1>.
+struct EsimdPtq1XmxKernel {
+    const uint8_t* W;
+    const sycl::half* P;
+    float* Y;
+    const float* bias;
+    int N, K, M;
+    bool add_to_y;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<1>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        constexpr int MT = 4;
+        const int n0 = static_cast<int>(it.get_group(0)) * 16;
+        const int m0 = static_cast<int>(it.get_group(1)) * 32;
+        const int blocks = K / 128;
+        const uint32_t row_bytes = static_cast<uint32_t>(blocks) * 28u;
+        const auto* tile = reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(n0) * row_bytes);
+        es::simd<uint32_t, 16> lanes(0, 1);
+        const auto valid = lanes < static_cast<uint32_t>(N - n0);
+        const es::simd<uint32_t, 16> offsets = lanes * row_bytes;
+        const unsigned pitch = static_cast<unsigned>(K) * 2u - 1;
+        const unsigned height = static_cast<unsigned>((M + 31) / 32 * 32) - 1;
+        es::simd<float, 128> acc[MT];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) acc[mt] = 0.0f;
+
+        for (int b = 0; b < blocks; ++b) {
+            es::simd<uint32_t, 16> words[7];
+#pragma unroll
+            for (int w = 0; w < 7; ++w)
+                words[w] = es::gather<uint32_t, 16>(tile + b * 7 + w, offsets, valid);
+            es::simd<uint16_t, 16> scale_bits = words[6] >> 16;
+            const es::simd<sycl::half, 16> d = scale_bits.bit_cast_view<sycl::half>();
+#pragma unroll
+            for (int step = 0; step < 8; ++step) {
+                es::simd<sycl::half, 256> b_vnni;
+#pragma unroll
+                for (int pair = 0; pair < 8; ++pair) {
+                    const int j = step * 16 + pair * 2;
+                    const int byte = j < 80 ? j % 16 : j < 120 ? 16 + j % 8 : 24;
+                    const int digit = j < 80 ? j / 16 : j < 120 ? (j - 80) / 8 : (j - 120) / 2;
+                    constexpr uint32_t powers[] = {1, 3, 9, 27, 81};
+                    const auto bytes = words[byte / 4] >> (8 * (byte % 4));
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const auto q = ((bytes >> (8 * h)) * powers[digit]) & 255u;
+                        const es::simd<int, 16> digit3 = (q * 3u) >> 8;
+                        b_vnni.select<16, 2>(pair * 32 + h) = es::simd<sycl::half, 16>(digit3 - 1) * d;
+                    }
+                }
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const auto a = esx::lsc_load_2d<sycl::half, 16, 8, 1, false, false>(
+                        P, pitch, height, pitch, b * 128 + step * 16, m0 + mt * 8);
+                    acc[mt] = xmx::dpas<8, 8, float>(acc[mt], b_vnni, a);
+                }
+            }
+        }
+
+        const es::simd<uint32_t, 16> cols = lanes * static_cast<uint32_t>(sizeof(float));
+        es::simd<float, 16> bv = 0.0f;
+        if (bias) bv = es::gather<float, 16>(bias + n0, cols, valid);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int m = m0 + mt * 8 + r;
+                if (m >= M) return;
+                float* dst = Y + static_cast<size_t>(m) * N + n0;
+                es::simd<float, 16> values = acc[mt].select<16, 1>(r * 16);
+                if (bias) values += bv;
+                if (add_to_y) values += es::gather<float, 16>(dst, cols, valid);
+                es::scatter<float, 16>(dst, cols, values, valid);
+            }
+        }
+    }
+};
+
+inline void launch_xmx(sycl::queue& q, const uint8_t* W, const sycl::half* packed, float* Y,
+                       int N, int K, int M, const float* bias, bool add_to_y) {
+    const sycl::range<2> tiles((static_cast<size_t>(N) + 15) / 16, (M + 31) / 32);
+    q.parallel_for(sycl::nd_range<2>(tiles, sycl::range<2>(1, 1)),
+                   EsimdPtq1XmxKernel{W, packed, Y, bias, N, K, M, add_to_y});
+}
 
 // Returns false (nothing launched) when the fast path does not apply; the caller then runs ptq10::launch_gemm.
 inline bool try_launch_gemm(sycl::queue& q, const uint8_t* W, const float* X, float* Y,
-                            int N, int K, int M, const float* bias, bool add_to_y, uint32_t type) {
+                            int N, int K, int M, const float* bias, bool add_to_y, uint32_t type,
+                            bool allow_xmx = false, const sycl::half* packed = nullptr) {
     if (type != GGML_PTQ1_0 || !fast_enabled()) return false;
     if (!q.is_in_order()) throw std::invalid_argument("PTQ1_0 kernels require an in-order SYCL queue");
     if (!shape_ok(W, X, Y, N, K, M)) return false;
+    if (packed && xmx_eligible(allow_xmx, N, K, M)) {
+        launch_xmx(q, W, packed, Y, N, K, M, bias, add_to_y);
+        return true;
+    }
     // Tile choice only changes which subgroup computes a (row, token); never the arithmetic.
     const bool wide_n = N >= 4096;
     if (M == 1) {
         if (wide_n) launch_tile<4, 1, false>(q, W, nullptr, X, Y, N, K, M, bias, add_to_y);
         else launch_tile<2, 1, false>(q, W, nullptr, X, Y, N, K, M, bias, add_to_y);
     } else if (wide_tokens(M)) {
+        // Keep SIMT Lossless on <2, 8>: T=16 crosses 64 GRFs per thread and halves XeCore SIMT occupancy
+        // (78.6 vs 127.8 tok/s on live B70 P256), whereas Balanced/Speed >= 16 takes EsimdPtq1XmxKernel (678+ tok/s).
         launch_tile<2, 8, false>(q, W, nullptr, X, Y, N, K, M, bias, add_to_y);
     } else {
         if (wide_n) launch_tile<4, 4, false>(q, W, nullptr, X, Y, N, K, M, bias, add_to_y);
@@ -315,12 +431,23 @@ inline bool try_launch_gemm(sycl::queue& q, const uint8_t* W, const float* X, fl
 // activations X [M, K]; act is [M, N]. Returns false (nothing launched) when the fused path does not
 // apply; the caller then runs gate, up and launch_swiglu separately (bit-identical result).
 inline bool launch_ptq1_gate_up_swiglu(sycl::queue& q, const uint8_t* Wgate, const uint8_t* Wup,
-                                       const float* X, float* act, int N, int K, int M) {
+                                       const float* X, float* act, int N, int K, int M,
+                                       bool allow_xmx = false, const sycl::half* packed = nullptr,
+                                       float* gate = nullptr, float* up = nullptr) {
     if (!fuse_gu_enabled()) return false;
     if (!q.is_in_order()) throw std::invalid_argument("PTQ1_0 kernels require an in-order SYCL queue");
     if (!shape_ok(Wgate, X, act, N, K, M) || !shape_ok(Wup, X, act, N, K, M)) return false;
+    if (gate && up && packed && xmx_eligible(allow_xmx, N, K, M) &&
+        static_cast<size_t>(M) * N <= std::numeric_limits<int>::max() - 255) {
+        launch_xmx(q, Wgate, packed, gate, N, K, M, nullptr, false);
+        launch_xmx(q, Wup, packed, up, N, K, M, nullptr, false);
+        ::b70::launch_swiglu(q, gate, up, act, M, N, false);
+        return true;
+    }
     if (M == 1) launch_tile<2, 1, true>(q, Wgate, Wup, X, act, N, K, M, nullptr, false);
-    else if (wide_tokens(M)) launch_tile<1, 8, true>(q, Wgate, Wup, X, act, N, K, M, nullptr, false);
+    else if (wide_tokens(M)) {
+        launch_tile<1, 8, true>(q, Wgate, Wup, X, act, N, K, M, nullptr, false);
+    }
     else launch_tile<2, 4, true>(q, Wgate, Wup, X, act, N, K, M, nullptr, false);
     return true;
 }

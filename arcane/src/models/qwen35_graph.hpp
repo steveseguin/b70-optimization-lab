@@ -377,6 +377,19 @@ public:
     }
 
     bool q8p_dpas_active() const { return q8p_dpas_enabled && quality_mode != QualityMode::Lossless; }
+    bool allow_ptq1_xmx() const { return quality_mode != QualityMode::Lossless && !verify_mode_on(); }
+
+    static const sycl::half* ptq1_xmx_input(sycl::queue& q, const float* X, int M, int K, int N, bool allow_xmx) {
+        if (!ptq1::xmx_eligible(allow_xmx, N, K, M) || !q.is_in_order()) return nullptr;
+        const size_t padded = (static_cast<size_t>(M) + 31u) / 32u * 32u;
+        // All graph inputs (including d_rot) are rank-owned allocations separate from the pool.
+        // acquire counts 16-bit elements, including the zero-filled rows loaded by the last M tile.
+        sycl::ext::oneapi::bfloat16* packed = nullptr;
+        float* unused_sums = nullptr;
+        xmx_scratch_pool().acquire(q, padded * static_cast<size_t>(K), 0, packed, unused_sums);
+        launch_xmx_split_x<1>(q, X, packed, nullptr, M, static_cast<int>(padded), K);
+        return reinterpret_cast<const sycl::half*>(packed);
+    }
 
     void launch_dense_gemm(sycl::queue& q, const DenseWeight& w, const float* X, float* Y,
                            int N, int K, int M, const float* bias = nullptr, bool add_to_y = false) const {
@@ -399,16 +412,19 @@ public:
                            const float* bias = nullptr, bool add_to_y = false, bool gdn_grouped = false) {
         const float* input = prism_active && rk.prism_forward.count(w.ptr) ? rotated_input(q, rk, X, M, K, gdn_grouped) : X;
         if (ptq10::is_prism_quant(w.type)) {
-            if (!ptq1::try_launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type))
+            const bool allow_xmx = allow_ptq1_xmx();
+            const sycl::half* packed = nullptr;
+            if (w.type == GGML_PTQ1_0 && allow_xmx && ptq1::shape_ok(w.ptr, input, Y, N, K, M))
+                packed = ptq1_xmx_input(q, input, M, K, N, allow_xmx);
+            if (!ptq1::try_launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type, allow_xmx, packed))
                 ptq10::launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type);
         }
         else
             launch_dense_gemm(q, w, input, Y, N, K, M, bias, add_to_y);
     }
 
-    // Wave-16W (B70_PTQ1_FUSE_GU, default 1): PTQ1_0 dense FFN gate + up + SwiGLU in one launch writing d_act.
-    // Both weights must see the same input (both rotated or both raw); the per-row dot products and the
-    // SwiGLU expression are those of the three-launch path, so d_act is bit-identical. False: nothing ran.
+    // Paired PTQ1 projections share one input (both rotated or both raw). The XMX path
+    // uses the rank's prefill-sized gate and up buffers. The lossless tile writes d_act directly.
     bool launch_ptq1_gate_up_swiglu(sycl::queue& q, RankState& rk, const LayerShard& lw, int M) {
         const DenseWeight& wg = lw.wgate;
         const DenseWeight& wu = lw.wup;
@@ -417,7 +433,13 @@ public:
         const bool rotate = prism_active && rk.prism_forward.count(wg.ptr);
         if (rotate != (prism_active && rk.prism_forward.count(wu.ptr) != 0)) return false;
         const float* input = rotate ? rotated_input(q, rk, rk.d_norm, M, cfg.n_embd, false) : rk.d_norm;
-        return ptq1::launch_ptq1_gate_up_swiglu(q, wg.ptr, wu.ptr, input, rk.d_act, ff_local, cfg.n_embd, M);
+        const bool allow_xmx = allow_ptq1_xmx();
+        const sycl::half* packed = nullptr;
+        if (allow_xmx && ptq1::shape_ok(wg.ptr, input, rk.d_gate, ff_local, cfg.n_embd, M) &&
+            ptq1::shape_ok(wu.ptr, input, rk.d_up, ff_local, cfg.n_embd, M))
+            packed = ptq1_xmx_input(q, input, M, cfg.n_embd, ff_local, allow_xmx);
+        return ptq1::launch_ptq1_gate_up_swiglu(q, wg.ptr, wu.ptr, input, rk.d_act, ff_local, cfg.n_embd, M,
+                                                allow_xmx, packed, rk.d_gate, rk.d_up);
     }
 
     std::vector<DeviceContext> devs;
@@ -1192,9 +1214,9 @@ public:
                 auto& rk = ranks[r];
                 auto& q = devs[r].q;
                 bool staged = false;
-                // Q8 planar weights can use DPAS without a mode-switch repack.
+                // Raw PTQ1 and planar Q8 can use DPAS without a mode-switch repack.
                 auto uses_dpas = [&](const DenseWeight& w) {
-                    return w.dense_dpas_repacked || (pack && q8p_dpas_enabled &&
+                    return w.dense_dpas_repacked || (pack && w.type == GGML_PTQ1_0) || (pack && q8p_dpas_enabled &&
                         q8p_dpas::can_launch_q8p_dpas_m8(q, w.type, w.ptr, rk.d_norm, rk.d_x, w.N, w.K, 1));
                 };
                 // A tied output head aliases the raw embedding lookup table.
@@ -1304,8 +1326,9 @@ public:
     int hc_max_ctx() const noexcept { return max_ctx; }
     HostCacheKey hc_key() const noexcept {
         auto key = hc_glue::make_key(q8_kv);
-        const bool uses_dpas = std::any_of(ranks.begin(), ranks.end(), [](const RankState& rk) { return rk.uses_quality_dpas; });
-        // A GDN state written by the XMX recurrence must never be restored into a lossless request.
+        const bool uses_dpas = (prism_active && quality_mode != QualityMode::Lossless) ||
+            std::any_of(ranks.begin(), ranks.end(), [](const RankState& rk) { return rk.uses_quality_dpas; });
+        // Mode-specific projections affect full-attention K/V as well as recurrent state.
         key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() ? QualityMode::Balanced : QualityMode::Lossless);
         return key;
     }

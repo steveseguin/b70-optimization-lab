@@ -326,6 +326,113 @@ def read_model_chat_template(model_path: str | Path) -> str:
         return ""
 
 
+# Issue #327: a Qwen safetensors pack (e.g. xebit4-qwen4, arch=qwen4exp) may ship without
+# chat_template.jinja or tokenizer_config.json["chat_template"]. Prompts for these archs are always
+# encoded by format_chat_segments; the template text decides tool-dialect detection
+# (chatml_qwen + <function=...> XML calls) and what /api/show reports, so an empty one silently
+# disabled tools. These built-ins follow the official templates' text-only grammar.
+_QWEN_CHATML_MACROS = r"""{%- macro render_content(content) -%}
+    {%- if content is string -%}{{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is string -%}{{- item -}}
+            {%- elif item.get('type') == 'text' -%}{{- item.get('text', '') | default('', true) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}{{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_tools(tools) -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}{{- (tool | tojson) ~ '\n' -}}{%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endmacro -%}
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- set fn = tool_call.function if tool_call.function is mapping else tool_call -%}
+        {{- '<tool_call>\n<function=' ~ fn.get('name', '') ~ '>\n' -}}
+        {%- if fn.get('arguments') is mapping -%}
+            {%- for arg_name, arg_value in fn.get('arguments') | items -%}
+                {{- '<parameter=' ~ arg_name ~ '>\n' ~ (arg_value if arg_value is string else arg_value | tojson) ~ '\n</parameter>\n' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+"""
+
+BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (issue #327 fallback; the model shipped none). -#}
+""" + _QWEN_CHATML_MACROS + r"""{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- set effort = reasoning_effort if reasoning_effort not in (none, 'off') else 'high' -%}
+{%- else -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.' -}}
+{%- if tools -%}{{- '\n\n' ~ render_tools(tools) -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {%- if role in ('system', 'user') -%}
+        {{- '<|im_start|>' ~ role ~ '\n' ~ render_content(message.get('content')) ~ '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' -%}
+        {{- '<|im_start|>assistant\n<think>' ~ (reasoning | trim) ~ '</think>' ~ (render_content(message.get('content')) | trim) -}}
+        {%- if message.get('tool_calls') -%}{{- render_tool_calls(message['tool_calls']) -}}{%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' ~ render_content(message.get('content')) ~ '\n<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}
+"""
+
+BUILTIN_QWEN35_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen3.5 ChatML template (issue #327 fallback; the model shipped none). -#}
+""" + _QWEN_CHATML_MACROS + r"""{%- if tools -%}
+    {{- '<|im_start|>system\n' ~ render_tools(tools) ~ '<|im_end|>\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {{- '<|im_start|>' ~ role ~ '\n' ~ render_content(message.get('content')) -}}
+    {%- if role == 'assistant' and message.get('tool_calls') -%}{{- render_tool_calls(message['tool_calls']) -}}{%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if enable_thinking is defined and enable_thinking is false -%}{{- '<think>\n\n</think>\n\n' -}}
+    {%- else -%}{{- '<think>\n' -}}{%- endif -%}
+{%- endif -%}
+"""
+
+_BUILTIN_CHAT_TEMPLATES = {
+    "qwen4exp": ("Qwen4 ChatML", BUILTIN_QWEN4_CHAT_TEMPLATE),
+    "qwen35": ("Qwen3.5 ChatML", BUILTIN_QWEN35_CHAT_TEMPLATE),
+    "qwen35moe": ("Qwen3.5 ChatML", BUILTIN_QWEN35_CHAT_TEMPLATE),
+}
+
+
+def resolve_chat_template(model_path: str | Path, arch: str) -> tuple[str, str]:
+    """(template, source): the model's own chat template, else the built-in for a Qwen ChatML arch.
+
+    source is "model" for a template read from the GGUF / tokenizer_config.json / chat_template.jinja,
+    "builtin:<name>" for the #327 fallback, and "" when neither exists.
+    """
+    template = read_model_chat_template(model_path)
+    if template:
+        return template, "model"
+    builtin = _BUILTIN_CHAT_TEMPLATES.get(arch)
+    if builtin is None:
+        return "", ""
+    return builtin[1], "builtin:" + builtin[0]
+
+
 def tool_markers(dialect: str, template: str = "") -> tuple[str, str]:
     if dialect == "mistral_deepseek" and _DEEPSEEK_FRAME[0] in template:
         return _DEEPSEEK_FRAME
@@ -5928,7 +6035,24 @@ def make_http_handler(
 
             replica = None
             gen_n = 0
+            cid = None
+            prompt_count = None
+            requested_output = None
+            phase = "prepare"
             image_request = ExitStack()
+
+            def log_request_failure(exc: Exception) -> str:
+                # Do not log prompts, request headers, token IDs, or raw exception text.
+                trace_id = cid or f"req-{uuid.uuid4().hex[:12]}"
+                api = "ollama" if ollama else "anthropic" if anthropic else "openai"
+                replica_index = replica.index if replica is not None else None
+                elapsed_ms = (time.perf_counter_ns() - clock.request_start) // 1_000_000
+                print(f"[universal_server] request_failure id={trace_id} api={api} stream={int(stream)} "
+                      f"phase={phase} replica={replica_index} prompt_tokens={prompt_count} "
+                      f"max_tokens={requested_output} elapsed_ms={elapsed_ms} error={type(exc).__name__}",
+                      file=sys.stderr, flush=True)
+                return trace_id
+
             try:
                 is_chat = ollama or anthropic or self.path == "/v1/chat/completions"
                 images: dict[str, Any] = {}
@@ -6058,6 +6182,8 @@ def make_http_handler(
                         f"effective context of {eng.ctx} tokens."
                     )
 
+                prompt_count = len(prompt_ids)
+                requested_output = max_tokens
                 stop_ids = [*extra_ids, *native_stops]
                 if eng.eos_id >= 0:
                     stop_ids.append(eng.eos_id)
@@ -6091,8 +6217,9 @@ def make_http_handler(
                 cached_tokens: int | None = 0
 
                 def note_prefill(restored: int | None) -> None:
-                    nonlocal cached_tokens
+                    nonlocal cached_tokens, phase
                     clock.prefill()
+                    phase = "generate-after-prefill-marker"
                     cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
 
                 cancel_ev = threading.Event()
@@ -6103,6 +6230,8 @@ def make_http_handler(
 
                 def generate(on_token: Callable[[int], None], emit_bytes: Callable[[bytes], None],
                              on_flush: Callable[[], None] | None = None) -> tuple[int, str]:
+                    nonlocal phase
+                    phase = "generate-before-prefill-marker"
                     # Match decoded pieces so a stop can begin inside one token and end in a later WM reply.
                     matcher = _StopStrings(text_stops)
                     consumed = 0
@@ -6136,9 +6265,11 @@ def make_http_handler(
                     except concurrent.futures.CancelledError:
                         clock.finish()
                         if matcher.matched:
+                            phase = "respond"
                             return consumed, "stop"
                         raise
                     clock.finish()
+                    phase = "respond"
                     if matcher.matched:
                         return consumed, "stop"
                     if matcher.pending:
@@ -6164,6 +6295,7 @@ def make_http_handler(
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-ndjson" if ollama else "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Arcane-Trace-Id", cid)
                     for name, value in extra_hdrs.items():
                         self.send_header(name, value)
                     self.send_header("Connection", "close")
@@ -6332,6 +6464,7 @@ def make_http_handler(
                         cancel_ev.set()
                     except Exception as exc:
                         cancel_ev.set()
+                        log_request_failure(exc)
                         error = {"error": {"message": str(exc), "type": "server_error"}}
                         try:
                             if anth is not None:
@@ -6423,8 +6556,10 @@ def make_http_handler(
                     pass
             except Exception as exc:
                 try:
+                    trace_id = log_request_failure(exc)
                     self._json(500, error_body(str(exc), "api_error") if anthropic
-                               else {"error": str(exc) if ollama else {"message": str(exc)}})
+                               else {"error": str(exc) if ollama else {"message": str(exc)}},
+                               extra_headers={**extra_hdrs, "X-Arcane-Trace-Id": trace_id})
                 except Exception:
                     pass
             finally:
@@ -6585,6 +6720,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.audio_helper:
             audio_helper = AudioHelper.from_spec(args.audio_helper)
             _register_close(resources, "audio helper", audio_helper.close)
+        chat_template, template_source = resolve_chat_template(args.model, eng.arch)
+        if template_source.startswith("builtin:"):
+            print(f"[universal_server] model ships no chat_template (chat_template.jinja / tokenizer_config.json); "
+                  f"using built-in {template_source[8:]} template for arch={eng.arch}", file=sys.stderr, flush=True)
         handler_cls = make_http_handler(
             pool=pool,
             tok=tok,
@@ -6594,7 +6733,7 @@ def main(argv: list[str] | None = None) -> int:
             default_card=args.card,
             strict_params=args.strict_params,
             tool_dialect=args.tool_dialect,
-            chat_template=read_model_chat_template(args.model),
+            chat_template=chat_template,
             vision_helper=vision_helper,
             audio_helper=audio_helper,
             video_audio=args.video_audio,

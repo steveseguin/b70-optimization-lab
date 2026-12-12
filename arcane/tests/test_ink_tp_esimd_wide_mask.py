@@ -7,6 +7,9 @@
 2. Issue #128 Arm A (Inkling2WideGraph::supports_wide_mask / forward_wide_batch_masked)
    skipping the vocabulary head when all needs_logits[b] == 0 while advancing slot
    positions/parities identically and honoring B70_WIDE_SKIP_UNUSED_LM=0.
+3. Wave-16Y (#128 Arm A): NativeInklingEngine::decode_wide_masked (inkling2_tu.cpp) checks the mask length and
+   the wide request, resets reused slots (pos 0 on a slot holding a sequence) before
+   Inkling2WideGraph::forward_wide_batch_masked, and b70_engine's WN dispatch can see it.
 """
 from __future__ import annotations
 
@@ -19,6 +22,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 TP_HDR = ROOT / "include/runtime/tp_p2p_ink.hpp"
 WIDE_HDR = ROOT / "src/models/inkling2_wide.hpp"
+INK_TU = ROOT / "src/models/inkling2_tu.cpp"
+FACTORIES_HDR = ROOT / "src/models/model_factories.hpp"
+ENGINE_TOOL = ROOT / "tools/b70_engine.cpp"
 
 
 def _extract_between(src: str, start_marker: str, end_marker: str) -> str:
@@ -375,6 +381,88 @@ int main() {{
             cxx = os.environ.get("CXX", "g++")
             subprocess.run(
                 [cxx, "-std=c++20", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", "-x", "c++", "-", "-o", str(exe)],
+                input=cpp,
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True, timeout=30)
+
+    def test_native_inkling_engine_decode_wide_masked(self) -> None:
+        tu_src = INK_TU.read_text(encoding="utf-8")
+        self.assertIn("void decode_wide_masked(", FACTORIES_HDR.read_text(encoding="utf-8"))
+        self.assertIn("requires { eng.decode_wide_masked(toks, slots, pos_arr, needs, out_next); }",
+                      ENGINE_TOOL.read_text(encoding="utf-8"))
+        body = _extract_between(tu_src, "void NativeInklingEngine::decode_wide_masked(", "\n}\n") + "\n}\n"
+        cpp = f"""
+#include <cassert>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace b70 {{
+struct ModelGraph {{ virtual ~ModelGraph() = default; }};
+struct Inkling2WideGraph : ModelGraph {{
+    std::vector<int> pos = std::vector<int>(4, 0);
+    std::vector<std::string> log;
+    int seq_pos(int s) const {{ return pos[size_t(s)]; }}
+    void reset_seq(int s) {{ log.push_back("reset" + std::to_string(s)); pos[size_t(s)] = 0; }}
+    void forward_wide_batch_masked(const int32_t*, const int32_t* slots, const int32_t* pos_arr, int B,
+                                   const uint8_t* needs, int32_t* out) {{
+        log.push_back("masked" + std::to_string(B));
+        bool any = false;
+        for (int b = 0; b < B; ++b) any = any || needs[b] != 0;
+        for (int b = 0; b < B; ++b) {{
+            assert(pos[size_t(slots[b])] == pos_arr[b]);   // a reused slot was reset first
+            out[b] = any ? 100 + b : -1;
+            pos[size_t(slots[b])] = pos_arr[b] + 1;
+        }}
+    }}
+}};
+struct NativeInklingEngine {{
+    std::unique_ptr<ModelGraph> graph = std::make_unique<Inkling2WideGraph>();
+    std::string err;
+    std::string wide_request_error(const std::vector<int32_t>&, const std::vector<int32_t>&,
+                                   const std::vector<int32_t>&) const {{ return err; }}
+    void decode_wide_masked(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                            const std::vector<int32_t>& pos_arr, const std::vector<uint8_t>& needs_logits,
+                            std::vector<int32_t>& out_next);
+}};
+{body}
+}} // namespace b70
+
+static bool throws(b70::NativeInklingEngine& e, std::vector<uint8_t> needs) {{
+    std::vector<int32_t> out;
+    try {{ e.decode_wide_masked({{1, 2}}, {{1, 2}}, {{0, 3}}, needs, out); }}
+    catch (const std::invalid_argument& ex) {{ return std::string(ex.what()).rfind("decode_wide_masked: ", 0) == 0; }}
+    return false;
+}}
+
+int main() {{
+    b70::NativeInklingEngine e;
+    auto* w = static_cast<b70::Inkling2WideGraph*>(e.graph.get());
+    w->pos = {{0, 7, 3, 0}};
+    std::vector<int32_t> out;
+    e.decode_wide_masked({{11, 22}}, {{1, 2}}, {{0, 3}}, {{0, 0}}, out);
+    assert((w->log == std::vector<std::string>{{"reset1", "masked2"}}));
+    assert(out.size() == 2 && out[0] == -1 && out[1] == -1);
+    assert(w->pos[1] == 1 && w->pos[2] == 4);
+    e.decode_wide_masked({{11, 22}}, {{1, 2}}, {{1, 4}}, {{0, 1}}, out);
+    assert(out[0] == 100 && out[1] == 101 && w->log.size() == 3);
+    w->log.clear();
+    assert(throws(e, {{1}}));                     // one mask row for two tokens
+    e.err = "slot 9 is out of range";
+    assert(throws(e, {{1, 1}}));
+    assert(w->log.empty());                       // nothing reset or run on a rejected request
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_ink_decode_wide_masked"
+            cxx = os.environ.get("CXX", "g++")
+            subprocess.run(
+                [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-", "-o", str(exe)],
                 input=cpp,
                 text=True,
                 check=True,

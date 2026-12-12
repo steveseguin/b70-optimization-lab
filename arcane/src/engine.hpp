@@ -192,13 +192,13 @@ public:
         }
         std::fprintf(
             stderr,
-            "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s (TP=%zu) | "
+            "[b70_engine] Loaded %s (arch=%s%s, L=%d, E=%d, FF=%d, H=%d/%d, HD=%d, V=%d) on card(s) %s%s (TP=%zu) | "
             "ctx=%d slots=%d kv=%s %s%s mtp=%s | VRAM=%.2f GiB | %.2fs\n",
             cfg.name.c_str(), cfg.arch.c_str(),
             cfg.expert_count > 0 ? (" MoE " + std::to_string(cfg.expert_count) + "x" + std::to_string(cfg.expert_used_count)).c_str() : "",
             cfg.n_layers, cfg.n_embd, cfg.n_ff,
             cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.vocab_size,
-            card_s.c_str(), cards.size(),
+            card_s.c_str(), engine_cards_pci_tag(cards).c_str(), cards.size(),
             max_ctx, wide_slots, kv_name(), quality_desc(" ").c_str(), wire_desc(" ").c_str(),
             mtp_s.c_str(),
             static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0), load_s

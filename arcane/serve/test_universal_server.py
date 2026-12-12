@@ -1090,6 +1090,80 @@ class HttpTokenizerLockTest(unittest.TestCase):
 
 
 
+class HttpRequestFailureTraceTest(unittest.TestCase):
+    def _post(self, *, stream=False, prefill=False, fail=True, encode_fail=False, invalid=False):
+        worker = server.EngineWorker.__new__(server.EngineWorker)
+        worker.arch, worker.eos_id = "phi3", -1
+        replica = server.ReplicaWorker(0, "0", worker, None)
+        pool = server.ReplicaPool([replica])
+        helper = server.TokHelper.__new__(server.TokHelper)
+        helper.lock = threading.Lock()
+        helper.p = Mock()
+        helper.p.stdout.readline.return_value = b"I 11\n"
+        if encode_fail:
+            helper.p.stdout.readline.side_effect = RuntimeError("private encoder detail")
+        handler = server.make_http_handler(pool, helper, "tokhelper", "mock", ["0"], 0)
+
+        def generate(prompt_ids, *_args, on_prefill, **_kwargs):
+            self.assertEqual(prompt_ids, [11])
+            if prefill:
+                on_prefill(0)
+            if fail:
+                raise RuntimeError("private worker detail")
+            return 0, "stop"
+
+        worker.generate_with_reason = generate
+        h = handler.__new__(handler)
+        req = {"prompt": "private prompt", "max_tokens": 42, "stream": stream}
+        if invalid:
+            req["stop"] = [0]
+        raw = json.dumps(req).encode()
+        h.path, h.rfile, h.wfile = "/v1/completions", io.BytesIO(raw), io.BytesIO()
+        h.headers = {"Content-Length": str(len(raw)), "X-Request-Id": "private header"}
+        h.send_response = Mock()
+        h.send_header, h.end_headers = Mock(), Mock()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            h.do_POST()
+        self.assertEqual(replica.in_flight, 0)
+        return h, stderr.getvalue()
+
+    def _assert_trace(self, h, log, phase, prompt, output):
+        headers = dict(call.args for call in h.send_header.call_args_list)
+        trace_id = headers["X-Arcane-Trace-Id"]
+        self.assertIn(f"id={trace_id} api=openai", log)
+        self.assertIn(f"phase={phase} replica=0 prompt_tokens={prompt} max_tokens={output}", log)
+        self.assertIn("error=RuntimeError", log)
+        self.assertEqual(len(log.splitlines()), 1)
+        self.assertEqual(headers["X-Request-Id"], "private header")
+        self.assertNotIn("private", log)
+
+    def test_nonstream_failure_before_prefill_marker_has_trace_and_keeps_body(self):
+        h, log = self._post()
+        h.send_response.assert_called_once_with(500)
+        self.assertEqual(json.loads(h.wfile.getvalue()), {"error": {"message": "private worker detail"}})
+        self._assert_trace(h, log, "generate-before-prefill-marker", 1, 42)
+
+    def test_stream_failure_after_prefill_marker_keeps_single_http_response(self):
+        h, log = self._post(stream=True, prefill=True)
+        h.send_response.assert_called_once_with(200)
+        self.assertIn(b'"type": "server_error"', h.wfile.getvalue())
+        self.assertTrue(h.wfile.getvalue().endswith(b"data: [DONE]\n\n"))
+        self._assert_trace(h, log, "generate-after-prefill-marker", 1, 42)
+
+    def test_preparation_failure_has_trace_without_inventing_token_counts(self):
+        h, log = self._post(encode_fail=True, stream=True)
+        h.send_response.assert_called_once_with(500)
+        self._assert_trace(h, log, "prepare", None, None)
+
+    def test_success_and_invalid_request_are_not_logged_as_server_failures(self):
+        for invalid, status in ((False, 200), (True, 400)):
+            with self.subTest(status=status):
+                h, log = self._post(fail=False, invalid=invalid)
+                h.send_response.assert_called_once_with(status)
+                self.assertEqual(log, "")
+
+
 class PromptLookupWorkerTest(unittest.TestCase):
     """Wave-16K: --lookup K forwarding, validation and the older-binary fail-closed handshake."""
 
@@ -1206,6 +1280,103 @@ class MultimodalServingTest(unittest.TestCase):
             server.VisionHelper("http://127.0.0.1:1", mode="fast")
         with self.assertRaisesRegex(ValueError, "URL"):
             server.VisionHelper("ftp://127.0.0.1:1")
+
+
+class BuiltinChatTemplateFallbackTest(unittest.TestCase):
+    """Issue #327: a qwen4exp safetensors pack without a chat template keeps Qwen ChatML + tools."""
+
+    MESSAGES = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "What is 2+2?"},
+        {"role": "assistant", "content": " 4 ", "reasoning_content": " add "},
+        {"role": "tool", "content": "sunny"},
+        {"role": "user", "content": [{"type": "text", "text": "And 3+3?"}]},
+    ]
+
+    def make_pack(self, root, *, template=None, config_template=None):
+        pack = os.path.join(root, "xebit4-qwen4")
+        os.makedirs(pack)
+        with open(os.path.join(pack, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump({"architectures": ["Qwen4ForConditionalGeneration"], "model_type": "qwen4"}, fh)
+        tokenizer_config = {"eos_token": "<|im_end|>"}
+        if config_template is not None:
+            tokenizer_config["chat_template"] = config_template
+        with open(os.path.join(pack, "tokenizer_config.json"), "w", encoding="utf-8") as fh:
+            json.dump(tokenizer_config, fh)
+        with open(os.path.join(pack, "model.safetensors.index.json"), "w", encoding="utf-8") as fh:
+            json.dump({"weight_map": {}}, fh)
+        if template is not None:
+            with open(os.path.join(pack, "chat_template.jinja"), "w", encoding="utf-8") as fh:
+                fh.write(template)
+        return pack
+
+    def test_qwen4exp_safetensors_pack_without_template_uses_builtin_chatml(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            pack = self.make_pack(root)
+            self.assertEqual(server.read_model_chat_template(pack), "")
+            for model_path in (pack, os.path.join(pack, "model.safetensors.index.json")):
+                template, source = server.resolve_chat_template(model_path, "qwen4exp")
+                self.assertEqual(source, "builtin:Qwen4 ChatML")
+                self.assertIs(template, server.BUILTIN_QWEN4_CHAT_TEMPLATE)
+        for needle in ("<|im_start|>", "<|im_end|>", "<think>", "</think>", "enable_thinking",
+                       "Reasoning effort is set to", "<tool_call>", "<function="):
+            self.assertIn(needle, template)
+        # Tools are no longer silently disabled: auto detection picks the Qwen XML tool grammar.
+        self.assertEqual(server.detect_tool_dialect(template), "chatml_qwen")
+        call = server.ToolPrompt("chatml_qwen", template).call("weather", {"city": "Paris"}, example=True)
+        self.assertIn("<function=weather>", call)
+        self.assertIn("<parameter=city>\nParis\n</parameter>", call)
+
+    def test_qwen35_archs_get_builtin_and_model_template_wins(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            pack = self.make_pack(root)
+            for arch in ("qwen35", "qwen35moe"):
+                template, source = server.resolve_chat_template(pack, arch)
+                self.assertEqual(source, "builtin:Qwen3.5 ChatML")
+                self.assertEqual(server.detect_tool_dialect(template), "chatml_qwen")
+            for arch in ("gemma4", "llama", "inkling2", "lfm2"):
+                self.assertEqual(server.resolve_chat_template(pack, arch), ("", ""))
+        with tempfile.TemporaryDirectory() as root:
+            pack = self.make_pack(root, template="{{ messages }}custom-jinja")
+            self.assertEqual(server.resolve_chat_template(pack, "qwen4exp"), ("{{ messages }}custom-jinja", "model"))
+        with tempfile.TemporaryDirectory() as root:
+            pack = self.make_pack(root, template="ignored", config_template="tokcfg-template")
+            self.assertEqual(server.resolve_chat_template(pack, "qwen4exp"), ("tokcfg-template", "model"))
+
+    def flat(self, arch, **kwargs):
+        segs, _, _ = server.format_chat_segments(arch, self.MESSAGES, "xebit4-qwen4", **kwargs)
+        return "".join(text for text, _ in segs)
+
+    def test_builtin_templates_render_what_the_server_encodes(self):
+        try:
+            import jinja2
+        except ImportError:
+            self.skipTest("jinja2 not installed")
+        env = jinja2.Environment()
+        qwen4 = env.from_string(server.BUILTIN_QWEN4_CHAT_TEMPLATE)
+        for kwargs, effort in (({"enable_thinking": False}, "off"),
+                               ({"enable_thinking": True}, "high"),
+                               ({"reasoning_effort": "low"}, "low"),
+                               ({"enable_thinking": True, "reasoning_effort": "xhigh"}, "xhigh")):
+            with self.subTest(arch="qwen4exp", **kwargs):
+                rendered = qwen4.render(messages=self.MESSAGES, add_generation_prompt=True, **kwargs)
+                expected = self.flat("qwen4exp", enable_thinking=effort != "off", reasoning_effort=effort)
+                self.assertEqual(rendered, expected)
+                self.assertTrue(rendered.startswith("<|im_start|>system\nReasoning effort is set to "))
+                self.assertEqual(rendered.endswith("<think></think>"), effort == "off")
+        qwen35 = env.from_string(server.BUILTIN_QWEN35_CHAT_TEMPLATE)
+        msgs35 = [m for m in self.MESSAGES if m["role"] != "assistant"]
+        for enable_thinking in (False, True):
+            with self.subTest(arch="qwen35", enable_thinking=enable_thinking):
+                rendered = qwen35.render(messages=msgs35, add_generation_prompt=True, enable_thinking=enable_thinking)
+                segs, _, _ = server.format_chat_segments("qwen35", msgs35, "q", enable_thinking=enable_thinking)
+                self.assertEqual(rendered, "".join(text for text, _ in segs))
+        tools = [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]
+        with_tools = qwen4.render(messages=self.MESSAGES[:2], tools=tools, add_generation_prompt=True)
+        self.assertIn("<tools>\n{", with_tools)
+        self.assertIn("<tool_call>\n<function={function-name}>", with_tools)
 
 
 if __name__ == "__main__":

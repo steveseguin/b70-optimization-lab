@@ -1,0 +1,45 @@
+{
+  "wave": "Wave-16Y",
+  "timestamp_utc": "2026-12-12T01:43:37.550522+00:00",
+  "total_new_gpu_faults": 0,
+  "track_b_pci_bdf_332": {
+    "mask0_bdf": "0000:03:00.0",
+    "mask4_bdf": "0000:a3:00.0",
+    "tp2_bdfs": [
+      "0000:03:00.0",
+      "0000:23:00.0"
+    ]
+  },
+  "track_b_ink_wide_masked_128": {
+    "zero_demand_ms": 72.91,
+    "with_head_ms": 13.22,
+    "slot_reuse_ok": true
+  },
+  "track_a_bonsai_27b_xmx_t8": {
+    "lossless_t8": {
+      "0ulp_vs_legacy": true,
+      "o_mode_010_0ulp": true,
+      "p256_ms": 2034.54,
+      "p256_tok_s": 125.8,
+      "p1024_ms": 8106.43,
+      "p1024_tok_s": 126.3,
+      "t16_discarded_reason": "T=16 crossed >64 GRF/thread and halved XeCore SIMT occupancy (78.6 vs ~128 tok/s T=8); restored <2,8>/<1,8> for 0.0% Lossless regression"
+    },
+    "balanced_xmx_abba": {
+      "p256_t16_ms": 3136.32,
+      "p256_xmx_ms": 377.39,
+      "p256_t16_tok_s": 81.6,
+      "p256_xmx_tok_s": 678.3,
+      "p256_xmx_vs_t16_x": 8.311,
+      "p256_xmx_vs_w16w_x": 5.226,
+      "p1024_t16_ms": 12562.4,
+      "p1024_xmx_ms": 1538.8,
+      "p1024_t16_tok_s": 81.5,
+      "p1024_xmx_tok_s": 665.5,
+      "p1024_xmx_vs_t16_x": 8.164,
+      "decode_mtp3_tok_s": 38.91,
+      "p256_t8_lossless_tok_s": 125.8,
+      "p256_xmx_vs_t8_x": 5.391
+    }
+  }
+}

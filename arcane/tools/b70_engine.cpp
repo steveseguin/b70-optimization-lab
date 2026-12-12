@@ -458,8 +458,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                     if constexpr (requires { eng.decode_wide_masked(toks, slots, pos_arr, needs, out_next); }) {
                         eng.decode_wide_masked(toks, slots, pos_arr, needs, out_next);
                     } else {
-                        // Engines without masked decode (e.g. NativeInklingEngine) keep their full decode_wide
-                        // path so per-slot reuse resets (pos == 0) still run cleanly.
+                        // Fallback for any engine wrapper that does not implement decode_wide_masked.
                         eng.decode_wide(toks, slots, pos_arr, out_next);
                     }
                 }

@@ -209,14 +209,17 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
     }
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-                 "[b70_engine] Loaded %s (arch=%s, native Inkling2%sGraph%s) on card(s) %s (TP=%zu) | ctx=%d slots=%d "
+                 "[b70_engine] Loaded %s (arch=%s, native Inkling2%sGraph%s) on card(s) %s%s (TP=%zu) | ctx=%d slots=%d "
                  "kv=f16 %s spec=%s | VRAM=%.2f GiB%s | %.2fs\n",
-                 cfg.name.c_str(), cfg.arch.c_str(), wide ? "Wide" : "", extra.c_str(), card_s.c_str(), cards.size(),
+                 cfg.name.c_str(), cfg.arch.c_str(), wide ? "Wide" : "", extra.c_str(), card_s.c_str(),
+                 cards_pci_tag(cards).c_str(), cards.size(),
                  max_ctx, wide_slots, quality_desc(" ").c_str(), graph->spec_kind(),
                  double(graph->total_vram_bytes()) / double(1u << 30), per_card.c_str(), load_s);
 }
 
 NativeInklingEngine::~NativeInklingEngine() = default;
+
+std::string engine_cards_pci_tag(const std::vector<int>& cards) { return cards_pci_tag(cards); }
 
 bool NativeInklingEngine::host_cache_active() const {
     return !graph->sampling_active() && (impl->snapshots || impl->held.held());
@@ -394,6 +397,23 @@ void NativeInklingEngine::decode_wide(const std::vector<int32_t>& tokens, const 
     out_next.resize(tokens.size());
     graph->forward_wide_batch(tokens.data(), slots.data(), pos_arr.data(), static_cast<int>(tokens.size()),
                               out_next.data());
+}
+
+void NativeInklingEngine::decode_wide_masked(const std::vector<int32_t>& tokens, const std::vector<int32_t>& slots,
+                                             const std::vector<int32_t>& pos_arr,
+                                             const std::vector<uint8_t>& needs_logits, std::vector<int32_t>& out_next) {
+    if (needs_logits.size() != tokens.size())
+        throw std::invalid_argument("decode_wide_masked: " + std::to_string(needs_logits.size()) + " mask rows for " +
+                                    std::to_string(tokens.size()) + " tokens");
+    if (const std::string err = wide_request_error(tokens, slots, pos_arr); !err.empty())
+        throw std::invalid_argument("decode_wide_masked: " + err);
+    auto* w = dynamic_cast<Inkling2WideGraph*>(graph.get());
+    // Slot reuse: position 0 on a slot holding a sequence starts a new one there (as decode_wide).
+    for (size_t i = 0; i < tokens.size(); ++i)
+        if (pos_arr[i] == 0 && w->seq_pos(slots[i]) != 0) w->reset_seq(slots[i]);
+    out_next.resize(tokens.size());
+    w->forward_wide_batch_masked(tokens.data(), slots.data(), pos_arr.data(), static_cast<int>(tokens.size()),
+                                 needs_logits.data(), out_next.data());
 }
 
 } // namespace b70
