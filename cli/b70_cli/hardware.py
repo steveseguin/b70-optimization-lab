@@ -477,6 +477,19 @@ def build_sycl_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def gpu_filter_warning() -> str | None:
+    """Report inherited filters without probing or guessing native ordinals."""
+    active = [key for key in ("ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR", "SYCL_DEVICE_FILTER")
+              if key in os.environ]
+    if not active:
+        return None
+    return (
+        f"GPU filters are set ({', '.join(active)}). PCI inventory IDs and availability "
+        "do not describe filtered runtime card ordinals. Check the native startup PCI "
+        "addresses before relying on a card number."
+    )
+
+
 def run_doctor(repo_root: Path | None = None) -> DoctorReport:
     glibc_ver, glibc_ok = parse_glibc_version()
     gpus = detect_intel_gpus(include_bars=True)
@@ -495,9 +508,11 @@ def run_doctor(repo_root: Path | None = None) -> DoctorReport:
 
     warnings: list[str] = []
     fixes: list[str] = []
+    if warning := gpu_filter_warning():
+        warnings.append(warning)
     for gpu in gpus:
         if gpu.full_bar is False:
-            warnings.append(f"Card {gpu.index} PCIe Resizable BAR aperture is smaller than its VRAM "
+            warnings.append(f"PCI inventory ID {gpu.index} PCIe Resizable BAR aperture is smaller than its VRAM "
                             f"({gpu.bar_aperture_bytes / 1024**2:g} MiB vs {gpu.vram_gib:g} GiB)")
     if "MemAvailable" in meminfo and ram_avail < 2:
         warnings.append(f"Low host RAM headroom ({ram_avail:.1f} GiB available)")

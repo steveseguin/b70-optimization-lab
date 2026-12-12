@@ -29,7 +29,10 @@ from .downloader import (
     install_inkling2_release,
     pull_model,
 )
-from .hardware import check_asr_helper, get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
+from .hardware import (
+    check_asr_helper, get_b70_home, gpu_filter_warning, report_to_dict, run_doctor,
+    sample_gpus_with_telemetry,
+)
 from .planner import (
     TOOL_DIALECTS,
     VALID_PROFILES,
@@ -400,6 +403,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"FFmpeg        : {rep.ffmpeg or 'not found'} | ffprobe {rep.ffprobe or 'not found'} (optional)")
     print(f"ASR helper    : {rep.asr_helper['detail']} (optional)")
     print(f"Intel GPUs    : {len(rep.gpus)} detected ({rep.b70_count} Arc Pro B70, {len(rep.free_b70_cards)} free)")
+    if rep.gpus:
+        print("  PCI inventory IDs (not verified runtime ordinals):")
     for g in rep.gpus:
         state = f"BUSY ({g.owner})" if g.busy else "FREE"
         print(f"  [{g.index}] {g.pci_slot}  {g.name}  — {state}")
@@ -1120,6 +1125,10 @@ def cmd_info(args: argparse.Namespace) -> int:
     elif draft["kind"] == "PromptLookup":
         cmd.extend(["--lookup", "4"])
     info["launch_command"] = shlex.join(cmd)
+    if warning := gpu_filter_warning():
+        info["warnings"].append(
+            f"{warning} The suggested command has not been checked under these filters."
+        )
     if args.json:
         print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0

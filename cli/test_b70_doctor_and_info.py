@@ -112,6 +112,19 @@ class TestPassiveDoctor(OfflineCase):
         self.assertFalse(result["asr_helper"]["ok"])
         self.memory.assert_called_once()
 
+    def test_filtered_doctor_identifies_inventory_and_keeps_pci_address(self):
+        for key in ("ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR", "SYCL_DEVICE_FILTER"):
+            with self.subTest(key=key), mock.patch.dict(hardware.os.environ, {key: "filter-value"}):
+                result = self.cli("doctor", "--json")
+                warning = next(w for w in result["warnings"] if "GPU filters" in w)
+                self.assertIn(key, warning)
+                self.assertNotIn("filter-value", warning)
+                self.assertEqual(result["gpus"][0]["pci_slot"], self.slot.name)
+                self.assertEqual(result["free_b70_cards"], [0])
+                output = self.cli("doctor")
+                self.assertIn("PCI inventory IDs (not verified runtime ordinals)", output)
+                self.assertIn(warning, output)
+
     def test_small_aperture_and_low_headroom(self):
         with (self.slot / "resource0").open("wb") as f:
             f.truncate(256 << 20)
@@ -260,6 +273,19 @@ class TestModelInfo(OfflineCase):
         text = self.cli("info", model, "--cards", "4,2", "--ctx", "64k")
         for label in ("Weights", "KV cache", "Headroom", "Recommended", "PromptLookup", result["launch_command"]):
             self.assertIn(label, text)
+
+    def test_filtered_info_marks_command_unchecked_without_changing_estimate(self):
+        for options in ((), ("--cards", "4",)):
+            expected = self.info("qwen4", *options)
+            with self.subTest(options=options), mock.patch.dict(hardware.os.environ, {
+                "ZE_AFFINITY_MASK": "4", "ONEAPI_DEVICE_SELECTOR": "level_zero:gpu",
+            }):
+                result = self.info("qwen4", *options)
+                warning = result["warnings"].pop()
+                self.assertIn("ZE_AFFINITY_MASK, ONEAPI_DEVICE_SELECTOR", warning)
+                self.assertIn("suggested command has not been checked", warning)
+                self.assertIn(warning, self.cli("info", "qwen4", *options))
+                self.assertEqual(result, expected)
 
     def test_catalog_offline_defaults_no_cards_and_mode(self):
         self.cards.return_value = []
