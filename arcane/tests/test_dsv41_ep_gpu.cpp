@@ -373,6 +373,18 @@ void test_dspark_activation_span_cpu() {
     }
     CHECK(tested == 684);
     std::printf("DSpark EP6 activation span: %d full-width copy cases with canaries\n", tested);
+    // General target ep6_activation_span across M=1, M=6, and M=64 (including tail/interior spans).
+    {
+        CHECK(ep6_activation_span({}, 64, true).count == 0);
+        const std::vector<EpRankHit> one{{0, 0, 0, 1.0f}};
+        CHECK(ep6_activation_span(one, 1, true).first == 0 && ep6_activation_span(one, 1, true).count == 1);
+        const std::vector<EpRankHit> span6{{2, 0, 0, 1.0f}, {4, 3, 5, 0.5f}};
+        CHECK(ep6_activation_span(span6, 6, true).first == 2 && ep6_activation_span(span6, 6, true).count == 3);
+        CHECK(ep6_activation_span(span6, 6, false).first == 0 && ep6_activation_span(span6, 6, false).count == 6);
+        const std::vector<EpRankHit> span64{{17, 1, 2, 1.0f}, {51, 4, 9, 0.5f}};
+        CHECK(ep6_activation_span(span64, 64, true).first == 17 && ep6_activation_span(span64, 64, true).count == 35);
+        CHECK(ep6_activation_span(span64, 64, false).first == 0 && ep6_activation_span(span64, 64, false).count == 64);
+    }
 }
 
 void test_dspark_combine_cpu() {
@@ -747,6 +759,8 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
                     comm.queue(owner).memcpy(fx.sh[owner].p, fx.st_src[owner].p, n * 4);
                 };
                 fx.out[owner].poison();
+                if ((pat & 1) == 0)
+                    (void)comm.try_enqueue_preexport_x(owner, fx.x[owner].as<float>(), M);
                 const double before = report_gather ? comm.stats(Dsv41Ep6Comm::kExchange).seconds : 0.0;
                 const auto plan = with_sh
                     ? comm.exchange_moe_ep6(owner, M, fx.x[owner].as<float>(), ids.data(), w.data(), run_local,
@@ -873,6 +887,72 @@ ArmResult run_arm(const std::array<sycl::queue*, kEpRanks>& qs, Fixture& fx, EpP
     CHECK(throws<std::invalid_argument>([&] {
         comm.handoff_embedding(4, 6, fx.embd_src.as<float>(), fx.x[owner].as<float>(), 1);
     }));
+    // Direct combine odd-D scalar (Vec4=false), unaligned Vec4=false fallback, !HasShexp -0.0f parity,
+    // and both TopK=6 / TopK=3 (DSpark) 0-ULP parity vs CPU oracle.
+    if (mode == EpP2pMode::On) {
+        auto& q0 = *qs[0];
+        auto run_dc_case = [&](int topk, int D_case, bool with_shexp, bool unalign_out) {
+            constexpr int M_dc = 3;
+            std::vector<float> h_ranks[kEpRanks];
+            for (int r = 0; r < kEpRanks; ++r) h_ranks[r].resize(size_t(M_dc * 2) * D_case);
+            std::vector<float> h_sh(size_t(M_dc) * D_case), h_slots(size_t(M_dc) * topk * D_case),
+                want(size_t(M_dc) * D_case);
+            EpDirectSlotMap96 smap{};
+            std::array<int, kEpRanks> nxt{};
+            for (int m = 0; m < M_dc; ++m) {
+                for (int k = 0; k < topk; ++k) {
+                    const int r = (m + k * 2) % kEpRanks;
+                    const int hidx = nxt[size_t(r)]++;
+                    smap.set(m * topk + k, uint16_t((uint16_t(r) & 7u) | (uint16_t(hidx) << 3)));
+                    for (int d = 0; d < D_case; ++d) {
+                        const float v = (d == 0) ? -0.0f : ((d == 1 && k < 2) ? -0.0f : rng.uniform(-2.0f, 2.0f));
+                        h_ranks[r][size_t(hidx) * D_case + d] = v;
+                        h_slots[(size_t(m) * topk + k) * D_case + d] = v;
+                    }
+                }
+            }
+            for (auto& v : h_sh) v = rng.uniform(-1.0f, 1.0f);
+            if (topk == kDsparkTopK)
+                combine_dspark_ep6_slots_cpu(h_slots.data(), with_shexp ? h_sh.data() : nullptr, want.data(), M_dc,
+                                             D_case);
+            else
+                combine_ep6_slots_cpu(h_slots.data(), with_shexp ? h_sh.data() : nullptr, want.data(), M_dc, D_case);
+            std::array<void*, kEpRanks> dev_p{};
+            for (int r = 0; r < kEpRanks; ++r) {
+                dev_p[size_t(r)] = sycl::malloc_device<float>(h_ranks[r].size(), q0);
+                q0.memcpy(dev_p[size_t(r)], h_ranks[r].data(), h_ranks[r].size() * sizeof(float));
+            }
+            float* dev_sh = with_shexp ? sycl::malloc_device<float>(h_sh.size(), q0) : nullptr;
+            float* dev_out_base = sycl::malloc_device<float>(want.size() + 4, q0);
+            float* dev_out = dev_out_base + (unalign_out ? 1 : 0);
+            if (with_shexp) q0.memcpy(dev_sh, h_sh.data(), h_sh.size() * sizeof(float));
+            q0.wait_and_throw();
+            if (topk == kDsparkTopK)
+                launch_direct_combine<kDsparkTopK>(q0, static_cast<float*>(dev_p[0]), static_cast<float*>(dev_p[1]),
+                                                   static_cast<float*>(dev_p[2]), static_cast<float*>(dev_p[3]),
+                                                   static_cast<float*>(dev_p[4]), static_cast<float*>(dev_p[5]),
+                                                   dev_sh, dev_out, smap, M_dc, D_case);
+            else
+                launch_direct_combine<kTopK>(q0, static_cast<float*>(dev_p[0]), static_cast<float*>(dev_p[1]),
+                                             static_cast<float*>(dev_p[2]), static_cast<float*>(dev_p[3]),
+                                             static_cast<float*>(dev_p[4]), static_cast<float*>(dev_p[5]),
+                                             dev_sh, dev_out, smap, M_dc, D_case);
+            std::vector<float> got(want.size());
+            q0.memcpy(got.data(), dev_out, want.size() * sizeof(float));
+            q0.wait_and_throw();
+            CHECK(std::memcmp(want.data(), got.data(), want.size() * sizeof(float)) == 0);
+            for (void* p : dev_p) sycl::free(p, q0);
+            if (dev_sh) sycl::free(dev_sh, q0);
+            sycl::free(dev_out_base, q0);
+        };
+        for (int D_case : {127, 256}) {
+            run_dc_case(kTopK, D_case, true, false);
+            run_dc_case(kTopK, D_case, false, false);
+        }
+        run_dc_case(kTopK, 256, false, true);
+        run_dc_case(kDsparkTopK, 256, true, false);
+        run_dc_case(kDsparkTopK, 127, false, false);
+    }
     res.failures = g_fail - fail0;
     return res;
 }

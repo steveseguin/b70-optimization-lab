@@ -132,6 +132,7 @@ public:
         if (!(rms_eps_ > 0.0f) || !(hc_eps_ > 0.0f) || hc_iters_ < 1 || !(w_scale_ > 0.0f))
             throw std::invalid_argument("DSpark: invalid RMS / HC epsilon, Sinkhorn iterations or weight scale");
         p_min_ = read_p_min();
+        min_nd_ = read_min_nd();
         test_reject_every_ = read_test_reject_every();
         const double t0 = now_s();
         try {
@@ -155,9 +156,9 @@ public:
         live_ = true;
         size_t peers = 0;
         for (int r = 0; r < kRanks; ++r) peers = r == kOwner ? peers : std::max(peers, bytes_[size_t(r)]);
-        std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min=%.3f | rank 5 %.3f GiB, other ranks <= %.3f GiB | "
+        std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min=%.3f min_nd=%d | rank 5 %.3f GiB, other ranks <= %.3f GiB | "
                      "%.1f s | MemAvailable %lld MiB\n", header_.path.filename().string().c_str(), B_, double(p_min_),
-                     double(bytes_[size_t(kOwner)]) / double(1ull << 30), double(peers) / double(1ull << 30),
+                     min_nd_, double(bytes_[size_t(kOwner)]) / double(1ull << 30), double(peers) / double(1ull << 30),
                      now_s() - t0, mem_available_mib());
     }
 
@@ -279,7 +280,7 @@ public:
         }
         int n = 0;
         for (; n < nd; ++n) {
-            if (conf && !(host_tc_.conf[n] >= p_min_)) break;
+            if (conf && n >= min_nd_ && !(host_tc_.conf[n] >= p_min_)) break;
             out[n] = host_tc_.tok[n + 1];
         }
         ++stats_.drafts;
@@ -551,6 +552,21 @@ private:
         return v;
     }
 
+    static int read_min_nd() {
+        const char* name = "B70_DSV41_DSPARK_MIN_ND";
+        const char* s = std::getenv(name);
+        if (!s || !*s) {
+            name = "B70_MTP_MIN_ND";
+            s = std::getenv(name);
+        }
+        if (!s || !*s) return 1;
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (end == s || *end != '\0' || v < 0)
+            throw std::invalid_argument(std::string("DSpark: ") + name + " must be a non-negative integer, got " + s);
+        return v > kBlockMax ? kBlockMax : static_cast<int>(v);
+    }
+
     static uint64_t read_test_reject_every() {
         const long long n = env_int("B70_DSV41_DSPARK_TEST_REJECT_EVERY", 0);
         if (n < 0)
@@ -703,6 +719,7 @@ private:
         dsv41_attn::matmul_f32_f32acc(q, st.router, L_.cur, L_.router_logits, B_, dsv41_dspark::kExperts, kEmbd);
         dsv41::launch_dsv41_route_topk(q, L_.router_logits, st.exp_probs_b, ids, w, B_, dsv41_dspark::kExperts,
                                        kTopK, w_scale_, 1e-20f);
+        comm_.try_enqueue_preexport_x(kOwner, L_.cur, B_);
         dsv41_ep::read_ep6_router_packet(q, L_.route_packet, host_packet_.data(), host_ids_.data(), host_w_.data(),
                                          slots);
         const auto shared = [&] {
@@ -754,6 +771,7 @@ private:
     int hc_iters_ = 20;
     bool row_invariant_ = true;
     float w_scale_ = 1.5f, p_min_ = 0.0f;
+    int min_nd_ = 1;
     uint64_t test_reject_every_ = 0;
     bool live_ = false;
     Layout L_{};

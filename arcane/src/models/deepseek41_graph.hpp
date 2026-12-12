@@ -1086,11 +1086,11 @@ class DeepSeek41Graph final : public ModelGraph {
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
-                     "VRAM %.2f GiB fused_hits=%d group_hits=%d\n",
+                     "VRAM %.2f GiB fused_hits=%d group_hits=%d ep_direct=%d\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
-                     int(fused_routed_hits), int(group_routed_hits));
+                     int(fused_routed_hits), int(group_routed_hits), int(ep_comm->direct_combine_enabled()));
     }
 
 public:
@@ -1446,6 +1446,7 @@ private:
         auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
         dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, route_ids, route_w, M, kExperts, kTopK,
                                        weights_scale, 1e-20f);
+        ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
         // Routes to pageable host memory: one waited copy of the packet, or (packed readback off) two waited copies.
         if (packed_router_readback) {
             dsv41_ep::read_ep6_router_packet(q, rk.route_packet, host_route_packet.data(), host_ids.data(),
