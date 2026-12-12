@@ -273,6 +273,7 @@ class DeepSeek41Graph final : public ModelGraph {
         sycl::half* win_scratch = nullptr;
         float *router_logits = nullptr, *route_w = nullptr;
         int32_t* route_ids = nullptr;
+        std::byte* route_packet = nullptr;
         float *sh_g = nullptr, *sh_u = nullptr, *sh_a = nullptr, *sh_out = nullptr, *moe_out = nullptr;
         float *ex_g = nullptr, *ex_u = nullptr, *ex_a = nullptr;   // one routed-expert row [2304]
         float* ex_weights_dev = nullptr;
@@ -290,6 +291,7 @@ class DeepSeek41Graph final : public ModelGraph {
     ModelConfig cfg;
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
     bool row_invariant = true, trace = false, state_valid = true;
+    bool packed_router_readback = false;
     float rms_eps = 1e-20f, hc_eps = 1e-6f, weights_scale = 1.5f;
     int hc_iters = 20;
     std::vector<Block> blocks;
@@ -304,6 +306,7 @@ class DeepSeek41Graph final : public ModelGraph {
     std::vector<float> engram_host;                       // [M, 6144] pageable FP32 rows
     std::vector<int32_t> host_ids;                        // [M, 6]
     std::vector<float> host_w;                            // [M, 6]
+    std::vector<std::byte> host_route_packet;             // pageable staging for the opt-in route handoff
     std::vector<std::vector<int32_t>> sample_histories_;
 
     // ---- telemetry ------------------------------------------------------------------------------------------------
@@ -798,8 +801,12 @@ class DeepSeek41Graph final : public ModelGraph {
         rk.sel_idx = I(rk.sel_cap);
         rk.win_scratch = take<sycl::half>(d, (size_t(kSwa) + M) * kHeadDim, b);
         rk.router_logits = F(M * kExperts);
-        rk.route_w = F(M * kTopK);
-        rk.route_ids = I(M * kTopK);
+        if (packed_router_readback) {
+            rk.route_packet = take<std::byte>(d, dsv41_ep::ep6_router_packet_bytes(M * kTopK), b);
+        } else {
+            rk.route_w = F(M * kTopK);
+            rk.route_ids = I(M * kTopK);
+        }
         rk.sh_g = F(M * kFf);
         rk.sh_u = F(M * kFf);
         rk.sh_a = F(M * kFf);
@@ -1027,10 +1034,12 @@ class DeepSeek41Graph final : public ModelGraph {
         engram_host.resize(M * kEngramIn);
         host_ids.resize(M * kTopK);
         host_w.resize(M * kTopK);
+        if (packed_router_readback) host_route_packet.resize(dsv41_ep::ep6_router_packet_bytes(M * kTopK));
         sample_histories_.resize(1);
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
-                     "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 | VRAM %.2f GiB\n",
+                     "parallel_load=%d packed_router=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 | VRAM %.2f GiB\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
+                     int(packed_router_readback),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      double(total_vram_bytes()) / double(1ull << 30));
     }
@@ -1045,6 +1054,7 @@ public:
         max_chunk = std::clamp(env_int("B70_DSV41_MAX_CHUNK", kDefaultChunk), 1, kMaxChunk);
         max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
+        packed_router_readback = env_flag("B70_DSV41_PACKED_ROUTER_READBACK", false);
         trace = env_flag("B70_DSV41_TRACE", false);
         try {
             construct(gguf, cards);
@@ -1314,13 +1324,26 @@ private:
         Rank& rk = ranks[size_t(b.owner)];
         // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
         dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd);
-        dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, rk.route_ids, rk.route_w, M, kExperts,
+        const size_t slots = size_t(M) * kTopK;
+        auto* ids = rk.route_ids;
+        auto* weights = rk.route_w;
+        if (packed_router_readback) {
+            // DeviceContext allocates raw device USM; both subregions are naturally aligned.
+            ids = reinterpret_cast<int32_t*>(rk.route_packet);
+            weights = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
+        }
+        dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, ids, weights, M, kExperts,
                                        kTopK, weights_scale, 1e-20f);
-        // Routes to pageable host memory, each copy followed by its own wait.
-        q.memcpy(host_ids.data(), rk.route_ids, size_t(M) * kTopK * sizeof(int32_t));
-        q.wait_and_throw();
-        q.memcpy(host_w.data(), rk.route_w, size_t(M) * kTopK * sizeof(float));
-        q.wait_and_throw();
+        if (packed_router_readback) {
+            dsv41_ep::read_ep6_router_packet(q, rk.route_packet, host_route_packet.data(),
+                                            host_ids.data(), host_w.data(), slots);
+        } else {
+            // Routes to pageable host memory, each copy followed by its own wait.
+            q.memcpy(host_ids.data(), ids, slots * sizeof(int32_t));
+            q.wait_and_throw();
+            q.memcpy(host_w.data(), weights, slots * sizeof(float));
+            q.wait_and_throw();
+        }
         const auto shared = [&] {
             project(q, b.sh_gate, rk.cur, rk.sh_g, M);
             project(q, b.sh_up, rk.cur, rk.sh_u, M);

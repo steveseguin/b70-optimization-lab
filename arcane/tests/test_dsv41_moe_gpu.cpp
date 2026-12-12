@@ -122,6 +122,18 @@ void route(sycl::queue& q, int M) {
             weights.download();
             if (ids.host != expected) throw std::runtime_error("router IDs differ");
             compare(biased ? "route VL bias" : "route", weights.host, ref, 1e-6f);
+            using namespace b70::dsv41_ep;
+            Buffer<std::byte> packet(q, ep6_router_packet_bytes(slots));
+            packet.poison();
+            auto* ids_dev = reinterpret_cast<int32_t*>(packet.dev);
+            auto* weights_dev = reinterpret_cast<float*>(packet.dev + ep6_router_id_bytes(slots));
+            launch_dsv41_route_top6(q, logits.dev, bias.dev, ids_dev, weights_dev, M);
+            std::vector<int32_t> packed_ids(slots);
+            std::vector<float> packed_weights(slots);
+            read_ep6_router_packet(q, packet.dev, packet.host.data(), packed_ids.data(), packed_weights.data(), slots);
+            if (packed_ids != ids.host ||
+                std::memcmp(packed_weights.data(), weights.host.data(), slots * sizeof(float)))
+                throw std::runtime_error("packed target router IDs or FP32 weights differ");
         } else {
             using namespace b70::dsv41_ep;
             Buffer<std::byte> packet(q, ep6_router_packet_bytes(slots));
