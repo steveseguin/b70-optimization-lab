@@ -1540,6 +1540,7 @@ inline void launch_attn_full(sycl::queue &q, const AttnArgs &a, const Workspace 
     const char *who = "launch_attn_full";
     check_attn(a, G, who);
     need(a.win == 0, who, "win must be 0");
+    need(q.is_in_order(), who, "queue must be in-order");
     const int kd = a.nkvh * HD, qld = a.q_ld > 0 ? a.q_ld : a.nh * HD, sld = a.sink_ld > 0 ? a.sink_ld : a.nh;
     if constexpr (MTF<G>() > 0) {
         if (a.ntok >= 128 && rel_fast(a)) {
@@ -1584,9 +1585,17 @@ inline void launch_attn_full(sycl::queue &q, const AttnArgs &a, const Workspace 
             h.parallel_for(sycl::nd_range<1>(mul_ck((size_t)ntk * a.nh, HD, who), HD), k);
         }));
     };
-    // token chunks: as many tokens as fit with all their blocks; else one token group at a time over block chunks
+    // token chunks: if the whole verify group (up to 8 tokens) fits with all its blocks, run one pass per group;
+    // otherwise stream 128-block chunks across ws.st so all 2..8 verify queries still share one KV DRAM sweep.
+    // B70_INK_FULL_ATTN_GROUP_STREAM=0 restores the legacy per_tok single-pass threshold for A/B comparison.
     const size_t per_tok = mul_ck(rows_tok, (size_t)nball, who);
-    if (per_tok <= ws.part_rows_blocks) {
+    const int tgroup = std::min(a.ntok, 8);
+    const size_t group_rows_tok = mul_ck(rows_tok, (size_t)tgroup, who);
+    const size_t group_need = mul_ck(per_tok, (size_t)tgroup, who);
+    const size_t bcap_group = ws.part_rows_blocks / group_rows_tok / 128 * 128;
+    const bool can_stream_group = bcap_group >= 128 && ws.st && ws.st_rows >= group_rows_tok;
+    const bool group_stream_on = ::b70::env_flag("B70_INK_FULL_ATTN_GROUP_STREAM", true);
+    if (group_need <= ws.part_rows_blocks || ((!group_stream_on || !can_stream_group) && per_tok <= ws.part_rows_blocks)) {
         const int tchunk = (int)std::min<size_t>((size_t)a.ntok, ws.part_rows_blocks / per_tok);
         for (int t = 0; t < a.ntok; t += tchunk) {
             const int n = std::min(tchunk, a.ntok - t);
@@ -1596,10 +1605,10 @@ inline void launch_attn_full(sycl::queue &q, const AttnArgs &a, const Workspace 
         return;
     }
     // long contexts: block chunks of a multiple of 128 blocks, the state in ws.st
-    const int tchunk = std::min(a.ntok, 8);
-    const size_t bcap = ws.part_rows_blocks / (rows_tok * (size_t)tchunk) / 128 * 128;
+    const int tchunk = tgroup;
+    const size_t bcap = bcap_group;
     need(bcap >= 128, who, "workspace parts too small for a 128-block chunk");
-    need(ws.st && ws.st_rows >= (size_t)tchunk * a.nh, who, "workspace fold state too small");
+    need(ws.st && ws.st_rows >= group_rows_tok, who, "workspace fold state too small");
     for (int t = 0; t < a.ntok; t += tchunk) {
         const int n = std::min(tchunk, a.ntok - t);
         const int nbt = (a.pos0 + t + n - 1) / PVB + 1;

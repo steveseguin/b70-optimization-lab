@@ -1611,7 +1611,23 @@ class Inkling2Rank {
         }
     }
 
-    void init_blocks(int ctx, int max_step) {
+    size_t full_attn_base_part(int ctx, int max_step) const {
+        const size_t rows = size_t(std::min(8, max_step)) * query_heads;
+        const size_t ctx_blks = (size_t(ctx) + 127) / 128;
+        return rows * std::min<size_t>(ctx_blks, 128);
+    }
+    size_t full_attn_want_part(int ctx, int max_step) const {
+        const size_t base_part = full_attn_base_part(ctx, max_step);
+        if (!env_flag("B70_INK_FULL_ATTN_GROUP_STREAM", true)) return base_part;
+        const bool all_full_split = heads_split && split_layer[5] && split_layer[11] &&
+                                    split_layer[17] && split_layer[23];
+        const size_t full_rows = size_t(std::min(8, max_step)) * size_t(all_full_split ? nh : query_heads);
+        const int req_blks = std::clamp(env_int("B70_INK_ATTN_PART_BLOCKS", world >= 2 ? 1024 : 128), 128, 2048);
+        const size_t ctx_blks = (size_t(ctx) + 127) / 128;
+        return std::max(base_part, full_rows * std::min<size_t>(ctx_blks, size_t(req_blks)));
+    }
+
+    void init_blocks(int ctx, int max_step, bool expand_full_attn = false) {
         if (ctx < 1 || max_step < 1 || max_step > ctx ||
             ctx > std::numeric_limits<int>::max() - window - 256)
             throw std::invalid_argument("Inkling block context geometry");
@@ -1669,10 +1685,12 @@ class Inkling2Rank {
             h.key = alloc<sycl::half>(size_t(h.stride) * kvw);
             h.value = alloc<sycl::half>(size_t(h.stride) * kvw);
         }
-        // Enough parts for eight queries through 128 blocks. At longer contexts
-        // the shared fold carries max/sum/accumulator through consecutive chunks.
-        const size_t rows = size_t(std::min(8,max_step)) * query_heads;
-        attn_workspace.part_rows_blocks = rows * std::min<size_t>((size_t(ctx) + 127) / 128, 128);
+        // Enough parts for eight queries through 128 blocks (1x), or up to 1024 blocks on head-split TP >= 2
+        // full-attention layers when room() allows across all ranks so <=128K verify runs in one launch pair.
+        const size_t rows = size_t(std::min(8, max_step)) * query_heads;
+        const size_t base_part = full_attn_base_part(ctx, max_step);
+        const size_t want_part = expand_full_attn ? full_attn_want_part(ctx, max_step) : base_part;
+        attn_workspace.part_rows_blocks = std::max(base_part, want_part);
         attn_workspace.part = alloc<float>(attn_workspace.part_rows_blocks * head_width);
         attn_workspace.pml = alloc<float>(attn_workspace.part_rows_blocks * 2);
         attn_workspace.st_rows = rows;
@@ -2329,14 +2347,14 @@ class Inkling2Rank {
     }
 
     // Buffers after the weights (same order as the one-card graph so its optional operands see the same free memory).
-    void init_buffers() {
+    void init_buffers(bool expand_full_attn = false) {
         if (!official_layout) {
             general_lut = alloc<iquant_detail::DeviceLut>(1);
             dc.q.memcpy(general_lut, &iquant_detail::host_lut(), sizeof(*general_lut));
             dc.q.wait_and_throw();
         }
         init_moe();
-        init_blocks(capacity, batch);
+        init_blocks(capacity, batch, expand_full_attn);
     }
     // Expert-sharded ranks: the placement entries on the card, the step map, and each layer's expert scales in this
     // rank's local order (the shared launchers index them by local id; contiguous ranges give the old gs + lo values).
@@ -2831,15 +2849,25 @@ public:
             dump_head = r0().want_dump("result_output");
             Inkling2Rank::init_vmm_kv(rs);
             Inkling2Rank::load_weights(rs, model_weights);
-            for (auto* rk : rs) rk->init_buffers();
+            // Admit optional full-attention workspace expansion symmetrically across all ranks only with
+            // generous headroom above init_moe/init_blocks/pack_layer_controls/init_tail_buffers.
+            constexpr size_t mandatory_init_headroom = size_t(640) << 20;
+            const bool expand_full_attn = std::all_of(rs.begin(), rs.end(), [&](const Inkling2Rank* rk) {
+                const size_t base_part = rk->full_attn_base_part(rk->capacity, rk->batch);
+                const size_t want_part = rk->full_attn_want_part(rk->capacity, rk->batch);
+                if (want_part <= base_part) return false;
+                const size_t want_bytes = want_part * (size_t(Inkling2Rank::head_width) + 2) * sizeof(float);
+                return rk->room(want_bytes + rk->optional_kv_headroom + mandatory_init_headroom);
+            });
+            for (auto* rk : rs) rk->init_buffers(expand_full_attn);
             for (int p = 6; p < 18; ++p) Inkling2Rank::pack_layer_controls(rs, p);
             for (auto* rk : rs) rk->init_tail_buffers(dump_head);
             setup_exchange();
             arith_id = compute_arithmetic_identity();
             if (r0().official_layout) {
+                Inkling2Rank::load_decode_operands(rs, model_weights);
                 Inkling2Rank::load_prefill_operands(rs, model_weights);
                 Inkling2Rank::load_nv_raw_scales(rs);
-                Inkling2Rank::load_decode_operands(rs, model_weights);
             }
             if (b70_prof_enabled())
                 for (auto* rk : rs)

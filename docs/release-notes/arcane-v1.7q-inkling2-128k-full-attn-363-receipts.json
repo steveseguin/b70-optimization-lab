@@ -1,0 +1,385 @@
+{
+  "wave": "Wave-17Q",
+  "version": "v1.7q",
+  "status": "ok",
+  "timestamp_utc": "2026-12-12T21:27:40.018576+00:00",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "commented": [
+      "#363"
+    ],
+    "closed": [
+      "#363"
+    ]
+  },
+  "audits": {
+    "wave17q_carbon_pro": "25fa833d (0 P0, 2 P1, 1 P2 fixed: 640 MiB mandatory headroom + room_all TP symmetry + test OOO/double-free fix)",
+    "tu_coupling_check": "Boundary violations (0)",
+    "incremental_build": "1 TU rebuilt (inkling2_tu.o ONLY; 6/7 TUs reused)",
+    "kernel_fault_baseline": "2026-12-12 15:37:00 (post-Card-5-test-fix, covering final Card-5 test, build/b70_engine, and all live multi-card runs); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 51,
+      "total_kernels": 5790,
+      "flash_part_fold_kernels": 20,
+      "target_bad": 0,
+      "legacy_spill_kernels": 6,
+      "grf_count": 128,
+      "simd_size": 16,
+      "private_size": 0,
+      "scratch_size": 0
+    },
+    "card5_standalone": {
+      "test_binary": "arcane/tests/test_inkling2_full_attn_128k_gpu.cpp",
+      "target_kernels_zero_spill": 7,
+      "parity_0ulp": true,
+      "tp2_128k_ntok8_40rep_us": {
+        "kv_mb_per_layer": 262.1,
+        "legacy_off": {
+          "us": 2184.8,
+          "eff_gbs": 120.0
+        },
+        "stream_b256_0vram": {
+          "us": 969.5,
+          "speedup_x": 2.25,
+          "eff_gbs": 270.4
+        },
+        "single_pass_36mib": {
+          "us": 816.9,
+          "speedup_x": 2.67,
+          "eff_gbs": 320.9
+        }
+      }
+    }
+  },
+  "issue_363_item3_root_cause_and_verification": {
+    "root_cause": "xe2_swa_relpe.hpp:1589 checked (per_tok <= ws.part_rows_blocks) for 1 token rather than (per_tok * min(ntok, 8) <= ws.part_rows_blocks) for the verify group, leaving 128-block chunked ws.st streaming unreachable up to 128K-512K and silently shrinking tchunk to 2 (TP=2), 4 (TP=4), or 1 (TP=1) at 128K (4x/2x/8x redundant 2 GiB KV DRAM sweeps per M=8 verify step).",
+    "inkling_2x_lossless_decomposition": {
+      "64k_off_tps": 184.07,
+      "64k_on_tps": 218.35,
+      "64k_speedup_x": 1.1862,
+      "128k_off_tps": 142.87,
+      "128k_off_ms": 1343.9,
+      "128k_stream_b128_0vram_tps": 189.53,
+      "128k_stream_b128_0vram_ms": 1013.02,
+      "128k_stream_b128_speedup_x": 1.3266,
+      "128k_single_pass_tps": 202.92,
+      "128k_single_pass_ms": 946.18,
+      "128k_single_pass_speedup_x": 1.4203,
+      "vs_wave17e_128k_tps": 145.46,
+      "vs_wave17e_speedup_x": 1.395,
+      "exact_token_parity_100pct": true,
+      "sha256_64k": "fbf85dde6f2b1f5f",
+      "sha256_128k": "99e6b29d08cb19d5"
+    },
+    "inkling_4x_lossless_128k": {
+      "128k_off_tps": 231.59,
+      "128k_on_tps": 262.07,
+      "128k_speedup_x": 1.1316,
+      "vs_wave17e_128k_tps": 243.57,
+      "vs_wave17e_speedup_x": 1.076,
+      "exact_token_parity_100pct": true,
+      "sha256_128k": "99e6b29d08cb19d5"
+    },
+    "inkling_1x_lossless_64k_0vram": {
+      "65k_off_tps": 121.82,
+      "65k_on_tps": 151.74,
+      "65k_speedup_x": 1.2456,
+      "exact_token_parity_100pct": true,
+      "sha256": "9f8cecd2fe856642"
+    },
+    "qwen4_ud4_2x_balanced_repeat": {
+      "8k": {
+        "prefill_tokens": 8192,
+        "max_tokens": 192,
+        "restored_tokens": 0,
+        "prefill_tps": 3666.0,
+        "prefill_ms": 2234.57,
+        "wall_prefill_ms": 2234.57,
+        "decode_tps": 317.11,
+        "decode_tokens": 192,
+        "decode_ms": 605.47,
+        "sha256": "f4521fe2d1efe3c2"
+      },
+      "32k": {
+        "prefill_tokens": 32768,
+        "max_tokens": 192,
+        "restored_tokens": 0,
+        "prefill_tps": 3630.3,
+        "prefill_ms": 9026.17,
+        "wall_prefill_ms": 9026.17,
+        "decode_tps": 313.06,
+        "decode_tokens": 192,
+        "decode_ms": 613.31,
+        "sha256": "0fedfe043a6da9a6"
+      },
+      "64k": {
+        "prefill_tokens": 65536,
+        "max_tokens": 192,
+        "restored_tokens": 0,
+        "prefill_tps": 3577.6,
+        "prefill_ms": 18318.25,
+        "wall_prefill_ms": 18318.25,
+        "decode_tps": 408.82,
+        "decode_tokens": 192,
+        "decode_ms": 469.64,
+        "sha256": "173d88bcb1a01af4"
+      },
+      "128k": {
+        "prefill_tokens": 128000,
+        "max_tokens": 192,
+        "restored_tokens": 0,
+        "prefill_tps": 3397.4,
+        "prefill_ms": 37675.61,
+        "wall_prefill_ms": 37675.61,
+        "decode_tps": 349.85,
+        "decode_tokens": 192,
+        "decode_ms": 548.8,
+        "sha256": "0d9c088cb2550cc8"
+      }
+    },
+    "prof_64k_2x_b70_prof_wall_decode_tps": {
+      "off_64t": 136.15,
+      "on_64t": 151.87
+    }
+  },
+  "long_context_128k": {
+    "4x": {
+      "inkling_4x_lossless": {
+        "8k": {
+          "model": "Inkling-2",
+          "mode": "lossless",
+          "label": "4\u00d7 B70 \u00b7 Inkling-2-Mini (8K)",
+          "prefill_tokens": 8192,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 1936.2,
+          "prefill_ms": 4230.92,
+          "decode_tps": 296.89,
+          "decode_ms": 646.71,
+          "decode_tokens": 192,
+          "greedy_sha256": "4f5ec5ffaa19dbb8"
+        },
+        "32k": {
+          "model": "Inkling-2",
+          "mode": "lossless",
+          "label": "4\u00d7 B70 \u00b7 Inkling-2-Mini (32K)",
+          "prefill_tokens": 32768,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 1879.2,
+          "prefill_ms": 17437.26,
+          "decode_tps": 269.78,
+          "decode_ms": 711.68,
+          "decode_tokens": 192,
+          "greedy_sha256": "2cadab9249b7c1eb"
+        },
+        "64k": {
+          "model": "Inkling-2",
+          "mode": "lossless",
+          "label": "4\u00d7 B70 \u00b7 Inkling-2-Mini (64K)",
+          "prefill_tokens": 65536,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 1767.7,
+          "prefill_ms": 37075.12,
+          "decode_tps": 266.42,
+          "decode_ms": 720.67,
+          "decode_tokens": 192,
+          "greedy_sha256": "fbf85dde6f2b1f5f"
+        },
+        "128k": {
+          "model": "Inkling-2",
+          "mode": "lossless",
+          "label": "4\u00d7 B70 \u00b7 Inkling-2-Mini (128K)",
+          "prefill_tokens": 128000,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 1578.5,
+          "prefill_ms": 81088.01,
+          "decode_tps": 262.07,
+          "decode_ms": 732.63,
+          "decode_tokens": 192,
+          "greedy_sha256": "99e6b29d08cb19d5"
+        }
+      },
+      "inkling_4x_balanced": {
+        "8k": {
+          "model": "Inkling-2",
+          "mode": "balanced",
+          "label": "4\u00d7 B70 \u00b7 Inkling-2-Mini (8K)",
+          "prefill_tokens": 8192,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 2288.8,
+          "prefill_ms": 3579.11,
+          "decode_tps": 332.29,
+          "decode_ms": 577.81,
+          "decode_tokens": 192,
+          "greedy_sha256": "c7e33e46739b3cfc"
+        },
+        "32k": {
+          "model": "Inkling-2",
+          "mode": "balanced",
+          "label": "4\u00d7 B70 \u00b7 Inkling-2-Mini (32K)",
+          "prefill_tokens": 32768,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 2215.0,
+          "prefill_ms": 14793.91,
+          "decode_tps": 294.47,
+          "decode_ms": 652.01,
+          "decode_tokens": 192,
+          "greedy_sha256": "cce2fa151ed47004"
+        },
+        "64k": {
+          "model": "Inkling-2",
+          "mode": "balanced",
+          "label": "4\u00d7 B70 \u00b7 Inkling-2-Mini (64K)",
+          "prefill_tokens": 65536,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 2058.9,
+          "prefill_ms": 31830.88,
+          "decode_tps": 281.43,
+          "decode_ms": 682.23,
+          "decode_tokens": 192,
+          "greedy_sha256": "53dd957261bcef26"
+        },
+        "128k": {
+          "model": "Inkling-2",
+          "mode": "balanced",
+          "label": "4\u00d7 B70 \u00b7 Inkling-2-Mini (128K)",
+          "prefill_tokens": 128000,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 1806.0,
+          "prefill_ms": 70875.57,
+          "decode_tps": 304.4,
+          "decode_ms": 630.74,
+          "decode_tokens": 192,
+          "greedy_sha256": "99e6b29d08cb19d5"
+        }
+      }
+    },
+    "2x": {
+      "inkling_2x_lossless": {
+        "8k": {
+          "model": "Inkling-2",
+          "mode": "lossless",
+          "label": "2\u00d7 B70 \u00b7 Inkling-2-Mini (8K)",
+          "prefill_tokens": 8192,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 1775.1,
+          "prefill_ms": 4615.01,
+          "decode_tps": 254.07,
+          "decode_ms": 755.7,
+          "decode_tokens": 192,
+          "greedy_sha256": "4f5ec5ffaa19dbb8"
+        },
+        "32k": {
+          "model": "Inkling-2",
+          "mode": "lossless",
+          "label": "2\u00d7 B70 \u00b7 Inkling-2-Mini (32K)",
+          "prefill_tokens": 32768,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 1695.6,
+          "prefill_ms": 19324.9,
+          "decode_tps": 226.33,
+          "decode_ms": 848.33,
+          "decode_tokens": 192,
+          "greedy_sha256": "2cadab9249b7c1eb"
+        },
+        "64k": {
+          "model": "Inkling-2",
+          "mode": "lossless",
+          "label": "2\u00d7 B70 \u00b7 Inkling-2-Mini (64K)",
+          "prefill_tokens": 65536,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 1559.6,
+          "prefill_ms": 42022.35,
+          "decode_tps": 218.35,
+          "decode_ms": 879.31,
+          "decode_tokens": 192,
+          "greedy_sha256": "fbf85dde6f2b1f5f"
+        },
+        "128k": {
+          "model": "Inkling-2",
+          "mode": "lossless",
+          "label": "2\u00d7 B70 \u00b7 Inkling-2-Mini (128K)",
+          "prefill_tokens": 128000,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 1337.6,
+          "prefill_ms": 95696.51,
+          "decode_tps": 202.92,
+          "decode_ms": 946.18,
+          "decode_tokens": 192,
+          "greedy_sha256": "99e6b29d08cb19d5"
+        }
+      },
+      "qwen4_ud4_2x_balanced": {
+        "8k": {
+          "model": "Qwen4",
+          "mode": "balanced",
+          "label": "2\u00d7 B70 \u00b7 Qwen4 UD-Q4_K_XL (8K)",
+          "prefill_tokens": 8192,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 3666.0,
+          "prefill_ms": 2234.57,
+          "decode_tps": 317.11,
+          "decode_ms": 605.47,
+          "decode_tokens": 192,
+          "greedy_sha256": "f4521fe2d1efe3c2"
+        },
+        "32k": {
+          "model": "Qwen4",
+          "mode": "balanced",
+          "label": "2\u00d7 B70 \u00b7 Qwen4 UD-Q4_K_XL (32K)",
+          "prefill_tokens": 32768,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 3630.3,
+          "prefill_ms": 9026.17,
+          "decode_tps": 313.06,
+          "decode_ms": 613.31,
+          "decode_tokens": 192,
+          "greedy_sha256": "0fedfe043a6da9a6"
+        },
+        "64k": {
+          "model": "Qwen4",
+          "mode": "balanced",
+          "label": "2\u00d7 B70 \u00b7 Qwen4 UD-Q4_K_XL (64K)",
+          "prefill_tokens": 65536,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 3577.6,
+          "prefill_ms": 18318.25,
+          "decode_tps": 408.82,
+          "decode_ms": 469.64,
+          "decode_tokens": 192,
+          "greedy_sha256": "173d88bcb1a01af4"
+        },
+        "128k": {
+          "model": "Qwen4",
+          "mode": "balanced",
+          "label": "2\u00d7 B70 \u00b7 Qwen4 UD-Q4_K_XL (128K)",
+          "prefill_tokens": 128000,
+          "max_tokens": 192,
+          "restored_tokens": 0,
+          "prefill_tps": 3397.4,
+          "prefill_ms": 37675.61,
+          "decode_tps": 349.85,
+          "decode_ms": 548.8,
+          "decode_tokens": 192,
+          "greedy_sha256": "0d9c088cb2550cc8"
+        }
+      }
+    }
+  }
+}

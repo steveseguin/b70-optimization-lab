@@ -1,10 +1,10 @@
 {
-  "version": "v1.7p",
-  "wave": "Wave-17P",
-  "timestamp_utc": "2026-12-12T20:20:00+00:00",
+  "version": "v1.7q",
+  "wave": "Wave-17Q",
+  "timestamp_utc": "2026-12-12T21:27:40.018576+00:00",
   "commit": null,
   "date": "2026-12-12",
-  "latest_receipt": "docs/release-notes/arcane-v1.7p-qwen4-iq3s-grouped-moe-363-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -248,6 +248,14 @@
       "version": "v1.7p",
       "wave": "Wave-17P",
       "timestamp_utc": "2026-12-12T20:20:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json",
+      "sha256": "a3f450dffc0d1776497c6d7341232271b4d2a97d0de0c85f8fec5058913920c5",
+      "version": "v1.7q",
+      "wave": "Wave-17Q",
+      "timestamp_utc": "2026-12-12T21:27:40.018576+00:00",
       "commit": null
     }
   ],
@@ -4413,6 +4421,262 @@
         "lossless_parity": true,
         "parity": true
       }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_lossless/8k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Inkling-2-Mini (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1936.2,
+        "prefill_ms": 4230.92,
+        "decode_tps": 296.89,
+        "decode_ms": 646.71
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_lossless/32k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Inkling-2-Mini (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1879.2,
+        "prefill_ms": 17437.26,
+        "decode_tps": 269.78,
+        "decode_ms": 711.68
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_lossless/64k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Inkling-2-Mini (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1767.7,
+        "prefill_ms": 37075.12,
+        "decode_tps": 266.42,
+        "decode_ms": 720.67
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_lossless/128k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "lossless",
+      "label": "4× B70 · Inkling-2-Mini (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1578.5,
+        "prefill_ms": 81088.01,
+        "decode_tps": 262.07,
+        "decode_ms": 732.63
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_balanced/8k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Inkling-2-Mini (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 2288.8,
+        "prefill_ms": 3579.11,
+        "decode_tps": 332.29,
+        "decode_ms": 577.81
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_balanced/32k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Inkling-2-Mini (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 2215.0,
+        "prefill_ms": 14793.91,
+        "decode_tps": 294.47,
+        "decode_ms": 652.01
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_balanced/64k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Inkling-2-Mini (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 2058.9,
+        "prefill_ms": 31830.88,
+        "decode_tps": 281.43,
+        "decode_ms": 682.23
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_balanced/128k",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": "balanced",
+      "label": "4× B70 · Inkling-2-Mini (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1806.0,
+        "prefill_ms": 70875.57,
+        "decode_tps": 304.4,
+        "decode_ms": 630.74
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/inkling_2x_lossless/8k",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Inkling-2-Mini (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1775.1,
+        "prefill_ms": 4615.01,
+        "decode_tps": 254.07,
+        "decode_ms": 755.7
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/inkling_2x_lossless/32k",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Inkling-2-Mini (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1695.6,
+        "prefill_ms": 19324.9,
+        "decode_tps": 226.33,
+        "decode_ms": 848.33
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/inkling_2x_lossless/64k",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Inkling-2-Mini (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1559.6,
+        "prefill_ms": 42022.35,
+        "decode_tps": 218.35,
+        "decode_ms": 879.31
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/inkling_2x_lossless/128k",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": "lossless",
+      "label": "2× B70 · Inkling-2-Mini (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 1337.6,
+        "prefill_ms": 95696.51,
+        "decode_tps": 202.92,
+        "decode_ms": 946.18
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/8k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (8K)",
+      "prefill_tokens": 8192,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3666.0,
+        "prefill_ms": 2234.57,
+        "decode_tps": 317.11,
+        "decode_ms": 605.47
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/32k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (32K)",
+      "prefill_tokens": 32768,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3630.3,
+        "prefill_ms": 9026.17,
+        "decode_tps": 313.06,
+        "decode_ms": 613.31
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/64k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (64K)",
+      "prefill_tokens": 65536,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3577.6,
+        "prefill_ms": 18318.25,
+        "decode_tps": 408.82,
+        "decode_ms": 469.64
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/128k",
+      "model": "Qwen4",
+      "cards": "2x",
+      "mode": "balanced",
+      "label": "2× B70 · Qwen4 UD-Q4_K_XL (128K)",
+      "prefill_tokens": 128000,
+      "max_tokens": 192,
+      "metrics": {
+        "prefill_tps": 3397.4,
+        "prefill_ms": 37675.61,
+        "decode_tps": 349.85,
+        "decode_ms": 548.8
+      },
+      "checks": {}
     }
   ],
   "multimodal": {
@@ -4937,7 +5201,11 @@
         "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/128k",
         "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/2x/inkling_2x_lossless/128k",
         "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_lossless/128k",
-        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_balanced/128k"
+        "docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json#/long_context_128k/1x/qwen4_xebit4_1x_balanced/128k",
+        "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_lossless/128k",
+        "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/4x/inkling_4x_balanced/128k",
+        "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/inkling_2x_lossless/128k",
+        "docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json#/long_context_128k/2x/qwen4_ud4_2x_balanced/128k"
       ]
     }
   }
