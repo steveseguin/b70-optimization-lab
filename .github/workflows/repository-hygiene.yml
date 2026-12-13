@@ -184,6 +184,7 @@ jobs:
         run: |
           python3 -B cli/test_intel_gpu_profiles.py
           python3 -B cli/test_win_cli_mock.py
+          python3 -B cli/test_w17x_qwen4_dflash_cli.py
           python3 -B tools/test_intel_gpu_preflight.py
           python3 -B tools/analyze_arcane_tu_coupling.py --check
           python3 -B tools/test_arcane_site_freshness.py
