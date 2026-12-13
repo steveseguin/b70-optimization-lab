@@ -4,9 +4,23 @@ The Windows build uses the same C++ engine and tokenizer as Linux.
 Choose **B70** for the default Xe2 build or **Xe-LPG** for the experimental
 single-GPU worker tested on a Core Ultra 7 265K.
 
-On Windows 11 with oneAPI 2026.2.1, both the B70 and portable Xe2 builds
-passed startup and CPU tokenization checks. Xe-LPG also passed GPU inference.
-B70 inference and parity with Linux still need a Windows machine with a B70.
+## Validation status
+
+Tested December 12, 2026 on Windows 11 build 26200 with oneAPI 2026.2.1.
+The only Intel GPU on this host was a Core Ultra 7 265K iGPU (`8086:7D67`).
+
+| Windows build | Verified here | Still to verify |
+| --- | --- | --- |
+| B70 Xe2 (`intel_gpu_bmg_g31`) | All seven engine sources compiled, device linking succeeded, and the [startup and tokenizer check](../arcane/tests/check_windows_build.py) passed. | [Run one physical B70](#verify-one-card) and compare token IDs against Linux before testing multiple cards. |
+| Portable Xe2 (`spir64`) | Build, startup and CPU tokenization passed. | Driver compilation and inference on Xe2 hardware. |
+| [Xe-LPG](#xe-lpg-dense-worker) (`-XeLpg`) | GPU inference matched 153 reference token IDs across ten prompts on two small Qwen models. | Other iGPU models and workloads. |
+
+**Impact on the Linux lab.** The [Linux build](../arcane/scripts/build.sh)
+keeps its G31 default, per-source kernel grouping and `b70_engine` executable.
+The [CMake build](../arcane/CMakeLists.txt) limits the per-kernel workaround
+and Clang CPU helper library to Windows Xe2. Xe-LPG requires explicit selection.
+The Windows checks establish compatibility for the cases above. Linux B70
+performance and model qualification remain separate.
 
 ## 1. Get the Windows build sources
 

@@ -170,14 +170,18 @@ is a separate design.
 
 ## Builds and distribution
 
-**Using the prebuilt engine on B70.** The [CLI release pin](../cli/b70_cli/catalog.py#L21-L39)
+**Windows source builds.** See [Windows validation status](windows-port-and-validation-plan.md#validation-status)
+for B70 build coverage and the separate Xe-LPG inference tests. The B70
+qualification above applies to the linked Linux configuration.
+
+**Using the prebuilt Linux engine on B70.** The [CLI release pin](../cli/b70_cli/catalog.py#L21-L39)
 selects `arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz`. “Universal”
 refers to the model families in the binary. The bundle includes SYCL and
 Level Zero libraries. The host still needs an Intel GPU driver. See the
 [installation guide](../cli/README.md#install) and
 [archive checksums](release-notes/arcane-v1.6-universal.md#download).
 
-**Building from source.** Run the command for your target from the repository
+**Building from source on Linux.** Run the command for your target from the repository
 root with Intel oneAPI `icpx`. Ahead-of-time (AOT) builds embed a device image.
 The just-in-time (JIT) build lets the driver compile kernels on first use.
 
