@@ -597,6 +597,14 @@ Style genome (duotone-hixffp):
   .masthead .kicker { font: 700 12px/1.5 var(--mono); }
   .masthead .sub { font-size: 17px; max-width: 56ch; }
   .hero-actions .button { min-height: 46px; padding: 10px 16px; font: 700 14px var(--body); text-transform: none; letter-spacing: normal; }
+  .hero-actions .more { display: flex; gap: 18px; flex-basis: 100%; padding-top: 5px; font-size: 14px; font-weight: 700; }
+  .hero-actions .more a { border-bottom: 1px solid #a6caff; }
+  .hero-actions .more a:hover { border-color: #fff; }
+  .desktop-preview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(116px, 36%); align-items: center; gap: 14px;
+    margin: 22px 0; padding: 18px 0; border-block: 1px solid var(--line); }
+  .desktop-preview img { display: block; width: 100%; height: auto; border: 1px solid var(--line); }
+  .desktop-preview .install-note { margin-bottom: 8px; }
+  @media (max-width: 480px) { .desktop-preview { grid-template-columns: 1fr; } }
   .launch-picker { padding: clamp(16px, 2.2vw, 26px); min-width: 0; }
   .launch-picker > label, .launch-picker legend, .install-box .eyebrow { font-size: 12px; }
   .launch-picker select { text-overflow: ellipsis; }
@@ -658,9 +666,9 @@ Style genome (duotone-hixffp):
         Pick your cards to check memory use and build a launch command.
       </p>
       <div class="hero-actions">
-        <a class="button light" href="downloads.html#cli-install">Install b70 →</a>
-        <a class="button outline-light" href="models/">Browse models</a>
-        <a class="button outline-light" href="#charts">Benchmark charts</a>
+        <a class="button light" href="downloads.html#cli-install">Install b70 for Linux →</a>
+        <a class="button outline-light" href="windows/">Windows Desktop · Preview</a>
+        <span class="more"><a href="models/">Browse models</a><a href="#charts">Benchmark charts</a></span>
       </div>
     </div>
     <form class="launch-picker" action="downloads.html#configurator" method="get" aria-label="Start a B70 configuration">
@@ -770,6 +778,14 @@ b70 run inkling-2-mini</pre></div>
           <a href="downloads.html#cli-install">CLI &amp; local API &rarr;</a>
           <a href="downloads.html#universal-release">Get the binary &rarr;</a>
         </div>
+        <section class="desktop-preview" aria-labelledby="t-windows">
+          <div>
+            <h3 class="eyebrow" id="t-windows">Windows · Preview</h3>
+            <p class="install-note">Chat with a local model on your Intel GPU using Arcane Desktop.</p>
+            <div class="install-links"><a href="windows/">Explore the app →</a></div>
+          </div>
+          <img src="windows/chat.png" width="1120" height="724" loading="lazy" decoding="async" alt="Arcane Desktop with a model ready to chat">
+        </section>
         <p class="eyebrow" style="margin-top:20px;">Multimodal · current source</p>
         <p class="install-note">Read screenshots with <strong>LFM2-VL-1.6B</strong> or ask Qwen4 about a video. Arcane uses Xe2 XMX DPAS for its vision transformer (ViT) and 3D M-RoPE to keep track of multiple frames.</p>
         <p class="install-note">On compatible single-slot launches, the CLI automatically attaches a matching <code>mmproj</code> from disk. Drop media into the built-in playground at <code>GET /ui</code>. With a speech helper, Open WebUI can send microphone audio to <code>POST /v1/audio/transcriptions</code> on the same port.</p>

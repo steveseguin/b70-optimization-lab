@@ -2,6 +2,10 @@
 
 > Independent community lab for local AI on Intel Arc Pro B70. The lab publishes its Arcane inference engine, model recipes, patches and measurements. Each measurement belongs to a specific model, weight format, runtime, quality mode, GPU count and workload.
 
+## Windows
+
+- [Arcane Desktop preview](https://neural.download/windows/) — Windows x64 chat app, hardware compatibility, tested small models and installer availability. Windows tests used a Core Ultra 7 265K iGPU. The Linux B70 benchmarks describe different hardware and builds.
+
 ## Arcane for Intel Xe2
 
 - [Download Arcane v1.6 universal](https://neural.download/downloads.html#universal-release) — the prebuilt `arcane-v1.6-universal` bundle for Ubuntu 24.04 x86-64 includes SYCL and Level Zero. It requires a GPU driver and separately supplied model weights.

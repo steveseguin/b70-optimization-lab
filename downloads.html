@@ -237,12 +237,14 @@
   .run-links a:hover { border-color: white; }
   .run-links a:first-child { padding: 12px 18px; border: 0; color: var(--spot-dark); background: white; }
   .run-links a:first-child:hover { background: var(--ink); color: white; }
+  .run-links .windows-link { padding: 10px 16px; border: 2px solid white; text-align: center; }
+  .run-links .windows-link:hover { background: white; color: var(--spot-dark); }
   @media (min-width: 941px) { header.hero .wrap { padding-right: min(33%, 380px); } }
   @media (max-width: 940px) { .hero-art { display: none; } }
   @media (max-width: 600px) {
     header.hero p { font-size: 16px; }
     .run-links { gap: 8px 16px; }
-    .run-links a:first-child { text-align: center; width: 100%; }
+    .run-links a:first-child, .run-links .windows-link { text-align: center; width: 100%; }
     .run-links a { padding-block: 8px; }
   }
 
@@ -317,13 +319,14 @@
     <g stroke="white" stroke-linecap="round"><path d="M150 24v64m-22-21 22 21 22-21M105 83l45 23 45-23" stroke-width="5"/></g>
     <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
   </svg>
-  <p class="eyebrow">Arcane v1.6 · Linux x86_64</p>
+  <p class="eyebrow">Arcane · Linux and Windows</p>
   <h1>Download &amp; run</h1>
-  <p>Install the <strong>b70 CLI</strong> for local chat on Intel Arc Pro B70 or download Arcane directly. The Linux bundle includes the Intel runtime. You’ll need a GPU driver and model weights.</p>
+  <p>On Linux, use the <strong>b70 CLI</strong> or download Arcane for Intel Arc Pro B70. On Windows, try the <strong>Arcane Desktop</strong> preview for local chat. Both need an Intel GPU driver and model weights.</p>
   <div class="run-links">
-    <a href="#configurator">Build a command &darr;</a>
+    <a href="#configurator">Build a Linux command &darr;</a>
+    <a class="windows-link" href="windows/">Windows Desktop · Preview →</a>
     <a href="#cli-install">Install b70</a>
-    <a href="#universal-release">Download Arcane</a>
+    <a href="#universal-release">Download Arcane for Linux</a>
     <a href="#release-results">Benchmarks</a>
     <a href="#charts">Charts</a>
     <a href="#multimodal">Images &amp; audio</a>

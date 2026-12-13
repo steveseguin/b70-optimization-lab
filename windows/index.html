@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcane Desktop for Windows — Local AI on Intel GPUs | neural.download</title>
+<meta name="description" content="Chat with small local AI models on a Windows PC with Intel graphics. See Arcane Desktop preview availability, two installers, tested models and hardware requirements.">
+<link rel="canonical" href="https://neural.download/windows/">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<meta name="theme-color" content="#1056cc">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:url" content="https://neural.download/windows/">
+<meta property="og:title" content="Arcane Desktop for Windows">
+<meta property="og:description" content="Find a model, test your Intel GPU and chat locally on Windows.">
+<meta property="og:image" content="https://neural.download/windows/chat.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1120">
+<meta property="og:image:height" content="724">
+<meta property="og:image:alt" content="Arcane Desktop running Qwen2.5 on Intel integrated graphics">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Arcane Desktop for Windows">
+<meta name="twitter:description" content="Find a model, test your Intel GPU and chat locally on Windows.">
+<meta name="twitter:image" content="https://neural.download/windows/chat.png">
+<meta name="twitter:image:alt" content="Arcane Desktop running Qwen2.5 on Intel integrated graphics">
+<link rel="stylesheet" href="../learn/learn.css">
+<link rel="stylesheet" href="windows.css">
+<script src="preview.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html" aria-current="location">Download</a>
+    <a href="../downloads.html#configurator">Configure</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Engines</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="../learn.html">Learn</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero">
+  <div class="wrap intro">
+    <div>
+      <p class="eyebrow">Windows x64 · Preview 0.2.0</p>
+      <h1>Arcane Desktop</h1>
+      <p class="pitch">Chat with AI on your Intel GPU.</p>
+      <p>Choose a local model or download a small one. Once the files are on your PC, you can chat offline. Conversations stay in memory until you clear them or close the app.</p>
+      <div class="actions">
+        <a class="button" href="#install" id="primary-action">Windows setup ↓</a>
+        <a class="button ghost" href="https://github.com/steveseguin/arcane-desktop">View on GitHub ↗</a>
+      </div>
+      <a class="text-link" href="#hardware">Check my GPU and driver requirements ↓</a>
+    </div>
+    <figure class="screens">
+      <a id="enlarge" href="chat.png" aria-label="Open the chat screenshot at full size">
+        <img id="screen" src="chat.png" width="1120" height="724" fetchpriority="high" alt="Qwen2.5 loaded and ready for a question in Arcane Desktop">
+      </a>
+      <figcaption>
+        <div id="switcher" hidden>
+          <button type="button" aria-controls="screen" aria-pressed="true" data-view="chat">Chat</button>
+          <button type="button" aria-controls="screen" aria-pressed="false" data-view="library">Model library</button>
+        </div>
+        <noscript><a href="library.png">See model library</a></noscript>
+        <a class="text-link" id="full" href="chat.png">Full size ↗</a>
+      </figcaption>
+    </figure>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <section id="install" aria-labelledby="setup-title">
+    <p class="eyebrow">Get started</p>
+    <h2 id="setup-title">Set up local chat</h2>
+    <p class="lead">The engine runs the model. Desktop gives you the chat window. Install both for the same Windows account.</p>
+    <div class="availability" id="availability">
+      <div>
+        <strong id="release-status" role="status">Check GitHub for Windows installer availability.</strong>
+        <p id="release-note">The app and engine can also be built from source.</p>
+      </div>
+      <a class="button" id="release-link" href="https://github.com/steveseguin/arcane-desktop/releases">GitHub releases ↗</a>
+    </div>
+    <ol class="steps">
+      <li>
+        <h3>Install the engine</h3>
+        <p>We tested the experimental Xe-LPG engine on Intel integrated graphics. During setup, you can add the engine to PATH and enable update checks at sign-in.</p>
+        <a class="button binary" id="engine" hidden>Download engine ↓</a>
+        <a class="detail" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/windows-port-and-validation-plan.md#xe-lpg-dense-worker">Engine build guide ↗</a>
+      </li>
+      <li>
+        <h3>Open Arcane Desktop</h3>
+        <p>Install Desktop and open it from Start. It finds the installed engine. If you use a portable engine, select <code>arcane.exe</code> in <strong>Engine settings</strong>.</p>
+        <a class="button binary" id="desktop" hidden>Download Desktop ↓</a>
+        <a class="detail" href="https://github.com/steveseguin/arcane-desktop#build">Desktop build guide ↗</a>
+      </li>
+      <li>
+        <h3>Choose a model</h3>
+        <p>In <strong>Model library</strong>, open a GGUF file or choose <strong>Downloads</strong>. Click <strong>Load</strong>, then <strong>Test GPU</strong>. When the test passes, send a message.</p>
+        <a class="detail" href="#models">Compare starter models ↓</a>
+      </li>
+    </ol>
+    <p class="files" id="files" hidden>
+      <a id="portable">Portable Desktop (.exe)</a> · <a id="checksums">SHA-256 checksums</a> ·
+      <a href="https://github.com/steveseguin/arcane-desktop/releases">Release history ↗</a>
+    </p>
+  </section>
+
+  <section id="hardware" class="split" aria-labelledby="hardware-title">
+    <div>
+      <p class="eyebrow">Compatibility</p>
+      <h2 id="hardware-title">Will it run on my PC?</h2>
+      <p>Use 64-bit Windows with an Intel graphics driver that includes Level Zero, .NET Framework 4.8 and the x64 Visual C++ runtime.</p>
+      <p>The app displays your GPU name and driver version. <strong>Test GPU</strong> asks the loaded model to generate one token without changing your chat.</p>
+      <a class="detail" href="https://www.intel.com/content/www/us/en/download-center/home.html">Intel driver downloads ↗</a>
+    </div>
+    <dl class="devices">
+      <div>
+        <dt>Core Ultra 7 265K integrated graphics</dt>
+        <dd><strong>Tested.</strong> Six small models completed chat tests on Windows 11 with the Xe-LPG engine and Intel driver 32.0.101.9261.</dd>
+      </div>
+      <div>
+        <dt>Arc Pro B70</dt>
+        <dd><strong>Windows testing pending.</strong> The optimized G31 engine is a separate build. The B70 results on this site were measured on Linux.</dd>
+      </div>
+      <div>
+        <dt>Other Intel Arc GPUs and integrated graphics</dt>
+        <dd><strong>Experimental.</strong> You can try the Xe-LPG engine on other Xe, Xe2 and Xe3 devices. Compatibility depends on your GPU, driver and model.</dd>
+      </div>
+    </dl>
+  </section>
+
+  <section id="models" aria-labelledby="models-title">
+    <p class="eyebrow">Model library</p>
+    <h2 id="models-title">Start small</h2>
+    <p class="lead">These models are available in the app. Downloads come from Hugging Face only when you choose one. Desktop checks the size and SHA-256 before saving.</p>
+    <ul class="models">
+      <li><h3>Qwen2.5 0.5B</h3><span>644 MiB · Q8_0</span><p>Our pick for a first chat. It handled follow-up questions better than the two smaller models in our test.</p></li>
+      <li><h3>SmolLM2 135M</h3><span>138 MiB · Q8_0</span><p>The smallest download. Try it for a quick check that your GPU can generate text.</p></li>
+      <li><h3>SmolLM2 360M</h3><span>258 MiB · Q4_K_M</span><p>A second small model to try with short, simple questions.</p></li>
+      <li><h3>Qwen3 0.6B</h3><span>378 MiB · Q4_K_M</span><p>Can show reasoning before the answer. That text counts toward the reply limit.</p></li>
+    </ul>
+    <p>On Xe-LPG, Gemma 4 is unsupported. For Qwen2.5 Coder 0.5B, use Q8_0. The tested Q4_K_M file fails on the first message.</p>
+    <a class="detail" href="https://github.com/steveseguin/arcane-desktop#windows-11-results">All six tested models and file links ↗</a>
+  </section>
+
+  <section class="report" aria-labelledby="report-title">
+    <div>
+      <h2 id="report-title">Tried another Intel GPU?</h2>
+      <p>Report a working setup or a failure. Include your GPU, driver, engine version, model filename and the result of <strong>Test GPU</strong>. GitHub reports are public. Leave out private paths and chat text.</p>
+    </div>
+    <a class="button" href="https://github.com/steveseguin/arcane-desktop/issues/new?title=Windows%20GPU%20compatibility&amp;body=Intel%20GPU%3A%20%0ADriver%3A%20%0AWindows%20version%3A%20%0ADesktop%20version%3A%20%0AEngine%20edition%20and%20version%3A%20%0AGGUF%20filename%3A%20%0ATest%20GPU%20result%3A%20%0AChat%20result%3A%20">Report compatibility ↗</a>
+  </section>
+</main>
+
+<footer><div class="wrap">
+  <a href="../">neural.download</a>
+  <a href="../downloads.html#cli-install">Linux quick start</a>
+  <a href="https://github.com/steveseguin/arcane-desktop/releases">Desktop releases ↗</a>
+  <a href="https://github.com/steveseguin/arcane-desktop/issues">Issues ↗</a>
+</div></footer>
+</body>
+</html>
