@@ -1020,6 +1020,141 @@ inline void wo_fold(sycl::queue &q, int tp, const float *const *src, int m, floa
     else { if (tail) go.template operator()<4, true>(); else go.template operator()<4, false>(); }
 }
 
+// Each rank folds only self, self + TP, ... into full-pitch rows. Keep the original
+// segment stride and WoFold's +0 start (or a verbatim prefix, including -0).
+// The fallback may have only float alignment, even for a four-float transfer.
+inline f4 wo_load4(const float *p) {
+    f4 v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+inline void wo_store4(float *p, f4 v) {
+    __builtin_memcpy(p, &v, sizeof(v));
+}
+template<int TP> struct WoFoldSplit : Props {
+    const float *s0, *s1, *s2, *s3;
+    float *done;
+    int m;
+    bool r0_prefolded;
+    int self;
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int segs = 12 / TP;
+        const size_t i = it.get_global_linear_id(), t = i / (width / 4) * TP + size_t(self);
+        if (t >= size_t(m)) return;
+        const size_t at = t * width + (i % (width / 4)) * 4, stride = size_t(m) * width;
+        f4 v{0.0f};
+        if (r0_prefolded) {
+            v = wo_load4(s0 + at);
+        } else {
+#pragma unroll
+            for (int g = 0; g < segs; ++g) v += wo_load4(s0 + size_t(g) * stride + at);
+        }
+#pragma unroll
+        for (int g = segs; g < 12; ++g)
+            v += wo_load4(pick<TP>(s0, s1, s2, s3, g / segs) + size_t(g % segs) * stride + at);
+        wo_store4(done + at, v);
+    }
+};
+template<int TP> struct WoFoldSplitEsimdK : burst::Props {
+    const float *s0, *s1, *s2, *s3;
+    float *done;
+    int m;
+    bool r0_prefolded;
+    int self;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int segs = 12 / TP;
+        const size_t i = it.get_global_id(0), t = i / burst::chunks * TP + size_t(self);
+        if (t >= size_t(m)) return;
+        const size_t at = t * width + (i % burst::chunks) * burst::lanes, stride = size_t(m) * width;
+        burst::V v(0.0f);
+        if (r0_prefolded) {
+            v = burst::load(s0 + at);
+        } else {
+#pragma unroll
+            for (int g = 0; g < segs; ++g) v += burst::load(s0 + size_t(g) * stride + at);
+        }
+#pragma unroll
+        for (int g = segs; g < 12; ++g)
+            v += burst::load(pick<TP>(s0, s1, s2, s3, g / segs) + size_t(g % segs) * stride + at);
+        burst::store(done + at, v);
+    }
+};
+inline void wo_fold_split(sycl::queue &q, int tp, const float *const *src, int m, float *done,
+                          bool r0_prefolded, int self) {
+    check_src(tp, src, "Inkling TP split Wo fold");
+    if (m < 1 || !done || self < 0 || self >= tp) throw std::invalid_argument("Inkling TP split Wo fold");
+    const size_t d_bytes = size_t(m) * width * sizeof(float);
+    const uintptr_t d0 = reinterpret_cast<uintptr_t>(done);
+    for (int k = 0; k < tp; ++k) {
+        const size_t segs_k = (k == 0 && r0_prefolded) ? 1 : size_t(12 / tp);
+        const size_t s_bytes = segs_k * d_bytes;
+        const uintptr_t s0 = reinterpret_cast<uintptr_t>(src[k]);
+        if (d0 >= s0 ? d0 - s0 < s_bytes : s0 - d0 < d_bytes)
+            throw std::invalid_argument("Inkling TP split Wo fold: overlapping buffers");
+    }
+    ScopedProfSink sink(prof_sub_sink().acc, "tp split head fold");
+    const size_t rows = (size_t(m) + tp - 1) / tp;
+    auto go = [&]<int TP>() {
+        const float *s2 = TP == 4 ? src[2] : nullptr, *s3 = TP == 4 ? src[3] : nullptr;
+        if (burst::usable_exact(tp, src, done)) {
+            prof_emit(q.parallel_for(burst::range(rows * burst::chunks),
+                WoFoldSplitEsimdK<TP>{{}, src[0], src[1], s2, s3, done, m, r0_prefolded, self}));
+        } else {
+            prof_emit(q.parallel_for(sycl::nd_range<1>(rows * (width / 4), 64),
+                WoFoldSplit<TP>{{}, src[0], src[1], s2, s3, done, m, r0_prefolded, self}));
+        }
+    };
+    if (tp == 2) go.template operator()<2>();
+    else go.template operator()<4>();
+}
+
+template<int TP> struct GatherWoRows : Props {
+    const float *s0, *s1, *s2, *s3;
+    float *out;
+    int m;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id(), t = i / (width / 4);
+        if (t >= size_t(m)) return;
+        const size_t at = i * 4;
+        wo_store4(out + at, wo_load4(pick<TP>(s0, s1, s2, s3, int(t % TP)) + at));
+    }
+};
+template<int TP> struct GatherWoRowsEsimdK : burst::Props {
+    const float *s0, *s1, *s2, *s3;
+    float *out;
+    int m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t i = it.get_global_id(0), t = i / burst::chunks;
+        if (t >= size_t(m)) return;
+        const size_t at = i * burst::lanes;
+        burst::store(out + at, burst::load(pick<TP>(s0, s1, s2, s3, int(t % TP)) + at));
+    }
+};
+inline void gather_wo_rows(sycl::queue &q, int tp, const float *const *src_done, int m, float *out) {
+    check_src(tp, src_done, "Inkling TP gather Wo rows");
+    if (m < 1 || !out) throw std::invalid_argument("Inkling TP gather Wo rows");
+    const size_t bytes = size_t(m) * width * sizeof(float);
+    const uintptr_t dst = reinterpret_cast<uintptr_t>(out);
+    for (int k = 0; k < tp; ++k) {
+        const uintptr_t src = reinterpret_cast<uintptr_t>(src_done[k]);
+        if ((dst >= src ? dst - src : src - dst) < bytes)
+            throw std::invalid_argument("Inkling TP gather Wo rows: overlapping buffers");
+    }
+    ScopedProfSink sink(prof_sub_sink().acc, "tp gather head rows");
+    auto go = [&]<int TP>() {
+        const float *s2 = TP == 4 ? src_done[2] : nullptr, *s3 = TP == 4 ? src_done[3] : nullptr;
+        if (burst::usable_exact(tp, src_done, out)) {
+            prof_emit(q.parallel_for(burst::range(size_t(m) * burst::chunks),
+                GatherWoRowsEsimdK<TP>{{}, src_done[0], src_done[1], s2, s3, out, m}));
+        } else {
+            prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(m) * (width / 4), 64),
+                GatherWoRows<TP>{{}, src_done[0], src_done[1], s2, s3, out, m}));
+        }
+    };
+    if (tp == 2) go.template operator()<2>();
+    else go.template operator()<4>();
+}
+
 // ---- Head-split output projection with local segment sums ----------------------------------------------------------
 // In partial-sum mode (INK_TP_EXACT=0, lossy FP32 association), each rank adds its own segments' sums locally,
 // v_r = 0 + s_g0 + s_g0+1 + .. (ascending g, rank r's segments; rank 0's partial is the one-card prefix), and exchanges

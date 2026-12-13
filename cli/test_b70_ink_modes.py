@@ -224,9 +224,8 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
     def test_ink_tp_place_matches_native_placement(self):
         refused = (
             ({"INK_TP_EXACT": "0", "INK_TP_PLACE": "2"}, 2, "INK_TP_PLACE=2 needs exact sums"),
+            ({"INK_TP_EXACT": "0", "INK_TP_PLACE": "2"}, 4, "INK_TP_PLACE=2 needs exact sums"),
             ({"INK_TP_EXACT": "0", "INK_TP_PLACE": "/x/table.txt"}, 2, "needs exact sums"),
-            ({"INK_TP_PLACE": "2"}, 4, "for TP = 2 only"),
-            ({"INK_TP_EXACT": "1", "INK_TP_PLACE": "2"}, 4, "for TP = 2 only"),
         )
         for env, gpus, message in refused:
             for quality in ("lossless", "balanced", "speed"):
@@ -239,9 +238,11 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
                     if quality == "speed":
                         with self.assertRaisesRegex(ValueError, expected):
                             self.plan(quality=quality, gpus=gpus, strict_quality=True)
-        fallback = (({"INK_TP_PLACE": "2"}, 2, "INK_TP_PLACE"), ({"INK_TP_PLACE": "/x/table.txt"}, 2, "INK_TP_PLACE"),
+        fallback = (({"INK_TP_PLACE": "2"}, 2, "INK_TP_PLACE"), ({"INK_TP_PLACE": "2"}, 4, "INK_TP_PLACE"),
+                    ({"INK_TP_PLACE": "/x/table.txt"}, 2, "INK_TP_PLACE"),
                     ({"INK_TP_PLACE": "/x/table.txt"}, 4, "INK_TP_PLACE"),
                     ({"INK_TP_EXACT": "1", "INK_TP_PLACE": "2"}, 2, "INK_TP_EXACT=1"),
+                    ({"INK_TP_EXACT": "1", "INK_TP_PLACE": "2"}, 4, "INK_TP_EXACT=1"),
                     ({"INK_TP_REPLICATED": "1", "INK_TP_PLACE": "2"}, 4, "INK_TP_REPLICATED"))
         for env, gpus, word in fallback:   # exact sums with a usable placement: honest lossless fallback
             with self.subTest(env=env, gpus=gpus), mock.patch.dict(os.environ, env):

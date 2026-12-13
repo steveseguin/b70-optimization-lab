@@ -4685,15 +4685,22 @@ struct EnvGuard {
 static void test_tp_placement_and_sum_mode() {
     namespace ip = b70::ink_p2p;
     const auto c4 = ip::Placement::contiguous(4);
-    // TP = 4: unset and explicit 1 mean the same (contiguous: no built-in table); 0 contiguous; 2 fails with a reason.
-    for (const char* v : {static_cast<const char*>(nullptr), "", "1", "0"}) {
+    // TP = 4: unset and explicit 1 select the built-in balanced table under exact sums, contiguous under partial;
+    // 0 contiguous; 2 selects the built-in 16-shared table (44 experts/card) under exact sums and fails under partial.
+    const auto t4 = ip::placement_for(nullptr, 4, true);
+    assert(t4.mode() == 1 && t4.source == "built-in" && t4.shared == 0 && t4.held() == 32);
+    for (const char* v : {static_cast<const char*>(nullptr), "", "1"}) {
         const auto p = ip::placement_for(v, 4, true);
-        assert(p.rows == c4.rows && p.mode() == 0 && p.held() == 32);
+        assert(p.rows == t4.rows && p.mode() == 1 && p.held() == 32);
         assert(ip::placement_for(v, 4, false).rows == c4.rows);
     }
+    assert(ip::placement_for("0", 4, true).rows == c4.rows);
+    assert(ip::placement_for("0", 4, false).rows == c4.rows);
+    const auto s4 = ip::placement_for("2", 4, true);
+    assert(s4.mode() == 2 && s4.source == "built-in, shared" && s4.shared == 16 && s4.held() == 44);
     bool threw = false;
-    try { (void)ip::placement_for("2", 4, true); } catch (const std::invalid_argument& e) {
-        threw = std::string(e.what()).find("TP = 2 only") != std::string::npos;
+    try { (void)ip::placement_for("2", 4, false); } catch (const std::invalid_argument& e) {
+        threw = std::string(e.what()).find("needs exact sums") != std::string::npos;
     }
     assert(threw);
     // TP = 2: 1 is the built-in balanced table (= unset), 2 the shared one; partial sums keep contiguous ranges.
@@ -4753,8 +4760,8 @@ static void test_tp_placement_and_sum_mode() {
     assert(ip::sum_mode_error(true, true).find("INK_TP_EXACT=0") != std::string::npos);
     assert(ip::sum_mode_error(true, false).empty() && ip::sum_mode_error(false, true).empty());
     assert(ip::tree_sum<4>(1.0f, 1e8f, -1e8f, 1.0f) == (1.0f + 1e8f) + (-1e8f + 1.0f));
-    std::printf("[PASS] Wave-8V TP placement: INK_TP_PLACE unset = 1 at TP=2 and TP=4 (TP=4 contiguous), 2 at TP=4 "
-                "refused with a reason, TP=4 table file indexed in expert order; INK_TP_EXACT=0 refused under lossless\n");
+    std::printf("[PASS] Wave-17U TP placement: INK_TP_PLACE unset = 1 (balanced) at TP=2/TP=4, 2 (16-shared) at "
+                "TP=2/TP=4 exact, table file indexed in expert order; INK_TP_EXACT=0 refused under lossless\n");
 }
 
 // Runs the self-test plan on host buffers through a mapping view(reader, rank, phase) -> that rank's phase buffer;

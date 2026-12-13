@@ -504,6 +504,7 @@ class Inkling2Rank {
     std::filesystem::path dump_dir;
     std::vector<std::string> dump_prefixes;
     std::ofstream dump_index;
+    bool dump_requested = false;
 
     sycl::queue& queue() { return dc.q; }
     template<class T> T* alloc(size_t count) {
@@ -580,6 +581,29 @@ class Inkling2Rank {
                               gs, ds, x, ids, route_weights, nv_ws.y, out, m, expert_count, prof_emit, use_dpas_down_2x5());
     }
 
+    // Offline calibration only. Record the global ids before any per-rank remapping.
+    const std::string route_trace_path = [] {
+        const char *path = std::getenv("B70_INK_ROUTE_TRACE");
+        return std::string(path ? path : "");
+    }();
+    void trace_routes(int physical, int m) {
+        if (rank != 0) return;
+        if (m < 1 || m > batch || !route_ids) throw std::invalid_argument("Inkling route trace: invalid routes");
+        PageAlignedBuffer<int32_t> ids;
+        ids.resize(size_t(m) * top_k);
+        dc.q.memcpy(ids.data(), route_ids, size_t(m) * top_k * sizeof(int32_t));
+        dc.q.wait_and_throw();
+        std::string line = std::to_string(physical) + " " + std::to_string(m);
+        for (size_t k = 0; k < size_t(m) * top_k; ++k) line += " " + std::to_string(ids.data()[k]);
+        line += '\n';
+        static std::mutex trace_mu;
+        std::lock_guard<std::mutex> lock(trace_mu);
+        std::ofstream file(route_trace_path, std::ios::app);
+        file << line;
+        file.close();
+        if (!file) throw std::runtime_error("Inkling route trace: cannot append to " + route_trace_path);
+    }
+
     // Returns true only when the finalizer also wrote FFN output and convolution states.
     bool moe(int physical, const float* x, float* combined, int m,
              const inkling_ops::compact_decode::Convolution &tail,
@@ -590,6 +614,7 @@ class Inkling2Rank {
         ScopedProfSink sink(profile(m), physical < 20 ? "nvfp4 experts" : "tail experts");
         inkling_ops::route(dc.q, router_logits, weight_f32(prefix + "exp_probs_b.bias"),
                            8.0f, route_ids, route_weights, m);
+        if (!route_trace_path.empty()) [[unlikely]] trace_routes(physical, m);
         const auto *g = weights.at(gu + ".weight"), *d = weights.at(down + ".weight");
         const auto *gs = weights.contains(gu + ".scale") ? weight_f32(gu + ".scale") : nullptr;
         const auto *ds = weights.contains(down + ".scale") ? weight_f32(down + ".scale") : nullptr;
@@ -738,6 +763,15 @@ class Inkling2Rank {
     // Floats per phase (peer reads) or per rank (host staging) of the exchanged buffer.
     size_t part_stride() const {
         return size_t(batch) * width * size_t(std::max(exact_sums ? top_k + 1 : 1, heads_split ? wo_segs : 1));
+    }
+    bool split_wo_fold(int m) const {
+        static const bool enabled = env_flag("B70_INK_TP_SPLIT_WO_FOLD", true);
+        if (!enabled || world != 4 || !exact_sums) return false;
+        static const int min_m = std::clamp(env_int("B70_INK_TP_SPLIT_WO_MIN_M", 4), 2, verify_max);
+        if (m < min_m || m > verify_max || fuse_verify_conv(m) || !peers ||
+            !peers->gpu_barrier_ready() || !dc.q.is_in_order() || ink_p2p::QueueFence::trace_on()) return false;
+        const size_t done_at = size_t(wo_segs) * size_t(batch) * width;
+        return done_at >= size_t(wo_segs) * size_t(m) * width && done_at + size_t(m) * width <= part_stride();
     }
     // Each advancing exchange consumes this phase and writes the opposite phase next. Before reusing this
     // phase, every rank must pass the intervening rendezvous: its arrival (GPU or host) follows the prior
@@ -2109,8 +2143,8 @@ class Inkling2Rank {
         ScopedProfSink output(profile(m), "attention output projection");
         const auto key = w.prefix + "attn_output.weight";
         if (hs) {
-            // This rank's segment sums of wo into its exchanged rows, then every rank adds all twelve in the one-card
-            // order. Fused steps also update this application's convolution history on every rank.
+            // Fold all twelve segments in one-card order, either replicated or by token owner.
+            // Fused steps also update this application's convolution history on every rank.
             inkling_ops::ProjectionTail tail{};
             if (m == 1) {
                 const size_t off = size_t(il) * conv_stride + size_t(2 * kv_width) * 3;
@@ -2138,6 +2172,22 @@ class Inkling2Rank {
                 ink_p2p::wo_partial(q, weight, bs.att, bs.proj_parts, partial_rows(rows), m, wo_segs);
             else
                 ink_p2p::wo_segments(q, weight, bs.att, bs.proj_parts, partial_rows(rows), m, wo_segs);
+            if (split_wo_fold(m)) {
+                const int ph = phase;
+                const size_t done_at = size_t(wo_segs) * size_t(batch) * width;
+                float *done_local = const_cast<float*>(peers->src(rank, rank, ph)) + done_at;
+                exchange(m, rows, src, [&] {
+                    ink_p2p::wo_fold_split(q, world, src, m, done_local, prefold, rank);
+                });
+                // Publish finished rows without advancing again. The next sharded_moe writes ph ^ 1.
+                // Its rendezvous follows every in-order gather, so no rank can reuse ph too soon.
+                const float *src_done[ink_p2p::max_ranks]{};
+                for (int k = 0; k < world; ++k) src_done[k] = peers->src(rank, k, ph) + done_at;
+                ScopedProfSink sink(profile(m), "tp exchange");
+                peers->gpu_barrier(dc.q, rank, mailbox_seq);
+                ink_p2p::gather_wo_rows(q, world, src_done, m, bs.projected);
+                return false;
+            }
             const bool fuse = fuse_verify_conv(m);
             exchange(m, rows, src, [&] {
                 if (fuse) {
@@ -2197,7 +2247,7 @@ class Inkling2Rank {
 
     bool fuse_verify_conv(int m) const {
         static const bool enabled = env_flag("B70_INK_FUSE_VERIFY_CONV", false);
-        return enabled && m >= 2 && m <= verify_max && !dumping();
+        return enabled && m >= 2 && m <= verify_max && !dump_requested;
     }
 
     // st_off is in channels within a visit. Snapshot rows span every visit,
@@ -2332,15 +2382,22 @@ class Inkling2Rank {
         const size_t available = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
         if (available <= reserve_bytes) throw std::runtime_error("Insufficient free card memory");
         memory_budget = available - reserve_bytes;
-        if (const char* dir = std::getenv("INK_DUMP"); dump_owner && dir && *dir) {
-            dump_dir = dir;
-            dump_index.exceptions(std::ios::badbit | std::ios::failbit);
-            dump_index.open(dump_dir / "index.tsv");
-            if (const char* only = std::getenv("INK_DUMP_ONLY")) {
-                std::istringstream list(only);
-                for (std::string prefix; std::getline(list, prefix, ',');)
-                    if (!prefix.empty()) dump_prefixes.push_back(prefix);
+        if (const char* dir = std::getenv("INK_DUMP"); dir && *dir) {
+            dump_requested = true;
+            if (dump_owner) {
+                dump_dir = dir;
+                dump_index.exceptions(std::ios::badbit | std::ios::failbit);
+                dump_index.open(dump_dir / "index.tsv");
+                if (const char* only = std::getenv("INK_DUMP_ONLY")) {
+                    std::istringstream list(only);
+                    for (std::string prefix; std::getline(list, prefix, ',');)
+                        if (!prefix.empty()) dump_prefixes.push_back(prefix);
+                }
             }
+        }
+        if (r == 0 && !route_trace_path.empty()) {
+            std::ofstream test_open(route_trace_path, std::ios::app);
+            if (!test_open) throw std::runtime_error("Inkling route trace: cannot open " + route_trace_path);
         }
         if (world > 1) {
             head_rows = padded_vocab / world;

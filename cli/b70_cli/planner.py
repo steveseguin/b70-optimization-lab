@@ -415,8 +415,8 @@ def _inkling_native_tp_env(n_cards: int, lossless: bool) -> tuple[bool, str | No
         return partial, None
     if partial:
         return partial, f"INK_TP_PLACE={place} needs exact sums (INK_TP_EXACT=1), but partial sums were selected"
-    if place == "2" and n_cards != 2:
-        return partial, (f"INK_TP_PLACE=2: the built-in table with shared experts is for TP = 2 only; use "
+    if place == "2" and n_cards not in (2, 4):
+        return partial, (f"INK_TP_PLACE=2: the built-in table with shared experts is for TP = 2 or 4 only; use "
                          f"INK_TP_PLACE=1 or 0, or give a TP = {n_cards} table file")
     return partial, None
 
