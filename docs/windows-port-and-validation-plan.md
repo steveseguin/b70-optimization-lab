@@ -1,98 +1,46 @@
-# Arcane on Windows · Port and validation plan
+# Arcane on Windows
 
-**All 6 CPU tests passed on Linux with the Wave-17C diff.**
-The full Xe2 build and GPU output still need validation on Windows.
-The first hardware milestone is a clean, single-card run whose generated token
-IDs match Linux exactly.
+The Windows build uses the same C++ engine and tokenizer as Linux.
+Choose **B70** for the default Xe2 build or **Xe-LPG** for the experimental
+single-GPU worker tested on a Core Ultra 7 265K.
 
-## Xe-LPG dense worker
+On Windows 11 with oneAPI 2026.2.1, both the B70 and portable Xe2 builds
+passed startup and CPU tokenization checks. Xe-LPG also passed GPU inference.
+B70 inference and parity with Linux still need a Windows machine with a B70.
 
-For a Core Ultra 7 265K (`8086:7D67`), use the separate SIMD build.
-This GPU exposes 64 KiB of local memory per workgroup and no DPAS.
-The worker reuses Arcane's dense graph, SIMD16 projections and attention,
-native tokenizer and pipe protocol. The normal Xe2 build stays the default.
-Selecting `spir64` alone still compiles matrix kernels.
+## 1. Get the Windows build sources
 
-From an x64 oneAPI shell with Visual Studio C++ tools, CMake and Ninja,
-run these commands at the repository root. Set `$model` to the local
-[Qwen2.5-0.5B-Instruct Q8_0 GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf).
+If you already have the repository, work from its root. For a new source
+snapshot, export just the Arcane tree with Git for Windows. This avoids
+unrelated lab captures with colons in their filenames. Run from a fresh folder.
 
 ```powershell
-./arcane/scripts/build_windows.ps1 -XeLpg -Compiler icx-cl
-$engine = './arcane/build/windows-xe-lpg/arcane.exe'
-& $engine --model $model --card 0 --ctx 512 --chat 'What is 2 + 2?' --gen 24
-python -B arcane/tests/check_xe_lpg.py $engine $model
+git clone --bare --depth 1 --filter=blob:none --branch main https://github.com/steveseguin/b70-optimization-lab.git arcane-source.git
+git --git-dir=arcane-source.git archive --prefix=arcane/ -o arcane-src.zip main:arcane
+Expand-Archive -LiteralPath .\arcane-src.zip -DestinationPath .
 ```
 
-For CMake, set `-DB70_XE_LPG=ON -DB70_AOT_TARGET=spir64` in a fresh build
-directory. Use one GPU, a dense text GGUF and FP16 KV. The first prompt
-can take several seconds while the driver compiles the kernels. MoE,
-Gemma 4, Qwen3.5+, vision, MTP and multi-card inference are excluded.
+The engine, tokenizer and Xe-LPG checks are self-contained under `arcane\`.
+For the optional CLI inventory and host tests, also export `cli\`.
 
-**Windows 11 validation, December 12, 2026.** With driver `32.0.101.6881`
-and oneAPI `2026.2.1`, the [worker test](../arcane/tests/check_xe_lpg.py)
-matched 73 greedy IDs for Qwen2.5 Q8_0 and 80 for
-[Qwen3-0.6B Q4_K_M](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/blob/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf).
-Pass the second file as another test argument to check both. For each
-prediction, an independent CPU calculation used dequantized FP32 weights,
-FP32 activations and FP16 KV. A separate llama.cpp CPU comparison matched
-seven of the ten complete sequences. Linux B70 parity remains untested.
-
-## M1 status
-
-| Status | Component | What it covers |
-| --- | --- | --- |
-| Landed in Git | [`ze_dyn_loader.hpp`](../arcane/include/runtime/ze_dyn_loader.hpp) | Looks up Level Zero exports in `ze_loader.dll` or `libze_loader.so.1` without initializing a device. |
-| Landed in Git | [`CMakeLists.txt`](../arcane/CMakeLists.txt) | Builds the host tokenizer and seven engine translation units. Applies the SYCL target at compile and device link time. |
-| Landed in Git | [`build_windows.ps1`](../arcane/scripts/build_windows.ps1) | Checks tools, the patch marker, compiler inputs and nonempty executables. |
-| Landed in Git | [`test_windows_portability_cpu.py`](../arcane/tests/test_windows_portability_cpu.py) | Checks build inputs, loader behavior, file offsets, binary pipes and mocked Windows inventory. |
-| Landed in Git | [`platform.hpp`](../arcane/include/runtime/platform.hpp) | The `_WIN32` stub opens and maps a GGUF. Only the POSIX side has `MappedFile::read_at` at M1. |
-| Staged for Wave-17C | Windows file I/O | Adds `ReadFile` with a per-call event and `OVERLAPPED` for concurrent 64-bit `read_at`, including short reads. |
-| Staged for Wave-17C | Engine and tokenizer | Sets stdin and stdout to `_O_BINARY` before framing. Adds `#ifdef _WIN32` guards for allocation and file checks, and uses `ZeDynLoader` in TP and virtual-memory code. |
-| Staged for Wave-17C | [`hardware.py`](../cli/b70_cli/hardware.py) for `b70 doctor` | Adds Windows CIM display inventory, DLL discovery, memory reporting and lock checks. ReBAR remains unknown. |
-
-## 1. Prepare the validation copy
-
-The staged changes live in **`scratch/w17c_windows_portability.diff`**, outside
-the repository. On Linux, start at the repository root. Adjust `port` to
-the diff's location. The second test run uses GNU `patch` on temporary
-copies of seven files.
-
-```bash
-port="$PWD/../scratch/w17c_windows_portability.diff"
-python3 -B arcane/tests/test_windows_portability_cpu.py
-ARCANE_WINDOWS_PATCH="$port" python3 -B arcane/tests/test_windows_portability_cpu.py
+```powershell
+git --git-dir=arcane-source.git archive --prefix=cli/ -o cli-src.zip main:cli
+Expand-Archive -LiteralPath .\cli-src.zip -DestinationPath .
 ```
-
-At M1 the plain run passes three tests and skips the integration class.
-The patched run must print **`Ran 6 tests` and `OK` with zero skips**.
-The M1 run used diff SHA-256
-`a624bc13d40fc37775518f007485c1f92c73f5e1b58e9e6867011419ce92efd0`.
-
-For the Windows build, run the following once at the root of a **separate
-validation copy** on Linux, then transfer that copy to Windows. Skip this
-patch step if Wave-17C is already integrated.
-
-```bash
-patch -p1 --batch --forward --fuzz=0 -i "$port"
-```
-
-The test's temporary copy disappears on exit. The PowerShell wrapper checks
-for `set_binary_stdio(` in the actual build tree, even with `-ConfigureOnly`.
 
 ## 2. Check the Windows host
 
 | Prerequisite | Required setup |
 | --- | --- |
 | OS | Windows 10 or Windows 11, 64-bit (x64). |
-| GPU and driver | Intel Arc GPU with its matching Windows driver, Level Zero runtime and x64 `ze_loader.dll`. |
-| Firmware | Resizable BAR (ReBAR) enabled in BIOS. Verify separately in firmware or Intel's graphics utility. |
-| Compiler | Intel oneAPI Base Toolkit with DPC++/`icx`, SYCL, Level Zero headers, Visual Studio C++ build tools and the x64 Windows SDK. |
-| Build | CMake 3.25+ and Ninja for both routes. The `build_windows.ps1` wrapper runs them from PowerShell 7 (`pwsh`). |
+| GPU and driver | Supported Intel GPU with its matching Windows driver, Level Zero runtime and x64 `ze_loader.dll`. |
+| Firmware | For discrete Arc cards, check Resizable BAR (ReBAR) in firmware or Intel’s graphics utility. |
+| Compiler | Intel oneAPI Base Toolkit with DPC++/`icx`, SYCL, Level Zero and OpenCL headers, `ocloc` for ahead-of-time compilation, Visual Studio C++ build tools and the x64 Windows SDK. |
+| Build | CMake 3.25+, Ninja and Windows PowerShell 5.1 or PowerShell 7. Use an NTFS build folder for hard links. |
 | Tests | Python 3.12+ on PATH as `python`. Use a supported single-file GGUF that fits one card and has a matching Linux reference. |
 
-Open the **x64 Intel oneAPI command prompt**, start `pwsh`, then change to
-the validation copy's root. Keep this shell for the remaining steps.
+Open the **x64 Intel oneAPI command prompt**, start PowerShell, then change
+to the folder containing `arcane\`. Use this shell to build.
 Stop at the first unexpected nonzero exit.
 
 ```powershell
@@ -107,7 +55,7 @@ $env:ONEAPI_DEVICE_SELECTOR = 'level_zero:*'
 sycl-ls
 ```
 
-Confirm the intended Arc appears as a Level Zero GPU. Use its **Level Zero
+Confirm the intended Intel GPU appears as a Level Zero GPU. Use its **Level Zero
 index** for `--card`. Windows CIM order can differ from the engine's order.
 
 ## 3. Choose one target and build
@@ -118,25 +66,71 @@ index** for `--card`. Windows CIM order can differ from the engine's order.
 | `intel_gpu_bmg_g21` | Battlemage G21, including B580/B570, with a compiler that supports this target. |
 | `spir64` | Portable SPIR-V for driver JIT. Record this as a separate build. |
 
-Set the target once. Use a fresh build directory when changing targets.
+For **Xe-LPG**, go directly to the [Xe-LPG instructions](#xe-lpg-dense-worker).
+For **Xe2**, set the target below. Use a fresh build directory when changing
+targets or compilers.
 
 ```powershell
 $target = 'intel_gpu_bmg_g31'
 ```
 
-### Option A · PowerShell wrapper
+### Xe2 with PowerShell
 
 ```powershell
-pwsh -File arcane/scripts/build_windows.ps1 -B70_AOT_TARGET $target -ConfigureOnly
-pwsh -File arcane/scripts/build_windows.ps1 -B70_AOT_TARGET $target
+./arcane/scripts/build_windows.ps1 -B70_AOT_TARGET $target -StageRuntime
 $bin = ".\arcane\build\windows-$target"
 ```
 
-The first invocation checks `compile_commands.json` for seven engine sources
-and one tokenizer source, then explicitly skips compilation. The second
-builds both executables. Use `-TokenizerOnly` to isolate a host build failure.
+[The wrapper](../arcane/scripts/build_windows.ps1) checks the compiler inputs
+and builds the engine and tokenizer. Add `-ConfigureOnly` to check the build
+plan or `-TokenizerOnly` to build just the CPU tokenizer.
 
-### Option B · Direct CMake and Ninja
+`-StageRuntime` copies the Intel release DLLs from the compiler's bin folder
+beside the executables. You can then use `arcane.exe` from ordinary PowerShell
+without changing your system PATH. Keep those files together. The Intel GPU
+driver and x64 Visual C++ runtime are still required. Omit the switch to
+keep using a configured oneAPI shell. No DLLs are downloaded by the wrapper.
+
+The Windows Xe2 build compiles kernels separately to avoid an Intel compiler
+failure when processing a group of matrix kernels. This increases link time
+and binary size. On a machine with enough memory, `-Jobs 4 -LinkJobs 4`
+allows parallel compilation and linking. Linux and Xe-LPG keep the existing
+per-source setting.
+
+### Xe-LPG dense worker
+
+For a Core Ultra 7 265K (`8086:7D67`), use the separate SIMD build.
+This GPU exposes 64 KiB of local memory per workgroup and no DPAS.
+The worker reuses Arcane's dense graph, SIMD16 projections and attention,
+native tokenizer and pipe protocol. The normal Xe2 build stays the default.
+Selecting `spir64` alone still compiles matrix kernels.
+
+In the oneAPI shell, set `$model` to your local
+[Qwen2.5-0.5B-Instruct Q8_0 GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf).
+
+```powershell
+./arcane/scripts/build_windows.ps1 -XeLpg -StageRuntime
+$bin = '.\arcane\build\windows-xe-lpg'
+$engine = Join-Path $bin 'arcane.exe'
+& $engine --model $model --card 0 --ctx 512 --chat 'What is 2 + 2?' --gen 24
+python -B arcane/tests/check_xe_lpg.py $engine $model
+```
+
+For CMake, set `-DB70_XE_LPG=ON -DB70_AOT_TARGET=spir64` in a fresh build
+directory. Use one GPU, a dense text GGUF and FP16 KV. The first prompt
+can take several seconds while the driver compiles the kernels. MoE,
+Gemma 4, Qwen3.5+, vision, MTP and multi-card inference are excluded.
+
+**Windows 11 validation, December 12, 2026.** With oneAPI `2026.2.1`
+and drivers `32.0.101.6881` and `32.0.101.9261`, the [worker test](../arcane/tests/check_xe_lpg.py)
+matched 73 greedy IDs for Qwen2.5 Q8_0 and 80 for
+[Qwen3-0.6B Q4_K_M](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/blob/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf).
+Pass the second file as another test argument to check both. For each
+prediction, an independent CPU calculation used dequantized FP32 weights,
+FP32 activations and FP16 KV. A separate llama.cpp CPU comparison matched
+seven of the ten complete sequences. Linux B70 parity remains untested.
+
+### Xe2 with direct CMake and Ninja
 
 ```powershell
 cmake -B build -S arcane -G Ninja `
@@ -151,61 +145,47 @@ $bin = '.\build'
 
 ### Check the host code and inventory
 
-Run the suite against the patched sources. For a real high-offset read,
-set `ARCANE_TEST_FILE` to a local file larger than **4 GiB + 6 bytes**.
+With both `arcane` and `cli` present, run the host suite in the oneAPI shell.
+For a real high-offset read, set `ARCANE_TEST_FILE` to a local file larger
+than **4 GiB + 6 bytes**.
 Otherwise the suite uses a tiny fixture.
 
 ```powershell
-Remove-Item Env:ARCANE_WINDOWS_PATCH -ErrorAction SilentlyContinue
 # Optional for a file larger than 4 GiB + 6 bytes
 # $env:ARCANE_TEST_FILE = 'C:\models\large.gguf'
 python -B arcane/tests/test_windows_portability_cpu.py
 
-@'
-import json, sys
-sys.path.insert(0, "cli")
-from b70_cli.hardware import report_to_dict, run_doctor
-print(json.dumps(report_to_dict(run_doctor()), indent=2))
-'@ | python -B -
+python -B cli/b70 doctor --json
 ```
 
-Require six passes. Check the GPU list, SYCL runtime and Level Zero loader.
-For B70 look for PCI `8086:e223`. A null ReBAR field means unknown.
-
-The direct call exercises the staged doctor backend. The full CLI still
-imports Unix-only `fcntl` in [`downloader.py`](../cli/b70_cli/downloader.py).
-Once that import is portable, check the entry point with
-`python -B cli/b70 doctor --json` (installed equivalent `b70 doctor --json`).
+Require six passes from the host tests. Check the GPU list, SYCL runtime
+and Level Zero loader. For B70 look for PCI `8086:e223`. A null ReBAR field
+means unknown.
 
 ### Check both executables
 
 The CMake target `b70_engine` produces `arcane.exe` on Windows. A hard link
 named `b70_engine.exe` keeps older launchers working without a second copy.
-Use a build directory on a filesystem that supports hard links, such as NTFS.
-
-Replace the example model path and card index. The Python subprocess sends
-literal LF bytes and checks the tokenizer's complete reply.
+Set `$bin` to the output folder and replace the example model path and card
+index. These checks run on the CPU, even for a B70 build on an iGPU host.
 
 ```powershell
 $model = 'C:\models\smoke.gguf'
 $card = 0
 $engine = Join-Path $bin 'arcane.exe'
-$tokenizer = Join-Path $bin 'arcane_tokenizer.exe'
 Get-FileHash -Algorithm SHA256 -LiteralPath $model
 & $engine --help
-
-@'
-import subprocess, sys
-reply = subprocess.check_output(sys.argv[1:], input=b"Q\n", timeout=30)
-if reply != b"@@READY tokenizer\n@@BYE\n":
-    raise SystemExit(f"Unexpected tokenizer framing {reply!r}")
-'@ | python -B - $tokenizer $model
-
 & $engine --model $model --tokenize-only --prompt 'Hello'
 ```
 
-Expect exit 0 and a nonempty `TOKENS` line from the engine. These checks
-exercise startup and tokenization. The next command runs the GPU.
+Expect exit 0 and a nonempty `TOKENS` line. For a `-StageRuntime` build,
+[check both executables](../arcane/tests/check_windows_build.py) with only
+Windows system directories on the child processes' PATH. This verifies
+the hard link, UTF-8 prompt handling and exact tokenizer pipe framing.
+
+```powershell
+python -B arcane/tests/check_windows_build.py $bin $model
+```
 
 ### Verify one card
 
@@ -258,11 +238,10 @@ Level Zero IPC path only on Linux. Expect host staging on Windows, including
 with `auto`. Direct P2P needs peer access and a successful IPC import for
 every ordered pair, followed by the same token check.
 
-**Paths and bytes.** Quote paths, use `Join-Path` and use `;` between Windows
-PATH entries. Start with an ASCII model path, then test spaces and non-ASCII
-names separately. `CreateFileA` uses the [active Windows code page](https://learn.microsoft.com/en-us/windows/apps/design/globalizing/use-utf8-code-page).
-UTF-8 source compilation alone cannot guarantee UTF-8 filenames. Keep pipe
-tests byte-oriented so CR/LF conversion or `0x1A` truncation is visible.
+**Paths and bytes.** Both executables embed a [UTF-8 manifest](../arcane/scripts/utf8.manifest).
+Windows 10 version 1903 and later honor its [process code page](https://learn.microsoft.com/en-us/windows/apps/design/globalizing/use-utf8-code-page).
+Quote model paths with spaces. Keep pipe tests byte-oriented so CR/LF
+conversion or `0x1A` truncation is visible.
 
 Save the Windows build number, driver and compiler versions, target, device
 order, GGUF hash, commands, outputs and any reset events with the result.

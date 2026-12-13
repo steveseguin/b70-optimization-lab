@@ -39,6 +39,9 @@ endif()
 
 # Host-only, including when the selected C++ driver is icpx.
 add_executable(arcane_tokenizer tools/arcane_tokenizer.cpp)
+if(WIN32)
+    target_sources(arcane_tokenizer PRIVATE scripts/utf8.manifest)
+endif()
 target_include_directories(arcane_tokenizer PRIVATE ${common_includes})
 target_compile_definitions(arcane_tokenizer PRIVATE B70_SHARED_HOST_ONLY=1)
 target_compile_options(arcane_tokenizer PRIVATE ${host_flags})
@@ -79,13 +82,21 @@ endforeach()
 set(sycl_flags -fsycl "-fsycl-targets=${B70_AOT_TARGET}" ${precise}
     -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
 target_compile_options(b70_engine PRIVATE ${host_flags} ${sycl_flags})
+set(device_split per_source)
+if(WIN32 AND NOT B70_XE_LPG)
+    # Windows IGC fails on a combined Xe2 matrix image.
+    set(device_split per_kernel)
+    # icx -fsycl omits the host CPU feature helpers used by TPAllReduce.
+    target_link_libraries(b70_engine PRIVATE clang_rt.builtins-x86_64)
+endif()
 # These are compiler driver arguments, including at final device link.
-target_link_options(b70_engine PRIVATE ${sycl_flags} -fsycl-device-code-split=per_source
+target_link_options(b70_engine PRIVATE ${sycl_flags} -fsycl-device-code-split=${device_split}
     "-fsycl-max-parallel-link-jobs=${B70_LINK_JOBS}")
 find_package(Threads REQUIRED)
 target_link_libraries(b70_engine PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
 if(WIN32)
+    target_sources(b70_engine PRIVATE scripts/utf8.manifest)
     # Keep the build target and existing launchers working with one binary.
     set_target_properties(b70_engine PROPERTIES OUTPUT_NAME arcane)
     add_custom_command(TARGET b70_engine POST_BUILD

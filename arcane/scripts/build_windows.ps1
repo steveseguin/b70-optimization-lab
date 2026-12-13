@@ -10,7 +10,8 @@ param(
     [ValidateRange(1, 256)][int]$LinkJobs = 1,
     [switch]$XeLpg,
     [switch]$ConfigureOnly,
-    [switch]$TokenizerOnly
+    [switch]$TokenizerOnly,
+    [switch]$StageRuntime
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -40,10 +41,6 @@ foreach ($tool in @('cmake', 'ninja', $Compiler)) {
         throw "Cannot find $tool. Start PowerShell from the x64 Intel oneAPI command prompt."
     }
 }
-if (!(Select-String -LiteralPath (Join-Path $root 'include/runtime/platform.hpp') -SimpleMatch 'set_binary_stdio(' -Quiet)) {
-    throw 'Apply w17c_windows_portability.diff to the validation copy before configuring.'
-}
-
 $config = @(
     '-S', $root, '-B', $BuildDir, '-G', 'Ninja'
     "-DCMAKE_CXX_COMPILER=$Compiler", '-DCMAKE_BUILD_TYPE=Release'
@@ -78,4 +75,23 @@ foreach ($name in $outputs) {
     $output = Get-Item -LiteralPath (Join-Path $BuildDir $name)
     if (!$output.Length) { throw "Empty executable $output" }
     Write-Host "Built $($output.FullName)"
+}
+
+# Optional local deployment for shells without the oneAPI environment.
+# Resolve the release DLLs from the same compiler, never from the system PATH.
+if ($StageRuntime) {
+    $bin = Split-Path -Parent (Get-Command $Compiler -CommandType Application).Source
+    $runtime = @('libmmd.dll')
+    if (!$TokenizerOnly) {
+        $sycl = @(Get-ChildItem -LiteralPath $bin -File -Filter 'sycl*.dll' |
+            Where-Object Name -Match '^sycl[0-9]+\.dll$')
+        if ($sycl.Count -ne 1) { throw "Expected one release SYCL runtime in $bin" }
+        $runtime += $sycl[0].Name, 'ur_win_proxy_loader.dll', 'ur_adapter_level_zero.dll',
+                    'ur_adapter_level_zero_v2.dll', 'umf.dll', 'libhwloc-15.dll'
+    }
+    $files = foreach ($name in $runtime) {
+        Get-Item -LiteralPath (Join-Path $bin $name)
+    }
+    $files | Copy-Item -Destination $BuildDir
+    Write-Host "Staged $($runtime.Count) Intel runtime DLL(s) in $BuildDir"
 }

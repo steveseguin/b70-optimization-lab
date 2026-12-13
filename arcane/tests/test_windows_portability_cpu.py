@@ -68,7 +68,11 @@ class BuildTests(unittest.TestCase):
                      "-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt", "-fsycl-targets=${B70_AOT_TARGET}"):
             self.assertIn(flag, cmake)
         self.assertIn("target_compile_options(b70_engine PRIVATE ${host_flags} ${sycl_flags})", cmake)
-        self.assertIn("target_link_options(b70_engine PRIVATE ${sycl_flags} -fsycl-device-code-split=per_source", cmake)
+        self.assertIn("target_link_options(b70_engine PRIVATE ${sycl_flags} -fsycl-device-code-split=${device_split}", cmake)
+        self.assertIn("set(device_split per_source)", cmake)
+        win_xe2 = cmake.split("if(WIN32 AND NOT B70_XE_LPG)")[1].split("endif()")[0]
+        self.assertIn("set(device_split per_kernel)", win_xe2)
+        self.assertIn("target_link_libraries(b70_engine PRIVATE clang_rt.builtins-x86_64)", win_xe2)
         self.assertIn("-DB70_AOT_TARGET=$B70_AOT_TARGET", ps)
 
     def test_loader_without_device_init(self):

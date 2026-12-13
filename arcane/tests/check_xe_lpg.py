@@ -54,7 +54,7 @@ def check(engine, model):
                    for part in output.split("@@DONE")[:-1])
     if actual != expected:
         raise AssertionError(f"{model.name}: got {actual}, expected {expected}")
-    print(f"{model.name} passed {len(actual)} prompts and {sum(len(x.split()) for x in actual)} tokens")
+    print(f"{model.name!a} passed {len(actual)} prompts and {sum(len(x.split()) for x in actual)} tokens")
 
 
 if __name__ == "__main__":
