@@ -1994,6 +1994,10 @@ static void test_tiktoken_model_fixture() {
     assert(tok.piece_bytes(267).empty());
     assert((tok.encode("abc") == std::vector<int32_t>{257}));
     assert((tok.encode("ab") == std::vector<int32_t>{256}));
+    assert((tok.encode("7") == std::vector<int32_t>{55}));
+    assert((tok.encode("az") == std::vector<int32_t>{97, 122}));
+    // No two-byte merge for this code point: emit the raw fallback ranks.
+    assert((tok.encode("\xC3\xA9") == std::vector<int32_t>{195, 169}));
     const std::string sample = "abc aé 😀 中文\n123";
     assert(tok.decode(tok.encode(sample)) == sample);
 

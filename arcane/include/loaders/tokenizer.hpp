@@ -1526,14 +1526,25 @@ private:
     void tiktoken_bpe_encode(std::string_view piece, std::vector<int32_t>& out) const {
         const size_t n = piece.size();
         if (n == 0) return;
+        const auto emit_bytes = [&] {
+            for (unsigned char byte : piece) {
+                const int32_t bid = byte_to_id_[byte];
+                if (bid >= 0) out.push_back(bid);
+                else if (unk_id >= 0) out.push_back(unk_id);
+            }
+        };
+        // The .model loader requires all 256 one-byte ranks.
+        if (n == 1) {
+            emit_bytes();
+            return;
+        }
         if (auto it = tiktoken_bytes_to_id_.find(piece); it != tiktoken_bytes_to_id_.end()) {
             out.push_back(it->second);
             return;
         }
-        if (n == 1) {
-            int32_t bid = byte_to_id_[static_cast<uint8_t>(piece[0])];
-            if (bid >= 0) out.push_back(bid);
-            else if (unk_id >= 0) out.push_back(unk_id);
+        // The only pair of a two-byte piece was already checked above.
+        if (n == 2) {
+            emit_bytes();
             return;
         }
 
