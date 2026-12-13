@@ -1,0 +1,130 @@
+{
+  "wave": "Wave-18F",
+  "version": "v1.8f",
+  "release_id": "v1.8f",
+  "label": "Z108",
+  "timestamp_utc": "2026-12-13T14:00:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "Implement and promote bounded final-panel MT_M=3 packed DPAS prefill (B70_DENSE_DPAS_BOUNDED_TAIL=1 default-on for rem in 17..23 across 448 shapes / 8,960 tail rows in M=1..2048; +10.2..23.0% 1x and +5.9..13.4% 2x Qwen3.8-27B-Q4_K_M Balanced prefill speedup) while isolating and rejecting MT_M=4 bounded rem 25..31 (-1.0..-5.3% due to 34,816 B > 32 KiB SLM dropping Xe-core occupancy to 1 WG), 3-TU rebuild, 0 *gemma4* edits, closes #400.",
+  "bin_sha256": "36ed43df486157facc13062fc22ef1ce5330657f8c40a1c343c1167e1ca7820d",
+  "arcane_tokenizer_sha256": "a564a37aeb9448ee263509540a04a485d9ca17f52ee42d1c2cb0b14acbf5a6d5",
+  "klog_t0": "2026-12-13 08:22:11",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#400"
+    ],
+    "updated": [
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_b34cfba8": "Independent read-only C++/ESIMD/SYCL audit verified BOUNDED=false/true paths across K45/Q6K/IQ4_XS kernels, WG participation, SLM barriers, lsc_load_2d surface bounds, epilogue bounds, VerifyScope, and 3-TU isolation (0 P0, 0 P1; both P2 nits fixed before rebuild).",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18f_klog_t0.txt (2026-12-13 08:22:11); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "esimd_dense_dpas_kernels": 88,
+      "mt3_bounded_kernels": 4,
+      "grf_count": 128,
+      "spill_bytes": 0,
+      "priv_bytes": 0
+    },
+    "cpu_tests": {
+      "test_w17b_dense_dpas_cpu": "PASS (190,080 dispatch cases incl. unset/0/1 + 448 bounded MT3 shapes / 8,960 rows + 277,440 bit-exact CPU outputs with guard-tail canaries across Q4_K/Q5_K/Q6_K/IQ4_XS)"
+    }
+  },
+  "track_dense_dpas_bounded_tail_400": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#400",
+    "promoted_default": true,
+    "promoted_scope": "MT_M=3 rem in [17..23] only (30,720 B <= 32 KiB SLM preserves 2 WGs/Xe-core; MT_M=4 rem in [25..31] stays on MT3(24)+tail due to 34,816 B > 32 KiB SLM occupancy drop)",
+    "env_flag": "B70_DENSE_DPAS_BOUNDED_TAIL",
+    "qwen38_1x_balanced_mtp0_abba": {
+      "model": "Qwen3.8-27B-Q4_K_M",
+      "cards": "1x (0)",
+      "m17_off_ms": 124.47,
+      "m17_on_ms": 102.89,
+      "m17_speedup_pct": 20.97,
+      "m19_off_ms": 125.95,
+      "m19_on_ms": 104.21,
+      "m19_speedup_pct": 20.86,
+      "m21_off_ms": 128.64,
+      "m21_on_ms": 105.06,
+      "m21_speedup_pct": 22.44,
+      "m23_off_ms": 130.22,
+      "m23_on_ms": 106.17,
+      "m23_speedup_pct": 22.65,
+      "m49_off_ms": 219.22,
+      "m49_on_ms": 198.88,
+      "m49_speedup_pct": 10.23,
+      "m55_off_ms": 221.65,
+      "m55_on_ms": 199.44,
+      "m55_speedup_pct": 11.14,
+      "m16_ctrl_off_ms": 93.56,
+      "m24_ctrl_off_ms": 106.74,
+      "m32_ctrl_off_ms": 127.67,
+      "m64_ctrl_off_ms": 195.34,
+      "mt4_25_31_screen_rejected": {
+        "m25_off_ms": 128.75,
+        "m25_mt4_ms": 130.62,
+        "m31_off_ms": 134.21,
+        "m31_mt4_ms": 137.68,
+        "m63_off_ms": 223.31,
+        "m63_mt4_ms": 227.75
+      },
+      "parity_sha16_all_match": true
+    },
+    "qwen38_tp2_balanced_spec3_abba": {
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": "2x (0,1)",
+      "m17_off_ms": 78.01,
+      "m17_on_ms": 68.78,
+      "m17_speedup_pct": 13.42,
+      "m23_off_ms": 80.94,
+      "m23_on_ms": 71.75,
+      "m23_speedup_pct": 12.8,
+      "m49_off_ms": 140.29,
+      "m49_on_ms": 132.52,
+      "m49_speedup_pct": 5.86,
+      "m16_ctrl_off_ms": 65.31,
+      "m24_ctrl_off_ms": 71.9,
+      "m32_ctrl_off_ms": 90.03,
+      "m64_ctrl_off_ms": 131.26,
+      "mt4_25_31_screen_rejected": {
+        "m25_off_ms": 84.31,
+        "m25_mt4_ms": 89.0,
+        "m31_off_ms": 86.81,
+        "m31_mt4_ms": 91.62,
+        "m63_off_ms": 146.55,
+        "m63_mt4_ms": 150.49
+      },
+      "parity_sha16_all_match": true
+    },
+    "post_promotion_unset_smoke": {
+      "verified": true,
+      "x1_m17_ms": 102.35,
+      "x1_m23_ms": 105.3,
+      "x1_m24_ms": 105.64,
+      "x1_m25_ms": 128.17,
+      "x1_m31_ms": 133.53,
+      "x1_m49_ms": 197.18,
+      "x1_m63_ms": 223.08,
+      "x1_code_dec_tok_s": 25.46,
+      "tp2_m17_ms": 68.72,
+      "tp2_m23_ms": 71.41,
+      "tp2_m24_ms": 71.94,
+      "tp2_m25_ms": 84.13,
+      "tp2_m31_ms": 86.7,
+      "tp2_m49_ms": 132.82,
+      "tp2_m63_ms": 147.07,
+      "tp2_code_dec_tok_s": 109.54,
+      "parity_sha16_all_match": true
+    }
+  }
+}

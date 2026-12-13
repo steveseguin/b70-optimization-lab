@@ -238,17 +238,21 @@ int original_split(uint32_t t, int n, int k, int m) {
 }
 
 constexpr auto flag = "B70_DENSE_DPAS_PREFILL_MT";
+constexpr auto tail_flag = "B70_DENSE_DPAS_BOUNDED_TAIL";
 void dispatch() {
     alignas(64) static float x[97*17408], y[97*80];
     alignas(16) uint8_t w[16]{};
     int cases = 0;
-    for (int mt : {-1,0,1}) {
+    for (int mt : {-1,0,1}) for (int btail : {-1,0,1}) {
         if (mt<0) unsetenv(flag);
         else setenv(flag, mt ? "1" : "0", 1);
+        if (btail<0) unsetenv(tail_flag);
+        else setenv(tail_flag, btail ? "1" : "0", 1);
+        const bool tail_on = btail != 0;
         for (uint32_t t : types) for (bool verify : {false,true})
         for (int k : {256,1792,2048,2304,3840,4096,4352,5120,6144,6400,17408})
         for (int geom : {16,32,48,80,4080,4096,5120,65520,65536,151936})
-        for (int m : {1,2,3,4,5,8,9,15,16,17,23,24,31,32,33,47,48,57,64,95,97}) {
+        for (int m : {1,2,3,4,5,8,9,15,16,17,23,24,25,31,32,33,47,48,49,57,63,64,95,97}) {
             VerifyScope scope(verify);
             const int n = std::min(geom,80);
             const int split = original_split(t,geom,k,verify ? 1 : m);
@@ -263,22 +267,50 @@ void dispatch() {
             int row = 0;
             for (auto c : q.calls) {
                 int left = m-row;
-                int panels = mt!=0 && !verify && tiles==2 && left>=16 ? std::min(4,left/8) : 1;
-                int rows = panels==4 ? left/32*32 : std::min(left,panels*8);
+                bool multi = mt!=0 && !verify && tiles==2 && left>=16;
+                bool bounded_mt3 = multi && tail_on && left<24 && left>=17;
+                int panels = !multi ? 1
+                    : bounded_mt3 ? 3
+                    : std::min(4,left/8);
+                int rows = panels==1 ? std::min(left,8)
+                    : bounded_mt3 ? left
+                    : (panels==4 ? left/32*32 : panels*8);
                 int gn = panels>1 ? 1 : cfg.wg_n;
                 assert(c.tiles==tiles && c.split==split && c.panels==panels && c.gn==gn);
-                assert(c.rows==rows && c.rc==(rows<=4 ? 4 : 8));
+                assert(c.rows==rows && c.rc==(panels>1 ? 8 : (rows<=4 ? 4 : 8)));
                 assert(c.x==x+row*k && c.y==y+row*n);
                 assert(c.grid.local.n==size_t(gn*panels) && c.grid.local.k==size_t(split));
                 assert(c.grid.global.n==size_t((n/16+gn*tiles-1)/(gn*tiles))*c.grid.local.n);
-                assert(c.grid.global.k==size_t(panels==1 ? 1 : rows/(8*panels))*split);
+                int gm = bounded_mt3 ? 1 : (panels==1 ? 1 : rows/(8*panels));
+                assert(c.grid.global.k==size_t(gm)*split);
                 row += rows;
             }
             assert(row==m && last.id==emitted && emitted==int(q.calls.size()));
             ++cases;
         }
     }
-    std::cout << "PASS " << cases << " dispatch cases (unset/0/1, verify, geometry, tails, events)\n";
+    // Confirm exact 448 shapes (rem 17..23) save 1 launch and 8,960 bounded tail rows across M=1..2048 (#400).
+    VerifyScope scope_off(false);
+    setenv(flag, "1", 1);
+    int saved_launches = 0;
+    size_t bounded_tail_rows = 0;
+    for (int m = 1; m <= 2048; ++m) {
+        sycl::queue q0, q1;
+        setenv(tail_flag, "0", 1);
+        emitted = 0;
+        assert(d::launch_dense_dpas_m8(q0, GGML_Q4_K, w, x, y, 80, 4352, m, nullptr, false, nullptr, 4096));
+        setenv(tail_flag, "1", 1);
+        emitted = 0;
+        assert(d::launch_dense_dpas_m8(q1, GGML_Q4_K, w, x, y, 80, 4352, m, nullptr, false, nullptr, 4096));
+        if (q1.calls.size() < q0.calls.size()) {
+            assert(q0.calls.size() - q1.calls.size() == 1);
+            ++saved_launches;
+            bounded_tail_rows += size_t(q1.calls.back().rows);
+        }
+    }
+    assert(saved_launches == 448 && bounded_tail_rows == 8960);
+    unsetenv(tail_flag);
+    std::cout << "PASS " << cases << " dispatch cases + 448 bounded MT3 shapes (8,960 rows)\n";
 }
 
 // Scalar oracle on the original GGUF rows. Recover integer codes with the
@@ -377,8 +409,9 @@ void parity(int k, std::mt19937& rng) {
     randomize(x,k*max_m);
     randomize(initial,n*max_m);
     randomize(bias,n);
-    auto check = [&](int geom, int m, bool verify, bool mt, bool add=true) {
+    auto check = [&](int geom, int m, bool verify, bool mt, bool btail=false, bool add=true) {
         setenv(flag,mt ? "1" : "0",1);
+        setenv(tail_flag,btail ? "1" : "0",1);
         VerifyScope scope(verify);
         sycl::queue q;
         q.execute = true;
@@ -395,7 +428,7 @@ void parity(int k, std::mt19937& rng) {
             const float expected = ref(split);
             if (!same(y[pos],expected)) {
                 std::cerr << "type=" << T << " geometry=" << geom << " K=" << k << " M=" << m
-                          << " verify=" << verify << " MT=" << mt << " split=" << split
+                          << " verify=" << verify << " MT=" << mt << " btail=" << btail << " split=" << split
                           << " row=" << pos/n << " col=" << pos%n << std::hexfloat
                           << " got=" << y[pos] << " expected=" << expected << '\n';
                 std::abort();
@@ -415,10 +448,11 @@ void parity(int k, std::mt19937& rng) {
         check(65536,17,false,true);
     } else if (k==4352) {
         // With 17 blocks, three workers per panel are idle in the last round.
-        for (int m : {16,24,64}) for (bool mt : {false,true}) check(n,m,false,mt);
-        check(n,7,true,true,false);
+        for (int m : {16,17,23,24,25,31,49,63,64}) for (bool mt : {false,true})
+            for (bool bt : {false,true}) check(4096,m,false,mt,bt);
+        check(n,7,true,true,false,false);
     } else {
-        check(n,3,false,false,false);
+        check(n,3,false,false,false,false);
         check(65536,5,false,true);
     }
 }

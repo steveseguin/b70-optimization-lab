@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace b70::dense_kquant_iq4xs_dpas {
 
@@ -596,12 +597,13 @@ ESIMD_INLINE es::simd<T, Count> load_weight(const T* tile, uint32_t slot, uint32
 // -----------------------------------------------------------------------------
 // 1. Dense Q4_K / Q5_K ESIMD DPAS Kernel (RC = 4 or 8)
 // -----------------------------------------------------------------------------
-template <uint32_t WType, int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1>
+template <uint32_t WType, int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1, bool BOUNDED = false>
 struct EsimdDenseK45DpasKernel {
     static_assert(WType == GGML_Q4_K || WType == GGML_Q5_K);
     static_assert(RC == 4 || RC == 8);
     static_assert(N_TILES == 1 || N_TILES == 2);
     static_assert(WG_K >= 1 && WG_K <= 16);
+    static_assert(!BOUNDED || (RC == 8 && N_TILES == 2 && WG_N == 1 && WG_K == 4 && MT_M == 3));
     static constexpr bool IS_Q5 = (WType == GGML_Q5_K);
     static constexpr size_t QS_OFF_DW = IS_Q5 ? 192u : 64u;
 
@@ -626,7 +628,7 @@ struct EsimdDenseK45DpasKernel {
                        static_cast<int>(it.get_group(0)), static_cast<int>(it.get_group(1))};
         const int wg_n0 = l.tile0();
         const int nb = K / 256;
-        const int rows = MT_M == 1 ? M : RC;
+        const int rows = MT_M == 1 ? M : (BOUNDED ? std::min(RC, M - l.row()) : RC);
         const float* xp = X + static_cast<size_t>(l.row()) * K;
         float* yp = Y + static_cast<size_t>(l.row()) * N;
         const unsigned x_surf_w = static_cast<unsigned>(static_cast<size_t>(K) * sizeof(float)) - 1u;
@@ -700,11 +702,12 @@ struct EsimdDenseK45DpasKernel {
 // -----------------------------------------------------------------------------
 // 2. Dense Q6_K ESIMD DPAS Kernel (RC = 4 or 8)
 // -----------------------------------------------------------------------------
-template <int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1>
+template <int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1, bool BOUNDED = false>
 struct EsimdDenseQ6KDpasKernel {
     static_assert(RC == 4 || RC == 8);
     static_assert(N_TILES == 1 || N_TILES == 2);
     static_assert(WG_K >= 1 && WG_K <= 16);
+    static_assert(!BOUNDED || (RC == 8 && N_TILES == 2 && WG_N == 1 && WG_K == 4 && MT_M == 3));
 
     using Layout = DenseLayout<GGML_Q6_K, RC, N_TILES, WG_N, WG_K, MT_M>;
 
@@ -727,7 +730,7 @@ struct EsimdDenseQ6KDpasKernel {
                        static_cast<int>(it.get_group(0)), static_cast<int>(it.get_group(1))};
         const int wg_n0 = l.tile0();
         const int nb = K / 256;
-        const int rows = MT_M == 1 ? M : RC;
+        const int rows = MT_M == 1 ? M : (BOUNDED ? std::min(RC, M - l.row()) : RC);
         const float* xp = X + static_cast<size_t>(l.row()) * K;
         float* yp = Y + static_cast<size_t>(l.row()) * N;
         const unsigned x_surf_w = static_cast<unsigned>(static_cast<size_t>(K) * sizeof(float)) - 1u;
@@ -835,11 +838,12 @@ struct EsimdDenseQ6KDpasKernel {
 // -----------------------------------------------------------------------------
 // 3. Dense IQ4_XS ESIMD DPAS Kernel (RC = 4 or 8)
 // -----------------------------------------------------------------------------
-template <int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1>
+template <int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1, bool BOUNDED = false>
 struct EsimdDenseIq4xsDpasKernel {
     static_assert(RC == 4 || RC == 8);
     static_assert(N_TILES == 1 || N_TILES == 2);
     static_assert(WG_K >= 1 && WG_K <= 16);
+    static_assert(!BOUNDED || (RC == 8 && N_TILES == 2 && WG_N == 1 && WG_K == 4 && MT_M == 3));
 
     using Layout = DenseLayout<GGML_IQ4_XS, RC, N_TILES, WG_N, WG_K, MT_M>;
 
@@ -864,7 +868,7 @@ struct EsimdDenseIq4xsDpasKernel {
         if constexpr (Layout::WORKERS > 1) es::barrier();
         const int wg_n0 = l.tile0();
         const int nb = K / 256;
-        const int rows = MT_M == 1 ? M : RC;
+        const int rows = MT_M == 1 ? M : (BOUNDED ? std::min(RC, M - l.row()) : RC);
         const float* xp = X + static_cast<size_t>(l.row()) * K;
         float* yp = Y + static_cast<size_t>(l.row()) * N;
         const unsigned x_surf_w = static_cast<unsigned>(static_cast<size_t>(K) * sizeof(float)) - 1u;
@@ -954,32 +958,37 @@ inline LaunchCfg select_cfg(uint32_t wtype, int N, int K, int M = 8) {
     return N >= 4096 && (nb % 4) == 0 ? LaunchCfg{2, 2, 4} : LaunchCfg{2, 1, 4};
 }
 
-template <int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1>
+template <int RC, int N_TILES, int WG_N, int WG_K, int MT_M = 1, bool BOUNDED = false>
 inline sycl::event launch_dense_dpas_slice(
     sycl::queue& q, uint32_t wtype,
     const uint8_t* W, const float* X, float* Y,
     int N, int K, int M_slice, const float* bias, bool add_to_y
 ) {
+    if constexpr (BOUNDED) {
+        if (M_slice <= (MT_M - 1) * RC || M_slice >= MT_M * RC)
+            throw std::invalid_argument("bounded dense DPAS slice out of panel range");
+    }
     const size_t total_nt = static_cast<size_t>(N / 16);
     const size_t g_n = (total_nt + static_cast<size_t>(N_TILES * WG_N) - 1u) / static_cast<size_t>(N_TILES * WG_N);
-    // Multi-panel launches cover only whole groups. Handle a short tail as a
-    // normal slice to keep every panel valid at both workgroup barriers.
-    const size_t g_m = MT_M == 1 ? 1u : static_cast<size_t>(M_slice / (MT_M * RC));
+    // Multi-panel launches cover whole groups unless BOUNDED caps the final
+    // panel's rows via lsc_load_2d height & epilogue bounds (#400).
+    const size_t g_m = MT_M == 1 ? 1u
+        : (BOUNDED ? 1u : static_cast<size_t>(M_slice / (MT_M * RC)));
     const sycl::nd_range<2> rng(sycl::range<2>(g_n * WG_N * MT_M, g_m * WG_K),
                                 sycl::range<2>(WG_N * MT_M, WG_K));
     if (wtype == GGML_Q4_K) {
-        return q.parallel_for(rng, EsimdDenseK45DpasKernel<GGML_Q4_K, RC, N_TILES, WG_N, WG_K, MT_M>{
+        return q.parallel_for(rng, EsimdDenseK45DpasKernel<GGML_Q4_K, RC, N_TILES, WG_N, WG_K, MT_M, BOUNDED>{
             reinterpret_cast<const uint32_t*>(W), X, Y, bias, N, K, M_slice, add_to_y});
     }
     if (wtype == GGML_Q5_K) {
-        return q.parallel_for(rng, EsimdDenseK45DpasKernel<GGML_Q5_K, RC, N_TILES, WG_N, WG_K, MT_M>{
+        return q.parallel_for(rng, EsimdDenseK45DpasKernel<GGML_Q5_K, RC, N_TILES, WG_N, WG_K, MT_M, BOUNDED>{
             reinterpret_cast<const uint32_t*>(W), X, Y, bias, N, K, M_slice, add_to_y});
     }
     if (wtype == GGML_Q6_K) {
-        return q.parallel_for(rng, EsimdDenseQ6KDpasKernel<RC, N_TILES, WG_N, WG_K, MT_M>{
+        return q.parallel_for(rng, EsimdDenseQ6KDpasKernel<RC, N_TILES, WG_N, WG_K, MT_M, BOUNDED>{
             W, X, Y, bias, N, K, M_slice, add_to_y});
     }
-    return q.parallel_for(rng, EsimdDenseIq4xsDpasKernel<RC, N_TILES, WG_N, WG_K, MT_M>{
+    return q.parallel_for(rng, EsimdDenseIq4xsDpasKernel<RC, N_TILES, WG_N, WG_K, MT_M, BOUNDED>{
         reinterpret_cast<const uint32_t*>(W), X, Y, bias, N, K, M_slice, add_to_y});
 }
 
@@ -1037,17 +1046,24 @@ inline bool launch_dense_dpas_m8(
     };
     // Multi-panel weight reuse (MT_M <= 4) is default-on for large-M Balanced/Speed prefill where the
     // four-way reduction already applies (B70_DENSE_DPAS_PREFILL_MT=0 disables for A/B).
+    // Wave-18F (#400): bounded final MT_M=3 panel default-on for rem in [17..23] (2 WGs/Xe-core <= 32 KiB SLM);
+    // rem in [25..31] stays on MT3(24) + tail because MT_M=4 exceeds 32 KiB SLM (34,816 B).
     if (M >= 16 && !::b70::verify_mode_on() && cfg.n_tiles == 2 && cfg.wg_k == 4 &&
         ::b70::env_flag("B70_DENSE_DPAS_PREFILL_MT", true)) {
-        auto prefill = [&]<int MT_M>(int count) {
+        auto prefill = [&]<int MT_M, bool BOUNDED = false>(int count) {
             const float* xp = X + static_cast<size_t>(row) * K;
             float* yp = Y + static_cast<size_t>(row) * N;
-            finish(launch_dense_dpas_slice<8, 2, 1, 4, MT_M>(
+            finish(launch_dense_dpas_slice<8, 2, 1, 4, MT_M, BOUNDED>(
                 q, wtype, W, xp, yp, N, K, count, bias, add_to_y), count);
         };
         if (M >= 32) prefill.template operator()<4>(M / 32 * 32);
-        if (M - row >= 24) prefill.template operator()<3>(24);
-        else if (M - row >= 16) prefill.template operator()<2>(16);
+        const int rem = M - row;
+        if (rem >= 24)
+            prefill.template operator()<3>(24);
+        else if (rem >= 17 && ::b70::env_flag("B70_DENSE_DPAS_BOUNDED_TAIL", true))
+            prefill.template operator()<3, true>(rem);
+        else if (rem >= 16)
+            prefill.template operator()<2>(16);
     }
     // K and N preserve the input/output alignment for every slice.
     while (row < M) {
