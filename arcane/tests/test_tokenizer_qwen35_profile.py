@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import hashlib
 import json
@@ -30,6 +31,7 @@ int main(int argc, char** argv) {
         const auto tok = [&] {
             if (profile == "default") return T::from_hf_dir(argv[1]);
             if (profile == "auto") return T::from_gguf(argv[1]);
+            if (profile == "tiktoken") return T::from_tiktoken_dir(argv[1]);
             if (profile == "legacy") return T::from_hf_dir(argv[1], T::HfProfile::legacy);
             if (profile == "qwen35") return T::from_hf_dir(argv[1], T::HfProfile::qwen35_unicode_15_1);
             throw std::invalid_argument("unknown test profile");
@@ -125,6 +127,27 @@ def local(binary, td):
     print("Local profile, legacy, and refusal cases passed")
 
 
+def tiktoken_short_pieces(binary, td):
+    # Reversed ranks distinguish a lookup from directly returning the raw byte.
+    ranks = [base64.b64encode(bytes([b])) + b" " + str(255 - b).encode() for b in range(256)]
+    (td / "tiktoken.model").write_bytes(b"\n".join(ranks + [b"YWI= 256", b"YWJj 257"]) + b"\n")
+    (td / "tokenizer_config.json").write_text(json.dumps({
+        "added_tokens_decoder": {"258": {"content": "<marker>"}},
+    }), encoding="utf-8")
+    tests = [(bytes([b]), [255 - b]) for b in range(256)]
+    tests += [
+        (b"ab", [256]), (b"abc", [257]),
+        (b"az", [158, 133]), ("é".encode(), [60, 86]),
+    ]
+    for allow_special in (False, True):
+        rows = [(allow_special, text) for text, _ in tests]
+        assert run(binary, td, "tiktoken", rows) == [ids for _, ids in tests]
+    rows = [(True, b"ab<marker>az"), (False, b"ab<marker>az")]
+    want_literal = [256, *(255 - b for b in b"<marker>az")]
+    assert run(binary, td, "tiktoken", rows) == [[256, 258, 158, 133], want_literal]
+    print(f"Local tiktoken short-piece cases: {2 * len(tests) + len(rows)}")
+
+
 def official(binary, model):
     """Optional offline oracle; caller supplies pinned tokenizer.json and tokenizers 0.22.2."""
     import tokenizers
@@ -178,6 +201,7 @@ def main():
                         "-I", str(LOADERS), "-I", str(INCLUDE / "runtime"),
                         str(src), "-o", str(binary)], check=True, timeout=90)
         local(binary, root)
+        tiktoken_short_pieces(binary, root)
         if args.model:
             official(binary, args.model)
 
