@@ -2497,6 +2497,11 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         group = [by_index[i] for i in chosen if i in by_index]
     else:
         group = _auto_group(available or devices)
+    # EP6 requires independent device memory on every selected rank, not
+    # merely on the device with the smallest estimated budget.
+    if dsv41 and any(g.profile.shared_memory for g in group):
+        raise ValueError(f"DeepSeek-V4.1-Flash needs {DEEPSEEK41_EP_CARDS} discrete GPUs (EP={DEEPSEEK41_EP_CARDS}); "
+                         "a shared-memory GPU cannot supply them")
     ram = 0
     free = [g.index for g in group if not g.busy]
     if not devices:
