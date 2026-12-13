@@ -1,0 +1,165 @@
+{
+  "wave": "Wave-17T",
+  "version": "v1.7t",
+  "release_id": "v1.7t",
+  "label": "Z96",
+  "timestamp_utc": "2026-12-13T01:49:58+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "1-TU (inkling2_tu.o ONLY; 6/7 TUs reused; 0 *gemma4* edits; zero temp files) + PR #376 (test_universal_server.py) + Hardware Promotion Rule",
+  "bin_sha256": "53d2ed76242172d81bc386883b1500a94e1656858ef44b1edcdbe19f80011bbb",
+  "klog_t0": "2026-12-12 19:16:22",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "PR #376"
+    ]
+  },
+  "audits": {
+    "wave17t_codex_astra_6_3": "high (authored 6cfc3f0948: Part A1 skip_h_write + INK9 + INK5 & Part A2 verify conv fusion)",
+    "wave17t_carbon_pro": "db20edfb (0 P0, 1 P1, 2 P2 -> P2a invalid_argument guard, P2b snapshots/scaled coverage & dead WoFoldConv removal, P1 Hardware Promotion Rule applied)",
+    "tu_coupling_check": "Boundary violations (0)",
+    "incremental_build": "1 TU rebuilt (inkling2_tu.o; 6/7 TUs reused)",
+    "compiled_default_defaults": "B70_INK_SKIP_DEAD_H=1 (promoted default true), B70_INK_FUSE_VERIFY_CONV=0 (promoted_default=false; opt-in only)",
+    "kernel_fault_baseline": "/tmp/w17t_klog_t0.txt (2026-12-12 19:16:22); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "total_kernels": 3388,
+      "target_bad": 0,
+      "total_mem_spills": 0,
+      "grf_count": 128,
+      "simd_size": 16,
+      "private_size": 0,
+      "scratch_size": 0,
+      "binary_size": "136M",
+      "targets": {
+        "CombineConvK": 1,
+        "ExactCombineConv": 2,
+        "WoFoldConv": 2,
+        "GuListK": 3,
+        "DnListK": 2
+      }
+    },
+    "card5_standalone_verify_conv_fuse": {
+      "zebins": 16,
+      "total_kernels": 700,
+      "target_bad": 0,
+      "total_mem_spills": 0,
+      "grf_count": 128,
+      "simd_size": 16,
+      "checks_0ulp": "PASS 198 output/state memcmp checks, 0 ULP, M=2..8 (both FMA and -DINK_NO_FMA)"
+    }
+  },
+  "standalone_gates": {
+    "status": "ok",
+    "test_inkling2_verify_conv_fuse_gpu": "198/198 0-ULP memcmp checks PASS on Card 5 (FMA & INK_NO_FMA), snapshots x scaled & skip_h_write validation PASS; CombineConv/ExactCombineConv/WoFoldConv local kernel medians regressed 1.55x-3.60x vs separate launch (proving Part A1 skip_h_write+INK9+INK5 drove full_fused M=4 speedup)",
+    "test_universal_server_pr376": "128/128 unittest OK (released threading.Event synchronization)"
+  },
+  "track_inkling2_1x_verify_skip_h": {
+    "status": "ok",
+    "verified": true,
+    "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7)",
+    "cards": "1x",
+    "device": "0",
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "parity": "100% EXACT (code sha=b11c8b11310f9096, math, prose, P256 vs spec=0 105.28 tok/s) + seed=42 (sha=56519623cc366023)",
+    "gold_spec0_decode_tok_s": 105.28,
+    "base_decode_tok_s": 237.82,
+    "compiled_default_decode_tok_s": 238.44,
+    "base_hmean_tok_s": 234.57,
+    "compiled_default_hmean_tok_s": 235.17,
+    "compiled_default_arm0_tok_s": 238.70,
+    "compiled_default_arm3_tok_s": 238.19,
+    "base_arm1_tok_s": 238.00,
+    "base_arm2_tok_s": 237.65,
+    "per_prompt_decode_tok_s": {
+      "code": 207.30,
+      "math": 232.09,
+      "prose": 275.95
+    },
+    "speedup": 1.0026,
+    "prefill_prof_code": {
+      "base_wall_ms_step": 24.134,
+      "default_wall_ms_step": 24.081,
+      "nvfp4_experts_ms_step": 12.315
+    }
+  },
+  "track_inkling2_2x_verify_skip_h": {
+    "status": "ok",
+    "verified": true,
+    "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7, P2P auto)",
+    "cards": "2x",
+    "devices": "0,1",
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "parity": "100% EXACT vs 1x spec=0 + seed=42 (sha=56519623cc366023)",
+    "base_decode_tok_s": 316.65,
+    "compiled_default_decode_tok_s": 316.64,
+    "sweep_6arm_base_tok_s": 315.98,
+    "sweep_6arm_a1_only_tok_s": 316.49,
+    "compiled_default_hmean_tok_s": 311.87,
+    "compiled_default_arm0_tok_s": 316.82,
+    "compiled_default_arm3_tok_s": 316.47,
+    "base_arm1_tok_s": 316.45,
+    "base_arm2_tok_s": 316.86,
+    "per_prompt_decode_tok_s": {
+      "code": 273.89,
+      "math": 306.53,
+      "prose": 369.52
+    },
+    "decode_speedup_6arm_sweep": 1.0016
+  },
+  "track_inkling2_4x_verify_skip_h": {
+    "status": "ok",
+    "verified": true,
+    "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7, P2P auto)",
+    "cards": "4x",
+    "devices": "0,1,2,3",
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "parity": "100% EXACT vs 1x spec=0 + seed=42 (sha=56519623cc366023)",
+    "base_decode_tok_s": 370.64,
+    "compiled_default_decode_tok_s": 371.47,
+    "base_hmean_tok_s": 364.36,
+    "compiled_default_hmean_tok_s": 365.21,
+    "compiled_default_arm0_tok_s": 371.35,
+    "compiled_default_arm3_tok_s": 371.58,
+    "base_arm1_tok_s": 370.93,
+    "base_arm2_tok_s": 370.35,
+    "per_prompt_decode_tok_s": {
+      "code": 321.11,
+      "math": 354.37,
+      "prose": 438.91
+    },
+    "speedup": 1.0022,
+    "prefill_prof_r3_code": {
+      "nvfp4_experts_ms_step": 4.527,
+      "tp_exact_sum_ms_step": 1.007,
+      "nvfp4_to_exact_gap_ms_step": 1.633
+    }
+  },
+  "track_inkling2_fuse_verify_conv_eval": {
+    "status": "ok",
+    "verified": true,
+    "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7)",
+    "topologies_tested": ["1x", "2x", "4x"],
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "promoted_default": false,
+    "promotion_decision": "Rejected compiled default under Hardware Promotion Rule (Carbon Pro db20edfb P1 + live 1x/2x/4x ABBA): B70_INK_FUSE_VERIFY_CONV=1 regressed 1x (-2.53%, 238.09 -> 232.06), 2x (-12.66%, 316.49 -> 276.43), and 4x (-18.51%, 372.23 -> 303.33) due to WG serialization and 4-byte PCIe peer reads; kept opt-in default false while promoting B70_INK_SKIP_DEAD_H=1 + INK9/INK5.",
+    "sweep_1x_a1_only_tok_s": 238.09,
+    "sweep_1x_a1_a2_tok_s": 232.06,
+    "sweep_2x_a1_only_tok_s": 316.49,
+    "sweep_2x_a1_a2_tok_s": 276.43,
+    "sweep_4x_a1_only_tok_s": 372.23,
+    "sweep_4x_a1_a2_tok_s": 303.33
+  }
+}

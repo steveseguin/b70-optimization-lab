@@ -1,10 +1,10 @@
 {
-  "version": "v1.7s",
-  "wave": "Wave-17S",
-  "timestamp_utc": "2026-12-13T00:14:38+00:00",
+  "version": "v1.7t",
+  "wave": "Wave-17T",
+  "timestamp_utc": "2026-12-13T01:49:58+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7t-inkling2-verify-conv-fuse-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -272,6 +272,14 @@
       "version": "v1.7s",
       "wave": "Wave-17S",
       "timestamp_utc": "2026-12-13T00:14:38+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7t-inkling2-verify-conv-fuse-receipts.json",
+      "sha256": "78b64e72fd4c5d9b2916ed77f2420a42946362e457d06d6cc79dfb8f60cdaf99",
+      "version": "v1.7t",
+      "wave": "Wave-17T",
+      "timestamp_utc": "2026-12-13T01:49:58+00:00",
       "commit": null
     }
   ],
@@ -5046,6 +5054,102 @@
         "verified": true,
         "lossless_parity": true,
         "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7t-inkling2-verify-conv-fuse-receipts.json#/track_inkling2_1x_verify_skip_h",
+      "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7)",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "gold_spec0_decode_tok_s": 105.28,
+        "base_decode_tok_s": 237.82,
+        "compiled_default_decode_tok_s": 238.44,
+        "base_hmean_tok_s": 234.57,
+        "compiled_default_hmean_tok_s": 235.17,
+        "compiled_default_arm0_tok_s": 238.7,
+        "compiled_default_arm3_tok_s": 238.19,
+        "base_arm1_tok_s": 238.0,
+        "base_arm2_tok_s": 237.65,
+        "per_prompt_decode_tok_s": {
+          "code": 207.3,
+          "math": 232.09,
+          "prose": 275.95
+        }
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7t-inkling2-verify-conv-fuse-receipts.json#/track_inkling2_2x_verify_skip_h",
+      "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7, P2P auto)",
+      "cards": "2x",
+      "mode": "lossless",
+      "metrics": {
+        "base_decode_tok_s": 316.65,
+        "compiled_default_decode_tok_s": 316.64,
+        "sweep_6arm_base_tok_s": 315.98,
+        "sweep_6arm_a1_only_tok_s": 316.49,
+        "compiled_default_hmean_tok_s": 311.87,
+        "compiled_default_arm0_tok_s": 316.82,
+        "compiled_default_arm3_tok_s": 316.47,
+        "base_arm1_tok_s": 316.45,
+        "base_arm2_tok_s": 316.86,
+        "per_prompt_decode_tok_s": {
+          "code": 273.89,
+          "math": 306.53,
+          "prose": 369.52
+        }
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7t-inkling2-verify-conv-fuse-receipts.json#/track_inkling2_4x_verify_skip_h",
+      "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7, P2P auto)",
+      "cards": "4x",
+      "mode": "lossless",
+      "metrics": {
+        "base_decode_tok_s": 370.64,
+        "compiled_default_decode_tok_s": 371.47,
+        "base_hmean_tok_s": 364.36,
+        "compiled_default_hmean_tok_s": 365.21,
+        "compiled_default_arm0_tok_s": 371.35,
+        "compiled_default_arm3_tok_s": 371.58,
+        "base_arm1_tok_s": 370.93,
+        "base_arm2_tok_s": 370.35,
+        "per_prompt_decode_tok_s": {
+          "code": 321.11,
+          "math": 354.37,
+          "prose": 438.91
+        }
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7t-inkling2-verify-conv-fuse-receipts.json#/track_inkling2_fuse_verify_conv_eval",
+      "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7)",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "sweep_1x_a1_only_tok_s": 238.09,
+        "sweep_1x_a1_a2_tok_s": 232.06,
+        "sweep_2x_a1_only_tok_s": 316.49,
+        "sweep_2x_a1_a2_tok_s": 276.43,
+        "sweep_4x_a1_only_tok_s": 372.23,
+        "sweep_4x_a1_a2_tok_s": 303.33
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": false
       }
     }
   ],

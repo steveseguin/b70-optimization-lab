@@ -2196,7 +2196,7 @@ class Inkling2Rank {
     }
 
     bool fuse_verify_conv(int m) const {
-        static const bool enabled = env_flag("B70_INK_FUSE_VERIFY_CONV", true);
+        static const bool enabled = env_flag("B70_INK_FUSE_VERIFY_CONV", false);
         return enabled && m >= 2 && m <= verify_max && !dumping();
     }
 

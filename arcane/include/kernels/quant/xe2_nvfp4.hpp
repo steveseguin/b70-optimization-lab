@@ -1824,6 +1824,8 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
     check_act(ap);
     const bool pre = (M > 8) || (M > 0 && top_k > 0 && (size_t)M * (size_t)top_k > (size_t)SMALL_SLOTS);
     if (pre && format != WeightFormat::NVT) throw std::runtime_error("nvfp4 compact: prefill requires the NVT layout");
+    if (skip_h_write && (pre || M == 1 || format != WeightFormat::COMPACT))
+        throw std::invalid_argument("nvfp4 skip_h_write requires COMPACT M=2..8");
     const int eff_exp_hi = ws ? std::min(exp_hi, ws->n_exp) : exp_hi;
     check_moe(ws, M, top_k, FF, K, exp_lo, eff_exp_hi, pre);
     const int nslots = M * top_k;

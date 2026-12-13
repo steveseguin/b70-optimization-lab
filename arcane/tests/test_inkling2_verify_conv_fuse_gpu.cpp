@@ -179,17 +179,12 @@ struct Fixture {
                         conv(m, tail(ref, true, boundary, snapshots));
                     };
                     Tail a = tail(got, true, boundary, snapshots);
-                    auto scalar = [&] { tp::wo_fold_conv<1>(q, tp_size, src, m, a, prefix); };
-                    auto vec = [&] { tp::wo_fold_conv<4>(q, tp_size, src, m, a, prefix); };
-                    auto ahead = [&] { tp::wo_fold_conv<4, true>(q, tp_size, src, m, a, prefix); };
+                    auto scalar = [&] { tp::wo_fold_conv(q, tp_size, src, m, a, prefix); };
                     reference(base);
                     compare("WoFoldConv scalar", scalar);
-                    compare("WoFoldConv f4", vec);
-                    compare("WoFoldConv f4 all", ahead);
                     if (time && snapshots && !boundary)
-                        std::printf("TP%d M%d prefix=%d wo us base=%.3f scalar64=%.3f f4_16=%.3f f4_all=%.3f\n",
-                                    tp_size, m, prefix, median(q, 2, base), median(q, 1, scalar),
-                                    median(q, 1, vec), median(q, 1, ahead));
+                        std::printf("TP%d M%d prefix=%d wo us base=%.3f scalar64=%.3f\n",
+                                    tp_size, m, prefix, median(q, 2, base), median(q, 1, scalar));
                 }
             }
         }
@@ -205,60 +200,80 @@ struct Fixture {
         for (int m = 2; m <= rows; ++m) {
             using namespace nv::detail;
             const int leaders = std::min(m * 8, E);
-            auto sum = [&] {
-                CombineK k;
-                k.Y = ws.y; k.ids = ids; k.wts = wt; k.escale = scale; k.out = tmp;
-                k.M = m; k.top_k = 8; k.E = C; k.exp_hi = E; k.full = true;
-                b70::prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(m), C}, {1, 256}), k));
-                conv(m, tail(ref, false, false, true));
-            };
-            auto fused_sum = [&] {
-                ops::combine_conv(q, ws.y, ids, wt, scale, E, m, tail(got, false, false, true));
-            };
-            // Recreate the pre-Wave-17T specialization choices. Calling the
-            // new launchers twice would compare fixed steps with themselves.
-            auto base = [&] {
-                launch_split_rows(q, ws, x, C, m, C, ids, 8, 0, E);
-                auto gate = [&](auto k) {
-                    k.W = gu; k.estride = nv::tile_words(C, C); k.K = C; k.steps = 144;
-                    k.nseg = k.nw = 9; k.nout = F; k.top_k = 8; k.M = m;
-                    k.Y = h; k.ldy = F; k.escale = gs; k.act = int(nv::Act::SITU);
-                    k.P = ws.xparts; k.apitch = rc_for(m); k.Hp = ws.hparts; k.lead = ws.lead;
-                    launch_prod(q, k, leaders, F / 16);
+            for (bool snapshots : {false, true}) for (bool scaled : {false, true}) {
+                const float *ds = scaled ? scale : nullptr;
+                auto sum = [&] {
+                    CombineK k;
+                    k.Y = ws.y; k.ids = ids; k.wts = wt; k.escale = ds; k.out = tmp;
+                    k.M = m; k.top_k = 8; k.E = C; k.exp_hi = E; k.full = true;
+                    b70::prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(m), C}, {1, 256}), k));
+                    conv(m, tail(ref, false, false, snapshots));
                 };
-                if (m <= 4) gate(GuListK<true, true, true>{});
-                else gate(GuListK<true>{});
-                DnListK<true> k;
-                k.W = dn; k.estride = nv::tile_words(C, F); k.K = F; k.steps = 72;
-                k.nseg = k.nw = 5; k.nout = C; k.top_k = 8; k.M = m;
-                k.Y = ws.y; k.ldy = C; k.P = ws.hparts; k.lead = ws.lead;
-                launch_prod(q, k, leaders, C / 32);
-                sum();
-            };
-            constexpr auto fmt = nv::WeightFormat::COMPACT;
-            auto fused = [&] {
-                nv::launch_nvfp4_moe_gate_up_act(q, &ws, gu, x, ids, gs, h, m, 8, F, C, {}, 0, E, false,
-                                                  fmt, nullptr, true);
-                nv::launch_nvfp4_moe_down_reduce(q, &ws, dn, h, ids, wt, scale, tmp, m, 8, C, F, false,
-                                                 0, E, true, fmt, true, nullptr, true);
-                fused_sum();
-            };
-            reference(base);
-            q.memcpy(slots, ws.y, m * 8 * C * 4);
-            q.memcpy(saved_h, h, m * 8 * F * 4);
-            q.memset(h, 0xff, rows * 8 * F * 4);
-            nv::launch_nvfp4_moe_gate_up_act(q, &ws, gu, x, ids, gs, h, m, 8, F, C, {}, 0, E, false, fmt);
-            equal(q, "default H", saved_h, h, m * 8 * F);
-            q.memset(h, 0xff, rows * 8 * F * 4);
-            q.memset(ws.y, 0xff, m * 8 * C * 4);
-            q.memset(ws.hparts, 0xff, size_t(leaders) * F * 3 * 8 * sizeof(uint16_t));
-            compare("GuListK + DnListK + CombineConvK", fused);
-            equal(q, "skipped H", poison, h, rows * 8 * F);
-            equal(q, "down slots", slots, ws.y, m * 8 * C);
-            if (m == 4 || m == 7 || m == 8)
-                std::printf("TP1 M%d us full_base=%.3f full_fused=%.3f combine_base=%.3f combine_fused=%.3f\n",
-                            m, median(q, 5, base), median(q, 4, fused), median(q, 2, sum), median(q, 1, fused_sum));
+                auto fused_sum = [&] {
+                    ops::combine_conv(q, ws.y, ids, wt, ds, E, m, tail(got, false, false, snapshots));
+                };
+                // Recreate the pre-Wave-17T specialization choices. Calling the
+                // new launchers twice would compare fixed steps with themselves.
+                auto base = [&] {
+                    launch_split_rows(q, ws, x, C, m, C, ids, 8, 0, E);
+                    auto gate = [&](auto k) {
+                        k.W = gu; k.estride = nv::tile_words(C, C); k.K = C; k.steps = 144;
+                        k.nseg = k.nw = 9; k.nout = F; k.top_k = 8; k.M = m;
+                        k.Y = h; k.ldy = F; k.escale = gs; k.act = int(nv::Act::SITU);
+                        k.P = ws.xparts; k.apitch = rc_for(m); k.Hp = ws.hparts; k.lead = ws.lead;
+                        launch_prod(q, k, leaders, F / 16);
+                    };
+                    if (m <= 4) gate(GuListK<true, true, true>{});
+                    else gate(GuListK<true>{});
+                    DnListK<true> k;
+                    k.W = dn; k.estride = nv::tile_words(C, F); k.K = F; k.steps = 72;
+                    k.nseg = k.nw = 5; k.nout = C; k.top_k = 8; k.M = m;
+                    k.Y = ws.y; k.ldy = C; k.P = ws.hparts; k.lead = ws.lead;
+                    launch_prod(q, k, leaders, C / 32);
+                    sum();
+                };
+                constexpr auto fmt = nv::WeightFormat::COMPACT;
+                auto fused = [&] {
+                    nv::launch_nvfp4_moe_gate_up_act(q, &ws, gu, x, ids, gs, h, m, 8, F, C, {}, 0, E, false,
+                                                      fmt, nullptr, true);
+                    nv::launch_nvfp4_moe_down_reduce(q, &ws, dn, h, ids, wt, ds, tmp, m, 8, C, F, false,
+                                                     0, E, true, fmt, true, nullptr, true);
+                    fused_sum();
+                };
+                reference(base);
+                if (snapshots && scaled) {
+                    q.memcpy(slots, ws.y, m * 8 * C * 4);
+                    q.memcpy(saved_h, h, m * 8 * F * 4);
+                    q.memset(h, 0xff, rows * 8 * F * 4);
+                    nv::launch_nvfp4_moe_gate_up_act(q, &ws, gu, x, ids, gs, h, m, 8, F, C, {}, 0, E, false, fmt);
+                    equal(q, "default H", saved_h, h, m * 8 * F);
+                }
+                q.memset(h, 0xff, rows * 8 * F * 4);
+                q.memset(ws.y, 0xff, m * 8 * C * 4);
+                q.memset(ws.hparts, 0xff, size_t(leaders) * F * 3 * 8 * sizeof(uint16_t));
+                compare("GuListK + DnListK + CombineConvK", fused);
+                if (snapshots && scaled) {
+                    equal(q, "skipped H", poison, h, rows * 8 * F);
+                    equal(q, "down slots", slots, ws.y, m * 8 * C);
+                    if (m == 4 || m == 7 || m == 8)
+                        std::printf("TP1 M%d us full_base=%.3f full_fused=%.3f combine_base=%.3f combine_fused=%.3f\n",
+                                    m, median(q, 5, base), median(q, 4, fused), median(q, 2, sum), median(q, 1, fused_sum));
+                }
+            }
         }
+        auto check_bad_skip = [&](int bad_m, nv::WeightFormat bad_fmt) {
+            bool threw = false;
+            try {
+                nv::launch_nvfp4_moe_gate_up_act(q, &ws, gu, x, ids, gs, h, bad_m, 8, F, C, {}, 0, E, false,
+                                                  bad_fmt, nullptr, true);
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            if (!threw) throw std::runtime_error("skip_h_write validation did not throw");
+            ++checks;
+        };
+        check_bad_skip(1, nv::WeightFormat::COMPACT);
+        check_bad_skip(4, nv::WeightFormat::NVT);
         nv::free_workspace(q, ws);
     }
 };

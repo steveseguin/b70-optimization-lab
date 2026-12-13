@@ -922,26 +922,22 @@ template<int TP, bool Tail> struct WoFold : Props {
         }
     }
 };
-// Scalar and load4 folds share the same rank-zero prefix and ascending
-// segment order. The all-token variant issues one segment across all rows
-// before moving to the next, keeping eight independent sums in registers.
-template<int TP, int N = 1, bool AllTokens = false> struct WoFoldConv : Props {
+// Scalar fold sharing the rank-zero prefix and ascending segment order.
+template<int TP> struct WoFoldConv : Props {
     const float *s0, *s1, *s2, *s3;
     int m;
     bool r0_prefolded;
     inkling_ops::VerifyConvTail tail;
     void operator()(sycl::nd_item<1> it) const {
         constexpr int segs = 12 / TP;
-        const int c = int(it.get_global_linear_id()) * N;
+        const int c = int(it.get_global_linear_id());
         auto load = [&](int g, int t) {
             const float *p = pick<TP>(s0, s1, s2, s3, g / segs) +
                              (size_t(g % segs) * m + t) * width + c;
-            if constexpr (N == 4) return load4(p);
-            else return *p;
+            return *p;
         };
-        using V = decltype(load(0, 0));
         auto fold = [&](int t) {
-            V v{0.0f};
+            float v = 0.0f;
             if (r0_prefolded) v = load(0, t);
             else {
 #pragma unroll
@@ -951,48 +947,18 @@ template<int TP, int N = 1, bool AllTokens = false> struct WoFoldConv : Props {
             for (int g = segs; g < 12; ++g) v += load(g, t);
             return v;
         };
-        if constexpr (N == 1) {
-            tail.run(c, m, fold);
-        } else {
-            f4 sums[8];
-            if constexpr (AllTokens) {
-#pragma unroll
-                for (int t = 0; t < 8; ++t) sums[t] = f4{0.0f};
-#pragma nounroll
-                for (int g = 0; g < 12; ++g) {
-                    if (r0_prefolded && g > 0 && g < segs) continue;
-#pragma unroll
-                    for (int t = 0; t < 8; ++t) {
-                        if (t >= m) continue;
-                        const f4 v = load(g, t);
-                        sums[t] = r0_prefolded && g == 0 ? v : sums[t] + v;
-                    }
-                }
-            } else {
-#pragma unroll
-                for (int t = 0; t < 8; ++t)
-                    if (t < m) sums[t] = fold(t);
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-                tail.run(c + j, m, [&](int t) { return sums[t][j]; });
-        }
+        tail.run(c, m, fold);
     }
 };
 
-template<int N = 1, bool AllTokens = false>
 inline void wo_fold_conv(sycl::queue &q, int tp, const float *const *src, int m,
                          const inkling_ops::VerifyConvTail &tail, bool r0_prefolded = false) {
-    static_assert(N == 1 || N == 4);
     check_verify_sources(q, tp, src, m, tail);
-    if constexpr (N == 4)
-        for (int r = 0; r < tp; ++r)
-            if (!burst::aligned(src[r])) throw std::invalid_argument("Inkling TP verify load4 alignment");
     ScopedProfSink sink(prof_sub_sink().acc, "tp head fold + conv");
     auto go = [&]<int TP>() {
-        prof_emit(q.parallel_for(sycl::nd_range<1>(width / N, N == 4 ? 16 : 64),
-            WoFoldConv<TP, N, AllTokens>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr, TP == 4 ? src[3] : nullptr,
-                                         m, r0_prefolded, tail}));
+        prof_emit(q.parallel_for(sycl::nd_range<1>(width, 64),
+            WoFoldConv<TP>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr, TP == 4 ? src[3] : nullptr,
+                           m, r0_prefolded, tail}));
     };
     if (tp == 2) go.template operator()<2>();
     else go.template operator()<4>();
