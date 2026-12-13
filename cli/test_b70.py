@@ -3381,6 +3381,26 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.assertIn("No usable GPU memory budget is known.", info["warnings"])
         self.assertFalse(any("Try a shorter context" in w for w in info["warnings"]))
 
+    def test_info_rejects_shared_memory_on_any_ep_rank(self):
+        discrete = [hardware.GpuInfo(i, f"0000:{i + 1:02x}:00.0", "0x8086", "0xe223",
+                                    "Intel Arc Pro B70", True, 32) for i in range(6)]
+        integrated = hardware.GpuInfo(6, "0000:00:02.0", "0x8086", "0x7d51",
+                                     "Intel Core Ultra 200H", False, 0)
+        self.assertTrue(integrated.profile.shared_memory)
+        for available_gib in (32, 128):
+            with (mock.patch.object(planner, "detect_intel_gpus", return_value=discrete + [integrated]),
+                  mock.patch.object(planner, "read_mem_gib", return_value=(128, available_gib))):
+                for shared_rank in (0, 5):
+                    cards = list(range(5))
+                    cards.insert(shared_rank, integrated.index)
+                    with self.subTest(available_gib=available_gib, shared_rank=shared_rank):
+                        with self.assertRaisesRegex(ValueError, "shared-memory GPU"):
+                            planner.estimate_model_info(self.entry, planner.LaunchOptions(cards=cards))
+                # An integrated device outside the selected group does not prevent EP6.
+                for cards in (None, self.SIX):
+                    info = planner.estimate_model_info(self.entry, planner.LaunchOptions(cards=cards))
+                    self.assertEqual((info["cards"], info["recommended_cards"]), (self.SIX, 6))
+
     def test_info_plans_six_cards_and_excludes_the_engram_shard(self):
         with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
             for quality in ("lossless", "balanced"):
