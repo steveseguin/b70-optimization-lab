@@ -1960,19 +1960,42 @@ static void test_smollm_chat(b70::GGUFTokenizer tok) {
     }
 }
 
+struct TokenizerTestDir {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+        ("b70-tokenizer-test-" + std::to_string(std::random_device{}()));
+    TokenizerTestDir() {
+        if (!std::filesystem::create_directory(dir)) throw std::runtime_error("tokenizer test directory already exists");
+    }
+    ~TokenizerTestDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+static void test_bpe_initial_pair() {
+    const TokenizerTestDir tmp;
+    std::ofstream(tmp.dir / "tokenizer.json") << R"({
+        "added_tokens": [{"id": 7, "content": "<a>", "special": true}],
+        "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "c": 2, "ab": 3, "bc": 4, "<": 5, ">": 6},
+                  "merges": [["b", "c"], ["a", "b"]]}
+    })";
+    const auto tok = b70::GGUFTokenizer::from_hf_dir(tmp.dir.string());
+    using Ids = std::vector<int32_t>;
+    for (bool parse_special : {false, true}) {
+        auto encode = [&](std::string_view text) { return tok.encode(text, false, parse_special); };
+        assert(encode("ab") == Ids{3});
+        assert((encode("ba") == Ids{1, 0}));
+        assert(encode("azb") == Ids{3});  // Missing z leaves two initial IDs.
+        assert((encode("abc") == Ids{0, 4}));  // Higher-priority bc wins over ab.
+        assert(encode("ab<a>ba") == (parse_special ? Ids{3, 7, 1, 0} : Ids{3, 5, 0, 6, 1, 0}));
+    }
+    std::printf("[PASS] BPE two-ID hit/miss, absent byte and ranked overlap in both special-token modes\n");
+}
+
 // Exercise the BF16 directory tokenizer route even on hosts without model files.
 static void test_tiktoken_model_fixture() {
-    namespace fs = std::filesystem;
-    const auto dir = fs::temp_directory_path() /
-        ("b70-tiktoken-test-" + std::to_string(std::random_device{}()));
-    if (!fs::create_directory(dir)) throw std::runtime_error("tiktoken test directory already exists");
-    struct Cleanup {
-        fs::path dir;
-        ~Cleanup() {
-            std::error_code ec;
-            fs::remove_all(dir, ec);
-        }
-    } cleanup{dir};
+    const TokenizerTestDir tmp;
+    const auto& dir = tmp.dir;
 
     {
         std::ofstream out(dir / "tiktoken.model", std::ios::binary);
@@ -6479,6 +6502,7 @@ int main() {
     test_wave9r_host_prefix_cache();
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
+    test_bpe_initial_pair();
     test_tiktoken_model_fixture();
     test_tiktoken_model_loader();
     wave10a_sampler::run_all();
