@@ -131,6 +131,9 @@ public:
         lookup_draft_k_ = wide_slots == 1 ? std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1) : 0;
         lookup_.configure(lookup_draft_k_);
         has_moe = (cfg.expert_count > 0);
+#ifdef B70_XE_LPG
+        if (has_moe || tp != 1) throw std::invalid_argument("Xe-LPG supports only single-GPU dense models");
+#endif
         if (tp != 1 && tp != 2 && tp != 4) {
             throw std::runtime_error("DenseGraph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
@@ -867,6 +870,7 @@ private:
                 if (tp > 1) sum_and_add_residual_rank(r, x_elems, bf16);
 
                 launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+#ifndef B70_XE_LPG
                 if (lw.is_moe) {
                     int e_lo = r * exp_local;
                     int e_hi = e_lo + exp_local;
@@ -878,7 +882,9 @@ private:
                                    rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act,
                                    (tp == 1) ? rk.d_x : rk.d_partial,
                                    M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, (tp == 1), e_lo, e_hi);
-                } else {
+                } else
+#endif
+                {
                     if (lw.fused_ffn) {
                         launch_gemm(q, lw.wup.type, lw.wup.ptr, rk.d_norm, rk.d_gate, 2 * ff_local, cfg.n_embd, M);
                         launch_swiglu(q, rk.d_gate, nullptr, rk.d_act, M, ff_local, true);

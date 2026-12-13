@@ -33,7 +33,8 @@ the [device unknown](../cli/test_intel_gpu_profiles.py#L57-L78).
 | Arc A770                                     | Xe-HPG · ACM-G10      | `56A0`                 |       32 | 16 GB or 8 GB | Planned       |
 | Core Ultra 200V · Lunar Lake                 | Xe2-LPG · LNL-M       | `6420`, `64A0`, `64B0` |   Varies |        Shared | Planned       |
 | Core Ultra 200H · Arrow Lake-H               | Xe-LPG+ · ARL-H       | `7D51`, `7DD1`         |   Varies |        Shared | Planned       |
-| Core Ultra · other or unspecified Arrow Lake | Xe-LPG · ARL          | `7D41`, `7D67`, `B640` |   Varies |        Shared | Planned       |
+| Core Ultra 7 265K · Arrow Lake-S             | Xe-LPG · ARL          | `7D67`                 |        4 |        Shared | [Experimental SIMD](windows-port-and-validation-plan.md#xe-lpg-dense-worker) |
+| Core Ultra · other or unspecified Arrow Lake | Xe-LPG · ARL          | `7D41`, `B640`         |   Varies |        Shared | Planned       |
 | Data Center GPU Max 1100                     | Xe-HPC · PVC          | `0BD9`, `0BDA`, `0BDB` |       56 |         48 GB | Planned       |
 | Data Center GPU Max 1550                     | Xe-HPC · PVC          | `0BD5`, `0BD6`         |      128 |        128 GB | Planned       |
 
@@ -61,6 +62,7 @@ to probe. A positive DPAS flag alone cannot validate a particular kernel.
 | A770                            |  64 KiB | 8, 16, 32      | Yes     | Stage through host        | `spir64`            |
 | Lunar Lake                      | 128 KiB | 16, 32         | Yes     | None                      | `intel_gpu_lnl_m`   |
 | Arrow Lake-H                    |  64 KiB | 8, 16, 32      | Yes     | None                      | `spir64`            |
+| Arrow Lake-S (265K, measured)    |  64 KiB | 8, 16, 32      | No      | None                      | `spir64` + `B70_XE_LPG=ON` |
 | Other or unspecified Arrow Lake |  64 KiB | 8, 16, 32      | Unknown | None                      | `spir64`            |
 | Max 1100, Max 1550              | 128 KiB | 16, 32         | Yes     | Probe Xe Link             | `spir64`            |
 

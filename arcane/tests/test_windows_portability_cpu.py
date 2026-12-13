@@ -21,7 +21,7 @@ def compile_host(work, name, code, *flags):
     src.write_text(code, encoding="utf-8")
     exe = work / (name + (".exe" if WINDOWS else ""))
     if WINDOWS:
-        command = ["icx", "/nologo", "/std:c++20", "/EHsc", "/W4", "/WX", "/I" + str(RUNTIME),
+        command = ["icx", "/nologo", "/std:c++20", "/EHsc", "/W4", "/WX", "/D_CRT_SECURE_NO_WARNINGS", "/I" + str(RUNTIME),
                    "/Fe:" + str(exe), str(src)]
     else:
         command = [os.environ.get("CXX_HOST", "g++"), "-std=c++20", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",

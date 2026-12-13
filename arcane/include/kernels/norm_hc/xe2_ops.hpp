@@ -2659,6 +2659,7 @@ inline void launch_gqa_attn_impl(
     float scale, int swa_window = 0,
     float* split_scratch = nullptr, size_t split_scratch_floats = 0
 ) {
+#ifndef B70_XE_LPG
     if constexpr (!Q8_KV) {
         static const bool use_fa_xmx = env_flag("B70_FA_XMX", true);
         if (use_fa_xmx && M >= 32 && head_dim == 256 && swa_window == 0 &&
@@ -2696,6 +2697,7 @@ inline void launch_gqa_attn_impl(
             M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window)) {
         return;
     }
+#endif
     if (head_dim > 256)
         launch_gqa_attn_kernel<Q8_KV, 8, false>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out, M, pos0, nullptr, nullptr, 0, n_heads, n_kv_heads, head_dim, scale, swa_window);
     else

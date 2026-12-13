@@ -1310,6 +1310,12 @@ int main(int argc, char** argv) {
         else if (a == "--decode" && i + 1 < argc) decode_csv = argv[++i];
         else if (a == "--gen" && i + 1 < argc) int_arg(a, argv[++i], gen_n);
         else if (a == "-h" || a == "--help") {
+#ifdef B70_XE_LPG
+            std::puts("Arcane Xe-LPG SIMD worker (experimental, one GPU, dense GGUF only)\n"
+                      "Architectures: llama, qwen2, qwen3, phi3, minicpm5\n"
+                      "Usage: b70_engine --model <file.gguf> [--card 0] [--ctx 8192] [--gen 64]\n"
+                      "       --chat <message> | --prompt <text> | --tokens <ids> | --serve");
+#else
             std::printf(
                 "b70_engine — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
@@ -1371,6 +1377,7 @@ int main(int argc, char** argv) {
                 "                    limits admission of automatic snapshots after counting the held file.\n"
                 "                    Inkling-2 only\n"
             );
+#endif
             return 0;
         }
         else if (a.starts_with("--")) {
@@ -1432,7 +1439,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-#if defined(__linux__)
+#if defined(__linux__) && !defined(B70_XE_LPG)
     // R3 --ple-vram: read by Qwen4Graph at the end of construction. The budget check needs the card's real free
     // memory (Level Zero sysman), so request it before the first SYCL call for both CLI flags and env-only activation.
     if (!ple_vram_mode.empty()) {
@@ -1494,6 +1501,9 @@ int main(int argc, char** argv) {
         } else if (!tokenize_only || !mtp_weights.empty()) {
             detected_arch = peek_gguf_architecture(model_path);
         }
+#ifdef B70_XE_LPG
+        if (!tokenize_only) b70::UniversalEngine::check_xe_lpg_target(detected_arch, cards.size());
+#endif
         if (!mtp_weights.empty()) {
             if (detected_arch != "qwen4exp")
                 throw std::invalid_argument("--mtp-weights requires qwen4exp (got " +
@@ -1737,6 +1747,7 @@ int main(int argc, char** argv) {
 
     // 3) Inkling-2-Mini GGUFs: the native graphs (Wave-8V; --vision and prefix caches since M7). M9 retired the
     //    Mega-Win #62 backend, so INK_SPLIT_PIPE (its 2-card Split+Pipe) exits 2 instead of switching backends.
+#ifndef B70_XE_LPG
     if (is_inkling2_arch(detected_arch)) {
         if (!dflash_dir.empty()) {
             std::fprintf(stderr, "ERROR: --dflash is the native Qwen4 DFlash-2 drafter; for Inkling-2 use --draft <gguf>\n");
@@ -1877,6 +1888,7 @@ int main(int argc, char** argv) {
         }
     }
 
+#endif
     // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
     if (!vision_path.empty()) {
         if (detected_arch != "qwen35" && detected_arch != "qwen35moe" && detected_arch != "gemma4" &&

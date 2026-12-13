@@ -439,6 +439,10 @@ inline const char* device_arch_name(const sycl::device& dev) noexcept {
             case Arch::intel_gpu_bmg_g21: return "BMG-G21";
             case Arch::intel_gpu_lnl_m:   return "LNL-M";
             case Arch::intel_gpu_arl_h:   return "ARL-H";
+#ifdef B70_XE_LPG
+            // ARL-S, ARL-U and MTL-U share the same SYCL architecture value.
+            case Arch::intel_gpu_mtl_u:   return "Xe-LPG";
+#endif
             case Arch::intel_gpu_acm_g10: return "ACM-G10";
             case Arch::intel_gpu_pvc:     return "PVC";
             default: break;

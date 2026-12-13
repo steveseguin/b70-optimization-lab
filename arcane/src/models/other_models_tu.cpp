@@ -5,19 +5,24 @@
 
 #include "model_factories.hpp"
 #include "dense_graph.hpp"
+#ifndef B70_XE_LPG
 #include "gemma4_graph.hpp"
+#endif
 
 namespace b70 {
 
 std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots) {
+#ifndef B70_XE_LPG
     // Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) share the native LFM3 hybrid graph.
     if (gguf.cfg.arch == "lfm3" || gguf.cfg.arch == "lfm2" || gguf.cfg.arch == "lfm2moe") {
         return make_lfm3_graph(gguf, cards, ctx_limit, use_q8_kv, num_slots);
     }
+#endif
     return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
 }
 
+#ifndef B70_XE_LPG
 std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv, int num_slots) {
     // Wave-12A: the official gemma4-assistant MTP drafter. b70_engine sets these from --draft / --spec / --mtp.
@@ -71,6 +76,7 @@ void engine_set_shared_multi_gpu(const std::vector<int>& cards) {
     }
     xebit4_set_multi_gpu(cards.size() > 1, all_neo_2644);
 }
+#endif
 
 void engine_apply_xebit4_int8_prefill(QualityMode m) {
     set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m));

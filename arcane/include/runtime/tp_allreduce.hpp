@@ -45,7 +45,8 @@
   #define B70_TP_LINUX_AFFINITY 1
 #endif
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__SYCL_DEVICE_ONLY__)
+// The single-device Xe-LPG worker needs no host collectives or CPU dispatch runtime.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__SYCL_DEVICE_ONLY__) && !defined(B70_XE_LPG)
   #include <immintrin.h>
   #define B70_TP_X86_SIMD 1
 #endif

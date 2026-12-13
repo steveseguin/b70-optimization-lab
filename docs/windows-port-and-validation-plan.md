@@ -1,9 +1,42 @@
 # Arcane on Windows · Port and validation plan
 
 **All 6 CPU tests passed on Linux with the Wave-17C diff.**
-The native Windows build, WDDM driver and GPU output still need validation.
+The full Xe2 build and GPU output still need validation on Windows.
 The first hardware milestone is a clean, single-card run whose generated token
 IDs match Linux exactly.
+
+## Xe-LPG dense worker
+
+For a Core Ultra 7 265K (`8086:7D67`), use the separate SIMD build.
+This GPU exposes 64 KiB of local memory per workgroup and no DPAS.
+The worker reuses Arcane's dense graph, SIMD16 projections and attention,
+native tokenizer and pipe protocol. The normal Xe2 build stays the default.
+Selecting `spir64` alone still compiles matrix kernels.
+
+From an x64 oneAPI shell with Visual Studio C++ tools, CMake and Ninja,
+run these commands at the repository root. Set `$model` to the local
+[Qwen2.5-0.5B-Instruct Q8_0 GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q8_0.gguf).
+
+```powershell
+./arcane/scripts/build_windows.ps1 -XeLpg -Compiler icx-cl
+$engine = './arcane/build/windows-xe-lpg/b70_engine.exe'
+& $engine --model $model --card 0 --ctx 512 --chat 'What is 2 + 2?' --gen 24
+python -B arcane/tests/check_xe_lpg.py $engine $model
+```
+
+For CMake, set `-DB70_XE_LPG=ON -DB70_AOT_TARGET=spir64` in a fresh build
+directory. Use one GPU, a dense text GGUF and FP16 KV. The first prompt
+can take several seconds while the driver compiles the kernels. MoE,
+Gemma 4, Qwen3.5+, vision, MTP and multi-card inference are excluded.
+
+**Windows 11 validation, December 12, 2026.** With driver `32.0.101.6881`
+and oneAPI `2026.2.1`, the [worker test](../arcane/tests/check_xe_lpg.py)
+matched 73 greedy IDs for Qwen2.5 Q8_0 and 80 for
+[Qwen3-0.6B Q4_K_M](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/blob/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf).
+Pass the second file as another test argument to check both. For each
+prediction, an independent CPU calculation used dequantized FP32 weights,
+FP32 activations and FP16 KV. A separate llama.cpp CPU comparison matched
+seven of the ten complete sequences. Linux B70 parity remains untested.
 
 ## M1 status
 

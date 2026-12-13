@@ -138,6 +138,13 @@ inline std::string safetensors_target_arch(const std::string& path) {
 
 class UniversalEngine {
 public:
+#ifdef B70_XE_LPG
+    static void check_xe_lpg_target(const std::string& arch, size_t card_count) {
+        if (card_count != 1 || (arch != "llama" && arch != "qwen2" && arch != "qwen3" &&
+                                arch != "phi3" && arch != "minicpm5"))
+            throw std::invalid_argument("Xe-LPG requires one GPU and a dense Llama, Qwen2/3, Phi3 or MiniCPM5 GGUF (got " + arch + ")");
+    }
+#endif
     static constexpr int MAX_WIDE_BATCH = 64;
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
@@ -172,13 +179,25 @@ public:
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
         auto t0 = std::chrono::steady_clock::now();
+#ifndef B70_XE_LPG
         const int df2_spec = dflash_dir.empty() ? -1 : spec_k;
+#endif
         auto reject_dflash = [&](const std::string& arch) {
             if (!dflash_dir.empty())
                 throw std::runtime_error("--dflash supports only qwen4exp targets (got arch=" + arch + ")");
         };
         if (!mtp_weights.empty() && !dflash_dir.empty())
             throw std::invalid_argument("--mtp-weights and --dflash are mutually exclusive");
+#ifdef B70_XE_LPG
+        if (!mtp_weights.empty() || is_safetensors_dir(gguf_path))
+            throw std::invalid_argument("Xe-LPG requires a dense GGUF without MTP");
+        GGUFFile gguf(gguf_path, ple_path);
+        cfg = gguf.cfg;
+        reject_dflash(cfg.arch);
+        check_xe_lpg_target(cfg.arch, cards.size());
+        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+#else
         auto apply_mtp = [&](auto& reader) {
             if (mtp_weights.empty()) return;
             if (reader.cfg.arch != "qwen4exp")
@@ -244,6 +263,7 @@ public:
                 throw std::runtime_error("Unsupported architecture for b70_engine: " + cfg.arch);
             }
         }
+#endif
         if (!graph->supports_wide_batch()) {
             wide_slots = graph->max_wide_slots();
         }
@@ -278,7 +298,9 @@ public:
         auto t1 = std::chrono::steady_clock::now();
         double load_s = std::chrono::duration<double>(t1 - t0).count();
 
+#ifndef B70_XE_LPG
         pci_bdfs = engine_card_bdfs(cards);
+#endif
         std::string mtp_s = std::to_string(graph->mtp_draft_count());
         if (std::string(graph->spec_kind()) == "dflash2") {
             mtp_s = "0 spec=dflash2(k=" + std::to_string(graph->mtp_draft_count()) + ")";

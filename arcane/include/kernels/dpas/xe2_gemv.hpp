@@ -9616,6 +9616,27 @@ inline void launch_gemm(
     bool wide_fp32 = false,
     std::optional<bool> fp16_policy = std::nullopt
 ) {
+#ifdef B70_XE_LPG
+    // A SPIR-V module containing even unused DPAS kernels can fail JIT on Xe-LPG.
+    // Reuse the SIMD16 FP32 fallback for every row, including the prefill tail.
+    auto run = [&]<uint32_t T>() {
+        for (int off = 0; off < M; off += 8)
+            launch_gemm_typed<T, 8>(q, W, X + size_t(off) * K, Y + size_t(off) * N,
+                                    N, K, std::min(8, M - off), bias, add_to_y);
+    };
+    switch (wtype) {
+        case GGML_Q8_0: return run.template operator()<GGML_Q8_0>();
+        case GGML_Q4_0: return run.template operator()<GGML_Q4_0>();
+        case GGML_Q5_0: return run.template operator()<GGML_Q5_0>();
+        case GGML_Q4_K: return run.template operator()<GGML_Q4_K>();
+        case GGML_Q5_K: return run.template operator()<GGML_Q5_K>();
+        case GGML_Q6_K: return run.template operator()<GGML_Q6_K>();
+        case GGML_F16:  return run.template operator()<GGML_F16>();
+        case GGML_BF16: return run.template operator()<GGML_BF16>();
+        case GGML_F32:  return run.template operator()<GGML_F32>();
+        default: throw std::runtime_error("Unsupported Xe-LPG projection type: " + std::to_string(wtype));
+    }
+#else
     const bool allow_fp16 = fp16_policy.value_or(wtype != GGML_IQ1_S);
     if (wtype == GGML_XEBIT4) {
         launch_xebit4_gemm(q, W, X, Y, N, K, M, bias, add_to_y, /*reuse_rot=*/false);
@@ -9961,6 +9982,7 @@ inline void launch_gemm(
         case GGML_F32:    dispatch_m(std::integral_constant<uint32_t, GGML_F32>{});    break;
         default: throw std::runtime_error("launch_gemm unsupported type: " + std::to_string(wtype));
     }
+#endif
 }
 
 // Fast 1-part native FP16 XMX GEMM for RMSNormed Q8_0 / Q8_0_P prefill inputs (M >= 64, O(1) dynamic range).

@@ -8,11 +8,19 @@ param(
     [string]$Compiler = 'icx',
     [ValidateRange(1, 256)][int]$Jobs = 1,
     [ValidateRange(1, 256)][int]$LinkJobs = 1,
+    [switch]$XeLpg,
     [switch]$ConfigureOnly,
     [switch]$TokenizerOnly
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if ($XeLpg) {
+    if ($PSBoundParameters.ContainsKey('B70_AOT_TARGET') -and $B70_AOT_TARGET -ne 'spir64') {
+        throw 'Xe-LPG requires spir64.'
+    }
+    $B70_AOT_TARGET = 'spir64'
+    if (!$BuildDir) { $BuildDir = Join-Path $root 'build/windows-xe-lpg' }
+}
 if (!$BuildDir) {
     $BuildDir = Join-Path $root "build/windows-$B70_AOT_TARGET"
 }
@@ -26,6 +34,7 @@ $engineSources = @(
     'tools/b70_engine.cpp'  # b70_engine_main
 )
 $tokenizerSource = 'tools/arcane_tokenizer.cpp'
+if ($XeLpg) { $engineSources = @('src/models/other_models_tu.cpp', 'tools/b70_engine.cpp') }
 foreach ($tool in @('cmake', 'ninja', $Compiler)) {
     if (!(Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
         throw "Cannot find $tool. Start PowerShell from the x64 Intel oneAPI command prompt."
@@ -40,6 +49,7 @@ $config = @(
     "-DCMAKE_CXX_COMPILER=$Compiler", '-DCMAKE_BUILD_TYPE=Release'
     '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON', '-DB70_BUILD_ENGINE=ON'
     "-DB70_AOT_TARGET=$B70_AOT_TARGET", "-DB70_LINK_JOBS=$LinkJobs"
+    "-DB70_XE_LPG=$($XeLpg.IsPresent)"
 )
 & cmake @config
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
@@ -51,7 +61,7 @@ if (Compare-Object -ReferenceObject $expected -DifferenceObject $actual) {
     throw 'Unexpected compiler inputs. Check scripts/build.sh, CMakeLists.txt and build_windows.ps1.'
 }
 if ($ConfigureOnly) {
-    Write-Host 'SKIPPED compilation and link (-ConfigureOnly). Verified seven engine sources and the tokenizer.'
+    Write-Host "SKIPPED compilation and link (-ConfigureOnly). Verified $($engineSources.Count) engine sources and the tokenizer."
     return
 }
 $targets = @('arcane_tokenizer')
