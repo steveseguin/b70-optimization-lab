@@ -3179,6 +3179,19 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         _make_synthetic_gguf(flat / "dspark-DeepSeek-V4.1-Flash-Q8_0.gguf", "dflash", "x")
         self.assertEqual(Path(find(target)).name, "dspark-DeepSeek-V4.1-Flash-Q8_0.gguf")
 
+    def test_find_dspark_prefers_exact_version_before_proximity(self):
+        generic = _make_synthetic_gguf(
+            self.tree["quant"] / "dspark-DeepSeek-V4.1-Flash-Q8_0.gguf", "dflash", "x")
+        wrong = _make_synthetic_gguf(
+            self.tree["quant"] / "dspark-DeepSeek-V4.1-Flash-1109-Q8_0.gguf", "dflash", "x")
+        find = catalog.find_dspark_drafter
+        self.assertEqual(find(self.tree["main"]), str(self.tree["dspark"]))
+        self.tree["dspark"].unlink()
+        self.assertEqual(find(self.tree["main"]), str(generic))
+        generic.unlink()
+        self.assertTrue(wrong.is_file())
+        self.assertIsNone(find(self.tree["main"]))
+
     def test_discovery_lists_one_target_and_no_sidecars_or_shards(self):
         real_catalog = catalog.built_in_catalog
         sizes = {p.name: p.stat().st_size for p in self.tree["quant"].iterdir()}
