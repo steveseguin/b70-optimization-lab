@@ -494,21 +494,47 @@ def _find_sidecars(main_gguf: Path, files: list[ModelFileSpec] | None = None) ->
     return best(drafters), best(projectors)
 
 
-def is_dflash2_dir(path: str | Path | None) -> bool:
-    """Recognize a local DFlash-2 checkpoint by its config and weight shards."""
+def _dflash2_config(path: str | Path | None) -> dict | None:
+    """Broad directory recognition, including incompatible DFlash variants."""
     if not path:
-        return False
+        return None
     try:
         directory = Path(path).expanduser()
         config = directory / "config.json"
         if not directory.is_dir() or not config.is_file():
-            return False
+            return None
         cfg = json.loads(config.read_text(encoding="utf-8"))
         architectures = cfg.get("architectures") if isinstance(cfg, dict) else None
-        return (isinstance(architectures, list) and "DFlash2DraftModel" in architectures
-                and any(p.suffix.lower() == ".safetensors" and p.is_file() for p in directory.iterdir()))
+        if (isinstance(architectures, list) and "DFlash2DraftModel" in architectures
+                and any(p.suffix.lower() == ".safetensors" and p.is_file() for p in directory.iterdir())):
+            return cfg
     except (OSError, ValueError, RuntimeError):
-        return False
+        pass
+    return None
+
+
+def is_dflash2_dir(path: str | Path | None) -> bool:
+    """Recognize a DFlash directory so it cannot be mistaken for a target."""
+    return _dflash2_config(path) is not None
+
+
+def qwen4_dflash_config_error(path: str | Path | None) -> str | None:
+    """Check basic native Qwen4 geometry; the worker still validates all tensors."""
+    cfg = _dflash2_config(path)
+    if cfg is None:
+        return "expected config.json with DFlash2DraftModel and local .safetensors weights"
+    if cfg["architectures"] != ["DFlash2DraftModel"]:
+        return 'config architectures must be ["DFlash2DraftModel"]'
+    # Match DFlash2Expect in arcane/include/loaders/safetensors.hpp.
+    for key, expected in (
+        ("hidden_size", 2048), ("intermediate_size", 6144), ("num_hidden_layers", 5),
+        ("num_attention_heads", 16), ("num_key_value_heads", 2), ("head_dim", 128),
+        ("vocab_size", 248320), ("sliding_window", 2048),
+    ):
+        value = cfg.get(key)
+        if type(value) is not int or value != expected:
+            return f"config {key} must be {expected} (got {value!r})"
+    return None
 
 
 def find_qwen4_dflash_dirs(model_path: str | Path | None, *, prefer_dblaze: bool = True) -> list[str]:
@@ -533,14 +559,7 @@ def find_qwen4_dflash_dirs(model_path: str | Path | None, *, prefer_dblaze: bool
                     continue
                 if "qwen38" in name or "qwen3.8" in name:
                     continue
-                if is_dflash2_dir(d):
-                    try:
-                        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
-                        hsz = cfg.get("hidden_size") if isinstance(cfg, dict) else None
-                        if isinstance(hsz, int) and hsz != 2048:
-                            continue
-                    except (OSError, ValueError, UnicodeError):
-                        continue
+                if qwen4_dflash_config_error(d) is None:
                     resolved = d.resolve()
                     if resolved != rp:
                         matches.append((("dblaze" in name) != prefer_dblaze, name, str(resolved)))

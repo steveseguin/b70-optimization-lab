@@ -1,10 +1,10 @@
 {
-  "version": "v1.7x",
-  "wave": "Wave-17X",
-  "timestamp_utc": "2026-12-13T06:46:00+00:00",
+  "version": "v1.7y",
+  "wave": "Wave-17Y",
+  "timestamp_utc": "2026-12-13T07:38:34+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7y-qwen35-p2p-norm-fuse-ptq1-pair386-dflash388-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -312,6 +312,14 @@
       "version": "v1.7x",
       "wave": "Wave-17X",
       "timestamp_utc": "2026-12-13T06:46:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7y-qwen35-p2p-norm-fuse-ptq1-pair386-dflash388-receipts.json",
+      "sha256": "46dbd9b5b164b0df67e3bf1ebaf625fc2af467f5227b0896a13dc75bcdf0697b",
+      "version": "v1.7y",
+      "wave": "Wave-17Y",
+      "timestamp_utc": "2026-12-13T07:38:34+00:00",
       "commit": null
     }
   ],
@@ -5663,6 +5671,101 @@
       },
       "checks": {
         "parity_100pct": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7y-qwen35-p2p-norm-fuse-ptq1-pair386-dflash388-receipts.json#/track_b1_qwen38_27b_p2p_add_fusion",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0 (spec=3)",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "golden_1x_spec0_decode_tok_s": 25.99,
+        "golden_2x_spec0_decode_tok_s": 41.68,
+        "p2p_add_off_decode_tok_s": 81.28,
+        "p2p_add_off_hmean_tok_s": 78.26,
+        "p2p_add_on_decode_tok_s": 81.78,
+        "p2p_add_on_hmean_tok_s": 78.74,
+        "p2p_add_on_pf_tok_s": 404.99,
+        "p2p_add_off_arms_tok_s": {
+          "arm0": 81.24,
+          "arm3": 81.31
+        },
+        "p2p_add_on_arms_tok_s": {
+          "arm1": 81.71,
+          "arm2": 81.84
+        },
+        "p2p_add_on_per_prompt_tok_s": {
+          "code": 98.64,
+          "math": 84.92,
+          "prose": 61.78
+        },
+        "p2p_add_prof_ms": {
+          "off_wall_ms": 38.541,
+          "on_wall_ms": 38.329,
+          "off_tp_allreduce_ms": 5.939,
+          "on_tp_allreduce_ms": 5.792,
+          "off_us_per_lnch": 46.4,
+          "on_us_per_lnch": 45.25
+        }
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7y-qwen35-p2p-norm-fuse-ptq1-pair386-dflash388-receipts.json#/track_b1_qwen38_27b_p2p_add_fusion/p2p_add_prof_ms",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0 (spec=3)",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_wall_ms": 38.541,
+        "on_wall_ms": 38.329,
+        "off_tp_allreduce_ms": 5.939,
+        "on_tp_allreduce_ms": 5.792
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7y-qwen35-p2p-norm-fuse-ptq1-pair386-dflash388-receipts.json#/track_b1_qwen38_27b_p2p_add_fusion/negative_proof_p2p_add_rmsnorm",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0 (spec=3)",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "norm_off_decode_tok_s": 81.13,
+        "norm_on_decode_tok_s": 75.69,
+        "norm_off_tp_allreduce_ms": 6.175,
+        "norm_on_tp_allreduce_ms": 9.782
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7y-qwen35-p2p-norm-fuse-ptq1-pair386-dflash388-receipts.json#/track_b2_bonsai_ptq1_pair_budget_386",
+      "model": "Ternary-Bonsai-2.5-27B-PTQ1_0 (embedded nextn MTP, spec=3)",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "unconstrained_decode_tok_s": 84.58,
+        "unconstrained_hmean_tok_s": 79.55,
+        "unconstrained_balanced_code_tok_s": 92.88,
+        "tight_greedy_decode_tok_s": 56.0,
+        "tight_greedy_hmean_tok_s": 52.31,
+        "tight_paired_decode_tok_s": 56.13,
+        "tight_paired_hmean_tok_s": 52.44,
+        "tight_paired_balanced_code_tok_s": 61.73
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true
       }
     }
   ],

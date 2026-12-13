@@ -1,0 +1,171 @@
+{
+  "wave": "Wave-17Y",
+  "version": "v1.7y",
+  "release_id": "v1.7y",
+  "label": "Z101",
+  "timestamp_utc": "2026-12-13T07:38:34+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "Track A: PR #388 / Issue #387 Qwen4 DFlash config.json validation in catalog.py, planner.py, test_w17x_qwen4_dflash_cli.py, and repository-hygiene.yml. Track B (strictly 1-TU qwen35_tu.o ONLY; 6/7 TUs cached; 0 *gemma4* edits; 0 shared headers): B1 2x Qwen3.8-27B 0-ULP P2P collective fusion (promoting float4 20-WG Qwen35P2pAddKernel across all 128 collectives while documenting scalar 4-WG Qwen35P2pAddRmsNormKernel negative proof), and B2 Issue #386 constrained-VRAM PTQ1 gate/up pair admission.",
+  "bin_sha256": "5844a86b117514a8ba9bc45662893c4094552e3ac3425065fad15f90e15d8146",
+  "arcane_tokenizer_sha256": "1126518258598ae3ff2a674756c973573c73ecbb568f21f7614d89fbc68b2cbc",
+  "klog_t0": "2026-12-13 01:49:06",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "folded_prs": [
+      "PR #388"
+    ],
+    "commented": [
+      "#388",
+      "#387",
+      "#386",
+      "#373"
+    ],
+    "closed": [
+      "#388",
+      "#387",
+      "#386"
+    ]
+  },
+  "audits": {
+    "wave17y_track_b_codex_astra_6_3": "high (authored Qwen35P2pAddRmsNormKernel, Qwen35P2pAddKernel, ptq1_should_pair_gate_up, qwen35_graph.hpp wiring, and test_qwen35_p2p_norm_ptq1_pair_gpu.cpp)",
+    "wave17y_track_b_carbon_pro": "ba77125f-1db8-41c4-ab19-4c448b228733: CLEAN on qwen35_graph.hpp & test_qwen35_p2p_norm_ptq1_pair_gpu.cpp (0 P0, 0 P1, 0 P2)",
+    "tu_coupling_check": "Boundary violations (0)",
+    "incremental_build": "1 TU rebuilt (qwen35_tu.o; 6/7 TUs cached)",
+    "compiled_defaults": "B70_QWEN35_FUSE_P2P_ADD=true (promoted after 4-arm ABBA + B70_PROF=1 win), B70_QWEN35_FUSE_P2P_NORM=false (Hardware Promotion Rule negative proof), B70_PTQ1_PAIR_GU_BUDGET=true, B70_PTQ1_PLANAR_RESERVE_MB=1536",
+    "kernel_fault_baseline": "/tmp/w17y_klog_t0.txt (2026-12-13 01:49:06); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "aot_kernels": 3430,
+      "target_matched": [
+        "_ZTSN3b7025Qwen35P2pAddRmsNormKernelILi2EEE",
+        "_ZTSN3b7025Qwen35P2pAddRmsNormKernelILi4EEE",
+        "_ZTSN3b7018Qwen35P2pAddKernelILi2EEE",
+        "_ZTSN3b7018Qwen35P2pAddKernelILi4EEE"
+      ],
+      "target_bad": 0,
+      "grf_count": 128,
+      "simd_size": 16,
+      "spill_size": 0,
+      "private_size": 0,
+      "scratch_size": 0
+    },
+    "card5_standalone_gate": {
+      "test_source": "arcane/tests/test_qwen35_p2p_norm_ptq1_pair_gpu.cpp",
+      "gate_1": "PASS 0-ULP P2P add and add+RMSNorm (118 cases across TP=2/4, M=1..64, D=2048..5136 + tail=1..3)",
+      "gate_2": "PASS PTQ1 gate/up admission, 7 budget boundaries and exemptions"
+    }
+  },
+  "track_a_pr388_dflash_cli": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#387",
+    "pr": "#388",
+    "files": [
+      ".github/workflows/repository-hygiene.yml",
+      "cli/b70_cli/catalog.py",
+      "cli/b70_cli/planner.py",
+      "cli/test_w17x_qwen4_dflash_cli.py"
+    ],
+    "unit_tests": "23/23 OK (cli/test_w17x_qwen4_dflash_cli.py)"
+  },
+  "track_b1_qwen38_27b_p2p_add_fusion": {
+    "status": "ok",
+    "verified": true,
+    "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0 (spec=3)",
+    "cards": "2x (0,1)",
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "promoted_default": true,
+    "promotion_decision": "Promoted B70_QWEN35_FUSE_P2P_ADD=true (20-WG float4 peer reads fusing d_x += sum_r(peer_r) across all 128 collectives) after symmetric 4-arm ABBA improved 81.28 -> 81.78 tok/s (hm 78.26 -> 78.74, beating off on every prompt) and B70_PROF=1 dropped wall 38.541 -> 38.329 ms/step (tp_allreduce 5.939 -> 5.792 ms/step, 46.40 -> 45.25 us/lnch) with 100% 0-ULP parity. Kept B70_QWEN35_FUSE_P2P_NORM=false after negative proof showed 1-WG/row scalar 4-byte PCIe BAR reads regressed 81.13 -> 75.69 tok/s (tp_allreduce 6.175 -> 9.782 ms/step, 48.25 -> 76.42 us/lnch).",
+    "golden_1x_spec0_decode_tok_s": 25.99,
+    "golden_2x_spec0_decode_tok_s": 41.68,
+    "parity": "100% EXACT (code sha=667ef471aad9e5d9, math sha=3a1e90a5c1ddb871, prose sha=c7ab3b41ca5435a5, seed42 sha=812bf702ebab6871 across all 1x/2x/off/norm/add arms)",
+    "p2p_add_off_decode_tok_s": 81.28,
+    "p2p_add_off_hmean_tok_s": 78.26,
+    "p2p_add_on_decode_tok_s": 81.78,
+    "p2p_add_on_hmean_tok_s": 78.74,
+    "p2p_add_on_pf_tok_s": 404.99,
+    "p2p_add_off_arms_tok_s": {
+      "arm0": 81.24,
+      "arm3": 81.31
+    },
+    "p2p_add_on_arms_tok_s": {
+      "arm1": 81.71,
+      "arm2": 81.84
+    },
+    "p2p_add_on_per_prompt_tok_s": {
+      "code": 98.64,
+      "math": 84.92,
+      "prose": 61.78
+    },
+    "p2p_add_prof_ms": {
+      "off_wall_ms": 38.541,
+      "on_wall_ms": 38.329,
+      "off_tp_allreduce_ms": 5.939,
+      "on_tp_allreduce_ms": 5.792,
+      "off_us_per_lnch": 46.4,
+      "on_us_per_lnch": 45.25
+    },
+    "negative_proof_p2p_add_rmsnorm": {
+      "promoted_default": false,
+      "reason": "1 WG/row (4 WGs at M=4) issuing 4-byte scalar PCIe BAR peer reads serialized across 20 loop steps.",
+      "norm_off_decode_tok_s": 81.13,
+      "norm_on_decode_tok_s": 75.69,
+      "norm_off_tp_allreduce_ms": 6.175,
+      "norm_on_tp_allreduce_ms": 9.782,
+      "norm_off_us_per_lnch": 48.25,
+      "norm_on_us_per_lnch": 76.42
+    }
+  },
+  "track_b2_bonsai_ptq1_pair_budget_386": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#386",
+    "model": "Ternary-Bonsai-2.5-27B-PTQ1_0 (embedded nextn MTP, spec=3)",
+    "cards": "1x (0)",
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "parity": "100% EXACT (code sha=0562b99690d48314, math sha=42451d1d435fc686, prose sha=b7d27b1a7d572de1, plus O mode 1 -> O mode 0 roundtrip sha=0562b99690d48314 matching Wave-17W golden across unconstrained, tight_greedy, and tight_paired)",
+    "unconstrained_packed_count": 401,
+    "unconstrained_packed_mib": 6484,
+    "unconstrained_vram_logs": "[Qwen35] PTQ1 planar: 401 packed (6484 MiB), 0 SKIPPED for VRAM, 0 paired gate/up skips, 0 split gate/up",
+    "unconstrained_decode_tok_s": 84.58,
+    "unconstrained_hmean_tok_s": 79.55,
+    "unconstrained_balanced_code_tok_s": 92.88,
+    "calibrated_tight_reserve_mb": 23580,
+    "tight_greedy_vram_logs": "[Qwen35] PTQ1 planar: 168 packed (2559 MiB), 233 SKIPPED for VRAM, 0 paired gate/up skips, 1 split gate/up",
+    "tight_greedy_decode_tok_s": 56.0,
+    "tight_greedy_hmean_tok_s": 52.31,
+    "tight_paired_vram_logs": "[Qwen35] PTQ1 planar: 168 packed (2559 MiB), 233 SKIPPED for VRAM, 38 paired gate/up skips, 0 split gate/up",
+    "tight_paired_decode_tok_s": 56.13,
+    "tight_paired_hmean_tok_s": 52.44,
+    "tight_paired_balanced_code_tok_s": 61.73
+  },
+  "qwen4_iq3s_issue_373_profile_baseline": {
+    "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S (1x Card 0, --spec 7, --mode lossless --kv f16)",
+    "summary": "wall=16.149 ms/step, gpu_busy=14.406 ms/step (89.9%)",
+    "moe_gate_up_ms": 4.387,
+    "moe_gate_up_pct": 27.16,
+    "moe_gate_up_gbps": 265.7,
+    "moe_down_ms": 2.167,
+    "moe_down_pct": 13.42,
+    "moe_down_gbps": 286.5,
+    "gdn_qkv_gate_ms": 1.522,
+    "gdn_qkv_gate_pct": 9.43,
+    "gdn_qkv_gate_gbps": 323.8,
+    "lm_head_ms": 0.808,
+    "lm_head_gbps": 516.1,
+    "gdn_out_ms": 0.571,
+    "gdn_out_gbps": 323.4,
+    "hc_down_inject_ms": 0.551,
+    "hc_down_inject_gbps": 336.2,
+    "hc_up_ms": 0.512,
+    "hc_up_gbps": 356.5
+  }
+}

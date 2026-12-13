@@ -57,6 +57,138 @@
 
 namespace b70 {
 
+// Keep the peer pointers as direct kernel arguments. The callback's pointer table is host-local.
+template <int TP>
+struct Qwen35P2pAddRmsNormKernel {
+    static_assert(TP == 2 || TP == 4);
+    static constexpr int WG = 256;
+    const float *s0, *s1, *s2, *s3;
+    float* x;
+    const float* weight;
+    float* out;
+    int D;
+    float eps;
+    sycl::local_accessor<float, 1> ssum;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const size_t row = static_cast<size_t>(m) * static_cast<size_t>(D);
+        float* xm = x + row;
+        float* om = out + row;
+        // Match launch_rmsnorm's column assignment and tree exactly. Each lane rereads its own stores.
+        float s = 0.0f;
+        for (int i = tid; i < D; i += WG) {
+            const size_t idx = row + static_cast<size_t>(i);
+            float p[TP];
+            p[0] = s0[idx];
+            p[1] = s1[idx];
+            if constexpr (TP == 4) {
+                p[2] = s2[idx];
+                p[3] = s3[idx];
+            }
+            const float red = tp_p2p_tree_sum<TP>(p);
+            const float xv = xm[i] + red;
+            xm[i] = xv;
+            s += xv * xv;
+        }
+        ssum[tid] = s;
+        it.barrier(sycl::access::fence_space::local_space);
+        for (int st = WG / 2; st > 0; st >>= 1) {
+            if (tid < st) ssum[tid] += ssum[tid + st];
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+        const float inv = sycl::rsqrt(ssum[0] / static_cast<float>(D) + eps);
+        for (int i = tid; i < D; i += WG) {
+            const float w = weight ? weight[i] : 1.0f;
+            om[i] = xm[i] * inv * w;
+        }
+    }
+};
+
+inline sycl::event launch_qwen35_p2p_add_rmsnorm(sycl::queue& q, int tp, const float* const* peers,
+                                                float* x, const float* weight, float* out, int M, int D, float eps) {
+    if (tp != 2 && tp != 4) throw std::invalid_argument("Qwen35 P2P RMSNorm requires TP=2 or 4");
+    return q.submit([&](sycl::handler& h) {
+        constexpr int WG = Qwen35P2pAddRmsNormKernel<2>::WG;
+        sycl::local_accessor<float, 1> ssum(WG, h);
+        const sycl::nd_range<1> nr(static_cast<size_t>(M) * WG, WG);
+        if (tp == 2)
+            h.parallel_for(nr, Qwen35P2pAddRmsNormKernel<2>{peers[0], peers[1], nullptr, nullptr,
+                                                            x, weight, out, D, eps, ssum});
+        else
+            h.parallel_for(nr, Qwen35P2pAddRmsNormKernel<4>{peers[0], peers[1], peers[2], peers[3],
+                                                            x, weight, out, D, eps, ssum});
+    });
+}
+
+// Reuse the FP32 reducer's 20-WG float4 peer reads + tail loads while fusing d_x += sum_r(peer_r) across all
+// 2 * n_trunk collectives when B70_QWEN35_FUSE_P2P_ADD=1 (default) and B70_QWEN35_FUSE_P2P_NORM=0 (default).
+template <int TP>
+struct Qwen35P2pAddKernel {
+    static_assert(TP == 2 || TP == 4);
+    TpP2pReduceF32Kernel<TP> reduce;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = it.get_global_id(0);
+        if (idx < reduce.n4) {
+            auto* x4 = reinterpret_cast<sycl::float4*>(reduce.dst);
+            x4[idx] += reduce.template sum_at<sycl::float4>(idx);
+        } else {
+            const size_t i = 4u * reduce.n4 + (idx - reduce.n4);
+            if (i < reduce.count) reduce.dst[i] += reduce.template sum_at<float>(i);
+        }
+    }
+};
+
+inline sycl::event launch_qwen35_p2p_add(sycl::queue& q, int tp, const float* const* peers, float* x, int M, int D) {
+    if (tp != 2 && tp != 4) throw std::invalid_argument("Qwen35 P2P add requires TP=2 or 4");
+    constexpr size_t WG = TP_P2P_REDUCE_WG;
+    const size_t count = static_cast<size_t>(M) * static_cast<size_t>(D);
+    const size_t n4 = count / 4u;
+    const size_t items = n4 + count % 4u;
+    const sycl::nd_range<1> nr(((items + WG - 1) / WG) * WG, WG);
+    if (tp == 2)
+        return q.parallel_for(nr, Qwen35P2pAddKernel<2>{{peers[0], peers[1], nullptr, nullptr, x, n4, count}});
+    return q.parallel_for(nr, Qwen35P2pAddKernel<4>{{peers[0], peers[1], peers[2], peers[3], x, n4, count}});
+}
+
+inline size_t ptq1_planar_needed_bytes(int N, int K) {
+    if (N <= 0 || K <= 0 || K % 128) return 0;
+    // Each row pair and 128-column block has one scale word and 16 trit words.
+    constexpr size_t max_blocks = (std::numeric_limits<size_t>::max() - 128) / (17 * sizeof(uint32_t));
+    if ((static_cast<size_t>(N) + 1) / 2 > max_blocks / static_cast<size_t>(K / 128)) return 0;
+    return ptq1::planar_trit_bytes(N, K) + ptq1::planar_scale_bytes(N, K) + 128;
+}
+
+inline size_t ptq1_budget_remaining(size_t limit, size_t headroom, size_t in_use) {
+    if (limit <= headroom || in_use >= limit - headroom) return 0;
+    return limit - headroom - in_use;
+}
+
+inline bool ptq1_should_pair_gate_up(bool pair_budget_on, bool is_moe, bool fused_gu, bool fuse_gu_on,
+                                      bool planar_xmx_on, bool wg_elig, bool wu_elig, int wg_N, int wu_N,
+                                      int ff_loc, int wg_K, int wu_K, int n_embd, bool rot_g, bool rot_u) {
+    return pair_budget_on && !is_moe && !fused_gu && fuse_gu_on && !planar_xmx_on && wg_elig && wu_elig &&
+           wg_N == ff_loc && wu_N == ff_loc && wg_K == n_embd && wu_K == n_embd && rot_g == rot_u;
+}
+
+inline bool ptq1_pair_fits(size_t ng, size_t nu, size_t rem) {
+    return ng > 0 && nu > 0 && ng <= rem && nu <= rem - ng;
+}
+
 class Qwen35Graph final : public ModelGraph {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
@@ -72,6 +204,11 @@ public:
         bool dense_dpas_repacked = false;
         ptq1::PlanarSurf ptq_planar{};
     };
+
+    static bool ptq1_planar_eligible(const DenseWeight& w) {
+        return ptq1::planar_enabled() && !w.ptq_planar.valid() && w.ptr && w.type == GGML_PTQ1_0 &&
+               w.n_experts == 1 && w.N > 0 && w.K > 0 && w.K % 128 == 0 && !(reinterpret_cast<uintptr_t>(w.ptr) & 3u);
+    }
 
     enum class MoeReader { Raw, Kquant, Iq3, Iq12 };
     struct MoeLayout {
@@ -226,6 +363,8 @@ public:
 
     bool planar_on = false;   // Wave-13B B70_QWEN35_PLANAR (default 1)
     bool fuse_gu_on = false;  // Wave-13B B70_QWEN35_FUSE_GU (default 1)
+    const bool fuse_p2p_norm_ = env_flag("B70_QWEN35_FUSE_P2P_NORM", false);
+    const bool fuse_p2p_add_  = env_flag("B70_QWEN35_FUSE_P2P_ADD", true);
     bool lm_shard = false;    // Wave-13B B70_QWEN35_LM_SHARD (default 1, TP > 1 with an untied output.weight)
     int v_local = 0;          // lm_head rows per rank (vocab_size unless lm_shard)
 
@@ -763,22 +902,23 @@ public:
         std::vector<size_t> rp_cap(static_cast<size_t>(tp), 0);
         size_t n_planar = 0, n_planar_raw = 0;
         size_t ptq_packed = 0, ptq_skipped = 0, ptq_bytes = 0;
+        size_t ptq_pair_skipped = 0, ptq_split_gu = 0;
+        const bool pair_gu_budget = env_flag("B70_PTQ1_PAIR_GU_BUDGET", true);
         // Keep the raw storage and its Prism rotation key for every fallback.
         const size_t ptq_headroom = static_cast<size_t>(std::max(0, env_int("B70_PTQ1_PLANAR_RESERVE_MB", 1536))) << 20;
+        auto ptq_remaining = [&](int r) {
+            return ptq1_budget_remaining(devs[r].vram_limit(), ptq_headroom, devs[r].total_vram_bytes);
+        };
         auto maybe_pack_ptq1_planar = [&](int r, DenseWeight& w) {
-            if (!ptq1::planar_enabled() || w.ptq_planar.valid() || !w.ptr || w.type != GGML_PTQ1_0 ||
-                w.n_experts != 1 || w.N <= 0 || w.K <= 0 || w.K % 128 || (reinterpret_cast<uintptr_t>(w.ptr) & 3u))
-                return;
-            auto& dev = devs[r];
-            const size_t trits = ptq1::planar_trit_bytes(w.N, w.K);
-            const size_t scales = ptq1::planar_scale_bytes(w.N, w.K);
-            const size_t needed = trits + scales + 128;
-            const size_t limit = dev.vram_limit();
-            if (limit <= ptq_headroom || dev.total_vram_bytes > limit - ptq_headroom ||
-                needed > limit - ptq_headroom - dev.total_vram_bytes) {
+            if (!ptq1_planar_eligible(w)) return;
+            const size_t needed = ptq1_planar_needed_bytes(w.N, w.K);
+            if (!needed || needed > ptq_remaining(r)) {
                 ++ptq_skipped;
                 return;
             }
+            auto& dev = devs[r];
+            const size_t trits = ptq1::planar_trit_bytes(w.N, w.K);
+            const size_t scales = ptq1::planar_scale_bytes(w.N, w.K);
             w.ptq_planar = {dev.alloc_dev<uint32_t>(trits / sizeof(uint32_t)),
                             dev.alloc_dev<uint32_t>(scales / sizeof(uint32_t)), w.N, w.K};
             ptq1::launch_repack_planar(dev.q, w.ptr, w.ptq_planar, w.N, w.K);
@@ -1246,10 +1386,30 @@ public:
         // Pack PTQ1 planar surfaces after scratch and exchange buffers (with downstream MTP/VMM headroom):
         // trunk layers first, then untied lm_head.
         for (int r = 0; r < tp; ++r) {
-            for (auto& lw : ranks[r].layers) {
+            auto& rk = ranks[r];
+            for (auto& lw : rk.layers) {
                 for (auto* w : {&lw.wq, &lw.wk, &lw.wv, &lw.wo, &lw.wqkv, &lw.wgate_attn,
-                                &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out, &lw.wgate, &lw.wup, &lw.wdown,
-                                &lw.w_router, &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp})
+                                &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out})
+                    maybe_pack_ptq1_planar(r, *w);
+
+                // The fused lossless SwiGLU reader needs both planar surfaces or uses both raw weights.
+                const bool rot_g = prism_active && rk.prism_forward.count(lw.wgate.ptr);
+                const bool rot_u = prism_active && rk.prism_forward.count(lw.wup.ptr);
+                const bool pair = ptq1_should_pair_gate_up(
+                    pair_gu_budget, lw.is_moe, lw.fused_gu, ptq1::fuse_gu_enabled(), ptq1::planar_xmx_enabled(),
+                    ptq1_planar_eligible(lw.wgate), ptq1_planar_eligible(lw.wup), lw.wgate.N, lw.wup.N, ff_local,
+                    lw.wgate.K, lw.wup.K, cfg.n_embd, rot_g, rot_u);
+                if (pair && !ptq1_pair_fits(ptq1_planar_needed_bytes(lw.wgate.N, lw.wgate.K),
+                                            ptq1_planar_needed_bytes(lw.wup.N, lw.wup.K), ptq_remaining(r))) {
+                    ptq_skipped += 2;
+                    ++ptq_pair_skipped;
+                } else {
+                    maybe_pack_ptq1_planar(r, lw.wgate);
+                    maybe_pack_ptq1_planar(r, lw.wup);
+                    if (!pair && !lw.is_moe && !lw.fused_gu && lw.wgate.ptq_planar.valid() != lw.wup.ptq_planar.valid())
+                        ++ptq_split_gu;
+                }
+                for (auto* w : {&lw.wdown, &lw.w_router, &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp})
                     maybe_pack_ptq1_planar(r, *w);
             }
         }
@@ -1258,8 +1418,9 @@ public:
                 maybe_pack_ptq1_planar(r, ranks[r].lm_head);
         if (ptq_packed || ptq_skipped) {
             for (auto& dev : devs) dev.q.wait_and_throw();
-            std::fprintf(stderr, "[Qwen35] PTQ1 planar: %zu packed (%zu MiB), %zu SKIPPED for VRAM\n",
-                         ptq_packed, ptq_bytes >> 20, ptq_skipped);
+            std::fprintf(stderr, "[Qwen35] PTQ1 planar: %zu packed (%zu MiB), %zu SKIPPED for VRAM, "
+                                 "%zu paired gate/up skips, %zu split gate/up\n",
+                         ptq_packed, ptq_bytes >> 20, ptq_skipped, ptq_pair_skipped, ptq_split_gu);
         }
         reset();
         log_kv("load");
@@ -1896,13 +2057,13 @@ public:
         }
 
         // Attention / GDN half of layer l on rank r: adds into d_x (TP = 1) or writes the rank's partial (TP > 1).
-        auto attn_half = [&](int r, int l) {
+        auto attn_half = [&](int r, int l, bool norm_ready = false) {
             auto& q = devs[r].q;
             auto& rk = ranks[r];
             const auto& lw = rk.layers[l];
 
-            launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
             invalidate_rotation(rk);
+            if (!norm_ready) launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
 
             if (!lw.is_recurrent) {
                 if (!launch_ptq1_attention_336(q, rk, lw, M, nullptr)) {
@@ -1952,13 +2113,13 @@ public:
         };
 
         // FFN half of layer l on rank r (same output rule as attn_half).
-        auto ffn_half = [&](int r, int l) {
+        auto ffn_half = [&](int r, int l, bool norm_ready = false) {
             auto& q = devs[r].q;
             auto& rk = ranks[r];
             const auto& lw = rk.layers[l];
 
-            launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
             invalidate_rotation(rk);
+            if (!norm_ready) launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
             if (lw.is_moe) {
                 launch_prism_gemm(q, rk, lw.w_router, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
                 launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
@@ -2007,9 +2168,26 @@ public:
         // pairwise order on both paths (P2P: tp_p2p_tree_sum on the GPU; host: reduce_sum_f32_2 / _4), so the P2P
         // path is 0-ULP against B70_TP_P2P=0. Called by all ranks together inside run_parallel.
         const bool p2p = tp > 1 && tp_p2p_on && x_elems <= allreduce.p2p_cap;
-        auto allreduce_rank = [&](int r) {
+        const bool can_custom_p2p = p2p && (tp == 2 || tp == 4);
+        const bool use_fused_norm = can_custom_p2p && fuse_p2p_norm_;
+        const bool use_fused_add  = can_custom_p2p && !use_fused_norm && fuse_p2p_add_;
+        auto allreduce_rank = [&](int r, const float* next_norm_w) {
             auto& q = devs[r].q;
             auto& rk = ranks[r];
+            if (use_fused_norm || use_fused_add) {
+                allreduce.allreduce_p2p_rank_custom(
+                    r, q, rk.p2p_partial.phase, x_elems, []() noexcept {},
+                    [&](const float* const* peers, float*) {
+                        if (use_fused_norm && next_norm_w)
+                            return launch_qwen35_p2p_add_rmsnorm(q, tp, peers, rk.d_x, next_norm_w, rk.d_norm,
+                                                                M, cfg.n_embd, cfg.rms_eps);
+                        return launch_qwen35_p2p_add(q, tp, peers, rk.d_x, M, cfg.n_embd);
+                    }, nullptr, nullptr, TPAllReduce::DIAG_OTHER, /*allow_bf16=*/false);
+                // The next producer still needs the opposite phase while peers finish reading this one.
+                rk.p2p_partial.flip();
+                rk.d_partial = rk.p2p_partial.cur();
+                return;
+            }
             if (p2p) {
                 float* out = allreduce.allreduce_p2p_rank(r, q, rk.p2p_partial.phase, x_elems, []() noexcept {},
                                                           nullptr, nullptr, TPAllReduce::DIAG_OTHER, /*allow_bf16=*/false);
@@ -2048,18 +2226,20 @@ public:
             for (int l = 0; l < n_trunk; ++l) {
                 {
                     Qwen35ProfSpan ps(q, rpr, layer_kind(l));
-                    attn_half(r, l);
+                    attn_half(r, l, use_fused_norm && l > 0);
                 }
                 {
                     Qwen35ProfSpan ps(q, rpr, "tp_allreduce");
-                    allreduce_rank(r);
+                    allreduce_rank(r, use_fused_norm ? ranks[r].layers[l].ffn_norm : nullptr);
                 }
                 {
                     Qwen35ProfSpan ps(q, rpr, "ffn");
-                    ffn_half(r, l);
+                    ffn_half(r, l, use_fused_norm);
                 }
                 Qwen35ProfSpan ps(q, rpr, "tp_allreduce");
-                allreduce_rank(r);
+                const float* next_attn_norm = (use_fused_norm && l + 1 < n_trunk)
+                    ? ranks[r].layers[l + 1].attn_norm : nullptr;
+                allreduce_rank(r, next_attn_norm);
             }
         });
         if (mrope_planned) mrope_ = mrope_next;

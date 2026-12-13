@@ -35,7 +35,7 @@ from .catalog import (
     _model_tokens,
     embedded_mtp_layers,
     gguf_prism_quants,
-    is_dflash2_dir,
+    qwen4_dflash_config_error,
 )
 from .downloader import (
     find_installed_inkling2_engine,
@@ -166,9 +166,9 @@ def normalize_dflash_dir(raw: str | None) -> str | None:
     path = Path(raw).expanduser()
     if not path.exists():
         raise FileNotFoundError(f"--dflash directory not found: {path}")
-    if not is_dflash2_dir(path):
-        raise ValueError(f"--dflash expects a Qwen4 DFlash-2 directory with DFlash2DraftModel "
-                         f"in config.json and .safetensors weights: {path}")
+    reason = qwen4_dflash_config_error(path)
+    if reason is not None:
+        raise ValueError(f"--dflash expects a Qwen4 DFlash-2 directory: {reason}: {path}")
     return str(path.resolve())
 
 
@@ -1289,7 +1289,7 @@ class B70UniversalAdapter:
                 raise ValueError("Installed Arcane bundle does not support --dflash; update the B70 runtime release.")
         elif (arch_low == "qwen4exp" and opts.use_drafter and opts.mtp is None and not opts.mtp_adaptive
               and mtp_weights_path is None and not opts.lookup and eff_slots <= 8
-              and is_dflash2_dir(entry.drafter_path) and _server_supports_flag(server_py, "--dflash")):
+              and qwen4_dflash_config_error(entry.drafter_path) is None and _server_supports_flag(server_py, "--dflash")):
             eff_dflash = entry.drafter_path
         if opts.dflash_spec is not None:
             if eff_dflash is None:
@@ -1905,7 +1905,7 @@ def _info_drafter(entry: ModelEntry, backend: str, dims: dict[str, Any]) -> dict
             path = entry.drafter_path
     elif backend == "b70-universal":
         if arch == "qwen4exp":
-            if is_dflash2_dir(entry.drafter_path):
+            if qwen4_dflash_config_error(entry.drafter_path) is None:
                 kind, source, path = "DFlash-2", "external", entry.drafter_path
             else:
                 kind, source = "MTP", "automatic"
