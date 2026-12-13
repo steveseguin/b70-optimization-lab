@@ -1155,6 +1155,164 @@ inline void gather_wo_rows(sycl::queue &q, int tp, const float *const *src_done,
     else go.template operator()<4>();
 }
 
+// Each rank folds its columns of every token in WoFold order. Only the finished
+// rows are compact [m][width / TP]. The segment stride stays m * width.
+static_assert(width % (4 * burst::lanes) == 0 && burst::lanes % 4 == 0);
+template<int TP> struct WoFoldColSplit : Props {
+    const float *s0, *s1, *s2, *s3;
+    float *done;
+    int m;
+    bool r0_prefolded;
+    int self;
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int segs = 12 / TP, col_slice = width / TP;
+        const size_t i = it.get_global_linear_id(), t = i / (col_slice / 4);
+        if (t >= size_t(m)) return;
+        const size_t local_c = i % (col_slice / 4) * 4;
+        const size_t at = t * width + size_t(self) * col_slice + local_c, stride = size_t(m) * width;
+        f4 v{0.0f};
+        if (r0_prefolded) {
+            v = wo_load4(s0 + at);  // Copy a signed-zero prefix verbatim.
+        } else {
+#pragma unroll
+            for (int g = 0; g < segs; ++g) v += wo_load4(s0 + size_t(g) * stride + at);
+        }
+#pragma unroll
+        for (int g = segs; g < 12; ++g)
+            v += wo_load4(pick<TP>(s0, s1, s2, s3, g / segs) + size_t(g % segs) * stride + at);
+        wo_store4(done + t * col_slice + local_c, v);
+    }
+};
+template<int TP> struct WoFoldColSplitEsimdK : burst::Props {
+    const float *s0, *s1, *s2, *s3;
+    float *done;
+    int m;
+    bool r0_prefolded;
+    int self;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int segs = 12 / TP, col_slice = width / TP;
+        constexpr int slice_chunks = col_slice / burst::lanes;
+        const size_t i = it.get_global_id(0), t = i / slice_chunks;
+        if (t >= size_t(m)) return;
+        const size_t local_c = i % slice_chunks * burst::lanes;
+        const size_t at = t * width + size_t(self) * col_slice + local_c, stride = size_t(m) * width;
+        burst::V v(0.0f);
+        if (r0_prefolded) {
+            v = burst::load(s0 + at);
+        } else {
+#pragma unroll
+            for (int g = 0; g < segs; ++g) v += burst::load(s0 + size_t(g) * stride + at);
+        }
+#pragma unroll
+        for (int g = segs; g < 12; ++g)
+            v += burst::load(pick<TP>(s0, s1, s2, s3, g / segs) + size_t(g % segs) * stride + at);
+        burst::store(done + t * col_slice + local_c, v);
+    }
+};
+
+// Counts are in floats. Reject wrapping ranges before forming either exclusive end.
+inline bool wo_col_ranges_overlap(const float *a, size_t na, const float *b, size_t nb) {
+    const auto pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
+    if (na > (UINTPTR_MAX - pa) / sizeof(float) || nb > (UINTPTR_MAX - pb) / sizeof(float)) return true;
+    return pa < pb + nb * sizeof(float) && pb < pa + na * sizeof(float);
+}
+inline void wo_fold_col_split(sycl::queue &q, int tp, const float *const *src, int m, float *done,
+                              bool r0_prefolded, int self) {
+    check_src(tp, src, "Inkling TP column split Wo fold");
+    if (m < 1 || !done || self < 0 || self >= tp) throw std::invalid_argument("Inkling TP column split Wo fold");
+    const size_t done_count = size_t(m) * (width / tp);
+    for (int k = 0; k < tp; ++k) {
+        const size_t segs = (k == 0 && r0_prefolded) ? 1 : 12 / tp;
+        if (wo_col_ranges_overlap(src[k], segs * size_t(m) * width, done, done_count))
+            throw std::invalid_argument("Inkling TP column split Wo fold: overlapping buffers");
+    }
+    ScopedProfSink sink(prof_sub_sink().acc, "tp split head fold");
+    auto go = [&]<int TP>() {
+        constexpr int col_slice = width / TP;
+        const float *s2 = TP == 4 ? src[2] : nullptr, *s3 = TP == 4 ? src[3] : nullptr;
+        if (burst::usable_exact(tp, src, done)) {
+            prof_emit(q.parallel_for(burst::range(size_t(m) * (col_slice / burst::lanes)),
+                WoFoldColSplitEsimdK<TP>{{}, src[0], src[1], s2, s3, done, m, r0_prefolded, self}));
+        } else {
+            const size_t n = size_t(m) * (col_slice / 4);
+            prof_emit(q.parallel_for(sycl::nd_range<1>((n + 63) / 64 * 64, 64),
+                WoFoldColSplit<TP>{{}, src[0], src[1], s2, s3, done, m, r0_prefolded, self}));
+        }
+    };
+    if (tp == 2) go.template operator()<2>();
+    else go.template operator()<4>();
+}
+
+template<int TP, bool Tail> struct GatherWoCols : Props {
+    const float *s0, *s1, *s2, *s3;
+    float *out;
+    int m;
+    inkling_ops::ProjectionTail tail;
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int col_slice = width / TP;
+        const size_t i = it.get_global_linear_id(), t = i / (width / 4), c = i % (width / 4) * 4;
+        if (t >= size_t(m)) return;
+        const int owner = int(c / col_slice);
+        const size_t local_c = c % col_slice;
+        const f4 v = wo_load4(pick<TP>(s0, s1, s2, s3, owner) + t * col_slice + local_c);
+        if constexpr (Tail) {
+            tail.store(int(c), v[0]);
+            tail.store(int(c + 1), v[1]);
+            tail.store(int(c + 2), v[2]);
+            tail.store(int(c + 3), v[3]);
+        } else {
+            wo_store4(out + t * width + c, v);
+        }
+    }
+};
+template<int TP> struct GatherWoColsEsimdK : burst::Props {
+    const float *s0, *s1, *s2, *s3;
+    float *out;
+    int m;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int col_slice = width / TP, slice_chunks = col_slice / burst::lanes;
+        const size_t i = it.get_global_id(0), t = i / burst::chunks, chunk = i % burst::chunks;
+        if (t >= size_t(m)) return;
+        const int owner = int(chunk / slice_chunks);
+        const size_t local_chunk = chunk % slice_chunks;
+        const float *src = pick<TP>(s0, s1, s2, s3, owner) + t * col_slice + local_chunk * burst::lanes;
+        burst::store(out + i * burst::lanes, burst::load(src));
+    }
+};
+inline void gather_wo_cols(sycl::queue &q, int tp, const float *const *src_done, int m, float *out,
+                           const inkling_ops::ProjectionTail *tail = nullptr) {
+    check_src(tp, src_done, "Inkling TP gather Wo cols");
+    if (m < 1 || (tail && (m != 1 || !tail->w || !tail->in || !tail->state || (tail->out && !tail->residual))) ||
+        (!tail && !out))
+        throw std::invalid_argument("Inkling TP gather Wo cols");
+    const size_t done_count = size_t(m) * (width / tp);
+    for (int k = 0; k < tp; ++k) {
+        auto overlaps = [&](const float *dst, size_t count) {
+            return dst && wo_col_ranges_overlap(src_done[k], done_count, dst, count);
+        };
+        if (tail ? (overlaps(tail->y, width) || overlaps(tail->out, width) || overlaps(tail->state, 3 * width))
+                 : overlaps(out, size_t(m) * width))
+            throw std::invalid_argument("Inkling TP gather Wo cols: overlapping buffers");
+    }
+    ScopedProfSink sink(prof_sub_sink().acc, "tp gather head rows");
+    auto go = [&]<int TP>() {
+        const float *s2 = TP == 4 ? src_done[2] : nullptr, *s3 = TP == 4 ? src_done[3] : nullptr;
+        if (!tail && burst::usable_exact(tp, src_done, out)) {
+            prof_emit(q.parallel_for(burst::range(size_t(m) * burst::chunks),
+                GatherWoColsEsimdK<TP>{{}, src_done[0], src_done[1], s2, s3, out, m}));
+            return;
+        }
+        const size_t n = size_t(m) * (width / 4);
+        const sycl::nd_range<1> range((n + 63) / 64 * 64, 64);
+        if (tail)
+            prof_emit(q.parallel_for(range, GatherWoCols<TP, true>{{}, src_done[0], src_done[1], s2, s3, out, m, *tail}));
+        else
+            prof_emit(q.parallel_for(range, GatherWoCols<TP, false>{{}, src_done[0], src_done[1], s2, s3, out, m, {}}));
+    };
+    if (tp == 2) go.template operator()<2>();
+    else go.template operator()<4>();
+}
+
 // ---- Head-split output projection with local segment sums ----------------------------------------------------------
 // In partial-sum mode (INK_TP_EXACT=0, lossy FP32 association), each rank adds its own segments' sums locally,
 // v_r = 0 + s_g0 + s_g0+1 + .. (ascending g, rank r's segments; rank 0's partial is the one-card prefix), and exchanges

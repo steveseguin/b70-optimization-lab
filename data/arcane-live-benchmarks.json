@@ -1,10 +1,10 @@
 {
-  "version": "v1.7u",
-  "wave": "Wave-17U",
-  "timestamp_utc": "2026-12-13T03:12:55+00:00",
+  "version": "v1.7v",
+  "wave": "Wave-17V",
+  "timestamp_utc": "2026-12-13T03:50:48+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.7u-inkling2-tp4-placement-wofold-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7v-inkling2-col-wofold-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -288,6 +288,14 @@
       "version": "v1.7u",
       "wave": "Wave-17U",
       "timestamp_utc": "2026-12-13T03:12:55+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7v-inkling2-col-wofold-receipts.json",
+      "sha256": "16fe6c24dca2d47bc1e8518ad79123e4d67e12a8911f69726666990aa8e35b35",
+      "version": "v1.7v",
+      "wave": "Wave-17V",
+      "timestamp_utc": "2026-12-13T03:50:48+00:00",
       "commit": null
     }
   ],
@@ -5212,6 +5220,81 @@
         "smoke_1x_hmean_tok_s": 236.91,
         "smoke_2x_decode_tok_s": 321.63,
         "smoke_2x_hmean_tok_s": 316.78
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7v-inkling2-col-wofold-receipts.json#/track_inkling2_4x_col_wofold_eval",
+      "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7, P2P auto)",
+      "cards": "4x",
+      "mode": "lossless",
+      "metrics": {
+        "gold_spec0_decode_tok_s": 106.46,
+        "place2_tok_m4_decode_tok_s": 398.53,
+        "place2_tok_m4_hmean_tok_s": 391.76,
+        "place2_col_m2_decode_tok_s": 396.72,
+        "place2_col_m2_hmean_tok_s": 389.97,
+        "place2_col_m1_decode_tok_s": 397.76,
+        "place2_col_m1_hmean_tok_s": 391.01,
+        "per_prompt_place2_tok_m4_tok_s": {
+          "code": 344.65,
+          "math": 379.5,
+          "prose": 471.44
+        },
+        "compiled_default_place1_smoke_decode_tok_s": 393.41,
+        "compiled_default_place1_smoke_hmean_tok_s": 386.94,
+        "compiled_default_place1_per_prompt_tok_s": {
+          "code": 339.92,
+          "math": 376.85,
+          "prose": 463.45
+        }
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7v-inkling2-col-wofold-receipts.json#/track_inkling2_2x_col_wofold_eval",
+      "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7, P2P auto)",
+      "cards": "2x",
+      "mode": "lossless",
+      "metrics": {
+        "unsplit_decode_tok_s": 321.52,
+        "unsplit_hmean_tok_s": 316.65,
+        "col_m2_decode_tok_s": 315.79,
+        "col_m2_hmean_tok_s": 310.99,
+        "col_m1_decode_tok_s": 315.5,
+        "col_m1_hmean_tok_s": 310.79,
+        "per_prompt_unsplit_tok_s": {
+          "code": 277.98,
+          "math": 311.38,
+          "prose": 375.21
+        }
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7v-inkling2-col-wofold-receipts.json#/track_inkling2_1x_compiled_default_smoke",
+      "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7)",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "compiled_default_decode_tok_s": 240.18,
+        "compiled_default_hmean_tok_s": 236.91,
+        "per_prompt_decode_tok_s": {
+          "code": 208.91,
+          "math": 233.88,
+          "prose": 277.74
+        }
       },
       "checks": {
         "verified": true,

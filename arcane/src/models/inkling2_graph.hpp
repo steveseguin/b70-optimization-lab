@@ -471,8 +471,8 @@ class Inkling2Rank {
     // full = the full-attention layers only, 0 = replicated). In a split layer this rank holds query heads
     // [head0, head0 + nh) and KV heads [kvh0, kvh0 + nkv): its rows of attn_q / attn_gate / attn_k / attn_v / attn_rel /
     // attn_sink_proj / attn_{k,v}_conv_proj, its KV caches, and wo_segs 256-column segments of attn_output's input (a
-    // compact Q8_0 operand of its columns, ink_p2p::wo_segments). The segment sums are exchanged and every rank adds all
-    // twelve in the one-card order (ink_p2p::wo_fold), so the outputs stay those of one card, bit for bit. Partial sums
+    // compact Q8_0 operand of its columns, ink_p2p::wo_segments). The ranks exchange segment sums and fold all twelve
+    // in the one-card order, either on every rank or by row or column owner, for bit-identical outputs. Partial sums
     // (INK_TP_EXACT=0, lossy): each rank adds its own segments first and one row per token is exchanged
     // (ink_p2p::wo_partial + wo_reduce, the fixed tree); the exchanged buffer keeps its exact-sum size.
     bool heads_split = false;
@@ -764,11 +764,22 @@ class Inkling2Rank {
     size_t part_stride() const {
         return size_t(batch) * width * size_t(std::max(exact_sums ? top_k + 1 : 1, heads_split ? wo_segs : 1));
     }
+    bool col_wo_fold(int m) const {
+        static const bool col_enabled = env_flag("B70_INK_TP_COL_WO_FOLD", false);
+        static const bool tp2_enabled = env_flag("B70_INK_TP_COL_WO_TP2", false);
+        static const int col_min_m = std::clamp(env_int("B70_INK_TP_COL_WO_MIN_M", 2), 1, verify_max);
+        const size_t done_at = size_t(wo_segs) * size_t(batch) * width;
+        return col_enabled && (world == 4 || (world == 2 && tp2_enabled)) && exact_sums &&
+               m >= col_min_m && m <= verify_max && !(m >= 2 && fuse_verify_conv(m)) &&
+               peers && peers->gpu_barrier_ready() && dc.q.is_in_order() && !ink_p2p::QueueFence::trace_on() &&
+               done_at >= size_t(wo_segs) * size_t(m) * width &&
+               done_at + size_t(m) * (width / size_t(world)) <= part_stride();
+    }
     bool split_wo_fold(int m) const {
         static const bool enabled = env_flag("B70_INK_TP_SPLIT_WO_FOLD", true);
         if (!enabled || world != 4 || !exact_sums) return false;
         static const int min_m = std::clamp(env_int("B70_INK_TP_SPLIT_WO_MIN_M", 4), 2, verify_max);
-        if (m < min_m || m > verify_max || fuse_verify_conv(m) || !peers ||
+        if (m < min_m || m > verify_max || fuse_verify_conv(m) || col_wo_fold(m) || !peers ||
             !peers->gpu_barrier_ready() || !dc.q.is_in_order() || ink_p2p::QueueFence::trace_on()) return false;
         const size_t done_at = size_t(wo_segs) * size_t(batch) * width;
         return done_at >= size_t(wo_segs) * size_t(m) * width && done_at + size_t(m) * width <= part_stride();
@@ -2143,7 +2154,7 @@ class Inkling2Rank {
         ScopedProfSink output(profile(m), "attention output projection");
         const auto key = w.prefix + "attn_output.weight";
         if (hs) {
-            // Fold all twelve segments in one-card order, either replicated or by token owner.
+            // Fold all twelve segments in one-card order, either replicated or by column or token owner.
             // Fused steps also update this application's convolution history on every rank.
             inkling_ops::ProjectionTail tail{};
             if (m == 1) {
@@ -2172,7 +2183,24 @@ class Inkling2Rank {
                 ink_p2p::wo_partial(q, weight, bs.att, bs.proj_parts, partial_rows(rows), m, wo_segs);
             else
                 ink_p2p::wo_segments(q, weight, bs.att, bs.proj_parts, partial_rows(rows), m, wo_segs);
-            if (split_wo_fold(m)) {
+            if (col_wo_fold(m)) {
+                const int ph = phase;
+                const size_t done_at = size_t(wo_segs) * size_t(batch) * width;
+                float *done_local = const_cast<float*>(peers->src(rank, rank, ph)) + done_at;
+                exchange(m, rows, src, [&] {
+                    ink_p2p::wo_fold_col_split(q, world, src, m, done_local, prefold, rank);
+                });
+                // Publish compact slices in the consumed phase. Only exchange advances phase.
+                const float *src_done[ink_p2p::max_ranks]{};
+                for (int k = 0; k < world; ++k) src_done[k] = peers->src(rank, k, ph) + done_at;
+                ScopedProfSink sink(profile(m), "tp exchange");
+                peers->gpu_barrier(dc.q, rank, mailbox_seq);
+                static const bool col_tail_on = env_flag("B70_INK_TP_COL_WO_TAIL", true);
+                const bool use_tail = m == 1 && col_tail_on && tail.w != nullptr;
+                ink_p2p::gather_wo_cols(q, world, src_done, m, use_tail ? nullptr : bs.projected,
+                                        use_tail ? &tail : nullptr);
+                return use_tail;
+            } else if (split_wo_fold(m)) {
                 const int ph = phase;
                 const size_t done_at = size_t(wo_segs) * size_t(batch) * width;
                 float *done_local = const_cast<float*>(peers->src(rank, rank, ph)) + done_at;

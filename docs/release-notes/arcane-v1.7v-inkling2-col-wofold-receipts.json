@@ -1,0 +1,120 @@
+{
+  "wave": "Wave-17V",
+  "version": "v1.7v",
+  "release_id": "v1.7v",
+  "label": "Z98",
+  "timestamp_utc": "2026-12-13T03:50:48+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "1-TU (inkling2_tu.o ONLY; 6/7 TUs reused; 0 *gemma4* edits; zero temp files) + 0-ULP Column-Sharded WoFoldColSplit & GatherWoCols (M=1..8, TP=2/4, incl. M=1 ProjectionTail) + Carbon Pro d95c9240 audit + Hardware Promotion Rule",
+  "bin_sha256": "0588b34069a609109e309acaa90f2e62c1d824c10d47f44269ff5321de6c673b",
+  "klog_t0": "2026-12-12 22:18:15",
+  "total_new_gpu_faults": 0,
+  "audits": {
+    "wave17v_codex_astra_6_3": "high (authored WoFoldColSplit/WoFoldColSplitEsimdK & GatherWoCols/GatherWoColsEsimdK in tp_p2p_ink.hpp + col_wo_fold in inkling2_graph.hpp + check_col_args in test_inkling2_tp4_wo_split_gpu.cpp)",
+    "wave17v_carbon_pro": "d95c9240 (0 P0, 0 P1, 4 P2: tail->out && !tail->residual guard, multi-slice -0.0f/cancellation, all ProjectionTail branch variants, adjacent non-overlapping boundary acceptance -> all fixed & re-verified)",
+    "tu_coupling_check": "Boundary violations (0)",
+    "incremental_build": "1 TU rebuilt (inkling2_tu.o; 6/7 TUs reused)",
+    "compiled_default_defaults": "B70_INK_TP_COL_WO_FOLD=0, B70_INK_TP_COL_WO_TP2=0 (opt-in negative proof under Hardware Promotion Rule; 0-ULP primitives & unit/GPU checks retained cleanly)",
+    "kernel_fault_baseline": "/tmp/w17v_klog_t0.txt (2026-12-12 22:18:15); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "total_kernels": 3406,
+      "target_bad": 0,
+      "total_mem_spills": 0,
+      "grf_count": 128,
+      "private_size": 0,
+      "scratch_size": 0,
+      "targets": {
+        "WoFoldColSplitEsimdK": 2,
+        "WoFoldColSplit": 2
+      }
+    },
+    "card5_standalone_col_wo_split": {
+      "zebins": 16,
+      "total_kernels": 718,
+      "target_bad": 0,
+      "total_mem_spills": 0,
+      "grf_count": 128,
+      "checks_0ulp": "PASS 128/128 cases (+ M=1 ProjectionTail), 0 ULP, M=1..8, signed zero, poison, argument guards (both FMA and -DINK_NO_FMA)"
+    }
+  },
+  "standalone_gates": {
+    "status": "ok",
+    "test_inkling2_tp4_wo_split_gpu": "128/128 0-ULP memcmp + M=1 ProjectionTail (y+out, y=nullptr, out=nullptr) + overlap & adjacent-end guard checks PASS on Card 5 (FMA & INK_NO_FMA), 0 mem spills"
+  },
+  "track_inkling2_4x_col_wofold_eval": {
+    "status": "ok",
+    "verified": true,
+    "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7, P2P auto)",
+    "cards": "4x",
+    "devices": "0,1,2,3",
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "promoted_default": false,
+    "promotion_decision": "Kept B70_INK_TP_COL_WO_FOLD=0 and B70_INK_TP_COL_WO_TP2=0 compiled defaults under Hardware Promotion Rule: extra per-layer TpP2pGpuBarrier + GatherWoCols launch on M=1..3 / 1/TP-row gather is slower than v1.7u tok_m4 on 4x (398.53 tok/s vs col_m2 396.72 / col_m1 397.76) and unsplit WoFold on 2x (321.52 vs col_m2 315.79 / col_m1 315.50).",
+    "parity": "100% EXACT (code sha=b11c8b11310f9096, math, prose, P256 vs 1x spec=0 106.46 tok/s) + seed=42 (sha=56519623cc366023)",
+    "gold_spec0_decode_tok_s": 106.46,
+    "place2_tok_m4_decode_tok_s": 398.53,
+    "place2_tok_m4_hmean_tok_s": 391.76,
+    "place2_col_m2_decode_tok_s": 396.72,
+    "place2_col_m2_hmean_tok_s": 389.97,
+    "place2_col_m1_decode_tok_s": 397.76,
+    "place2_col_m1_hmean_tok_s": 391.01,
+    "per_prompt_place2_tok_m4_tok_s": {
+      "code": 344.65,
+      "math": 379.50,
+      "prose": 471.44
+    },
+    "compiled_default_place1_smoke_decode_tok_s": 393.41,
+    "compiled_default_place1_smoke_hmean_tok_s": 386.94,
+    "compiled_default_place1_per_prompt_tok_s": {
+      "code": 339.92,
+      "math": 376.85,
+      "prose": 463.45
+    }
+  },
+  "track_inkling2_2x_col_wofold_eval": {
+    "status": "ok",
+    "verified": true,
+    "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7, P2P auto)",
+    "cards": "2x",
+    "devices": "0,1",
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "promoted_default": false,
+    "unsplit_decode_tok_s": 321.52,
+    "unsplit_hmean_tok_s": 316.65,
+    "col_m2_decode_tok_s": 315.79,
+    "col_m2_hmean_tok_s": 310.99,
+    "col_m1_decode_tok_s": 315.50,
+    "col_m1_hmean_tok_s": 310.79,
+    "per_prompt_unsplit_tok_s": {
+      "code": 277.98,
+      "math": 311.38,
+      "prose": 375.21
+    }
+  },
+  "track_inkling2_1x_compiled_default_smoke": {
+    "status": "ok",
+    "verified": true,
+    "model": "Inkling-2-Mini UD-IQ4_XS (+ DFlash-2 Q8_0, spec=7)",
+    "cards": "1x",
+    "device": "0",
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "compiled_default_decode_tok_s": 240.18,
+    "compiled_default_hmean_tok_s": 236.91,
+    "per_prompt_decode_tok_s": {
+      "code": 208.91,
+      "math": 233.88,
+      "prose": 277.74
+    }
+  }
+}
