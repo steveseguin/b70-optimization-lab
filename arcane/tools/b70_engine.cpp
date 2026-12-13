@@ -1310,20 +1310,25 @@ int main(int argc, char** argv) {
         else if (a == "--decode" && i + 1 < argc) decode_csv = argv[++i];
         else if (a == "--gen" && i + 1 < argc) int_arg(a, argv[++i], gen_n);
         else if (a == "-h" || a == "--help") {
+#ifdef _WIN32
+            constexpr auto command = "arcane.exe";
+#else
+            constexpr auto command = "b70_engine";
+#endif
 #ifdef B70_XE_LPG
-            std::puts("Arcane Xe-LPG SIMD worker (experimental, one GPU, dense GGUF only)\n"
-                      "Architectures: llama, qwen2, qwen3, phi3, minicpm5\n"
-                      "Usage: b70_engine --model <file.gguf> [--card 0] [--ctx 8192] [--gen 64]\n"
-                      "       --chat <message> | --prompt <text> | --tokens <ids> | --serve");
+            std::printf("Arcane Xe-LPG SIMD worker (experimental, one GPU, dense GGUF only)\n"
+                        "Architectures: llama, qwen2, qwen3, phi3, minicpm5\n"
+                        "Usage: %s --model <file.gguf> [--card 0] [--ctx 8192] [--gen 64]\n"
+                        "       --chat <message> | --prompt <text> | --tokens <ids> | --serve\n", command);
 #else
             std::printf(
-                "b70_engine — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
+                "%s — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, deepseek41 (DeepSeek-V4.1-Flash: exactly 6 cards, --slots 1, lossless\n"
                 "                 FP16 KV)\n"
-                "Usage: b70_engine --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
+                "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--draft <dspark-DeepSeek-V4.1-*.gguf> [--spec 1..5]]   (deepseek41 DSpark; default k=5;\n"
@@ -1375,7 +1380,7 @@ int main(int argc, char** argv) {
                 "                    served: held even if INK_SNAP=0 or the file exceeds INK_SNAP_MAX_MB);\n"
                 "                    INK_SNAP=0 disables automatic snapshots only. INK_SNAP_MAX_MB (default 1024 MiB)\n"
                 "                    limits admission of automatic snapshots after counting the held file.\n"
-                "                    Inkling-2 only\n"
+                "                    Inkling-2 only\n", command, command
             );
 #endif
             return 0;

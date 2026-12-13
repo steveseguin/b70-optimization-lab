@@ -64,7 +64,12 @@ def exclusive_lock(fd: int, *, blocking: bool = True):
 
 
 def executable(path: Path) -> Path:
-    return path.with_name(path.name + ".exe") if WINDOWS else path
+    if not WINDOWS:
+        return path
+    # The internal target name also identifies older bundles with no arcane.exe.
+    if path.name == "b70_engine" and (arcane := path.with_name("arcane.exe")).is_file():
+        return arcane
+    return path.with_name(path.name + ".exe")
 
 
 def process_group_options() -> dict[str, int | bool]:

@@ -213,7 +213,7 @@ def find_installed_inkling2_engine() -> Path | None:
 
 
 def find_installed_universal_engine() -> Path | None:
-    """Return directory containing bin/b70_engine + serve/universal_server.py (preferring unified Arcane and b70-runtime bundles)."""
+    """Find a native engine and serve/universal_server.py in a unified bundle."""
     cands: list[Path] = []
     if os.environ.get("B70_UNIVERSAL_ENGINE_DIR"):
         cands.append(Path(os.environ["B70_UNIVERSAL_ENGINE_DIR"]))
@@ -241,7 +241,7 @@ def _install_engine_release(
     if WINDOWS and local_tarball is None and "ubuntu" in rel["asset_name"]:
         raise RuntimeError(
             "The pinned engine is Linux-only. Set B70_ENGINE_DIR to a native Windows bundle "
-            "(bin/b70_engine.exe and serve/universal_server.py), or pull models with --no-engine."
+            "(bin/arcane.exe or bin/b70_engine.exe, plus serve/universal_server.py), or pull models with --no-engine."
         )
     engines_root = get_b70_home() / "engines"
     engines_root.mkdir(parents=True, exist_ok=True)

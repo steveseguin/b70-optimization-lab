@@ -56,6 +56,8 @@ class WindowsCLI(unittest.TestCase):
             stack.enter_context(mock.patch.object(os, name, create=True, side_effect=AssertionError(name)))
         self.main = importlib.import_module("b70_cli.main")
         self.hw = importlib.import_module("b70_cli.hardware")
+        # On native Windows platform.release() can run "ver" through the GPU probe mock.
+        stack.enter_context(mock.patch.object(self.hw.platform, "release", return_value="11"))
         stack.enter_context(mock.patch.object(self.hw.shutil, "which", return_value=None))
         self.dl = importlib.import_module("b70_cli.downloader")
         self.plan = importlib.import_module("b70_cli.planner")
@@ -197,6 +199,18 @@ class WindowsCLI(unittest.TestCase):
         self.assertIn(str(self.home / "bin/arcane_tokenizer.exe"), plan.command)
         self.assertNotIn("on-card.sh", " ".join(plan.command))
         self.assertTrue(plan.env["PATH"].startswith(str(self.home / "lib") + ";"))
+
+        primary = self.home / "bin/arcane.exe"
+        legacy = self.home / "bin/b70_engine.exe"
+        primary.touch()
+        with mock.patch.object(os, "access", return_value=True):
+            for layout in ("both", "arcane only"):
+                with self.subTest(layout=layout):
+                    if layout == "arcane only":
+                        legacy.unlink()
+                    plan = self.plan.build_launch_plan(entry, self.plan.LaunchOptions(), [2])
+                    self.assertIn(str(primary), plan.command)
+                    self.assertNotIn(str(legacy), plan.command)
 
     def test_linux_download_is_not_offered_on_windows(self):
         with mock.patch.object(self.dl, "download_file") as dl:

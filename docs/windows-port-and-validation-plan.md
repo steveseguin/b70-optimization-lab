@@ -19,7 +19,7 @@ run these commands at the repository root. Set `$model` to the local
 
 ```powershell
 ./arcane/scripts/build_windows.ps1 -XeLpg -Compiler icx-cl
-$engine = './arcane/build/windows-xe-lpg/b70_engine.exe'
+$engine = './arcane/build/windows-xe-lpg/arcane.exe'
 & $engine --model $model --card 0 --ctx 512 --chat 'What is 2 + 2?' --gen 24
 python -B arcane/tests/check_xe_lpg.py $engine $model
 ```
@@ -179,13 +179,17 @@ Once that import is portable, check the entry point with
 
 ### Check both executables
 
+The CMake target `b70_engine` produces `arcane.exe` on Windows. A hard link
+named `b70_engine.exe` keeps older launchers working without a second copy.
+Use a build directory on a filesystem that supports hard links, such as NTFS.
+
 Replace the example model path and card index. The Python subprocess sends
 literal LF bytes and checks the tokenizer's complete reply.
 
 ```powershell
 $model = 'C:\models\smoke.gguf'
 $card = 0
-$engine = Join-Path $bin 'b70_engine.exe'
+$engine = Join-Path $bin 'arcane.exe'
 $tokenizer = Join-Path $bin 'arcane_tokenizer.exe'
 Get-FileHash -Algorithm SHA256 -LiteralPath $model
 & $engine --help

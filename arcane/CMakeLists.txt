@@ -86,6 +86,14 @@ find_package(Threads REQUIRED)
 target_link_libraries(b70_engine PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
 if(WIN32)
+    # Keep the build target and existing launchers working with one binary.
+    set_target_properties(b70_engine PROPERTIES OUTPUT_NAME arcane)
+    add_custom_command(TARGET b70_engine POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E create_hardlink
+                "$<TARGET_FILE:b70_engine>" "$<TARGET_FILE_DIR:b70_engine>/b70_engine.exe"
+        BYPRODUCTS b70_engine.exe
+        VERBATIM)
+
     # The vision readers and Inkling cache include <unistd.h> unconditionally.
     # Limit these CRT aliases to consumers of that header in this target.
     set(compat "${CMAKE_CURRENT_BINARY_DIR}/win32")

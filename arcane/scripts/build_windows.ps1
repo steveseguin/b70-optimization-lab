@@ -72,8 +72,10 @@ if ($TokenizerOnly) {
 }
 & cmake --build $BuildDir --parallel $Jobs --target @targets
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
-foreach ($target in $targets) {
-    $output = Get-Item -LiteralPath (Join-Path $BuildDir "$target.exe")
+$outputs = @('arcane_tokenizer.exe')
+if (!$TokenizerOnly) { $outputs += 'arcane.exe', 'b70_engine.exe' }
+foreach ($name in $outputs) {
+    $output = Get-Item -LiteralPath (Join-Path $BuildDir $name)
     if (!$output.Length) { throw "Empty executable $output" }
     Write-Host "Built $($output.FullName)"
 }

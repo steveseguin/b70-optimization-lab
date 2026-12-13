@@ -46,6 +46,11 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(re.findall(r"^\s*([^\s#]+\.cpp)", cm_sources, re.M), sources)
         self.assertEqual(re.findall(r"^\s*'([^']+\.cpp)'", ps_sources, re.M), sources)
         self.assertIn("add_executable(b70_engine ${engine_sources})", cmake)
+        self.assertIn("set_target_properties(b70_engine PROPERTIES OUTPUT_NAME arcane)", cmake)
+        self.assertIn("-E create_hardlink", cmake)
+        self.assertIn("$<TARGET_FILE_DIR:b70_engine>/b70_engine.exe", cmake)
+        for name in ("arcane.exe", "b70_engine.exe"):
+            self.assertIn(f"'{name}'", ps)
         self.assertIn("compile_commands.json", ps)
         self.assertIn("Compare-Object", ps)
         sidecar = re.search(r'TOK_SRC="\$HERE/(.+?)"', script)[1]
