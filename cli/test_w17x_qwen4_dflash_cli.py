@@ -22,7 +22,9 @@ def checkpoint(path: Path, *, draft: bool = True) -> Path:
     path.mkdir(parents=True)
     config = {"model_type": "qwen4exp"}
     if draft:
-        config["architectures"] = ["Other", "DFlash2DraftModel"]
+        config.update(architectures=["DFlash2DraftModel"], hidden_size=2048, intermediate_size=6144,
+                      num_hidden_layers=5, num_attention_heads=16, num_key_value_heads=2,
+                      head_dim=128, vocab_size=248320, sliding_window=2048)
     (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (path / "model.safetensors").write_bytes(b"weights")
     return path.resolve()
@@ -90,6 +92,21 @@ class CatalogTests(LocalModels):
             self.assertNotIn(str(self.blaze), catalog.find_qwen4_dflash_dirs(self.blaze))
             for path in (None, self.gguf.with_suffix(".missing"), self.xe / "config.json"):
                 self.assertEqual(catalog.find_qwen4_dflash_dirs(path), [])
+
+    def test_incompatible_siblings_are_not_auto_selected(self):
+        for name, metadata in (
+            ("a-dflash-width", {"hidden_size": 5120}),
+            ("a-dflash-layers", {"num_hidden_layers": 6}),
+            ("a-dflash-heads", {"num_attention_heads": 16.0}),
+            ("a-dflash-arch", {"architectures": ["Other", "DFlash2DraftModel"]}),
+        ):
+            path = checkpoint(self.models / name)
+            cfg = path / "config.json"
+            cfg.write_text(json.dumps(json.loads(cfg.read_text()) | metadata), encoding="utf-8")
+            self.assertTrue(catalog.is_dflash2_dir(path))
+        self.assertEqual(catalog.find_qwen4_dflash_dirs(self.gguf, prefer_dblaze=False),
+                         list(map(str, (self.radix, self.blaze))))
+        self.assertEqual(catalog.resolve_model(str(self.gguf)).drafter_path, str(self.radix))
 
     def test_quant_folders_and_qwen4_parent_allow_one_extra_level(self):
         for name in ("UD-Q4_K_XL", "ud_iq", "Q8_0", "IQ3_S", "BF16", "fp16", "FP32", "ordinary"):
@@ -311,6 +328,23 @@ class LaunchTests(LocalModels):
                         {"dflash": str(self.blaze), "lookup": 2}):
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "dflash"):
                     ctrl.load_model({"model": str(self.gguf), **bad})
+            stop.assert_not_called()
+            start.assert_not_called()
+            self.assertIs(ctrl.slots["current"].handle, handle)
+
+    def test_incompatible_explicit_config_preserves_worker(self):
+        ctrl = daemon.DaemonController("127.0.0.1", 8001)
+        handle = mock.Mock(alive=True, plan=self.plan())
+        ctrl.slots["current"] = daemon.ManagedSlot("current", handle)
+        cfg = self.blaze / "config.json"
+        valid = json.loads(cfg.read_text())
+        with mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[])), \
+                mock.patch.object(daemon, "stop_worker") as stop, mock.patch.object(daemon, "start_worker") as start:
+            for key, invalid in (("architectures", ["Other", "DFlash2DraftModel"]),
+                                 ("hidden_size", 5120), ("num_hidden_layers", 6)):
+                with self.subTest(field=key), self.assertRaisesRegex(ValueError, key):
+                    cfg.write_text(json.dumps(valid | {key: invalid}), encoding="utf-8")
+                    ctrl.load_model({"model": str(self.gguf), "dflash": str(self.blaze)})
             stop.assert_not_called()
             start.assert_not_called()
             self.assertIs(ctrl.slots["current"].handle, handle)
