@@ -123,7 +123,8 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         default="single",
         help="Workload topology profile (default: single).",
     )
-    p.add_argument("--gpus", type=int, default=None, help="Number of B70 GPUs (1, 2, or 4; default: auto).")
+    p.add_argument("--gpus", type=int, default=None,
+                   help="Number of B70 GPUs (1, 2, or 4; DeepSeek-V4.1-Flash needs exactly 6, EP=6; default: auto).")
     p.add_argument("--cards", type=str, default=None, help="Explicit comma-separated card indices (e.g. 0,1).")
     p.add_argument("--ctx", type=str, default=None, help="Context window override (e.g. 64k, 515k, 1m, 2m).")
     p.add_argument("--concurrency", type=int, default=32, help="Target concurrency for --profile concurrent.")
@@ -156,8 +157,19 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         default=None,
         metavar="PATH",
         help="External drafter GGUF for speculative decoding on native Arcane: Gemma-4 / Qwen3.5-3.8 MTP drafters "
-             "(e.g. mtp-gemma-4-26B-A4B-Q4_0.gguf, mtp-Qwen3.8-27B-Q4_0.gguf; --mtp N sets depth 0..4) or the "
-             "Inkling-2 DFlash-2 drafter (dflash2-Inkling-2-Mini-Q8_0.gguf). One sequence (--slots 1).",
+             "(e.g. mtp-gemma-4-26B-A4B-Q4_0.gguf, mtp-Qwen3.8-27B-Q4_0.gguf; --mtp N sets depth 0..4), the "
+             "Inkling-2 DFlash-2 drafter (dflash2-Inkling-2-Mini-Q8_0.gguf) or the DeepSeek-V4.1 DSpark drafter "
+             "(dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf, auto-attached when found; --spec sets its depth). "
+             "One sequence (--slots 1).",
+    )
+    p.add_argument(
+        "--spec",
+        type=int,
+        choices=range(0, 6),
+        default=None,
+        metavar="0..5",
+        help="DeepSeek-V4.1 DSpark draft depth 1..5 (default 5); 0 runs the plain target without --draft. "
+             "Applied by run/plan/bench; the daemon (serve/switch/load) uses the default depth.",
     )
     p.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A).")
     p.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau.")
@@ -259,6 +271,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         draft=normalize_draft(getattr(args, "draft", None)),
         dflash=normalize_dflash_dir(getattr(args, "dflash", None)),
         dflash_spec=getattr(args, "dflash_spec", None),
+        spec=getattr(args, "spec", None),
         lookup=getattr(args, "lookup", None),
         mtp_adaptive=bool(getattr(args, "mtp_adaptive", False)),
         mtp_tau=getattr(args, "mtp_tau", None),
@@ -273,6 +286,15 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         audio_helper=getattr(args, "audio_helper", None),
         video_audio=bool(getattr(args, "video_audio", False)),
     )
+
+
+def _refuse_daemon_spec(args: argparse.Namespace) -> None:
+    """The daemon's load payload has no DSpark depth; never drop an explicit --spec silently."""
+    if getattr(args, "spec", None) is not None:
+        raise ValueError(
+            "--spec (DeepSeek-V4.1 DSpark depth) is not forwarded through the b70 daemon; it serves DSpark at the "
+            "default depth 5. Use --no-drafter for the plain target, or 'b70 run' / 'b70 plan' for another depth."
+        )
 
 
 def _is_local_model_path(query: str) -> bool:
@@ -591,6 +613,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             raise ValueError("default_port must be an integer from 1 to 65535; fix it with b70 config set default_port <port>.")
         args.port = port
 
+    _refuse_daemon_spec(args)
     mtp_weights = normalize_mtp_weights(getattr(args, "mtp_weights", None))
     if mtp_weights is not None and not args.model:
         raise ValueError("--mtp-weights requires an initial model for serve")
@@ -784,6 +807,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_switch(args: argparse.Namespace) -> int:
+    _refuse_daemon_spec(args)
     url = _daemon_url(args.port)
     model_arg = args.model
     _mp = Path(model_arg).expanduser()

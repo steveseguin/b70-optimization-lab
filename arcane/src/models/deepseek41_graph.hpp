@@ -886,12 +886,12 @@ class DeepSeek41Graph final : public ModelGraph {
         rk.ex_u = F(kFf);
         rk.ex_a = F(kFf);
         if (M * kTopK > 32) rk.ex_weights_dev = F(M * kTopK);
-        if (!row_invariant && M > 1) {
+        if ((!row_invariant || !balanced_fused_hits) && M > 1) {
             const size_t rows = std::min<size_t>(M * kTopK, kExpertBatch);
             rk.ex_x_batch = F(rows * kEmbd);
             rk.ex_g_batch = F(rows * kFf);
             rk.ex_u_batch = F(rows * kFf);
-            rk.ex_a_batch = F(rows * kFf);
+            rk.ex_a_batch = F(std::max(rows, size_t(fused_routed_hits ? kDsv41HitPackMax : 0)) * kFf);
             rk.ex_o_batch = F(rows * kEmbd);
         } else if (fused_routed_hits) {
             rk.ex_a_batch = F(std::min<size_t>(M * kTopK, kDsv41HitPackMax) * kFf);
@@ -1448,7 +1448,7 @@ private:
 
     // Dense prefill dispatch is independent of the fused per-hit arithmetic.
     bool independent_hits(int M) const {
-        return row_invariant || verify_rows_ > 0 || M == 1 || (balanced_mode_ && balanced_fused_hits);
+        return verify_rows_ > 0 || M == 1 || (balanced_mode_ ? balanced_fused_hits : row_invariant);
     }
 
     // Each hit is scaled exactly once, in FP32, before the owner combines slots.

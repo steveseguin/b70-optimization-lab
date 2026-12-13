@@ -1,10 +1,10 @@
 {
-  "version": "v1.8g",
-  "wave": "Wave-18G",
-  "timestamp_utc": "2026-12-13T15:15:00+00:00",
+  "version": "v1.8h",
+  "wave": "Wave-18H",
+  "timestamp_utc": "2026-12-13T16:08:00+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.8g-iq3s-aligned-hdr-363-kquant-moe-nt2-318-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.8h-deepseek41-balanced-ep6-cli-bpe402-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -384,6 +384,14 @@
       "version": "v1.8g",
       "wave": "Wave-18G",
       "timestamp_utc": "2026-12-13T15:15:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.8h-deepseek41-balanced-ep6-cli-bpe402-receipts.json",
+      "sha256": "31e9c267d4e5a2abb85a72455467c7be59a36561d6ee8a493c6db4f6b98943c5",
+      "version": "v1.8h",
+      "wave": "Wave-18H",
+      "timestamp_utc": "2026-12-13T16:08:00+00:00",
       "commit": null
     }
   ],
@@ -7054,6 +7062,94 @@
         "verified": true,
         "promoted_default": false,
         "parity_sha16_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8h-deepseek41-balanced-ep6-cli-bpe402-receipts.json#/track_a1_deepseek41_balanced_prefill/lossless_vs_balanced_abba",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "p256_lossless_ms": 2407.95,
+        "p256_balanced_ms": 1664.18,
+        "p256_lossless_tok_s": 106.31,
+        "p256_balanced_tok_s": 153.83,
+        "p2048_lossless_ms": 23374.6,
+        "p2048_balanced_ms": 17538.22,
+        "p2048_lossless_tok_s": 87.61,
+        "p2048_balanced_tok_s": 116.77,
+        "code128_lossless_tok_s": 50.98,
+        "code128_balanced_tok_s": 51.06,
+        "math128_lossless_tok_s": 46.71,
+        "math128_balanced_tok_s": 46.79,
+        "prose128_lossless_tok_s": 25.41,
+        "prose128_balanced_tok_s": 25.45,
+        "o_mode_0_restore_tok_s": 51.46
+      },
+      "checks": {
+        "verified": true,
+        "o_mode_0_lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8h-deepseek41-balanced-ep6-cli-bpe402-receipts.json#/track_a1_deepseek41_balanced_prefill/canon_256_smoke",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "lossless_code_tok_s": 51.16,
+        "lossless_math_tok_s": 49.51,
+        "lossless_prose_tok_s": 27.13,
+        "lossless_mean_tok_s": 42.6,
+        "lossless_p2048_tok_s": 87.51,
+        "lossless_p2048_ms": 23403.87,
+        "balanced_code_tok_s": 52.18,
+        "balanced_math_tok_s": 49.54,
+        "balanced_prose_tok_s": 27.16,
+        "balanced_mean_tok_s": 42.96,
+        "balanced_p2048_tok_s": 116.84,
+        "balanced_p2048_ms": 17527.6,
+        "balanced_code_pf_ms": 616.92,
+        "lossless_code_pf_ms": 862.74
+      },
+      "checks": {
+        "verified": true,
+        "canon256_sha16_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8h-deepseek41-balanced-ep6-cli-bpe402-receipts.json#/track_a2_deepseek41_ep6_placement_373",
+      "model": "DeepSeek-V4.1-Flash",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "identity_mean_tok_s": 40.88,
+        "identity_warm_tok_s": 41.2,
+        "placed_mean_tok_s": 41.2,
+        "identity_seed42_tok_s": 49.72,
+        "placed_seed42_tok_s": 49.42
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false,
+        "parity_spec0_sha16_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8h-deepseek41-balanced-ep6-cli-bpe402-receipts.json#/track_c_bpe_two_id_fast_path_402_403",
+      "model": null,
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "qwen4_8k_ms": 0.429,
+        "qwen4_32k_ms": 1.686,
+        "qwen4_128k_ms": 6.693,
+        "dsv41_8k_ms": 0.424,
+        "dsv41_32k_ms": 1.676,
+        "dsv41_128k_ms": 6.661
+      },
+      "checks": {
+        "verified": true
       }
     }
   ],

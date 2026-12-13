@@ -3042,6 +3042,351 @@ class TestPromptLookupRouting(unittest.TestCase):
             daemon._configure_dashboard_launch(plan, {"dflash_spec": 2}, "qwen4exp")
 
 
+def _make_tensor_gguf(path: Path, tensor_names: list[str]) -> Path:
+    """A GGUF v3 file with a tensor table (1-D F32 entries, no weight data) for tensor-name probes."""
+    def pack_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    with path.open("wb") as f:
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, len(tensor_names), 0))
+        for name in tensor_names:
+            f.write(pack_str(name) + struct.pack("<IQIQ", 1, 1, 0, 0))
+    return path
+
+
+_DSV41_SHARDS = [f"DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-{i:05d}-of-00006.gguf" for i in range(1, 7)]
+_DSV41_STUB_SERVER = (
+    "import argparse\n"
+    "ap = argparse.ArgumentParser()\n"
+    "ap.add_argument('--kv')\n"
+    "ap.add_argument('--mode', '--quality')\n"
+    "ap.add_argument('--draft')\n"
+    "ap.add_argument('--dflash-spec', '--spec')\n"
+    "ap.add_argument('--p2p')\n"
+)
+
+
+def _make_dsv41_tree(base: Path, *, dspark: bool = True) -> dict[str, Path]:
+    """The Unsloth layout: <repo>/UD-IQ2_XXS/ six shards (6 = Engram table), DSpark + mmproj in <repo>, plus decoys."""
+    repo = base / "DeepSeek-V4.1-Flash-1017-GGUF"
+    quant = repo / "UD-IQ2_XXS"
+    quant.mkdir(parents=True)
+    main = _make_synthetic_gguf(quant / _DSV41_SHARDS[0], "deepseek41", "DeepSeek-V4.1-Flash-1017",
+                                ctx_len=1048576, file_type=7, expert_count=384)
+    for index, name in enumerate(_DSV41_SHARDS[1:5], start=2):
+        _make_tensor_gguf(quant / name, [f"blk.{index}.ffn_down_exps.weight", f"blk.{index}.ffn_up_exps.weight"])
+    engram = _make_tensor_gguf(quant / _DSV41_SHARDS[5], ["per_layer_token_embd.weight"])
+    tree = {"repo": repo, "quant": quant, "main": main, "engram": engram}
+    if dspark:
+        tree["dspark"] = _make_synthetic_gguf(repo / "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "dflash",
+                                              "DeepSeek V4.1 Flash 1017", expert_count=128)
+    # Decoys: a projector, another model's DSpark file and a nameless DSpark file must never attach.
+    _make_synthetic_gguf(repo / "mmproj-BF16.gguf", "clip", "DeepSeek V4.1 mmproj")
+    _make_synthetic_gguf(repo / "dspark-Inkling-2-Mini-Q8_0.gguf", "dflash", "Inkling-2-Mini DSpark")
+    _make_synthetic_gguf(quant / "dspark.gguf", "dflash", "nameless DSpark")
+    return tree
+
+
+class TestDeepSeek41Wave18H(unittest.TestCase):
+    """Wave-18H Track B: first-class DeepSeek-V4.1-Flash (deepseek41) catalog, discovery, EP=6 planning, FP16 KV in
+    lossless and balanced, and DSpark auto-attach. Offline: synthetic GGUFs and a stub Arcane bundle, no GPU work."""
+
+    SIX = [0, 1, 2, 3, 4, 5]
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.tree = _make_dsv41_tree(self.root / "models")
+        self.eng = self.root / "arcane"
+        for sub in ("bin", "serve", "scripts"):
+            (self.eng / sub).mkdir(parents=True)
+        (self.eng / "bin" / "b70_engine").write_bytes(b"")
+        (self.eng / "bin" / "tokhelper").write_bytes(b"")
+        (self.eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
+        (self.eng / "serve" / "universal_server.py").write_text(_DSV41_STUB_SERVER, encoding="utf-8")
+        patcher = mock.patch.object(planner, "find_installed_universal_engine", return_value=self.eng)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.entry = catalog.resolve_model(str(self.tree["main"]))
+
+    def plan(self, entry=None, free=None, **kwargs):
+        return planner.build_launch_plan(entry or self.entry, planner.LaunchOptions(**kwargs),
+                                         free_cards=list(self.SIX if free is None else free))
+
+    @staticmethod
+    def flag(cmd: list[str], name: str) -> str:
+        return cmd[cmd.index(name) + 1]
+
+    def test_catalog_entry_metadata(self):
+        entry = {e.id: e for e in catalog.built_in_catalog()}["deepseek-v4.1-flash"]
+        self.assertEqual((entry.architecture, entry.engine, entry.tier, entry.min_b70_cards),
+                         ("deepseek41", "b70-universal", 1, 6))
+        self.assertIn("deepseek41", entry.aliases)
+        self.assertEqual(entry.hf_repo, "unsloth/DeepSeek-V4.1-Flash-1017-GGUF")
+        roles = [(f.role, f.filename) for f in entry.files]
+        self.assertEqual(roles[0], ("main", _DSV41_SHARDS[0]))
+        self.assertEqual([name for role, name in roles if role == "shard"], _DSV41_SHARDS[1:5])
+        self.assertEqual([name for role, name in roles if role == "engram"], [_DSV41_SHARDS[5]])
+        self.assertEqual([name for role, name in roles if role == "drafter"], ["dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf"])
+        self.assertNotIn("vision", {role for role, _ in roles})  # no native vision for deepseek41
+        for f in entry.files:
+            self.assertRegex(f.sha256, r"^[0-9a-f]{64}$")
+            self.assertGreater(f.bytes_size, 0)
+            self.assertEqual(f.hf_subdir, "" if f.role == "drafter" else "UD-IQ2_XXS")
+        backbone = sum(f.bytes_size for f in entry.files if f.role in ("main", "shard"))
+        self.assertAlmostEqual(backbone / 1024**3, 153.9, delta=0.1)
+        engram = next(f for f in entry.files if f.role == "engram")
+        self.assertAlmostEqual(engram.bytes_size / 1024**3, 125.9, delta=0.05)
+        self.assertEqual(entry.size_bytes, sum(f.bytes_size for f in entry.files if f.role != "drafter"))
+        self.assertIn("deepseek41", catalog.B70_UNIVERSAL_ARCHS)
+        self.assertNotIn("deepseek41", catalog.B70_UNIVERSAL_TP_ARCHS)
+        self.assertIn("FP16 KV", entry.summary)
+        with mock.patch.object(catalog, "get_model_search_dirs", return_value=[]):
+            for query in ("deepseek41", "dsv41", "deepseek-v4.1-flash"):
+                self.assertEqual(catalog.resolve_model(query).id, "deepseek-v4.1-flash")
+
+    def test_local_path_routes_native_and_finds_parent_dspark(self):
+        entry = self.entry
+        self.assertEqual((entry.architecture, entry.engine, entry.tier, entry.min_b70_cards),
+                         ("deepseek41", "b70-universal", 1, 6))
+        self.assertEqual(planner._select_adapter(entry).name, "b70-universal")
+        self.assertEqual(entry.drafter_path, str(self.tree["dspark"]))
+        for aux in (self.tree["dspark"], self.tree["engram"], self.tree["repo"] / "mmproj-BF16.gguf",
+                    self.tree["quant"] / _DSV41_SHARDS[1], self.tree["quant"] / "dspark.gguf"):
+            self.assertTrue(gguf.is_auxiliary_gguf(aux), aux.name)
+        self.assertFalse(gguf.is_auxiliary_gguf(self.tree["main"]))
+
+    def test_find_dspark_drafter_is_strict(self):
+        find = catalog.find_dspark_drafter
+        self.assertEqual(find(self.tree["main"]), str(self.tree["dspark"]))
+        self.assertIsNone(find(None))
+        self.assertIsNone(find(self.tree["quant"]))
+        # A matching file beside the target wins over the repository root.
+        local = _make_synthetic_gguf(self.tree["quant"] / "dspark-DeepSeek-V4.1-Flash-1017-MXFP4.gguf", "dflash", "x")
+        self.assertEqual(find(self.tree["main"]), str(local))
+        local.unlink()
+        # Only the Inkling-2 / nameless decoys left: nothing attaches.
+        self.tree["dspark"].unlink()
+        self.assertIsNone(find(self.tree["main"]))
+        # A target directly in a generic models folder never searches that folder's parent.
+        flat = self.root / "flat" / "models"
+        flat.mkdir(parents=True)
+        target = _make_synthetic_gguf(flat / "DeepSeek-V4.1-Flash-1017-Q4_K_M.gguf", "deepseek41", "x")
+        _make_synthetic_gguf(flat.parent / "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "dflash", "x")
+        self.assertIsNone(find(target))
+        _make_synthetic_gguf(flat / "dspark-DeepSeek-V4.1-Flash-Q8_0.gguf", "dflash", "x")
+        self.assertEqual(Path(find(target)).name, "dspark-DeepSeek-V4.1-Flash-Q8_0.gguf")
+
+    def test_discovery_lists_one_target_and_no_sidecars_or_shards(self):
+        real_catalog = catalog.built_in_catalog
+        sizes = {p.name: p.stat().st_size for p in self.tree["quant"].iterdir()}
+
+        def fixture_catalog():
+            entries = real_catalog()
+            item = next(e for e in entries if e.id == "deepseek-v4.1-flash")
+            for f in item.files:  # only filenames are shared with the real artifacts
+                f.bytes_size = sizes.get(f.filename, f.bytes_size)
+            return entries
+
+        with (mock.patch.object(catalog, "get_model_search_dirs", return_value=[self.root / "models"]),
+              mock.patch.object(catalog, "built_in_catalog", side_effect=fixture_catalog)):
+            entries = catalog.discover_models()
+            ds = next(e for e in entries if e.id == "deepseek-v4.1-flash")
+            self.assertEqual(ds.local_path, str(self.tree["main"]))
+            self.assertEqual(ds.drafter_path, str(self.tree["dspark"]))
+            self.assertEqual(ds.size_bytes, sum(sizes[name] for name in _DSV41_SHARDS))
+            local = [e for e in entries if e.local_path]
+            self.assertEqual([e.id for e in local], ["deepseek-v4.1-flash"], [e.local_path for e in local])
+            # An incomplete copy (no Engram shard) is neither installed nor listed as a separate model.
+            self.tree["engram"].unlink()
+            entries = catalog.discover_models()
+            self.assertFalse([e.id for e in entries if e.local_path])
+
+    def test_lossless_plan_six_cards_fp16_kv_and_default_dspark(self):
+        plan = self.plan()
+        cmd = plan.command
+        self.assertEqual(plan.backend, "b70-universal")
+        self.assertEqual(plan.cards, self.SIX)
+        self.assertEqual((self.flag(cmd, "--cards"), self.flag(cmd, "--card")), ("0,1,2,3,4,5", "0"))
+        self.assertEqual((self.flag(cmd, "--kv"), self.flag(cmd, "--mode")), ("f16", "lossless"))
+        self.assertEqual(self.flag(cmd, "--draft"), str(self.tree["dspark"].resolve()))
+        self.assertEqual(self.flag(cmd, "--spec"), "5")
+        self.assertEqual(self.flag(cmd, "--tokhelper"), "native")
+        self.assertEqual(self.flag(cmd, "--model"), str(self.tree["main"].resolve()))
+        for absent in ("--mtp", "--dflash", "--dflash-spec", "--lookup", "--slots", "--replicas", "--vision"):
+            self.assertNotIn(absent, cmd)
+        self.assertEqual((plan.effective_quality, plan.requested_quality, plan.concurrency), ("lossless", "lossless", 1))
+        self.assertIsNone(plan.quality_warning)
+        self.assertTrue(plan.fidelity_badge.startswith("LOSSLESS | FP16 KV"), plan.fidelity_badge)
+        self.assertIn("EP=6", plan.fidelity_badge)
+        self.assertIn("DSpark k=5", plan.fidelity_badge)
+        self.assertIn(f"draft={self.tree['dspark'].name}, spec=5", plan.topology_label)
+        self.assertIn("EP=6", plan.topology_label)
+        self.assertIn("kv=f16", plan.topology_label)
+        # 8 free cards: the first six; --gpus 6 is the same request.
+        self.assertEqual(self.plan(free=range(8)).cards, self.SIX)
+        self.assertEqual(self.plan(free=range(8), gpus=6).cards, self.SIX)
+        # Explicit --cards are used as given (one EP=6 engine), even when sysfs saw no free card.
+        plan = self.plan(free=[], cards=[2, 3, 4, 5, 6, 7], profile="long-ctx")
+        self.assertEqual((self.flag(plan.command, "--cards"), self.flag(plan.command, "--card")), ("2,3,4,5,6,7", "2"))
+        self.assertEqual(plan.ctx, 32768)
+
+    def test_balanced_keeps_fp16_kv(self):
+        plan = self.plan(quality="balanced")
+        cmd = plan.command
+        self.assertEqual((self.flag(cmd, "--kv"), self.flag(cmd, "--mode")), ("f16", "balanced"))
+        self.assertNotIn("q8", cmd)
+        self.assertNotIn("q8_0", cmd)
+        self.assertEqual((plan.effective_quality, plan.requested_quality), ("balanced", "balanced"))
+        self.assertIsNone(plan.quality_warning)
+        self.assertTrue(plan.fidelity_badge.startswith("BALANCED | FP16 KV"), plan.fidelity_badge)
+        self.assertIn("can change tokens", plan.fidelity_badge)
+        self.assertNotIn("Q8_0", plan.fidelity_badge)
+        self.assertEqual(self.flag(cmd, "--spec"), "5")
+
+    def test_speed_runs_as_balanced_with_fp16_kv_or_fails_strict(self):
+        plan = self.plan(quality="speed")
+        cmd = plan.command
+        self.assertEqual((self.flag(cmd, "--kv"), self.flag(cmd, "--mode")), ("f16", "balanced"))
+        self.assertEqual((plan.effective_quality, plan.requested_quality), ("balanced", "speed"))
+        self.assertIn("no speed tier", plan.quality_warning)
+        self.assertIn("FP16 KV", plan.fidelity_badge)
+        with self.assertRaisesRegex(ValueError, "lossless or balanced.*--strict-quality"):
+            self.plan(quality="speed", strict_quality=True)
+
+    def test_fewer_than_six_gpus_is_a_clear_error(self):
+        for free in ([0, 1, 2, 3], [0], []):
+            with self.subTest(free=free), self.assertRaisesRegex(RuntimeError, r"exactly 6 B70 GPUs \(EP=6\)"):
+                self.plan(free=free)
+        with self.assertRaisesRegex(RuntimeError, r"only 4 free B70 card\(s\)"):
+            self.plan(free=[0, 1, 2, 3])
+        for kwargs in ({"gpus": 4}, {"gpus": 1}, {"cards": [0, 1]}, {"cards": [0, 0, 1, 2, 3, 4]},
+                       {"cards": [0, 1, 2, 3, 4, 5, 6]}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "EP=6"):
+                self.plan(**kwargs)
+
+    def test_spec_controls_the_dspark_drafter(self):
+        plan = self.plan(spec=0)
+        self.assertNotIn("--draft", plan.command)
+        self.assertNotIn("--spec", plan.command)
+        self.assertIn("plain", plan.fidelity_badge)
+        plan = self.plan(quality="balanced", spec=0)
+        self.assertEqual((self.flag(plan.command, "--kv"), self.flag(plan.command, "--mode")), ("f16", "balanced"))
+        self.assertNotIn("--draft", plan.command)
+        for spec in (1, 3, 5):
+            with self.subTest(spec=spec):
+                plan = self.plan(spec=spec)
+                self.assertEqual(self.flag(plan.command, "--spec"), str(spec))
+                self.assertEqual(self.flag(plan.command, "--draft"), str(self.tree["dspark"].resolve()))
+        plan = self.plan(use_drafter=False)
+        self.assertNotIn("--draft", plan.command)
+        self.assertNotIn("--spec", plan.command)
+        plan = self.plan(spec=9)
+        self.assertEqual(self.flag(plan.command, "--spec"), "5")
+        self.assertIn("clamped to 5", plan.quality_warning)
+        other = _make_synthetic_gguf(self.root / "dspark-DeepSeek-V4.1-Flash-1017-MXFP4.gguf", "dflash", "x")
+        plan = self.plan(draft=str(other))
+        self.assertEqual((self.flag(plan.command, "--draft"), self.flag(plan.command, "--spec")), (str(other), "5"))
+        plan = self.plan(draft=str(other), spec=2)
+        self.assertEqual(self.flag(plan.command, "--spec"), "2")
+        for kwargs, error, message in (
+            ({"spec": 3, "use_drafter": False}, ValueError, "--no-drafter"),
+            ({"spec": 0, "draft": str(other)}, ValueError, "pass only one"),
+            ({"spec": -1}, ValueError, "Invalid --spec"),
+            ({"spec": True}, ValueError, "Invalid --spec"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(error, message):
+                self.plan(**kwargs)
+        # No DSpark file on disk: the default plan runs the plain target; an explicit depth cannot be honoured.
+        bare = catalog.resolve_model(str(_make_dsv41_tree(self.root / "bare", dspark=False)["main"]))
+        self.assertIsNone(bare.drafter_path)
+        self.assertNotIn("--draft", self.plan(entry=bare).command)
+        with self.assertRaisesRegex(FileNotFoundError, "DSpark drafter"):
+            self.plan(entry=bare, spec=3)
+
+    def test_unsupported_options_are_refused_not_dropped(self):
+        for kwargs, message in (
+            ({"mtp": 2}, "no MTP head"), ({"mtp_adaptive": True}, "no MTP head"), ({"mtp_tau": 0.5}, "no MTP head"),
+            ({"dflash_spec": 3}, "no DFlash-2"), ({"lookup": 2}, "prompt lookup"), ({"lookup": 9}, "--lookup"),
+            ({"slots": 2}, "one sequence"), ({"profile": "concurrent"}, "one sequence"),
+            ({"replicas": 2}, "one sequence"), ({"replica_cards": "0,1,2;3,4,5"}, "one sequence"),
+            ({"use_vision": True}, "--vision"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, message):
+                self.plan(**kwargs)
+        plan = self.plan(mtp=0, lookup=0, use_vision="auto", p2p="off")
+        for absent in ("--mtp", "--lookup", "--vision"):
+            self.assertNotIn(absent, plan.command)
+        self.assertEqual(self.flag(plan.command, "--p2p"), "off")
+        self.assertEqual(plan.env["B70_TP_P2P"], "0")
+
+    def test_spec_is_refused_for_other_models(self):
+        qwen = _make_synthetic_gguf(self.root / "Qwen3.8-27B-Q4_K_M.gguf", "qwen35", "Qwen3.8")
+        with self.assertRaisesRegex(ValueError, "--spec sets the DeepSeek-V4.1 DSpark depth"):
+            self.plan(entry=catalog.resolve_model(str(qwen)), spec=3)
+        fallback = catalog.ModelEntry(id="x", name="x", tier=2, engine="llama-server", architecture="llama",
+                                      local_path=str(qwen))
+        with mock.patch.object(planner, "find_llama_server", return_value="/usr/bin/llama-server"), \
+                self.assertRaisesRegex(ValueError, "--spec"):
+            self.plan(entry=fallback, spec=3)
+
+    def test_older_bundle_falls_back_to_lossless_honestly(self):
+        engine = self.eng / "bin" / "b70_engine"
+        engine.write_bytes(b"\0ERROR: deepseek41 requires lossless FP16 KV (--mode lossless, no --kv q8_0)\n\0")
+        self.assertFalse(planner.deepseek41_engine_supports_balanced(engine))
+        for quality in ("balanced", "speed"):
+            with self.subTest(quality=quality):
+                plan = self.plan(quality=quality)
+                self.assertEqual((self.flag(plan.command, "--mode"), self.flag(plan.command, "--kv")), ("lossless", "f16"))
+                self.assertEqual(plan.effective_quality, "lossless")
+                self.assertIn("predates deepseek41 --mode balanced", plan.quality_warning)
+                self.assertTrue(plan.fidelity_badge.startswith("LOSSLESS"))
+                with self.assertRaisesRegex(ValueError, "--strict-quality"):
+                    self.plan(quality=quality, strict_quality=True)
+        engine.write_bytes(b"\0ERROR: deepseek41 supports --mode lossless or --mode balanced only\n\0")
+        self.assertTrue(planner.deepseek41_engine_supports_balanced(engine))
+        self.assertEqual(self.plan(quality="balanced").effective_quality, "balanced")
+        # A server without --draft cannot carry the DSpark drafter.
+        (self.eng / "serve" / "universal_server.py").write_text(
+            _DSV41_STUB_SERVER.replace("ap.add_argument('--draft')\n", ""), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "does not support --draft"):
+            self.plan()
+        self.assertNotIn("--draft", self.plan(spec=0).command)
+
+    def test_info_plans_six_cards_and_excludes_the_engram_shard(self):
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
+            for quality in ("lossless", "balanced"):
+                with self.subTest(quality=quality):
+                    info = planner.estimate_model_info(self.entry, planner.LaunchOptions(quality=quality,
+                                                                                         use_vision="auto"))
+                    self.assertEqual((info["rank_count"], info["recommended_cards"], info["kv_dtype"]), (6, 6, "FP16"))
+                    backbone = sum((self.tree["quant"] / n).stat().st_size for n in _DSV41_SHARDS[:5])
+                    self.assertAlmostEqual(info["weights_per_rank_gib"] * 1024**3, (backbone + 5) // 6, delta=1)
+                    self.assertTrue(any("Excluded NVMe Engram shard" in w for w in info["warnings"]))
+                    self.assertEqual(info["drafter"], {"kind": "DSpark", "source": "external",
+                                                       "path": str(self.tree["dspark"])})
+            with self.assertRaisesRegex(ValueError, "exactly 6"):
+                planner.estimate_model_info(self.entry, planner.LaunchOptions(cards=[0, 1], use_vision="auto"))
+
+    def test_cli_spec_flag(self):
+        args = main.build_parser().parse_args(["plan", str(self.tree["main"]), "--spec", "3", "--quality", "balanced"])
+        opts = main._opts_from_args(args)
+        self.assertEqual((opts.spec, opts.quality), (3, "balanced"))
+        self.assertIsNone(main._opts_from_args(main.build_parser().parse_args(["plan", "m"])).spec)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main.build_parser().parse_args(["plan", "m", "--spec", "6"])
+        # The daemon payload has no DSpark depth: refuse rather than drop it.
+        for argv in (["serve", "--spec", "3"], ["switch", "m", "--spec", "0"], ["load", "m", "--spec", "2"]):
+            err = io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stderr(err), \
+                    mock.patch.object(main, "_http_json") as http:
+                self.assertEqual(main.main(argv), 1)
+            self.assertIn("not forwarded through the b70 daemon", err.getvalue())
+            http.assert_not_called()
+
+
 class TestLfm2VlVision(unittest.TestCase):
     """Wave-16P Track B: LFM2-VL native --vision (Lfm3Graph + clip.projector_type lfm2)."""
 

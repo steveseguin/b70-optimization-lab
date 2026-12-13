@@ -27,6 +27,10 @@ from .catalog import (
     B70_UNIVERSAL_ARCHS,
     B70_UNIVERSAL_LFM_ARCHS,
     B70_UNIVERSAL_TP_ARCHS,
+    DEEPSEEK41_ARCH,
+    DEEPSEEK41_EP_CARDS,
+    DSPARK_SPEC_DEFAULT,
+    DSPARK_SPEC_MAX,
     QWEN35_EMBEDDED_MTP_ARCHS,
     QWEN35_EMBEDDED_MTP_DEFAULT,
     ModelEntry,
@@ -34,6 +38,7 @@ from .catalog import (
     _gguf_tensor_info,
     _model_tokens,
     embedded_mtp_layers,
+    find_dspark_drafter,
     gguf_prism_quants,
     qwen4_dflash_config_error,
 )
@@ -156,6 +161,7 @@ class LaunchOptions:
     video_audio: bool = False         # Transcribe video_url soundtracks via --audio-helper ([Video Audio])
     dflash: str | None = None         # Qwen4 DFlash-2 safetensors directory
     dflash_spec: int | None = None    # Maximum drafts per step (1..7)
+    spec: int | None = None           # DeepSeek-V4.1 DSpark depth: None = default 5, 0 = plain target, 1..5
 
 
 def normalize_dflash_dir(raw: str | None) -> str | None:
@@ -288,7 +294,7 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
 
 
 def _preflight_universal_bundle(
-    entry: ModelEntry, engine_bin: Path, server_py: Path, *, vision: bool, video_audio: bool,
+    entry: ModelEntry, engine_bin: Path, server_py: Path, *, vision: bool, video_audio: bool, draft: bool = False,
 ) -> None:
     """Probe the selected bundle, which can be older than the catalog or a local build."""
     arch = entry.architecture.lower()
@@ -296,6 +302,10 @@ def _preflight_universal_bundle(
     server: dict[str, str] = {}
     if arch in ("deepseek2", "glm4moelite"):
         engine[f"MLA ({arch})"] = (b"MlaMoeGraph", b"MLA-MoE", arch.encode())
+    elif arch == DEEPSEEK41_ARCH:
+        engine["DeepSeek-V4.1 EP=6 (deepseek41)"] = (arch.encode(),)
+        if draft:
+            server["DeepSeek-V4.1 DSpark --draft"] = arch  # Wave-17J: universal_server.py DRAFT_ARCHS
     elif arch in B70_UNIVERSAL_LFM_ARCHS or arch == "minicpm5":
         engine[arch] = (arch.encode(),)
         server[arch] = arch  # Native text-chat dispatch in universal_server.py
@@ -383,6 +393,23 @@ def inkling_engine_mode_support(engine_bin: Path) -> dict[str, bool]:
     except (OSError, ValueError):  # unreadable, or empty (mmap of 0 bytes)
         pass
     return found
+
+
+# Wave-17H..18G b70_engine binaries refuse DeepSeek-V4.1 --mode balanced with this message; Wave-18H Track A engines
+# run deepseek41 balanced (XMX dense prefill, FP16 KV) and no longer carry it.
+_DSV41_LOSSLESS_ONLY_MARKER = b"deepseek41 requires lossless FP16 KV"
+
+
+def deepseek41_engine_supports_balanced(engine_bin: Path) -> bool:
+    """Whether a bundled engine runs DeepSeek-V4.1 --mode balanced. Missing or 0-byte stand-ins (unit tests) count as
+    supporting it, like the prompt-lookup probe; an unreadable image does not."""
+    try:
+        if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
+            return True
+        with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            return image.find(_DSV41_LOSSLESS_ONLY_MARKER) < 0
+    except (OSError, ValueError):
+        return False
 
 
 def _manifest_declares_inkling_quality(manifest: dict[str, Any], quality: str) -> bool:
@@ -710,6 +737,9 @@ class Inkling2Adapter:
             raise ValueError("Inkling-2 does not support --mtp; use --draft for its DFlash-2 drafter")
         if opts.lookup not in (None, 0):
             raise ValueError("Inkling-2 does not support --lookup (prompt lookup); use --draft for its DFlash-2 drafter")
+        if opts.spec is not None:
+            raise ValueError("--spec sets the DeepSeek-V4.1 DSpark depth; Inkling-2 runs its DFlash-2 drafter at a fixed "
+                             "depth (use --no-drafter for the plain target)")
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
@@ -1237,6 +1267,13 @@ class B70UniversalAdapter:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         draft_path = _checked_draft(opts)
         arch_low = (entry.architecture or "").lower()
+        if arch_low == DEEPSEEK41_ARCH:
+            return self._plan_deepseek41(entry, opts, free_cards, draft_path)
+        if opts.spec is not None:
+            raise ValueError(
+                f"--spec sets the DeepSeek-V4.1 DSpark depth; arch='{arch_low}' uses --mtp (MTP drafters) or "
+                "--dflash-spec (Qwen4 DFlash-2)"
+            )
         if opts.slots is not None and (opts.slots < 1 or opts.slots > 32):
             raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
         if arch_low in B70_UNIVERSAL_LFM_ARCHS and opts.slots not in (None, 1):
@@ -1598,6 +1635,190 @@ class B70UniversalAdapter:
             ctxkeeper_port=ctxk_port,
         )
 
+    @staticmethod
+    def _deepseek41_cards(opts: LaunchOptions, free_cards: list[int]) -> list[int]:
+        """Exactly six cards for the one DeepSeek-V4.1 EP=6 engine: explicit --cards, else the first six free."""
+        need = DEEPSEEK41_EP_CARDS
+        why = f"DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly {need} B70 GPUs (EP={need})"
+        example = ",".join(map(str, range(need)))
+        if opts.cards:
+            cards = list(opts.cards)
+            if len(cards) != need or len(set(cards)) != need or min(cards) < 0:
+                raise ValueError(f"{why}; --cards must name {need} distinct cards (e.g. --cards {example}), "
+                                 f"got --cards {','.join(map(str, cards))}")
+            return cards
+        if opts.gpus is not None and int(opts.gpus) != need:
+            raise ValueError(f"{why}; got --gpus {opts.gpus}. Use --gpus {need} or --cards {example}.")
+        if len(free_cards) < need:
+            raise RuntimeError(
+                f"{why}, but only {len(free_cards)} free B70 card(s) detected: {free_cards}. Free the busy cards, or "
+                f"pass --cards with {need} card indices on a host with {need} B70s."
+            )
+        return list(free_cards[:need])
+
+    def _plan_deepseek41(
+        self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int], draft_override: str | None,
+    ) -> LaunchPlan:
+        """Wave-18H: DeepSeek-V4.1-Flash on b70_engine. One engine over exactly six cards (EP=6), one sequence, a 16-bit
+        KV cache in both engine modes (lossless; balanced = XMX dense prefill, can change tokens) and the DSpark block
+        drafter (--draft dspark-*.gguf --spec 1..5, default 5). Mirrors the deepseek41 guard in tools/b70_engine.cpp."""
+        name = "DeepSeek-V4.1-Flash (deepseek41)"
+        if opts.dflash is not None or opts.dflash_spec is not None:
+            raise ValueError(f"{name} has no DFlash-2 drafter; use --draft <dspark.gguf> and --spec 1..{DSPARK_SPEC_MAX}")
+        if opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None or opts.mtp_tau_cum is not None:
+            raise ValueError(f"{name} has no MTP head; its DSpark drafter depth is --spec 1..{DSPARK_SPEC_MAX} "
+                             "(--spec 0 or --no-drafter runs the plain target)")
+        _validate_lookup_opt(opts.lookup)
+        if opts.lookup:
+            raise ValueError(f"--lookup (prompt lookup) is not supported for {name}; it drafts with DSpark (--spec)")
+        spec = opts.spec
+        if spec is not None and (isinstance(spec, bool) or not isinstance(spec, int) or spec < 0):
+            raise ValueError(f"Invalid --spec {spec!r}; expected 0 (plain target) or 1..{DSPARK_SPEC_MAX}")
+        if spec == 0 and draft_override is not None:
+            raise ValueError("--spec 0 runs the plain target but --draft names a DSpark drafter; pass only one")
+        if opts.profile == "concurrent" or opts.slots not in (None, 1) or opts.replicas != 1 or opts.replica_cards:
+            raise ValueError(f"{name} runs one sequence on one EP={DEEPSEEK41_EP_CARDS} engine: use --profile single "
+                             "or long-ctx with --slots 1 and no --replicas/--replica-cards")
+        if opts.use_vision is True:
+            raise ValueError(f"--vision is not supported for {name} on b70_engine (text-only); use --vision-helper")
+        cards = self._deepseek41_cards(opts, free_cards)
+        if not entry.local_path:
+            raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
+        model_path = str(Path(entry.local_path).resolve())
+
+        engine_dir = find_installed_universal_engine() or install_universal_release(entry.release)
+        server_py = engine_dir / "serve" / "universal_server.py"
+        engine_bin = executable(engine_dir / "bin" / "b70_engine")
+        on_card = engine_dir / "scripts" / "on-card.sh"
+
+        # FP16 KV in every mode: the engine refuses --kv q8_0 and --mode speed for deepseek41.
+        quality_warning: str | None = None
+        warnings: list[str] = []
+        effective_quality = opts.quality
+        if opts.quality == "speed":
+            if opts.strict_quality:
+                raise ValueError(f"Engine 'b70-universal' runs {name} at lossless or balanced (FP16 KV only); "
+                                 "--quality speed is not implemented (--strict-quality set).")
+            effective_quality = "balanced"
+            warnings.append(f"{name} has no speed tier (FP16 KV only, no Q8_0 KV); running at 'balanced' "
+                            "(FP16 KV, XMX dense prefill, can change tokens).")
+        if effective_quality == "balanced":
+            missing = None
+            if not deepseek41_engine_supports_balanced(engine_bin):
+                missing = f"the bundled engine ({engine_bin.name}) predates deepseek41 --mode balanced (Wave-18H)"
+            elif server_py.is_file() and not _server_supports_flag(server_py, "--mode"):
+                missing = "the installed universal_server.py predates --mode"
+            if missing:
+                if opts.strict_quality:
+                    raise ValueError(f"Engine 'b70-universal' cannot run {name} at --quality {opts.quality}: {missing} "
+                                     "(--strict-quality set).")
+                effective_quality = "lossless"
+                warnings.append(f"{missing}; falling back honestly to 'lossless' (FP16 KV).")
+
+        default_ctx = {"single": 8192, "long-ctx": 32768}[opts.profile]
+        eff_ctx = opts.ctx or default_ctx
+
+        # DSpark: an explicit --draft wins; otherwise the dspark-*.gguf beside the model or one folder up.
+        draft_path: str | None = None
+        if draft_override is not None:
+            draft_path = draft_override
+        elif opts.use_drafter and spec != 0:
+            if entry.drafter_path and "dspark" in Path(entry.drafter_path).name.lower() \
+                    and Path(entry.drafter_path).is_file():
+                draft_path = str(Path(entry.drafter_path).resolve())
+            else:
+                found = find_dspark_drafter(model_path)
+                draft_path = str(Path(found).resolve()) if found else None
+        if spec is not None and spec > 0 and draft_path is None:
+            if not opts.use_drafter:
+                raise ValueError(f"--spec {spec} sets the DSpark depth but --no-drafter disables it; pass only one")
+            raise FileNotFoundError(
+                f"--spec {spec} needs the DSpark drafter (dspark-DeepSeek-V4.1-*.gguf) beside the model or one folder "
+                f"up; run 'b70 pull {entry.id}' or pass --draft <dspark.gguf>"
+            )
+        eff_spec: int | None = None
+        if draft_path is not None:
+            requested = DSPARK_SPEC_DEFAULT if spec is None else spec
+            eff_spec = max(1, min(DSPARK_SPEC_MAX, requested))
+            if eff_spec != requested:
+                warnings.append(f"DSpark depth --spec {requested} clamped to {eff_spec} (deepseek41 range "
+                                f"1..{DSPARK_SPEC_MAX}).")
+            for flag in ("--draft", "--spec"):
+                if not _server_supports_flag(server_py, flag):
+                    raise ValueError(f"Installed Arcane bundle does not support {flag}; update the B70 runtime release.")
+
+        cmd = [
+            sys.executable,
+            str(server_py),
+            "--engine-bin", str(engine_bin),
+            # The GGUF's own tokenizer runs natively in b70_engine (the legacy tokhelper is Inkling-2 only).
+            "--tokhelper", "native",
+            *_maybe_native_tokenizer_helper(engine_bin, server_py, "native"),
+            "--on-card", str(on_card) if not WINDOWS and on_card.is_file() else "",
+            "--model", model_path,
+            "--model-name", entry.id,
+            "--card", str(cards[0]),
+            "--cards", ",".join(map(str, cards)),
+            "--ctx", str(eff_ctx),
+            "--kv", "f16",
+            "--host", opts.host,
+            "--port", str(opts.port),
+        ]
+        if _server_supports_flag(server_py, "--mode") or effective_quality != "lossless":
+            cmd.extend(["--mode", effective_quality])
+        if draft_path is not None:
+            cmd.extend(["--draft", draft_path, "--spec", str(eff_spec)])
+        _preflight_universal_bundle(entry, engine_bin, server_py, vision=False, video_audio=opts.video_audio,
+                                    draft=draft_path is not None)
+        p2p_opt = _validate_p2p_opt(opts.p2p)
+        if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
+            cmd.extend(["--p2p", p2p_opt])
+
+        env = build_sycl_env()
+        bundled_lib = engine_dir / "lib"
+        if bundled_lib.is_dir():
+            add_runtime_path(env, bundled_lib)
+        env["INK_LOCKS"] = str(get_locks_dir())
+        if p2p_opt is not None:
+            env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
+
+        # The drafter file name (e.g. ...-Q8_0.gguf) stays in the topology label so the badge never suggests Q8_0 KV.
+        drafter_label = f"DSpark k={eff_spec}" if draft_path else "plain"
+        n = len(cards)
+        if effective_quality == "lossless":
+            fidelity_badge = f"LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2) | {drafter_label} | {n}xB70 EP={n}"
+        else:
+            fidelity_badge = (f"BALANCED | FP16 KV | XMX dense prefill (can change tokens) | {drafter_label} | "
+                              f"{n}xB70 EP={n}")
+        extra = f", draft={Path(draft_path).name}, spec={eff_spec}" if draft_path else ""
+        topology = (f"{n}xB70 Xe2 native (cards {','.join(map(str, cards))}, EP={n}, {entry.architecture}, kv=f16"
+                    f"{extra})")
+        if warnings:
+            quality_warning = " ".join(warnings)
+        ctxk_cmd, ctxk_port = _plan_ctxkeeper(opts, entry.id)
+        return LaunchPlan(
+            model_id=entry.id,
+            model_path=model_path,
+            backend=self.name,
+            tier=1,
+            effective_quality=effective_quality,
+            requested_quality=opts.quality,
+            fidelity_badge=fidelity_badge,
+            quality_warning=quality_warning,
+            profile=opts.profile,
+            cards=cards,
+            topology_label=topology,
+            ctx=eff_ctx,
+            concurrency=1,
+            host=opts.host,
+            port=opts.port,
+            command=cmd,
+            env=env,
+            cwd=str(engine_dir),
+            ctxkeeper_command=ctxk_cmd,
+            ctxkeeper_port=ctxk_port,
+        )
+
 
 class LlamaServerAdapter:
     """Tier-2 universal fallback adapter for any arbitrary GGUF via llama-server."""
@@ -1622,8 +1843,11 @@ class LlamaServerAdapter:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         if opts.draft is not None:
             # Never drop an explicitly requested drafter silently.
-            raise ValueError("--draft requires a native Arcane backend (Inkling-2, Gemma-4 or Qwen3.5/3.8); "
-                             f"'{entry.id}' runs on the llama-server fallback")
+            raise ValueError("--draft requires a native Arcane backend (Inkling-2, Gemma-4, Qwen3.5/3.8 or "
+                             f"DeepSeek-V4.1); '{entry.id}' runs on the llama-server fallback")
+        if opts.spec is not None:
+            raise ValueError(f"--spec (DeepSeek-V4.1 DSpark depth) needs the native b70_engine; '{entry.id}' runs on "
+                             "the llama-server fallback")
 
         llama_bin = find_llama_server()
         if not llama_bin:
@@ -1826,12 +2050,14 @@ def _weight_bytes(entry: ModelEntry, notes: list[str]) -> int | None:
         shard = path.with_name(f"{path.name[:split.start()]}-{i:05d}-of-{count:05d}.gguf")
         if not shard.is_file():
             raise FileNotFoundError(f"Incomplete GGUF checkpoint, missing {shard.name}")
-        # Qwen4 can keep the entire n-gram embedding in its own streamed shard.
-        if entry.architecture == "qwen4exp" and i > 1:
+        # Qwen4 can keep the entire n-gram embedding in its own streamed shard; DeepSeek-V4.1 keeps its Engram
+        # table (the same tensor name) in shard 6, memory-mapped from NVMe.
+        if entry.architecture in ("qwen4exp", DEEPSEEK41_ARCH) and i > 1:
             with closing(_gguf_tensor_info(shard)) as tensors:
                 first = next(tensors, None)
                 if first and first[0] == b"per_layer_token_embd.weight" and next(tensors, None) is None:
-                    notes.append(f"Excluded streamed embedding shard {shard.name} from weight VRAM.")
+                    what = "NVMe Engram" if entry.architecture == DEEPSEEK41_ARCH else "streamed embedding"
+                    notes.append(f"Excluded {what} shard {shard.name} from weight VRAM.")
                     continue
         total += shard.stat().st_size
     return total or None
@@ -1904,7 +2130,14 @@ def _info_drafter(entry: ModelEntry, backend: str, dims: dict[str, Any]) -> dict
         if entry.drafter_path and Path(entry.drafter_path).is_file():
             path = entry.drafter_path
     elif backend == "b70-universal":
-        if arch == "qwen4exp":
+        if arch == DEEPSEEK41_ARCH:
+            kind, source = "DSpark", "external"
+            if entry.drafter_path and "dspark" in Path(entry.drafter_path).name.lower() \
+                    and Path(entry.drafter_path).is_file():
+                path = entry.drafter_path
+            else:
+                path = find_dspark_drafter(entry.local_path)
+        elif arch == "qwen4exp":
             if qwen4_dflash_config_error(entry.drafter_path) is None:
                 kind, source, path = "DFlash-2", "external", entry.drafter_path
             else:
@@ -1942,6 +2175,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     backend = _select_adapter(entry).name
     arch = entry.architecture.lower()
     ink = backend == "inkling2"
+    dsv41 = backend == "b70-universal" and arch == DEEPSEEK41_ARCH
     notes = []
     default_ctx = Inkling2Adapter._inkling_tp([0])[1][0] if ink else 8192
     ctx = opts.ctx if opts.ctx is not None else default_ctx
@@ -1949,6 +2183,9 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         raise ValueError("--ctx must be a positive token count")
     if opts.cards is not None and (not opts.cards or min(opts.cards) < 0 or len(set(opts.cards)) != len(opts.cards)):
         raise ValueError("--cards must contain distinct non-negative card indices")
+    if dsv41 and opts.cards and len(opts.cards) != DEEPSEEK41_EP_CARDS:
+        raise ValueError(f"DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly {DEEPSEEK41_EP_CARDS} "
+                         f"B70 GPUs (EP={DEEPSEEK41_EP_CARDS}); --cards must name {DEEPSEEK41_EP_CARDS} cards")
 
     model = Path(entry.local_path) if entry.local_path else None
     dims = _info_metadata(model) if model else _catalog_dimensions(entry.id)
@@ -1961,10 +2198,13 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     dtype = "FP16"
     if opts.quality != "lossless":
         notes.append("This opt-in quality mode can change output tokens.")
-        if not ink:
+        if not ink and not dsv41:  # DeepSeek-V4.1 keeps FP16 KV in every mode
             dtype = "Q4_0" if backend == "llama-server" and opts.quality == "speed" else "Q8_0"
         if backend == "b70-universal" and opts.quality == "speed" and arch != "qwen4exp":
             notes.append(f"The planner falls back to balanced for {arch}.")
+    if dsv41:
+        notes.append(f"DeepSeek-V4.1-Flash runs expert-parallel over exactly {DEEPSEEK41_EP_CARDS} cards (EP="
+                     f"{DEEPSEEK41_EP_CARDS}); its compressed sparse-attention KV cache is not modeled here.")
     if backend == "llama-server":
         notes.append("Single-card equivalent only. The llama-server fallback may run on CPU.")
 
@@ -1983,12 +2223,17 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         if drafter.is_dir():
             extras += sum(p.stat().st_size for p in drafter.iterdir()
                           if p.suffix.lower() == ".safetensors" and p.is_file())
+        elif dsv41:
+            # The DSpark experts (~90% of the file) are split over the six EP ranks (deepseek41_dspark.hpp).
+            extras += (drafter.stat().st_size + DEEPSEEK41_EP_CARDS - 1) // DEEPSEEK41_EP_CARDS
         else:
             extras += drafter.stat().st_size
 
     def selected(cards: list[int]) -> list[int]:
         if ink:
             return Inkling2Adapter._inkling_tp(cards)[0]
+        if dsv41:
+            return cards[:DEEPSEEK41_EP_CARDS]
         if backend == "b70-universal":
             return B70UniversalAdapter.single_cards(arch, cards)
         return cards[:1]
@@ -2032,15 +2277,18 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     # Work in bytes until presentation. Count unsharded companions on the
     # busiest rank and keep a deficit visible instead of rounding it up to zero.
     estimates = {}
-    for n in (1, 2, 4):
+    for n in ((DEEPSEEK41_EP_CARDS,) if dsv41 else (1, 2, 4)):
         if len(selected(list(range(n)))) != n:
             continue
         weight = (weights + n - 1) // n if weights else None
-        kv = _kv_rank_bytes(dims, ctx, n, dtype)
+        kv = None if dsv41 else _kv_rank_bytes(dims, ctx, n, dtype)
         if profile.shared_memory and n > 1:
             continue  # one host pool, never count it once per rank
         used = (weight or 0) + (kv or 0) + extras
         estimates[n] = (weight, kv, used)
+    if not estimates:  # only DeepSeek-V4.1, whose single EP=6 topology needs six separate VRAM pools
+        raise ValueError(f"DeepSeek-V4.1-Flash needs {DEEPSEEK41_EP_CARDS} discrete GPUs (EP={DEEPSEEK41_EP_CARDS}); "
+                         "a shared-memory GPU cannot supply them")
     recommended = next((n for n, (_, _, used) in estimates.items()
                         if budget and n >= entry.min_b70_cards and supports_ctx(n)
                         and used <= int(budget * _GIB)), None)

@@ -2622,5 +2622,164 @@ class BuiltinChatTemplateFallbackTest(unittest.TestCase):
         self.assertIn("<tool_call>\n<function={function-name}>", with_tools)
 
 
+def _write_arch_gguf(path: Path, arch: str) -> Path:
+    """A metadata-only GGUF v3 header carrying general.architecture (no tensors, no weights)."""
+    def pack_str(text: str) -> bytes:
+        raw = text.encode("utf-8")
+        return len(raw).to_bytes(8, "little") + raw
+
+    kvs = [("general.architecture", pack_str(arch)), ("general.name", pack_str(f"Synthetic {arch}"))]
+    body = b"GGUF" + (3).to_bytes(4, "little") + (0).to_bytes(8, "little") + len(kvs).to_bytes(8, "little")
+    for key, value in kvs:
+        body += pack_str(key) + (8).to_bytes(4, "little") + value
+    path.write_bytes(body)
+    return path
+
+
+class DeepSeek41ServingTest(unittest.TestCase):
+    """Wave-18H Track B: deepseek41 keeps FP16 KV in lossless and balanced, EP=6 rules fail before any worker starts."""
+
+    SIX = ["--cards", "0,1,2,3,4,5"]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.model = _write_arch_gguf(
+            self.dir / "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf", "deepseek41")
+        self.draft = _write_arch_gguf(self.dir / "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "dflash")
+
+    def _spawn_kwargs(self, *extra):
+        """Run main() up to the replica spawn and return the arguments the workers would be started with."""
+        captured = {}
+
+        def spawn(**kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("stop after spawn arguments")
+
+        with (patch.object(server, "_spawn_replicas", side_effect=spawn),
+              contextlib.redirect_stderr(io.StringIO()) as err,
+              self.assertRaisesRegex(RuntimeError, "stop after spawn")):
+            server.main(["--engine-bin", "fake", "--model", str(self.model), *extra])
+        return captured, err.getvalue()
+
+    def test_gguf_architecture_reads_only_the_header(self):
+        self.assertEqual(server.gguf_architecture(self.model), "deepseek41")
+        self.assertEqual(server.gguf_architecture(str(self.draft)), "dflash")
+        empty = self.dir / "empty.gguf"
+        empty.write_bytes(b"")
+        not_gguf = self.dir / "text.gguf"
+        not_gguf.write_bytes(b"not a gguf file at all")
+        for path in (self.dir / "missing.gguf", empty, not_gguf, self.dir, "fake.gguf"):
+            with self.subTest(path=path):
+                self.assertEqual(server.gguf_architecture(path), "")
+
+    def test_resolve_mode_kv_keeps_generic_defaults(self):
+        for mode, kv, expected in ((None, None, ("lossless", "f16")), ("lossless", None, ("lossless", "f16")),
+                                   ("balanced", None, ("balanced", "q8")), ("speed", None, ("speed", "q8")),
+                                   (None, "q8_0", ("balanced", "q8")), (None, "q8", ("balanced", "q8")),
+                                   ("balanced", "f16", ("balanced", "f16")), ("lossless", "q8_0", ("lossless", "q8"))):
+            for arch in ("", "qwen35", "inkling2", "deepseek2"):
+                with self.subTest(mode=mode, kv=kv, arch=arch):
+                    self.assertEqual(server.resolve_mode_kv(mode, kv, arch), expected)
+
+    def test_resolve_mode_kv_deepseek41_is_fp16_in_every_mode(self):
+        self.assertIn("deepseek41", server.FP16_KV_ONLY_ARCHS)
+        for mode, kv, expected in ((None, None, ("lossless", "f16")), ("lossless", None, ("lossless", "f16")),
+                                   ("balanced", None, ("balanced", "f16")), ("balanced", "f16", ("balanced", "f16")),
+                                   (None, "f16", ("lossless", "f16"))):
+            with self.subTest(mode=mode, kv=kv):
+                self.assertEqual(server.resolve_mode_kv(mode, kv, "deepseek41"), expected)
+        for mode, kv, message in (("balanced", "q8_0", "refuses --kv q8_0"), ("lossless", "q8", "refuses --kv q8"),
+                                  (None, "q8_0", "16-bit KV"), ("speed", None, "--mode speed is not implemented"),
+                                  ("speed", "f16", "lossless or balanced")):
+            with self.subTest(mode=mode, kv=kv), self.assertRaisesRegex(ValueError, message):
+                server.resolve_mode_kv(mode, kv, "deepseek41")
+
+    def test_balanced_spawns_engine_with_f16_kv(self):
+        kwargs, err = self._spawn_kwargs(*self.SIX, "--mode", "balanced")
+        self.assertEqual((kwargs["mode"], kwargs["kv"]), ("balanced", "f16"))
+        self.assertEqual(kwargs["card_groups"], ["0,1,2,3,4,5"])
+        self.assertIn("deepseek41: --mode balanced keeps FP16 KV", err)
+        kwargs, _ = self._spawn_kwargs(*self.SIX, "--quality", "balanced", "--kv", "f16")
+        self.assertEqual((kwargs["mode"], kwargs["kv"]), ("balanced", "f16"))
+        kwargs, err = self._spawn_kwargs(*self.SIX)
+        self.assertEqual((kwargs["mode"], kwargs["kv"]), ("lossless", "f16"))
+        self.assertNotIn("keeps FP16 KV", err)
+        kwargs, _ = self._spawn_kwargs(*self.SIX, "--mode", "balanced", "--draft", str(self.draft), "--spec", "3")
+        self.assertEqual((kwargs["mode"], kwargs["kv"], kwargs["draft"], kwargs["dflash_spec"]),
+                         ("balanced", "f16", str(self.draft), 3))
+        kwargs, _ = self._spawn_kwargs(*self.SIX, "--draft", str(self.draft))
+        self.assertIsNone(kwargs["dflash_spec"])  # b70_engine applies the DSpark default depth (5)
+
+    def test_q8_kv_speed_and_wrong_topology_fail_before_spawn(self):
+        draft = str(self.draft)
+        for bad, message in (
+            ([*self.SIX, "--mode", "balanced", "--kv", "q8_0"], "refuses --kv q8_0"),
+            ([*self.SIX, "--kv", "q8"], "refuses --kv q8"),
+            ([*self.SIX, "--mode", "speed"], "lossless or balanced"),
+            (["--card", "0"], "exactly 6 cards"),
+            (["--cards", "0,1,2,3"], "EP=6"),
+            (["--replica-cards", "0,1,2;3,4,5"], "exactly 6 cards"),
+            ([*self.SIX, "--slots", "2"], "one sequence"),
+            ([*self.SIX, "--mtp", "2"], "no --dflash or --mtp"),
+            ([*self.SIX, "--lookup", "2"], "prompt-lookup"),
+            ([*self.SIX, "--spec", "3"], "--spec needs --draft"),
+            ([*self.SIX, "--draft", draft, "--spec", "6"], "--spec must be 1..5"),
+        ):
+            with (self.subTest(bad=bad), patch.object(server, "_spawn_replicas") as spawn,
+                  contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as code):
+                server.main(["--engine-bin", "fake", "--model", str(self.model), *bad])
+            self.assertEqual(code.exception.code, 2)
+            self.assertIn(message, err.getvalue())
+            spawn.assert_not_called()
+
+    def test_other_archs_keep_q8_default_for_balanced(self):
+        qwen = _write_arch_gguf(self.dir / "Qwen3.8-27B-Q4_K_M.gguf", "qwen35")
+        captured = {}
+
+        def spawn(**kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("stop after spawn arguments")
+
+        for model in (str(qwen), "fake.gguf"):
+            with (self.subTest(model=model), patch.object(server, "_spawn_replicas", side_effect=spawn),
+                  contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "stop after")):
+                server.main(["--engine-bin", "fake", "--model", model, "--mode", "balanced"])
+            self.assertEqual((captured["mode"], captured["kv"]), ("balanced", "q8"))
+
+    def test_worker_command_and_health_report_f16_kv(self):
+        ready = (b"@@READY arch=deepseek41 ctx=8192 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 "
+                 b"tok=1 spec=dspark wide_mtp=0 mode=balanced\n")
+        with (patch.object(server.subprocess, "Popen") as popen,
+              patch.object(server.EngineWorker, "_readline_bytes", side_effect=[b"@@CAP g2=1 sampling=1\n", ready])):
+            worker = server.EngineWorker("/bin/b70_engine", None, 0, "0,1,2,3,4,5", str(self.model), 8192, "f16",
+                                         mode="balanced", draft=str(self.draft))
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--kv") + 1], "f16")
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "balanced")
+        self.assertEqual(cmd[cmd.index("--cards") + 1], "0,1,2,3,4,5")
+        self.assertEqual(cmd[cmd.index("--draft") + 1], str(self.draft))
+        self.assertNotIn("--spec", cmd)
+        self.assertNotIn("q8", cmd)
+        self.assertNotIn("q8_0", cmd)
+        self.assertEqual((worker.arch, worker.kv, worker.mode, worker.spec_kind, worker.tp), ("deepseek41", "f16",
+                                                                                              "balanced", "dspark", 6))
+        self.assertEqual(server.spec_label(worker.spec_kind, worker.mtp), "dspark(k=5)")
+        worker.proc.poll.return_value = None
+        pool = server.ReplicaPool([server.ReplicaWorker(0, "0,1,2,3,4,5", worker, None)])
+        handler = server.make_http_handler(pool, None, "native", "deepseek-v4.1-flash", ["0,1,2,3,4,5"], 0)
+        request = handler.__new__(handler)
+        request.path = "/health"
+        request._json = Mock()
+        request.do_GET()
+        code, health = request._json.call_args.args
+        self.assertEqual(code, 200)
+        self.assertEqual((health["arch"], health["mode"], health["kv"], health["spec"], health["tp"], health["cards"]),
+                         ("deepseek41", "balanced", "f16", "dspark", 6, "0,1,2,3,4,5"))
+        self.assertEqual(health["draft"], self.draft.name)
+        self.assertEqual((health["observed_spec_kind"], health["observed_spec_depth"]), ("dspark", 5))
+
+
 if __name__ == "__main__":
     unittest.main()

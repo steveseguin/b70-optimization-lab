@@ -2734,6 +2734,70 @@ def validate_p2p_mode(p2p: str | None) -> None:
         raise ValueError(f"Invalid --p2p {p2p!r}; expected auto or off")
 
 
+# Wave-18H: architectures whose b70_engine keeps a 16-bit KV cache in every mode. A balanced launch without --kv must
+# not default them to Q8_0 (b70_engine refuses an explicit Q8_0 KV for them), and /health must report f16.
+FP16_KV_ONLY_ARCHS = ("deepseek41",)
+# DeepSeek-V4.1-Flash: one engine expert-parallel over exactly six cards (EP=6), one sequence, lossless or balanced
+# (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
+DEEPSEEK41_EP_CARDS = 6
+DEEPSEEK41_MODES = ("lossless", "balanced")
+DSPARK_SPEC_MAX = 5
+
+
+def gguf_architecture(model_path: str | Path) -> str:
+    """general.architecture of a GGUF file (lowercase), or "" when the path is not a readable GGUF file."""
+    try:
+        path = Path(model_path)
+        if not path.is_file():
+            return ""
+        value = _gguf_metadata(path, ("general.architecture",)).get("general.architecture", "")
+    except (OSError, ValueError, struct.error, UnicodeError):
+        return ""
+    return value.lower() if isinstance(value, str) else ""
+
+
+def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[str, str]:
+    """Effective (--mode, --kv) for b70_engine: f16 for lossless, q8 for balanced/speed, and --kv q8 alone means
+    balanced. An FP16-KV-only architecture keeps f16 in every mode and refuses an explicit Q8_0 KV; DeepSeek-V4.1
+    runs lossless or balanced (it has no speed tier)."""
+    eff_kv = "q8" if kv == "q8_0" else kv
+    if arch in FP16_KV_ONLY_ARCHS:
+        if eff_kv == "q8":
+            raise ValueError(f"arch={arch} keeps a 16-bit KV cache in every mode; b70_engine refuses --kv {kv} "
+                             "(drop --kv or pass --kv f16)")
+        eff_mode = mode or "lossless"
+        if arch == "deepseek41" and eff_mode not in DEEPSEEK41_MODES:
+            raise ValueError(f"deepseek41 (DeepSeek-V4.1-Flash) runs --mode lossless or balanced with FP16 KV; "
+                             f"--mode {eff_mode} is not implemented")
+        return eff_mode, "f16"
+    eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
+    if eff_kv is None:
+        eff_kv = "f16" if eff_mode == "lossless" else "q8"
+    return eff_mode, eff_kv
+
+
+def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mtp: int, lookup: int | None,
+                             draft: str, spec: int | None) -> None:
+    """b70_engine's deepseek41 launch rules, checked before any worker starts loading 154 GiB of weights."""
+    for group in card_groups:
+        count = len([c for c in group.split(",") if c.strip()])
+        if count != DEEPSEEK41_EP_CARDS:
+            raise ValueError(f"deepseek41 (DeepSeek-V4.1-Flash) runs expert-parallel over exactly {DEEPSEEK41_EP_CARDS}"
+                             f" cards (EP={DEEPSEEK41_EP_CARDS}); got cards '{group}' (e.g. --cards 0,1,2,3,4,5)")
+    if slots != 1:
+        raise ValueError(f"deepseek41 runs one sequence (--slots 1, got {slots})")
+    if dflash or mtp > 0:
+        raise ValueError(f"deepseek41 has no --dflash or --mtp drafter; use --draft <dspark.gguf> "
+                         f"[--spec 1..{DSPARK_SPEC_MAX}]")
+    if lookup:
+        raise ValueError("deepseek41 has no prompt-lookup drafting (--lookup); use --draft <dspark.gguf>")
+    if spec is not None:
+        if not draft:
+            raise ValueError("--spec needs --draft <dspark.gguf> with deepseek41")
+        if not 1 <= spec <= DSPARK_SPEC_MAX:
+            raise ValueError(f"--spec must be 1..{DSPARK_SPEC_MAX} with a deepseek41 DSpark --draft (got {spec})")
+
+
 def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int, mtp_weights: str | None = None) -> None:
     """Qwen4 DFlash-2 supports up to eight slots and one to seven drafts per slot."""
     if mtp_weights is not None and (not mtp_weights or mtp_weights.startswith("-")):
@@ -6329,7 +6393,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Semicolon-separated disjoint card groups per replica (e.g. '0;1;2;3;4;5' or '0,1;2,3;4,5')",
     )
     ap.add_argument("--ctx", type=int, default=8192)
-    ap.add_argument("--kv", choices=("f16", "q8", "q8_0"), default=None, help="KV cache precision (default: f16 for lossless, q8_0 for balanced/speed)")
+    ap.add_argument("--kv", choices=("f16", "q8", "q8_0"), default=None, help="KV cache precision (default: f16 for lossless, q8_0 for balanced/speed; "
+                    "f16 in every mode for deepseek41, which refuses q8_0)")
     ap.add_argument("--mode", "--quality", dest="mode", choices=("lossless", "balanced", "speed"), default=None,
                     help="Quality/speed mode: lossless (FP16 KV, bit-exact), balanced (Q8_0 KV, near-lossless), speed (Q8_0 KV + MoE top-k + relaxed spec)")
     ap.add_argument("--speed-topk", type=int, default=None, help="Active MoE experts in speed mode (e.g. 6)")
@@ -7926,19 +7991,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.vision_helper_card is not None and args.vision_helper_card < 0:
         ap.error("--vision-helper-card must be a nonnegative card index")
 
-    eff_mode = args.mode
-    eff_kv = args.kv
-    if eff_kv == "q8_0":
-        eff_kv = "q8"
-    if eff_mode is None:
-        eff_mode = "balanced" if eff_kv == "q8" else "lossless"
-    if eff_kv is None:
-        eff_kv = "f16" if eff_mode == "lossless" else "q8"
+    # The engine reports its arch only after loading; read the GGUF header so FP16-KV-only models never get Q8_0 KV.
+    model_arch = gguf_architecture(args.model)
     try:
+        eff_mode, eff_kv = resolve_mode_kv(args.mode, args.kv, model_arch)
+        if model_arch == "deepseek41":
+            validate_deepseek41_args(card_groups, args.slots, args.dflash, args.mtp, args.lookup, args.draft,
+                                     args.dflash_spec)
         validate_decode_wire(args.decode_wire, eff_mode)
         validate_p2p_mode(args.p2p)
     except ValueError as exc:
         ap.error(str(exc))
+    if model_arch in FP16_KV_ONLY_ARCHS and eff_mode != "lossless" and args.kv is None:
+        print(f"[universal_server] {model_arch}: --mode {eff_mode} keeps FP16 KV (no Q8_0 KV for this arch)",
+              file=sys.stderr, flush=True)
 
     with suppress(_StartupCancelled), ExitStack() as resources:
         stop = threading.Event()

@@ -1,0 +1,131 @@
+{
+  "wave": "Wave-18H",
+  "version": "v1.8h",
+  "release_id": "v1.8h",
+  "label": "Z110",
+  "timestamp_utc": "2026-12-13T16:08:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "DeepSeek-V4.1-Flash-1017 (748B-A16B, 6x B70 EP=6) quick-win sprint: (1) unlock --mode balanced XMX DPAS dense prefill while preserving FP16 KV and fused HitSlm experts (+44.69% P256 106.31 -> 153.83 tok/s, +33.28% P2048 87.61 -> 116.77 tok/s / -5.84 s TTFT, 100% O mode 0 lossless restore); (2) implement 0-ULP per-block [40][6][64] EP=6 expert placement + binary route trace & evaluate held-out fit under #373 (kept B70_DSV41_EP_PLACE=0 identity default after +0.0% warm steady-state delta); (3) first-class b70 CLI + universal_server.py deepseek41 + sibling DSpark --spec 5 auto-attach; (4) fold PR #403 / #402 2-ID initial BPE fast path (667227f09d, 8K=0.429ms / 32K=1.686ms / 128K=6.693ms).",
+  "bin_sha256": "49c0d421b584aad6ae96c5bafc139ed3baa4b6fd3eda5df2c79adf181ea0ca32",
+  "arcane_tokenizer_sha256": "8daa200ae2c8b31995236628c8d1b14b3cb16f99b29ad4155d022cb9e2bbda3d",
+  "klog_t0": "2026-12-13 10:14:44",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#403",
+      "#402"
+    ],
+    "updated": [
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_a62f012e": "Independent read-only audit of Track A (8aa68d001b) and Track C (667227f09d): 0 P0, 0 P1, 1 P2 (fixed B70_DSV41_BALANCED_FUSED_HITS=0 allocation & predicate guard in deepseek41_graph.hpp).",
+    "carbon_pro_42178393": "Independent read-only audit of Track B (cli/ & serve/) and deepseek41_graph.hpp P2 fix: CLEAN (0 P0, 0 P1, 0 P2).",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18h_klog_t0.txt (2026-12-13 10:14:44); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "dsv41_records": 284,
+      "instantiated": 142,
+      "decl_records": 142,
+      "spill_bytes": 0,
+      "priv_bytes": 0,
+      "note": "0 spill and 0 private across all 142 instantiated Dsv41/DeepSeek41 kernels (the 5 pre-existing scratch/PTMB records are unchanged ScaleWeights32/BatchRows kernels)."
+    },
+    "cpu_and_cli_tests": {
+      "test_dsv41_ep_place_cpu": "PASS (576,834 checks + 192 loader cases + 0-ULP EP6 combine)",
+      "test_shared_cpu": "PASS (-O2 and ASan/UBSan incl. test_bpe_initial_pair)",
+      "test_tokenizer_qwen35_profile": "PASS",
+      "cli_test_b70": "PASS (95 OK, 0 skipped incl. 14 TestDeepSeek41Wave18H tests)",
+      "test_universal_server": "PASS (135 OK incl. 7 DeepSeek41ServingTest tests)"
+    }
+  },
+  "track_a1_deepseek41_balanced_prefill": {
+    "status": "ok",
+    "verified": true,
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+    "cards": "6x (0,1,2,3,4,5) EP=6",
+    "kv_cache": "f16",
+    "lossless_vs_balanced_abba": {
+      "p256_lossless_ms": 2407.95,
+      "p256_balanced_ms": 1664.18,
+      "p256_lossless_tok_s": 106.31,
+      "p256_balanced_tok_s": 153.83,
+      "p256_speedup_pct": 44.69,
+      "p2048_lossless_ms": 23374.6,
+      "p2048_balanced_ms": 17538.22,
+      "p2048_lossless_tok_s": 87.61,
+      "p2048_balanced_tok_s": 116.77,
+      "p2048_speedup_pct": 33.28,
+      "code128_lossless_tok_s": 50.98,
+      "code128_balanced_tok_s": 51.06,
+      "math128_lossless_tok_s": 46.71,
+      "math128_balanced_tok_s": 46.79,
+      "prose128_lossless_tok_s": 25.41,
+      "prose128_balanced_tok_s": 25.45,
+      "o_mode_0_restore_tok_s": 51.46,
+      "o_mode_0_lossless_parity": true
+    },
+    "canon_256_smoke": {
+      "lossless_code_tok_s": 51.16,
+      "lossless_math_tok_s": 49.51,
+      "lossless_prose_tok_s": 27.13,
+      "lossless_mean_tok_s": 42.6,
+      "lossless_p2048_tok_s": 87.51,
+      "lossless_p2048_ms": 23403.87,
+      "balanced_code_tok_s": 52.18,
+      "balanced_math_tok_s": 49.54,
+      "balanced_prose_tok_s": 27.16,
+      "balanced_mean_tok_s": 42.96,
+      "balanced_p2048_tok_s": 116.84,
+      "balanced_p2048_ms": 17527.6,
+      "balanced_code_pf_ms": 616.92,
+      "lossless_code_pf_ms": 862.74,
+      "canon256_sha16_all_match": true
+    }
+  },
+  "track_a2_deepseek41_ep6_placement_373": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#373",
+    "promoted_default": false,
+    "env_flags": "B70_DSV41_EP_PLACE_FILE, B70_DSV41_EP_PLACE, B70_DSV41_ROUTE_TRACE",
+    "note": "6-prompt held-out route trace (1,129,920 B, 146 verify steps) fitted [40][6][64] with 30.94% in-sample straggler skew cut (357.55 -> 246.94), but out-of-sample 0/1/1/0 ABBA vs warm identity was flat (41.20 vs 41.17/41.23 mean; seed42 49.88 vs 49.42; load 43.09 -> 44.20 s). Kept identity default under #373 while keeping per-block placement & route trace wired.",
+    "heldout_trace_bytes": 1129920,
+    "heldout_skew_base": 357.55,
+    "heldout_skew_fit": 246.94,
+    "identity_mean_tok_s": 40.88,
+    "identity_warm_tok_s": 41.2,
+    "placed_mean_tok_s": 41.2,
+    "identity_seed42_tok_s": 49.72,
+    "placed_seed42_tok_s": 49.42,
+    "parity_spec0_sha16_match": true
+  },
+  "track_b_cli_and_server": {
+    "status": "ok",
+    "verified": true,
+    "b70_plan_lossless_kv": "f16",
+    "b70_plan_balanced_kv": "f16",
+    "b70_plan_cards": "0,1,2,3,4,5",
+    "b70_plan_dspark_spec": 5,
+    "engram_shard_excluded_from_vram": true
+  },
+  "track_c_bpe_two_id_fast_path_402_403": {
+    "status": "ok",
+    "verified": true,
+    "pr": "#403",
+    "issue": "#402",
+    "commit": "667227f09d",
+    "qwen4_8k_ms": 0.429,
+    "qwen4_32k_ms": 1.686,
+    "qwen4_128k_ms": 6.693,
+    "dsv41_8k_ms": 0.424,
+    "dsv41_32k_ms": 1.676,
+    "dsv41_128k_ms": 6.661
+  }
+}

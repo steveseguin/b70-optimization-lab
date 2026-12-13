@@ -41,8 +41,17 @@ B70_RUNTIME_RELEASE = {
 # All native B70 models share the single unified zero-oneAPI B70 runtime release
 INKLING2_RELEASE = B70_RUNTIME_RELEASE
 B70_UNIVERSAL_MOE_ARCHS = frozenset({
-    "qwen4exp", "qwen35moe", "gemma4", "deepseek2", "glm4moelite", "qwen3moe", "lfm2moe",
+    "qwen4exp", "qwen35moe", "gemma4", "deepseek2", "glm4moelite", "qwen3moe", "lfm2moe", "deepseek41",
 })
+# Wave-18H: DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly six B70s (EP=6, b70_engine refuses any
+# other card count), one sequence, with a 16-bit KV cache in every mode (lossless and balanced; never --kv q8_0). Its
+# speculative drafter is the DSpark block drafter GGUF (--draft dspark-*.gguf, --spec 1..5, default 5); the target
+# model verifies every draft. Shards 1..5 hold the 153.9 GiB GPU backbone; shard 6 is the 125.9 GiB Q5_K Engram table
+# (per_layer_token_embd), memory-mapped from NVMe rather than loaded into VRAM.
+DEEPSEEK41_ARCH = "deepseek41"
+DEEPSEEK41_EP_CARDS = 6
+DSPARK_SPEC_MAX = 5
+DSPARK_SPEC_DEFAULT = 5
 # Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) run on the native LFM3 graph: one card, one slot.
 B70_UNIVERSAL_LFM_ARCHS = frozenset({"lfm3", "lfm2", "lfm2moe"})
 B70_UNIVERSAL_ARCHS = B70_UNIVERSAL_MOE_ARCHS | B70_UNIVERSAL_LFM_ARCHS | {"llama", "qwen2", "qwen3", "phi3", "qwen35", "minicpm5"}
@@ -126,7 +135,7 @@ class ModelFileSpec:
     revision: str = "main"
     bytes_size: int = 0
     sha256: str = ""
-    role: str = "main"  # main | drafter | vision | shard
+    role: str = "main"  # main | drafter | drafter_alt | vision | shard | engram (an NVMe-resident shard, not VRAM)
     hf_subdir: str = ""
 
 
@@ -296,6 +305,64 @@ def built_in_catalog() -> list[ModelEntry]:
             )],
             size_bytes=10364416768,
             release=B70_UNIVERSAL_RELEASE,
+        ),
+        ModelEntry(
+            id="deepseek-v4.1-flash",
+            name="DeepSeek-V4.1-Flash-1017 (UD-IQ2_XXS + DSpark)",
+            tier=1,
+            engine="b70-universal",
+            architecture=DEEPSEEK41_ARCH,
+            aliases=["deepseek41", "dsv41", "deepseek-v4.1", "deepseek-v4.1-flash-1017",
+                     "deepseek-v4.1-flash-1017-ud-iq2-xxs"],
+            summary="384-expert MoE on native Xe2 Arcane, expert-parallel over exactly 6x B70 (EP=6, one sequence). "
+                    "153.9 GiB GPU backbone (shards 1-5) + 125.9 GiB Q5_K Engram table (shard 6) memory-mapped "
+                    "from NVMe. FP16 KV in every mode: lossless by default, opt-in balanced keeps FP16 KV (no Q8_0 "
+                    "KV; speed runs as balanced). DSpark-MXFP4 block drafter auto-attached with --draft (--spec 1..5, "
+                    "default 5; --spec 0 or --no-drafter runs the plain target).",
+            verified_tps="v1.7r, 6xB70 EP=6, lossless FP16 KV, DSpark-MXFP4 --spec 5 (lossless parity verified): "
+                         "45.9 tok/s mean decode | 95.5 tok/s mean prefill",
+            min_b70_cards=DEEPSEEK41_EP_CARDS,
+            hf_repo="unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+            files=[
+                ModelFileSpec(
+                    filename="DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
+                    hf_repo="unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+                    revision="2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
+                    bytes_size=5780923,
+                    sha256="22ad51c224e499883c1a753ad35719af44c296bbc8bcb9c931de6bdf950fa3aa",
+                    role="main",
+                    hf_subdir="UD-IQ2_XXS",
+                ),
+                *[
+                    ModelFileSpec(
+                        filename=f"DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-{index:05d}-of-00006.gguf",
+                        hf_repo="unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+                        revision="2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
+                        bytes_size=size,
+                        sha256=sha,
+                        role=role,
+                        hf_subdir="UD-IQ2_XXS",
+                    )
+                    for index, size, sha, role in (
+                        (2, 49955895008, "6880d0483490504a530b72686d79c92daa46e58ca5b71763bbfa3778d8a6131a", "shard"),
+                        (3, 49950675200, "04b3ec7947255efaf789da77557da9180e93128948644828798d07b8a6e7a60a", "shard"),
+                        (4, 48971469632, "318762f39cd7ebf03e3d7b30feaf938fab0464a9c2d6c0e0e99fc030bbfcd820", "shard"),
+                        (5, 16419622240, "34fa48fbe2237b1b71a4f18a04bbe10946f6b1c76b7bbff21c76da630da677b6", "shard"),
+                        # The Engram table (per_layer_token_embd) stays on NVMe: required, but never counted as VRAM.
+                        (6, 135172021792, "406103485a7a7193337adee38b7178d3b636940aaa3ca033bc91e0d3687e3031", "engram"),
+                    )
+                ],
+                ModelFileSpec(
+                    filename="dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
+                    hf_repo="unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+                    revision="2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
+                    bytes_size=7976914240,
+                    sha256="6ba6ac1b331c540691a209e7fc97dec2a24e295acb1e755c84c7d24a4373927a",
+                    role="drafter",
+                ),
+            ],
+            size_bytes=5780923 + 49955895008 + 49950675200 + 48971469632 + 16419622240 + 135172021792,
+            release=B70_RUNTIME_RELEASE,
         ),
         ModelEntry(
             id="ornith-1.5-35b-a3b-q4-k-m",
@@ -568,10 +635,51 @@ def find_qwen4_dflash_dirs(model_path: str | Path | None, *, prefer_dblaze: bool
     return list(dict.fromkeys(path for _, _, path in sorted(matches)))
 
 
+_QUANT_DIR_PREFIXES = ("ud-", "ud_", "q", "iq", "bf16", "fp16", "fp32")
+
+
+def find_dspark_drafter(model_path: str | Path | None) -> str | None:
+    """The DeepSeek-V4.1 DSpark drafter GGUF for a deepseek41 target, or None.
+
+    Searches beside the target and, when the target sits in a quant folder (``UD-IQ2_XXS/``), one folder up: the
+    Unsloth layout keeps ``dspark-*.gguf`` (and ``mmproj-*.gguf``) in the repository root. Only a ``dspark`` file whose
+    model name matches the target's (quantization and shard numbers ignored) qualifies, so an Inkling-2 DSpark file, a
+    nameless ``dspark.gguf``, a projector or a target shard never attaches. Same-folder and exact-name matches win."""
+    if not model_path:
+        return None
+    path = Path(model_path).expanduser()
+    if not path.is_file() or path.suffix.lower() != ".gguf":
+        return None
+    target = _model_tokens(path)
+    if not target:
+        return None
+    parents = [path.parent]
+    if (path.parent.name.lower().startswith(_QUANT_DIR_PREFIXES)
+            or "deepseek" in path.parent.parent.name.lower()) and path.parent.parent != path.parent:
+        parents.append(path.parent.parent)
+    matches: list[tuple[int, bool, str, Path]] = []
+    for depth, parent in enumerate(parents):
+        try:
+            candidates = sorted(parent.glob("*.gguf"))
+        except OSError:
+            continue
+        for cand in candidates:
+            low = cand.name.lower()
+            if "dspark" not in low or "mmproj" in low or cand == path or not cand.is_file():
+                continue
+            tokens = _model_tokens(cand)
+            if tokens and (tokens <= target or target <= tokens):
+                matches.append((depth, tokens != target, low, cand))
+    return str(min(matches)[3]) if matches else None
+
+
 def _gguf_sidecars(p: Path, arch: str, files: list[ModelFileSpec] | None = None) -> tuple[str | None, str | None]:
     drafter, vision = _find_sidecars(p, files)
     if arch == "qwen4exp" and drafter is None:
         drafter = next(iter(find_qwen4_dflash_dirs(p, prefer_dblaze=False)), None)
+    elif arch == DEEPSEEK41_ARCH:
+        # Never fall back to an unrelated same-folder drafter (e.g. an Inkling-2 dflash2/dspark file).
+        drafter = find_dspark_drafter(p)
     return drafter, vision
 
 
@@ -616,7 +724,7 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
 
     matched_paths: set[str] = set()
     for entry in entries:
-        shards = [f for f in entry.files if f.role == "shard"]
+        shards = [f for f in entry.files if f.role in ("shard", "engram")]
         for fspec in entry.files:
             if fspec.role != "main":
                 continue
@@ -668,6 +776,7 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
                 architecture=arch,
                 aliases=[p.stem, p.name],
                 summary=f"Discovered local GGUF ({arch}, {meta.get('file_type_name') or 'unknown'})",
+                min_b70_cards=DEEPSEEK41_EP_CARDS if arch == DEEPSEEK41_ARCH else 1,
                 local_path=str(p),
                 drafter_path=drafter,
                 vision_path=vision,
@@ -777,6 +886,7 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
             engine=engine,
             architecture=arch,
             summary=f"Local GGUF ({arch})",
+            min_b70_cards=DEEPSEEK41_EP_CARDS if arch == DEEPSEEK41_ARCH else 1,
             local_path=str(p.resolve()),
             drafter_path=drafter,
             vision_path=vision,
