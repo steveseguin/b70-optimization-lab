@@ -1,10 +1,10 @@
 {
-  "version": "v1.8l",
-  "wave": "Wave-18L",
-  "timestamp_utc": "2026-12-13T20:22:00+00:00",
+  "version": "v1.8m",
+  "wave": "Wave-18M",
+  "timestamp_utc": "2026-12-13T21:40:00+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.8l-deepseek41-dspark-dpas-chunk256-hc411-pr412-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -424,6 +424,14 @@
       "version": "v1.8l",
       "wave": "Wave-18L",
       "timestamp_utc": "2026-12-13T20:22:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json",
+      "sha256": "f548e67b2d3cd744c7b0b2671126b59d6437bd0e803f00c60ec54709451285aa",
+      "version": "v1.8m",
+      "wave": "Wave-18M",
+      "timestamp_utc": "2026-12-13T21:40:00+00:00",
       "commit": null
     }
   ],
@@ -7749,6 +7757,154 @@
         "promoted_default": true,
         "all_7_tags_exact": true
       }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a1_deepseek41_ep_parallel_pull_direct256_373/ep_prefill_abba_0110",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+      "cards": "6x",
+      "mode": "balanced",
+      "metrics": {
+        "off_p256_ms": 739.1,
+        "on_p256_ms": 571.5,
+        "off_p256_tok_s": 346.37,
+        "on_p256_tok_s": 447.94,
+        "off_p2048_ms": 6032.76,
+        "on_p2048_ms": 4701.9,
+        "off_p2048_tok_s": 339.48,
+        "on_p2048_tok_s": 435.57,
+        "off_p8192_ms": 25197.68,
+        "on_p8192_ms": 19714.49,
+        "off_p8192_tok_s": 325.11,
+        "on_p8192_tok_s": 415.53,
+        "arm1_code128_tok_s": 91.56,
+        "arm2_code128_tok_s": 91.59
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true,
+        "parity_exact_across_off_on": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a1_deepseek41_ep_parallel_pull_direct256_373/canon256_balanced_default",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+      "cards": "6x",
+      "mode": "balanced",
+      "metrics": {
+        "code_tok_s": 92.25,
+        "math_tok_s": 83.44,
+        "prose_tok_s": 42.38,
+        "mean_tok_s": 72.69,
+        "code_pf_ms": 260.42,
+        "math_pf_ms": 288.6,
+        "prose_pf_ms": 229.19
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a1_deepseek41_ep_parallel_pull_direct256_373/lossless_control",
+      "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "p256_ms": 2386.58,
+        "p256_tok_s": 107.27,
+        "p2048_ms": 23035.6,
+        "p2048_tok_s": 88.91,
+        "p8192_ms": 95032.23,
+        "p8192_tok_s": 86.2,
+        "code128_tok_s": 50.94
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a2_deepseek41_prefill_width_415_qualification/width_sweep_fixed_alloc_256",
+      "model": "DeepSeek-V4.1-Flash",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "width_64_cold_p2048_ms": 6084.06,
+        "width_64_warm_p2048_ms": 5970.64,
+        "width_64_warm_p8192_ms": 24813.9,
+        "width_64_code256_tok_s": 91.1,
+        "width_64_p32000_ms": 105355.82,
+        "width_64_p32000_tok_s": 303.73,
+        "width_64_p32000_dec64_tok_s": 22.51,
+        "width_128_cold_p2048_ms": 5231.18,
+        "width_128_warm_p2048_ms": 5047.26,
+        "width_128_warm_p8192_ms": 21171.03,
+        "width_128_code256_tok_s": 92.16,
+        "width_128_p32000_ms": 90982.31,
+        "width_128_p32000_tok_s": 351.72,
+        "width_128_p32000_dec64_tok_s": 23.61,
+        "width_256_cold_p2048_ms": 4917.81,
+        "width_256_warm_p2048_ms": 4690.05,
+        "width_256_warm_p8192_ms": 19709.47,
+        "width_256_code256_tok_s": 92.19,
+        "width_256_p32000_ms": 84704.86,
+        "width_256_p32000_tok_s": 377.78,
+        "width_256_p32000_dec64_tok_s": 24.28
+      },
+      "checks": {
+        "verified": true,
+        "all_lengths_63_to_32k_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a3_deepseek41_host_cache_overlap_413/balanced_32k_abba_1221",
+      "model": "DeepSeek-V4.1-Flash",
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "c1_restore_p50_ms": 19.767,
+        "c2_restore_p50_ms": 19.983,
+        "c1_restore_p95_ms": 20.412,
+        "c2_restore_p95_ms": 20.269,
+        "arm0_c1_32k_enq_ms": 19.996,
+        "arm0_c1_32k_wait_ms": 0.049,
+        "arm0_c1_32k_copy_ms": 20.042,
+        "arm0_c1_32k_ttft_ms": 294.53,
+        "arm0_c1_32k_save_copy_ms": 40.257,
+        "arm1_c2_32k_enq_ms": 19.82,
+        "arm1_c2_32k_wait_ms": 0.009,
+        "arm1_c2_32k_copy_ms": 19.835,
+        "arm1_c2_32k_ttft_ms": 295.73,
+        "arm1_c2_32k_save_copy_ms": 39.253,
+        "arm3_c1_32k_ttft_ms": 289.42,
+        "arm3_c1_32k_save_copy_ms": 38.986,
+        "cold_32k_ttft_ms": 84937.11
+      },
+      "checks": {
+        "verified": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a3_deepseek41_host_cache_overlap_413/control_2k_and_lossless",
+      "model": "DeepSeek-V4.1-Flash",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "bal_c1_2k_restore_ms": 0.919,
+        "bal_c2_2k_restore_ms": 0.927,
+        "ll_c1_2k_restore_ms": 0.93,
+        "ll_c1_2k_copy_ms": 0.821,
+        "ll_c1_2k_ttft_ms": 750.44,
+        "ll_c1_2k_save_copy_ms": 6.7,
+        "ll_c2_2k_restore_ms": 0.93,
+        "ll_c2_2k_copy_ms": 0.822,
+        "ll_c2_2k_ttft_ms": 753.15,
+        "ll_c2_2k_save_copy_ms": 6.298
+      },
+      "checks": {
+        "verified": true,
+        "exact_parity_all_arms": true
+      }
     }
   ],
   "multimodal": {
@@ -8285,7 +8441,10 @@
         "docs/release-notes/arcane-v1.8l-deepseek41-dspark-dpas-chunk256-hc411-pr412-receipts.json#/track_a1_deepseek41_dspark_dpas_in_place_head_373/dspark_dpas_abba_0110_chunk64",
         "docs/release-notes/arcane-v1.8l-deepseek41-dspark-dpas-chunk256-hc411-pr412-receipts.json#/track_a2_deepseek41_default_chunk256_preflight_373/balanced_spec0_self_check",
         "docs/release-notes/arcane-v1.8l-deepseek41-dspark-dpas-chunk256-hc411-pr412-receipts.json#/track_a2_deepseek41_default_chunk256_preflight_373/balanced_canon256_default",
-        "docs/release-notes/arcane-v1.8l-deepseek41-dspark-dpas-chunk256-hc411-pr412-receipts.json#/track_a2_deepseek41_default_chunk256_preflight_373/ctx131072_default_check"
+        "docs/release-notes/arcane-v1.8l-deepseek41-dspark-dpas-chunk256-hc411-pr412-receipts.json#/track_a2_deepseek41_default_chunk256_preflight_373/ctx131072_default_check",
+        "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a1_deepseek41_ep_parallel_pull_direct256_373/ep_prefill_abba_0110",
+        "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a1_deepseek41_ep_parallel_pull_direct256_373/canon256_balanced_default",
+        "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a1_deepseek41_ep_parallel_pull_direct256_373/lossless_control"
       ]
     },
     "128k": {

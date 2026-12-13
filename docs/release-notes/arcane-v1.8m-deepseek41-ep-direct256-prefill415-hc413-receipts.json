@@ -1,0 +1,192 @@
+{
+  "wave": "Wave-18M",
+  "version": "v1.8m",
+  "release_id": "v1.8m",
+  "label": "Z115",
+  "timestamp_utc": "2026-12-13T21:40:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "DeepSeek-V4.1-Flash-1017 (748B-A16B, 6x B70 EP=6) — Track A1 (#373) Parallel Peer P2P Pull + Full-Chunk Direct P2P Combine + Track A2 (#415) 64/128/256 Prefill Width & Filled-32K Qualification + Track A3 (#413) Pageable HostPrefixCache Batching & Sync-Enqueue Measurement: (1) Promoted B70_DSV41_EP_PARALLEL_PULL=true and B70_DSV41_EP_LARGE_DIRECT_COMBINE=true (Dsv41EpDirectCombinePtrKernel reusing off_gather_[ph] with 0 B extra VRAM and 0-ULP exactness) -> 0/1/1/0 ABBA +29.33% P256 (346.37 -> 447.94 tok/s), +28.30% P2048 (339.48 -> 435.57 tok/s), +27.81% P8192 (325.11 -> 415.53 tok/s), combine 0.025 s (1.87 us/tok), canonical 256-tok balanced 92.25 code / 83.44 math / 42.38 prose / 72.69 tok/s mean + lossless golden 5d0c1632251b76fb; (2) Issue #415 qualification alternating 64 -> 128 -> 256 -> 256 -> 128 -> 64 at fixed MAX_CHUNK=256 (63..8192 + filled 32,000+64) + separate MAX_CHUNK Sysman free_memory probes -> 256 wins monotonically (filled 32K 303.73 -> 351.72 -> 377.78 tok/s, +24.4% vs 64 / +7.4% vs 128) with 100% cross-width exact token parity (3398d56b489314e1 on 32K+64) and safe Sysman free VRAM (Rank-5 3.491 GiB at 32K, 3.374 GiB at 131K), keeping kDefaultChunk=256 while retaining decoupled B70_DSV41_PREFILL_CHUNK & B70_DSV41_VRAM_LOG; (3) Issue #413 1 -> 2 -> 2 -> 1 ABBA on 32,000+64 (~190 MB snapshot) + 2047+64 control + lossless 2K trace -> proved pageable q.memcpy completes ~99.7% synchronously inside enqueue (conc=1 19.767 ms vs conc=2 19.983 ms restore_p50, wait_p50 <= 0.049 ms; lossless 2K 0.930 ms; ~290x 32K TTFT speedup vs ~85.0 s cold), keeping default concurrency=1 with full drain/rollback safety.",
+  "bin_sha256": "88632b0cb1094237d2e32d628567dea15c0a9eba9c5724acfb1bb813d6fd2fc6",
+  "arcane_tokenizer_sha256": "407a212b550f22302f7e25198b9347a37b1e3d89e703ea39f4d1c6ff3f7c5578",
+  "klog_t0": "2026-12-13 15:22:45",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#413",
+      "#415"
+    ],
+    "updated": [
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_592a9174": "Independent read-only audit of dsv41_ep.hpp, deepseek41_graph.hpp, and test_dsv41_w18m_gpu.cpp (commit f82f46d722): [CLEAN] (0 P0, 0 P1, 0 P2), Boundary violations (0), 0 *gemma4* edits, 0 hc_glue.hpp/xe2_host_cache.hpp edits.",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "2026-12-13 15:22:45; TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "mla_moe_compile_warnings": 0,
+      "direct_combine_ptr_variants_grf128_zero_spill": 8,
+      "wave18m_kernel_spills": 0,
+      "total_nonzero_spill_kernels_unchanged": 6
+    },
+    "unit_and_card5_tests": {
+      "test_dsv41_w18m_gpu": "PASS: 186 CPU mock validation/submit/wait/drain failure tests (width 0..7), 384/384 Card-5 6-queue EP6 & DSpark bit-exact exchanges (M=1..256 x parallel/large/async, NEO 26.44), 8/8 Dsv41EpDirectCombinePtrKernel grf=128/spill=0",
+      "cli_server_tools_suites": "465 tools unittest + 182 CLI unittest + 135 universal_server + test_p2p_mailbox_and_host_cache PASS"
+    }
+  },
+  "track_a1_deepseek41_ep_parallel_pull_direct256_373": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#373",
+    "promoted_default": true,
+    "env_flags": "B70_DSV41_EP_PARALLEL_PULL=true (default), B70_DSV41_EP_LARGE_DIRECT_COMBINE=true (default)",
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+    "cards": "6x",
+    "kv_cache": "f16",
+    "ep_prefill_abba_0110": {
+      "mode": "balanced",
+      "cards": "6x",
+      "off_p256_ms": 739.1,
+      "on_p256_ms": 571.5,
+      "off_p256_tok_s": 346.37,
+      "on_p256_tok_s": 447.94,
+      "p256_delta_pct": 29.33,
+      "off_p2048_ms": 6032.76,
+      "on_p2048_ms": 4701.9,
+      "off_p2048_tok_s": 339.48,
+      "on_p2048_tok_s": 435.57,
+      "p2048_delta_pct": 28.3,
+      "off_p8192_ms": 25197.68,
+      "on_p8192_ms": 19714.49,
+      "off_p8192_tok_s": 325.11,
+      "on_p8192_tok_s": 415.53,
+      "p8192_delta_pct": 27.81,
+      "arm1_code128_tok_s": 91.56,
+      "arm2_code128_tok_s": 91.59,
+      "parity_exact_across_off_on": true
+    },
+    "canon256_balanced_default": {
+      "mode": "balanced",
+      "cards": "6x",
+      "code_tok_s": 92.25,
+      "math_tok_s": 83.44,
+      "prose_tok_s": 42.38,
+      "mean_tok_s": 72.69,
+      "code_pf_ms": 260.42,
+      "math_pf_ms": 288.6,
+      "prose_pf_ms": 229.19
+    },
+    "ep_profile_on": {
+      "forward_s": 33.188,
+      "router_d2h_s": 21.563,
+      "dispatch_enq_s": 3.059,
+      "experts_wait_s": 5.706,
+      "combine_s": 0.025,
+      "exchange_s": 8.792
+    },
+    "lossless_control": {
+      "mode": "lossless",
+      "cards": "6x",
+      "p256_ms": 2386.58,
+      "p256_tok_s": 107.27,
+      "p2048_ms": 23035.6,
+      "p2048_tok_s": 88.91,
+      "p8192_ms": 95032.23,
+      "p8192_tok_s": 86.2,
+      "code128_tok_s": 50.94,
+      "golden_sha16": "5d0c1632251b76fb"
+    }
+  },
+  "track_a2_deepseek41_prefill_width_415_qualification": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#415",
+    "default_kept": "kDefaultChunk=256 (B70_DSV41_PREFILL_CHUNK & B70_DSV41_VRAM_LOG shipped)",
+    "width_sweep_fixed_alloc_256": {
+      "width_64_cold_p2048_ms": 6084.06,
+      "width_64_warm_p2048_ms": 5970.64,
+      "width_64_warm_p8192_ms": 24813.9,
+      "width_64_code256_tok_s": 91.1,
+      "width_64_p32000_ms": 105355.82,
+      "width_64_p32000_tok_s": 303.73,
+      "width_64_p32000_dec64_tok_s": 22.51,
+      "width_128_cold_p2048_ms": 5231.18,
+      "width_128_warm_p2048_ms": 5047.26,
+      "width_128_warm_p8192_ms": 21171.03,
+      "width_128_code256_tok_s": 92.16,
+      "width_128_p32000_ms": 90982.31,
+      "width_128_p32000_tok_s": 351.72,
+      "width_128_p32000_dec64_tok_s": 23.61,
+      "width_256_cold_p2048_ms": 4917.81,
+      "width_256_warm_p2048_ms": 4690.05,
+      "width_256_warm_p8192_ms": 19709.47,
+      "width_256_code256_tok_s": 92.19,
+      "width_256_p32000_ms": 84704.86,
+      "width_256_p32000_tok_s": 377.78,
+      "width_256_p32000_dec64_tok_s": 24.28,
+      "cross_width_exact_32k_sha16": "3398d56b489314e1",
+      "all_lengths_63_to_32k_exact": true
+    },
+    "sysman_free_vram_probes": {
+      "ctx32768_chunk64_rank5_free_ready_gib": 3.83,
+      "ctx32768_chunk64_rank5_free_balanced_gib": 3.798,
+      "ctx32768_chunk64_rank5_free_lossless_gib": 3.793,
+      "ctx32768_chunk128_rank5_free_ready_gib": 3.727,
+      "ctx32768_chunk128_rank5_free_balanced_gib": 3.695,
+      "ctx32768_chunk128_rank5_free_lossless_gib": 3.69,
+      "ctx32768_chunk256_rank5_free_ready_gib": 3.528,
+      "ctx32768_chunk256_rank5_free_balanced_gib": 3.496,
+      "ctx32768_chunk256_rank5_free_lossless_gib": 3.491,
+      "ctx131072_chunk128_rank5_free_balanced_gib": 3.578,
+      "ctx131072_chunk256_rank5_free_ready_gib": 3.411,
+      "ctx131072_chunk256_rank5_free_balanced_gib": 3.379,
+      "ctx131072_chunk256_rank5_free_lossless_gib": 3.374
+    }
+  },
+  "track_a3_deepseek41_host_cache_overlap_413": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#413",
+    "default_kept": "B70_DSV41_HC_COPY_CONCURRENCY=1 (pageable q.memcpy synchronous inside enqueue)",
+    "balanced_32k_abba_1221": {
+      "c1_restore_p50_ms": 19.767,
+      "c2_restore_p50_ms": 19.983,
+      "c1_restore_p95_ms": 20.412,
+      "c2_restore_p95_ms": 20.269,
+      "arm0_c1_32k_enq_ms": 19.996,
+      "arm0_c1_32k_wait_ms": 0.049,
+      "arm0_c1_32k_copy_ms": 20.042,
+      "arm0_c1_32k_ttft_ms": 294.53,
+      "arm0_c1_32k_save_copy_ms": 40.257,
+      "arm1_c2_32k_enq_ms": 19.82,
+      "arm1_c2_32k_wait_ms": 0.009,
+      "arm1_c2_32k_copy_ms": 19.835,
+      "arm1_c2_32k_ttft_ms": 295.73,
+      "arm1_c2_32k_save_copy_ms": 39.253,
+      "arm3_c1_32k_ttft_ms": 289.42,
+      "arm3_c1_32k_save_copy_ms": 38.986,
+      "cold_32k_ttft_ms": 84937.11,
+      "copied_bytes_32k": 189956096,
+      "saved_bytes_32k": 190324736,
+      "rss_range_mib": "1948.7-1983.83 MiB"
+    },
+    "control_2k_and_lossless": {
+      "bal_c1_2k_restore_ms": 0.919,
+      "bal_c2_2k_restore_ms": 0.927,
+      "ll_c1_2k_restore_ms": 0.93,
+      "ll_c1_2k_copy_ms": 0.821,
+      "ll_c1_2k_ttft_ms": 750.44,
+      "ll_c1_2k_save_copy_ms": 6.7,
+      "ll_c2_2k_restore_ms": 0.93,
+      "ll_c2_2k_copy_ms": 0.822,
+      "ll_c2_2k_ttft_ms": 753.15,
+      "ll_c2_2k_save_copy_ms": 6.298,
+      "exact_parity_all_arms": true
+    }
+  }
+}
