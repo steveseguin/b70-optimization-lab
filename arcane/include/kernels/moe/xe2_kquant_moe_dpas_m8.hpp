@@ -14,10 +14,28 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <stdexcept>
 
 namespace b70::kquant_moe_dpas {
+
+inline bool kquant_env_flag(const char* name, bool def) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0 &&
+           std::strcmp(v, "OFF") != 0;
+}
+
+inline bool grouped_down_nt2_enabled() noexcept {
+    return kquant_env_flag("B70_KQUANT_GROUPED_DOWN_NT2", true);
+}
+
+inline bool k45_down_nt2_enabled() noexcept {
+    return kquant_env_flag("B70_KQUANT_K45_DOWN_NT2", true);
+}
 
 namespace es  = sycl::ext::intel::esimd;
 namespace esx = sycl::ext::intel::experimental::esimd;
@@ -1322,13 +1340,27 @@ inline sycl::event launch_grouped_down_stripe(
     const size_t row_bytes = static_cast<size_t>(FF / 256) * ggml_kquant_block_bytes(type);
     const size_t exp_bytes = row_bytes * E;
     const auto* stripe = static_cast<const uint8_t*>(weights) + first_col * row_bytes;
+    const bool nt2_grouped = grouped_down_nt2_enabled();
+    const bool nt2_k45 = nt2_grouped && k45_down_nt2_enabled();
     auto launch = [&]<uint32_t WT, int Threads>() {
         if constexpr (WT == GGML_Q6_K) {
-            const sycl::nd_range<2> grid({max_tiles, static_cast<size_t>(width / 32) * Threads}, {1, Threads});
-            return q.parallel_for(grid, EsimdMoeDownQ6KDpasKernel<2, Threads, true>{
+            if (nt2_grouped) {
+                const sycl::nd_range<2> grid({max_tiles, static_cast<size_t>(width / 32) * Threads}, {1, Threads});
+                return q.parallel_for(grid, EsimdMoeDownQ6KDpasKernel<2, Threads, true>{
+                    stripe, ws.d_act_hf, ws.d_n_unique, ws.d_u_exp, ws.d_u_cnt, ws.d_u_slot,
+                    ws.d_down_slot, exp_bytes, width, FF, tile_starts});
+            }
+            const sycl::nd_range<2> grid({max_tiles, static_cast<size_t>(width / 16) * Threads}, {1, Threads});
+            return q.parallel_for(grid, EsimdMoeDownQ6KDpasKernel<1, Threads, true>{
                 stripe, ws.d_act_hf, ws.d_n_unique, ws.d_u_exp, ws.d_u_cnt, ws.d_u_slot,
                 ws.d_down_slot, exp_bytes, width, FF, tile_starts});
         } else {
+            if (nt2_k45) {
+                const sycl::nd_range<2> grid({max_tiles, static_cast<size_t>(width / 32) * Threads}, {1, Threads});
+                return q.parallel_for(grid, EsimdMoeDownK45DpasKernel<WT, 2, Threads, true>{
+                    reinterpret_cast<const uint32_t*>(stripe), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
+                    ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, exp_bytes / 4, width, FF, tile_starts});
+            }
             const sycl::nd_range<2> grid({max_tiles, static_cast<size_t>(width / 16) * Threads}, {1, Threads});
             return q.parallel_for(grid, EsimdMoeDownK45DpasKernel<WT, 1, Threads, true>{
                 reinterpret_cast<const uint32_t*>(stripe), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
@@ -1407,7 +1439,15 @@ inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
                 q, W_down, ws.d_act_hf, ws, max_u, E, FF_exp);
         }
         const size_t eb_dn_b = static_cast<size_t>(FF_exp / 256) * ggml_kquant_block_bytes(dn_wtype) * static_cast<size_t>(E);
+        const bool nt2_k45 = ((E % 32) == 0) && k45_down_nt2_enabled();
         auto down45 = [&]<uint32_t WT, int Threads>() {
+            if (nt2_k45) {
+                return q.parallel_for(
+                    sycl::nd_range<2>({max_u, static_cast<size_t>(E / 32) * Threads}, {1, Threads}),
+                    EsimdMoeDownK45DpasKernel<WT, 2, Threads>{
+                        static_cast<const uint32_t*>(W_down), ws.d_act_hf, ws.d_n_unique, ws.d_u_exp,
+                        ws.d_u_cnt, ws.d_u_slot, ws.d_down_slot, eb_dn_b / 4u, E, FF_exp});
+            }
             return q.parallel_for(
                 sycl::nd_range<2>({max_u, static_cast<size_t>(E / 16) * Threads}, {1, Threads}),
                 EsimdMoeDownK45DpasKernel<WT, 1, Threads>{

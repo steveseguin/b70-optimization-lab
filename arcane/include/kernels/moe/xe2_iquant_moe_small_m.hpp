@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -21,6 +22,14 @@ namespace b70::iquant_moe_small_m {
 
 inline constexpr int WG_SG = 8;   // 8 subgroups x 16 = 128 work-items/WG
 inline constexpr int SG    = 16;  // Xe2 subgroup size
+
+inline bool fast_v2_enabled() noexcept {
+    const char* v = std::getenv("B70_IQUANT_MOE_FAST_V2");
+    if (!v || !*v) return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+           std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0 ||
+           std::strcmp(v, "ON") == 0;
+}
 
 inline constexpr bool verify_down_type_supported(uint32_t t) noexcept {
     return t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_S || t == GGML_IQ2_XS || t == GGML_IQ2_XXS;
@@ -145,12 +154,36 @@ struct Iq3sHeader {
     uint32_t qh_lo, qh_hi, sc32;
 };
 
-inline Iq3sHeader load_iq3s_header(const uint8_t* blk) {
+inline Iq3sHeader load_iq3s_header_v1(const uint8_t* blk) {
     using iquant_detail::load_u16;
     return {iquant_detail::half_float(load_u16(blk)),
             load_u16(blk + 66) | (uint32_t(load_u16(blk + 68)) << 16),
             load_u16(blk + 70) | (uint32_t(load_u16(blk + 72)) << 16),
             load_u16(blk + 106) | (uint32_t(load_u16(blk + 108)) << 16)};
+}
+
+inline uint16_t load_u16_a2(const uint8_t* p) noexcept {
+    uint16_t v;
+    std::memcpy(&v, __builtin_assume_aligned(p, 2), sizeof(v));
+    return v;
+}
+
+inline uint32_t load_u32_a2(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(load_u16_a2(p)) |
+           (static_cast<uint32_t>(load_u16_a2(p + 2)) << 16);
+}
+
+inline Iq3sHeader load_iq3s_header_a2(const uint8_t* blk) noexcept {
+    return {iquant_detail::half_float(load_u16_a2(blk)),
+            load_u32_a2(blk + 66),
+            load_u32_a2(blk + 70),
+            load_u32_a2(blk + 106)};
+}
+
+template <bool ALIGNED_V2>
+inline Iq3sHeader load_iq3s_header(const uint8_t* blk) {
+    if constexpr (ALIGNED_V2) return load_iq3s_header_a2(blk);
+    else return load_iq3s_header_v1(blk);
 }
 
 template <int CNT>
@@ -196,7 +229,7 @@ inline void iq3s_mac_row(const uint8_t* blk, const Iq3sHeader& h, const uint32_t
     }
 }
 
-template <uint32_t WType, bool USE_GEGLU>
+template <uint32_t WType, bool USE_GEGLU, bool ALIGNED_V2 = true>
 struct IqMoeGroupedSmallMGateUpKernel {
     static constexpr int R = gu_rows_per_sg<WType>();
 
@@ -259,13 +292,15 @@ struct IqMoeGroupedSmallMGateUpKernel {
         }
 
         if constexpr (WType == GGML_IQ3_S) {
+            constexpr int kGuUnroll = ALIGNED_V2 ? 2 : 1;
+            #pragma unroll kGuUnroll
             for (int b = 0; b < K / 256; ++b) {
                 const size_t off = static_cast<size_t>(b) * 110u;
                 Iq3sHeader gh[R], uh[R];
                 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    gh[r] = load_iq3s_header(gp[r] + off);
-                    uh[r] = load_iq3s_header(up[r] + off);
+                    gh[r] = load_iq3s_header<ALIGNED_V2>(gp[r] + off);
+                    uh[r] = load_iq3s_header<ALIGNED_V2>(up[r] + off);
                 }
                 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
@@ -348,7 +383,7 @@ struct IqMoeGroupedSmallMGateUpKernel {
     }
 };
 
-template <uint32_t WType>
+template <uint32_t WType, bool ALIGNED_V2 = true>
 struct IqMoeGroupedSmallMDownKernel {
     static constexpr int R = dn_rows_per_sg<WType>();
 
@@ -400,39 +435,55 @@ struct IqMoeGroupedSmallMDownKernel {
         }
 
         if constexpr (WType == GGML_IQ3_S) {
-            const int r8 = lane & 7, half = lane >> 3, l = r8 >> 1, second = r8 & 1;
             const int nb = FF / 256;
-            for (int b = 0; b < nb; ++b) {
-                const size_t off = static_cast<size_t>(b) * 110u;
-                #pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const uint8_t* wb = wp[r] + off;
-                    const float dw = iquant_detail::half_float(iquant_detail::load_u16(wb));
+            if constexpr (ALIGNED_V2) {
+                for (int b = 0; b < nb; ++b) {
+                    const size_t off = static_cast<size_t>(b) * 110u;
+                    Iq3sHeader h[R];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) h[r] = load_iq3s_header_a2(wp[r] + off);
                     #pragma unroll
                     for (int p = 0; p < 4; ++p) {
-                        const int ib = 2 * p + half;
-                        const auto wr = iquant_detail::load_iq3s_raw(wb, gridt, ib, l, second, dw);
-                        float wf[4];
+                        sycl::float4 x[CNT];
+                        load_iq3s_activations<CNT>(xp, b, p, lane, act_aligned16, x);
                         #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const int wv = static_cast<int>((wr.grid >> (8 * j)) & 255u);
-                            wf[j] = static_cast<float>((wr.signs & (1u << (second * 4 + j))) ? -wv : wv);
-                        }
-                        const int kb = b * 256 + ib * 32 + l * 8 + second * 4;
+                        for (int r = 0; r < R; ++r) iq3s_mac_row<CNT>(wp[r] + off, h[r], gridt, p, lane, x, acc[r]);
+                    }
+                }
+            } else {
+                const int r8 = lane & 7, half = lane >> 3, l = r8 >> 1, second = r8 & 1;
+                for (int b = 0; b < nb; ++b) {
+                    const size_t off = static_cast<size_t>(b) * 110u;
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* wb = wp[r] + off;
+                        const float dw = iquant_detail::half_float(iquant_detail::load_u16(wb));
                         #pragma unroll
-                        for (int c = 0; c < CNT; ++c) {
-                            float x0, x1, x2, x3;
-                            if (act_aligned16) {
-                                const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(xp[c] + kb);
-                                x0 = xv.x(); x1 = xv.y(); x2 = xv.z(); x3 = xv.w();
-                            } else {
-                                x0 = xp[c][kb + 0]; x1 = xp[c][kb + 1]; x2 = xp[c][kb + 2]; x3 = xp[c][kb + 3];
+                        for (int p = 0; p < 4; ++p) {
+                            const int ib = 2 * p + half;
+                            const auto wr = iquant_detail::load_iq3s_raw(wb, gridt, ib, l, second, dw);
+                            float wf[4];
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const int wv = static_cast<int>((wr.grid >> (8 * j)) & 255u);
+                                wf[j] = static_cast<float>((wr.signs & (1u << (second * 4 + j))) ? -wv : wv);
                             }
-                            float rw = ::b70::mac(0.0f, wf[0], x0);
-                            rw = ::b70::mac(rw, wf[1], x1);
-                            rw = ::b70::mac(rw, wf[2], x2);
-                            rw = ::b70::mac(rw, wf[3], x3);
-                            acc[r][c] = ::b70::mac(acc[r][c], wr.db, rw);
+                            const int kb = b * 256 + ib * 32 + l * 8 + second * 4;
+                            #pragma unroll
+                            for (int c = 0; c < CNT; ++c) {
+                                float x0, x1, x2, x3;
+                                if (act_aligned16) {
+                                    const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(xp[c] + kb);
+                                    x0 = xv.x(); x1 = xv.y(); x2 = xv.z(); x3 = xv.w();
+                                } else {
+                                    x0 = xp[c][kb + 0]; x1 = xp[c][kb + 1]; x2 = xp[c][kb + 2]; x3 = xp[c][kb + 3];
+                                }
+                                float rw = ::b70::mac(0.0f, wf[0], x0);
+                                rw = ::b70::mac(rw, wf[1], x1);
+                                rw = ::b70::mac(rw, wf[2], x2);
+                                rw = ::b70::mac(rw, wf[3], x3);
+                                acc[r][c] = ::b70::mac(acc[r][c], wr.db, rw);
+                            }
                         }
                     }
                 }
@@ -501,7 +552,7 @@ struct IqMoeGroupedSmallMDownKernel {
 
 // One work-group owns eight output rows across all tokens. Keep route dots in SLM
 // so the ordered top-k fold needs neither a global slot buffer nor a second launch.
-template <uint32_t WType>
+template <uint32_t WType, bool ALIGNED_V2 = true>
 struct IqMoeGroupedVerifyDownKernel {
     static_assert(verify_down_type_supported(WType));
     static constexpr int KRows = 8;
@@ -561,7 +612,7 @@ struct IqMoeGroupedVerifyDownKernel {
                 if constexpr (WType == GGML_IQ3_S) {
                     Iq3sHeader h[RP];
                     #pragma unroll
-                    for (int r = 0; r < RP; ++r) h[r] = load_iq3s_header(wp[r] + off);
+                    for (int r = 0; r < RP; ++r) h[r] = load_iq3s_header<ALIGNED_V2>(wp[r] + off);
                     #pragma unroll
                     for (int p = 0; p < 4; ++p) {
                         sycl::float4 x[CNT];
@@ -716,24 +767,28 @@ inline PreparedPlan prepare_and_launch_gate_up(
     const size_t ebu = rb * static_cast<size_t>(FF_exp);
     const bool x_aligned16 = ((K & 3) == 0) && ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
 
-    auto run_gu = [&](auto tag) {
+    const bool use_v2 = fast_v2_enabled();
+    auto launch_gu = [&](auto tag, auto geglu_tag, auto v2_tag) {
         constexpr uint32_t T = decltype(tag)::value;
+        constexpr bool GEGLU = decltype(geglu_tag)::value;
+        constexpr bool V2 = decltype(v2_tag)::value;
         constexpr size_t WG_ROWS = static_cast<size_t>(WG_SG * gu_rows_per_sg<T>());
         const size_t gn = (static_cast<size_t>(FF_exp) + WG_ROWS - 1u) / WG_ROWS;
         const sycl::nd_range<2> rng(sycl::range<2>(static_cast<size_t>(pp.max_u), gn * WG_SG * SG),
                                     sycl::range<2>(1, WG_SG * SG));
+        prof_emit(q.parallel_for(
+            rng,
+            IqMoeGroupedSmallMGateUpKernel<T, GEGLU, V2>{
+                W_gate, W_up, X, d_n_unique, d_u_exp, d_u_cnt, d_u_tok, d_u_slot,
+                act_out, lut, rb, ebg, ebu, FF_exp, K, x_aligned16}));
+    };
+    auto run_gu = [&](auto tag) {
         if (use_geglu) {
-            prof_emit(q.parallel_for(
-                rng,
-                IqMoeGroupedSmallMGateUpKernel<T, true>{
-                    W_gate, W_up, X, d_n_unique, d_u_exp, d_u_cnt, d_u_tok, d_u_slot,
-                    act_out, lut, rb, ebg, ebu, FF_exp, K, x_aligned16}));
+            if (use_v2) launch_gu(tag, std::true_type{}, std::true_type{});
+            else        launch_gu(tag, std::true_type{}, std::false_type{});
         } else {
-            prof_emit(q.parallel_for(
-                rng,
-                IqMoeGroupedSmallMGateUpKernel<T, false>{
-                    W_gate, W_up, X, d_n_unique, d_u_exp, d_u_cnt, d_u_tok, d_u_slot,
-                    act_out, lut, rb, ebg, ebu, FF_exp, K, x_aligned16}));
+            if (use_v2) launch_gu(tag, std::false_type{}, std::true_type{});
+            else        launch_gu(tag, std::false_type{}, std::false_type{});
         }
     };
     switch (w_gu_type) {
@@ -770,8 +825,9 @@ inline void launch_verify_down_and_reduce(
     }
     const size_t rb = iquant_detail::row_bytes(w_down_type, FF_exp);
     const bool act_aligned16 = (reinterpret_cast<uintptr_t>(act_in) & 15u) == 0u;
-    auto run = [&](auto tag) {
-        using Kernel = IqMoeGroupedVerifyDownKernel<decltype(tag)::value>;
+    const bool use_v2 = fast_v2_enabled();
+    auto launch_vdn = [&](auto tag, auto v2_tag) {
+        using Kernel = IqMoeGroupedVerifyDownKernel<decltype(tag)::value, decltype(v2_tag)::value>;
         const size_t gn = (static_cast<size_t>(E) + Kernel::KRows - 1) / Kernel::KRows;
         prof_emit(q.parallel_for(
             sycl::nd_range<1>(gn * WG_SG * SG, WG_SG * SG),
@@ -779,6 +835,10 @@ inline void launch_verify_down_and_reduce(
                    plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start, plan.d_sorted_tok,
                    pp.lut, rb, rb * static_cast<size_t>(E), M, top_k, E, FF_exp, exp_lo, exp_hi,
                    add_to_out, act_aligned16}));
+    };
+    auto run = [&](auto tag) {
+        if (use_v2) launch_vdn(tag, std::true_type{});
+        else        launch_vdn(tag, std::false_type{});
     };
     switch (w_down_type) {
         case GGML_IQ3_S:   run(std::integral_constant<uint32_t, GGML_IQ3_S>{});   break;
@@ -818,18 +878,24 @@ inline void launch_down_and_reduce(
     const int32_t* d_u_exp    = pp.plan.d_tile_exp;
     const int32_t* d_u_cnt    = pp.plan.d_tile_start;
     const int32_t* d_u_slot   = pp.plan.d_sorted_tok;
+    const bool use_v2 = fast_v2_enabled();
 
-    auto run_dn = [&](auto tag) {
+    auto launch_dn = [&](auto tag, auto v2_tag) {
         constexpr uint32_t T = decltype(tag)::value;
+        constexpr bool V2 = decltype(v2_tag)::value;
         constexpr size_t WG_ROWS = static_cast<size_t>(WG_SG * dn_rows_per_sg<T>());
         const size_t gn = (static_cast<size_t>(E) + WG_ROWS - 1u) / WG_ROWS;
         const sycl::nd_range<2> rng(sycl::range<2>(static_cast<size_t>(pp.max_u), gn * WG_SG * SG),
                                     sycl::range<2>(1, WG_SG * SG));
         prof_emit(q.parallel_for(
             rng,
-            IqMoeGroupedSmallMDownKernel<T>{
+            IqMoeGroupedSmallMDownKernel<T, V2>{
                 W_down, act_in, d_n_unique, d_u_exp, d_u_cnt, d_u_slot,
                 pp.d_down_slot, pp.lut, rb, exp_bytes, E, FF_exp, act_aligned16}));
+    };
+    auto run_dn = [&](auto tag) {
+        if (use_v2) launch_dn(tag, std::true_type{});
+        else        launch_dn(tag, std::false_type{});
     };
     switch (w_down_type) {
         case GGML_IQ3_S:   run_dn(std::integral_constant<uint32_t, GGML_IQ3_S>{});   break;

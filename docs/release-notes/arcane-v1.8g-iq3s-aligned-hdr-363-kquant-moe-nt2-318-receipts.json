@@ -1,0 +1,178 @@
+{
+  "wave": "Wave-18G",
+  "version": "v1.8g",
+  "release_id": "v1.8g",
+  "label": "Z109",
+  "timestamp_utc": "2026-12-13T15:15:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "Complete and promote #318 32-col N_TILES=2 grouped MoE down across Q4_K/Q5_K/Q6_K (B70_KQUANT_GROUPED_DOWN_NT2=true, B70_KQUANT_K45_DOWN_NT2=true; 2x Qwen4-35B-A3B-UD-Q4_K_XL Balanced M=128 -2.91% / M=256 -5.17%, moe_down 1.353x @ 613.5 GB/s; isolated K45 M=128 -1.64% / M=256 -3.23% +0.44% decode), and complete #363/#373 0-ULP aligned-V2 IQ3_S grouped MoE gate (Card-5 1.07x..1.67x vs live full-model ABBA + B70_PROF=1 proving M=41 cold-DRAM moe_down 0.835x regression -> kept B70_IQUANT_MOE_FAST_V2=false default), 0 *gemma4* edits, closes #318.",
+  "bin_sha256": "66167612a076dee9159822eb3f903cd78636393de6c83ef5b419b6f8471261a3",
+  "arcane_tokenizer_sha256": "a564a37aeb9448ee263509540a04a485d9ca17f52ee42d1c2cb0b14acbf5a6d5",
+  "klog_t0": "2026-12-13 08:59:29",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#318"
+    ],
+    "updated": [
+      "#363",
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_53f79209": "Independent read-only C++/SYCL/ESIMD audit of xe2_iquant_moe_small_m.hpp, xe2_kquant_moe_dpas_m8.hpp, test_qwen4_iq3s_moe_hits_gpu.cpp, and test_w17b_moe_q6k_cpu.py returned CLEAN (0 P0, 0 P1; non-blocking P2 items verified by AOT .ze_info audit and hardware ABBA runs).",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18g_klog_t0.txt (2026-12-13 08:59:29); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "audited_target_kernels": 128,
+      "grf128_instances": 76,
+      "grf0_decl_records": 52,
+      "k45_nt2_kernels": 8,
+      "q6k_nt2_kernels": 4,
+      "iq_moe_v2_kernels": 32,
+      "grf_count": 128,
+      "spill_bytes": 0,
+      "priv_bytes": 0,
+      "scratch_bytes": 0
+    },
+    "cpu_tests": {
+      "test_w17b_moe_q6k_cpu": "PASS (8/8 unittest cases incl. Q4_K/Q5_K/Q6_K N_TILES=2 dispatch + bit-exact K45 N1==N2 accumulation)",
+      "test_qwen4_iq3s_moe_hits_gpu": "PASS Card-5 0-ULP across all 7 I-quant formats (V2=0 & V2=1, M=2..64, FF=256/512, VerifyDown)"
+    }
+  },
+  "track_b_kquant_moe_nt2_318": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#318",
+    "promoted_default": true,
+    "env_flags": "B70_KQUANT_GROUPED_DOWN_NT2=true, B70_KQUANT_K45_DOWN_NT2=true",
+    "qwen4_ud4_tp2_balanced_n1_vs_n2_abba": {
+      "model": "Qwen4-35B-A3B-UD-Q4_K_XL + DBlaze-FT",
+      "cards": "2x (0,1)",
+      "mode": "balanced (--kv f16 --ctx 4096)",
+      "m9_n1_p50_ms": 16.04,
+      "m9_n2_p50_ms": 16.135,
+      "m9_n1_p95_ms": 20.91,
+      "m9_n2_p95_ms": 16.265,
+      "m32_n1_p50_ms": 23.875,
+      "m32_n2_p50_ms": 23.82,
+      "m32_n1_p95_ms": 25.605,
+      "m32_n2_p95_ms": 24.18,
+      "m128_n1_p50_ms": 36.075,
+      "m128_n2_p50_ms": 35.025,
+      "m128_p50_delta_pct": -2.91,
+      "m128_n1_p95_ms": 36.29,
+      "m128_n2_p95_ms": 35.185,
+      "m256_n1_p50_ms": 55.555,
+      "m256_n2_p50_ms": 52.685,
+      "m256_p50_delta_pct": -5.17,
+      "m256_n1_p95_ms": 56.22,
+      "m256_n2_p95_ms": 53.405,
+      "prof_p256_n1_wall_ms": 60.584,
+      "prof_p256_n2_wall_ms": 49.719,
+      "prof_p256_n1_moe_down_ms": 9.084,
+      "prof_p256_n2_moe_down_ms": 6.713,
+      "prof_p256_moe_down_speedup": 1.353,
+      "prof_p256_n1_moe_down_gb_s": 453.4,
+      "prof_p256_n2_moe_down_gb_s": 613.5,
+      "parity_sha16_all_match": true
+    },
+    "qwen4_ud4_tp2_balanced_k45_isolated_abba": {
+      "model": "Qwen4-35B-A3B-UD-Q4_K_XL + DBlaze-FT",
+      "cards": "2x (0,1)",
+      "m9_k45_off_p50_ms": 16.065,
+      "m9_k45_on_p50_ms": 16.2,
+      "m32_k45_off_p50_ms": 23.735,
+      "m32_k45_on_p50_ms": 23.745,
+      "m128_k45_off_p50_ms": 35.755,
+      "m128_k45_on_p50_ms": 35.17,
+      "m128_p50_delta_pct": -1.64,
+      "m256_k45_off_p50_ms": 54.46,
+      "m256_k45_on_p50_ms": 52.7,
+      "m256_p50_delta_pct": -3.23,
+      "decode_mean_off_tok_s": 340.1,
+      "decode_mean_on_tok_s": 341.59,
+      "decode_delta_pct": 0.44,
+      "code_off_tok_s": 381.2,
+      "code_on_tok_s": 383.61,
+      "math_off_tok_s": 423.83,
+      "math_on_tok_s": 425.0,
+      "prose_off_tok_s": 215.27,
+      "prose_on_tok_s": 216.17,
+      "parity_sha16_all_match": true
+    }
+  },
+  "track_a_iq3s_aligned_v2_gate_363_373": {
+    "status": "ok",
+    "verified": true,
+    "issues": [
+      "#363",
+      "#373"
+    ],
+    "promoted_default": false,
+    "env_flag": "B70_IQUANT_MOE_FAST_V2",
+    "note": "Hot-L2 Card-5 microbenchmark showed 1.07x..1.67x speedup (0-ULP, 0 spill), but live 40-layer Qwen4 GSQ-RCO-IQ3_S 0/1/1/0 ABBA + B70_PROF=1 showed +0.10..+0.24% decode vs +4.15..+9.05% small-M prefill regression (M=41 moe_down 20.926 -> 25.070 ms, 0.835x); flipped default back to false under #373.",
+    "card5_microbench_us": {
+      "m8_ff512_v1_us": 223.7,
+      "m8_ff512_v2_us": 196.9,
+      "m42_ff512_v1_us": 438.8,
+      "m42_ff512_v2_us": 387.1,
+      "m8_ff256_v1_us": 106.7,
+      "m8_ff256_v2_us": 105.8,
+      "m42_ff256_v1_us": 262.5,
+      "m42_ff256_v2_us": 243.8
+    },
+    "iq3_1x_lossless_abba": {
+      "cards": "1x (0)",
+      "decode_mean_v2_0_tok_s": 204.8,
+      "decode_mean_v2_1_tok_s": 206.87,
+      "decode_warm_v2_0_tok_s": 206.66,
+      "p42_v2_0_ms": 71.79,
+      "p42_v2_1_ms": 76.25,
+      "prose_pf_v2_0_ms": 93.95,
+      "prose_pf_v2_1_ms": 102.45,
+      "p256_v2_0_ms": 94.06,
+      "p256_v2_1_ms": 93.98,
+      "seed42_v2_0_tok_s": 163.74,
+      "seed42_v2_1_tok_s": 164.98,
+      "prof_m41_v2_0_moe_down_ms": 20.926,
+      "prof_m41_v2_1_moe_down_ms": 25.07,
+      "prof_dec_v2_0_moe_down_ms": 2.425,
+      "prof_dec_v2_1_moe_down_ms": 2.43,
+      "parity_sha16_all_match": true
+    },
+    "iq3_2x_lossless_abba": {
+      "cards": "2x (0,1)",
+      "decode_mean_v2_0_tok_s": 272.94,
+      "decode_mean_v2_1_tok_s": 273.59,
+      "p42_v2_0_ms": 46.33,
+      "p42_v2_1_ms": 48.26,
+      "prose_pf_v2_0_ms": 60.23,
+      "prose_pf_v2_1_ms": 64.28,
+      "p256_v2_0_ms": 69.12,
+      "p256_v2_1_ms": 68.98,
+      "parity_sha16_all_match": true
+    }
+  },
+  "post_promotion_unset_smoke": {
+    "verified": true,
+    "iq3_1x_code_dec_tok_s": 207.95,
+    "iq3_1x_math_dec_tok_s": 271.48,
+    "iq3_1x_prose_dec_tok_s": 137.14,
+    "iq3_1x_p42_ms": 72.38,
+    "iq3_2x_code_dec_tok_s": 282.52,
+    "iq3_2x_math_dec_tok_s": 355.47,
+    "iq3_2x_prose_dec_tok_s": 178.41,
+    "iq3_2x_p42_ms": 46.19,
+    "ud4_2x_code_dec_tok_s": 380.19,
+    "ud4_2x_math_dec_tok_s": 421.45,
+    "ud4_2x_prose_dec_tok_s": 214.21,
+    "ud4_2x_p256_ms": 53.52,
+    "parity_sha16_all_match": true
+  }
+}

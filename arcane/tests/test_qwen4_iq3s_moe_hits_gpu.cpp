@@ -409,7 +409,7 @@ void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int
         iquant_moe_small_m::launch_verify_down_and_reduce(
             q, GGML_IQ3_S, wd.ptr, d_act_got, d_ids, d_wts, d_out_got, M, top_k, E, FF, false, 0, n_exp, pp);
     };
-    if (M == 8) {
+    if (M <= 8) {
         q.memset(d_out_got, 0xff, (size_t(M) * E + 1) * sizeof(float));
         verify_dn(iquant_moe_small_m::prepare_and_launch_gate_up(
             q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_got, M, top_k, FF, K, 0, n_exp, 0));
@@ -437,28 +437,38 @@ void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int
     const double base_dn_us = median_us([&] {
         try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
     });
-    const double grp_gu_us = median_us([&] {
-        (void)iquant_moe_small_m::prepare_and_launch_gate_up(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_got, M, top_k, FF, K, 0, n_exp, E, false);
-    });
-    const auto pp_bench = iquant_moe_small_m::prepare_and_launch_gate_up(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_got, M, top_k, FF, K, 0, n_exp, E, false);
-    q.wait_and_throw();
-    const double grp_dn_us = median_us([&] {
-        iquant_moe_small_m::launch_down_and_reduce(q, GGML_IQ3_S, wd.ptr, d_act_got, d_ids, d_wts, d_out_got, M, top_k, E, FF, false, 0, n_exp, pp_bench);
-    });
-    const double verify_dn_us = M == 8 ? median_us([&] { verify_dn(pp_bench); }) : 0.0;
-    const double base_us = median_us([&] {
-        try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
-        try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
-    });
-    const double grp_us = median_us([&] {
-        iquant_moe_small_m::launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, false, wg.ptr, wu.ptr, wd.ptr,
-                                       d_x, d_ids, d_wts, d_act_got, d_out_got, M, top_k, FF, E, K, false, 0, n_exp);
-    });
-    std::printf("[Card5 BENCH IQ3_S] M=%2d FF=%3d (n_exp=%d, pool=%d): tot %.2f->%.2f us (%.3fx) | GU %.2f->%.2f (%.3fx) | DN+red %.2f->%.2f (%.3fx)",
-                M, FF, n_exp, pool_e, base_us, grp_us, base_us / grp_us,
-                base_gu_us, grp_gu_us, base_gu_us / grp_gu_us,
-                base_dn_us, grp_dn_us, base_dn_us / grp_dn_us);
-    if (M == 8) std::printf(" | V-DN+red %.2f->%.2f (%.3fx)", base_dn_us, verify_dn_us, base_dn_us / verify_dn_us);
+
+    auto bench_arm = [&](const char* vval, double& gu_us, double& dn_us, double& vdn_us, double& tot_us) {
+        setenv("B70_IQUANT_MOE_FAST_V2", vval, 1);
+        const auto pp = iquant_moe_small_m::prepare_and_launch_gate_up(
+            q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_got, M, top_k, FF, K, 0, n_exp, E, false);
+        q.wait_and_throw();
+        gu_us = median_us([&] {
+            (void)iquant_moe_small_m::prepare_and_launch_gate_up(
+                q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_got, M, top_k, FF, K, 0, n_exp, E, false);
+        });
+        dn_us = median_us([&] {
+            iquant_moe_small_m::launch_down_and_reduce(
+                q, GGML_IQ3_S, wd.ptr, d_act_got, d_ids, d_wts, d_out_got, M, top_k, E, FF, false, 0, n_exp, pp);
+        });
+        vdn_us = (M <= 8) ? median_us([&] { verify_dn(pp); }) : 0.0;
+        tot_us = median_us([&] {
+            iquant_moe_small_m::launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, false, wg.ptr, wu.ptr, wd.ptr,
+                                           d_x, d_ids, d_wts, d_act_got, d_out_got, M, top_k, FF, E, K, false, 0, n_exp);
+        });
+    };
+
+    double v1_gu = 0, v1_dn = 0, v1_vdn = 0, v1_tot = 0;
+    double v2_gu = 0, v2_dn = 0, v2_vdn = 0, v2_tot = 0;
+    bench_arm("0", v1_gu, v1_dn, v1_vdn, v1_tot);
+    bench_arm("1", v2_gu, v2_dn, v2_vdn, v2_tot);
+
+    std::printf("[Card5 BENCH IQ3_S] M=%2d FF=%3d (n_exp=%d, pool=%d): ungrp %.1f | tot V1 %.1f -> V2 %.1f (%.3fx) | GU V1 %.1f -> V2 %.1f (%.3fx) | DN+red V1 %.1f -> V2 %.1f (%.3fx)",
+                M, FF, n_exp, pool_e, base_gu_us + base_dn_us,
+                v1_tot, v2_tot, v1_tot / v2_tot,
+                v1_gu, v2_gu, v1_gu / v2_gu,
+                v1_dn, v2_dn, v1_dn / v2_dn);
+    if (M <= 8) std::printf(" | V-DN+red V1 %.1f -> V2 %.1f (%.3fx)", v1_vdn, v2_vdn, v1_vdn / v2_vdn);
     std::putchar('\n');
 }
 
@@ -476,15 +486,19 @@ int main() {
 
         negative_validation_tests(dev);
 
-        // 1. All 7 I-quant formats (fused & unfused, SwiGLU & GeGLU, add_to_out=false/true) at small M=8
+        // 1. All 7 I-quant formats (fused & unfused, SwiGLU & GeGLU, add_to_out=false/true) across V2=0 and V2=1
         const uint32_t all7[] = {
             GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ2_S, GGML_IQ2_XS, GGML_IQ2_XXS, GGML_IQ1_M, GGML_IQ1_S
         };
-        for (uint32_t t : all7) {
-            verify_case(dev, rng, t, t, /*fused=*/false, /*geglu=*/false, /*add=*/false, 48, 0, 48, 8, 8, 256, 256, 256);
-            verify_case(dev, rng, t, t, /*fused=*/true,  /*geglu=*/true,  /*add=*/true,  64, 16, 48, 3, 8, 260, 256, 512);
+        for (int v2 : {0, 1}) {
+            setenv("B70_IQUANT_MOE_FAST_V2", v2 ? "1" : "0", 1);
+            for (uint32_t t : all7) {
+                verify_case(dev, rng, t, t, /*fused=*/false, /*geglu=*/false, /*add=*/false, 48, 0, 48, 8, 8, 256, 256, 256);
+                verify_case(dev, rng, t, t, /*fused=*/true,  /*geglu=*/true,  /*add=*/true,  64, 16, 48, 3, 8, 260, 256, 512);
+            }
+            verify_case(dev, rng, GGML_IQ3_S, GGML_IQ3_S, false, false, false, 64, 0, 64, 42, 8, 512, 256, 512, 0, false, true);
         }
-        std::puts("PASS all 7 I-quant formats 0-ULP (fused/unfused, SwiGLU/GeGLU, OOB EP slice)");
+        std::puts("PASS all 7 I-quant formats 0-ULP (V2=0 & V2=1, fused/unfused, SwiGLU/GeGLU, OOB EP slice)");
 
         // 2. Mixed Qwen4-GSQ-RCO combinations, pairs=65..72 threshold, top_k={1,2,16}, odd E=259, K=1024, FF=512, launch_ffn
         verify_case(dev, rng, GGML_IQ1_M,   GGML_IQ3_S, false, false, false, 64, 0, 64, 5,  8, 512, 256, 512);
@@ -503,13 +517,19 @@ int main() {
 
         // 3. Keep the benchmark's existing RNG stream independent of the verify matrix.
         std::mt19937 verify_rng(0x17B7095u);
-        for (int FF : {256, 512}) verify_down_matrix(dev, verify_rng, FF);
+        for (int FF : {256, 512}) {
+            setenv("B70_IQUANT_MOE_FAST_V2", "0", 1);
+            verify_down_matrix(dev, verify_rng, FF);
+            setenv("B70_IQUANT_MOE_FAST_V2", "1", 1);
+            verify_down_matrix(dev, verify_rng, FF);
+        }
 
-        // 4. Card-5 40-rep Qwen4 shape microbenchmarks
+        // 4. Card-5 40-rep Qwen4 shape microbenchmarks (V1 vs V2)
         bench_qwen4_shape(dev, rng, 8,  512);
         bench_qwen4_shape(dev, rng, 42, 512);
         bench_qwen4_shape(dev, rng, 8,  256);
         bench_qwen4_shape(dev, rng, 42, 256);
+        bench_qwen4_shape(dev, rng, 4,  512);
 
         std::puts("ALL PASS: Card 5 Qwen4 I-quant small-M grouped MoE, 0-ULP");
         return 0;

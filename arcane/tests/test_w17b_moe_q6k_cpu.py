@@ -136,6 +136,13 @@ class MoeQ6K(unittest.TestCase):
 
     def test_ordinary_dispatch(self):
         launch = section("inline DpasEvents launch_kquant_moe_ffn_dpas_m8(")
+        down45 = launch.split("auto down45 =", 1)[1].split("auto down_by_width =", 1)[0]
+        self.assertIn("nt2_k45", launch)
+        self.assertIn("E / 32) * Threads", down45)
+        self.assertIn("EsimdMoeDownK45DpasKernel<WT, 2, Threads>", down45)
+        self.assertIn("E / 16) * Threads", down45)
+        self.assertIn("EsimdMoeDownK45DpasKernel<WT, 1, Threads>", down45)
+
         down = launch.split("auto down6 =", 1)[1]
         self.assertIn("if ((E % 32) == 0) {", down)
         aligned, fallback = down.split("if ((E % 32) == 0) {", 1)[1].split("} return", 1)
@@ -153,14 +160,32 @@ class MoeQ6K(unittest.TestCase):
                       "first_col % 32 || first_col > E - width", launch)
         self.assertIn("exp_bytes = row_bytes * E", launch)
         self.assertIn("first_col * row_bytes", launch)
+        self.assertIn("grouped_down_nt2_enabled()", launch)
+        self.assertIn("k45_down_nt2_enabled()", launch)
         q6, k45 = launch.split("if constexpr (WT == GGML_Q6_K)", 1)[1].split("} else {", 1)
         self.assertIn("{max_tiles, static_cast<size_t>(width / 32) * Threads}, {1, Threads}", q6)
         self.assertIn("EsimdMoeDownQ6KDpasKernel<2, Threads, true>", q6)
+        self.assertIn("{max_tiles, static_cast<size_t>(width / 16) * Threads}, {1, Threads}", q6)
+        self.assertIn("EsimdMoeDownQ6KDpasKernel<1, Threads, true>", q6)
         self.assertIn("exp_bytes, width, FF, tile_starts", q6)
-        self.assertIn("width / 16) * Threads", k45)
+        self.assertIn("{max_tiles, static_cast<size_t>(width / 32) * Threads}, {1, Threads}", k45)
+        self.assertIn("EsimdMoeDownK45DpasKernel<WT, 2, Threads, true>", k45)
+        self.assertIn("{max_tiles, static_cast<size_t>(width / 16) * Threads}, {1, Threads}", k45)
         self.assertIn("EsimdMoeDownK45DpasKernel<WT, 1, Threads, true>", k45)
         self.assertIn("if (FF == 256) return launch.template operator()<WT, 1>()", launch)
         self.assertIn("return launch.template operator()<WT, 2>()", launch)
+
+    def test_k45_kernel_order(self):
+        kernel = section("struct EsimdMoeDownK45DpasKernel {")
+        self.assertIn("grf_size<128>", kernel)
+        self.assertIn("for (int b = tid; b < nb; b += WG_TH)", kernel)
+        sub = kernel.split("for (int sub = 0; sub < 2; ++sub)", 1)[1]
+        loads, tiles = sub.split("for (int nt = 0; nt < N_TILES; ++nt)", 1)
+        self.assertIn("es::block_load<hf, 32>(act_hf", loads)
+        self.assertIn("decode_k45_scales_16", kernel)
+        self.assertIn("scale_bias_acc_8", tiles)
+        self.assertIn("WG_TH * N_TILES * 512", kernel)
+        self.assertIn("(nt * WG_TH + t) * 512 + c * 64", kernel)
 
     def test_kernel_order(self):
         kernel = section("struct EsimdMoeDownQ6KDpasKernel {")
@@ -198,6 +223,114 @@ class MoeQ6K(unittest.TestCase):
                 actual = down_stripe(bank, rows, 96, ff, 0, 64, 2)
                 actual.update(down_stripe(bank, rows, 96, ff, 64, 32, 2))
                 self.assertEqual(actual, expected)
+
+    def test_bit_exact_k45_down_nt1_vs_nt2(self):
+        for is_q5 in (False, True):
+            for n, ff, count in ((32, 256, 8), (32, 512, 1), (64, 768, 3), (96, 512, 8)):
+                with self.subTest(is_q5=is_q5, n=n, ff=ff, count=count):
+                    bank, rows = fixture_k45(is_q5, n, ff, count)
+                    expected = k45_down_stripe(is_q5, bank, rows, n, ff, 0, n, 1)
+                    if n == 96:
+                        actual = k45_down_stripe(is_q5, bank, rows, n, ff, 0, 64, 2)
+                        actual.update(k45_down_stripe(is_q5, bank, rows, n, ff, 64, 32, 2))
+                    else:
+                        actual = k45_down_stripe(is_q5, bank, rows, n, ff, 0, n, 2)
+                    self.assertEqual(actual, expected)
+
+
+def fixture_k45(is_q5, n, ff, count):
+    rng = random.Random(3185 if is_q5 else 3184)
+    block_bytes = 176 if is_q5 else 144
+    tile_bytes = 16 * block_bytes
+    bank = bytearray(rng.randbytes(2 * n * (ff // 256) * block_bytes))
+    for base in range(0, len(bank), tile_bytes):
+        for lane in range(16):
+            HALF.pack_into(bank, base + lane * 4, rng.uniform(-0.02, 0.02))
+            HALF.pack_into(bank, base + lane * 4 + 2, rng.uniform(-0.02, 0.02))
+    slots = (63, 2, 17, 0, 56, 19, 31, 8)[:count]
+    row = struct.Struct(f"<{ff}e")
+    rows = {s: row.unpack(row.pack(*(rng.uniform(-2, 2) for _ in range(ff)))) for s in slots}
+    return memoryview(bank), rows
+
+
+def accumulate_k45(is_q5, tile, lane, grp, sub, x, acc):
+    sb = grp * 2 + sub
+    nsh = sub * 4
+    d_u = HALF.unpack_from(tile, lane * 4)[0]
+    dm_u = HALF.unpack_from(tile, lane * 4 + 2)[0]
+    s0 = int.from_bytes(tile[64 + lane * 4:68 + lane * 4], "little")
+    s1 = int.from_bytes(tile[128 + lane * 4:132 + lane * 4], "little")
+    s2 = int.from_bytes(tile[192 + lane * 4:196 + lane * 4], "little")
+    if grp < 2:
+        sh = grp * 16 + sub * 8
+        sc = (s0 >> sh) & 63
+        mn = (s1 >> sh) & 63
+    else:
+        sh = (grp - 2) * 16 + sub * 8
+        b = (s2 >> sh) & 0xFF
+        sc = (b & 0x0F) | (((s0 >> sh) & 0xC0) >> 2)
+        mn = (b >> 4) | (((s1 >> sh) & 0xC0) >> 2)
+    d_s = ctypes.c_float(d_u * sc).value
+    dm_s = ctypes.c_float(dm_u * mn).value
+    sx = sum(x)
+    dot0 = 0.0
+    qs_off = (192 * 4 if is_q5 else 64 * 4) + grp * 512
+    qh_off = 64 * 4
+    for part in (0, 1):
+        sub_dot = 0.0
+        for ii in range(16):
+            qw = int.from_bytes(tile[qs_off + part * 256 + lane * 4 + (ii // 4) * 64:
+                                     qs_off + part * 256 + lane * 4 + (ii // 4) * 64 + 4], "little")
+            bshift = (ii % 4) * 8
+            qb = (qw >> bshift) & 0xFF
+            nib = (qb >> nsh) & 0x0F
+            if is_q5:
+                qhw = int.from_bytes(tile[qh_off + part * 256 + lane * 4 + (ii // 4) * 64:
+                                          qh_off + part * 256 + lane * 4 + (ii // 4) * 64 + 4], "little")
+                hb = (qhw >> bshift) & 0xFF
+                bit = ((hb >> sb) & 1) << 4
+                q = nib | bit
+            else:
+                q = nib
+            sub_dot = ctypes.c_float(sub_dot + q * x[part * 16 + ii]).value
+        dot0 = ctypes.c_float(dot0 + sub_dot).value
+    return fmaf(d_s, dot0, fmaf(-dm_s, sx, acc))
+
+
+def k45_down_stripe(is_q5, bank, rows, n, ff, first, width, tiles):
+    block_bytes = 176 if is_q5 else 144
+    tile_bytes = 16 * block_bytes
+    blocks = ff // 256
+    threads = 2 if ff >= 512 else 1
+    stripe = (n + first) * blocks * block_bytes
+    slots = list(rows)
+    out = [None] * ((max(slots) + 1) * width)
+    for wg in range(width // (16 * tiles)):
+        partial = [0.0] * (tiles * threads * 128)
+        for tid in range(threads):
+            for b in range(tid, blocks, threads):
+                for grp in range(4):
+                    for sub in range(2):
+                        k = b * 256 + (grp * 2 + sub) * 32
+                        activations = [rows[s][k:k + 32] for s in slots]
+                        for nt in range(tiles):
+                            base = stripe + ((wg * tiles + nt) * blocks + b) * tile_bytes
+                            tile = bank[base:base + tile_bytes]
+                            for c, x in enumerate(activations):
+                                for lane in range(16):
+                                    i = (nt * threads + tid) * 128 + c * 16 + lane
+                                    partial[i] = accumulate_k45(is_q5, tile, lane, grp, sub, x, partial[i])
+        for tid in range(threads):
+            for task in range(tid, len(slots) * tiles, threads):
+                c, nt = divmod(task, tiles)
+                for lane in range(16):
+                    i = nt * threads * 128 + c * 16 + lane
+                    value = partial[i] if threads == 1 else partial[i] + partial[i + 128]
+                    dst = slots[c] * width + (wg * tiles + nt) * 16 + lane
+                    if out[dst] is not None:
+                        raise AssertionError(f"duplicate store at {dst}")
+                    out[dst] = FLOAT.pack(value)
+    return {(s, first + col): out[s * width + col] for s in slots for col in range(width)}
 
 
 if __name__ == "__main__":

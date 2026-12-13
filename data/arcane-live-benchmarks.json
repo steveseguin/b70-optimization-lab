@@ -1,10 +1,10 @@
 {
-  "version": "v1.8f",
-  "wave": "Wave-18F",
-  "timestamp_utc": "2026-12-13T14:00:00+00:00",
+  "version": "v1.8g",
+  "wave": "Wave-18G",
+  "timestamp_utc": "2026-12-13T15:15:00+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.8f-dense-dpas-bounded-tail-400-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.8g-iq3s-aligned-hdr-363-kquant-moe-nt2-318-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -376,6 +376,14 @@
       "version": "v1.8f",
       "wave": "Wave-18F",
       "timestamp_utc": "2026-12-13T14:00:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.8g-iq3s-aligned-hdr-363-kquant-moe-nt2-318-receipts.json",
+      "sha256": "b4f300b3e9d7a4df383cbff3efdada031b5dfae2ae9ece1a2dbb0e2b79bbc398",
+      "version": "v1.8g",
+      "wave": "Wave-18G",
+      "timestamp_utc": "2026-12-13T15:15:00+00:00",
       "commit": null
     }
   ],
@@ -6934,6 +6942,117 @@
       "checks": {
         "verified": true,
         "promoted_default": true,
+        "parity_sha16_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8g-iq3s-aligned-hdr-363-kquant-moe-nt2-318-receipts.json#/track_b_kquant_moe_nt2_318/qwen4_ud4_tp2_balanced_n1_vs_n2_abba",
+      "model": "Qwen4-35B-A3B-UD-Q4_K_XL + DBlaze-FT",
+      "cards": "2x",
+      "mode": "balanced (--kv f16 --ctx 4096)",
+      "metrics": {
+        "m9_n1_p50_ms": 16.04,
+        "m9_n2_p50_ms": 16.135,
+        "m9_n1_p95_ms": 20.91,
+        "m9_n2_p95_ms": 16.265,
+        "m32_n1_p50_ms": 23.875,
+        "m32_n2_p50_ms": 23.82,
+        "m32_n1_p95_ms": 25.605,
+        "m32_n2_p95_ms": 24.18,
+        "m128_n1_p50_ms": 36.075,
+        "m128_n2_p50_ms": 35.025,
+        "m128_n1_p95_ms": 36.29,
+        "m128_n2_p95_ms": 35.185,
+        "m256_n1_p50_ms": 55.555,
+        "m256_n2_p50_ms": 52.685,
+        "m256_n1_p95_ms": 56.22,
+        "m256_n2_p95_ms": 53.405,
+        "prof_p256_n1_wall_ms": 60.584,
+        "prof_p256_n2_wall_ms": 49.719,
+        "prof_p256_n1_moe_down_ms": 9.084,
+        "prof_p256_n2_moe_down_ms": 6.713
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true,
+        "parity_sha16_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8g-iq3s-aligned-hdr-363-kquant-moe-nt2-318-receipts.json#/track_b_kquant_moe_nt2_318/qwen4_ud4_tp2_balanced_k45_isolated_abba",
+      "model": "Qwen4-35B-A3B-UD-Q4_K_XL + DBlaze-FT",
+      "cards": "2x",
+      "mode": "balanced",
+      "metrics": {
+        "m9_k45_off_p50_ms": 16.065,
+        "m9_k45_on_p50_ms": 16.2,
+        "m32_k45_off_p50_ms": 23.735,
+        "m32_k45_on_p50_ms": 23.745,
+        "m128_k45_off_p50_ms": 35.755,
+        "m128_k45_on_p50_ms": 35.17,
+        "m256_k45_off_p50_ms": 54.46,
+        "m256_k45_on_p50_ms": 52.7,
+        "decode_mean_off_tok_s": 340.1,
+        "decode_mean_on_tok_s": 341.59,
+        "code_off_tok_s": 381.2,
+        "code_on_tok_s": 383.61,
+        "math_off_tok_s": 423.83,
+        "math_on_tok_s": 425.0,
+        "prose_off_tok_s": 215.27,
+        "prose_on_tok_s": 216.17
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true,
+        "parity_sha16_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8g-iq3s-aligned-hdr-363-kquant-moe-nt2-318-receipts.json#/track_a_iq3s_aligned_v2_gate_363_373/iq3_1x_lossless_abba",
+      "model": null,
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "decode_mean_v2_0_tok_s": 204.8,
+        "decode_mean_v2_1_tok_s": 206.87,
+        "decode_warm_v2_0_tok_s": 206.66,
+        "p42_v2_0_ms": 71.79,
+        "p42_v2_1_ms": 76.25,
+        "prose_pf_v2_0_ms": 93.95,
+        "prose_pf_v2_1_ms": 102.45,
+        "p256_v2_0_ms": 94.06,
+        "p256_v2_1_ms": 93.98,
+        "seed42_v2_0_tok_s": 163.74,
+        "seed42_v2_1_tok_s": 164.98,
+        "prof_m41_v2_0_moe_down_ms": 20.926,
+        "prof_m41_v2_1_moe_down_ms": 25.07,
+        "prof_dec_v2_0_moe_down_ms": 2.425,
+        "prof_dec_v2_1_moe_down_ms": 2.43
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false,
+        "parity_sha16_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8g-iq3s-aligned-hdr-363-kquant-moe-nt2-318-receipts.json#/track_a_iq3s_aligned_v2_gate_363_373/iq3_2x_lossless_abba",
+      "model": null,
+      "cards": "2x",
+      "mode": "lossless",
+      "metrics": {
+        "decode_mean_v2_0_tok_s": 272.94,
+        "decode_mean_v2_1_tok_s": 273.59,
+        "p42_v2_0_ms": 46.33,
+        "p42_v2_1_ms": 48.26,
+        "prose_pf_v2_0_ms": 60.23,
+        "prose_pf_v2_1_ms": 64.28,
+        "p256_v2_0_ms": 69.12,
+        "p256_v2_1_ms": 68.98
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false,
         "parity_sha16_all_match": true
       }
     }
