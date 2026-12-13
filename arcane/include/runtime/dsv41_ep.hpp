@@ -8,7 +8,7 @@
 //   oracles for the target (six slots) and DSpark (three slots), adding shexp last.
 // Part B (SYCL): Dsv41Ep6Comm, four collective primitives. Every primitive moves bytes only (memcpy), so the
 //   staged and P2P transports are 0-ULP identical by construction; the only arithmetic is the owner-side
-//   ordered combine kernel, which is the same kernel on both transports.
+//   ordered combine, which folds the same slots in the same order on both transports.
 //
 // Transport (B70_DSV41_EP_P2P):
 //   auto (default) Level Zero IPC peer reads on directed edges between distinct physical devices where
@@ -18,6 +18,8 @@
 //   B70_DSV41_EP_GATHER_RUNS=0 restores one owner gather copy per hit.
 //   B70_DSV41_CAND_SHARE=0 restores independent candidate exports for the two mirrors.
 //   B70_DSV41_EP_OVERLAP=0 restores waited dispatch and per-rank gather fences.
+//   B70_DSV41_EP_PARALLEL_PULL=0 pairs each pull with its local expert submission.
+//   B70_DSV41_EP_LARGE_DIRECT_COMBINE=0 restores the gather above 96 slots.
 //   Queues sharing one SYCL context (the --single-card 6-queue test) use direct device copies unless mode 0.
 //   Pull model: the producer stages into its OWN exported exchange region (dedicated zeMemAllocDevice BO, so
 //   exporting never exports a SYCL USM pool), waits (producer-ready), then the reader copies from its IPC import
@@ -35,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +47,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -90,6 +94,50 @@ inline constexpr int kHeadOwnerRank = 5;
 inline constexpr int kSource20OwnerRank = 3;
 inline constexpr std::array<int, 2> kSource20MirrorRanks = {4, 5};
 inline constexpr int kStreamFloats = kHcStreams * kEmbd;  // 20480 per token
+
+struct RankCopyTiming {
+    double enq_ms = 0, wait_ms = 0;
+    size_t bytes = 0;
+    double batch_ms = 0;  // wall time on the first rank of each window
+};
+
+// A pageable blob can be released by the caller as soon as this returns or throws.
+// Submissions are contiguous, so [first, touched_end) includes even a partial submit.
+template <class ValidateFn, class QueueFn, class SubmitFn>
+void hc_batched_rank_copies(int nr, int batch_width, ValidateFn&& validate_rank, QueueFn&& get_q,
+                            SubmitFn&& submit_rank, RankCopyTiming* timings = nullptr) {
+    if (nr <= 0) return;
+    const int width = std::clamp(batch_width, 1, nr);
+    for (int r = 0; r < nr; ++r) validate_rank(r);
+    using Clock = std::chrono::steady_clock;
+    const auto start = [&] { return timings ? Clock::now() : Clock::time_point{}; };
+    const auto elapsed = [](auto t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    for (int first = 0; first < nr; ) {
+        const int end = first + std::min(nr - first, width);
+        int touched_end = first;
+        const auto batch_t0 = start();
+        try {
+            for (int r = first; r < end; ++r) {
+                touched_end = r + 1;
+                const auto t0 = start();
+                submit_rank(r);
+                if (timings) timings[r].enq_ms = elapsed(t0);
+            }
+            for (int r = first; r < end; ++r) {
+                const auto t0 = start();
+                get_q(r).wait_and_throw();
+                if (timings) timings[r].wait_ms = elapsed(t0);
+            }
+        } catch (...) {
+            for (int r = first; r < touched_end; ++r) {
+                try { get_q(r).wait(); } catch (...) {}
+            }
+            throw;
+        }
+        if (timings) timings[first].batch_ms = elapsed(batch_t0);
+        first = end;
+    }
+}
 
 static_assert(kExpertsPerRank * kEpRanks == kTotalExperts);
 static_assert(kTopK == kEpRanks, "combine folds exactly six slots");
@@ -826,6 +874,91 @@ inline sycl::event launch_direct_combine(sycl::queue& q, const float* p0, const 
     else return launch.template operator()<false, false>();
 }
 
+// Full chunks use the idle gather region for a device slot table. Keep the inline
+// map kernel above independent so decode and verify never need an upload.
+template <int TopK, bool HasShexp, bool Vec4>
+struct Dsv41EpDirectCombinePtrKernel {
+    const float *p0, *p1, *p2, *p3, *p4, *p5;
+    const float* shexp;
+    float* out;
+    const uint16_t* slot_map;
+    size_t n_items;
+    int D;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using Value = std::conditional_t<Vec4, sycl::float4, float>;
+        const size_t i = it.get_global_id(0);
+        if (i >= n_items) return;
+        const size_t stride = Vec4 ? size_t(D >> 2) : size_t(D);
+        const size_t m = i / stride, d = i - m * stride;
+        const size_t base = m * TopK;
+        const auto load = [&](size_t slot_idx) -> Value {
+            const uint16_t e = slot_map[slot_idx];
+            const int r = int(e & 7u);
+            const float* pr = r == 0 ? p0 : r == 1 ? p1 : r == 2 ? p2 : r == 3 ? p3 : r == 4 ? p4 : p5;
+            return reinterpret_cast<const Value*>(pr)[size_t(e >> 3) * stride + d];
+        };
+        Value acc = load(base);
+        #pragma unroll
+        for (int k = 1; k < TopK; ++k) acc = acc + load(base + k);
+        if constexpr (HasShexp) acc = acc + reinterpret_cast<const Value*>(shexp)[i];
+        else acc = acc + Value(0.0f);
+        reinterpret_cast<Value*>(out)[i] = acc;
+    }
+};
+
+template <int TopK>
+inline sycl::event launch_direct_combine_ptr(sycl::queue& q, const float* p0, const float* p1, const float* p2,
+                                             const float* p3, const float* p4, const float* p5, const float* shexp,
+                                             float* out, const uint16_t* d_slot_map, const uint16_t* host_slot_map,
+                                             int M, int D, int max_M) {
+    static_assert(TopK == kTopK || TopK == kDsparkTopK);
+    detail::require(q.is_in_order(), "EP6 pointer combine: queue must be in-order");
+    detail::require(M >= 1 && M <= max_M && D >= 1 && out && d_slot_map && host_slot_map,
+                    "EP6 pointer combine: invalid shape or null pointer");
+    const size_t slots = checked_mul(size_t(M), TopK, "EP6 pointer combine slot overflow");
+    const size_t slot_bytes = checked_mul(slots, sizeof(uint16_t), "EP6 pointer combine map overflow");
+    const size_t row_bytes = checked_mul(size_t(D), sizeof(float), "EP6 pointer combine row overflow");
+    const size_t bytes = checked_mul(size_t(M), row_bytes, "EP6 pointer combine byte overflow");
+    detail::require(!ranges_overlap_bytes(shexp, bytes, out, bytes) &&
+                    !ranges_overlap_bytes(shexp, bytes, d_slot_map, slot_bytes) &&
+                    !ranges_overlap_bytes(d_slot_map, slot_bytes, out, bytes),
+                    "EP6 pointer combine: overlapping shexp, slot map or output");
+    const float* rank_ptrs[kEpRanks] = {p0, p1, p2, p3, p4, p5};
+    const auto aligned16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
+    bool vec4 = D % 4 == 0 && aligned16(shexp) && aligned16(out);
+    for (size_t s = 0; s < slots; ++s) {
+        const uint16_t e = host_slot_map[s];
+        const int r = int(e & 7u);
+        const size_t h = size_t(e >> 3);
+        detail::require(r < kEpRanks && h < slots, "EP6 pointer combine: invalid rank or hit");
+        const float* pr = rank_ptrs[r];
+        const size_t need_bytes = checked_mul(h + 1, row_bytes, "EP6 pointer combine span overflow");
+        detail::require(pr && !ranges_overlap_bytes(pr, need_bytes, out, bytes) &&
+                        !ranges_overlap_bytes(pr, need_bytes, d_slot_map, slot_bytes),
+                        "EP6 pointer combine: missing or overlapping active rank buffer");
+        vec4 &= aligned16(pr);
+    }
+    const size_t n_items = bytes / sizeof(float) / (vec4 ? 4 : 1);
+    constexpr size_t wg = 256;
+    detail::require(n_items <= SIZE_MAX - (wg - 1), "EP6 pointer combine: grid overflow");
+    const sycl::nd_range<1> range{sycl::range<1>{(n_items + wg - 1) / wg * wg}, sycl::range<1>{wg}};
+    auto launch = [&]<bool HasShexp, bool Vec4>() -> sycl::event {
+        return q.parallel_for(range, Dsv41EpDirectCombinePtrKernel<TopK, HasShexp, Vec4>{
+            p0, p1, p2, p3, p4, p5, shexp, out, d_slot_map, n_items, D});
+    };
+    if (shexp && vec4) return launch.template operator()<true, true>();
+    if (shexp) return launch.template operator()<true, false>();
+    if (vec4) return launch.template operator()<false, true>();
+    return launch.template operator()<false, false>();
+}
+
 inline void launch_ep6_combine(sycl::queue& q, const float* gather, const float* shexp, float* out, int M,
                                int D = kEmbd) {
     detail::launch_combine<Dsv41EpCombineKernel>(q, gather, shexp, out, M, D, kTopK);
@@ -1425,6 +1558,8 @@ public:
 
     sycl::queue& queue(int r) const { return q(r); }
     bool overlap_enabled() const noexcept { return overlap_; }
+    bool parallel_pull_enabled() const noexcept { return parallel_pull_; }
+    bool large_direct_combine_enabled() const noexcept { return large_direct_combine_; }
     bool direct_combine_enabled() const noexcept { return direct_combine_; }
     bool async_combine_enabled() const noexcept { return async_combine_; }
     bool preexport_x_enabled() const noexcept { return preexport_x_; }
@@ -1448,6 +1583,7 @@ public:
     bool can_gpu_route_dspark_ep6(int M) const noexcept {
         return draft_gpu_route_ && can_gpu_route_ep6(M) && static_cast<size_t>(M) * kDsparkTopK <= kGpuRouteMaxSlots;
     }
+    size_t per_rank_bytes() const noexcept { return region_bytes_; }
     size_t total_exchange_bytes() const noexcept { return region_bytes_ * static_cast<size_t>(kEpRanks); }
     const EpPrimitiveStats& stats(int primitive) const { return stats_.at(static_cast<size_t>(primitive)); }
     const EpSubProfile& sub_profile() const noexcept { return sub_prof_; }
@@ -2100,12 +2236,16 @@ private:
             }
             if (overlap_) {
                 on_owner_ready();
-                // Each in-order peer queue consumes its own pull immediately. Leave
-                // the waited pageable uploads until all peer work is in flight.
+                // A local expert can wait for pageable metadata on its in-order
+                // queue. Start every direct DMA before the first such wait.
+                if (parallel_pull_) {
+                    for (int r = 0; r < kEpRanks; ++r)
+                        if (r != owner_rank && active(r) && peer_ok_[r][owner_rank]) pull(r);
+                }
                 for (bool direct : {true, false}) {
                     for (int r = 0; r < kEpRanks; ++r) {
                         if (r == owner_rank || !active(r) || peer_ok_[r][owner_rank] != direct) continue;
-                        pull(r);
+                        if (!parallel_pull_ || !direct) pull(r);
                         run(r);
                     }
                 }
@@ -2119,27 +2259,47 @@ private:
                 if (r == owner_rank || active(r)) q(r).wait_and_throw();
             const double tp_comb0 = profile_ep_ ? now_s() : 0.0;
 
-            bool can_direct = direct_combine_ && (static_cast<size_t>(M) * TopK <= kDirectCombineMaxSlots);
+            const size_t slots = static_cast<size_t>(M) * TopK;
+            const bool large = slots > kDirectCombineMaxSlots;
+            bool can_direct = direct_combine_ && (!large || large_direct_combine_);
             for (int r = 0; can_direct && r < kEpRanks; ++r) {
-                if (r != owner_rank && !plan.rank_hits[r].empty() && !peer_ok_[owner_rank][r]) can_direct = false;
+                if ((r != owner_rank && active(r) && !peer_ok_[owner_rank][r]) || plan.rank_hits[r].size() > 8192)
+                    can_direct = false;
             }
             if (can_direct) {
-                EpDirectSlotMap96 slot_map{};
-                for (int r = 0; r < kEpRanks; ++r) {
-                    const auto& hits = plan.rank_hits[r];
-                    for (size_t j = 0; j < hits.size(); ++j) {
-                        const int slot = hits[j].token_idx * TopK + hits[j].slot_idx;
-                        slot_map.set(slot, uint16_t((uint16_t(r) & 7u) | (uint16_t(j) << 3)));
+                const auto pack = [&](auto set) {
+                    for (int r = 0; r < kEpRanks; ++r) {
+                        const auto& hits = plan.rank_hits[r];
+                        for (size_t j = 0; j < hits.size(); ++j) {
+                            const int slot = hits[j].token_idx * TopK + hits[j].slot_idx;
+                            set(slot, uint16_t((uint16_t(r) & 7u) | (uint16_t(j) << 3)));
+                        }
                     }
-                }
+                };
                 const auto ptr_for = [&](int r) -> const float* {
                     if (plan.rank_hits[r].empty()) return reinterpret_cast<const float*>(own(owner_rank) + off_hit_[ph]);
                     const uint8_t* base = (r == owner_rank) ? own(r) : peer(owner_rank, r);
                     return reinterpret_cast<const float*>(base + off_hit_[ph]);
                 };
-                sycl::event cev = launch_direct_combine<TopK>(qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3),
-                                                              ptr_for(4), ptr_for(5), owner_shexp_dev, owner_out_dev,
-                                                              slot_map, M, kEmbd);
+                const auto launch = [&]() -> sycl::event {
+                    if (!large) {
+                        EpDirectSlotMap96 slot_map{};
+                        pack([&](int slot, uint16_t e) { slot_map.set(slot, e); });
+                        return launch_direct_combine<TopK>(qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3),
+                                                           ptr_for(4), ptr_for(5), owner_shexp_dev, owner_out_dev,
+                                                           slot_map, M, kEmbd);
+                    }
+                    // The phase fence above protects this scratch, and last_gather_dev
+                    // waits for the combine before reconstructing the gathered rows.
+                    pack([&](int slot, uint16_t e) { host_slot_map_[size_t(slot)] = e; });
+                    auto* d_slot_map = reinterpret_cast<uint16_t*>(own(owner_rank) + off_gather_[ph]);
+                    qo.memcpy(d_slot_map, host_slot_map_.data(), slots * sizeof(uint16_t));
+                    qo.wait_and_throw();
+                    return launch_direct_combine_ptr<TopK>(qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3),
+                                                           ptr_for(4), ptr_for(5), owner_shexp_dev, owner_out_dev,
+                                                           d_slot_map, host_slot_map_.data(), M, kEmbd, max_M_);
+                };
+                const sycl::event cev = launch();
                 if (async_combine_) {
                     phase_combine_ev_[static_cast<size_t>(ph)] = cev;
                     phase_combine_valid_[static_cast<size_t>(ph)] = true;
@@ -2214,6 +2374,8 @@ private:
     const bool coalesce_gather_ = ep6_gather_runs_enabled(std::getenv("B70_DSV41_EP_GATHER_RUNS"));
     const bool share_cand_ = env_flag_on_default_true("B70_DSV41_CAND_SHARE");
     const bool overlap_ = env_flag_on_default_true("B70_DSV41_EP_OVERLAP");
+    const bool parallel_pull_ = env_flag_on_default_true("B70_DSV41_EP_PARALLEL_PULL");
+    const bool large_direct_combine_ = env_flag_on_default_true("B70_DSV41_EP_LARGE_DIRECT_COMBINE");
     const bool direct_combine_ = env_flag_on_default_true("B70_DSV41_EP_DIRECT_COMBINE");
     const bool async_combine_ = env_flag_on_default_true("B70_DSV41_EP_ASYNC_COMBINE");
     const bool preexport_x_ = env_flag_on_default_true("B70_DSV41_EP_PREEXPORT_X");
@@ -2250,6 +2412,7 @@ private:
     bool peer_ok_[kEpRanks][kEpRanks] = {};
     std::array<std::array<std::string, kEpRanks>, kEpRanks> edge_why_{};
     std::array<PageAlignedBuffer<uint8_t>, kEpRanks> host_stage_{};
+    PageAlignedBuffer<uint16_t> host_slot_map_{};
     size_t stage_bytes_ = 0;
     size_t region_bytes_ = 0;
     uint32_t tag_base_ = 0;
@@ -2360,6 +2523,7 @@ private:
     }
 
     void allocate_and_connect() {
+        host_slot_map_.resize(static_cast<size_t>(max_M_) * kTopK);
         for (auto& h : host_stage_) h.resize(stage_bytes_);
         // Which edges are candidates for IPC (different SYCL contexts, mode != Off)?
         bool want_ipc = false;
@@ -2552,6 +2716,7 @@ private:
             try { sycl::free(b.base, q(r)); } catch (...) {}
             b.base = nullptr;
         }
+        host_slot_map_.resize(0);
         for (auto& h : host_stage_) h.reset();
     }
 

@@ -20,6 +20,7 @@
 // kVerifyChunkMax rows, routed experts with independent M=1 dots, so a token's arithmetic does not depend on how the prompt
 // was split into chunks. EP6 transport moves bytes only; staged and P2P give the same bits (B70_TP_P2P=0 forces staged).
 // Balanced lets launch_gemm select XMX for multi-row prefill. Decode and target verification keep exact rows.
+// B70_DSV41_PREFILL_CHUNK limits prompt slices after preflight. Allocations and verification use max_chunk.
 //
 // Host memory (15 GiB host): 16 MiB pageable staging per loader, one waited copy at a time per queue.
 // Parallel readers release a block only after all six slices land. Include ONLY from mla_moe_tu.cpp.
@@ -41,6 +42,7 @@
 // Host prefix cache (Wave-18I, B70_HOST_CACHE): per rank the raw window rings, the compressed KV source rows [0,
 // pos / ratio) plus the ratio-2 pending pair on odd positions, the source-20 mirrors and the DSpark rings. Restore
 // clears only state missing from the matched prefix (Steve Seguin, PR #410, d810cec24f).
+// B70_DSV41_HC_COPY_CONCURRENCY defaults to one rank per window. Save and restore can override it separately.
 //
 // Balanced MLA (Wave-18K, B70_DSV41_BALANCED_MLA_DPAS=1) groups 16 heads of one token for decode, verify
 // and prefill. B70_DSV41_BALANCED_MLA_VARIANT splits both Q and P (1) or only Q (2) for FP16 DPAS.
@@ -104,6 +106,11 @@ inline constexpr int kEngramCols = 24, kEngramWidth = 256, kEngramIn = kEngramCo
 inline constexpr int kEngramOut = (kHc + 1) * kEmbd;
 inline constexpr int kSwa = 128, kTopKRows = 512, kCandBlock = 8, kCandTopKBlocks = 2048, kCandSource = 20;
 inline constexpr int kDefaultChunk = 256, kMaxChunk = 256;
+constexpr int prefill_width(int requested, int capacity) noexcept {
+    return requested > 0 ? std::clamp(requested, 1, capacity) : capacity;
+}
+static_assert(prefill_width(0, 128) == 128 && prefill_width(-1, 64) == 64 &&
+              prefill_width(1, 256) == 1 && prefill_width(127, 256) == 127 && prefill_width(256, 64) == 64);
 inline constexpr int kExpertBatch = 64;
 inline constexpr int kVerifyMax = 6;      // DSpark verify rows: cur_tok + at most 5 drafts
 inline constexpr int kTapLayer0 = 37;     // DSpark taps: HC means at the input of blocks 37, 38, 39
@@ -385,6 +392,9 @@ class DeepSeek41Graph final : public ModelGraph {
     ModelConfig cfg;
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
     bool explicit_max_chunk_ = false;
+    int prefill_chunk_env_ = env_int("B70_DSV41_PREFILL_CHUNK", 0);
+    bool vram_log_ = env_flag("B70_DSV41_VRAM_LOG", false);
+    bool ready_ = false;
     bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
     bool balanced_mode_ = false, balanced_fused_hits = true;
     // Balanced XMX routed MoE: the env lever, the current routed-bank layout, and whether that layout is known
@@ -431,12 +441,19 @@ class DeepSeek41Graph final : public ModelGraph {
     int tap_first_ = 0, tap_rows_ = 0;   // this pass: chunk rows [tap_first_, tap_first_ + tap_rows_) feed the taps
     int verify_rows_ = 0;                // > 0 during a verify pass: exact rows + rollback saves
 
-    // ---- host prefix cache: the prompt of the prefill_tokens call in progress (hc_glue::prefill only restores an
+    // ---- host prefix cache: the prompt of the prefill_tokens call in progress (dsv41_prefill only restores an
     // entry whose tokens equal its prefix), read by hc_after_restore to replay the Engram history.
     bool fast_restore_reset_ = env_flag("B70_DSV41_FAST_RESTORE_RESET", true);
     bool hc_profile_ = env_flag("B70_DSV41_HC_PROFILE", false);
-    double hc_prof_reset_ms_ = 0, hc_prof_copy_t0_ = 0;
-    size_t hc_prof_cleared_bytes_ = 0, hc_prof_copied_bytes_ = 0;
+    const int hc_base_conc = std::clamp(env_int("B70_DSV41_HC_COPY_CONCURRENCY", 1), 1, dsv41_graph_detail::kRanks);
+    const int hc_restore_conc_ = std::clamp(env_int("B70_DSV41_HC_RESTORE_CONCURRENCY", hc_base_conc),
+                                            1, dsv41_graph_detail::kRanks);
+    const int hc_save_conc_ = std::clamp(env_int("B70_DSV41_HC_SAVE_CONCURRENCY", hc_base_conc),
+                                         1, dsv41_graph_detail::kRanks);
+    using CopyTimings = std::array<dsv41_ep::RankCopyTiming, dsv41_graph_detail::kRanks>;
+    CopyTimings hc_prof_restore_timings_{};
+    double hc_prof_reset_ms_ = 0, hc_prof_copy_t0_ = 0, hc_prof_copy_end_ = 0;
+    size_t hc_prof_cleared_bytes_ = 0, hc_prof_copied_bytes_ = 0, hc_prof_saved_bytes_ = 0;
     const int32_t* restore_tokens_ptr_ = nullptr;
     size_t restore_tokens_n_ = 0;
 
@@ -476,6 +493,7 @@ class DeepSeek41Graph final : public ModelGraph {
     };
     using DenseBuffer = std::unique_ptr<uint8_t, DenseBufferFree>;
     DenseBuffer packed_head_{nullptr, DenseBufferFree{nullptr}};
+    size_t packed_head_bytes_ = 0;
     DevWeight raw_head_;
     float* output_norm = nullptr;
     std::array<dsv41_attn::RawWindowCache, dsv41_graph_detail::kLayers> windows{};
@@ -1145,6 +1163,7 @@ class DeepSeek41Graph final : public ModelGraph {
                 }
                 if (separate_head) {
                     packed_head_ = std::move(tmp);
+                    packed_head_bytes_ = cap;
                     w.ptr = packed_head_.get();
                 }
             });
@@ -1323,6 +1342,36 @@ class DeepSeek41Graph final : public ModelGraph {
 
     static size_t free_bytes(const DeviceContext& d) {
         return d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+    }
+    void log_rank_vram(const char* phase) {
+        using namespace dsv41_graph_detail;
+        constexpr double GiB = double(1ull << 30);
+        for (auto& d : devs) d.q.wait_and_throw();
+        std::array<size_t, kRanks> avail{}, usm{};
+        size_t tracked = 0;
+        for (size_t r = 0; r < kRanks; ++r) {
+            avail[r] = free_bytes(devs[r]);
+            usm[r] = devs[r].total_vram_bytes + ranks[r].extra_vram + (ep_comm ? ep_comm->per_rank_bytes() : 0);
+            if (dspark) {
+                // The drafter runs this same allocation plan with exactly 4 MiB of preflight-only slack.
+                usm[r] += DeepSeek41DsparkDrafter::estimate_vram_bytes(int(r), *dspark_header_) - (size_t{4} << 20);
+            }
+            if (r == dsv41_ep::kHeadOwnerRank && packed_head_) usm[r] += packed_head_bytes_;
+            tracked += usm[r];
+        }
+        if (tracked != total_vram_bytes())
+            std::fprintf(stderr, "[DeepSeek41] WARN: rank allocations total %zu bytes, graph reports %zu\n",
+                         tracked, total_vram_bytes());
+        const size_t min_free = *std::min_element(avail.begin(), avail.end());
+        std::fprintf(stderr, "[DeepSeek41] vram phase=%s", phase);
+        if (vram_log_) {
+            for (int r = 0; r < kRanks; ++r) std::fprintf(stderr, " r%d_free=%.3f", r, avail[r] / GiB);
+            std::fprintf(stderr, " GiB |");
+            for (int r = 0; r < kRanks; ++r) std::fprintf(stderr, " r%d_usm=%.3f", r, usm[r] / GiB);
+            std::fprintf(stderr, " GiB |");
+        }
+        std::fprintf(stderr, " rank5_free=%.3f min_free=%.3f GiB\n", avail[dsv41_ep::kHeadOwnerRank] / GiB,
+                     min_free / GiB);
     }
     static size_t reserve_bytes(const DeviceContext& d) { return d.total_mem() - d.vram_limit(); }
     static void check_reserve(const DeviceContext& d, const char* when) {
@@ -1540,17 +1589,21 @@ class DeepSeek41Graph final : public ModelGraph {
         sample_histories_.resize(1);
         if (!set_quality_mode(int(initial_mode.value_or(QualityMode::Lossless)), -1, -1.0f))
             throw std::invalid_argument("DeepSeek41: unsupported initial quality mode");
+        log_rank_vram("ready");
+        ready_ = true;
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
-        std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
-                     "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
+        std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d prefill_chunk=%d ctx=%d kv=f16 "
+                     "row_invariant=%d parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
-                     "async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d balanced_moe_dpas=%d "
-                     "balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d) fast_restore_reset=%d\n",
-                     now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
+                     "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
+                     "balanced_moe_dpas=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d) "
+                     "fast_restore_reset=%d\n",
+                     now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
                      int(fused_routed_hits), int(group_routed_hits), int(uniform_cnt_hits), int(fuse_k23_hits),
-                     int(ep_comm->direct_combine_enabled()), int(ep_comm->async_combine_enabled()),
+                     int(ep_comm->direct_combine_enabled()), int(ep_comm->parallel_pull_enabled()),
+                     int(ep_comm->large_direct_combine_enabled()), int(ep_comm->async_combine_enabled()),
                      int(ep_comm->target_gpu_route_enabled()), int(ep_comm->draft_gpu_route_enabled()),
                      int(ep_comm->gpu_mailbox_ready()), int(balanced_moe_dpas_), int(balanced_dense_dpas_),
                      int(balanced_dspark_dpas_), int(balanced_mla_dpas_), balanced_mla_variant_,
@@ -2513,7 +2566,7 @@ private:
         if (!moe_layout_valid_)
             throw std::runtime_error("DeepSeek41: routed-expert layout is unknown after a failed XMX repack; "
                                      "restart the engine");
-        // Fail closed until every cache is cleared (also the host-cache restore path: hc_before_restore).
+        // Fail closed until every cache is cleared or restored.
         state_valid = false;
         hc.invalidate();
         for (auto& d : devs) d.q.wait_and_throw();
@@ -2525,7 +2578,6 @@ private:
     void finish_reset() {
         for (auto& d : devs) d.q.wait_and_throw();
         if (ep_comm) ep_comm->reset_gpu_route_state();
-        cur_pos = 0;
         k_sel.fill(0);
         last_k_blk = 0;
         last_commit20 = {};
@@ -2537,8 +2589,7 @@ private:
         const double t0 = hc_profile_ ? now_s() : 0.0;
         if (hc_profile_) hc_prof_cleared_bytes_ = 0;
         if (!fast_restore_reset_ || pos <= 0 || pos > max_ctx) {
-            reset();
-            state_valid = false;
+            clear_all_caches();
             if (hc_profile_) {
                 for (const auto& rk : ranks) hc_prof_cleared_bytes_ += rk.extra_vram;
                 if (dspark)
@@ -2559,15 +2610,10 @@ private:
             finish_reset();
         }
         // Both paths stay invalid until every rank has drained and Engram history has been rebuilt.
-        if (hc_profile_) {
-            hc_prof_copied_bytes_ = 0;
-            hc_prof_copy_t0_ = now_s();
-            hc_prof_reset_ms_ = (hc_prof_copy_t0_ - t0) * 1e3;
-        }
+        if (hc_profile_) hc_prof_reset_ms_ = (now_s() - t0) * 1e3;
     }
 
-public:
-    void reset() override {
+    void clear_all_caches() {
         begin_reset();
         for (const Block& b : blocks) {
             auto& q = devs[size_t(b.owner)].q;
@@ -2578,6 +2624,12 @@ public:
             mirrors[size_t(i)].reset(devs[size_t(dsv41_ep::kSource20MirrorRanks[size_t(i)])].q);
         if (dspark) dspark->reset(devs[size_t(dsv41_ep::kHeadOwnerRank)].q);
         finish_reset();
+    }
+
+public:
+    void reset() override {
+        clear_all_caches();
+        cur_pos = 0;
         state_valid = true;
         hc.on_reset();
     }
@@ -2589,7 +2641,10 @@ public:
     bool supports_json_schema() const override { return true; }
     int current_pos() const override { return cur_pos; }
     int slot_ctx_limit() const override { return max_ctx; }
-    int max_prefill_chunk() const override { return max_chunk; }
+    int effective_prefill_chunk() const noexcept {
+        return dsv41_graph_detail::prefill_width(prefill_chunk_env_, max_chunk);
+    }
+    int max_prefill_chunk() const override { return effective_prefill_chunk(); }
     int active_moe_top_k() const override { return cfg.expert_used_count; }
     // UniversalEngine supplies the startup mode just after construction. Later changes require an empty sequence.
     bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
@@ -2618,7 +2673,9 @@ public:
             }
             throw;
         }
+        const bool changed = balanced_mode_ != want_bal;
         balanced_mode_ = want_bal;
+        if (ready_ && changed) log_rank_vram(want_bal ? "mode_balanced" : "mode_lossless");
         return true;
     }
 
@@ -2632,7 +2689,7 @@ public:
     bool supports_host_prefill() const override { return true; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk_in) override {
-        // hc_glue::prefill restores only an entry whose tokens equal tokens[0, pos): hc_after_restore replays the
+        // dsv41_prefill restores only an entry whose tokens equal tokens[0, pos): hc_after_restore replays the
         // Engram history from them. Cleared on every exit.
         struct RestoreTokens {
             DeepSeek41Graph& g;
@@ -2643,14 +2700,59 @@ public:
         } guard{*this};
         restore_tokens_ptr_ = tokens;
         restore_tokens_n_ = n;
-        return hc_glue::prefill(*this, tokens, n, max_chunk_in, max_chunk);
+        return dsv41_prefill(tokens, n, max_chunk_in, effective_prefill_chunk());
     }
     void finish_request() override {
-        if (hc.active(1)) (void)hc_glue::save_snapshot(*this, -1);
+        if (hc.active(1)) (void)dsv41_save_snapshot(-1);
     }
 
-    int hc_wide_slots() const noexcept { return 1; }
-    int hc_max_ctx() const noexcept { return max_ctx; }
+    // Keep the shared cache's prefix and sampling rules. Only the rank-copy schedule is model-specific.
+    int32_t dsv41_prefill(const int32_t* tokens, size_t n, int max_chunk_in, int chunk_cap) {
+        hc.last = {};
+        if (!tokens || n == 0) return -1;
+        if (n > size_t(std::max(0, max_ctx - cur_pos)))
+            throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        const size_t width = size_t(std::clamp(max_chunk_in, 1, chunk_cap));
+        const bool sampling = sampling_active() || json_active();
+        const size_t lookup_n = sampling ? n - 1 : n;  // recompute the last row with the current sampler/schema
+        size_t restored = 0;
+        int32_t next_tok = -1;
+        if (hc.active(1) && cur_pos == 0 && lookup_n) {
+            if (const auto* hit = hc.cache.find_longest_prefix(hc_key(), tokens, lookup_n, true, sampling)) {
+                const double t0 = now_s();
+                try {
+                    dsv41_restore_snapshot(*hit);
+                } catch (...) {
+                    try { reset(); } catch (...) {}
+                    throw;
+                }
+                hc.last.restore_ms = (now_s() - t0) * 1e3;
+                restored = hit->tokens.size();
+                if (restored == n) next_tok = hit->next_tok;
+            }
+        }
+        if (restored < n) {
+            struct FutureGuard {
+                DeepSeek41Graph& g;
+                ~FutureGuard() { g.set_prefill_future_tokens(0); }
+            } guard{*this};
+            for (size_t off = restored; off < n; ) {
+                const size_t chunk = std::min(width, n - off);
+                const size_t rem = n - off - chunk;  // bounded by max_ctx
+                set_prefill_future_tokens(int(rem));
+                next_tok = forward_chunk(tokens + off, int(chunk), rem == 0);
+                off += chunk;
+            }
+            if (hc.active(1) && !sampling) {
+                const double t0 = now_s();
+                if (dsv41_save_snapshot(next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
+            }
+        }
+        hc.last.restored = restored;
+        hc.last.evaluated = n - restored;
+        return next_tok;
+    }
+
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k = hc_glue::make_key(false);
         k.quality_mode = balanced_mode_ ? 1 : 0;
@@ -2659,6 +2761,8 @@ public:
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
+        if (balanced_mode_ && effective_prefill_chunk() != max_chunk)
+            k.decode_wire_req |= effective_prefill_chunk() << 8;
         return k;
     }
     int hc_ranks() const noexcept { return dsv41_graph_detail::kRanks; }
@@ -2699,11 +2803,111 @@ public:
                      size_t(DeepSeek41DsparkDrafter::kInjectMax) * kHeadDim * sizeof(sycl::half));
         return off;
     }
-    void hc_copy(int r, bool to_dev, void* dev, uint8_t* host, size_t bytes, bool vmm) {
-        hc_glue::copy_slice(devs[size_t(r)].q, to_dev, dev, host, bytes, vmm, nullptr, 0);
-        if (hc_profile_ && to_dev) hc_prof_copied_bytes_ += bytes;
+
+    size_t hc_rank_bytes(int r, int pos) {
+        return hc_visit(r, pos, [](void*, size_t, size_t, bool) noexcept {});
     }
-    void hc_before_restore(int pos) { reset_for_restore(pos); }
+
+    void hc_copy_ranks(const HostCacheEntry& entry, int pos, bool to_dev, CopyTimings& timings) {
+        const int width = to_dev ? hc_restore_conc_ : hc_save_conc_;
+        if (entry.rank_blobs.size() != size_t(hc_ranks())) throw std::runtime_error("host cache: rank count drift");
+        auto validate = [&](int r) {
+            const auto& blob = entry.rank_blobs[size_t(r)];
+            if (!blob.data() || blob.count != hc_rank_bytes(r, pos))
+                throw std::runtime_error("host cache: snapshot layout mismatch");
+        };
+        auto submit = [&](int r) {
+            if (hc_profile_ && r == 0) hc_prof_copy_t0_ = now_s();
+            const auto& blob = entry.rank_blobs[size_t(r)];
+            const size_t got = hc_visit(r, pos, [&](void* dev, size_t off, size_t bytes, bool) {
+                if (off > blob.count || bytes > blob.count - off) throw std::logic_error("host cache: slice overflow");
+                // copy_slice's host parameter is mutable in both directions. Restore only reads the blob.
+                auto* host = const_cast<uint8_t*>(blob.data()) + off;
+                hc_glue::copy_slice(devs[size_t(r)].q, to_dev, dev, host, bytes, false, nullptr, 0);
+            });
+            if (got != blob.count) throw std::logic_error("host cache: snapshot size drift");
+            if (hc_profile_) timings[r].bytes = got;
+        };
+        dsv41_ep::hc_batched_rank_copies(hc_ranks(), width, validate,
+            [&](int r) -> sycl::queue& { return hc_queue(r); }, submit, hc_profile_ ? timings.data() : nullptr);
+        if (hc_profile_) hc_prof_copy_end_ = now_s();
+    }
+
+    static dsv41_ep::RankCopyTiming hc_totals(const CopyTimings& timings) {
+        dsv41_ep::RankCopyTiming sum{};
+        for (const auto& t : timings) {
+            sum.enq_ms += t.enq_ms;
+            sum.wait_ms += t.wait_ms;
+            sum.bytes += t.bytes;
+        }
+        return sum;
+    }
+
+    // Host waits measure only the time still outstanding when each queue is visited.
+    static void hc_log_batches(const CopyTimings& timings, int width) {
+        for (int r = 0; r < dsv41_graph_detail::kRanks; ++r) {
+            const auto& t = timings[r];
+            if (r % width == 0) std::fprintf(stderr, " batch_ms=%.3f", t.batch_ms);
+            std::fprintf(stderr, " r%d(e=%.3f,w=%.3f)", r, t.enq_ms, t.wait_ms);
+        }
+        std::fputc('\n', stderr);
+    }
+
+    bool dsv41_save_snapshot(int32_t next_tok) {
+        using namespace dsv41_graph_detail;
+        const int pos = current_pos();
+        if (!hc.active(1) || !hc.hist_ok || !state_valid || pos <= 0 || pos > max_ctx ||
+            size_t(pos) < hc.cache.min_tokens() || hc.hist.size() != size_t(pos)) return false;
+        const double t0 = hc_profile_ ? now_s() : 0.0;
+        HostCacheEntry entry;
+        std::array<size_t, kRanks> sizes{};
+        size_t total = 0;
+        try {
+            for (int r = 0; r < kRanks; ++r) {
+                sizes[r] = hc_rank_bytes(r, pos);
+                if (sizes[r] > SIZE_MAX - total) return false;
+                total += sizes[r];
+            }
+            entry.key = hc_key();
+            if (!hc.cache.prepare_slot(entry.key, hc.hist.data(), hc.hist.size(), total, next_tok)) return false;
+            entry.tokens = hc.hist;
+            entry.next_tok = next_tok;
+            entry.rank_blobs.resize(kRanks);
+            for (int r = 0; r < kRanks; ++r) entry.rank_blobs[r].resize(sizes[r]);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        const double alloc_ms = hc_profile_ ? (now_s() - t0) * 1e3 : 0.0;
+        CopyTimings timings{};
+        hc_copy_ranks(entry, pos, false, timings);
+        try {
+            if (!hc.cache.insert(std::move(entry))) return false;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        if (hc_profile_) {
+            const auto sum = hc_totals(timings);
+            hc_prof_saved_bytes_ = sum.bytes;
+            std::fprintf(stderr, "[DeepSeek41] hc_save pos=%d conc=%d alloc_ms=%.3f enq_ms=%.3f wait_ms=%.3f "
+                         "copy_and_wait_ms=%.3f saved_bytes=%zu", pos, hc_save_conc_, alloc_ms, sum.enq_ms,
+                         sum.wait_ms, (hc_prof_copy_end_ - hc_prof_copy_t0_) * 1e3, hc_prof_saved_bytes_);
+            hc_log_batches(timings, hc_save_conc_);
+        }
+        return true;
+    }
+
+    void dsv41_restore_snapshot(const HostCacheEntry& entry) {
+        if (entry.tokens.empty() || entry.tokens.size() > size_t(max_ctx))
+            throw std::runtime_error("host cache: invalid cached prefix length");
+        const int pos = int(entry.tokens.size());
+        hc.hist.reserve(entry.tokens.size());
+        reset_for_restore(pos);
+        hc_copy_ranks(entry, pos, true, hc_prof_restore_timings_);
+        hc_after_restore(pos);
+        hc.hist = entry.tokens;
+        hc.hist_ok = true;
+    }
+
     void hc_after_restore(int pos) {
         const double after = hc_profile_ ? now_s() : 0.0;
         if (pos <= 0 || pos > max_ctx || !restore_tokens_ptr_ || size_t(pos) > restore_tokens_n_)
@@ -2713,18 +2917,24 @@ public:
         cur_pos = pos;
         state_valid = true;
         hc.on_reset();
-        if (hc_profile_)
+        if (hc_profile_) {
+            const auto sum = hc_totals(hc_prof_restore_timings_);
+            hc_prof_copied_bytes_ = sum.bytes;
             std::fprintf(stderr, "[DeepSeek41] hc_restore pos=%d fast_reset=%d reset_ms=%.3f copy_and_wait_ms=%.3f "
-                         "after_ms=%.3f cleared_bytes=%zu copied_bytes=%zu\n", pos, int(fast_restore_reset_),
-                         hc_prof_reset_ms_, (after - hc_prof_copy_t0_) * 1e3, (now_s() - after) * 1e3,
-                         hc_prof_cleared_bytes_, hc_prof_copied_bytes_);
+                         "after_ms=%.3f cleared_bytes=%zu copied_bytes=%zu conc=%d enq_ms=%.3f wait_ms=%.3f "
+                         "sum_rank_ms=%.3f", pos, int(fast_restore_reset_), hc_prof_reset_ms_,
+                         (hc_prof_copy_end_ - hc_prof_copy_t0_) * 1e3, (now_s() - after) * 1e3,
+                         hc_prof_cleared_bytes_, hc_prof_copied_bytes_, hc_restore_conc_, sum.enq_ms, sum.wait_ms,
+                         sum.enq_ms + sum.wait_ms);
+            hc_log_batches(hc_prof_restore_timings_, hc_restore_conc_);
+        }
     }
     size_t total_vram_bytes() const override {
         size_t bytes = ep_comm ? ep_comm->total_exchange_bytes() : 0;
         for (const auto& d : devs) bytes += d.total_vram_bytes;
         for (const auto& r : ranks) bytes += r.extra_vram;
         if (dspark) bytes += dspark->vram_bytes();
-        if (packed_head_) bytes += output_w.nbytes;
+        if (packed_head_) bytes += packed_head_bytes_;
         return bytes;
     }
 };
