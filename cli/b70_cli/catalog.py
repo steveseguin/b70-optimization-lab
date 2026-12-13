@@ -528,7 +528,7 @@ def get_model_search_dirs(extra_dirs: list[str | Path] | None = None) -> list[Pa
 def _model_tokens(path: Path) -> set[str]:
     """Keep model versions and sizes, ignoring sidecar roles, quantization and shard numbers."""
     stem = re.sub(r"-\d{5}-of-\d{5}$", "", path.stem.casefold())
-    stem = re.sub(r"(?<![a-z0-9])(?:ud[-_])?(?:i?q\d(?:_[a-z0-9]+)*|bf16|fp?16|fp?32)(?![a-z0-9])",
+    stem = re.sub(r"(?<![a-z0-9])(?:ud[-_])?(?:i?q\d(?:_[a-z0-9]+)*|mxfp4|bf16|fp?16|fp?32)(?![a-z0-9])",
                   " ", stem)
     return set(re.findall(r"[a-z0-9]+(?:\.\d+[a-z]*)*", stem)) - {"mmproj", "dflash2", "dflash", "dspark"}
 
@@ -644,7 +644,7 @@ def find_dspark_drafter(model_path: str | Path | None) -> str | None:
     Searches beside the target and, when the target sits in a quant folder (``UD-IQ2_XXS/``), one folder up: the
     Unsloth layout keeps ``dspark-*.gguf`` (and ``mmproj-*.gguf``) in the repository root. Only a ``dspark`` file whose
     model name matches the target's (quantization and shard numbers ignored) qualifies, so an Inkling-2 DSpark file, a
-    nameless ``dspark.gguf``, a projector or a target shard never attaches. Same-folder and exact-name matches win."""
+    nameless ``dspark.gguf``, a projector or a target shard never attaches. Exact-name matches win; same-folder matches win ties."""
     if not model_path:
         return None
     path = Path(model_path).expanduser()
@@ -657,7 +657,7 @@ def find_dspark_drafter(model_path: str | Path | None) -> str | None:
     if (path.parent.name.lower().startswith(_QUANT_DIR_PREFIXES)
             or "deepseek" in path.parent.parent.name.lower()) and path.parent.parent != path.parent:
         parents.append(path.parent.parent)
-    matches: list[tuple[int, bool, str, Path]] = []
+    matches: list[tuple[bool, int, str, Path]] = []
     for depth, parent in enumerate(parents):
         try:
             candidates = sorted(parent.glob("*.gguf"))
@@ -669,7 +669,7 @@ def find_dspark_drafter(model_path: str | Path | None) -> str | None:
                 continue
             tokens = _model_tokens(cand)
             if tokens and (tokens <= target or target <= tokens):
-                matches.append((depth, tokens != target, low, cand))
+                matches.append((tokens != target, depth, low, cand))
     return str(min(matches)[3]) if matches else None
 
 
