@@ -4,6 +4,8 @@ The Windows build uses the same C++ engine and tokenizer as Linux.
 Choose **B70** for the default Xe2 build or **Xe-LPG** for the experimental
 single-GPU worker tested on a Core Ultra 7 265K.
 
+For a graphical setup wizard, see the [optional Windows installer](../arcane/windows/README.md).
+
 ## Validation status
 
 Tested December 12, 2026 on Windows 11 build 26200 with oneAPI 2026.2.1.
