@@ -2292,7 +2292,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     recommended = next((n for n, (_, _, used) in estimates.items()
                         if budget and n >= entry.min_b70_cards and supports_ctx(n)
                         and used <= int(budget * _GIB)), None)
-    if recommended is None:
+    if recommended is None and (budget or not dsv41):
         notes.append("No supported card count covers this estimate. Try a shorter context.")
     if opts.cards:
         cards = chosen
@@ -2304,7 +2304,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         if set(cards) - set(free):
             notes.append("Some selected cards are busy or were not detected.")
     else:
-        ranks = recommended or (max(estimates) if budget else 1)
+        ranks = recommended or (max(estimates) if budget or dsv41 else 1)
         cards = free[:ranks] if budget and len(free) >= ranks else []
         if not cards:
             notes.append(f"Detected {len(free)} free {profile.key} cards. The estimate assumes {ranks}.")
