@@ -3179,6 +3179,19 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         _make_synthetic_gguf(flat / "dspark-DeepSeek-V4.1-Flash-Q8_0.gguf", "dflash", "x")
         self.assertEqual(Path(find(target)).name, "dspark-DeepSeek-V4.1-Flash-Q8_0.gguf")
 
+    def test_find_dspark_prefers_exact_version_before_proximity(self):
+        generic = _make_synthetic_gguf(
+            self.tree["quant"] / "dspark-DeepSeek-V4.1-Flash-Q8_0.gguf", "dflash", "x")
+        wrong = _make_synthetic_gguf(
+            self.tree["quant"] / "dspark-DeepSeek-V4.1-Flash-1109-Q8_0.gguf", "dflash", "x")
+        find = catalog.find_dspark_drafter
+        self.assertEqual(find(self.tree["main"]), str(self.tree["dspark"]))
+        self.tree["dspark"].unlink()
+        self.assertEqual(find(self.tree["main"]), str(generic))
+        generic.unlink()
+        self.assertTrue(wrong.is_file())
+        self.assertIsNone(find(self.tree["main"]))
+
     def test_discovery_lists_one_target_and_no_sidecars_or_shards(self):
         real_catalog = catalog.built_in_catalog
         sizes = {p.name: p.stat().st_size for p in self.tree["quant"].iterdir()}
@@ -3355,6 +3368,19 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             self.plan()
         self.assertNotIn("--draft", self.plan(spec=0).command)
 
+    def test_info_without_safe_vram_preserves_required_ep_topology(self):
+        # A detected but unclassified card cannot establish a safe VRAM budget.
+        unknown = hardware.GpuInfo(0, "0000:01:00.0", "0x8086", "0xffff", "Unknown Intel GPU", False, 0)
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[unknown]):
+            info = planner.estimate_model_info(self.entry, planner.LaunchOptions(use_vision="auto"))
+        self.assertEqual(info["rank_count"], 6)
+        self.assertEqual(info["cards"], [])
+        self.assertIsNone(info["recommended_cards"])
+        self.assertIsNone(info["fits_vram"])
+        self.assertIsNone(info["headroom_per_rank_gib"])
+        self.assertIn("No usable GPU memory budget is known.", info["warnings"])
+        self.assertFalse(any("Try a shorter context" in w for w in info["warnings"]))
+
     def test_info_plans_six_cards_and_excludes_the_engram_shard(self):
         with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
             for quality in ("lossless", "balanced"):
@@ -3369,6 +3395,210 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                                                        "path": str(self.tree["dspark"])})
             with self.assertRaisesRegex(ValueError, "exactly 6"):
                 planner.estimate_model_info(self.entry, planner.LaunchOptions(cards=[0, 1], use_vision="auto"))
+
+    @staticmethod
+    def _write_sparse_gguf(path: Path, kvs: list[tuple[str, int, object]],
+                           tensors: list[tuple[str, tuple[int, ...], int]]) -> Path:
+        """Write a header-complete GGUF v3 file whose data region is sparse-truncated (zero large disk allocation)."""
+        import math
+
+        def pstr(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kvs)))
+        for key, kind, val in kvs:
+            buf += pstr(key) + struct.pack("<I", kind)
+            if kind == 4:      # UINT32
+                buf += struct.pack("<I", val)
+            elif kind == 8:    # STRING
+                buf += pstr(val)
+            elif kind == 9:    # INT32 ARRAY
+                elem_kind, items = 5, val
+                buf += struct.pack("<IQ", elem_kind, len(items))
+                buf += struct.pack(f"<{len(items)}i", *items)
+            else:
+                raise ValueError(kind)
+        offset = 0
+        for name, shape, ttype in tensors:
+            elems, block = planner._GGML_BLOCKS[ttype]
+            nbytes = (shape[0] // elems) * block * math.prod(shape[1:])
+            buf += pstr(name) + struct.pack("<I", len(shape))
+            buf += struct.pack(f"<{len(shape)}Q", *shape)
+            buf += struct.pack("<IQ", ttype, offset)
+            offset = -(-(offset + nbytes) // 32) * 32
+        data_start = -(-len(buf) // 32) * 32
+        with path.open("wb") as f:
+            f.write(buf)
+            f.truncate(data_start + offset)
+        return path
+
+    @classmethod
+    def _build_validated_dsv41_tree(cls, base: Path, *, dspark: bool = True) -> dict[str, Path]:
+        repo = base / "DeepSeek-V4.1-Flash-1017-GGUF"
+        quant = repo / "UD-IQ2_XXS"
+        quant.mkdir(parents=True)
+        E, FF, V, X = 5120, 2304, 129280, 384
+        Q8, Q5K, Q6K, IQ2XXS, F32, BF16, MXFP4 = 8, 13, 14, 16, 0, 30, 39
+        ratios = [1 if i in (2, 8, 14) else (2 if i == 20 else 0) for i in range(40)]
+        kvs = [
+            ("general.architecture", 8, "deepseek41"),
+            ("general.name", 8, "DeepSeek-V4.1-Flash-1017"),
+            ("deepseek41.block_count", 4, 40),
+            ("deepseek41.expert_count", 4, X),
+            ("deepseek41.context_length", 4, 1048576),
+            ("deepseek41.attention.compress_ratios", 9, ratios),
+            ("deepseek41.attention.kv_source_layers", 9, [2, 8, 14, 20]),
+            ("deepseek41.attention.indexer.source_layers", 9, [2, 8, 14, 20, 24, 28, 32, 36]),
+            ("deepseek41.ple.layers", 9, [1, 14]),
+        ]
+        per_shard: list[list[tuple[str, tuple[int, ...], int]]] = [[] for _ in range(5)]
+        per_shard[0].extend([("token_embd.weight", (E, V), Q8), ("output_norm.weight", (E,), F32),
+                             ("output.weight", (E, V), Q6K)])
+        for il in range(40):
+            s = il // 8
+            b = f"blk.{il}."
+            tlist = [
+                (b + "ffn_gate_exps.weight", (E, FF, X), IQ2XXS),
+                (b + "ffn_up_exps.weight", (E, FF, X), IQ2XXS),
+                (b + "ffn_down_exps.weight", (FF, E, X), IQ2XXS),
+                (b + "attn_norm.weight", (E,), F32), (b + "attn_sinks.weight", (64,), F32),
+                (b + "attn_q_a.weight", (E, 1280), Q8), (b + "attn_q_a_norm.weight", (1280,), F32),
+                (b + "attn_q_b.weight", (1280, 32768), Q6K), (b + "attn_kv.weight", (E, 512), Q8),
+                (b + "attn_kv_a_norm.weight", (512,), F32), (b + "attn_output_a.weight", (4096, 8192), Q8),
+                (b + "attn_output_b.weight", (8192, E), Q6K), (b + "hc_attn_fn.weight", (20480, 24), BF16),
+                (b + "hc_attn_base.weight", (24,), F32), (b + "hc_attn_scale.weight", (3,), F32),
+                (b + "hc_ffn_fn.weight", (20480, 24), BF16), (b + "hc_ffn_base.weight", (24,), F32),
+                (b + "hc_ffn_scale.weight", (3,), F32), (b + "ffn_norm.weight", (E,), F32),
+                (b + "ffn_gate_inp.weight", (E, X), F32), (b + "exp_probs_b.bias", (X,), F32),
+                (b + "ffn_gate_shexp.weight", (E, FF), Q5K), (b + "ffn_up_shexp.weight", (E, FF), Q5K),
+                (b + "ffn_down_shexp.weight", (FF, E), Q5K),
+            ]
+            if il in (2, 8, 14, 20):
+                tlist.extend([(b + "attn_compressor_kv.weight", (E, 512), BF16),
+                              (b + "attn_compressor_norm.weight", (512,), F32),
+                              (b + "indexer.attn_k.weight", (512, 128), BF16),
+                              (b + "indexer.k_norm.weight", (128,), F32)])
+                if ratios[il] > 1:
+                    tlist.append((b + "attn_compressor_gate.weight", (E, 512), BF16))
+            if il in (2, 8, 14, 20, 24, 28, 32, 36):
+                tlist.extend([(b + "indexer.attn_q_b.weight", (1280, 4096), BF16),
+                              (b + "indexer.proj.weight", (E, 32), BF16)])
+            if il in (1, 14):
+                tlist.extend([(b + "engram_kv.weight", (6144, 25600), Q6K),
+                              (b + "engram_gate.weight", (E, 4), F32)])
+            per_shard[s].extend(tlist)
+        paths = [cls._write_sparse_gguf(quant / _DSV41_SHARDS[i], kvs if i == 0 else [], per_shard[i]) for i in range(5)]
+        engram = _make_tensor_gguf(quant / _DSV41_SHARDS[5], ["per_layer_token_embd.weight"])
+        tree = {"repo": repo, "quant": quant, "main": paths[0], "engram": engram}
+        if dspark:
+            dkvs = [("general.architecture", 8, "dflash"), ("dflash.block_count", 4, 3), ("dflash.expert_count", 4, 128)]
+            dt = [
+                ("fc.weight", (3 * E, E), Q8), ("enc.output_norm.weight", (E,), F32),
+                ("output_norm.weight", (E,), F32), ("conf_proj.weight", (E + 256, 1), F32),
+                ("markov_w1.weight", (256, V), BF16), ("markov_w2.weight", (256, V), BF16),
+            ]
+            for s in range(3):
+                b = f"blk.{s}."
+                dt.extend([
+                    (b + "ffn_gate_exps.weight", (E, FF, 128), MXFP4),
+                    (b + "ffn_up_exps.weight", (E, FF, 128), MXFP4),
+                    (b + "ffn_down_exps.weight", (FF, E, 128), MXFP4),
+                    (b + "attn_norm.weight", (E,), F32), (b + "attn_sinks.weight", (64,), F32),
+                    (b + "attn_q_a.weight", (E, 1280), Q8), (b + "attn_q_a_norm.weight", (1280,), F32),
+                    (b + "attn_q_b.weight", (1280, 32768), Q8), (b + "attn_kv.weight", (E, 512), Q8),
+                    (b + "attn_kv_a_norm.weight", (512,), F32), (b + "attn_output_a.weight", (4096, 8192), Q8),
+                    (b + "attn_output_b.weight", (8192, E), Q8), (b + "hc_attn_fn.weight", (20480, 24), F32),
+                    (b + "hc_attn_base.weight", (24,), F32), (b + "hc_attn_scale.weight", (3,), F32),
+                    (b + "hc_ffn_fn.weight", (20480, 24), F32), (b + "hc_ffn_base.weight", (24,), F32),
+                    (b + "hc_ffn_scale.weight", (3,), F32), (b + "ffn_norm.weight", (E,), F32),
+                    (b + "ffn_gate_inp.weight", (E, 128), F32), (b + "exp_probs_b.bias", (128,), F32),
+                    (b + "ffn_gate_shexp.weight", (E, FF), Q8), (b + "ffn_up_shexp.weight", (E, FF), Q8),
+                    (b + "ffn_down_shexp.weight", (FF, E), Q8),
+                ])
+            tree["dspark"] = cls._write_sparse_gguf(repo / "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", dkvs, dt)
+        return tree
+
+    def test_info_distinguishes_busiest_rank_and_dspark_owner_overhead(self):
+        vdir = self.root / "validated"
+        tree = self._build_validated_dsv41_tree(vdir, dspark=True)
+        entry = catalog.resolve_model(str(tree["main"]))
+        plain_tree = self._build_validated_dsv41_tree(self.root / "validated_plain", dspark=False)
+        plain_entry = catalog.resolve_model(str(plain_tree["main"]))
+
+        def mock_gpus(budgets):
+            return [
+                hardware.GpuInfo(idx, f"0000:0{idx}:00.0", "0x8086", "0xe223", "Intel Arc Pro B70", True,
+                                 round(bud / 0.875, 6))
+                for idx, bud in enumerate(budgets)
+            ]
+
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
+            info = planner.estimate_model_info(entry, planner.LaunchOptions(use_vision="auto"))
+            plain = planner.estimate_model_info(plain_entry, planner.LaunchOptions(use_vision="auto"))
+
+        # Plain vs DSpark: 22/22/21/21/21/21 experts + Rank-5 owner tensors cleanly separated from averages.
+        self.assertEqual(plain["per_rank_companions_gib"], [0.0] * 6)
+        self.assertEqual(plain["busiest_rank"], 5)
+        self.assertGreater(info["per_rank_companions_gib"][0], info["per_rank_companions_gib"][2])  # 22 vs 21 experts
+        self.assertGreater(info["per_rank_companions_gib"][5] - info["companions_gib"], 0.55)
+        self.assertEqual(info["busiest_rank"], 5)
+        self.assertGreater(info["busiest_rank_used_gib"], info["weights_per_rank_gib"] + info["companions_gib"] + 0.7)
+        self.assertTrue(any("Excluded NVMe Engram shard" in w for w in info["warnings"]))
+        self.assertIsNone(info["headroom_per_rank_gib"])  # target compressed KV unmodeled
+
+        # Reordered physical cards: owner is ALWAYS logical rank 5 -> physical card 0 under --cards 5,4,3,2,1,0.
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=mock_gpus([28.0] * 6)):
+            reord = planner.estimate_model_info(entry, planner.LaunchOptions(cards=[5, 4, 3, 2, 1, 0], use_vision="auto"))
+        self.assertEqual((reord["cards"], reord["busiest_rank"], reord["busiest_card"]), ([5, 4, 3, 2, 1, 0], 5, 0))
+        self.assertEqual((reord["recommended_cards"], reord["fits_vram"]), (6, None))
+
+        # Tight capacity strictly between 6-rank average (~24.20 GiB) and Rank-5 floor (~25.25 GiB): must fail fit!
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=mock_gpus([24.75] * 6)):
+            tight = planner.estimate_model_info(entry, planner.LaunchOptions(use_vision="auto"))
+        self.assertIsNone(tight["recommended_cards"])
+        self.assertIs(tight["fits_vram"], False)
+        self.assertIsNone(tight["headroom_per_rank_gib"])
+
+        # Heterogeneous physical card at logical rank 5 (card 0=24.75 GiB) vs logical rank 0 (card 5=24.75 GiB).
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=mock_gpus([24.75] + [28.0] * 5)):
+            bad_r5 = planner.estimate_model_info(entry, planner.LaunchOptions(cards=[5, 4, 3, 2, 1, 0], use_vision="auto"))
+            ok_r5 = planner.estimate_model_info(entry, planner.LaunchOptions(cards=[0, 4, 3, 2, 1, 5], use_vision="auto"))
+        self.assertIs(bad_r5["fits_vram"], False)
+        self.assertIsNone(ok_r5["fits_vram"])
+        self.assertEqual(ok_r5["recommended_cards"], 6)
+
+        # Shared-memory iGPU host must still raise instead of claiming EP=6 support.
+        igpu = hardware.GpuInfo(0, "0000:00:02.0", "0x8086", "0x64a0", "Intel Arc Graphics", False, 0)
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[igpu]), \
+                mock.patch.object(planner, "read_mem_gib", return_value=(64.0, 48.0)), \
+                self.assertRaisesRegex(ValueError, "shared-memory GPU cannot supply them"):
+            planner.estimate_model_info(entry, planner.LaunchOptions(use_vision="auto"))
+
+        # Custom / unvalidated DSpark companion falls back cleanly and labels unknowns instead of reporting Rank-5 peak.
+        _make_synthetic_gguf(tree["dspark"], "dflash", "custom-unvalidated", expert_count=128)
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
+            custom = planner.estimate_model_info(entry, planner.LaunchOptions(use_vision="auto"))
+        self.assertIsNone(custom["per_rank_companions_gib"])
+        self.assertIsNone(custom["busiest_rank"])
+        self.assertIsNone(custom["busiest_rank_weight_headroom_gib"])
+        self.assertIsNone(custom["headroom_per_rank_gib"])
+        self.assertTrue(any("DSpark companion layout is unvalidated" in w for w in custom["warnings"]))
+
+    def test_info_real_dsv41_checkpoint_if_present(self):
+        real = Path("/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/"
+                    "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf")
+        if not real.is_file():
+            self.skipTest("DeepSeek-V4.1-Flash GGUF not present on local NVMe")
+        entry = catalog.resolve_model(str(real))
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
+            info = planner.estimate_model_info(entry, planner.LaunchOptions(use_vision="auto"))
+        expected_target = [25.882, 25.419, 25.539, 25.731, 25.548, 25.941]
+        for got, exp in zip(info["per_rank_weights_gib"], expected_target):
+            self.assertAlmostEqual(got, exp, delta=0.002)
+        self.assertAlmostEqual(info["per_rank_companions_gib"][5], 1.828, delta=0.002)
+        self.assertEqual(info["busiest_rank"], 5)
+        self.assertTrue(any("Excluded NVMe Engram shard" in w for w in info["warnings"]))
 
     def test_cli_spec_flag(self):
         args = main.build_parser().parse_args(["plan", str(self.tree["main"]), "--spec", "3", "--quality", "balanced"])

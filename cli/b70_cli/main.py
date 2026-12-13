@@ -1224,6 +1224,11 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"    KV cache    {gib(info['kv_per_rank_gib'])} ({info['kv_dtype']})")
     if info["companions_gib"]:
         print(f"    Companions  {gib(info['companions_gib'])}")
+    if info.get("busiest_rank") is not None:
+        card = f" (card {info['busiest_card']})" if info.get("busiest_card") is not None else ""
+        print(f"    Busiest r{info['busiest_rank']}{card}  {gib(info['busiest_rank_used_gib'])} "
+              f"(weights {gib(info['busiest_rank_weights_gib'])}, companions {gib(info['busiest_rank_companions_gib'])})")
+        print(f"    Weight room {gib(info['busiest_rank_weight_headroom_gib'])} before target KV/runtime")
     print(f"    Headroom    {gib(info['headroom_per_rank_gib'])}")
     print(f"  {info['assumptions']}")
     detail = draft["path"] or ("needs a matching GGUF" if draft["source"] == "external" else draft["source"])

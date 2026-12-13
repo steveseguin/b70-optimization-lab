@@ -1,0 +1,182 @@
+{
+  "wave": "Wave-18J",
+  "version": "v1.8j",
+  "release_id": "v1.8j",
+  "label": "Z112",
+  "timestamp_utc": "2026-12-13T18:24:27+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "DeepSeek-V4.1-Flash-1017 (748B-A16B, 6x B70 EP=6) & CLI/Research sprint: (1) Track A (1-TU mla_moe_tu.o, deepseek41_graph.hpp ONLY): dispatch all 641 balanced dense projections (Q8_0 -> Q8_0_P via xe2_q8p_dpas_m8, Q5_K/Q6_K via xe2_dense_kquant_iq4xs_dpas_m8, 8-group wo_a, engram_kv, packed_head_ separated from DSpark raw_head_, reversible UnpackPlanarQ8ToRawKernel + HostCacheKey isolation) -> 0/1/1/0 ABBA +24.25% steady-state decode (47.22 -> 58.67 tok/s mean, 256-tok default 73.86 code / 60.21 mean [+22.7% vs W18I, +40.2% vs W18H], spec=0 25.3 -> 30.4 tok/s, DECODE_128 forward_s 2.876 -> 2.226 s, router_d2h 1.446 -> 1.067 s, O mode 0/1/0 bit-exact lossless golden 5d0c1632251b76fb); (2) Track B (PR #407 + PR #409 + Issue #408): exact DSpark companion preference, unknown-budget EP=6 info preservation, and validated GGUF header per-rank target + [22,22,21,21,21,21] DSpark Rank-5 owner headroom calculation (181 CLI + 135 serve tests OK); (3) Track C (Card-5 GO): Carbon Pro grouped-16-head Flash-MLA ESIMD xmx::dpas (4.60x..4.96x M=6, 17.59x..18.13x P2048 M=64/256, 0 B spill, 0-ULP) staged in scratch/w18j_carbon_mla/ for Wave-18K.",
+  "bin_sha256": "84b8d813c838922f40d148fb77f948e21a7573b64507c207d8d9056a5243c8fb",
+  "arcane_tokenizer_sha256": "407a212b550f22302f7e25198b9347a37b1e3d89e703ea39f4d1c6ff3f7c5578",
+  "klog_t0": "2026-12-13 12:23:19",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#407",
+      "#409",
+      "#408"
+    ],
+    "updated": [
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_45272a04": "Independent read-only audit of Track A (0afab4b752, deepseek41_graph.hpp): CLEAN (0 P0, 0 P1, 0 P2); UnpackPlanarQ8ToRawKernel exact inverse, 8-group wo_a scales alignment, DSpark raw_head_/packed_head_ separation, M=1..6 VerifyScope 0-ULP invariance across all shapes, HostCacheKey isolation.",
+    "carbon_pro_81e6c030": "Independent read-only audit of Track B (catalog.py, planner.py, main.py, test_b70.py, repository-hygiene.yml): PR #407 CLEAN, PR #409 CLEAN, #408 C++ parity CLEAN; caught 1 P1 (shared_memory EP=6 guard) + 2 P2 (unmodeled dsv41 KV warning & heterogeneous card recommended_cards, KeyError/struct.error fallback) — all 3 fixed & retested (181/181 CLI + 135/135 server OK).",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18j_klog_t0.txt (2026-12-13 12:23:19); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "new_bad": 0,
+      "total_binary_spills": 0,
+      "unpack_planar_q8_kernel_grf": 128,
+      "unpack_planar_q8_kernel_spill": 0,
+      "esimd_dense_instances": 88,
+      "esimd_q8p_instances": 34,
+      "mla_moe_compile_warnings": 0
+    },
+    "unit_and_card5_tests": {
+      "track_a_card5_roundtrip": "PASS byte-exact Q8_0/Q6_K/Q5_K & 8x wo_a pack/unpack round-trips, 0-ULP M=1==M=6, worst rel_rmse=0.000218",
+      "cli_tests_6_files": "PASS (181/181 OK incl. PR #407, PR #409, Issue #408 sparse + real GGUF check)",
+      "test_universal_server": "PASS (135/135 OK)",
+      "track_c_card5_flash_mla_standalone": "GO (staged in scratch/w18j_carbon_mla for Wave-18K): 5 kernels grf=128 spill=0 priv=0, 0-ULP M=1==M=6==M=64, H16_SHARED_SLM 4.84x M=6 P2048 (22.01->4.55 ms) & 17.76x M=64 P2048 (223.95->12.61 ms), H16_Q2P1_OPT 4.96x & 18.13x"
+    }
+  },
+  "track_a_deepseek41_balanced_dense_dpas_373": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#373",
+    "promoted_default": true,
+    "env_flags": "B70_DSV41_BALANCED_DENSE_DPAS=true (default)",
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+    "cards": "6x",
+    "kv_cache": "f16",
+    "lossless_roundtrip_and_hc": {
+      "mode": "lossless->balanced->lossless->balanced",
+      "cards": "6x",
+      "lossless_initial_tok_s": 51.09,
+      "lossless_initial_pf_ms": 861.59,
+      "balanced_first_tok_s": 74.16,
+      "balanced_first_pf_ms": 403.07,
+      "lossless_after_unpack_tok_s": 51.37,
+      "balanced_repack_tok_s": 75.56,
+      "lossless_golden_sha16": "5d0c1632251b76fb",
+      "lossless_roundtrip_exact": true,
+      "hc_balanced_uncached_2111_ms": 13720.09,
+      "hc_balanced_cached_2111_ms": 493.54,
+      "hc_balanced_restore_ms": 10.26,
+      "hc_balanced_ttft_speedup": 27.8,
+      "hc_balanced_sha16": "8779f1cf063bf659",
+      "hc_lossless_isolation_restored": 97
+    },
+    "balanced_dense_dpas_abba_0110": {
+      "mode": "balanced",
+      "cards": "6x",
+      "issue": "#373",
+      "off_canon_mean_tok_s": 47.22,
+      "on_canon_mean_tok_s": 58.67,
+      "decode_delta_pct": 24.25,
+      "arm0_off_mean_tok_s": 47.17,
+      "arm1_on_mean_tok_s": 58.09,
+      "arm2_on_mean_tok_s": 59.24,
+      "arm3_off_mean_tok_s": 47.26,
+      "off_code128_tok_s": 59.69,
+      "on_code128_tok_s": 74.95,
+      "off_math128_tok_s": 53.57,
+      "on_math128_tok_s": 64.95,
+      "off_prose128_tok_s": 28.39,
+      "on_prose128_tok_s": 36.1,
+      "on_peak_code128_tok_s": 75.66,
+      "on_peak_math128_tok_s": 65.64,
+      "on_peak_prose128_tok_s": 36.42,
+      "off_seed42_tok_s": 56.98,
+      "on_seed42_tok_s": 72.18,
+      "off_p256_ms": 1093.21,
+      "on_p256_ms": 1071.56,
+      "off_p256_tok_s": 234.17,
+      "on_p256_tok_s": 238.9,
+      "p256_speedup": 1.02,
+      "off_p2048_ms": 13120.43,
+      "on_p2048_ms": 12918.28,
+      "off_p2048_tok_s": 156.09,
+      "on_p2048_tok_s": 158.54,
+      "p2048_speedup": 1.016,
+      "code_sha16": "5d0c1632251b76fb",
+      "math_sha16": "773cb93db8d3d3b9",
+      "prose_sha16": "4a29200296360cf4",
+      "seed42_sha16": "a4c2ebfcb6872014",
+      "all_repeatability_exact": true
+    },
+    "balanced_spec0_self_check": {
+      "mode": "balanced",
+      "cards": "6x",
+      "spec0_code_tok_s": 30.49,
+      "spec0_math_tok_s": 30.19,
+      "spec0_prose_tok_s": 30.6,
+      "spec0_parity_pass": true
+    },
+    "balanced_canon256_default": {
+      "mode": "balanced",
+      "cards": "6x",
+      "code_tok_s": 73.86,
+      "math_tok_s": 69.16,
+      "prose_tok_s": 37.62,
+      "mean_tok_s": 60.21,
+      "code_pf_ms": 401.97,
+      "math_pf_ms": 457.06,
+      "prose_pf_ms": 354.56,
+      "p2048_ms": 12883.93,
+      "p2048_tok_s": 158.96
+    },
+    "balanced_chunk256_optin": {
+      "mode": "balanced",
+      "cards": "6x",
+      "env_flag": "B70_DSV41_MAX_CHUNK=256",
+      "p256_ms": 985.08,
+      "p256_tok_s": 259.88,
+      "p2048_ms": 12825.19,
+      "p2048_tok_s": 159.69
+    },
+    "ep_profile_decode_128": {
+      "pre_w18j_forward_s": 2.876,
+      "post_w18j_forward_s": 2.226,
+      "pre_w18j_router_d2h_s": 1.446,
+      "post_w18j_router_d2h_s": 1.067,
+      "post_w18j_ep_exchange_s": 0.683,
+      "post_w18j_experts_wait_s": 0.384,
+      "post_w18j_verify_s": 1.519,
+      "post_w18j_draft_s": 0.252,
+      "post_w18j_repack_moe_s": 0.27,
+      "post_w18j_repack_dense_s": 0.03
+    },
+    "ep_profile_prefill_2048": {
+      "forward_s": 13.329,
+      "router_d2h_s": 9.188,
+      "ep_exchange_s": 3.511,
+      "dispatch_enq_s": 1.215,
+      "combine_s": 1.229,
+      "experts_wait_s": 1.067
+    }
+  },
+  "track_b_cli_pr407_pr409_issue408": {
+    "status": "ok",
+    "verified": true,
+    "prs_closed": [
+      "#407",
+      "#409"
+    ],
+    "issue_closed": "#408",
+    "weights_per_rank_avg_gib": 25.6768,
+    "companions_avg_gib": 1.2449,
+    "busiest_rank": 5,
+    "busiest_card": 5,
+    "busiest_rank_weights_gib": 25.9406,
+    "busiest_rank_companions_gib": 1.8284,
+    "busiest_rank_used_gib": 27.769,
+    "busiest_rank_weight_headroom_gib": 4.231
+  }
+}

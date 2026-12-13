@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import http.client
 import json
+import math
 import mmap
 import os
 import re
@@ -2032,7 +2033,16 @@ def _catalog_dimensions(model_id: str) -> dict[str, Any]:
     return {}
 
 
-def _weight_bytes(entry: ModelEntry, notes: list[str]) -> int | None:
+def _split_shards(path: Path) -> list[Path]:
+    """Every shard of a split GGUF (``-0000i-of-0000n``) in order; a single-file GGUF is its own list."""
+    split = gguf._SPLIT_SHARD_RE.search(path.name)
+    if not split:
+        return [path]
+    count = int(split[2])
+    return [path.with_name(f"{path.name[:split.start()]}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1)]
+
+
+def _weight_bytes(entry: ModelEntry, notes: list[str], *, shards_out: list[Path] | None = None) -> int | None:
     if not entry.local_path:
         files = [s for s in entry.files if s.role in ("main", "shard")]
         if files and all(s.bytes_size for s in files):
@@ -2041,13 +2051,12 @@ def _weight_bytes(entry: ModelEntry, notes: list[str]) -> int | None:
     path = Path(entry.local_path)
     if path.is_dir():
         return entry.size_bytes or None  # catalog validated the index and summed the shards
-    split = gguf._SPLIT_SHARD_RE.search(path.name)
-    if not split:
+    if not gguf._SPLIT_SHARD_RE.search(path.name):
+        if shards_out is not None and path.is_file():
+            shards_out.append(path)
         return entry.size_bytes or path.stat().st_size
     total = 0
-    count = int(split[2])
-    for i in range(1, count + 1):
-        shard = path.with_name(f"{path.name[:split.start()]}-{i:05d}-of-{count:05d}.gguf")
+    for i, shard in enumerate(_split_shards(path), start=1):
         if not shard.is_file():
             raise FileNotFoundError(f"Incomplete GGUF checkpoint, missing {shard.name}")
         # Qwen4 can keep the entire n-gram embedding in its own streamed shard; DeepSeek-V4.1 keeps its Engram
@@ -2059,8 +2068,225 @@ def _weight_bytes(entry: ModelEntry, notes: list[str]) -> int | None:
                     what = "NVMe Engram" if entry.architecture == DEEPSEEK41_ARCH else "streamed embedding"
                     notes.append(f"Excluded {what} shard {shard.name} from weight VRAM.")
                     continue
+        if shards_out is not None:
+            shards_out.append(shard)
         total += shard.stat().st_size
     return total or None
+
+
+# DeepSeek-V4.1 EP=6 memory per logical rank (#408). Count-only mirrors of the native placement: only GGUF headers are
+# read, never weight data, and no GPU is touched.
+#   Target: arcane/src/models/deepseek41_graph.hpp load_card / load_block / Loader, the byte plan its preflight prints
+#   as "weights". Each rank holds 64 of the 384 experts of every block (identity and per-block placement alike), the
+#   attention, shared-expert, compressor and indexer weights of the blocks it owns (dsv41_ep::block_owner),
+#   token_embd on rank 4 and output + output_norm on rank 5. Projections count their stored bytes; norms, routers,
+#   compressor and indexer tensors are widened to F32 even when the file stores BF16. No per-allocation rounding.
+#   DSpark: arcane/src/models/deepseek41_dspark.hpp plan / estimate_vram_bytes. Each rank holds its 22/22/21/21/21/21
+#   slice of the 128 MXFP4 experts of all three stages; every other tensor and the block scratch live on rank 5. Each
+#   allocation rounds up to 256 bytes, injected rows default to 128 and every rank adds 4 MiB of slack.
+# Neither covers the target's runtime buffers, compressed KV cache or exchange region.
+_GGML_F32, _GGML_Q8_0, _GGML_BF16, _GGML_MXFP4 = 0, 8, 30, 39
+_GGML_BLOCKS = {  # type: (elements, bytes) per block, arcane/include/loaders/gguf.hpp
+    0: (1, 4), 1: (1, 2), 8: (32, 34), 10: (256, 84), 11: (256, 110), 13: (256, 176), 14: (256, 210),
+    16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 22: (256, 82), 30: (1, 2), 39: (32, 17),
+}
+_DSV41_DENSE_TYPES = frozenset({8, 13, 14})                    # dense_type_ok: Q8_0, Q5_K, Q6_K
+_DSV41_EXPERT_TYPES = frozenset({10, 11, 16, 17, 18, 19, 22})  # dsv41_hits_iquant_supported
+_DSV41_BLOCK_OWNER = (0,) * 8 + (1,) * 6 + (2,) * 6 + (3,) * 8 + (4,) * 4 + (5,) * 8  # dsv41_ep::block_owner
+_DSV41_EMBD_RANK, _DSV41_HEAD_RANK = 4, 5   # dsv41_ep::kEmbdOwnerRank / kHeadOwnerRank
+_DSV41_KV_SOURCES = (2, 8, 14, 20)
+_DSV41_INDEXER_SOURCES = (2, 8, 14, 20, 24, 28, 32, 36)
+_DSV41_ENGRAM_BLOCKS = (1, 14)
+_DSPARK_RANK_EXPERTS = (22, 22, 21, 21, 21, 21)  # deepseek41_dspark_core.hpp kRankExperts
+
+
+def _gguf_tables(paths: list[Path], keys: frozenset[str]) -> tuple[dict[str, Any], dict[str, tuple]]:
+    """Read GGUF headers only: the requested metadata of the first file and the merged tensor table of all of them,
+    name -> (shape, type, stored bytes or None for a type this planner does not size, data lies inside its file)."""
+    meta: dict[str, Any] = {}
+    tensors: dict[str, tuple] = {}
+    for n, path in enumerate(paths):
+        size = path.stat().st_size
+        align, table = 32, []
+        with path.open("rb") as f:
+            if gguf._read_exact(f, 4) != gguf.GGUF_MAGIC:
+                raise ValueError(f"{path.name} is not a GGUF file")
+            _, n_tensors, n_kv = struct.unpack("<IQQ", gguf._read_exact(f, 20))
+            for _ in range(n_kv):
+                key = gguf._read_str(f).decode("utf-8", errors="replace")
+                kind, = struct.unpack("<I", gguf._read_exact(f, 4))
+                if key == "general.alignment" or (n == 0 and key in keys):
+                    value = gguf._read_value(f, kind)
+                    if key == "general.alignment" and type(value) is int and value > 0:
+                        align = value
+                    if n == 0 and key in keys:
+                        meta[key] = value
+                else:
+                    gguf._skip_value(f, kind)
+            for _ in range(n_tensors):
+                name = gguf._read_str(f).decode("utf-8", errors="replace")
+                n_dims, = struct.unpack("<I", gguf._read_exact(f, 4))
+                if not 1 <= n_dims <= 4:
+                    raise ValueError(f"{path.name}: {name} has {n_dims} dimensions")
+                shape = struct.unpack(f"<{n_dims}Q", gguf._read_exact(f, 8 * n_dims))
+                kind, offset = struct.unpack("<IQ", gguf._read_exact(f, 12))
+                table.append((name, shape, kind, offset))
+            data = -(-f.tell() // align) * align
+        for name, shape, kind, offset in table:
+            if name in tensors:
+                raise ValueError(f"duplicate tensor {name}")
+            elems, block = _GGML_BLOCKS.get(kind, (0, 0))
+            nbytes = shape[0] // elems * block * math.prod(shape[1:]) if elems and shape[0] % elems == 0 else None
+            tensors[name] = (shape, kind, nbytes, nbytes is not None and data + offset + nbytes <= size)
+    return meta, tensors
+
+
+def _mapped_tensor(tensors: dict[str, tuple], name: str) -> tuple[tuple[int, ...], int, int]:
+    try:
+        shape, kind, nbytes, inside = tensors[name]
+    except KeyError:
+        raise ValueError(f"missing tensor {name}") from None
+    if nbytes is None:
+        raise ValueError(f"{name} has unsupported GGML type {kind}")
+    if not inside:
+        raise ValueError(f"{name} extends past the end of its file (header-only or incomplete download)")
+    return shape, kind, nbytes
+
+
+def _dsv41_target_rank_bytes(paths: list[Path]) -> list[int]:
+    """Weight bytes on logical ranks 0..5 as DeepSeek41Graph::load_card counts them for its preflight."""
+    p = f"{DEEPSEEK41_ARCH}."
+    meta, tensors = _gguf_tables(paths, frozenset({
+        "general.architecture", p + "block_count", p + "attention.compress_ratios", p + "attention.kv_source_layers",
+        p + "attention.indexer.source_layers", p + "ple.layers"}))
+    ratios = meta.get(p + "attention.compress_ratios")
+    if (meta.get("general.architecture") != DEEPSEEK41_ARCH or meta.get(p + "block_count") != 40
+            or not isinstance(ratios, list) or len(ratios) < 40 or any(r not in (0, 1, 2) for r in ratios[:40])
+            or meta.get(p + "attention.kv_source_layers") != list(_DSV41_KV_SOURCES)
+            or meta.get(p + "attention.indexer.source_layers") != list(_DSV41_INDEXER_SOURCES)
+            or meta.get(p + "ple.layers") != list(_DSV41_ENGRAM_BLOCKS)):
+        raise ValueError("the metadata is not the validated six-card DeepSeek-V4.1 layout")
+
+    def tensor(name: str, shape: tuple[int, ...], types: frozenset[int] | tuple[int, ...]) -> int:
+        got, kind, nbytes = _mapped_tensor(tensors, name)
+        if got != shape or kind not in types:
+            raise ValueError(f"unexpected type {kind} or shape {list(got)} for {name}")
+        return nbytes
+
+    def f32(name: str, *shape: int, types: tuple[int, ...] = (_GGML_F32, _GGML_BF16)) -> int:
+        tensor(name, shape, types)
+        return 4 * math.prod(shape)  # Loader::f32 widens BF16 to F32
+
+    def dense(name: str, *shape: int, types: frozenset[int] | tuple[int, ...] = _DSV41_DENSE_TYPES) -> int:
+        return tensor(name, shape, types)
+
+    E, FF, V, X = 5120, 2304, 129280, 384
+    ranks = [0] * DEEPSEEK41_EP_CARDS
+    ranks[_DSV41_EMBD_RANK] += dense("token_embd.weight", E, V, types=(_GGML_Q8_0,))
+    ranks[_DSV41_HEAD_RANK] += f32("output_norm.weight", E) + dense("output.weight", E, V)
+    for il, owner in enumerate(_DSV41_BLOCK_OWNER):
+        b = f"blk.{il}."
+        for bank, shape in (("ffn_gate_exps", (E, FF, X)), ("ffn_up_exps", (E, FF, X)), ("ffn_down_exps", (FF, E, X))):
+            each = tensor(f"{b}{bank}.weight", shape, _DSV41_EXPERT_TYPES) // X
+            if each % 4:
+                raise ValueError(f"misaligned routed bank {b}{bank}.weight")
+            ranks = [r + 64 * each for r in ranks]  # Loader::expert_slice: kLocalExperts on every rank
+        own = (f32(b + "attn_norm.weight", E) + f32(b + "attn_sinks.weight", 64)
+               + dense(b + "attn_q_a.weight", E, 1280) + f32(b + "attn_q_a_norm.weight", 1280)
+               + dense(b + "attn_q_b.weight", 1280, 32768) + dense(b + "attn_kv.weight", E, 512)
+               + f32(b + "attn_kv_a_norm.weight", 512) + dense(b + "attn_output_a.weight", 4096, 8192)
+               + dense(b + "attn_output_b.weight", 8192, E)
+               + f32(b + "hc_attn_fn.weight", 20480, 24) + f32(b + "hc_attn_base.weight", 24)
+               + f32(b + "hc_attn_scale.weight", 3) + f32(b + "hc_ffn_fn.weight", 20480, 24)
+               + f32(b + "hc_ffn_base.weight", 24) + f32(b + "hc_ffn_scale.weight", 3) + f32(b + "ffn_norm.weight", E)
+               + f32(b + "ffn_gate_inp.weight", E, X, types=(_GGML_F32,)) + f32(b + "exp_probs_b.bias", X)
+               + dense(b + "ffn_gate_shexp.weight", E, FF) + dense(b + "ffn_up_shexp.weight", E, FF)
+               + dense(b + "ffn_down_shexp.weight", FF, E))
+        if il in _DSV41_KV_SOURCES:
+            own += (f32(b + "attn_compressor_kv.weight", E, 512) + f32(b + "attn_compressor_norm.weight", 512)
+                    + (f32(b + "attn_compressor_gate.weight", E, 512) if ratios[il] > 1 else 0)
+                    + f32(b + "indexer.attn_k.weight", 512, 128) + f32(b + "indexer.k_norm.weight", 128))
+        if il in _DSV41_INDEXER_SOURCES:
+            own += f32(b + "indexer.attn_q_b.weight", 1280, 4096) + f32(b + "indexer.proj.weight", E, 32)
+        if il in _DSV41_ENGRAM_BLOCKS:
+            own += dense(b + "engram_kv.weight", 6144, 25600) + f32(b + "engram_gate.weight", E, 4, types=(_GGML_F32,))
+        ranks[owner] += own
+    return ranks
+
+
+def _dspark_rank_bytes(path: Path) -> list[int]:
+    """Device bytes on logical ranks 0..5 as DeepSeek41DsparkDrafter::estimate_vram_bytes counts them (the component
+    the target preflight folds into each rank's runtime). Raises ValueError unless every one of the file's tensors is
+    the validated three-stage layout's, as DeepSeek41DsparkDrafter::validate_file requires."""
+    meta, tensors = _gguf_tables([path], frozenset({"general.architecture", "dflash.block_count",
+                                                    "dflash.expert_count"}))
+    if (meta.get("general.architecture"), meta.get("dflash.block_count"), meta.get("dflash.expert_count")) \
+            != ("dflash", 3, 128):
+        raise ValueError("not the validated three-stage, 128-expert DSpark layout")
+    used: set[str] = set()
+
+    def need(name: str, kind: int, *shape: int) -> int:  # type and shape padded to four dimensions
+        got, got_kind, nbytes = _mapped_tensor(tensors, name)
+        if got_kind != kind or got + (1,) * (4 - len(got)) != shape + (1,) * (4 - len(shape)):
+            raise ValueError(f"unexpected type {got_kind} or shape {list(got)} for {name}")
+        used.add(name)
+        return nbytes
+
+    def take(nbytes: int) -> int:  # Arena::take
+        return -(-max(nbytes, 1) // 256) * 256
+
+    def floats(*counts: int) -> int:
+        return sum(take(4 * c) for c in counts)
+
+    E, FF, V, X, B, N = 5120, 2304, 129280, 128, 5, 128  # B: block rows (kBlockMax), N: injected rows (kInjectMax)
+    ranks = []
+    for r, count in enumerate(_DSPARK_RANK_EXPERTS):
+        a = 0
+        for s in range(3):
+            for bank, k, n in (("ffn_gate_exps", E, FF), ("ffn_up_exps", E, FF), ("ffn_down_exps", FF, E)):
+                name = f"blk.{s}.{bank}.weight"
+                nbytes = need(name, _GGML_MXFP4, k, n, X)
+                if len(tensors[name][0]) != 3:  # DsparkWeights::expert_bytes
+                    raise ValueError(f"{name} is not a three-dimensional expert bank")
+                a += take(nbytes // X * count)
+        a += floats(FF, FF, FF, B * 3 * FF)  # ex_g, ex_u, ex_a, ex_a_batch
+        if r in (_DSV41_EMBD_RANK, _DSV41_HEAD_RANK):
+            a += floats(B * E)  # block rows: embedded on rank 4, handed to rank 5
+        if r == _DSV41_HEAD_RANK:
+            def q8(name: str, k: int, n: int) -> int:
+                return take(need(name, _GGML_Q8_0, k, n))
+
+            def f(name: str, *shape: int) -> int:
+                return take(need(name, _GGML_F32, *shape))
+
+            a += (q8("fc.weight", 3 * E, E) + f("enc.output_norm.weight", E) + f("output_norm.weight", E)
+                  + f("conf_proj.weight", E + 256, 1) + take(need("markov_w1.weight", _GGML_BF16, 256, V))
+                  + take(need("markov_w2.weight", _GGML_BF16, 256, V)))
+            for s in range(3):
+                b = f"blk.{s}."
+                a += (f(b + "attn_norm.weight", E) + f(b + "attn_sinks.weight", 64) + q8(b + "attn_q_a.weight", E, 1280)
+                      + f(b + "attn_q_a_norm.weight", 1280) + q8(b + "attn_q_b.weight", 1280, 32768)
+                      + q8(b + "attn_kv.weight", E, 512) + f(b + "attn_kv_a_norm.weight", 512)
+                      + q8(b + "attn_output_a.weight", 4096, 8192) + q8(b + "attn_output_b.weight", 8192, E)
+                      + f(b + "hc_attn_fn.weight", 20480, 24) + f(b + "hc_attn_base.weight", 24)
+                      + f(b + "hc_attn_scale.weight", 3) + f(b + "hc_ffn_fn.weight", 20480, 24)
+                      + f(b + "hc_ffn_base.weight", 24) + f(b + "hc_ffn_scale.weight", 3) + f(b + "ffn_norm.weight", E)
+                      + f(b + "ffn_gate_inp.weight", E, X) + f(b + "exp_probs_b.bias", X)
+                      + q8(b + "ffn_gate_shexp.weight", E, FF) + q8(b + "ffn_up_shexp.weight", E, FF)
+                      + q8(b + "ffn_down_shexp.weight", FF, E) + take(2 * N * 512))  # + the FP16 ring
+            chunks = -(-V // 1024)  # markov_argmax_chunks
+            a += (floats(N * 3 * E, N * E, N * E, N * 512, N * 512,  # taps_cat, inp_g_raw, inp_g, inj_kv_raw, inj_kv
+                         B * 20480, B * 4, B * 4, B * 4, B * 16, B * 4, B * 4, B * 16,  # streams, HC pre/post/comb
+                         B * E, B * 1280, B * 1280, B * 32768, B * 512, B * 512)  # cur, qa, qr, q, kv_raw, kv
+                  + take(2 * (N + B) * 512)  # win_scratch (FP16)
+                  + floats(B * 32768, B * 4096, B * 1024, B * 8192, B * E, B * X)  # attn .. router_logits
+                  + take(8 * B * 3)  # route_packet: int32 ids + float weights per slot
+                  + floats(B * FF, B * FF, B * FF, B * E, B * E, B * E, B * E, B * V, B * V)  # shared .. col_logits
+                  + take(4 * (B + 1) + 4 * B) + floats(chunks) + take(4 * chunks))  # tok_conf, part_val, part_idx
+        ranks.append(a + (4 << 20))
+    if set(tensors) - used:
+        raise ValueError(f"unexpected tensor {min(set(tensors) - used)}")
+    return ranks
 
 
 def _kv_rank_bytes(dims: dict[str, Any], ctx: int, ranks: int, dtype: str) -> int | None:
@@ -2189,7 +2415,22 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
 
     model = Path(entry.local_path) if entry.local_path else None
     dims = _info_metadata(model) if model else _catalog_dimensions(entry.id)
-    weights = _weight_bytes(entry, notes)
+    weight_shards: list[Path] = []
+    weights = _weight_bytes(entry, notes, shards_out=weight_shards if dsv41 else None)
+    target_ranks: list[int] | None = None
+    if dsv41:
+        if weight_shards:
+            try:
+                target_ranks = _dsv41_target_rank_bytes(weight_shards)
+            except (OSError, ValueError, KeyError, struct.error):
+                notes.append("Per-rank target weight layout is unvalidated; "
+                             "weights_per_rank_gib is a six-rank disk-size average.")
+        elif not model:
+            notes.append("Offline catalog estimate has no per-rank header table; "
+                         "weights_per_rank_gib is a six-rank file-size average.")
+        else:
+            notes.append("Per-rank target weight layout is unvalidated; "
+                         "weights_per_rank_gib is a six-rank disk-size average.")
     if not model:
         notes.append("Catalog estimate only. Run info again after downloading the checkpoint.")
     limit = dims.get("max_position_embeddings")
@@ -2218,14 +2459,21 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             vision = Path(companion)
             notes.append("Found a projector in the checkpoint directory. This launcher only auto-attaches it for GGUF.")
     extras = Path(entry.vision_path).stat().st_size if vision and entry.vision_path else 0
+    dspark_ranks: list[int] | None = [0] * DEEPSEEK41_EP_CARDS if dsv41 and not draft["path"] else None
     if draft["path"]:
         drafter = Path(draft["path"])
         if drafter.is_dir():
             extras += sum(p.stat().st_size for p in drafter.iterdir()
                           if p.suffix.lower() == ".safetensors" and p.is_file())
         elif dsv41:
-            # The DSpark experts (~90% of the file) are split over the six EP ranks (deepseek41_dspark.hpp).
-            extras += (drafter.stat().st_size + DEEPSEEK41_EP_CARDS - 1) // DEEPSEEK41_EP_CARDS
+            try:
+                dspark_ranks = _dspark_rank_bytes(drafter)
+            except (OSError, ValueError, KeyError, struct.error):
+                notes.append("DSpark companion layout is unvalidated; rank-5 owner overhead above the "
+                             "six-rank file-size average is unknown.")
+                extras += (drafter.stat().st_size + DEEPSEEK41_EP_CARDS - 1) // DEEPSEEK41_EP_CARDS
+            else:
+                extras += (sum(dspark_ranks) + DEEPSEEK41_EP_CARDS - 1) // DEEPSEEK41_EP_CARDS
         else:
             extras += drafter.stat().st_size
 
@@ -2249,6 +2497,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         group = [by_index[i] for i in chosen if i in by_index]
     else:
         group = _auto_group(available or devices)
+    ram = 0
     free = [g.index for g in group if not g.busy]
     if not devices:
         # Retain the offline G31 catalog estimate even on a host without sysfs.
@@ -2276,24 +2525,40 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
 
     # Work in bytes until presentation. Count unsharded companions on the
     # busiest rank and keep a deficit visible instead of rounding it up to zero.
+    per_rank_used = ([t + d for t, d in zip(target_ranks, dspark_ranks)]
+                     if dsv41 and target_ranks is not None and dspark_ranks is not None else None)
     estimates = {}
     for n in ((DEEPSEEK41_EP_CARDS,) if dsv41 else (1, 2, 4)):
         if len(selected(list(range(n)))) != n:
             continue
-        weight = (weights + n - 1) // n if weights else None
-        kv = None if dsv41 else _kv_rank_bytes(dims, ctx, n, dtype)
         if profile.shared_memory and n > 1:
             continue  # one host pool, never count it once per rank
-        used = (weight or 0) + (kv or 0) + extras
+        if dsv41:
+            weight = ((sum(target_ranks) + n - 1) // n if target_ranks is not None
+                      else ((weights + n - 1) // n if weights else None))
+            kv = None
+            peak_target = max(target_ranks) if target_ranks is not None else (weight or 0)
+            peak_dspark = max(dspark_ranks) if dspark_ranks is not None else extras
+            used = max(per_rank_used) if per_rank_used is not None else peak_target + peak_dspark
+        else:
+            weight = (weights + n - 1) // n if weights else None
+            kv = _kv_rank_bytes(dims, ctx, n, dtype)
+            used = (weight or 0) + (kv or 0) + extras
         estimates[n] = (weight, kv, used)
     if not estimates:  # only DeepSeek-V4.1, whose single EP=6 topology needs six separate VRAM pools
         raise ValueError(f"DeepSeek-V4.1-Flash needs {DEEPSEEK41_EP_CARDS} discrete GPUs (EP={DEEPSEEK41_EP_CARDS}); "
                          "a shared-memory GPU cannot supply them")
-    recommended = next((n for n, (_, _, used) in estimates.items()
-                        if budget and n >= entry.min_b70_cards and supports_ctx(n)
-                        and used <= int(budget * _GIB)), None)
-    if recommended is None:
-        notes.append("No supported card count covers this estimate. Try a shorter context.")
+    if dsv41 and per_rank_used is not None and opts.cards and len(group) == DEEPSEEK41_EP_CARDS:
+        fits_ep6 = all(per_rank_used[r] <= int(group[r].safe_vram_gib(ram) * _GIB)
+                       for r in range(DEEPSEEK41_EP_CARDS))
+        recommended = DEEPSEEK41_EP_CARDS if fits_ep6 and supports_ctx(DEEPSEEK41_EP_CARDS) else None
+    else:
+        recommended = next((n for n, (_, _, used) in estimates.items()
+                            if budget and n >= entry.min_b70_cards and supports_ctx(n)
+                            and used <= int(budget * _GIB)), None)
+    if recommended is None and (budget or not dsv41):
+        notes.append("No supported card count covers this estimate." if dsv41
+                     else "No supported card count covers this estimate. Try a shorter context.")
     if opts.cards:
         cards = chosen
         if len(cards) not in estimates:
@@ -2304,22 +2569,48 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         if set(cards) - set(free):
             notes.append("Some selected cards are busy or were not detected.")
     else:
-        ranks = recommended or (max(estimates) if budget else 1)
+        ranks = recommended or (max(estimates) if budget or dsv41 else 1)
         cards = free[:ranks] if budget and len(free) >= ranks else []
         if not cards:
             notes.append(f"Detected {len(free)} free {profile.key} cards. The estimate assumes {ranks}.")
     weight, kv, used = estimates[ranks]
-    remaining = int(capacity * _GIB) - used
-    safe_remaining = int(budget * _GIB) - used
+    selected_gpus = ([by_index[i] for i in cards if i in by_index]
+                     if dsv41 and len(cards) == DEEPSEEK41_EP_CARDS else [])
+    if len(selected_gpus) == DEEPSEEK41_EP_CARDS:
+        cap_r = [g.safe_vram_gib(ram) if g.profile.shared_memory else g.vram_gib for g in selected_gpus]
+        bud_r = [g.safe_vram_gib(ram) for g in selected_gpus]
+    else:
+        cap_r = [capacity] * DEEPSEEK41_EP_CARDS
+        bud_r = [budget] * DEEPSEEK41_EP_CARDS
+    busiest_rank = busiest_card = None
+    if dsv41 and per_rank_used is not None:
+        busiest_rank = max(
+            range(DEEPSEEK41_EP_CARDS),
+            key=lambda r: (per_rank_used[r] - int(bud_r[r] * _GIB), per_rank_used[r], r),
+        )
+        if len(cards) == DEEPSEEK41_EP_CARDS:
+            busiest_card = cards[busiest_rank]
+        used = per_rank_used[busiest_rank]
+        busiest_cap = cap_r[busiest_rank]
+        remaining = int(busiest_cap * _GIB) - used
+        safe_remaining = int(bud_r[busiest_rank] * _GIB) - used
+    else:
+        busiest_cap = capacity
+        remaining = int(capacity * _GIB) - used
+        safe_remaining = int(budget * _GIB) - used
     if not supports_ctx(ranks):
         notes.append(f"Requested context exceeds the Inkling limit for {ranks} card(s).")
-    if capacity and remaining < 0:
+    if busiest_cap and remaining < 0:
         notes.append("Estimated VRAM exceeds card capacity.")
     elif budget and safe_remaining < 0:
         notes.append("Estimated VRAM would consume the workspace reserve.")
     complete = weight is not None and kv is not None
     if not complete:
         notes.append("Missing size or attention dimensions. Card count is a lower bound and headroom is unknown.")
+    assumptions = ("Estimates assume evenly split weights and full context. Headroom excludes runtime workspace."
+                   if busiest_rank is None else
+                   "Weights and Companions show six-rank averages; busiest_rank_* tracks limiting logical rank "
+                   "weights + DSpark arena (target sparse KV and runtime workspace excluded).")
     return {
         "backend": backend, "ctx": ctx, "context_length": limit, "mode": opts.quality,
         "cards": cards, "rank_count": ranks, "recommended_cards": recommended,
@@ -2331,10 +2622,20 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         "weights_per_rank_gib": weight / _GIB if weight is not None else None,
         "kv_per_rank_gib": kv / _GIB if kv is not None else None,
         "companions_gib": extras / _GIB,
+        "per_rank_weights_gib": [w / _GIB for w in target_ranks] if target_ranks is not None else None,
+        "per_rank_companions_gib": [c / _GIB for c in dspark_ranks] if dspark_ranks is not None else None,
+        "busiest_rank": busiest_rank,
+        "busiest_card": busiest_card,
+        "busiest_rank_weights_gib": target_ranks[busiest_rank] / _GIB if busiest_rank is not None else None,
+        "busiest_rank_companions_gib": dspark_ranks[busiest_rank] / _GIB if busiest_rank is not None else None,
+        "busiest_rank_used_gib": used / _GIB if busiest_rank is not None else None,
+        "busiest_rank_weight_headroom_gib": (
+            remaining / _GIB if busiest_rank is not None and busiest_cap else None
+        ),
         "headroom_per_rank_gib": remaining / _GIB if complete and capacity else None,
         "fits_vram": safe_remaining >= 0 if budget and (complete or safe_remaining < 0) else None,
         "drafter": draft, "vision_path": str(vision) if vision else None,
-        "assumptions": "Estimates assume evenly split weights and full context. Headroom excludes runtime workspace.",
+        "assumptions": assumptions,
         "warnings": notes,
     }
 
