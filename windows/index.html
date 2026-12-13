@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Arcane Desktop for Windows — Local AI on Intel GPUs | neural.download</title>
-<meta name="description" content="Chat with small local AI models on a Windows PC with Intel graphics. Download Arcane Desktop with your choice of engine and see tested models and hardware requirements.">
+<title>Arcane Desktop for Windows — Local chat and speech | neural.download</title>
+<meta name="description" content="Download Arcane Desktop for Windows. Chat on your Intel GPU, stream speech to a browser, save WAV files or transcribe recordings locally.">
 <link rel="canonical" href="https://neural.download/windows/">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
@@ -14,17 +14,17 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:url" content="https://neural.download/windows/">
 <meta property="og:title" content="Arcane Desktop for Windows">
-<meta property="og:description" content="Find a model, test your Intel GPU and chat locally on Windows.">
+<meta property="og:description" content="Chat on your Intel GPU and stream speech from your PC to a browser.">
 <meta property="og:image" content="https://neural.download/windows/chat.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1120">
 <meta property="og:image:height" content="724">
-<meta property="og:image:alt" content="Arcane Desktop running Qwen2.5 on Intel integrated graphics">
+<meta property="og:image:alt" content="Arcane Desktop running Qwen3 on Intel integrated graphics">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Arcane Desktop for Windows">
-<meta name="twitter:description" content="Find a model, test your Intel GPU and chat locally on Windows.">
+<meta name="twitter:description" content="Chat on your Intel GPU and stream speech from your PC to a browser.">
 <meta name="twitter:image" content="https://neural.download/windows/chat.png">
-<meta name="twitter:image:alt" content="Arcane Desktop running Qwen2.5 on Intel integrated graphics">
+<meta name="twitter:image:alt" content="Arcane Desktop running Qwen3 on Intel integrated graphics">
 <link rel="stylesheet" href="../learn/learn.css">
 <link rel="stylesheet" href="windows.css">
 <script src="preview.js" defer></script>
@@ -48,10 +48,10 @@
 <header class="hero">
   <div class="wrap intro">
     <div>
-      <p class="eyebrow">Windows x64 · Preview 0.3.1</p>
+      <p class="eyebrow">Windows x64 · Preview 0.4.0</p>
       <h1>Arcane Desktop</h1>
-      <p class="pitch">Chat with AI on your Intel GPU.</p>
-      <p>Load a GGUF model, chat offline and see how much context each reply uses. Chats stay in memory by default. You can opt in to saving recent text chats on this PC.</p>
+      <p class="pitch">Local chat and speech on your PC.</p>
+      <p>Chat with a model on your Intel GPU, read replies aloud or stream speech to a browser. Windows voices work without a GPU. Chats stay in memory by default.</p>
       <div class="actions">
         <a class="button" href="#install" id="primary-action">Download for Windows ↓</a>
         <a class="button ghost" href="https://github.com/steveseguin/arcane-desktop">View on GitHub ↗</a>
@@ -66,8 +66,9 @@
         <div id="switcher" hidden>
           <button type="button" aria-controls="screen" aria-pressed="true" data-view="chat">Chat</button>
           <button type="button" aria-controls="screen" aria-pressed="false" data-view="library">Model library</button>
+          <button type="button" aria-controls="screen" aria-pressed="false" data-view="studio">Speech</button>
         </div>
-        <noscript><a href="library.png">See model library</a></noscript>
+        <noscript><a href="library.png">Model library</a> · <a href="studio.png">Speech demo</a></noscript>
         <a class="text-link" id="full" href="chat.png">Full size ↗</a>
       </figcaption>
     </figure>
@@ -77,36 +78,36 @@
 <main id="main" class="wrap">
   <section id="install" aria-labelledby="setup-title">
     <p class="eyebrow">Get started</p>
-    <h2 id="setup-title">Set up local chat</h2>
-    <p class="lead">One installer includes Desktop and two engine options. Select the one that matches your Intel GPU. Models and drivers are separate.</p>
+    <h2 id="setup-title">Set up Arcane Desktop</h2>
+    <p class="lead">Use Desktop alone for speech, or add one of the two Intel engines for local chat. Models, speech packs and drivers are separate.</p>
     <div class="availability" id="availability">
       <div>
-        <strong id="release-status">Windows x64 · Desktop 0.3.1 + engine 0.1.0 · 23.6 MiB</strong>
-        <p id="release-note">Experimental, unsigned preview. Check the <a class="detail" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.3.1-preview.1/SHA256SUMS.txt" id="checksums">SHA-256 checksums</a> before installing.</p>
+        <strong id="release-status">Windows x64 · Desktop 0.4.0 + engine 0.1.0 · 23.6 MiB</strong>
+        <p id="release-note">Experimental, unsigned preview. Check the <a class="detail" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.4.0-preview.1/SHA256SUMS.txt" id="checksums">SHA-256 checksums</a> before installing.</p>
       </div>
-      <a class="button" id="bundle" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.3.1-preview.1/Arcane-Setup-x64-0.3.1.exe">Download setup ↓</a>
+      <a class="button" id="bundle" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.4.0-preview.1/Arcane-Setup-x64-0.4.0.exe">Download setup ↓</a>
     </div>
     <ol class="steps">
       <li>
         <h3>Choose an engine</h3>
-        <p>Use Xe-LPG for the tested iGPU or B70 for Arc Pro B70. Setup keeps an installed engine by default. New installs offer user PATH and sign-in update checks, both on by default.</p>
+        <p>Choose Desktop only for speech, Xe-LPG for the tested iGPU or B70 for Arc Pro B70. New engine installs offer user PATH and sign-in update checks, both on by default.</p>
         <a class="detail" href="#hardware">Check GPU support ↓</a>
       </li>
       <li>
-        <h3>Load a model</h3>
-        <p>Finish engine setup, then open Arcane Desktop from Start. In <strong>Model library</strong>, open a local GGUF or choose <strong>Downloads</strong>. Click <strong>Load</strong>, then <strong>Test GPU</strong>.</p>
+        <h3>Chat on your GPU</h3>
+        <p>Open Desktop from Start. In <strong>Model library</strong>, open a GGUF or choose <strong>Downloads</strong>. Click <strong>Load</strong>, then <strong>Test GPU</strong>. Try <strong>Read aloud</strong> on a reply.</p>
         <a class="detail" href="#models">Compare starter models ↓</a>
       </li>
       <li>
-        <h3>Start chatting</h3>
-        <p>The header shows available features. Xe-LPG runs text locally. For images, video or speech transcription, connect to an Arcane server with the right models and helpers.</p>
-        <a class="detail" href="https://github.com/steveseguin/arcane-desktop#images-audio-video-and-tools">Media and tools guide ↗</a>
+        <h3>Try speech</h3>
+        <p>Choose <strong>Local services → Start server → Open demo</strong>. Stream a sentence, save a WAV file or download the JavaScript SDK. The server is off by default and listens only on this PC.</p>
+        <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/main/docs/services.md">Speech and API guide ↗</a>
       </li>
     </ol>
     <p class="files" id="files">
-      <a id="desktop" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.3.1-preview.1/ArcaneDesktop-Setup-x64-0.3.1.exe">Desktop-only setup</a> ·
-      <a id="portable" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.3.1-preview.1/ArcaneDesktop.exe">Portable Desktop (.exe)</a> ·
-      <a id="release-link" href="https://github.com/steveseguin/arcane-desktop/releases/tag/v0.3.1-preview.1">Release notes and individual engines ↗</a>
+      <a id="desktop" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.4.0-preview.1/ArcaneDesktop-Setup-x64-0.4.0.exe">Desktop-only setup</a> ·
+      <a id="portable" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.4.0-preview.1/ArcaneDesktop.exe">Portable Desktop (.exe)</a> ·
+      <a id="release-link" href="https://github.com/steveseguin/arcane-desktop/releases/tag/v0.4.0-preview.1">Release notes and individual engines ↗</a>
     </p>
   </section>
 
@@ -114,8 +115,8 @@
     <div>
       <p class="eyebrow">Compatibility</p>
       <h2 id="hardware-title">Will it run on my PC?</h2>
-      <p>Use 64-bit Windows with an Intel graphics driver that includes Level Zero, .NET Framework 4.8 and the x64 Visual C++ runtime.</p>
-      <p>The app displays your GPU name and driver version. <strong>Test GPU</strong> asks the loaded model to generate one token without changing your chat.</p>
+      <p>Desktop needs 64-bit Windows and .NET Framework 4.8. Local GPU chat also needs an Intel driver with Level Zero and the x64 Visual C++ runtime.</p>
+      <p>Windows voices work out of the box. For an English neural voice or local transcription, install the optional Piper or Whisper pack under <strong>Local services → Speech</strong>. These CPU packs need Python 3.11 or newer.</p>
       <a class="detail" href="https://www.intel.com/content/www/us/en/download-center/home.html">Intel driver downloads ↗</a>
     </div>
     <dl class="devices">
