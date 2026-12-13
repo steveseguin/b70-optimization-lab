@@ -7,7 +7,7 @@
   "date": "2026-12-13",
   "status": "ok",
   "verified": true,
-  "scope": "DeepSeek-V4.1-Flash-1017 (748B-A16B, 6x B70 EP=6) & PR #410: (1) Promoted Flash-MLA grouped-16-head ESIMD xmx::dpas (arcane/include/kernels/attention/xe2_dsv41_mla_dpas.hpp, B70_DSV41_BALANCED_MLA_DPAS=true default, B70_DSV41_BALANCED_MLA_VARIANT=1 H16_SHARED_SLM with 2 H16_Q2P1_OPT opt-in) into deepseek41_graph.hpp with HostCacheKey bits 2..3 separation and <=2-GRF portable VNNI transpose + std::bit_cast finite check -> 0/1/1/0 ABBA +14.02% steady-state decode (58.13 -> 66.28 tok/s mean, code 74.25 -> 87.22), 256-tok default 85.83 code / 80.14 math / 40.64 prose / 68.87 tok/s mean (+14.4% vs W18J, +40.4% vs W18I, +60.3% vs W18H), 1.905x P2048 prefill (12,920.1 -> 6,783.65 ms, 158.51 -> 301.90 tok/s), MAX_CHUNK=256 P256 342.21 / P2048 338.34 tok/s (2.12x vs W18J) & verified at --ctx 32768 (rank 5 28.86/31.85 GiB), DECODE_128 forward_s 2.226 -> 1.913 s (router_d2h 1.067 -> 0.817 s), PREFILL_2048 forward_s 13.329 -> 7.142 s (router_d2h 9.188 -> 3.536 s), O mode 0->1->0->1 bit-exact lossless golden 5d0c1632251b76fb; (2) Folded PR #410 (EngramHistoryState::mapped_token shared restore_text_prefix skipping per-row table hashing on DeepSeek41 HostPrefixCache restore -> 576,934 ASan/UBSan checks PASS, live odd-2047 & even-2048 restore=2047/2048 eval=64 with 30.38x/30.88x Balanced TTFT speedup and 100% lossless & balanced parity).",
+  "scope": "DeepSeek-V4.1-Flash-1017 (748B-A16B, 6x B70 EP=6) & PR #410: (1) Promoted Flash-MLA grouped-16-head ESIMD xmx::dpas (arcane/include/kernels/attention/xe2_dsv41_mla_dpas.hpp, B70_DSV41_BALANCED_MLA_DPAS=true default, B70_DSV41_BALANCED_MLA_VARIANT=1 H16_SHARED_SLM with 2 H16_Q2P1_OPT opt-in) into deepseek41_graph.hpp with HostCacheKey bits 2..3 separation and <=2-GRF portable VNNI transpose + std::bit_cast finite check -> 0/1/1/0 ABBA +14.02% steady-state decode (58.13 -> 66.28 tok/s mean, code 74.25 -> 87.22), 256-tok default 85.83 code / 80.14 math / 40.64 prose / 68.87 tok/s mean (+14.4% vs W18J, +40.4% vs W18I, +60.3% vs W18H), 1.905x P2048 prefill (12,920.1 -> 6,783.65 ms, 158.51 -> 301.90 tok/s), MAX_CHUNK=256 P256 342.21 / P2048 338.34 tok/s (2.12x vs W18J) & verified at --ctx 32768 (rank 5 used 28.86 GiB out of a reported 31.85 GiB), DECODE_128 forward_s 2.226 -> 1.913 s (router_d2h 1.067 -> 0.817 s), PREFILL_2048 forward_s 13.329 -> 7.142 s (router_d2h 9.188 -> 3.536 s), O mode 0->1->0->1 bit-exact lossless golden 5d0c1632251b76fb; (2) Folded PR #410 (EngramHistoryState::mapped_token shared restore_text_prefix skipping per-row table hashing on DeepSeek41 HostPrefixCache restore -> 576,934 ASan/UBSan checks PASS, live odd-2047 & even-2048 restore=2047/2048 eval=64 with 30.38x/30.88x Balanced TTFT speedup and 100% lossless & balanced parity).",
   "bin_sha256": "ef7618e26541dcf309ac31998b78c86a84c8847edbee6b8eed70cacf7ecf113c",
   "arcane_tokenizer_sha256": "407a212b550f22302f7e25198b9347a37b1e3d89e703ea39f4d1c6ff3f7c5578",
   "klog_t0": "2026-12-13 13:27:07",
@@ -158,7 +158,8 @@
       "p2048_ms": 6053.0,
       "p2048_tok_s": 338.34,
       "ctx32768_rank5_used_gib": 28.858,
-      "ctx32768_rank5_free_gib": 31.85,
+      "ctx32768_rank5_reported_capacity_gib": 31.85,
+      "ctx32768_rank5_capacity_minus_used_gib": 2.992,
       "ctx32768_balanced64_tok_s": 88.81
     },
     "ep_profile_decode_128": {
