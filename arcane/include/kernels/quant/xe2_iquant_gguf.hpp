@@ -10,9 +10,13 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <type_traits>
 #include <vector>
@@ -1394,7 +1398,7 @@ struct GemmKernel {
 // IQ3S_FAST (IQ3_S only, B70_IQ3S_MOE_FAST, default on): the 2 KiB grid is copied to SLM once per work-group
 // and the block loop is unrolled by 2. Every lane runs the same loads and the same FP sequence, so the
 // output is bit-identical; the per-lane grid gathers from global memory were L1-gather bound.
-template <uint32_t WType, bool USE_GEGLU, bool IQ3S_FAST = false>
+template <uint32_t WType, bool USE_GEGLU, bool IQ3S_FAST = false, bool SKIP_NONLOCAL_SLM = false>
 struct GateUpKernel {
     static constexpr int R = (WType == GGML_IQ3_S) ? 2 : 1;
     static constexpr bool kSlmGrid = WType == GGML_IQ3_S && IQ3S_FAST;
@@ -1428,7 +1432,25 @@ struct GateUpKernel {
         const size_t job = static_cast<size_t>(it.get_group(0)) * WG_SG + sg.get_group_linear_id();
         const uint32_t* grid = lut->iq3s;
         if constexpr (kSlmGrid) {
-            // Before any early return: every work-item of the group reaches the barrier.
+            if constexpr (SKIP_NONLOCAL_SLM) {
+                // gate_typed only enables this for whole groups per route and 32-bit job indices.
+                // The expert test is group-uniform: every work-item returns or reaches the barrier.
+                const size_t wg_job0 = static_cast<size_t>(it.get_group(0)) * WG_SG;
+                if (wg_job0 < jobs) {
+                    const uint32_t j0 = static_cast<uint32_t>(wg_job0);
+                    const uint32_t jpm = static_cast<uint32_t>(jobs_per_mk);
+                    const uint32_t mk_wg = j0 / jpm;
+                    const int eid_wg = exp_ids[mk_wg];
+                    if (eid_wg < exp_lo || eid_wg >= exp_hi) {
+                        const int local_id = static_cast<int>(it.get_local_linear_id());
+                        if (local_id < WG_SG * R) {
+                            const int ff = static_cast<int>(j0 % jpm) * R + local_id;
+                            if (ff < FF) out[static_cast<size_t>(mk_wg) * static_cast<size_t>(FF) + static_cast<size_t>(ff)] = 0.0f;
+                        }
+                        return;
+                    }
+                }
+            }
             auto* sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<uint32_t[512]>(it.get_group());
             for (int i = static_cast<int>(it.get_local_linear_id()); i < 512; i += WG_SG * SG) sm[i] = lut->iq3s[i];
             sycl::group_barrier(it.get_group());
@@ -1858,6 +1880,17 @@ inline bool iq3s_down_odd8() {
     return on;
 }
 
+// Opt-in only (B70_IQ3S_SKIP_NONLOCAL_SLM=1, default false): Wave-18A Hardware Promotion Gate showed
+// -0.20%/-0.23% on 4x M=1 (local-WG critical path waits on pre-barrier exp_ids load while nonlocal WGs retire early).
+inline bool iq3s_skip_nonlocal_slm_default() {
+    static const bool on = [] {
+        const char* e = std::getenv("B70_IQ3S_SKIP_NONLOCAL_SLM");
+        return e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
+                     std::strcmp(e, "on") == 0 || std::strcmp(e, "yes") == 0);
+    }();
+    return on;
+}
+
 inline bool iq_moe_fast() {
     static const bool on = [] {
         const char* e = std::getenv("B70_IQ_MOE_FAST");
@@ -1886,6 +1919,55 @@ inline bool common_dims(uint32_t type, int M, int top_k, int ff, int k, int elo,
 inline size_t ceil_div_sz(size_t a, size_t b) {
     return a == 0 ? 0 : (a - 1) / b + 1;
 }
+
+// Reader coverage only. Counting aligned groups requires a synchronous router readback.
+struct iq3s_gu_stats {
+    std::atomic<uint64_t> raw_calls_m1{0}, raw_calls_m_gt1{0}, grouped_small_m_calls{0};
+    std::atomic<uint64_t> groups_total{0}, groups_aligned{0};
+    std::atomic<uint64_t> groups_aligned_local{0}, groups_aligned_nonlocal{0}, logical_slm_bytes_skipped{0};
+
+    static bool enabled() {
+        static const bool on = [] {
+            const char* e = std::getenv("B70_IQ3S_GU_STATS");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        return on;
+    }
+
+    static iq3s_gu_stats& get() {
+        static iq3s_gu_stats stats;
+        return stats;
+    }
+
+    void record_raw(sycl::queue& q, const int32_t* ids, int M, int top_k, int elo, int ehi,
+                    size_t jobs, int jobs_per_mk, bool aligned, bool use_skip_slm, bool slm_reader) {
+        (M == 1 ? raw_calls_m1 : raw_calls_m_gt1).fetch_add(1, std::memory_order_relaxed);
+        const size_t groups = ceil_div_sz(jobs, WG_SG);
+        groups_total.fetch_add(groups, std::memory_order_relaxed);
+        if (!aligned || !slm_reader || !q.is_in_order()) return;
+        std::vector<int32_t> experts(static_cast<size_t>(M) * top_k);
+        q.memcpy(experts.data(), ids, experts.size() * sizeof(int32_t));
+        q.wait_and_throw();
+        uint64_t local = 0;
+        for (int32_t eid : experts)
+            if (eid >= elo && eid < ehi) local += jobs_per_mk / WG_SG;
+        const uint64_t nonlocal = groups - local;
+        groups_aligned.fetch_add(groups, std::memory_order_relaxed);
+        groups_aligned_local.fetch_add(local, std::memory_order_relaxed);
+        groups_aligned_nonlocal.fetch_add(nonlocal, std::memory_order_relaxed);
+        if (use_skip_slm) logical_slm_bytes_skipped.fetch_add(nonlocal * 2048ULL, std::memory_order_relaxed);
+    }
+
+    ~iq3s_gu_stats() {
+        if (!enabled() || !(raw_calls_m1.load() || raw_calls_m_gt1.load() || grouped_small_m_calls.load())) return;
+        std::fprintf(stderr, "[iq3s-gu-stats] raw_m1=%" PRIu64 " raw_mgt1=%" PRIu64 " grouped_sm=%" PRIu64
+                     " groups_total=%" PRIu64 " aligned=%" PRIu64 " local=%" PRIu64 " nonlocal=%" PRIu64
+                     " logical_slm_bytes_skipped=%" PRIu64 "\n",
+                     raw_calls_m1.load(), raw_calls_m_gt1.load(), grouped_small_m_calls.load(), groups_total.load(),
+                     groups_aligned.load(), groups_aligned_local.load(), groups_aligned_nonlocal.load(),
+                     logical_slm_bytes_skipped.load());
+    }
+};
 
 // The router and matrix shapes are supplied independently at the dispatch boundary.
 // Check byte extents before multiplying them into device pointer offsets.
@@ -1949,7 +2031,7 @@ template <uint32_t T>
 inline void gate_typed(sycl::queue& q, bool geglu, const uint8_t* Wg, const uint8_t* Wu,
                        const float* X, const int32_t* ids, float* out, int M, int top_k,
                        int FF, int K, int elo, int ehi, const DeviceLut* lut,
-                       bool fast = moe_fast_default<T>()) {
+                       bool fast = moe_fast_default<T>(), bool skip_nonlocal_slm = iq3s_skip_nonlocal_slm_default()) {
     const size_t rb = row_bytes(T, K);
     const size_t ebg = rb * (Wu ? static_cast<size_t>(FF) : static_cast<size_t>(FF) * 2u);
     const size_t ebu = rb * static_cast<size_t>(FF);
@@ -1973,21 +2055,35 @@ inline void gate_typed(sycl::queue& q, bool geglu, const uint8_t* Wg, const uint
     constexpr int R = GateUpKernel<T, false>::R;
     const int jobs_per_mk = static_cast<int>(ceil_div_sz(static_cast<size_t>(FF), static_cast<size_t>(R)));
     const size_t jobs = static_cast<size_t>(M) * static_cast<size_t>(top_k) * static_cast<size_t>(jobs_per_mk);
-    auto run = [&](auto geglu_c, auto fast_c) {
-        launch_nd(q, jobs, GateUpKernel<T, decltype(geglu_c)::value, decltype(fast_c)::value>{
+    bool use_skip_slm = false;
+    if constexpr (T == GGML_IQ3_S) {
+        const bool aligned = jobs_per_mk > 0 && (jobs_per_mk % WG_SG) == 0 &&
+                             (jobs % static_cast<size_t>(WG_SG)) == 0 &&
+                             jobs <= static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+        use_skip_slm = fast && skip_nonlocal_slm && aligned;
+        if (iq3s_gu_stats::enabled())
+            iq3s_gu_stats::get().record_raw(q, ids, M, top_k, elo, ehi, jobs, jobs_per_mk, aligned, use_skip_slm, fast);
+    }
+    auto run = [&](auto geglu_c, auto fast_c, auto skip_c) {
+        launch_nd(q, jobs, GateUpKernel<T, decltype(geglu_c)::value, decltype(fast_c)::value, decltype(skip_c)::value>{
                                Wg, Wu, X, ids, out, lut, rb, ebg, ebu, jobs, jobs_per_mk, top_k, FF, K, elo, ehi});
     };
     using F = std::false_type;
     using Tr = std::true_type;
     if constexpr (T == GGML_IQ3_S) {
         if (fast) {
-            if (geglu) run(Tr{}, Tr{});
-            else run(F{}, Tr{});
+            if (use_skip_slm) {
+                if (geglu) run(Tr{}, Tr{}, Tr{});
+                else run(F{}, Tr{}, Tr{});
+            } else {
+                if (geglu) run(Tr{}, Tr{}, F{});
+                else run(F{}, Tr{}, F{});
+            }
             return;
         }
     }
-    if (geglu) run(Tr{}, F{});
-    else run(F{}, F{});
+    if (geglu) run(Tr{}, F{}, F{});
+    else run(F{}, F{}, F{});
 }
 
 template <uint32_t T>
@@ -2081,7 +2177,7 @@ inline bool try_launch_iquant_moe_gate_up_act(
     sycl::queue& q, uint32_t wtype, bool use_geglu,
     const uint8_t* W_gate, const uint8_t* W_up, const float* X,
     const int32_t* exp_ids, float* act_out, int M, int top_k, int FF_exp, int K,
-    int exp_lo = 0, int exp_hi = 1 << 30
+    int exp_lo = 0, int exp_hi = 1 << 30, bool skip_nonlocal_slm = iquant_detail::iq3s_skip_nonlocal_slm_default()
 ) {
     using namespace iquant_detail;
     if (!supported(wtype) || !W_gate || !X || !exp_ids || !act_out ||
@@ -2105,7 +2201,8 @@ inline bool try_launch_iquant_moe_gate_up_act(
         case GGML_IQ2_XS: gate_typed<GGML_IQ2_XS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
         case GGML_IQ2_S: gate_typed<GGML_IQ2_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
         case GGML_IQ3_XXS: gate_typed<GGML_IQ3_XXS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
-        case GGML_IQ3_S: gate_typed<GGML_IQ3_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
+        case GGML_IQ3_S: gate_typed<GGML_IQ3_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,
+                                                moe_fast_default<GGML_IQ3_S>(), skip_nonlocal_slm); break;
         case GGML_IQ4_XS: gate_typed<GGML_IQ4_XS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
         default: return false;
     }

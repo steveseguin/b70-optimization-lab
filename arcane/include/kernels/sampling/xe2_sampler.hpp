@@ -1192,12 +1192,14 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
             const auto& h = rows_hist[m];
             std::copy(h.end() - hn[m], h.end(), hist.begin() + size_t(m) * stride);
         }
-        // Keep opt-in until native timing and parity are established. Host
-        // staging stays live under pool_lock; the later row-max loop drains
-        // every in-order queue. mask_drain also covers this stage on throws.
+        // Default-on (Wave-18A / #370, +1.03% verified on 4x Qwen4 seeded ABBA):
+        // defer rep-penalty/ban queue drains until the row-max wait. Set
+        // ARCANE_TP_DEFER_PENALTY_WAIT=0 (or false) to opt out. Host staging stays
+        // live under pool_lock; mask_drain covers exceptional exits.
         static const bool defer_penalty_wait = [] {
             const char* value = std::getenv("ARCANE_TP_DEFER_PENALTY_WAIT");
-            return value && std::strcmp(value, "1") == 0;
+            return !value || !value[0] ||
+                   (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
         }();
         for (size_t i = 0; i < R; ++i) {
             const auto& r = ranks[i];

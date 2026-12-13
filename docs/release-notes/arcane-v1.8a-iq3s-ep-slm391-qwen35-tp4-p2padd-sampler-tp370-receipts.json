@@ -1,0 +1,261 @@
+{
+  "wave": "Wave-18A",
+  "version": "v1.8a",
+  "release_id": "v1.8a",
+  "label": "Z103",
+  "timestamp_utc": "2026-12-13T10:02:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "TP=4 Qwen3.8-27B Qwen35P2pAddKernel (#373) + TPAllReduce multi-bundle GPU mailbox warmup & Qwen35Graph fail-closed timeout fix + #370 ARCANE_TP_DEFER_PENALTY_WAIT default-on promotion + #391 IQ3_S GateUpKernel nonlocal SLM skip evaluation (parked opt-in per Hardware Promotion Rule) with 0 *gemma4* edits.",
+  "bin_sha256": "42ef3159d831bd7fd20c08660dd46a1c5232d0da18bc3102bb604daca1fcb8d2",
+  "arcane_tokenizer_sha256": "a564a37aeb9448ee263509540a04a485d9ca17f52ee42d1c2cb0b14acbf5a6d5",
+  "klog_t0": "2026-12-13 03:39:38",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#391"
+    ],
+    "updated": [
+      "#373"
+    ]
+  },
+  "audits": {
+    "codex_astra_6_3_high": "Authored 4-bucket TPAllReduce GPU mailbox warmup, Qwen35Graph fail-closed P2P timeout checks, #391 GateUpKernel nonlocal SLM skip + B70_IQ3S_GU_STATS + test_w18a_iq3s_nonlocal_slm_gpu.cpp, and #370 ARCANE_TP_DEFER_PENALTY_WAIT default-on promotion.",
+    "carbon_pro_a52fa526": "Independent read-only C++/SYCL audit verified [CLEAN] barrier convergence on #391 and [CLEAN] exception drains on #370; caught [P1] sample_logits JsonDeadEnd timeout masking + partial-rank drain gaps on exception unwind (fixed via DrainP2pRanksGuard + pre-rethrow verify_p2p_timeouts) and [P2] Qwen4Graph::forward_chunk VerifyScope propagation & slm_reader stats guard -> all fixed and re-verified before AOT build.",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18a_klog_t0.txt (2026-12-13 03:39:38); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "gate_up_iq3s_default_grf": 128,
+      "gate_up_iq3s_default_spill": 0,
+      "gate_up_iq3s_optin_grf": 128,
+      "gate_up_iq3s_optin_spill": 0,
+      "iq_grouped_sm_grf": 128,
+      "iq_grouped_sm_spill": 0,
+      "qwen35_p2p_add_grf": 128,
+      "qwen35_p2p_add_spill": 0,
+      "tp_p2p_gpu_barrier_grf": 128,
+      "tp_p2p_gpu_barrier_spill": 0
+    },
+    "card5_standalone_gates": {
+      "test_w18a_iq3s_nonlocal_slm_gpu": "PASS test_w18a_iq3s_nonlocal_slm_gpu: 8316 cases, 0 ULP (FF in {16,31,32,33,48,128,255,256,258,384,512}, M in {1,4,7}, top_k in {1,3,8}, 1/2/4 ranks, qNaN/-0.0f canaries, +0.0f nonlocal verify)"
+    },
+    "cpu_and_serve_tests": {
+      "test_shared_cpu": "PASS",
+      "test_tp_sampler_penalty_wait_cpu": "1/1 OK (1,152 IDs identical across unset/0/1 + exception drains)",
+      "test_p2p_mailbox_and_host_cache": "PASS",
+      "cli_test_b70": "81/81 OK",
+      "test_universal_server": "128/128 OK",
+      "test_server_startup_cleanup": "12/12 OK"
+    }
+  },
+  "track_qwen35_tp4_373": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#373",
+    "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+    "cards": "4x (0,1,2,3)",
+    "tp4_mailbox_fix": {
+      "root_cause": "TPAllReduce::p2p_gpu_warmed[r] synced only on seq=1 (single collective) before subsequent unloaded M=12 prefill zebin modules stalled >poll_limit (6,124.71 ms on i=0), latching timeout_slot!=0 while Qwen35Graph lacked enqueue/check/reset_p2p_status hooks.",
+      "fix": "4-bucket p2p_gpu_warm_cnt (256 collectives/bucket) in tp_allreduce.hpp + DrainP2pRanksGuard & fail-closed P2P timeout checks in qwen35_graph.hpp.",
+      "pre_fix_m12_90iter_bad_count": 90,
+      "pre_fix_m12_i0_ms": 6124.71,
+      "post_fix_m12_add0_bad_count": 0,
+      "post_fix_m12_add0_i0_ms": 266.54,
+      "post_fix_m12_add0_i89_ms": 38.68,
+      "post_fix_m12_add1_bad_count": 0,
+      "post_fix_m12_add1_i0_ms": 260.64,
+      "post_fix_m12_add1_i89_ms": 38.47,
+      "gb0_control_m12_bad_count": 0
+    },
+    "spec3_abba": {
+      "env_fixed": "B70_QWEN35_FUSE_P2P_NORM=0",
+      "promoted_default": true,
+      "off_mean_tok_s": 122.52,
+      "off_hmean_tok_s": 117.0,
+      "off_p95_step_ms": 25.394,
+      "on_mean_tok_s": 123.71,
+      "on_hmean_tok_s": 118.2,
+      "on_p95_step_ms": 25.21,
+      "speedup_pct": 0.97,
+      "hmean_speedup_pct": 1.03,
+      "arms_off": {
+        "arm0_mean_tps": 122.69,
+        "arm3_mean_tps": 122.34,
+        "arm0_seed42_tps": 126.98,
+        "arm3_seed42_tps": 127.29
+      },
+      "arms_on": {
+        "arm1_mean_tps": 123.87,
+        "arm2_mean_tps": 123.54,
+        "arm1_seed42_tps": 128.5,
+        "arm2_seed42_tps": 128.33
+      },
+      "mtp_telemetry_code": {
+        "steps": 70,
+        "drafted": 208,
+        "accepted": 186,
+        "accept_pct": 89.42,
+        "tok_per_step": 3.657
+      },
+      "parity_128_sha16": {
+        "code": "667ef471aad9e5d9",
+        "math": "3a1e90a5c1ddb871",
+        "prose": "c7ab3b41ca5435a5",
+        "seed42_48": "812bf702ebab6871"
+      },
+      "post_rebuild_code_smoke": {
+        "add0_tps": 141.32,
+        "default_add1_tps": 142.76,
+        "sha16": "667ef471aad9e5d9"
+      }
+    },
+    "boundary_m12_vs_m13": {
+      "d_embd": 5120,
+      "mailbox_cap_elems": 65536,
+      "m12_elems": 61440,
+      "m13_elems": 66560,
+      "gb1_m12_off_ms": 38.661,
+      "gb1_m12_on_ms": 38.438,
+      "gb1_m12_delta_pct": -0.58,
+      "gb1_m13_off_ms": 39.366,
+      "gb1_m13_on_ms": 39.011,
+      "gb1_m13_delta_pct": -0.9,
+      "gb0_m12_off_ms": 38.77,
+      "gb0_m12_on_ms": 38.488,
+      "gb0_m12_delta_pct": -0.73,
+      "gb0_m13_off_ms": 39.308,
+      "gb0_m13_on_ms": 39.065,
+      "gb0_m13_delta_pct": -0.62,
+      "parity_m12_g2_8_sha16": "e3c90718e37cc413",
+      "parity_m13_g2_8_sha16": "da3e352f5be08b2c"
+    },
+    "prof": {
+      "spec3_tp_allreduce_off_ms_step": 7.757,
+      "spec3_tp_allreduce_on_ms_step": 7.481,
+      "spec3_lnch_step": 128.0,
+      "m12_add1_wall_ms_step": 110.821,
+      "m12_add0_wall_ms_step": 112.485,
+      "m13_add1_wall_ms_step": 109.772,
+      "m13_add0_wall_ms_step": 114.064,
+      "boundary_lnch_step": 128.0
+    }
+  },
+  "track_sampler_default_on_370": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#370",
+    "promoted_default": true,
+    "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+    "cards": "4x (0,1,2,3)",
+    "sampling": "S temp=0.7 top_p=0.95 rep=1.15 rep_n=64 seed=42",
+    "off_mean_tok_s": 341.08,
+    "off_hmean_tok_s": 320.31,
+    "default_on_mean_tok_s": 342.7,
+    "default_on_hmean_tok_s": 321.95,
+    "speedup_pct": 0.47,
+    "hmean_speedup_pct": 0.51,
+    "arms_off": {
+      "arm0_tps": 340.98,
+      "arm3_tps": 341.18
+    },
+    "arms_default_on": {
+      "arm1_tps": 342.71,
+      "arm2_tps": 342.68
+    },
+    "parity_code_sha16": "554241e4164a4f3c"
+  },
+  "track_iq3s_ep_slm_391": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#391",
+    "promoted_default": false,
+    "promotion_note": "Hardware Promotion Rule applied: parked B70_IQ3S_SKIP_NONLOCAL_SLM opt-in (default=false) via compile-time SKIP_NONLOCAL_SLM template parameter on GateUpKernel (0 extra fields/instructions on default path) after live 4x M=1 ABBA showed -0.20%/-0.23% slight regressions despite 50%/75% nonlocal groups.",
+    "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+    "reader_coverage_stats": {
+      "4x_hybrid_ep2_ff256_m1": {
+        "raw_m1": 3348,
+        "raw_mgt1": 0,
+        "grouped_sm": 108,
+        "groups_total": 428544,
+        "aligned": 428544,
+        "local": 214272,
+        "nonlocal": 214272,
+        "logical_slm_bytes_skipped": 438829056
+      },
+      "4x_hybrid_ep2_ff256_dflash": {
+        "raw_m1": 108,
+        "raw_mgt1": 0,
+        "grouped_sm": 972,
+        "groups_total": 13824,
+        "aligned": 13824,
+        "local": 6912,
+        "nonlocal": 6912
+      },
+      "4x_pure_ep4_ff512_m1": {
+        "raw_m1": 3348,
+        "raw_mgt1": 0,
+        "grouped_sm": 108,
+        "groups_total": 857088,
+        "aligned": 857088,
+        "local": 214272,
+        "nonlocal": 642816,
+        "logical_slm_bytes_skipped": 1316487168
+      }
+    },
+    "abba_4x_hybrid_ep2_ff256_m1": {
+      "off_mean_tok_s": 181.05,
+      "on_mean_tok_s": 180.68,
+      "delta_pct": -0.2,
+      "arms_off": {
+        "arm0_tps": 181.02,
+        "arm3_tps": 181.07
+      },
+      "arms_on": {
+        "arm1_tps": 180.72,
+        "arm2_tps": 180.64
+      },
+      "prof_moe_gate_up_off_ms_step": 0.674,
+      "prof_moe_gate_up_on_ms_step": 0.685,
+      "parity_sha16": "eeffafcc4f206620"
+    },
+    "abba_4x_pure_ep4_ff512_m1": {
+      "off_code_tok_s": 172.85,
+      "on_code_tok_s": 172.46,
+      "delta_pct": -0.23,
+      "arms_off": {
+        "arm0_tps": 172.83,
+        "arm3_tps": 172.87
+      },
+      "arms_on": {
+        "arm1_tps": 172.51,
+        "arm2_tps": 172.4
+      },
+      "prof_moe_gate_up_off_ms_step": 0.62,
+      "prof_moe_gate_up_on_ms_step": 0.625,
+      "parity_sha16": "eeffafcc4f206620"
+    },
+    "abba_1x_tp1_m1": {
+      "off_mean_tok_s": 129.93,
+      "on_mean_tok_s": 129.79,
+      "delta_pct": -0.11,
+      "arms_off": {
+        "arm0_tps": 129.22,
+        "arm3_tps": 130.63
+      },
+      "arms_on": {
+        "arm1_tps": 129.59,
+        "arm2_tps": 129.98
+      },
+      "parity_sha16": "eeffafcc4f206620"
+    },
+    "post_rebuild_code_smoke": {
+      "default_unset_tps": 184.74,
+      "opt_on_tps": 184.82,
+      "sha16": "eeffafcc4f206620"
+    }
+  }
+}

@@ -10562,7 +10562,9 @@ public:
             ple_uring.submit_range(this, ple_rows_buf.data(), 0, n_ple_rows);
             if (prof_for_rank(0)) uring_submit_ms = (now_s() - st0) * 1e3;
         }
+        const bool verify = ::b70::detail::verify_mode_flag();
         allreduce.run_parallel([&](int r) {
+            ::b70::VerifyScope vs(verify);
             if (use_uring_l0) {
                 ProfAccum* pr = prof_for_rank(r);
                 const size_t ple_bytes = static_cast<size_t>(M) * ple_emb_dim * sizeof(float);

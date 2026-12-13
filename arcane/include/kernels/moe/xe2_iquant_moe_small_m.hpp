@@ -747,6 +747,8 @@ inline PreparedPlan prepare_and_launch_gate_up(
         default:
             throw std::runtime_error("iquant_moe_small_m: unsupported gate/up wtype " + std::to_string(w_gu_type));
     }
+    if (w_gu_type == GGML_IQ3_S && iquant_detail::iq3s_gu_stats::enabled())
+        iquant_detail::iq3s_gu_stats::get().grouped_small_m_calls.fetch_add(1, std::memory_order_relaxed);
     return pp;
 }
 

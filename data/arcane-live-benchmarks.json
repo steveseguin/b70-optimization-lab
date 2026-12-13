@@ -1,10 +1,10 @@
 {
-  "version": "v1.7z",
-  "wave": "Wave-17Z",
-  "timestamp_utc": "2026-12-13T08:28:24+00:00",
+  "version": "v1.8a",
+  "wave": "Wave-18A",
+  "timestamp_utc": "2026-12-13T10:02:00+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.7z-sampler-tp-q50-embed-smollm-ink1024-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -328,6 +328,14 @@
       "version": "v1.7z",
       "wave": "Wave-17Z",
       "timestamp_utc": "2026-12-13T08:28:24+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json",
+      "sha256": "d2d1729885f2454d3338cb95f4c2fb8ac4f09f47ae82e2a552b863cf3b58d01f",
+      "version": "v1.8a",
+      "wave": "Wave-18A",
+      "timestamp_utc": "2026-12-13T10:02:00+00:00",
       "commit": null
     }
   ],
@@ -5859,6 +5867,289 @@
       "checks": {
         "verified": true,
         "opt_in_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_qwen35_tp4_373/tp4_mailbox_fix",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "pre_fix_m12_i0_ms": 6124.71,
+        "post_fix_m12_add0_i0_ms": 266.54,
+        "post_fix_m12_add0_i89_ms": 38.68,
+        "post_fix_m12_add1_i0_ms": 260.64,
+        "post_fix_m12_add1_i89_ms": 38.47
+      },
+      "checks": {
+        "verified": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_qwen35_tp4_373/spec3_abba",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 122.52,
+        "off_hmean_tok_s": 117.0,
+        "off_p95_step_ms": 25.394,
+        "on_mean_tok_s": 123.71,
+        "on_hmean_tok_s": 118.2,
+        "on_p95_step_ms": 25.21
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_qwen35_tp4_373/spec3_abba/arms_off",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm0_mean_tps": 122.69,
+        "arm3_mean_tps": 122.34,
+        "arm0_seed42_tps": 126.98,
+        "arm3_seed42_tps": 127.29
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_qwen35_tp4_373/spec3_abba/arms_on",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm1_mean_tps": 123.87,
+        "arm2_mean_tps": 123.54,
+        "arm1_seed42_tps": 128.5,
+        "arm2_seed42_tps": 128.33
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_qwen35_tp4_373/spec3_abba/post_rebuild_code_smoke",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "add0_tps": 141.32,
+        "default_add1_tps": 142.76
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_qwen35_tp4_373/boundary_m12_vs_m13",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "gb1_m12_off_ms": 38.661,
+        "gb1_m12_on_ms": 38.438,
+        "gb1_m13_off_ms": 39.366,
+        "gb1_m13_on_ms": 39.011,
+        "gb0_m12_off_ms": 38.77,
+        "gb0_m12_on_ms": 38.488,
+        "gb0_m13_off_ms": 39.308,
+        "gb0_m13_on_ms": 39.065
+      },
+      "checks": {
+        "verified": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_sampler_default_on_370",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 341.08,
+        "off_hmean_tok_s": 320.31,
+        "default_on_mean_tok_s": 342.7,
+        "default_on_hmean_tok_s": 321.95
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_sampler_default_on_370/arms_off",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm0_tps": 340.98,
+        "arm3_tps": 341.18
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_sampler_default_on_370/arms_default_on",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm1_tps": 342.71,
+        "arm2_tps": 342.68
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/abba_4x_hybrid_ep2_ff256_m1",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 181.05,
+        "on_mean_tok_s": 180.68
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/abba_4x_hybrid_ep2_ff256_m1/arms_off",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "arm0_tps": 181.02,
+        "arm3_tps": 181.07
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/abba_4x_hybrid_ep2_ff256_m1/arms_on",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "arm1_tps": 180.72,
+        "arm2_tps": 180.64
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/abba_4x_pure_ep4_ff512_m1",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "off_code_tok_s": 172.85,
+        "on_code_tok_s": 172.46
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/abba_4x_pure_ep4_ff512_m1/arms_off",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "arm0_tps": 172.83,
+        "arm3_tps": 172.87
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/abba_4x_pure_ep4_ff512_m1/arms_on",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "arm1_tps": 172.51,
+        "arm2_tps": 172.4
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/abba_1x_tp1_m1",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 129.93,
+        "on_mean_tok_s": 129.79
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/abba_1x_tp1_m1/arms_off",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "arm0_tps": 129.22,
+        "arm3_tps": 130.63
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/abba_1x_tp1_m1/arms_on",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "arm1_tps": 129.59,
+        "arm2_tps": 129.98
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json#/track_iq3s_ep_slm_391/post_rebuild_code_smoke",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "default_unset_tps": 184.74,
+        "opt_on_tps": 184.82
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
       }
     }
   ],

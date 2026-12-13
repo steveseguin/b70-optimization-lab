@@ -1447,12 +1447,18 @@ public:
         // Wave-13A: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
         // apart). Drain first so no reduce still reads the buffers whose phase is being reset.
         if (tp_p2p_req) {
-            for (auto& d : devs) d.q.wait();
+            for (int r = 0; r < tp; ++r) allreduce.enqueue_p2p_timeout(r, devs[r].q);
+            std::exception_ptr first_ex;
+            for (auto& d : devs) {
+                try { d.q.wait(); } catch (...) { if (!first_ex) first_ex = std::current_exception(); }
+            }
+            allreduce.reset_p2p_status();
             for (auto& rs : ranks) {
                 if (!rs.p2p_partial.bound()) continue;
                 rs.p2p_partial.reset();
                 rs.d_partial = rs.p2p_partial.cur();
             }
+            if (first_ex) std::rethrow_exception(first_ex);
         }
         if (mtp_) mtp_->reset(devs[0].q);   // drafter position 0 pairs tok[0] with h = 0 (Qwen4Graph blk.40 rule)
         for (int r = 0; r < tp; ++r) {
@@ -1803,7 +1809,19 @@ public:
         // d_k is ordinary USM scratch and idle during snapshot/restore.
         auto* bounce = reinterpret_cast<uint8_t*>(ranks[r].d_k);
         const size_t cap = size_t(MAX_PREFILL_CHUNK) * kv_local * cfg.head_dim * sizeof(float);
+        const bool pending = !to_dev && tp > 1 && allreduce.p2p_gpu_pending[r];
+        if (pending) allreduce.enqueue_p2p_timeout(r, devs[r].q);
         hc_glue::copy_slice(devs[r].q, to_dev, dev_ptr, host_ptr, bytes, vmm && paged_kv(), bounce, cap);
+        if (!to_dev && tp > 1) {
+            try {
+                // copy_slice only submits. Drain the pending readback once before checking this rank.
+                if (pending) devs[r].q.wait_and_throw();
+                allreduce.check_p2p_timeout(r);
+            } catch (...) {
+                allreduce.p2p_gpu_barrier_enabled = false;
+                throw;
+            }
+        }
     }
     void hc_before_restore(int pos) {
         ensure_kv(q35_kv::end_position(0, size_t(pos), max_ctx));
@@ -1879,7 +1897,7 @@ public:
         }
         launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
         q0.memcpy(&next_tok, r0.d_argmax, sizeof(int32_t));
-        q0.wait_and_throw();
+        wait_unsharded_argmax(q0);
         return next_tok;
     }
 
@@ -2560,7 +2578,7 @@ public:
         } else {
             launch_argmax_batched(q0, d_vlogits, M, cfg.vocab_size, d_vids);
             q0.memcpy(tgt, d_vids, sizeof(int32_t) * static_cast<size_t>(M));
-            q0.wait_and_throw();
+            wait_unsharded_argmax(q0);
         }
         pick_span.end();
         int acc = 0;
@@ -3206,14 +3224,25 @@ private:
             abs_pos[m] = static_cast<uint64_t>(pos + m);
             hist[m] = sampling_row_history(drafts, m);
         }
+        DrainP2pRanksGuard p2p_drain{this, tp > 1};
         try {
+            if (tp > 1)
+                for (int r = 0; r < tp; ++r) allreduce.enqueue_p2p_timeout(r, devs[r].q);
             sample_target_rows_tp(rl, M, abs_pos, hist, picks, plan);
+            if (!lm_shard) wait_all_ranks_and_verify_p2p(1);
+            else           verify_p2p_timeouts();
+            p2p_drain.disarm();
             for (int m = 0; m < M; ++m) {
                 if (m == 0 && json_active()) sampler::check_masked_token(picks[m]);
                 out[m] = picks[m] == sampler::kNoToken ? (json_active() ? -1 : 0) : static_cast<int32_t>(picks[m]);
             }
         } catch (const sampler::JsonDeadEnd&) {
-            if (tp > 1) allreduce.barrier.abort();
+            if (tp > 1) {
+                allreduce.barrier.abort();
+                p2p_drain.drain_now();
+                verify_p2p_timeouts();
+            }
+            p2p_drain.disarm();
             throw;
         }
     }
@@ -3241,12 +3270,64 @@ private:
         }
     };
 
+    struct DrainP2pRanksGuard {
+        Qwen35Graph* g = nullptr;
+        bool active = false;
+        void drain_now() noexcept {
+            if (!active || !g) return;
+            for (auto& d : g->devs) {
+                try { d.q.wait(); } catch (...) {}
+            }
+        }
+        void disarm() noexcept { active = false; }
+        ~DrainP2pRanksGuard() {
+            if (!active || !g) return;
+            drain_now();
+            g->allreduce.reset_p2p_status();
+            g->allreduce.p2p_gpu_barrier_enabled = false;
+        }
+    };
+
+    void verify_p2p_timeouts() {
+        if (tp <= 1) return;
+        try {
+            for (int r = 0; r < tp; ++r) allreduce.check_p2p_timeout(r);
+        } catch (...) {
+            allreduce.p2p_gpu_barrier_enabled = false;
+            throw;
+        }
+    }
+
+    void wait_all_ranks_and_verify_p2p(int r_start = 0) {
+        std::exception_ptr first_ex;
+        for (int r = r_start; r < tp; ++r) {
+            try { devs[static_cast<size_t>(r)].q.wait_and_throw(); }
+            catch (...) { if (!first_ex) first_ex = std::current_exception(); }
+        }
+        if (first_ex) {
+            allreduce.reset_p2p_status();
+            allreduce.p2p_gpu_barrier_enabled = false;
+            std::rethrow_exception(first_ex);
+        }
+        verify_p2p_timeouts();
+    }
+
+    void wait_unsharded_argmax(sycl::queue& q0) {
+        if (tp > 1)
+            for (int r = 0; r < tp; ++r) allreduce.enqueue_p2p_timeout(r, devs[r].q);
+        DrainP2pRanksGuard p2p_drain{this, tp > 1};
+        q0.wait_and_throw();
+        wait_all_ranks_and_verify_p2p(1);
+        p2p_drain.disarm();
+    }
+
     void sharded_argmax(bool verify, int B, int32_t* out) {
         if (B <= 0 || B > Qwen35Mtp::MAX_DRAFT + 1) throw std::runtime_error("Qwen35: bad sharded argmax rows");
         if (v_local <= 0) throw std::runtime_error("Qwen35: invalid sharded vocab size");
         int32_t ids[TP_MAX_RANKS][Qwen35Mtp::MAX_DRAFT + 1];
         float vals[TP_MAX_RANKS][Qwen35Mtp::MAX_DRAFT + 1];
         if (tp > TP_MAX_RANKS) throw std::runtime_error("Qwen35: sharded argmax rank count");
+        DrainP2pRanksGuard p2p_drain{this, tp > 1};
         for (int r = 0; r < tp; ++r) {
             auto& q = devs[static_cast<size_t>(r)].q;
             if (!q.is_in_order()) throw std::runtime_error("Qwen35: sharded_argmax requires an in-order SYCL queue");
@@ -3257,8 +3338,10 @@ private:
                            Qwen35LogitGatherKernel{L, rk.d_pick_ids, rk.d_pick_vals, static_cast<size_t>(v_local), B});
             q.memcpy(ids[r], rk.d_pick_ids, sizeof(int32_t) * static_cast<size_t>(B));
             q.memcpy(vals[r], rk.d_pick_vals, sizeof(float) * static_cast<size_t>(B));
+            allreduce.enqueue_p2p_timeout(r, q);
         }
-        for (int r = 0; r < tp; ++r) devs[static_cast<size_t>(r)].q.wait_and_throw();
+        wait_all_ranks_and_verify_p2p(0);
+        p2p_drain.disarm();
         for (int b = 0; b < B; ++b) {
             int best = 0;
             for (int r = 1; r < tp; ++r) {

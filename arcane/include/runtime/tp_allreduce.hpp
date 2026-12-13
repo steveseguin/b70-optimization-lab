@@ -17,6 +17,7 @@
 // Host-safe under -DB70_SHARED_HOST_ONLY (exposes reductions, partition_range_64, TPSyncBarrier, TPWorkerPool).
 
 #include "platform.hpp"
+#include "dispatch_m.hpp"
 #include "ze_dyn_loader.hpp"
 
 #include <algorithm>
@@ -1467,7 +1468,8 @@ struct TPAllReduce {
     bool p2p_gpu_ready = false;
     bool p2p_bf16_storage = false; // two packed phases following the mailbox in its IPC allocation
     std::array<uint32_t, TP_MAX_RANKS> p2p_gpu_seq{};
-    std::array<bool, TP_MAX_RANKS> p2p_gpu_warmed{};
+    static constexpr uint32_t kP2pGpuWarmCollectives = 256;
+    std::array<std::array<uint32_t, TP_MAX_RANKS>, 4> p2p_gpu_warm_cnt{};
     // Each rank owns its readback until the workers join. A headless prefill can
     // leave a mailbox pending until the next output, snapshot or reset.
     std::array<bool, TP_MAX_RANKS> p2p_gpu_pending{};
@@ -1675,7 +1677,7 @@ struct TPAllReduce {
         p2p_gpu_ready = false;
         p2p_bf16_storage = false;
         p2p_gpu_seq.fill(0);
-        p2p_gpu_warmed.fill(false);
+        for (auto& b : p2p_gpu_warm_cnt) b.fill(0);
         reset_p2p_status();
     }
 
@@ -2002,13 +2004,16 @@ struct TPAllReduce {
             }
         }
         if (use_gpu_bar) {
-            // Before the very first GPU-side mailbox spin on this P2P session, drain the rank queue and rendezvous
-            // on the host so serialized multi-card lazy zeModuleCreate (e.g. wide_slots > 1 or B70_PREWARM=0)
-            // cannot trip the 3.3s GPU mailbox watchdog on seq=1.
-            if (!p2p_gpu_warmed[r]) {
+            // Later layers, wider prefills and verify can each lazily load another kernel bundle.
+            // Rendezvous on the host while each bucket warms so serialized multi-card zeModuleCreate
+            // doesn't consume the GPU mailbox watchdog budget.
+            const size_t warm_bkt = ::b70::verify_mode_on()
+                ? 3u
+                : (count <= 8192u ? 0u : (count <= 32768u ? 1u : 2u));
+            if (p2p_gpu_warm_cnt[warm_bkt][r] < kP2pGpuWarmCollectives) {
                 q.wait_and_throw();
                 barrier.arrive("TPAllReduce(p2p): peer aborted during first GPU barrier warmup");
-                p2p_gpu_warmed[r] = true;
+                ++p2p_gpu_warm_cnt[warm_bkt][r];
             }
             // Zero is the clear value of the sticky timeout word. UINT32_MAX
             // -> 1 is still a forward step in the signed-delta mailbox protocol.

@@ -93,7 +93,8 @@ void launch_local_topk(sycl::queue& q, const float* x, uint32_t M, uint32_t V, u
 int main(){
  using namespace b70::sampler;
  const char* value = std::getenv("ARCANE_TP_DEFER_PENALTY_WAIT");
- const bool opt = value && std::strcmp(value, "1") == 0;
+ const bool opt = !value || !value[0] ||
+                  (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
  int rows=0;
  for(unsigned R:{1,2,4})for(unsigned M:{1,5})for(int flags=0;flags<16;++flags)for(int run=0;run<4;++run) {
   constexpr unsigned V=64; const unsigned local=V/R;
