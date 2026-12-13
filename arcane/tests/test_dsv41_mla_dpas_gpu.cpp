@@ -95,6 +95,16 @@ constexpr Case cases[] = {
     {0,    64,  1, 0,   Mask::None},
     {127,  64,  1, 17,  Mask::Holes},
     {2048, 64,  1, 512, Mask::Holes},
+    {0,    128, 1, 512, Mask::Holes},
+    {0,    128, 2, 512, Mask::Holes},
+    {127,  128, 1, 512, Mask::Holes},
+    {127,  128, 2, 512, Mask::Holes},
+    {0,    256, 1, 512, Mask::Holes},
+    {0,    256, 2, 512, Mask::Holes},
+    {127,  256, 1, 512, Mask::Holes},
+    {127,  256, 2, 512, Mask::Holes},
+    {127,  257, 1, 512, Mask::Holes},
+    {127,  257, 2, 512, Mask::Holes},
 };
 
 std::vector<int32_t> make_ids(const Case& c, uint32_t seed) {
@@ -210,15 +220,20 @@ void run_case(sycl::queue& q, const Case& c, uint32_t seed, Variant variant, Met
             if (!identical(restored, ring.read())) throw std::runtime_error("rollback mismatch");
         }
     }
+    auto check_split = [&](int chunk) {
+        reset();
+        for (int offset = 0; offset < c.M; offset += chunk)
+            run(offset, std::min(chunk, c.M - offset), variant);
+        if (!identical(got, out.read())) throw std::runtime_error("M-invariance mismatch");
+        if (!identical(got_ring, ring.read())) throw std::runtime_error("split ring mismatch");
+    };
     if (c.M == 64) {
-        // Compare every row, including the last four rows of the six-at-a-time pass.
-        for (int chunk : {1, 6}) {
-            reset();
-            for (int offset = 0; offset < c.M; offset += chunk)
-                run(offset, std::min(chunk, c.M - offset), variant);
-            if (!identical(got, out.read())) throw std::runtime_error("M-invariance mismatch");
-            if (!identical(got_ring, ring.read())) throw std::runtime_error("split ring mismatch");
-        }
+        check_split(1);
+        check_split(6);
+    } else if (c.M == 128 || c.M == 256 || c.M == 257) {
+        // For 257 logical rows, both 256+1 and 4*64+1 must equal the same full result.
+        if (c.M == 257) check_split(256);
+        check_split(64);
     }
 }
 } // namespace
@@ -241,7 +256,7 @@ int main() try {
         }
         q.wait_and_throw();
         std::printf("PASS %s: %u cases, min_cos=%.10f max_rel_rmse=%.4e, "
-                    "FP16 ring/scratch/rollback exact, M=1/6/64 0-ULP\n",
+                    "FP16 ring/scratch/rollback exact, M=1/6/64/128/256 and 256+1 vs 4*64+1 0-ULP\n",
                     name, seed, metrics.min_cos, metrics.max_rel_rmse);
     }
     return 0;

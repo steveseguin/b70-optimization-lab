@@ -273,7 +273,8 @@ inline void project_rows(sycl::queue& q, const DevWeight& w, const float* x, flo
     }
 }
 
-inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M, bool xmx_packed) {
+inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M,
+                          bool xmx_packed, bool q8p_fp16_prefill = false) {
     if (xmx_packed) {
         if (w.type == GGML_Q5_K || w.type == GGML_Q6_K) {
             // Raw kernels cannot read the in-place XMX tiles.
@@ -282,9 +283,17 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
                 throw std::runtime_error("DeepSeek41: cannot dispatch packed K-quant dense projection");
             return;
         }
-        if (w.type == GGML_Q8_0_P && (M <= 8 || verify_mode_on()) &&
-            q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, w.N))
-            return;
+        if (w.type == GGML_Q8_0_P) {
+            // The M8 launcher slices wider batches internally. Preserve decode and
+            // verification even when the target's Balanced prefill policy is off.
+            if (M <= 8 || verify_mode_on() || (q8p_fp16_prefill && M <= 32)) {
+                if (q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, w.N))
+                    return;
+            } else if (q8p_fp16_prefill && w.N >= 128) {
+                launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, w.N, w.K, M, false, nullptr, false, true);
+                return;
+            }
+        }
     }
     project_rows(q, w, x, y, M);
 }
@@ -292,21 +301,22 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
 // attn_output_a: eight [4096 -> 1024] groups (rows g*1024 .. g*1024 + 1023), concatenated, then attn_output_b.
 // Shared by the target blocks and the DSpark stages.
 inline void project_attn_out_dense(sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b, const float* attn,
-                                   float* grp_in, float* grp_out, float* cat, float* out, int M, bool xmx_packed) {
+                                   float* grp_in, float* grp_out, float* cat, float* out, int M, bool xmx_packed,
+                                   bool q8p_fp16_prefill = false) {
     for (int g = 0; g < kOGroups; ++g) {
         DevWeight wg = wo_a;
         wg.ptr = wo_a.ptr + size_t(g) * kOLora * wo_a.row_bytes;
         wg.N = kOLora;
         if (M == 1) {
             // Both group views are contiguous for a single token.
-            project_dense(q, wg, attn + size_t(g) * kOGroupIn, cat + size_t(g) * kOLora, 1, xmx_packed);
+            project_dense(q, wg, attn + size_t(g) * kOGroupIn, cat + size_t(g) * kOLora, 1, xmx_packed, q8p_fp16_prefill);
             continue;
         }
         dsv41_attn::extract_wo_a_group_in(q, attn, grp_in, M, g);
-        project_dense(q, wg, grp_in, grp_out, M, xmx_packed);
+        project_dense(q, wg, grp_in, grp_out, M, xmx_packed, q8p_fp16_prefill);
         dsv41_attn::insert_wo_a_group_out(q, grp_out, cat, M, g);
     }
-    project_dense(q, wo_b, cat, out, M, xmx_packed);
+    project_dense(q, wo_b, cat, out, M, xmx_packed, q8p_fp16_prefill);
 }
 
 // hc_visit overwrites all live rows and the odd pending pair. Clear exactly the complement.
@@ -402,6 +412,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool balanced_moe_dpas_ = true;
     bool moe_xmx_packed_ = false;
     bool moe_layout_valid_ = true;
+    bool fast_lightning_topk_ = env_flag("B70_DSV41_FAST_LIGHTNING_TOPK", true);
+    bool balanced_q8p_fp16_prefill_ = env_flag("B70_DSV41_BALANCED_Q8P_FP16_PREFILL", true);
+    bool block_profile_ = env_flag("B70_DSV41_BLOCK_PROFILE", false);
     bool balanced_dense_dpas_ = env_flag("B70_DSV41_BALANCED_DENSE_DPAS", true);
     bool balanced_dspark_dpas_ = env_flag("B70_DSV41_BALANCED_DSPARK_DPAS", true);
     bool dspark_xmx_packed_ = false;
@@ -463,6 +476,35 @@ class DeepSeek41Graph final : public ModelGraph {
     double forward_s = 0.0, router_d2h_s = 0.0;
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0, spec_tokens = 0, spec_empty = 0;
     double spec_verify_s = 0.0;
+    // Diagnostic wall times on the owner queue. Each boundary drains that
+    // queue only in profile mode. Split EP around the shared-expert callback.
+    struct BlockProfile {
+        uint64_t chunks = 0, tokens = 0, forward_calls = 0;
+        double last = 0, handoff_engram_s = 0, hc_norm_s = 0, qkv_proj_s = 0, commit_src_s = 0;
+        double select_topk_s = 0, mla_attn_s = 0, wo_ab_s = 0, router_top6_s = 0;
+        double shexp_s = 0, ep_moe_s = 0, head_s = 0;
+    } bp_;
+
+    void profile_end(sycl::queue& q, double& bucket) {
+        if (!block_profile_) return;
+        q.wait_and_throw();
+        const double end = now_s();
+        bucket += end - bp_.last;
+        bp_.last = end;
+    }
+
+    void print_block_profile() const noexcept {
+        if (!block_profile_ || !bp_.tokens) return;
+        std::fprintf(stderr, "[DeepSeek41] block_profile: chunks=%llu tokens=%llu forward_calls=%llu "
+                     "handoff_engram_s=%.6f hc_norm_s=%.6f qkv_proj_s=%.6f commit_src_s=%.6f "
+                     "select_topk_s=%.6f mla_attn_s=%.6f wo_ab_s=%.6f router_top6_s=%.6f "
+                     "shexp_s=%.6f ep_moe_s=%.6f head_s=%.6f\n",
+                     (unsigned long long)bp_.chunks, (unsigned long long)bp_.tokens,
+                     (unsigned long long)bp_.forward_calls, bp_.handoff_engram_s, bp_.hc_norm_s,
+                     bp_.qkv_proj_s, bp_.commit_src_s, bp_.select_topk_s, bp_.mla_attn_s,
+                     bp_.wo_ab_s, bp_.router_top6_s, bp_.shexp_s, bp_.ep_moe_s, bp_.head_s);
+    }
+
     struct HitsPhaseHist {
         uint64_t moe_layers = 0, active_rank_calls = 0, slices = 0, mixed_slices = 0, padded_slices = 0;
         uint64_t total_hits = 0, total_groups = 0, sched_slots_w17l = 0, padded_slots_w17l = 0;
@@ -1597,7 +1639,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
                      "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
                      "balanced_moe_dpas=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d) "
-                     "fast_restore_reset=%d\n",
+                     "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
@@ -1607,7 +1649,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ep_comm->target_gpu_route_enabled()), int(ep_comm->draft_gpu_route_enabled()),
                      int(ep_comm->gpu_mailbox_ready()), int(balanced_moe_dpas_), int(balanced_dense_dpas_),
                      int(balanced_dspark_dpas_), int(balanced_mla_dpas_), balanced_mla_variant_,
-                     int(fast_restore_reset_));
+                     int(fast_restore_reset_), int(fast_lightning_topk_), int(balanced_q8p_fp16_prefill_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -1655,6 +1697,7 @@ public:
     }
 
     ~DeepSeek41Graph() override {
+        print_block_profile();
         if (route_trace_ && std::fclose(route_trace_.release()) != 0)
             std::fprintf(stderr, "[DeepSeek41] ERROR: failed to flush route trace\n");
         if (n_chunks && ep_comm) {
@@ -1732,13 +1775,13 @@ private:
     // =================================================================================================================
     // Dense dispatch follows the target pass's VerifyScope.
     void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
-        dsv41_graph_detail::project_dense(q, w, x, y, M, dense_xmx_packed_);
+        dsv41_graph_detail::project_dense(q, w, x, y, M, dense_xmx_packed_, balanced_q8p_fp16_prefill_);
     }
 
     void project_attn_out(sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b, const float* attn,
                           float* grp_in, float* grp_out, float* cat, float* out, int M) {
         dsv41_graph_detail::project_attn_out_dense(q, wo_a, wo_b, attn, grp_in, grp_out, cat, out, M,
-                                                   dense_xmx_packed_);
+                                                   dense_xmx_packed_, balanced_q8p_fp16_prefill_);
     }
 
     void start_engram(const int32_t* tokens, int M) {
@@ -1835,7 +1878,8 @@ private:
         dsv41_attn::select_lightning_topk(q, comp_rows_for(b), rk.iq, rk.iw, pos0, M, b.ratio, pick,
                                           use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
                                           k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap,
-                                          rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks);
+                                          rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
+                                          fast_lightning_topk_);
         if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
             throw std::runtime_error("DeepSeek41: lightning selection returned an invalid width at block " +
                                      std::to_string(b.il));
@@ -1861,8 +1905,15 @@ private:
         project(q, b.wkv, rk.cur, rk.kv_raw, M);
         dsv41_attn::rms_norm_f32(q, rk.kv_raw, b.kv_norm, rk.kv, M, kHeadDim, rms_eps);
         dsv41_attn::rope_last64_inplace_f32(q, rk.kv, pos0, nullptr, M, 1, kHeadDim, b.ratio, true);
-        if (b.kv_source) commit_source(b, M, pos0);
-        if (b.topk_source) select_topk(b, M, pos0);
+        profile_end(q, bp_.qkv_proj_s);
+        if (b.kv_source) {
+            commit_source(b, M, pos0);
+            profile_end(q, bp_.commit_src_s);
+        }
+        if (b.topk_source) {
+            select_topk(b, M, pos0);
+            profile_end(q, bp_.select_topk_s);
+        }
         const sycl::half* comp = b.ratio ? comp_rows_for(b) : nullptr;
         const int32_t* topk = b.ratio ? topk_rows[size_t(b.topk_src)] : nullptr;
         const int ks = b.ratio ? k_sel[size_t(b.topk_src)] : 0;
@@ -1876,6 +1927,7 @@ private:
             dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks,
                                                  pos0, M, b.ratio, rk.win_scratch, rk.attn);
         }
+        profile_end(q, bp_.mla_attn_s);
         project_attn_out(q, b.wo_a, b.wo_b, rk.attn, rk.grp_in, rk.grp_out, rk.cat, rk.attn_out, M);
     }
 
@@ -2149,11 +2201,14 @@ private:
         auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
         dsv41::launch_dsv41_route_top6(q, rk.router_logits, b.exp_probs_b, route_ids, route_w, M, kExperts, kTopK,
                                        weights_scale, 1e-20f);
+        profile_end(q, bp_.router_top6_s);
         const auto shared = [&] {
+            profile_end(q, bp_.ep_moe_s);
             project(q, b.sh_gate, rk.cur, rk.sh_g, M);
             project(q, b.sh_up, rk.cur, rk.sh_u, M);
             dsv41::launch_dsv41_swiglu_clamp(q, rk.sh_g, rk.sh_u, rk.sh_a, size_t(M) * kFf, b.clamp_shexp);
             project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+            profile_end(q, bp_.shexp_s);
         };
         const bool independent = independent_hits(M);
         auto can_fuse_type = [&](uint32_t t) {
@@ -2262,21 +2317,27 @@ private:
         if (tap_rows_ > 0 && b.il >= kTapLayer0 && b.il < kTapLayer0 + 3)
             dsv41_hc::launch_dsv41_hc_mean(q, rk.streams + size_t(tap_first_) * kStream, taps[size_t(b.il - kTapLayer0)],
                                            uint32_t(tap_rows_));
+        profile_end(q, bp_.handoff_engram_s);
         // Attention sublayer: own mix, collapse with the lagged pre (identity at block 0), post with own post / C.
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, rk.pre_a,
                                                rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters);
         dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_prev, b.attn_norm, rk.cur, m, dsv41_hc::D,
                                                    rms_eps);
+        profile_end(q, bp_.hc_norm_s);
         attention(b, M, pos0);
+        profile_end(q, bp_.wo_ab_s);
         dsv41_hc::launch_dsv41_hc_post_combine(q, rk.attn_out, rk.streams, rk.post_a, rk.comb_a, rk.streams, m);
         // FFN sublayer: mix on the post-attention streams, collapse with this block's attention pre.
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base, rk.pre_f,
                                                rk.post_f, rk.comb_f, m, dsv41_hc::D, hc_eps, hc_iters);
         dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_a, b.ffn_norm, rk.cur, m, dsv41_hc::D,
                                                    rms_eps);
+        profile_end(q, bp_.hc_norm_s);
         ffn(b, M);
+        profile_end(q, bp_.ep_moe_s);
         dsv41_hc::launch_dsv41_hc_post_combine(q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f, rk.streams, m);
         q.memcpy(rk.pre_prev, rk.pre_f, size_t(M) * kHc * sizeof(float));  // next attention (or the head) lags here
+        profile_end(q, bp_.hc_norm_s);
     }
 
     // Collapse the last `rows` rows of the chunk with block 39's FFN pre, output RMSNorm, 129,280 logits per row on
@@ -2291,6 +2352,7 @@ private:
                                                    output_norm, rk.head_in, uint32_t(rows), dsv41_hc::D, rms_eps);
         project(q, output_w, rk.head_in, rk.logits, rows);
         if (!logits_selection_active()) launch_argmax_batched(q, rk.logits, rows, kVocab, rk.argmax);
+        profile_end(q, bp_.head_s);
     }
 
     // Sampled / JSON-masked pick from logits row `row` (absolute position pos). A verify row passes its plan row.
@@ -2381,6 +2443,7 @@ private:
             k_sel.fill(0);
             last_k_blk = 0;
             last_commit20 = {};
+            if (block_profile_) bp_.last = now_s();
             start_engram(tokens, M);  // NVMe reads for both modules overlap the embedding and blocks 0 / 0-13
             embed(tokens, M);
             for (const Block& b : blocks) run_block(b, M, pos0);
@@ -2389,6 +2452,10 @@ private:
                 dspark->inject_taps(taps[0], taps[1], taps[2], pos0 + tap_first_, tap_rows_);
             for (auto& d : devs) d.q.wait_and_throw();
             ep_comm->on_all_queues_synced_check_health();
+            if (block_profile_) {
+                ++bp_.forward_calls;
+                bp_.tokens += M; // processed rows, including rejected verification rows
+            }
         } catch (...) {
             fail_closed(hist0);
             throw;
@@ -2399,6 +2466,7 @@ private:
     void count_forward(int M, double t0) {
         cur_pos += M;
         ++n_chunks;
+        if (block_profile_) ++bp_.chunks;
         n_tokens += uint64_t(M);
         forward_s += now_s() - t0;
     }
@@ -2560,6 +2628,8 @@ public:
 
 private:
     void begin_reset() {
+        print_block_profile();
+        bp_ = {};
         if (!dense_layout_valid_)
             throw std::runtime_error("DeepSeek41: dense-projection layout is unknown after a failed XMX repack; "
                                      "restart the engine");
@@ -2761,6 +2831,8 @@ public:
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
+        // DSpark uses bits 0..2 and a non-default width uses bits 8..16.
+        if (balanced_mode_ && !balanced_q8p_fp16_prefill_) k.decode_wire_req |= 1 << 7;
         if (balanced_mode_ && effective_prefill_chunk() != max_chunk)
             k.decode_wire_req |= effective_prefill_chunk() << 8;
         return k;

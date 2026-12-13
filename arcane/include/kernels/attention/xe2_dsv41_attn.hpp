@@ -555,7 +555,8 @@ inline void select_lightning_topk(
     const int32_t* cand_blocks_in, int k_blk_in, int32_t* cand_blocks_out, int& k_blk_out,
     int32_t* topk_sorted_out, int& k_sel_out, float* scratch_scores_dev, size_t scratch_floats_cap,
     int32_t* scratch_idx_dev, size_t scratch_idx_cap, int top_k_rows = kTopK,
-    int cand_block_size = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks) {
+    int cand_block_size = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks,
+    bool fast_topk = false) {
     detail::ordered(q);
     const int end = detail::end_pos(pos0, M), bs = cand_block_size;
     const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
@@ -604,34 +605,98 @@ inline void select_lightning_topk(
             const int count = std::min(total - base, tile);
             const bool last = base + count == total;
             const int tile_blocks = detail::ceil_div(count, bs);
-            // One SG16 per row. Each lane has eight terms per head and the
-            // same fixed tree. ReLU precedes multiplication by the signed iw.
-            q.parallel_for(sycl::nd_range<1>{size_t(batch) * count * 16, 16}, detail::Kernel{[=](sycl::nd_item<1> it) {
-                const int t = it.get_group(0) / count, i = it.get_group(0) % count;
-                const int lane = it.get_local_linear_id(), m = first + t;
-                const int off = t * stride;
-                const auto* list = restricted ? scratch_idx_dev + off + layout.block_offset() : nullptr;
-                const int row = detail::candidate_row(list, base + i, bs, n_comp);
-                float score = detail::neg_inf;
-                if (row < (pos0 + m + 1) / ratio) {
-                    const auto* k = comp_rows_f16 + size_t(row) * kCompRowHalfs + kHeadDim;
-                    const auto* iq = iq_rot_dev + size_t(m) * kIdxHeads * kIdxDim;
-                    score = 0;
+            if (!fast_topk) {
+                // One SG16 per row. Each lane has eight terms per head and the
+                // same fixed tree. ReLU precedes multiplication by the signed iw.
+                q.parallel_for(sycl::nd_range<1>{size_t(batch) * count * 16, 16}, detail::Kernel{[=](sycl::nd_item<1> it) {
+                    const int t = it.get_group(0) / count, i = it.get_group(0) % count;
+                    const int lane = it.get_local_linear_id(), m = first + t;
+                    const int off = t * stride;
+                    const auto* list = restricted ? scratch_idx_dev + off + layout.block_offset() : nullptr;
+                    const int row = detail::candidate_row(list, base + i, bs, n_comp);
+                    float score = detail::neg_inf;
+                    if (row < (pos0 + m + 1) / ratio) {
+                        const auto* k = comp_rows_f16 + size_t(row) * kCompRowHalfs + kHeadDim;
+                        const auto* iq = iq_rot_dev + size_t(m) * kIdxHeads * kIdxDim;
+                        score = 0;
 #pragma unroll 1
-                    for (int h = 0; h < kIdxHeads; ++h) {
-                        float dot = 0;
+                        for (int h = 0; h < kIdxHeads; ++h) {
+                            float dot = 0;
 #pragma unroll
-                        for (int d = 0; d < kIdxDim; d += 16)
-                            dot += iq[h * kIdxDim + d + lane] * float(k[d + lane]);
-                        dot = detail::sum16(it.get_sub_group(), dot);
-                        score += sycl::fmax(dot, 0.0f) * iw_scaled_dev[size_t(m) * kIdxHeads + h];
+                            for (int d = 0; d < kIdxDim; d += 16)
+                                dot += iq[h * kIdxDim + d + lane] * float(k[d + lane]);
+                            dot = detail::sum16(it.get_sub_group(), dot);
+                            score += sycl::fmax(dot, 0.0f) * iw_scaled_dev[size_t(m) * kIdxHeads + h];
+                        }
                     }
-                }
-                if (!lane) {
-                    scratch_scores_dev[off + i] = score;
-                    scratch_idx_dev[off + i] = row;
-                }
-            }});
+                    if (!lane) {
+                        scratch_scores_dev[off + i] = score;
+                        scratch_idx_dev[off + i] = row;
+                    }
+                }});
+            } else {
+                // Share one query across 16 SG16s. Keep four keys per subgroup
+                // in registers across heads, retaining the scalar reduction order.
+                constexpr int per_sg = 4, tile_rows = 16 * per_sg, query_size = kIdxHeads * kIdxDim;
+                const int tiles = detail::ceil_div(count, tile_rows);
+                q.submit([&](sycl::handler& h) {
+                    detail::LocalFloats iq_slm(query_size + kIdxHeads, h);
+                    h.parallel_for(sycl::nd_range<1>{size_t(batch) * tiles * 256u, 256u},
+                                   detail::Kernel{[=](sycl::nd_item<1> it) {
+                        const int t = it.get_group(0) / tiles, m = first + t, off = t * stride;
+                        const int lid = it.get_local_linear_id();
+                        const auto sg = it.get_sub_group();
+                        const int lane = sg.get_local_linear_id();
+                        const int i0 = (it.get_group(0) % tiles) * tile_rows + sg.get_group_linear_id();
+                        const auto* iq = iq_rot_dev + size_t(m) * query_size;
+                        for (int j = lid; j < query_size; j += 256) iq_slm[j] = iq[j];
+                        if (lid < kIdxHeads) iq_slm[query_size + lid] = iw_scaled_dev[size_t(m) * kIdxHeads + lid];
+                        it.barrier(sycl::access::fence_space::local_space);
+
+                        const auto* list = restricted ? scratch_idx_dev + off + layout.block_offset() : nullptr;
+                        int row[per_sg];
+                        bool live[per_sg];
+                        float score[per_sg], kv[per_sg][8] = {};
+#pragma unroll
+                        for (int k = 0; k < per_sg; ++k) {
+                            const int i = i0 + k * 16;
+                            row[k] = i < count ? detail::candidate_row(list, base + i, bs, n_comp) : 0;
+                            live[k] = i < count && row[k] < (pos0 + m + 1) / ratio;
+                            score[k] = live[k] ? 0.0f : detail::neg_inf;
+                            if (live[k]) {
+                                const auto* key = comp_rows_f16 + size_t(row[k]) * kCompRowHalfs + kHeadDim;
+#pragma unroll
+                                for (int j = 0; j < 8; ++j) kv[k][j] = float(key[j * 16 + lane]);
+                            }
+                        }
+#pragma unroll 1
+                        for (int head = 0; head < kIdxHeads; ++head) {
+                            float qv[8];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) qv[j] = iq_slm[head * kIdxDim + j * 16 + lane];
+                            const float iw = iq_slm[query_size + head];
+#pragma unroll
+                            for (int k = 0; k < per_sg; ++k) {
+                                float dot = 0;
+#pragma unroll
+                                for (int j = 0; j < 8; ++j) dot += qv[j] * kv[k][j];
+                                dot = detail::sum16(sg, dot);
+                                if (live[k]) score[k] += sycl::fmax(dot, 0.0f) * iw;
+                            }
+                        }
+                        if (!lane) {
+#pragma unroll
+                            for (int k = 0; k < per_sg; ++k) {
+                                const int i = i0 + k * 16;
+                                if (i < count) {
+                                    scratch_scores_dev[off + i] = score[k];
+                                    scratch_idx_dev[off + i] = row[k];
+                                }
+                            }
+                        }
+                    }});
+                });
+            }
 
             // Row and block reductions read the same untouched tile, with
             // separate carry regions. At most 4096 uint64_t keys (32 KiB SLM).
