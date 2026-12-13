@@ -176,6 +176,7 @@ public:
         const MappedFile* mf = &gguf.file;
 
         const TensorInfo& emb_ti = gguf.require("token_embd.weight");
+        require_embed_lookup_supported(emb_ti.name, emb_ti.type);
         const TensorInfo& out_norm_ti = gguf.require("output_norm.weight");
         const TensorInfo* out_w_ti = gguf.find("output.weight");
         const TensorInfo* rope_ti = (slot_ctx > cfg.orig_ctx_len)

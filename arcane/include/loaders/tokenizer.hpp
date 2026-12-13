@@ -520,7 +520,7 @@ public:
         };
         add_id(eos_id);
         add_id(eot_id);
-        if (is_qwen_chat_arch() || is_minicpm5_chat() || is_lfm3_chat() || is_lfm2_chat()) {
+        if (is_qwen_chat_arch() || is_minicpm5_chat() || is_lfm3_chat() || is_lfm2_chat() || is_smollm_chat()) {
             add_id(token_id("<|im_end|>"));
             add_id(token_id("<|endoftext|>"));
         } else if (arch == "gemma4") {
@@ -551,7 +551,13 @@ public:
         return chat_template.find("<|im_start|>assistant\\n<think>") != std::string::npos ||
                chat_template.find("<|im_start|>assistant\n<think>") != std::string::npos;
     }
+    bool is_smollm_chat() const {
+        return pre_type == "smollm" &&
+               (chat_template.find("<|im_start|>") != std::string::npos ||
+                (chat_template.empty() && token_id("<|im_start|>") >= 0 && token_id("<|im_end|>") >= 0));
+    }
     const char* native_text_chat_family() const {
+        if (is_smollm_chat()) return "smollm";
         return is_lfm3_chat() ? "lfm3" : is_lfm2_chat() ? "lfm2" : is_minicpm5_chat() ? "minicpm5" : nullptr;
     }
     // Pre-tokenizer types that the reference splits with the GPT-4o expression (gpt4o::split_collapsed).
@@ -625,6 +631,10 @@ public:
         if (is_inkling_arch()) return format_inkling_chat(msgs, enable_thinking ? "high" : "none", out_stop_ids);
         if (out_stop_ids) *out_stop_ids = default_stop_ids();
         std::string s;
+        if (is_smollm_chat()) {
+            smollm_chat_parts(msgs, [&](std::string_view piece, bool) { s += piece; });
+            return s;
+        }
         if (is_lfm3_chat()) {
             lfm3_chat_parts(msgs, enable_thinking, [&](std::string_view piece, bool) { s += piece; });
             return s;
@@ -708,6 +718,10 @@ public:
             auto ids = encode(piece, false, allow_special);
             out.insert(out.end(), ids.begin(), ids.end());
         };
+        if (is_smollm_chat()) {
+            smollm_chat_parts(msgs, append);
+            return out;
+        }
         if (is_lfm3_chat()) {
             lfm3_chat_parts(msgs, enable_thinking, append);
             return out;
@@ -850,6 +864,39 @@ private:
 
     bool is_minicpm5_chat() const {
         return pre_type == "minicpm5";
+    }
+
+    std::string smollm_default_system_prompt() const {
+        if (chat_template.empty()) return "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
+        for (std::string_view prefix : {"<|im_start|>system\n", "<|im_start|>system\\n"}) {
+            const auto pos = chat_template.find(prefix);
+            if (pos == std::string::npos) continue;
+            const auto start = pos + prefix.size();
+            const auto end = chat_template.find("<|im_end|>", start);
+            if (end == std::string::npos) continue;
+            std::string prompt = chat_template.substr(start, end - start);
+            for (size_t i = 0; (i = prompt.find("\\n", i)) != std::string::npos; ++i)
+                prompt.replace(i, 2, 1, '\n');
+            return prompt;
+        }
+        return {};
+    }
+
+    template<class Append>
+    void smollm_chat_parts(const std::vector<ChatMessage>& msgs, Append append) const {
+        auto turn = [&](const std::string& role, const std::string& content) {
+            append("<|im_start|>", true);
+            append(role + "\n" + content, false);
+            append("<|im_end|>", true);
+            append("\n", false);
+        };
+        if (msgs.empty() || msgs.front().role != "system") {
+            const auto default_sys = smollm_default_system_prompt();
+            if (!default_sys.empty()) turn("system", default_sys);
+        }
+        for (const auto& m : msgs) turn(m.role, m.content);
+        append("<|im_start|>", true);
+        append("assistant\n", false);
     }
 
     // Text-only branches of the LFM3 GGUF chat template. Only the template can emit control tokens.

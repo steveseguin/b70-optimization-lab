@@ -977,6 +977,7 @@ inline void MlaMoeGraph::load_io(DeviceContext& d, const GGUFFile& gguf, Rank& r
     const auto& c = gguf.cfg;
     const int e = c.n_embd, v = c.vocab_size;
     const auto& emb = mla_load_detail::tensor(gguf, "token_embd.weight", {e, v});
+    require_embed_lookup_supported(emb.name, emb.type);
     rank.tok_embd = d.upload_weight(emb, stage, emb.file_ptr);
     rank.output_norm = d.upload_f32(mla_load_detail::tensor(gguf, "output_norm.weight", {e}));
     const auto& head = gguf.find("output.weight") ? mla_load_detail::tensor(gguf, "output.weight", {e, v}) : emb;

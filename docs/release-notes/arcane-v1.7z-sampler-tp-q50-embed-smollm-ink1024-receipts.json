@@ -1,0 +1,141 @@
+{
+  "wave": "Wave-17Z",
+  "version": "v1.7z",
+  "release_id": "v1.7z",
+  "label": "Z102",
+  "timestamp_utc": "2026-12-13T08:28:24+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "Zero-open-PR clearance + shared-header maintenance wave (0 *gemma4* edits): folded PR #390/#389 (Inkling 1024-block attention tier fallback), PR #371/#370 (TP sampler deferred penalty wait), and PR #350/#348 (rank-local JSON mask upload), plus Issue #383 (GGML_Q5_0 launch_embed_lookup + load-time require_embed_lookup_supported validation) and Issue #384 (SmolLM2 native ChatML TC capability).",
+  "bin_sha256": "3ac6b07bbd12c036676cab8f22e15ee7ec90e3dac3dcd08d15cc5b16d0e33d5b",
+  "arcane_tokenizer_sha256": "a564a37aeb9448ee263509540a04a485d9ca17f52ee42d1c2cb0b14acbf5a6d5",
+  "klog_t0": "2026-12-13 02:45:43",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "folded_prs": [
+      "PR #390",
+      "PR #371",
+      "PR #350"
+    ],
+    "closed": [
+      "#390",
+      "#389",
+      "#371",
+      "#370",
+      "#350",
+      "#348",
+      "#383",
+      "#384"
+    ]
+  },
+  "audits": {
+    "codex_astra_6_3_high": "Authored #383 (Q5_0 launch_embed_lookup + load-time guards) and #384 (SmolLM2 native ChatML TC in tokenizer.hpp & universal_server.py), zero *gemma4* edits.",
+    "carbon_pro_1716f93c": "Independent read-only audit returned [CLEAN] on #384, #350+#371, #390, and test_w17z_q5_0_embed_gpu.cpp; caught [P1] Qwen4Graph load-time require_embed_lookup_supported and [P2] tok < 0 bounds guard in launch_embed_lookup -> both fixed and re-verified prior to AOT build.",
+    "tu_coupling_check": "Boundary violations (0)",
+    "kernel_fault_baseline": "/tmp/w17z_klog_t0.txt (2026-12-13 02:45:43); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "aot_kernels": 3430,
+      "embed_lookup_grf": 128,
+      "embed_lookup_simd": 32,
+      "embed_lookup_spill": 0,
+      "target_bad": 0
+    },
+    "card5_standalone_gates": {
+      "test_inkling2_vmm_379_374_gpu": "ALL WAVE-17X #379/#374 GATES PASSED (19 scenarios incl. #389 144Ki 1024-tier, 735 tier-part equalities)",
+      "test_w17z_q5_0_embed_gpu": "PASS Q5_0 embedding lookup: 200 cases, 0 ULP (inline_toks & d_tokens, M=1..17, embd=32..1536, scale=1.0/2.5)"
+    }
+  },
+  "track_q5_0_embed_383": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#383",
+    "model": "Qwen2.5-Coder-0.5B-Instruct-Q4_K_M (token_embd.weight=Q5_0, sha256=1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32)",
+    "cards": "1x (Card 0)",
+    "repro_serve_f9707_count": 33,
+    "repro_sha16": "bbf23bb98d6b11b0",
+    "lossless_code_tok_s": 300.22,
+    "balanced_code_tok_s": 300.27,
+    "code_sha16": "d9e78e704e00b7a0",
+    "parity": "100% 0-ULP O mode 1 -> O mode 0 round-trip exact; TP=2 cleanly rejected at load due to n_ff=4864 alignment."
+  },
+  "track_smollm2_chatml_384": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#384",
+    "model": "SmolLM2-135M-Instruct-Q8_0 (arch=llama, pre=smollm)",
+    "cli_hi_31_ids_sha16": "4aa28ee4056fd50e",
+    "ready_capability": "native_text_chat=smollm",
+    "tested_binaries": [
+      "arcane/build/arcane_tokenizer",
+      "arcane/build/b70_engine"
+    ],
+    "card0_decode_tok_s": 507.33,
+    "card0_gen_sha16": "f01877cb0b25c12b",
+    "server_unit_tests": "7/7 OK (arcane/serve/test_lfm3_chat.py)"
+  },
+  "track_inkling_1024_tier_390_389": {
+    "status": "ok",
+    "verified": true,
+    "pr": "#390",
+    "issue": "#389",
+    "model": "Inkling-2-Mini-UD-IQ4_XS",
+    "cards": "2x (0,1)",
+    "ctx": 147456,
+    "parity_sha16": "c1ce44f721275a8b",
+    "tier_2048_mib": 54.84,
+    "tier_2048_decode_tok_s": 79.65,
+    "tier_1024_mib": 48.75,
+    "tier_1024_decode_tok_s": 79.51,
+    "tier_512_mib": 24.38,
+    "tier_512_decode_tok_s": 79.4,
+    "cpu_and_card5_gate": "19 scenarios / 735 equalities PASS"
+  },
+  "track_tp_sampler_pr371_pr350": {
+    "status": "ok",
+    "verified": true,
+    "model": "Qwen4-35B-A3B-XeBit4",
+    "cards": "4x (0,1,2,3)",
+    "cpu_tests": {
+      "test_tp_sampler_penalty_wait_cpu": "1/1 OK (1,152 IDs identical across unset/0/1 + exception drains)",
+      "test_json_schema_mask_unit": "1/1 OK (4,475,592 allowed-ID checks + 8 oracle suites)",
+      "test_w17c_lookup_polish_cpu": "1/1 OK (flag=0 & flag=1 mask transfer + lookup PASS)"
+    },
+    "pr371_issue370_defer_penalty_wait": {
+      "sampling": "S temp=0.7 top_p=0.95 rep=1.15 rep_n=64 seed=42 (DBlaze-FT)",
+      "opt_in_default": false,
+      "promotion_note": "Maintained PR #371 opt-in (ARCANE_TP_DEFER_PENALTY_WAIT=1) cleanly; live 4x ABBA showed a consistent +1.03% seeded win (candidates for default-on promotion in next xe2_sampler.hpp wave).",
+      "off_mean_tok_s": 341.99,
+      "off_hmean_tok_s": 321.22,
+      "on_mean_tok_s": 345.51,
+      "on_hmean_tok_s": 324.54,
+      "arms_off_tok_s": {
+        "arm0": 342.15,
+        "arm3": 341.82
+      },
+      "arms_on_tok_s": {
+        "arm1": 345.81,
+        "arm2": 345.21
+      },
+      "parity": "100% exact seeded sha16 (code=554241e4164a4f3c, math=3c22ff176964c4ce, prose=22a14ae50f9af444)"
+    },
+    "pr350_issue348_rank_local_json_mask": {
+      "workload": "M=1 (--mtp 0) J schema_hex greedy constrained JSON decode",
+      "opt_in_default": false,
+      "off_mean_tok_s": 191.93,
+      "on_mean_tok_s": 192.27,
+      "arms_off_tok_s": {
+        "arm0": 192.23,
+        "arm3": 191.62
+      },
+      "arms_on_tok_s": {
+        "arm1": 192.09,
+        "arm2": 192.45
+      },
+      "parity_sha16": "4bed1552d76fb34e"
+    }
+  }
+}

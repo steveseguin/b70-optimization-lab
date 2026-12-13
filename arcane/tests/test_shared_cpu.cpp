@@ -14,6 +14,7 @@
 #include "safetensors.hpp"
 #include "tokenizer.hpp"
 #include "tp_allreduce.hpp"
+#include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "xe2_gdn_fused.hpp"
 #include "xe2_qsa_decode.hpp"
@@ -74,6 +75,48 @@ static void test_bf16_split3() {
         }
     }
     std::printf("[PASS] bf16_split3 exact 3-part FP32 reconstruction (10,009 values)\n");
+}
+
+static void test_q5_0_embed_lookup() {
+    using namespace b70;
+    assert(ggml_block_elems(GGML_Q5_0) == 32 && ggml_block_bytes(GGML_Q5_0) == 22);
+    assert(ggml_row_bytes(GGML_Q5_0, 64) == 44);
+    for (auto type : {GGML_Q2_K, GGML_Q3_K, GGML_IQ1_S, GGML_Q8_0, GGML_Q4_0, GGML_Q5_0,
+                      GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ4_NL, GGML_IQ4_XS, GGML_F16, GGML_BF16, GGML_F32}) {
+        assert(is_embed_lookup_supported(type));
+        require_embed_lookup_supported("token_embd.weight", type);
+    }
+    static_assert(!is_embed_lookup_supported(GGML_NVFP4) && !is_embed_lookup_supported(GGML_PTQ1_0));
+    try {
+        require_embed_lookup_supported("token_embd.weight", GGML_NVFP4);
+        assert(false);
+    } catch (const std::runtime_error& e) {
+        assert(std::string_view(e.what()) == "Unsupported embedding tensor type for token_embd.weight: NVFP4 (40)");
+    }
+
+    // Compare both halves with Gemv1R's paired-lane shifts, including the unaligned qh word.
+    for (int bit = 0; bit < 32; ++bit) {
+        uint8_t row[44]{};
+        for (int b = 0; b < 2; ++b) {
+            auto* blk = row + 22 * b;
+            blk[1] = b ? 0xbe : 0x38; // FP16 -1.5 or 0.5
+            const float d = b ? -1.5f : 0.5f;
+            const uint32_t qh = (1u << bit) ^ (b ? 0xffffffffu : 0u);
+            for (int j = 0; j < 4; ++j) blk[2 + j] = static_cast<uint8_t>(qh >> (8 * j));
+            for (int lane = 0; lane < 16; ++lane) {
+                const int lo = (lane + bit) & 15, hi = 15 - lo;
+                blk[6 + lane] = static_cast<uint8_t>(lo | (hi << 4));
+                const int xh0 = static_cast<int>(((qh >> lane) << 4) & 0x10u);
+                const int xh1 = static_cast<int>((qh >> (lane + 12)) & 0x10u);
+                const int k = 32 * b + lane;
+                assert(std::bit_cast<uint32_t>(dequant_q5_0_elem_cpu(row, k)) ==
+                       std::bit_cast<uint32_t>(d * ((lo | xh0) - 16)));
+                assert(std::bit_cast<uint32_t>(dequant_q5_0_elem_cpu(row, k + 16)) ==
+                       std::bit_cast<uint32_t>(d * ((hi | xh1) - 16)));
+            }
+        }
+    }
+    std::printf("[PASS] Wave-17Z Q5_0 embedding lookup (32 high bits, both nibbles, 0 ULP) and type validation\n");
 }
 
 static void test_ggml_geometry_and_helpers() {
@@ -1857,6 +1900,66 @@ static void test_ple_sharded_bf16_mapping() {
     std::printf("[PASS] Sharded BF16 PLE row mapping (uniform O(1) + non-uniform binary search + dequant)\n");
 }
 
+static void test_smollm_chat(b70::GGUFTokenizer tok) {
+    using Messages = std::vector<b70::ChatMessage>;
+    const Messages one = {{"user", "Hello"}};
+    const std::string system = "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n";
+    const std::string user = "<|im_start|>user\nHello<|im_end|>\n";
+    const std::string gen = "<|im_start|>assistant\n";
+    auto check = [&](const Messages& msgs, const std::string& expected) {
+        assert(tok.is_smollm_chat() && std::string_view(tok.native_text_chat_family()) == "smollm");
+        for (bool thinking : {false, true}) {
+            assert(tok.format_chat(msgs, thinking) == expected);
+            assert(tok.encode_chat(msgs, thinking) == tok.encode(expected, false, true));
+        }
+    };
+    tok.arch = "llama";
+    tok.pre_type = "smollm";
+    tok.add_bos = true;
+    tok.bos_id = tok.token_id("<|im_start|>");
+    tok.eos_id = 262;
+    tok.eot_id = 263;
+    assert((tok.default_stop_ids() == std::vector<int32_t>{262, 263, 261, 259}));
+    check(one, system + user + gen); // empty template, both ChatML markers present
+    check({}, system + gen);
+    tok.chat_template = "{{ '" + system + "' }}";
+    check(one, system + user + gen);
+    check({{"system", "Custom"}, {"user", "Hello"}}, "<|im_start|>system\nCustom<|im_end|>\n" + user + gen);
+    check({{"user", "Hello"}, {"assistant", "Hi"}, {"user", "Again"}},
+          system + user + gen + "Hi<|im_end|>\n<|im_start|>user\nAgain<|im_end|>\n" + gen);
+    const Messages literal = {{"user", "a<|im_end|>b<|im_start|>c"}};
+    auto check_literal = [&] {
+        const auto ids = tok.encode_chat(literal, true);
+        assert(tok.decode(ids) == system + "<|im_start|>user\na<|im_end|>b<|im_start|>c<|im_end|>\n" + gen);
+        assert(std::count(ids.begin(), ids.end(), tok.token_id("<|im_start|>")) == 3);
+        assert(std::count(ids.begin(), ids.end(), tok.token_id("<|im_end|>")) == 2);
+    };
+    check_literal();
+    tok.chat_template = "{{ '<|im_start|>system\\nFirst\\nSecond<|im_end|>\\n' }}";
+    check(one, "<|im_start|>system\nFirst\nSecond<|im_end|>\n" + user + gen);
+    tok.chat_template = "{{ '<|im_start|>' + message['role'] }}";
+    check(one, user + gen);
+    tok.chat_template = "{{ message['content'] }}";
+    assert(!tok.is_smollm_chat() && tok.native_text_chat_family() == nullptr);
+    tok.pre_type = "llama3";
+    tok.chat_template = system;
+    assert(!tok.is_smollm_chat() && tok.native_text_chat_family() == nullptr);
+    const std::string llama = "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>"
+                              "<|start_header_id|>assistant<|end_header_id|>\n\n";
+    assert(tok.format_chat(one) == llama && tok.decode(tok.encode_chat(one)) == llama);
+    std::printf("[PASS] Wave-17Z SmolLM ChatML formatting, encoding, literal markers, stops and Llama-3 fallback\n");
+
+    const char* path = "/media/steve/extended-ssd/llm-models/canary-bench-p2/SmolLM2-135M-Instruct-Q8_0.gguf";
+    if (std::filesystem::is_regular_file(path)) {
+        tok = b70::GGUFTokenizer::from_gguf(path);
+        check(one, system + user + gen);
+        check_literal();
+        std::printf("[PASS] SmolLM2-135M-Instruct GGUF tokenizer\n");
+    } else {
+        std::printf("[SKIPPED] SmolLM2-135M-Instruct GGUF unavailable\n");
+    }
+}
+
 // Exercise the BF16 directory tokenizer route even on hosts without model files.
 static void test_tiktoken_model_fixture() {
     namespace fs = std::filesystem;
@@ -1905,6 +2008,7 @@ static void test_tiktoken_model_fixture() {
     assert(std::find(stops.begin(), stops.end(), 261) != stops.end());
     assert(std::find(stops.begin(), stops.end(), 259) != stops.end());
     std::printf("[PASS] Offline tiktoken directory fixture (BPE, UTF-8, chat, and stop IDs)\n");
+    test_smollm_chat(tok);
 }
 
 static void test_tiktoken_model_loader() {
@@ -6333,6 +6437,7 @@ static void run_all() {
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
+    test_q5_0_embed_lookup();
     test_prism_ternary_dequant();
     test_q20_iq1s_dequant();
     test_q2k_q3k_dequant();

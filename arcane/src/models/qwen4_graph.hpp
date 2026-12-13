@@ -2187,6 +2187,7 @@ public:
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
 
         const TensorInfo& emb_ti = gguf.require("token_embd.weight");
+        require_embed_lookup_supported(emb_ti.name, emb_ti.type);
         const TensorInfo* out_w_ti = gguf.find("output.weight");
         const TensorInfo& lm_ti = out_w_ti ? *out_w_ti : emb_ti;
         const int total_layers_to_load = (mtp_draft > 0 && has_mtp) ? (n_trunk + 1) : n_trunk;

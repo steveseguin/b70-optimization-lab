@@ -1846,13 +1846,13 @@ class Inkling2Rank {
     }
     // Device bytes of the part and pml buffers for `part` entries.
     static size_t full_attn_part_bytes(size_t part) { return part * (size_t(head_width) + 2) * sizeof(float); }
-    // Wave-17X (#374): the highest tier every rank admits. Candidates run from the request down through 512 and 256
+    // Wave-17X (#374): the highest tier every rank admits. Candidates run from the request down through 1024, 512 and 256
     // blocks, never above the request and each once; 128 (the base) needs no admission. all_ranks_fit(cand) must
     // hold on every rank, so all ranks allocate one tier and run the same kernels.
     template <class AllRanksFit>
     static int admit_full_attn_tier(int req_blks, AllRanksFit&& all_ranks_fit) {
         int tried = 0;
-        for (const int cand : std::array<int, 4>{req_blks, 512, 256, 128}) {
+        for (const int cand : std::array<int, 5>{req_blks, 1024, 512, 256, 128}) {
             if (cand <= 128) break;
             if (cand > req_blks || cand == tried) continue;
             tried = cand;
@@ -3164,7 +3164,7 @@ public:
             // Admit optional full-attention workspace expansion symmetrically across all ranks only with
             // generous headroom above init_moe/init_blocks/pack_layer_controls/init_tail_buffers.
             constexpr size_t mandatory_init_headroom = size_t(640) << 20;
-            // Wave-17X (#374): the highest of {request, 512, 256} blocks that every rank admits, else the 128-block
+            // Wave-17X (#374): the highest of {request, 1024, 512, 256} blocks that every rank admits, else the 128-block
             // base, instead of all or nothing on the request.
             const int req_part_blocks = rs.front()->full_attn_req_blocks();
             const int admitted_part_blocks = Inkling2Rank::admit_full_attn_tier(req_part_blocks, [&](int cand) {

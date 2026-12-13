@@ -534,7 +534,7 @@ public:
         // Reserve its registry before the first USM allocation, including for constructor unwinding.
         dev->allocs.reserve(gguf.tensors.size() + 4 * static_cast<size_t>(cfg.n_layers) + 20);
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
-        auto matrix = [&](const std::string& name, int cols, int rows, bool embedding = false) {
+        auto matrix = [&](const std::string& name, int cols, int rows) {
             const auto& ti = gguf.require(name);
             check_tensor(ti, cols, rows);
             switch (ti.type) {
@@ -542,11 +542,9 @@ public:
                 case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_F16: case GGML_BF16: case GGML_F32:
                 // Wave-16P: K-quant / IQ1_S low-bit releases (e.g. LiquidAI_LFM2-VL-1.6B-Q2_K.gguf).
                 case GGML_Q2_K: case GGML_Q3_K: case GGML_IQ1_S:
-                    break;
                 case GGML_NVFP4: case GGML_Q5_0: case GGML_IQ1_M: case GGML_IQ2_XXS: case GGML_IQ2_XS:
                 case GGML_IQ2_S: case GGML_IQ3_XXS: case GGML_IQ3_S:
-                    if (!embedding) break;
-                    [[fallthrough]];
+                    break;
                 default: throw std::runtime_error("Unsupported LFM3 weight type: " + name);
             }
             return dev->upload_weight(ti, stage, ti.file_ptr);
@@ -582,7 +580,10 @@ public:
         };
 
         const int E = cfg.n_embd, FF = cfg.n_ff;
-        tok_embd = matrix("token_embd.weight", E, cfg.vocab_size, true);
+        const auto& emb_ti = gguf.require("token_embd.weight");
+        require_embed_lookup_supported(emb_ti.name, emb_ti.type);
+        check_tensor(emb_ti, E, cfg.vocab_size);
+        tok_embd = dev->upload_weight(emb_ti, stage, emb_ti.file_ptr);
         // LFM2 / LFM2.5 GGUFs name the final norm token_embd_norm.weight (llama.cpp LLM_TENSOR_OUTPUT_NORM_LFM2).
         output_norm = floats(gguf.find("output_norm.weight") || is_lfm3 ? "output_norm.weight"
                                                                       : "token_embd_norm.weight", E);

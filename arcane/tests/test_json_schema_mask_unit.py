@@ -593,7 +593,40 @@ template<typename F> static void rejects(F test, source_location loc = source_lo
     try { test(); } catch (const invalid_argument&) { return; }
     throw logic_error("expected invalid_argument at C++ line " + to_string(loc.line()));
 }
+static void verify_rank_mask_slices() {
+    using namespace b70::sampler;
+    size_t checked = 0;
+    for (uint32_t bits : {31u,32u,33u,521u,248320u,248321u}) {
+        for (unsigned fill : {0u,1u,2u}) {
+            vector<uint32_t> row(mask_words(bits));
+            for (uint32_t i=0; i<row.size(); ++i)
+                row[i] = fill == 0 ? 0u : fill == 1 ? ~0u : (0x9e3779b9u * (i+1));
+            for (uint32_t tp : {1u,2u,4u}) {
+                size_t uploaded = 0;
+                for (uint32_t r=0; r<tp; ++r) {
+                    const uint32_t off = bits*r/tp, end = bits*(r+1)/tp;
+                    const uint32_t local = end - off + (r+1 == tp ? 5 : 0);
+                    const auto slice = single_row_mask_slice(row, bits, off, local);
+                    assert(!slice.words.empty());
+                    assert(slice.words.data() == row.data() + slice.base/32);
+                    uploaded += slice.words.size_bytes();
+                    for (uint32_t i=0; i<local; ++i) {
+                        assert(mask_allows(slice.words.data(), slice.base, slice.bits, off+i)
+                            == mask_allows(row.data(), 0, bits, off+i));
+                        ++checked;
+                    }
+                }
+                if (bits == 248320) assert(uploaded == 31040);
+            }
+            assert(single_row_mask_slice(row, bits, bits, 10).words.empty());
+            assert(single_row_mask_slice(row, bits, 0, 0).words.empty());
+            assert(single_row_mask_slice({}, bits, 0, 1).words.empty());
+        }
+    }
+    cout << "Rank-local masked IDs checked: " << checked << endl;
+}
 static void unit() {
+    verify_rank_mask_slices();
     auto v = singletons();
     v[256] = "literal";
     v[257] = "}";

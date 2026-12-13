@@ -1816,7 +1816,8 @@ def parse_replica_card_groups(
 # Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) GGUFs run the native LFM3 graph (one card, one slot)
 # and the engine's native text-chat encoder (@@READY native_text_chat=lfm2).
 LFM_NATIVE_ARCHS = ("lfm3", "lfm2", "lfm2moe")
-NATIVE_TEXT_CHAT_FAMILIES = ("lfm3", "lfm2", "minicpm5")
+NATIVE_THINKING_FAMILIES = ("lfm3", "lfm2", "minicpm5")
+NATIVE_TEXT_CHAT_FAMILIES = NATIVE_THINKING_FAMILIES + ("smollm",)
 
 
 def lfm2_template_opens_think(template: str) -> bool:
@@ -1826,7 +1827,7 @@ def lfm2_template_opens_think(template: str) -> bool:
 
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str) -> bool:
     """Determine whether the optional thinking template should be active."""
-    native = arch in NATIVE_TEXT_CHAT_FAMILIES
+    native = arch in NATIVE_THINKING_FAMILIES
     if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
         return False
     ctk = req.get("chat_template_kwargs")
@@ -4601,7 +4602,8 @@ class EngineWorker:
     def encode_native_text_chat(
         self, messages: list[dict[str, Any]], thinking: bool, helper: Any = None
     ) -> tuple[list[int], list[int]]:
-        fields = ["TC", str(int(thinking))]
+        can_think = self.native_text_chat in NATIVE_THINKING_FAMILIES
+        fields = ["TC", str(int(can_think and thinking))]
         roles = ("system", "user", "assistant", "developer") if self.native_text_chat == "minicpm5" else ("system", "user", "assistant")
         for message in messages:
             if not isinstance(message, dict) or message.get("role") not in roles:
@@ -4623,7 +4625,7 @@ class EngineWorker:
             if not isinstance(content, str):
                 raise ChatRequestError("Native chat only supports text content")
             reasoning = message.get("reasoning_content")
-            if role == "assistant" and reasoning:
+            if can_think and role == "assistant" and reasoning:
                 if not isinstance(reasoning, str):
                     raise ChatRequestError("reasoning_content must be text")
                 if not content.startswith("<think>"):

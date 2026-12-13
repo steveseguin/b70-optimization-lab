@@ -171,6 +171,10 @@ jobs:
           python3 -B tests/test_q8p_qkv_grouped_cpu.py
           python3 -B tests/test_q8p_gate_up_r2_cpu.py
           python3 -B tests/test_windows_portability_cpu.py
+      - name: Test TP sampler penalty queue ordering on CPU
+        working-directory: arcane
+        timeout-minutes: 2
+        run: python3 -B tests/test_tp_sampler_penalty_wait_cpu.py
       - name: Test Wave-17C KV growth, PTQ1, lookup and host CLI isolation on CPU
         working-directory: arcane
         timeout-minutes: 5

@@ -10,8 +10,11 @@
 //   4. Fused 3D MoE Expert GEMV/GEMM (Gate+Up+GeGLU/SwiGLU & Deterministic Weighted Down-Reduce).
 //   5. GPU Embedding Lookup (with optional scale) & Deterministic Argmax.
 
-#include "device.hpp"
 #include "gguf.hpp"
+#include <string_view>
+
+#ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
 #include "xe2_xebit4.hpp"
 #include "xe2_gguf_moe_fast.hpp"
 #include "xe2_iquant_gguf.hpp"
@@ -28,9 +31,11 @@
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#endif
 
 namespace b70 {
 
+#ifndef B70_SHARED_HOST_ONLY
 constexpr int B70_SG = 16;
 constexpr int B70_WG_ROWS = 16;
 
@@ -15577,18 +15582,48 @@ inline void launch_gather_draft_logits(
     }));
 }
 
+#endif // B70_SHARED_HOST_ONLY
+
+// Shared scalar decode for host checks and the device lookup. A 22-byte stride
+// leaves alternate qh words unaligned, so assemble them bytewise.
+inline float dequant_q5_0_elem_cpu(const uint8_t* row, int k) {
+    int b = k / 32, i = k & 31;
+    const uint8_t* blk = row + static_cast<size_t>(b) * 22;
+    uint32_t qh = static_cast<uint32_t>(blk[2]) | (static_cast<uint32_t>(blk[3]) << 8)
+                | (static_cast<uint32_t>(blk[4]) << 16) | (static_cast<uint32_t>(blk[5]) << 24);
+    uint8_t byte = blk[6 + (i & 15)];
+    uint32_t lo4 = (i < 16) ? (byte & 0x0Fu) : (byte >> 4);
+    uint32_t hi  = ((qh >> i) & 1u) << 4;
+    int qv = static_cast<int>(lo4 | hi) - 16;
+    return f16_bits_to_f32(rd_u16(blk)) * static_cast<float>(qv);
+}
+
+inline constexpr bool is_embed_lookup_supported(uint32_t wtype) noexcept {
+    switch (wtype) {
+        case GGML_Q2_K: case GGML_Q3_K: case GGML_IQ1_S:
+        case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+        case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_F16: case GGML_BF16: case GGML_F32:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline void require_embed_lookup_supported(std::string_view tensor_name, uint32_t wtype) {
+    if (!is_embed_lookup_supported(wtype)) {
+        throw std::runtime_error(
+            "Unsupported embedding tensor type for " + std::string(tensor_name) + ": " +
+            std::string(ggml_type_name(wtype)) + " (" + std::to_string(wtype) + ")");
+    }
+}
+
+#ifndef B70_SHARED_HOST_ONLY
 inline void launch_embed_lookup(
     sycl::queue& q, uint32_t wtype, const uint8_t* W, const int32_t* token_ids,
     float* out, int M, int embd, float scale = 1.0f, InlineTokens8 inline_toks = {}
 ) {
-    switch (wtype) {
-        case GGML_Q2_K: case GGML_Q3_K: case GGML_IQ1_S:
-        case GGML_Q8_0: case GGML_Q4_0: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
-        case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_F16: case GGML_BF16: case GGML_F32:
-            break;
-        default:
-            throw std::runtime_error("launch_embed_lookup unsupported type: " + std::to_string(wtype));
-    }
+    if (!is_embed_lookup_supported(wtype))
+        throw std::runtime_error("launch_embed_lookup unsupported type: " + std::to_string(wtype));
     const auto* lut = wtype == GGML_IQ1_S ? iquant_detail::device_lut(q) : nullptr;
     if (wtype == GGML_IQ1_S && !lut) throw std::runtime_error("IQ1_S embedding LUT allocation failed");
     const size_t row_bytes = ggml_row_bytes(wtype, embd);
@@ -15609,6 +15644,10 @@ inline void launch_embed_lookup(
                                  : m == 5 ? inline_toks.ids[5]
                                  : m == 6 ? inline_toks.ids[6]
                                           : inline_toks.ids[7]);
+            if (tok < 0) {
+                out[static_cast<size_t>(m) * embd + k] = 0.0f;
+                return;
+            }
             const uint8_t* row = W + static_cast<size_t>(tok) * row_bytes;
             float val = 0.0f;
             if (wtype == GGML_Q8_0) {
@@ -15621,6 +15660,8 @@ inline void launch_embed_lookup(
                 uint8_t byte = blk[2 + (i & 15)];
                 int qv = (i < 16) ? (byte & 0x0F) - 8 : (byte >> 4) - 8;
                 val = f16_bits_to_f32(rd_u16(blk)) * static_cast<float>(qv);
+            } else if (wtype == GGML_Q5_0) {
+                val = dequant_q5_0_elem_cpu(row, k);
             } else if (wtype == GGML_Q2_K) {
                 val = dequant_k23_value<GGML_Q2_K>(row + static_cast<size_t>(k / 256) * 84, k & 255);
             } else if (wtype == GGML_Q3_K) {
@@ -15724,5 +15765,6 @@ inline void launch_argmax_batched(sycl::queue& q, const float* logits, int B, in
 inline void launch_argmax(sycl::queue& q, const float* logits, int vocab_size, int32_t* out_id) {
     launch_argmax_batched(q, logits, 1, vocab_size, out_id);
 }
+#endif // B70_SHARED_HOST_ONLY
 
 } // namespace b70
