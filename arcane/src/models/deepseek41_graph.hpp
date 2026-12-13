@@ -34,6 +34,9 @@
 // raw GPU-plan route is off (its kernels read the GGUF layout). A failed repack leaves the layout unknown: every
 // chunk and reset() refuse until the process restarts.
 //
+// Balanced dense DPAS (Wave-18J, B70_DSV41_BALANCED_DENSE_DPAS=1): Q5_K / Q6_K use XMX tiles and Q8_0 uses
+// planar bytes and scales per projection (one plane pair per output group). DSpark keeps its raw output head.
+//
 // Host prefix cache (Wave-18I, B70_HOST_CACHE): per rank the raw window rings, the compressed KV source rows [0,
 // pos / ratio) plus the ratio-2 pending pair on odd positions, the source-20 mirrors and the DSpark rings. Restore
 // runs reset() first and replays the Engram history from the prompt's own matched prefix.
@@ -51,6 +54,8 @@
 #include "dispatch_m.hpp"
 #include "hc_glue.hpp"
 #include "xe2_gemv.hpp"
+#include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
+#include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_dsv41_hc.hpp"
 #include "xe2_dsv41_moe.hpp"
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
@@ -210,6 +215,41 @@ struct Dsv41GatherHitRowsKernel : HitKernelProperties {
     }
 };
 
+// Inverse of RepackQ8ToPlanarKernel. Copy the scale bits verbatim, including non-canonical FP16 values.
+struct UnpackPlanarQ8ToRawKernel {
+    const uint8_t* src_planar;
+    uint8_t* dst_q8;
+    size_t total_blocks;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t blk_idx = it.get_group(0) * 8u + sg.get_group_linear_id();
+        if (blk_idx >= total_blocks) return;
+        const auto lane = sg.get_local_linear_id();
+        // K is a multiple of 32, so the flattened block index spans the quant plane without padding.
+        const auto* src_q16 = reinterpret_cast<const uint16_t*>(src_planar + blk_idx * 32u);
+        auto* dblk = dst_q8 + blk_idx * 34u;
+        if (lane == 0) {
+            const auto* src_d = reinterpret_cast<const uint16_t*>(src_planar + total_blocks * 32u);
+            std::memcpy(dblk, src_d + blk_idx, sizeof(uint16_t));
+        }
+        reinterpret_cast<uint16_t*>(dblk + 2)[lane] = src_q16[lane];
+    }
+};
+
+inline void launch_unrepack_planar_to_q8_0(sycl::queue& q, const uint8_t* src_planar, uint8_t* dst_q8, int N, int K) {
+    const size_t total_blocks = size_t(N) * size_t(K / 32);
+    constexpr size_t wg = 8 * 16;
+    q.parallel_for(sycl::nd_range<1>((total_blocks + 7) / 8 * wg, wg),
+                   UnpackPlanarQ8ToRawKernel{src_planar, dst_q8, total_blocks});
+}
+
 // Row-invariant projections: under VerifyScope verify_chunk_cap keeps every launch at <= kVerifyChunkMax rows on the
 // M = 1 kernel family. Outside verify mode it returns M unchanged.
 inline void project_rows(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
@@ -313,6 +353,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool balanced_moe_dpas_ = true;
     bool moe_xmx_packed_ = false;
     bool moe_layout_valid_ = true;
+    bool balanced_dense_dpas_ = env_flag("B70_DSV41_BALANCED_DENSE_DPAS", true);
+    bool dense_xmx_packed_ = false;
+    bool dense_layout_valid_ = true;
     bool ep_place_active_ = false;
     std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> placements_;
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> route_trace_{nullptr, &std::fclose};
@@ -378,6 +421,16 @@ class DeepSeek41Graph final : public ModelGraph {
     std::vector<DeviceContext> devs;
     std::array<Rank, dsv41_graph_detail::kRanks> ranks{};
     DevWeight tok_embd, output_w;
+    // DSpark copies the raw head descriptor. Only the target may switch to a different allocation.
+    struct DenseBufferFree {
+        sycl::queue* q;
+        void operator()(uint8_t* p) const noexcept {
+            try { q->wait(); sycl::free(p, *q); } catch (...) {}
+        }
+    };
+    using DenseBuffer = std::unique_ptr<uint8_t, DenseBufferFree>;
+    DenseBuffer packed_head_{nullptr, DenseBufferFree{nullptr}};
+    DevWeight raw_head_;
     float* output_norm = nullptr;
     std::array<dsv41_attn::RawWindowCache, dsv41_graph_detail::kLayers> windows{};
     std::array<dsv41_attn::CompressedSourceCache, dsv41_graph_detail::kLayers> sources{};  // KV sources only
@@ -841,6 +894,45 @@ class DeepSeek41Graph final : public ModelGraph {
         for (const auto& d : devs) check_reserve(d, "after its weights");
     }
 
+    // Drain before changing layouts. Once workers start, any failure can leave a mixture of layouts, even
+    // if only thread creation failed. Join and drain all ranks before propagating the first error.
+    template <class Convert>
+    void convert_xmx_ranks(bool& layout_valid, Convert convert) {
+        using namespace dsv41_graph_detail;
+        for (auto& d : devs) d.q.wait_and_throw();
+        layout_valid = false;
+        std::array<std::thread, kRanks> workers;
+        std::array<std::exception_ptr, kRanks> errors{};
+        std::exception_ptr failure;
+        try {
+            for (int r = 0; r < kRanks; ++r) {
+                workers[size_t(r)] = std::thread([&, r] {
+                    try {
+                        convert(r, devs[size_t(r)]);
+                    } catch (...) {
+                        errors[size_t(r)] = std::current_exception();
+                    }
+                });
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        for (auto& worker : workers)
+            if (worker.joinable()) worker.join();
+        for (const auto& error : errors)
+            if (!failure && error) failure = error;
+        for (auto& d : devs) {
+            try { d.q.wait_and_throw(); }
+            catch (...) { if (!failure) failure = std::current_exception(); }
+        }
+        if (failure) {
+            state_valid = false;   // layout_valid stays false: no chunk or reset() runs on a mixed layout
+            hc.invalidate();
+            std::rethrow_exception(failure);
+        }
+        layout_valid = true;
+    }
+
     // Balanced XMX routed MoE: repack (want_packed) or unpack every I-quant routed bank in place, the six cards in
     // parallel. Called by set_quality_mode on an empty sequence only. Every bank must be servable packed: I-quant gate
     // and up of one type (down either I-quant or a fallback type such as block 0's Q2_K), or no I-quant tensor at all.
@@ -863,59 +955,132 @@ class DeepSeek41Graph final : public ModelGraph {
                         ", up " + type_name(e.up.type) + ", down " + type_name(e.down.type) +
                         ") cannot run the XMX routed MoE; set B70_DSV41_BALANCED_MOE_DPAS=0");
             }
-        for (auto& d : devs) d.q.wait_and_throw();
-        moe_layout_valid_ = false;
         const double t0 = now_s();
-        std::array<std::thread, kRanks> workers;
-        std::array<std::exception_ptr, kRanks> errors{};
-        std::exception_ptr failure;
-        try {
-            for (int r = 0; r < kRanks; ++r) {
-                workers[size_t(r)] = std::thread([&, r] {
-                    try {
-                        // Worker r touches only devs[r] and experts[*][r].
-                        auto& q = devs[size_t(r)].q;
-                        for (int il = 0; il < kLayers; ++il) {
-                            ExpertBank& e = experts[size_t(il)][size_t(r)];
-                            for (DevWeight* wp : {&e.gate, &e.up, &e.down}) {
-                                if (!dsv41_moe_dpas::is_dsv41_dpas_type(wp->type)) continue;
-                                const bool ok = want_packed
-                                    ? dsv41_moe_dpas::repack_dsv41_moe_to_xmx_gpu_inplace(
-                                          q, wp->type, wp->ptr, wp->n_experts, wp->N, wp->K)
-                                    : dsv41_moe_dpas::unrepack_dsv41_moe_from_xmx_gpu_inplace(
-                                          q, wp->type, wp->ptr, wp->n_experts, wp->N, wp->K);
-                                if (!ok)
-                                    throw std::runtime_error(std::string("DeepSeek41: XMX routed-expert ") +
-                                                             (want_packed ? "repack" : "unpack") + " failed at block " +
-                                                             std::to_string(il) + " rank " + std::to_string(r) +
-                                                             " (" + type_name(wp->type) + ")");
-                            }
-                        }
-                        q.wait_and_throw();
-                    } catch (...) {
-                        errors[size_t(r)] = std::current_exception();
-                    }
-                });
+        convert_xmx_ranks(moe_layout_valid_, [&](int r, DeviceContext& dev) {
+            // Worker r touches only devs[r] and experts[*][r].
+            auto& q = dev.q;
+            for (int il = 0; il < kLayers; ++il) {
+                ExpertBank& e = experts[size_t(il)][size_t(r)];
+                for (DevWeight* wp : {&e.gate, &e.up, &e.down}) {
+                    if (!dsv41_moe_dpas::is_dsv41_dpas_type(wp->type)) continue;
+                    const bool ok = want_packed
+                        ? dsv41_moe_dpas::repack_dsv41_moe_to_xmx_gpu_inplace(
+                              q, wp->type, wp->ptr, wp->n_experts, wp->N, wp->K)
+                        : dsv41_moe_dpas::unrepack_dsv41_moe_from_xmx_gpu_inplace(
+                              q, wp->type, wp->ptr, wp->n_experts, wp->N, wp->K);
+                    if (!ok)
+                        throw std::runtime_error(std::string("DeepSeek41: XMX routed-expert ") +
+                                                 (want_packed ? "repack" : "unpack") + " failed at block " +
+                                                 std::to_string(il) + " rank " + std::to_string(r) +
+                                                 " (" + type_name(wp->type) + ")");
+                }
             }
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        for (auto& worker : workers)
-            if (worker.joinable()) worker.join();
-        for (const auto& error : errors)
-            if (!failure && error) failure = error;
-        for (auto& d : devs) {
-            try { d.q.wait_and_throw(); }
-            catch (...) { if (!failure) failure = std::current_exception(); }
-        }
-        if (failure) {
-            state_valid = false;   // moe_layout_valid_ stays false: no chunk or reset() runs on a mixed layout
-            hc.invalidate();
-            std::rethrow_exception(failure);
-        }
+            q.wait_and_throw();
+        });
         moe_xmx_packed_ = want_packed;
-        moe_layout_valid_ = true;
         std::fprintf(stderr, "[DeepSeek41] routed experts %s the XMX layout in %.2f s\n",
+                     want_packed ? "repacked to" : "restored from", now_s() - t0);
+        return true;
+    }
+
+    // Preflight and conversion must visit identical submatrices. Each wo_a group owns its own scale plane.
+    // The head is last so a DSpark target can keep the work buffer as its packed head.
+    template <class Visit>
+    void for_each_dense_unit(int r, Visit visit) {
+        using namespace dsv41_graph_detail;
+        auto single = [&](DevWeight& w) { visit(w, w.ptr, w.N, true); };
+        for (Block& b : blocks) {
+            if (b.owner != r) continue;
+            for (DevWeight* w : {&b.wq_a, &b.wq_b, &b.wkv, &b.wo_b, &b.sh_gate, &b.sh_up, &b.sh_down})
+                single(*w);
+            if (b.engram >= 0) single(b.engram_kv);
+            for (int g = 0; g < kOGroups; ++g)
+                visit(b.wo_a, b.wo_a.ptr + size_t(g) * kOLora * b.wo_a.row_bytes, kOLora, g + 1 == kOGroups);
+        }
+        if (r == dsv41_ep::kHeadOwnerRank) single(output_w);
+    }
+
+    bool sync_dense_xmx_layout(bool want_packed) {
+        using namespace dsv41_graph_detail;
+        namespace dpas = dense_kquant_iq4xs_dpas;
+        if (!dense_layout_valid_)
+            throw std::runtime_error("DeepSeek41: dense-projection layout is unknown after a failed XMX repack");
+        if (want_packed == dense_xmx_packed_) return true;
+
+        std::array<size_t, kRanks> max_q8_bytes{};
+        for (int r = 0; r < kRanks; ++r) {
+            auto& cap = max_q8_bytes[size_t(r)];
+            for_each_dense_unit(r, [&](const DevWeight& w, const uint8_t* ptr, int N, bool) {
+                const bool q8 = w.type == (want_packed ? GGML_Q8_0 : GGML_Q8_0_P);
+                const bool ok = q8
+                    ? ptr && !(uintptr_t(ptr) & 63u) && N >= 16 && N % 16 == 0 && w.K >= 256 && w.K % 256 == 0
+                    : (w.type == GGML_Q5_K || w.type == GGML_Q6_K) && dpas::is_dense_dpas_eligible(w.type, ptr, N, w.K);
+                if (!ok)
+                    throw std::invalid_argument("DeepSeek41: ineligible dense projection on rank " + std::to_string(r) +
+                                                "; set B70_DSV41_BALANCED_DENSE_DPAS=0");
+                // DSpark retains the original GGUF head. Restoring it needs no conversion or scratch.
+                if (dspark && &w == &output_w) {
+                    if (want_packed) cap = std::max(cap, w.nbytes);
+                } else if (q8) {
+                    cap = std::max(cap, size_t(N) * w.row_bytes);
+                }
+            });
+        }
+        if (want_packed) {
+            for (int r = 0; r < kRanks; ++r) {
+                const auto& d = devs[size_t(r)];
+                const size_t need = max_q8_bytes[size_t(r)] + std::max(reserve_bytes(d), size_t{512} << 20);
+                const size_t avail = free_bytes(d);
+                if (avail < need) {
+                    std::fprintf(stderr, "[DeepSeek41] WARN: dense XMX SKIPPED: rank %d has %zu MiB free, needs "
+                                 "%zu MiB including reserve; keeping raw dense weights\n", r, avail >> 20, need >> 20);
+                    return false;
+                }
+            }
+        }
+
+        const double t0 = now_s();
+        convert_xmx_ranks(dense_layout_valid_, [&](int r, DeviceContext& dev) {
+            auto& q = dev.q;
+            const size_t cap = max_q8_bytes[size_t(r)];
+            // On restore the packed target head is disposable. Its allocation was sized for every unit on
+            // this rank, so reuse it as scratch without needing additional headroom to return to lossless.
+            const bool reuse_head = !want_packed && r == dsv41_ep::kHeadOwnerRank && dspark;
+            DenseBuffer tmp = reuse_head ? std::move(packed_head_)
+                : DenseBuffer(cap ? sycl::malloc_device<uint8_t>(cap, dev.dev, dev.ctx) : nullptr, DenseBufferFree{&q});
+            if (cap && !tmp) throw std::bad_alloc();
+            for_each_dense_unit(r, [&](DevWeight& w, uint8_t* ptr, int N, bool last) {
+                const bool shared_head = dspark && &w == &output_w;
+                if (shared_head && !want_packed) {
+                    w = raw_head_;
+                    return;
+                }
+                const size_t bytes = size_t(N) * w.row_bytes;
+                if (w.type == GGML_Q8_0 || w.type == GGML_Q8_0_P) {
+                    if (want_packed) launch_repack_q8_0_to_planar(q, ptr, tmp.get(), N, w.K);
+                    else launch_unrepack_planar_to_q8_0(q, ptr, tmp.get(), N, w.K);
+                    if (!shared_head) q.memcpy(ptr, tmp.get(), bytes);
+                    if (last) w.type = want_packed ? GGML_Q8_0_P : GGML_Q8_0;
+                } else {
+                    if (shared_head) {
+                        q.memcpy(tmp.get(), ptr, bytes);
+                        ptr = tmp.get();
+                    }
+                    const bool ok = want_packed
+                        ? dpas::repack_dense_to_xmx_gpu_inplace(q, w.type, ptr, N, w.K)
+                        : dpas::unrepack_dense_from_xmx_gpu_inplace(q, w.type, ptr, N, w.K);
+                    if (!ok) throw std::runtime_error("DeepSeek41: dense XMX conversion failed on rank " +
+                                                      std::to_string(r));
+                }
+                if (shared_head) {
+                    packed_head_ = std::move(tmp);
+                    w.ptr = packed_head_.get();
+                }
+            });
+            q.wait_and_throw();
+        });
+        dense_xmx_packed_ = want_packed;
+        std::fprintf(stderr, "[DeepSeek41] dense projections %s the XMX layout in %.2f s\n",
                      want_packed ? "repacked to" : "restored from", now_s() - t0);
         return true;
     }
@@ -1142,7 +1307,7 @@ class DeepSeek41Graph final : public ModelGraph {
         }
     }
 
-    void construct(const GGUFFile& gguf, const std::vector<int>& cards) {
+    void construct(const GGUFFile& gguf, const std::vector<int>& cards, QualityMode initial_mode) {
         using namespace dsv41_graph_detail;
         // A file opts in by itself. Explicit EP_PLACE=0 is the identity control
         // for a matched run with the same environment and checkpoint.
@@ -1263,8 +1428,8 @@ class DeepSeek41Graph final : public ModelGraph {
         for (int r = 0; r < kRanks; ++r) queues[size_t(r)] = &devs[size_t(r)].q;
         ep_comm = std::make_unique<dsv41_ep::Dsv41Ep6Comm>(queues, max_chunk, max_chunk * kCandTopKBlocks, 4096, mode,
                                                            true);
-        // DSpark after the communicator it exchanges through; the target's token_embd (rank 4) and output.weight
-        // (rank 5) are shared, not copied.
+        // DSpark retains the raw head. If the target packs it, keep the original descriptor for lossless mode.
+        raw_head_ = output_w;
         if (dspark_header_)
             dspark = std::make_unique<DeepSeek41DsparkDrafter>(devs, *ep_comm, *dspark_header_, dspark_k_, tok_embd,
                                                                output_w, rms_eps, hc_eps, hc_iters, row_invariant);
@@ -1278,23 +1443,27 @@ class DeepSeek41Graph final : public ModelGraph {
         host_w.resize(M * kTopK);
         host_route_packet.resize(dsv41_ep::ep6_router_packet_bytes(M * kTopK));
         sample_histories_.resize(1);
+        if (!set_quality_mode(int(initial_mode), -1, -1.0f))
+            throw std::invalid_argument("DeepSeek41: unsupported initial quality mode");
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
-                     "async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d balanced_moe_dpas=%d\n",
+                     "async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d balanced_moe_dpas=%d "
+                     "balanced_dense_dpas=%d\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
                      int(fused_routed_hits), int(group_routed_hits), int(uniform_cnt_hits), int(fuse_k23_hits),
                      int(ep_comm->direct_combine_enabled()), int(ep_comm->async_combine_enabled()),
                      int(ep_comm->target_gpu_route_enabled()), int(ep_comm->draft_gpu_route_enabled()),
-                     int(ep_comm->gpu_mailbox_ready()), int(balanced_moe_dpas_));
+                     int(ep_comm->gpu_mailbox_ready()), int(balanced_moe_dpas_), int(balanced_dense_dpas_));
         hc.init("DeepSeek41", 1);
     }
 
 public:
-    DeepSeek41Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots)
+    DeepSeek41Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots,
+                    QualityMode initial_mode = QualityMode::Lossless)
         : cfg(gguf.cfg) {
         using namespace dsv41_graph_detail;
         validate_and_plan(gguf, cards.size(), use_q8_kv, num_slots);
@@ -1326,7 +1495,7 @@ public:
             max_chunk = std::max(max_chunk, kVerifyMax);
         }
         try {
-            construct(gguf, cards);
+            construct(gguf, cards, initial_mode);
         } catch (...) {
             release_device_state();
             throw;
@@ -1410,8 +1579,38 @@ private:
     // Forward
     // =================================================================================================================
     // Dense dispatch follows the target pass's VerifyScope.
-    static void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
+    void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
+        if (dense_xmx_packed_) {
+            if (w.type == GGML_Q5_K || w.type == GGML_Q6_K) {
+                // The raw kernels cannot read XMX tiles. Select one reduction geometry for the entire batch.
+                if (!dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(
+                        q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, nullptr, w.N))
+                    throw std::runtime_error("DeepSeek41: cannot dispatch packed K-quant dense projection");
+                return;
+            }
+            if (w.type == GGML_Q8_0_P && M <= 8 &&
+                q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, w.N))
+                return;
+        }
         dsv41_graph_detail::project_rows(q, w, x, y, M);
+    }
+
+    void project_attn_out(sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b, const float* attn,
+                          float* grp_in, float* grp_out, float* cat, float* out, int M) {
+        using namespace dsv41_graph_detail;
+        for (int g = 0; g < kOGroups; ++g) {
+            DevWeight wg = wo_a;
+            wg.ptr += size_t(g) * kOLora * wo_a.row_bytes;
+            wg.N = kOLora;
+            if (M == 1) {
+                project(q, wg, attn + size_t(g) * kOGroupIn, cat + size_t(g) * kOLora, 1);
+            } else {
+                dsv41_attn::extract_wo_a_group_in(q, attn, grp_in, M, g);
+                project(q, wg, grp_in, grp_out, M);
+                dsv41_attn::insert_wo_a_group_out(q, grp_out, cat, M, g);
+            }
+        }
+        project(q, wo_b, cat, out, M);
     }
 
     void start_engram(const int32_t* tokens, int M) {
@@ -1542,7 +1741,7 @@ private:
         if (verify_rows_ > 1) copy_window_rows(b, pos0, 1, M, true);   // slots rows 1..M-1 overwrite (row 0 is kept)
         dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0,
                                              M, b.ratio, rk.win_scratch, rk.attn);
-        dsv41_graph_detail::project_attn_out(q, b.wo_a, b.wo_b, rk.attn, rk.grp_in, rk.grp_out, rk.cat, rk.attn_out, M);
+        project_attn_out(q, b.wo_a, b.wo_b, rk.attn, rk.grp_in, rk.grp_out, rk.cat, rk.attn_out, M);
     }
 
     // Verify rows [m0, m1) (1 <= m0) <-> win_save rows m - 1 of block b: ring slots (pos0 + m) % 128, at most two runs.
@@ -1994,6 +2193,9 @@ private:
 
     void check_chunk(const int32_t* tokens, int M) const {
         using namespace dsv41_graph_detail;
+        if (!dense_layout_valid_)
+            throw std::runtime_error("DeepSeek41: dense-projection layout is unknown after a failed XMX repack; "
+                                     "restart the engine");
         if (!moe_layout_valid_)
             throw std::runtime_error("DeepSeek41: routed-expert layout is unknown after a failed XMX repack; "
                                      "restart the engine");
@@ -2222,6 +2424,9 @@ public:
     }
 
     void reset() override {
+        if (!dense_layout_valid_)
+            throw std::runtime_error("DeepSeek41: dense-projection layout is unknown after a failed XMX repack; "
+                                     "restart the engine");
         if (!moe_layout_valid_)
             throw std::runtime_error("DeepSeek41: routed-expert layout is unknown after a failed XMX repack; "
                                      "restart the engine");
@@ -2260,15 +2465,33 @@ public:
     int slot_ctx_limit() const override { return max_ctx; }
     int max_prefill_chunk() const override { return max_chunk; }
     int active_moe_top_k() const override { return cfg.expert_used_count; }
-    // UniversalEngine calls this after construction and on an empty sequence for O mode. Balanced (with
-    // B70_DSV41_BALANCED_MOE_DPAS=1) repacks the I-quant routed banks to the XMX layout; Lossless restores the GGUF
-    // layout. A failed conversion throws and leaves the engine unusable (fail closed).
+    // UniversalEngine supplies the startup mode just after construction. Later changes require an empty sequence.
     bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
-        if (cur_pos != 0 || !moe_layout_valid_) return false;
+        if (cur_pos != 0 || !moe_layout_valid_ || !dense_layout_valid_) return false;
         if (mode != static_cast<int>(QualityMode::Lossless) && mode != static_cast<int>(QualityMode::Balanced))
             return false;
         const bool want_bal = mode == static_cast<int>(QualityMode::Balanced);
+        const bool want_dense = want_bal && balanced_dense_dpas_;
+        const bool old_moe = moe_xmx_packed_;
         sync_moe_xmx_layout(want_bal && balanced_moe_dpas_);
+        try {
+            // A VRAM skip keeps the raw projections and still permits Balanced MoE.
+            sync_dense_xmx_layout(want_dense);
+        } catch (...) {
+            // Roll back a clean preflight rejection. A mixed layout already blocks further use.
+            if (dense_layout_valid_ && old_moe != moe_xmx_packed_) {
+                try {
+                    sync_moe_xmx_layout(old_moe);
+                } catch (...) {
+                    // Even a failed queue drain before rollback leaves MoE inconsistent with balanced_mode_.
+                    moe_layout_valid_ = false;
+                    state_valid = false;
+                    hc.invalidate();
+                    throw;
+                }
+            }
+            throw;
+        }
         balanced_mode_ = want_bal;
         return true;
     }
@@ -2305,7 +2528,7 @@ public:
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k = hc_glue::make_key(false);
         k.quality_mode = balanced_mode_ ? 1 : 0;
-        k.moe_top_k = moe_xmx_packed_ ? 1 : 0;          // routed MoE arithmetic: GGUF-layout kernels vs XMX DPAS
+        k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0);
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         return k;
@@ -2371,6 +2594,7 @@ public:
         for (const auto& d : devs) bytes += d.total_vram_bytes;
         for (const auto& r : ranks) bytes += r.extra_vram;
         if (dspark) bytes += dspark->vram_bytes();
+        if (packed_head_) bytes += output_w.nbytes;
         return bytes;
     }
 };
