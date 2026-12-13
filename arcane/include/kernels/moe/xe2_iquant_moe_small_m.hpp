@@ -1,8 +1,8 @@
 #pragma once
 // Grouped small-M (verify M=2..8 & short/tail prefill M=2..63) 0-ULP MoE kernels for GGUF I-quant types.
 // Includes only single-TU consumer dependencies (include ONLY from qwen4_graph.hpp & its unit test!).
-// Every kernel sets explicit grf_size<128> + sub_group_size<16>, 0 B spill/private/scratch, and executes the exact
-// IEEE754 FP32 operation sequence of xe2_iquant_gguf.hpp (GateUp + Down) + launch_moe_slot_weighted_reduce.
+// GateUp and Down target 0 B spill/private/scratch at grf_size<128> + sub_group_size<16> and preserve the
+// FP32 operation sequence of xe2_iquant_gguf.hpp (GateUp + Down) + launch_moe_slot_weighted_reduce.
 
 #include "xe2_iquant_gguf.hpp"
 #include "xe2_gemv.hpp"
@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -21,19 +22,26 @@ namespace b70::iquant_moe_small_m {
 inline constexpr int WG_SG = 8;   // 8 subgroups x 16 = 128 work-items/WG
 inline constexpr int SG    = 16;  // Xe2 subgroup size
 
+inline constexpr bool verify_down_type_supported(uint32_t t) noexcept {
+    return t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_S || t == GGML_IQ2_XS || t == GGML_IQ2_XXS;
+}
+
 inline constexpr bool type_supported(uint32_t t) noexcept {
-    return t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_S || t == GGML_IQ2_XS ||
-           t == GGML_IQ2_XXS || t == GGML_IQ1_M || t == GGML_IQ1_S;
+    return verify_down_type_supported(t) || t == GGML_IQ1_M || t == GGML_IQ1_S;
 }
 
 template <uint32_t WType>
 inline constexpr int gu_rows_per_sg() noexcept {
-    return (WType == GGML_IQ1_S || WType == GGML_IQ1_M || WType == GGML_IQ3_S) ? 1 : 2;
+    return (WType == GGML_IQ1_S || WType == GGML_IQ1_M) ? 1 : 2;
 }
 
 template <uint32_t WType>
 inline constexpr int dn_rows_per_sg() noexcept {
     return (WType == GGML_IQ1_S || WType == GGML_IQ1_M) ? 1 : 2;
+}
+
+inline bool ptr_aligned2(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & 1u) == 0u;
 }
 
 inline bool ptr_aligned4(const void* p) noexcept {
@@ -48,6 +56,7 @@ inline bool can_launch_gate_up(
 ) noexcept {
     if (!q.is_in_order() || !type_supported(w_gu_type)) return false;
     if (!W_gate || !X || !exp_ids || !act_out) return false;
+    if (w_gu_type == GGML_IQ3_S && (!ptr_aligned2(W_gate) || (W_up && !ptr_aligned2(W_up)))) return false;
     if (!ptr_aligned4(X) || !ptr_aligned4(exp_ids) || !ptr_aligned4(act_out)) return false;
     if (M < 2 || top_k <= 0 || top_k > iquant_detail::DownIq3sKernel::kMaxTopK) return false;
     const int64_t pairs = static_cast<int64_t>(M) * static_cast<int64_t>(top_k);
@@ -75,6 +84,7 @@ inline bool can_launch_ffn(
                             M, top_k, FF_exp, K, exp_lo, exp_hi))
         return false;
     if (!type_supported(w_down_type) || !W_down || !exp_wts || !out) return false;
+    if (w_down_type == GGML_IQ3_S && !ptr_aligned2(W_down)) return false;
     if (!ptr_aligned4(exp_wts) || !ptr_aligned4(out)) return false;
     if (E <= 0 || (FF_exp % 256) != 0) return false;
     // launch_moe_slot_weighted_reduce computes total = M * E in 32-bit int.
@@ -86,6 +96,23 @@ inline bool can_launch_ffn(
     return true;
 }
 
+inline bool can_launch_verify_down(
+    const sycl::queue& q, uint32_t w_down_type,
+    const uint8_t* W_down, const float* act_in, const int32_t* exp_ids, const float* exp_wts, const float* out,
+    int M, int top_k, int E, int FF_exp, int exp_lo, int exp_hi
+) noexcept {
+    if (!q.is_in_order() || !verify_down_type_supported(w_down_type)) return false;
+    if (!W_down || !act_in || !exp_ids || !exp_wts || !out) return false;
+    if (w_down_type == GGML_IQ3_S ? !ptr_aligned2(W_down) : !ptr_aligned4(W_down)) return false;
+    if (!ptr_aligned4(act_in) || !ptr_aligned4(exp_ids) || !ptr_aligned4(exp_wts) || !ptr_aligned4(out)) return false;
+    if (M < 2 || M > 8 || top_k < 1 || top_k > 16 || M * top_k > 64) return false;
+    if (E <= 0 || FF_exp <= 0 || FF_exp % 256 != 0) return false;
+    if (exp_lo < 0 || exp_hi <= exp_lo ||
+        (static_cast<int64_t>(exp_hi) - static_cast<int64_t>(exp_lo)) > B70_MOE_MAX_EXP) return false;
+    return iquant_detail::routed_extents_fit(M, top_k, FF_exp, static_cast<size_t>(E),
+                                              iquant_detail::row_bytes(w_down_type, FF_exp), exp_lo, exp_hi);
+}
+
 struct PreparedPlan {
     MoeGroupPlan plan{};
     float* d_down_slot = nullptr;
@@ -93,6 +120,10 @@ struct PreparedPlan {
     int max_u = 0;
     int total_pairs = 0;
     int E_for_down_slot = 0;
+    int M = 0;
+    int top_k = 0;
+    int exp_lo = 0;
+    int exp_hi = 0;
 };
 
 template <uint32_t WType>
@@ -106,6 +137,63 @@ inline const typename iquant_detail::IqGrid<WType>::T* iq_grid_slm_2d(
     for (int i = static_cast<int>(it.get_local_linear_id()); i < N; i += WG_SG * SG) sm[i] = g[i];
     sycl::group_barrier(it.get_group());
     return sm;
+}
+
+// IQ3_S blocks are 110 bytes, so even a 4-byte-aligned row can have 2-byte-aligned headers.
+struct Iq3sHeader {
+    float d;
+    uint32_t qh_lo, qh_hi, sc32;
+};
+
+inline Iq3sHeader load_iq3s_header(const uint8_t* blk) {
+    using iquant_detail::load_u16;
+    return {iquant_detail::half_float(load_u16(blk)),
+            load_u16(blk + 66) | (uint32_t(load_u16(blk + 68)) << 16),
+            load_u16(blk + 70) | (uint32_t(load_u16(blk + 72)) << 16),
+            load_u16(blk + 106) | (uint32_t(load_u16(blk + 108)) << 16)};
+}
+
+template <int CNT>
+inline void load_iq3s_activations(const float* const* xp, int b, int p, int lane, bool aligned16, sycl::float4* x) {
+    // ib * 32 + l * 8 + second * 4 == p * 64 + lane * 4.
+    const int kb = b * 256 + p * 64 + lane * 4;
+    #pragma unroll
+    for (int c = 0; c < CNT; ++c) {
+        const float* v = xp[c] + kb;
+        if (aligned16) {
+            std::memcpy(&x[c], __builtin_assume_aligned(v, 16), sizeof(sycl::float4));
+        } else {
+            x[c] = sycl::float4(v[0], v[1], v[2], v[3]);
+        }
+    }
+}
+
+template <int CNT>
+inline void iq3s_mac_row(const uint8_t* blk, const Iq3sHeader& h, const uint32_t* grid,
+                         int p, int lane, const sycl::float4* x, float* acc) {
+    const int r8 = lane & 7, second = r8 & 1, ib = 2 * p + (lane >> 3);
+    const uint32_t qh_ib = ((ib < 4 ? h.qh_lo : h.qh_hi) >> (8 * (ib & 3))) & 255u;
+    const uint32_t idx = blk[2 + 16 * p + lane] | ((qh_ib << (8 - r8)) & 256u);
+    const uint32_t packed = grid[idx];
+    const uint32_t signs = blk[74 + 8 * p + (lane >> 1)];
+    const uint32_t sc_byte = (h.sc32 >> (8 * (ib >> 1))) & 255u;
+    const uint32_t sn = (ib & 1) ? (sc_byte >> 4) : (sc_byte & 15u);
+    const float db = h.d * static_cast<float>(1 + 2 * sn);
+    float w[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int v = static_cast<int>((packed >> (8 * j)) & 255u);
+        w[j] = static_cast<float>((signs & (1u << (second * 4 + j))) ? -v : v);
+    }
+    // Match the raw-grid oracle: scale only after the four ordered FMAs.
+    #pragma unroll
+    for (int c = 0; c < CNT; ++c) {
+        float dot = ::b70::mac(0.0f, w[0], x[c].x());
+        dot = ::b70::mac(dot, w[1], x[c].y());
+        dot = ::b70::mac(dot, w[2], x[c].z());
+        dot = ::b70::mac(dot, w[3], x[c].w());
+        acc[c] = ::b70::mac(acc[c], db, dot);
+    }
 }
 
 template <uint32_t WType, bool USE_GEGLU>
@@ -171,47 +259,22 @@ struct IqMoeGroupedSmallMGateUpKernel {
         }
 
         if constexpr (WType == GGML_IQ3_S) {
-            const int r8 = lane & 7, half = lane >> 3, l = r8 >> 1, second = r8 & 1;
-            const int nb = K / 256;
-            for (int b = 0; b < nb; ++b) {
+            for (int b = 0; b < K / 256; ++b) {
                 const size_t off = static_cast<size_t>(b) * 110u;
+                Iq3sHeader gh[R], uh[R];
                 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    const uint8_t* gb = gp[r] + off;
-                    const uint8_t* ub = up[r] + off;
-                    const float dg = iquant_detail::half_float(iquant_detail::load_u16(gb));
-                    const float du = iquant_detail::half_float(iquant_detail::load_u16(ub));
+                    gh[r] = load_iq3s_header(gp[r] + off);
+                    uh[r] = load_iq3s_header(up[r] + off);
+                }
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    sycl::float4 x[CNT];
+                    load_iq3s_activations<CNT>(xp, b, p, lane, x_aligned16, x);
                     #pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        const int ib = 2 * p + half;
-                        const auto gr = iquant_detail::load_iq3s_raw(gb, gridt, ib, l, second, dg);
-                        const auto ur = iquant_detail::load_iq3s_raw(ub, gridt, ib, l, second, du);
-                        float gf[4], uf[4];
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const int gv = static_cast<int>((gr.grid >> (8 * j)) & 255u);
-                            const int uv = static_cast<int>((ur.grid >> (8 * j)) & 255u);
-                            gf[j] = static_cast<float>((gr.signs & (1u << (second * 4 + j))) ? -gv : gv);
-                            uf[j] = static_cast<float>((ur.signs & (1u << (second * 4 + j))) ? -uv : uv);
-                        }
-                        const int kb = b * 256 + ib * 32 + l * 8 + second * 4;
-                        #pragma unroll
-                        for (int c = 0; c < CNT; ++c) {
-                            float x0, x1, x2, x3;
-                            if (x_aligned16) {
-                                const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(xp[c] + kb);
-                                x0 = xv.x(); x1 = xv.y(); x2 = xv.z(); x3 = xv.w();
-                            } else {
-                                x0 = xp[c][kb + 0]; x1 = xp[c][kb + 1]; x2 = xp[c][kb + 2]; x3 = xp[c][kb + 3];
-                            }
-                            float rg = ::b70::mac(0.0f, gf[0], x0);
-                            float ru = ::b70::mac(0.0f, uf[0], x0);
-                            rg = ::b70::mac(rg, gf[1], x1); ru = ::b70::mac(ru, uf[1], x1);
-                            rg = ::b70::mac(rg, gf[2], x2); ru = ::b70::mac(ru, uf[2], x2);
-                            rg = ::b70::mac(rg, gf[3], x3); ru = ::b70::mac(ru, uf[3], x3);
-                            ag[r][c] = ::b70::mac(ag[r][c], gr.db, rg);
-                            au[r][c] = ::b70::mac(au[r][c], ur.db, ru);
-                        }
+                    for (int r = 0; r < R; ++r) {
+                        iq3s_mac_row<CNT>(gp[r] + off, gh[r], gridt, p, lane, x, ag[r]);
+                        iq3s_mac_row<CNT>(up[r] + off, uh[r], gridt, p, lane, x, au[r]);
                     }
                 }
             }
@@ -436,6 +499,158 @@ struct IqMoeGroupedSmallMDownKernel {
     }
 };
 
+// One work-group owns eight output rows across all tokens. Keep route dots in SLM
+// so the ordered top-k fold needs neither a global slot buffer nor a second launch.
+template <uint32_t WType>
+struct IqMoeGroupedVerifyDownKernel {
+    static_assert(verify_down_type_supported(WType));
+    static constexpr int KRows = 8;
+    static constexpr int RP = 4;
+    using Grid = iquant_detail::IqGrid<WType>;
+    static constexpr int N = WType == GGML_IQ3_S ? 512 : Grid::N;
+    struct Slm {
+        typename Grid::T grid[N];
+        int32_t n_u, u_exp[64], u_cnt[64], u_slot[256], ids[64];
+        float wts[64], dots[64][KRows + 1];  // stride 9 spreads slot writes over banks
+    };
+
+    const uint8_t* W;
+    const float* act_in;
+    const int32_t* exp_ids;
+    const float* exp_wts;
+    float* out;
+    const int32_t* d_n_unique;
+    const int32_t* d_u_exp;
+    const int32_t* d_u_cnt;
+    const int32_t* d_u_slot;
+    const iquant_detail::DeviceLut* lut;
+    size_t rb, exp_bytes;
+    int M, top_k, E, FF, exp_lo, exp_hi;
+    bool add_to_out, act_aligned16;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG>};
+    }
+
+    template <int CNT>
+    inline void eval_cnt(const sycl::sub_group& sg, int lane, int u, int r0, Slm& sm) const {
+        const int total_pairs = M * top_k;
+        const uint8_t* we = W + static_cast<size_t>(sm.u_exp[u]) * exp_bytes;
+        int sp[CNT];
+        const float* xp[CNT];
+        #pragma unroll
+        for (int c = 0; c < CNT; ++c) {
+            sp[c] = sm.u_slot[u * 4 + c];
+            const int slot = sycl::clamp(sp[c], 0, total_pairs - 1);
+            xp[c] = act_in + static_cast<size_t>(slot) * FF;
+        }
+
+        // Keep just RP * CNT (at most 16) accumulators live through the FF loop.
+        #pragma nounroll
+        for (int rp0 = 0; rp0 < KRows; rp0 += RP) {
+            const uint8_t* wp[RP];
+            float acc[RP][CNT]{};
+            #pragma unroll
+            for (int r = 0; r < RP; ++r) {
+                wp[r] = we + static_cast<size_t>(sycl::min(r0 + rp0 + r, E - 1)) * rb;
+            }
+            for (int b = 0; b < FF / 256; ++b) {
+                const size_t off = static_cast<size_t>(b) * iquant_detail::block_bytes(WType);
+                if constexpr (WType == GGML_IQ3_S) {
+                    Iq3sHeader h[RP];
+                    #pragma unroll
+                    for (int r = 0; r < RP; ++r) h[r] = load_iq3s_header(wp[r] + off);
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        sycl::float4 x[CNT];
+                        load_iq3s_activations<CNT>(xp, b, p, lane, act_aligned16, x);
+                        #pragma unroll
+                        for (int r = 0; r < RP; ++r)
+                            iq3s_mac_row<CNT>(wp[r] + off, h[r], sm.grid, p, lane, x, acc[r]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < RP; ++r) {
+                        auto visit = [&](int k, float w) {
+                            #pragma unroll
+                            for (int c = 0; c < CNT; ++c)
+                                acc[r][c] = ::b70::mac(acc[r][c], w, xp[c][k]);
+                        };
+                        iquant_detail::visit_block_g<WType, (WType != GGML_IQ2_S)>(
+                            wp[r] + off, lut, sm.grid, b * 256, lane, visit);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < RP; ++r) {
+                #pragma unroll
+                for (int c = 0; c < CNT; ++c) {
+                    const float dot = sycl::reduce_over_group(sg, acc[r][c], sycl::plus<float>());
+                    if (lane == 0 && sp[c] >= 0 && sp[c] < total_pairs)
+                        sm.dots[sp[c]][rp0 + r] = dot;
+                }
+            }
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto& sm = *sycl::ext::oneapi::group_local_memory_for_overwrite<Slm>(it.get_group());
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        const int total_pairs = M * top_k;
+        const auto* grid = [&]() {
+            if constexpr (WType == GGML_IQ3_S) return lut->iq3s;
+            else return Grid::global(lut);
+        }();
+        for (int i = lid; i < N; i += WG_SG * SG) sm.grid[i] = grid[i];
+        const int n_u = sycl::clamp(d_n_unique[0], 0, total_pairs);
+        if (lid == 0) sm.n_u = n_u;
+        if (lid < n_u) {
+            sm.u_exp[lid] = d_u_exp[lid];
+            const int cnt = d_u_cnt[lid];
+            sm.u_cnt[lid] = cnt;
+            // Dedup writes only the occupied slots of each four-hit group.
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+                if (c < cnt) sm.u_slot[lid * 4 + c] = d_u_slot[lid * 4 + c];
+        }
+        if (lid < total_pairs) {
+            sm.ids[lid] = exp_ids[lid];
+            sm.wts[lid] = exp_wts[lid];
+            #pragma unroll
+            for (int r = 0; r < KRows; ++r) sm.dots[lid][r] = 0.0f;
+        }
+        sycl::group_barrier(it.get_group());
+
+        const auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int r0 = static_cast<int>(it.get_group(0)) * KRows;
+        for (int u = sg_id; u < sm.n_u; u += WG_SG) {
+            const int cnt = sm.u_cnt[u];
+            if (cnt <= 0)      continue;
+            if (cnt == 1)      eval_cnt<1>(sg, lane, u, r0, sm);
+            else if (cnt == 2) eval_cnt<2>(sg, lane, u, r0, sm);
+            else if (cnt == 3) eval_cnt<3>(sg, lane, u, r0, sm);
+            else               eval_cnt<4>(sg, lane, u, r0, sm);
+        }
+        sycl::group_barrier(it.get_group());
+
+        if (sg_id < M && lane < KRows && r0 + lane < E) {
+            float sum = 0.0f;
+            for (int ki = 0; ki < top_k; ++ki) {
+                const int mk = sg_id * top_k + ki;
+                if (sm.ids[mk] < exp_lo || sm.ids[mk] >= exp_hi) continue;
+                sum = ::b70::mac(sum, sm.wts[mk], sm.dots[mk][lane]);
+            }
+            float& dst = out[static_cast<size_t>(sg_id) * E + r0 + lane];
+            if (add_to_out) dst += sum;
+            else dst = sum;
+        }
+    }
+};
+
 inline void launch_zero_oob_act_slots(
     sycl::queue& q, const int32_t* exp_ids, float* act_out,
     int total_pairs, int FF_exp, int exp_lo, int exp_hi
@@ -472,6 +687,10 @@ inline PreparedPlan prepare_and_launch_gate_up(
     pp.total_pairs = M * top_k;
     pp.max_u = pp.total_pairs;
     pp.E_for_down_slot = E_for_down_slot;
+    pp.M = M;
+    pp.top_k = top_k;
+    pp.exp_lo = exp_lo;
+    pp.exp_hi = exp_hi;
     moe_scratch_pool().acquire(
         q, pp.max_u * 4, pp.max_u * 4,
         static_cast<size_t>(std::max(1, E_for_down_slot)) * static_cast<size_t>(pp.total_pairs),
@@ -531,6 +750,44 @@ inline PreparedPlan prepare_and_launch_gate_up(
     return pp;
 }
 
+inline void launch_verify_down_and_reduce(
+    sycl::queue& q, uint32_t w_down_type,
+    const uint8_t* W_down, const float* act_in,
+    const int32_t* exp_ids, const float* exp_wts, float* out,
+    int M, int top_k, int E, int FF_exp,
+    bool add_to_out, int exp_lo, int exp_hi,
+    const PreparedPlan& pp
+) {
+    const auto& plan = pp.plan;
+    if (!can_launch_verify_down(q, w_down_type, W_down, act_in, exp_ids, exp_wts, out,
+                                M, top_k, E, FF_exp, exp_lo, exp_hi) ||
+        pp.M != M || pp.top_k != top_k || pp.exp_lo != exp_lo || pp.exp_hi != exp_hi ||
+        pp.total_pairs != M * top_k || !pp.lut || !plan.d_num_tiles ||
+        !plan.d_tile_exp || !plan.d_tile_start || !plan.d_sorted_tok) {
+        throw std::invalid_argument("iquant_moe_small_m: invalid arguments to launch_verify_down_and_reduce");
+    }
+    const size_t rb = iquant_detail::row_bytes(w_down_type, FF_exp);
+    const bool act_aligned16 = (reinterpret_cast<uintptr_t>(act_in) & 15u) == 0u;
+    auto run = [&](auto tag) {
+        using Kernel = IqMoeGroupedVerifyDownKernel<decltype(tag)::value>;
+        const size_t gn = (static_cast<size_t>(E) + Kernel::KRows - 1) / Kernel::KRows;
+        prof_emit(q.parallel_for(
+            sycl::nd_range<1>(gn * WG_SG * SG, WG_SG * SG),
+            Kernel{W_down, act_in, exp_ids, exp_wts, out,
+                   plan.d_num_tiles, plan.d_tile_exp, plan.d_tile_start, plan.d_sorted_tok,
+                   pp.lut, rb, rb * static_cast<size_t>(E), M, top_k, E, FF_exp, exp_lo, exp_hi,
+                   add_to_out, act_aligned16}));
+    };
+    switch (w_down_type) {
+        case GGML_IQ3_S:   run(std::integral_constant<uint32_t, GGML_IQ3_S>{});   break;
+        case GGML_IQ3_XXS: run(std::integral_constant<uint32_t, GGML_IQ3_XXS>{}); break;
+        case GGML_IQ2_S:   run(std::integral_constant<uint32_t, GGML_IQ2_S>{});   break;
+        case GGML_IQ2_XS:  run(std::integral_constant<uint32_t, GGML_IQ2_XS>{});  break;
+        case GGML_IQ2_XXS: run(std::integral_constant<uint32_t, GGML_IQ2_XXS>{}); break;
+        default: throw std::invalid_argument("iquant_moe_small_m: unsupported verify down type");
+    }
+}
+
 inline void launch_down_and_reduce(
     sycl::queue& q, uint32_t w_down_type,
     const uint8_t* W_down, const float* act_in,
@@ -540,11 +797,13 @@ inline void launch_down_and_reduce(
     const PreparedPlan& pp
 ) {
     if (!q.is_in_order() || !type_supported(w_down_type) || !W_down || !act_in || !exp_ids || !exp_wts || !out ||
+        (w_down_type == GGML_IQ3_S && !ptr_aligned2(W_down)) ||
         !ptr_aligned4(act_in) || !ptr_aligned4(exp_ids) || !ptr_aligned4(exp_wts) || !ptr_aligned4(out) ||
         M < 2 || top_k <= 0 || top_k > iquant_detail::DownIq3sKernel::kMaxTopK || E <= 0 || FF_exp <= 0 ||
         (FF_exp % 256) != 0 || exp_lo < 0 || exp_hi <= exp_lo ||
         (static_cast<int64_t>(exp_hi) - static_cast<int64_t>(exp_lo)) > B70_MOE_MAX_EXP ||
         static_cast<int64_t>(M) * static_cast<int64_t>(E) > std::numeric_limits<int>::max() ||
+        pp.M != M || pp.top_k != top_k || pp.exp_lo != exp_lo || pp.exp_hi != exp_hi ||
         pp.total_pairs != M * top_k || pp.E_for_down_slot < E || !pp.lut || !pp.d_down_slot ||
         !iquant_detail::routed_extents_fit(M, top_k, FF_exp, static_cast<size_t>(E),
                                            iquant_detail::row_bytes(w_down_type, FF_exp), exp_lo, exp_hi)) {
@@ -596,6 +855,16 @@ inline void launch_ffn(
     if (!can_launch_ffn(q, w_gu_type, w_down_type, W_gate, W_up, W_down, X, exp_ids, exp_wts,
                         act_scratch, out, M, top_k, FF_exp, E, K, exp_lo, exp_hi)) {
         throw std::invalid_argument("iquant_moe_small_m: invalid arguments to launch_ffn");
+    }
+    if (can_launch_verify_down(q, w_down_type, W_down, act_scratch, exp_ids, exp_wts, out,
+                               M, top_k, E, FF_exp, exp_lo, exp_hi)) {
+        const PreparedPlan pp = prepare_and_launch_gate_up(
+            q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, act_scratch,
+            M, top_k, FF_exp, K, exp_lo, exp_hi, 0, /*zero_oob_slots=*/false);
+        launch_verify_down_and_reduce(
+            q, w_down_type, W_down, act_scratch, exp_ids, exp_wts, out,
+            M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, pp);
+        return;
     }
     const PreparedPlan pp = prepare_and_launch_gate_up(
         q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, act_scratch,

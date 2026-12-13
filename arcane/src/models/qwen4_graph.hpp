@@ -1200,6 +1200,9 @@ public:
     // drafts per step picks the depth on the host before the rank threads start, so every rank drafts the
     // same n; greedy acceptance keeps the emitted tokens those of plain decode at any depth.
     bool df2_adaptive = true;
+    bool df2_tree_adapt = false;
+    float df2_tree_e5 = 0.0f;
+    float df2_tree_e7 = 0.0f;
     int spec_max_attached = 0;
     // Wave-8G prompt-lookup n-gram drafter (B70_LOOKUP_N, default 4; `O lookup_n <n>`, 0 = off). Lossless: its
     // drafts are verified exactly like DFlash-2 drafts. When a >= 2-token proposal exists and the lookup yield
@@ -1241,6 +1244,7 @@ public:
     const bool iq3_moe_enabled = env_flag("B70_IQ3_MOE_DPAS", true);
     const bool iq12_moe_enabled = env_flag("B70_IQ12_MOE_DPAS", true);
     const bool iquant_moe_grouped_enabled = env_flag("B70_IQUANT_MOE_GROUPED_VERIFY", true);
+    const bool iquant_moe_verify_down_enabled = env_flag("B70_IQUANT_MOE_GROUPED_VERIFY_DOWN", true);
     bool moe_layout_valid = true;
     const bool dense_dpas_enabled = env_flag("B70_DENSE_KQUANT_DPAS", true);
     const bool df2_head_dpas_enabled = env_flag("B70_DF2_LM_KQUANT_DPAS", true);
@@ -4115,6 +4119,16 @@ private:
         }
         df2_stats = df2_stats || env_flag("B70_DF2_STATS", false);
         df2_adaptive = env_flag("B70_DF2_ADAPTIVE", true);
+        df2_tree_adapt = env_flag("B70_DF2_TREE_ADAPT", cfg.is_xebit4_hf && tp > 1);
+        auto tree_threshold = [](const char* key) {
+            const char* s = std::getenv(key);
+            if (!s || !*s) return 0.0f;
+            char* end = nullptr;
+            const float v = std::strtof(s, &end);
+            return *end == '\0' && std::isfinite(v) && v > 0.0f ? v : 0.0f;
+        };
+        df2_tree_e5 = tree_threshold("B70_DF2_TREE_E5");
+        df2_tree_e7 = tree_threshold("B70_DF2_TREE_E7");
         lookup.configure(env_int("B70_LOOKUP_N", 4));
         spec_max_attached = spec_max;
         // Wave-8I DDTree: needs DC-GDN (deferred SSM commit + replay), the conv / PLE state rings (1 + spec slabs),
@@ -4159,12 +4173,12 @@ private:
         else std::snprintf(tree_desc, sizeof(tree_desc), "off(%s)", tree_why ? tree_why : "env");
         std::fprintf(stderr,
                      "[b70_engine] DFlash-2 attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
-                     "verify_chunk=%d p_min=%.3f adaptive=%d lookup_n=%d shortlist=%s ddtree=%s\n",
+                     "verify_chunk=%d p_min=%.3f adaptive=%d tree_adapt=%d lookup_n=%d shortlist=%s ddtree=%s\n",
                      spec_max, dcgdn_on ? 1 : 0, n_ssm_slabs, n_state_slabs,
                      (use_mtp_shortlist && ranks[0].mtp_v_count > 0)
                          ? (df2_mtp_widenable() ? "shortlist+widen" : "shortlist") : "full",
                      df2_lm_slice(0).v_cnt, ::b70::verify_chunk_width(), static_cast<double>(df2_pmin),
-                     df2_adaptive ? 1 : 0, lookup.n(), sl_desc, tree_desc);
+                     df2_adaptive ? 1 : 0, df2_tree_adapt ? 1 : 0, lookup.n(), sl_desc, tree_desc);
         reset();
     }
 
@@ -5131,6 +5145,10 @@ public:
         }
         if (key == "df2_adaptive") {
             df2_adaptive = (val != 0);
+            return true;
+        }
+        if (key == "df2_tree_adapt") {
+            df2_tree_adapt = (val != 0);
             return true;
         }
         // Wave-8I DDTree: lossless either way, so it may change between any two steps.
@@ -8095,6 +8113,27 @@ private:
             const double gu_exp_bytes = static_cast<double>(lw.w_gate_exps.expert_bytes) +
                                         (lw.fused_moe_gu ? 0.0 : static_cast<double>(lw.w_up_exps.expert_bytes));
             const double dn_exp_bytes = static_cast<double>(lw.w_down_exps.expert_bytes);
+            // Both raw I-quant dispatches reuse GateUp's plan. Only the two-pass path needs global slots.
+            const bool use_iq_grouped_dn = M > 8;
+            auto launch_iq_down = [&](const iquant_moe_small_m::PreparedPlan& iq_plan) {
+                ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
+                const auto& down = lw.w_down_exps;
+                if (use_iq_grouped_dn) {
+                    iquant_moe_small_m::launch_down_and_reduce(
+                        q, down.type, down.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                        M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, iq_plan);
+                } else if (iquant_moe_verify_down_enabled && iquant_moe_small_m::can_launch_verify_down(
+                               q, down.type, down.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                               M, eff_top_k, cfg.n_embd, l_ff, e_lo, e_hi)) {
+                    iquant_moe_small_m::launch_verify_down_and_reduce(
+                        q, down.type, down.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                        M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, iq_plan);
+                } else {
+                    launch_moe_down_reduce(
+                        q, down.type, down.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                        M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
+                }
+            };
             const auto layout = lw.moe_layout;
             if (layout.down != MoeReader::Raw) {
                 // A repacked tensor must use its matching reader for every M, including wide prefill.
@@ -8111,7 +8150,7 @@ private:
                     // here; both existing GU readers scatter FP32 to [M, eff_top_k, l_ff].
                     ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
                     const bool gu_same_type = lw.fused_moe_gu || lw.w_up_exps.type == lw.w_gate_exps.type;
-                    if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 512 || M > 8) && gu_same_type &&
+                    if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 256 || M > 8) && gu_same_type &&
                         iquant_moe_small_m::can_launch_gate_up(
                             q, lw.w_gate_exps.type, lw.w_gate_exps.ptr, up, rk.d_cur,
                             rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi)) {
@@ -8206,7 +8245,7 @@ private:
                 const uint8_t* up_exps = lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr;
                 const bool gu_same_type = lw.fused_moe_gu || lw.w_up_exps.type == lw.w_gate_exps.type;
                 const bool use_iq_grouped =
-                    !wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 512 || M > 8) &&
+                    !wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 256 || M > 8) &&
                     lw.w_gate_exps.type != GGML_XEBIT4 && gu_same_type &&
                     iquant_moe_small_m::can_launch_ffn(
                         q, lw.w_gate_exps.type, lw.w_down_exps.type,
@@ -8214,7 +8253,6 @@ private:
                         rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, p_out,
                         M, eff_top_k, l_ff, cfg.n_embd, cfg.n_embd, e_lo, e_hi);
                 if (use_iq_grouped) {
-                    const bool use_iq_grouped_dn = (M > 8);
                     iquant_moe_small_m::PreparedPlan iq_plan{};
                     {
                         ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
@@ -8225,20 +8263,7 @@ private:
                             use_iq_grouped_dn ? cfg.n_embd : 0, false);
                     }
                     try_shexp_dpas_gu(nullptr);
-                    {
-                        ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
-                        if (use_iq_grouped_dn) {
-                            iquant_moe_small_m::launch_down_and_reduce(
-                                q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
-                                rk.d_exp_ids, rk.d_exp_wts, p_out,
-                                M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, iq_plan);
-                        } else {
-                            launch_moe_down_reduce(
-                                q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
-                                rk.d_exp_ids, rk.d_exp_wts, p_out,
-                                M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
-                        }
-                    }
+                    launch_iq_down(iq_plan);
                 } else {
                 bool moe_act_rot = false;
                 bool moe_w8g_grouped = false;  // Wave-8G grouped M = 6..8 gate-up ran; down must use the grouped path
@@ -8310,14 +8335,13 @@ private:
                 const bool gu_same_type = lw.fused_moe_gu || lw.w_up_exps.type == lw.w_gate_exps.type;
                 const bool iq1s_exact = quality_mode == QualityMode::Lossless &&
                     (lw.w_gate_exps.type == GGML_IQ1_S || lw.w_down_exps.type == GGML_IQ1_S);
-                if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 512 || M > 8) &&
+                if (!wide && iquant_moe_grouped_enabled && M >= 2 && (l_ff >= 256 || M > 8) &&
                     M * eff_top_k <= 512 && (Md < 64 || iq1s_exact) && gu_same_type &&
                     iquant_moe_small_m::can_launch_ffn(
                         q, lw.w_gate_exps.type, lw.w_down_exps.type,
                         lw.w_gate_exps.ptr, up_exps, lw.w_down_exps.ptr,
                         rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, p_out,
                         M, eff_top_k, l_ff, cfg.n_embd, cfg.n_embd, e_lo, e_hi)) {
-                    const bool use_iq_grouped_dn = (M > 8);
                     iquant_moe_small_m::PreparedPlan iq_plan{};
                     {
                         ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
@@ -8327,20 +8351,7 @@ private:
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
                             use_iq_grouped_dn ? cfg.n_embd : 0, false);
                     }
-                    {
-                        ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
-                        if (use_iq_grouped_dn) {
-                            iquant_moe_small_m::launch_down_and_reduce(
-                                q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
-                                rk.d_exp_ids, rk.d_exp_wts, p_out,
-                                M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, iq_plan);
-                        } else {
-                            launch_moe_down_reduce(
-                                q, lw.w_down_exps.type, lw.w_down_exps.ptr, rk.d_moe_act,
-                                rk.d_exp_ids, rk.d_exp_wts, p_out,
-                                M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
-                        }
-                    }
+                    launch_iq_down(iq_plan);
                 } else {
                 ScopedProfSink _(pr, l_xmx, exp_active_est * (gu_exp_bytes + dn_exp_bytes));
                 launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
@@ -11869,12 +11880,26 @@ private:
     }
 
     // Wave-8C adaptive depth from the accepted-drafts EWMA (thresholds sit between integer means).
-    int df2_adapt_depth(int slot = 0) const noexcept {
+    int df2_adapt_depth(int slot = 0, bool for_tree = false) const noexcept {
         const float e = df2_slots[slot].acc_ewma;
         if (e < 0.85f) return 2;
-        if (e < 1.55f) return 3;
-        if (e < 2.35f) return 4;
-        if (e < 3.15f) return 5;
+        if (!for_tree || !df2_tree_adapt) {
+            if (e < 1.55f) return 3;
+            if (e < 2.35f) return 4;
+            if (e < 3.15f) return 5;
+            return spec_max;
+        }
+        if (e < 1.45f) return 3;
+        if (tp == 1 && cfg.is_xebit4_hf) {
+            // Skip M=5 where possible: M=6 reaches the Wave-8G grouped XeBit4 path.
+            const float thr7 = df2_tree_e7 > 0.0f ? df2_tree_e7 : 2.15f;
+            if (e < thr7) return std::min(5, spec_max);
+            return spec_max;
+        }
+        const float thr5 = df2_tree_e5 > 0.0f ? df2_tree_e5 : (tp > 1 ? 1.75f : 1.95f);
+        const float thr7 = std::max(thr5, df2_tree_e7 > 0.0f ? df2_tree_e7 : (tp > 1 ? 2.05f : 2.45f));
+        if (e < thr5) return std::min(4, spec_max);
+        if (e < thr7) return std::min(5, spec_max);
         return spec_max;
     }
 
@@ -11997,7 +12022,9 @@ private:
         // Wave-8G: lookup drafts cost no drafter pass, so they keep the full (bounded) depth.
         const int n_req_full = std::min(n_req, qdf2::MAX_DRAFT);
         // Wave-8C adaptive depth: decided here on the host, before the rank threads start.
-        if (df2_adaptive) n_req = std::min(n_req, df2_adapt_depth());
+        const bool tree_elig = ddtree_on && !prompt_had_picture_ &&
+                               slot_token_history[0].size() >= static_cast<size_t>(cur_pos);
+        if (df2_adaptive) n_req = std::min(n_req, df2_adapt_depth(0, tree_elig));
         const int df2_need_lo = std::max(0, cur_pos - qdf2::WIN + 1);
         if (n_req <= 0 || cur_pos <= 0 || df2_slots[0].valid_from > df2_need_lo) {
             if (out_drafted) *out_drafted = 0;
@@ -12066,8 +12093,7 @@ private:
         // drafted nodes, depth <= n_req) so low-acceptance prose keeps its lean M = 1 + n_req verify cost while
         // high-acceptance code/maths/CJK scale up to full 7-node trees. Needs the full committed history for PLE.
         // Image sequences use chain verification. DDTree has its own depth-indexed block pool.
-        const bool tree_walk = ddtree_on && !use_lookup && !prompt_had_picture_ &&
-                               slot_token_history[0].size() >= static_cast<size_t>(pos0);
+        const bool tree_walk = tree_elig && !use_lookup;
         if (tree_walk) {
             wp.use_tree = true;
             wp.tree_temp = ddtree_temp;

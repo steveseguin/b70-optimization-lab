@@ -4,6 +4,7 @@
 #include "../include/kernels/moe/xe2_iquant_moe_small_m.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -139,6 +140,11 @@ void negative_validation_tests(DeviceContext& dev) {
     if (iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8,
                                            dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 8, 8, 0x7fffff00, 256, 0x7fffff00, 0, 512))
         throw std::runtime_error("accepted routed_extents_fit overflow");
+    if (iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8 + 1, nullptr, dummy_f, dummy_i, dummy_f, 2, 8, 256, 256, 0, 64) ||
+        iquant_moe_small_m::can_launch_gate_up(q, GGML_IQ3_S, dummy_u8, dummy_u8 + 1, dummy_f, dummy_i, dummy_f, 2, 8, 256, 256, 0, 64) ||
+        iquant_moe_small_m::can_launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, dummy_u8, nullptr, dummy_u8 + 1,
+                                           dummy_f, dummy_i, dummy_f, dummy_f, dummy_f, 2, 8, 256, 256, 256, 0, 64))
+        throw std::runtime_error("accepted odd IQ3_S weight address");
     std::puts("PASS negative validation tests");
 }
 
@@ -258,6 +264,107 @@ void verify_case(
     exact_bits(q, (tag + " hybrid_out").c_str(), d_out_ref, d_out_got, size_t(M) * E);
 }
 
+void verify_down_matrix(DeviceContext& dev, std::mt19937& rng, int FF) {
+    auto& q = dev.q;
+    constexpr int E = 259, K = 256, max_pairs = 64;
+    constexpr std::array<uint32_t, 5> types{GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ2_S, GGML_IQ2_XS, GGML_IQ2_XXS};
+    // Reuse banks and buffers across shapes. DeviceContext holds allocations until teardown.
+    IquantBank gu;
+    gu.init(dev, rng, GGML_IQ3_S, 256, 2 * FF, K);
+    std::array<IquantBank, types.size()> wd;
+    for (size_t t = 0; t < types.size(); ++t) wd[t].init(dev, rng, types[t], 256, E, FF);
+    std::vector<float> hx(8 * K), base(8 * E);
+    for (float& v : hx) v = float(rng() >> 8) * 0x1p-23f - 1.0f;
+    for (float& v : base) v = float(rng() >> 8) * 0x1p-24f - 0.5f;
+    auto* x = dev.alloc_dev<float>(hx.size());
+    auto* ids = dev.alloc_dev<int32_t>(max_pairs);
+    auto* wts = dev.alloc_dev<float>(max_pairs);
+    auto* ref_act = dev.alloc_dev<float>(max_pairs * FF);
+    auto* ref_out = dev.alloc_dev<float>(base.size());
+    auto* act_buf = dev.alloc_dev<float>(max_pairs * FF + 2);
+    auto* out_buf = dev.alloc_dev<float>(base.size() + 2);
+    q.memcpy(x, hx.data(), hx.size() * sizeof(float));
+
+    // Keep nine pairs for every negative launch so a plan mismatch cannot mask a bad guard.
+    q.memset(ids, 0, 9 * sizeof(int32_t));
+    const auto plan = iquant_moe_small_m::prepare_and_launch_gate_up(
+        q, GGML_IQ3_S, false, gu.ptr, nullptr, x, ids, act_buf, 3, 3, FF, K, 0, 256, 0);
+    auto reject = [&](uint32_t type, int m, int k, const float* act, const uint8_t* weights) {
+        if (iquant_moe_small_m::can_launch_verify_down(q, type, weights, act, ids, wts, out_buf, m, k, E, FF, 0, 256))
+            throw std::runtime_error("can_launch_verify_down accepted invalid arguments");
+        try {
+            iquant_moe_small_m::launch_verify_down_and_reduce(
+                q, type, weights, act, ids, wts, out_buf, m, k, E, FF, false, 0, 256, plan);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("verify down did not throw std::invalid_argument");
+    };
+    reject(GGML_IQ1_S, 3, 3, act_buf, wd[0].ptr);
+    reject(GGML_IQ3_S, 1, 9, act_buf, wd[0].ptr);
+    reject(GGML_IQ3_S, 9, 1, act_buf, wd[0].ptr);
+    reject(GGML_IQ3_S, 3, 3, reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(act_buf) + 2), wd[0].ptr);
+    reject(GGML_IQ3_S, 3, 3, act_buf, wd[0].ptr + 1);
+    reject(GGML_IQ3_XXS, 3, 3, act_buf, wd[1].ptr + 2);
+    if (!iquant_moe_small_m::can_launch_verify_down(q, GGML_IQ3_S, wd[0].ptr + 2, act_buf, ids, wts, out_buf,
+                                                    3, 3, E, FF, 0, 256))
+        throw std::runtime_error("verify down rejected 2-byte aligned IQ3_S weights");
+
+    struct Routes { int lo, hi, offset; bool all_oob; };
+    constexpr Routes routes[] = {{0, 1, 0, false}, {0, 256, 1, false}, {16, 48, 1, false}, {16, 48, 1, true}};
+    for (int M = 2; M <= 8; ++M) for (int top_k : {1, 8, 16}) {
+        const int pairs = M * top_k;
+        if (pairs > max_pairs) {
+            if (iquant_moe_small_m::can_launch_verify_down(q, GGML_IQ3_S, wd[0].ptr, act_buf, ids, wts, out_buf,
+                                                           M, top_k, E, FF, 0, 256))
+                throw std::runtime_error("verify down accepted more than 64 pairs");
+            continue;
+        }
+        for (const auto [lo, hi, offset, all_oob] : routes) {
+            std::array<int32_t, max_pairs> hids;
+            std::array<float, max_pairs> hwts;
+            for (int i = 0; i < pairs; ++i) {
+                // Split repeated hits into groups of four, hit all 64 unique slots, or mix local and remote IDs.
+                if (hi == 1) hids[i] = 0;
+                else if (hi == 256) hids[i] = 255 - i;
+                else if (all_oob || i % 5 == 0) hids[i] = (i & 1) ? hi : lo - 1;
+                else hids[i] = lo + i % 7;
+                hwts[i] = (hids[i] < lo || hids[i] >= hi) ? std::numeric_limits<float>::quiet_NaN()
+                                                          : float(rng() >> 8) * 0x1p-24f;
+            }
+            float* act = act_buf + offset;
+            float* out = out_buf + offset;
+            q.memcpy(ids, hids.data(), pairs * sizeof(int32_t));
+            q.memcpy(wts, hwts.data(), pairs * sizeof(float));
+            q.memset(act, 0xff, (pairs * FF + 1) * sizeof(float));
+            if (!try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, gu.ptr, nullptr, x, ids, ref_act,
+                                                   M, top_k, FF, K, lo, hi))
+                throw std::runtime_error("verify reference GateUp failed");
+            auto pp = iquant_moe_small_m::prepare_and_launch_gate_up(
+                q, GGML_IQ3_S, false, gu.ptr, nullptr, x, ids, act, M, top_k, FF, K, lo, hi,
+                /*E_for_down_slot=*/0, /*zero_oob_slots=*/true);
+            if (pp.E_for_down_slot != 0) throw std::runtime_error("unexpected down scratch extent");
+            pp.d_down_slot = nullptr; // The single-pass kernel must only consume the routing plan.
+            const std::string tag = "VerifyDown M=" + std::to_string(M) + " top_k=" + std::to_string(top_k) +
+                " FF=" + std::to_string(FF) + " local=" + std::to_string(hi - lo) + " oob=" + std::to_string(all_oob);
+            exact_bits(q, (tag + " act").c_str(), ref_act, act, pairs * FF);
+            for (size_t t = 0; t < types.size(); ++t) for (bool add : {false, true}) {
+                q.memcpy(ref_out, base.data(), M * E * sizeof(float));
+                q.memcpy(out, base.data(), M * E * sizeof(float));
+                q.memset(out + M * E, 0xff, sizeof(float));
+                if (!try_launch_iquant_moe_down_reduce(q, types[t], wd[t].ptr, ref_act, ids, wts, ref_out,
+                                                       M, top_k, E, FF, add, lo, hi))
+                    throw std::runtime_error("verify reference Down failed");
+                iquant_moe_small_m::launch_verify_down_and_reduce(
+                    q, types[t], wd[t].ptr, act, ids, wts, out, M, top_k, E, FF, add, lo, hi, pp);
+                const auto label = tag + " type=" + std::to_string(types[t]) + " add=" + std::to_string(add);
+                exact_bits(q, label.c_str(), ref_out, out, M * E);
+            }
+        }
+    }
+    std::printf("PASS VerifyDown FF=%d, all five formats, M=2..8, E=259, add/overwrite, EP, validation, 0-ULP\n", FF);
+}
+
 void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int top_k = 8) {
     auto& q = dev.q;
     constexpr int E = 2048;
@@ -285,25 +392,28 @@ void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int
     auto* d_act_ref = dev.alloc_dev<float>(size_t(M) * top_k * FF);
     auto* d_act_got = dev.alloc_dev<float>(size_t(M) * top_k * FF);
     auto* d_out_ref = dev.alloc_dev<float>(size_t(M) * E);
-    auto* d_out_got = dev.alloc_dev<float>(size_t(M) * E);
+    auto* d_out_got = dev.alloc_dev<float>(size_t(M) * E + 1);
     q.memcpy(d_x, hx.data(), hx.size() * sizeof(float));
     q.memcpy(d_ids, hids.data(), hids.size() * sizeof(int32_t));
     q.memcpy(d_wts, hwts.data(), hwts.size() * sizeof(float));
     q.wait_and_throw();
 
     // 0-ULP check on exact Qwen4 shape before timing
+    q.memset(d_out_got, 0xff, (size_t(M) * E + 1) * sizeof(float));
     try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
     try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
     iquant_moe_small_m::launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, false, wg.ptr, wu.ptr, wd.ptr,
                                    d_x, d_ids, d_wts, d_act_got, d_out_got, M, top_k, FF, E, K, false, 0, n_exp);
-    q.wait_and_throw();
-    {
-        std::vector<float> a(size_t(M) * E), b(size_t(M) * E);
-        q.memcpy(a.data(), d_out_ref, a.size() * sizeof(float));
-        q.memcpy(b.data(), d_out_got, b.size() * sizeof(float));
-        q.wait_and_throw();
-        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0)
-            throw std::runtime_error("Qwen4 shape 0-ULP mismatch");
+    exact_bits(q, "Qwen4 shape DN+red", d_out_ref, d_out_got, size_t(M) * E);
+    auto verify_dn = [&](const iquant_moe_small_m::PreparedPlan& pp) {
+        iquant_moe_small_m::launch_verify_down_and_reduce(
+            q, GGML_IQ3_S, wd.ptr, d_act_got, d_ids, d_wts, d_out_got, M, top_k, E, FF, false, 0, n_exp, pp);
+    };
+    if (M == 8) {
+        q.memset(d_out_got, 0xff, (size_t(M) * E + 1) * sizeof(float));
+        verify_dn(iquant_moe_small_m::prepare_and_launch_gate_up(
+            q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_got, M, top_k, FF, K, 0, n_exp, 0));
+        exact_bits(q, "Qwen4 shape V-DN+red", d_out_ref, d_out_got, size_t(M) * E);
     }
 
     auto median_us = [&](auto&& fn) {
@@ -335,6 +445,7 @@ void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int
     const double grp_dn_us = median_us([&] {
         iquant_moe_small_m::launch_down_and_reduce(q, GGML_IQ3_S, wd.ptr, d_act_got, d_ids, d_wts, d_out_got, M, top_k, E, FF, false, 0, n_exp, pp_bench);
     });
+    const double verify_dn_us = M == 8 ? median_us([&] { verify_dn(pp_bench); }) : 0.0;
     const double base_us = median_us([&] {
         try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
         try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
@@ -343,10 +454,12 @@ void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int
         iquant_moe_small_m::launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, false, wg.ptr, wu.ptr, wd.ptr,
                                        d_x, d_ids, d_wts, d_act_got, d_out_got, M, top_k, FF, E, K, false, 0, n_exp);
     });
-    std::printf("[Card5 BENCH IQ3_S] M=%2d FF=%3d (n_exp=%d, pool=%d): tot %.2f->%.2f us (%.3fx) | GU %.2f->%.2f (%.3fx) | DN+red %.2f->%.2f (%.3fx)\n",
+    std::printf("[Card5 BENCH IQ3_S] M=%2d FF=%3d (n_exp=%d, pool=%d): tot %.2f->%.2f us (%.3fx) | GU %.2f->%.2f (%.3fx) | DN+red %.2f->%.2f (%.3fx)",
                 M, FF, n_exp, pool_e, base_us, grp_us, base_us / grp_us,
                 base_gu_us, grp_gu_us, base_gu_us / grp_gu_us,
                 base_dn_us, grp_dn_us, base_dn_us / grp_dn_us);
+    if (M == 8) std::printf(" | V-DN+red %.2f->%.2f (%.3fx)", base_dn_us, verify_dn_us, base_dn_us / verify_dn_us);
+    std::putchar('\n');
 }
 
 } // namespace
@@ -388,7 +501,11 @@ int main() {
         verify_case(dev, rng, GGML_IQ3_S,   GGML_IQ3_S, false, false, false, 256,0, 256,8,  8, 256, 256, 512);  // n_local = 256
         std::puts("PASS mixed formats, M=2..64, pairs=72, odd E, unaligned X, and all-OOB 0-ULP");
 
-        // 3. Card-5 40-rep Qwen4 shape microbenchmarks
+        // 3. Keep the benchmark's existing RNG stream independent of the verify matrix.
+        std::mt19937 verify_rng(0x17B7095u);
+        for (int FF : {256, 512}) verify_down_matrix(dev, verify_rng, FF);
+
+        // 4. Card-5 40-rep Qwen4 shape microbenchmarks
         bench_qwen4_shape(dev, rng, 8,  512);
         bench_qwen4_shape(dev, rng, 42, 512);
         bench_qwen4_shape(dev, rng, 8,  256);

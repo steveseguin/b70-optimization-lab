@@ -1,10 +1,10 @@
 {
-  "version": "v1.7r",
-  "wave": "Wave-17R",
-  "timestamp_utc": "2026-12-12T22:52:00+00:00",
+  "version": "v1.7s",
+  "wave": "Wave-17S",
+  "timestamp_utc": "2026-12-13T00:14:38+00:00",
   "commit": null,
-  "date": "2026-12-12",
-  "latest_receipt": "docs/release-notes/arcane-v1.7r-deepseek41-gpu-resident-ep6-receipts.json",
+  "date": "2026-12-13",
+  "latest_receipt": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -264,6 +264,14 @@
       "version": "v1.7r",
       "wave": "Wave-17R",
       "timestamp_utc": "2026-12-12T22:52:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json",
+      "sha256": "44a20365dce61b608e72614b4ff0edb30adbe5217f70bb727117f6a6eeb6c187",
+      "version": "v1.7s",
+      "wave": "Wave-17S",
+      "timestamp_utc": "2026-12-13T00:14:38+00:00",
       "commit": null
     }
   ],
@@ -4867,6 +4875,177 @@
         "verified": true,
         "lossless_parity": true,
         "lossless_parity_tokens": 33
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json#/track_qwen4_1x_iq3s_verify",
+      "model": "Qwen4-35B-A3B GSQ-RCO-IQ3_S (+ DFlash-2, spec=7)",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "gold_spec0_decode_tok_s": 175.01,
+        "ungrouped_grp0_decode_tok_s": 176.23,
+        "vdn0_decode_tok_s": 189.25,
+        "vdn1_decode_tok_s": 190.55,
+        "vdn1_arm0_decode_tok_s": 189.16,
+        "vdn1_arm3_decode_tok_s": 191.93,
+        "vdn1_arm0_hmean_tok_s": 188.23,
+        "vdn1_arm3_hmean_tok_s": 190.92,
+        "vdn1_arm0_prefill_tok_s": 855.15,
+        "vdn1_arm3_prefill_tok_s": 855.74,
+        "vdn1_math_peak_tok_s": 212.01
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json#/track_qwen4_1x_iq3s_verify/prof_math_decode",
+      "model": "Qwen4-35B-A3B GSQ-RCO-IQ3_S (+ DFlash-2, spec=7)",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "grp0_wall_ms": 20.492,
+        "vdn0_wall_ms": 19.496,
+        "vdn1_wall_ms": 18.012,
+        "grp0_moe_gate_up_ms": 6.751,
+        "vdn1_moe_gate_up_ms": 5.814,
+        "vdn0_moe_down_ms": 3.022,
+        "vdn1_moe_down_ms": 2.826
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json#/track_qwen4_2x_iq3s_verify",
+      "model": "Qwen4-35B-A3B GSQ-RCO-IQ3_S (+ DFlash-2, spec=7, P2P auto)",
+      "cards": "2x",
+      "mode": "lossless",
+      "metrics": {
+        "gold_2x_spec0_decode_tok_s": 222.61,
+        "off_decode_tok_s": 269.55,
+        "on_decode_tok_s": 271.1,
+        "on_arm0_decode_tok_s": 268.04,
+        "on_arm3_decode_tok_s": 274.15,
+        "on_arm0_hmean_tok_s": 267.1,
+        "on_arm3_hmean_tok_s": 273.14,
+        "off_arm1_prefill_tok_s": 1130.82,
+        "off_arm2_prefill_tok_s": 1126.19,
+        "on_arm0_prefill_tok_s": 1262.76,
+        "on_arm3_prefill_tok_s": 1259.59
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json#/track_qwen4_2x_iq3s_verify/prof_math_decode",
+      "model": "Qwen4-35B-A3B GSQ-RCO-IQ3_S (+ DFlash-2, spec=7, P2P auto)",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "off_wall_ms": 16.934,
+        "on_wall_ms": 14.056,
+        "off_moe_gate_up_ms": 3.535,
+        "on_moe_gate_up_ms": 3.487,
+        "off_moe_down_ms": 1.704,
+        "on_moe_down_ms": 1.604
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json#/track_qwen4_1x_xebit4_tree_adapt_eval",
+      "model": "Qwen4-35B-A3B XeBit4 (+ DFlash-2, spec=7)",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "off_canon3_decode_tok_s": 306.86,
+        "on_canon3_decode_tok_s": 307.6,
+        "off_canon3_hmean_tok_s": 306.68,
+        "on_canon3_hmean_tok_s": 306.32,
+        "off_all5_decode_tok_s": 282.48,
+        "on_all5_decode_tok_s": 284.53,
+        "off_all5_hmean_tok_s": 279.08,
+        "on_all5_hmean_tok_s": 280.67
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json#/track_qwen4_2x_xebit4_tree_adapt",
+      "model": "Qwen4-35B-A3B XeBit4 (+ DFlash-2, spec=7, P2P auto)",
+      "cards": "2x",
+      "mode": "lossless",
+      "metrics": {
+        "off_canon3_decode_tok_s": 377.19,
+        "on_canon3_decode_tok_s": 382.94,
+        "off_canon3_hmean_tok_s": 375.63,
+        "on_canon3_hmean_tok_s": 379.3,
+        "off_all5_decode_tok_s": 359.83,
+        "on_all5_decode_tok_s": 361.88,
+        "off_all5_hmean_tok_s": 357.64,
+        "on_all5_hmean_tok_s": 358.01,
+        "code_on_decode_tok_s": 433.26
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json#/track_qwen4_4x_xebit4_tree_adapt",
+      "model": "Qwen4-35B-A3B XeBit4 (+ DFlash-2, spec=7, P2P auto)",
+      "cards": "4x",
+      "mode": "lossless",
+      "metrics": {
+        "off_canon3_decode_tok_s": 455.28,
+        "on_canon3_decode_tok_s": 468.47,
+        "off_canon3_hmean_tok_s": 452.53,
+        "on_canon3_hmean_tok_s": 464.79,
+        "off_all5_decode_tok_s": 431.15,
+        "on_all5_decode_tok_s": 435.94,
+        "off_all5_hmean_tok_s": 427.56,
+        "on_all5_hmean_tok_s": 430.24,
+        "off_prose_decode_tok_s": 406.69,
+        "on_prose_decode_tok_s": 413.94,
+        "code_on_decode_tok_s": 511.35
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7s-qwen4-iq3s-verify-xebit4-adapt-receipts.json#/track_qwen4_4x_xebit4_tree_adapt/p2p_control_256tok",
+      "model": "Qwen4-35B-A3B XeBit4 (+ DFlash-2, spec=7, P2P auto)",
+      "cards": "4x",
+      "mode": "lossless",
+      "metrics": {
+        "no_p2p_decode_tok_s": 400.99,
+        "p2p_auto_decode_tok_s": 452.16,
+        "no_p2p_code_tok_s": 458.14,
+        "p2p_auto_code_tok_s": 513.0,
+        "no_p2p_math_tok_s": 423.27,
+        "p2p_auto_math_tok_s": 477.13,
+        "no_p2p_prose_tok_s": 321.56,
+        "p2p_auto_prose_tok_s": 366.36
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": true
       }
     }
   ],
