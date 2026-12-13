@@ -1035,10 +1035,10 @@ inline bool launch_dense_dpas_m8(
         row += count;
         if (out_ev && row == M) *out_ev = ev;
     };
-    // Sharing packed weights costs more SLM and adds K-loop barriers. Keep
-    // this opt-in and use it only where the four-way reduction already applies.
+    // Multi-panel weight reuse (MT_M <= 4) is default-on for large-M Balanced/Speed prefill where the
+    // four-way reduction already applies (B70_DENSE_DPAS_PREFILL_MT=0 disables for A/B).
     if (M >= 16 && !::b70::verify_mode_on() && cfg.n_tiles == 2 && cfg.wg_k == 4 &&
-        ::b70::env_flag("B70_DENSE_DPAS_PREFILL_MT", false)) {
+        ::b70::env_flag("B70_DENSE_DPAS_PREFILL_MT", true)) {
         auto prefill = [&]<int MT_M>(int count) {
             const float* xp = X + static_cast<size_t>(row) * K;
             float* yp = Y + static_cast<size_t>(row) * N;

@@ -263,7 +263,7 @@ void dispatch() {
             int row = 0;
             for (auto c : q.calls) {
                 int left = m-row;
-                int panels = mt==1 && !verify && tiles==2 && left>=16 ? std::min(4,left/8) : 1;
+                int panels = mt!=0 && !verify && tiles==2 && left>=16 ? std::min(4,left/8) : 1;
                 int rows = panels==4 ? left/32*32 : std::min(left,panels*8);
                 int gn = panels>1 ? 1 : cfg.wg_n;
                 assert(c.tiles==tiles && c.split==split && c.panels==panels && c.gn==gn);

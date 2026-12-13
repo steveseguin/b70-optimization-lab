@@ -1,0 +1,142 @@
+{
+  "wave": "Wave-18D",
+  "version": "v1.8d",
+  "release_id": "v1.8d",
+  "label": "Z106",
+  "timestamp_utc": "2026-12-13T12:40:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "Promote B70_DENSE_DPAS_PREFILL_MT default-on in xe2_dense_kquant_iq4xs_dpas_m8.hpp (+35.4..52.2% Balanced large-M prefill speedup on Qwen3.8-27B-Q4_K_M across 1x & 2x, 0 regression on GLM-4.7-Flash MLA and 1x/2x Qwen4-UD-Q4_K_XL, 100% 0-ULP parity across all models, closes #287), 3-TU rebuild (qwen4_tu, qwen35_tu, mla_moe_tu), 0 *gemma4* edits.",
+  "bin_sha256": "d9dba8ca83868e9170f611c3557a629d7021462d644128a5aa6eb9c93014cbc2",
+  "arcane_tokenizer_sha256": "a564a37aeb9448ee263509540a04a485d9ca17f52ee42d1c2cb0b14acbf5a6d5",
+  "klog_t0": "2026-12-13 07:05:24",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#287"
+    ],
+    "updated": [
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_76e4cd27": "Independent read-only C++/SYCL/ESIMD audit rated Wave-18D (launch_dense_dpas_m8, MT_M in {2,3,4} barriers/SLM/tails, VerifyScope exclusion, Qwen35/MLA/Qwen4/DF2 callers, 3-TU isolation) [CLEAN] (0 P0, 0 P1, 0 P2).",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18d_klog_t0.txt (2026-12-13 07:05:24); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "esimd_dense_dpas_kernels": 84,
+      "mt_m_gt1_kernels": 12,
+      "spill_bytes": 0,
+      "priv_bytes": 0
+    },
+    "cpu_tests": {
+      "test_w17b_dense_dpas_cpu": "PASS (55,440 dispatch cases incl. unset/-1/0/1 + 77,760 bit-exact CPU outputs across Q4_K/Q5_K/Q6_K/IQ4_XS)"
+    }
+  },
+  "track_dense_dpas_prefill_mt_287": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#287",
+    "promoted_default": true,
+    "env_flag": "B70_DENSE_DPAS_PREFILL_MT",
+    "qwen38_1x_balanced_mtp0_abba": {
+      "model": "Qwen3.8-27B-Q4_K_M",
+      "cards": "1x (0)",
+      "m16_off_tps": 165.06,
+      "m16_on_tps": 171.81,
+      "m32_off_tps": 181.93,
+      "m32_on_tps": 209.24,
+      "m64_off_tps": 233.87,
+      "m64_on_tps": 326.39,
+      "p256_off_tok_s": 267.4,
+      "p256_on_tok_s": 406.91,
+      "p256_speedup_pct": 52.17,
+      "p1024_off_tok_s": 265.97,
+      "p1024_on_tok_s": 399.99,
+      "p1024_speedup_pct": 50.39,
+      "p2048_off_tok_s": 262.44,
+      "p2048_on_tok_s": 390.98,
+      "p2048_speedup_pct": 48.98,
+      "parity_sha16_all_m_match": true
+    },
+    "qwen38_2x_balanced_spec3_abba": {
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": "2x (0,1)",
+      "p256_off_tok_s": 444.06,
+      "p256_off_ms": 576.5,
+      "p256_on_tok_s": 601.12,
+      "p256_on_ms": 425.88,
+      "p256_speedup_pct": 35.37,
+      "p2048_off_tok_s": 462.05,
+      "p2048_off_ms": 4432.37,
+      "p2048_on_tok_s": 625.67,
+      "p2048_on_ms": 3273.24,
+      "p2048_speedup_pct": 35.41,
+      "code_decode_off_tok_s": 118.58,
+      "code_decode_on_tok_s": 118.62,
+      "arms_p256": {
+        "arm0_mt0_tps": 444.92,
+        "arm3_mt0_tps": 443.21,
+        "arm1_mt1_tps": 600.69,
+        "arm2_mt1_tps": 601.55
+      },
+      "arms_p2048": {
+        "arm0_mt0_tps": 462.71,
+        "arm3_mt0_tps": 461.4,
+        "arm1_mt1_tps": 625.46,
+        "arm2_mt1_tps": 625.89
+      },
+      "parity_sha16": {
+        "p256": "1794e64cbfe9cb47",
+        "p2048": "295fd7158f9a3741",
+        "code": "146e1881fa6d837e"
+      }
+    },
+    "glm47_1x_balanced_mtp0_abba": {
+      "model": "GLM-4.7-Flash-UD-Q4_K_XL",
+      "cards": "1x (0)",
+      "p256_off_tok_s": 2605.09,
+      "p256_on_tok_s": 2603.74,
+      "p2048_off_tok_s": 2449.11,
+      "p2048_on_tok_s": 2447.15,
+      "code_decode_off_tok_s": 103.45,
+      "code_decode_on_tok_s": 103.57,
+      "parity_sha16": {
+        "p256": "6812a9f8be45551a",
+        "p2048": "6e30d90d7e83662f",
+        "code": "b3593160e1addd20"
+      }
+    },
+    "qwen4_ud4_2x_balanced_dflash_abba": {
+      "model": "Qwen4-35B-A3B-UD-Q4_K_XL + DBlaze-FT",
+      "cards": "2x (0,1)",
+      "p256_off_tok_s": 4627.67,
+      "p256_on_tok_s": 4638.94,
+      "p2048_off_tok_s": 6135.41,
+      "p2048_on_tok_s": 6141.3,
+      "code_decode_off_tok_s": 383.36,
+      "code_decode_on_tok_s": 382.82,
+      "parity_sha16": {
+        "p256": "cf582c672ca925cf",
+        "p2048": "cf582c672ca925cf",
+        "code": "344531f1af74eaac"
+      }
+    },
+    "post_promotion_compiled_default_smoke": {
+      "qwen38_1x_p256_tps": 395.98,
+      "qwen38_1x_p256_ms": 646.49,
+      "qwen38_1x_p2048_tps": 397.22,
+      "qwen38_1x_p2048_ms": 5155.82,
+      "qwen38_2x_spec3_p256_tps": 593.02,
+      "qwen38_2x_spec3_p256_ms": 431.69,
+      "qwen38_2x_spec3_p2048_tps": 628.22,
+      "qwen38_2x_spec3_p2048_ms": 3260.0,
+      "qwen38_2x_spec3_code_dec_tps": 118.73,
+      "parity_all_match": true
+    }
+  }
+}
