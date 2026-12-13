@@ -1,0 +1,192 @@
+{
+  "wave": "Wave-18I",
+  "version": "v1.8i",
+  "release_id": "v1.8i",
+  "label": "Z111",
+  "timestamp_utc": "2026-12-13T17:22:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "DeepSeek-V4.1-Flash-1017 (748B-A16B, 6x B70 EP=6) & Tokenizer sprint: (1) unlock --mode balanced XMX DPAS grouped routed-MoE (b70::dsv41_moe_dpas across IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_M + blk.00 Q2_K fallback) -> 0/1/1/0 ABBA +14.5% steady-state decode (41.09 -> 47.05 tok/s, 256-tok code 60.18 tok/s / mean 49.07 tok/s), 1.522x P256 (153.85 -> 234.14 tok/s), 1.332x P2048 (116.83 -> 155.58 tok/s), opt-in MAX_CHUNK=256 265.75 / 170.71 tok/s, 100% O mode 0/1/0 lossless parity; (2) first-class HostPrefixCache (B70_HOST_CACHE) in DeepSeek41Graph (2047+64 odd-length ratio-2 windows/sources/mirrors + dspark stage_ring + 4096-chunk engram_hist replay + HostCacheKey isolation): 30.29x lossless (24027.05 -> 793.15 ms) & 28.90x balanced (13991.27 -> 484.10 ms) TTFT speedup with bit-exact parity; (3) fold PR #404 short tiktoken piece fast path & implement/gate Issue #405 (ARCANE_TOK_SEGMENT_MEMO=0/1/2, kept default 0 after 128K random-unique p95 +7.11..+11.26% regression).",
+  "bin_sha256": "5caa7d410401deed268acad45c1a59a684e6d51979939056df742e59926ebae6",
+  "arcane_tokenizer_sha256": "407a212b550f22302f7e25198b9347a37b1e3d89e703ea39f4d1c6ff3f7c5578",
+  "klog_t0": "2026-12-13 11:06:28",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#404"
+    ],
+    "updated": [
+      "#405",
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_d209def8": "Independent read-only audit of Track A1 (xe2_dsv41_iquant_moe_dpas.hpp), Track A2 (deepseek41_graph.hpp, deepseek41_dspark.hpp), and Track B (tokenizer.hpp, tests): 0 P0, 0 P1, 3 P2 (all 3 P2 items fixed in repo: alloc_e/alloc_ff sizing, all_ranks_fuse_down !moe_xmx_packed_ guard, stage_ring & hc_after_restore cleanup).",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18i_klog_t0.txt (2026-12-13 11:06:28); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "dsv41_kernels": 164,
+      "new_dpas_kernels": 22,
+      "new_bad": 0,
+      "total_binary_spills": 0,
+      "priv_bytes": 0
+    },
+    "card5_and_cpu_tests": {
+      "card5_iquant_moe_dpas": "PASS 14 exact repack->unrepack memcmp==0 round-trips across all 7 I-quant types + blk.00 Q2_K fallback, 0-ULP M-invariance, rel_rmse=0.00030..0.00046, M=64 n_hits=256 7.21x..15.21x vs HitSlm",
+      "test_shared_cpu": "PASS (ASan/UBSan: ALL SHARED CPU UNIT TESTS PASSED!)",
+      "test_tokenizer_qwen35_profile": "PASS (522 local tiktoken short-piece cases + segment memo suite + 90,768 real GGUF requests exact)",
+      "cli_test_b70": "PASS (95 tests OK)",
+      "test_universal_server": "PASS (135 tests OK)"
+    }
+  },
+  "track_a1_deepseek41_balanced_moe_dpas_373": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#373",
+    "promoted_default": true,
+    "env_flags": "B70_DSV41_BALANCED_MOE_DPAS=true (default)",
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+    "cards": "6x",
+    "kv_cache": "f16",
+    "lossless_golden_128": {
+      "mode": "lossless",
+      "cards": "6x",
+      "lossless_parity": true,
+      "code_tok_s": 51.12,
+      "math_tok_s": 46.71,
+      "prose_tok_s": 25.45,
+      "code_pf_ms": 860.06,
+      "math_pf_ms": 1006.15,
+      "prose_pf_ms": 749.93,
+      "code_sha16": "5d0c1632251b76fb",
+      "math_sha16": "773cb93db8d3d3b9",
+      "prose_sha16": "4cd345a01654e705",
+      "seed42_sha16": "a4c2ebfcb6872014"
+    },
+    "balanced_dpas_abba_0110": {
+      "mode": "balanced",
+      "cards": "6x",
+      "issue": "#373",
+      "off_canon_mean_tok_s": 41.09,
+      "on_canon_mean_tok_s": 47.05,
+      "decode_delta_pct": 14.5,
+      "off_code128_tok_s": 51.12,
+      "on_code128_tok_s": 59.07,
+      "off_math128_tok_s": 46.74,
+      "on_math128_tok_s": 53.72,
+      "off_prose128_tok_s": 25.44,
+      "on_prose128_tok_s": 28.38,
+      "off_seed42_tok_s": 49.49,
+      "on_seed42_tok_s": 57.04,
+      "off_p256_ms": 1663.99,
+      "on_p256_ms": 1093.36,
+      "off_p256_tok_s": 153.85,
+      "on_p256_tok_s": 234.14,
+      "p256_speedup": 1.522,
+      "off_p2048_ms": 17530.08,
+      "on_p2048_ms": 13163.67,
+      "off_p2048_tok_s": 116.83,
+      "on_p2048_tok_s": 155.58,
+      "p2048_speedup": 1.332,
+      "o_mode_0_restore_tok_s": 51.34,
+      "o_mode_1_repack_tok_s": 59.99,
+      "all_sha16_match_lossless_golden": true
+    },
+    "balanced_spec0_self_check": {
+      "mode": "balanced",
+      "cards": "6x",
+      "spec0_code_tok_s": 25.27,
+      "spec0_math_tok_s": 25.15,
+      "spec0_prose_tok_s": 25.67,
+      "spec0_parity_pass": true
+    },
+    "balanced_canon256_default": {
+      "mode": "balanced",
+      "cards": "6x",
+      "code_tok_s": 60.18,
+      "math_tok_s": 56.76,
+      "prose_tok_s": 30.26,
+      "mean_tok_s": 49.07,
+      "code_pf_ms": 417.11,
+      "math_pf_ms": 482.53,
+      "prose_pf_ms": 379.63,
+      "p2048_ms": 13080.06,
+      "p2048_tok_s": 156.57,
+      "step_p95_code_ms": 81.844,
+      "step_p95_math_ms": 82.834,
+      "step_p95_prose_ms": 76.93
+    },
+    "balanced_chunk256_optin": {
+      "mode": "balanced",
+      "cards": "6x",
+      "env_flag": "B70_DSV41_MAX_CHUNK=256",
+      "note": "Opt-in for Wave-18I (kDefaultChunk=64 unchanged); Wave-18J promotion candidate.",
+      "code_tok_s": 59.08,
+      "p256_ms": 963.31,
+      "p256_tok_s": 265.75,
+      "p2048_ms": 11996.78,
+      "p2048_tok_s": 170.71,
+      "code_sha16_match": true
+    }
+  },
+  "track_a2_deepseek41_host_prefix_cache": {
+    "status": "ok",
+    "verified": true,
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+    "cards": "6x",
+    "env_flags": "B70_HOST_CACHE=1",
+    "lossless_prefix_2047_plus_64": {
+      "mode": "lossless",
+      "cards": "6x",
+      "prefill_tokens": 2111,
+      "restored_tokens": 2047,
+      "eval_tokens": 64,
+      "uncached_ms": 24027.05,
+      "cached_ms": 793.15,
+      "restore_ms": 9.95,
+      "ttft_speedup": 30.29,
+      "exact_sha16_match": true,
+      "sha16": "b8b72492c9e05482"
+    },
+    "balanced_prefix_2047_plus_64": {
+      "mode": "balanced",
+      "cards": "6x",
+      "prefill_tokens": 2111,
+      "restored_tokens": 2047,
+      "eval_tokens": 64,
+      "key_isolation_cold_restored": 0,
+      "uncached_ms": 13991.27,
+      "cached_ms": 484.1,
+      "restore_ms": 1.13,
+      "ttft_speedup": 28.9,
+      "exact_sha16_match": true,
+      "sha16": "8779f1cf063bf659"
+    }
+  },
+  "track_b_tokenizer_pr404_and_issue405": {
+    "status": "ok",
+    "verified": true,
+    "pr_closed": "#404",
+    "issue_updated": "#405",
+    "segment_memo_default": 0,
+    "note": "PR #404 short tiktoken fast path folded & verified (522 local tiktoken cases + ASan/UBSan). Issue #405 ARCANE_TOK_SEGMENT_MEMO=0/1/2 verified exact across 90,768 GGUF E0 requests; repeated 128K code/prose accelerated 1.81x..1.95x while 128K random-unique p95 regressed +7.11..+11.26% in summary.csv -> kept default 0.",
+    "e0_default_qwen4_8k_code_ms": 1.6101,
+    "e0_default_qwen4_32k_code_ms": 6.3971,
+    "e0_default_qwen4_128k_code_ms": 25.6163,
+    "e0_default_qwen4_8k_prose_ms": 2.4902,
+    "e0_default_qwen4_128k_prose_ms": 39.5477,
+    "e0_default_qwen4_8k_short_ms": 0.2149,
+    "e0_default_qwen4_synth12b_ms": 0.1538,
+    "e0_default_dsv41_8k_code_ms": 1.6519,
+    "e0_default_dsv41_32k_code_ms": 6.5646,
+    "e0_default_dsv41_128k_code_ms": 26.9442,
+    "e0_default_dsv41_8k_prose_ms": 2.5185,
+    "e0_default_dsv41_128k_prose_ms": 41.0608,
+    "e0_default_dsv41_8k_short_ms": 0.2184,
+    "e0_default_dsv41_synth12b_ms": 0.1466
+  }
+}

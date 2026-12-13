@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import hashlib
 import json
@@ -30,6 +31,7 @@ int main(int argc, char** argv) {
         const auto tok = [&] {
             if (profile == "default") return T::from_hf_dir(argv[1]);
             if (profile == "auto") return T::from_gguf(argv[1]);
+            if (profile == "tiktoken") return T::from_tiktoken_dir(argv[1]);
             if (profile == "legacy") return T::from_hf_dir(argv[1], T::HfProfile::legacy);
             if (profile == "qwen35") return T::from_hf_dir(argv[1], T::HfProfile::qwen35_unicode_15_1);
             throw std::invalid_argument("unknown test profile");
@@ -52,10 +54,11 @@ int main(int argc, char** argv) {
 """
 
 
-def run(binary, model, profile, rows, *, check=True):
+def run(binary, model, profile, rows, *, check=True, memo=None):
     wire = "".join(("+" if special else "-") + data.hex() + "\n" for special, data in rows)
     proc = subprocess.run([str(binary), str(model), profile], input=wire,
-                          text=True, capture_output=True, timeout=60, check=check)
+                          text=True, capture_output=True, timeout=60, check=check,
+                          env=None if memo is None else dict(os.environ, ARCANE_TOK_SEGMENT_MEMO=memo))
     if check:
         return [list(map(int, row.split())) for row in proc.stdout.splitlines()]
     return proc
@@ -131,6 +134,52 @@ def local(binary, td):
     print("Local profile, legacy, and refusal cases passed")
 
 
+def segment_memo(binary, td):
+    # More equal-length words than slots guarantees collisions. With the leading
+    # space each word fills all 16 byte and ID positions in the fixture.
+    words = [b" " + b"a" * 13 + bytes([a, b]) for a in range(97, 113) for b in range(97, 113)]
+    diverse = b"".join(words)
+    repeated = (" ab café cafe\u0301 東京 😀\n".encode() + words[0] * 2 + b" " + b"b" * 16) * 256
+    samples = [diverse[:-1], diverse, diverse + diverse[::-1], diverse * 6 + repeated,
+               repeated + b"<marker>" + repeated + b"<piece>" + repeated,
+               (b" ab" * 500 + b"<marker>") * 6]
+    rows = [(flag, text) for text in samples for flag in (True, False)]
+    for profile in ("legacy", "qwen35"):
+        expected = run(binary, td, profile, rows, memo="0")
+        assert expected[2] == list(diverse)
+        assert expected[8] != expected[9]  # parsed vs literal marker
+        for mode in ("1", "2"):
+            assert run(binary, td, profile, rows, memo=mode) == expected
+            bad = [(False, repeated + b"\xe2\x82")]
+            if profile == "qwen35":
+                res = run(binary, td, profile, bad, check=False, memo=mode)
+                assert res.returncode == 1 and "valid UTF-8" in res.stderr
+            else:
+                assert run(binary, td, profile, bad, memo=mode) == run(binary, td, profile, bad, memo="0")
+    print("Segment memo boundaries, collisions, NFC, markers and malformed bytes passed")
+
+
+def tiktoken_short_pieces(binary, td):
+    # Reversed ranks distinguish a lookup from directly returning the raw byte.
+    ranks = [base64.b64encode(bytes([b])) + b" " + str(255 - b).encode() for b in range(256)]
+    (td / "tiktoken.model").write_bytes(b"\n".join(ranks + [b"YWI= 256", b"YWJj 257"]) + b"\n")
+    (td / "tokenizer_config.json").write_text(json.dumps({
+        "added_tokens_decoder": {"258": {"content": "<marker>"}},
+    }), encoding="utf-8")
+    tests = [(bytes([b]), [255 - b]) for b in range(256)]
+    tests += [
+        (b"ab", [256]), (b"abc", [257]),
+        (b"az", [158, 133]), ("é".encode(), [60, 86]),
+    ]
+    for allow_special in (False, True):
+        rows = [(allow_special, text) for text, _ in tests]
+        assert run(binary, td, "tiktoken", rows) == [ids for _, ids in tests]
+    rows = [(True, b"ab<marker>az"), (False, b"ab<marker>az")]
+    want_literal = [256, *(255 - b for b in b"<marker>az")]
+    assert run(binary, td, "tiktoken", rows) == [[256, 258, 158, 133], want_literal]
+    print(f"Local tiktoken short-piece cases: {2 * len(tests) + len(rows)}")
+
+
 def official(binary, model):
     """Optional offline oracle; caller supplies pinned tokenizer.json and tokenizers 0.22.2."""
     import tokenizers
@@ -184,6 +233,8 @@ def main():
                         "-I", str(LOADERS), "-I", str(INCLUDE / "runtime"),
                         str(src), "-o", str(binary)], check=True, timeout=90)
         local(binary, root)
+        segment_memo(binary, root)
+        tiktoken_short_pieces(binary, root)
         if args.model:
             official(binary, args.model)
 

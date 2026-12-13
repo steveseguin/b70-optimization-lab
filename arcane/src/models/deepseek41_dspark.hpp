@@ -191,6 +191,11 @@ public:
     int block_rows() const noexcept { return B_; }
     float p_min() const noexcept { return p_min_; }
     const Stats& stats() const noexcept { return stats_; }
+    // Stage s's injected-KV ring ([128, 512] FP16 on rank 5, slot = pos % 128), for the target's host prefix cache.
+    // nullptr outside [0, kStages) or after free().
+    sycl::half* stage_ring(int s) const noexcept {
+        return (s >= 0 && s < kStages) ? L_.stage[size_t(s)].ring : nullptr;
+    }
 
     // A new sequence: zero the three rings (rows are also never read before their position is injected).
     void reset(sycl::queue& q5) {

@@ -15,6 +15,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1536,14 +1537,25 @@ private:
     void tiktoken_bpe_encode(std::string_view piece, std::vector<int32_t>& out) const {
         const size_t n = piece.size();
         if (n == 0) return;
+        const auto emit_bytes = [&] {
+            for (unsigned char byte : piece) {
+                const int32_t bid = byte_to_id_[byte];
+                if (bid >= 0) out.push_back(bid);
+                else if (unk_id >= 0) out.push_back(unk_id);
+            }
+        };
+        // The .model loader requires all 256 one-byte ranks (Steve Seguin, PR #404).
+        if (n == 1) {
+            emit_bytes();
+            return;
+        }
         if (auto it = tiktoken_bytes_to_id_.find(piece); it != tiktoken_bytes_to_id_.end()) {
             out.push_back(it->second);
             return;
         }
-        if (n == 1) {
-            int32_t bid = byte_to_id_[static_cast<uint8_t>(piece[0])];
-            if (bid >= 0) out.push_back(bid);
-            else if (unk_id >= 0) out.push_back(unk_id);
+        // The only pair of a two-byte piece was already checked above.
+        if (n == 2) {
+            emit_bytes();
             return;
         }
 
@@ -1650,6 +1662,61 @@ private:
         return normalized;
     }
 
+    void encode_qwen_piece(std::string_view piece, std::vector<int32_t>& ids) const {
+        ids.clear();
+        ids.reserve(piece.size());
+        for (unsigned char byte : piece) {
+            const int32_t bid = byte_to_id_[byte];
+            if (bid >= 0) ids.push_back(bid);
+            else if (unk_id >= 0) ids.push_back(unk_id);
+        }
+        bpe_merge_ids(ids);
+    }
+
+    // Steve Seguin, #405. Only completed words of this normalized, split segment
+    // can be reused. A collision costs a miss and never changes word boundaries.
+    void encode_memoized_spans(std::string_view seg, const std::vector<std::pair<size_t, size_t>>& spans,
+                               std::vector<int32_t>& out, bool adaptive) const {
+        struct Entry {
+            char bytes[16];
+            int32_t ids[16];
+            uint8_t length, count;
+        };
+        std::array<Entry, 64> memo{};
+        std::vector<int32_t> ids;
+        size_t resume = 0;
+        unsigned probes = 0, hits = 0;
+        for (size_t i = 0; i < spans.size(); ++i) {
+            const auto [st, en] = spans[i];
+            const auto piece = seg.substr(st, en - st);
+            const size_t n = piece.size();
+            if (n < 3 || n > 16 || i < resume) {
+                encode_qwen_piece(piece, ids);
+                out.insert(out.end(), ids.begin(), ids.end());
+                continue;
+            }
+            Entry& e = memo[SvHash{}(piece) % memo.size()];
+            if (e.length == n && std::memcmp(e.bytes, piece.data(), n) == 0) {
+                out.insert(out.end(), e.ids, e.ids + e.count);
+                ++hits;
+            } else {
+                encode_qwen_piece(piece, ids);
+                out.insert(out.end(), ids.begin(), ids.end());
+                if (ids.size() <= std::size(e.ids)) {
+                    std::memcpy(e.bytes, piece.data(), n);
+                    std::copy(ids.begin(), ids.end(), e.ids);
+                    e.length = static_cast<uint8_t>(n);
+                    e.count = static_cast<uint8_t>(ids.size());
+                }
+            }
+            // Retry periodically so a diverse header cannot disable a repetitive suffix.
+            if (adaptive && ++probes == 128) {
+                if (hits < 16) resume = i + 1 + 1024;
+                probes = hits = 0;
+            }
+        }
+    }
+
     void encode_segment(std::string_view seg, std::vector<int32_t>& out, bool is_start) const {
         if (seg.empty()) return;
         std::string normalized;
@@ -1682,9 +1749,17 @@ private:
                 }
                 return;
             }
+            const bool ignore_merges = (pre_type == "minicpm5" || pre_type == "lfm2");
+            if (!ignore_merges && seg.size() >= 4096) {
+                // Off by default. 1 probes every eligible piece, 2 backs off on misses.
+                const char* mode = std::getenv("ARCANE_TOK_SEGMENT_MEMO");
+                if (mode && (std::strcmp(mode, "1") == 0 || std::strcmp(mode, "2") == 0)) {
+                    encode_memoized_spans(seg, spans, out, mode[0] == '2');
+                    return;
+                }
+            }
             std::vector<int32_t> piece_ids;
             std::string surf;
-            const bool ignore_merges = (pre_type == "minicpm5" || pre_type == "lfm2");
             for (const auto& [st, en] : spans) {
                 if (ignore_merges) {
                     surf.clear();
@@ -1698,14 +1773,7 @@ private:
                         continue;
                     }
                 }
-                piece_ids.clear();
-                piece_ids.reserve(en - st);
-                for (size_t k = st; k < en; ++k) {
-                    int32_t bid = byte_to_id_[static_cast<uint8_t>(seg[k])];
-                    if (bid >= 0) piece_ids.push_back(bid);
-                    else if (unk_id >= 0) piece_ids.push_back(unk_id);
-                }
-                bpe_merge_ids(piece_ids);
+                encode_qwen_piece(seg.substr(st, en - st), piece_ids);
                 out.insert(out.end(), piece_ids.begin(), piece_ids.end());
             }
             return;

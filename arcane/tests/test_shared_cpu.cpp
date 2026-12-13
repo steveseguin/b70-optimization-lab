@@ -2017,6 +2017,10 @@ static void test_tiktoken_model_fixture() {
     assert(tok.piece_bytes(267).empty());
     assert((tok.encode("abc") == std::vector<int32_t>{257}));
     assert((tok.encode("ab") == std::vector<int32_t>{256}));
+    assert((tok.encode("7") == std::vector<int32_t>{55}));
+    assert((tok.encode("az") == std::vector<int32_t>{97, 122}));
+    // No two-byte merge for this code point: emit the raw fallback ranks.
+    assert((tok.encode("\xC3\xA9") == std::vector<int32_t>{195, 169}));
     const std::string sample = "abc aé 😀 中文\n123";
     assert(tok.decode(tok.encode(sample)) == sample);
 
@@ -6457,6 +6461,33 @@ static void run_all() {
 }
 }  // namespace wave10a_sampler
 
+static void test_tokenizer_segment_memo() {
+    const TokenizerTestDir tmp;
+    const auto load = [&](int id) {
+        std::ofstream(tmp.dir / "tokenizer.json")
+            << R"({"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":)" << id
+            << R"(},"merges":[["a","b"]]}})";
+        return b70::GGUFTokenizer::from_hf_dir(tmp.dir.string());
+    };
+    const auto first = load(2), second = load(3);
+    // Spaces and z have no byte IDs here. Each 3-byte " ab" still emits
+    // one merged ID, while " zz" emits none. Never merge across " a b".
+    std::string text;
+    for (int i = 0; i < 512; ++i) text += " ab zz a b";
+    wave8v::EnvGuard memo("ARCANE_TOK_SEGMENT_MEMO");
+    for (const char* mode : {"0", "1", "2"}) {
+        memo.set(mode);
+        for (int id : {2, 3, 2}) {
+            std::vector<int32_t> expected;
+            for (int i = 0; i < 512; ++i) expected.insert(expected.end(), {id, 0, 1});
+            const auto& tok = id == 2 ? first : second;
+            assert(tok.encode(text, false, false) == expected);
+            assert(tok.encode(text, false, true) == expected);
+        }
+    }
+    std::printf("[PASS] Segment memo preserves missing bytes, word boundaries and per-model IDs\n");
+}
+
 int main() {
     test_bf16_split3();
     test_ggml_geometry_and_helpers();
@@ -6503,6 +6534,7 @@ int main() {
     test_live_gguf_headers_readonly();
     test_ple_sharded_bf16_mapping();
     test_bpe_initial_pair();
+    test_tokenizer_segment_memo();
     test_tiktoken_model_fixture();
     test_tiktoken_model_loader();
     wave10a_sampler::run_all();

@@ -27,6 +27,17 @@
 // Router readback (B70_DSV41_PACKED_ROUTER_READBACK=1, default): ids and weights share one [int32 | float] device
 // packet and come back in one waited copy (dsv41_ep::read_ep6_router_packet, from steveseguin PR #357 / #356).
 //
+// Balanced routed MoE (Wave-18I, B70_DSV41_BALANCED_MOE_DPAS=1, default): --mode balanced repacks every I-quant
+// routed bank to the XMX layout of xe2_dsv41_iquant_moe_dpas.hpp in place on its own card (set_quality_mode, empty
+// sequence only) and routes run_local_experts through launch_dsv41_routed_moe_dpas. Block 0's Q2_K down keeps the
+// fused per-hit kernel on the DPAS gate / up activations. Lossless unpacks back to the GGUF layout. While packed the
+// raw GPU-plan route is off (its kernels read the GGUF layout). A failed repack leaves the layout unknown: every
+// chunk and reset() refuse until the process restarts.
+//
+// Host prefix cache (Wave-18I, B70_HOST_CACHE): per rank the raw window rings, the compressed KV source rows [0,
+// pos / ratio) plus the ratio-2 pending pair on odd positions, the source-20 mirrors and the DSpark rings. Restore
+// runs reset() first and replays the Engram history from the prompt's own matched prefix.
+//
 // DSpark speculative decoding (Wave-17J, b70_engine --draft <dspark.gguf> [--spec 1..5] sets B70_DSV41_DSPARK_DRAFT /
 // B70_DSV41_DSPARK_K): deepseek41_dspark.hpp proposes up to k tokens per step from the HC means at the input of
 // blocks 37 / 38 / 39 (taps). The target verifies [cur_tok, drafts] in one exact pass (VerifyScope + independent
@@ -38,9 +49,11 @@
 #include "model_sampling.hpp"
 #include "device.hpp"
 #include "dispatch_m.hpp"
+#include "hc_glue.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_dsv41_hc.hpp"
 #include "xe2_dsv41_moe.hpp"
+#include "xe2_dsv41_iquant_moe_dpas.hpp"
 #include "deepseek41_moe_hits.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "dsv41_ep.hpp"
@@ -285,6 +298,9 @@ class DeepSeek41Graph final : public ModelGraph {
         float *head_in = nullptr, *logits = nullptr;               // rank 5, [head rows, ...] (6 rows with DSpark)
         int32_t* argmax = nullptr;                                 // rank 5
         size_t extra_vram = 0;   // Track A caches allocated outside DeviceContext::alloc_dev
+        // Balanced XMX routed MoE: device workspace (counted by alloc_dev) and a small pageable host stage.
+        dsv41_moe_dpas::Dsv41MoeDpasWorkspace dpas_ws;
+        PageAlignedBuffer<uint8_t> dpas_host_stage;
     };
 
     // ---- configuration --------------------------------------------------------------------------------------------
@@ -292,6 +308,11 @@ class DeepSeek41Graph final : public ModelGraph {
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
     bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
     bool balanced_mode_ = false, balanced_fused_hits = true;
+    // Balanced XMX routed MoE: the env lever, the current routed-bank layout, and whether that layout is known
+    // (false after a failed repack / unpack: chunks and reset() refuse).
+    bool balanced_moe_dpas_ = true;
+    bool moe_xmx_packed_ = false;
+    bool moe_layout_valid_ = true;
     bool ep_place_active_ = false;
     std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> placements_;
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> route_trace_{nullptr, &std::fclose};
@@ -323,6 +344,12 @@ class DeepSeek41Graph final : public ModelGraph {
     int prefill_future_tokens_ = 0;
     int tap_first_ = 0, tap_rows_ = 0;   // this pass: chunk rows [tap_first_, tap_first_ + tap_rows_) feed the taps
     int verify_rows_ = 0;                // > 0 during a verify pass: exact rows + rollback saves
+
+    // ---- host prefix cache: the prompt of the prefill_tokens call in progress (hc_glue::prefill only restores an
+    // entry whose tokens equal its prefix), read by hc_after_restore to replay the Engram history.
+    const int32_t* restore_tokens_ptr_ = nullptr;
+    size_t restore_tokens_n_ = 0;
+    std::vector<int32_t> engram_restore_rows_;
 
     // ---- telemetry ------------------------------------------------------------------------------------------------
     uint64_t n_chunks = 0, n_tokens = 0, n_handoffs = 0, n_hits = 0;
@@ -814,6 +841,85 @@ class DeepSeek41Graph final : public ModelGraph {
         for (const auto& d : devs) check_reserve(d, "after its weights");
     }
 
+    // Balanced XMX routed MoE: repack (want_packed) or unpack every I-quant routed bank in place, the six cards in
+    // parallel. Called by set_quality_mode on an empty sequence only. Every bank must be servable packed: I-quant gate
+    // and up of one type (down either I-quant or a fallback type such as block 0's Q2_K), or no I-quant tensor at all.
+    // A failed conversion leaves banks in either layout: the layout stays unknown (check_chunk / reset() refuse)
+    // and the sequence state invalid.
+    bool sync_moe_xmx_layout(bool want_packed) {
+        using namespace dsv41_graph_detail;
+        if (want_packed == moe_xmx_packed_) return true;
+        if (!moe_layout_valid_)
+            throw std::runtime_error("DeepSeek41: routed-expert layout is unknown after a failed XMX repack");
+        for (int il = 0; il < kLayers; ++il)
+            for (int r = 0; r < kRanks; ++r) {
+                const ExpertBank& e = experts[size_t(il)][size_t(r)];
+                const bool g = dsv41_moe_dpas::is_dsv41_dpas_type(e.gate.type);
+                const bool u = dsv41_moe_dpas::is_dsv41_dpas_type(e.up.type);
+                const bool dn = dsv41_moe_dpas::is_dsv41_dpas_type(e.down.type);
+                if (g ? (e.up.type != e.gate.type) : (u || dn))
+                    throw std::invalid_argument(
+                        "DeepSeek41: block " + std::to_string(il) + " routed bank (gate " + type_name(e.gate.type) +
+                        ", up " + type_name(e.up.type) + ", down " + type_name(e.down.type) +
+                        ") cannot run the XMX routed MoE; set B70_DSV41_BALANCED_MOE_DPAS=0");
+            }
+        for (auto& d : devs) d.q.wait_and_throw();
+        moe_layout_valid_ = false;
+        const double t0 = now_s();
+        std::array<std::thread, kRanks> workers;
+        std::array<std::exception_ptr, kRanks> errors{};
+        std::exception_ptr failure;
+        try {
+            for (int r = 0; r < kRanks; ++r) {
+                workers[size_t(r)] = std::thread([&, r] {
+                    try {
+                        // Worker r touches only devs[r] and experts[*][r].
+                        auto& q = devs[size_t(r)].q;
+                        for (int il = 0; il < kLayers; ++il) {
+                            ExpertBank& e = experts[size_t(il)][size_t(r)];
+                            for (DevWeight* wp : {&e.gate, &e.up, &e.down}) {
+                                if (!dsv41_moe_dpas::is_dsv41_dpas_type(wp->type)) continue;
+                                const bool ok = want_packed
+                                    ? dsv41_moe_dpas::repack_dsv41_moe_to_xmx_gpu_inplace(
+                                          q, wp->type, wp->ptr, wp->n_experts, wp->N, wp->K)
+                                    : dsv41_moe_dpas::unrepack_dsv41_moe_from_xmx_gpu_inplace(
+                                          q, wp->type, wp->ptr, wp->n_experts, wp->N, wp->K);
+                                if (!ok)
+                                    throw std::runtime_error(std::string("DeepSeek41: XMX routed-expert ") +
+                                                             (want_packed ? "repack" : "unpack") + " failed at block " +
+                                                             std::to_string(il) + " rank " + std::to_string(r) +
+                                                             " (" + type_name(wp->type) + ")");
+                            }
+                        }
+                        q.wait_and_throw();
+                    } catch (...) {
+                        errors[size_t(r)] = std::current_exception();
+                    }
+                });
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        for (auto& worker : workers)
+            if (worker.joinable()) worker.join();
+        for (const auto& error : errors)
+            if (!failure && error) failure = error;
+        for (auto& d : devs) {
+            try { d.q.wait_and_throw(); }
+            catch (...) { if (!failure) failure = std::current_exception(); }
+        }
+        if (failure) {
+            state_valid = false;   // moe_layout_valid_ stays false: no chunk or reset() runs on a mixed layout
+            hc.invalidate();
+            std::rethrow_exception(failure);
+        }
+        moe_xmx_packed_ = want_packed;
+        moe_layout_valid_ = true;
+        std::fprintf(stderr, "[DeepSeek41] routed experts %s the XMX layout in %.2f s\n",
+                     want_packed ? "repacked to" : "restored from", now_s() - t0);
+        return true;
+    }
+
     // =================================================================================================================
     // Runtime buffers (count mode with d == nullptr).
     // =================================================================================================================
@@ -886,15 +992,25 @@ class DeepSeek41Graph final : public ModelGraph {
         rk.ex_u = F(kFf);
         rk.ex_a = F(kFf);
         if (M * kTopK > 32) rk.ex_weights_dev = F(M * kTopK);
+        // Balanced XMX MoE: block 0 (I-quant gate / up, Q2_K down) gets every hit's clamped SwiGLU row from the DPAS
+        // kernel in ex_a_batch, [M * 6, 2304] (3.38 MiB per card at the default 64-row chunk).
+        const size_t dpas_a_rows = balanced_moe_dpas_ ? M * size_t(kTopK) : 0;
         if ((!row_invariant || !balanced_fused_hits) && M > 1) {
             const size_t rows = std::min<size_t>(M * kTopK, kExpertBatch);
             rk.ex_x_batch = F(rows * kEmbd);
             rk.ex_g_batch = F(rows * kFf);
             rk.ex_u_batch = F(rows * kFf);
-            rk.ex_a_batch = F(std::max(rows, size_t(fused_routed_hits ? kDsv41HitPackMax : 0)) * kFf);
+            rk.ex_a_batch = F(std::max({rows, size_t(fused_routed_hits ? kDsv41HitPackMax : 0), dpas_a_rows}) * kFf);
             rk.ex_o_batch = F(rows * kEmbd);
-        } else if (fused_routed_hits) {
-            rk.ex_a_batch = F(std::min<size_t>(M * kTopK, kDsv41HitPackMax) * kFf);
+        } else {
+            const size_t a_rows = std::max(
+                fused_routed_hits ? std::min<size_t>(M * kTopK, kDsv41HitPackMax) : size_t{0}, dpas_a_rows);
+            if (a_rows) rk.ex_a_batch = F(a_rows * kFf);
+        }
+        if (balanced_moe_dpas_) {
+            // Dry run (d == nullptr) returns the same device bytes the real allocation takes.
+            b += rk.dpas_ws.allocate(d, max_chunk, max_chunk * kTopK, kEmbd, kFf);
+            if (d) rk.dpas_host_stage.resize(size_t{128} << 10);   // pageable; no malloc_host, no mlock
         }
         bool engram = false;
         for (const Block& bl : blocks) engram |= bl.owner == r && bl.engram >= 0;
@@ -1166,14 +1282,15 @@ class DeepSeek41Graph final : public ModelGraph {
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d ctx=%d kv=f16 row_invariant=%d "
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
-                     "async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d\n",
+                     "async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d balanced_moe_dpas=%d\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
                      int(fused_routed_hits), int(group_routed_hits), int(uniform_cnt_hits), int(fuse_k23_hits),
                      int(ep_comm->direct_combine_enabled()), int(ep_comm->async_combine_enabled()),
                      int(ep_comm->target_gpu_route_enabled()), int(ep_comm->draft_gpu_route_enabled()),
-                     int(ep_comm->gpu_mailbox_ready()));
+                     int(ep_comm->gpu_mailbox_ready()), int(balanced_moe_dpas_));
+        hc.init("DeepSeek41", 1);
     }
 
 public:
@@ -1187,6 +1304,7 @@ public:
         max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
         balanced_fused_hits = env_flag("B70_DSV41_BALANCED_FUSED_HITS", true);
+        balanced_moe_dpas_ = env_flag("B70_DSV41_BALANCED_MOE_DPAS", true);
         fused_routed_hits = env_flag("B70_DSV41_FUSED_HITS", true);
         group_routed_hits = env_flag("B70_DSV41_GROUP_EXPERT_HITS", true);
         uniform_cnt_hits = env_flag("B70_DSV41_HITS_UNIFORM_CNT", true);
@@ -1467,6 +1585,19 @@ private:
         const bool fuse = independent && fused_routed_hits &&
                           e.gate.type == e.up.type && can_fuse_type(e.gate.type);
         const bool fuse_down = fuse && can_fuse_type(e.down.type);
+        // Balanced XMX MoE: a bank with I-quant gate / up was repacked by sync_moe_xmx_layout and only the DPAS
+        // kernels may read it. Its down is DPAS too (scaled by the kernel), or block 0's Q2_K: the fused per-hit down
+        // (scales each hit) when K2/K3 fusion is on, else one GEMM per hit plus one scale pass.
+        const bool dpas_bank = moe_xmx_packed_ && dsv41_moe_dpas::is_dsv41_dpas_type(e.gate.type);
+        if (moe_xmx_packed_ && (dpas_bank ? e.up.type != e.gate.type
+                                          : (dsv41_moe_dpas::is_dsv41_dpas_type(e.up.type) ||
+                                             dsv41_moe_dpas::is_dsv41_dpas_type(e.down.type))))
+            throw std::logic_error("DeepSeek41: block " + std::to_string(b.il) +
+                                   " routed bank cannot run on the XMX layout");
+        const bool dpas_down = dpas_bank && dsv41_moe_dpas::is_dsv41_dpas_type(e.down.type);
+        const bool dpas_fused_fallback = dpas_bank && !dpas_down && independent && fused_routed_hits &&
+                                         can_fuse_type(e.down.type);
+        const bool needs_scale = dpas_bank ? (!dpas_down && !dpas_fused_fallback) : !fuse_down;
         ScaleWeights32 small{};
         std::array<float, kMaxChunk * kTopK> host_weights;
         float* weights = n_hits <= 32 ? small.w : host_weights.data();
@@ -1478,7 +1609,7 @@ private:
             weights[j] = h.weight;
         }
         const float* weights_dev = nullptr;
-        if (n_hits > 32 && !fuse_down) {
+        if (n_hits > 32 && needs_scale) {
             // Wait before launching the rank's GEMMs so this pageable upload
             // never forces the host to wait for all the projections as well.
             q.memcpy(rk.ex_weights_dev, host_weights.data(), size_t(n_hits) * sizeof(float));
@@ -1515,6 +1646,57 @@ private:
                 ++hist_for(M).active_rank_calls;
             }
         };
+        if (dpas_bank) {
+            if (hits_hist) {
+                HitsPhaseHist& hp = hist_for(M);
+                if (dpas_down) ++hp.slices;
+                ++hp.launches_gate_up;
+                hp.total_hits += uint64_t(n_hits);
+                cur_rank_hits_[size_t(rank)] += uint64_t(n_hits);
+                if (dpas_down) ++hp.launches_down_fused;
+            }
+            const bool down_done = dsv41_moe_dpas::launch_dsv41_routed_moe_dpas(
+                q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch, hits, n_hits,
+                M, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, rk.dpas_host_stage);
+            if (down_done != dpas_down)
+                throw std::logic_error("DeepSeek41: XMX routed MoE down contract mismatch at block " +
+                                       std::to_string(b.il));
+            if (!down_done) {
+                // ex_a_batch holds all n_hits clamped SwiGLU rows ([M * 6, 2304] when the lever is on).
+                for (int base = 0; base < n_hits; base += kDsv41HitPackMax) {
+                    const int slice = std::min(n_hits - base, kDsv41HitPackMax);
+                    if (hits_hist) ++hist_for(M).slices;
+                    const float* act = rk.ex_a_batch + size_t(base) * kFf;
+                    if (dpas_fused_fallback) {
+                        Dsv41HitPack36 pack{};
+                        for (int j = 0; j < slice; ++j) {
+                            const auto& h = hits[base + j];
+                            pack.token_idx[j] = uint16_t(h.token_idx);
+                            pack.local_expert[j] = uint16_t(h.local_expert);
+                            pack.weight[j] = h.weight;
+                        }
+                        if (hits_hist) ++hist_for(M).launches_down_fused;
+                        // Scales each hit by pack.weight: no scale pass below.
+                        launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes, act,
+                            out + size_t(base) * kEmbd, pack, slice, kLocalExperts, kEmbd, kFf, group_routed_hits,
+                            uniform_cnt_hits);
+                    } else {
+                        for (int j = 0; j < slice; ++j) {
+                            if (hits_hist) ++hist_for(M).launches_down_q2k;
+                            const auto* w = e.down.ptr + size_t(hits[base + j].local_expert) * e.down.expert_bytes;
+                            launch_gemm(q, e.down.type, w, act + size_t(j) * kFf, out + size_t(base + j) * kEmbd,
+                                        kEmbd, kFf, 1, nullptr, false, false, false, false);
+                        }
+                    }
+                }
+                if (needs_scale) {
+                    if (hits_hist) ++hist_for(M).launches_scale;
+                    launch_dsv41_scale_rows_f32(q, out, n_hits, small, weights_dev);
+                }
+            }
+            record_rank_time();
+            return;
+        }
         // Verification always uses M=1 arithmetic, even with grouped prefill enabled.
         if (independent) {
             if (fuse) {
@@ -1645,9 +1827,10 @@ private:
         };
         // GPU target plans assume contiguous expert IDs. Only remapped blocks
         // and trace collection need host IDs. DSpark has its own route policy.
+        // The GPU-plan kernels read the GGUF layout, never the XMX-repacked banks.
         const auto* place = placement_for(b.il);
         bool all_ranks_fuse_down = !place && !route_trace_ && independent && fused_routed_hits && !hits_hist &&
-                                   ep_comm->can_gpu_route_moe_ep6(M);
+                                   !moe_xmx_packed_ && ep_comm->can_gpu_route_moe_ep6(M);
         for (int r = 0; all_ranks_fuse_down && r < kRanks; ++r) {
             const ExpertBank& er = experts[size_t(b.il)][size_t(r)];
             if (er.gate.type != er.up.type || !can_fuse_type(er.gate.type) || !can_fuse_type(er.down.type)) {
@@ -1811,6 +1994,9 @@ private:
 
     void check_chunk(const int32_t* tokens, int M) const {
         using namespace dsv41_graph_detail;
+        if (!moe_layout_valid_)
+            throw std::runtime_error("DeepSeek41: routed-expert layout is unknown after a failed XMX repack; "
+                                     "restart the engine");
         if (!state_valid)
             throw std::runtime_error("DeepSeek41: the sequence state is invalid after a failed chunk; reset() first");
         if (!tokens || M <= 0 || M > max_chunk || M > max_ctx - cur_pos)
@@ -1825,6 +2011,7 @@ private:
     void fail_closed(size_t hist0) noexcept {
         state_valid = false;
         verify_rows_ = 0;
+        hc.invalidate();   // no snapshot of a partly written state
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
@@ -1921,6 +2108,7 @@ public:
         const int pos0 = cur_pos;
         run_forward(tokens, M, compute_logits ? 1 : 0, false);
         count_forward(M, t0);
+        hc.on_tokens(1, tokens, M);
         if (trace)
             std::fprintf(stderr, "[DeepSeek41] chunk pos=%d M=%d %.1f ms | Engram wait %.3f / %.3f ms total\n", pos0, M,
                          (now_s() - t0) * 1e3, double(engram_wait_ns[0]) * 1e-6, double(engram_wait_ns[1]) * 1e-6);
@@ -2006,7 +2194,9 @@ public:
         } catch (const sampler::JsonDeadEnd&) {
             // Rows 0 .. row are genuine (each matched the previous row's pick): keep them, as forward_chunk keeps a
             // chunk whose selection dead-ends, then report.
-            commit_verified(pos0, hist0, M, std::min(row, M - 1) + 1, t0);
+            const int kept = std::min(row, M - 1) + 1;
+            commit_verified(pos0, hist0, M, kept, t0);
+            hc.on_tokens(1, batch.data(), kept);
             throw;
         } catch (...) {
             fail_closed(hist0);
@@ -2017,6 +2207,7 @@ public:
                sampled[size_t(accepted)] == batch[size_t(accepted) + 1])
             ++accepted;
         commit_verified(pos0, hist0, M, accepted + 1, t0);
+        hc.on_tokens(1, batch.data(), accepted + 1);   // positions pos0 .. pos0 + accepted hold batch[0 .. accepted]
         out_tokens.assign(sampled.begin(), sampled.begin() + accepted + 1);
         ++spec_steps;
         spec_drafted += uint64_t(nd);
@@ -2031,6 +2222,12 @@ public:
     }
 
     void reset() override {
+        if (!moe_layout_valid_)
+            throw std::runtime_error("DeepSeek41: routed-expert layout is unknown after a failed XMX repack; "
+                                     "restart the engine");
+        // Fail closed until every cache is cleared (also the host-cache restore path: hc_before_restore).
+        state_valid = false;
+        hc.invalidate();
         for (auto& d : devs) d.q.wait_and_throw();
         engram_reader->invalidate_pending();
         engram_hist->reset();
@@ -2051,6 +2248,7 @@ public:
         last_commit20 = {};
         verify_rows_ = tap_first_ = tap_rows_ = 0;
         state_valid = true;
+        hc.on_reset();
     }
 
     void set_prefill_future_tokens(int n_future_tokens) override { prefill_future_tokens_ = std::max(0, n_future_tokens); }
@@ -2062,13 +2260,111 @@ public:
     int slot_ctx_limit() const override { return max_ctx; }
     int max_prefill_chunk() const override { return max_chunk; }
     int active_moe_top_k() const override { return cfg.expert_used_count; }
-    // UniversalEngine calls this after construction and on an empty sequence for O mode.
+    // UniversalEngine calls this after construction and on an empty sequence for O mode. Balanced (with
+    // B70_DSV41_BALANCED_MOE_DPAS=1) repacks the I-quant routed banks to the XMX layout; Lossless restores the GGUF
+    // layout. A failed conversion throws and leaves the engine unusable (fail closed).
     bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
-        if (cur_pos != 0) return false;
+        if (cur_pos != 0 || !moe_layout_valid_) return false;
         if (mode != static_cast<int>(QualityMode::Lossless) && mode != static_cast<int>(QualityMode::Balanced))
             return false;
-        balanced_mode_ = mode == static_cast<int>(QualityMode::Balanced);
+        const bool want_bal = mode == static_cast<int>(QualityMode::Balanced);
+        sync_moe_xmx_layout(want_bal && balanced_moe_dpas_);
+        balanced_mode_ = want_bal;
         return true;
+    }
+
+    // ---- host prefix cache (B70_HOST_CACHE), hc_glue contract ---------------------------------------------------------
+    hc_glue::GraphHostCache hc;
+
+    void set_serve_mode(bool serve) override {
+        hc.serve_mode = serve;
+        hc.init("DeepSeek41", 1);
+    }
+    bool supports_host_prefill() const override { return true; }
+    PrefillCacheStats last_prefill_stats() const override { return hc.last; }
+    int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk_in) override {
+        // hc_glue::prefill restores only an entry whose tokens equal tokens[0, pos): hc_after_restore replays the
+        // Engram history from them. Cleared on every exit.
+        struct RestoreTokens {
+            DeepSeek41Graph& g;
+            ~RestoreTokens() {
+                g.restore_tokens_ptr_ = nullptr;
+                g.restore_tokens_n_ = 0;
+            }
+        } guard{*this};
+        restore_tokens_ptr_ = tokens;
+        restore_tokens_n_ = n;
+        return hc_glue::prefill(*this, tokens, n, max_chunk_in, max_chunk);
+    }
+    void finish_request() override {
+        if (hc.active(1)) (void)hc_glue::save_snapshot(*this, -1);
+    }
+
+    int hc_wide_slots() const noexcept { return 1; }
+    int hc_max_ctx() const noexcept { return max_ctx; }
+    HostCacheKey hc_key() const noexcept {
+        HostCacheKey k = hc_glue::make_key(false);
+        k.quality_mode = balanced_mode_ ? 1 : 0;
+        k.moe_top_k = moe_xmx_packed_ ? 1 : 0;          // routed MoE arithmetic: GGUF-layout kernels vs XMX DPAS
+        k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
+        k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
+        return k;
+    }
+    int hc_ranks() const noexcept { return dsv41_graph_detail::kRanks; }
+    sycl::queue& hc_queue(int r) { return devs[size_t(r)].q; }
+
+    // Rank r's sequence state at position pos (1 <= pos <= max_ctx), in a fixed order: per owned block the raw window
+    // ring (all 128 slots), and for a KV source its compressed rows [0, pos / ratio) plus, for ratio 2 at an odd
+    // position, the pending pair row; the source-20 mirror rows on ranks 4 / 5; the three DSpark rings on rank 5.
+    // Per-chunk state (top-k rows, candidate blocks, taps, verify rollback saves) is rebuilt by the next pass.
+    template <class Fn>
+    size_t hc_visit(int r, int pos, Fn&& fn) {
+        using namespace dsv41_graph_detail;
+        size_t off = 0;
+        auto emit = [&](void* p, size_t bytes) {
+            if (!p || bytes == 0) return;
+            fn(p, off, bytes, false);
+            off += bytes;
+        };
+        const size_t P = size_t(std::max(pos, 0));
+        constexpr size_t row_bytes = size_t(dsv41_attn::kCompRowHalfs) * sizeof(sycl::half);
+        for (const Block& b : blocks) {
+            if (b.owner != r) continue;
+            emit(windows[size_t(b.il)].ring_f16, size_t(kSwa) * kHeadDim * sizeof(sycl::half));
+            if (!b.kv_source) continue;
+            const auto& src = sources[size_t(b.il)];
+            emit(src.rows_f16, P / size_t(b.ratio) * row_bytes);
+            if (b.ratio == 2 && P % 2 != 0) {
+                emit(src.pending_kv, size_t(kHeadDim) * sizeof(float));
+                emit(src.pending_gate, size_t(kHeadDim) * sizeof(float));
+            }
+        }
+        for (int i = 0; i < 2; ++i)
+            if (r == dsv41_ep::kSource20MirrorRanks[size_t(i)])
+                emit(mirrors[size_t(i)].rows_f16, P / size_t(blocks[size_t(kCandSource)].ratio) * row_bytes);
+        if (dspark && r == dsv41_ep::kHeadOwnerRank)
+            for (int s = 0; s < DeepSeek41DsparkDrafter::kStages; ++s)
+                emit(dspark->stage_ring(s),
+                     size_t(DeepSeek41DsparkDrafter::kInjectMax) * kHeadDim * sizeof(sycl::half));
+        return off;
+    }
+    void hc_copy(int r, bool to_dev, void* dev, uint8_t* host, size_t bytes, bool vmm) {
+        hc_glue::copy_slice(devs[size_t(r)].q, to_dev, dev, host, bytes, vmm, nullptr, 0);
+    }
+    // reset() waits every queue, clears the rings / rows / pending state, the Engram history and reader, the GPU route
+    // state and the per-chunk selection state before the blobs land.
+    void hc_before_restore(int /*pos*/) { reset(); }
+    void hc_after_restore(int pos) {
+        if (pos <= 0 || pos > max_ctx || !restore_tokens_ptr_ || size_t(pos) > restore_tokens_n_)
+            throw std::runtime_error("DeepSeek41: host-cache restore without the matching prompt tokens");
+        // The Engram hashes read the last four tokens at every position: replay the matched prefix in bounded slices
+        // (same history as one push of pos tokens, at most 4,096 x 48 rows of scratch).
+        engram_hist->reset();
+        constexpr size_t kReplay = 4096;
+        for (size_t off = 0; off < size_t(pos); off += kReplay)
+            engram_hist->push_batch(restore_tokens_ptr_ + off, nullptr, std::min(kReplay, size_t(pos) - off),
+                                    engram_restore_rows_);
+        cur_pos = pos;
     }
     size_t total_vram_bytes() const override {
         size_t bytes = ep_comm ? ep_comm->total_exchange_bytes() : 0;
