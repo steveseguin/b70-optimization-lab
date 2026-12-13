@@ -3355,6 +3355,19 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             self.plan()
         self.assertNotIn("--draft", self.plan(spec=0).command)
 
+    def test_info_without_safe_vram_preserves_required_ep_topology(self):
+        # A detected but unclassified card cannot establish a safe VRAM budget.
+        unknown = hardware.GpuInfo(0, "0000:01:00.0", "0x8086", "0xffff", "Unknown Intel GPU", False, 0)
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[unknown]):
+            info = planner.estimate_model_info(self.entry, planner.LaunchOptions(use_vision="auto"))
+        self.assertEqual(info["rank_count"], 6)
+        self.assertEqual(info["cards"], [])
+        self.assertIsNone(info["recommended_cards"])
+        self.assertIsNone(info["fits_vram"])
+        self.assertIsNone(info["headroom_per_rank_gib"])
+        self.assertIn("No usable GPU memory budget is known.", info["warnings"])
+        self.assertFalse(any("Try a shorter context" in w for w in info["warnings"]))
+
     def test_info_plans_six_cards_and_excludes_the_engram_shard(self):
         with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
             for quality in ("lossless", "balanced"):
