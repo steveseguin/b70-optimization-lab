@@ -228,7 +228,11 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture="qwen4exp",
             aliases=["qwen4", "qwen4-35b", "qwen4-35b-a3b-ud-q4-k-xl"],
-            summary="UD-Q4_K_XL GGUF on the unified native Xe2 Arcane runtime (ESIMD XMX DPAS grouped-MoE; DFlash-2 or adaptive MTP; direct GPU P2P + fused HC on TP2/TP4). Local XeBit4 safetensors dirs and GSQ-RCO-IQ3_S GGUFs also run on the direct engine. Lossless FP16 KV by default; balanced/speed opt-in; chatml_qwen tool calls.",
+            summary="UD-Q4_K_XL and GSQ-RCO-IQ3_S GGUFs or XeBit4 safetensors on native Xe2 Arcane. "
+                    "Lossless FP16 KV by default, optional balanced/speed modes and chatml_qwen tool calls. "
+                    "Use adaptive MTP or --dflash <dir> with nxtlvltech/DBlaze-FT-Qwen4-35B-A3B "
+                    "(preferred for XeBit4 and agent/tool-calling) or RadixArk/Qwen4-35B-A3B-Dflash2 "
+                    "(preferred for non-agentic GGUF workloads).",
             verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), DFlash-2: 252.8 lossless / 274.0 balanced / 315.1 speed tok/s (1x) | 329.5 / 385.8 / 457.9 (2x) | LocalMaxxing v1.1 (4K ctx, FP16 KV): 165.13 (1x), 202.30 (2x), 262.27 (4x)",
             min_b70_cards=1,
             hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
@@ -490,6 +494,59 @@ def _find_sidecars(main_gguf: Path, files: list[ModelFileSpec] | None = None) ->
     return best(drafters), best(projectors)
 
 
+def is_dflash2_dir(path: str | Path | None) -> bool:
+    """Recognize a local DFlash-2 checkpoint by its config and weight shards."""
+    if not path:
+        return False
+    try:
+        directory = Path(path).expanduser()
+        config = directory / "config.json"
+        if not directory.is_dir() or not config.is_file():
+            return False
+        cfg = json.loads(config.read_text(encoding="utf-8"))
+        architectures = cfg.get("architectures") if isinstance(cfg, dict) else None
+        return (isinstance(architectures, list) and "DFlash2DraftModel" in architectures
+                and any(p.suffix.lower() == ".safetensors" and p.is_file() for p in directory.iterdir()))
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def find_qwen4_dflash_dirs(model_path: str | Path | None, *, prefer_dblaze: bool = True) -> list[str]:
+    """Search only beside the target and, for nested GGUFs, beside the quant folder."""
+    if not model_path:
+        return []
+    rp = Path(model_path).expanduser().resolve()
+    parents = [rp.parent]
+    if rp.is_file() and rp.suffix.lower() == ".gguf":
+        quant_prefixes = ("ud-", "ud_", "q", "iq", "bf16", "fp16", "fp32")
+        if rp.parent.name.lower().startswith(quant_prefixes) or "qwen4" in rp.parent.parent.name.lower():
+            parents.append(rp.parent.parent)
+    elif not rp.is_dir():
+        return []
+
+    matches = []
+    for parent in parents:
+        try:
+            for d in parent.iterdir():
+                name = d.name.lower()
+                if not any(tag in name for tag in ("qwen4", "dflash", "dblaze")) or d == rp:
+                    continue
+                if is_dflash2_dir(d):
+                    resolved = d.resolve()
+                    if resolved != rp:
+                        matches.append((("dblaze" in name) != prefer_dblaze, name, str(resolved)))
+        except OSError:
+            continue
+    return list(dict.fromkeys(path for _, _, path in sorted(matches)))
+
+
+def _gguf_sidecars(p: Path, arch: str, files: list[ModelFileSpec] | None = None) -> tuple[str | None, str | None]:
+    drafter, vision = _find_sidecars(p, files)
+    if arch == "qwen4exp" and drafter is None:
+        drafter = next(iter(find_qwen4_dflash_dirs(p, prefer_dblaze=False)), None)
+    return drafter, vision
+
+
 def _scan_local_ggufs(search_dirs: list[Path]) -> list[Path]:
     ggufs: list[Path] = []
     seen: set[str] = set()
@@ -552,7 +609,7 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
                 entry.local_path = str(hit)
                 entry.size_bytes = split_shard_total_bytes(hit)
                 matched_paths.add(str(hit.resolve()))
-                entry.drafter_path, entry.vision_path = _find_sidecars(hit, entry.files)
+                entry.drafter_path, entry.vision_path = _gguf_sidecars(hit, entry.architecture, entry.files)
 
     # Add any other discovered local main GGUFs automatically as Tier 1 (if arch matches) or Tier 2
     for p in local_ggufs:
@@ -573,7 +630,7 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
         else:
             tier, engine, rel = 2, "llama-server", None
         slug = p.stem.lower().replace("_", "-")
-        drafter, vision = _find_sidecars(p)
+        drafter, vision = _gguf_sidecars(p, arch)
         entries.append(
             ModelEntry(
                 id=slug,
@@ -625,6 +682,11 @@ def safetensors_dir_arch(path: Path) -> str:
 
 def _safetensors_dir_entry(p: Path) -> ModelEntry:
     rp = p.resolve()
+    if is_dflash2_dir(rp):
+        raise ValueError(
+            f"{rp} is a Qwen4 DFlash-2 drafter directory (DFlash2DraftModel), not a target model; "
+            f"pass it via --dflash {rp} alongside a Qwen4 target model."
+        )
     shards = sorted(f for f in rp.iterdir() if f.is_file() and f.suffix.lower() == ".safetensors")
     idx_file = rp / "model.safetensors.index.json"
     if idx_file.is_file():
@@ -658,6 +720,7 @@ def _safetensors_dir_entry(p: Path) -> ModelEntry:
         architecture=arch,
         summary=f"Local safetensors checkpoint ({arch}, {len(shards)} shard(s))",
         local_path=str(rp),
+        drafter_path=next(iter(find_qwen4_dflash_dirs(rp, prefer_dblaze=True)), None),
         size_bytes=sum(f.stat().st_size for f in shards),
         release=B70_UNIVERSAL_RELEASE,
     )
@@ -678,7 +741,7 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
             tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
         else:
             tier, engine, rel = 2, "llama-server", None
-        drafter, vision = _find_sidecars(p)
+        drafter, vision = _gguf_sidecars(p, arch)
         return ModelEntry(
             id=p.stem.lower().replace("_", "-"),
             name=meta.get("name") or p.stem,

@@ -1,4 +1,4 @@
-"""b70 CLI entrypoint: doctor, info, list, pull, run, serve, switch, ps, stop, bench."""
+"""b70 CLI entrypoint: doctor, info, list, pull, plan, run, serve, switch, ps, stop, bench."""
 from __future__ import annotations
 
 import argparse
@@ -42,6 +42,7 @@ from .planner import (
     build_launch_plan,
     estimate_model_info,
     is_safetensors_model_dir,
+    normalize_dflash_dir,
     normalize_draft,
     normalize_mtp_weights,
     parse_ctx_size,
@@ -145,6 +146,10 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         "sequence per replica, no --mtp/--draft). 0 disables; omitted uses the engine default.",
     )
     p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
+    p.add_argument("--dflash", metavar="DIR",
+                   help="Qwen4 DFlash-2 safetensors drafter directory (1..8 slots). Overrides local discovery.")
+    p.add_argument("--dflash-spec", type=int, choices=range(1, 8),
+                   help="Maximum drafts per step for an explicit or auto-discovered Qwen4 DFlash-2 drafter.")
     p.add_argument(
         "--draft",
         type=str,
@@ -252,6 +257,8 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         mtp=getattr(args, "mtp", None),
         mtp_weights=getattr(args, "mtp_weights", None),
         draft=normalize_draft(getattr(args, "draft", None)),
+        dflash=normalize_dflash_dir(getattr(args, "dflash", None)),
+        dflash_spec=getattr(args, "dflash_spec", None),
         lookup=getattr(args, "lookup", None),
         mtp_adaptive=bool(getattr(args, "mtp_adaptive", False)),
         mtp_tau=getattr(args, "mtp_tau", None),
@@ -496,6 +503,22 @@ def cmd_pull(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_plan(args: argparse.Namespace) -> int:
+    """Preview the worker command without starting a model or exposing its environment."""
+    opts = _opts_from_args(args)
+    entry = resolve_model(args.model)
+    plan = build_launch_plan(entry, opts)
+    try:
+        if plan.quality_warning:
+            print(f"WARNING: {plan.quality_warning}", file=sys.stderr)
+        print(plan.topology_label)
+        print(plan.fidelity_badge)
+        print(subprocess.list2cmdline(plan.command) if WINDOWS else shlex.join(plan.command))
+        return 0
+    finally:
+        plan.cleanup_temp_files()
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     opts = _opts_from_args(args)
     entry = _ensure_model_present(args.model, yes=args.yes, opts=opts)
@@ -574,6 +597,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
     draft = normalize_draft(getattr(args, "draft", None))
     if draft is not None and not args.model:
         raise ValueError("--draft requires an initial model for serve")
+    if getattr(args, "dflash", None) is not None and not args.model:
+        raise ValueError("--dflash requires an initial model for serve")
+    if getattr(args, "dflash_spec", None) is not None and not args.model:
+        raise ValueError("--dflash-spec requires an initial model for serve")
     if getattr(args, "lookup", None) is not None and not args.model:
         raise ValueError("--lookup requires an initial model for serve")
     if not args.model and (
@@ -611,6 +638,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "mtp": args.mtp,
             "mtp_weights": mtp_weights,
             "draft": draft,
+            "dflash": opts.dflash,
+            "dflash_spec": opts.dflash_spec,
             "lookup": getattr(args, "lookup", None),
             "mtp_adaptive": args.mtp_adaptive,
             "mtp_tau": args.mtp_tau,
@@ -658,6 +687,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--mtp-weights", mtp_weights])
         if draft is not None:
             cmd.extend(["--draft", draft])
+        if initial_load and initial_load["dflash"] is not None:
+            cmd.extend(["--dflash", initial_load["dflash"]])
+        if initial_load and initial_load["dflash_spec"] is not None:
+            cmd.extend(["--dflash-spec", str(initial_load["dflash_spec"])])
         if getattr(args, "lookup", None) is not None:
             cmd.extend(["--lookup", str(args.lookup)])
         if args.mtp_adaptive:
@@ -779,6 +812,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "mtp": args.mtp,
         "mtp_weights": normalize_mtp_weights(getattr(args, "mtp_weights", None)),
         "draft": normalize_draft(getattr(args, "draft", None)),
+        "dflash": normalize_dflash_dir(getattr(args, "dflash", None)),
+        "dflash_spec": getattr(args, "dflash_spec", None),
         "lookup": getattr(args, "lookup", None),
         "mtp_adaptive": args.mtp_adaptive,
         "mtp_tau": args.mtp_tau,
@@ -1139,7 +1174,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     cmd.extend(["--cards", cards] if cards else ["--gpus", str(info["rank_count"])])
     draft = info["drafter"]
     if draft["path"]:
-        cmd.extend(["--draft", draft["path"]])
+        cmd.extend(["--dflash" if entry.architecture.lower() == "qwen4exp" else "--draft", draft["path"]])
     elif draft["kind"] == "PromptLookup":
         cmd.extend(["--lookup", "4"])
     info["launch_command"] = subprocess.list2cmdline(cmd) if WINDOWS else shlex.join(cmd)
@@ -1282,6 +1317,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_update = sub.add_parser("update", help="Install this CLI's pinned Arcane engine (same as pull --engine-only).")
     p_update.set_defaults(func=cmd_pull, engine_only=True, force=False, tarball=None)
+
+    p_plan = sub.add_parser("plan", help="Preview the worker command for a locally installed model.")
+    p_plan.add_argument("model", help="Catalog ID, alias, GGUF path or local safetensors directory.")
+    _add_launch_args(p_plan)
+    p_plan.set_defaults(func=cmd_plan)
 
     p_run = sub.add_parser("run", help="Start a model and chat interactively (or run a one-shot --prompt).")
     p_run.add_argument("model", help="Model ID, alias, or path to any .gguf file.")

@@ -12,7 +12,7 @@ import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -181,7 +181,11 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
     flag = "--draft" if plan.backend == "inkling2" else "--dflash"
     if flag == "--dflash" and arch.lower() != "qwen4exp":
         raise ValueError("DFlash requires Inkling-2 or qwen4exp")
-    if (plan.env.get("B70_MTP_WEIGHTS") or "--mtp-weights" in cmd
+    if not payload.get("use_drafter", True):
+        raise ValueError("DFlash cannot be combined with --no-drafter")
+    if flag == "--dflash" and "--draft" in cmd:
+        raise ValueError("--dflash cannot be combined with --draft")
+    if (plan.env.get("B70_MTP_WEIGHTS") or "--mtp-weights" in cmd or "--mtp-adaptive" in cmd
             or ("--mtp" in cmd and int(cmd[cmd.index("--mtp") + 1]) > 0)):
         raise ValueError("DFlash cannot be combined with MTP")
     if "--lookup" in cmd and int(cmd[cmd.index("--lookup") + 1]) > 0:
@@ -195,16 +199,28 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
         draft = Path(path).expanduser().resolve()
         if not (draft.is_file() if flag == "--draft" else draft.is_dir()):
             raise ValueError(f"Invalid {flag} path: {draft}")
-        if not _server_supports_flag(Path(cmd[1]), flag):
-            raise ValueError(f"Installed Arcane bundle does not support {flag}")
         if flag in cmd:
             cmd[cmd.index(flag) + 1] = str(draft)
-        else:
+        elif _server_supports_flag(Path(cmd[1]), flag):
+            if flag == "--dflash":
+                # An older dashboard override can arrive after the MTP plan was built.
+                mtp_label = "mtp=auto"
+                if "--mtp" in cmd:
+                    i = cmd.index("--mtp")  # Positive depths were rejected above.
+                    mtp_label = "mtp=0"
+                    del cmd[i:i + 2]
+                label = f"dflash2={draft.name}"
+                plan.topology_label = plan.topology_label.replace(mtp_label, label)
+                plan.fidelity_badge += f" | {label}"
             cmd.extend([flag, str(draft)])
+        else:
+            raise ValueError(f"Installed Arcane bundle does not support {flag}")
     if depth is not None:
         if type(depth) is not int or not 1 <= depth <= 7 or flag not in cmd:
             raise ValueError("dflash_spec requires a DFlash drafter and a depth of 1..7")
-        if "--spec" in cmd:
+        if "--dflash-spec" in cmd:
+            cmd[cmd.index("--dflash-spec") + 1] = str(depth)
+        elif "--spec" in cmd:
             cmd[cmd.index("--spec") + 1] = str(depth)
         elif _server_supports_flag(Path(cmd[1]), "--dflash-spec"):
             cmd.extend(["--dflash-spec", str(depth)])
@@ -519,12 +535,25 @@ class DaemonController:
             raise ValueError("lookup must be an integer from 0 to 7")
         raw_draft = normalize_draft(payload.get("draft"))
         raw_dflash = payload.get("dflash")
-        if lookup_raw and (raw_dflash or payload.get("dflash_spec") is not None):
+        depth = payload.get("dflash_spec")
+        if lookup_raw and (raw_dflash or depth is not None):
             raise ValueError("lookup (prompt lookup) cannot be combined with dflash or dflash_spec")
         if raw_draft is not None and raw_dflash and str(raw_dflash).strip():
             dflash_resolved = str(Path(str(raw_dflash)).expanduser().resolve())
             if dflash_resolved != raw_draft:
                 raise ValueError("Cannot specify conflicting 'draft' and 'dflash' paths in the same load request")
+        # CLI callers validate --dflash before posting. The older dashboard API
+        # also accepts Inkling GGUFs and Qwen4 directories without HF metadata.
+        dashboard_dflash = False
+        if isinstance(raw_dflash, str) and raw_dflash.strip():
+            path = Path(raw_dflash).expanduser()
+            if entry.engine == "inkling2" and path.is_file():
+                dashboard_dflash = True
+            elif (entry.engine == "b70-universal" and entry.architecture == "qwen4exp"
+                  and path.is_dir() and not (path / "config.json").exists()):
+                dashboard_dflash = True
+                # Do not auto-select a sibling over an explicit dashboard path.
+                entry = replace(entry, drafter_path=None)
         opts = LaunchOptions(
             quality=str(payload.get("quality") or ("balanced" if kv == "q8_0" else "lossless")),
             strict_quality=bool(payload.get("strict_quality", False)),
@@ -547,7 +576,9 @@ class DaemonController:
             mtp=int(mtp_raw) if mtp_raw is not None else None,
             # Validate before a switch or same-name load stops the existing worker.
             mtp_weights=validate_mtp_weights(entry, payload.get("mtp_weights")),
-            draft=normalize_draft(payload.get("draft")),
+            draft=raw_draft,
+            dflash=None if dashboard_dflash else raw_dflash,
+            dflash_spec=None if dashboard_dflash else depth,
             lookup=lookup_raw,
             mtp_adaptive=bool(payload.get("mtp_adaptive", False)),
             mtp_tau=float(mtp_tau_raw) if mtp_tau_raw is not None else None,

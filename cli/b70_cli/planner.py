@@ -35,6 +35,7 @@ from .catalog import (
     _model_tokens,
     embedded_mtp_layers,
     gguf_prism_quants,
+    is_dflash2_dir,
 )
 from .downloader import (
     find_installed_inkling2_engine,
@@ -153,6 +154,22 @@ class LaunchOptions:
     vision_helper_mode: str = "auto"
     audio_helper: str | None = None  # URL, asr[:<model>], whisper:[<server-bin>::]<model.bin>, or cmd:<template>
     video_audio: bool = False         # Transcribe video_url soundtracks via --audio-helper ([Video Audio])
+    dflash: str | None = None         # Qwen4 DFlash-2 safetensors directory
+    dflash_spec: int | None = None    # Maximum drafts per step (1..7)
+
+
+def normalize_dflash_dir(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--dflash requires a non-empty directory path")
+    path = Path(raw).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"--dflash directory not found: {path}")
+    if not is_dflash2_dir(path):
+        raise ValueError(f"--dflash expects a Qwen4 DFlash-2 directory with DFlash2DraftModel "
+                         f"in config.json and .safetensors weights: {path}")
+    return str(path.resolve())
 
 
 def normalize_mtp_weights(raw: str | None) -> str | None:
@@ -686,6 +703,8 @@ class Inkling2Adapter:
         return 0
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        if opts.dflash is not None or opts.dflash_spec is not None:
+            raise ValueError("Inkling-2 uses --draft <dflash2.gguf> instead of --dflash or --dflash-spec")
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
         if opts.mtp not in (None, 0):
             raise ValueError("Inkling-2 does not support --mtp; use --draft for its DFlash-2 drafter")
@@ -1217,18 +1236,44 @@ class B70UniversalAdapter:
         if not entry.local_path or not (Path(entry.local_path).is_file() or is_safetensors_model_dir(entry.local_path)):
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         draft_path = _checked_draft(opts)
-        arch_draft = (entry.architecture or "").lower()
+        arch_low = (entry.architecture or "").lower()
         if opts.slots is not None and (opts.slots < 1 or opts.slots > 32):
             raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
-        if arch_draft in B70_UNIVERSAL_LFM_ARCHS and opts.slots not in (None, 1):
+        if arch_low in B70_UNIVERSAL_LFM_ARCHS and opts.slots not in (None, 1):
             raise ValueError(
-                f"Architecture '{arch_draft}' requires --slots 1; use --replicas for concurrent requests."
+                f"Architecture '{arch_low}' requires --slots 1; use --replicas for concurrent requests."
             )
+        if opts.slots is not None:
+            eff_slots = opts.slots
+        elif opts.profile == "concurrent" and arch_low not in B70_UNIVERSAL_LFM_ARCHS:
+            eff_slots = max(1, min(32, int(opts.concurrency)))
+        else:
+            # LFM3 / LFM2.5 support parallel requests via replicas, not wide slots.
+            eff_slots = 1
+
+        _validate_lookup_opt(opts.lookup)
+        explicit_dflash = normalize_dflash_dir(opts.dflash)
+        if opts.dflash_spec is not None and (type(opts.dflash_spec) is not int or not 1 <= opts.dflash_spec <= 7):
+            raise ValueError("--dflash-spec must be an integer in 1..7")
+        if explicit_dflash is not None:
+            if arch_low != "qwen4exp":
+                raise ValueError("--dflash requires a Qwen4 (qwen4exp) target model")
+            if not opts.use_drafter:
+                raise ValueError("--dflash cannot be combined with --no-drafter")
+            if draft_path is not None:
+                raise ValueError("--dflash and --draft are mutually exclusive")
+            if opts.lookup:
+                raise ValueError("--dflash cannot be combined with --lookup > 0")
+            if (opts.mtp is not None and opts.mtp > 0) or opts.mtp_adaptive or mtp_weights_path is not None:
+                raise ValueError("--dflash cannot be combined with --mtp > 0, --mtp-adaptive or --mtp-weights")
+            if eff_slots > 8:
+                raise ValueError(f"--dflash requires --slots 1..8 (got {eff_slots})")
         if draft_path is not None:
-            if arch_draft not in DRAFT_UNIVERSAL_ARCHS:
+            if arch_low not in DRAFT_UNIVERSAL_ARCHS:
                 raise ValueError(
                     f"--draft takes an external MTP drafter GGUF for Gemma-4 or Qwen3.5–3.8 (or the Inkling-2 "
-                    f"DFlash-2 drafter); got arch={entry.architecture!r}. Qwen4 uses --mtp / --mtp-weights."
+                    f"DFlash-2 drafter); got arch={entry.architecture!r}. Qwen4 uses --mtp / --mtp-weights "
+                    "(or --dflash <dir> for a Qwen4 DFlash-2 drafter directory)."
                 )
             if opts.mtp is not None and opts.mtp > DRAFT_MTP_MAX:
                 raise ValueError(f"Invalid --mtp {opts.mtp} with --draft; the MTP drafter depth is 0..{DRAFT_MTP_MAX}")
@@ -1237,7 +1282,21 @@ class B70UniversalAdapter:
         if not engine_dir:
             engine_dir = install_universal_release(entry.release)
 
-        arch_low = (entry.architecture or "").lower()
+        server_py = engine_dir / "serve" / "universal_server.py"
+        eff_dflash = explicit_dflash
+        if explicit_dflash is not None:
+            if not _server_supports_flag(server_py, "--dflash"):
+                raise ValueError("Installed Arcane bundle does not support --dflash; update the B70 runtime release.")
+        elif (arch_low == "qwen4exp" and opts.use_drafter and opts.mtp is None and not opts.mtp_adaptive
+              and mtp_weights_path is None and not opts.lookup and eff_slots <= 8
+              and is_dflash2_dir(entry.drafter_path) and _server_supports_flag(server_py, "--dflash")):
+            eff_dflash = entry.drafter_path
+        if opts.dflash_spec is not None:
+            if eff_dflash is None:
+                raise ValueError("--dflash-spec requires --dflash <dir> (or an auto-discovered Qwen4 DFlash-2 drafter)")
+            if not _server_supports_flag(server_py, "--dflash-spec"):
+                raise ValueError("Installed Arcane bundle does not support --dflash-spec; update the B70 runtime release.")
+
         quality_warning: str | None = None
         if opts.quality == "lossless":
             kv_arg = "f16"
@@ -1342,13 +1401,6 @@ class B70UniversalAdapter:
         if eff_mtp is None and not opts.use_drafter and arch_low == "qwen4exp":
             eff_mtp = 0
 
-        if opts.slots is not None:
-            eff_slots = opts.slots
-        elif opts.profile == "concurrent" and arch_low not in B70_UNIVERSAL_LFM_ARCHS:
-            eff_slots = max(1, min(32, int(opts.concurrency)))
-        else:
-            # LFM3 / LFM2.5 (lfm2, lfm2moe) support parallel requests via replicas, not wide slots.
-            eff_slots = 1
         engine_bin = executable(engine_dir / "bin" / "b70_engine")
         if eff_mtp and draft_path is None and arch_low != "qwen4exp" and not opts.lookup:
             if arch_low not in QWEN35_EMBEDDED_MTP_ARCHS or not embedded_mtp_layers(entry):
@@ -1366,9 +1418,7 @@ class B70UniversalAdapter:
             eff_mtp = QWEN35_EMBEDDED_MTP_DEFAULT
         tok_bin = executable(engine_dir / "bin" / "tokhelper")
         on_card = engine_dir / "scripts" / "on-card.sh"
-        server_py = engine_dir / "serve" / "universal_server.py"
         tok_arg = "native" if (arch_low == "qwen4exp" or not tok_bin.is_file()) else str(tok_bin)
-        _validate_lookup_opt(opts.lookup)
         if opts.lookup is not None and opts.lookup > 0:
             if arch_low not in PROMPT_LOOKUP_ARCHS:
                 raise ValueError(
@@ -1435,7 +1485,11 @@ class B70UniversalAdapter:
             cmd.extend(["--replicas", str(len(replica_groups)), "--replica-cards", ";".join(replica_groups)])
         elif len(cards) > 1:
             cmd.extend(["--cards", ",".join(map(str, cards))])
-        if eff_mtp is not None:
+        if eff_dflash is not None:
+            cmd.extend(["--dflash", eff_dflash])
+            if opts.dflash_spec is not None:
+                cmd.extend(["--dflash-spec", str(opts.dflash_spec)])
+        elif eff_mtp is not None:
             cmd.extend(["--mtp", str(eff_mtp)])
         if mtp_weights_path is not None:
             preflight_mtp_weights_bundle(entry, engine_dir=engine_dir)
@@ -1494,7 +1548,11 @@ class B70UniversalAdapter:
             env["B70_MTP_WEIGHTS"] = mtp_weights_path
 
         extra_lbl = []
-        if eff_mtp is not None:
+        if eff_dflash is not None:
+            label = f"dflash2={Path(eff_dflash).name}"
+            extra_lbl.append(label)
+            fidelity_badge += f" | {label}"
+        elif eff_mtp is not None:
             extra_lbl.append(f"mtp={eff_mtp}{'+adaptive' if opts.mtp_adaptive else ''}")
         elif opts.mtp_adaptive:
             extra_lbl.append("mtp=adaptive")
@@ -1551,6 +1609,8 @@ class LlamaServerAdapter:
         return 10
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        if opts.dflash is not None or opts.dflash_spec is not None:
+            raise ValueError("--dflash and --dflash-spec require Qwen4 on b70-universal, unavailable on llama-server")
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
         if opts.lookup not in (None, 0):
             raise ValueError(f"--lookup (prompt lookup) needs the b70-universal engine; '{self.name}' does not support it")
@@ -1845,7 +1905,10 @@ def _info_drafter(entry: ModelEntry, backend: str, dims: dict[str, Any]) -> dict
             path = entry.drafter_path
     elif backend == "b70-universal":
         if arch == "qwen4exp":
-            kind, source = "MTP", "automatic"
+            if is_dflash2_dir(entry.drafter_path):
+                kind, source, path = "DFlash-2", "external", entry.drafter_path
+            else:
+                kind, source = "MTP", "automatic"
         elif arch in PROMPT_LOOKUP_ARCHS:
             kind, source = "PromptLookup", "built-in"
         elif arch in DRAFT_UNIVERSAL_ARCHS:
@@ -1914,7 +1977,14 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         if companion:
             vision = Path(companion)
             notes.append("Found a projector in the checkpoint directory. This launcher only auto-attaches it for GGUF.")
-    extras = sum(Path(p).stat().st_size for p in (draft["path"], entry.vision_path if vision else None) if p)
+    extras = Path(entry.vision_path).stat().st_size if vision and entry.vision_path else 0
+    if draft["path"]:
+        drafter = Path(draft["path"])
+        if drafter.is_dir():
+            extras += sum(p.stat().st_size for p in drafter.iterdir()
+                          if p.suffix.lower() == ".safetensors" and p.is_file())
+        else:
+            extras += drafter.stat().st_size
 
     def selected(cards: list[int]) -> list[int]:
         if ink:
