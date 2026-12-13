@@ -15,7 +15,7 @@
 //       restore all 8 strides, the committed position, the free pool, the physical count and every slot's
 //       committed bytes; the live K/V bytes must be identical (V excepted, by design, after a phase-2 failure). A
 //       retry then matches a run that never failed.
-//   (d) #374 tier admission {request, 512, 256} -> 128 across tight multi-rank headroom, plus equality of the tier
+//   (d) #374 tier admission {request, 1024, 512, 256} -> 128 across tight multi-rank headroom, plus equality of the tier
 //       part with the earlier full_attn_want_part formula.
 //
 // Build like the engine TU (arcane/scripts/build.sh flags and include list), from the repository root:
@@ -601,8 +601,17 @@ void gate_tiers() {
            {512, 256});
     expect("request 128 (group stream off / one card)", 128, {roomy, roomy}, ctx, ms, 128, {});
     expect("request 2048 over 1024 context blocks", 2048, {roomy, roomy}, ctx, ms, 2048, {2048});
-    expect("request 2048, short of its part", 2048, {roomy, {full, need(full, ctx, ms, 2048) - 1, kv}}, ctx, ms, 512,
-           {2048, 512});
+    expect("128K: 2048 and 1024 have the same footprint", 2048,
+           {roomy, {full, need(full, ctx, ms, 2048) - 1, kv}}, ctx, ms, 512, {2048, 1024, 512});
+    constexpr int long_ctx = 147456;
+    const size_t mid = need(tp2, long_ctx, ms, 1024);
+    const FakeRank roomy_tp2{tp2, huge, kv};
+    expect("144Ki: rank 1 fits 1024 but not 2048", 2048, {roomy_tp2, {tp2, mid, kv}}, long_ctx, ms, 1024,
+           {2048, 1024});
+    expect("144Ki: rank 1 one byte short of 1024", 2048, {roomy_tp2, {tp2, mid - 1, kv}}, long_ctx, ms, 512,
+           {2048, 1024, 512});
+    expect("144Ki: 2048 fits exactly", 2048, {roomy_tp2, {tp2, need(tp2, long_ctx, ms, 2048), kv}}, long_ctx, ms,
+           2048, {2048});
     expect("request 300 (not a multiple of 128)", 300, {roomy, {full, need(full, ctx, ms, 300) - 1, kv}}, ctx, ms, 256,
            {300, 256});
     expect("8K context: no tier beats the base", 1024, {roomy, roomy}, 8192, ms, 128, {1024, 512, 256});
