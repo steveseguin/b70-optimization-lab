@@ -1887,7 +1887,7 @@ def _check_request_error(reply: bytes) -> None:
         b"context overflow", b"qwen35 kv context exceeded", b"is outside the context",
     )):
         raise ContextLengthExceeded("The request exceeds the worker's effective context length.")
-    if fields[1] in (b"bad_request", b"bad_sampling", b"json_dead_end"):
+    if fields[1] in (b"bad_request", b"bad_sampling", b"json_dead_end", b"prefix_ckpt_too_large"):
         raise ChatRequestError(reply.decode("utf-8", errors="replace").strip())
 
 
@@ -5034,16 +5034,23 @@ class EngineWorker:
                     if batch_emitted and on_flush is not None:
                         on_flush()
                 if session_id:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise concurrent.futures.CancelledError()
-                    self.pc_command("save", session_id)
-                    self._reset_locked()
+                    try:
+                        if cancel_event is None or not cancel_event.is_set():
+                            self.pc_command("save", session_id)
+                    except ChatRequestError:
+                        # 1-token turns (cur_pos < 2), entries > --prefix-cache-max-bytes, or runtime
+                        # mode blocks skip opportunistic session caching without failing the reply.
+                        pass
+                    finally:
+                        self._reset_locked()
             except BaseException:
                 if not self.broken:
                     # Preserve the callback error even if the worker had to be retired.
                     with suppress(TimeoutError):
                         self._recover_request(g_pending=True, batch=lines)
                 raise
+            if session_id and cancel_event is not None and cancel_event.is_set():
+                raise concurrent.futures.CancelledError()
             truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
             return gen_n, "length" if truncated else "stop"
 
@@ -6468,7 +6475,7 @@ _TTS_HELPER_HINT = ("Speech output requires --tts-helper tts[:<model>[@<device>]
                     "--tts-helper http://HOST:PORT/v1 or --tts-helper 'cmd:program {text} {wav}'")
 _TTS_BODY_BYTES = 512 * 1024
 _TTS_METADATA = ("sample_rate", "channels", "sample_format", "voices", "formats", "streaming",
-                 "backend", "model", "device")
+                 "backend", "model", "device", "loaded", "load_ms", "vram_bytes")
 
 
 def _tts_python() -> str:
@@ -6534,7 +6541,7 @@ class TtsHelper(_AudioProcess):
             helper._launch_target = target
             helper._start_timeout = start_timeout
             helper.idle_ttl = _audio_idle_ttl(idle_ttl)
-            helper._ready_health = {"model": target[2], "device": target[3] or "auto"}
+            helper._ready_health = {"model": target[2], "device": target[3] or "auto", "loaded": False}
             if not helper.idle_ttl:
                 helper._start_child(startup_cancel)
             atexit.register(helper.close)
@@ -6580,7 +6587,11 @@ class TtsHelper(_AudioProcess):
             except (OSError, http.client.HTTPException, ValueError, RecursionError):
                 pass
         health = self._ready_health
-        return {"enabled": True, **{key: health[key] for key in _TTS_METADATA if key in health}}
+        out = {"enabled": True, **{key: health[key] for key in _TTS_METADATA if key in health}}
+        if self.kind == "tts" and (process is None or process.poll() is not None):
+            out["loaded"] = False
+            out.pop("vram_bytes", None)
+        return out
 
     def voices(self) -> Any:
         if self.kind == "cmd":
@@ -6597,11 +6608,24 @@ class TtsHelper(_AudioProcess):
         text = request.get("input")
         if not isinstance(text, str) or not text.strip() or "\0" in text:
             raise ChatRequestError("Speech input must be a nonempty string")
-        if request.get("response_format", "wav") != "wav":
+        if len(text.encode("utf-8")) > 65536:
+            raise ChatRequestError("Command helper speech input exceeds 64 KiB")
+        if request.get("stream") is True:
+            raise ChatRequestError("Command helpers do not support streaming")
+        raw_fmt = request.get("response_format")
+        fmt = ("wav" if raw_fmt in (None, "") else
+               (raw_fmt.strip().lower() if isinstance(raw_fmt, str) else ""))
+        if fmt != "wav":
             raise ChatRequestError("Command helpers produce WAV only")
         with tempfile.TemporaryDirectory(prefix="arcane-tts-") as directory:
             wav = Path(directory) / "speech.wav"
-            argv = [arg.replace("{wav}", str(wav)).replace("{text}", text) for arg in self.target]
+            argv = []
+            for idx, arg in enumerate(self.target):
+                if arg == "{text}":
+                    safe_text = (" " + text) if (text.startswith("-") and "--" not in self.target[:idx]) else text
+                    argv.append(safe_text)
+                else:
+                    argv.append(arg.replace("{wav}", str(wav)).replace("{text}", text))
             try:
                 self._run_argv(argv)
             except ChatRequestError as exc:
@@ -7526,7 +7550,10 @@ def make_http_handler(
             with tts_helper.speech(raw) as response:
                 headers = {k: v for k, v in response.getheaders() if k.lower().startswith("x-arcane-audio-")}
                 content_type = response.getheader("Content-Type", "application/octet-stream")
-                if response.status != 200 or req.get("stream") is not True or req.get("response_format") != "pcm":
+                raw_fmt = req.get("response_format")
+                fmt = (("pcm" if req.get("stream") is True else "wav") if raw_fmt in (None, "") else
+                       (raw_fmt.strip().lower() if isinstance(raw_fmt, str) else ""))
+                if response.status != 200 or req.get("stream") is not True or fmt != "pcm":
                     self._send_body(response.status, response.read(), content_type, headers)
                     return
 

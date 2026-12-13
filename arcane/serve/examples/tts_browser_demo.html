@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Arcane Local TTS — WAV Download &amp; Real-Time PCM Stream</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1319;
+      --panel: #171d26;
+      --border: #2a3342;
+      --text: #e6ecf5;
+      --muted: #93a1b8;
+      --accent: #4c9aff;
+      --danger: #ff6b6b;
+      --ok: #5dd39e;
+    }
+    body {
+      margin: 0 auto;
+      max-width: 780px;
+      padding: 28px 18px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    label {
+      display: flex;
+      flex-direction: column;
+      font-size: 0.85rem;
+      color: var(--muted);
+      gap: 4px;
+    }
+    input, select, textarea, button {
+      font: inherit;
+      color: var(--text);
+      background: #10151c;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+    textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }
+    button { cursor: pointer; font-weight: 600; }
+    button.primary { background: var(--accent); color: #08111e; border-color: var(--accent); }
+    button.stop { background: #381b20; color: var(--danger); border-color: #6b2934; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .status { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; color: var(--ok); }
+    audio { width: 100%; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <h1>Arcane Local Text-to-Speech</h1>
+  <p>Loopback client for <code>POST /v1/audio/speech</code> (supports complete WAV download and low-latency streamed <code>s16le</code> PCM via <code>AudioWorklet</code> across localhost ports).</p>
+
+  <div class="card">
+    <div class="row">
+      <label>Arcane Server URL
+        <input id="baseUrl" type="url" value="http://127.0.0.1:8000" />
+      </label>
+      <label>Voice
+        <select id="voice"><option value="default">default</option></select>
+      </label>
+      <label>Speed (<span id="speedVal">1.0</span>x)
+        <input id="speed" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+      </label>
+    </div>
+    <label>Speech Input
+      <textarea id="inputText" rows="4">Hello from Arcane local text-to-speech running on Intel Arc Pro B70. Sentence streaming starts playing audio immediately while later clauses synthesize in parallel.</textarea>
+    </label>
+    <div class="actions">
+      <button id="btnRefresh" type="button">Refresh /health</button>
+      <button id="btnWav" class="primary" type="button">Generate WAV &amp; Play</button>
+      <button id="btnStream" class="primary" type="button">Stream PCM (AudioWorklet)</button>
+      <button id="btnStop" class="stop" type="button" disabled>Stop Stream</button>
+      <a id="downloadLink" style="display:none; color:var(--accent);" download="arcane-speech.wav">Download WAV</a>
+    </div>
+    <p id="status" class="status">Ready.</p>
+    <audio id="audioPlayer" controls></audio>
+  </div>
+
+  <script>
+    const WORKLET_CODE = `
+      class PcmRingProcessor extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.queue = [];
+          this.head = null;
+          this.offset = 0;
+          this.port.onmessage = (ev) => {
+            if (ev.data === 'clear') {
+              this.queue = [];
+              this.head = null;
+              this.offset = 0;
+              return;
+            }
+            if (ev.data instanceof Float32Array && ev.data.length > 0) {
+              this.queue.push(ev.data);
+            }
+          };
+        }
+        process(inputs, outputs) {
+          const out = outputs[0][0];
+          if (!out) return true;
+          let written = 0;
+          while (written < out.length) {
+            if (!this.head) {
+              this.head = this.queue.shift() || null;
+              this.offset = 0;
+              if (!this.head) {
+                out.fill(0, written);
+                break;
+              }
+            }
+            const take = Math.min(out.length - written, this.head.length - this.offset);
+            out.set(this.head.subarray(this.offset, this.offset + take), written);
+            written += take;
+            this.offset += take;
+            if (this.offset >= this.head.length) {
+              this.head = null;
+              this.offset = 0;
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor('arcane-pcm-ring', PcmRingProcessor);
+    `;
+
+    const el = (id) => document.getElementById(id);
+    let currentBlobUrl = null;
+    let activeAbort = null;
+    let audioCtx = null;
+    let workletNode = null;
+
+    function setStatus(msg, isError = false) {
+      const node = el('status');
+      node.textContent = msg;
+      node.style.color = isError ? 'var(--danger)' : 'var(--ok)';
+    }
+
+    el('speed').addEventListener('input', () => {
+      el('speedVal').textContent = Number(el('speed').value).toFixed(2);
+    });
+
+    async function refreshHealth() {
+      const base = el('baseUrl').value.replace(/\/+$/, '');
+      try {
+        const res = await fetch(`${base}/health`, { mode: 'cors' });
+        const data = await res.json();
+        const tts = data.tts || {};
+        if (!data.tts_helper || !tts.enabled) {
+          setStatus('Server reachable, but --tts-helper is not enabled.', true);
+          return;
+        }
+        const voices = Array.isArray(tts.voices) && tts.voices.length ? tts.voices : ['default'];
+        const sel = el('voice');
+        const prev = sel.value;
+        sel.innerHTML = '';
+        for (const v of voices) {
+          const vid = typeof v === 'string' ? v : v.id;
+          const opt = document.createElement('option');
+          opt.value = vid;
+          opt.textContent = typeof v === 'string' ? v : `${v.id} (${v.name || ''})`;
+          sel.appendChild(opt);
+        }
+        if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+        setStatus(`Connected: ${tts.backend} (${tts.sample_rate || 24000} Hz, streaming=${Boolean(tts.streaming)})`);
+      } catch (err) {
+        setStatus(`Health check failed: ${err.message}`, true);
+      }
+    }
+
+    async function ensureWorklet(sampleRate) {
+      if (!audioCtx || audioCtx.sampleRate !== sampleRate) {
+        if (audioCtx) await audioCtx.close();
+        audioCtx = new AudioContext({ sampleRate });
+        const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: 'application/javascript' }));
+        await audioCtx.audioWorklet.addModule(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+        workletNode = new AudioWorkletNode(audioCtx, 'arcane-pcm-ring', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        workletNode.connect(audioCtx.destination);
+      }
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+      workletNode.port.postMessage('clear');
+    }
+
+    el('btnRefresh').addEventListener('click', refreshHealth);
+
+    el('btnWav').addEventListener('click', async () => {
+      const base = el('baseUrl').value.replace(/\/+$/, '');
+      const t0 = performance.now();
+      setStatus('Synthesizing WAV...');
+      try {
+        const res = await fetch(`${base}/v1/audio/speech`, {
+          method: 'POST',
+          mode: 'cors',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'tts',
+            voice: el('voice').value,
+            speed: Number(el('speed').value),
+            input: el('inputText').value,
+            response_format: 'wav',
+          }),
+        });
+        if (!res.ok) {
+          const txt = await res.text();
+          throw new Error(`HTTP ${res.status}: ${txt}`);
+        }
+        const blob = await res.blob();
+        if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
+        currentBlobUrl = URL.createObjectURL(blob);
+        el('audioPlayer').src = currentBlobUrl;
+        await el('audioPlayer').play().catch(() => {});
+        const dl = el('downloadLink');
+        dl.href = currentBlobUrl;
+        dl.style.display = 'inline';
+        const dt = (performance.now() - t0).toFixed(1);
+        setStatus(`WAV ready (${blob.size} bytes in ${dt} ms).`);
+      } catch (err) {
+        setStatus(`WAV failed: ${err.message}`, true);
+      }
+    });
+
+    el('btnStream').addEventListener('click', async () => {
+      if (activeAbort) activeAbort.abort();
+      const ctrl = new AbortController();
+      activeAbort = ctrl;
+      el('btnStop').disabled = false;
+      const base = el('baseUrl').value.replace(/\/+$/, '');
+      const t0 = performance.now();
+      let ttfa = null;
+      let totalBytes = 0;
+      let carry = new Uint8Array(0);
+      setStatus('Opening streaming PCM...');
+      try {
+        const res = await fetch(`${base}/v1/audio/speech`, {
+          method: 'POST',
+          mode: 'cors',
+          signal: ctrl.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'tts',
+            voice: el('voice').value,
+            speed: Number(el('speed').value),
+            input: el('inputText').value,
+            response_format: 'pcm',
+            stream: true,
+          }),
+        });
+        if (!res.ok || !res.body) {
+          const txt = await res.text();
+          throw new Error(`HTTP ${res.status}: ${txt}`);
+        }
+        const sr = Number(res.headers.get('X-Arcane-Audio-Sample-Rate') || '24000') || 24000;
+        await ensureWorklet(sr);
+        const reader = res.body.getReader();
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          if (ttfa === null) {
+            ttfa = (performance.now() - t0).toFixed(1);
+            setStatus(`Streaming PCM (${sr} Hz) · TTFA=${ttfa} ms`);
+          }
+          let merged;
+          if (carry.byteLength > 0) {
+            merged = new Uint8Array(carry.byteLength + value.byteLength);
+            merged.set(carry, 0);
+            merged.set(value, carry.byteLength);
+          } else {
+            merged = value;
+          }
+          const evenLen = merged.byteLength & ~1;
+          carry = merged.subarray(evenLen);
+          if (evenLen > 0) {
+            const view = new DataView(merged.buffer, merged.byteOffset, evenLen);
+            const samples = new Float32Array(evenLen / 2);
+            for (let i = 0; i < samples.length; i++) {
+              samples[i] = view.getInt16(i * 2, true) / 32768.0;
+            }
+            workletNode.port.postMessage(samples, [samples.buffer]);
+            totalBytes += evenLen;
+          }
+        }
+        const dt = (performance.now() - t0).toFixed(1);
+        setStatus(`Stream complete: ${totalBytes} PCM bytes in ${dt} ms (TTFA=${ttfa || dt} ms).`);
+      } catch (err) {
+        if (activeAbort === ctrl) {
+          if (err.name === 'AbortError') {
+            if (workletNode) workletNode.port.postMessage('clear');
+            setStatus('Stream cancelled.');
+          } else {
+            setStatus(`Stream failed: ${err.message}`, true);
+          }
+        }
+      } finally {
+        if (activeAbort === ctrl) {
+          activeAbort = null;
+          el('btnStop').disabled = true;
+        }
+      }
+    });
+
+    el('btnStop').addEventListener('click', () => {
+      if (activeAbort) activeAbort.abort();
+      if (workletNode) workletNode.port.postMessage('clear');
+    });
+
+    refreshHealth();
+  </script>
+</body>
+</html>

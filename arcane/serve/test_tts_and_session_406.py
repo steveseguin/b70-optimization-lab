@@ -24,7 +24,8 @@ CHECKPOINTS = "/v1/sessions/checkpoints"
 CHAT = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 1}
 PCM = {"input": "first. second.", "response_format": "pcm", "stream": True}
 METADATA = dict(sample_rate=24000, channels=1, sample_format="s16le", voices=["one"],
-                formats=["wav", "pcm"], streaming=True, backend="test", model="tone", device="cpu")
+                formats=["wav", "pcm"], streaming=True, backend="test", model="tone", device="cpu",
+                loaded=True, load_ms=42, vram_bytes=123456)
 
 
 def make_wav():
@@ -72,7 +73,10 @@ class SpeechFixture(server.BaseHTTPRequestHandler):
         if "error" in req:
             self.reply(req["error"], b'{"error":"upstream"}')
             return
-        if req.get("response_format") != "pcm":
+        raw_fmt = req.get("response_format")
+        fmt = (("pcm" if req.get("stream") is True else "wav") if raw_fmt in (None, "") else
+               str(raw_fmt).strip().lower())
+        if fmt != "pcm":
             self.reply(200, make_wav(), "audio/wav")
             return
         if not req.get("stream"):
@@ -310,8 +314,33 @@ class SpeechTests(HttpCase):
         self.start(tts_helper=spec)
         status, headers, raw = self.request(SPEECH, {"input": "a b {wav}"})
         self.assertEqual((status, headers["Content-Type"], raw), (200, "audio/wav", make_wav()))
+        self.assertEqual(self.request(SPEECH, {"input": "a b {wav}"})[0], 200)
+        self.assertEqual(self.request(SPEECH, {"input": "a b {wav}", "response_format": "WAV"})[0], 200)
+        self.assertEqual(self.request(SPEECH, {"input": "a b {wav}", "response_format": None})[0], 200)
         self.assertEqual(self.request(SPEECH, PCM)[0], 400)
+        self.assertEqual(self.request(SPEECH, {"input": "hi", "stream": True})[0], 400)
+        self.assertEqual(self.request(SPEECH, {"input": "x" * 65537})[0], 400)
         self.assertEqual(self.request(SPEECH, {})[0], 400)
+
+    def test_command_template_blocks_leading_dash_flag_without_double_dash(self):
+        script = ("import pathlib,sys; assert sys.argv[1].startswith(' -'); "
+                  f"pathlib.Path(sys.argv[2]).write_bytes({make_wav()!r})")
+        spec = "cmd:" + shlex.join([sys.executable, "-c", script, "{text}", "{wav}"])
+        self.start(tts_helper=spec)
+        status, _, raw = self.request(SPEECH, {"input": "-bad-flag"})
+        self.assertEqual((status, raw), (200, make_wav()))
+
+    def test_streaming_pcm_omitted_or_uppercase_format(self):
+        self.start(tts_helper=self.upstream())
+        for payload in ({"input": "first. second.", "stream": True},
+                        {"input": "first. second.", "response_format": "PCM", "stream": True}):
+            with self.subTest(payload=payload):
+                self.up.release.clear()
+                with self.open_request(SPEECH, payload) as resp:
+                    self.assertEqual((resp.status, resp.chunked), (200, True))
+                    self.assertEqual(resp.read1(1024), b"ab")
+                    self.up.release.set()
+                    self.assertEqual(resp.read(), b"cd")
 
     def test_lazy_child_lifetime_and_cached_health(self):
         self.upstream()
@@ -324,7 +353,8 @@ class SpeechTests(HttpCase):
             helper = server.TtsHelper.from_spec("tts:kokoro@xpu:5", idle_ttl=.05, popen=launch, start_timeout=2)
             self.addCleanup(helper.close)
             self.start(tts_helper=helper)
-            self.health()
+            before = self.health()["tts"]
+            self.assertEqual((before["loaded"], before["model"], before["device"]), (False, "kokoro", "xpu:5"))
             launch.assert_not_called()
             with self.open_request(SPEECH, PCM) as resp:
                 self.assertEqual(resp.read1(2), b"ab")
@@ -336,7 +366,10 @@ class SpeechTests(HttpCase):
                 self.up.release.set()
                 self.assertEqual(resp.read(), b"cd")
             self.assertTrue(stopped.wait(2))
-            self.assertEqual(self.health()["tts"]["sample_rate"], 24000)
+            after_reap = self.health()["tts"]
+            self.assertEqual(after_reap["sample_rate"], 24000)
+            self.assertIs(after_reap["loaded"], False)
+            self.assertNotIn("vram_bytes", after_reap)
             launch.assert_called_once()
             self.assertEqual(self.request("/audio/voices")[0], 200)
             self.assertEqual(launch.call_count, 2)
@@ -492,6 +525,56 @@ class SessionTests(HttpCase):
         self.assertFalse(self.saved)
         self.assertEqual(self.request("/v1/chat/completions", CHAT, {"X-Arcane-Session": "a"})[0], 200)
         self.assertEqual(self.saved, {b"a"})
+
+    def test_opportunistic_pc_save_errors_and_text_stop_do_not_fail_reply_or_recover(self):
+        self.start(capable=True, prefix_cache_dir="cache", prefix_cache_max_bytes=128)
+        orig_write = self.write
+
+        def custom_write(wire):
+            if b"PC save tiny" in wire:
+                self.assertTrue(self.engine.lock.locked())
+                self.writes.append(wire)
+                for line in wire.splitlines():
+                    verb, *_ = line.split()
+                    if verb == b"PC":
+                        reply = b"@@ERR bad_request PC: save needs a sequence of at least 2 positions (have 1)"
+                    elif verb == b"R":
+                        reply = b"@@OK"
+                    else:
+                        continue
+                    self.engine._rx_buf.extend(reply + b"\n")
+                return
+            if b"PC save big" in wire:
+                self.assertTrue(self.engine.lock.locked())
+                self.writes.append(wire)
+                for line in wire.splitlines():
+                    verb, *_ = line.split()
+                    if verb == b"PC":
+                        reply = b"@@ERR prefix_ckpt_too_large bytes=999 max_bytes=128"
+                    elif verb == b"R":
+                        reply = b"@@OK"
+                    else:
+                        continue
+                    self.engine._rx_buf.extend(reply + b"\n")
+                return
+            orig_write(wire)
+
+        self.engine._write_all = custom_write
+        for sid in ("tiny", "big"):
+            st, _, raw = self.request("/v1/chat/completions", {**CHAT, "stream": True}, {"X-Arcane-Session": sid})
+            self.assertEqual(st, 200, raw)
+            self.assertIn(b"data: [DONE]", raw)
+            self.assertNotIn(b'"error"', raw)
+            self.assertEqual(self.writes[-1], b"R\n")
+        # Explicit checkpoint save > max_bytes returns HTTP 400 (ChatRequestError), not 502.
+        st_explicit, _, _ = self.request(CHECKPOINTS, {"action": "save", "id": "big"})
+        self.assertEqual(st_explicit, 400)
+        # Multi-token text stop triggers cancel_ev after @@DONE without recovery_resets.
+        st_stop, _, raw_stop = self.request(
+            "/v1/chat/completions", {**CHAT, "stop": ["ok"]}, {"X-Arcane-Session": "stop1"})
+        self.assertEqual(st_stop, 200, raw_stop)
+        self.assertEqual(json.loads(raw_stop)["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(self.engine.recovery_resets, 0)
 
     def test_launch_options_and_validation(self):
         args = ["--engine-bin", "engine", "--model", "fixture"]

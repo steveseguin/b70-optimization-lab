@@ -1,10 +1,10 @@
 {
-  "version": "v1.8n",
-  "wave": "Wave-18N",
-  "timestamp_utc": "2026-12-13T23:14:30+00:00",
+  "version": "v1.9a",
+  "wave": "Wave-19A",
+  "timestamp_utc": "2026-12-13T23:54:00+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.8n-deepseek41-lightning-q8p-dense-ckpt416-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.9a-local-xpu-tts406-session-ckpt-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -440,6 +440,14 @@
       "version": "v1.8n",
       "wave": "Wave-18N",
       "timestamp_utc": "2026-12-13T23:14:30+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.9a-local-xpu-tts406-session-ckpt-receipts.json",
+      "sha256": "c78a0018cb3cbac555ad18919d7b5d4338787b58ea1c859bc88b222effe78e76",
+      "version": "v1.9a",
+      "wave": "Wave-19A",
+      "timestamp_utc": "2026-12-13T23:54:00+00:00",
       "commit": null
     }
   ],
@@ -7986,6 +7994,23 @@
         "model_mismatch_guard_ok": true,
         "corrupt_fallback_ok": true,
         "lru_eviction_ok": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.9a-local-xpu-tts406-session-ckpt-receipts.json#/track_a_session_ckpt_http",
+      "model": "Qwen2.5-Coder-0.5B-Instruct-Q4_K_M",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "chat_disabled_tts_tok_s": 315.58,
+        "chat_disabled_tts_ms": 98.23,
+        "chat_with_tts_idle_tok_s": 315.57,
+        "concurrent_chat_during_xpu_tts_tok_s": 217.65,
+        "session_cold_ms": 924.72,
+        "session_resumed_ms": 180.44
+      },
+      "checks": {
+        "verified": true
       }
     }
   ],
