@@ -1290,7 +1290,14 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     // 3) total mass (no cut, no min_p) + local top-K candidates (<= 2 KiB/row/rank).
     auto& total = host.total;
     total.assign(M, 0);
-    const uint32_t kc = kMaxCand;
+    static const bool bound_candidates = [] {
+        const char* value = std::getenv("ARCANE_TP_BOUND_TOPK_CANDIDATES");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    // A global top-k entry must be in its shard's top k. Other active
+    // cutoffs may shorten that prefix, never extend it. Keep full mass.
+    const uint32_t kc = bound_candidates && p.has_top_k()
+        ? std::min(uint32_t(p.top_k), kMaxCand) : kMaxCand;
     auto& cand = host.cand;
     auto& cand_n = host.cand_n;
     cand.resize(R * M * kc);

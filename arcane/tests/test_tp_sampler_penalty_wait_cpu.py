@@ -1,4 +1,4 @@
-"""CPU-only TP sampler test: defer queued copies/kernels until waits."""
+"""CPU-only TP sampler tests with queued device operations."""
 import os
 from pathlib import Path
 import subprocess
@@ -19,6 +19,7 @@ CPP = r"""
 #include "xe2_sampler.hpp"
 namespace sycl {
 struct State { std::deque<std::function<void()>> ops; int throws=0; bool fail_submit=false, fail_wait=false; };
+static unsigned topk_calls=0, topk_keep=0;
 static int penalties=0, first=-1;
 struct queue {
  std::shared_ptr<State> state=std::make_shared<State>();
@@ -72,6 +73,7 @@ void launch_sample_stats_gumbel(sycl::queue& q, const float* x, uint32_t M, uint
 void launch_local_topk(sycl::queue& q, const float* x, uint32_t M, uint32_t V, uint32_t off,
                        uint32_t k, Cand* out, uint32_t* counts) {
     q.add([=] {
+    ++sycl::topk_calls; sycl::topk_keep=k;
     std::array<Cand,1024> local{};
     assert(V <= local.size());
     for (uint32_t m=0; m<M; ++m) {
@@ -135,6 +137,37 @@ int main(){
  }
  assert(rows == 1152);
  std::puts("\nPASS: mock rank sequencing and exception drains");
+ const char* bound_value = std::getenv("ARCANE_TP_BOUND_TOPK_CANDIDATES");
+ const bool bound = bound_value && std::strcmp(bound_value, "1") == 0;
+ int topk_rows=0;
+ for(unsigned R:{1,2,4,6})for(unsigned M:{1,8})
+ for(int k:{0,1,32,40,256,300})for(float p_cut:{1.f,.01f,.95f})
+ for(float min_cut:{0.f,.8f})for(int shape:{0,1,2}){
+  if(!k && p_cut==1.f)continue;
+  constexpr unsigned local=283; const unsigned V=R*local;
+  std::vector<sycl::queue> qs(R); SamplerScratch scratch;
+  std::vector<std::vector<int32_t>> hist(M);
+  std::vector<uint64_t> pos(M,203);
+  std::vector<uint32_t> out(M), mask(M*((V+31)/32),0xffffffffu);
+  std::vector<std::vector<float>> data(R,std::vector<float>(M*local));
+  std::vector<RankLogits> ranks;
+  for(unsigned r=0;r<R;++r)ranks.push_back({&qs[r],data[r].data(),local,r*local});
+  const auto stride=(V+31)/32;
+  for(unsigned m=0;m<M;++m)for(unsigned id=0;id<V;++id){
+   data[id/local][m*local+id%local]=shape==0?0.f:float(int((id*31+m*9)%19)-9)*.125f;
+   if(shape==1 && id<local && R>1)mask[m*stride+id/32]&=~(1u<<(id%32));
+   if(shape==2 && id%137!=0)mask[m*stride+id/32]&=~(1u<<(id%32));
+  }
+  SamplingParams p{};p.top_k=k;p.top_p=p_cut;p.min_p=min_cut;p.temperature=.8f;p.seed=184+unsigned(shape);
+  AllowedMaskRows mask_rows{mask,stride,V};
+  sycl::topk_calls=0;sycl::topk_keep=0;
+  sample_rows_tp(ranks,M,p,pos.data(),hist,out.data(),&scratch,&mask_rows);
+  const unsigned expected=(bound && k>0)?std::min(unsigned(k),kMaxCand):kMaxCand;
+  assert(sycl::topk_calls==R && sycl::topk_keep==expected);
+  for(auto id:out){assert(id<V);std::printf("%u ",id);++topk_rows;}
+ }
+ assert(topk_rows == 3672);
+ std::puts("\nPASS: exact top-k cap dispatch and seeded parity");
 }
 """
 
@@ -154,14 +187,16 @@ class PenaltyWaitCPU(unittest.TestCase):
                 check=True, text=True, input=source,
             )
             results = []
-            for value in (None, "0", "1"):
+            for wait, bound in ((None, None), ("0", "0"), ("1", "0"), ("1", "1"), ("0", "1")):
                 env = os.environ.copy()
-                env.pop("ARCANE_TP_DEFER_PENALTY_WAIT", None)
-                if value is not None:
-                    env["ARCANE_TP_DEFER_PENALTY_WAIT"] = value
+                for name, value in (("ARCANE_TP_DEFER_PENALTY_WAIT", wait),
+                                    ("ARCANE_TP_BOUND_TOPK_CANDIDATES", bound)):
+                    env.pop(name, None)
+                    if value is not None:
+                        env[name] = value
                 results.append(subprocess.check_output([exe], env=env, timeout=30))
-            self.assertEqual(results[0], results[1])
-            self.assertEqual(results[0], results[2])
+            for result in results[1:]:
+                self.assertEqual(results[0], result)
 
 
 if __name__ == "__main__":
