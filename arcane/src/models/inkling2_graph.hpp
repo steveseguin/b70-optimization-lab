@@ -58,8 +58,12 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
         local_experts < 1 || local_experts > ws.n_exp || !ws.y || !ws.xparts || !ws.hparts || !ws.lead ||
         !q.is_in_order())
         throw std::invalid_argument("Inkling compact expert inputs");
+    // The shape checks above guarantee both K and FF fit max_k. These adjacent
+    // calls share ids, M, top_k, FF and [0, local_experts), so from_gate_up
+    // always consumes this list's hparts, including when slot rows go to TP.
+    static const bool skip_dead_h = env_flag("B70_INK_SKIP_DEAD_H", true);
     nvfp4::launch_nvfp4_moe_gate_up_act(q, &ws, reinterpret_cast<const uint32_t*>(gu), x, ids, gs, hidden,
-        m, 8, ff, width, {nvfp4::Act::SITU, beta, lb}, 0, local_experts, false, format, raw_gu);
+        m, 8, ff, width, {nvfp4::Act::SITU, beta, lb}, 0, local_experts, false, format, raw_gu, skip_dead_h);
     nvfp4::launch_nvfp4_moe_down_reduce(q, &ws, reinterpret_cast<const uint32_t*>(dn), hidden, ids, weights, ds,
         out, m, 8, width, ff, false, 0, local_experts, true, format, write_y, raw_dn, skip_combine);
 }
@@ -576,10 +580,10 @@ class Inkling2Rank {
                               gs, ds, x, ids, route_weights, nv_ws.y, out, m, expert_count, prof_emit, use_dpas_down_2x5());
     }
 
-    // The MoE block of one application. Returns true when it also applied the FFN post-convolution tail (one-token
-    // steps through the fused tails); otherwise the caller runs block_convolution over `combined`.
+    // Returns true only when the finalizer also wrote FFN output and convolution states.
     bool moe(int physical, const float* x, float* combined, int m,
-             const inkling_ops::compact_decode::Convolution &tail) {
+             const inkling_ops::compact_decode::Convolution &tail,
+             const inkling_ops::VerifyConvTail *conv_tail) {
         const auto prefix = "blk." + std::to_string(physical) + ".";
         const auto gu = prefix + "ffn_gate_up_exps", down = prefix + "ffn_down_exps";
         dense(prefix + "ffn_gate_inp.weight", x, router_logits, m);
@@ -595,7 +599,7 @@ class Inkling2Rank {
                                          expert_hidden, combined, m, width, expert_width, 4.0f, 25.0f, general_lut);
             return false;
         }
-        if (shard) return sharded_moe(physical, x, combined, m, tail, g, gt, d, dt, gs, ds);
+        if (shard) return sharded_moe(physical, x, combined, m, tail, g, gt, d, dt, gs, ds, conv_tail);
         if (nvfp4_dpas_on && physical < 20 && m >= min_dpas_m && m <= 8) {
             dpas_experts(g, d, gs, ds, x, route_ids, combined, m);
             return false;
@@ -625,17 +629,20 @@ class Inkling2Rank {
         const auto fmt = physical < 20 && compact_nv ? nvfp4::WeightFormat::COMPACT : nvfp4::WeightFormat::NVT;
         const RawScales raw = fmt == nvfp4::WeightFormat::COMPACT && m8_raw_scales ? raw_scales[physical] : RawScales{};
         inkling_ops::experts(dc.q, nv_ws, g, gt, d, dt, gs, ds, x, route_ids, route_weights, expert_hidden, combined, m,
-                             width, expert_width, 4.0f, 25.0f, fmt, group_offsets, false, expert_count, raw.gu, raw.dn);
-        return false;
+                             width, expert_width, 4.0f, 25.0f, fmt, group_offsets, conv_tail != nullptr,
+                             expert_count, raw.gu, raw.dn, conv_tail != nullptr);
+        if (!conv_tail) return false;
+        inkling_ops::combine_conv(dc.q, nv_ws.y, route_ids, route_weights, ds, expert_count, m, *conv_tail);
+        return true;
     }
 
     // Expert-sharded MoE (ink2_tp): this rank's experts with local ids (the shared launchers skip -1). Exact sums
-    // (default): the slot rows are exchanged and every rank adds them in the one-card order (one-token NVFP4 steps
-    // inside the post-convolution tail, as compact_decode::launch; otherwise into `combined`, which the caller's
-    // block_convolution takes, as one card). Partial sums (INK_TP_EXACT=0): joined in the ink_p2p tree.
+    // (default): every rank adds exchanged slots in one-card order. Fused decode and verify steps also apply
+    // the post-convolution. Partial sums (INK_TP_EXACT=0) are joined in the ink_p2p tree.
     bool sharded_moe(int physical, const float* x, float* combined, int m,
                      const inkling_ops::compact_decode::Convolution &tail, const uint8_t* g, uint32_t gt,
-                     const uint8_t* d, uint32_t dt, const float* gs, const float* ds) {
+                     const uint8_t* d, uint32_t dt, const float* gs, const float* ds,
+                     const inkling_ops::VerifyConvTail *conv_tail) {
         const float *gsl = gs ? local_gs[size_t(physical)] : nullptr, *dsl = ds ? local_ds[size_t(physical)] : nullptr;
         const int32_t *table = place_table + size_t(physical) * experts_per_layer;
         const ink_p2p::SlotPlace slots{table, world, rank, place_mode, world == 2 ? 6 : 5};   // 64 / 32 per rank
@@ -675,9 +682,12 @@ class Inkling2Rank {
             // the second exchange costs what the fewer peer reads save at 2..8 rows.)
             if (m <= 8) {
                 exchange(m, rows, src, [&] {
-                    ink_p2p::exact_combine(dc.q, world, src, route_ids, step_map, route_weights, ds, combined, m);
+                    if (conv_tail)
+                        ink_p2p::exact_combine_conv(dc.q, world, src, route_ids, step_map, route_weights, ds, m, *conv_tail);
+                    else
+                        ink_p2p::exact_combine(dc.q, world, src, route_ids, step_map, route_weights, ds, combined, m);
                 });
-                return false;
+                return conv_tail != nullptr;
             }
             // Prompt steps: each token summed once, by token_rank, into this rank's finished rows (after the slot rows
             // of the phase, or after every rank's slot rows when staging through host memory); then the row gather.
@@ -2100,8 +2110,7 @@ class Inkling2Rank {
         const auto key = w.prefix + "attn_output.weight";
         if (hs) {
             // This rank's segment sums of wo into its exchanged rows, then every rank adds all twelve in the one-card
-            // order: one-token steps through the one-card fused post-convolution tail, otherwise into bs.projected
-            // (the caller's block_convolution then runs as on one card).
+            // order. Fused steps also update this application's convolution history on every rank.
             inkling_ops::ProjectionTail tail{};
             if (m == 1) {
                 const size_t off = size_t(il) * conv_stride + size_t(2 * kv_width) * 3;
@@ -2129,10 +2138,17 @@ class Inkling2Rank {
                 ink_p2p::wo_partial(q, weight, bs.att, bs.proj_parts, partial_rows(rows), m, wo_segs);
             else
                 ink_p2p::wo_segments(q, weight, bs.att, bs.proj_parts, partial_rows(rows), m, wo_segs);
+            const bool fuse = fuse_verify_conv(m);
             exchange(m, rows, src, [&] {
-                ink_p2p::wo_fold(q, world, src, m, bs.projected, m == 1 ? &tail : nullptr, prefold);
+                if (fuse) {
+                    const auto conv = verify_tail(il, 2 * kv_width, w.aconv, boundary ? bs.attn_out : nullptr,
+                                                  boundary ? nullptr : residual, boundary ? nullptr : bs.ffn_in);
+                    ink_p2p::wo_fold_conv(q, world, src, m, conv, prefold);
+                } else {
+                    ink_p2p::wo_fold(q, world, src, m, bs.projected, m == 1 ? &tail : nullptr, prefold);
+                }
             });
-            return m == 1;
+            return m == 1 || fuse;
         }
         const auto& t = gg.require(key);
         inkling_ops::ProjectionList jobs{};
@@ -2177,6 +2193,25 @@ class Inkling2Rank {
         for (int i = 0; i < jobs.n; ++i)
             if (!jobs.jobs[i].compact && jobs.jobs[i].type != GGML_BF16) return true;
         return false;
+    }
+
+    bool fuse_verify_conv(int m) const {
+        static const bool enabled = env_flag("B70_INK_FUSE_VERIFY_CONV", true);
+        return enabled && m >= 2 && m <= verify_max && !dumping();
+    }
+
+    // st_off is in channels within a visit. Snapshot rows span every visit,
+    // including both passes over the same physical layer.
+    inkling_ops::VerifyConvTail verify_tail(int il, int state_offset, const float *weights,
+                                           float *y, const float *residual, float *out) const {
+        inkling_ops::VerifyConvTail tail{};
+        const size_t base = size_t(il) * conv_stride;
+        tail.st_in = bs.conv[block_parity] + base;
+        tail.st_out = bs.conv[block_parity ^ 1] + base;
+        if (keep_states) { tail.st_tok = conv_tok + base; tail.sst = conv_all; }
+        tail.st_off = state_offset; tail.stride = block_width; tail.scale = 1.0f / std::sqrt(5.0f);
+        tail.w = weights; tail.y = y; tail.res = residual; tail.out = out;
+        return tail;
     }
 
     void block_convolution(int il, int m, int state_offset, const float *weights, const float *x,
@@ -2261,7 +2296,10 @@ class Inkling2Rank {
             inkling_ops::compact_decode::Convolution tail{
                 w.fconv,bs.conv[block_parity]+state,ffn_input,bs.conv[block_parity^1]+state,
                 dumping() ? bs.ffn_out : nullptr,next};
-            if (!moe(p, bs.normalized, bs.combined, m, tail))
+            const bool fuse = fuse_verify_conv(m);
+            inkling_ops::VerifyConvTail verify{};
+            if (fuse) verify = verify_tail(il, 2 * kv_width + block_width, w.fconv, nullptr, ffn_input, next);
+            if (!moe(p, bs.normalized, bs.combined, m, tail, fuse ? &verify : nullptr))
                 block_convolution(il, m, 2 * kv_width + block_width, w.fconv, bs.combined,
                                   dumping() ? bs.ffn_out : nullptr, ffn_input, next);
             if (dumping()) {

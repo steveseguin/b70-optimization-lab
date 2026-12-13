@@ -650,6 +650,53 @@ inline void check_src(int tp, const float *const *src, const char *what) {
     if ((tp != 2 && tp != 4) || !src || !src[0] || !src[1] || (tp == 4 && (!src[2] || !src[3])))
         throw std::invalid_argument(what);
 }
+inline void check_verify_sources(sycl::queue &q, int tp, const float *const *src, int m,
+                                 const inkling_ops::VerifyConvTail &tail) {
+    tail.check(q, m);
+    check_src(tp, src, "Inkling TP verify inputs");
+    for (int r = 0; r < tp; ++r)
+        if (tail.out == src[r] || tail.y == src[r])
+            throw std::invalid_argument("Inkling TP verify in-place convolution");
+}
+
+template<int TP> struct ExactCombineConv : Props {
+    const float *s0, *s1, *s2, *s3;
+    const int32_t *ids, *emap;
+    const float *wts, *escale;
+    int m;
+    inkling_ops::VerifyConvTail tail;
+    void operator()(sycl::nd_item<1> it) const {
+        const int c = int(it.get_global_linear_id());
+        tail.run(c, m, [&](int t) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int s = t * 8 + k, e = ids[s];
+                float v = pick<TP>(s0, s1, s2, s3, emap[e])[size_t(s) * width + c];
+                if (escale) v = v * escale[e];
+                v = v * wts[s];
+                acc = k ? acc + v : v;
+            }
+            return acc;
+        });
+    }
+};
+
+inline void exact_combine_conv(sycl::queue &q, int tp, const float *const *src, const int32_t *ids,
+                               const int32_t *emap, const float *wts, const float *escale, int m,
+                               const inkling_ops::VerifyConvTail &tail) {
+    check_verify_sources(q, tp, src, m, tail);
+    if (!ids || !emap || !wts) throw std::invalid_argument("Inkling TP verify combine");
+    ScopedProfSink sink(prof_sub_sink().acc, "tp exact sum + conv");
+    auto go = [&]<int TP>() {
+        prof_emit(q.parallel_for(sycl::nd_range<1>(width, 64),
+            ExactCombineConv<TP>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr, TP == 4 ? src[3] : nullptr,
+                                 ids, emap, wts, escale, m, tail}));
+    };
+    if (tp == 2) go.template operator()<2>();
+    else go.template operator()<4>();
+}
+
 // One-token NVFP4 step: src[k] = rank k's weighted slot values [8][2304]; ids = the step's global routed ids; place =
 // shard_decode's.
 inline void exact_slot_tail(sycl::queue &q, int tp, const float *const *src, const int32_t *ids, const SlotPlace &place,
@@ -875,6 +922,82 @@ template<int TP, bool Tail> struct WoFold : Props {
         }
     }
 };
+// Scalar and load4 folds share the same rank-zero prefix and ascending
+// segment order. The all-token variant issues one segment across all rows
+// before moving to the next, keeping eight independent sums in registers.
+template<int TP, int N = 1, bool AllTokens = false> struct WoFoldConv : Props {
+    const float *s0, *s1, *s2, *s3;
+    int m;
+    bool r0_prefolded;
+    inkling_ops::VerifyConvTail tail;
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int segs = 12 / TP;
+        const int c = int(it.get_global_linear_id()) * N;
+        auto load = [&](int g, int t) {
+            const float *p = pick<TP>(s0, s1, s2, s3, g / segs) +
+                             (size_t(g % segs) * m + t) * width + c;
+            if constexpr (N == 4) return load4(p);
+            else return *p;
+        };
+        using V = decltype(load(0, 0));
+        auto fold = [&](int t) {
+            V v{0.0f};
+            if (r0_prefolded) v = load(0, t);
+            else {
+#pragma unroll
+                for (int g = 0; g < segs; ++g) v += load(g, t);
+            }
+#pragma unroll
+            for (int g = segs; g < 12; ++g) v += load(g, t);
+            return v;
+        };
+        if constexpr (N == 1) {
+            tail.run(c, m, fold);
+        } else {
+            f4 sums[8];
+            if constexpr (AllTokens) {
+#pragma unroll
+                for (int t = 0; t < 8; ++t) sums[t] = f4{0.0f};
+#pragma nounroll
+                for (int g = 0; g < 12; ++g) {
+                    if (r0_prefolded && g > 0 && g < segs) continue;
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t >= m) continue;
+                        const f4 v = load(g, t);
+                        sums[t] = r0_prefolded && g == 0 ? v : sums[t] + v;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < 8; ++t)
+                    if (t < m) sums[t] = fold(t);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                tail.run(c + j, m, [&](int t) { return sums[t][j]; });
+        }
+    }
+};
+
+template<int N = 1, bool AllTokens = false>
+inline void wo_fold_conv(sycl::queue &q, int tp, const float *const *src, int m,
+                         const inkling_ops::VerifyConvTail &tail, bool r0_prefolded = false) {
+    static_assert(N == 1 || N == 4);
+    check_verify_sources(q, tp, src, m, tail);
+    if constexpr (N == 4)
+        for (int r = 0; r < tp; ++r)
+            if (!burst::aligned(src[r])) throw std::invalid_argument("Inkling TP verify load4 alignment");
+    ScopedProfSink sink(prof_sub_sink().acc, "tp head fold + conv");
+    auto go = [&]<int TP>() {
+        prof_emit(q.parallel_for(sycl::nd_range<1>(width / N, N == 4 ? 16 : 64),
+            WoFoldConv<TP, N, AllTokens>{{}, src[0], src[1], TP == 4 ? src[2] : nullptr, TP == 4 ? src[3] : nullptr,
+                                         m, r0_prefolded, tail}));
+    };
+    if (tp == 2) go.template operator()<2>();
+    else go.template operator()<4>();
+}
+
 // ESIMD twin of WoFold<TP, false> (burst:: above): per lane the same chain. Not prefolded: v = +0, then v = v + s_g for
 // g = 0..11 in ascending order (so a -0 first segment becomes +0, as in WoFold). Prefolded: v = rank 0's prefix as
 // stored (a plain copy, no 0 + prefix, so a -0 prefix stays -0, as in WoFold), then g = 12 / TP..11.

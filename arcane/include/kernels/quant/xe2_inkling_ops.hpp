@@ -40,6 +40,7 @@ template <class T> constexpr T* head_lanes_for(T* scratch, size_t capacity, int 
 #include "gguf.hpp"
 #include "xe2_nvfp4.hpp"
 #include "xe2_depth_mix.hpp"
+#include "xe2_swa_relpe.hpp"
 #include "xe2_iquant_gguf.hpp"
 #include <bit>
 
@@ -1093,6 +1094,90 @@ inline void pack_projection_decode(uint32_t type,int rows,int cols,const uint8_t
             }
         }
     }
+}
+
+// One work-item owns a channel (or four adjacent channels) for the entire
+// check. Stream the producer's values through three register lags. This uses
+// ConvResK's mac directly, including its separate multiply/add in INK_NO_FMA.
+struct VerifyConvTail {
+    const float *w = nullptr, *st_in = nullptr, *res = nullptr;
+    float *st_out = nullptr, *st_tok = nullptr, *y = nullptr, *out = nullptr;
+    size_t sst = 0;
+    int st_off = 0, stride = 2304;
+    float scale = 0.0f;
+
+    void check(const sycl::queue &q, int m) const {
+        using swa_relpe::detail::need;
+        const char *who = "Inkling verify convolution";
+        need(q.is_in_order(), who, "in-order queue");
+        need(m >= 2 && m <= 8 && stride == 2304 && w, who, "shape");
+        need(st_off >= 0 && st_off <= std::numeric_limits<int>::max() - stride, who, "st_off");
+        need(st_in && st_out && st_in != st_out, who, "states (double buffer)");
+        need(!st_tok || sst >= size_t(st_off + stride) * 3, who, "st_tok stride");
+        need((res == nullptr) == (out == nullptr), who, "res and out go together");
+        need(y || out, who, "no output");
+    }
+
+    // The producer can issue independent loads for all live rows before
+    // the causal part. Keep the bounds static so xv stays in registers.
+    template<class Produce>
+    void run(int c, int m, Produce produce) const {
+        float xv[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < m) xv[t] = produce(t);
+        store(c, m, xv);
+    }
+
+    void store(int c, int m, const float (&xv)[8]) const {
+        using swa_relpe::detail::mac;
+        const size_t off = size_t(st_off + c) * 3;
+        float w0 = st_in[off], w1 = st_in[off + 1], w2 = st_in[off + 2];
+        const float *coef = w + size_t(c) * 4;
+        const float c0 = coef[0], c1 = coef[1], c2 = coef[2], c3 = coef[3];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t >= m) break;
+            const float x = xv[t];
+            float s = mac(0.0f, w0, c0);
+            s = mac(s, w1, c1);
+            s = mac(s, w2, c2);
+            s = mac(s, x, c3);
+            const float o = (x + s) * scale;
+            const size_t i = size_t(t) * stride + c;
+            const float r = res ? res[i] : 0.0f;
+            if (y) y[i] = o;
+            if (res) out[i] = r + o;
+            float *so = t == m - 1 ? st_out : (st_tok ? st_tok + size_t(t) * sst : nullptr);
+            if (so) {
+                so[off] = w1;
+                so[off + 1] = w2;
+                so[off + 2] = x;
+            }
+            w0 = w1; w1 = w2; w2 = x;
+        }
+    }
+};
+
+// Both NVFP4 and packed tail experts leave unweighted slot products in ws.y.
+struct CombineConvK : dense_detail::KernelProperties {
+    nvfp4::detail::CombineK combine;
+    VerifyConvTail tail;
+    void operator()(sycl::nd_item<1> it) const {
+        const int c = int(it.get_global_linear_id());
+        tail.run(c, combine.M, [&](int t) { return combine.sum8(t, c); });
+    }
+};
+
+inline void combine_conv(sycl::queue &q, const float *rows, const int32_t *ids, const float *wt,
+                         const float *ds, int experts, int m, const VerifyConvTail &tail) {
+    tail.check(q, m);
+    if (!rows || !ids || !wt || experts < 1 || tail.y == rows || tail.out == rows)
+        throw std::invalid_argument("Inkling verify combine inputs");
+    nvfp4::detail::CombineK combine;
+    combine.Y = rows; combine.ids = ids; combine.wts = wt; combine.escale = ds;
+    combine.M = m; combine.top_k = 8; combine.E = tail.stride; combine.exp_hi = experts; combine.full = true;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(2304, 64), CombineConvK{{}, combine, tail}));
 }
 
 struct ProjectionTail {

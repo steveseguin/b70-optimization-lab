@@ -571,7 +571,9 @@ struct ProdK {
         using A = typename DV<RCX>::A;
         using C = typename DV<RCX>::C;
         const int nsteps = FIXED_STEPS ? FIXED_STEPS : steps;
-        const int k0 = sgm * SEG, ns = FIXED_STEPS ? SEG : sycl::min(SEG, nsteps - k0);
+        // The 72-step down projection has only eight steps in its fifth segment.
+        const int k0 = sgm * SEG;
+        const int ns = FIXED_STEPS && FIXED_STEPS % SEG == 0 ? SEG : sycl::min(SEG, nsteps - k0);
         C c1[NB][NTX], c23[NB][NTX];
 #pragma unroll
         for (int b = 0; b < NB; ++b)
@@ -923,7 +925,7 @@ struct ProdK {
                             if (ids[s] == el + exp_lo) Y[(size_t)s * ldy + col] = v;
                         }
                 } else {
-                    if (r < n) {
+                    if (Y && r < n) {
                         const int t = (int)((toks >> (8 * r)) & 0xFFu), k = (int)((ksl >> (8 * r)) & 0xFFu);
                         Y[(size_t)(t * top_k + k) * ldy + col] = v;
                     }
@@ -1220,7 +1222,7 @@ struct GuListK : ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 2, -1, CMP> {
 };
 
 // Exact five-segment list down: live rows only in SLM and a compile-time ascending fold (the M=2..8 Inkling shape).
-template <bool CMP>
+template <bool CMP, bool INK5 = false>
 struct DnListK : ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, 2, -1, CMP> {
     using Base = ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, 2, -1, CMP>;
     B70_NVFP4_PROPS
@@ -1244,7 +1246,8 @@ struct DnListK : ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, 2, -1, CMP> {
             constexpr int RCX = decltype(tag)::value;
             const int ro[RCX] = {};
             typename DV<RCX>::C o[2][1];
-            this->template list_seg<RCX, 2>(el, we, bi, ln, wb, sgi, ptile, ro, o);
+            if constexpr (INK5) this->template list_seg<RCX, 2, 1, 72>(el, we, bi, ln, wb, sgi, ptile, ro, o);
+            else this->template list_seg<RCX, 2>(el, we, bi, ln, wb, sgi, ptile, ro, o);
 #pragma unroll
             for (int b = 0; b < 2; ++b)
 #pragma unroll
@@ -1492,23 +1495,27 @@ struct Down1K {
 struct CombineK {
     const float *Y = nullptr; const int32_t *ids = nullptr; const float *wts = nullptr; const float *escale = nullptr;
     float *out = nullptr; int M = 0, top_k = 0, E = 0, exp_lo = 0, exp_hi = 0; bool add = false, full = false;
+    float sum8(int t, int c) const {
+        float acc = 0.0f;
+        bool first = true;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int s = t * 8 + k, e = ids[s];
+            if (e < exp_lo || e >= exp_hi) continue;
+            float v = Y[(size_t)s * E + c];
+            if (escale) v = v * escale[e - exp_lo];
+            v = v * wts[s];
+            acc = first ? v : acc + v;
+            first = false;
+        }
+        return acc;
+    }
     B70_NVFP4_PROPS
     void operator()(sycl::nd_item<2> it) const {
         const int t = (int)it.get_global_id(0), c = (int)it.get_global_id(1);
         if (t >= M || c >= E) return;
         if (full && top_k == 8) {
-            float acc = 0.0f;
-            bool first = true;
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int s = t * 8 + k, e = ids[s];
-                if (e < exp_lo || e >= exp_hi) continue;
-                float v = Y[(size_t)s * E + c];
-                if (escale) v = v * escale[e - exp_lo];
-                v = v * wts[s];
-                acc = first ? v : acc + v;
-                first = false;
-            }
+            const float acc = sum8(t, c);
             const size_t o = (size_t)t * E + c;
             out[o] = add ? out[o] + acc : acc;
             return;
@@ -1806,12 +1813,13 @@ inline void launch_nvfp4_gemm(sycl::queue &q, Workspace *ws, const uint32_t *Wt,
 // rows 0..FF-1 gate, FF..2FF-1 up). X [M][K]; exp_ids [M][top_k] (global ids); escale (nullable) per local expert;
 // H [M * top_k][FF] (slot = t * top_k + k; out-of-shard slots untouched). M <= 8 runs without a workspace (ws null);
 // with one it also leaves H's bf16 parts in ws for a following down_reduce(..., from_gate_up = true).
+// skip_h_write is only for COMPACT lists paired with that same down_reduce. The FP32 H buffer stays untouched.
 // reuse_grouping (M > 8): ws already holds the grouping of these ids (an earlier gate_up of the same ids).
 inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const uint32_t *Wt, const float *X,
                                          const int32_t *exp_ids, const float *escale, float *H, int M, int top_k, int FF,
                                          int K, ActParams ap = {}, int exp_lo = 0, int exp_hi = 1 << 30,
                                          bool reuse_grouping = false, WeightFormat format = WeightFormat::NVT,
-                                         const uint32_t *raw_gu = nullptr) {
+                                         const uint32_t *raw_gu = nullptr, bool skip_h_write = false) {
     using namespace detail;
     check_act(ap);
     const bool pre = (M > 8) || (M > 0 && top_k > 0 && (size_t)M * (size_t)top_k > (size_t)SMALL_SLOTS);
@@ -1852,6 +1860,7 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                 }
             } else {
                 if (!wsok) throw std::runtime_error("nvfp4 compact: M=2..8 requires a workspace");
+                if (!q.is_in_order()) throw std::invalid_argument("nvfp4 compact list requires an in-order queue");
                 launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi);
                 const int leaders = std::min(nslots, eff_exp_hi - exp_lo);
                 const int nw_list = seg_workers(nseg, GuListK<true>::GS);
@@ -1859,16 +1868,19 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                     auto run = [&]<bool FIXED9, bool SMALL>() {
                         GuListK<true, FIXED9, SMALL> k;
                         fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
+                        if (skip_h_write) k.Y = nullptr;
                         k.raw = raw_gu; k.raw_estride = (size_t)(2 * FF) * (K / 64);
                         launch_prod(q, k, leaders, FF / 16);
                     };
                     // K = 2304: compile-time 144 steps and nine full segments. M <= 4 also removes the unreachable
-                    // high-overlap path; larger tiles retain the measured dynamic schedule. Shorter widths stay dynamic.
+                    // high-overlap path. Larger tiles still share SLM between gate and up for n > 4.
                     if (steps == 144 && M <= 4) run.template operator()<true, true>();
+                    else if (steps == 144) run.template operator()<true, false>();
                     else run.template operator()<false, false>();
                 } else {
                     ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, 1, -1, true> k;
                     fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
+                    if (skip_h_write) k.Y = nullptr;
                     k.raw = raw_gu; k.raw_estride = (size_t)(2 * FF) * (K / 64);
                     launch_prod(q, k, leaders, FF / 16);
                 }
@@ -1934,7 +1946,7 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
 // exp_wts [M][top_k]; escale (nullable) per local expert; out [M][E] (= the combine, or out + combine when add_to_out).
 // Always needs ws: max_tokens >= M, max_n >= E, max_k >= FF. M=1 fuses the ordered combine;
 // write_y controls whether that kernel also stores per-slot products in ws->y (the other paths always store them).
-// skip_combine lets exact TP consume the compact list's slot rows directly when it will overwrite out.
+// skip_combine lets exact TP or the verify convolution consume the list's slot rows directly.
 // from_gate_up: H is exactly what the preceding gate_up call on this ws wrote (same exp_ids, M, top_k, shard, with a
 // workspace): its grouping (M > 8) and its bf16 parts of H (M <= 8) are reused instead of recomputed from H.
 inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const uint32_t *Wt, const float *H,
@@ -1999,17 +2011,15 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
             if (use_list_hp) { // gate|up's H parts and leader list, per-expert tiles
                 if (format == WeightFormat::COMPACT) {
                     const int leaders = std::min(nslots, eff_exp_hi - exp_lo);
-                    if (nseg == 5 && BS == 2) {
-                        DnListK<true> k;
+                    if (!q.is_in_order()) throw std::invalid_argument("nvfp4 down list requires an in-order queue");
+                    auto run = [&](auto k) {
                         fill(k); k.P = ws->hparts; k.lead = ws->lead;
                         k.raw = raw_dn; k.raw_estride = (size_t)E * (FF / 64);
                         launch_prod(q, k, leaders, nfb);
-                    } else {
-                        ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, BS, -1, true> k;
-                        fill(k); k.P = ws->hparts; k.lead = ws->lead;
-                        k.raw = raw_dn; k.raw_estride = (size_t)E * (FF / 64);
-                        launch_prod(q, k, leaders, nfb);
-                    }
+                    };
+                    if (BS == 2 && steps == 72 && nseg == 5) run(DnListK<true, true>{});
+                    else if (BS == 2 && nseg == 5) run(DnListK<true>{});
+                    else run(ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, BS, -1, true>{});
                 } else {
                     ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, BS> k;
                     fill(k); k.P = ws->hparts; k.lead = ws->lead;
@@ -2034,7 +2044,8 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
         // two 16-row blocks per sub-group for M >= 2 (measured faster; M = 1: one)
         if (M >= 2 && E % 32 == 0) go(std::integral_constant<int, 2>{});
         else go(std::integral_constant<int, 1>{});
-        if (skip_combine && write_y && !add_to_out && use_list_hp && format == WeightFormat::COMPACT) return;
+        // Both list layouts have written every live slot for a separate exact finalizer.
+        if (skip_combine && write_y && !add_to_out && use_list_hp) return;
     } else {
         const int nexp = eff_exp_hi - exp_lo;
         const bool reuse_grp = gu_match && ws->has_prefill_group;
