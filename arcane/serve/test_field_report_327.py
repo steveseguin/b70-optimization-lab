@@ -45,8 +45,8 @@ class FieldReport327(unittest.TestCase):
         self.recovering = threading.Event()
         self.release_reset = threading.Event()
         self.release_reset.set()
-        handler = server.make_http_handler(self.pool, self.tok, "mock", "test", ["0"], 0)
-        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.handler = server.make_http_handler(self.pool, self.tok, "mock", "test", ["0"], 0)
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), self.handler)
         self.address = httpd.server_address
         thread = threading.Thread(target=httpd.serve_forever, args=(0.01,))
         thread.start()
@@ -127,11 +127,24 @@ class FieldReport327(unittest.TestCase):
                          "context_length_exceeded": 0, "worker_resets": 0, "last_error": None})
 
     def test_full_and_oversize_prompts_never_start_stream_or_worker(self):
+        finished = threading.Event()
+        do_post = self.handler.do_POST
+
+        def post_and_signal(handler):
+            try:
+                do_post(handler)
+            finally:
+                finished.set()
+
+        self.enterContext(patch.object(self.handler, "do_POST", post_and_signal))
         for self.tok.prompt_size in (8, 9):
             for path in ROUTES:
                 for stream in (False, True):
                     with self.subTest(path=path, stream=stream, length=self.tok.prompt_size):
+                        finished.clear()
                         code, body = self.request(path, stream)
+                        # A complete error body does not mean the handler's finally ran.
+                        self.assertTrue(finished.wait(3), "HTTP handler did not finish")
                         self.assertEqual(code, 400, body)
                         if path.startswith("/api"):
                             self.assertIsInstance(body["error"], str)
