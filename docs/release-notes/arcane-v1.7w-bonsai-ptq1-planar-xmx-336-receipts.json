@@ -1,0 +1,152 @@
+{
+  "wave": "Wave-17W",
+  "version": "v1.7w",
+  "release_id": "v1.7w",
+  "label": "Z99",
+  "timestamp_utc": "2026-12-13T05:02:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "1-TU (qwen35_tu.o ONLY; 6/7 TUs reused; 0 *gemma4* edits; zero temp files) + Ternary-Bonsai-2.5-27B 0-ULP 2-bit lane-planar PTQ1 + fused planar attention (#336) + M<=8 XMX DPAS + PR #377/#378/#380 CI test fixes",
+  "bin_sha256": "803b825963a45f8f4bf8ddfc85638da3480b212fabe49c351d84e99d492d7892",
+  "klog_t0": "2026-12-12 22:52:07",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "folded_test_prs": [
+      "PR #377",
+      "PR #378",
+      "PR #380"
+    ],
+    "commented": [
+      "#336",
+      "#373"
+    ]
+  },
+  "audits": {
+    "wave17w_codex_astra_6_3": "high (authored PlanarSurf, Ptq1RepackPlanarKernel, Ptq1PlanarTileKernel, Ptq1PlanarPacked336, EsimdPtq1PlanarXmxKernel<MT>, qwen35_graph.hpp integration, and test_ptq1_planar_xmx_gpu.cpp)",
+    "wave17w_carbon_pro": "4ac73f52 (0 P0, 1 P1, 3 P2: deferred maybe_pack_ptq1_planar past scratch/P2P with 1536 MiB headroom reserve, added N>0 + 16B packed alignment guards, expanded test_ptq1_planar_xmx_gpu.cpp boundary/raw-fallback/GU-XMX coverage -> all fixed & re-verified)",
+    "tu_coupling_check": "Boundary violations (0)",
+    "incremental_build": "1 TU rebuilt (qwen35_tu.o; 6/7 TUs reused)",
+    "compiled_default_defaults": "B70_PTQ1_PLANAR=true, B70_PTQ1_PLANAR_ATTN=true, B70_PTQ1_PLANAR_XMX=false, B70_PTQ1_XMX_M8=false, B70_PTQ1_ATTN_336_XMX=false (Hardware Promotion Rule)",
+    "kernel_fault_baseline": "/tmp/w17w_klog_t0.txt (2026-12-12 22:52:07); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "total_kernels": 3425,
+      "target_matched": 31,
+      "target_bad": 0,
+      "total_mem_spills": 0,
+      "grf_count": 128,
+      "private_size": 0,
+      "scratch_size": 0
+    },
+    "card5_standalone_ptq1_planar_xmx": {
+      "zebins": 4,
+      "total_kernels": 48,
+      "target_matched": 32,
+      "target_bad": 0,
+      "total_mem_spills": 0,
+      "grf_count": 128,
+      "checks_0ulp": "GATE 1 PASS 0-ULP repack, SIMT, shortlist, GU, QKV+Z, split Q+K+V (incl. n=18 hd=1, odd N_sub); GATE 2 PASS 0-ULP XMX MT=1/2 scalar FP16 and MT=4 raw XMX (m=1..17,32,33,64)"
+    }
+  },
+  "standalone_gates": {
+    "status": "ok",
+    "test_ptq1_fast_cpu_and_336_cpu": "2/2 OK (21,040 FP32 + 6,336 XMX 0-ULP CPU outputs)",
+    "test_shared_cpu": "ALL SHARED CPU UNIT TESTS PASSED (-ffp-contract=off)",
+    "test_ink_tp_esimd_wide_mask_pr377": "2/2 OK",
+    "test_field_report_327_pr378": "8/8 OK",
+    "test_qwen35_vmm_kv_cpu_pr380": "1/1 OK",
+    "test_ptq1_planar_xmx_gpu_card5": "PASS (32/32 target kernels grf=128 spill=0, 0-ULP Gate 1 + Gate 2)"
+  },
+  "track_bonsai_27b_ptq1_planar_lossless": {
+    "status": "ok",
+    "verified": true,
+    "model": "Ternary-Bonsai-2.5-27B-PTQ1_0 (embedded nextn MTP, spec=3)",
+    "cards": "1x",
+    "device": "0",
+    "mode": "lossless",
+    "kv": "f16",
+    "lossless_parity": true,
+    "promoted_default": true,
+    "promotion_decision": "Promoted B70_PTQ1_PLANAR=true and B70_PTQ1_PLANAR_ATTN=true after symmetric 6-run ABBA showed raw 45.90 -> planar 82.12 (+78.9%) -> planar_attn 84.26 tok/s (+83.6%, compiled default 84.93 tok/s, hm 79.85, 0-ULP exact across code/math/prose/P256/seed42; 401 matrices packed = 6484 MiB, 0 SKIPPED, total VRAM 12.62 GiB).",
+    "parity": "100% EXACT (code sha=0562b99690d48314, math sha=42451d1d435fc686, prose sha=b7d27b1a7d572de1, P256 sha=f6c7cba154e5d597 vs 1x --mtp 0 20.62 tok/s) + seed=42 (sha=d96dfdba99a6724d)",
+    "gold_mtp0_decode_tok_s": 20.62,
+    "raw_decode_tok_s": 45.90,
+    "raw_hmean_tok_s": 42.74,
+    "planar_decode_tok_s": 82.12,
+    "planar_hmean_tok_s": 77.15,
+    "planar_attn_decode_tok_s": 84.26,
+    "planar_attn_hmean_tok_s": 79.22,
+    "compiled_default_decode_tok_s": 84.93,
+    "compiled_default_hmean_tok_s": 79.85,
+    "compiled_default_prefill_tok_s": 123.55,
+    "speedup_vs_raw_x": 1.85,
+    "per_prompt_raw_tok_s": {
+      "code": 55.48,
+      "math": 51.78,
+      "prose": 30.44
+    },
+    "per_prompt_planar_attn_tok_s": {
+      "code": 100.55,
+      "math": 94.60,
+      "prose": 57.63
+    },
+    "per_prompt_compiled_default_tok_s": {
+      "code": 101.59,
+      "math": 95.11,
+      "prose": 58.10
+    },
+    "prof_code_step_ms": {
+      "raw_ffn_ms": 33.839,
+      "planar_ffn_ms": 17.403,
+      "raw_gdn_step_ms": 15.334,
+      "planar_gdn_step_ms": 8.603,
+      "raw_attn_ms": 5.598,
+      "planar_attn_ms": 3.711,
+      "raw_mtp_draft_ms": 4.069,
+      "planar_mtp_draft_ms": 3.682,
+      "raw_mtp_verify_ms": 2.539,
+      "planar_mtp_verify_ms": 1.294
+    }
+  },
+  "track_bonsai_27b_balanced_336_eval": {
+    "status": "ok",
+    "verified": true,
+    "model": "Ternary-Bonsai-2.5-27B-PTQ1_0 (embedded nextn MTP, spec=3)",
+    "cards": "1x",
+    "device": "0",
+    "mode": "balanced",
+    "kv": "f16",
+    "promoted_default": false,
+    "promotion_decision": "Kept B70_PTQ1_XMX_M8=false (SIMT decode 80.88 vs MT=1 XMX 26.28 tok/s), B70_PTQ1_PLANAR_XMX=false (raw EsimdPtq1XmxKernel 555.08 vs EsimdPtq1PlanarXmxKernel 452.75 tok/s P256 prefill), and B70_PTQ1_ATTN_336_XMX=false (neutral 452.38 vs 452.75 P256, 449.43 vs 448.89 P1024; verified exact continuation IDs across widths 15,16,17,31,32,33,256,1024). Compiled default Balanced retains raw M>=16 XMX prefill (560.18 tok/s P256, 553.93 tok/s P1024) + planar SIMT decode (94.75 tok/s code).",
+    "xmx_m8_0_mtp0_tok_s": 44.80,
+    "xmx_m8_0_mtp3_tok_s": 80.88,
+    "xmx_m8_1_mtp0_tok_s": 9.92,
+    "xmx_m8_1_mtp3_tok_s": 26.28,
+    "issue_336_raw_p256_prefill_tok_s": 555.08,
+    "issue_336_raw_p1024_prefill_tok_s": 549.66,
+    "issue_336_planar_xmx_off_p256_prefill_tok_s": 452.75,
+    "issue_336_planar_xmx_on_p256_prefill_tok_s": 452.38,
+    "issue_336_planar_xmx_off_p1024_prefill_tok_s": 448.89,
+    "issue_336_planar_xmx_on_p1024_prefill_tok_s": 449.43,
+    "compiled_default_balanced_code_decode_tok_s": 94.75,
+    "compiled_default_balanced_p256_prefill_tok_s": 560.18,
+    "compiled_default_balanced_p256_prefill_ms": 457.0,
+    "compiled_default_balanced_p1024_prefill_tok_s": 553.93,
+    "compiled_default_balanced_p1024_prefill_ms": 1848.6,
+    "serve_mode_switch_roundtrip_0ulp": true
+  },
+  "track_qwen38_27b_non_ptq1_smoke": {
+    "status": "ok",
+    "verified": true,
+    "model": "Qwen3.8-27B Q4_K_M (+ MTP Q4_0, spec=3)",
+    "cards": "1x",
+    "device": "0",
+    "mode": "lossless",
+    "kv": "f16",
+    "prefill_tok_s": 183.2,
+    "decode_tok_s": 59.37
+  }
+}

@@ -59,6 +59,10 @@ constexpr int ZE_RESULT_SUCCESS=0, ZE_RESULT_ERROR_INVALID_ARGUMENT=2,
 map<void*,pair<int,size_t>> reservations;
 map<void*,Handle*> mappings;
 set<Handle*> allocated;
+// Queue copies made by the pool share the device's pending work in this fixture.
+// Deferring clears lets unmap detect premature rollback, and consumers see dirty
+// recycled bytes if the successful growth path forgets to wait.
+map<int,vector<pair<void*,size_t>>> pending_clears;
 size_t granularity=65536, available=32ULL<<30;
 int zeVirtualMemQueryPageSize(int ctx,int dev,size_t,size_t* out) {
     assert(ctx==dev); *out=granularity; return 0;
@@ -98,6 +102,10 @@ int zeVirtualMemMap(int ctx,void* p,size_t n,Handle* h,size_t,int) {
 }
 int zeVirtualMemUnmap(int ctx,void* p,size_t n) {
     assert(mappings.at(p)->owner==ctx);
+    for (const auto& [dst,bytes] : pending_clears[ctx]) {
+        const auto a=uintptr_t(dst), b=uintptr_t(p);
+        assert(a+bytes<=b || b+n<=a);
+    }
     if (trip(Op::unmap)) return 1;
     mappings.erase(p);
     return mprotect(p,n,PROT_NONE);
@@ -146,12 +154,20 @@ struct queue {
     bool is_in_order() const { return true; }
     device get_context() const { return d; }
     device get_device() const { return d; }
-    void wait_and_throw() const { if (trip(Op::wait)) throw runtime_error("queue"); }
-    void wait() const {}
+    void wait() const {
+        auto& clears=pending_clears[d.id];
+        for (auto [ptr,bytes] : clears)
+            assert(madvise(ptr,bytes,MADV_DONTNEED)==0); // zero without populating RAM
+        clears.clear();
+    }
+    void wait_and_throw() const {
+        wait();
+        if (trip(Op::wait)) throw runtime_error("queue");
+    }
     void memcpy(void* a,const void* b,size_t n) const { std::memcpy(a,b,n); }
     template<class T> void parallel_for(nd_range<1>,T obj) {
         if (trip(Op::clear)) throw runtime_error("clear");
-        assert(madvise(obj.ptr,obj.bytes,MADV_DONTNEED)==0); // zero range without populating RAM
+        pending_clears[d.id].emplace_back(obj.ptr,obj.bytes);
     }
 };
 }
@@ -434,8 +450,9 @@ void oom(int tp) {
     };
     vector<int> out;
     // All K/V slots, both ranks and the last draft V, including partial
-    // creation within one slot on a long prefill and late mapping errors.
-    for(auto op:{Op::create,Op::map,Op::access,Op::clear}) {
+    // creation within one slot on a long prefill, late mapping errors, and
+    // errors reported after the queued clear executes.
+    for(auto op:{Op::create,Op::map,Op::access,Op::clear,Op::wait}) {
         for(int at=1; at<=32*tp+2;++at) {
             countdown[op]=at;
             fails([&]{g.decode_step_mtp(23,5,out);});
@@ -454,7 +471,20 @@ void oom(int tp) {
     g.decode_step_mtp(23,5,out);
     assert((out==vector<int>{24,25}) && g.cur_pos==p+2 && old[17]==0x7654);
     assert(g.mtp_h_valid_ && g.ptr(tp,1)[80]==0x4321);
-    cout<<"TP"<<tp<<" rollback sites="<<(32*tp+2)*4<<" plus prefill/restore/reserve PASS\n";
+    cout<<"TP"<<tp<<" rollback sites="<<(32*tp+2)*5<<" plus prefill/restore/reserve PASS\n";
+}
+void recycled_clear() {
+    sycl::queue q{};
+    VmmKvPool p(q,1,page,page);
+    p.ensure_committed(0,page);
+    auto* words=static_cast<uint16_t*>(p.slot_ptr(0));
+    words[0]=0x7e01; words[page/2-1]=0xffff;
+    assert(p.release_slot(0)==page && p.free_pool_bytes()==page);
+    // Re-map the same VA. The fake driver leaves its old bytes behind;
+    // only the queued clear makes the page readable as zero again.
+    p.ensure_committed(0,page);
+    assert(words[0]==0 && words[page/2-1]==0);
+    assert(pending_clears[q.d.id].empty());
 }
 void lifecycle() {
     sycl::queue q{};
@@ -504,6 +534,7 @@ int main() {
         g.prepare_kv_append(1);
         assert(g.kv_growth_.count()==size_t(tp) && g.kv_growth_.physical()==size_t(tp)*32*page);
     }
+    recycled_clear();
     lifecycle();
     countdown[Op::reserve]=2;
     fails([]{Graph g(2,8192);});
@@ -515,6 +546,7 @@ int main() {
     setenv("B70_VMM_KV","0",1);
     { Graph g(1,8192); assert(!g.paged_kv()); }
     assert(countdown.empty() && allocated.empty() && mappings.empty() && reservations.empty());
+    for (const auto& entry : pending_clears) assert(entry.second.empty());
     cout<<"PASS CPU fake driver, protected pages, TP1/TP2, acceptance, reset, restore, atomic growth, checked close\n";
 }
 """

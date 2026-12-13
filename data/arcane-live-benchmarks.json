@@ -1,10 +1,10 @@
 {
-  "version": "v1.7v",
-  "wave": "Wave-17V",
-  "timestamp_utc": "2026-12-13T03:50:48+00:00",
+  "version": "v1.7w",
+  "wave": "Wave-17W",
+  "timestamp_utc": "2026-12-13T05:02:00+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.7v-inkling2-col-wofold-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7w-bonsai-ptq1-planar-xmx-336-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -296,6 +296,14 @@
       "version": "v1.7v",
       "wave": "Wave-17V",
       "timestamp_utc": "2026-12-13T03:50:48+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7w-bonsai-ptq1-planar-xmx-336-receipts.json",
+      "sha256": "bc2887656ce38ebfc738241ada8ec24e7a50663ca07773e66558aff503f40abc",
+      "version": "v1.7w",
+      "wave": "Wave-17W",
+      "timestamp_utc": "2026-12-13T05:02:00+00:00",
       "commit": null
     }
   ],
@@ -5299,6 +5307,120 @@
       "checks": {
         "verified": true,
         "lossless_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7w-bonsai-ptq1-planar-xmx-336-receipts.json#/track_bonsai_27b_ptq1_planar_lossless",
+      "model": "Ternary-Bonsai-2.5-27B-PTQ1_0 (embedded nextn MTP, spec=3)",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "gold_mtp0_decode_tok_s": 20.62,
+        "raw_decode_tok_s": 45.9,
+        "raw_hmean_tok_s": 42.74,
+        "planar_decode_tok_s": 82.12,
+        "planar_hmean_tok_s": 77.15,
+        "planar_attn_decode_tok_s": 84.26,
+        "planar_attn_hmean_tok_s": 79.22,
+        "compiled_default_decode_tok_s": 84.93,
+        "compiled_default_hmean_tok_s": 79.85,
+        "compiled_default_prefill_tok_s": 123.55,
+        "per_prompt_raw_tok_s": {
+          "code": 55.48,
+          "math": 51.78,
+          "prose": 30.44
+        },
+        "per_prompt_planar_attn_tok_s": {
+          "code": 100.55,
+          "math": 94.6,
+          "prose": 57.63
+        },
+        "per_prompt_compiled_default_tok_s": {
+          "code": 101.59,
+          "math": 95.11,
+          "prose": 58.1
+        },
+        "prof_code_step_ms": {
+          "raw_ffn_ms": 33.839,
+          "planar_ffn_ms": 17.403,
+          "raw_gdn_step_ms": 15.334,
+          "planar_gdn_step_ms": 8.603,
+          "raw_attn_ms": 5.598,
+          "planar_attn_ms": 3.711,
+          "raw_mtp_draft_ms": 4.069,
+          "planar_mtp_draft_ms": 3.682,
+          "raw_mtp_verify_ms": 2.539,
+          "planar_mtp_verify_ms": 1.294
+        }
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7w-bonsai-ptq1-planar-xmx-336-receipts.json#/track_bonsai_27b_ptq1_planar_lossless/prof_code_step_ms",
+      "model": "Ternary-Bonsai-2.5-27B-PTQ1_0 (embedded nextn MTP, spec=3)",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "raw_ffn_ms": 33.839,
+        "planar_ffn_ms": 17.403,
+        "raw_gdn_step_ms": 15.334,
+        "planar_gdn_step_ms": 8.603,
+        "raw_attn_ms": 5.598,
+        "planar_attn_ms": 3.711,
+        "raw_mtp_draft_ms": 4.069,
+        "planar_mtp_draft_ms": 3.682,
+        "raw_mtp_verify_ms": 2.539,
+        "planar_mtp_verify_ms": 1.294
+      },
+      "checks": {
+        "verified": true,
+        "lossless_parity": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7w-bonsai-ptq1-planar-xmx-336-receipts.json#/track_bonsai_27b_balanced_336_eval",
+      "model": "Ternary-Bonsai-2.5-27B-PTQ1_0 (embedded nextn MTP, spec=3)",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "xmx_m8_0_mtp0_tok_s": 44.8,
+        "xmx_m8_0_mtp3_tok_s": 80.88,
+        "xmx_m8_1_mtp0_tok_s": 9.92,
+        "xmx_m8_1_mtp3_tok_s": 26.28,
+        "issue_336_raw_p256_prefill_tok_s": 555.08,
+        "issue_336_raw_p1024_prefill_tok_s": 549.66,
+        "issue_336_planar_xmx_off_p256_prefill_tok_s": 452.75,
+        "issue_336_planar_xmx_on_p256_prefill_tok_s": 452.38,
+        "issue_336_planar_xmx_off_p1024_prefill_tok_s": 448.89,
+        "issue_336_planar_xmx_on_p1024_prefill_tok_s": 449.43,
+        "compiled_default_balanced_code_decode_tok_s": 94.75,
+        "compiled_default_balanced_p256_prefill_tok_s": 560.18,
+        "compiled_default_balanced_p256_prefill_ms": 457.0,
+        "compiled_default_balanced_p1024_prefill_tok_s": 553.93,
+        "compiled_default_balanced_p1024_prefill_ms": 1848.6
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false,
+        "serve_mode_switch_roundtrip_0ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7w-bonsai-ptq1-planar-xmx-336-receipts.json#/track_qwen38_27b_non_ptq1_smoke",
+      "model": "Qwen3.8-27B Q4_K_M (+ MTP Q4_0, spec=3)",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "prefill_tok_s": 183.2,
+        "decode_tok_s": 59.37
+      },
+      "checks": {
+        "verified": true
       }
     }
   ],

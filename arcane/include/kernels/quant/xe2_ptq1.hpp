@@ -53,6 +53,23 @@ inline bool fast_enabled() {
     return on;
 }
 
+inline bool planar_enabled() {
+    static const bool on = fast_enabled() && env_flag("B70_PTQ1_PLANAR", true);
+    return on;
+}
+inline bool xmx_m8_enabled() {
+    static const bool on = fast_enabled() && env_flag("B70_PTQ1_XMX_M8", false);
+    return on;
+}
+inline bool planar_attn_enabled() {
+    static const bool on = planar_enabled() && env_flag("B70_PTQ1_PLANAR_ATTN", true);
+    return on;
+}
+inline bool planar_xmx_enabled() {
+    static const bool on = fast_enabled() && env_flag("B70_PTQ1_PLANAR_XMX", false);
+    return on;
+}
+
 // Wave-16W: one gate + up + SwiGLU launch for PTQ1_0 dense FFNs (needs the fast path; B70_PTQ1_FAST=0 turns
 // it off with everything else, B70_PTQ1_FUSE_GU=0 alone restores the three-launch order).
 inline bool fuse_gu_enabled() {
@@ -165,6 +182,139 @@ inline LaneDecode lane_decode(int lane) {
 // Subgroups per work-group (128 work-items). Tile choice never changes the arithmetic.
 inline constexpr int kWgSg = 8;
 
+// Wave-17W. One cache line per pair and K block. N only bounds the
+// launch, so an MTP vocabulary prefix keeps the original pair stride.
+struct PlanarSurf {
+    const uint32_t* trits = nullptr;   // [ceil(N/2), K/128, 16]
+    const uint32_t* scales = nullptr;  // [ceil(N/2), K/128], even row in low half
+    int N = 0;
+    int K = 0;
+    bool valid() const noexcept {
+        return trits && scales && N > 0 && K > 0 && K % 128 == 0;
+    }
+};
+
+inline bool planar_ok(const PlanarSurf* p, int N, int K) {
+    return p && p->valid() && N > 0 && p->K == K && p->N >= N &&
+           !((reinterpret_cast<uintptr_t>(p->trits) | reinterpret_cast<uintptr_t>(p->scales)) & 3u);
+}
+
+inline size_t planar_scale_bytes(int N, int K) {
+    return ((static_cast<size_t>(N) + 1) / 2) * static_cast<size_t>(K / 128) * sizeof(uint32_t);
+}
+inline size_t planar_trit_bytes(int N, int K) {
+    return 16 * planar_scale_bytes(N, K);
+}
+
+struct Ptq1RepackPlanarKernel {
+    const uint32_t* raw;
+    uint32_t *trits, *scales;
+    size_t blocks, N;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t id = it.get_group(0) * kWgSg + sg.get_group_linear_id();
+        const size_t row0 = 2 * (id / blocks);
+        if (row0 >= N) return;
+        const size_t row1 = sycl::min(row0 + 1, N - 1);
+        const int lane = sg.get_local_linear_id();
+        const auto ld = lane_decode(lane);
+        uint32_t word = 0, sc = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const size_t row = i ? row1 : row0;
+            const uint32_t v = raw[(row * blocks + id % blocks) * 7 + sycl::min(lane, 6)];
+            const uint32_t lo = sycl::select_from_group(sg, v, ld.src_lo);
+            const uint32_t hi = sycl::select_from_group(sg, v, ld.src_hi);
+            sc |= (sycl::group_broadcast(sg, v, 6u) >> 16) << (16 * i);
+            float w[8];
+            decode8(ld, lo, hi, w);
+#pragma unroll
+            for (int t = 0; t < 8; ++t)
+                word |= static_cast<uint32_t>(static_cast<int>(w[t]) + 1) << (16 * i + 2 * t);
+        }
+        trits[id * 16 + lane] = word;
+        if (lane == 0) scales[id] = sc;
+    }
+};
+
+inline void launch_repack_planar(sycl::queue& q, const uint8_t* W, const PlanarSurf& dst, int N, int K) {
+    if (!W || (reinterpret_cast<uintptr_t>(W) & 3u) || !planar_ok(&dst, N, K) || dst.N != N)
+        throw std::invalid_argument("invalid PTQ1_0 planar repack");
+    const size_t count = planar_scale_bytes(N, K) / sizeof(uint32_t);
+    const size_t groups = (count + kWgSg - 1) / kWgSg;
+    constexpr size_t wg = kWgSg * 16;
+    // Only the initial producer can write the two device allocations.
+    q.parallel_for(sycl::nd_range<1>(groups * wg, wg),
+                   Ptq1RepackPlanarKernel{reinterpret_cast<const uint32_t*>(W),
+                       const_cast<uint32_t*>(dst.trits), const_cast<uint32_t*>(dst.scales),
+                       static_cast<size_t>(K / 128), static_cast<size_t>(N)});
+}
+
+// Both layouts share the FP32 operation order, reduction tree and stores.
+template <int NW, int T>
+[[gnu::always_inline]] inline void tile_mac(float (&acc)[NW][T], const float (&w)[NW][8],
+                                            const float (&scale)[NW], const float* const (&xrow)[T], size_t b) {
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const sycl::float4* xp = reinterpret_cast<const sycl::float4*>(xrow[k] + b * 128u);
+        const sycl::float4 xa = xp[0], xb = xp[1];
+        const float x[8] = {xa[0], xa[1], xa[2], xa[3], xb[0], xb[1], xb[2], xb[3]};
+#pragma unroll
+        for (int r = 0; r < NW; ++r) {
+            float partial = 0.0f;
+#pragma unroll
+            for (int t = 0; t < 8; ++t) partial = mac(partial, w[r][t], x[t]);
+            acc[r][k] = mac(acc[r][k], scale[r], partial);
+        }
+    }
+}
+
+template <int R, bool GU, bool Paired, int NW, int T>
+[[gnu::always_inline]] inline void tile_store(sycl::sub_group sg, const float (&acc)[NW][T],
+                                              size_t first_row, size_t first_tok, float* Y, int N, int M,
+                                              const float* bias, bool add_to_y, float* q_gate, int hd) {
+    const int lane = sg.get_local_linear_id();
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const size_t row = first_row + static_cast<size_t>(r);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const size_t tok = first_tok + static_cast<size_t>(k);
+            const size_t out = tok * static_cast<size_t>(N) + row;
+            const bool store = lane == 0 && row < static_cast<size_t>(N) && tok < static_cast<size_t>(M);
+            if constexpr (GU) {
+                // Same values the unfused gate / up launches store (no bias, no accumulate), then the
+                // launch_swiglu expression unchanged.
+                const float g = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
+                const float u = sycl::reduce_over_group(sg, acc[R + r][k], sycl::plus<float>());
+                if (store) Y[out] = (g / (1.0f + sycl::exp(-g))) * u;
+            } else {
+                const float sum = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
+                if (store) {
+                    float value = sum;
+                    if (bias) value += bias[row];
+                    if (add_to_y) value += Y[out];
+                    if (Paired && q_gate) {
+                        // [token, head, Q then gate, channel], as in launch_split_q_gate.
+                        const size_t head2 = row / hd;
+                        const size_t dst = tok * (N / 2) + (head2 / 2) * hd + row % hd;
+                        ((head2 & 1u) ? q_gate : Y)[dst] = value;
+                    } else {
+                        Y[out] = value;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // R rows x T tokens per subgroup. GU: W is ffn_gate, W2 is ffn_up; the subgroup carries 2R weight rows
 // (gate rows 0..R-1, up rows R..2R-1) and writes Y = SwiGLU(gate, up) for its R rows.
 template <int R, int T, bool GU>
@@ -247,52 +397,70 @@ struct Ptq1TileKernel {
                     decode8(ld, lo, hi, w[r]);
                 }
             }
+            tile_mac(acc, w, scale, xrow, b);
+        }
+        tile_store<R, GU, Paired>(sg, acc, first_row, first_tok, Y, N, M, bias, add_to_y, q_gate, hd);
+    }
+};
+
+template <int R_PAIRS, int T, bool GU>
+struct Ptq1PlanarTileKernel {
+    PlanarSurf W, W2;
+    const float* X;
+    float* Y;
+    const float* bias;
+    int N, K, M;
+    bool add_to_y;
+    size_t row_tiles, row_groups;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t wg = it.get_group(0);
+        const size_t tile = (wg % row_groups) * kWgSg + sg.get_group_linear_id();
+        run<false>(sg, tile, (wg / row_groups) * T, nullptr, 0);
+    }
+
+    template <bool Paired>
+    void run(sycl::sub_group sg, size_t tile, size_t first_tok, float* q_gate, int hd) const {
+        if (tile >= row_tiles) return;
+        constexpr int NW_PAIRS = GU ? 2 * R_PAIRS : R_PAIRS;
+        constexpr int R = 2 * R_PAIRS, NW = 2 * NW_PAIRS;
+        const size_t first_row = tile * R;
+        const size_t lane = sg.get_local_linear_id();
+        const size_t blocks = K / 128;
+        const float* xrow[T];
 #pragma unroll
-            for (int k = 0; k < T; ++k) {
-                const sycl::float4* xp = reinterpret_cast<const sycl::float4*>(xrow[k] + b * 128u);
-                const sycl::float4 xa = xp[0], xb = xp[1];
-                const float x[8] = {xa[0], xa[1], xa[2], xa[3], xb[0], xb[1], xb[2], xb[3]};
+        for (int k = 0; k < T; ++k) {
+            const size_t tok = sycl::min(first_tok + k, static_cast<size_t>(M - 1));
+            xrow[k] = X + tok * K + lane * 8;
+        }
+        float acc[NW][T]{};
+        for (size_t b = 0; b < blocks; ++b) {
+            float w[NW][8], scale[NW];
 #pragma unroll
-                for (int r = 0; r < NW; ++r) {
-                    float partial = 0.0f;
+            for (int i = 0; i < NW_PAIRS; ++i) {
+                const auto& surf = (GU && i >= R_PAIRS) ? W2 : W;
+                const size_t pair = sycl::min(first_row / 2 + i % R_PAIRS, static_cast<size_t>((N - 1) / 2));
+                const size_t id = pair * blocks + b;
+                const uint32_t word = surf.trits[id * 16 + lane];
+                const uint32_t sc = surf.scales[id];
+                scale[2 * i] = f16_bits_to_f32(static_cast<uint16_t>(sc & 0xffffu));
+                scale[2 * i + 1] = f16_bits_to_f32(static_cast<uint16_t>(sc >> 16));
 #pragma unroll
-                    for (int t = 0; t < 8; ++t) partial = mac(partial, w[r][t], x[t]);
-                    acc[r][k] = mac(acc[r][k], scale[r], partial);
+                for (int t = 0; t < 8; ++t) {
+                    w[2 * i][t] = static_cast<float>(static_cast<int>((word >> (2 * t)) & 3u) - 1);
+                    w[2 * i + 1][t] = static_cast<float>(static_cast<int>((word >> (16 + 2 * t)) & 3u) - 1);
                 }
             }
+            tile_mac(acc, w, scale, xrow, b);
         }
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const size_t row = first_row + static_cast<size_t>(r);
-#pragma unroll
-            for (int k = 0; k < T; ++k) {
-                const size_t tok = first_tok + static_cast<size_t>(k);
-                const size_t out = tok * static_cast<size_t>(N) + row;
-                const bool store = lane == 0 && row < static_cast<size_t>(N) && tok < static_cast<size_t>(M);
-                if constexpr (GU) {
-                    // Same values the unfused gate / up launches store (no bias, no accumulate), then the
-                    // launch_swiglu expression unchanged.
-                    const float g = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
-                    const float u = sycl::reduce_over_group(sg, acc[R + r][k], sycl::plus<float>());
-                    if (store) Y[out] = (g / (1.0f + sycl::exp(-g))) * u;
-                } else {
-                    const float sum = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
-                    if (store) {
-                        float value = sum;
-                        if (bias) value += bias[row];
-                        if (add_to_y) value += Y[out];
-                        if (Paired && q_gate) {
-                            // [token, head, Q then gate, channel], as in launch_split_q_gate.
-                            const size_t head2 = row / hd;
-                            const size_t dst = tok * (N / 2) + (head2 / 2) * hd + row % hd;
-                            ((head2 & 1u) ? q_gate : Y)[dst] = value;
-                        } else {
-                            Y[out] = value;
-                        }
-                    }
-                }
-            }
-        }
+        tile_store<R, GU, Paired>(sg, acc, first_row, first_tok, Y, N, M, bias, add_to_y, q_gate, hd);
     }
 };
 
@@ -319,6 +487,10 @@ inline bool shape_ok(const uint8_t* W, const float* X, const float* Y, int N, in
 // #336. Both experiments are opt-in. FAST=0 remains the original reference.
 inline bool attention_336_enabled() {
     static const bool on = fast_enabled() && env_flag("B70_PTQ1_ATTN_336", false);
+    return on;
+}
+inline bool attention_336_xmx_enabled() {
+    static const bool on = fast_enabled() && (attention_336_enabled() || env_flag("B70_PTQ1_ATTN_336_XMX", false));
     return on;
 }
 inline bool pair_336_enabled() {
@@ -397,11 +569,105 @@ inline void launch_packed_336(sycl::queue& q, const float* X, int M, int K,
     else submit.template operator()<GU ? 2 : 4, 4>();
 }
 
+struct PlanarProj336 {
+    const PlanarSurf* surf;
+    float* y;
+    int n;
+};
+
+template <int R_PAIRS, int T, bool GU>
+struct Ptq1PlanarPacked336 {
+    Ptq1PlanarTileKernel<R_PAIRS, T, GU> first;
+    // Descriptors live on the host. Capture the device pointers by value.
+    struct Part { PlanarSurf surf; float* y; int n; size_t tiles; };
+    Part second, third;
+    float* q_gate;
+    int hd;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return first.get(tag); }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t wg = it.get_group(0);
+        const size_t tok = (wg / first.row_groups) * T;
+        size_t tile = (wg % first.row_groups) * kWgSg + sg.get_group_linear_id();
+        auto part = first;
+        float* gate = q_gate;
+        if constexpr (!GU) {
+            if (tile >= first.row_tiles) {
+                tile -= first.row_tiles;
+                const bool last = tile >= second.tiles;
+                if (last) tile -= second.tiles;
+                const auto& p = last ? third : second;
+                part.W = p.surf;
+                part.Y = p.y;
+                part.N = p.n;
+                part.bias = nullptr;
+                part.add_to_y = false;
+                part.row_tiles = p.tiles;
+                gate = nullptr;
+            }
+        }
+        part.template run<true>(sg, tile, tok, gate, hd);
+    }
+};
+
+template <bool GU, bool Packed = true>
+inline void launch_planar_packed_336(sycl::queue& q, const float* X, int M, int K,
+                                     PlanarProj336 a, PlanarProj336 b = {}, PlanarProj336 c = {},
+                                     float* q_gate = nullptr, int hd = 0, const PlanarSurf* up = nullptr,
+                                     const float* bias = nullptr, bool add = false) {
+    auto submit = [&]<int RP, int T>() {
+        constexpr size_t R = 2 * RP, wg = kWgSg * 16;
+        auto tiles = [](int n) { return (static_cast<size_t>(n) + R - 1) / R; };
+        const size_t count = tiles(a.n) + tiles(b.n) + tiles(c.n);
+        const size_t groups = (count + kWgSg - 1) / kWgSg;
+        const size_t tokens = (static_cast<size_t>(M) + T - 1) / T;
+        if (!tokens || !groups || groups > std::numeric_limits<uint32_t>::max() / wg / tokens)
+            throw std::overflow_error("PTQ1_0 planar tile count overflow");
+        const sycl::nd_range<1> range(groups * tokens * wg, wg);
+        const Ptq1PlanarTileKernel<RP, T, GU> first{
+            *a.surf, up ? *up : PlanarSurf{}, X, a.y, bias, a.n, K, M, add, tiles(a.n), groups};
+        if constexpr (Packed) {
+            q.parallel_for(range, Ptq1PlanarPacked336<RP, T, GU>{first,
+                {b.surf ? *b.surf : PlanarSurf{}, b.y, b.n, tiles(b.n)},
+                {c.surf ? *c.surf : PlanarSurf{}, c.y, c.n, tiles(c.n)}, q_gate, hd});
+        } else {
+            q.parallel_for(range, first);
+        }
+    };
+    if (M == 1) {
+        if (!GU && a.n >= 4096) submit.template operator()<2, 1>();
+        else submit.template operator()<1, 1>();
+    } else if (wide_tokens(M)) {
+        submit.template operator()<1, 8>();
+    } else {
+        if (!GU && a.n >= 4096) submit.template operator()<2, 4>();
+        else submit.template operator()<1, 4>();
+    }
+}
+
+template <bool GU>
+inline void launch_planar_tile(sycl::queue& q, const PlanarSurf* w, const PlanarSurf* up,
+                               const float* X, float* Y, int N, int K, int M, const float* bias, bool add) {
+    launch_planar_packed_336<GU, false>(q, X, M, K, {w, Y, N}, {}, {}, nullptr, 0, up, bias, add);
+}
+
+inline int xmx_tile_m(int M) {
+    if (M >= 16 || !xmx_m8_enabled() || M < 1) return 32;
+    return M >= 9 ? 16 : 8;
+}
+
+inline int xmx_pad_rows(int M) {
+    const int tm = xmx_tile_m(M);
+    return (M + tm - 1) / tm * tm;
+}
+
 inline bool xmx_eligible(bool allow_xmx, int N, int K, int M) {
     static const bool enabled = env_flag("B70_PTQ1_XMX", true);
     constexpr int max_surface = 1 << 24;  // LSC 2D surface height and byte pitch
-    return allow_xmx && !::b70::verify_mode_on() && fast_enabled() && enabled &&
-           M >= 16 && M <= max_surface && N >= 16 && K > 0 && K % 128 == 0 &&
+    return allow_xmx && (!::b70::verify_mode_on() || xmx_m8_enabled()) && fast_enabled() && enabled &&
+           M >= (xmx_m8_enabled() ? 1 : 16) && M <= max_surface && N >= 16 && K > 0 && K % 128 == 0 &&
            K <= max_surface / static_cast<int>(sizeof(sycl::half));
 }
 
@@ -435,7 +701,8 @@ struct EsimdPtq1XmxKernel {
         const auto valid = lanes < static_cast<uint32_t>(N - n0);
         const es::simd<uint32_t, 16> offsets = lanes * row_bytes;
         const unsigned pitch = static_cast<unsigned>(K) * 2u - 1;
-        const unsigned height = static_cast<unsigned>((M + 31) / 32 * 32) - 1;
+        // A raw fallback may share a short (8 or 16 row) pack with planar readers.
+        const unsigned height = static_cast<unsigned>((M + 7) / 8 * 8) - 1;
         es::simd<float, 128> acc[MT];
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) acc[mt] = 0.0f;
@@ -466,6 +733,7 @@ struct EsimdPtq1XmxKernel {
                 }
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
+                    if (m0 + mt * 8 >= M) continue;
                     const auto a = esx::lsc_load_2d<sycl::half, 16, 8, 1, false, false>(
                         P, pitch, height, pitch, b * 128 + step * 16, m0 + mt * 8);
                     acc[mt] = xmx::dpas<8, 8, float>(acc[mt], b_vnni, a);
@@ -492,22 +760,136 @@ struct EsimdPtq1XmxKernel {
     }
 };
 
+// Eight pair-major gathers span the 16 output rows of a DPAS tile.
+template <int MT>
+struct EsimdPtq1PlanarXmxKernel {
+    static_assert(MT == 1 || MT == 2 || MT == 4);
+    PlanarSurf W;
+    const sycl::half* P;
+    float* Y;
+    const float* bias;
+    int N, K, M;
+    bool add_to_y;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<1>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace xmx = sycl::ext::intel::esimd::xmx;
+        constexpr int tm = 8 * MT;
+        const int p0 = static_cast<int>(it.get_group(0)) * 8;
+        const int n0 = p0 * 2;
+        const int m0 = static_cast<int>(it.get_group(1)) * tm;
+        const int blocks = K / 128;
+        const size_t base = static_cast<size_t>(p0) * blocks;
+        const unsigned pitch = static_cast<unsigned>(K) * 2u - 1;
+        const unsigned height = static_cast<unsigned>((M + tm - 1) / tm * tm) - 1;
+        const es::simd<uint32_t, 8> p_lanes(0, 1);
+        const auto pairs = p_lanes * 2u < static_cast<uint32_t>(N - n0);
+        const es::simd<uint32_t, 8> sc_off = p_lanes * (4u * blocks);
+        const es::simd<uint32_t, 8> trit_off = sc_off * 16u;
+        es::simd<float, 128> acc[MT];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) acc[mt] = 0.0f;
+        for (int b = 0; b < blocks; ++b) {
+            auto sc = es::gather<uint32_t, 8>(W.scales + base + b, sc_off, pairs);
+            es::simd<uint16_t, 16> bits = sc.bit_cast_view<uint16_t>();
+            auto even = bits.select<8, 2>(0).read();
+            auto odd = bits.select<8, 2>(1).read();
+            const es::simd<sycl::half, 8> d_even = even.bit_cast_view<sycl::half>();
+            const es::simd<sycl::half, 8> d_odd = odd.bit_cast_view<sycl::half>();
+            const auto* trits = W.trits + (base + b) * 16;
+#pragma unroll
+            for (int step = 0; step < 8; ++step) {
+                const auto w_lo = es::gather<uint32_t, 8>(trits + 2 * step, trit_off, pairs);
+                const auto w_hi = es::gather<uint32_t, 8>(trits + 2 * step + 1, trit_off, pairs);
+                es::simd<sycl::half, 256> b_vnni;
+#pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    const auto wk = kh ? w_hi : w_lo;
+#pragma unroll
+                    for (int pair = 0; pair < 4; ++pair) {
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const int t = 2 * pair + h;
+                            const es::simd<int, 8> te = (wk >> (2 * t)) & 3u;
+                            const es::simd<int, 8> to = (wk >> (16 + 2 * t)) & 3u;
+                            // VNNI [(k/2)*32 + 2*n + k%2], n = 2*lane or 2*lane+1.
+                            const int pos = (kh * 4 + pair) * 32 + h;
+                            b_vnni.select<8, 4>(pos) = es::simd<sycl::half, 8>(te - 1) * d_even;
+                            b_vnni.select<8, 4>(pos + 2) = es::simd<sycl::half, 8>(to - 1) * d_odd;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const auto a = esx::lsc_load_2d<sycl::half, 16, 8, 1, false, false>(
+                        P, pitch, height, pitch, b * 128 + step * 16, m0 + mt * 8);
+                    acc[mt] = xmx::dpas<8, 8, float>(acc[mt], b_vnni, a);
+                }
+            }
+        }
+        const es::simd<uint32_t, 16> lanes(0, 1);
+        const auto valid = lanes < static_cast<uint32_t>(N - n0);
+        const es::simd<uint32_t, 16> cols = lanes * static_cast<uint32_t>(sizeof(float));
+        es::simd<float, 16> bv = 0.0f;
+        if (bias) bv = es::gather<float, 16>(bias + n0, cols, valid);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int m = m0 + mt * 8 + r;
+                if (m >= M) return;
+                float* dst = Y + static_cast<size_t>(m) * N + n0;
+                es::simd<float, 16> values = acc[mt].template select<16, 1>(r * 16);
+                if (bias) values += bv;
+                if (add_to_y) values += es::gather<float, 16>(dst, cols, valid);
+                es::scatter<float, 16>(dst, cols, values, valid);
+            }
+        }
+    }
+};
+
 inline void launch_xmx(sycl::queue& q, const uint8_t* W, const sycl::half* packed, float* Y,
-                       int N, int K, int M, const float* bias, bool add_to_y) {
-    const sycl::range<2> tiles((static_cast<size_t>(N) + 15) / 16, (M + 31) / 32);
-    q.parallel_for(sycl::nd_range<2>(tiles, sycl::range<2>(1, 1)),
-                   EsimdPtq1XmxKernel{W, packed, Y, bias, N, K, M, add_to_y});
+                       int N, int K, int M, const float* bias, bool add_to_y, const PlanarSurf* planar = nullptr) {
+    const size_t cols = (static_cast<size_t>(N) + 15) / 16;
+    const sycl::range<2> local(1, 1);
+    const int tm = xmx_tile_m(M);
+    if (planar_ok(planar, N, K) && (tm < 32 || !W || planar_xmx_enabled())) {
+        auto submit = [&]<int MT>() {
+            constexpr int tile_m = MT * 8;
+            const sycl::range<2> tiles(cols, (M + tile_m - 1) / tile_m);
+            q.parallel_for(sycl::nd_range<2>(tiles, local),
+                           EsimdPtq1PlanarXmxKernel<MT>{*planar, packed, Y, bias, N, K, M, add_to_y});
+        };
+        if (tm == 8) submit.template operator()<1>();
+        else if (tm == 16) submit.template operator()<2>();
+        else submit.template operator()<4>();
+        return;
+    }
+    const sycl::range<2> tiles(cols, (M + 31) / 32);
+    q.parallel_for(sycl::nd_range<2>(tiles, local), EsimdPtq1XmxKernel{W, packed, Y, bias, N, K, M, add_to_y});
 }
 
 // Returns false (nothing launched) when the fast path does not apply; the caller then runs ptq10::launch_gemm.
 inline bool try_launch_gemm(sycl::queue& q, const uint8_t* W, const float* X, float* Y,
                             int N, int K, int M, const float* bias, bool add_to_y, uint32_t type,
-                            bool allow_xmx = false, const sycl::half* packed = nullptr) {
+                            bool allow_xmx = false, const sycl::half* packed = nullptr,
+                            const PlanarSurf* planar = nullptr) {
     if (type != GGML_PTQ1_0 || !fast_enabled()) return false;
     if (!q.is_in_order()) throw std::invalid_argument("PTQ1_0 kernels require an in-order SYCL queue");
     if (!shape_ok(W, X, Y, N, K, M)) return false;
-    if (packed && xmx_eligible(allow_xmx, N, K, M)) {
-        launch_xmx(q, W, packed, Y, N, K, M, bias, add_to_y);
+    if (packed && !(reinterpret_cast<uintptr_t>(packed) & 15u) && xmx_eligible(allow_xmx, N, K, M)) {
+        launch_xmx(q, W, packed, Y, N, K, M, bias, add_to_y, planar);
+        return true;
+    }
+    if (planar_ok(planar, N, K)) {
+        launch_planar_tile<false>(q, planar, nullptr, X, Y, N, K, M, bias, add_to_y);
         return true;
     }
     // O, SSM out and FFN down each consume a different X. Pair their rows,
@@ -538,15 +920,21 @@ inline bool try_launch_gemm(sycl::queue& q, const uint8_t* W, const float* X, fl
 inline bool launch_ptq1_gate_up_swiglu(sycl::queue& q, const uint8_t* Wgate, const uint8_t* Wup,
                                        const float* X, float* act, int N, int K, int M,
                                        bool allow_xmx = false, const sycl::half* packed = nullptr,
-                                       float* gate = nullptr, float* up = nullptr) {
+                                       float* gate = nullptr, float* up = nullptr,
+                                       const PlanarSurf* planar_g = nullptr, const PlanarSurf* planar_u = nullptr) {
     if (!fuse_gu_enabled()) return false;
     if (!q.is_in_order()) throw std::invalid_argument("PTQ1_0 kernels require an in-order SYCL queue");
     if (!shape_ok(Wgate, X, act, N, K, M) || !shape_ok(Wup, X, act, N, K, M)) return false;
-    if (gate && up && packed && xmx_eligible(allow_xmx, N, K, M) &&
+    if (gate && up && packed && !(reinterpret_cast<uintptr_t>(packed) & 15u) &&
+        xmx_eligible(allow_xmx, N, K, M) &&
         static_cast<size_t>(M) * N <= std::numeric_limits<int>::max() - 255) {
-        launch_xmx(q, Wgate, packed, gate, N, K, M, nullptr, false);
-        launch_xmx(q, Wup, packed, up, N, K, M, nullptr, false);
+        launch_xmx(q, Wgate, packed, gate, N, K, M, nullptr, false, planar_g);
+        launch_xmx(q, Wup, packed, up, N, K, M, nullptr, false, planar_u);
         ::b70::launch_swiglu(q, gate, up, act, M, N, false);
+        return true;
+    }
+    if (planar_ok(planar_g, N, K) && planar_ok(planar_u, N, K)) {
+        launch_planar_tile<true>(q, planar_g, planar_u, X, act, N, K, M, nullptr, false);
         return true;
     }
     if (pair_336_enabled()) {

@@ -70,6 +70,7 @@ public:
     struct DenseWeight : DevWeight {
         using DevWeight::operator=;
         bool dense_dpas_repacked = false;
+        ptq1::PlanarSurf ptq_planar{};
     };
 
     enum class MoeReader { Raw, Kquant, Iq3, Iq12 };
@@ -385,11 +386,13 @@ public:
     }
 
     bool q8p_dpas_active() const { return q8p_dpas_enabled && quality_mode != QualityMode::Lossless; }
-    bool allow_ptq1_xmx() const { return quality_mode != QualityMode::Lossless && !verify_mode_on(); }
+    bool allow_ptq1_xmx() const {
+        return quality_mode != QualityMode::Lossless && (!verify_mode_on() || ptq1::xmx_m8_enabled());
+    }
 
     static const sycl::half* ptq1_xmx_input(sycl::queue& q, const float* X, int M, int K, int N, bool allow_xmx) {
         if (!ptq1::xmx_eligible(allow_xmx, N, K, M) || !q.is_in_order()) return nullptr;
-        const size_t padded = (static_cast<size_t>(M) + 31u) / 32u * 32u;
+        const size_t padded = static_cast<size_t>(ptq1::xmx_pad_rows(M));
         // All graph inputs (including d_rot) are rank-owned allocations separate from the pool.
         // acquire counts 16-bit elements, including the zero-filled rows loaded by the last M tile.
         sycl::ext::oneapi::bfloat16* packed = nullptr;
@@ -424,7 +427,8 @@ public:
             const sycl::half* packed = nullptr;
             if (w.type == GGML_PTQ1_0 && allow_xmx && ptq1::shape_ok(w.ptr, input, Y, N, K, M))
                 packed = ptq1_xmx_input(q, input, M, K, N, allow_xmx);
-            if (!ptq1::try_launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type, allow_xmx, packed))
+            if (!ptq1::try_launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type, allow_xmx, packed,
+                                       w.ptq_planar.valid() ? &w.ptq_planar : nullptr))
                 ptq10::launch_gemm(q, w.ptr, input, Y, N, K, M, bias, add_to_y, w.type);
         }
         else
@@ -435,7 +439,7 @@ public:
     // pointer across a layer, another input, a queue change or an MTP replay.
     bool launch_ptq1_attention_336(sycl::queue& q, RankState& rk, const LayerShard& lw,
                                     int M, float* qkv_rows) {
-        if (!prism_active || tp != 1 || !ptq1::attention_336_enabled() || !q.is_in_order() ||
+        if (!prism_active || tp < 1 || !q.is_in_order() ||
             M <= 0 || M > MAX_PREFILL_CHUNK) return false;
         const int K = cfg.n_embd;
         const int q_dim_loc = h_local * cfg.head_dim;
@@ -447,6 +451,19 @@ public:
         const float* X = rotate ? rk.d_rot : rk.d_norm;
         const bool allow = allow_ptq1_xmx();
         const bool xmx = ptq1::xmx_eligible(allow, a.N, K, M);
+        // Only the shared XMX pack accepts rank-local shards. Prism heads
+        // on those shards must meet the loader's SG16 alignment contract.
+        if (tp > 1 && (!xmx || cfg.head_dim <= 0 || cfg.head_dim % 16)) return false;
+        if (xmx ? !ptq1::attention_336_xmx_enabled()
+                : !(ptq1::attention_336_enabled() || ptq1::planar_attn_enabled())) return false;
+        auto surface = [](const auto& w) -> const ptq1::PlanarSurf* {
+            if constexpr (requires { w.ptq_planar; })
+                if (ptq1::planar_ok(&w.ptq_planar, w.N, w.K)) return &w.ptq_planar;
+            return nullptr;
+        };
+        const bool planar = !xmx && ptq1::planar_attn_enabled() && surface(a) && surface(b) &&
+                            (rec || surface(lw.wv));
+        if (!xmx && !planar && !ptq1::attention_336_enabled()) return false;
         auto ok = [&](const DenseWeight& w, float* out, int n) {
             return w.type == GGML_PTQ1_0 && !w.dense_dpas_repacked && w.K == K && w.N == n &&
                    (rk.prism_forward.count(w.ptr) != 0) == rotate &&
@@ -460,9 +477,9 @@ public:
                    !ok(b, rk.d_k, kv_dim_loc) || !ok(lw.wv, rk.d_v, kv_dim_loc)) {
             return false;
         }
-        // Existing lossy prefill only. Borrow the rank's idle FFN scratch until
+        // Borrow the rank's idle FFN scratch until
         // the last XMX reader on this in-order queue, bypassing the shared pool.
-        const int pad = (M + 31) / 32 * 32;
+        const int pad = ptq1::xmx_pad_rows(M);
         if (xmx && (!rk.d_gate || (reinterpret_cast<uintptr_t>(rk.d_gate) & 63u) ||
                     gate_ff <= 0 || size_t(pad) * K > 2u * size_t(MAX_PREFILL_CHUNK) * gate_ff))
             return false;
@@ -473,7 +490,7 @@ public:
             launch_xmx_split_x<1>(q, X, buf, nullptr, M, pad, K);
             const auto* p = reinterpret_cast<const sycl::half*>(buf);
             auto project = [&](const DenseWeight& w, float* y) {
-                ptq1::launch_xmx(q, w.ptr, p, y, w.N, K, M, nullptr, false);
+                ptq1::launch_xmx(q, w.ptr, p, y, w.N, K, M, nullptr, false, surface(w));
             };
             project(a, rec ? qkv_rows : rk.d_qfull);
             project(b, yb);
@@ -481,6 +498,10 @@ public:
                 project(lw.wv, rk.d_v);
                 launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
             }
+        } else if (planar) {
+            const auto c = rec ? ptq1::PlanarProj336{} : ptq1::PlanarProj336{surface(lw.wv), rk.d_v, kv_dim_loc};
+            ptq1::launch_planar_packed_336<false>(q, X, M, K, {surface(a), rec ? qkv_rows : rk.d_q, a.N},
+                                                   {surface(b), yb, b.N}, c, rec ? nullptr : rk.d_qgate, cfg.head_dim);
         } else {
             const auto c = rec ? ptq1::Projection336{} : ptq1::Projection336{lw.wv.ptr, rk.d_v, kv_dim_loc};
             ptq1::launch_packed_336<false>(q, X, M, K, {a.ptr, rec ? qkv_rows : rk.d_q, a.N},
@@ -505,7 +526,9 @@ public:
             ptq1::shape_ok(wu.ptr, input, rk.d_up, ff_local, cfg.n_embd, M))
             packed = ptq1_xmx_input(q, input, M, cfg.n_embd, ff_local, allow_xmx);
         return ptq1::launch_ptq1_gate_up_swiglu(q, wg.ptr, wu.ptr, input, rk.d_act, ff_local, cfg.n_embd, M,
-                                                allow_xmx, packed, rk.d_gate, rk.d_up);
+                                                allow_xmx, packed, rk.d_gate, rk.d_up,
+                                                wg.ptq_planar.valid() ? &wg.ptq_planar : nullptr,
+                                                wu.ptq_planar.valid() ? &wu.ptq_planar : nullptr);
     }
 
     std::vector<DeviceContext> devs;
@@ -739,6 +762,29 @@ public:
         std::vector<uint8_t*> rp_tmp(static_cast<size_t>(tp), nullptr);
         std::vector<size_t> rp_cap(static_cast<size_t>(tp), 0);
         size_t n_planar = 0, n_planar_raw = 0;
+        size_t ptq_packed = 0, ptq_skipped = 0, ptq_bytes = 0;
+        // Keep the raw storage and its Prism rotation key for every fallback.
+        const size_t ptq_headroom = static_cast<size_t>(std::max(0, env_int("B70_PTQ1_PLANAR_RESERVE_MB", 1536))) << 20;
+        auto maybe_pack_ptq1_planar = [&](int r, DenseWeight& w) {
+            if (!ptq1::planar_enabled() || w.ptq_planar.valid() || !w.ptr || w.type != GGML_PTQ1_0 ||
+                w.n_experts != 1 || w.N <= 0 || w.K <= 0 || w.K % 128 || (reinterpret_cast<uintptr_t>(w.ptr) & 3u))
+                return;
+            auto& dev = devs[r];
+            const size_t trits = ptq1::planar_trit_bytes(w.N, w.K);
+            const size_t scales = ptq1::planar_scale_bytes(w.N, w.K);
+            const size_t needed = trits + scales + 128;
+            const size_t limit = dev.vram_limit();
+            if (limit <= ptq_headroom || dev.total_vram_bytes > limit - ptq_headroom ||
+                needed > limit - ptq_headroom - dev.total_vram_bytes) {
+                ++ptq_skipped;
+                return;
+            }
+            w.ptq_planar = {dev.alloc_dev<uint32_t>(trits / sizeof(uint32_t)),
+                            dev.alloc_dev<uint32_t>(scales / sizeof(uint32_t)), w.N, w.K};
+            ptq1::launch_repack_planar(dev.q, w.ptr, w.ptq_planar, w.N, w.K);
+            ++ptq_packed;
+            ptq_bytes += trits + scales;
+        };
         const bool planar_q4k = env_flag("B70_QWEN35_PLANAR_Q4K", false);  // Wave-13B Card-5 ABBA: raw Q4_K (468/307 GB/s) beats Q4_K_P (317/104 GB/s) on large dense shapes
         const bool planar_q5k = env_flag("B70_QWEN35_PLANAR_Q5K", false);
         auto to_planar = [&](int r, DevWeight& w) {
@@ -1196,6 +1242,24 @@ public:
             }
         } else if (tp > 1) {
             std::fprintf(stderr, "[Qwen35] TP=%d host AVX-512F allreduce (direct GPU P2P disabled)\n", tp);
+        }
+        // Pack PTQ1 planar surfaces after scratch and exchange buffers (with downstream MTP/VMM headroom):
+        // trunk layers first, then untied lm_head.
+        for (int r = 0; r < tp; ++r) {
+            for (auto& lw : ranks[r].layers) {
+                for (auto* w : {&lw.wq, &lw.wk, &lw.wv, &lw.wo, &lw.wqkv, &lw.wgate_attn,
+                                &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out, &lw.wgate, &lw.wup, &lw.wdown,
+                                &lw.w_router, &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp})
+                    maybe_pack_ptq1_planar(r, *w);
+            }
+        }
+        for (int r = 0; r < tp; ++r)
+            if (ranks[r].lm_head.ptr != ranks[r].tok_embd.ptr)
+                maybe_pack_ptq1_planar(r, ranks[r].lm_head);
+        if (ptq_packed || ptq_skipped) {
+            for (auto& dev : devs) dev.q.wait_and_throw();
+            std::fprintf(stderr, "[Qwen35] PTQ1 planar: %zu packed (%zu MiB), %zu SKIPPED for VRAM\n",
+                         ptq_packed, ptq_bytes >> 20, ptq_skipped);
         }
         reset();
         log_kv("load");

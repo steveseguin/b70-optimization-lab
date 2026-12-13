@@ -64,10 +64,13 @@ class InkTpEsimdWideMaskTest(unittest.TestCase):
             "template<int TP>\ninline const float *pick(",
             "inline void check_src(",
         )
-        wo_fold_block = _extract_between(
-            tp_src,
-            "template<int TP, bool Tail> struct WoFold : Props {",
-            "inline void wo_fold(",
+        # Compile only the CPU-modeled twins; native-only kernels may sit between them.
+        wo_fold_block = "".join(
+            _extract_between(tp_src, marker, "\n};\n") + "\n};\n"
+            for marker in (
+                "template<int TP, bool Tail> struct WoFold : Props {",
+                "template<int TP> struct WoFoldEsimdK : burst::Props {",
+            )
         )
         wo_reduce_block = _extract_between(
             tp_src,
