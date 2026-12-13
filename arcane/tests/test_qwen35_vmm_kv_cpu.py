@@ -63,6 +63,7 @@ set<Handle*> allocated;
 // Deferring clears lets unmap detect premature rollback, and consumers see dirty
 // recycled bytes if the successful growth path forgets to wait.
 map<int,vector<pair<void*,size_t>>> pending_clears;
+map<int,pair<uint32_t*,uint32_t>> pending_timeout_reads;
 size_t granularity=65536, available=32ULL<<30;
 int zeVirtualMemQueryPageSize(int ctx,int dev,size_t,size_t* out) {
     assert(ctx==dev); *out=granularity; return 0;
@@ -159,6 +160,10 @@ struct queue {
         for (auto [ptr,bytes] : clears)
             assert(madvise(ptr,bytes,MADV_DONTNEED)==0); // zero without populating RAM
         clears.clear();
+        if (auto it=pending_timeout_reads.find(d.id); it!=pending_timeout_reads.end()) {
+            *it->second.first=it->second.second;
+            pending_timeout_reads.erase(it);
+        }
     }
     void wait_and_throw() const {
         wait();
@@ -221,7 +226,25 @@ void copy_slice(sycl::queue&,bool upload,void* dev,uint8_t* host,size_t n,bool v
     if(upload) memcpy(dev,host,n); else memcpy(host,dev,n);
 }
 }
+// Narrow mailbox boundary double: timeout readback only lands when the rank waits.
+struct MockAllReduce {
+    array<bool,4> p2p_gpu_pending{};
+    array<uint32_t,4> timeout{}, device_timeout{};
+    bool p2p_gpu_barrier_enabled=true;
+    void enqueue_p2p_timeout(int r, sycl::queue& q) {
+        if (p2p_gpu_pending[r]) pending_timeout_reads[q.d.id]={&timeout[r],device_timeout[r]};
+    }
+    void check_p2p_timeout(int r) {
+        if (timeout[r]) throw runtime_error("tp_p2p_gpu_mailbox_timeout");
+        p2p_gpu_pending[r]=false;
+    }
+    void reset_p2p_status() {
+        p2p_gpu_pending.fill(false);
+        timeout.fill(0);
+    }
+};
 struct Graph {
+    MockAllReduce allreduce;
     struct Config {
         int n_embd=5120, n_heads=24, n_kv_heads=4, head_dim=256, full_attn_interval=4;
         float rms_eps=1e-6f;
@@ -373,6 +396,37 @@ void capacity(int tp,int limit) {
     assert(g.mtp_h_valid_ && g.cur_pos==1026);
     g.hc_before_restore(17); g.hc_after_restore(17);
     assert(g.cur_pos==17 && !g.mtp_h_valid_ && kv.usage(tp,17).live==17*4096);
+}
+void mailbox_waits() {
+    auto timeout_error = [](auto f) {
+        try { f(); }
+        catch (const runtime_error& e) {
+            assert(string(e.what())=="tp_p2p_gpu_mailbox_timeout");
+            return;
+        }
+        throw runtime_error("expected mailbox timeout");
+    };
+    {
+        Graph g(2,8192,false);
+        array<uint8_t,4> dev{1,2,3,4},host{};
+        g.allreduce.p2p_gpu_pending[1]=true;
+        g.hc_copy(1,false,dev.data(),host.data(),host.size(),false);
+        assert(host==dev && !g.allreduce.p2p_gpu_pending[1] && pending_timeout_reads.empty());
+        g.allreduce.p2p_gpu_pending[1]=true;
+        g.allreduce.device_timeout[1]=1;
+        timeout_error([&]{g.hc_copy(1,false,dev.data(),host.data(),host.size(),false);});
+        assert(!g.allreduce.p2p_gpu_barrier_enabled && pending_timeout_reads.empty());
+    }
+    for (bool inject_timeout:{false,true}) {
+        Graph g(2,8192,false);
+        g.allreduce.p2p_gpu_pending[0]=g.allreduce.p2p_gpu_pending[1]=true;
+        g.allreduce.device_timeout[1]=inject_timeout;
+        auto wait=[&]{g.wait_unsharded_argmax(g.devs[0].q);};
+        if (inject_timeout) timeout_error(wait); else wait();
+        assert(g.allreduce.p2p_gpu_barrier_enabled!=inject_timeout);
+        assert(!g.allreduce.p2p_gpu_pending[0] && !g.allreduce.p2p_gpu_pending[1]);
+        assert(pending_timeout_reads.empty());
+    }
 }
 void verify(int tp) {
     const int p=1024*tp-1;
@@ -534,6 +588,7 @@ int main() {
         g.prepare_kv_append(1);
         assert(g.kv_growth_.count()==size_t(tp) && g.kv_growth_.physical()==size_t(tp)*32*page);
     }
+    mailbox_waits();
     recycled_clear();
     lifecycle();
     countdown[Op::reserve]=2;
@@ -578,7 +633,9 @@ def host_source(arcane):
     assert "if (!k_f16)" in mtp and "lw.v_f16 = static_cast<sycl::half*>(pool.slot_ptr(kv_slot + 1))" in graph
     methods = (section(graph, "    bool paged_kv()", "    std::vector<RankState> ranks;") +
                section(graph, "    void hc_copy(", "    size_t total_vram_bytes()") +
-               section(graph, "    void decode_step_mtp(", "    // ---- Wave-14B pictures"))
+               section(graph, "    void decode_step_mtp(", "    // ---- Wave-14B pictures") +
+               section(graph, "    struct DrainP2pRanksGuard", "    void sharded_argmax(")
+                   .replace("Qwen35Graph*", "Graph*"))
     return CPP.replace("@METHODS@", methods.replace(" override", ""))
 
 
