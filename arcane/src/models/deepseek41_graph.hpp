@@ -349,7 +349,6 @@ class DeepSeek41Graph final : public ModelGraph {
     // entry whose tokens equal its prefix), read by hc_after_restore to replay the Engram history.
     const int32_t* restore_tokens_ptr_ = nullptr;
     size_t restore_tokens_n_ = 0;
-    std::vector<int32_t> engram_restore_rows_;
 
     // ---- telemetry ------------------------------------------------------------------------------------------------
     uint64_t n_chunks = 0, n_tokens = 0, n_handoffs = 0, n_hits = 0;
@@ -2357,13 +2356,8 @@ public:
     void hc_after_restore(int pos) {
         if (pos <= 0 || pos > max_ctx || !restore_tokens_ptr_ || size_t(pos) > restore_tokens_n_)
             throw std::runtime_error("DeepSeek41: host-cache restore without the matching prompt tokens");
-        // The Engram hashes read the last four tokens at every position: replay the matched prefix in bounded slices
-        // (same history as one push of pos tokens, at most 4,096 x 48 rows of scratch).
-        engram_hist->reset();
-        constexpr size_t kReplay = 4096;
-        for (size_t off = 0; off < size_t(pos); off += kReplay)
-            engram_hist->push_batch(restore_tokens_ptr_ + off, nullptr, std::min(kReplay, size_t(pos) - off),
-                                    engram_restore_rows_);
+        // The host cache restored the KV rows; only mapped token history is needed for the next Engram hashes.
+        engram_hist->restore_text_prefix(restore_tokens_ptr_, size_t(pos));
         cur_pos = pos;
     }
     size_t total_vram_bytes() const override {
