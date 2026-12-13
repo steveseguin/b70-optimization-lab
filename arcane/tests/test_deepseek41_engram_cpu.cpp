@@ -1166,6 +1166,40 @@ template<class F> void must_reject(F call, const char* label) {
 
 void test_history(const ds::EngramMetadata& metadata, const engram::Params& p) {
     ds::EngramHistoryState state(metadata);
+    // A restored cache keeps all mapped prefix cells, including DEAD cells,
+    // but has no consumer for the prefix's row IDs. Check continuation and rewind.
+    ds::EngramHistoryState replay(metadata), restored(metadata);
+    Rows prefix(8193), discarded, got_tail, want_tail;
+    for (size_t i = 0; i < prefix.size(); ++i) prefix[i] = int32_t(i * 8191 % ds::kRaw);
+    for (size_t i : {0u, 127u, 2047u, 4095u, 8191u}) prefix[i] = -1;
+    prefix[4096] = ds::kRaw;
+    const Rows tail{5, 7, 129279, 2, -1, 1};
+    for (size_t n : {0u, 1u, 3u, 4u, 127u, 128u, 2047u, 2048u, 4095u, 4096u, 4097u, 8193u}) {
+        replay.reset();
+        for (size_t off = 0; off < n; off += 4096)
+            replay.push_batch(prefix.data() + off, nullptr, std::min<size_t>(4096, n - off), discarded);
+        restored.restore_text_prefix(prefix.data(), n);
+        CHECK(restored.commit_pos() == n, "restore prefix length %zu", n);
+        bool validity = true;
+        for (size_t i = 0; i < n; ++i) validity = validity && restored.valid(i) == replay.valid(i);
+        CHECK(validity, "restore prefix validity %zu", n);
+        restored.push_batch(tail.data(), nullptr, tail.size(), got_tail);
+        replay.push_batch(tail.data(), nullptr, tail.size(), want_tail);
+        CHECK(got_tail == want_tail, "restore continuation rows %zu", n);
+        const size_t rewind = n > 128 ? n - 127 : n / 2;
+        replay.rewind_to(rewind);
+        restored.rewind_to(rewind);
+        const uint8_t mask[]{1, 0, 1, 1, 1, 1};
+        restored.push_batch(tail.data(), mask, tail.size(), got_tail);
+        replay.push_batch(tail.data(), mask, tail.size(), want_tail);
+        CHECK(got_tail == want_tail && restored.commit_pos() == replay.commit_pos(),
+              "restore then rewind from %zu to %zu", n, rewind);
+    }
+    must_reject([&] { restored.restore_text_prefix(nullptr, 1); }, "null restore prefix");
+    restored.restore_text_prefix(nullptr, 0);
+    CHECK(restored.commit_pos() == 0, "empty restore resets history");
+    std::printf("PASS (d) history-only prefix restore: 12 lengths, validity, continuation and rewind\n");
+
     engram::RefState ref(p);
     Rows ids;
     std::vector<bool> keep;

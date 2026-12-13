@@ -275,6 +275,11 @@ struct EngramModel {
 class EngramHistoryState {
     EngramMetadata p_;
     std::vector<int32_t> history_;
+
+    int32_t mapped_token(int32_t token, bool is_text) const noexcept {
+        const auto id = uint32_t(token);
+        return is_text && id < kRaw ? p_.token_map[id] : -1;
+    }
 public:
     explicit EngramHistoryState(EngramMetadata p) : p_(std::move(p)) { p_.validate(); }
 
@@ -285,6 +290,14 @@ public:
     }
     void reset() noexcept { history_.clear(); }
     bool valid(size_t pos) const { return history_.at(pos) >= 0; }
+
+    // Restore a matched text prefix without hashing Engram rows that will not
+    // be gathered. Keep the full mapped history for the existing rewind API.
+    void restore_text_prefix(const int32_t* token_ids, size_t n) {
+        if (n && !token_ids) throw std::invalid_argument("null Engram tokens");
+        history_.resize(n);
+        for (size_t i = 0; i < n; ++i) history_[i] = mapped_token(token_ids[i], true);
+    }
 
     // Replace out_rows with [n,2,24]. DEAD positions retain their all-pad hash
     // for oracle parity. Exclude them via valid(start+i) before gathering rows.
@@ -298,8 +311,7 @@ public:
         history_.resize(start + n);
         for (size_t i = 0; i < n; ++i) {
             const size_t pos = start + i;
-            const auto id = uint32_t(token_ids[i]);
-            history_[pos] = (!is_text_or_null || is_text_or_null[i]) && id < kRaw ? p_.token_map[id] : -1;
+            history_[pos] = mapped_token(token_ids[i], !is_text_or_null || is_text_or_null[i]);
             uint64_t t[4];
             std::fill_n(t, 4, p_.token_map[p_.pad_token_id]);
             for (size_t s = 0; s < 4 && s <= pos && history_[pos - s] >= 0; ++s)

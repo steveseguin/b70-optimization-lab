@@ -39,7 +39,10 @@
 //
 // Host prefix cache (Wave-18I, B70_HOST_CACHE): per rank the raw window rings, the compressed KV source rows [0,
 // pos / ratio) plus the ratio-2 pending pair on odd positions, the source-20 mirrors and the DSpark rings. Restore
-// runs reset() first and replays the Engram history from the prompt's own matched prefix.
+// runs reset() first and maps the matched prefix without hashing unused rows (Steve Seguin, PR #410, d810cec24f).
+//
+// Balanced MLA (Wave-18K, B70_DSV41_BALANCED_MLA_DPAS=1) groups 16 heads of one token for decode, verify
+// and prefill. B70_DSV41_BALANCED_MLA_VARIANT splits both Q and P (1) or only Q (2) for FP16 DPAS.
 //
 // DSpark speculative decoding (Wave-17J, b70_engine --draft <dspark.gguf> [--spec 1..5] sets B70_DSV41_DSPARK_DRAFT /
 // B70_DSV41_DSPARK_K): deepseek41_dspark.hpp proposes up to k tokens per step from the HC means at the input of
@@ -61,6 +64,7 @@
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 #include "deepseek41_moe_hits.hpp"
 #include "xe2_dsv41_attn.hpp"
+#include "xe2_dsv41_mla_dpas.hpp"
 #include "dsv41_ep.hpp"
 #include "deepseek41_engram.hpp"
 
@@ -356,6 +360,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool balanced_dense_dpas_ = env_flag("B70_DSV41_BALANCED_DENSE_DPAS", true);
     bool dense_xmx_packed_ = false;
     bool dense_layout_valid_ = true;
+    bool balanced_mla_dpas_ = env_flag("B70_DSV41_BALANCED_MLA_DPAS", true);
+    int balanced_mla_variant_ = std::clamp(env_int("B70_DSV41_BALANCED_MLA_VARIANT", 1), 1, 2);
     bool ep_place_active_ = false;
     std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> placements_;
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> route_trace_{nullptr, &std::fclose};
@@ -392,7 +398,6 @@ class DeepSeek41Graph final : public ModelGraph {
     // entry whose tokens equal its prefix), read by hc_after_restore to replay the Engram history.
     const int32_t* restore_tokens_ptr_ = nullptr;
     size_t restore_tokens_n_ = 0;
-    std::vector<int32_t> engram_restore_rows_;
 
     // ---- telemetry ------------------------------------------------------------------------------------------------
     uint64_t n_chunks = 0, n_tokens = 0, n_handoffs = 0, n_hits = 0;
@@ -1450,14 +1455,15 @@ class DeepSeek41Graph final : public ModelGraph {
                      "parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
                      "async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d balanced_moe_dpas=%d "
-                     "balanced_dense_dpas=%d\n",
+                     "balanced_dense_dpas=%d balanced_mla_dpas=%d(v%d)\n",
                      now_s() - t_load, max_chunk, max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
                      int(fused_routed_hits), int(group_routed_hits), int(uniform_cnt_hits), int(fuse_k23_hits),
                      int(ep_comm->direct_combine_enabled()), int(ep_comm->async_combine_enabled()),
                      int(ep_comm->target_gpu_route_enabled()), int(ep_comm->draft_gpu_route_enabled()),
-                     int(ep_comm->gpu_mailbox_ready()), int(balanced_moe_dpas_), int(balanced_dense_dpas_));
+                     int(ep_comm->gpu_mailbox_ready()), int(balanced_moe_dpas_), int(balanced_dense_dpas_),
+                     int(balanced_mla_dpas_), balanced_mla_variant_);
         hc.init("DeepSeek41", 1);
     }
 
@@ -1739,8 +1745,15 @@ private:
         const int32_t* topk = b.ratio ? topk_rows[size_t(b.topk_src)] : nullptr;
         const int ks = b.ratio ? k_sel[size_t(b.topk_src)] : 0;
         if (verify_rows_ > 1) copy_window_rows(b, pos0, 1, M, true);   // slots rows 1..M-1 overwrite (row 0 is kept)
-        dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0,
-                                             M, b.ratio, rk.win_scratch, rk.attn);
+        if (balanced_mode_ && balanced_mla_dpas_) {
+            dsv41_attn::attend_and_update_window_dpas(
+                q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
+                rk.win_scratch, rk.attn, balanced_mla_variant_ == 2 ? dsv41_attn::MlaDpasVariant::H16_Q2P1_OPT
+                                                                   : dsv41_attn::MlaDpasVariant::H16_SHARED_SLM);
+        } else {
+            dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks,
+                                                 pos0, M, b.ratio, rk.win_scratch, rk.attn);
+        }
         project_attn_out(q, b.wo_a, b.wo_b, rk.attn, rk.grp_in, rk.grp_out, rk.cat, rk.attn_out, M);
     }
 
@@ -2528,7 +2541,8 @@ public:
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k = hc_glue::make_key(false);
         k.quality_mode = balanced_mode_ ? 1 : 0;
-        k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0);
+        const int mla_bits = (balanced_mode_ && balanced_mla_dpas_) ? (balanced_mla_variant_ << 2) : 0;
+        k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         return k;
@@ -2580,13 +2594,8 @@ public:
     void hc_after_restore(int pos) {
         if (pos <= 0 || pos > max_ctx || !restore_tokens_ptr_ || size_t(pos) > restore_tokens_n_)
             throw std::runtime_error("DeepSeek41: host-cache restore without the matching prompt tokens");
-        // The Engram hashes read the last four tokens at every position: replay the matched prefix in bounded slices
-        // (same history as one push of pos tokens, at most 4,096 x 48 rows of scratch).
-        engram_hist->reset();
-        constexpr size_t kReplay = 4096;
-        for (size_t off = 0; off < size_t(pos); off += kReplay)
-            engram_hist->push_batch(restore_tokens_ptr_ + off, nullptr, std::min(kReplay, size_t(pos) - off),
-                                    engram_restore_rows_);
+        // The host cache restored the KV rows; only mapped token history is needed for the next Engram hashes.
+        engram_hist->restore_text_prefix(restore_tokens_ptr_, size_t(pos));
         cur_pos = pos;
     }
     size_t total_vram_bytes() const override {
