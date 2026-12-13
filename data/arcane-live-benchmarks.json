@@ -1,10 +1,10 @@
 {
-  "version": "v1.7w",
-  "wave": "Wave-17W",
-  "timestamp_utc": "2026-12-13T05:02:00+00:00",
+  "version": "v1.7x",
+  "wave": "Wave-17X",
+  "timestamp_utc": "2026-12-13T06:46:00+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.7w-bonsai-ptq1-planar-xmx-336-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -304,6 +304,14 @@
       "version": "v1.7w",
       "wave": "Wave-17W",
       "timestamp_utc": "2026-12-13T05:02:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json",
+      "sha256": "768a14847770b0b72c7a2b2f6b644b18ba657201c82f105f373e04a35c9485b7",
+      "version": "v1.7x",
+      "wave": "Wave-17X",
+      "timestamp_utc": "2026-12-13T06:46:00+00:00",
       "commit": null
     }
   ],
@@ -5421,6 +5429,240 @@
       },
       "checks": {
         "verified": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_a_qwen4_dblaze_ft/abba_1x_xebit4_ddtree1_17cases/radixark",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "mean_tps": 277.74,
+        "canon_code_tps": 356.81,
+        "agent_nothink_sql_tps": 231.12
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_a_qwen4_dblaze_ft/abba_1x_xebit4_ddtree1_17cases/dblaze_ft",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "mean_tps": 314.17,
+        "canon_code_tps": 392.8,
+        "agent_nothink_sql_tps": 530.91
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_a_qwen4_dblaze_ft/abba_1x_xebit4_ddtree0_17cases/radixark",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "mean_tps": 267.42
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_a_qwen4_dblaze_ft/abba_1x_xebit4_ddtree0_17cases/dblaze_ft",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "mean_tps": 302.14
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_a_qwen4_dblaze_ft/abba_4x_xebit4_17cases/radixark",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "mean_tps": 386.87,
+        "canon_code_tps": 562.36,
+        "agent_nothink_code_tps": 273.51,
+        "agent_nothink_sql_tps": 317.88,
+        "agent_think_high_seed42_tps": 284.6
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_a_qwen4_dblaze_ft/abba_4x_xebit4_17cases/dblaze_ft",
+      "model": "Qwen4",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "mean_tps": 481.26,
+        "canon_code_tps": 573.83,
+        "agent_nothink_code_tps": 612.59,
+        "agent_nothink_sql_tps": 737.02,
+        "agent_think_high_seed42_tps": 320.04
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_a_qwen4_dblaze_ft/abba_1x_ud_q4_k_xl_8cases/radixark",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "mean_tps": 221.25
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_a_qwen4_dblaze_ft/abba_1x_ud_q4_k_xl_8cases/dblaze_ft",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "mean_tps": 215.11
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_vmm_379/golden_1x_spec0_ctx32768",
+      "model": "Inkling-2",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "p4200_prefill_tok_s": 1451.23,
+        "p4200_decode_tok_s": 97.82,
+        "p4200_rank0_vmm_ms": 12.495,
+        "code_decode_tok_s": 105.14
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_vmm_379/vmm_1x_abba_spec7/per_plane_0",
+      "model": "Inkling-2",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "rank0_vmm_ms": {
+          "arm0": 14.595,
+          "arm3": 14.582
+        }
+      },
+      "checks": {
+        "parity_100pct": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_vmm_379/vmm_1x_abba_spec7/batch_1",
+      "model": "Inkling-2",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "rank0_vmm_ms": {
+          "arm1": 12.678,
+          "arm2": 12.68
+        }
+      },
+      "checks": {
+        "parity_100pct": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_vmm_379/vmm_2x_abba_spec7/per_plane_0",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "rank0_vmm_ms": {
+          "arm0": 10.579,
+          "arm3": 10.649
+        }
+      },
+      "checks": {
+        "parity_100pct": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_vmm_379/vmm_2x_abba_spec7/batch_1",
+      "model": "Inkling-2",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "rank0_vmm_ms": {
+          "arm1": 10.61,
+          "arm2": 10.103
+        }
+      },
+      "checks": {
+        "parity_100pct": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_vmm_379/vmm_4x_abba_spec7/per_plane_0",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "rank0_vmm_ms": {
+          "arm0": 10.158,
+          "arm3": 7.672
+        }
+      },
+      "checks": {
+        "parity_100pct": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_vmm_379/vmm_4x_abba_spec7/batch_1",
+      "model": "Inkling-2",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "rank0_vmm_ms": {
+          "arm1": 7.88,
+          "arm2": 7.619
+        }
+      },
+      "checks": {
+        "parity_100pct": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_129k_tier_374/tiers_abccba/1024",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "dec_mean_tps": 193.22,
+        "dec_mean_ms": 993.68
+      },
+      "checks": {
+        "parity_100pct": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_129k_tier_374/tiers_abccba/512",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "dec_mean_tps": 189.74,
+        "dec_mean_ms": 1011.93
+      },
+      "checks": {
+        "parity_100pct": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.7x-qwen4-dblaze-ink-vmm379-tp2-374-receipts.json#/track_b_inkling2_129k_tier_374/tiers_abccba/128",
+      "model": "Inkling-2",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "dec_mean_tps": 185.2,
+        "dec_mean_ms": 1036.74
+      },
+      "checks": {
+        "parity_100pct": true
       }
     }
   ],

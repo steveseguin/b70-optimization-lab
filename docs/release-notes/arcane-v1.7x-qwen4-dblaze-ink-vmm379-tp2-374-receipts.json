@@ -1,0 +1,252 @@
+{
+  "wave": "Wave-17X",
+  "version": "v1.7x",
+  "release_id": "v1.7x",
+  "label": "Z100",
+  "timestamp_utc": "2026-12-13T06:46:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "Track A: Qwen4 DBlaze-FT vs RadixArk A/B/B/A eval + format-aware CLI/planner/daemon --dflash discovery (e0d9531f3d, 7f0f71b241). Track B: 1-TU (inkling2_tu.o source; 0 *gemma4* edits) Inkling-2-Mini VMM two-phase transactional growth & batched page clears (#379) + symmetric multi-tier full-attention workspace admission (#374)",
+  "bin_sha256": "0c5c4d94e308d7db48c43a780ae618176f69a6a88479d12e3efb16d19c8d4f12",
+  "arcane_tokenizer_sha256": "1126518258598ae3ff2a674756c973573c73ecbb568f21f7614d89fbc68b2cbc",
+  "klog_t0": "2026-12-13 00:36:18",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "track_a_commits": [
+      "e0d9531f3d",
+      "7f0f71b241"
+    ],
+    "commented": [
+      "#379",
+      "#374",
+      "#373"
+    ],
+    "closed": [
+      "#379",
+      "#374"
+    ]
+  },
+  "audits": {
+    "wave17x_track_b_claude_opus_5_5": "Authored InkVmmClearKernel, two-phase transactional grow_vmm_kv_planes, multi-tier full-attention admission, and test_inkling2_vmm_379_374_gpu.cpp",
+    "wave17x_track_b_carbon_pro": "746b7091-4829-44e2-8880-c8dfc6bebc9b: CLEAN on inkling2_graph.hpp & xe2_vmm_kv.hpp (0 P0, 0 P1, 0 P2); test Fail::cap retry bug fixed prior to Card-5 gate",
+    "tu_coupling_check": "Boundary violations (0)",
+    "compiled_defaults": "B70_INK_VMM_BATCH_CLEAR=true, B70_INK_VMM_STATS=false, B70_INK_ATTN_PART_BLOCKS=1024 with multi-tier fallback (req -> 512 -> 256 -> 128); compiled C++ Qwen4 DFlash-2 defaults unchanged (CLI/planner selects DBlaze-FT for XeBit4 and RadixArk for GGUF)",
+    "kernel_fault_baseline": "/tmp/w17x_klog_t0.txt (2026-12-13 00:36:18); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "total_kernels": 5939,
+      "target_matched": [
+        "_ZTSN3b7012Inkling2Rank17InkVmmClearKernelE",
+        "_ZTSN3b7012Inkling2Rank10CopyKvRowsE"
+      ],
+      "target_bad": 0,
+      "grf_count": 128,
+      "simd_size": 16,
+      "spill_size": 0,
+      "private_size": 0,
+      "scratch_size": 0,
+      "slm_size": 0
+    },
+    "card5_standalone_vmm_379_374": {
+      "test_binary": "arcane/tests/test_inkling2_vmm_379_374_gpu.cpp",
+      "gate_result": "ALL WAVE-17X #379/#374 GATES PASSED (CARD5_VMM_379_374_PASS)",
+      "gates": {
+        "gate_d_tier_admission": "16 scenarios / 735 equalities PASS",
+        "gate_0_batch_clear_head_tail": "14 head/tail cases byte-identical",
+        "gate_a_recycled_nan_canary": "NaN canary zeroed across 16 planes",
+        "gate_b_v_pitch_doubling_cap6000": "batched 0.34/0.74/1.40 ms vs per-plane 0.75/0.99/1.99 ms, byte-identical",
+        "gate_c_transactional_rollback": "failure on plane 0/7/15 + cap 15 + before-wait cleanly rolled back with zero partial state publication"
+      }
+    }
+  },
+  "track_a_qwen4_dblaze_ft": {
+    "drafter_path": "/mnt/fast-ai/llm-models/DBlaze-FT-Qwen4-35B-A3B",
+    "sha256sums_ok": "6/6 OK",
+    "model_safetensors_bytes": 790326352,
+    "exact_0ulp_mismatches": 0,
+    "cli_bundle_plan_verified": {
+      "Qwen4-35B-A3B-XeBit4": "--dflash /mnt/fast-ai/llm-models/DBlaze-FT-Qwen4-35B-A3B",
+      "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf": "--dflash /mnt/fast-ai/llm-models/Qwen4-35B-A3B-Dflash2"
+    },
+    "abba_1x_xebit4_ddtree1_17cases": {
+      "radixark": {
+        "mean_tps": 277.74,
+        "mean_al": 3.67,
+        "mean_acc_pct": 49.84,
+        "load_wall_s": 12.72,
+        "canon_code_tps": 356.81,
+        "agent_nothink_sql_tps": 231.12
+      },
+      "dblaze_ft": {
+        "mean_tps": 314.17,
+        "mean_al": 4.3,
+        "mean_acc_pct": 57.4,
+        "load_wall_s": 12.82,
+        "canon_code_tps": 392.8,
+        "agent_nothink_sql_tps": 530.91
+      },
+      "delta_pct": 13.12
+    },
+    "abba_1x_xebit4_ddtree0_17cases": {
+      "radixark": {
+        "mean_tps": 267.42,
+        "mean_al": 3.539,
+        "mean_acc_pct": 48.22
+      },
+      "dblaze_ft": {
+        "mean_tps": 302.14,
+        "mean_al": 4.153,
+        "mean_acc_pct": 55.58
+      },
+      "delta_pct": 12.98
+    },
+    "abba_4x_xebit4_17cases": {
+      "radixark": {
+        "mean_tps": 386.87,
+        "mean_al": 3.645,
+        "mean_acc_pct": 45.13,
+        "load_wall_s": 23.04,
+        "canon_code_tps": 562.36,
+        "agent_nothink_code_tps": 273.51,
+        "agent_nothink_sql_tps": 317.88,
+        "agent_think_high_seed42_tps": 284.6
+      },
+      "dblaze_ft": {
+        "mean_tps": 481.26,
+        "mean_al": 4.744,
+        "mean_acc_pct": 57.92,
+        "load_wall_s": 22.95,
+        "canon_code_tps": 573.83,
+        "agent_nothink_code_tps": 612.59,
+        "agent_nothink_sql_tps": 737.02,
+        "agent_think_high_seed42_tps": 320.04
+      },
+      "delta_pct": 24.4
+    },
+    "abba_1x_ud_q4_k_xl_8cases": {
+      "radixark": {
+        "mean_tps": 221.25,
+        "mean_al": 3.922,
+        "mean_acc_pct": 51.59,
+        "load_wall_s": 14.46
+      },
+      "dblaze_ft": {
+        "mean_tps": 215.11,
+        "mean_al": 3.767,
+        "mean_acc_pct": 50.66,
+        "load_wall_s": 14.5
+      },
+      "delta_pct": -2.77
+    }
+  },
+  "track_b_inkling2_vmm_379": {
+    "golden_1x_spec0_ctx32768": {
+      "load_wall_s": 29.39,
+      "p4200_prefill_tok_s": 1451.23,
+      "p4200_decode_tok_s": 97.82,
+      "p4200_rank0_vmm_ms": 12.495,
+      "p4200_sha16": "9e95b2b7f50f3ba1",
+      "code_decode_tok_s": 105.14,
+      "code_sha16": "f05a6b760b01b58b"
+    },
+    "vmm_1x_abba_spec7": {
+      "per_plane_0": {
+        "rank0_vmm_ms": {"arm0": 14.595, "arm3": 14.582},
+        "rank0_vmm_ms_mean": 14.588,
+        "p4200_pf_mean": 1426.78,
+        "p4200_dec_mean": 312.77,
+        "code_dec_mean": 216.45
+      },
+      "batch_1": {
+        "rank0_vmm_ms": {"arm1": 12.678, "arm2": 12.68},
+        "rank0_vmm_ms_mean": 12.679,
+        "vmm_speedup_pct": 13.09,
+        "p4200_pf_mean": 1428.3,
+        "p4200_dec_mean": 312.13,
+        "code_dec_mean": 216.34
+      },
+      "parity_100pct": true
+    },
+    "vmm_2x_abba_spec7": {
+      "per_plane_0": {
+        "rank0_vmm_ms": {"arm0": 10.579, "arm3": 10.649},
+        "rank0_vmm_ms_mean": 10.614,
+        "p4200_pf_mean": 1815.77,
+        "p4200_dec_mean": 439.91,
+        "code_dec_mean": 287.81
+      },
+      "batch_1": {
+        "rank0_vmm_ms": {"arm1": 10.61, "arm2": 10.103},
+        "rank0_vmm_ms_mean": 10.357,
+        "vmm_speedup_pct": 2.42,
+        "p4200_pf_mean": 1814.94,
+        "p4200_dec_mean": 439.65,
+        "code_dec_mean": 287.73
+      },
+      "parity_100pct": true
+    },
+    "vmm_4x_abba_spec7": {
+      "per_plane_0": {
+        "rank0_vmm_ms": {"arm0": 10.158, "arm3": 7.672},
+        "rank0_vmm_ms_mean": 8.915,
+        "p4200_pf_mean": 1956.45,
+        "p4200_dec_mean": 552.12,
+        "code_dec_mean": 349.49
+      },
+      "batch_1": {
+        "rank0_vmm_ms": {"arm1": 7.88, "arm2": 7.619},
+        "rank0_vmm_ms_mean": 7.749,
+        "vmm_speedup_pct": 13.08,
+        "p4200_pf_mean": 1960.57,
+        "p4200_dec_mean": 552.29,
+        "code_dec_mean": 350.28
+      },
+      "parity_100pct": true
+    }
+  },
+  "track_b_inkling2_129k_tier_374": {
+    "prompt_tokens": 129008,
+    "cached_prefix_tokens": 128992,
+    "cache_file_mib": 4427.9,
+    "gen_tokens": 192,
+    "vmm_boundary_pos_crossed": 129024,
+    "sha16_all_runs": "e3d54b92fb874106",
+    "parity_100pct": true,
+    "tiers_abccba": {
+      "1024": {
+        "admitted_blocks": 1024,
+        "part_mib_per_rank": 48.75,
+        "decs": [193.29, 193.16],
+        "dec_mean_tps": 193.22,
+        "dec_mean_ms": 993.68,
+        "boundary_vmm_event": "end_pos=129025 k_planes=+8 v_planes=0 cleared=16.0 MiB ms=1.863"
+      },
+      "512": {
+        "admitted_blocks": 512,
+        "part_mib_per_rank": 24.38,
+        "decs": [189.81, 189.67],
+        "dec_mean_tps": 189.74,
+        "dec_mean_ms": 1011.93,
+        "gain_vs_128_pct": 2.45,
+        "saved_part_mib_vs_1024": 24.37,
+        "boundary_vmm_event": "end_pos=129025 k_planes=+8 v_planes=0 cleared=16.0 MiB ms=1.973"
+      },
+      "128": {
+        "admitted_blocks": 128,
+        "part_mib_per_rank": 12.19,
+        "decs": [184.26, 186.14],
+        "dec_mean_tps": 185.2,
+        "dec_mean_ms": 1036.74,
+        "boundary_vmm_event": "end_pos=129025 k_planes=+8 v_planes=0 cleared=16.0 MiB ms=4.837"
+      }
+    },
+    "b70_prof_tps_by_tier": {
+      "1024": 140.88,
+      "512": 139.61,
+      "128": 137.73
+    }
+  }
+}

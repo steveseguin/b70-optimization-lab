@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cmath>
 #include <cstddef>
@@ -338,6 +339,7 @@ class Inkling2Graph;
 // applications, including all three visits to the core.
 class Inkling2Rank {
     friend class Inkling2Graph;
+    friend struct Inkling2VmmTestAccess;   // Wave-17X: arcane/tests/test_inkling2_vmm_379_374_gpu.cpp
     static constexpr int width = 2304, expert_width = 1152, experts_per_layer = 128;
     static constexpr int top_k = 8, vocab = 200058, padded_vocab = 201024;
     GGUFFile& gg;
@@ -1383,6 +1385,7 @@ class Inkling2Rank {
     // applications (il = 5, 11, ..., 47), even though only four physical layers supply weights.
     static constexpr int full_buffers = 2 * (applications / 6);
     size_t optional_kv_headroom = 0;    // keep the legacy KV budget when admitting optional weight operands
+    int admitted_attn_part_blocks = 128;   // Wave-17X (#374): full-attention part tier admitted on every rank
 #if defined(B70_HAS_L0_BCS_INTEROP)
     std::unique_ptr<VmmKvPool> vmm_kv;
     int vmm_committed_pos = 0;
@@ -1455,44 +1458,192 @@ class Inkling2Rank {
             bits.store(block, dst + row * dst_stride);
         }
     };
-    void copy_kv_rows(const uint16_t* src, uint16_t* dst, size_t rows, size_t cols, size_t src_stride, size_t dst_stride) {
+    static void copy_kv_rows_on(sycl::queue& q, const uint16_t* src, uint16_t* dst, size_t rows, size_t cols,
+                                size_t src_stride, size_t dst_stride) {
         const size_t blocks = rows * (cols / 16);
-        dc.q.parallel_for(sycl::nd_range<1>{(blocks + 63) / 64 * 64, 64},
-                          CopyKvRows{{}, src, dst, src_stride, dst_stride, cols / 16, blocks});
+        q.parallel_for(sycl::nd_range<1>{(blocks + 63) / 64 * 64, 64},
+                       CopyKvRows{{}, src, dst, src_stride, dst_stride, cols / 16, blocks});
     }
+    void copy_kv_rows(const uint16_t* src, uint16_t* dst, size_t rows, size_t cols, size_t src_stride, size_t dst_stride) {
+        copy_kv_rows_on(dc.q, src, dst, rows, cols, src_stride, dst_stride);
+    }
+
+    // Wave-17X (#379): zero exactly [dst, dst + bytes) of newly committed VMM pages, never a byte outside it.
+    // Work-item i clears the i-th 16-byte chunk of the 16-byte-aligned body; items 0..15 also clear the unaligned
+    // head and tail bytes. Committed ranges are page-aligned, so the engine's head and tail are empty.
+    struct InkVmmClearKernel : inkling_ops::dense_detail::KernelProperties {
+        uint8_t* dst = nullptr;
+        size_t head = 0, chunks = 0, tail = 0;   // bytes before the body, 16-byte body chunks, bytes after it
+        void operator()(sycl::nd_item<1> it) const {
+            const size_t i = it.get_global_linear_id();
+            if (i < chunks) sycl::vec<uint32_t, 4>{0, 0, 0, 0}.store(i, reinterpret_cast<uint32_t*>(dst + head));
+            if (i < head) dst[i] = 0;
+            if (i < tail) dst[head + chunks * 16 + i] = 0;
+        }
+        // Enqueue one clear on q; nothing for an empty range. No host wait.
+        static void enqueue(sycl::queue& q, uint8_t* dst, size_t bytes) {
+            if (!bytes) return;
+            const uintptr_t at = reinterpret_cast<uintptr_t>(dst);
+            if (!dst || at > std::numeric_limits<uintptr_t>::max() - bytes)
+                throw std::invalid_argument("Inkling VMM clear range");
+            const size_t head = std::min(bytes, size_t((16 - at % 16) % 16));
+            const size_t chunks = (bytes - head) / 16, tail = (bytes - head) % 16;
+            constexpr size_t wg = 64;
+            const size_t items = std::max(chunks, std::max(head, tail));
+            if (items > std::numeric_limits<size_t>::max() - (wg - 1))
+                throw std::overflow_error("Inkling VMM clear range");
+            q.parallel_for(sycl::nd_range<1>{(items + wg - 1) / wg * wg, wg},
+                           InkVmmClearKernel{{}, dst, head, chunks, tail});
+        }
+    };
+
+#if defined(B70_HAS_L0_BCS_INTEROP)
+    // Paged full-attention visits: application 5 + 6 * idx keeps K in slot 2 * idx and V in slot 2 * idx + 1.
+    static constexpr int vmm_visits = full_buffers / 2;
+    static_assert(vmm_visits * 6 == applications, "one paged visit per six applications");
+    using VmmVisits = std::array<AttentionHistory*, size_t(vmm_visits)>;
+    // One growth step, for B70_INK_VMM_STATS.
+    struct VmmGrowStats {
+        int k_planes = 0, v_planes = 0, pitch_changes = 0;
+        size_t old_pitch = 0, new_pitch = 0, fresh_pages = 0, recycled_pages = 0, cleared_bytes = 0;
+        bool waited = false;
+        double ms = 0.0;
+    };
+
+    // Wave-17X (#379): grow the paged K/V planes of all eight visits to cover [0, end_pos) as one transaction and
+    // return the covered prefix (the caller publishes it). Phase 1 maps every growing plane and clears only its
+    // newly committed bytes [old, new): with batch_clear one enqueued kernel per plane, otherwise the pool's own
+    // clear and wait per plane. Phase 2 re-spaces V channels on the same in-order queue, behind those clears, and
+    // waits once. Only then are the new V pitches published. A failure first waits for the submitted work, then
+    // unmaps every plane back to its old prefix, trims the free list to its old size and rethrows: the strides and
+    // the committed position are unchanged, and so is every live K/V byte when the failure precedes relocation.
+    // The V move is in place, so a failure after it was submitted leaves those V rows undefined; the graph requires
+    // reset() after any failed step either way. `fault` is a test seam (null in the engine), called after each
+    // phase-1 plane (plane = slot) and once before the wait (plane = full_buffers).
+    static int grow_vmm_kv_planes(VmmKvPool& pool, sycl::queue& q, const VmmVisits& visits, int end_pos, int capacity,
+                                  size_t kd, bool batch_clear, VmmGrowStats* stats = nullptr,
+                                  const std::function<void(int)>* fault = nullptr) {
+        const auto t0 = std::chrono::steady_clock::now();
+        // Phase 2 relies on queue order (clears before moves) instead of a host wait per plane.
+        if (!q.is_in_order()) throw std::logic_error("Inkling VMM KV growth requires an in-order queue");
+        if (end_pos < 1 || end_pos > capacity || !kd || kd % 16)
+            throw std::invalid_argument("Inkling VMM KV growth geometry");
+        const size_t row_bytes = kd * sizeof(sycl::half), page = pool.page_size();
+        size_t pitch = (size_t(capacity) + 15) / 16 * 16;
+        // Choose from a fixed series of SG16-aligned pitches, each at most half the next.
+        // This holds at the final pitch even when the requested context is not a power of two.
+        const size_t min_pitch = std::max(size_t(end_pos), page / row_bytes);
+        while (pitch / 32 * 16 >= min_pitch) pitch = pitch / 32 * 16;
+        size_t covered = std::min(pitch, size_t(capacity));
+        // Rollback state, taken before the first change.
+        const size_t old_free_pages = pool.free_pool_bytes() / page;
+        const size_t old_creates = pool.physical_create_count();
+        std::array<size_t, size_t(vmm_visits)> old_k_bytes{}, old_v_bytes{}, old_strides{};
+        for (int idx = 0; idx < vmm_visits; ++idx) {
+            old_k_bytes[size_t(idx)] = pool.committed_bytes(2 * idx);
+            old_v_bytes[size_t(idx)] = pool.committed_bytes(2 * idx + 1);
+            old_strides[size_t(idx)] = size_t(visits[size_t(idx)]->stride);
+        }
+        VmmGrowStats s;
+        s.old_pitch = old_strides[0];
+        s.new_pitch = pitch;
+        size_t mapped_pages = 0;
+        bool gpu_enqueued = false;
+        try {
+            // Phase 1: map and clear every growing K and V plane before any live V row moves.
+            auto grow = [&](int slot, size_t old_bytes, size_t needed) {
+                const size_t now = pool.ensure_committed(slot, needed, /*zero_new=*/!batch_clear);
+                if (now <= old_bytes) return now;
+                if (batch_clear) {
+                    gpu_enqueued = true;   // set first: a failed submission still drains the earlier ones
+                    InkVmmClearKernel::enqueue(q, static_cast<uint8_t*>(pool.slot_ptr(slot)) + old_bytes,
+                                               now - old_bytes);
+                }
+                s.cleared_bytes += now - old_bytes;
+                mapped_pages += (now - old_bytes) / page;
+                return now;
+            };
+            for (int idx = 0; idx < vmm_visits; ++idx) {
+                const size_t i = size_t(idx);
+                const size_t k_new = grow(2 * idx, old_k_bytes[i], size_t(end_pos) * row_bytes);
+                s.k_planes += k_new > old_k_bytes[i];
+                covered = std::min(covered, k_new / row_bytes);
+                if (fault && *fault) (*fault)(2 * idx);
+                if (pitch > old_strides[i])
+                    s.v_planes += grow(2 * idx + 1, old_v_bytes[i], pitch * row_bytes) > old_v_bytes[i];
+                if (fault && *fault) (*fault)(2 * idx + 1);
+            }
+            // Phase 2: relocate on the in-order queue, strictly after the phase-1 clears, with no host wait between.
+            for (int idx = 0; idx < vmm_visits; ++idx) {
+                const size_t old = old_strides[size_t(idx)];
+                if (pitch <= old || !old) continue;
+                auto* v = reinterpret_cast<uint16_t*>(visits[size_t(idx)]->value);
+                gpu_enqueued = true;
+                // V[channel][pitch], unlike K[position][channel], needs its rows re-spaced.
+                // Move high channels first. For each band [lo, hi), lo*pitch >= hi*old,
+                // so every destination is disjoint from every as-yet-unmoved source.
+                for (size_t hi = kd; hi > 1;) {
+                    const size_t lo = (hi + 1) / 2;
+                    copy_kv_rows_on(q, v + lo * old, v + lo * pitch, hi - lo, old, old, pitch);
+                    hi = lo;
+                }
+            }
+            if (fault && *fault) (*fault)(full_buffers);
+            if (gpu_enqueued) {
+                q.wait_and_throw();   // once per growth step
+                s.waited = true;
+            }
+        } catch (...) {
+            // Every submitted clear and move finishes before any page leaves its VA.
+            if (gpu_enqueued) {
+                try { q.wait(); } catch (...) {}
+            }
+            // release_slot is a no-op for a plane that did not grow. A plane that cannot be released keeps its pages
+            // in the pool (teardown unmaps them); the graph's reset() after the failed step releases every slot.
+            bool complete = true;
+            for (int idx = vmm_visits - 1; idx >= 0; --idx) {
+                try { pool.release_slot(2 * idx + 1, old_v_bytes[size_t(idx)]); } catch (...) { complete = false; }
+                try { pool.release_slot(2 * idx, old_k_bytes[size_t(idx)]); } catch (...) { complete = false; }
+            }
+            try { pool.shrink_free_pool(old_free_pages); } catch (...) { complete = false; }
+            if (!complete)
+                std::fputs("[Inkling2 VMM] growth rollback incomplete; the pool keeps the pages for teardown\n", stderr);
+            throw;
+        }
+        // Publish only after the single wait succeeded.
+        for (int idx = 0; idx < vmm_visits; ++idx)
+            if (pitch > old_strides[size_t(idx)]) {
+                visits[size_t(idx)]->stride = int(pitch);
+                ++s.pitch_changes;
+            }
+        if (stats) {
+            s.fresh_pages = pool.physical_create_count() - old_creates;
+            s.recycled_pages = mapped_pages - std::min(mapped_pages, s.fresh_pages);
+            s.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            *stats = s;
+        }
+        return int(covered);
+    }
+#endif
 
     void ensure_vmm_kv_rank(int end_pos) {
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!vmm_kv || end_pos <= vmm_committed_pos) return;
         if (end_pos > capacity) throw std::out_of_range("Inkling VMM KV exceeds context");
-        const size_t kd = size_t(vmm_channels()), row_bytes = kd * sizeof(sycl::half);
-        size_t pitch = (size_t(capacity) + 15) / 16 * 16;
-        // Choose from a fixed series of SG16-aligned pitches, each at most half the next.
-        // This holds at the final pitch even when the requested context is not a power of two.
-        const size_t min_pitch = std::max(size_t(end_pos), vmm_kv->page_size() / row_bytes);
-        while (pitch / 32 * 16 >= min_pitch) pitch = pitch / 32 * 16;
-        size_t covered = std::min(pitch, size_t(capacity));
-        for (int il = 5; il < applications; il += 6) {
-            auto& h = history[size_t(il)];
-            const int slot = 2 * (il / 6);
-            const size_t kbytes = vmm_kv->ensure_committed(slot, size_t(end_pos) * row_bytes);
-            covered = std::min(covered, kbytes / row_bytes);
-            const size_t old = size_t(h.stride);
-            if (pitch <= old) continue;
-            vmm_kv->ensure_committed(slot + 1, pitch * row_bytes);
-            auto* v = reinterpret_cast<uint16_t*>(h.value);
-            // V[channel][pitch], unlike K[position][channel], needs its rows re-spaced.
-            // Move high channels first. For each band [lo, hi), lo*pitch >= hi*old,
-            // so every destination is disjoint from every as-yet-unmoved source.
-            if (old)
-                for (size_t hi = kd; hi > 1;) {
-                    const size_t lo = (hi + 1) / 2;
-                    copy_kv_rows(v + lo * old, v + lo * pitch, hi - lo, old, old, pitch);
-                    hi = lo;
-                }
-            h.stride = int(pitch);
-        }
-        vmm_committed_pos = int(covered);
+        // Wave-17X (#379): B70_INK_VMM_BATCH_CLEAR=0 restores the pool's per-plane clear and wait.
+        const bool batch_clear = env_flag("B70_INK_VMM_BATCH_CLEAR", true);
+        const bool vmm_stats = env_flag("B70_INK_VMM_STATS", false);
+        VmmVisits visits{};
+        for (int idx = 0; idx < vmm_visits; ++idx) visits[size_t(idx)] = &history[size_t(5 + 6 * idx)];
+        VmmGrowStats s;
+        vmm_committed_pos = grow_vmm_kv_planes(*vmm_kv, dc.q, visits, end_pos, capacity, size_t(vmm_channels()),
+                                               batch_clear, vmm_stats ? &s : nullptr);
+        if (vmm_stats && s.k_planes + s.v_planes > 0)
+            std::fprintf(stderr, "[Inkling2 VMM] rank %d end_pos %d covered %d: K planes +%d, V planes +%d, pitch "
+                         "%zu->%zu on %d visits, pages fresh %zu recycled %zu, cleared %.2f MiB (%s), %s, %.3f ms\n",
+                         rank, end_pos, vmm_committed_pos, s.k_planes, s.v_planes, s.old_pitch, s.new_pitch,
+                         s.pitch_changes, s.fresh_pages, s.recycled_pages, s.cleared_bytes / 1048576.0,
+                         batch_clear ? "batched" : "per plane", s.waited ? "one wait" : "no extra wait", s.ms);
 #else
         (void)end_pos;
 #endif
@@ -1666,23 +1817,59 @@ class Inkling2Rank {
         }
     }
 
-    size_t full_attn_base_part(int ctx, int max_step) const {
+    static size_t full_attn_base_part(int ctx, int max_step) {
         const size_t rows = size_t(std::min(8, max_step)) * query_heads;
         const size_t ctx_blks = (size_t(ctx) + 127) / 128;
         return rows * std::min<size_t>(ctx_blks, 128);
     }
-    size_t full_attn_want_part(int ctx, int max_step) const {
+    // Wave-17X (#374): the requested group-stream part blocks; 128 (the base tier) with group streaming off.
+    int full_attn_req_blocks() const {
+        if (!env_flag("B70_INK_FULL_ATTN_GROUP_STREAM", true)) return 128;
+        return std::clamp(env_int("B70_INK_ATTN_PART_BLOCKS", world >= 2 ? 1024 : 128), 128, 2048);
+    }
+    // (row, block) part entries of a tier: the base at 128 blocks or fewer; above that, the full-attention rows of
+    // a verify group (tier_heads per token) over min(context blocks, part_blocks), never less than the base.
+    static size_t full_attn_tier_part(int ctx, int max_step, size_t tier_heads, int part_blocks) {
         const size_t base_part = full_attn_base_part(ctx, max_step);
-        if (!env_flag("B70_INK_FULL_ATTN_GROUP_STREAM", true)) return base_part;
+        if (part_blocks <= 128) return base_part;
+        const size_t full_rows = size_t(std::min(8, max_step)) * tier_heads;
+        const size_t ctx_blks = (size_t(ctx) + 127) / 128;
+        return std::max(base_part, full_rows * std::min<size_t>(ctx_blks, size_t(part_blocks)));
+    }
+    size_t full_attn_part_for_blocks(int ctx, int max_step, int part_blocks) const {
         const bool all_full_split = heads_split && split_layer[5] && split_layer[11] &&
                                     split_layer[17] && split_layer[23];
-        const size_t full_rows = size_t(std::min(8, max_step)) * size_t(all_full_split ? nh : query_heads);
-        const int req_blks = std::clamp(env_int("B70_INK_ATTN_PART_BLOCKS", world >= 2 ? 1024 : 128), 128, 2048);
-        const size_t ctx_blks = (size_t(ctx) + 127) / 128;
-        return std::max(base_part, full_rows * std::min<size_t>(ctx_blks, size_t(req_blks)));
+        return full_attn_tier_part(ctx, max_step, size_t(all_full_split ? nh : query_heads), part_blocks);
+    }
+    size_t full_attn_want_part(int ctx, int max_step) const {
+        return full_attn_part_for_blocks(ctx, max_step, full_attn_req_blocks());
+    }
+    // Device bytes of the part and pml buffers for `part` entries.
+    static size_t full_attn_part_bytes(size_t part) { return part * (size_t(head_width) + 2) * sizeof(float); }
+    // Wave-17X (#374): the highest tier every rank admits. Candidates run from the request down through 512 and 256
+    // blocks, never above the request and each once; 128 (the base) needs no admission. all_ranks_fit(cand) must
+    // hold on every rank, so all ranks allocate one tier and run the same kernels.
+    template <class AllRanksFit>
+    static int admit_full_attn_tier(int req_blks, AllRanksFit&& all_ranks_fit) {
+        int tried = 0;
+        for (const int cand : std::array<int, 4>{req_blks, 512, 256, 128}) {
+            if (cand <= 128) break;
+            if (cand > req_blks || cand == tried) continue;
+            tried = cand;
+            if (all_ranks_fit(cand)) return cand;
+        }
+        return 128;
+    }
+    // One rank admits a tier above the base when it strictly enlarges the base workspace and room() keeps the legacy
+    // KV budget and the mandatory init headroom beside it (the earlier all-or-nothing rule, applied per tier).
+    bool full_attn_tier_fits(int part_blocks, size_t init_headroom) const {
+        const size_t base_part = full_attn_base_part(capacity, batch);
+        const size_t want_part = full_attn_part_for_blocks(capacity, batch, part_blocks);
+        if (want_part <= base_part) return false;
+        return room(full_attn_part_bytes(want_part) + optional_kv_headroom + init_headroom);
     }
 
-    void init_blocks(int ctx, int max_step, bool expand_full_attn = false) {
+    void init_blocks(int ctx, int max_step, int part_blocks = 128) {
         if (ctx < 1 || max_step < 1 || max_step > ctx ||
             ctx > std::numeric_limits<int>::max() - window - 256)
             throw std::invalid_argument("Inkling block context geometry");
@@ -1742,10 +1929,12 @@ class Inkling2Rank {
         }
         // Enough parts for eight queries through 128 blocks (1x), or up to 1024 blocks on head-split TP >= 2
         // full-attention layers when room() allows across all ranks so <=128K verify runs in one launch pair.
+        // Wave-17X (#374): part_blocks is the tier admitted on every rank (128, 256, 512 or the request).
         const size_t rows = size_t(std::min(8, max_step)) * query_heads;
         const size_t base_part = full_attn_base_part(ctx, max_step);
-        const size_t want_part = expand_full_attn ? full_attn_want_part(ctx, max_step) : base_part;
+        const size_t want_part = full_attn_part_for_blocks(ctx, max_step, part_blocks);
         attn_workspace.part_rows_blocks = std::max(base_part, want_part);
+        admitted_attn_part_blocks = part_blocks;
         attn_workspace.part = alloc<float>(attn_workspace.part_rows_blocks * head_width);
         attn_workspace.pml = alloc<float>(attn_workspace.part_rows_blocks * 2);
         attn_workspace.st_rows = rows;
@@ -2470,14 +2659,14 @@ class Inkling2Rank {
     }
 
     // Buffers after the weights (same order as the one-card graph so its optional operands see the same free memory).
-    void init_buffers(bool expand_full_attn = false) {
+    void init_buffers(int part_blocks = 128) {
         if (!official_layout) {
             general_lut = alloc<iquant_detail::DeviceLut>(1);
             dc.q.memcpy(general_lut, &iquant_detail::host_lut(), sizeof(*general_lut));
             dc.q.wait_and_throw();
         }
         init_moe();
-        init_blocks(capacity, batch, expand_full_attn);
+        init_blocks(capacity, batch, part_blocks);
     }
     // Expert-sharded ranks: the placement entries on the card, the step map, and each layer's expert scales in this
     // rank's local order (the shared launchers index them by local id; contiguous ranges give the old gs + lo values).
@@ -2975,14 +3164,21 @@ public:
             // Admit optional full-attention workspace expansion symmetrically across all ranks only with
             // generous headroom above init_moe/init_blocks/pack_layer_controls/init_tail_buffers.
             constexpr size_t mandatory_init_headroom = size_t(640) << 20;
-            const bool expand_full_attn = std::all_of(rs.begin(), rs.end(), [&](const Inkling2Rank* rk) {
-                const size_t base_part = rk->full_attn_base_part(rk->capacity, rk->batch);
-                const size_t want_part = rk->full_attn_want_part(rk->capacity, rk->batch);
-                if (want_part <= base_part) return false;
-                const size_t want_bytes = want_part * (size_t(Inkling2Rank::head_width) + 2) * sizeof(float);
-                return rk->room(want_bytes + rk->optional_kv_headroom + mandatory_init_headroom);
+            // Wave-17X (#374): the highest of {request, 512, 256} blocks that every rank admits, else the 128-block
+            // base, instead of all or nothing on the request.
+            const int req_part_blocks = rs.front()->full_attn_req_blocks();
+            const int admitted_part_blocks = Inkling2Rank::admit_full_attn_tier(req_part_blocks, [&](int cand) {
+                return std::all_of(rs.begin(), rs.end(), [&](const Inkling2Rank* rk) {
+                    return rk->full_attn_tier_fits(cand, mandatory_init_headroom);
+                });
             });
-            for (auto* rk : rs) rk->init_buffers(expand_full_attn);
+            for (auto* rk : rs) rk->init_buffers(admitted_part_blocks);
+            if (b70_prof_enabled() || env_flag("B70_INK_VMM_STATS", false))
+                for (const auto* rk : rs)
+                    std::fprintf(stderr, "[inkling2] rank %d/%d full-attention part tier %d blocks (requested %d): "
+                                 "%zu part entries, %.2f MiB\n", rk->rank, world, rk->admitted_attn_part_blocks,
+                                 req_part_blocks, rk->attn_workspace.part_rows_blocks,
+                                 Inkling2Rank::full_attn_part_bytes(rk->attn_workspace.part_rows_blocks) / 1048576.0);
             for (int p = 6; p < 18; ++p) Inkling2Rank::pack_layer_controls(rs, p);
             for (auto* rk : rs) rk->init_tail_buffers(dump_head);
             setup_exchange();
