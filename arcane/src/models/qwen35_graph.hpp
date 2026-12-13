@@ -3313,9 +3313,11 @@ private:
     }
 
     void wait_unsharded_argmax(sycl::queue& q0) {
+        // The caller already queued a copy into its stack. Drain it even if
+        // a later timeout-readback submission throws before the first wait.
+        DrainP2pRanksGuard p2p_drain{this, tp > 1};
         if (tp > 1)
             for (int r = 0; r < tp; ++r) allreduce.enqueue_p2p_timeout(r, devs[r].q);
-        DrainP2pRanksGuard p2p_drain{this, tp > 1};
         q0.wait_and_throw();
         wait_all_ranks_and_verify_p2p(1);
         p2p_drain.disarm();
