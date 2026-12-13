@@ -39,6 +39,7 @@ from .planner import (
 )
 
 MAX_BODY_BYTES = 64 << 20
+_SPEECH_PATHS = ("/v1/audio/speech", "/audio/speech")
 _HOP_BY_HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade",
@@ -130,6 +131,7 @@ class ManagedSlot:
     name: str
     handle: WorkerHandle
     in_flight: int = 0
+    cors_origins: str | None = None
 
 
 class SlotBusyError(RuntimeError):
@@ -592,6 +594,11 @@ class DaemonController:
             vision_helper_mode=str(payload.get("vision_helper_mode") or "auto"),
             audio_helper=payload.get("audio_helper"),
             video_audio=_payload_bool(payload.get("video_audio", False), "video_audio"),
+            tts_helper=payload.get("tts_helper"),
+            tts_helper_idle_ttl=payload.get("tts_helper_idle_ttl"),
+            cors_origins=payload.get("cors_origins"),
+            prefix_cache_dir=payload.get("prefix_cache_dir"),
+            prefix_cache_max_bytes=payload.get("prefix_cache_max_bytes"),
         )
         if opts.vision_helper is not None and not isinstance(opts.vision_helper, str):
             raise ValueError("vision_helper must be a string")
@@ -646,7 +653,7 @@ class DaemonController:
                     file=sys.stderr,
                     flush=True,
                 )
-                self.slots[slot_name] = ManagedSlot(name=slot_name, handle=handle)
+                self.slots[slot_name] = ManagedSlot(name=slot_name, handle=handle, cors_origins=opts.cors_origins)
             except BaseException:
                 if self.primary_slot not in self.slots:
                     self.primary_slot = next(iter(self.slots), None)
@@ -722,6 +729,8 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
         protocol_version = "HTTP/1.1"
 
         def parse_request(self) -> bool:
+            # OPTIONS has no model body. Use the primary slot until we route an actual request.
+            self.cors_slot = ctrl.slots.get(ctrl.primary_slot) if isinstance(ctrl, DaemonController) else None
             if not super().parse_request():
                 return False
             if expected_key is None or self.command == "OPTIONS" or (self.command == "GET" and self.path == "/health"):
@@ -741,11 +750,22 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
         def end_headers(self) -> None:
             # The browser inference API is cross-origin. Model management is same-origin.
             path = getattr(self, "path", "")
-            if ((path.startswith(("/v1/", "/api/")) and not path.startswith("/v1/admin/"))
+            if ((path.startswith(("/v1/", "/api/", "/audio/")) and not path.startswith("/v1/admin/"))
                     or path.partition("?")[0] == "/health"):
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                origins = getattr(self.cors_slot, "cors_origins", None) or os.environ.get("ARCANE_CORS_ORIGINS", "*")
+                allowed = "*"
+                if origins.strip() != "*":
+                    self.send_header("Vary", "Origin")
+                    origin = getattr(self, "headers", {}).get("Origin")
+                    allowed = origin if origin in {item.strip() for item in origins.split(",")} else None
+                if allowed:
+                    self.send_header("Access-Control-Allow-Origin", allowed)
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Arcane-Session")
+                    self.send_header("Access-Control-Expose-Headers",
+                                     "X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                                     "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, X-Arcane-Audio-Sample-Format, "
+                                     "X-Arcane-Audio-Voice, X-Arcane-Audio-Backend")
             super().end_headers()
 
         def do_OPTIONS(self) -> None:
@@ -794,6 +814,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 self._send_json(413, {"error": "Request body exceeds the 64 MiB limit"})
                 return None
             length = int(digits)
+            if length > 512 * 1024 and self.path.partition("?")[0] in _SPEECH_PATHS:
+                self._send_json(413, {"error": {"message": "Speech request exceeds 512 KiB"}})
+                return None
             if self.request_version >= "HTTP/1.1" and self.headers.get("Expect", "").lower() == "100-continue":
                 super().handle_expect_100()
             raw = self.rfile.read(length)
@@ -824,9 +847,10 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             is_completion = method == "POST" and path_only in (
                 "/v1/chat/completions", "/v1/completions", "/v1/messages", "/api/chat", "/api/generate",
             )
-            # Transcriptions use the primary worker and carry opaque multipart data.
-            track_request = is_completion or (method == "POST" and path_only in (
-                "/v1/audio/transcriptions", "/audio/transcriptions",
+            # Speech model names select a voice backend, never a language model slot.
+            speech = method == "POST" and path_only in _SPEECH_PATHS
+            track_request = is_completion or speech or (method == "POST" and path_only in (
+                "/v1/audio/transcriptions", "/audio/transcriptions", "/v1/sessions/checkpoints",
             ))
             ollama = path_only.startswith("/api/")
             model_route = is_completion or (method == "POST" and path_only == "/api/show")
@@ -880,6 +904,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 )
                 return
 
+            self.cors_slot = slot
             worker = slot.handle
             upstream_port = worker.plan.port
             ck_port = worker.plan.ctxkeeper_port
@@ -922,7 +947,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 self._send_json(409, {"error": "The requested slot changed during routing"})
                 return
 
-            conn = None
+            conn = resp = None
             headers_sent = False
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=600)
@@ -946,7 +971,8 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 has_cl = False
                 for k, v in resp.getheaders():
                     kl = k.lower()
-                    if kl in _HOP_BY_HOP_HEADERS or kl.startswith("access-control-"):
+                    if (kl in _HOP_BY_HOP_HEADERS or kl.startswith("access-control-")
+                            or (kl == "vary" and v.lower() == "origin")):
                         continue
                     if kl == "content-type":
                         ct = v.lower()
@@ -957,6 +983,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 self.send_header("X-B70-Slot", slot.name)
                 if via_ck:
                     self.send_header("X-B70-CtxKeeper-Active", "1")
+                chunked_audio = speech and resp.chunked and not has_cl
+                if chunked_audio:
+                    self.send_header("Transfer-Encoding", "chunked")
                 self.send_header("Connection", "close")
                 self.end_headers()
                 headers_sent = True
@@ -978,12 +1007,12 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                             except (ValueError, TypeError, AttributeError):
                                 pass
                 elif is_sse or not has_cl:
-                    # A sized read can hide flushed events until 4 KiB or EOF.
-                    read_chunk = resp.read1 if is_sse else resp.read
+                    # A sized read can hide flushed events or PCM until 4 KiB or EOF.
+                    read_chunk = resp.read1 if is_sse or chunked_audio else resp.read
                     marker = b"data: {"
                     tail = b""
                     while True:
-                        chunk = read_chunk(4096)
+                        chunk = read_chunk(16384 if chunked_audio else 4096)
                         if not chunk:
                             break
                         if first_byte_t is None and chunk.strip():
@@ -993,7 +1022,12 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                             sse_chunks += scan.count(marker)
                             # Keep enough bytes to count a marker split across reads.
                             tail = scan[-(len(marker) - 1):]
+                        if chunked_audio:
+                            chunk = b"%x\r\n" % len(chunk) + chunk + b"\r\n"
                         self.wfile.write(chunk)
+                        self.wfile.flush()
+                    if chunked_audio:
+                        self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                 else:
                     buf = bytearray()
@@ -1019,6 +1053,8 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 if not headers_sent:
                     self._send_json(502, {"error": {"message": f"Upstream proxy error: {exc}", "type": "bad_gateway"}})
             finally:
+                if resp is not None:
+                    resp.close()  # A Connection: close response owns its socket after getresponse().
                 if conn is not None:
                     conn.close()
                 if track_request:

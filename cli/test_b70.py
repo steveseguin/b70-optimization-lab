@@ -25,6 +25,29 @@ sys.path.insert(0, str(CLI_ROOT))
 from b70_cli import catalog, daemon, downloader, gguf, hardware, main, planner, tokenizer  # noqa: E402
 
 
+class TestSpeechAndSessionFlags(unittest.TestCase):
+    def test_managed_tts_requires_script_and_forwards_session_options(self):
+        flags = ["--tts-helper", "tts:kokoro@xpu:5", "--tts-helper-idle-ttl", "2.5",
+                 "--cors-origins", "http://localhost:3000", "--prefix-cache-dir", "cache",
+                 "--prefix-cache-max-bytes", "10000"]
+        opts = main._opts_from_args(main.build_parser().parse_args(["serve", "fixture", *flags]))
+        entry = mock.Mock(engine="b70-universal", architecture="llama")
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(planner, "find_installed_universal_engine", return_value=Path(tmp))):
+            serve = Path(tmp) / "serve"
+            serve.mkdir()
+            (serve / "universal_server.py").write_text(
+                "".join(f"ap.add_argument({flag!r})\n" for flag in flags[::2]), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "tts_helper_server.py"):
+                planner.serving_flags(entry, opts)
+            remote = dataclasses.replace(opts, tts_helper="https://example.test/v1")
+            self.assertEqual(planner.serving_flags(entry, remote)[1], remote.tts_helper)
+            (serve / "tts_helper_server.py").touch()
+            self.assertEqual(planner.serving_flags(entry, opts), flags)
+            with self.assertRaisesRegex(ValueError, "prefix-cache-max-bytes"):
+                planner.serving_flags(entry, dataclasses.replace(opts, prefix_cache_max_bytes=0))
+
+
 class TestPullEngineOptionScope(unittest.TestCase):
     def test_model_pull_rejects_engine_only_options_before_any_lookup_or_download(self):
         for option, args in (

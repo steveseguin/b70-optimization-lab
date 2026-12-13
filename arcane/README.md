@@ -201,6 +201,8 @@ the calls streamed as `delta.tool_calls`.
 | `POST /api/chat`, `POST /api/generate` | Ollama chat and templated generation. Set `"stream":false` for one JSON response. Discovery uses `GET /api/version`, `GET /api/tags` and `POST /api/show`. |
 | `POST /v1/messages` | Anthropic-style text and image blocks, with JSON or server-sent events. Include a positive `max_tokens`. |
 | `POST /v1/audio/transcriptions`, `POST /audio/transcriptions` | Transcribe a multipart upload on the main HTTP port with a configured audio helper. |
+| `POST /v1/audio/speech`, `GET /v1/audio/voices` | [Synthesize speech](#speech-output) or list voices. Both paths also work without `/v1`. |
+| `POST /v1/sessions/checkpoints` | [Inspect or manage disk checkpoints](#switching-sessions-over-http) on the primary worker. |
 | `GET /ui` | The [b70d dashboard](../cli/b70_cli/dashboard.py) served by `b70 serve` shows model capabilities, helper presets and a drag-and-drop media tester. Direct `universal_server.py` launches expose the APIs only. |
 
 ### Constrained JSON
@@ -316,6 +318,119 @@ process on demand and unloads it after 60 idle seconds. The default `0` starts i
 launch and keeps it until shutdown. With the CLI, set `ARCANE_AUDIO_HELPER_IDLE_TTL`
 when starting the daemon, for example
 `ARCANE_AUDIO_HELPER_IDLE_TTL=60 b70 serve qwen3.5-4b --audio-helper asr:whisper-tiny.en`.
+
+### Speech output
+
+Speech is off by default. With a bundle that includes `serve/tts_helper_server.py`,
+use `--tts-helper tts` for automatic backend selection, `tts:kokoro@xpu:5` for Kokoro on XPU 5,
+`tts:mms@cpu` for CPU or `tts:tone` for a test tone. Set `ARCANE_TTS_PYTHON` to
+the Python interpreter with the chosen backend installed. The default idle TTL
+of zero starts the child at launch and keeps it running. A positive TTL loads it
+on the first speech or voices request and unloads it after that many idle seconds.
+
+```bash
+b70 serve qwen3.5-4b --tts-helper tts:kokoro@xpu:5 --tts-helper-idle-ttl 60 \
+  --cors-origins http://localhost:3000,http://127.0.0.1:5173
+```
+
+Alternatively, use `--tts-helper http://127.0.0.1:9000/v1` for an existing
+HTTP(S) service or `--tts-helper 'cmd:my-synth --text {text} --output {wav}'`
+for a WAV-only program. Arcane passes arguments directly and reads the program's
+output file. Both options work without the managed helper script.
+
+```bash
+base=http://127.0.0.1:8001
+curl -fsS "$base/v1/audio/voices"
+curl -fsS "$base/v1/audio/speech" -H 'Content-Type: application/json' \
+  -d '{"input":"Hello from Arcane.","response_format":"wav"}' -o hello.wav
+curl -fsS -N "$base/v1/audio/speech" -H 'Content-Type: application/json' \
+  -d '{"input":"First sentence. Second sentence.","stream":true,"response_format":"pcm"}' -o hello.pcm
+```
+
+The JSON limit is 512 KiB. Check `/health` for `tts_helper` and the helper's
+`tts` metadata. For PCM, read the audio headers before playback. Streaming
+sends chunks as they arrive, so chat can continue while speech plays.
+`--cors-origins` overrides `ARCANE_CORS_ORIGINS`. The default `*` allows every
+browser origin. With a list, only an exact match receives CORS access.
+
+<details>
+<summary>Play mono signed 16-bit little-endian PCM with fetch and AudioWorklet</summary>
+
+Serve this as `pcm.js` beside the page on localhost. The worklet outputs silence
+while waiting for the next block and stops after the queue drains.
+
+```js
+class Player extends AudioWorkletProcessor {
+  constructor() {
+    super()
+    this.queue = []
+    this.offset = 0
+    this.port.onmessage = ({data}) => {
+      if (data === null) this.done = true
+      else this.queue.push(data)
+    }
+  }
+  process(inputs, outputs) {
+    const out = outputs[0][0]
+    for (let i = 0; i < out.length && this.queue.length; i++) {
+      const block = this.queue[0]
+      out[i] = block[this.offset++]
+      if (this.offset === block.length) {
+        this.queue.shift()
+        this.offset = 0
+      }
+    }
+    if (!this.done || this.queue.length) return true
+    this.port.postMessage("ended")
+    return false
+  }
+}
+registerProcessor("pcm", Player)
+```
+
+Call `speak()` from a button click. This example uses a backend reporting
+`s16le` and handles a sample split across two network reads.
+
+```js
+async function speak() {
+  const r = await fetch("http://127.0.0.1:8001/v1/audio/speech", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({input: "Hello. Welcome back.", stream: true, response_format: "pcm"})
+  })
+  if (!r.ok) throw Error(await r.text())
+  const header = key => r.headers.get("X-Arcane-Audio-" + key)
+  if (header("Channels") !== "1" || header("Sample-Format") !== "s16le") {
+    await r.body.cancel()
+    throw Error("Expected mono s16le")
+  }
+  const ctx = new AudioContext({sampleRate: Number(header("Sample-Rate"))})
+  try {
+    await ctx.audioWorklet.addModule("./pcm.js")
+    const node = new AudioWorkletNode(ctx, "pcm", {outputChannelCount: [1]})
+    node.connect(ctx.destination)
+    const ended = new Promise(resolve => { node.port.onmessage = resolve })
+    let low
+    for await (const bytes of r.body) {
+      const samples = new Float32Array((bytes.length + Number(low !== undefined)) >> 1)
+      let i = 0
+      for (const b of bytes) {
+        if (low === undefined) low = b
+        else {
+          samples[i++] = (low + ((b << 24) >> 16)) / 32768
+          low = undefined
+        }
+      }
+      if (i) node.port.postMessage(samples, [samples.buffer])
+    }
+    node.port.postMessage(null)
+    await ended
+  } finally {
+    await ctx.close()
+  }
+}
+```
+
+</details>
 
 ## From this checkout
 
@@ -487,6 +602,55 @@ prompt token and never saves a sampled prediction. Inkling uses separate snapsho
 The [original v1.5 contributor report](https://github.com/steveseguin/b70-optimization-lab/issues/272#issuecomment-7601540615)
 covers a 22,334-token Qwen4 replay in balanced mode with Q8_0 KV and a 4,096 MiB cache.
 Keep replay latency separate from fresh-prompt performance.
+
+### Switching sessions over HTTP
+
+For several conversations on a low-VRAM card, use one slot and keep inactive
+prefixes on disk. Set `MODEL` to a compatible Dense GGUF as described below.
+The same cache options work with `b70 serve` and the direct server.
+
+```bash
+python3 arcane/serve/universal_server.py --engine-bin arcane/build/b70_engine \
+  --model "$MODEL" --slots 1 --mode lossless --kv f16 --mtp 0 --lookup 0 \
+  --prefix-cache-dir "$HOME/.cache/arcane-pckpt" --prefix-cache-max-bytes 536870912
+```
+
+Check that `prefix_checkpoint.enabled` is true at `GET /health`. In a second
+terminal, send a different ID for each conversation. Resume by sending the
+**full history**, including prior assistant answers, with the same ID.
+
+```bash
+base=http://127.0.0.1:8001
+curl -fsS -i "$base/v1/chat/completions" -H 'Content-Type: application/json' \
+  -H 'X-Arcane-Session: project-1' \
+  -d '{"messages":[{"role":"user","content":"What is a trie?"}],"max_tokens":64}'
+```
+
+You can put `"arcane_session":"project-1"` in the JSON body instead. IDs use
+1–64 ASCII letters, digits, dots, underscores or hyphens, start with a letter
+or digit and cannot end in `.lock`. The response echoes `X-Arcane-Session`.
+`X-Arcane-Prefix-Restored` reports the number of rows actually reused, including
+on SSE responses. A missing file or changed prefix gives a cold prefill.
+The worker saves after successful generation and skips cancelled or failed
+requests. Use unconstrained output. Workers without checkpoint support still
+serve chat without saving to disk.
+
+To bound the active history as well, add `--ctxkeeper` to `b70 serve` and
+route chat through the daemon with a `+ctx` model suffix. Use the JSON
+`arcane_session` field on this route because ctxkeeper rebuilds the upstream
+request. Its own `X-Ctx-Session` selects conversation history. A rewritten
+prompt may no longer match a saved prefix. Use the direct route to inspect
+the worker's restore headers.
+
+`POST /v1/sessions/checkpoints` operates on the primary worker. For example,
+send `{"action":"delete","id":"project-1"}` to remove one file or
+`{"action":"purge"}` to remove all checkpoints. `load` with an ID checks and
+stages the file and reports a miss or its metadata. Each generation resets
+the worker first, so keep supplying the session ID. `save` with an ID requires
+a live sequence with at least two positions. Automatic sessions reset after
+saving. Unsupported or unconfigured workers return HTTP 501. Keep the endpoint
+and checkpoint directory private because files contain conversation tokens
+and callers can delete shared state.
 
 ### Exact-prefix checkpoints on disk (Dense `--serve` workers)
 

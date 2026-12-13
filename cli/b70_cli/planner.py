@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -163,6 +164,11 @@ class LaunchOptions:
     dflash: str | None = None         # Qwen4 DFlash-2 safetensors directory
     dflash_spec: int | None = None    # Maximum drafts per step (1..7)
     spec: int | None = None           # DeepSeek-V4.1 DSpark depth: None = default 5, 0 = plain target, 1..5
+    tts_helper: str | None = None
+    tts_helper_idle_ttl: float | None = None
+    cors_origins: str | None = None
+    prefix_cache_dir: str | None = None
+    prefix_cache_max_bytes: int | None = None
 
 
 def normalize_dflash_dir(raw: str | None) -> str | None:
@@ -570,7 +576,7 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
         raise ValueError("--audio-helper must be a non-empty endpoint URL, asr[:<model>], whisper:<model.bin> "
                          "or cmd:<template>")
     # Bundle files (beside serve/universal_server.py) a managed helper spec needs at launch.
-    check_files: list[str] = []
+    check_files: dict[str, str] = {}
     if ahelper:
         flags.extend(["--audio-helper", ahelper])
         check_flags.append("--audio-helper")
@@ -579,7 +585,7 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
             check_flags.append("--video-audio")
         if ahelper.lower() == "asr" or ahelper[:4].lower() == "asr:":
             # Wave-16R: the managed XPU/CPU speech-to-text helper ships as serve/audio_helper_server.py.
-            check_files.append("audio_helper_server.py")
+            check_files["audio_helper_server.py"] = "--audio-helper asr"
     if type(opts.video_audio) is not bool:
         raise ValueError("Invalid video_audio setting")
     if opts.video_audio:
@@ -587,6 +593,47 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
             raise ValueError("--video-audio requires --audio-helper")
         flags.append("--video-audio")
         check_flags.append("--video-audio")
+    for flag, value in (("--tts-helper", opts.tts_helper), ("--cors-origins", opts.cors_origins),
+                        ("--prefix-cache-dir", opts.prefix_cache_dir)):
+        if value is not None and (not isinstance(value, str) or not value.strip() or "\x00" in value):
+            raise ValueError(f"{flag} must be a non-empty string")
+    tts = opts.tts_helper.strip() if opts.tts_helper else None
+    if tts:
+        if tts == "tts" or tts.startswith("tts:"):
+            model, sep, device = ("auto" if tts == "tts" else tts[4:]).partition("@")
+            if not model.strip() or (sep and (not device.strip() or "@" in device)):
+                raise ValueError("--tts-helper expects tts or tts:<model>[@<device>]")
+            check_files["tts_helper_server.py"] = "--tts-helper tts"
+        elif tts.startswith("cmd:"):
+            import shlex
+
+            argv = shlex.split(tts[4:])
+            if not all(any(key in arg for arg in argv) for key in ("{text}", "{wav}")):
+                raise ValueError("--tts-helper cmd: requires both {text} and {wav}")
+        else:
+            parsed = urlsplit(tts)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.port == 0:
+                raise ValueError("--tts-helper expects tts[:model[@device]], an HTTP(S) URL or cmd:<template>")
+    ttl = opts.tts_helper_idle_ttl
+    if ttl is not None:
+        if type(ttl) not in (int, float) or not 0 <= ttl <= threading.TIMEOUT_MAX:
+            raise ValueError("--tts-helper-idle-ttl must be a finite nonnegative duration")
+    if opts.prefix_cache_dir:
+        directory = Path(opts.prefix_cache_dir)
+        if directory.exists() and not directory.is_dir():
+            raise ValueError("--prefix-cache-dir needs a directory path")
+    budget = opts.prefix_cache_max_bytes
+    if budget is not None:
+        if type(budget) is not int or not 0 < budget < 2**64:
+            raise ValueError("--prefix-cache-max-bytes must be a positive 64-bit unsigned integer")
+        if not opts.prefix_cache_dir:
+            raise ValueError("--prefix-cache-max-bytes requires --prefix-cache-dir")
+    for flag, value in (("--tts-helper", tts), ("--tts-helper-idle-ttl", ttl),
+                        ("--cors-origins", opts.cors_origins), ("--prefix-cache-dir", opts.prefix_cache_dir),
+                        ("--prefix-cache-max-bytes", budget)):
+        if value is not None:
+            flags.extend([flag, str(value)])
+            check_flags.append(flag)
     if not flags:
         return []
     backend = _select_adapter(entry).name
@@ -604,9 +651,9 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     for flag in check_flags:
         if not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
             raise ValueError(f"Installed Arcane bundle does not support {flag}. {BUNDLE_UPGRADE}")
-    for name in check_files:
+    for name, option in check_files.items():
         if not (bundle / "serve" / name).is_file():
-            raise ValueError(f"Installed Arcane bundle does not include serve/{name} (needed for --audio-helper asr)")
+            raise ValueError(f"Installed Arcane bundle does not include serve/{name} (needed for {option})")
     return flags
 
 

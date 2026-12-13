@@ -31,7 +31,7 @@ from .downloader import (
     pull_model,
 )
 from .hardware import (
-    PATH_SEPARATOR, WINDOWS, check_asr_helper, get_b70_home, gpu_filter_warning, process_group_options,
+    PATH_SEPARATOR, WINDOWS, check_asr_helper, check_tts_helper, get_b70_home, gpu_filter_warning, process_group_options,
     report_to_dict, run_doctor, sample_gpus_with_telemetry,
 )
 from .planner import (
@@ -231,6 +231,13 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         action="store_true",
         help="Transcribe each video_url soundtrack via --audio-helper and prepend it as [Video Audio].",
     )
+    p.add_argument("--tts-helper", metavar="SPEC",
+                   help="Speech synthesis via tts[:model[@device]], an HTTP(S) URL or cmd: with {text} and {wav}.")
+    p.add_argument("--tts-helper-idle-ttl", type=float, metavar="SECONDS",
+                   help="Stop the managed speech helper after this many idle seconds (default 0 keeps it running).")
+    p.add_argument("--cors-origins", help="Comma-separated browser origins or * (default ARCANE_CORS_ORIGINS or *).")
+    p.add_argument("--prefix-cache-dir", help="Store exact session prefixes on disk for compatible single-slot workers.")
+    p.add_argument("--prefix-cache-max-bytes", type=int, help="Disk budget for --prefix-cache-dir (default 536870912).")
     p.add_argument("--tool-dialect", choices=TOOL_DIALECTS, default="auto",
                    help="Tool call format for the Arcane worker (default: derive from the model template)")
     p.add_argument("--strict-params", action="store_true", help="Reject unsupported sampling parameters")
@@ -244,6 +251,13 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         if default_port is None else f"Bind port (default: {default_port})."
     )
     p.add_argument("--port", type=int, default=default_port, help=port_help)
+
+
+def _http_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Keep worker options identical for direct, detached and daemon launches."""
+    return {name: getattr(args, name) for name in (
+        "tts_helper", "tts_helper_idle_ttl", "cors_origins", "prefix_cache_dir", "prefix_cache_max_bytes",
+    ) if getattr(args, name, None) is not None}
 
 
 def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> LaunchOptions:
@@ -285,6 +299,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         vision_helper_mode=getattr(args, "vision_helper_mode", "auto") or "auto",
         audio_helper=getattr(args, "audio_helper", None),
         video_audio=bool(getattr(args, "video_audio", False)),
+        **_http_options(args),
     )
 
 
@@ -400,11 +415,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             check=True,
         )
         rep = run_doctor()
-    # Only the explicit doctor command needs the optional ASR Python probe.
+    # Only the explicit doctor command needs the optional speech helper probes.
     # Daemon status requests also use run_doctor().
     ink_dir = find_installed_inkling2_engine()
     univ_dir = find_installed_universal_engine()
     rep.asr_helper = check_asr_helper(univ_dir or ink_dir)
+    rep.tts_helper = check_tts_helper(univ_dir or ink_dir)
     if args.json:
         print(json.dumps(report_to_dict(rep), indent=2))
         return 0
@@ -435,6 +451,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"ctxkeeper     : {rep.ctxkeeper_path or 'not found (optional)'}")
     print(f"FFmpeg        : {rep.ffmpeg or 'not found'} | ffprobe {rep.ffprobe or 'not found'} (optional)")
     print(f"ASR helper    : {rep.asr_helper['detail']} (optional)")
+    print(f"TTS helper    : {rep.tts_helper['detail']} (optional)")
     print(f"Intel GPUs    : {len(rep.gpus)} detected ({rep.b70_count} Arc Pro B70, {len(rep.free_b70_cards)} free)")
     if rep.gpus and not rep.gpus[0].pci_slot.startswith("level_zero:"):
         print("  PCI inventory IDs (not verified runtime ordinals):")
@@ -626,6 +643,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise ValueError("--dflash-spec requires an initial model for serve")
     if getattr(args, "lookup", None) is not None and not args.model:
         raise ValueError("--lookup requires an initial model for serve")
+    http_options = _http_options(args)
+    if http_options and not args.model:
+        flag = next(iter(http_options)).replace("_", "-")
+        raise ValueError(f"--{flag} requires an initial model for serve")
     if not args.model and (
         args.tool_dialect != "auto"
         or args.strict_params
@@ -676,6 +697,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
             "audio_helper": getattr(args, "audio_helper", None),
             "video_audio": bool(getattr(args, "video_audio", False)),
+            **http_options,
         }
 
     if args.daemon:
@@ -742,6 +764,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--audio-helper", args.audio_helper])
         if getattr(args, "video_audio", False):
             cmd.append("--video-audio")
+        for name, value in http_options.items():
+            cmd.extend(["--" + name.replace("_", "-"), str(value)])
         if args.ctxkeeper:
             cmd.append("--ctxkeeper")
             if args.ctxkeeper_port is not None:
@@ -851,6 +875,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
         "audio_helper": getattr(args, "audio_helper", None),
         "video_audio": bool(getattr(args, "video_audio", False)),
+        **_http_options(args),
     }
     res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
     slots = res.get("slots") or ([res["active"]] if res.get("active") else [])

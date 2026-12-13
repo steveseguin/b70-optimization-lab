@@ -4155,7 +4155,28 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
-_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema")
+_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt")
+
+_PREFIX_CACHE_DEFAULT_BYTES = 536870912
+
+
+def _validate_prefix_cache(directory: str | None, budget: int | None) -> None:
+    if directory is not None:
+        if not directory.strip() or "\x00" in directory or (Path(directory).exists() and not Path(directory).is_dir()):
+            raise ValueError("--prefix-cache-dir needs a non-empty directory path")
+    if budget is not None:
+        if directory is None:
+            raise ValueError("--prefix-cache-max-bytes requires --prefix-cache-dir")
+        if type(budget) is not int or not 0 < budget < 2**64:
+            raise ValueError("--prefix-cache-max-bytes must be a positive unsigned 64-bit integer")
+
+
+def _session_id(value: Any) -> str:
+    if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
+            or value.endswith(".lock")):
+        raise ChatRequestError("Invalid session id. Use 1–64 ASCII letters, digits, dots, underscores or "
+                               "hyphens, starting with a letter or digit and without a .lock suffix.")
+    return value
 
 
 def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
@@ -4203,6 +4224,7 @@ class EngineWorker:
     supports_sampling = False
     _sampling_active = False
     supports_json_schema = False
+    supports_prefix_ckpt = False
     _json_active = False
     _json_command: bytes | None = None
     broken = False
@@ -4239,6 +4261,8 @@ class EngineWorker:
         mtp_weights: str | None = None,
         lookup: int | None = None,
         startup_cancel: threading.Event | None = None,
+        prefix_cache_dir: str | None = None,
+        prefix_cache_max_bytes: int | None = None,
     ):
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
@@ -4256,6 +4280,11 @@ class EngineWorker:
         card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
         is_multi = len(card_list) > 1
         extra: list[str] = []
+        _validate_prefix_cache(prefix_cache_dir, prefix_cache_max_bytes)
+        if prefix_cache_dir is not None:
+            extra.extend(["--prefix-cache-dir", prefix_cache_dir])
+        if prefix_cache_max_bytes is not None:
+            extra.extend(["--prefix-cache-max-bytes", str(prefix_cache_max_bytes)])
         if ple:
             extra.extend(["--ple", ple])
         if mtp_weights:
@@ -4393,6 +4422,7 @@ class EngineWorker:
                 self.supports_g2 = self.has_g2 = self.capabilities.get("g2") == "1"
                 self.supports_sampling = self.capabilities.get("sampling") == "1"
                 self.supports_json_schema = self.capabilities.get("json_schema") == "1"
+                self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 reported_wide_mtp = None
@@ -4711,6 +4741,33 @@ class EngineWorker:
         stops = [] if parts[1] == b"-" else [int(t) for t in parts[1].split(b",")]
         return [int(t) for t in parts[2:]], stops
 
+    def pc_command(self, verb: str, session_id: str = "") -> dict:
+        """One PC exchange. The caller owns self.lock across the entire transaction."""
+        if verb not in ("save", "load", "delete", "purge") or (verb == "purge" and session_id):
+            raise ChatRequestError("Expected save, load, delete or purge")
+        if self.broken:
+            raise WorkerUnavailable("Checkpoint worker unavailable")
+        args = [verb] if verb == "purge" else [verb, _session_id(session_id)]
+        self._write_all(("PC " + " ".join(args) + "\n").encode("ascii"))
+        reply = self._readline_bytes().strip()
+        _check_request_error(reply)
+        fields = reply.decode("utf-8", errors="replace").split()
+        result = {"action": verb, "ok": True}
+        if session_id:
+            result["id"] = session_id
+        try:
+            if verb == "load" and len(fields) == 3 and fields[0] == "@@PCMISS":
+                return {**result, "ok": False, "miss": fields[1], "ms": float(fields[2])}
+            if fields[:1 + len(args)] == ["@@PCOK", *args]:
+                for field in fields[1 + len(args):]:
+                    key, value = field.split("=", 1)
+                    if key in ("positions", "bytes", "evicted", "removed", "ms"):
+                        result[key] = float(value) if key == "ms" else int(value)
+                return result
+        except ValueError as exc:
+            raise WorkerError("Malformed checkpoint reply") from exc
+        raise WorkerError(f"Checkpoint command failed: {reply.decode('utf-8', errors='replace')}")
+
     def reset(self) -> None:
         """Clear all sequences and restore unconstrained greedy decoding for wide slots."""
         with self.lock:
@@ -4871,6 +4928,7 @@ class EngineWorker:
         sampling: bytes | None = None,
         json_cmd: bytes | None = None,
         cancel_event: threading.Event | None = None,
+        session_id: str = "",
     ) -> tuple[int, str]:
         if not 0 <= max_tokens <= _MAX_GENERATION_TOKENS:
             raise ChatRequestError(f"max_tokens must be between 0 and {_MAX_GENERATION_TOKENS}")
@@ -4906,7 +4964,7 @@ class EngineWorker:
             if self.broken:
                 raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
             # Acknowledge engine-wide changes after R and before submitting F/G.
-            configure = (json_cmd is not None or self._json_active or
+            configure = (bool(session_id) or json_cmd is not None or self._json_active or
                          (self.supports_sampling and (sampling is not None or self._sampling_active)))
             self._write_all(b"R\n" if configure else req_wire)
             ok = self._readline_bytes().decode("ascii", errors="replace").strip()
@@ -4919,6 +4977,9 @@ class EngineWorker:
                     if max_tokens == 0:
                         return 0, "length"  # Validate the schema even for a zero-token request.
                     self._set_sampling_locked(sampling)
+                    if session_id:
+                        # R and J both disarm a staged file. Only F can confirm reuse.
+                        self.pc_command("load", session_id)
                 except Exception:
                     if not self.broken:
                         self._recover_request()
@@ -4972,6 +5033,11 @@ class EngineWorker:
                             raise WorkerError(raw.decode("utf-8", errors="replace"))
                     if batch_emitted and on_flush is not None:
                         on_flush()
+                if session_id:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise concurrent.futures.CancelledError()
+                    self.pc_command("save", session_id)
+                    self._reset_locked()
             except BaseException:
                 if not self.broken:
                     # Preserve the callback error even if the worker had to be retired.
@@ -5544,6 +5610,7 @@ class ReplicaWorker:
         sampling: bytes | None = None,
         requires_f: bool = False,
         json_cmd: bytes | None = None,
+        session_id: str = "",
     ) -> tuple[int, str]:
         if self.scheduler is not None:
             # W/WM cannot restore snapshots, while F reports its native receipt.
@@ -5561,6 +5628,7 @@ class ReplicaWorker:
         # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
         return self.engine.generate_with_reason(
             prompt_ids, max_tokens, stop_ids, on_token, on_flush=on_flush, on_prefill=on_prefill,
+            **({"session_id": session_id} if session_id else {}),
             **({"cancel_event": cancel_event} if cancel_event is not None else {}),
             **({"sampling": sampling} if sampling is not None else {}),
             **({"json_cmd": json_cmd} if json_cmd is not None else {}),
@@ -5748,6 +5816,8 @@ def _spawn_replicas(
     mtp_weights: str | None = None,
     lookup: int | None = None,
     startup_cancel: threading.Event | None = None,
+    prefix_cache_dir: str | None = None,
+    prefix_cache_max_bytes: int | None = None,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -5777,6 +5847,8 @@ def _spawn_replicas(
             vision=vision,
             lookup=lookup,
             startup_cancel=startup_cancel,
+            prefix_cache_dir=prefix_cache_dir,
+            prefix_cache_max_bytes=prefix_cache_max_bytes,
         )
         try:
             sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
@@ -6139,29 +6211,17 @@ def parse_audio_helper_spec(spec: str) -> tuple[str, Any]:
 def _audio_idle_ttl(value: str | float) -> float:
     seconds = float(value)
     if not 0 <= seconds <= threading.TIMEOUT_MAX:
-        raise ValueError("--audio-helper-idle-ttl must be a finite, nonnegative duration")
+        raise ValueError("Helper idle TTL must be a finite, nonnegative duration")
     return seconds
 
 
-class AudioHelper:
-    """Transcribes audio for every Arcane model: 16 kHz mono WAV normalization + SHA-256 LRU transcript cache.
+class _AudioProcess:
+    """Common child, idle timer and per-request command ownership for ASR and TTS."""
 
-    Kinds: ``http`` (OpenAI /v1/audio/transcriptions, falling back to whisper-server /inference), ``asr`` (a
-    managed loopback ``audio_helper_server.py`` child: Whisper / Qwen3-ASR on XPU/CPU, ready once ``/health``
-    says so), ``whisper`` (a managed loopback whisper.cpp ``whisper-server`` child) and ``cmd`` (an argv
-    template run once per clip with ``{wav}`` replaced by a private 16 kHz WAV path; stdout is the transcript).
-    Managed children are owned by this object: ``close()`` always reaps them.
-    """
-
-    def __init__(self, kind: str, target: Any, *, process: Any = None, cache_size: int = _AUDIO_CACHE_SIZE,
-                 timeout: float = 300.0, popen: Callable[..., Any] = subprocess.Popen) -> None:
-        if kind not in ("http", "asr", "whisper", "cmd"):
-            raise ValueError(f"unknown audio helper kind {kind!r}")
+    def __init__(self, kind: str, target: Any, *, process: Any, timeout: float,
+                 popen: Callable[..., Any]) -> None:
         self.kind, self.target, self.process = kind, target, process
-        self.cache_size, self.timeout, self._popen = cache_size, timeout, popen
-        self._cache: collections.OrderedDict[str, str] = collections.OrderedDict()
-        self._cache_lock = threading.Lock()
-        self.hits = self.misses = 0
+        self.timeout, self._popen = timeout, popen
         self.idle_ttl = 0.0
         self._child_lock = threading.Lock()
         self._commands: set[subprocess.Popen] = set()
@@ -6169,31 +6229,13 @@ class AudioHelper:
         self._active = 0
         self._closed = False
 
-    @classmethod
-    def from_spec(cls, spec: str, *, popen: Callable[..., Any] = subprocess.Popen,
-                  start_timeout: float | None = None, idle_ttl: float | None = None,
-                  startup_cancel: threading.Event | None = None) -> "AudioHelper":
-        kind, target = parse_audio_helper_spec(spec)
-        helper = cls(kind, target, popen=popen)
-        if kind not in ("whisper", "asr"):
-            return helper
-        helper._launch_target = target
-        helper.idle_ttl = _audio_idle_ttl(os.environ.get("ARCANE_AUDIO_HELPER_IDLE_TTL", "0")
-                                          if idle_ttl is None else idle_ttl)
-        default_timeout = "900" if kind == "asr" else "300"
-        helper._start_timeout = (start_timeout if start_timeout is not None
-                                 else float(os.environ.get("ARCANE_AUDIO_HELPER_START_TIMEOUT", default_timeout)))
-        if not helper.idle_ttl:
-            helper._start_child(startup_cancel)
-        return helper
-
     def _start_child(self, startup_cancel: threading.Event | None = None) -> None:
         port = _free_local_port()
-        if self.kind == "asr":
-            py_bin, script, model, card = self._launch_target
+        if self.kind in ("asr", "tts"):
+            py_bin, script, model, device = self._launch_target
             cmd = [py_bin, script, "--host", "127.0.0.1", "--port", str(port), "--model", model]
-            if card:
-                cmd += ["--card", card]
+            if device:
+                cmd += ["--device" if self.kind == "tts" else "--card", device]
         else:
             server_bin, model = self._launch_target
             cmd = [server_bin, "-m", model, "--host", "127.0.0.1", "--port", str(port)]
@@ -6207,17 +6249,19 @@ class AudioHelper:
             raise
 
     def wait_ready(self, timeout: float, startup_cancel: threading.Event | None = None) -> None:
-        """whisper-server: the port accepts connections. asr: GET /health reports status "ready"."""
+        """whisper-server: the port accepts connections. asr/tts: GET /health reports status "ready"."""
         parsed = urlsplit(self.target)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             _check_startup(startup_cancel)
             if self.process is not None and self.process.poll() is not None:
                 raise RuntimeError(f"audio helper exited during startup (code {self.process.returncode})")
-            if self.kind == "asr":
+            if self.kind in ("asr", "tts"):
                 try:
                     with _helper_opener().open(f"http://127.0.0.1:{parsed.port}/health", timeout=5) as response:
-                        if json.loads(response.read().decode("utf-8")).get("status") == "ready":
+                        health = json.loads(response.read().decode("utf-8"))
+                        if health.get("status") == "ready":
+                            self._ready_health = health
                             return
                 except Exception:
                     pass
@@ -6251,7 +6295,8 @@ class AudioHelper:
                 self._idle_timer = None
                 self._stop_child()
 
-    def _run_lazy(self, data: bytes, fmt: str) -> str:
+    @contextmanager
+    def _use_child(self):
         with self._child_lock:
             if self._closed:
                 raise RuntimeError("Audio helper is closed")
@@ -6262,44 +6307,14 @@ class AudioHelper:
                 self._start_child()
             self._active += 1
         try:
-            return self._run(data, fmt)
+            yield
         finally:
             with self._child_lock:
                 self._active -= 1
-                if not self._active and not self._closed:
+                if self.idle_ttl and not self._active and not self._closed:
                     self._idle_timer = threading.Timer(self.idle_ttl, self._reap_idle)
                     self._idle_timer.daemon = True
                     self._idle_timer.start()
-
-    def __bool__(self) -> bool:
-        return True
-
-    def transcribe(self, data: bytes, fmt: str) -> str:
-        """Transcript for raw audio bytes; a repeat of the same bytes is a 0 ms SHA-256 cache hit."""
-        key = hashlib.sha256(data).hexdigest()
-        with self._cache_lock:
-            if key in self._cache:
-                self._cache.move_to_end(key)
-                self.hits += 1
-                return self._cache[key]
-            self.misses += 1
-        wav, wav_fmt = _normalize_audio_wav(data, fmt)
-        text = self._run_lazy(wav, wav_fmt) if self.idle_ttl else self._run(wav, wav_fmt)
-        with self._cache_lock:
-            self._cache[key] = text
-            self._cache.move_to_end(key)
-            while len(self._cache) > self.cache_size:
-                self._cache.popitem(last=False)
-        return text
-
-    def _run(self, data: bytes, fmt: str) -> str:
-        if self.kind in ("http", "asr"):
-            if self.timeout == 300.0:
-                return _audio_helper_transcribe(self.target, data, fmt)
-            return _audio_helper_transcribe(self.target, data, fmt, timeout=self.timeout)
-        if self.kind == "whisper":
-            return _whisper_inference(self.target, data, fmt, timeout=self.timeout)
-        return self._run_command(data, fmt)
 
     @staticmethod
     def _reap_command(process: Any, owns_pg: bool = False) -> None:
@@ -6329,48 +6344,272 @@ class AudioHelper:
                 process.kill()
                 process.wait(timeout=2)
 
+    def _run_argv(self, argv: list[str]) -> bytes:
+        owns_pg = os.name == "posix"
+        with self._child_lock:
+            if self._closed:
+                raise RuntimeError("Audio helper is closed")
+            try:
+                process = self._popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, start_new_session=owns_pg)
+            except OSError as exc:
+                raise ChatRequestError(f"Audio helper command failed to start: {exc}") from exc
+            self._commands.add(process)
+        completed = False
+        try:
+            out, err = process.communicate(timeout=self.timeout)
+            completed = True
+        except subprocess.TimeoutExpired as exc:
+            raise ChatRequestError("Audio helper command timed out") from exc
+        finally:
+            with self._child_lock:
+                if process in self._commands:
+                    self._commands.remove(process)
+                    if not completed:
+                        self._reap_command(process, owns_pg=owns_pg)
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+        if self._closed:
+            raise RuntimeError("Audio helper is closed")
+        if process.returncode != 0:
+            detail = (err or b"").decode("utf-8", errors="replace").strip()[-200:]
+            raise ChatRequestError(f"Audio helper command exited {process.returncode}: {detail}")
+        return out or b""
+
+
+class AudioHelper(_AudioProcess):
+    """Transcribes audio for every Arcane model: 16 kHz mono WAV normalization + SHA-256 LRU transcript cache.
+
+    Kinds: ``http`` (OpenAI /v1/audio/transcriptions, falling back to whisper-server /inference), ``asr`` (a
+    managed loopback ``audio_helper_server.py`` child: Whisper / Qwen3-ASR on XPU/CPU, ready once ``/health``
+    says so), ``whisper`` (a managed loopback whisper.cpp ``whisper-server`` child) and ``cmd`` (an argv
+    template run once per clip with ``{wav}`` replaced by a private 16 kHz WAV path; stdout is the transcript).
+    Managed children are owned by this object: ``close()`` always reaps them.
+    """
+
+    def __init__(self, kind: str, target: Any, *, process: Any = None, cache_size: int = _AUDIO_CACHE_SIZE,
+                 timeout: float = 300.0, popen: Callable[..., Any] = subprocess.Popen) -> None:
+        if kind not in ("http", "asr", "whisper", "cmd"):
+            raise ValueError(f"unknown audio helper kind {kind!r}")
+        super().__init__(kind, target, process=process, timeout=timeout, popen=popen)
+        self.cache_size = cache_size
+        self._cache: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._cache_lock = threading.Lock()
+        self.hits = self.misses = 0
+
+    @classmethod
+    def from_spec(cls, spec: str, *, popen: Callable[..., Any] = subprocess.Popen,
+                  start_timeout: float | None = None, idle_ttl: float | None = None,
+                  startup_cancel: threading.Event | None = None) -> "AudioHelper":
+        kind, target = parse_audio_helper_spec(spec)
+        helper = cls(kind, target, popen=popen)
+        if kind not in ("whisper", "asr"):
+            return helper
+        helper._launch_target = target
+        helper.idle_ttl = _audio_idle_ttl(os.environ.get("ARCANE_AUDIO_HELPER_IDLE_TTL", "0")
+                                          if idle_ttl is None else idle_ttl)
+        default_timeout = "900" if kind == "asr" else "300"
+        helper._start_timeout = (start_timeout if start_timeout is not None
+                                 else float(os.environ.get("ARCANE_AUDIO_HELPER_START_TIMEOUT", default_timeout)))
+        if not helper.idle_ttl:
+            helper._start_child(startup_cancel)
+        return helper
+
+    def __bool__(self) -> bool:
+        return True
+
+    def transcribe(self, data: bytes, fmt: str) -> str:
+        """Transcript for raw audio bytes; a repeat of the same bytes is a 0 ms SHA-256 cache hit."""
+        key = hashlib.sha256(data).hexdigest()
+        with self._cache_lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                self.hits += 1
+                return self._cache[key]
+            self.misses += 1
+        wav, wav_fmt = _normalize_audio_wav(data, fmt)
+        if self.idle_ttl:
+            with self._use_child():
+                text = self._run(wav, wav_fmt)
+        else:
+            text = self._run(wav, wav_fmt)
+        with self._cache_lock:
+            self._cache[key] = text
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        return text
+
+    def _run(self, data: bytes, fmt: str) -> str:
+        if self.kind in ("http", "asr"):
+            if self.timeout == 300.0:
+                return _audio_helper_transcribe(self.target, data, fmt)
+            return _audio_helper_transcribe(self.target, data, fmt, timeout=self.timeout)
+        if self.kind == "whisper":
+            return _whisper_inference(self.target, data, fmt, timeout=self.timeout)
+        return self._run_command(data, fmt)
+
     def _run_command(self, data: bytes, fmt: str) -> str:
         fd, name = tempfile.mkstemp(suffix="." + fmt, prefix="arcane-audio-", dir=_rgb_staging_dir())
         try:
             with os.fdopen(fd, "wb") as clip:
                 clip.write(data)
             argv = [arg.replace("{wav}", name) for arg in self.target]
-            owns_pg = os.name == "posix"
-            with self._child_lock:
-                if self._closed:
-                    raise RuntimeError("Audio helper is closed")
-                try:
-                    process = self._popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, start_new_session=owns_pg)
-                except OSError as exc:
-                    raise ChatRequestError(f"Audio helper command failed to start: {exc}") from exc
-                self._commands.add(process)
-            completed = False
-            try:
-                out, err = process.communicate(timeout=self.timeout)
-                completed = True
-            except subprocess.TimeoutExpired as exc:
-                raise ChatRequestError("Audio helper command timed out") from exc
-            finally:
-                with self._child_lock:
-                    if process in self._commands:
-                        self._commands.remove(process)
-                        if not completed:
-                            self._reap_command(process, owns_pg=owns_pg)
-                for pipe in (process.stdout, process.stderr):
-                    if pipe is not None:
-                        pipe.close()
-            if self._closed:
-                raise RuntimeError("Audio helper is closed")
-            if process.returncode != 0:
-                detail = (err or b"").decode("utf-8", errors="replace").strip()[-200:]
-                raise ChatRequestError(f"Audio helper command exited {process.returncode}: {detail}")
-            return _transcript_text(out or b"", command_stdout=True)
+            return _transcript_text(self._run_argv(argv), command_stdout=True)
         finally:
             try:
                 os.unlink(name)
             except FileNotFoundError:
                 pass
+
+
+_TTS_HELPER_HINT = ("Speech output requires --tts-helper tts[:<model>[@<device>]], "
+                    "--tts-helper http://HOST:PORT/v1 or --tts-helper 'cmd:program {text} {wav}'")
+_TTS_BODY_BYTES = 512 * 1024
+_TTS_METADATA = ("sample_rate", "channels", "sample_format", "voices", "formats", "streaming",
+                 "backend", "model", "device")
+
+
+def _tts_python() -> str:
+    import shutil
+
+    override = os.environ.get("ARCANE_TTS_PYTHON", "").strip()
+    if override:
+        resolved = shutil.which(override) or override
+        if not Path(resolved).is_file() or not os.access(resolved, os.X_OK):
+            raise ValueError(f"ARCANE_TTS_PYTHON is not an executable Python: {override}")
+        return resolved
+    candidates = ["/mnt/fast-ai/venvs/arcane-tts/bin/python3", *_ASR_PYTHON_CANDIDATES]
+    if sys.platform == "win32" and (local := os.environ.get("LOCALAPPDATA")):
+        candidates.append(str(Path(local) / "Programs/Arcane/tts-venv/Scripts/python.exe"))
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return sys.executable
+
+
+def parse_tts_helper_spec(spec: str) -> tuple[str, Any]:
+    spec = spec.strip()
+    if spec == "tts" or spec.startswith("tts:"):
+        model, sep, device = ("auto" if spec == "tts" else spec[4:]).partition("@")
+        if not model.strip() or (sep and (not device.strip() or "@" in device)):
+            raise ValueError("--tts-helper expects tts or tts:<model>[@<device>]")
+        script = Path(__file__).with_name("tts_helper_server.py")
+        return "tts", (_tts_python(), str(script), model.strip(), device.strip())
+    if spec.startswith("cmd:"):
+        import shlex
+
+        argv = shlex.split(spec[4:])
+        if not argv or not all(any(key in arg for arg in argv) for key in ("{text}", "{wav}")):
+            raise ValueError("--tts-helper cmd: needs both {text} and {wav}")
+        return "cmd", argv
+    parsed = urlsplit(spec)
+    if parsed.scheme in ("http", "https") and parsed.hostname and parsed.port != 0:
+        return "http", spec
+    raise ValueError(_TTS_HELPER_HINT)
+
+
+class TtsHelper(_AudioProcess):
+    """Speech synthesis on an independent HTTP connection per request."""
+
+    def __init__(self, kind: str, target: Any, *, process: Any = None, timeout: float = 300.0,
+                 popen: Callable[..., Any] = subprocess.Popen) -> None:
+        if kind not in ("http", "tts", "cmd"):
+            raise ValueError(f"unknown TTS helper kind {kind!r}")
+        super().__init__(kind, target, process=process, timeout=timeout, popen=popen)
+        self._ready_health: dict = {}
+        if kind == "cmd":
+            self._ready_health = {"backend": "cmd", "voices": [], "formats": ["wav"], "streaming": False}
+
+    @classmethod
+    def from_spec(cls, spec: str, *, popen: Callable[..., Any] = subprocess.Popen,
+                  start_timeout: float = 900.0, idle_ttl: float = 0,
+                  startup_cancel: threading.Event | None = None) -> "TtsHelper":
+        kind, target = parse_tts_helper_spec(spec)
+        helper = cls(kind, target, popen=popen)
+        if kind == "tts":
+            import atexit
+
+            helper._launch_target = target
+            helper._start_timeout = start_timeout
+            helper.idle_ttl = _audio_idle_ttl(idle_ttl)
+            helper._ready_health = {"model": target[2], "device": target[3] or "auto"}
+            if not helper.idle_ttl:
+                helper._start_child(startup_cancel)
+            atexit.register(helper.close)
+        return helper
+
+    def close(self) -> None:
+        if self.kind == "tts":
+            import atexit
+
+            atexit.unregister(self.close)
+        super().close()
+
+    @contextmanager
+    def _request(self, endpoint: str, body: bytes | None = None, *, timeout: float | None = None):
+        with ExitStack() as stack:
+            if self.kind == "tts" and endpoint != "/health":
+                stack.enter_context(self._use_child())
+            url = urlsplit(self.target)
+            root = url.path.rstrip("/").removesuffix("/audio/speech").removesuffix("/v1")
+            path = root + endpoint + ("?" + url.query if url.query else "")
+            client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+            conn = client(url.hostname, url.port, timeout=timeout or self.timeout)
+            try:
+                conn.request("GET" if body is None else "POST", path, body,
+                             {"Content-Type": "application/json"} if body is not None else {})
+                # Also close the response's socket file on abort, even when the upstream sent Connection: close.
+                with conn.getresponse() as response:
+                    yield response
+            finally:
+                conn.close()
+
+    def metadata(self) -> dict:
+        # Device choice can change on first synthesis. Polls must neither wake an idle child nor extend its TTL.
+        process = self.process
+        if self.kind == "http" or (process is not None and process.poll() is None):
+            try:
+                with self._request("/health", timeout=1) as response:
+                    if response.status == 200:
+                        data = json.load(response)
+                        if (isinstance(data, dict) and data.get("status", "ready") == "ready"
+                                and self.process is process):
+                            self._ready_health = data
+            except (OSError, http.client.HTTPException, ValueError, RecursionError):
+                pass
+        health = self._ready_health
+        return {"enabled": True, **{key: health[key] for key in _TTS_METADATA if key in health}}
+
+    def voices(self) -> Any:
+        if self.kind == "cmd":
+            return {"voices": []}
+        with self._request("/v1/audio/voices") as response:
+            if response.status != 200:
+                raise RuntimeError(f"voices returned HTTP {response.status}")
+            return json.load(response)
+
+    def speech(self, body: bytes):
+        return self._request("/v1/audio/speech", body)
+
+    def synthesize(self, request: dict) -> bytes:
+        text = request.get("input")
+        if not isinstance(text, str) or not text.strip() or "\0" in text:
+            raise ChatRequestError("Speech input must be a nonempty string")
+        if request.get("response_format", "wav") != "wav":
+            raise ChatRequestError("Command helpers produce WAV only")
+        with tempfile.TemporaryDirectory(prefix="arcane-tts-") as directory:
+            wav = Path(directory) / "speech.wav"
+            argv = [arg.replace("{wav}", str(wav)).replace("{text}", text) for arg in self.target]
+            try:
+                self._run_argv(argv)
+            except ChatRequestError as exc:
+                raise RuntimeError("Speech command failed") from exc
+            data = wav.read_bytes()
+            if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+                raise RuntimeError("Speech command did not produce WAV audio")
+            return data
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -6393,6 +6632,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Semicolon-separated disjoint card groups per replica (e.g. '0;1;2;3;4;5' or '0,1;2,3;4,5')",
     )
     ap.add_argument("--ctx", type=int, default=8192)
+    ap.add_argument("--prefix-cache-dir", help="Enable Dense exact-prefix checkpoints in this directory")
+    ap.add_argument("--prefix-cache-max-bytes", type=int, help="Checkpoint directory budget (default 536870912)")
     ap.add_argument("--kv", choices=("f16", "q8", "q8_0"), default=None, help="KV cache precision (default: f16 for lossless, q8_0 for balanced/speed; "
                     "f16 in every mode for deepseek41, which refuses q8_0)")
     ap.add_argument("--mode", "--quality", dest="mode", choices=("lossless", "balanced", "speed"), default=None,
@@ -6428,6 +6669,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--strict-params", action="store_true",
                     help="Reject non-greedy sampling parameters when the engine lacks sampling support")
     ap.add_argument("--port", type=int, default=8001)
+    ap.add_argument("--cors-origins", default=os.environ.get("ARCANE_CORS_ORIGINS", "*"),
+                    help="Comma-separated browser origins or * (default ARCANE_CORS_ORIGINS or *)")
+    ap.add_argument("--tts-helper", metavar="URL_OR_SPEC",
+                    help="Speech synthesis via tts[:model[@device]], http(s)://host[:port][/v1] "
+                         "or cmd:program {text} {wav}")
+    ap.add_argument("--tts-helper-idle-ttl", type=_audio_idle_ttl, default=0, metavar="SECONDS",
+                    help="Load managed TTS on demand and reap after this many idle seconds (0 keeps it loaded)")
     ap.add_argument("--vision-helper", default="", metavar="URL_OR_SPEC",
                     help="Secondary vision model for text-only primaries: an OpenAI-compatible URL "
                          "(http://127.0.0.1:PORT[/v1]) or a managed '<model.gguf>::<mmproj.gguf>' / catalog ID")
@@ -7083,8 +7331,18 @@ def make_http_handler(
     vision_helper: Any = None,
     audio_helper: Any = None,
     video_audio: bool = False,
+    tts_helper: Any = None,
+    cors_origins: str | None = None,
+    prefix_cache_dir: str | None = None,
+    prefix_cache_max_bytes: int | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     primary_eng = pool.primary.engine
+    if isinstance(tts_helper, str):
+        tts_helper = TtsHelper.from_spec(tts_helper) if tts_helper else None
+    if cors_origins is None:
+        cors_origins = os.environ.get("ARCANE_CORS_ORIGINS", "*")
+    origins = {origin.strip() for origin in cors_origins.split(",") if origin.strip()}
+    wildcard = origins == {"*"}
     if isinstance(audio_helper, str):
         audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
         if audio_helper is not None and audio_helper.kind in ("asr", "whisper"):
@@ -7128,10 +7386,23 @@ def make_http_handler(
             pass
 
         def end_headers(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-            self.send_header("Access-Control-Expose-Headers", "X-Arcane-Replica")
+            request_headers = getattr(self, "headers", {})
+            origin = "*" if wildcard else request_headers.get("Origin")
+            if not wildcard:
+                self.send_header("Vary", "Origin")
+            if origin in origins:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                allowed = "Content-Type, Authorization"
+                if (self.command == "POST" or prefix_cache_dir
+                        or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
+                        or "x-arcane-session" in request_headers.get("Access-Control-Request-Headers", "").lower()):
+                    allowed += ", X-Arcane-Session"
+                self.send_header("Access-Control-Allow-Headers", allowed)
+                self.send_header("Access-Control-Expose-Headers",
+                                 "X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                                 "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
+                                 "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend")
             super().end_headers()
 
         def do_OPTIONS(self) -> None:
@@ -7167,6 +7438,15 @@ def make_http_handler(
                 self.close_connection = True
 
         def do_GET(self) -> None:
+            if urlsplit(self.path).path in ("/v1/audio/voices", "/audio/voices"):
+                if not tts_helper:
+                    self._json(400, {"error": {"message": _TTS_HELPER_HINT, "type": "invalid_request_error"}})
+                    return
+                try:
+                    self._json(200, tts_helper.voices())
+                except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+                    self._json(502, {"error": {"message": f"TTS helper unavailable: {exc}", "type": "server_error"}})
+                return
             if self.path == "/api/version":
                 self._json(200, {"version": ARCANE_API_VERSION})
                 return
@@ -7213,6 +7493,13 @@ def make_http_handler(
                     "tool_dialect": active_dialect,
                     "vision_helper": vision_helper is not None,
                     "audio_helper": bool(audio_helper),
+                    "tts_helper": bool(tts_helper),
+                    "tts": tts_helper.metadata() if tts_helper else {"enabled": False},
+                    "prefix_checkpoint": {
+                        "enabled": bool(getattr(primary_eng, "supports_prefix_ckpt", False)),
+                        "dir_configured": bool(prefix_cache_dir),
+                        "max_bytes": prefix_cache_max_bytes if prefix_cache_max_bytes is not None else _PREFIX_CACHE_DEFAULT_BYTES,
+                    },
                     "video_audio": bool(video_audio and audio_helper),
                     "native_video": vision_helper is None and _native_video_enabled(primary_eng),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
@@ -7232,6 +7519,57 @@ def make_http_handler(
                 return
             self._json(404, {"error": {"message": "Not found"}})
 
+        def _speech(self, req: dict, raw: bytes) -> None:
+            if tts_helper.kind == "cmd":
+                self._send_body(200, tts_helper.synthesize(req), "audio/wav", {"X-Arcane-Audio-Backend": "cmd"})
+                return
+            with tts_helper.speech(raw) as response:
+                headers = {k: v for k, v in response.getheaders() if k.lower().startswith("x-arcane-audio-")}
+                content_type = response.getheader("Content-Type", "application/octet-stream")
+                if response.status != 200 or req.get("stream") is not True or req.get("response_format") != "pcm":
+                    self._send_body(response.status, response.read(), content_type, headers)
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Transfer-Encoding", "chunked")
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Connection", "close")
+                try:
+                    self.end_headers()
+                    while chunk := response.read1(16384):
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (OSError, http.client.HTTPException):
+                    # Headers are committed. Leave the stream truncated and immediately exit
+                    # the upstream context without draining any more synthesized sentences.
+                    self.close_connection = True
+
+        def _checkpoint(self, req: dict) -> None:
+            action = req.get("action")
+            if action not in ("load", "save", "delete", "purge"):
+                raise ChatRequestError("Checkpoint action must be load, save, delete or purge")
+            if action == "purge" and "id" in req:
+                raise ChatRequestError("purge takes no id")
+            key = "" if action == "purge" else _session_id(req.get("id"))
+            if not prefix_cache_dir or not getattr(primary_eng, "supports_prefix_ckpt", False):
+                self._json(501, {"error": {"message": "Prefix checkpoints require a compatible worker "
+                                                     "with --prefix-cache-dir"}})
+                return
+            try:
+                with primary_eng.lock:
+                    if action == "load":
+                        primary_eng._reset_locked()
+                    result = primary_eng.pc_command(action, key)
+            except WorkerError as exc:
+                self._json(503 if isinstance(exc, WorkerUnavailable) else 502,
+                           {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            self._json(200, result)
+
         def do_POST(self) -> None:
             clock = _GenerationClock(time.perf_counter_ns())
             ollama = self.path in ("/api/chat", "/api/show", "/api/generate")
@@ -7239,7 +7577,10 @@ def make_http_handler(
             path = urlsplit(self.path).path
             anthropic = path == "/v1/messages"
             transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
-            if not (ollama or anthropic or transcription or self.path in ("/v1/chat/completions", "/v1/completions")):
+            speech = path in ("/v1/audio/speech", "/audio/speech")
+            checkpoint = path == "/v1/sessions/checkpoints"
+            if not (ollama or anthropic or transcription or speech or checkpoint
+                    or self.path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
 
@@ -7255,6 +7596,21 @@ def make_http_handler(
                 length = int(self.headers.get("Content-Length") or 0)
                 if length < 0:
                     raise ChatRequestError("Content-Length must be nonnegative")
+                if speech:
+                    if not tts_helper:
+                        raise ChatRequestError(_TTS_HELPER_HINT)
+                    if length > _TTS_BODY_BYTES:
+                        self._json(413, error_body("Speech request exceeds 512 KiB"))
+                        return
+                    raw = self.rfile.read(length)
+                    req = json.loads(raw.decode("utf-8"))
+                    if not isinstance(req, dict):
+                        raise ChatRequestError("Speech request must be a JSON object")
+                    try:
+                        self._speech(req, raw)
+                    except (OSError, RuntimeError, http.client.HTTPException) as exc:
+                        self._json(502, error_body(f"TTS helper unavailable: {exc}", "server_error"))
+                    return
                 if transcription:
                     if length > _TRANSCRIPTION_BODY_BYTES:
                         self._json(413, error_body("Transcription upload exceeds 64 MiB"))
@@ -7278,6 +7634,19 @@ def make_http_handler(
                 req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 if not isinstance(req, dict):
                     raise ChatRequestError("Request must be a JSON object")
+                if checkpoint:
+                    self._checkpoint(req)
+                    return
+                session_id = ""
+                if "X-Arcane-Session" in self.headers:
+                    if len(self.headers.get_all("X-Arcane-Session")) != 1:
+                        raise ChatRequestError("Expected one X-Arcane-Session header")
+                    session_id = _session_id(self.headers["X-Arcane-Session"])
+                if "arcane_session" in req:
+                    key = _session_id(req["arcane_session"])
+                    if session_id and session_id != key:
+                        raise ChatRequestError("X-Arcane-Session and arcane_session disagree")
+                    session_id = key
                 if ollama:
                     requested = req.get("model", req.get("name", model_name))
                     if not isinstance(requested, str) or requested.removesuffix(":latest") != model_name.removesuffix(":latest"):
@@ -7507,6 +7876,13 @@ def make_http_handler(
                 if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
                     raise ChatRequestError("JSON constrained decoding is not supported by this replica (json_schema=0)")
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
+                checkpoint_session = (session_id and replica.scheduler is None and eng.slots == 1
+                                      and getattr(eng, "supports_prefix_ckpt", False))
+                if session_id:
+                    extra_hdrs["X-Arcane-Session"] = session_id
+                    extra_hdrs["X-Arcane-Prefix-Restored"] = "0"
+                    if checkpoint_session and json_cmd is not None:
+                        raise ChatRequestError("Prefix checkpoints require unconstrained output")
 
                 # Budget the final, expanded prompt on the actual destination
                 # before committing headers for any of the five generation APIs.
@@ -7564,6 +7940,8 @@ def make_http_handler(
                     clock.prefill()
                     phase = "generate-after-prefill-marker"
                     cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
+                    if session_id:
+                        extra_hdrs["X-Arcane-Prefix-Restored"] = str(cached_tokens or 0)
 
                 observer = _PrefillObserver(note_prefill)
                 cancel_ev = threading.Event()
@@ -7602,7 +7980,8 @@ def make_http_handler(
                         # Only Ollama reports per-token timings; OpenAI routes keep the direct callback.
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
-                            cancel_event=cancel_ev if replica.scheduler is not None else None,
+                            cancel_event=cancel_ev if replica.scheduler is not None or checkpoint_session else None,
+                            **({"session_id": session_id} if checkpoint_session else {}),
                             on_flush=on_flush, on_prefill=observer if ollama else note_prefill,
                             sampling=sampling, requires_f=is_chat and bool(images), json_cmd=json_cmd,
                         )
@@ -7969,6 +8348,11 @@ def main(argv: list[str] | None = None) -> int:
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
         validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots)
         validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
+        _validate_prefix_cache(args.prefix_cache_dir, args.prefix_cache_max_bytes)
+        if args.tts_helper is not None:
+            kind, target = parse_tts_helper_spec(args.tts_helper)
+            if kind == "tts" and not Path(target[1]).is_file():
+                raise ValueError("--tts-helper tts requires tts_helper_server.py beside universal_server.py")
         card_groups = parse_replica_card_groups(
             card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards,
         )
@@ -8058,6 +8442,8 @@ def main(argv: list[str] | None = None) -> int:
             vision=args.vision,
             lookup=args.lookup,
             startup_cancel=stop,
+            prefix_cache_dir=args.prefix_cache_dir,
+            prefix_cache_max_bytes=args.prefix_cache_max_bytes,
         )
         _register_close(resources, "replica pool", pool.close)
         _check_startup(stop)
@@ -8123,6 +8509,13 @@ def main(argv: list[str] | None = None) -> int:
             if audio_helper.kind != "cmd":
                 _register_close(resources, "audio helper", audio_helper.close)
         _check_startup(stop)
+        tts_helper = None
+        if args.tts_helper:
+            tts_helper = TtsHelper.from_spec(args.tts_helper, idle_ttl=args.tts_helper_idle_ttl,
+                                             startup_cancel=stop)
+            if tts_helper.kind != "cmd":
+                _register_close(resources, "TTS helper", tts_helper.close)
+            _check_startup(stop)
         chat_template, template_source = resolve_chat_template(args.model, eng.arch)
         if template_source.startswith("builtin:"):
             print(f"[universal_server] model ships no chat_template (chat_template.jinja / tokenizer_config.json); "
@@ -8140,6 +8533,10 @@ def main(argv: list[str] | None = None) -> int:
             vision_helper=vision_helper,
             audio_helper=audio_helper,
             video_audio=args.video_audio,
+            tts_helper=tts_helper,
+            cors_origins=args.cors_origins,
+            prefix_cache_dir=args.prefix_cache_dir,
+            prefix_cache_max_bytes=args.prefix_cache_max_bytes,
         )
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
         _register_close(resources, "HTTP listener", listener.server_close)
@@ -8147,6 +8544,8 @@ def main(argv: list[str] | None = None) -> int:
         # Reap it before server_close joins handlers. Other resources follow.
         if audio_helper is not None and audio_helper.kind == "cmd":
             _register_close(resources, "audio commands", audio_helper.close)
+        if tts_helper is not None and tts_helper.kind == "cmd":
+            _register_close(resources, "TTS commands", tts_helper.close)
         if retry_signals:
             install_signals()
         _check_startup(stop)

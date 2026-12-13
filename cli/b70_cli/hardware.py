@@ -151,6 +151,7 @@ class DoctorReport:
     ffmpeg: str | None = None
     ffprobe: str | None = None
     asr_helper: dict[str, Any] | None = None
+    tts_helper: dict[str, Any] | None = None
 
 
 def get_b70_home() -> Path:
@@ -346,6 +347,22 @@ def check_asr_helper(bundle: Path | None) -> dict[str, Any]:
     if missing:
         return {**status, "detail": f"missing Python modules: {missing}"}
     return {**status, "ok": True, "detail": "script and Python dependencies found"}
+
+
+def check_tts_helper(bundle: Path | None) -> dict[str, Any]:
+    """Check the managed TTS launcher without loading a model or importing its dependencies."""
+    script = bundle / "serve" / "tts_helper_server.py" if bundle else None
+    if not script or not script.is_file():
+        return {"ok": False, "path": None, "detail": "tts_helper_server.py not installed"}
+    override = os.environ.get("ARCANE_TTS_PYTHON", "").strip()
+    candidates = ["/mnt/fast-ai/venvs/arcane-tts/bin/python3", "/mnt/fast-ai/venvs/minimax-h3/bin/python3",
+                  "/home/steve/.venvs/vllm-xpu/bin/python3"]
+    if WINDOWS and os.environ.get("LOCALAPPDATA"):
+        candidates.append(str(Path(os.environ["LOCALAPPDATA"]) / "Programs/Arcane/tts-venv/Scripts/python.exe"))
+    candidates = [override] if override else [*candidates, sys.executable]
+    python = next((p for c in candidates if (p := shutil.which(c))), None)
+    return {"ok": bool(python), "path": str(script), "python": python,
+            "detail": "script and Python found, model dependencies unchecked" if python else "TTS Python interpreter not found"}
 
 
 def _read_int_file(p: Path) -> int | None:
@@ -836,6 +853,7 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
         "swap_gib": {"total": rep.swap_total_gib, "free": rep.swap_free_gib},
         "ffmpeg": {"ok": bool(rep.ffmpeg), "path": rep.ffmpeg, "ffprobe": rep.ffprobe},
         "asr_helper": rep.asr_helper,
+        "tts_helper": rep.tts_helper,
         "disk_free_gib": rep.disk_free_gib,
         "server_python": rep.server_python,
         "llama_server": rep.llama_server,
