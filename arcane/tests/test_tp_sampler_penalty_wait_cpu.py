@@ -20,13 +20,23 @@ CPP = r"""
 namespace sycl {
 struct State { std::deque<std::function<void()>> ops; int throws=0; bool fail_submit=false, fail_wait=false; };
 static int penalties=0, first=-1;
+static unsigned topk_calls=0, topk_keep=0;
+static unsigned gumbel_probe_calls=0;
+static int fail_submit_after=-1, fail_wait_after=-1;
 struct queue {
  std::shared_ptr<State> state=std::make_shared<State>();
  bool is_in_order() const {return true;}
  bool operator==(const queue& q) const {return state==q.state;}
  void add(std::function<void()> f){state->ops.push_back(std::move(f));}
  void wait(){while(!state->ops.empty()){auto f=std::move(state->ops.front());state->ops.pop_front();f();}}
- void wait_and_throw(){ if(first<0)first=penalties; ++state->throws; wait(); if(state->fail_wait)throw std::runtime_error("wait");}
+ void wait_and_throw(){
+  if(first<0)first=penalties;
+  ++state->throws;
+  wait();
+  if(fail_wait_after==0){fail_wait_after=-1;throw std::runtime_error("wait");}
+  if(fail_wait_after>0)--fail_wait_after;
+  if(state->fail_wait)throw std::runtime_error("wait");
+ }
  void memcpy(void* d,const void* s,size_t n){add([=]{std::memcpy(d,s,n);});}
  void memset(void* d,int c,size_t n){add([=]{std::memset(d,c,n);});}
 };
@@ -60,6 +70,12 @@ void launch_row_max(sycl::queue& q, const float* x, uint32_t M, uint32_t V, uint
 void launch_sample_stats_gumbel(sycl::queue& q, const float* x, uint32_t M, uint32_t V, uint32_t off,
         const float* gm, float inv, float min_p, const uint64_t* cuts, uint64_t seed, const uint64_t* pos,
         bool gumbel, MassCount* mc, ScoredTok* best) {
+    if (cuts && !gumbel && sycl::fail_submit_after == 0) {
+        sycl::fail_submit_after = -1;
+        throw std::runtime_error("probe_submit");
+    }
+    if (cuts && !gumbel && sycl::fail_submit_after > 0) --sycl::fail_submit_after;
+    if (cuts && !gumbel) ++sycl::gumbel_probe_calls;
     q.add([=] {
     for (uint32_t m=0; m<M; ++m) {
         ShardView s{x+m*V,V,off};
@@ -72,7 +88,8 @@ void launch_sample_stats_gumbel(sycl::queue& q, const float* x, uint32_t M, uint
 void launch_local_topk(sycl::queue& q, const float* x, uint32_t M, uint32_t V, uint32_t off,
                        uint32_t k, Cand* out, uint32_t* counts) {
     q.add([=] {
-    std::array<Cand,1024> local{};
+    ++sycl::topk_calls; sycl::topk_keep=k;
+    std::array<Cand,4096> local{};
     assert(V <= local.size());
     for (uint32_t m=0; m<M; ++m) {
         uint32_t n=0;
@@ -136,6 +153,146 @@ int main(){
  }
  assert(rows == 1152);
  std::puts("\nPASS: mock rank sequencing and exception drains");
+
+ const char* bound_value = std::getenv("ARCANE_TP_BOUND_TOPK_CANDIDATES");
+ const bool bound = !bound_value || !bound_value[0] ||
+                    (std::strcmp(bound_value, "0") != 0 && std::strcmp(bound_value, "false") != 0);
+ int topk_rows=0;
+ for(unsigned R:{1,2,4,6})for(unsigned M:{1,8})
+ for(int k:{0,1,32,40,256,300})for(float p_cut:{1.f,.01f,.95f})
+ for(float min_cut:{0.f,.8f})for(int shape:{0,1,2}){
+  if(!k && p_cut==1.f)continue;
+  constexpr unsigned local=283; const unsigned V=R*local;
+  std::vector<sycl::queue> qs(R); SamplerScratch scratch;
+  std::vector<std::vector<int32_t>> hist(M);
+  std::vector<uint64_t> pos(M,203);
+  std::vector<uint32_t> out(M), mask(M*((V+31)/32),0xffffffffu);
+  std::vector<std::vector<float>> data(R,std::vector<float>(M*local));
+  std::vector<RankLogits> ranks;
+  for(unsigned r=0;r<R;++r)ranks.push_back({&qs[r],data[r].data(),local,r*local});
+  const auto stride=(V+31)/32;
+  for(unsigned m=0;m<M;++m)for(unsigned id=0;id<V;++id){
+   data[id/local][m*local+id%local]=shape==0?0.f:float(int((id*31+m*9)%19)-9)*.125f;
+   if(shape==1 && id<local && R>1)mask[m*stride+id/32]&=~(1u<<(id%32));
+   if(shape==2 && id%137!=0)mask[m*stride+id/32]&=~(1u<<(id%32));
+  }
+  SamplingParams p{};p.top_k=k;p.top_p=p_cut;p.min_p=min_cut;p.temperature=.8f;p.seed=184+unsigned(shape);
+  AllowedMaskRows mask_rows{mask,stride,V};
+  sycl::topk_calls=0;sycl::topk_keep=0;
+  sample_rows_tp(ranks,M,p,pos.data(),hist,out.data(),&scratch,&mask_rows);
+  const unsigned expected=(bound && k>0)?std::min(unsigned(k),kMaxCand):kMaxCand;
+  assert(sycl::topk_calls==R && sycl::topk_keep==expected);
+  for(auto id:out){assert(id<V);std::printf("%u ",id);++topk_rows;}
+ }
+ assert(topk_rows == 3672);
+ std::puts("\nPASS: exact top-k cap dispatch and seeded parity");
+
+ const char* batch_value = std::getenv("ARCANE_TP_BATCH_BISECT");
+ const bool batch_bisect = !batch_value || !batch_value[0] ||
+                           (std::strcmp(batch_value, "0") != 0 && std::strcmp(batch_value, "false") != 0);
+ int bisect_rows = 0;
+ for (unsigned R : {1u, 2u, 4u, 6u})
+ for (unsigned M : {1u, 2u, 4u, 8u, 16u})
+ for (int pattern : {0, 1, 2, 3, 4}) {
+  // pattern 0: all flat tied logits across M rows (forces bisection on all M rows)
+  // pattern 1: alternating bisection rows & sharply-peaked candidate-resolved rows
+  // pattern 2: bisection rows separated by an empty-masked speculative row (gm.argmax == kNoToken on m > 0)
+  // pattern 3: contiguous run mixing normal bisection rows & unattainable min_p/top_p cutoffs (!pred(kNoCut))
+  // pattern 4: min_p > 0 + high top_p bisection across ranks
+  constexpr unsigned local = 320;
+  const unsigned V = R * local;
+  const uint32_t stride = (V + 31) / 32;
+  std::vector<sycl::queue> qs(R);
+  SamplerScratch scratch;
+  std::vector<std::vector<int32_t>> hist(M);
+  std::vector<uint64_t> pos(M);
+  std::vector<uint32_t> out(M), mask(M * stride, 0xffffffffu);
+  std::vector<std::vector<float>> data(R, std::vector<float>(M * local));
+  std::vector<RankLogits> ranks;
+  for (unsigned r = 0; r < R; ++r) ranks.push_back({&qs[r], data[r].data(), local, r * local});
+  for (unsigned m = 0; m < M; ++m) {
+   pos[m] = 500 + m * 7;
+   const bool sharp = (pattern == 1) && (m % 2 == 1);
+   const bool empty_spec = (pattern == 2) && (m > 0) && (m % 2 == 1);
+   const bool unattain = (pattern == 3) && (m % 3 == 1);
+   if (empty_spec) {
+    for (uint32_t w = 0; w < stride; ++w) mask[m * stride + w] = 0u;
+   }
+   for (unsigned id = 0; id < V; ++id) {
+    float v = 0.0f;
+    if (sharp) {
+     v = (id == (m * 17) % V) ? 20.0f : -20.0f;
+    } else if (unattain) {
+     v = (id == (m * 29) % V) ? 5.0f : 4.99f;
+    } else if (pattern == 0) {
+     v = 0.0f;
+    } else {
+     v = float(int((id * 13 + m * 5 + pattern) % 17) - 8) * 0.01f;
+    }
+    data[id / local][m * local + id % local] = v;
+   }
+  }
+  SamplingParams p{};
+  p.temperature = (pattern == 4 || pattern == 3) ? 0.8f : 1.0f;
+  p.top_p = (pattern == 3) ? 0.5f : 0.99f;
+  p.min_p = (pattern == 3) ? 0.99f : (pattern == 4 ? 0.05f : 0.0f);
+  p.top_k = 0;
+  p.seed = 9001u + pattern;
+  AllowedMaskRows mask_rows{mask, stride, V};
+  sycl::gumbel_probe_calls = 0;
+  for (auto& q : qs) q.state->throws = 0;
+  sample_rows_tp(ranks, M, p, pos.data(), hist, out.data(), &scratch, &mask_rows);
+  unsigned waits = 0;
+  for (auto& q : qs) { assert(q.state->ops.empty()); waits += unsigned(q.state->throws); }
+  // When pattern == 0 and M >= 2, batched bisection reduces probe launches across M rows from 65*R*M to 65*R.
+  if (pattern == 0 && M >= 2) {
+   assert(sycl::gumbel_probe_calls == (batch_bisect ? 65u * R : 65u * M * R));
+   if (batch_bisect) assert(waits == R * (2u + 65u + 1u));
+  }
+  // Exact cross-check against per-row reference oracle.
+  for (unsigned m = 0; m < M; ++m) {
+   if ((pattern == 2) && (m > 0) && (m % 2 == 1)) {
+    assert(out[m] == kNoToken);
+   } else {
+    std::vector<float> flat(V);
+    for (unsigned id = 0; id < V; ++id) flat[id] = data[id / local][m * local + id % local];
+    const uint32_t ref_id = sample_tp_reference(split_shards(flat.data(), V, R), p, pos[m], kMaxCand, nullptr, true);
+    assert(out[m] == ref_id);
+   }
+   std::printf("%u ", out[m]);
+   ++bisect_rows;
+  }
+ }
+ // Exception-safety drain during batched bisection probes
+ if (batch_bisect) {
+  for (int err : {0, 1}) {
+   constexpr unsigned R = 4, M = 3, local = 300;
+   std::vector<sycl::queue> qs(R);
+   SamplerScratch scratch;
+   std::vector<std::vector<int32_t>> hist(M);
+   std::vector<uint64_t> pos(M, 77);
+   std::vector<uint32_t> out(M, 999);
+   std::vector<std::vector<float>> data(R, std::vector<float>(M * local, 0.0f));
+   std::vector<RankLogits> ranks;
+   for (unsigned r = 0; r < R; ++r) ranks.push_back({&qs[r], data[r].data(), local, r * local});
+   SamplingParams p{};
+   p.top_p = 0.99f; p.temperature = 1.0f; p.seed = 123;
+   if (err == 0) sycl::fail_submit_after = 6;
+   else sycl::fail_wait_after = int(R) + 5;
+   bool threw = false;
+   try {
+    sample_rows_tp(ranks, M, p, pos.data(), hist, out.data(), &scratch);
+   } catch (const std::runtime_error&) {
+    threw = true;
+   }
+   sycl::fail_submit_after = -1;
+   sycl::fail_wait_after = -1;
+   assert(threw);
+   for (auto& q : qs) assert(q.state->ops.empty());
+  }
+ }
+ assert(bisect_rows > 0);
+ std::puts("\nPASS: contiguous batch bisection parity and probe reduction");
 }
 """
 
@@ -155,14 +312,28 @@ class PenaltyWaitCPU(unittest.TestCase):
                 check=True, text=True, input=source,
             )
             results = []
-            for value in (None, "0", "1"):
+            combos = (
+                (None, None, None),
+                ("0", "0", "0"),
+                ("1", "0", "0"),
+                ("1", "1", "0"),
+                ("0", "1", "0"),
+                ("1", "0", "1"),
+                ("1", "1", "1"),
+            )
+            for wait, bound, batch in combos:
                 env = os.environ.copy()
-                env.pop("ARCANE_TP_DEFER_PENALTY_WAIT", None)
-                if value is not None:
-                    env["ARCANE_TP_DEFER_PENALTY_WAIT"] = value
+                for name, value in (
+                    ("ARCANE_TP_DEFER_PENALTY_WAIT", wait),
+                    ("ARCANE_TP_BOUND_TOPK_CANDIDATES", bound),
+                    ("ARCANE_TP_BATCH_BISECT", batch),
+                ):
+                    env.pop(name, None)
+                    if value is not None:
+                        env[name] = value
                 results.append(subprocess.check_output([exe], env=env, timeout=30))
-            self.assertEqual(results[0], results[1])
-            self.assertEqual(results[0], results[2])
+            for idx in range(1, len(results)):
+                self.assertEqual(results[0], results[idx])
 
 
 if __name__ == "__main__":

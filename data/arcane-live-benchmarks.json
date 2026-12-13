@@ -1,10 +1,10 @@
 {
-  "version": "v1.8a",
-  "wave": "Wave-18A",
-  "timestamp_utc": "2026-12-13T10:02:00+00:00",
+  "version": "v1.8b",
+  "wave": "Wave-18B",
+  "timestamp_utc": "2026-12-13T11:26:00+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.8a-iq3s-ep-slm391-qwen35-tp4-p2padd-sampler-tp370-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -336,6 +336,14 @@
       "version": "v1.8a",
       "wave": "Wave-18A",
       "timestamp_utc": "2026-12-13T10:02:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json",
+      "sha256": "26a1b73405dc803ea01b4232255fc619be218ce51d000f4a012b493b5970d906",
+      "version": "v1.8b",
+      "wave": "Wave-18B",
+      "timestamp_utc": "2026-12-13T11:26:00+00:00",
       "commit": null
     }
   ],
@@ -6150,6 +6158,252 @@
       "checks": {
         "verified": true,
         "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_bound_topk_392_393/dflash_k32_abba",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 376.31,
+        "off_hmean_tok_s": 344.77,
+        "on_mean_tok_s": 388.64,
+        "on_hmean_tok_s": 353.65
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_bound_topk_392_393/dflash_k32_abba/arms_off",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm0_mean_tps": 379.51,
+        "arm3_mean_tps": 373.11,
+        "code_mean_tps": 429.12,
+        "math_mean_tps": 462.11,
+        "prose_mean_tps": 237.72
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_bound_topk_392_393/dflash_k32_abba/arms_on",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm1_mean_tps": 391.06,
+        "arm2_mean_tps": 386.23,
+        "code_mean_tps": 444.05,
+        "math_mean_tps": 481.05,
+        "prose_mean_tps": 240.83
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_bound_topk_392_393/dflash_k40_code_abba",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 442.94,
+        "on_mean_tok_s": 449.94
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_bound_topk_392_393/dflash_topk0_control_code",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 443.77,
+        "on_mean_tok_s": 441.13
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_bound_topk_392_393/m1_unassisted_k32_abba",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 171.16,
+        "on_mean_tok_s": 172.74
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_bound_topk_392_393/m1_unassisted_k32_abba/arms_off",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm0_tps": 170.95,
+        "arm3_tps": 171.37
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_bound_topk_392_393/m1_unassisted_k32_abba/arms_on",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm1_tps": 172.28,
+        "arm2_tps": 173.19
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_batch_bisect_394/high_entropy_abba",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 11.23,
+        "off_p95_step_ms": 92.773,
+        "on_mean_tok_s": 29.35,
+        "on_p95_step_ms": 35.199
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_batch_bisect_394/high_entropy_abba/arms_off",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm0_tps": 11.21,
+        "arm3_tps": 11.26,
+        "arm0_p95_ms": 91.482,
+        "arm3_p95_ms": 94.063
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_batch_bisect_394/high_entropy_abba/arms_on",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm1_tps": 29.39,
+        "arm2_tps": 29.31,
+        "arm1_p95_ms": 34.386,
+        "arm2_p95_ms": 36.011
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_tp_batch_bisect_394/normal_control_code",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 425.0,
+        "on_mean_tok_s": 430.45
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_inkling_fixed_freq_prefix_271/warm_8turn_shortlist_abba",
+      "model": "Inkling-2-Mini-UD-IQ4_XS + dflash2-Inkling-2-Mini-Q8_0.gguf",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_warm_total_prep_ms": 8.171,
+        "off_warm_mean_prep_ms": 1.167,
+        "off_mean_decode_tok_s": 102.44,
+        "on_warm_total_prep_ms": 1.427,
+        "on_warm_mean_prep_ms": 0.204,
+        "on_mean_decode_tok_s": 102.58
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_inkling_fixed_freq_prefix_271/warm_8turn_shortlist_abba/arms_off",
+      "model": "Inkling-2-Mini-UD-IQ4_XS + dflash2-Inkling-2-Mini-Q8_0.gguf",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm0_prep_ms": 8.361,
+        "arm3_prep_ms": 7.981
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_inkling_fixed_freq_prefix_271/warm_8turn_shortlist_abba/arms_on",
+      "model": "Inkling-2-Mini-UD-IQ4_XS + dflash2-Inkling-2-Mini-Q8_0.gguf",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "arm1_prep_ms": 1.526,
+        "arm2_prep_ms": 1.329
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json#/track_inkling_fixed_freq_prefix_271/canonical_steady_state_abba",
+      "model": "Inkling-2-Mini-UD-IQ4_XS + dflash2-Inkling-2-Mini-Q8_0.gguf",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "off_mean_tok_s": 231.05,
+        "off_hmean_tok_s": 226.84,
+        "off_seed42_code_tps": 163.08,
+        "on_mean_tok_s": 231.17,
+        "on_hmean_tok_s": 226.95,
+        "on_seed42_code_tps": 163.23
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true
       }
     }
   ],

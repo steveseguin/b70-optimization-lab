@@ -511,7 +511,9 @@ struct GatherCompactQ6K {
         const int l = static_cast<int>(gid % 16), s4 = static_cast<int>(gid / 16 % 4);
         const int g = static_cast<int>(gid / 64 % GROUPS);
         const size_t tile = tile0 + gid / (64 * GROUPS);
-        const uint32_t* row = src + static_cast<size_t>(ids[tile * 16 + static_cast<size_t>(l)]) * HEAD_WORDS + g * 56;
+        const int32_t raw_id = ids[tile * 16 + static_cast<size_t>(l)];
+        const size_t safe_id = (raw_id >= 0 && raw_id < VOCAB) ? static_cast<size_t>(raw_id) : 0;
+        const uint32_t* row = src + safe_id * HEAD_WORDS + g * 56;
         uint32_t* wp = dst + (tile * GROUPS + static_cast<size_t>(g)) * 840;
         uint32_t scales = 0;
         for (int s = 4 * s4; s < 4 * s4 + 4; ++s) {
@@ -530,13 +532,17 @@ struct GatherCompactQ6K {
 };
 
 // Top-16 stage 1: work-group (r, a) reduces chunk a of row r over columns [0, Vs).
-// The unpadded hmap is strictly increasing, so column order gives the same tie break as token-ID order.
+// When USE_HMAP=false (single-region), hmap is strictly increasing, so column order gives token-ID tie-break.
+// When USE_HMAP=true (two-region #271 layout), tie-breaking uses true hmap[c] token IDs from the first reduction
+// and padding slots (hmap[c] < 0) emit sentinel() so padding can never enter candidates.
+template <bool USE_HMAP = false>
 struct TopK1K {
     static constexpr int NSG = TOPK_WG / SG;
     const float* logits;
     float* sv;
     int32_t* si;
     int Vs, ld, span;
+    const int32_t* hmap;
     sycl::local_accessor<float, 1> sm_v;
     sycl::local_accessor<int32_t, 1> sm_i;
     INK_DF2_PROPS
@@ -550,7 +556,13 @@ struct TopK1K {
         Cand acc = sentinel();
         for (int c0 = lo + sgi * SG; c0 < hi; c0 += TOPK_WG) {
             const int c = c0 + ln;
-            const Cand inc = c < hi ? make_cand(row[c], c) : sentinel();
+            Cand inc = sentinel();
+            if constexpr (USE_HMAP) {
+                const int32_t tid = c < hi ? hmap[c] : -1;
+                if (tid >= 0) inc = make_cand(row[c], tid);
+            } else {
+                if (c < hi) inc = make_cand(row[c], c);
+            }
             const Cand thr = sg_select(sg, acc, TOPK - 1);
             if (sycl::any_of_group(sg, better(inc, thr))) acc = sg_merge16(sg, acc, inc, ln, false);
         }
@@ -572,7 +584,8 @@ struct TopK1K {
     }
 };
 
-// Top-16 stage 2: merge row r's TOPK_AG lists, then translate winning columns to token IDs.
+// Top-16 stage 2: merge row r's TOPK_AG lists, translating column indices to token IDs when USE_HMAP=false.
+template <bool USE_HMAP = false>
 struct TopK2K {
     static constexpr int NSG = TOPK_WG / SG;
     static_assert(2 * NSG == TOPK_AG, "TopK2K: one sub-group merges two lists");
@@ -603,7 +616,7 @@ struct TopK2K {
             sycl::group_barrier(it.get_group());
         }
         if (sgi == 0) {
-            const int32_t sid = acc.id == sentinel().id ? acc.id : hmap[acc.id];
+            const int32_t sid = USE_HMAP ? acc.id : (acc.id == sentinel().id ? acc.id : hmap[acc.id]);
             cand[static_cast<size_t>(r) * TOPK + ln] = sid;
             unary[static_cast<size_t>(r) * TOPK + ln] = acc.val;
         }
@@ -806,6 +819,20 @@ inline int walk_lattice(const int32_t* cand, const float* scores, int n, int32_t
     return n_out;
 }
 
+// The first PROMPT_IDS_CAP distinct in-vocabulary ids of ids[0, n) outside base_ids, returned in ascending id order.
+inline std::vector<int32_t> shortlist_extra_ids(const std::vector<int32_t>& base_ids, const int32_t* ids, size_t n) {
+    std::vector<int32_t> extra;
+    extra.reserve(std::min<size_t>(n, PROMPT_IDS_CAP));
+    std::vector<uint8_t> seen(VOCAB, 0);
+    for (int32_t v : base_ids) seen[static_cast<size_t>(v)] = 1;
+    for (size_t i = 0; i < n && extra.size() < static_cast<size_t>(PROMPT_IDS_CAP); ++i) {
+        const int32_t v = ids[i];
+        if (v >= 0 && v < VOCAB && !seen[static_cast<size_t>(v)]) { seen[static_cast<size_t>(v)] = 1; extra.push_back(v); }
+    }
+    std::sort(extra.begin(), extra.end());
+    return extra;
+}
+
 // The draft shortlist of a request: the frequency-list ids (base_ids: ascending, unique, in [0, VOCAB)) and the first
 // PROMPT_IDS_CAP distinct in-vocabulary ids of ids[0, n) outside them, in ascending id order.
 inline std::vector<int32_t> shortlist_ids(const std::vector<int32_t>& base_ids, const int32_t* ids, size_t n) {
@@ -920,32 +947,128 @@ public:
 
     // The draft shortlist: the frequency list, the request's tokens, and the last ids of the vocabulary.
     void prepare(const int32_t* ids, size_t n) {
-        std::vector<int32_t> hs = shortlist_ids(base_ids, ids, n);
+        const bool use_split = fixed_freq_prefix_enabled() &&
+                               !base_ids.empty() &&
+                               base_ids.size() < static_cast<size_t>(VOCAB);
         last_prep = {};
-        if (Vs != 0 && hs == shortlist) { last_prep.reused = true; return; }
-        const int next_vs = static_cast<int>(hs.size());
-        const int next_vh = (next_vs + 63) / 64 * 64;
-        std::vector<int32_t> padded = hs;
-        padded.resize(static_cast<size_t>(next_vh), padded.back());
-        // D18 (B70_INK_D18, default 1): with a complete map on the device (Vs != 0: the last prepare finished), regather
-        // only the tiles whose padded ids changed; otherwise (first use, a failed prepare, B70_INK_D18=0) all of them.
-        std::vector<TileRun> runs;
+        if (!use_split) {
+            std::vector<int32_t> hs = shortlist_ids(base_ids, ids, n);
+            if (Vs != 0 && !layout_is_split && hs == shortlist) { last_prep.reused = true; return; }
+            const int next_vs = static_cast<int>(hs.size());
+            const int next_vh = (next_vs + 63) / 64 * 64;
+            std::vector<int32_t> padded = hs;
+            padded.resize(static_cast<size_t>(next_vh), padded.back());
+            // D18 (B70_INK_D18, default 1): with a complete map on the device (Vs != 0: the last prepare finished), regather
+            // only the tiles whose padded ids changed; otherwise (first use, a failed prepare, B70_INK_D18=0) all of them.
+            std::vector<TileRun> runs;
+            last_prep.total_tiles = next_vh / 16;
+            if (Vs != 0 && !layout_is_split && repack_dirty_tiles())
+                last_prep.gathered_tiles = dirty_tile_runs(shortlist, Vh, padded, runs);
+            else { runs.push_back({0, next_vh / 16}); last_prep.gathered_tiles = next_vh / 16; }
+            // The upload and gather can modify the device buffers before a wait fails.
+            // Do not reuse the old host shortlist until both buffers are rebuilt.
+            Vs = Vh = Vs_scan = 0;
+            layout_is_split = false;
+            prefix_ready = false;
+            tail_valid = false;
+            cur_extras.clear();
+            dev_tail_padded.clear();
+            q.memcpy(hmap, padded.data(), padded.size() * sizeof(int32_t));
+            q.wait_and_throw();   // a queue wait: rank queues may discard events
+            for (const TileRun& r : runs)
+                q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(r.end - r.first) * (E / 256) * 64, 64),
+                               detail::GatherCompactQ6K{tg.head, hmap, hsub, static_cast<size_t>(r.first)});
+            q.wait_and_throw();
+            last_prep.launches = static_cast<int>(runs.size());
+            shortlist = std::move(hs);
+            Vs = next_vs;
+            Vh = next_vh;
+            Vs_scan = next_vs;
+            return;
+        }
+        // #271: Two-region shortlist layout: fixed 64-row aligned frequency-list prefix + sorted extra tail.
+        std::vector<int32_t> extra_sorted = shortlist_extra_ids(base_ids, ids, n);
+        const int base_vs = static_cast<int>(base_ids.size());
+        const int extra_vs = static_cast<int>(extra_sorted.size());
+        const int extra_vh = (extra_vs + 63) / 64 * 64;
+        const int next_vs = base_vs + extra_vs;
+        const int next_vh = base_vh + extra_vh;
+        const int next_scan = extra_vs > 0 ? (base_vh + extra_vs) : base_vs;
+        std::vector<int32_t> tail_padded = extra_sorted;
+        tail_padded.resize(static_cast<size_t>(extra_vh), -1);
         last_prep.total_tiles = next_vh / 16;
-        if (Vs != 0 && repack_dirty_tiles()) last_prep.gathered_tiles = dirty_tile_runs(shortlist, Vh, padded, runs);
-        else { runs.push_back({0, next_vh / 16}); last_prep.gathered_tiles = next_vh / 16; }
-        // The upload and gather can modify the device buffers before a wait fails.
-        // Do not reuse the old host shortlist until both buffers are rebuilt.
-        Vs = Vh = 0;
-        q.memcpy(hmap, padded.data(), padded.size() * sizeof(int32_t));
-        q.wait_and_throw();   // a queue wait: rank queues may discard events
-        for (const TileRun& r : runs)
-            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(r.end - r.first) * (E / 256) * 64, 64),
-                           detail::GatherCompactQ6K{tg.head, hmap, hsub, static_cast<size_t>(r.first)});
-        q.wait_and_throw();
-        last_prep.launches = static_cast<int>(runs.size());
-        shortlist = std::move(hs);
+        if (!prefix_ready || !layout_is_split) {
+            std::vector<int32_t> full_map(static_cast<size_t>(next_vh), -1);
+            std::copy(base_ids.begin(), base_ids.end(), full_map.begin());
+            if (extra_vs > 0) std::copy(extra_sorted.begin(), extra_sorted.end(), full_map.begin() + base_vh);
+            Vs = Vh = Vs_scan = 0;
+            layout_is_split = true;
+            prefix_ready = false;
+            tail_valid = false;
+            shortlist.clear();
+            cur_extras.clear();
+            dev_tail_padded.clear();
+            q.memcpy(hmap, full_map.data(), full_map.size() * sizeof(int32_t));
+            q.wait_and_throw();
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(next_vh / 16) * (E / 256) * 64, 64),
+                           detail::GatherCompactQ6K{tg.head, hmap, hsub, 0});
+            q.wait_and_throw();
+            prefix_ready = true;
+            tail_valid = true;
+            dev_tail_padded = std::move(tail_padded);
+            cur_extras = std::move(extra_sorted);
+            Vs = next_vs;
+            Vh = next_vh;
+            Vs_scan = next_scan;
+            last_prep.gathered_tiles = next_vh / 16;
+            last_prep.launches = 1;
+            return;
+        }
+        if (tail_valid && extra_sorted == cur_extras) {
+            last_prep.reused = true;
+            return;
+        }
+        if (extra_vs == 0) {
+            // Keep dev_tail_padded intact because device tail rows were not overwritten.
+            cur_extras.clear();
+            tail_valid = true;
+            Vs = base_vs;
+            Vh = base_vh;
+            Vs_scan = base_vs;
+            last_prep.gathered_tiles = 0;
+            last_prep.launches = 0;
+            return;
+        }
+        std::vector<TileRun> runs;
+        int gathered = 0;
+        if (repack_dirty_tiles() && tail_valid && !dev_tail_padded.empty())
+            gathered = dirty_tile_runs(dev_tail_padded, static_cast<int>(dev_tail_padded.size()), tail_padded, runs);
+        else {
+            runs.push_back({0, extra_vh / 16});
+            gathered = extra_vh / 16;
+        }
+        Vs = Vh = Vs_scan = 0;
+        tail_valid = false;
+        if (!runs.empty()) {
+            // Clear dev_tail_padded before modifying device tail so partial failures trigger full tail regather.
+            dev_tail_padded.clear();
+            q.memcpy(hmap + base_vh, tail_padded.data(), tail_padded.size() * sizeof(int32_t));
+            q.wait_and_throw();
+            for (const TileRun& r : runs)
+                q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(r.end - r.first) * (E / 256) * 64, 64),
+                               detail::GatherCompactQ6K{tg.head, hmap, hsub, static_cast<size_t>(base_vh / 16) + r.first});
+            q.wait_and_throw();
+            dev_tail_padded = std::move(tail_padded);
+        } else {
+            dev_tail_padded = std::move(tail_padded);
+        }
+        cur_extras = std::move(extra_sorted);
+        tail_valid = true;
         Vs = next_vs;
         Vh = next_vh;
+        Vs_scan = next_scan;
+        last_prep.gathered_tiles = gathered;
+        last_prep.launches = static_cast<int>(runs.size());
     }
     // What the last prepare() did: reused the device map, or regathered gathered_tiles of total_tiles 16-row tiles
     // in `launches` gathers.
@@ -1032,19 +1155,35 @@ public:
         }
         ScopedProfSink s9(acc, "drafter select");
         {
-            const int span = 1 + (Vs - 1) / TOPK_AG;
-            prof_emit(q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<float, 1> sv(detail::TopK1K::NSG * TOPK, h);
-                sycl::local_accessor<int32_t, 1> si(detail::TopK1K::NSG * TOPK, h);
-                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TOPK_AG * TOPK_WG, TOPK_WG),
-                               detail::TopK1K{logits, tk_v, tk_i, Vs, Vh, span, sv, si});
-            }));
-            prof_emit(q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<float, 1> sv(detail::TopK2K::NSG * TOPK, h);
-                sycl::local_accessor<int32_t, 1> si(detail::TopK2K::NSG * TOPK, h);
-                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TOPK_WG, TOPK_WG),
-                               detail::TopK2K{tk_v, tk_i, hmap, cand, unary, sv, si});
-            }));
+            const int scan_n = layout_is_split ? Vs_scan : Vs;
+            const int span = 1 + (scan_n - 1) / TOPK_AG;
+            if (layout_is_split) {
+                prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> sv(detail::TopK1K<true>::NSG * TOPK, h);
+                    sycl::local_accessor<int32_t, 1> si(detail::TopK1K<true>::NSG * TOPK, h);
+                    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TOPK_AG * TOPK_WG, TOPK_WG),
+                                   detail::TopK1K<true>{logits, tk_v, tk_i, scan_n, Vh, span, hmap, sv, si});
+                }));
+                prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> sv(detail::TopK2K<true>::NSG * TOPK, h);
+                    sycl::local_accessor<int32_t, 1> si(detail::TopK2K<true>::NSG * TOPK, h);
+                    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TOPK_WG, TOPK_WG),
+                                   detail::TopK2K<true>{tk_v, tk_i, hmap, cand, unary, sv, si});
+                }));
+            } else {
+                prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> sv(detail::TopK1K<false>::NSG * TOPK, h);
+                    sycl::local_accessor<int32_t, 1> si(detail::TopK1K<false>::NSG * TOPK, h);
+                    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TOPK_AG * TOPK_WG, TOPK_WG),
+                                   detail::TopK1K<false>{logits, tk_v, tk_i, Vs, Vh, span, nullptr, sv, si});
+                }));
+                prof_emit(q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> sv(detail::TopK2K<false>::NSG * TOPK, h);
+                    sycl::local_accessor<int32_t, 1> si(detail::TopK2K<false>::NSG * TOPK, h);
+                    h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * TOPK_WG, TOPK_WG),
+                                   detail::TopK2K<false>{tk_v, tk_i, hmap, cand, unary, sv, si});
+                }));
+            }
         }
         prof_emit(q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> ps(TOPK * SCORE_R_TILE, h);
@@ -1093,13 +1232,24 @@ private:
     const float *enc_norm = nullptr, *out_norm = nullptr, *inv_freq = nullptr;
     const uint8_t *sel_prev = nullptr, *sel_next = nullptr;
     int sel_vocab = 0;
-    std::vector<int32_t> base_ids, shortlist;
-    int Vs = 0, Vh = 0;
+    std::vector<int32_t> base_ids, shortlist, cur_extras, dev_tail_padded;
+    int base_vh = 0;
+    int Vs = 0, Vh = 0, Vs_scan = 0;
+    bool layout_is_split = false, prefix_ready = false, tail_valid = false;
     PrepareStats last_prep;
     static bool repack_dirty_tiles() {
         static const bool on = [] {
             const char* v = std::getenv("B70_INK_D18");
             return !(v && std::string(v) == "0");
+        }();
+        return on;
+    }
+    // Default-on (Wave-18B / #271, 5.72x warm / 4.25x canon shortlist prep speedup):
+    // fixed 64-row-aligned frequency prefix + dirty-tile sorted extra tail.
+    static bool fixed_freq_prefix_enabled() {
+        static const bool on = [] {
+            const char* v = std::getenv("B70_INK_FIXED_FREQ_PREFIX");
+            return !(v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0));
         }();
         return on;
     }
@@ -1400,8 +1550,9 @@ private:
         for (int v = TAIL_IDS; v < VOCAB; ++v) in[static_cast<size_t>(v)] = 1;
         for (int v = 0; v < VOCAB; ++v)
             if (in[static_cast<size_t>(v)]) base_ids.push_back(v);
-        const size_t cap = std::min<size_t>(VOCAB, base_ids.size() + PROMPT_IDS_CAP);
-        const size_t cap_h = (cap + 63) / 64 * 64;
+        base_vh = ((static_cast<int>(base_ids.size()) + 63) / 64) * 64;
+        const size_t max_extra = std::min<size_t>(PROMPT_IDS_CAP, VOCAB - base_ids.size());
+        const size_t cap_h = static_cast<size_t>(base_vh) + ((max_extra + 63) / 64) * 64;
         hmap = dalloc<int32_t>(cap_h);
         hsub = dalloc<uint32_t>(cap_h * HEAD_WORDS);
         logits_cap = cap_h;

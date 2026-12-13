@@ -57,11 +57,21 @@ void test_shortlist_ids() {
     const std::vector<int32_t> want = {1, 3, 5, 7, 10, 199990, 200057};
     assert(hs == want);
     assert(df::shortlist_ids(base, ids, 0) == base);
+    // #271: extra ids are the exact complement of base in shortlist_ids, ascending.
+    const auto ex = df::shortlist_extra_ids(base, ids, sizeof(ids) / sizeof(ids[0]));
+    assert((ex == std::vector<int32_t>{1, 5, 7}));
+    assert(df::shortlist_extra_ids(base, ids, 0).empty());
     // The cap counts distinct extras in first-seen order: later ids are dropped even when smaller.
     std::vector<int32_t> many;
     for (int i = 0; i < df::PROMPT_IDS_CAP + 10; ++i) many.push_back(100000 - i);
     const auto capped = df::shortlist_ids(base, many.data(), many.size());
+    const auto capped_ex = df::shortlist_extra_ids(base, many.data(), many.size());
     assert(capped.size() == base.size() + size_t(df::PROMPT_IDS_CAP));
+    assert(capped_ex.size() == size_t(df::PROMPT_IDS_CAP));
+    std::vector<int32_t> unioned = base;
+    unioned.insert(unioned.end(), capped_ex.begin(), capped_ex.end());
+    std::sort(unioned.begin(), unioned.end());
+    assert(unioned == capped);
     assert(std::binary_search(capped.begin(), capped.end(), 100000 - (df::PROMPT_IDS_CAP - 1)));
     assert(!std::binary_search(capped.begin(), capped.end(), 100000 - df::PROMPT_IDS_CAP));
 }
@@ -275,11 +285,91 @@ void time_planner(std::mt19937& rng) {
                 std::chrono::duration<double, std::micro>(t3 - t2).count() / reps, pb.size(), pb.size() / 16, sink % 7);
 }
 
+// #271: Two-region fixed frequency-list prefix + dirty-tile tail regather model.
+void test_two_region_prefix(std::mt19937& rng) {
+    const auto base = make_base(rng, 47912);
+    const int base_vh = (int(base.size()) + 63) / 64 * 64;
+    Device dev_base(size_t(base_vh / 16)), dev_tail;
+    const auto pad_base = [&]() {
+        std::vector<int32_t> p = base;
+        p.resize(size_t(base_vh), -1);
+        return p;
+    }();
+    gather(dev_base, pad_base, 0, base_vh / 16);
+
+    std::vector<int32_t> dev_tail_padded;
+    auto pad_tail = [](const std::vector<int32_t>& ex) {
+        const int vh = (int(ex.size()) + 63) / 64 * 64;
+        std::vector<int32_t> p = ex;
+        p.resize(size_t(vh), -1);
+        return p;
+    };
+
+    // 1. Cold with some extras -> warm repeat (0) -> early ID-0 insertion (<= 4 tiles, not ~3,000!)
+    // -> zero extras (0 tail writes, tail stays intact) -> regrow to same extras (0!) -> regrow different -> partial clear.
+    std::vector<int32_t> p1 = {500, 1200, 50000};
+    for (int i = 0; i < 400; ++i) p1.push_back(token(rng, 10000));
+    auto ex1 = df::shortlist_extra_ids(base, p1.data(), p1.size());
+    dev_tail_padded = pad_tail(ex1);
+    gather(dev_tail, dev_tail_padded, 0, int(dev_tail_padded.size() / 16));
+
+    // Find lowest ID not in base (0, 1, ...)
+    int32_t low_id = 0;
+    while (std::binary_search(base.begin(), base.end(), low_id)) ++low_id;
+    std::vector<int32_t> p2 = p1;
+    p2.push_back(low_id);
+    auto ex2 = df::shortlist_extra_ids(base, p2.data(), p2.size());
+    auto tp2 = pad_tail(ex2);
+    std::vector<df::TileRun> runs2;
+    const int tiles2 = df::dirty_tile_runs(dev_tail_padded, int(dev_tail_padded.size()), tp2, runs2);
+    assert(tiles2 <= int(tp2.size() / 16));
+    assert(tiles2 <= 64); // tiny compared to ~3,000 full-list tiles under single-region D18!
+    for (const auto& r : runs2) gather(dev_tail, tp2, r.first, r.end);
+    dev_tail_padded = tp2;
+    for (int t = 0; t < int(tp2.size() / 16); ++t)
+        assert(std::equal(tp2.begin() + t * 16, tp2.begin() + (t + 1) * 16, dev_tail[size_t(t)].begin()));
+
+    // Shrink to 0 extras, regrow to same extras (0 dirty tiles), grow past 128, then shrink & regrow.
+    auto ex3 = df::shortlist_extra_ids(base, nullptr, 0);
+    assert(ex3.empty());
+    std::vector<df::TileRun> runs_same;
+    assert(df::dirty_tile_runs(dev_tail_padded, int(dev_tail_padded.size()), tp2, runs_same) == 0 && runs_same.empty());
+
+    std::vector<int32_t> p3 = p2;
+    for (int i = 0; p3.size() < 4000 && i < 600; ++i) p3.push_back(token(rng, 200000));
+    auto ex4 = df::shortlist_extra_ids(base, p3.data(), p3.size());
+    auto tp4 = pad_tail(ex4);
+    std::vector<df::TileRun> runs4;
+    const int tiles4 = df::dirty_tile_runs(dev_tail_padded, int(dev_tail_padded.size()), tp4, runs4);
+    assert(tiles4 <= int(tp4.size() / 16));
+    for (const auto& r : runs4) gather(dev_tail, tp4, r.first, r.end);
+    dev_tail_padded = tp4;
+    for (int t = 0; t < int(tp4.size() / 16); ++t)
+        assert(std::equal(tp4.begin() + t * 16, tp4.begin() + (t + 1) * 16, dev_tail[size_t(t)].begin()));
+    // Regrow back to tp2 cleanly from tp4:
+    std::vector<df::TileRun> runs_back;
+    const int tiles_back = df::dirty_tile_runs(dev_tail_padded, int(dev_tail_padded.size()), tp2, runs_back);
+    assert(tiles_back <= int(tp2.size() / 16));
+    for (const auto& r : runs_back) gather(dev_tail, tp2, r.first, r.end);
+    dev_tail_padded = tp2;
+
+    // Simulate failed partial write: clearing dev_tail_padded forces full tail regather.
+    dev_tail_padded.clear();
+    std::vector<df::TileRun> runs_recover;
+    const int tiles_rec = df::dirty_tile_runs(dev_tail_padded, 0, tp2, runs_recover);
+    assert(tiles_rec == int(tp2.size() / 16) && runs_recover.size() == 1 && runs_recover[0].first == 0);
+    // Base prefix remains untouched throughout.
+    for (int t = 0; t < base_vh / 16; ++t)
+        assert(std::equal(pad_base.begin() + t * 16, pad_base.begin() + (t + 1) * 16, dev_base[size_t(t)].begin()));
+    std::printf("Two-region #271 transitions: PASS (low-id insert regathered %d tail tiles)\n", tiles2);
+}
+
 }  // namespace
 
 int main() {
     std::mt19937 rng(20261210);
     test_shortlist_ids();
+    test_two_region_prefix(rng);
     test_d17(rng, 400);
     test_d18_cases();
     test_d18_random(rng, 400);

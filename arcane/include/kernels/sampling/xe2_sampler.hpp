@@ -1065,6 +1065,11 @@ struct SamplerScratch {
         std::vector<uint32_t> cand_n;
         std::vector<MassCount> mc, part;
 
+        // Unresolved batch-bisection buffers (Issue #394).
+        std::vector<uint64_t> bisect_cuts, bisect_targets, bisect_res;
+        std::vector<MassCount> bisect_acc;
+        std::vector<uint8_t> needs_bisect, bisect_active;
+
         // PromptLookup batches greedy rows, but samples penalized or
         // stochastic rows one at a time (including their accepted ancestors).
         void reserve_lookup(size_t ranks, size_t rows, size_t history) {
@@ -1080,6 +1085,7 @@ struct SamplerScratch {
             cand_n.reserve(ranks);
             mc.reserve(ranks);
             part.reserve(ranks);
+            needs_bisect.reserve(rows);
         }
     } host;
     std::mutex mu;
@@ -1107,6 +1113,28 @@ struct SamplerScratch {
         return b;
     }
 };
+
+// Default-on (Wave-18B / #392 / PR #393, +3.28% verified on 4x Qwen4 k=32 ABBA):
+// cap per-shard local candidate extraction/readback at min(top_k, kMaxCand).
+inline bool tp_bound_topk_candidates_enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("ARCANE_TP_BOUND_TOPK_CANDIDATES");
+        return !value || !value[0] ||
+               (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
+    }();
+    return on;
+}
+
+// Default-on (Wave-18B / #394, 2.61x high-entropy speedup / -62.1% p95):
+// batch contiguous unresolved verifier rows in TP exact top-p bisection probes.
+inline bool tp_batch_bisect_enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("ARCANE_TP_BATCH_BISECT");
+        return !value || !value[0] ||
+               (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
+    }();
+    return on;
+}
 
 inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
                            const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
@@ -1292,7 +1320,10 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     // 3) total mass (no cut, no min_p) + local top-K candidates (<= 2 KiB/row/rank).
     auto& total = host.total;
     total.assign(M, 0);
-    const uint32_t kc = kMaxCand;
+    // A global top-k entry must be in its shard's top k. Other active
+    // cutoffs may shorten that prefix, never extend it. Keep full mass.
+    const uint32_t kc = (tp_bound_topk_candidates_enabled() && p.has_top_k())
+        ? std::min(uint32_t(p.top_k), kMaxCand) : kMaxCand;
     auto& cand = host.cand;
     auto& cand_n = host.cand_n;
     cand.resize(R * M * kc);
@@ -1317,6 +1348,8 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
             for (size_t i = 0; i < R; ++i) total[m] += mc[i * M + m].mass;
     }
     const float min_p = p.has_min_p() ? p.min_p : 0.0f;
+    bool any_bisect = false;
+    auto& needs_bisect = host.needs_bisect;
     for (uint32_t m = 0; m < M; ++m) {
         if (gm[m].argmax == kNoToken) { out[m] = kNoToken; continue; }
         auto& merged = host.merged;
@@ -1338,29 +1371,104 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
             out[m] = b.id;
             continue;
         }
-        // 4) exact bisection over the composite key (row m only; 16 B/probe/rank).
-        auto reduce = [&](uint64_t c) {
-            MassCount acc{0, 0, 0};
+        if (!any_bisect) {
+            needs_bisect.assign(M, 0);
+            any_bisect = true;
+        }
+        needs_bisect[m] = 1;
+    }
+    if (!any_bisect) return;
+    // 4) exact bisection over the composite key (single row, or batched across contiguous unresolved rows).
+    const bool batch_bisect = tp_batch_bisect_enabled();
+    for (uint32_t m = 0; m < M;) {
+        if (!needs_bisect[m]) { ++m; continue; }
+        uint32_t m_end = m + 1;
+        if (batch_bisect) {
+            while (m_end < M && needs_bisect[m_end]) ++m_end;
+        }
+        const uint32_t rows = m_end - m;
+        if (rows == 1) {
+            auto reduce = [&](uint64_t c) {
+                MassCount acc{0, 0, 0};
+                auto& part = host.part;
+                part.resize(R);
+                DrainOnException drain{ranks};
+                for (size_t i = 0; i < R; ++i) {
+                    const auto& r = ranks[i];
+                    r.q->memcpy(sc[i]->cut.p + m, &c, sizeof(uint64_t));
+                    launch_sample_stats_gumbel(*r.q, r.logits + size_t(m) * r.local_V, 1, r.local_V, r.vocab_offset,
+                                               sc[i]->gmax.p + m, inv_temp, min_p, sc[i]->cut.p + m, p.seed,
+                                               sc[i]->pos.p + m, false, sc[i]->mass.p + m, sc[i]->best.p + m);
+                    r.q->memcpy(&part[i], sc[i]->mass.p + m, sizeof(MassCount));
+                }
+                for (size_t i = 0; i < R; ++i) {
+                    ranks[i].q->wait_and_throw();
+                    acc.mass += part[i].mass;
+                    acc.count += part[i].count;
+                }
+                return acc;
+            };
+            const uint64_t cut = host_bisect_cut(reduce, p, total[m], nullptr);
+            gumbel_rows(m, 1, min_p, &cut);
+            m = m_end;
+            continue;
+        }
+        auto& bisect_cuts = host.bisect_cuts;
+        auto& bisect_targets = host.bisect_targets;
+        auto& bisect_res = host.bisect_res;
+        auto& bisect_acc = host.bisect_acc;
+        auto& bisect_active = host.bisect_active;
+        bisect_cuts.assign(rows, kNoCut);
+        bisect_targets.resize(rows);
+        for (uint32_t j = 0; j < rows; ++j)
+            bisect_targets[j] = p.has_top_p() ? top_p_target(total[m + j], p.top_p) : 0;
+        auto probe_rows = [&](const uint64_t* cuts_ptr) {
             auto& part = host.part;
-            part.resize(R);
+            part.resize(R * rows);
+            bisect_acc.assign(rows, MassCount{0, 0, 0});
             DrainOnException drain{ranks};
             for (size_t i = 0; i < R; ++i) {
                 const auto& r = ranks[i];
-                r.q->memcpy(sc[i]->cut.p + m, &c, sizeof(uint64_t));
-                launch_sample_stats_gumbel(*r.q, r.logits + size_t(m) * r.local_V, 1, r.local_V, r.vocab_offset,
+                r.q->memcpy(sc[i]->cut.p + m, cuts_ptr, sizeof(uint64_t) * rows);
+                launch_sample_stats_gumbel(*r.q, r.logits + size_t(m) * r.local_V, rows, r.local_V, r.vocab_offset,
                                            sc[i]->gmax.p + m, inv_temp, min_p, sc[i]->cut.p + m, p.seed,
                                            sc[i]->pos.p + m, false, sc[i]->mass.p + m, sc[i]->best.p + m);
-                r.q->memcpy(&part[i], sc[i]->mass.p + m, sizeof(MassCount));
+                r.q->memcpy(part.data() + i * rows, sc[i]->mass.p + m, sizeof(MassCount) * rows);
             }
             for (size_t i = 0; i < R; ++i) {
                 ranks[i].q->wait_and_throw();
-                acc.mass += part[i].mass;
-                acc.count += part[i].count;
+                for (uint32_t j = 0; j < rows; ++j) {
+                    bisect_acc[j].mass += part[i * rows + j].mass;
+                    bisect_acc[j].count += part[i * rows + j].count;
+                }
             }
-            return acc;
         };
-        const uint64_t cut = host_bisect_cut(reduce, p, total[m], nullptr);
-        gumbel_rows(m, 1, min_p, &cut);
+        auto pred_j = [&](uint32_t j, const MassCount& mc) {
+            return (p.has_top_k() && mc.count >= uint32_t(p.top_k)) ||
+                   (p.has_top_p() && mc.mass >= bisect_targets[j]);
+        };
+        probe_rows(bisect_cuts.data());
+        bisect_active.resize(rows);
+        bisect_res.assign(rows, 0);
+        bool any_active = false;
+        for (uint32_t j = 0; j < rows; ++j) {
+            const uint8_t active = pred_j(j, bisect_acc[j]) ? 1 : 0;
+            bisect_active[j] = active;
+            any_active = any_active || (active != 0);
+        }
+        if (any_active) {
+            for (int b = 63; b >= 0; --b) {
+                for (uint32_t j = 0; j < rows; ++j)
+                    bisect_cuts[j] = bisect_active[j] ? (bisect_res[j] | ((1ull << b) - 1ull)) : kNoCut;
+                probe_rows(bisect_cuts.data());
+                for (uint32_t j = 0; j < rows; ++j)
+                    if (bisect_active[j] && !pred_j(j, bisect_acc[j])) bisect_res[j] |= (1ull << b);
+            }
+        }
+        for (uint32_t j = 0; j < rows; ++j)
+            bisect_cuts[j] = bisect_active[j] ? bisect_res[j] : kNoCut;
+        gumbel_rows(m, rows, min_p, bisect_cuts.data());
+        m = m_end;
     }
 }
 

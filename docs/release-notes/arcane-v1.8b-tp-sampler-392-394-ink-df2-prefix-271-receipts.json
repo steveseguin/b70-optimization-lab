@@ -1,0 +1,239 @@
+{
+  "wave": "Wave-18B",
+  "version": "v1.8b",
+  "release_id": "v1.8b",
+  "label": "Z104",
+  "timestamp_utc": "2026-12-13T11:26:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "TP sampler bounded explicit top-k candidates (#392 / PR #393) + batched multi-row TP top-p fallback bisection (#394) + Inkling-2-Mini DFlash-2 fixed 64-row frequency-list prefix & HMAP-aware TopK tie-breaking (#271) + PR #395 Qwen35 VMM CPU test fixture repair, all promoted default-on with 0 *gemma4* edits.",
+  "bin_sha256": "2d4b9f5e8d9f3d22c5e17faa0097266f1878d96ae4bddd31b35dffdf6d9031fe",
+  "optin_eval_bin_sha256": "8f6ea27b7520b58bda6e1bc4a0e1cebcdba491f64305eb438c2b713ca341dc48",
+  "arcane_tokenizer_sha256": "a564a37aeb9448ee263509540a04a485d9ca17f52ee42d1c2cb0b14acbf5a6d5",
+  "klog_t0": "2026-12-13 05:10:01",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#393",
+      "#395",
+      "#392",
+      "#394",
+      "#271"
+    ],
+    "updated": [
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_83bfb63f": "Independent read-only C++/SYCL audit rated both xe2_sampler.hpp (#392/#394) and inkling2_dflash2.hpp (#271) [CLEAN] (0 P0, 0 P1, 0 P2 in production code); caught [P1] double-free in test_w18b_ink_df2_prefix_gpu.cpp (dev.alloc_dev + sycl::free) which was fixed and re-verified on Card 5.",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18b_klog_t0.txt (2026-12-13 05:10:01); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "target_kernels_audited": 11,
+      "grf_count": 128,
+      "simd_size": 16,
+      "spill_bytes": 0,
+      "priv_bytes": 0,
+      "scratch_bytes": 0
+    },
+    "card5_standalone_gates": {
+      "test_xe2_sampler_off_off": "103,164 checks, 0 failures (17.7s, grid 9.4s)",
+      "test_xe2_sampler_on_on": "103,164 checks, 0 failures (12.3s, grid 4.4s)",
+      "test_w18b_ink_df2_prefix_gpu": "18 layouts x 7 rows (finite cross-region ties, -0.0f/+0.0f, mixed & all-nonfinite logits with +inf/+1e30f/qNaN padding poison, GatherCompactQ6K -1 clamp): 0-ULP PASS"
+    },
+    "cpu_and_serve_tests": {
+      "test_tp_sampler_penalty_wait_cpu": "PASS (3,672-row #392/#393 + multi-row #394 bisect & exception drains across 7 env combos)",
+      "test_w17c_lookup_polish_cpu": "PASS (344,220 zero-heap-allocation checks OK)",
+      "test_inkling2_shortlist_boundary": "PASS (two-region transitions & partial-write recovery)",
+      "test_qwen35_vmm_kv_cpu": "PASS (PR #395 500 VMM rollback sites + 4 mailbox cases)",
+      "test_shared_cpu": "PASS"
+    }
+  },
+  "track_tp_bound_topk_392_393": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#392",
+    "pr": "#393",
+    "promoted_default": true,
+    "env_flag": "ARCANE_TP_BOUND_TOPK_CANDIDATES",
+    "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+    "cards": "4x (0,1,2,3)",
+    "dflash_k32_abba": {
+      "sampling": "S temp=0.8 top_k=32 top_p=0.95 seed=42",
+      "steps": 128,
+      "off_mean_tok_s": 376.31,
+      "off_hmean_tok_s": 344.77,
+      "on_mean_tok_s": 388.64,
+      "on_hmean_tok_s": 353.65,
+      "speedup_pct": 3.28,
+      "hmean_speedup_pct": 2.58,
+      "arms_off": {
+        "arm0_mean_tps": 379.51,
+        "arm3_mean_tps": 373.11,
+        "code_mean_tps": 429.12,
+        "math_mean_tps": 462.11,
+        "prose_mean_tps": 237.72
+      },
+      "arms_on": {
+        "arm1_mean_tps": 391.06,
+        "arm2_mean_tps": 386.23,
+        "code_mean_tps": 444.05,
+        "math_mean_tps": 481.05,
+        "prose_mean_tps": 240.83
+      },
+      "parity_sha16": {
+        "code": "625215563988dfe7",
+        "math": "84bccc914f34ba84",
+        "prose": "a568f75c2163deb9"
+      }
+    },
+    "dflash_k40_code_abba": {
+      "off_mean_tok_s": 442.94,
+      "on_mean_tok_s": 449.94,
+      "speedup_pct": 1.58,
+      "parity_sha16": "625215563988dfe7"
+    },
+    "dflash_topk0_control_code": {
+      "off_mean_tok_s": 443.77,
+      "on_mean_tok_s": 441.13,
+      "parity_sha16": "625215563988dfe7"
+    },
+    "m1_unassisted_k32_abba": {
+      "steps": 96,
+      "off_mean_tok_s": 171.16,
+      "on_mean_tok_s": 172.74,
+      "speedup_pct": 0.92,
+      "arms_off": {
+        "arm0_tps": 170.95,
+        "arm3_tps": 171.37
+      },
+      "arms_on": {
+        "arm1_tps": 172.28,
+        "arm2_tps": 173.19
+      },
+      "parity_sha16": {
+        "code": "5b570bda4d4041d6",
+        "math": "b524d14e406c8258"
+      }
+    }
+  },
+  "track_tp_batch_bisect_394": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#394",
+    "promoted_default": true,
+    "env_flag": "ARCANE_TP_BATCH_BISECT",
+    "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT",
+    "cards": "4x (0,1,2,3)",
+    "high_entropy_abba": {
+      "sampling": "S temp=5.0 top_p=0.99 top_k=0 seed=42",
+      "steps": 128,
+      "off_mean_tok_s": 11.23,
+      "off_p95_step_ms": 92.773,
+      "on_mean_tok_s": 29.35,
+      "on_p95_step_ms": 35.199,
+      "speedup_x": 2.61,
+      "speedup_pct": 161.35,
+      "p95_reduction_pct": 62.06,
+      "arms_off": {
+        "arm0_tps": 11.21,
+        "arm3_tps": 11.26,
+        "arm0_p95_ms": 91.482,
+        "arm3_p95_ms": 94.063
+      },
+      "arms_on": {
+        "arm1_tps": 29.39,
+        "arm2_tps": 29.31,
+        "arm1_p95_ms": 34.386,
+        "arm2_p95_ms": 36.011
+      },
+      "parity_sha16": {
+        "code": "7ba8ec73d44c2a27",
+        "math": "1e39a652a8b4297d",
+        "prose": "529a493502a89e33"
+      }
+    },
+    "normal_control_code": {
+      "sampling": "S temp=0.8 top_p=0.95 top_k=0 seed=42",
+      "off_mean_tok_s": 425.0,
+      "on_mean_tok_s": 430.45,
+      "parity_sha16": "625215563988dfe7"
+    }
+  },
+  "track_inkling_fixed_freq_prefix_271": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#271",
+    "promoted_default": true,
+    "env_flag": "B70_INK_FIXED_FREQ_PREFIX",
+    "model": "Inkling-2-Mini-UD-IQ4_XS + dflash2-Inkling-2-Mini-Q8_0.gguf",
+    "cards": "1x (0)",
+    "warm_8turn_shortlist_abba": {
+      "off_warm_total_prep_ms": 8.171,
+      "off_warm_mean_prep_ms": 1.167,
+      "off_warm_total_tiles": 20940,
+      "off_mean_decode_tok_s": 102.44,
+      "on_warm_total_prep_ms": 1.427,
+      "on_warm_mean_prep_ms": 0.204,
+      "on_warm_total_tiles": 12,
+      "on_mean_decode_tok_s": 102.58,
+      "prep_speedup_x": 5.73,
+      "tile_reduction_x": 1745.0,
+      "arms_off": {
+        "arm0_prep_ms": 8.361,
+        "arm3_prep_ms": 7.981,
+        "arm0_tiles": 20940,
+        "arm3_tiles": 20940
+      },
+      "arms_on": {
+        "arm1_prep_ms": 1.526,
+        "arm2_prep_ms": 1.329,
+        "arm1_tiles": 12,
+        "arm2_tiles": 12
+      }
+    },
+    "canonical_steady_state_abba": {
+      "off_mean_tok_s": 231.05,
+      "off_hmean_tok_s": 226.84,
+      "off_seed42_code_tps": 163.08,
+      "on_mean_tok_s": 231.17,
+      "on_hmean_tok_s": 226.95,
+      "on_seed42_code_tps": 163.23,
+      "delta_pct": 0.05,
+      "parity_sha16": {
+        "code": "d1d67c23ce564a7d",
+        "math": "98e4b72a28aa1c8c",
+        "prose": "05ffb8700c28e0dc",
+        "seed42_code": "2dbb3e6599b1c375"
+      }
+    },
+    "canonical_shortlist_transitions_prof": {
+      "off_tiles_total": 1543,
+      "off_prep_ms_total": 1.597,
+      "on_tiles_total": 5,
+      "on_prep_ms_total": 0.376,
+      "tile_reduction_x": 308.6,
+      "prep_speedup_x": 4.25
+    }
+  },
+  "post_promotion_default_smoke": {
+    "xe4_4x_k32_code_tps": 442.75,
+    "xe4_4x_k32_code_p95_ms": 10.856,
+    "xe4_4x_k32_code_sha16": "625215563988dfe7",
+    "xe4_4x_hi_code_tps": 29.5,
+    "xe4_4x_hi_code_p95_ms": 34.027,
+    "xe4_4x_hi_code_sha16": "7ba8ec73d44c2a27",
+    "ink_1x_code_tps": 193.75,
+    "ink_1x_code_p95_ms": 24.265,
+    "ink_1x_code_sha16": "d1d67c23ce564a7d",
+    "ink_1x_math_tps": 229.93,
+    "ink_1x_math_p95_ms": 24.138,
+    "ink_1x_math_sha16": "98e4b72a28aa1c8c",
+    "ink_1x_math_tiles": 4,
+    "ink_1x_math_prep_ms": 0.047
+  }
+}
