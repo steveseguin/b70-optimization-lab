@@ -1,10 +1,10 @@
 {
-  "version": "v1.8b",
-  "wave": "Wave-18B",
-  "timestamp_utc": "2026-12-13T11:26:00+00:00",
+  "version": "v1.8c",
+  "wave": "Wave-18C",
+  "timestamp_utc": "2026-12-13T12:04:30+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.8b-tp-sampler-392-394-ink-df2-prefix-271-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -344,6 +344,14 @@
       "version": "v1.8b",
       "wave": "Wave-18B",
       "timestamp_utc": "2026-12-13T11:26:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json",
+      "sha256": "8b729bbc70fdeb82f8cdb4ff59b72cc625c5acb4b05126706a4e65cd7b23f95e",
+      "version": "v1.8c",
+      "wave": "Wave-18C",
+      "timestamp_utc": "2026-12-13T12:04:30+00:00",
       "commit": null
     }
   ],
@@ -6404,6 +6412,151 @@
       "checks": {
         "verified": true,
         "promoted_default": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json#/track_qwen35_argmax_drain_396_397/post_build_2x_qwen38_spec3_lossless_smoke",
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": "2x",
+      "mode": "lossless",
+      "metrics": {
+        "prefill_tok_s": 327.65,
+        "prefill_ms": 149.55,
+        "decode_tok_s": 91.95
+      },
+      "checks": {
+        "verified": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json#/track_ptq1_attn336_xmx_eval/tp1_balanced_spec3_abba",
+      "model": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "off_p256_prefill_tok_s": 559.04,
+        "off_p256_prefill_ms": 457.92,
+        "on_p256_prefill_tok_s": 557.28,
+        "on_p256_prefill_ms": 459.38,
+        "off_p1024_prefill_tok_s": 552.46,
+        "off_p1024_prefill_ms": 1853.53,
+        "on_p1024_prefill_tok_s": 551.16,
+        "on_p1024_prefill_ms": 1857.89,
+        "off_code_decode_tok_s": 94.45,
+        "on_code_decode_tok_s": 94.34
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json#/track_ptq1_attn336_xmx_eval/tp1_balanced_spec3_abba/arms_off",
+      "model": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "arm0_p256_tps": 560.31,
+        "arm3_p256_tps": 557.78,
+        "arm0_p1024_tps": 553.27,
+        "arm3_p1024_tps": 551.65
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json#/track_ptq1_attn336_xmx_eval/tp1_balanced_spec3_abba/arms_on",
+      "model": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "arm1_p256_tps": 557.19,
+        "arm2_p256_tps": 557.37,
+        "arm1_p1024_tps": 551.08,
+        "arm2_p1024_tps": 551.25
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json#/track_ptq1_attn336_xmx_eval/tp1_balanced_mtp0_pair",
+      "model": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "off_p256_prefill_tok_s": 563.55,
+        "on_p256_prefill_tok_s": 563.38,
+        "off_p1024_prefill_tok_s": 558.03,
+        "on_p1024_prefill_tok_s": 557.4
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json#/track_ptq1_attn336_xmx_eval/tp1_lossless_and_mode_switch_control",
+      "model": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "off_p256_prefill_tok_s": 133.04,
+        "on_p256_prefill_tok_s": 133.07
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json#/track_dense_dpas_crossover_287/qwen4_ud4_1x_balanced_mtp0",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "m8_raw_tps": 464.36,
+        "m8_packed_m8_tps": 572.87,
+        "m256_raw_tps": 3610.49,
+        "m256_packed_m8_tps": 3624.79,
+        "m1024_raw_tps": 4230.49,
+        "m1024_packed_m8_tps": 4231.23,
+        "m2048_raw_tps": 4230.36,
+        "m2048_packed_m8_tps": 4227.48
+      },
+      "checks": {
+        "verified": true,
+        "parity_sha16_all_m_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8c-qwen35-drain396-ptq1-attn336-dense287-receipts.json#/track_dense_dpas_crossover_287/qwen38_27b_q4km_1x_balanced_mtp0",
+      "model": "Qwen3.8",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "m8_raw_tps": 148.7,
+        "m8_packed_m8_tps": 148.22,
+        "m8_packed_mt_tps": 149.12,
+        "m16_packed_m8_tps": 165.06,
+        "m16_packed_mt_tps": 171.81,
+        "m32_packed_m8_tps": 181.93,
+        "m32_packed_mt_tps": 209.24,
+        "m64_packed_m8_tps": 233.87,
+        "m64_packed_mt_tps": 326.39,
+        "m256_packed_m8_tps": 267.4,
+        "m256_packed_mt_tps": 406.91,
+        "m1024_packed_m8_tps": 265.97,
+        "m1024_packed_mt_tps": 399.99,
+        "m2048_packed_m8_tps": 262.44,
+        "m2048_packed_mt_tps": 390.98
+      },
+      "checks": {
+        "verified": true,
+        "parity_sha16_all_m_match": true
       }
     }
   ],

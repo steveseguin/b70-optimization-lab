@@ -1,0 +1,153 @@
+{
+  "wave": "Wave-18C",
+  "version": "v1.8c",
+  "release_id": "v1.8c",
+  "label": "Z105",
+  "timestamp_utc": "2026-12-13T12:04:30+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "Apply PR #397 (#396 Qwen35Graph::wait_unsharded_argmax drain guard before mailbox submit) + close #336 raw-EsimdPtq1XmxKernel TP=1 ABBA (kept B70_PTQ1_ATTN_336_XMX=false) + #287 Balanced large-M Dense DPAS crossover measurement (+49..52% Qwen3.8-27B prefill speedup with B70_DENSE_DPAS_PREFILL_MT=1 queued for Wave-18D promotion), 0 *gemma4* edits.",
+  "bin_sha256": "125dee3095382b9e9a3084085132902b2383c1523e0c68f86c6985d5b5729315",
+  "arcane_tokenizer_sha256": "a564a37aeb9448ee263509540a04a485d9ca17f52ee42d1c2cb0b14acbf5a6d5",
+  "klog_t0": "2026-12-13 06:27:15",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#397",
+      "#396",
+      "#336"
+    ],
+    "updated": [
+      "#287",
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_8fe3f88a": "Independent read-only C++/SYCL audit rated Wave-18C (wait_unsharded_argmax + mailbox_wait_submit_failures + 1-TU qwen35_tu.o isolation) [CLEAN] (0 P0, 0 P1).",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18c_klog_t0.txt (2026-12-13 06:27:15); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "target_kernels_audited": 31,
+      "grf_count": 128,
+      "spill_bytes": 0,
+      "priv_bytes": 0
+    },
+    "cpu_and_serve_tests": {
+      "test_qwen35_vmm_kv_cpu": "PASS (500 VMM rollback sites + 4 mailbox cases + 6 TP2/TP4 timeout-submit drain failures)",
+      "test_ptq10_336_cpu": "PASS (21,040 FP32 + 6,336 XMX 0-ULP outputs)",
+      "test_ptq1_fast_cpu": "PASS"
+    }
+  },
+  "track_qwen35_argmax_drain_396_397": {
+    "status": "ok",
+    "verified": true,
+    "pr": "#397",
+    "issue": "#396",
+    "post_build_2x_qwen38_spec3_lossless_smoke": {
+      "model": "Qwen3.8-27B-Q4_K_M + mtp-Qwen3.8-27B-Q4_0",
+      "cards": "2x (0,1)",
+      "prefill_tok_s": 327.65,
+      "prefill_ms": 149.55,
+      "decode_tok_s": 91.95,
+      "parity_sha16": "7895f1684bdcb77c"
+    }
+  },
+  "track_ptq1_attn336_xmx_eval": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#336",
+    "promoted_default": false,
+    "promotion_note": "Hardware Promotion Rule applied: kept B70_PTQ1_ATTN_336_XMX=false after isolated raw EsimdPtq1XmxKernel 0/1/1/0 ABBA on 1x Ternary-Bonsai-2.5-27B-PTQ1_0 measured neutral/slightly slower (-0.32% P256, -0.23% P1024), and TP=2 correctly rejected with FATAL: prism.hadamard is only supported with TP=1.",
+    "model": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp",
+    "tp1_balanced_spec3_abba": {
+      "off_p256_prefill_tok_s": 559.04,
+      "off_p256_prefill_ms": 457.92,
+      "on_p256_prefill_tok_s": 557.28,
+      "on_p256_prefill_ms": 459.38,
+      "off_p1024_prefill_tok_s": 552.46,
+      "off_p1024_prefill_ms": 1853.53,
+      "on_p1024_prefill_tok_s": 551.16,
+      "on_p1024_prefill_ms": 1857.89,
+      "off_code_decode_tok_s": 94.45,
+      "on_code_decode_tok_s": 94.34,
+      "arms_off": {
+        "arm0_p256_tps": 560.31,
+        "arm3_p256_tps": 557.78,
+        "arm0_p1024_tps": 553.27,
+        "arm3_p1024_tps": 551.65
+      },
+      "arms_on": {
+        "arm1_p256_tps": 557.19,
+        "arm2_p256_tps": 557.37,
+        "arm1_p1024_tps": 551.08,
+        "arm2_p1024_tps": 551.25
+      },
+      "boundary_and_code_parity_sha16": {
+        "m15": "67f553c7e2f91acd",
+        "m16": "66ab2608628cf379",
+        "m17": "46985cdd76d1219d",
+        "m31": "a476756ebaea04d3",
+        "m32": "1b9fc69a1dcb985c",
+        "m33": "5516bc9f4d130ff1",
+        "m256": "6362038f1962481f",
+        "m1024": "cf582c672ca925cf",
+        "canon_code": "88a736b8bdda19a5"
+      }
+    },
+    "tp1_balanced_mtp0_pair": {
+      "off_p256_prefill_tok_s": 563.55,
+      "on_p256_prefill_tok_s": 563.38,
+      "off_p1024_prefill_tok_s": 558.03,
+      "on_p1024_prefill_tok_s": 557.4
+    },
+    "tp1_lossless_and_mode_switch_control": {
+      "off_p256_prefill_tok_s": 133.04,
+      "on_p256_prefill_tok_s": 133.07,
+      "canon_code_sha16": "88a736b8bdda19a5",
+      "mode_switch_back_sha16": "88a736b8bdda19a5"
+    }
+  },
+  "track_dense_dpas_crossover_287": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#287",
+    "finding": "Qwen4-UD-Q4_K_XL gates packed dense DPAS to M<=8 (+23.4% at M=8: 464.36 -> 572.87 tok/s; 0 regression M=9..2048). Qwen3.8-27B-Q4_K_M calls launch_dense_dpas_m8 across all M: raw & default packed_m8 tie, whereas opt-in B70_DENSE_DPAS_PREFILL_MT=1 wins +49..52% from M>=16 with 100% parity (queued for Wave-18D multi-TU promotion).",
+    "qwen4_ud4_1x_balanced_mtp0": {
+      "m8_raw_tps": 464.36,
+      "m8_packed_m8_tps": 572.87,
+      "m8_speedup_pct": 23.37,
+      "m256_raw_tps": 3610.49,
+      "m256_packed_m8_tps": 3624.79,
+      "m1024_raw_tps": 4230.49,
+      "m1024_packed_m8_tps": 4231.23,
+      "m2048_raw_tps": 4230.36,
+      "m2048_packed_m8_tps": 4227.48,
+      "parity_sha16_all_m_match": true
+    },
+    "qwen38_27b_q4km_1x_balanced_mtp0": {
+      "m8_raw_tps": 148.7,
+      "m8_packed_m8_tps": 148.22,
+      "m8_packed_mt_tps": 149.12,
+      "m16_packed_m8_tps": 165.06,
+      "m16_packed_mt_tps": 171.81,
+      "m32_packed_m8_tps": 181.93,
+      "m32_packed_mt_tps": 209.24,
+      "m64_packed_m8_tps": 233.87,
+      "m64_packed_mt_tps": 326.39,
+      "m256_packed_m8_tps": 267.4,
+      "m256_packed_mt_tps": 406.91,
+      "m256_mt_speedup_pct": 52.17,
+      "m1024_packed_m8_tps": 265.97,
+      "m1024_packed_mt_tps": 399.99,
+      "m1024_mt_speedup_pct": 50.39,
+      "m2048_packed_m8_tps": 262.44,
+      "m2048_packed_mt_tps": 390.98,
+      "m2048_mt_speedup_pct": 48.98,
+      "parity_sha16_all_m_match": true
+    }
+  }
+}

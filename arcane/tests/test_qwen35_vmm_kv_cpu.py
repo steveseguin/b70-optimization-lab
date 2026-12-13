@@ -64,6 +64,9 @@ set<Handle*> allocated;
 // recycled bytes if the successful growth path forgets to wait.
 map<int,vector<pair<void*,size_t>>> pending_clears;
 map<int,pair<uint32_t*,uint32_t>> pending_timeout_reads;
+struct DeferredCopy { void* dst; const void* src; size_t bytes; };
+map<int,DeferredCopy> pending_argmax_reads;
+int fail_timeout_submit=-1;
 size_t granularity=65536, available=32ULL<<30;
 int zeVirtualMemQueryPageSize(int ctx,int dev,size_t,size_t* out) {
     assert(ctx==dev); *out=granularity; return 0;
@@ -160,6 +163,10 @@ struct queue {
         for (auto [ptr,bytes] : clears)
             assert(madvise(ptr,bytes,MADV_DONTNEED)==0); // zero without populating RAM
         clears.clear();
+        if (auto it=pending_argmax_reads.find(d.id); it!=pending_argmax_reads.end()) {
+            std::memcpy(it->second.dst,it->second.src,it->second.bytes);
+            pending_argmax_reads.erase(it);
+        }
         if (auto it=pending_timeout_reads.find(d.id); it!=pending_timeout_reads.end()) {
             *it->second.first=it->second.second;
             pending_timeout_reads.erase(it);
@@ -232,7 +239,9 @@ struct MockAllReduce {
     array<uint32_t,4> timeout{}, device_timeout{};
     bool p2p_gpu_barrier_enabled=true;
     void enqueue_p2p_timeout(int r, sycl::queue& q) {
-        if (p2p_gpu_pending[r]) pending_timeout_reads[q.d.id]={&timeout[r],device_timeout[r]};
+        if (!p2p_gpu_pending[r]) return;
+        if (r==fail_timeout_submit) throw runtime_error("timeout readback submit failed");
+        pending_timeout_reads[q.d.id]={&timeout[r],device_timeout[r]};
     }
     void check_p2p_timeout(int r) {
         if (timeout[r]) throw runtime_error("tp_p2p_gpu_mailbox_timeout");
@@ -428,6 +437,26 @@ void mailbox_waits() {
         assert(pending_timeout_reads.empty());
     }
 }
+void mailbox_wait_submit_failures() {
+    for (int tp:{2,4}) for (int fail_rank=0;fail_rank<tp;++fail_rank) {
+        Graph g(tp,8192,false);
+        int32_t device_pick=9, host_pick=-1;
+        pending_argmax_reads[0]={&host_pick,&device_pick,sizeof(host_pick)};
+        for (int r=0;r<tp;++r) g.allreduce.p2p_gpu_pending[r]=true;
+        fail_timeout_submit=fail_rank;
+        try {
+            g.wait_unsharded_argmax(g.devs[0].q);
+            throw logic_error("expected timeout readback submission failure");
+        } catch (const runtime_error& e) {
+            assert(string(e.what())=="timeout readback submit failed");
+        }
+        fail_timeout_submit=-1;
+        assert(host_pick==device_pick && pending_argmax_reads.empty());
+        assert(pending_timeout_reads.empty() && !g.allreduce.p2p_gpu_barrier_enabled);
+        for (int r=0;r<tp;++r) assert(!g.allreduce.p2p_gpu_pending[r]);
+    }
+    cout<<"PASS: six TP2/TP4 mailbox submission failures drain pending argmax readback\n";
+}
 void verify(int tp) {
     const int p=1024*tp-1;
     for (bool gpu_path:{false,true}) for(int accepted=0;accepted<=4;++accepted) {
@@ -589,6 +618,7 @@ int main() {
         assert(g.kv_growth_.count()==size_t(tp) && g.kv_growth_.physical()==size_t(tp)*32*page);
     }
     mailbox_waits();
+    mailbox_wait_submit_failures();
     recycled_clear();
     lifecycle();
     countdown[Op::reserve]=2;
