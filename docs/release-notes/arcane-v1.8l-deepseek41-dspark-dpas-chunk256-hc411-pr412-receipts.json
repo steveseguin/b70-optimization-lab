@@ -1,0 +1,211 @@
+{
+  "wave": "Wave-18L",
+  "version": "v1.8l",
+  "release_id": "v1.8l",
+  "label": "Z114",
+  "timestamp_utc": "2026-12-13T20:22:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "DeepSeek-V4.1-Flash-1017 (748B-A16B, 6x B70 EP=6) & Issue #411 / PR #412 / PR #414: (1) Promoted DSpark Balanced XMX DPAS (Q8_0 <-> Q8_0_P + in-place Q6_K output_w elimination of packed_head_ freeing ~518 MiB / 543 MB on Rank 5, B70_DSV41_BALANCED_DSPARK_DPAS=true default, HostCacheKey bit 4 isolation) -> 0/1/1/0 ABBA +6.58% decode mean (66.09 -> 70.44 tok/s, Arm 2 code 93.03 tok/s, draft_s 0.227 -> 0.176 s) + bit-exact O mode 0->1->0->1 lossless golden 5d0c1632251b76fb; (2) Promoted kDefaultChunk=256 with dry-run preflight VRAM headroom auto-step-down (256 -> 128 -> 64) -> compiled-default 256-tok canon 90.02 code / 83.57 math / 42.41 prose / 72.00 tok/s mean, P256 345.42 tok/s (741.13 ms), P2048 339.16 tok/s (6038.48 ms, PREFILL_2048 7.142 -> 6.340 s), and --ctx 131072 max_chunk=256 O mode 0->1 safe (rank 5 planned 28.975 GiB out of reported 31.85 GiB, balanced 64-tok 93.78 tok/s); (3) Issue #411 selective HostPrefixCache restore reset (reset_for_restore, B70_DSV41_FAST_RESTORE_RESET=true default) -> --ctx 131072 0/1/1/0 ABBA reset_p50 0.403 -> 0.326 ms (-19.1%), restore_p50 1.247 -> 1.147 ms (-8.0%, -17.45 MB cleared bytes), --ctx 4096 reset_p50 0.130 -> 0.045 ms / restore_p50 0.982 -> 0.920 ms with 100% parity; (4) Folded PR #412 (reject shared_memory on any selected DeepSeek EP=6 rank in cli/b70_cli/planner.py) and PR #414 (Wave-18K rank-5 arithmetic headroom label in W18K receipt).",
+  "bin_sha256": "e94fc14133f8e4a26164fff6db808cf48103728f629341173ccdcd9f295d0721",
+  "arcane_tokenizer_sha256": "407a212b550f22302f7e25198b9347a37b1e3d89e703ea39f4d1c6ff3f7c5578",
+  "klog_t0": "2026-12-13 14:17:11",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "#411",
+      "#412",
+      "#414"
+    ],
+    "updated": [
+      "#373",
+      "#415"
+    ]
+  },
+  "audits": {
+    "carbon_pro_f04f7c74": "Independent read-only audit of all 5 Wave-18L files (deepseek41_dspark.hpp, deepseek41_graph.hpp, test_dsv41_w18l_gpu.cpp, cli/b70_cli/planner.py, cli/test_b70.py): CLEAN (0 P0, 0 P1, 0 P2), Boundary violations (0) (1-TU [mla_moe] compile), git diff --check PASS.",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "2026-12-13 14:17:11; TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "mla_moe_compile_warnings": 0,
+      "unpack_planar_q8_kernel_grf": 128,
+      "unpack_planar_q8_kernel_spill": 0,
+      "esimd_dense_and_q8p_variants_grf128_zero_spill": 185,
+      "wave18l_kernel_spills": 0,
+      "note": "All UnpackPlanarQ8ToRawKernel and 185 EsimdDense/EsimdQ8P/q8p_dpas kernels reported grf_count=128, spill_size=0 in .ze_info; pre-existing Dsv41DownScaleHitsKernel<10u,4> has spill_size=256 (untouched since W18I)."
+    },
+    "unit_and_card5_tests": {
+      "test_dsv41_w18l_gpu": "PASS on Card 5 (NEO 26.44 / IGC 2.43.9): 10/10 DSpark dense round-trips & 0-ULP M-invariance (min_cos=0.999999981), 16/16 selective reset_for_restore equivalence, 32/32 partial-copy rollback safety, 126 kernel variants grf=128 / 0 spills",
+      "cli_and_server_suites": "182/182 CLI unittest + 135/135 universal_server + test_p2p_mailbox_and_host_cache + 81 tools unittest ALL PASS"
+    }
+  },
+  "track_a1_deepseek41_dspark_dpas_in_place_head_373": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#373",
+    "promoted_default": true,
+    "env_flags": "B70_DSV41_BALANCED_DSPARK_DPAS=true (default)",
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+    "cards": "6x",
+    "kv_cache": "f16",
+    "rank5_packed_head_saved_mib": 518.1,
+    "lossless_roundtrip": {
+      "mode": "lossless->balanced->lossless->balanced",
+      "cards": "6x",
+      "lossless_initial_tok_s": 50.78,
+      "lossless_initial_pf_ms": 872.72,
+      "balanced_first_tok_s": 90.29,
+      "balanced_first_pf_ms": 307.23,
+      "lossless_after_unpack_tok_s": 50.8,
+      "balanced_repack_tok_s": 93.16,
+      "lossless_golden_sha16": "5d0c1632251b76fb",
+      "balanced_code_sha16": "7876a4ae09c4fc91",
+      "lossless_roundtrip_exact": true,
+      "hc_lossless_isolation_restored": 97
+    },
+    "dspark_dpas_abba_0110_chunk64": {
+      "mode": "balanced",
+      "cards": "6x",
+      "off_canon_mean_tok_s": 66.09,
+      "on_canon_mean_tok_s": 70.44,
+      "decode_delta_pct": 6.58,
+      "arm0_off_mean_tok_s": 65.87,
+      "arm1_on_mean_tok_s": 70.25,
+      "arm2_on_mean_tok_s": 70.63,
+      "arm3_off_mean_tok_s": 66.3,
+      "arm1_code128_tok_s": 91.84,
+      "arm2_code128_tok_s": 93.03,
+      "arm1_math128_tok_s": 78.81,
+      "arm1_prose128_tok_s": 40.1,
+      "off_p256_ms": 836.25,
+      "on_p256_ms": 831.03,
+      "off_p256_tok_s": 306.13,
+      "on_p256_tok_s": 308.05,
+      "off_p2048_ms": 6792.58,
+      "on_p2048_ms": 6775.77,
+      "off_p2048_tok_s": 301.51,
+      "on_p2048_tok_s": 302.25,
+      "seed42_sha16": "a4c2ebfcb6872014",
+      "all_repeatability_exact": true
+    }
+  },
+  "track_a2_deepseek41_default_chunk256_preflight_373": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#373",
+    "promoted_default": true,
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0 (--spec 5)",
+    "cards": "6x",
+    "kv_cache": "f16",
+    "balanced_spec0_self_check": {
+      "mode": "balanced",
+      "cards": "6x",
+      "spec0_code_tok_s": 31.22,
+      "spec0_math_tok_s": 31.0,
+      "spec0_prose_tok_s": 31.21,
+      "spec0_parity_pass": true
+    },
+    "balanced_canon256_default": {
+      "mode": "balanced",
+      "cards": "6x",
+      "code_tok_s": 90.02,
+      "math_tok_s": 83.57,
+      "prose_tok_s": 42.41,
+      "mean_tok_s": 72.0,
+      "code_pf_ms": 310.26,
+      "math_pf_ms": 343.24,
+      "prose_pf_ms": 266.28,
+      "p256_ms": 741.13,
+      "p256_tok_s": 345.42,
+      "p2048_ms": 6038.48,
+      "p2048_tok_s": 339.16,
+      "hc_2047_uncached_ms": 6497.28,
+      "hc_2047_cached_ms": 440.8,
+      "hc_2047_ttft_speedup": 14.74,
+      "hc_2048_uncached_ms": 6494.41,
+      "hc_2048_cached_ms": 419.88,
+      "hc_2048_ttft_speedup": 15.47,
+      "hc_2049_uncached_ms": 6507.23,
+      "hc_2049_cached_ms": 419.66,
+      "hc_2049_ttft_speedup": 15.51
+    },
+    "ctx131072_default_check": {
+      "ctx131072_max_chunk": 256,
+      "ctx131072_rank5_planned_gib": 28.975,
+      "ctx131072_rank5_reported_capacity_gib": 31.85,
+      "ctx131072_rank5_capacity_minus_planned_gib": 2.875,
+      "ctx131072_lossless64_tok_s": 53.62,
+      "ctx131072_balanced64_tok_s": 93.78
+    },
+    "ep_profile_decode_128": {
+      "forward_s": 1.788,
+      "router_d2h_s": 0.769,
+      "ep_exchange_s": 0.635,
+      "experts_wait_s": 0.344,
+      "combine_s": 0.062,
+      "draft_s": 0.176,
+      "verify_s": 1.244,
+      "accepted_tokens_per_step": 4.74
+    },
+    "ep_profile_prefill_2048": {
+      "forward_s": 6.34,
+      "router_d2h_s": 2.82,
+      "ep_exchange_s": 3.002,
+      "dispatch_enq_s": 1.008,
+      "experts_wait_s": 0.738,
+      "combine_s": 1.256
+    }
+  },
+  "track_a3_deepseek41_fast_restore_reset_411": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#411",
+    "promoted_default": true,
+    "env_flags": "B70_DSV41_FAST_RESTORE_RESET=true (default)",
+    "ctx131072_abba_0110": {
+      "off_reset_ms": 0.403,
+      "on_reset_ms": 0.326,
+      "off_restore_ms": 1.247,
+      "on_restore_ms": 1.147,
+      "off_ttft_ms": 422.51,
+      "on_ttft_ms": 423.14,
+      "arm0_off_restore_ms": 1.268,
+      "arm0_off_restore_p95_ms": 4.019,
+      "arm1_on_restore_ms": 1.153,
+      "arm1_on_restore_p95_ms": 3.966,
+      "arm2_on_restore_ms": 1.141,
+      "arm2_on_restore_p95_ms": 3.858,
+      "arm3_off_restore_ms": 1.225,
+      "arm3_off_restore_p95_ms": 3.994,
+      "cleared_bytes_off": 760623104,
+      "cleared_bytes_on": 743174400,
+      "cleared_bytes_saved": 17448704,
+      "spec0_restore_ms": 1.134,
+      "ctx131k_matches_ctx4k": true,
+      "all_7_tags_exact": true
+    },
+    "ctx4096_gate": {
+      "off_reset_ms": 0.13,
+      "on_reset_ms": 0.045,
+      "off_restore_ms": 0.982,
+      "on_restore_ms": 0.92,
+      "off_restore_p95_ms": 3.76,
+      "on_restore_p95_ms": 3.744,
+      "off_ttft_ms": 423.5,
+      "on_ttft_ms": 420.32,
+      "cleared_bytes_off": 29241344,
+      "cleared_bytes_on": 11792640,
+      "all_7_tags_exact": true
+    }
+  },
+  "track_b_cli_planner_pr412_and_receipt_pr414": {
+    "status": "ok",
+    "verified": true,
+    "pr": "#412, #414",
+    "description": "Rejected profile.shared_memory on any selected DeepSeek EP=6 rank in cli/b70_cli/planner.py (+ test_info_rejects_shared_memory_on_any_ep_rank in cli/test_b70.py) and folded PR #414 clarifying arithmetic capacity-minus-used labeling on Wave-18K's rank-5 32K receipt."
+  }
+}

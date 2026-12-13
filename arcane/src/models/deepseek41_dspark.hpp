@@ -5,7 +5,7 @@
 // xe2_dsv41_mxfp4.hpp, xe2_dsv41_hc.hpp, xe2_dsv41_moe.hpp, dsv41_ep.hpp).
 //
 // Part of deepseek41_graph.hpp: include ONLY from there (after namespace dsv41_graph_detail, whose ScaleWeights32,
-// launch_dsv41_scale_rows_f32, project_rows, project_attn_out and mem_available_mib this file reuses).
+// launch_dsv41_scale_rows_f32, project_dense, project_attn_out_dense and mem_available_mib this file reuses).
 //
 // Placement. Every rank holds its 22/22/21/21/21/21 slice of the 128 MXFP4 experts of all three stages. Everything
 // else (fc, norms, attention, HC, router, shared expert, Markov head, the three FP16 rings, block scratch) lives on
@@ -191,6 +191,25 @@ public:
     int block_rows() const noexcept { return B_; }
     float p_min() const noexcept { return p_min_; }
     const Stats& stats() const noexcept { return stats_; }
+    bool dense_xmx() const noexcept { return dense_xmx_; }
+    void set_dense_xmx(bool packed, const DevWeight& head_w) noexcept {
+        dense_xmx_ = packed;
+        output_w_ = head_w;
+    }
+
+    // The graph owns the shared output head and visits it once, after these projections.
+    template <class Visit>
+    void for_each_dense_unit(Visit&& visit) {
+        using namespace dsv41_graph_detail;
+        visit(L_.fc, L_.fc.ptr, L_.fc.N, true);
+        for (Stage& st : L_.stage) {
+            for (DevWeight* w : {&st.wq_a, &st.wq_b, &st.wkv, &st.wo_b, &st.sh_gate, &st.sh_up, &st.sh_down})
+                visit(*w, w->ptr, w->N, true);
+            for (int g = 0; g < kOGroups; ++g)
+                visit(st.wo_a, st.wo_a.ptr + size_t(g) * kOLora * st.wo_a.row_bytes, kOLora, g + 1 == kOGroups);
+        }
+    }
+
     // Stage s's injected-KV ring ([128, 512] FP16 on rank 5, slot = pos % 128), for the target's host prefix cache.
     // nullptr outside [0, kStages) or after free().
     sycl::half* stage_ring(int s) const noexcept {
@@ -222,10 +241,10 @@ public:
         VerifyScope scope(row_invariant_);
         auto& q = devs_[size_t(kOwner)].q;
         dsv41_dspark::launch_concat_target_taps(q, t0, t1, t2, L_.taps_cat, n, kEmbd);
-        project_rows(q, L_.fc, L_.taps_cat, L_.inp_g_raw, n);
+        project_dense(q, L_.fc, L_.taps_cat, L_.inp_g_raw, n, dense_xmx_);
         dsv41_attn::rms_norm_f32(q, L_.inp_g_raw, L_.enc_norm, L_.inp_g, n, kEmbd, rms_eps_);
         for (const Stage& st : L_.stage) {
-            project_rows(q, st.wkv, L_.inp_g, L_.inj_kv_raw, n);
+            project_dense(q, st.wkv, L_.inp_g, L_.inj_kv_raw, n, dense_xmx_);
             dsv41_attn::rms_norm_f32(q, L_.inj_kv_raw, st.kv_norm, L_.inj_kv, n, kHeadDim, rms_eps_);
             dsv41_attn::rope_last64_inplace_f32(q, L_.inj_kv, pos0, nullptr, n, 1, kHeadDim, 0, true);
             dsv41_dspark::write_dspark_injected_kv(q, st.ring, L_.inj_kv, pos0, n);
@@ -250,7 +269,7 @@ public:
         for (int s = 0; s < kStages; ++s) run_stage(s, pos0);
         dsv41_hc::launch_dsv41_hc_collapse_and_rmsnorm(q, L_.streams, L_.pre_prev, L_.out_norm, L_.hc_out, L_.head_in,
                                                        uint32_t(B_), dsv41_hc::D, rms_eps_);
-        project_rows(q, output_w_, L_.head_in, L_.base_logits, nd);
+        project_dense(q, output_w_, L_.head_in, L_.base_logits, nd, dense_xmx_);
         const bool conf = p_min_ > 0.0f;
         dsv41_dspark::MarkovDeviceArgs a;
         a.anchor = anchor;
@@ -677,15 +696,16 @@ private:
     void attention(const Stage& st, int pos0) {
         using namespace dsv41_graph_detail;
         auto& q = devs_[size_t(kOwner)].q;
-        project_rows(q, st.wq_a, L_.cur, L_.qa, B_);
+        project_dense(q, st.wq_a, L_.cur, L_.qa, B_, dense_xmx_);
         dsv41_attn::rms_norm_f32(q, L_.qa, st.q_a_norm, L_.qr, B_, kQLora, rms_eps_);
-        project_rows(q, st.wq_b, L_.qr, L_.q, B_);
+        project_dense(q, st.wq_b, L_.qr, L_.q, B_, dense_xmx_);
         dsv41_attn::rope_last64_inplace_f32(q, L_.q, pos0, nullptr, B_, kHeads, kHeadDim, 0, true);
-        project_rows(q, st.wkv, L_.cur, L_.kv_raw, B_);
+        project_dense(q, st.wkv, L_.cur, L_.kv_raw, B_, dense_xmx_);
         dsv41_attn::rms_norm_f32(q, L_.kv_raw, st.kv_norm, L_.kv, B_, kHeadDim, rms_eps_);
         dsv41_attn::rope_last64_inplace_f32(q, L_.kv, pos0, nullptr, B_, 1, kHeadDim, 0, true);
         dsv41_dspark::attend_dspark_block(q, st.ring, L_.q, L_.kv, st.attn_sinks, pos0, B_, L_.win_scratch, L_.attn);
-        project_attn_out(q, st.wo_a, st.wo_b, L_.attn, L_.grp_in, L_.grp_out, L_.cat, L_.attn_out, B_);
+        project_attn_out_dense(q, st.wo_a, st.wo_b, L_.attn, L_.grp_in, L_.grp_out, L_.cat, L_.attn_out,
+                               B_, dense_xmx_);
     }
 
     // Pre-weighted rows for the communicator: per hit gate / up / clamp(10) / down (MXFP4 GEMMs are row-invariant
@@ -728,10 +748,10 @@ private:
         dsv41::launch_dsv41_route_topk(q, L_.router_logits, st.exp_probs_b, ids, w, B_, dsv41_dspark::kExperts,
                                        kTopK, w_scale_, 1e-20f);
         const auto shared = [&] {
-            project_rows(q, st.sh_gate, L_.cur, L_.sh_g, B_);
-            project_rows(q, st.sh_up, L_.cur, L_.sh_u, B_);
+            project_dense(q, st.sh_gate, L_.cur, L_.sh_g, B_, dense_xmx_);
+            project_dense(q, st.sh_up, L_.cur, L_.sh_u, B_, dense_xmx_);
             dsv41::launch_dsv41_swiglu_clamp(q, L_.sh_g, L_.sh_u, L_.sh_a, size_t(B_) * kFf, kSwigluClamp);
-            project_rows(q, st.sh_down, L_.sh_a, L_.sh_out, B_);
+            project_dense(q, st.sh_down, L_.sh_a, L_.sh_out, B_, dense_xmx_);
         };
         const bool overlap = comm_.overlap_enabled();
         if (comm_.can_gpu_route_dspark_ep6(B_)) {
@@ -796,6 +816,7 @@ private:
     float rms_eps_ = 1e-20f, hc_eps_ = 1e-6f;
     int hc_iters_ = 20;
     bool row_invariant_ = true;
+    bool dense_xmx_ = false;
     float w_scale_ = 1.5f, p_min_ = 0.0f;
     int min_nd_ = 1;
     uint64_t test_reject_every_ = 0;
