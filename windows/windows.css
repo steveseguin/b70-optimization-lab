@@ -110,6 +110,7 @@ footer { margin: 0; font: 700 14px/1.6 var(--body); padding-block: 26px; }
   .actions .button { flex: 1 1 130px; padding: 10px 6px; }
   .site-nav nav a { font-size: 12px; }
   .availability { padding: 16px; }
+  #switcher { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
   #switcher button { padding: 10px 8px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
