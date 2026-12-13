@@ -488,6 +488,78 @@ The [original v1.5 contributor report](https://github.com/steveseguin/b70-optimi
 covers a 22,334-token Qwen4 replay in balanced mode with Q8_0 KV and a 4,096 MiB cache.
 Keep replay latency separate from fresh-prompt performance.
 
+### Exact-prefix checkpoints on disk (Dense `--serve` workers)
+
+The host cache disappears when a worker exits. To unload a worker and pick up a long
+prompt later without reading it again
+([Issue #416](https://github.com/steveseguin/b70-optimization-lab/issues/416)),
+start the worker with a checkpoint directory:
+
+```bash
+arcane/build/b70_engine --model "$MODEL" --serve --prefix-cache-dir "$HOME/.cache/arcane-pckpt" \
+  [--prefix-cache-max-bytes 536870912]
+```
+
+The feature is off unless `--prefix-cache-dir` is given. Without it the worker writes no files
+and reports `prefix_ckpt=0`. `--prefix-cache-max-bytes` defaults to 536,870,912 bytes (512 MiB)
+and needs `--prefix-cache-dir`. An empty directory, a path that exists but is not a directory, or a
+byte budget of 0 or a value that is not an unsigned integer stops the worker with exit status 2.
+
+`@@CAP ... prefix_ckpt=1` appears only when the worker can resume exactly. That requires a Dense
+llama, qwen2, qwen3, phi3 or minicpm5 model with no experts, one card, `--slots 1`, `--mode
+lossless`, FP16 KV, no image encoder and no drafting or prompt lookup. Any other launch, including
+every Inkling worker, which has its own `--cache-save` / `--cache-load` files, reports `prefix_ckpt=0`
+and logs the reason on stderr. On such a worker, `PC` answers `@@ERR no_prefix_ckpt`.
+
+| Command | Reply | Effect |
+| --- | --- | --- |
+| `PC save <id>` | `@@PCOK save <id> positions=<n> bytes=<file> ms=<t> evicted=<k>` | Saves the live sequence minus its last position (`n = cur_pos - 1`, at least 2 positions needed). Replaces an older checkpoint with the same id. |
+| `PC load <id>` | `@@PCOK load <id> positions=<n> bytes=<file> ms=<t>` or `@@PCMISS <reason> <t>` | Needs an empty sequence (`R` first). Reads and checks the file, then stages it for the next `F`. The KV cache is not touched and `cur_pos` stays 0. |
+| `PC delete <id>` | `@@PCOK delete <id> removed=<0\|1>` | Removes one checkpoint. A later load reports `not_found`. |
+| `PC purge` | `@@PCOK purge removed=<n>` | Removes every checkpoint file in the directory. Other files are left alone. |
+
+After `PC load`, send the full prompt with `F <all IDs>`. If the prompt starts with the
+saved tokens and has at least one more token, the worker copies the saved rows back to the card
+and evaluates only the rest. In that case `@@FED <count> <next> <ms> restored=N eval=M restore_ms=T`
+reports `restored` = saved positions and `eval` = count − restored. Any other prompt runs as a normal
+cold prefill (`restored=0`). The staged file is used by that one `F` or dropped. `R`, `O`, `J` and a
+failed `F` also drop it.
+
+The two times measure different things. `ms` in `@@PCOK load` is reading the file from disk and
+checking it. `restore_ms` in `@@FED` is the copy from host memory to the card.
+
+A checkpoint stops one token short of the sequence on purpose. The resumed `F` always evaluates at
+least the last prompt token, so the logits and the sampler state come from the model and not from
+the file. Greedy and seeded (`S`) output therefore match a cold run of the same prompt.
+
+`@@PCMISS` reasons:
+
+| Reason | Meaning |
+| --- | --- |
+| `not_found` | No checkpoint with that id. |
+| `corrupt` | Truncated file, bad header, checksum mismatch, or token ids outside the vocabulary. |
+| `model_mismatch` | Different weights file (size and sampled SHA-256), architecture or hyperparameters. |
+| `tokenizer_mismatch` | Different tokenizer or GGUF metadata. |
+| `option_mismatch` | Different engine build, prefill path, KV layout, quality mode, RoPE factors, format version or byte order. |
+| `ctx_too_small` | The checkpoint does not fit this worker's `--ctx`. |
+
+A load checks everything before it changes any state, so a miss leaves the worker as it was. Ids are
+1 to 64 characters from `A-Z a-z 0-9 . _ -` and cannot be `.` or `..`. Other ids, such as
+`../x` or `a/b`, are refused with `@@ERR bad_request`. A save that would exceed
+`--prefix-cache-max-bytes` by itself returns `@@ERR prefix_ckpt_too_large bytes=<n> max_bytes=<m>`
+and leaves the directory unchanged. Otherwise the oldest checkpoints (by modification time; a
+load refreshes it) are removed until the new one fits.
+
+The directory is created with mode 0700 if it does not exist. Each checkpoint is one file,
+`ckpt_<sha256(id) in hex>.arcpckp`, with mode 0600. It is written to a temporary file and then
+renamed, so a crash never leaves a partial checkpoint under its real name. The format (`ARCPCKP1`,
+version 1) is a little-endian header followed by the tokens, the FP16 K/V rows and a SHA-256 of the
+whole file. The header holds the weights, tokenizer and runtime identities and its own SHA-256. The
+tokens and K/V rows use the writer's byte order, which the header records. The engine build is part
+of the identity, so rebuilding `b70_engine` turns existing checkpoints into `option_mismatch`. Size
+the budget from the KV cost per position. The file stores `4 × n_layers × n_kv_heads × head_dim` bytes
+per position, plus 4 bytes for its token id.
+
 ## Experimental Arc B580/B570 developer build (Battlemage G21)
 
 The Arc Pro B70 build defaults to `intel_gpu_bmg_g31`. For kernel development on

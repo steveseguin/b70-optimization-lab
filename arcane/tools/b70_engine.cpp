@@ -21,6 +21,7 @@
 #include "b70_cli_args.hpp"
 #include "tokenizer_pipe.hpp"
 #include "platform.hpp"
+#include "dense_prefix_ckpt.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -179,22 +180,65 @@ static bool serve_host_cache_active(const b70::NativeInklingEngine& eng) {
     return eng.host_cache_active();
 }
 
+// Wave-18N (Issue #416): the --prefix-cache-dir session of a UniversalEngine worker, or nullptr with the reason on
+// stderr (@@CAP prefix_ckpt=0) when this model or launch cannot resume exactly.
+static std::unique_ptr<b70::pckpt::Session> open_prefix_ckpt(b70::UniversalEngine& eng, const b70::GGUFTokenizer* tok,
+                                                             const std::string& model_path, const std::string& dir,
+                                                             uint64_t max_bytes) {
+    namespace pc = b70::pckpt;
+    auto off = [](const std::string& why) -> std::unique_ptr<pc::Session> {
+        std::fprintf(stderr, "[b70_engine] prefix checkpoints off (prefix_ckpt=0): %s\n", why.c_str());
+        return nullptr;
+    };
+    if (!eng.graph) return off("no graph");
+    if (eng.cards.size() != 1) return off("they need one card");
+    if (eng.wide_slots != 1) return off("they need --slots 1");
+    if (eng.q8_kv) return off("they need FP16 KV");
+    if (eng.mode != b70::QualityMode::Lossless) return off("they need --mode lossless");
+    if (eng.cfg.expert_count != 0) return off("they need a dense model (no experts)");
+    if (eng.graph->supports_vision()) return off("they are not available with an image encoder");
+    if (eng.mtp_draft_count() != 0) return off("they need drafting and prompt lookup off");
+    pc::Identity id;
+    std::string err;
+    if (!pc::sample_file_digest(model_path, id.weights.file_size, id.weights.sample, err))
+        return off("cannot fingerprint " + model_path + ": " + err);
+    pc::set_model_fields(id.weights, eng.cfg);
+    if (tok) {
+        id.tokenizer.has_tokenizer = 1;
+        id.tokenizer.tokenizer = pc::tokenizer_digest(*tok);
+    }
+    id.tokenizer.has_gguf_meta = pc::gguf_metadata_digest(model_path, id.tokenizer.gguf_meta) ? 1 : 0;
+    std::string why;
+    auto ops = pc::make_dense_graph_ops(*eng.graph, why);   // other_models_tu.cpp
+    if (!ops) return off(why);
+    auto session = std::make_unique<pc::Session>(pc::StoreConfig{dir, max_bytes}, std::move(id), std::move(ops));
+    std::fprintf(stderr, "[b70_engine] prefix checkpoints on: dir=%s max_bytes=%llu (PC save|load|delete <id>, PC purge)\n",
+                 dir.c_str(), static_cast<unsigned long long>(max_bytes));
+    return session;
+}
+
+// prefix_ckpt (Wave-18N): the PC command session, UniversalEngine only; every other engine answers no_prefix_ckpt.
 template <class Engine>
-static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
+static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok, b70::pckpt::Session* prefix_ckpt = nullptr) {
     // One worker per loaded model. Finish tokenizer validation before @@CAP,
     // outside any TP work, even when the graph supports constrained heads.
     b70::EngineJson json(*eng.graph, eng.cfg, tok);
     // g2=1 stays first for older parsers. sampling=1 only when this graph honours non-greedy S.
     // Wave-14A (#128): wide_mask=1 -> WN accepted (any wide graph; the default ignores the mask), slot_chunk=1 ->
     // WC accepted. Older parsers ignore unknown k=v tokens.
+    // Wave-18N (#416): prefix_ckpt=1 -> PC save|load|delete <id> and PC purge (--prefix-cache-dir Dense workers).
     const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
     const bool video_ok = eng.graph->supports_video();
-    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d video=%d json_schema=%d%s\n",
+    b70::pckpt::Session* ckpt = nullptr;
+    if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
+    else (void)prefix_ckpt;
+    std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d lookup=%d video=%d json_schema=%d"
+                " prefix_ckpt=%d%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
-                json.supported() ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
+                json.supported() ? 1 : 0, ckpt ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -236,6 +280,21 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
             try { eng.reset(); } catch (...) {}
             reply("@@BYE");
             break;
+        } else if (cmd == "PC") {
+            // Wave-18N (#416): exact-prefix disk checkpoints. PC load stages a file for the next F (cur_pos stays 0);
+            // that F restores rows [0, positions) when its prompt extends the saved tokens and evaluates the rest.
+            if (!ckpt) {
+                reply("@@ERR no_prefix_ckpt");
+                continue;
+            }
+            if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
+                const b70::pckpt::Reply r = ckpt->handle(fields, {needs_reset, pending_tok, json.active()});
+                if (r.sequence_failed) {
+                    needs_reset = true;
+                    pending_tok = -1;
+                }
+                reply(r.line);
+            }
         } else if (cmd == "V" && fields.size() > 1) {
             // Bare V is the existing tokenizer vocabulary request.
             if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
@@ -269,6 +328,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
         } else if (b70::tokenizer_pipe::handle(fields, tok, reply)) {
             // V/E/E0/TC/D only touch the tokenizer, never the decode graph (shared with arcane_tokenizer).
         } else if (cmd == "O") {
+            if (ckpt) ckpt->disarm();   // an option change drops a staged PC load
             int val = 0;
             if (fields.size() != 3 || !b70::cli::parse_int(fields[2], val)) {
                 reply("@@ERR bad_option");
@@ -302,6 +362,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 reply("@@OK");
             }
         } else if (cmd == "J") {
+            if (ckpt) ckpt->disarm();   // as does any J
             if (needs_reset) {
                 reply("@@ERR needs_reset");
             } else if (eng.cur_pos > 0 || pending_tok >= 0) {
@@ -362,6 +423,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok) {
                 reply("@@ERR failed I: " + one_line(e.what()));
             }
         } else if (cmd == "F") {
+            // A staged PC load is consumed by the graph's prefill or dropped here, whatever this F's outcome.
+            struct DropStaged {
+                b70::pckpt::Session* s;
+                ~DropStaged() { if (s) s->disarm(); }
+            } drop_staged{ckpt};
             std::vector<int32_t> toks;
             // Ids of pictures registered with I (ModelGraphBase::is_picture) are taken in a prompt; any other id >= vocab is
             // refused with parse_token_fields' own message.
@@ -1038,6 +1104,10 @@ int main(int argc, char** argv) {
     std::string draft_path;
     std::string vision_path;
     std::string cache_load, cache_save;   // M7: Inkling-2 prefix state files (--cache-load / --cache-save)
+    // Wave-18N (#416): Dense --serve exact-prefix checkpoint directory and byte budget (PC save|load).
+    std::string prefix_cache_dir;
+    uint64_t prefix_cache_max_bytes = b70::pckpt::kDefaultMaxBytes;
+    bool prefix_cache_max_given = false;
     std::string dflash_dir;   // Wave-8B: native Qwen4 DFlash-2 drafter (safetensors dir); --spec = max drafts
     int spec_k = -1;
     bool force_wide = false;
@@ -1154,6 +1224,24 @@ int main(int argc, char** argv) {
                 return 2;
             }
             out = argv[++i];
+        }
+        else if (a == "--prefix-cache-dir") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::fprintf(stderr, "ERROR: --prefix-cache-dir needs a directory path\n");
+                return 2;
+            }
+            prefix_cache_dir = argv[++i];
+        }
+        else if (a == "--prefix-cache-max-bytes") {
+            uint64_t v = 0;
+            if (i + 1 >= argc || !parse_sampling_u64(argv[i + 1], v) || v == 0) {
+                std::fprintf(stderr, "ERROR: --prefix-cache-max-bytes needs an unsigned integer > 0 (got '%s')\n",
+                             i + 1 < argc ? argv[i + 1] : "");
+                return 2;
+            }
+            ++i;
+            prefix_cache_max_bytes = v;
+            prefix_cache_max_given = true;
         }
         else if (a == "--mtp-weights" || a == "--dflash") {
             if (i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
@@ -1319,7 +1407,9 @@ int main(int argc, char** argv) {
             std::printf("Arcane Xe-LPG SIMD worker (experimental, one GPU, dense GGUF only)\n"
                         "Architectures: llama, qwen2, qwen3, phi3, minicpm5\n"
                         "Usage: %s --model <file.gguf> [--card 0] [--ctx 8192] [--gen 64]\n"
-                        "       --chat <message> | --prompt <text> | --tokens <ids> | --serve\n", command);
+                        "       --chat <message> | --prompt <text> | --tokens <ids> | --serve\n"
+                        "       [--prefix-cache-dir <dir> [--prefix-cache-max-bytes <n>]]  (--serve: PC save|load <id>)\n",
+                        command);
 #else
             std::printf(
                 "%s — Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
@@ -1364,6 +1454,10 @@ int main(int argc, char** argv) {
                 "                    but rounds the partial sums, so it is refused with lossless\n"
                 "                  [--p2p auto|off | --no-p2p] (B70_TP_P2P; default auto: direct GPU P2P on TP > 1 with\n"
                 "                    automatic host-staging fallback; CLI overrides B70_TP_P2P when specified)\n"
+                "                  [--prefix-cache-dir <dir> [--prefix-cache-max-bytes <n>]] (--serve, default 536870912 bytes)\n"
+                "                    exact-prefix KV checkpoints on disk for Dense llama/qwen2/qwen3/phi3/minicpm5 on one\n"
+                "                    card, --slots 1, lossless, FP16 KV, lookup off (@@CAP prefix_ckpt=1): PC save <id>,\n"
+                "                    PC load <id> (then F <prompt>), PC delete <id>, PC purge\n"
                 "                  [--serve | --wide-bench 1..64 --gen 64 | --print-dispatch |\n"
                 "                   --prompt \"text\" | --chat \"user msg\" [--system \"sys\"] [--think|--no-think]\n"
                 "                     [--reasoning-effort off|low|high|xhigh] (qwen4exp: official chat_template.jinja\n"
@@ -1407,6 +1501,19 @@ int main(int argc, char** argv) {
     if (model_path.empty()) {
         std::fprintf(stderr, "ERROR: --model <path.gguf> is required\n");
         return 2;
+    }
+    if (prefix_cache_max_given && prefix_cache_dir.empty()) {
+        std::fprintf(stderr, "ERROR: --prefix-cache-max-bytes needs --prefix-cache-dir <dir>\n");
+        return 2;
+    }
+    if (!prefix_cache_dir.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(prefix_cache_dir, ec) && !std::filesystem::is_directory(prefix_cache_dir, ec)) {
+            std::fprintf(stderr, "ERROR: --prefix-cache-dir %s exists and is not a directory\n", prefix_cache_dir.c_str());
+            return 2;
+        }
+        if (!serve)
+            std::fprintf(stderr, "[b70_engine] WARN: --prefix-cache-dir is used by --serve workers only; ignored\n");
     }
     // Cards, slots and sizes are checked before anything is printed or loaded (--print-dispatch included).
     std::vector<int> cards;
@@ -1590,7 +1697,16 @@ int main(int argc, char** argv) {
         }
         if (serve) {
             eng.set_spec_stats(true);  // per-request DFlash-2 AL / acceptance lines on stderr
-            run_serve_loop(eng, tok);
+            std::unique_ptr<b70::pckpt::Session> prefix_ckpt;
+            if (!prefix_cache_dir.empty()) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(eng)>, b70::UniversalEngine>) {
+                    prefix_ckpt = open_prefix_ckpt(eng, tok, model_path, prefix_cache_dir, prefix_cache_max_bytes);
+                } else {
+                    std::fprintf(stderr, "[b70_engine] prefix checkpoints off (prefix_ckpt=0): %s has its own "
+                                         "--cache-save / --cache-load files\n", eng.cfg.arch.c_str());
+                }
+            }
+            run_serve_loop(eng, tok, prefix_ckpt.get());
             return 0;
         }
 
@@ -2066,7 +2182,9 @@ int main(int argc, char** argv) {
                             : !dflash_dir.empty() ? spec_k
                             : (is_qwen35_family && qwen35_mtp_k > 0 ? qwen35_mtp_k
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s lookup=%d\n",
+        const std::string prefix_disp = prefix_cache_dir.empty() ? std::string()
+            : " prefix_cache_dir=" + prefix_cache_dir + " prefix_cache_max_bytes=" + std::to_string(prefix_cache_max_bytes);
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s lookup=%d%s\n",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
@@ -2074,7 +2192,7 @@ int main(int argc, char** argv) {
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
                     vision_path.empty() ? "none" : vision_path.c_str(),
-                    effective_lookup_k);
+                    effective_lookup_k, prefix_disp.c_str());
         return 0;
     }
 #if defined(__linux__)

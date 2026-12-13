@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -182,6 +183,7 @@ public:
         const TensorInfo* rope_ti = (slot_ctx > cfg.orig_ctx_len)
             ? gguf.find("rope_factors_long.weight")
             : gguf.find("rope_factors_short.weight");
+        rope_factor_kind_ = rope_ti ? (slot_ctx > cfg.orig_ctx_len ? 2 : 1) : 0;
 
         for (int r = 0; r < tp; ++r) {
             const MappedFile* mf_r = (r == tp - 1) ? mf : nullptr;
@@ -437,10 +439,20 @@ public:
     bool supports_host_prefill() const override { return true; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        // Wave-18N: a checkpoint staged by PC load lives until this prefill at most. Take it before anything can throw.
+        std::optional<PrefixCkptArmed> armed;
+        if (armed_ckpt_) {
+            armed.emplace(std::move(*armed_ckpt_));
+            armed_ckpt_.reset();
+        }
         const int start = cur_pos;
         if (n > size_t(slot_ctx - start)) throw std::runtime_error("Dense: context limit exceeded");
         validate_input_tokens(tokens, n);
         if (lookup_draft_k_ > 0) lookup_hist_.reserve(size_t(start) + n);
+        if (ckpt_enabled_) {
+            if (start == 0) ckpt_hist_.clear();
+            ckpt_hist_.reserve(size_t(start) + n);   // the guard below must not allocate
+        }
         // A restored prefix bypasses forward_chunk. Include it exactly once, even on partial prefill.
         struct PrefillGuard {
             DenseGraph& g;
@@ -449,13 +461,35 @@ public:
             ~PrefillGuard() {
                 g.in_prefill_ = false;
                 const int committed = g.cur_pos - start;
-                if (g.lookup_draft_k_ > 0 && committed > 0)
-                    g.lookup_hist_.insert(g.lookup_hist_.end(), tokens, tokens + committed);
+                if (committed <= 0) return;
+                if (g.lookup_draft_k_ > 0) g.lookup_hist_.insert(g.lookup_hist_.end(), tokens, tokens + committed);
+                if (g.ckpt_enabled_) g.ckpt_hist_.insert(g.ckpt_hist_.end(), tokens, tokens + committed);
             }
         } guard{*this, start, tokens};
         in_prefill_ = true;
+        int32_t next_tok = -1;
+        if (armed && armed->resume && armed->resume(*this, *armed, tokens, n, max_chunk, next_tok)) return next_tok;
+        armed.reset();   // another prompt (or too short): release the host copy, never touch the KV, prefill cold
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
+    // ---- Wave-18N (Issue #416) exact-prefix disk checkpoints: b70_engine --prefix-cache-dir, `PC save|load <id>`.
+    // Off by default. Only the adapter in other_models_tu.cpp (runtime/dense_prefix_ckpt.hpp) sets ckpt_enabled_;
+    // while it is false no token history is kept, nothing is copied and nothing reaches the disk.
+    // A save keeps K/V rows [0, cur_pos - 1). A resume restores them and evaluates the rest of the prompt (at least its
+    // last token), so logits, the next token and the sampler position always come from the model.
+    struct PrefixCkptArmed {
+        uint32_t positions = 0;
+        uint32_t prefill_flags = 0;              // ckpt_prefill_flags() when the file was validated
+        std::vector<int32_t> tokens;             // the prompt rows [0, positions) the KV belongs to
+        PageAlignedBuffer<uint8_t> payload;      // K/V rows [0, positions), hc_visit(0, positions) order, pageable
+        double io_ms = 0.0;                      // disk read + validation (already reported by @@PCOK load)
+        // Set by ckpt_arm() to ckpt_resume_staged: false (nothing touched) unless this prefill extends the staged
+        // tokens under the same levers; true after restoring the rows and prefilling the rest into next_tok.
+        bool (*resume)(DenseGraph&, PrefixCkptArmed&, const int32_t*, size_t, int, int32_t& next_tok) = nullptr;
+    };
+    bool ckpt_enabled_ = false;
+    std::vector<int32_t> ckpt_hist_;             // tokens behind KV rows [0, cur_pos), kept only while ckpt_enabled_
+    std::optional<PrefixCkptArmed> armed_ckpt_;  // staged by PC load; the next prefill consumes or drops it
     void finish_request() override {
         if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
     }
@@ -499,7 +533,115 @@ public:
     int max_wide_slots() const override { return wide_slots; }
     int slot_ctx_limit() const override { return slot_ctx; }
 
+    // ---- Wave-18N checkpoint helpers (state and the prefill hook are declared with prefill_tokens above).
+    // Bits of dense_prefix_ckpt.hpp kFlag* (static_assert in other_models_tu.cpp): what can change prefill's KV bytes.
+    static constexpr uint32_t kCkptFlagEsimdHcUp = 1u << 0;
+    static constexpr uint32_t kCkptFlagXebit4Int8 = 1u << 1;
+    static constexpr uint32_t kCkptFlagRopeShort = 1u << 2;
+    static constexpr uint32_t kCkptFlagRopeLong = 1u << 3;
+
+    // Fixed at load: one card, one slot, a dense model and FP16 KV ("" when they hold).
+    std::string ckpt_static_block() const {
+        if (tp != 1) return "prefix checkpoints need one card";
+        if (wide_slots != 1) return "prefix checkpoints need --slots 1";
+        if (has_moe || cfg.expert_count != 0) return "prefix checkpoints need a dense model (no experts)";
+        if (q8_kv) return "prefix checkpoints need FP16 KV";
+        return {};
+    }
+    // Runtime levers on top: lossless, prompt lookup off, no J constraint.
+    std::string ckpt_runtime_block() const {
+        if (quality_mode_ != QualityMode::Lossless) return "prefix checkpoints need --mode lossless (O mode 0)";
+        if (lookup_draft_k_ != 0) return "prefix checkpoints need prompt lookup off (O lookup 0)";
+        if (json_active()) return "prefix checkpoints need unconstrained output (J reset)";
+        return ckpt_static_block();
+    }
+    uint32_t ckpt_prefill_flags() const {
+        uint32_t f = 0;
+        if (::b70::esimd_hc_up_enabled()) f |= kCkptFlagEsimdHcUp;
+        if (::b70::xebit4_int8_prefill_enabled()) f |= kCkptFlagXebit4Int8;
+        if (rope_factor_kind_ == 1) f |= kCkptFlagRopeShort;
+        if (rope_factor_kind_ == 2) f |= kCkptFlagRopeLong;
+        return f;
+    }
+    void ckpt_enable(bool on) {
+        ckpt_enabled_ = on;
+        ckpt_hist_.clear();
+        ckpt_hist_.shrink_to_fit();
+        armed_ckpt_.reset();
+    }
+    uint64_t ckpt_payload_bytes(uint32_t positions) {
+        if (positions == 0 || positions > static_cast<uint32_t>(slot_ctx)) return 0;
+        return hc_visit(0, static_cast<int>(positions), [](void*, size_t, size_t, bool) noexcept {});
+    }
+    // K/V rows [0, positions) of a live sequence into pageable host memory (copy waited before returning).
+    void ckpt_snapshot(uint32_t positions, std::vector<int32_t>& tokens, PageAlignedBuffer<uint8_t>& payload) {
+        if (!ckpt_enabled_ || positions == 0 || static_cast<int64_t>(positions) >= cur_pos ||
+            ckpt_hist_.size() != static_cast<size_t>(cur_pos))
+            throw std::logic_error("Dense: prefix checkpoint rows out of range");
+        const size_t bytes = ckpt_payload_bytes(positions);
+        payload.resize(bytes);
+        tokens.assign(ckpt_hist_.begin(), ckpt_hist_.begin() + static_cast<std::ptrdiff_t>(positions));
+        with_host_cache_copy_batch(devs[0].q, [&] {
+            const size_t got = hc_visit(0, static_cast<int>(positions), [&](void* dev, size_t off, size_t n, bool vmm) {
+                hc_copy(0, /*to_dev=*/false, dev, payload.data() + off, n, vmm);
+            });
+            if (got != bytes) throw std::logic_error("Dense: prefix checkpoint layout drift");
+        });
+    }
+    void ckpt_arm(PrefixCkptArmed&& a) noexcept {
+        a.resume = &DenseGraph::ckpt_resume_staged;
+        armed_ckpt_.reset();
+        armed_ckpt_.emplace(std::move(a));
+    }
+    void ckpt_disarm() noexcept { armed_ckpt_.reset(); }
+    bool ckpt_armed() const noexcept { return armed_ckpt_.has_value(); }
+
 private:
+    int rope_factor_kind_ = 0;   // 0 none, 1 rope_factors_short, 2 rope_factors_long (fixed by slot_ctx at load)
+
+    // PrefixCkptArmed::resume. The staged rows are reused only by an empty sequence whose prompt extends them by at
+    // least one token, under the same prefill levers and KV layout; anything else returns false with the KV untouched.
+    // On a match: host -> device restore of rows [0, positions), then the rest of the prompt through the normal prefill
+    // (cur_pos == positions, so no host-cache lookup and chunks start at the first unrestored row).
+    static bool ckpt_resume_staged(DenseGraph& g, PrefixCkptArmed& a, const int32_t* tokens, size_t n, int max_chunk,
+                                   int32_t& next_tok) {
+        const size_t rows = a.positions;
+        if (!g.ckpt_enabled_ || g.cur_pos != 0 || rows == 0 || n <= rows || rows >= static_cast<size_t>(g.slot_ctx) ||
+            a.tokens.size() != rows || !g.ckpt_runtime_block().empty() || a.prefill_flags != g.ckpt_prefill_flags() ||
+            a.payload.count != g.ckpt_payload_bytes(a.positions) || !std::equal(a.tokens.begin(), a.tokens.end(), tokens))
+            return false;
+        const int pos = static_cast<int>(rows);
+        const double t0 = now_s();
+        try {
+            g.hc_before_restore(pos);
+            with_host_cache_copy_batch(g.devs[0].q, [&] {
+                g.hc_visit(0, pos, [&](void* dev, size_t off, size_t bytes, bool vmm) {
+                    g.hc_copy(0, /*to_dev=*/true, dev, a.payload.data() + off, bytes, vmm);
+                });
+            });
+        } catch (...) {
+            try { g.reset(); } catch (...) {}
+            throw;
+        }
+        g.hc_after_restore(pos);
+        const double h2d_ms = (now_s() - t0) * 1e3;
+        a.payload.reset();
+        if (g.hc.active(g.wide_slots)) {
+            try {
+                g.hc.hist.assign(a.tokens.begin(), a.tokens.end());
+                g.hc.hist_ok = true;
+            } catch (...) {
+                g.hc.invalidate();
+            }
+        }
+        a.tokens = {};
+        next_tok = hc_glue::prefill(g, tokens + pos, n - rows, max_chunk, MAX_PREFILL_CHUNK);
+        g.hc.last.restored = rows;
+        g.hc.last.evaluated = n - rows;
+        g.hc.last.restore_ms = h2d_ms;
+        return true;
+    }
+
     // Check the full GGUF rows before any rank computes slice offsets or uploads a weight.
     static void validate_projections(const GGUFFile& gguf) {
         const auto& cfg = gguf.cfg;
@@ -582,6 +724,8 @@ private:
         lookup_.clear();
         sampling_history.clear();
         hc.on_reset();
+        ckpt_hist_.clear();
+        armed_ckpt_.reset();
     }
 
     void forward_rows(const int32_t* tokens, int M, int logits_rows) {
@@ -642,6 +786,7 @@ private:
 
     void commit_tokens(const int32_t* tokens, int n) {
         if (lookup_draft_k_ > 0 && !in_prefill_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
+        if (ckpt_enabled_ && !in_prefill_) ckpt_hist_.insert(ckpt_hist_.end(), tokens, tokens + n);
         cur_pos += n;
         wide_slot_len[0] = cur_pos;
         hc.on_tokens(wide_slots, tokens, n);

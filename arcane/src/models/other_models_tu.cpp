@@ -5,6 +5,7 @@
 
 #include "model_factories.hpp"
 #include "dense_graph.hpp"
+#include "dense_prefix_ckpt.hpp"
 #ifndef B70_XE_LPG
 #include "gemma4_graph.hpp"
 #endif
@@ -80,6 +81,85 @@ void engine_set_shared_multi_gpu(const std::vector<int>& cards) {
 
 void engine_apply_xebit4_int8_prefill(QualityMode m) {
     set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m));
+}
+
+// ---- Wave-18N (Issue #416): the DenseGraph behind b70_engine's PC save|load (runtime/dense_prefix_ckpt.hpp).
+static_assert(DenseGraph::kCkptFlagEsimdHcUp == pckpt::kFlagEsimdHcUp &&
+              DenseGraph::kCkptFlagXebit4Int8 == pckpt::kFlagXebit4Int8 &&
+              DenseGraph::kCkptFlagRopeShort == pckpt::kFlagRopeShort &&
+              DenseGraph::kCkptFlagRopeLong == pckpt::kFlagRopeLong,
+              "DenseGraph and dense_prefix_ckpt.hpp must agree on the prefill flag bits");
+
+namespace {
+
+// Every Dense kernel is instantiated in this TU, so its build stamp changes whenever their arithmetic can: a checkpoint
+// written by another build is an option_mismatch, never a silent reuse.
+#ifdef B70_XE_LPG
+constexpr char kDenseCkptEngineTag[] = "dense/xe-lpg " __DATE__ " " __TIME__;
+#else
+constexpr char kDenseCkptEngineTag[] = "dense/xe2 " __DATE__ " " __TIME__;
+#endif
+
+class DensePrefixCkptOps final : public pckpt::GraphOps {
+public:
+    explicit DensePrefixCkptOps(DenseGraph& g) : g_(g) { g_.ckpt_enable(true); }
+    ~DensePrefixCkptOps() override { g_.ckpt_enable(false); }
+    DensePrefixCkptOps(const DensePrefixCkptOps&) = delete;
+    DensePrefixCkptOps& operator=(const DensePrefixCkptOps&) = delete;
+
+    std::string runtime_block() const override { return g_.ckpt_runtime_block(); }
+    int current_pos() const override { return g_.current_pos(); }
+    int max_ctx() const override { return g_.hc_max_ctx(); }
+    int vocab_size() const override { return g_.cfg.vocab_size; }
+    size_t history_size() const override { return g_.ckpt_hist_.size(); }
+    uint32_t prefill_flags() const override { return g_.ckpt_prefill_flags(); }
+    std::string engine_tag() const override { return kDenseCkptEngineTag; }
+    uint64_t payload_bytes(uint32_t positions) override { return g_.ckpt_payload_bytes(positions); }
+    void snapshot(uint32_t positions, std::vector<int32_t>& tokens, PageAlignedBuffer<uint8_t>& payload) override {
+        g_.ckpt_snapshot(positions, tokens, payload);
+    }
+    void arm(uint32_t positions, std::vector<int32_t>&& tokens, PageAlignedBuffer<uint8_t>&& payload,
+             double io_ms) override {
+        DenseGraph::PrefixCkptArmed a;
+        a.positions = positions;
+        a.prefill_flags = g_.ckpt_prefill_flags();
+        a.tokens = std::move(tokens);
+        a.payload = std::move(payload);
+        a.io_ms = io_ms;
+        g_.ckpt_arm(std::move(a));
+    }
+    void disarm() noexcept override { g_.ckpt_disarm(); }
+    bool armed() const noexcept override { return g_.ckpt_armed(); }
+
+private:
+    DenseGraph& g_;
+};
+
+} // namespace
+
+std::unique_ptr<pckpt::GraphOps> pckpt::make_dense_graph_ops(ModelGraphBase& graph, std::string& why) {
+    auto* g = dynamic_cast<DenseGraph*>(&graph);
+    if (!g) {
+        why = "this architecture does not run on the Dense graph";
+        return nullptr;
+    }
+    if (std::string block = g->ckpt_static_block(); !block.empty()) {
+        why = std::move(block);
+        return nullptr;
+    }
+    if (graph.supports_vision()) {
+        why = "prefix checkpoints are not available with an image encoder";
+        return nullptr;
+    }
+    if (g->quality_mode_ != QualityMode::Lossless) {
+        why = "prefix checkpoints need --mode lossless";
+        return nullptr;
+    }
+    if (g->mtp_draft_count() != 0) {
+        why = "prefix checkpoints need prompt lookup off";
+        return nullptr;
+    }
+    return std::make_unique<DensePrefixCkptOps>(*g);
 }
 
 } // namespace b70

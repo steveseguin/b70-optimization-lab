@@ -159,7 +159,7 @@ void test_q8p(sycl::queue& q, std::mt19937& rng, int N, int K) {
         auto run = [&](bool fast) {
             if (!fast) {
                 launch_gemm(q, GGML_Q8_0_P, weights.p, x.p, y.p, N, K, M, nullptr, false, false, false, false);
-            } else if (M <= 32) {
+            } else if (M <= 32 && N <= 5120) {
                 check(q8p_dpas::launch_q8p_dpas_m8(q, GGML_Q8_0_P, weights.p, x.p, y.p, N, K, M, nullptr, false, N),
                       "Q8P M8 declined");
             } else {
