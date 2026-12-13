@@ -3,7 +3,7 @@
 // Blueprint: notes/2026-12-12-deepseek41-6xb70-blueprint.md. Graph reference: llama.cpp 7d7f0287530b
 // src/models/deepseek41.cpp (graph::graph, build_attention41, build_engram) and llama-graph.cpp (build_moe_ffn).
 //
-// Placement (runtime/dsv41_ep.hpp): rank r holds routed experts [64r, 64r + 64) of EVERY block (EP=6). Everything else
+// Placement (runtime/dsv41_ep.hpp): rank r holds [64r, 64r + 64) unless B70_DSV41_EP_PLACE_FILE remaps it. Everything else
 // in block i lives on dsv41_ep::block_owner(i): 0-7 -> 0, 8-13 -> 1, 14-19 -> 2, 20-27 -> 3, 28-31 -> 4, 32-39 -> 5.
 // token_embd on rank 4 (embedding rows sent once to rank 0), output_norm + output on rank 5. Every KV / top-k source a
 // block reads is on its own card, except KV source 20 for blocks 28-39, which reads a mirror on ranks 4 / 5 that rank 3
@@ -14,11 +14,12 @@
 // block's attention pre, the head with block 39's FFN pre. Engram injects into the streams before block 1 (module 0,
 // rank 0) and block 14 (module 1, rank 2); the NVMe rows of both modules are prefetched before the embedding.
 //
-// Lossless only: FP16 KV (full 16-bit compressed rows and raw windows), FP32 router logits for every M
+// Both modes: FP16 KV (full 16-bit compressed rows and raw windows), FP32 router logits for every M
 // (dsv41_attn::matmul_f32_f32acc, never the FP16 XMX path), BF16 compressor / indexer weights widened exactly to FP32.
-// Row-invariant by default (B70_DSV41_ROW_INVARIANT=1): projections run under VerifyScope in chunks of at most
+// Lossless is row-invariant by default (B70_DSV41_ROW_INVARIANT=1): projections run under VerifyScope in chunks of at most
 // kVerifyChunkMax rows, routed experts with independent M=1 dots, so a token's arithmetic does not depend on how the prompt
 // was split into chunks. EP6 transport moves bytes only; staged and P2P give the same bits (B70_TP_P2P=0 forces staged).
+// Balanced lets launch_gemm select XMX for multi-row prefill. Decode and target verification keep exact rows.
 //
 // Host memory (15 GiB host): 16 MiB pageable staging per loader, one waited copy at a time per queue.
 // Parallel readers release a block only after all six slices land. Include ONLY from mla_moe_tu.cpp.
@@ -197,7 +198,7 @@ struct Dsv41GatherHitRowsKernel : HitKernelProperties {
 };
 
 // Row-invariant projections: under VerifyScope verify_chunk_cap keeps every launch at <= kVerifyChunkMax rows on the
-// M = 1 kernel family; without a scope it returns M unchanged (B70_DSV41_ROW_INVARIANT=0).
+// M = 1 kernel family. Outside verify mode it returns M unchanged.
 inline void project_rows(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
     for (int off = 0; off < M;) {
         const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
@@ -290,6 +291,11 @@ class DeepSeek41Graph final : public ModelGraph {
     ModelConfig cfg;
     int max_ctx = 0, max_chunk = dsv41_graph_detail::kDefaultChunk, cur_pos = 0;
     bool row_invariant = true, trace = false, state_valid = true, packed_router_readback = true;
+    bool balanced_mode_ = false, balanced_fused_hits = true;
+    bool ep_place_active_ = false;
+    std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> placements_;
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> route_trace_{nullptr, &std::fclose};
+    std::mutex route_trace_mutex_;
     bool fused_routed_hits = true, group_routed_hits = true, uniform_cnt_hits = true, fuse_k23_hits = true,
          hits_hist = false, ep_profile = false;
     int gpu_plan_groups = 0;
@@ -376,7 +382,7 @@ class DeepSeek41Graph final : public ModelGraph {
             throw std::invalid_argument("DeepSeek41 needs exactly 6 cards (--cards 0,1,2,3,4,5), got " +
                                         std::to_string(n_cards));
         if (num_slots != 1) throw std::invalid_argument("DeepSeek41 runs one sequence slot (--slots 1)");
-        if (use_q8_kv) throw std::invalid_argument("DeepSeek41 requires lossless FP16 KV (no --kv q8_0)");
+        if (use_q8_kv) throw std::invalid_argument("DeepSeek41 requires FP16 KV (no --kv q8_0)");
         if (cfg.n_layers != kLayers || cfg.nextn_predict_layers != 0 || cfg.n_embd != kEmbd ||
             cfg.n_heads != kHeads || cfg.head_dim != kHeadDim || cfg.rope_dim != kRope || cfg.vocab_size != kVocab ||
             cfg.expert_count != kExperts || cfg.expert_used_count != kTopK || cfg.expert_ff_len != kFf ||
@@ -517,29 +523,31 @@ class DeepSeek41Graph final : public ModelGraph {
         LoadBarrier* barrier = nullptr;
         size_t bytes = 0;
 
-        // Offsets and nbytes are in stored bytes. Widen BF16 backwards in
-        // the same buffer so unread halfwords survive each FP32 write.
-        void read_upload_bytes(const TensorInfo& t, size_t src_off, uint8_t* dst, size_t nbytes) {
-            const bool widen = t.type == GGML_BF16;
-            if (src_off > t.nbytes || nbytes > t.nbytes - src_off || (widen && (nbytes & 1u)))
+        void read_staged(const TensorInfo& t, size_t src_off, uint8_t* buf, size_t nbytes) {
+            if (src_off > t.nbytes || nbytes > t.nbytes - src_off)
                 throw std::invalid_argument("DeepSeek41: invalid upload range for " + t.name);
             const size_t base_off = (t.file_ptr && t.file_ptr->data && t.host_ptr && t.host_ptr >= t.file_ptr->data)
                                         ? size_t(t.host_ptr - t.file_ptr->data)
                                         : SIZE_MAX;
-            const bool pread = barrier && base_off <= t.file_ptr->size && src_off <= t.file_ptr->size - base_off &&
-                               nbytes <= t.file_ptr->size - base_off - src_off;
+            if (barrier && t.file_ptr && base_off <= t.file_ptr->size && src_off <= t.file_ptr->size - base_off &&
+                nbytes <= t.file_ptr->size - base_off - src_off) {
+                t.file_ptr->read_at(buf, nbytes, base_off + src_off);
+            } else {
+                std::memcpy(buf, t.host_ptr + src_off, nbytes);
+                if (!barrier && t.file_ptr) t.file_ptr->release_pages(t.host_ptr + src_off, nbytes);
+            }
+        }
+
+        // Offsets and nbytes are in stored bytes. Widen BF16 backwards in
+        // the same buffer so unread halfwords survive each FP32 write.
+        void read_upload_bytes(const TensorInfo& t, size_t src_off, uint8_t* dst, size_t nbytes) {
+            const bool widen = t.type == GGML_BF16;
+            if (widen && (nbytes & 1u)) throw std::invalid_argument("DeepSeek41: odd BF16 size for " + t.name);
             const size_t step = stage->size() / (widen ? 2 : 1);
             uint8_t* buf = stage->data();
             for (size_t off = 0; off < nbytes; off += step) {
                 const size_t n = std::min(step, nbytes - off);
-                if (pread) {
-                    const uint64_t pos = uint64_t(t.host_ptr - t.file_ptr->data) + src_off + off;
-                    t.file_ptr->read_at(buf, n, pos);
-                } else {
-                    // Sequential mmap fallback, with an explicit throwing wait
-                    // on every chunk (the generic uploader uses queue.wait()).
-                    std::memcpy(buf, t.host_ptr + src_off + off, n);
-                }
+                read_staged(t, src_off + off, buf, n);
                 if (widen) {
                     for (size_t i = n / 2; i-- > 0;) {
                         const float v = bf16_bits_to_f32(rd_u16(buf + 2 * i));
@@ -550,11 +558,10 @@ class DeepSeek41Graph final : public ModelGraph {
                 d->q.memcpy(dst, buf, written);
                 d->q.wait_and_throw();
                 dst += written;
-                if (!barrier && t.file_ptr) t.file_ptr->release_pages(t.host_ptr + src_off + off, n);
             }
         }
 
-        DevWeight upload(const TensorInfo& t, int first, int count) {
+        DevWeight allocate_weight(const TensorInfo& t, int count) {
             DevWeight w;
             w.type = t.type;
             w.K = int(t.ne[0]);
@@ -564,6 +571,11 @@ class DeepSeek41Graph final : public ModelGraph {
             w.expert_bytes = w.row_bytes * size_t(w.N);
             w.nbytes = size_t(count) * w.expert_bytes;
             w.ptr = d->alloc_dev<uint8_t>(w.nbytes);
+            return w;
+        }
+
+        DevWeight upload(const TensorInfo& t, int first, int count) {
+            DevWeight w = allocate_weight(t, count);
             read_upload_bytes(t, size_t(first) * w.expert_bytes, w.ptr, w.nbytes);
             return w;
         }
@@ -580,17 +592,40 @@ class DeepSeek41Graph final : public ModelGraph {
             if (reinterpret_cast<uintptr_t>(w.ptr) & 63u) throw std::runtime_error("DeepSeek41: unaligned " + t.name);
             return w;
         }
-        DevWeight expert_slice(const TensorInfo& t, int rank) {
+        DevWeight expert_slice(const TensorInfo& t, int rank,
+                               const std::array<uint16_t, dsv41_graph_detail::kLocalExperts>* globals = nullptr) {
             using namespace dsv41_graph_detail;
             if (!expert_type_ok(t.type))
                 throw std::invalid_argument("DeepSeek41: unsupported routed-expert type " + shape_str(t) + " for " +
                                             t.name);
             const size_t expert_bytes = ggml_row_bytes(t.type, t.ne[0]) * size_t(t.ne[1]);
-            if (expert_bytes * size_t(kExperts) != t.nbytes || (expert_bytes & 3u))
+            if (!expert_bytes || expert_bytes * size_t(kExperts) != t.nbytes || (expert_bytes & 3u))
                 throw std::invalid_argument("DeepSeek41: routed bank size or alignment mismatch for " + t.name);
             bytes += expert_bytes * size_t(kLocalExperts);
             if (!d) return {};
-            return upload(t, kLocalExperts * rank, kLocalExperts);
+            bool contiguous = true;
+            if (globals)
+                for (int i = 0; i < kLocalExperts; ++i) contiguous &= (*globals)[i] == kLocalExperts * rank + i;
+            if (contiguous) return upload(t, kLocalExperts * rank, kLocalExperts);
+
+            // Pack whole experts into the existing pageable stage in local slot order.
+            // A consecutive run needs one file read, even when it crosses a former rank boundary.
+            const size_t capacity = stage->size() / expert_bytes;
+            if (!capacity) throw std::invalid_argument("DeepSeek41: expert exceeds staging buffer for " + t.name);
+            DevWeight w = allocate_weight(t, kLocalExperts);
+            for (size_t base = 0; base < globals->size(); base += capacity) {
+                const size_t end = std::min(base + capacity, globals->size());
+                for (size_t i = base; i < end;) {
+                    size_t j = i + 1;
+                    while (j < end && (*globals)[j] == (*globals)[j - 1] + 1) ++j;
+                    read_staged(t, size_t((*globals)[i]) * expert_bytes, stage->data() + (i - base) * expert_bytes,
+                                (j - i) * expert_bytes);
+                    i = j;
+                }
+                d->q.memcpy(w.ptr + base * expert_bytes, stage->data(), (end - base) * expert_bytes);
+                d->q.wait_and_throw();
+            }
+            return w;
         }
         // Count the widened device bytes in preflight, even for BF16 sources.
         float* f32(const TensorInfo& t) {
@@ -674,6 +709,10 @@ class DeepSeek41Graph final : public ModelGraph {
         return avail;
     }
 
+    const dsv41_ep::Ep6BlockPlacement* placement_for(int il) const {
+        return ep_place_active_ && !placements_[il].is_identity ? &placements_[il] : nullptr;
+    }
+
     // Everything rank r loads, in load order (also the preflight plan).
     void load_card(const GGUFFile& g, int r, Loader& L, std::vector<Block>& bl,
                    std::vector<std::array<ExpertBank, dsv41_graph_detail::kRanks>>& ex) {
@@ -703,9 +742,11 @@ class DeepSeek41Graph final : public ModelGraph {
         for (int il = 0; il < kLayers; ++il) {
             const std::string p = "blk." + std::to_string(il) + ".";
             ExpertBank& e = ex[il][r];
-            e.gate = L.expert_slice(tensor(g, p + "ffn_gate_exps.weight", {kEmbd, kFf, kExperts}), r);
-            e.up = L.expert_slice(tensor(g, p + "ffn_up_exps.weight", {kEmbd, kFf, kExperts}), r);
-            e.down = L.expert_slice(tensor(g, p + "ffn_down_exps.weight", {kFf, kEmbd, kExperts}), r);
+            const auto* place = placement_for(il);
+            const auto* globals = place ? &place->global_of[r] : nullptr;
+            e.gate = L.expert_slice(tensor(g, p + "ffn_gate_exps.weight", {kEmbd, kFf, kExperts}), r, globals);
+            e.up = L.expert_slice(tensor(g, p + "ffn_up_exps.weight", {kEmbd, kFf, kExperts}), r, globals);
+            e.down = L.expert_slice(tensor(g, p + "ffn_down_exps.weight", {kFf, kEmbd, kExperts}), r, globals);
             if (bl[il].owner == r) load_block(g, bl[il], L);
             if (!L.d) continue;
             if (L.barrier) {
@@ -987,6 +1028,28 @@ class DeepSeek41Graph final : public ModelGraph {
 
     void construct(const GGUFFile& gguf, const std::vector<int>& cards) {
         using namespace dsv41_graph_detail;
+        // A file opts in by itself. Explicit EP_PLACE=0 is the identity control
+        // for a matched run with the same environment and checkpoint.
+        const char* path = std::getenv("B70_DSV41_EP_PLACE_FILE");
+        const bool use_file = env_flag("B70_DSV41_EP_PLACE", path && *path);
+        if (use_file) {
+            if (!path || !*path) throw std::invalid_argument("DeepSeek41: EP_PLACE requires B70_DSV41_EP_PLACE_FILE");
+            placements_ = dsv41_ep::load_ep6_placement_file(path);
+            ep_place_active_ = std::any_of(placements_.begin(), placements_.end(),
+                                           [](const auto& p) { return !p.is_identity; });
+        } else {
+            placements_.fill(dsv41_ep::make_identity_placement());
+        }
+        const char* rtrace = std::getenv("B70_DSV41_ROUTE_TRACE");
+        if (rtrace && *rtrace) {
+            // Exclusive creation prevents truncating a mapped shard or a previous capture.
+            route_trace_.reset(std::fopen(rtrace, "wbx"));
+            if (!route_trace_) throw std::runtime_error(std::string("DeepSeek41: cannot create new route trace ") + rtrace);
+        }
+        std::fprintf(stderr, "[DeepSeek41] EP placement: %s file=%s route_trace=%s\n",
+                     ep_place_active_ ? "per-block" : "identity", use_file ? path : "none",
+                     route_trace_ ? rtrace : "off");
+
         // ---- Six DeviceContexts, one per physical card, with live free-memory reporting.
 #if defined(__linux__)
         setenv("ZES_ENABLE_SYSMAN", "1", 0);
@@ -1123,6 +1186,7 @@ public:
         max_chunk = std::clamp(env_int("B70_DSV41_MAX_CHUNK", kDefaultChunk), 1, kMaxChunk);
         max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
+        balanced_fused_hits = env_flag("B70_DSV41_BALANCED_FUSED_HITS", true);
         fused_routed_hits = env_flag("B70_DSV41_FUSED_HITS", true);
         group_routed_hits = env_flag("B70_DSV41_GROUP_EXPERT_HITS", true);
         uniform_cnt_hits = env_flag("B70_DSV41_HITS_UNIFORM_CNT", true);
@@ -1152,6 +1216,8 @@ public:
     }
 
     ~DeepSeek41Graph() override {
+        if (route_trace_ && std::fclose(route_trace_.release()) != 0)
+            std::fprintf(stderr, "[DeepSeek41] ERROR: failed to flush route trace\n");
         if (n_chunks && ep_comm) {
             std::fprintf(stderr, "[DeepSeek41] %llu chunks, %llu tokens, %.3f s forward | Engram wait %.3f / %.3f ms | "
                          "handoffs %llu, routed hits %llu\n", (unsigned long long)n_chunks,
@@ -1225,7 +1291,7 @@ private:
     // =================================================================================================================
     // Forward
     // =================================================================================================================
-    // Projections: dsv41_graph_detail::project_rows (VerifyScope is active for the whole chunk when row_invariant).
+    // Dense dispatch follows the target pass's VerifyScope.
     static void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
         dsv41_graph_detail::project_rows(q, w, x, y, M);
     }
@@ -1380,6 +1446,11 @@ private:
         }
     }
 
+    // Dense prefill dispatch is independent of the fused per-hit arithmetic.
+    bool independent_hits(int M) const {
+        return row_invariant || verify_rows_ > 0 || M == 1 || (balanced_mode_ && balanced_fused_hits);
+    }
+
     // Each hit is scaled exactly once, in FP32, before the owner combines slots.
     void run_local_experts(const Block& b, int M, int rank, const dsv41_ep::EpRankHit* hits, int n_hits,
                            const float* x, float* out) {
@@ -1389,7 +1460,7 @@ private:
         const ExpertBank& e = experts[size_t(b.il)][size_t(rank)];
         if (n_hits < 1 || n_hits > M * kTopK || M > max_chunk)
             throw std::runtime_error("DeepSeek41: invalid routed hit count");
-        const bool independent = row_invariant || verify_rows_ > 0 || M == 1;
+        const bool independent = independent_hits(M);
         auto can_fuse_type = [&](uint32_t t) {
             return dsv41_hits_iquant_supported(t) && (fuse_k23_hits || !dsv41_hits_k23_type(t));
         };
@@ -1568,11 +1639,14 @@ private:
             dsv41::launch_dsv41_swiglu_clamp(q, rk.sh_g, rk.sh_u, rk.sh_a, size_t(M) * kFf, b.clamp_shexp);
             project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
         };
-        const bool independent = row_invariant || verify_rows_ > 0 || M == 1;
+        const bool independent = independent_hits(M);
         auto can_fuse_type = [&](uint32_t t) {
             return dsv41_hits_iquant_supported(t) && (fuse_k23_hits || !dsv41_hits_k23_type(t));
         };
-        bool all_ranks_fuse_down = independent && fused_routed_hits && !hits_hist &&
+        // GPU target plans assume contiguous expert IDs. Only remapped blocks
+        // and trace collection need host IDs. DSpark has its own route policy.
+        const auto* place = placement_for(b.il);
+        bool all_ranks_fuse_down = !place && !route_trace_ && independent && fused_routed_hits && !hits_hist &&
                                    ep_comm->can_gpu_route_moe_ep6(M);
         for (int r = 0; all_ranks_fuse_down && r < kRanks; ++r) {
             const ExpertBank& er = experts[size_t(b.il)][size_t(r)];
@@ -1613,6 +1687,10 @@ private:
             q.wait_and_throw();
         }
         if (ep_profile) router_d2h_s += now_s() - t_rt0;
+        if (route_trace_) {
+            std::lock_guard lock(route_trace_mutex_);
+            dsv41_ep::write_ep6_route_trace(route_trace_.get(), b.il, M, verify_rows_ > 0, host_ids.data());
+        }
         const bool overlap = ep_comm->overlap_enabled();
         if (!overlap) shared();
         if (hits_hist) {
@@ -1626,7 +1704,7 @@ private:
             [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
                 run_local_experts(b, M, rank, hits, n, x, out);
             },
-            rk.sh_out, rk.moe_out, [&] { if (overlap) shared(); });
+            rk.sh_out, rk.moe_out, [&] { if (overlap) shared(); }, place);
         if (hits_hist) {
             HitsPhaseHist& hp = hist_for(M);
             ++hp.moe_layers;
@@ -1774,7 +1852,8 @@ private:
         }
         verify_rows_ = verify ? M : 0;
         try {
-            VerifyScope scope(row_invariant || verify);
+            const bool force_row_inv = verify || M == 1 || (!balanced_mode_ && row_invariant);
+            VerifyScope scope(force_row_inv);
             k_sel.fill(0);
             last_k_blk = 0;
             last_commit20 = {};
@@ -1983,9 +2062,13 @@ public:
     int slot_ctx_limit() const override { return max_ctx; }
     int max_prefill_chunk() const override { return max_chunk; }
     int active_moe_top_k() const override { return cfg.expert_used_count; }
-    // Lossless only: FP16 KV is fixed at load and there is no pruning or relaxed acceptance.
+    // UniversalEngine calls this after construction and on an empty sequence for O mode.
     bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
-        return mode == static_cast<int>(QualityMode::Lossless);
+        if (cur_pos != 0) return false;
+        if (mode != static_cast<int>(QualityMode::Lossless) && mode != static_cast<int>(QualityMode::Balanced))
+            return false;
+        balanced_mode_ = mode == static_cast<int>(QualityMode::Balanced);
+        return true;
     }
     size_t total_vram_bytes() const override {
         size_t bytes = ep_comm ? ep_comm->total_exchange_bytes() : 0;

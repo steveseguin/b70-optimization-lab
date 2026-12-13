@@ -34,11 +34,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -140,6 +143,18 @@ void read_ep6_router_packet(Queue& q, const std::byte* device, std::byte* pageab
     std::memcpy(weights, pageable + ids_bytes, w_bytes);
 }
 
+// Caller serializes records. Native int32 header followed by global expert IDs
+// in token/slot order, before any rank-local remapping.
+inline void write_ep6_route_trace(std::FILE* file, int layer, int M, bool verify, const int32_t* ids) {
+    if (!file || !ids || M <= 0 || layer < 0 || layer >= kNumBlocks)
+        throw std::invalid_argument("EP6 route trace: invalid record");
+    const int32_t header[] = {layer, M, verify ? 1 : 0};
+    const size_t slots = size_t(M) * kTopK;
+    if (std::fwrite(header, sizeof(header), 1, file) != 1 ||
+        std::fwrite(ids, sizeof(int32_t), slots, file) != slots)
+        throw std::runtime_error("DeepSeek41: route trace write failed");
+}
+
 // Exact blueprint split: 0-7 | 8-13 | 14-19 | 20-27 | 28-31 | 32-39.
 constexpr int block_owner_or_neg(int il) noexcept {
     if (il < 0 || il >= kNumBlocks) return -1;
@@ -163,6 +178,86 @@ static_assert(block_owner_or_neg(20) == 3 && block_owner_or_neg(27) == 3 && bloc
 static_assert(block_owner_or_neg(31) == 4 && block_owner_or_neg(32) == 5 && block_owner_or_neg(39) == 5);
 static_assert(block_owner_or_neg(-1) == -1 && block_owner_or_neg(40) == -1);
 static_assert(block_owner_or_neg(20) == kSource20OwnerRank);
+
+// Target only. The loader and the host router must use opposite directions
+// of the same permutation. DSpark keeps its own unequal rank partitions.
+struct Ep6BlockPlacement {
+    using Table = std::array<std::array<uint16_t, kExpertsPerRank>, kEpRanks>;
+    std::array<uint8_t, kTotalExperts> rank_of{};
+    std::array<uint8_t, kTotalExperts> local_of{};
+    Table global_of{};
+    bool is_identity = true;
+};
+
+inline constexpr Ep6BlockPlacement make_identity_placement() {
+    Ep6BlockPlacement p;
+    for (int e = 0; e < kTotalExperts; ++e) {
+        p.rank_of[e] = uint8_t(e / kExpertsPerRank);
+        p.local_of[e] = uint8_t(e % kExpertsPerRank);
+        p.global_of[p.rank_of[e]][p.local_of[e]] = uint16_t(e);
+    }
+    return p;
+}
+
+inline bool validate_block_placement(const Ep6BlockPlacement::Table& table, Ep6BlockPlacement& out,
+                                     std::string* err = nullptr) {
+    Ep6BlockPlacement p;
+    std::array<bool, kTotalExperts> seen{};
+    for (int r = 0; r < kEpRanks; ++r) {
+        for (int l = 0; l < kExpertsPerRank; ++l) {
+            const int e = table[r][l];
+            if (e >= kTotalExperts || seen[e]) {
+                if (err) *err = (e >= kTotalExperts ? "out-of-range expert " : "duplicate expert ") + std::to_string(e);
+                return false;
+            }
+            seen[e] = true;
+            p.rank_of[e] = uint8_t(r);
+            p.local_of[e] = uint8_t(l);
+            p.is_identity &= e == r * kExpertsPerRank + l;
+        }
+    }
+    p.global_of = table;
+    out = p;
+    return true;
+}
+
+// One rank-major table per block. Parse whole decimal tokens before narrowing.
+inline std::array<Ep6BlockPlacement, kNumBlocks> load_ep6_placement_file(const char* path) {
+    if (!path || !*path) throw std::invalid_argument("EP6 placement: empty path");
+    std::ifstream file(path);
+    if (!file) throw std::invalid_argument(std::string("EP6 placement: cannot open ") + path);
+    std::array<Ep6BlockPlacement, kNumBlocks> blocks;
+    int il = 0, line_no = 0;
+    const auto fail = [&](const std::string& why) {
+        throw std::invalid_argument(std::string(path) + ":" + std::to_string(line_no) + ": EP6 placement: " + why);
+    };
+    for (std::string line; std::getline(file, line);) {
+        ++line_no;
+        std::istringstream row(line);
+        row >> std::ws;
+        if (row.eof() || row.peek() == '#') continue;
+        if (il == kNumBlocks) fail("more than 40 blocks");
+        Ep6BlockPlacement::Table table;
+        std::string word;
+        for (auto& rank : table) {
+            for (auto& e : rank) {
+                if (!(row >> word)) fail("expected 384 expert IDs");
+                unsigned id;
+                const auto end = word.data() + word.size();
+                const auto [ptr, ec] = std::from_chars(word.data(), end, id);
+                if (ec != std::errc{} || ptr != end || id >= kTotalExperts) fail("invalid expert ID " + word);
+                e = uint16_t(id);
+            }
+        }
+        if (row >> word) fail("extra data after 384 expert IDs");
+        std::string err;
+        if (!validate_block_placement(table, blocks[il], &err)) fail(err);
+        ++il;
+    }
+    if (file.bad()) fail("read error");
+    if (il != kNumBlocks) fail("expected 40 blocks, got " + std::to_string(il));
+    return blocks;
+}
 
 struct EpRankHit {
     int token_idx;
@@ -189,7 +284,8 @@ struct Ep6RoutePlan {
 
 // expert_ids / weights are [M, kTopK] row-major. Hits keep (m, k) iteration order inside each rank, so
 // duplicate experts and several hits of one token on one rank are preserved as separate slots.
-inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float* weights, int M) {
+inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float* weights, int M,
+                                         const Ep6BlockPlacement* place = nullptr) {
     if (M < 1) throw std::invalid_argument("build_ep6_route_plan: M must be >= 1");
     if (!expert_ids || !weights) throw std::invalid_argument("build_ep6_route_plan: null ids or weights");
     Ep6RoutePlan plan;
@@ -201,9 +297,9 @@ inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float*
             if (id < 0 || id >= kTotalExperts)
                 throw std::invalid_argument("build_ep6_route_plan: expert id " + std::to_string(id) +
                                             " outside [0, 384) at token " + std::to_string(m));
-            const int rank = id / kExpertsPerRank;
-            plan.rank_hits[static_cast<size_t>(rank)].push_back(
-                EpRankHit{m, k, id % kExpertsPerRank, weights[i]});
+            const int rank = place ? place->rank_of[id] : id / kExpertsPerRank;
+            const int local = place ? place->local_of[id] : id % kExpertsPerRank;
+            plan.rank_hits[static_cast<size_t>(rank)].push_back(EpRankHit{m, k, local, weights[i]});
         }
     }
     return plan;
@@ -1573,9 +1669,10 @@ public:
     template <class Fn, class OnOwnerReady = void (*)()>
     Ep6RoutePlan exchange_moe_ep6(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                   const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
-                                  float* owner_out_dev, OnOwnerReady&& on_owner_ready = []() {}) {
+                                  float* owner_out_dev, OnOwnerReady&& on_owner_ready = []() {},
+                                  const Ep6BlockPlacement* place = nullptr) {
         return exchange_impl<kTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
-                                    owner_shexp_dev, owner_out_dev, on_owner_ready);
+                                    owner_shexp_dev, owner_out_dev, on_owner_ready, place);
     }
 
     // With B70_DSV41_DRAFT_ACTIVATION_SPAN=1 / B70_DSV41_EP_ACTIVATION_SPAN=1, a direct peer callback must not read x rows
@@ -1917,7 +2014,8 @@ private:
     template <int TopK, class Fn, class OnOwnerReady>
     Ep6RoutePlan exchange_impl(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                               const float* host_weights, Fn& run_local_experts, const float* owner_shexp_dev,
-                              float* owner_out_dev, OnOwnerReady& on_owner_ready) {
+                              float* owner_out_dev, OnOwnerReady& on_owner_ready,
+                              const Ep6BlockPlacement* place = nullptr) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
         wait_gpu_route_pending();
         const bool was_preexported = overlap_ && preexport_x_ && (preexported_phase_ == (ex_phase_ ^ 1)) &&
@@ -1939,7 +2037,7 @@ private:
                             !ranges_overlap_bytes(owner_out_dev, nb, owner_shexp_dev, owner_shexp_dev ? nb : 0),
                         "EP6 exchange: output overlaps norm_x or shexp");
         Ep6RoutePlan plan = TopK == kDsparkTopK ? build_dspark_ep6_route_plan(host_ids, host_weights, M)
-                                                : build_ep6_route_plan(host_ids, host_weights, M);
+                                                : build_ep6_route_plan(host_ids, host_weights, M, place);
         const double t0 = now_s();
         const int ph = flip_exchange();
         last_exchange_owner_ = -1;

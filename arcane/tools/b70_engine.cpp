@@ -1326,8 +1326,8 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
-                "                 qwen2, llama, phi3, deepseek41 (DeepSeek-V4.1-Flash: exactly 6 cards, --slots 1, lossless\n"
-                "                 FP16 KV)\n"
+                "                 qwen2, llama, phi3, deepseek41 (DeepSeek-V4.1-Flash: exactly 6 cards, --slots 1,\n"
+                "                 lossless or balanced, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
@@ -1352,6 +1352,7 @@ int main(int argc, char** argv) {
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
                 "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
+                "                    deepseek41 balanced uses XMX dense prefill with FP16 KV (can change tokens)\n"
                 "                    speed   : balanced + MoE top-k pruning (--speed-topk; default 6, but every expert\n"
                 "                              while DFlash-2 drafts) + relaxed speculative acceptance within\n"
                 "                              --speed-delta nats of the target argmax (default 1.50); lossy\n"
@@ -1964,7 +1965,7 @@ int main(int argc, char** argv) {
     }
 
     // Wave-17H: DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly six cards (blocks split 8/6/6/8/4/8,
-    // 64 routed experts of every block per card), one sequence, lossless with FP16 KV only. Checked before
+    // 64 routed experts of every block per card), one sequence, FP16 KV in both supported modes. Checked before
     // --print-dispatch so a wrong topology exits 2 without touching 154 GiB of weights.
     int dsv41_spec_k = 0;   // deepseek41 DSpark depth (0 = no drafter)
     if (detected_arch == "deepseek41") {
@@ -1977,10 +1978,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: deepseek41 runs one sequence (--slots 1, no --wide-bench)\n");
             return 2;
         }
-        if (q8_kv || quality != b70::QualityMode::Lossless) {
-            std::fprintf(stderr, "ERROR: deepseek41 requires lossless FP16 KV (--mode lossless, no --kv q8_0)\n");
+        if (quality != b70::QualityMode::Lossless && quality != b70::QualityMode::Balanced) {
+            std::fprintf(stderr, "ERROR: deepseek41 supports --mode lossless or --mode balanced only (no --mode speed)\n");
             return 2;
         }
+        if (kv_explicit && q8_kv) {
+            std::fprintf(stderr, "ERROR: deepseek41 requires FP16 KV (no --kv q8_0)\n");
+            return 2;
+        }
+        q8_kv = false;  // Override the generic balanced KV default before dispatch and engine construction.
         if (!dflash_dir.empty() || (mtp_explicit && mtp_draft != 0)) {
             std::fprintf(stderr, "ERROR: deepseek41 has no --dflash or --mtp drafter; use --draft <dspark.gguf> "
                                  "[--spec 1..5]\n");
