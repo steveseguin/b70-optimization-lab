@@ -108,6 +108,15 @@ class CatalogTests(LocalModels):
 
     def test_resolved_directory_aliases_are_deduplicated(self):
         (self.models / "dflash-alias").symlink_to(self.radix, target_is_directory=True)
+        # Non-Qwen4 DFlash2 dirs (e.g. Qwen3.8 hidden_size=5120) must never hijack Qwen4 auto-discovery
+        q38 = self.models / "qwen38-27b-dflash2-fp8"
+        q38.mkdir()
+        (q38 / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"], "hidden_size": 5120}))
+        (q38 / "model.safetensors").write_bytes(b"weights")
+        q4_wrong_h = self.models / "other-dflash"
+        q4_wrong_h.mkdir()
+        (q4_wrong_h / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"], "hidden_size": 4096}))
+        (q4_wrong_h / "model.safetensors").write_bytes(b"weights")
         self.assertEqual(catalog.find_qwen4_dflash_dirs(self.xe), [str(self.blaze), str(self.radix)])
 
     def test_quant_search_stops_at_the_enclosing_repository(self):

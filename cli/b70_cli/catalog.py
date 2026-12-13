@@ -531,7 +531,16 @@ def find_qwen4_dflash_dirs(model_path: str | Path | None, *, prefer_dblaze: bool
                 name = d.name.lower()
                 if not any(tag in name for tag in ("qwen4", "dflash", "dblaze")) or d == rp:
                     continue
+                if "qwen38" in name or "qwen3.8" in name:
+                    continue
                 if is_dflash2_dir(d):
+                    try:
+                        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+                        hsz = cfg.get("hidden_size") if isinstance(cfg, dict) else None
+                        if isinstance(hsz, int) and hsz != 2048:
+                            continue
+                    except (OSError, ValueError, UnicodeError):
+                        continue
                     resolved = d.resolve()
                     if resolved != rp:
                         matches.append((("dblaze" in name) != prefer_dblaze, name, str(resolved)))
