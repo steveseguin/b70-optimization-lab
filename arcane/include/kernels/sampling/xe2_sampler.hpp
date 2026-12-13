@@ -394,10 +394,27 @@ inline bool host_resolve_from_candidates(const std::vector<Cand>& merged, uint32
     return true;
 }
 
-// Exact cut by bisection over the 64-bit composite key. `reduce(cut)` must return the
+// Host-only search coordinates. Every valid ID fits below id_bits, so the
+// removed zero bits cannot affect ordering. Device predicates still see full
+// keys, including the unchanged kNoCut sentinel.
+struct BisectionKeySpace {
+    explicit BisectionKeySpace(uint32_t max_id = UINT32_MAX) noexcept
+        : id_bits(std::bit_width(max_id)) {}
+    int top_bit() const noexcept { return 31 + id_bits; }
+    uint64_t expand(uint64_t k) const noexcept {
+        if (id_bits == 32) return k;
+        const uint64_t id_mask = (uint64_t{1} << id_bits) - 1;
+        return ((k >> id_bits) << 32) | (k & id_mask);
+    }
+private:
+    int id_bits;
+};
+
+// Exact cut by bisection over the composite key. `reduce(cut)` must return the
 // cross-rank SUM of shard_mass_le(.., min_p, cut) (integer -> order-independent).
 template <class ReduceFn>
-inline uint64_t host_bisect_cut(ReduceFn&& reduce, const SamplingParams& p, uint64_t total_mass, uint32_t* iters) {
+inline uint64_t host_bisect_cut(ReduceFn&& reduce, const SamplingParams& p, uint64_t total_mass, uint32_t* iters,
+                                BisectionKeySpace key_space = BisectionKeySpace{}) {
     const uint64_t target = top_p_target(total_mass, p.top_p);
     auto pred = [&](uint64_t c) {
         const MassCount mc = reduce(c);
@@ -406,13 +423,13 @@ inline uint64_t host_bisect_cut(ReduceFn&& reduce, const SamplingParams& p, uint
     uint32_t it = 1;
     if (!pred(kNoCut)) { if (iters) *iters = it; return kNoCut; }
     uint64_t res = 0;
-    for (int b = 63; b >= 0; --b) {
+    for (int b = key_space.top_bit(); b >= 0; --b) {
         const uint64_t mid = res | ((1ull << b) - 1ull);
         ++it;
-        if (!pred(mid)) res |= (1ull << b);
+        if (!pred(key_space.expand(mid))) res |= (1ull << b);
     }
     if (iters) *iters = it;
-    return res;
+    return key_space.expand(res);
 }
 
 enum class SamplePath : uint32_t { Greedy, GumbelAll, MinPOnly, HostCandidates, Bisection, Empty };
@@ -1136,6 +1153,17 @@ inline bool tp_batch_bisect_enabled() {
     return on;
 }
 
+// Default-on (Wave-18E / #398 / PR #399): skip unused high token-ID bits in
+// exact TP fallback bisection (e.g. 65 -> 51 probe rounds for Qwen4's 151,936 vocab).
+inline bool tp_narrow_bisect_enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("ARCANE_TP_NARROW_BISECT");
+        return !value || !value[0] ||
+               (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
+    }();
+    return on;
+}
+
 inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
                            const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
                            uint32_t* out, SamplerScratch* scratch = nullptr, const AllowedMaskRows* masks = nullptr) {
@@ -1380,6 +1408,14 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     if (!any_bisect) return;
     // 4) exact bisection over the composite key (single row, or batched across contiguous unresolved rows).
     const bool batch_bisect = tp_batch_bisect_enabled();
+    const bool narrow_cut = tp_narrow_bisect_enabled();
+    uint64_t max_id = narrow_cut ? 0 : UINT32_MAX;
+    if (narrow_cut) {
+        for (const auto& r : ranks)
+            if (r.local_V)
+                max_id = std::max(max_id, uint64_t(r.vocab_offset) + r.local_V - 1);
+    }
+    const BisectionKeySpace key_space{uint32_t(std::min<uint64_t>(max_id, UINT32_MAX))};
     for (uint32_t m = 0; m < M;) {
         if (!needs_bisect[m]) { ++m; continue; }
         uint32_t m_end = m + 1;
@@ -1408,7 +1444,7 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
                 }
                 return acc;
             };
-            const uint64_t cut = host_bisect_cut(reduce, p, total[m], nullptr);
+            const uint64_t cut = host_bisect_cut(reduce, p, total[m], nullptr, key_space);
             gumbel_rows(m, 1, min_p, &cut);
             m = m_end;
             continue;
@@ -1457,16 +1493,16 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
             any_active = any_active || (active != 0);
         }
         if (any_active) {
-            for (int b = 63; b >= 0; --b) {
+            for (int b = key_space.top_bit(); b >= 0; --b) {
                 for (uint32_t j = 0; j < rows; ++j)
-                    bisect_cuts[j] = bisect_active[j] ? (bisect_res[j] | ((1ull << b) - 1ull)) : kNoCut;
+                    bisect_cuts[j] = bisect_active[j] ? key_space.expand(bisect_res[j] | ((1ull << b) - 1ull)) : kNoCut;
                 probe_rows(bisect_cuts.data());
                 for (uint32_t j = 0; j < rows; ++j)
                     if (bisect_active[j] && !pred_j(j, bisect_acc[j])) bisect_res[j] |= (1ull << b);
             }
         }
         for (uint32_t j = 0; j < rows; ++j)
-            bisect_cuts[j] = bisect_active[j] ? bisect_res[j] : kNoCut;
+            bisect_cuts[j] = bisect_active[j] ? key_space.expand(bisect_res[j]) : kNoCut;
         gumbel_rows(m, rows, min_p, bisect_cuts.data());
         m = m_end;
     }

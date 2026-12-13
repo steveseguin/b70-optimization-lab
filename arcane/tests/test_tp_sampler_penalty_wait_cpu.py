@@ -190,6 +190,9 @@ int main(){
  const char* batch_value = std::getenv("ARCANE_TP_BATCH_BISECT");
  const bool batch_bisect = !batch_value || !batch_value[0] ||
                            (std::strcmp(batch_value, "0") != 0 && std::strcmp(batch_value, "false") != 0);
+ const char* narrow_value = std::getenv("ARCANE_TP_NARROW_BISECT");
+ const bool narrow = !narrow_value || !narrow_value[0] ||
+                     (std::strcmp(narrow_value, "0") != 0 && std::strcmp(narrow_value, "false") != 0);
  int bisect_rows = 0;
  for (unsigned R : {1u, 2u, 4u, 6u})
  for (unsigned M : {1u, 2u, 4u, 8u, 16u})
@@ -244,10 +247,10 @@ int main(){
   sample_rows_tp(ranks, M, p, pos.data(), hist, out.data(), &scratch, &mask_rows);
   unsigned waits = 0;
   for (auto& q : qs) { assert(q.state->ops.empty()); waits += unsigned(q.state->throws); }
-  // When pattern == 0 and M >= 2, batched bisection reduces probe launches across M rows from 65*R*M to 65*R.
-  if (pattern == 0 && M >= 2) {
-   assert(sycl::gumbel_probe_calls == (batch_bisect ? 65u * R : 65u * M * R));
-   if (batch_bisect) assert(waits == R * (2u + 65u + 1u));
+  if (pattern == 0) {
+   const unsigned probes = narrow ? 33u + std::bit_width(V - 1) : 65u;
+   assert(sycl::gumbel_probe_calls == probes * R * (batch_bisect ? 1u : M));
+   if (batch_bisect) assert(waits == R * (2u + probes + 1u));
   }
   // Exact cross-check against per-row reference oracle.
   for (unsigned m = 0; m < M; ++m) {
@@ -261,6 +264,28 @@ int main(){
    }
    std::printf("%u ", out[m]);
    ++bisect_rows;
+  }
+ }
+ // Gapped global IDs must not size the coordinate from the total token count.
+ for (uint32_t far : {151616u, UINT32_MAX - 320u})
+ for (unsigned M : {1u, 4u}) for (int top_k : {0, 300}) {
+  constexpr unsigned R = 2, local = 320;
+  std::vector<sycl::queue> qs(R);
+  std::vector<float> flat(M * local, 0.0f);
+  std::vector<RankLogits> ranks{{&qs[0], flat.data(), local, 0}, {&qs[1], flat.data(), local, far}};
+  std::vector<ShardView> oracle{{flat.data(), local, 0}, {flat.data(), local, far}};
+  std::vector<std::vector<int32_t>> hist(M);
+  std::vector<uint64_t> pos(M, 500);
+  std::vector<uint32_t> out(M);
+  SamplingParams p{};
+  p.temperature = 1.0f; p.top_p = .99f; p.top_k = top_k; p.min_p = .05f; p.seed = 9001u;
+  sycl::gumbel_probe_calls = 0;
+  sample_rows_tp(ranks, M, p, pos.data(), hist, out.data());
+  const unsigned probes = narrow ? 33u + std::bit_width(far + (local - 1)) : 65u;
+  assert(sycl::gumbel_probe_calls == probes * R * (batch_bisect ? 1u : M));
+  for (auto id : out) {
+   assert(id == sample_tp_reference(oracle, p, 500, kMaxCand, nullptr, true));
+   std::printf("%u ", id);
   }
  }
  // Exception-safety drain during batched bisection probes
@@ -313,20 +338,24 @@ class PenaltyWaitCPU(unittest.TestCase):
             )
             results = []
             combos = (
-                (None, None, None),
-                ("0", "0", "0"),
-                ("1", "0", "0"),
-                ("1", "1", "0"),
-                ("0", "1", "0"),
-                ("1", "0", "1"),
-                ("1", "1", "1"),
+                (None, None, None, None),
+                ("0", "0", "0", "0"),
+                ("1", "0", "0", None),
+                ("1", "1", "0", None),
+                ("0", "1", "0", None),
+                ("1", "0", "1", None),
+                ("1", "1", "1", None),
+                ("1", "1", "0", "1"),
+                ("1", "1", "1", "1"),
+                ("1", "1", "1", "0"),
             )
-            for wait, bound, batch in combos:
+            for wait, bound, batch, narrow in combos:
                 env = os.environ.copy()
                 for name, value in (
                     ("ARCANE_TP_DEFER_PENALTY_WAIT", wait),
                     ("ARCANE_TP_BOUND_TOPK_CANDIDATES", bound),
                     ("ARCANE_TP_BATCH_BISECT", batch),
+                    ("ARCANE_TP_NARROW_BISECT", narrow),
                 ):
                     env.pop(name, None)
                     if value is not None:

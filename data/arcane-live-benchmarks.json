@@ -1,10 +1,10 @@
 {
-  "version": "v1.8d",
-  "wave": "Wave-18D",
-  "timestamp_utc": "2026-12-13T12:40:00+00:00",
+  "version": "v1.8e",
+  "wave": "Wave-18E",
+  "timestamp_utc": "2026-12-13T13:20:00+00:00",
   "commit": null,
   "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.8d-dense-dpas-prefill-mt-287-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v1.8e-tp-narrow-bisect-398-json-tree-checkpoint-351-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -360,6 +360,14 @@
       "version": "v1.8d",
       "wave": "Wave-18D",
       "timestamp_utc": "2026-12-13T12:40:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.8e-tp-narrow-bisect-398-json-tree-checkpoint-351-receipts.json",
+      "sha256": "0aa1b784aad55e7f2aa8c0c8ede216e537ed7f5035fba55165eed022a05e899f",
+      "version": "v1.8e",
+      "wave": "Wave-18E",
+      "timestamp_utc": "2026-12-13T13:20:00+00:00",
       "commit": null
     }
   ],
@@ -6702,6 +6710,104 @@
         "verified": true,
         "promoted_default": true,
         "parity_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8e-tp-narrow-bisect-398-json-tree-checkpoint-351-receipts.json#/track_a_tp_narrow_bisect_398/qwen4_4x_dflash_abba",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT-Qwen4-35B-A3B",
+      "cards": "4x",
+      "mode": "lossless",
+      "metrics": {
+        "hi_code_off_tok_s": 29.47,
+        "hi_code_on_tok_s": 35.01,
+        "hi_code_off_p95_ms": 34.05,
+        "hi_code_on_p95_ms": 28.85,
+        "hi_math_off_tok_s": 29.34,
+        "hi_math_on_tok_s": 34.65,
+        "hi_math_off_p95_ms": 34.5,
+        "hi_math_on_p95_ms": 30.57,
+        "hi_prose_off_tok_s": 29.28,
+        "hi_prose_on_tok_s": 34.75,
+        "hi_prose_off_p95_ms": 34.42,
+        "hi_prose_on_p95_ms": 29.45,
+        "hi_mean_off_tok_s": 29.36,
+        "hi_mean_on_tok_s": 34.8,
+        "k32_code_off_tok_s": 425.51,
+        "k32_code_on_tok_s": 432.2,
+        "norm_code_off_tok_s": 441.75,
+        "norm_code_on_tok_s": 443.36,
+        "greedy_code_off_tok_s": 475.81,
+        "greedy_code_on_tok_s": 475.0
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true,
+        "parity_sha16_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8e-tp-narrow-bisect-398-json-tree-checkpoint-351-receipts.json#/track_a_tp_narrow_bisect_398/qwen4_4x_dflash_abba/arms_hi_code",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT-Qwen4-35B-A3B",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "arm0_off_tps": 29.53,
+        "arm3_off_tps": 29.41,
+        "arm1_on_tps": 35.08,
+        "arm2_on_tps": 34.94
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true,
+        "parity_sha16_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8e-tp-narrow-bisect-398-json-tree-checkpoint-351-receipts.json#/track_a_tp_narrow_bisect_398/qwen4_4x_m1_mtp0_abba",
+      "model": "Qwen4-35B-A3B-XeBit4 (--mtp 0)",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "hi_code_off_tok_s": 31.12,
+        "hi_code_on_tok_s": 37.24,
+        "hi_code_off_p95_ms": 32.26,
+        "hi_code_on_p95_ms": 26.99,
+        "hi_math_off_tok_s": 31.04,
+        "hi_math_on_tok_s": 37.17,
+        "hi_math_off_p95_ms": 32.31,
+        "hi_math_on_p95_ms": 26.98,
+        "norm_code_off_tok_s": 171.74,
+        "norm_code_on_tok_s": 171.51
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true,
+        "parity_sha16_all_match": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.8e-tp-narrow-bisect-398-json-tree-checkpoint-351-receipts.json#/track_b_json_tree_checkpoint_351/qwen4_4x_dflash_ddtree_schema_abba",
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT-Qwen4-35B-A3B",
+      "cards": "4x",
+      "mode": "lossless",
+      "metrics": {
+        "json_greedy_ops_off_tok_s": 403.15,
+        "json_greedy_ops_on_tok_s": 407.79,
+        "json_greedy_ops_off_p95_ms": 14.03,
+        "json_greedy_ops_on_p95_ms": 12.7,
+        "json_greedy_inc_off_tok_s": 358.07,
+        "json_greedy_inc_on_tok_s": 358.54,
+        "json_seed42_ops_off_tok_s": 403.81,
+        "json_seed42_ops_on_tok_s": 404.43,
+        "json_seed42_inc_off_tok_s": 384.52,
+        "json_seed42_inc_on_tok_s": 384.79
+      },
+      "checks": {
+        "verified": true,
+        "promoted_default": true,
+        "ddtree0_chain_control_parity": true,
+        "all_generated_json_valid": true,
+        "parity_sha16_all_match": true
       }
     }
   ],

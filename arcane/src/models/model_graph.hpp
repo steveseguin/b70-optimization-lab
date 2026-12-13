@@ -6,9 +6,13 @@
 #include "json_schema_mask.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -75,12 +79,49 @@ struct JsonVerifyPlan {
         }
     }
 
+    // Default-on (Wave-18E / #351): reuse parser state checkpoints across valid parent rows
+    // instead of walking every ancestor chain from root during speculative tree verification.
+    static bool json_tree_checkpoint_enabled() {
+        static const bool on = [] {
+            const char* value = std::getenv("ARCANE_JSON_TREE_CHECKPOINT");
+            return !value || !value[0] ||
+                   (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
+        }();
+        return on;
+    }
+
     // Preserve the graph's row numbering for a tree. Exact acceptance cannot
     // enter a rejected edge and ends at a stop. Descendants get a harmless
     // root mask, never an allowed_mask() call on a stopped engine.
     template<class Parent>
     void tree(const json_schema::Engine& root, const int32_t* ver_toks, int M, Parent parent) {
         if (!rows()) return;
+        if (json_tree_checkpoint_enabled()) {
+            if (M <= 1) return;
+            auto cursor = root;
+            std::vector<std::optional<json_schema::detail::State>> states(static_cast<size_t>(M));
+            states[0] = cursor.checkpoint();
+            for (int m = 1; m < M; ++m) {
+                const int p = parent(m);
+                if (p < 0 || p >= m) throw std::invalid_argument("json mask: invalid tree parent");
+                if (states[static_cast<size_t>(p)]) {
+                    cursor.restore_checkpoint(*states[static_cast<size_t>(p)]);
+                    if (cursor.step(ver_toks[m]) && !cursor.stopped()) {
+                        const auto& next_mask = cursor.allowed_mask();
+                        if (mask_has_bit(next_mask)) {
+                            append(next_mask, true);
+                            states[static_cast<size_t>(m)] = cursor.checkpoint();
+                            continue;
+                        }
+                    }
+                }
+                const size_t offset = masks.size();
+                masks.resize(offset + mask_words);
+                std::copy_n(masks.begin(), mask_words, masks.begin() + offset);
+                valid.push_back(false);
+            }
+            return;
+        }
         std::vector<int> path;
         for (int m = 1; m < M; ++m) {
             path.clear();

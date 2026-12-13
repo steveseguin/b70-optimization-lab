@@ -35,6 +35,10 @@
 #include <utility>
 #include <vector>
 
+namespace b70 {
+struct JsonVerifyPlan;
+}
+
 namespace b70::json_schema {
 namespace detail {
 
@@ -1403,6 +1407,15 @@ class Engine {
         if (std::none_of(row.begin(), row.end(), [](auto w) { return w != 0; }))
             throw std::logic_error("json mask invariant failed: no legal next token");
         return row;
+    }
+    friend struct ::b70::JsonVerifyPlan;
+    detail::State checkpoint() const {
+        if (stopped_) throw std::logic_error("json mask: already stopped");
+        return state_;
+    }
+    void restore_checkpoint(const detail::State& state) {
+        state_ = state;
+        stopped_ = false;
     }
 public:
     Engine(Vocabulary vocabulary, Schema schema, std::size_t cache_rows = 256)

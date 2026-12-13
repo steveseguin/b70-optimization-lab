@@ -1,0 +1,165 @@
+{
+  "wave": "Wave-18E",
+  "version": "v1.8e",
+  "release_id": "v1.8e",
+  "label": "Z107",
+  "timestamp_utc": "2026-12-13T13:20:00+00:00",
+  "date": "2026-12-13",
+  "status": "ok",
+  "verified": true,
+  "scope": "Promote narrow TP sampler fallback bisection (ARCANE_TP_NARROW_BISECT=1, #398 / PR #399, +18.12..19.75% high-entropy top_p decode speedup via 65->51 probes) and JSON grammar speculative tree checkpoint reuse (ARCANE_JSON_TREE_CHECKPOINT=1, #351, 2.83x CPU tree plan speedup and +0.07..1.15% live JSON DDTree=1 decode), record #288 real JSON allowed-token histogram (27.5% <= 128 across 502 steps), 0 GPU kernel changes, 0 *gemma4* edits.",
+  "bin_sha256": "31c68f6e5df814878cb6a5e23a7da47f029b81e7f8f56e996aa830428685cec5",
+  "arcane_tokenizer_sha256": "a564a37aeb9448ee263509540a04a485d9ca17f52ee42d1c2cb0b14acbf5a6d5",
+  "klog_t0": "2026-12-13 07:40:20",
+  "total_new_gpu_faults": 0,
+  "prs_and_issues_touched": {
+    "closed": [
+      "PR #399",
+      "#398",
+      "#351"
+    ],
+    "updated": [
+      "#288",
+      "#373"
+    ]
+  },
+  "audits": {
+    "carbon_pro_939bfed2": "Independent read-only C++/SYCL audit rated Wave-18E (BisectionKeySpace, host_bisect_cut, sample_rows_tp, Engine::checkpoint/restore_checkpoint, JsonVerifyPlan::tree, TU coupling, 0 *gemma4* edits) [CLEAN] (0 P0, 0 P1, 0 P2).",
+    "no_gemma4_edits": true,
+    "kernel_fault_baseline": "/tmp/w18e_klog_t0.txt (2026-12-13 07:40:20); TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "zebins_spill_audit": {
+    "b70_engine": {
+      "zebins": 52,
+      "sampler_kernels_audited": 8,
+      "grf_count": 128,
+      "spill_bytes": 0,
+      "priv_bytes": 0,
+      "scratch_bytes": 0
+    },
+    "cpu_tests": {
+      "test_tp_sampler_penalty_wait_cpu": "PASS (10 ARCANE_TP_* flag combos + gapped 32-bit/152K offsets + 65->51 probe assertions)",
+      "test_json_tree_checkpoint_cpu": "PASS (768 randomized 1-8 row trees x 3 modes across -O2 None/1/0/false and ASan/UBSan; cache=81 p50=14.59 us vs 41.25 us baseline [2.83x])",
+      "test_json_schema_mask_unit": "PASS (4,475,592 rank-local masked IDs)",
+      "test_w17b_json_protocol": "PASS (16/16)",
+      "test_w17b_qwen4_json_cpu": "PASS (2/2)",
+      "test_w17c_lookup_polish_cpu": "PASS (344,220 zero-heap checks)"
+    }
+  },
+  "track_a_tp_narrow_bisect_398": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#398",
+    "pr": "#399",
+    "promoted_default": true,
+    "env_flag": "ARCANE_TP_NARROW_BISECT",
+    "probes_qwen4_248320": {
+      "off": 65,
+      "on": 51
+    },
+    "qwen4_4x_dflash_abba": {
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT-Qwen4-35B-A3B",
+      "cards": "4x (0,1,2,3)",
+      "mode": "lossless",
+      "kv": "f16",
+      "hi_code_off_tok_s": 29.47,
+      "hi_code_on_tok_s": 35.01,
+      "hi_code_speedup_pct": 18.8,
+      "hi_code_off_p95_ms": 34.05,
+      "hi_code_on_p95_ms": 28.85,
+      "hi_math_off_tok_s": 29.34,
+      "hi_math_on_tok_s": 34.65,
+      "hi_math_speedup_pct": 18.12,
+      "hi_math_off_p95_ms": 34.5,
+      "hi_math_on_p95_ms": 30.57,
+      "hi_prose_off_tok_s": 29.28,
+      "hi_prose_on_tok_s": 34.75,
+      "hi_prose_speedup_pct": 18.7,
+      "hi_prose_off_p95_ms": 34.42,
+      "hi_prose_on_p95_ms": 29.45,
+      "hi_mean_off_tok_s": 29.36,
+      "hi_mean_on_tok_s": 34.8,
+      "hi_mean_speedup_pct": 18.53,
+      "k32_code_off_tok_s": 425.51,
+      "k32_code_on_tok_s": 432.2,
+      "norm_code_off_tok_s": 441.75,
+      "norm_code_on_tok_s": 443.36,
+      "greedy_code_off_tok_s": 475.81,
+      "greedy_code_on_tok_s": 475.0,
+      "arms_hi_code": {
+        "arm0_off_tps": 29.53,
+        "arm3_off_tps": 29.41,
+        "arm1_on_tps": 35.08,
+        "arm2_on_tps": 34.94
+      },
+      "parity_sha16_all_match": true
+    },
+    "qwen4_4x_m1_mtp0_abba": {
+      "model": "Qwen4-35B-A3B-XeBit4 (--mtp 0)",
+      "cards": "4x (0,1,2,3)",
+      "hi_code_off_tok_s": 31.12,
+      "hi_code_on_tok_s": 37.24,
+      "hi_code_speedup_pct": 19.69,
+      "hi_code_off_p95_ms": 32.26,
+      "hi_code_on_p95_ms": 26.99,
+      "hi_math_off_tok_s": 31.04,
+      "hi_math_on_tok_s": 37.17,
+      "hi_math_speedup_pct": 19.75,
+      "hi_math_off_p95_ms": 32.31,
+      "hi_math_on_p95_ms": 26.98,
+      "norm_code_off_tok_s": 171.74,
+      "norm_code_on_tok_s": 171.51,
+      "parity_sha16_all_match": true
+    }
+  },
+  "track_b_json_tree_checkpoint_351": {
+    "status": "ok",
+    "verified": true,
+    "issue": "#351",
+    "promoted_default": true,
+    "env_flag": "ARCANE_JSON_TREE_CHECKPOINT",
+    "qwen4_4x_dflash_ddtree_schema_abba": {
+      "model": "Qwen4-35B-A3B-XeBit4 + DBlaze-FT-Qwen4-35B-A3B",
+      "cards": "4x (0,1,2,3)",
+      "mode": "lossless",
+      "kv": "f16",
+      "ddtree": 1,
+      "schema_properties": 12,
+      "json_greedy_ops_off_tok_s": 403.15,
+      "json_greedy_ops_on_tok_s": 407.79,
+      "json_greedy_ops_speedup_pct": 1.15,
+      "json_greedy_ops_off_p95_ms": 14.03,
+      "json_greedy_ops_on_p95_ms": 12.7,
+      "json_greedy_inc_off_tok_s": 358.07,
+      "json_greedy_inc_on_tok_s": 358.54,
+      "json_seed42_ops_off_tok_s": 403.81,
+      "json_seed42_ops_on_tok_s": 404.43,
+      "json_seed42_inc_off_tok_s": 384.52,
+      "json_seed42_inc_on_tok_s": 384.79,
+      "ddtree0_chain_control_parity": true,
+      "all_generated_json_valid": true,
+      "parity_sha16_all_match": true
+    }
+  },
+  "default_smoke_unset": {
+    "verified": true,
+    "hi_code_tok_s": 35.12,
+    "greedy_code_tok_s": 487.69,
+    "json_greedy_ops_tok_s": 406.37,
+    "parity_sha16_all_match": true
+  },
+  "issue_288_json_allowed_token_histogram": {
+    "vocab_size": 248320,
+    "total_steps": 502,
+    "min_allowed": 2,
+    "p50_allowed": 245462,
+    "p95_allowed": 245475,
+    "max_allowed": 245475,
+    "eq_1": 0,
+    "from_2_to_8": 82,
+    "from_9_to_32": 32,
+    "from_33_to_128": 24,
+    "from_129_to_256": 0,
+    "gt_256": 364
+  }
+}
