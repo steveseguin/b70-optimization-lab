@@ -1419,6 +1419,17 @@ private:
         const size_t n = ids.size();
         if (n <= 1 || merges_.empty()) return;
 
+        // Two initial IDs have just one candidate; no nodes or heap needed.
+        if (n == 2) {
+            const auto it = merges_.find(pair_key(ids[0], ids[1]));
+            if (it != merges_.end()) {
+                ids[0] = it->second.merged_id;
+                ids.pop_back();
+            }
+            return;
+        }
+
+
         struct Node {
             int32_t id;
             int32_t prev;

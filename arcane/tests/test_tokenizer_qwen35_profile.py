@@ -85,6 +85,12 @@ def local(binary, td):
 
     base = fixture()
     save(base)
+    # Two-ID merge hit and miss, then a longer piece that still uses the heap.
+    short_pieces = [("é", [256]), ("az", [97, 122]), ("café", [99, 97, 102, 256])]
+    for parse_special in (False, True):
+        cases = [(parse_special, text.encode()) for text, _ in short_pieces]
+        assert run(binary, td, "qwen35", cases) == [ids for _, ids in short_pieces]
+
     samples = [(flag, "e\u0301<marker>e\u0301<piece>".encode()) for flag in (True, False)]
     assert run(binary, td, "qwen35", samples) == [
         [256, 257, 256, 258], [256, *b"<marker>", 256, 258],
