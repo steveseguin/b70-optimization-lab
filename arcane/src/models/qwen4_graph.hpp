@@ -1200,6 +1200,7 @@ public:
     // drafts per step picks the depth on the host before the rank threads start, so every rank drafts the
     // same n; greedy acceptance keeps the emitted tokens those of plain decode at any depth.
     bool df2_adaptive = true;
+    bool df2_fast_adapt = true;
     bool df2_tree_adapt = false;
     float df2_tree_e5 = 0.0f;
     float df2_tree_e7 = 0.0f;
@@ -4124,6 +4125,7 @@ private:
         }
         df2_stats = df2_stats || env_flag("B70_DF2_STATS", false);
         df2_adaptive = env_flag("B70_DF2_ADAPTIVE", true);
+        df2_fast_adapt = env_flag("B70_DF2_FAST_ADAPT", true);
         df2_tree_adapt = env_flag("B70_DF2_TREE_ADAPT", cfg.is_xebit4_hf && tp > 1);
         auto tree_threshold = [](const char* key) {
             const char* s = std::getenv(key);
@@ -11930,7 +11932,7 @@ private:
         return count;
     }
 
-    // Wave-8C adaptive depth from the accepted-drafts EWMA (thresholds sit between integer means).
+    // Wave-8C / Wave-20E adaptive depth from the accepted-drafts EWMA (thresholds sit between integer means).
     int df2_adapt_depth(int slot = 0, bool for_tree = false) const noexcept {
         const float e = df2_slots[slot].acc_ewma;
         if (e < 0.85f) return 2;
@@ -11940,15 +11942,18 @@ private:
             if (e < 3.15f) return 5;
             return spec_max;
         }
-        if (e < 1.45f) return 3;
+        const bool fast_tp = df2_fast_adapt && tp > 1;
+        if (e < (fast_tp ? 1.75f : 1.45f)) return 3;
         if (tp == 1 && cfg.is_xebit4_hf) {
             // Skip M=5 where possible: M=6 reaches the Wave-8G grouped XeBit4 path.
             const float thr7 = df2_tree_e7 > 0.0f ? df2_tree_e7 : 2.15f;
             if (e < thr7) return std::min(5, spec_max);
             return spec_max;
         }
-        const float thr5 = df2_tree_e5 > 0.0f ? df2_tree_e5 : (tp > 1 ? 1.75f : 1.95f);
-        const float thr7 = std::max(thr5, df2_tree_e7 > 0.0f ? df2_tree_e7 : (tp > 1 ? 2.05f : 2.45f));
+        const float def_e5 = fast_tp ? 1.95f : (tp > 1 ? 1.75f : 1.95f);
+        const float def_e7 = fast_tp ? 2.45f : (tp > 1 ? 2.05f : 2.45f);
+        const float thr5 = df2_tree_e5 > 0.0f ? df2_tree_e5 : def_e5;
+        const float thr7 = std::max(thr5, df2_tree_e7 > 0.0f ? df2_tree_e7 : def_e7);
         if (e < thr5) return std::min(4, spec_max);
         if (e < thr7) return std::min(5, spec_max);
         return spec_max;

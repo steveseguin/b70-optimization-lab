@@ -173,6 +173,68 @@ class MeasurementCoverageTests(unittest.TestCase):
             for path in ("arcane/src", "arcane/tools", "arcane/include", "experiments/own-xpu-runtime/shared"):
                 self.assertIn(path, signal["arcane_source_paths"])
 
+    def test_discovers_arcane_top_level_lane_and_wave_receipts(self):
+        today = dt.datetime.now(dt.timezone.utc).date().isoformat()
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+
+            def git(*args):
+                subprocess.run(["git", "-C", temp, *args], check=True, capture_output=True)
+
+            git("init", "-q")
+            (repo / "arcane/src").mkdir(parents=True)
+            (repo / "arcane/src/engine.hpp").write_text("// engine\n")
+            rn = repo / "docs/release-notes"
+            rn.mkdir(parents=True)
+            (rn / "arcane-v2.0d-ok-receipts.json").write_text(json.dumps({
+                "wave": "Wave-20D",
+                "status": "ok",
+                "total_new_gpu_faults": 0,
+            }))
+            (rn / "arcane-v2.0e-fault-receipts.json").write_text(json.dumps({
+                "wave": "Wave-20E",
+                "status": "ok",
+                "total_new_gpu_faults": 1,
+                "notes": "engine reset observed",
+            }))
+            (rn / "arcane-v2.0-sweep-receipts.json").write_text(json.dumps({
+                "title": "Sweep summary only",
+                "sections": [],
+            }))
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "Arcane wave receipts")
+            result = json.loads(subprocess.check_output(
+                [sys.executable, str(SCRIPT), "--repo", temp, "--days", "7"]))
+            self.assertIn("arcane", result["days_since_last_commit_by_lane"])
+            self.assertEqual(result["campaigns_total"], 2)
+            self.assertEqual(result["campaigns_by_lane_outcome"], {"arcane": {"accepted": 1, "aborted-infra": 1}})
+            self.assertEqual(len(result["infra_event_files"]), 1)
+            self.assertEqual(result["infra_event_files"][0]["file"], "docs/release-notes/arcane-v2.0e-fault-receipts.json")
+
+    def test_ok_and_wave_fallback_do_not_misclassify_or_detach_campaigns(self):
+        self.assertEqual(METRICS.result_outcome({"status": "not-ok"})[0], "rejected")
+        self.assertEqual(METRICS.outcome("Preflight OK. Campaign rejected."), "rejected")
+        self.assertEqual(METRICS.outcome("Preflight OK. engine reset"), "aborted-infra")
+        self.assertEqual(METRICS.result_outcome({"status": "ok"})[0], "accepted")
+        today = dt.datetime.now(dt.timezone.utc).date().isoformat()
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            subprocess.run(["git", "-C", temp, "init", "-q"], check=True, capture_output=True)
+            camp = repo / "experiments/lane/data"
+            camp.mkdir(parents=True)
+            (camp / "arm-prereg.json").write_text('{"campaign_id": "arm-1"}')
+            (camp / "arm-result.json").write_text('{"wave": "Wave-20E", "passed": false}')
+            subprocess.run(["git", "-C", temp, "add", "."], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", temp, "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                 "commit", "-qm", "Prereg and result with wave field"],
+                check=True, capture_output=True,
+            )
+            result = json.loads(subprocess.check_output(
+                [sys.executable, str(SCRIPT), "--repo", temp, "--days", "7"]))
+            self.assertEqual(result["campaigns_total"], 1)
+            self.assertEqual(result["campaigns_by_lane_outcome"], {"lane": {"rejected": 1}})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,10 @@
 {
-  "version": "v2.0d",
-  "wave": "Wave-20D",
-  "timestamp_utc": "2026-12-14T11:14:00+00:00",
+  "version": "v2.0e",
+  "wave": "Wave-20E",
+  "timestamp_utc": "2026-12-14T12:32:00+00:00",
   "commit": null,
   "date": "2026-12-14",
-  "latest_receipt": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.0e-qwen4-df2-adapt-audit-metrics-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -520,6 +520,14 @@
       "version": "v2.0d",
       "wave": "Wave-20D",
       "timestamp_utc": "2026-12-14T11:14:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.0e-qwen4-df2-adapt-audit-metrics-receipts.json",
+      "sha256": "9e67648d2a42a30346ce95db65208f8c0dfca94e0ec9389217fe3bf3a4ba8766",
+      "version": "v2.0e",
+      "wave": "Wave-20E",
+      "timestamp_utc": "2026-12-14T12:32:00+00:00",
       "commit": null
     }
   ],
@@ -8969,6 +8977,102 @@
       },
       "checks": {
         "all_0ulp_parity_vs_k0": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0e-qwen4-df2-adapt-audit-metrics-receipts.json#/track_a_qwen4_df2_tp_adapt_363_373/live_4x_qwen4_xebit4_abba/thinking_off/legacy",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "code_tok_s": 468.86,
+        "math_tok_s": 557.51,
+        "prose_tok_s": 296.91,
+        "chat_tok_s": 307.44,
+        "debug_chat_tok_s": 317.34,
+        "mean_all5_tok_s": 389.61,
+        "low3_mean_tok_s": 307.23
+      },
+      "checks": {
+        "all_golden_spec0_0ulp_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0e-qwen4-df2-adapt-audit-metrics-receipts.json#/track_a_qwen4_df2_tp_adapt_363_373/live_4x_qwen4_xebit4_abba/thinking_off/default_fast_adapt",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "code_tok_s": 479.17,
+        "math_tok_s": 573.33,
+        "prose_tok_s": 305.12,
+        "chat_tok_s": 317.28,
+        "debug_chat_tok_s": 325.01,
+        "mean_all5_tok_s": 399.98,
+        "low3_mean_tok_s": 315.8
+      },
+      "checks": {
+        "all_golden_spec0_0ulp_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0e-qwen4-df2-adapt-audit-metrics-receipts.json#/track_a_qwen4_df2_tp_adapt_363_373/live_4x_qwen4_xebit4_abba/thinking_on/legacy",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "code_tok_s": 519.41,
+        "prose_tok_s": 374.84,
+        "debug_chat_tok_s": 374.48,
+        "mean_tok_s": 422.91
+      },
+      "checks": {
+        "all_golden_spec0_0ulp_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0e-qwen4-df2-adapt-audit-metrics-receipts.json#/track_a_qwen4_df2_tp_adapt_363_373/live_4x_qwen4_xebit4_abba/thinking_on/default_fast_adapt",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "4x",
+      "mode": null,
+      "metrics": {
+        "code_tok_s": 531.15,
+        "prose_tok_s": 385.98,
+        "debug_chat_tok_s": 378.33,
+        "mean_tok_s": 431.82
+      },
+      "checks": {
+        "all_golden_spec0_0ulp_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0e-qwen4-df2-adapt-audit-metrics-receipts.json#/track_a_qwen4_df2_tp_adapt_363_373/live_1x_smoke/thinking_off",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "code_tok_s": 297.71,
+        "math_tok_s": 361.5,
+        "prose_tok_s": 190.55,
+        "chat_tok_s": 199.31,
+        "debug_chat_tok_s": 223.68
+      },
+      "checks": {
+        "golden_spec0_0ulp_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0e-qwen4-df2-adapt-audit-metrics-receipts.json#/track_a_qwen4_df2_tp_adapt_363_373/live_1x_smoke/thinking_on",
+      "model": "Qwen4",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "code_tok_s": 327.94,
+        "prose_tok_s": 256.79,
+        "debug_chat_tok_s": 243.69
+      },
+      "checks": {
+        "golden_spec0_0ulp_parity": true
       }
     }
   ],

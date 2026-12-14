@@ -80,17 +80,24 @@ def outcome(text: str) -> str:
 
 def result_outcome(data: dict) -> tuple[str, str]:
     """Use campaign-level decisions, never successful subtests inside a failure."""
+    faults = data.get("total_new_gpu_faults")
+    if isinstance(faults, int) and not isinstance(faults, bool) and faults > 0:
+        return "aborted-infra", f"total_new_gpu_faults={faults}"
     closure = data.get("closure")
-    status = " ".join(str(d.get(k, "")) for d in
-                      ([closure, data] if isinstance(closure, dict) else [data])
-                      for k in ("status", "decision", "classification", "outcome"))
+    fields = [str(d.get(k, "")).strip() for d in
+              ([closure, data] if isinstance(closure, dict) else [data])
+              for k in ("status", "decision", "classification", "outcome")]
+    status = " ".join(fields)
     if re.search(OUTCOME_RULES[1][1], status, re.I):
         return "aborted-infra", status
-    if re.search(r"not (?:passed|promoted|qualified)|do not promote|unqualified|reject|negative|closed|fail|miss|invalid", status, re.I):
+    if re.search(r"not (?:ok|passed|promoted|qualified)|not-ok|do not promote|unqualified|reject|negative|closed|fail|miss|invalid", status, re.I):
         return "rejected", status
     if data.get("passed") is False:
         return "rejected", status
     if data.get("passed") is True or data.get("promoted") is True:
+        return "accepted", status
+    nonempty = [f.lower() for f in fields if f]
+    if nonempty and all(f == "ok" for f in nonempty):
         return "accepted", status
     return outcome(status), status
 
@@ -110,14 +117,23 @@ def discover_campaigns(repo: Path, since: dt.datetime, tracked: list[str]) -> li
     records = []
     for rel in tracked:
         p = Path(rel)
-        if len(p.parts) < 4 or p.parts[0] != "experiments" or p.parts[2] not in ("data", "notes"):
+        if len(p.parts) >= 4 and p.parts[0] == "experiments" and p.parts[2] in ("data", "notes"):
+            lane, area = p.parts[1], p.parts[2]
+        elif len(p.parts) >= 3 and p.parts[0] == "arcane" and p.parts[1] in ("data", "notes"):
+            lane, area = "arcane", p.parts[1]
+        elif len(p.parts) == 3 and p.parts[:2] == ("docs", "release-notes") and re.match(r"^arcane-v.+-receipts\.json$", p.name):
+            lane, area = "arcane", "release-notes"
+        else:
             continue
-        prereg = bool(re.search(r"(?:^|[-_])prereg(?:istration)?(?:[-_.]|$)", p.name))
-        result = p.suffix == ".json" and (p.name == "summary.json" or bool(re.search(r"(?:^|[-_])results?(?:[-_.]|$)", p.name)))
-        if p.suffix not in (".json", ".md") or not (prereg or result or p.parts[2] == "notes"):
+        prereg = area != "release-notes" and bool(re.search(r"(?:^|[-_])prereg(?:istration)?(?:[-_.]|$)", p.name))
+        result = (
+            area == "release-notes"
+            or (p.suffix == ".json" and (p.name == "summary.json" or bool(re.search(r"(?:^|[-_])results?(?:[-_.]|$)", p.name))))
+        )
+        if p.suffix not in (".json", ".md") or not (prereg or result or area == "notes"):
             continue
-        records.append({"path": rel, "lane": p.parts[1], "slug": campaign_slug(p),
-                        "prereg": prereg, "result": result})
+        records.append({"path": rel, "lane": lane, "slug": campaign_slug(p),
+                        "prereg": prereg, "result": result, "wave_receipt": area == "release-notes"})
 
     # Read only lanes active in this window, avoiding unrelated historical data.
     active_lanes = {r["lane"] for r in records if r["path"] in _ADDED}
@@ -137,13 +153,17 @@ def discover_campaigns(repo: Path, since: dt.datetime, tracked: list[str]) -> li
                 r["text"] = p.read_text(errors="replace")
         except (OSError, ValueError):
             r["text"] = "unreadable"
-        identity = next((r["data"][k] for k in ("campaign_id", "campaign")
+        if r["wave_receipt"] and not (isinstance(r["data"].get("wave"), str) and r["data"]["wave"]):
+            r["skip"] = True
+            continue
+        keys = ("campaign_id", "campaign", "wave") if r["wave_receipt"] else ("campaign_id", "campaign")
+        identity = next((r["data"][k] for k in keys
                          if isinstance(r["data"].get(k), str) and r["data"][k]), None)
         if identity:
             aliases[(r["lane"], r["slug"])] = identity
         r["identity"] = identity
     for r in records:
-        if r["lane"] in active_lanes:
+        if r["lane"] in active_lanes and not r.get("skip"):
             identity = r["identity"] or aliases.get((r["lane"], r["slug"]), r["slug"])
             # Some cross-day result notes name their preregistration explicitly
             # but use an entirely different title. Join only an unambiguous link.
@@ -160,7 +180,7 @@ def discover_campaigns(repo: Path, since: dt.datetime, tracked: list[str]) -> li
     for (lane, identity), rows in sorted(groups.items()):
         preregs = [r for r in rows if r["prereg"]]
         results = [r for r in rows if not r["prereg"] and (r["result"] or preregs)]
-        if not preregs and not any(Path(r["path"]).name == "summary.json" for r in results):
+        if not preregs and not any(Path(r["path"]).name == "summary.json" or r.get("wave_receipt") for r in results):
             continue
         starts = [_ADDED[r["path"]] for r in preregs if r["path"] in _ADDED]
         ends = [_ADDED[r["path"]] for r in results if r["path"] in _ADDED]
@@ -343,7 +363,7 @@ def main() -> int:
     long_gaps = sorted(gaps, reverse=True)[:5]
 
     # campaigns
-    tracked = git(repo, "ls-files", "-z", "--", "experiments").strip("\0").split("\0")
+    tracked = [p for p in git(repo, "ls-files", "-z", "--", "experiments", "arcane", "docs/release-notes").strip("\0").split("\0") if p]
     campaigns = discover_campaigns(repo, since, tracked)
     lanes = collections.defaultdict(lambda: collections.Counter())
     for campaign in campaigns:
@@ -370,7 +390,14 @@ def main() -> int:
 
     # infra events in notes/results within window
     infra = []
-    for p in list(repo.glob("experiments/*/notes/*.md")) + list(repo.glob("experiments/*/data/*result*.json")):
+    infra_paths = (
+        list(repo.glob("experiments/*/notes/*.md"))
+        + list(repo.glob("experiments/*/data/*result*.json"))
+        + list(repo.glob("arcane/notes/*.md"))
+        + list(repo.glob("arcane/data/*result*.json"))
+        + list(repo.glob("docs/release-notes/arcane-v*-receipts.json"))
+    )
+    for p in infra_paths:
         t = first_commit_time(repo, str(p.relative_to(repo)))
         if not t or t < since:
             continue
@@ -382,6 +409,11 @@ def main() -> int:
         if n:
             infra.append({"file": str(p.relative_to(repo)), "mentions": n, "committed": t.isoformat()})
 
+    lane_paths = {Path(p).parts[1]: f"experiments/{Path(p).parts[1]}"
+                  for p in tracked if len(Path(p).parts) >= 3 and Path(p).parts[0] == "experiments"}
+    if any(Path(p).parts[0] == "arcane" for p in tracked):
+        lane_paths["arcane"] = "arcane"
+
     summary = {
         "window_days": a.days, "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "commits_total": len(commits), "commits_by_author": dict(by_author), "commits_per_day": dict(sorted(per_day.items())),
@@ -389,8 +421,8 @@ def main() -> int:
         "commits_by_author_class": dict(collections.Counter(c["author_class"] for c in commits)),
         "shallow": shallow, "warnings": warnings,
         "days_since_last_commit": commit_age(repo, now),
-        "days_since_last_commit_by_lane": {lane: commit_age(repo, now, f"experiments/{lane}")
-                                           for lane in sorted({Path(p).parts[1] for p in tracked if len(Path(p).parts) >= 3})},
+        "days_since_last_commit_by_lane": {lane: commit_age(repo, now, rel_path)
+                                           for lane, rel_path in sorted(lane_paths.items())},
         "longest_commit_gaps_hours": [round(g, 1) for g in long_gaps],
         "inkling_published_measurement_rows": scoreboard,
         "inkling_measurement_coverage": coverage,

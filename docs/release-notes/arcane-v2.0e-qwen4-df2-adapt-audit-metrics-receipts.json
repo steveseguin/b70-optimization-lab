@@ -1,0 +1,130 @@
+{
+  "wave": "Wave-20E",
+  "version": "v2.0e",
+  "timestamp_utc": "2026-12-14T12:32:00+00:00",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_sha256": "b9c2404db1a4ec3b06e71a7e8b290708fdce2e36c8961f4f065af401b15abd11",
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "ze_info_zebins": 52,
+    "ze_info_kernel_entries": 6088,
+    "ze_info_nonzero_spill_kernels": 0,
+    "tu_boundary_violations": 0
+  },
+  "track_a_qwen4_df2_tp_adapt_363_373": {
+    "issues": [
+      "#363",
+      "#373"
+    ],
+    "files": [
+      "arcane/src/models/qwen4_graph.hpp"
+    ],
+    "env_flag": "B70_DF2_FAST_ADAPT (default 1; 0 restores legacy tp>1 tree thresholds 1.45/1.75/2.05)",
+    "tp4_calibrated_thresholds": {
+      "thr3": 1.75,
+      "thr5": 1.95,
+      "thr7": 2.45
+    },
+    "live_4x_qwen4_xebit4_abba": {
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "0,1,2,3",
+      "mode": "lossless",
+      "kv": "f16",
+      "ctx": 8192,
+      "host_cache": 0,
+      "all_golden_spec0_0ulp_parity": true,
+      "thinking_off": {
+        "legacy": {
+          "code_tok_s": 468.86,
+          "math_tok_s": 557.51,
+          "prose_tok_s": 296.91,
+          "chat_tok_s": 307.44,
+          "debug_chat_tok_s": 317.34,
+          "mean_all5_tok_s": 389.61,
+          "low3_mean_tok_s": 307.23
+        },
+        "default_fast_adapt": {
+          "code_tok_s": 479.17,
+          "math_tok_s": 573.33,
+          "prose_tok_s": 305.12,
+          "chat_tok_s": 317.28,
+          "debug_chat_tok_s": 325.01,
+          "mean_all5_tok_s": 399.98,
+          "low3_mean_tok_s": 315.80
+        },
+        "mean_all5_speedup": 1.0266,
+        "low3_speedup": 1.0279,
+        "sha16": {
+          "code": "7497f1cde17ead22",
+          "math": "9029238da55f34b7",
+          "prose": "6cf14f7a291d9591",
+          "chat": "8e229aa368e7d154",
+          "debug_chat": "ca85713019455785",
+          "seeded_prose_t06_s42": "df638b9856e3c81e"
+        }
+      },
+      "thinking_on": {
+        "legacy": {
+          "code_tok_s": 519.41,
+          "prose_tok_s": 374.84,
+          "debug_chat_tok_s": 374.48,
+          "mean_tok_s": 422.91
+        },
+        "default_fast_adapt": {
+          "code_tok_s": 531.15,
+          "prose_tok_s": 385.98,
+          "debug_chat_tok_s": 378.33,
+          "mean_tok_s": 431.82
+        },
+        "mean_speedup": 1.0211,
+        "sha16": {
+          "code": "a2effc705ffafa00",
+          "prose": "7d829b7cfc8eed0d",
+          "debug_chat": "a9c1670e3a3df077"
+        }
+      }
+    },
+    "live_1x_smoke": {
+      "cards": "0",
+      "golden_spec0_0ulp_parity": true,
+      "thinking_off": {
+        "code_tok_s": 297.71,
+        "math_tok_s": 361.50,
+        "prose_tok_s": 190.55,
+        "chat_tok_s": 199.31,
+        "debug_chat_tok_s": 223.68,
+        "sha16": {
+          "code": "7497f1cde17ead22",
+          "math": "335ca70b797c1203",
+          "prose": "addb9ac121e18167",
+          "chat": "ff028d970db93d8e",
+          "debug_chat": "5471f9654168e8aa",
+          "seeded_prose_t06_s42": "6c4effac46f32e97"
+        }
+      },
+      "thinking_on": {
+        "code_tok_s": 327.94,
+        "prose_tok_s": 256.79,
+        "debug_chat_tok_s": 243.69,
+        "sha16": {
+          "code": "a2effc705ffafa00",
+          "prose": "974de0c13930c0bb",
+          "debug_chat": "8597f0b85ada6275"
+        }
+      }
+    }
+  },
+  "track_b_efficiency_audit_metrics": {
+    "files": [
+      "scripts/efficiency-audit-metrics.py",
+      "scripts/test_efficiency_audit_metrics.py"
+    ],
+    "codex_astra_63_findings_resolved": 2,
+    "test_efficiency_audit_metrics_passed": "8/8",
+    "test_efficiency_auditors_passed": "8/8",
+    "arcane_lane_age_tracked": true,
+    "wave_receipt_campaigns_discovered_in_7d_window": 58
+  }
+}
