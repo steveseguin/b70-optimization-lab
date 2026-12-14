@@ -272,7 +272,11 @@ class SpeechTests(HttpCase):
             self.assertNotIn("Transfer-Encoding", headers)
         self.assertEqual(self.request(SPEECH, {"input": "disconnect"})[0], 502)
         count = len(self.up.requests)
-        self.assertEqual(self.request(SPEECH, b"x" * (512 * 1024 + 1))[0], 413)
+        # This branch rejects the declared size before reading the body. Sending
+        # a large body races the server's early 413 and socket close.
+        self.assertEqual(self.request(
+            SPEECH, method="POST", headers={"Content-Length": str(512 * 1024 + 1)}
+        )[0], 413)
         self.assertEqual(self.request(SPEECH, b"[")[0], 400)
         self.assertEqual(self.request(SPEECH, [1])[0], 400)
         self.assertEqual(len(self.up.requests), count)
