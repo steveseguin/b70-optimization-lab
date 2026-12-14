@@ -365,6 +365,167 @@ void verify_down_matrix(DeviceContext& dev, std::mt19937& rng, int FF) {
     std::printf("PASS VerifyDown FF=%d, all five formats, M=2..8, E=259, add/overwrite, EP, validation, 0-ULP\n", FF);
 }
 
+void verify_iq3s_sg16_paths(DeviceContext& dev, std::mt19937& rng) {
+    auto& q = dev.q;
+    // Verify decoupled env defaults (only SmallMDown is enabled by default).
+    unsetenv("B70_IQUANT_MOE_SG_VERIFY");
+    unsetenv("B70_IQUANT_MOE_SG_SMALLM");
+    unsetenv("B70_IQUANT_MOE_SG_SMALLM_GU");
+    if (iquant_moe_small_m::sg_verify_enabled() || !iquant_moe_small_m::sg_smallm_enabled() ||
+        iquant_moe_small_m::sg_smallm_gu_enabled()) {
+        throw std::runtime_error("SG16 default env flag contract failed");
+    }
+    // Verify independent switch isolation (no cross-wired env names).
+    setenv("B70_IQUANT_MOE_SG_VERIFY", "1", 1);
+    if (!iquant_moe_small_m::sg_verify_enabled() || !iquant_moe_small_m::sg_smallm_enabled() ||
+        iquant_moe_small_m::sg_smallm_gu_enabled()) {
+        throw std::runtime_error("SG_VERIFY independent toggle failed");
+    }
+    setenv("B70_IQUANT_MOE_SG_SMALLM", "0", 1);
+    if (!iquant_moe_small_m::sg_verify_enabled() || iquant_moe_small_m::sg_smallm_enabled() ||
+        iquant_moe_small_m::sg_smallm_gu_enabled()) {
+        throw std::runtime_error("SG_SMALLM explicit disable failed");
+    }
+    setenv("B70_IQUANT_MOE_SG_VERIFY", "0", 1);
+    setenv("B70_IQUANT_MOE_SG_SMALLM_GU", "1", 1);
+    if (iquant_moe_small_m::sg_verify_enabled() || iquant_moe_small_m::sg_smallm_enabled() ||
+        !iquant_moe_small_m::sg_smallm_gu_enabled()) {
+        throw std::runtime_error("SG_SMALLM_GU independent toggle failed");
+    }
+    unsetenv("B70_IQUANT_MOE_SG_VERIFY");
+    unsetenv("B70_IQUANT_MOE_SG_SMALLM");
+    unsetenv("B70_IQUANT_MOE_SG_SMALLM_GU");
+
+    auto fill_iq3s = [&](std::vector<uint8_t>& buf) {
+        for (size_t off = 0; off < buf.size(); off += 110u) {
+            const uint16_t d = static_cast<uint16_t>(0x1800u + (rng() & 0x07FFu));
+            buf[off + 0] = static_cast<uint8_t>(d);
+            buf[off + 1] = static_cast<uint8_t>(d >> 8);
+            for (size_t j = 2; j < 110u; ++j) buf[off + j] = static_cast<uint8_t>(rng());
+        }
+    };
+
+    // 1. Page-end flush tail-allocation & addr%4==2 guard test across M in {2, 4, 7, 8, 41}, FF in {256, 512}.
+    constexpr int E_exp = 3, K = 512, E_out = 259, top_k = 8, max_M = 41;
+    std::vector<float> hx(size_t(max_M) * K);
+    for (float& v : hx) v = float(rng() >> 8) * 0x1p-23f - 1.0f;
+    std::vector<float> hbase(size_t(max_M) * E_out);
+    for (float& v : hbase) v = float(rng() >> 8) * 0x1p-24f - 0.5f;
+
+    auto* d_x = dev.alloc_dev<float>(hx.size());
+    auto* d_ids = dev.alloc_dev<int32_t>(size_t(max_M) * top_k);
+    auto* d_wts = dev.alloc_dev<float>(size_t(max_M) * top_k);
+    auto* d_act_ref = dev.alloc_dev<float>(size_t(max_M) * top_k * 512);
+    auto* d_act_got = dev.alloc_dev<float>(size_t(max_M) * top_k * 512 + 1);
+    auto* d_out_ref = dev.alloc_dev<float>(size_t(max_M) * E_out);
+    auto* d_out_got = dev.alloc_dev<float>(size_t(max_M) * E_out + 1);
+    q.memcpy(d_x, hx.data(), hx.size() * sizeof(float));
+    q.wait_and_throw();
+
+    auto round64k = [](size_t n) { return ((n + 65535u) / 65536u) * 65536u; };
+    for (int FF : {256, 512}) {
+        const size_t gu_rb = size_t(K / 256) * 110u;
+        const size_t dn_rb = size_t(FF / 256) * 110u;
+        const size_t gu_bytes = size_t(E_exp) * FF * gu_rb;
+        const size_t dn_bytes = size_t(E_exp) * E_out * dn_rb;
+        const size_t gu_alloc = round64k(gu_bytes + 64u);
+        const size_t dn_alloc = round64k(dn_bytes + 64u);
+
+        auto* raw_wg = dev.alloc_dev<uint8_t>(gu_alloc);
+        auto* raw_wu = dev.alloc_dev<uint8_t>(gu_alloc);
+        auto* raw_wd = dev.alloc_dev<uint8_t>(dn_alloc);
+        std::vector<uint8_t> hwg(gu_bytes), hwu(gu_bytes), hwd(dn_bytes);
+        fill_iq3s(hwg);
+        fill_iq3s(hwu);
+        fill_iq3s(hwd);
+
+        for (int align_mod4 : {0, 2}) {
+            // Note: ordinary sycl::malloc_device allocations have no unmapped guard page;
+            // exact_bits checks trailing output canaries, while align_mod4==2 & dn_bytes%4==2
+            // places the final mod-2 block flush at raw + alloc_size.
+            const size_t gu_off = (align_mod4 == 2) ? (gu_alloc - gu_bytes - ((gu_alloc - gu_bytes) % 4 == 2 ? 0u : 2u))
+                                                    : (gu_alloc - gu_bytes - ((gu_alloc - gu_bytes) % 4 == 0 ? 0u : 2u));
+            const size_t dn_off = (align_mod4 == 2) ? (dn_alloc - dn_bytes - ((dn_alloc - dn_bytes) % 4 == 2 ? 0u : 2u))
+                                                    : (dn_alloc - dn_bytes - ((dn_alloc - dn_bytes) % 4 == 0 ? 0u : 2u));
+            uint8_t* wg_ptr = raw_wg + gu_off;
+            uint8_t* wu_ptr = raw_wu + gu_off;
+            uint8_t* wd_ptr = raw_wd + dn_off;
+            if ((reinterpret_cast<uintptr_t>(wg_ptr) & 3u) != static_cast<uintptr_t>(align_mod4) ||
+                (reinterpret_cast<uintptr_t>(wd_ptr) & 3u) != static_cast<uintptr_t>(align_mod4)) {
+                throw std::runtime_error("unexpected SG16 test weight alignment");
+            }
+            q.memcpy(wg_ptr, hwg.data(), gu_bytes);
+            q.memcpy(wu_ptr, hwu.data(), gu_bytes);
+            q.memcpy(wd_ptr, hwd.data(), dn_bytes);
+            q.wait_and_throw();
+
+            for (int M : {2, 4, 7, 8, 9, 41}) {
+                std::vector<int32_t> hids(size_t(M) * top_k);
+                std::vector<float> hwts(size_t(M) * top_k);
+                for (int i = 0; i < M * top_k; ++i) {
+                    hids[i] = (i % 5 == 0) ? (E_exp - 1) : (i % E_exp);
+                    hwts[i] = float(1 + (rng() % 17)) / 32.0f;
+                }
+                q.memcpy(d_ids, hids.data(), hids.size() * sizeof(int32_t));
+                q.memcpy(d_wts, hwts.data(), hwts.size() * sizeof(float));
+                q.wait_and_throw();
+
+                if (!try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg_ptr, wu_ptr, d_x, d_ids, d_act_ref,
+                                                       M, top_k, FF, K, 0, E_exp)) {
+                    throw std::runtime_error("SG16 ref gate_up failed");
+                }
+
+                // Exercise explicit disable ("0","0","0") vs isolated single-switch & all-on at M=8/9 boundary.
+                for (bool add : {false, true}) {
+                    const bool use_geglu = (align_mod4 == 2 && add);
+                    if (!try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, use_geglu, wg_ptr, wu_ptr, d_x, d_ids, d_act_ref,
+                                                           M, top_k, FF, K, 0, E_exp)) {
+                        throw std::runtime_error("SG16 ref gate_up failed");
+                    }
+                    q.memcpy(d_out_ref, hbase.data(), size_t(M) * E_out * sizeof(float));
+                    if (!try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd_ptr, d_act_ref, d_ids, d_wts, d_out_ref,
+                                                           M, top_k, E_out, FF, add, 0, E_exp)) {
+                        throw std::runtime_error("SG16 ref down failed");
+                    }
+                    for (bool all_on : {false, true}) {
+                        setenv("B70_IQUANT_MOE_SG_VERIFY", (all_on || (M <= 8 && FF == 256)) ? "1" : "0", 1);
+                        setenv("B70_IQUANT_MOE_SG_SMALLM", (all_on || (M >= 9 && FF == 512)) ? "1" : "0", 1);
+                        setenv("B70_IQUANT_MOE_SG_SMALLM_GU", (all_on || (M >= 9 && FF == 256)) ? "1" : "0", 1);
+                        q.memcpy(d_out_got, hbase.data(), size_t(M) * E_out * sizeof(float));
+                        q.memset(d_act_got, 0xff, (size_t(M) * top_k * FF + 1) * sizeof(float));
+                        q.memset(d_out_got + size_t(M) * E_out, 0xff, sizeof(float));
+
+                        const auto pp = iquant_moe_small_m::prepare_and_launch_gate_up(
+                            q, GGML_IQ3_S, use_geglu, wg_ptr, wu_ptr, d_x, d_ids, d_act_got,
+                            M, top_k, FF, K, 0, E_exp, E_out, false);
+                        const std::string tag = "SG16 FF=" + std::to_string(FF) + " M=" + std::to_string(M) +
+                            " mod4=" + std::to_string(align_mod4) + " add=" + std::to_string(add) +
+                            " geglu=" + std::to_string(use_geglu) + " on=" + std::to_string(all_on);
+                        exact_bits(q, (tag + " GU").c_str(), d_act_ref, d_act_got, size_t(M) * top_k * FF);
+
+                        if (M <= 8) {
+                            iquant_moe_small_m::launch_verify_down_and_reduce(
+                                q, GGML_IQ3_S, wd_ptr, d_act_got, d_ids, d_wts, d_out_got,
+                                M, top_k, E_out, FF, add, 0, E_exp, pp);
+                            exact_bits(q, (tag + " VDN").c_str(), d_out_ref, d_out_got, size_t(M) * E_out);
+                            q.memcpy(d_out_got, hbase.data(), size_t(M) * E_out * sizeof(float));
+                            q.memset(d_out_got + size_t(M) * E_out, 0xff, sizeof(float));
+                        }
+                        iquant_moe_small_m::launch_down_and_reduce(
+                            q, GGML_IQ3_S, wd_ptr, d_act_got, d_ids, d_wts, d_out_got,
+                            M, top_k, E_out, FF, add, 0, E_exp, pp);
+                        exact_bits(q, (tag + " SMDN").c_str(), d_out_ref, d_out_got, size_t(M) * E_out);
+                    }
+                }
+            }
+        }
+    }
+    unsetenv("B70_IQUANT_MOE_SG_VERIFY");
+    unsetenv("B70_IQUANT_MOE_SG_SMALLM");
+    unsetenv("B70_IQUANT_MOE_SG_SMALLM_GU");
+    std::puts("PASS SG16 coalesced IQ3_S Verify & SmallM (M=2,4,7,8,41, FF=256/512, addr%4==2 flush tail, 0-ULP)");
+}
+
 void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int top_k = 8) {
     auto& q = dev.q;
     constexpr int E = 2048;
@@ -438,8 +599,11 @@ void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int
         try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
     });
 
-    auto bench_arm = [&](const char* vval, double& gu_us, double& dn_us, double& vdn_us, double& tot_us) {
+    auto bench_arm = [&](const char* vval, const char* sg_smallm_val, double& gu_us, double& dn_us, double& vdn_us, double& tot_us) {
         setenv("B70_IQUANT_MOE_FAST_V2", vval, 1);
+        setenv("B70_IQUANT_MOE_SG_VERIFY", "0", 1);
+        setenv("B70_IQUANT_MOE_SG_SMALLM", sg_smallm_val, 1);
+        setenv("B70_IQUANT_MOE_SG_SMALLM_GU", "0", 1);
         const auto pp = iquant_moe_small_m::prepare_and_launch_gate_up(
             q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_got, M, top_k, FF, K, 0, n_exp, E, false);
         q.wait_and_throw();
@@ -460,14 +624,20 @@ void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int
 
     double v1_gu = 0, v1_dn = 0, v1_vdn = 0, v1_tot = 0;
     double v2_gu = 0, v2_dn = 0, v2_vdn = 0, v2_tot = 0;
-    bench_arm("0", v1_gu, v1_dn, v1_vdn, v1_tot);
-    bench_arm("1", v2_gu, v2_dn, v2_vdn, v2_tot);
+    double sg_gu = 0, sg_dn = 0, sg_vdn = 0, sg_tot = 0;
+    bench_arm("0", "0", v1_gu, v1_dn, v1_vdn, v1_tot);
+    bench_arm("1", "0", v2_gu, v2_dn, v2_vdn, v2_tot);
+    bench_arm("0", "1", sg_gu, sg_dn, sg_vdn, sg_tot);
+    unsetenv("B70_IQUANT_MOE_FAST_V2");
+    unsetenv("B70_IQUANT_MOE_SG_VERIFY");
+    unsetenv("B70_IQUANT_MOE_SG_SMALLM");
+    unsetenv("B70_IQUANT_MOE_SG_SMALLM_GU");
 
-    std::printf("[Card5 BENCH IQ3_S] M=%2d FF=%3d (n_exp=%d, pool=%d): ungrp %.1f | tot V1 %.1f -> V2 %.1f (%.3fx) | GU V1 %.1f -> V2 %.1f (%.3fx) | DN+red V1 %.1f -> V2 %.1f (%.3fx)",
+    std::printf("[Card5 BENCH IQ3_S] M=%2d FF=%3d (n_exp=%d, pool=%d): ungrp %.1f | tot V1 %.1f -> V2 %.1f (%.3fx) -> SG16 %.1f (%.3fx) | GU V1 %.1f -> V2 %.1f (%.3fx) | DN+red V1 %.1f -> V2 %.1f (%.3fx) -> SG16 %.1f (%.3fx)",
                 M, FF, n_exp, pool_e, base_gu_us + base_dn_us,
-                v1_tot, v2_tot, v1_tot / v2_tot,
+                v1_tot, v2_tot, v1_tot / v2_tot, sg_tot, v1_tot / sg_tot,
                 v1_gu, v2_gu, v1_gu / v2_gu,
-                v1_dn, v2_dn, v1_dn / v2_dn);
+                v1_dn, v2_dn, v1_dn / v2_dn, sg_dn, v1_dn / sg_dn);
     if (M <= 8) std::printf(" | V-DN+red V1 %.1f -> V2 %.1f (%.3fx)", v1_vdn, v2_vdn, v1_vdn / v2_vdn);
     std::putchar('\n');
 }
@@ -523,6 +693,8 @@ int main() {
             setenv("B70_IQUANT_MOE_FAST_V2", "1", 1);
             verify_down_matrix(dev, verify_rng, FF);
         }
+
+        verify_iq3s_sg16_paths(dev, verify_rng);
 
         // 4. Card-5 40-rep Qwen4 shape microbenchmarks (V1 vs V2)
         bench_qwen4_shape(dev, rng, 8,  512);

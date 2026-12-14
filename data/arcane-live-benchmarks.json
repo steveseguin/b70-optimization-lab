@@ -1,13 +1,13 @@
 {
-  "version": "v2.0",
-  "wave": null,
-  "timestamp_utc": "2026-12-14T05:35:22+00:00",
-  "commit": "c238febd80",
+  "version": "v2.0a",
+  "wave": "Wave-20A",
+  "timestamp_utc": "2026-12-14T07:43:00+00:00",
+  "commit": "231acc3d49",
   "date": "2026-12-14",
-  "latest_receipt": "docs/release-notes/arcane-v2.0-sweep-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json",
   "latest_recorded_commit": {
-    "path": "docs/release-notes/arcane-v2.0-sweep-receipts.json",
-    "commit": "c238febd80"
+    "path": "docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json",
+    "commit": "231acc3d49"
   },
   "sources": [
     {
@@ -489,6 +489,14 @@
       "wave": null,
       "timestamp_utc": "2026-12-14T05:35:22+00:00",
       "commit": "c238febd80"
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json",
+      "sha256": "fb9e2d1ddf19d0aa28d3729434d21e780e054afd65854f70a89a9b9de70accbe",
+      "version": "v2.0a",
+      "wave": "Wave-20A",
+      "timestamp_utc": "2026-12-14T07:43:00+00:00",
+      "commit": "231acc3d49"
     }
   ],
   "architectures": {
@@ -8302,6 +8310,46 @@
       "checks": {
         "verified": true,
         "interior_flip_fresh_parity_ok": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json#/track_a_iq3s_moe",
+      "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S + DFlash-2 (k=7)",
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "live_1x_canon3_off_decode_tps": 219.93,
+        "live_1x_canon3_on_decode_tps": 220.2,
+        "live_2x_canon3_off_decode_tps": 293.76,
+        "live_2x_canon3_on_decode_tps": 297.06,
+        "live_1x_p41_off_prefill_ms": 95.35,
+        "live_1x_p41_on_prefill_ms": 101.88,
+        "live_1x_p41_default_recheck_decode_tps": 162.74
+      },
+      "checks": {
+        "lossless_0ulp_parity_all_arms": true,
+        "sg_smallm_default_enabled": false,
+        "sg_verify_default_enabled": false
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json#/track_b_ssn_426",
+      "model": "Qwen3.5-4B (Q4_K_M) + Qwen4-35B-A3B-XeBit4 + DBlaze-FT + LFM2-VL-1.6B",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "qwen35_warm_5line_median_ms": 85.64,
+        "qwen35_warm_20line_median_ms": 221.5,
+        "kokoro_pcm_ttfa_median_ms": 59.57,
+        "qwen4_warm_5line_median_ms": 189.82,
+        "qwen4_warm_20line_median_ms": 607.88,
+        "qwen4_slots2_sse_followup_ttft_ms": 205.01,
+        "qwen4_slots2_prefill_followup_ttft_ms": 257.14
+      },
+      "checks": {
+        "discovery_and_cors_verified": true,
+        "zero_reasoning_leak_in_visible_content": true,
+        "qwen4_xebit4_mia_20_of_20": true
       }
     }
   ],

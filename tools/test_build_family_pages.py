@@ -1684,7 +1684,7 @@ class FamilyCoverageTest(unittest.TestCase):
 
     def test_runtime_notes_leave_curated_headlines_and_source_data_intact(self) -> None:
         expected = {
-            "inkling-2-mini": ([], "165.44", "244.19", "251.48", "293.75"),
+            "inkling-2-mini": ([], "162.83", "213.45", "252.73", "251.48", "293.75"),
             "deepseek-coder-v2": (["57.1"], "150.73", "175.19", "208.35", "204.31", "308.60"),
             "glm-4-7": (["40.77"], "1,089.5", "1,481.6", "92.58", "113.78", "135.78", "227.10"),
             "ornith-1-5": ([], "141.33", "145.39", "165.13", "220.29", "185.02", "237.54"),
@@ -1699,7 +1699,11 @@ class FamilyCoverageTest(unittest.TestCase):
                 self.assertEqual(re.findall(r'<span class="big">([^<]+)</span>', page), headlines)
                 summary, notes = MODULE.family_intro(family)
                 self.assertIn(notes, page)
-                self.assertIn("Arcane v1.6", notes)
+                if slug in ("inkling-2-mini", "qwen-flash-next"):
+                    self.assertIn("Arcane v2.0", notes)
+                    self.assertIn(MODULE.ARCANE_SWEEP, notes)
+                else:
+                    self.assertIn("Lossless lab checks", notes)
                 self.assertNotIn("data-ml-", notes)
                 self.assertNotIn("hero-headline", notes)
                 for rate in rates:
