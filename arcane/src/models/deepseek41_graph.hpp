@@ -156,7 +156,7 @@ inline const char* type_name(uint32_t t) {
 
 // Projection types this graph sends to launch_gemm. Anything else fails at load, not mid-forward.
 inline bool dense_type_ok(uint32_t t) { return t == GGML_Q8_0 || t == GGML_Q6_K || t == GGML_Q5_K; }
-inline bool expert_type_ok(uint32_t t) { return dsv41_hits_iquant_supported(t) || t == GGML_IQ1_M; }
+inline bool expert_type_ok(uint32_t t) { return dsv41_hits_iquant_supported(t); }
 
 inline std::string shape_str(const TensorInfo& t) {
     std::string s = "[";
