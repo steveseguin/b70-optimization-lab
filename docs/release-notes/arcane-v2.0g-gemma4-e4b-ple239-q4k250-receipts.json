@@ -1,0 +1,127 @@
+{
+  "wave": "Wave-20G",
+  "version": "v2.0g",
+  "label": "Z129",
+  "timestamp_utc": "2026-12-14T14:12:00+00:00",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "issues": ["#239", "#250"],
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_sha256": "404f1efaf6556d18853a672c53715251b7fbe1107db869bccc3b7bc25f88b200",
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "ze_info_zebins": 52,
+    "ze_info_kernel_entries": 3522,
+    "ze_info_existing_nonzero_spill_kernels": 28,
+    "new_nonzero_spill_kernels": 0,
+    "tu_rebuilt": "src/models/other_models_tu.cpp",
+    "tu_cached": 6,
+    "tu_boundary_violations": 0
+  },
+  "files": [
+    "arcane/src/models/gemma4_admission.hpp",
+    "arcane/src/models/gemma4_graph.hpp",
+    "arcane/tests/test_gemma4_ple_proj_trim_239.cpp",
+    "arcane/tests/test_gemma4_ple_proj_trim_239.py",
+    "arcane/tests/test_gemma4_q4k_qkv_split_250.cpp",
+    "arcane/tests/test_gemma4_q4k_qkv_split_250.py"
+  ],
+  "env_flags": {
+    "B70_GEMMA4_TRIM_PLE_PROJ": {
+      "default": true,
+      "issue": "#239",
+      "scope": "Trim per_layer_model_proj to KV-writer prefix on M >= 33 no-logits chunks for unrepacked row-major formats (exact 0-ULP)"
+    },
+    "B70_GEMMA4_QKV_REUSE_Q4K_SPLIT": {
+      "default": true,
+      "issue": "#250",
+      "scope": "On M == 256 TP=1 eligible same-type Q4_K/Q4_K_P writers, reuse Gemma4Graph-private (d_qkv_p_, d_qkv_sx_) split activations across Q/K/V (exact 0-ULP)"
+    }
+  },
+  "audits_and_unit_tests": {
+    "codex_astra_6_3_high": "CLEAN (0 P0, 0 P1, 0 P2 on source)",
+    "test_gemma4_ple_proj_trim_239": {
+      "tests_run": 3,
+      "ok": true,
+      "cpu_checks": 27,
+      "asan_ubsan_checks": 27,
+      "card5_gpu_checks": 10553519,
+      "failures": 0,
+      "card5_m256_ms": {
+        "E4B_BF16": { "base_ms": 0.50767, "trim_ms": 0.18158, "speedup": 2.79585 },
+        "E4B_Q4K":  { "base_ms": 0.548421, "trim_ms": 0.290786, "speedup": 1.88599 },
+        "E2B_BF16": { "base_ms": 0.236168, "trim_ms": 0.0765831, "speedup": 3.08382 }
+      }
+    },
+    "test_gemma4_q4k_qkv_split_250": {
+      "tests_run": 3,
+      "ok": true,
+      "cpu_checks": 25,
+      "asan_ubsan_checks": 25,
+      "card5_gpu_checks": 12,
+      "failures": 0,
+      "card5_m256_ms": {
+        "E4B_SWA_Q4K":   { "base_ms": 0.471941, "reuse_ms": 0.410911, "speedup": 1.14852 },
+        "E4B_FULL_Q4K":  { "base_ms": 0.365135, "reuse_ms": 0.338215, "speedup": 1.07959 },
+        "E4B_SWA_Q4K_P": { "base_ms": 0.35477,  "reuse_ms": 0.315716, "speedup": 1.1237 }
+      }
+    },
+    "regression_gates": {
+      "analyze_arcane_tu_coupling": "0 boundary violations",
+      "xe_lpg_and_xe2_syntax": "SYNTAX_OK",
+      "test_wave15i_ple_fuse_mrope_mtp": "3/3 OK",
+      "test_wave15k_add_norm_fuse": "2/2 OK",
+      "test_windows_portability_cpu": "17/17 OK",
+      "test_gemma4_softcap_argmax_240": "3/3 OK"
+    }
+  },
+  "live_card0_e4b": {
+    "model": "Nemotron-3.5-Bolt-E4B-Q4_K_M",
+    "cards": "0",
+    "q4k_qkv_eligible_writers": "13/24",
+    "boundary_parity_lengths": [32, 33, 255, 256, 511, 2048, 4096],
+    "wide4_sha16": "3a31707615d6ce01",
+    "lossless_f16_boundaries_0ulp": true,
+    "balanced_q8_0_boundaries_0ulp": true,
+    "b70_prof_p2k_p4k": {
+      "steps": 25,
+      "tokens": 6400,
+      "sha_2k": "a4706d2d1b0fbd4f",
+      "sha_4k": "f61715fa91120004",
+      "A0_full":    { "wall_ms_step": 91.317, "embed_ple_ms_step": 1.426, "attn_qkv_ms_step": 8.748 },
+      "A1_staging": { "wall_ms_step": 90.130, "embed_ple_ms_step": 1.412, "attn_qkv_ms_step": 8.740 },
+      "B_proj_trim":{ "wall_ms_step": 89.691, "embed_ple_ms_step": 1.183, "attn_qkv_ms_step": 8.711 },
+      "C_trim_qkv": { "wall_ms_step": 89.402, "embed_ple_ms_step": 1.220, "attn_qkv_ms_step": 8.567 }
+    },
+    "abba_239_ple_trim": {
+      "lossless_f16": {
+        "P2048": { "base_ms": 657.71, "cand_ms": 656.28, "speedup_pct": 0.22, "visits_ms": [658.35, 655.90, 656.65, 657.07] },
+        "P4096": { "base_ms": 1380.69, "cand_ms": 1377.12, "speedup_pct": 0.26, "visits_ms": [1380.36, 1376.77, 1377.47, 1381.01] }
+      },
+      "balanced_q8_0": {
+        "P2048": { "base_ms": 640.51, "cand_ms": 638.47, "speedup_pct": 0.32, "visits_ms": [640.89, 638.75, 638.18, 640.12] },
+        "P4096": { "base_ms": 1319.97, "cand_ms": 1312.27, "speedup_pct": 0.59, "visits_ms": [1319.55, 1309.29, 1315.24, 1320.38] }
+      }
+    },
+    "abba_250_qkv_reuse": {
+      "lossless_f16": {
+        "P2048": { "base_ms": 657.31, "cand_ms": 650.80, "speedup_pct": 1.00, "visits_ms": [657.13, 650.60, 651.00, 657.49] },
+        "P4096": { "base_ms": 1379.28, "cand_ms": 1370.70, "speedup_pct": 0.63, "visits_ms": [1381.10, 1371.01, 1370.38, 1377.46] }
+      },
+      "balanced_q8_0_observed": {
+        "visits_p2048_ms": [638.84, 638.37, 637.67, 632.56],
+        "visits_p4096_ms": [1316.02, 1314.53, 1313.15, 1309.14],
+        "note": "B1/B2 beat A0 before A1 frequency/thermal shift; Q4_K XMX attn_qkv path is identical across lossless and balanced modes"
+      }
+    }
+  },
+  "default_smoke": {
+    "e4b_p2048_ms": 720.36,
+    "e4b_p2048_sha16": "7166161d9ef9a53a",
+    "e4b_p4096_ms": 1374.27,
+    "e4b_p4096_sha16": "3599dababce8f035",
+    "gemma4_26b_code_tok_s": 143.82,
+    "gemma4_26b_code_tok_per_step": 3.969,
+    "gemma4_26b_code_sha16": "c0b083552e61f8d6"
+  }
+}

@@ -40,6 +40,7 @@
 #include "gemma4_ple_ops.hpp"
 #include "gemma4_shared_kv_ops.hpp"
 #include "gemma4_softcap_argmax.hpp"
+#include "gemma4_admission.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
 
 #include <algorithm>
@@ -402,6 +403,13 @@ public:
         const char* env = std::getenv("B70_GEMMA4_TRIM_PLE_STAGING");
         return !(env && env[0] == '0' && env[1] == '\0');
     }();
+    // Wave-20G (#239, B70_GEMMA4_TRIM_PLE_PROJ, default 1): trim per_layer_model_proj to writer layers on
+    // M >= 33 no-logits chunks for unrepacked row-major formats (exact 0-ULP output).
+    const bool trim_ple_proj = env_flag("B70_GEMMA4_TRIM_PLE_PROJ", true);
+    // Wave-20G (#250, B70_GEMMA4_QKV_REUSE_Q4K_SPLIT, default 1): on M == 256, reuse wq's exact XMX
+    // split activation P + SX across same-type GGML_Q4_K / GGML_Q4_K_P wk and wv projections.
+    const bool qkv_reuse_q4k_split = env_flag("B70_GEMMA4_QKV_REUSE_Q4K_SPLIT", true);
+    int q4k_qkv_reuse_layers_ = 0;
     // Wave-15I (default on; B70_GEMMA4_PLE_FUSE=0 restores the unfused launches for A/B): on PLE models (E4B / E2B,
     // TP = 1) the dense FFN tail rmsnorm(post_ffw_norm) + add_inplace runs as one launch, and the PLE tail
     // (post-norm + residual add + layer scale) also computes the next layer's attn_norm rmsnorm. 0-ULP: both kernels
@@ -525,6 +533,10 @@ public:
     float* d_up = nullptr;
     float* d_act = nullptr;
     float* d_logits = nullptr;
+#ifndef B70_XE_LPG
+    sycl::ext::oneapi::bfloat16* d_qkv_p_ = nullptr;
+    float* d_qkv_sx_ = nullptr;
+#endif
 
     // MoE scratch
     float* d_router_logits = nullptr;
@@ -887,6 +899,31 @@ public:
             }
             std::fprintf(stderr, "[Gemma4] Wave-15J: post_fuse=%s (B70_GEMMA4_POST_FUSE; -%d launches per full-trunk "
                                  "call per rank)\n", post_on ? "on" : "off", post_saved);
+#ifndef B70_XE_LPG
+            if (tp == 1) {
+                int eligible = 0;
+                for (int l = 0; l < n_layer_kv_from_start; ++l) {
+                    const Layer& lw = layers[l];
+                    if (lw.attn_skip || !lw.has_kv || !lw.has_wv) continue;
+                    const uint32_t wt = lw.wq.type;
+                    if ((wt == GGML_Q4_K || wt == GGML_Q4_K_P) && lw.wk.type == wt && lw.wv.type == wt &&
+                        lw.wq.n_experts == 1 && lw.wk.n_experts == 1 && lw.wv.n_experts == 1) {
+                        ++eligible;
+                    }
+                }
+                q4k_qkv_reuse_layers_ = eligible;
+                static const bool xmx_prefill_init = env_flag("B70_XMX_PREFILL", true);
+                if (qkv_reuse_q4k_split && xmx_prefill_init && eligible > 0 &&
+                    cfg.n_embd > 512 && (cfg.n_embd % 256) == 0) {
+                    d_qkv_p_  = dev.alloc_dev<sycl::ext::oneapi::bfloat16>(2u * 256u * static_cast<size_t>(cfg.n_embd));
+                    d_qkv_sx_ = dev.alloc_dev<float>(256u * static_cast<size_t>(cfg.n_embd / 32));
+                }
+                if (prof_on_ || qkv_reuse_q4k_split) {
+                    std::fprintf(stderr, "[Gemma4] Q4_K M256 QKV split-reuse eligible writers: %d/%d\n",
+                                 q4k_qkv_reuse_layers_, n_layer_kv_from_start);
+                }
+            }
+#endif
         }
 
         d_tokens = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
@@ -2428,16 +2465,36 @@ private:
                 launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, rk.d_tokens, rk.d_x, M, cfg.n_embd, emb_scale);
 
             if (has_ple) {   // TP = 1 only
-                project(q, ple_model_proj, rk.d_x, d_ple_proj, ple_total_dim, cfg.n_embd, M);
+#ifdef B70_XE_LPG
+                constexpr bool kPleXeLpg = true;
+                constexpr bool kPleXmxOn = false;
+#else
+                constexpr bool kPleXeLpg = false;
+                static const bool kPleXmxOn = env_flag("B70_XMX_PREFILL", true);
+#endif
+                const bool prefix_ple_proj = prefix_ple && trim_ple_proj && !Image && tp1 && q.is_in_order() &&
+                    gemma4_ple_can_trim_model_proj(
+                        ple_model_proj.type, ple_model_proj.ptr, ple_model_proj.n_experts,
+                        ple_model_proj.K, ple_model_proj.N, ple_model_proj.row_bytes, ple_model_proj.nbytes,
+                        ple_total_dim, writer_ple_dim, cfg.n_embd, M,
+                        ::b70::verify_mode_on(), kPleXmxOn, kPleXeLpg);
                 const float proj_eps  = cfg.rms_eps * static_cast<float>(cfg.n_embd);
                 const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
                 const float sqrt_e_ple = std::sqrt(static_cast<float>(cfg.n_embd_per_layer));
-                if (prefix_ple) {
-                    prof_emit(launch_gemma4_ple_prepare_local<true>(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
-                        M, n_layer_kv_from_start, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple, cfg.n_layers));
+                if (prefix_ple_proj) {
+                    b70::launch_gemm(q, ple_model_proj.type, ple_model_proj.ptr, rk.d_x, d_ple_proj,
+                                     writer_ple_dim, cfg.n_embd, M);
+                    prof_emit(launch_gemma4_ple_prepare_local<false>(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                        M, n_layer_kv_from_start, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
                 } else {
-                    prof_emit(launch_gemma4_ple_prepare_local(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
-                        M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
+                    project(q, ple_model_proj, rk.d_x, d_ple_proj, ple_total_dim, cfg.n_embd, M);
+                    if (prefix_ple) {
+                        prof_emit(launch_gemma4_ple_prepare_local<true>(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                            M, n_layer_kv_from_start, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple, cfg.n_layers));
+                    } else {
+                        prof_emit(launch_gemma4_ple_prepare_local(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
+                            M, cfg.n_layers, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
+                    }
                 }
             }
             // Wave-15I PLE fusions (ple_fuse). attn_norm_ready: the previous layer's fused PLE tail already wrote this
@@ -2480,22 +2537,44 @@ private:
                     // Wave-15I: the previous layer's fused PLE tail already wrote rmsnorm(d_x, attn_norm) to d_norm.
                     if (!norm_ready)
                         launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
-                    if (!last_write_only) {
-                        project(q, lw.wq, rk.d_norm, rk.d_q, q_dim, cfg.n_embd, M);
+#ifndef B70_XE_LPG
+                    static const bool xmx_prefill_on = env_flag("B70_XMX_PREFILL", true);
+                    static const int simd_wide_max = env_int("B70_SIMD_WIDE_MAX", 32);
+                    const bool can_qkv_reuse = gemma4_qkv_can_reuse_q4k_split(
+                        qkv_reuse_q4k_split, Image, tp, wide, last_write_only, write_kv, lw.has_wv,
+                        (d_qkv_p_ != nullptr && d_qkv_sx_ != nullptr), M, cfg.n_embd, q_dim, kv_dim,
+                        q.is_in_order(), ::b70::verify_mode_on(), xmx_prefill_on, simd_wide_max,
+                        lw.wq.type, lw.wq.n_experts, lw.wq.K, lw.wq.N,
+                        lw.wk.type, lw.wk.n_experts, lw.wk.K, lw.wk.N,
+                        lw.wv.type, lw.wv.n_experts, lw.wv.K, lw.wv.N);
+                    if (can_qkv_reuse) {
+                        b70::launch_xmx_split_x<2>(q, rk.d_norm, d_qkv_p_, d_qkv_sx_, 256, 256, cfg.n_embd);
+                        launch_gemma4_q4k_m256_xmx_prepared_typed(q, lw.wq.type, lw.wq.ptr, d_qkv_p_, d_qkv_sx_, rk.d_q, q_dim, cfg.n_embd);
                         launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, n_heads, lw.head_dim, cfg.rms_eps);
-                    }
+                        launch_gemma4_q4k_m256_xmx_prepared_typed(q, lw.wk.type, lw.wk.ptr, d_qkv_p_, d_qkv_sx_, rk.d_k, kv_dim, cfg.n_embd);
+                        launch_gemma4_q4k_m256_xmx_prepared_typed(q, lw.wv.type, lw.wv.ptr, d_qkv_p_, d_qkv_sx_, rk.d_v, kv_dim, cfg.n_embd);
+                        launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                        launch_head_rmsnorm(q, rk.d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                    } else
+#endif
+                    {
+                        if (!last_write_only) {
+                            project(q, lw.wq, rk.d_norm, rk.d_q, q_dim, cfg.n_embd, M);
+                            launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, n_heads, lw.head_dim, cfg.rms_eps);
+                        }
 
-                    if (write_kv) {
-                        project(q, lw.wk, rk.d_norm, rk.d_k, kv_dim, cfg.n_embd, M);
-                        if (fuse_shared_kv_norm && !lw.has_wv) {
-                            prof_emit(launch_gemma4_shared_kv_rmsnorm(q, rk.d_k, rk.d_v, lw.k_norm,
-                                                                     M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps));
-                        } else {
-                            if (lw.has_wv) project(q, lw.wv, rk.d_norm, rk.d_v, kv_dim, cfg.n_embd, M);
-                            else           q.memcpy(rk.d_v, rk.d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
+                        if (write_kv) {
+                            project(q, lw.wk, rk.d_norm, rk.d_k, kv_dim, cfg.n_embd, M);
+                            if (fuse_shared_kv_norm && !lw.has_wv) {
+                                prof_emit(launch_gemma4_shared_kv_rmsnorm(q, rk.d_k, rk.d_v, lw.k_norm,
+                                                                         M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps));
+                            } else {
+                                if (lw.has_wv) project(q, lw.wv, rk.d_norm, rk.d_v, kv_dim, cfg.n_embd, M);
+                                else           q.memcpy(rk.d_v, rk.d_k, static_cast<size_t>(M) * kv_dim * sizeof(float));
 
-                            launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
-                            launch_head_rmsnorm(q, rk.d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                                launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                                launch_head_rmsnorm(q, rk.d_v, nullptr,   M, lw.n_kv_heads, lw.head_dim, cfg.rms_eps);
+                            }
                         }
                     }
 
