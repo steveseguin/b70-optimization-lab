@@ -6084,7 +6084,8 @@ class VisionHelper:
             return
         # Give Python helpers a chance to unwind their own workers and flush
         # before escalating. A second signal can interrupt that cleanup.
-        if isinstance(process, subprocess.Popen):
+        # Windows Popen rejects SIGINT and our children are not console groups.
+        if os.name != "nt" and isinstance(process, subprocess.Popen):
             try:
                 process.send_signal(signal.SIGINT)
                 process.wait(timeout=3)

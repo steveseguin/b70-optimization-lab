@@ -378,6 +378,44 @@ class SpeechTests(HttpCase):
             self.assertEqual(self.request("/audio/voices")[0], 200)
             self.assertEqual(launch.call_count, 2)
 
+    def test_windows_managed_child_reaps_on_close_and_idle(self):
+        class WindowsChild:
+            pid = 42
+
+            def __init__(self):
+                self.calls = []
+
+            def poll(self):
+                return None
+
+            def send_signal(self, sig):
+                raise ValueError(f"Unsupported signal: {sig}")
+
+            def terminate(self):
+                self.calls.append("terminate")
+
+            def wait(self, timeout):
+                self.calls.append(("wait", timeout))
+                return 1
+
+        for phase in ("close", "idle"):
+            with self.subTest(phase=phase):
+                child = WindowsChild()
+                helper = server.TtsHelper("http", "http://127.0.0.1:1/v1", process=child)
+                with (patch.object(server.os, "name", "nt"),
+                      patch.object(server.subprocess, "Popen", WindowsChild)):
+                    if phase == "close":
+                        helper.close()
+                    else:
+                        helper._idle_timer = threading.current_thread()
+                        helper._reap_idle()
+                self.assertIsNone(helper.process)
+                self.assertEqual(len(child.calls), 2)
+                self.assertEqual(child.calls[0], "terminate")
+                self.assertEqual(child.calls[1][0], "wait")
+                self.assertGreater(child.calls[1][1], 0)
+                self.assertIsNone(helper._idle_timer)
+
     def test_managed_loopback_process(self):
         # Use the fixture as the child even in source bundles without a synthesis backend.
         child_code = """
@@ -409,6 +447,9 @@ with server.ThreadingHTTPServer((a.host, int(a.port)), SpeechFixture) as listene
         self.assertEqual(self.request(SPEECH, {"input": "hello"})[2], make_wav())
         helper.close()
         self.assertIsNotNone(child.poll())
+        address = ("127.0.0.1", server.urlsplit(helper.target).port)
+        with self.assertRaises(ConnectionRefusedError), socket.create_connection(address, timeout=1):
+            pass
 
     def test_listener_failure_reaps_helper_and_forwards_cache_args(self):
         pool = Mock()
@@ -434,6 +475,7 @@ with server.ThreadingHTTPServer((a.host, int(a.port)), SpeechFixture) as listene
     def test_live_tone(self):
         helper = server.TtsHelper.from_spec("tts:tone", start_timeout=20)
         self.addCleanup(helper.close)
+        child = helper.process
         self.start(tts_helper=helper)
         self.assertTrue(self.health()["tts"]["enabled"])
         self.assertEqual(self.request("/v1/audio/voices")[0], 200)
@@ -448,6 +490,8 @@ with server.ThreadingHTTPServer((a.host, int(a.port)), SpeechFixture) as listene
         self.assertEqual(metadata["device"], "cpu")
         self.assertEqual(metadata["sample_rate"], int(headers["X-Arcane-Audio-Sample-Rate"]))
         self.assertEqual(metadata["sample_format"], headers["X-Arcane-Audio-Sample-Format"])
+        helper.close()
+        self.assertIsNotNone(child.poll())
 
 
 class SessionTests(HttpCase):
