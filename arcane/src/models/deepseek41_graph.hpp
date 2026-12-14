@@ -442,6 +442,11 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_dense_m32_ = env_flag("B70_DSV41_LOSSLESS_DENSE_M32", true);
     bool global_group_hits_ = env_flag("B70_DSV41_GLOBAL_GROUP_HITS", true);
     bool balanced_q8p_fp16_prefill_ = env_flag("B70_DSV41_BALANCED_Q8P_FP16_PREFILL", true);
+    bool ep_fp16_pull_ = env_flag("B70_DSV41_EP_FP16_PULL", true);
+    bool async_moe_meta_ = env_flag("B70_DSV41_ASYNC_MOE_META", true);
+    bool moe_dpas_slm_a_ = env_flag("B70_DSV41_MOE_DPAS_SLM_A", true);
+    bool moe_dpas_rc4_ = env_flag("B70_DSV41_MOE_DPAS_RC4", false);
+    bool fast_rope_ = env_flag("B70_DSV41_FAST_ROPE", true);
     bool block_profile_ = env_flag("B70_DSV41_BLOCK_PROFILE", false);
     bool balanced_dense_dpas_ = env_flag("B70_DSV41_BALANCED_DENSE_DPAS", true);
     bool balanced_dspark_dpas_ = env_flag("B70_DSV41_BALANCED_DSPARK_DPAS", true);
@@ -1906,7 +1911,7 @@ private:
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
         dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_);
-        dsv41_attn::rope_last64_inplace_f32(q, rk.iq, pos0, nullptr, M, kIdxHeads, kIdxDim, b.ratio, true);
+        dsv41_attn::rope_last64_inplace_f32(q, rk.iq, pos0, nullptr, M, kIdxHeads, kIdxDim, b.ratio, true, fast_rope_);
         dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_);
         dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
         const bool pick = b.cand_source;
@@ -1938,10 +1943,10 @@ private:
         project(q, b.wq_a, rk.cur, rk.qa, M);
         dsv41_attn::rms_norm_f32(q, rk.qa, b.q_a_norm, rk.qr, M, kQLora, rms_eps);
         project(q, b.wq_b, rk.qr, rk.q, M);
-        dsv41_attn::rope_last64_inplace_f32(q, rk.q, pos0, nullptr, M, kHeads, kHeadDim, b.ratio, true);
+        dsv41_attn::rope_last64_inplace_f32(q, rk.q, pos0, nullptr, M, kHeads, kHeadDim, b.ratio, true, fast_rope_);
         project(q, b.wkv, rk.cur, rk.kv_raw, M);
         dsv41_attn::rms_norm_f32(q, rk.kv_raw, b.kv_norm, rk.kv, M, kHeadDim, rms_eps);
-        dsv41_attn::rope_last64_inplace_f32(q, rk.kv, pos0, nullptr, M, 1, kHeadDim, b.ratio, true);
+        dsv41_attn::rope_last64_inplace_f32(q, rk.kv, pos0, nullptr, M, 1, kHeadDim, b.ratio, true, fast_rope_);
         profile_end(q, bp_.qkv_proj_s);
         if (b.kv_source) {
             commit_source(b, M, pos0);
@@ -1962,7 +1967,7 @@ private:
                                                                    : dsv41_attn::MlaDpasVariant::H16_SHARED_SLM);
         } else {
             dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks,
-                                                 pos0, M, b.ratio, rk.win_scratch, rk.attn);
+                                                 pos0, M, b.ratio, rk.win_scratch, rk.attn, fast_rope_);
         }
         profile_end(q, bp_.mla_attn_s);
         project_attn_out(q, b.wo_a, b.wo_b, rk.attn, rk.grp_in, rk.grp_out, rk.cat, rk.attn_out, M,
@@ -1995,7 +2000,7 @@ private:
 
     // Each hit is scaled exactly once, in FP32, before the owner combines slots.
     void run_local_experts(const Block& b, int M, int rank, const dsv41_ep::EpRankHit* hits, int n_hits,
-                           const float* x, float* out) {
+                           const float* x, float* out, const sycl::half* prepacked_x_hf = nullptr) {
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(rank)].q;
         Rank& rk = ranks[size_t(rank)];
@@ -2013,6 +2018,8 @@ private:
         // kernels may read it. Its down is DPAS too (scaled by the kernel), or block 0's Q2_K: the fused per-hit down
         // (scales each hit) when K2/K3 fusion is on, else one GEMM per hit plus one scale pass.
         const bool dpas_bank = moe_xmx_packed_ && dsv41_moe_dpas::is_dsv41_dpas_type(e.gate.type);
+        if (prepacked_x_hf && !dpas_bank)
+            throw std::logic_error("DeepSeek41: prepacked fp16 activation passed to non-DPAS expert bank");
         if (moe_xmx_packed_ && (dpas_bank ? e.up.type != e.gate.type
                                           : (dsv41_moe_dpas::is_dsv41_dpas_type(e.up.type) ||
                                              dsv41_moe_dpas::is_dsv41_dpas_type(e.down.type))))
@@ -2034,8 +2041,8 @@ private:
         }
         const float* weights_dev = nullptr;
         if (n_hits > 32 && needs_scale) {
-            // Wait before launching the rank's GEMMs so this pageable upload
-            // never forces the host to wait for all the projections as well.
+            // Drain any pending async pageable upload (e.g. d_meta) before uploading pageable weights.
+            q.wait_and_throw();
             q.memcpy(rk.ex_weights_dev, host_weights.data(), size_t(n_hits) * sizeof(float));
             q.wait_and_throw();
             weights_dev = rk.ex_weights_dev;
@@ -2084,13 +2091,16 @@ private:
                 prepared = *slot;
                 slot.reset();
             }
+            const bool use_slm_a = moe_dpas_slm_a_ && (M >= 16);
             const bool down_done = prepared.has_value()
                 ? dsv41_moe_dpas::launch_dsv41_routed_moe_dpas_prepared(
                       q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch,
-                      *prepared, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws)
+                      *prepared, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws,
+                      prepacked_x_hf, use_slm_a, moe_dpas_rc4_)
                 : dsv41_moe_dpas::launch_dsv41_routed_moe_dpas(
                       q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch,
-                      hits, n_hits, M, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, rk.dpas_host_stage);
+                      hits, n_hits, M, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, rk.dpas_host_stage,
+                      prepacked_x_hf, use_slm_a, moe_dpas_rc4_);
             if (down_done != dpas_down)
                 throw std::logic_error("DeepSeek41: XMX routed MoE down contract mismatch at block " +
                                        std::to_string(b.il));
@@ -2316,7 +2326,17 @@ private:
             n_hits += slots;
             return;
         }
-        ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
+        bool all_ranks_dpas_bank = moe_xmx_packed_;
+        for (int r = 0; all_ranks_dpas_bank && r < kRanks; ++r) {
+            const ExpertBank& e = experts[size_t(b.il)][size_t(r)];
+            if (!dsv41_moe_dpas::is_dsv41_dpas_type(e.gate.type) || e.up.type != e.gate.type) {
+                all_ranks_dpas_bank = false;
+            }
+        }
+        const bool fp16_pull = ep_fp16_pull_ && all_ranks_dpas_bank;
+        if (!fp16_pull) {
+            ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
+        }
         // Routes to pageable host memory: one waited copy of the packet, or (packed readback off) two waited copies.
         if (packed_router_readback) {
             dsv41_ep::read_ep6_router_packet(q, rk.route_packet, host_route_packet.data(), host_ids.data(),
@@ -2347,19 +2367,21 @@ private:
             }
         } clear_prepared{dpas_prepared_plans_};
         auto prepare_rank = [&](int rank, const dsv41_ep::EpRankHit* hits, int n) {
+            dpas_prepared_plans_[size_t(rank)].reset();
             if (!preupload_moe_meta_ || !moe_xmx_packed_ || n <= 0) return;
             const ExpertBank& e = experts[size_t(b.il)][size_t(rank)];
             if (!dsv41_moe_dpas::is_dsv41_dpas_type(e.gate.type)) return;
+            const bool async_up = async_moe_meta_ && dsv41_moe_dpas::is_dsv41_dpas_type(e.down.type);
             dpas_prepared_plans_[size_t(rank)] = dsv41_moe_dpas::prepare_dsv41_routed_moe_dpas_meta(
                 devs[size_t(rank)].q, hits, n, M, kLocalExperts,
-                ranks[size_t(rank)].dpas_ws, ranks[size_t(rank)].dpas_host_stage);
+                ranks[size_t(rank)].dpas_ws, ranks[size_t(rank)].dpas_host_stage, async_up);
         };
         const auto plan = ep_comm->exchange_moe_ep6_prepared(
             b.owner, M, rk.cur, host_ids.data(), host_w.data(),
-            [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
-                run_local_experts(b, M, rank, hits, n, x, out);
+            [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out, const sycl::half* x_hf) {
+                run_local_experts(b, M, rank, hits, n, x, out, x_hf);
             },
-            rk.sh_out, rk.moe_out, [&] { if (overlap) shared(); }, prepare_rank, place);
+            rk.sh_out, rk.moe_out, [&] { if (overlap) shared(); }, prepare_rank, place, fp16_pull);
         if (hits_hist) {
             HitsPhaseHist& hp = hist_for(M);
             ++hp.moe_layers;

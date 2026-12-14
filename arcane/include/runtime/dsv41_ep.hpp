@@ -1506,6 +1506,31 @@ struct Dsv41EpGpuDirectCombineKernel {
     }
 };
 
+struct Dsv41EpPackXHalfKernel {
+    const float* x;
+    sycl::half* x_hf;
+    size_t n_elems;  // M * kEmbd (divisible by 4)
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = it.get_global_linear_id() * 4u;
+        if (idx >= n_elems) return;
+        const auto v = *reinterpret_cast<const sycl::float4*>(x + idx);
+        sycl::vec<sycl::half, 4> h;
+        h[0] = static_cast<sycl::half>(sycl::fmin(sycl::fmax(v[0], -65504.0f), 65504.0f));
+        h[1] = static_cast<sycl::half>(sycl::fmin(sycl::fmax(v[1], -65504.0f), 65504.0f));
+        h[2] = static_cast<sycl::half>(sycl::fmin(sycl::fmax(v[2], -65504.0f), 65504.0f));
+        h[3] = static_cast<sycl::half>(sycl::fmin(sycl::fmax(v[3], -65504.0f), 65504.0f));
+        *reinterpret_cast<sycl::vec<sycl::half, 4>*>(x_hf + idx) = h;
+    }
+};
+
 }  // namespace gpu_route_detail
 
 struct EpPrimitiveStats {
@@ -1816,9 +1841,11 @@ public:
     Ep6RoutePlan exchange_moe_ep6_prepared(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                            const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
                                            float* owner_out_dev, OnOwnerReady&& on_owner_ready,
-                                           PrepareRank&& prepare_local_experts, const Ep6BlockPlacement* place = nullptr) {
+                                           PrepareRank&& prepare_local_experts, const Ep6BlockPlacement* place = nullptr,
+                                           bool fp16_x_pull = false) {
         return exchange_impl<kTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
-                                    owner_shexp_dev, owner_out_dev, on_owner_ready, prepare_local_experts, place);
+                                    owner_shexp_dev, owner_out_dev, on_owner_ready, prepare_local_experts, place,
+                                    fp16_x_pull);
     }
 
     // With B70_DSV41_DRAFT_ACTIVATION_SPAN=1 / B70_DSV41_EP_ACTIVATION_SPAN=1, a direct peer callback must not read x rows
@@ -2160,10 +2187,11 @@ private:
 
     template <int TopK, class Fn, class OnOwnerReady, class PrepareRank>
     Ep6RoutePlan exchange_impl(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
-                              const float* host_weights, Fn& run_local_experts, const float* owner_shexp_dev,
-                              float* owner_out_dev, OnOwnerReady& on_owner_ready,
-                              PrepareRank& prepare_local_experts,
-                              const Ep6BlockPlacement* place = nullptr) {
+                               const float* host_weights, Fn& run_local_experts, const float* owner_shexp_dev,
+                               float* owner_out_dev, OnOwnerReady& on_owner_ready,
+                               PrepareRank& prepare_local_experts,
+                               const Ep6BlockPlacement* place = nullptr,
+                               bool fp16_x_pull = false) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
         wait_gpu_route_pending();
         const bool was_preexported = overlap_ && preexport_x_ && (preexported_phase_ == (ex_phase_ ^ 1)) &&
@@ -2180,7 +2208,9 @@ private:
         check_M(M, name);
         detail::require(owner_norm_x_dev && owner_out_dev && host_ids && host_weights, "EP6 exchange: null pointer");
         const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
+        const size_t row_x = fp16_x_pull ? (static_cast<size_t>(kEmbd) * sizeof(sycl::half)) : row;
         const size_t nb = static_cast<size_t>(M) * row;
+        const size_t nb_x = static_cast<size_t>(M) * row_x;
         detail::require(!ranges_overlap_bytes(owner_out_dev, nb, owner_norm_x_dev, nb) &&
                             !ranges_overlap_bytes(owner_out_dev, nb, owner_shexp_dev, owner_shexp_dev ? nb : 0),
                         "EP6 exchange: output overlaps norm_x or shexp");
@@ -2194,20 +2224,27 @@ private:
         auto& qo = q(owner_rank);
         const size_t x_off = off_norm_x_[ph];
         uint8_t* host_x = stage(owner_rank);
-        bool exported = was_preexported, staged = false;
+        bool exported = !fp16_x_pull && was_preexported, staged = false;
         const auto active = [&](int r) { return !plan.rank_hits[r].empty(); };
         const auto remote_x = [&](int r) { return own(r) + x_off; };
         const auto prepare = [&](int r) {
             if (peer_ok_[r][owner_rank]) {
                 if (exported) return;
-                qo.memcpy(own(owner_rank) + x_off, owner_norm_x_dev, nb);
+                if (!fp16_x_pull) {
+                    qo.memcpy(own(owner_rank) + x_off, owner_norm_x_dev, nb);
+                }
                 qo.wait_and_throw();
                 exported = true;
-            } else if (nb > stage_bytes_) {
-                // Complete oversized transfers before launching shared work on qo.
-                copy_staged(owner_rank, r, owner_norm_x_dev, remote_x(r), nb);
+            } else if (nb_x > stage_bytes_) {
+                // Complete oversized transfers and drain any prior pageable upload on q(r) before staged copy.
+                q(r).wait_and_throw();
+                const void* src_ptr = fp16_x_pull ? static_cast<const void*>(own(owner_rank) + x_off)
+                                                  : static_cast<const void*>(owner_norm_x_dev);
+                copy_staged(owner_rank, r, src_ptr, remote_x(r), nb_x);
             } else if (!staged) {
-                qo.memcpy(host_x, owner_norm_x_dev, nb);
+                const void* src_ptr = fp16_x_pull ? static_cast<const void*>(own(owner_rank) + x_off)
+                                                  : static_cast<const void*>(owner_norm_x_dev);
+                qo.memcpy(host_x, src_ptr, nb_x);
                 qo.wait_and_throw();
                 staged = true;
             }
@@ -2219,20 +2256,32 @@ private:
                     span = ep6_dspark_activation_span(plan.rank_hits[r], M, dspark_activation_span_);
                 else
                     span = ep6_activation_span(plan.rank_hits[r], M, target_activation_span_);
-                const size_t offset = static_cast<size_t>(span.first) * row;
+                const size_t offset = static_cast<size_t>(span.first) * row_x;
                 q(r).memcpy(remote_x(r) + offset, peer(r, owner_rank) + x_off + offset,
-                            static_cast<size_t>(span.count) * row);
+                            static_cast<size_t>(span.count) * row_x);
                 if (!overlap_) q(r).wait_and_throw();
-            } else if (nb <= stage_bytes_) {
-                q(r).memcpy(remote_x(r), host_x, nb);
+            } else if (nb_x <= stage_bytes_) {
+                q(r).wait_and_throw();  // Never chain host_x pageable H2D behind async d_meta H2D on NEO 26.44.
+                q(r).memcpy(remote_x(r), host_x, nb_x);
                 q(r).wait_and_throw();
             }
         };
         const auto run = [&](int r) {
             const auto& hits = plan.rank_hits[r];
-            const float* x = r == owner_rank ? owner_norm_x_dev : reinterpret_cast<const float*>(remote_x(r));
-            run_local_experts(r, hits.data(), static_cast<int>(hits.size()), x,
-                              reinterpret_cast<float*>(own(r) + off_hit_[ph]));
+            const float* x = fp16_x_pull
+                ? (r == owner_rank ? owner_norm_x_dev : nullptr)
+                : (r == owner_rank ? owner_norm_x_dev : reinterpret_cast<const float*>(remote_x(r)));
+            if constexpr (std::is_invocable_v<Fn&, int, const EpRankHit*, int, const float*, float*, const sycl::half*>) {
+                const sycl::half* x_hf = fp16_x_pull
+                    ? reinterpret_cast<const sycl::half*>(r == owner_rank ? own(owner_rank) + x_off : remote_x(r))
+                    : nullptr;
+                run_local_experts(r, hits.data(), static_cast<int>(hits.size()), x,
+                                  reinterpret_cast<float*>(own(r) + off_hit_[ph]), x_hf);
+            } else {
+                detail::require(!fp16_x_pull, "EP6 exchange: fp16_x_pull requires 6-arg local expert callback");
+                run_local_experts(r, hits.data(), static_cast<int>(hits.size()), x,
+                                  reinterpret_cast<float*>(own(r) + off_hit_[ph]));
+            }
         };
         try {
             const double tp_pre0 = profile_ep_ ? now_s() : 0.0;
@@ -2240,14 +2289,35 @@ private:
             if (!overlap_) on_owner_ready();
             if (was_preexported) pre_ev.wait_and_throw();
             else qo.wait_and_throw();  // norm_x ready, and any precomputed shared result
+            if (fp16_x_pull) {
+                const size_t n_elems = static_cast<size_t>(M) * static_cast<size_t>(kEmbd);
+                constexpr size_t kPackWg = 256u;
+                const size_t n_vec = n_elems / 4u;
+                const size_t groups = (n_vec + kPackWg - 1u) / kPackWg;
+                auto* dst_hf = reinterpret_cast<sycl::half*>(own(owner_rank) + x_off);
+                detail::require((reinterpret_cast<uintptr_t>(owner_norm_x_dev) % 16u) == 0 &&
+                                (reinterpret_cast<uintptr_t>(dst_hf) % 16u) == 0 &&
+                                (n_elems % 4u) == 0,
+                                "EP6 fp16_x_pull: unaligned activation buffer");
+                qo.parallel_for(
+                    sycl::nd_range<1>(groups * kPackWg, kPackWg),
+                    gpu_route_detail::Dsv41EpPackXHalfKernel{owner_norm_x_dev, dst_hf, n_elems});
+            }
+            // Prepare peers before draining qo so peer H2D metadata overlaps owner's x_hf pack;
+            // keep owner's prepare_local_experts after peer prepare() so peers never wait on owner's d_meta H2D.
             for (int r = 0; r < kEpRanks; ++r) {
-                if (active(r)) prepare_local_experts(r, plan.rank_hits[r].data(), static_cast<int>(plan.rank_hits[r].size()));
+                if (r != owner_rank && active(r))
+                    prepare_local_experts(r, plan.rank_hits[r].data(), static_cast<int>(plan.rank_hits[r].size()));
             }
             const double tp_disp0 = profile_ep_ ? now_s() : 0.0;
             for (int r = 0; r < kEpRanks; ++r) {
                 if (r == owner_rank || !active(r)) continue;
                 prepare(r);
                 if (!overlap_) pull(r);
+            }
+            if (active(owner_rank)) {
+                prepare_local_experts(owner_rank, plan.rank_hits[owner_rank].data(),
+                                      static_cast<int>(plan.rank_hits[owner_rank].size()));
             }
             if (overlap_) {
                 on_owner_ready();

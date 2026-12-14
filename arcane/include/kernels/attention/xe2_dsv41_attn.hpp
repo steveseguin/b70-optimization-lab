@@ -475,8 +475,40 @@ inline void matmul_f32_f32acc(sycl::queue& q, const float* W_nk, const float* X_
     }});
 }
 
+struct RopeLast64F32FastKernel {
+    float* x;
+    int pos0;
+    const int32_t* pos_dev;
+    detail::Rope rope;
+    int M, n_heads, head_dim;
+    bool forward;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = static_cast<int>(it.get_group(0));
+        if (m >= M) return;
+        const int pair = static_cast<int>(it.get_local_linear_id());
+        const int pos = pos_dev ? pos_dev[m] : pos0 + m;
+        const float theta = rope.angle(pos, pair);
+        const float c = sycl::cos(theta) * rope.magnitude;
+        const float s_raw = sycl::sin(theta) * rope.magnitude;
+        const float s = forward ? s_raw : -s_raw;
+        float* base = x + (size_t(m) * size_t(n_heads)) * size_t(head_dim) + (head_dim - kRopeDim) + 2 * pair;
+        for (int h = 0; h < n_heads; ++h) {
+            detail::rotate(base + size_t(h) * size_t(head_dim), c, s);
+        }
+    }
+};
+
 inline void rope_last64_inplace_f32(sycl::queue& q, float* x, int pos0, const int32_t* pos_dev,
-                                     int M, int n_heads, int head_dim, int ratio, bool forward) {
+                                     int M, int n_heads, int head_dim, int ratio, bool forward,
+                                     bool fast_hoist = true) {
     detail::ordered(q);
     detail::require(M > 0 && n_heads > 0 && head_dim >= kRopeDim && head_dim % 2 == 0,
                     "DSV41 invalid RoPE shape");
@@ -484,6 +516,12 @@ inline void rope_last64_inplace_f32(sycl::queue& q, float* x, int pos0, const in
     const auto rope = detail::resolve_rope(ratio);
     const size_t vectors = detail::product(M, n_heads);
     detail::check_buffers({{x, detail::product(vectors, head_dim)}}, {{pos_dev, pos_dev ? size_t(M) : 0}});
+    if (fast_hoist && n_heads >= 4 && M >= 128) {
+        q.parallel_for(
+            sycl::nd_range<1>{size_t(M) * 32u, 32u},
+            RopeLast64F32FastKernel{x, pos0, pos_dev, rope, M, n_heads, head_dim, forward});
+        return;
+    }
     detail::elements(q, vectors * 32, [=](size_t i) {
         const int m = (i / 32) / n_heads;
         const int pos = pos_dev ? pos_dev[m] : pos0 + m;
@@ -820,7 +858,8 @@ inline void select_lightning_topk(
 inline void attend_and_update_window(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
     const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
-    int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev) {
+    int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev,
+    bool fast_rope = true) {
     detail::ordered(q);
     const int end = detail::end_pos(pos0, M);
     detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK,
@@ -903,7 +942,7 @@ inline void attend_and_update_window(
             attn_derope_out_dev[head * kHeadDim + lane + 256] = hi * inv;
         }});
     });
-    rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, M, kHeads, kHeadDim, ratio, false);
+    rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, M, kHeads, kHeadDim, ratio, false, fast_rope);
     const int retained = std::min(M, kSwa);
     detail::elements(q, size_t(retained) * kHeadDim, [=](size_t i) {
         const int m = M - retained + int(i / kHeadDim);
