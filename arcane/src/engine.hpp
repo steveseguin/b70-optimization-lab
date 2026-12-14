@@ -141,10 +141,14 @@ inline std::string safetensors_target_arch(const std::string& path) {
 class UniversalEngine {
 public:
 #ifdef B70_XE_LPG
+    // Issue #385 (text-only dense Gemma 4) and #417 (dense LFM2 / LFM2-VL) join the Dense SIMD families.
     static void check_xe_lpg_target(const std::string& arch, size_t card_count) {
-        if (card_count != 1 || (arch != "llama" && arch != "qwen2" && arch != "qwen3" &&
-                                arch != "phi3" && arch != "minicpm5"))
-            throw std::invalid_argument("Xe-LPG requires one GPU and a dense Llama, Qwen2/3, Phi3 or MiniCPM5 GGUF (got " + arch + ")");
+        if (card_count != 1 || (arch != "llama" && arch != "qwen2" && arch != "qwen3" && arch != "phi3" &&
+                                arch != "minicpm5" && arch != "gemma4" && arch != "lfm2"))
+            throw std::invalid_argument(
+                "Xe-LPG requires one GPU and a dense Llama, Qwen2/3, Phi3, MiniCPM5, text-only dense Gemma4, or "
+                "LFM2 GGUF (got " + (arch.empty() ? std::string("unknown") : arch) + " on " +
+                std::to_string(card_count) + (card_count == 1 ? " GPU)" : " GPUs)"));
     }
 #endif
     static constexpr int MAX_WIDE_BATCH = 64;
@@ -200,14 +204,20 @@ public:
         if (!mtp_weights.empty() && !dflash_dir.empty())
             throw std::invalid_argument("--mtp-weights and --dflash are mutually exclusive");
 #ifdef B70_XE_LPG
-        if (!mtp_weights.empty() || is_safetensors_dir(gguf_path))
+        if (!mtp_weights.empty() || mtp_draft > 0 || is_safetensors_dir(gguf_path))
             throw std::invalid_argument("Xe-LPG requires a dense GGUF without MTP");
         GGUFFile gguf(gguf_path, ple_path);
         cfg = gguf.cfg;
         reject_dflash(cfg.arch);
         check_xe_lpg_target(cfg.arch, cards.size());
+        if (cfg.expert_count > 0)
+            throw std::invalid_argument("Xe-LPG supports only dense GGUFs without MoE experts (got " + cfg.arch +
+                                        " with " + std::to_string(cfg.expert_count) + " experts)");
+        if ((cfg.arch == "gemma4" || cfg.arch == "lfm2") && wide_slots != 1)
+            throw std::invalid_argument("Xe-LPG " + cfg.arch + " requires --slots 1");
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
-        graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+        graph = (cfg.arch == "gemma4") ? make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots)
+                                       : make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
         if (want_prefix_ckpt) digest_weights_for_prefix_ckpt(gguf, quality);
 #else
         auto apply_mtp = [&](auto& reader) {
@@ -413,9 +423,11 @@ public:
         // Wave-16U: 1-pass BF16/FP16 ViT XMX GEMM in balanced / speed; lossless keeps the exact 2-pass split.
         // The vision encoders tag their picture-cache identity with it, so a mode switch never reuses rows.
         ::b70::set_vit_fast_fp16(m != QualityMode::Lossless);
+#ifndef B70_XE_LPG   // Xe-LPG encoders run SIMT FP32 only (Issue #417): there is no 1-pass GEMM to warn about
         if (m == QualityMode::Lossless && ::b70::vit_fast_fp16_enabled())
             std::fprintf(stderr, "[b70_engine] WARN: B70_VIT_FAST_FP16 forces the 1-pass ViT GEMM under --mode "
                                  "lossless; picture rows are not bit-exact\n");
+#endif
         mode = m;
         return true;
     }

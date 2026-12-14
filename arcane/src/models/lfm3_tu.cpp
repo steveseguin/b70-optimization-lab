@@ -1,17 +1,35 @@
 #include "model_factories.hpp"
 #include "lfm3_graph.hpp"
 
+#include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
+
 namespace b70 {
+
+namespace {
+
+// Removes a private CLI-to-factory handoff variable on every platform (Issue #417: the Windows Xe-LPG worker
+// passes --vision this way too). _putenv_s with an empty value deletes the variable from the CRT environment.
+void clear_env_var(const char* key) noexcept {
+#ifdef _WIN32
+    (void)::_putenv_s(key, "");
+#else
+    (void)::unsetenv(key);
+#endif
+}
+
+} // namespace
 
 std::unique_ptr<ModelGraphBase> make_lfm3_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                             bool use_q8_kv, int num_slots) {
     // Wave-16P: b70_engine sets this from --vision <mmproj.gguf> (LFM2-VL, clip.projector_type lfm2 / lfm2v).
-    // Read and cleared before the load so a failed load never leaves it behind.
+    // Read, then cleared on every exit (a successful load, a rejected topology or a throwing graph / encoder load),
+    // so a failed load never leaves it behind for a later graph.
+    struct ClearOnExit {
+        ~ClearOnExit() { clear_env_var("B70_LFM_VISION_PATH"); }
+    } clear_vision;
     const char* vis_env = std::getenv("B70_LFM_VISION_PATH");
     const std::string vis_path = (vis_env && *vis_env) ? std::string(vis_env) : std::string();
-#if defined(__linux__)
-    unsetenv("B70_LFM_VISION_PATH");
-#endif
+    clear_env_var("B70_LFM_VISION_PATH");
     if (cards.size() != 1 || num_slots != 1)
         throw std::invalid_argument(gguf.cfg.arch + " requires exactly one GPU and one sequence slot");
     auto g = std::make_unique<Lfm3Graph>(gguf, cards.front(), ctx_limit, use_q8_kv);

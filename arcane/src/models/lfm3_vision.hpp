@@ -13,13 +13,16 @@
 // encoder deliberately keeps one tile so Arcane's `I` pipe returns one [first_id .. first_id + rows - 1] range.)
 //
 // GEMMs and attention run on Xe2 XMX DPAS (b70::vit_xe2::matmul / attention, FullAttention<72>) by default;
-// B70_VIT_XMX=0 selects the scalar SIMT kernels below (sub-group 16, 128 GRF). All buffers are device USM on the
+// B70_VIT_XMX=0 selects the scalar SIMT kernels below (sub-group 16, 128 GRF). Issue #417: a B70_XE_LPG build
+// never includes xe2_vit_ops.hpp (no DPAS / ESIMD in its SPIR-V module) and always runs the SIMT kernels. All buffers are device USM on the
 // text model's card; pictures are staged through ordinary pageable vectors (no host USM, no mlock, no madvise).
 #pragma once
 
 #include "device.hpp"
 #include "gguf.hpp"
+#ifndef B70_XE_LPG
 #include "kernels/dpas/xe2_vit_ops.hpp"
+#endif
 #include "kernels/dpas/xe2_vit_preproc.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -573,8 +576,11 @@ public:
         auto pt = g.meta_s.find("clip.projector_type");
         if (pt == g.meta_s.end()) pt = g.meta_s.find("clip.vision.projector_type");
         if (pt == g.meta_s.end() || (pt->second != "lfm2" && pt->second != "lfm2v"))
-            throw std::runtime_error("lfm2 vision: " + path + " is not an LFM2-VL image encoder (clip.projector_type "
-                                     "lfm2)");
+            throw std::invalid_argument(
+                "lfm2 vision: " + path + " is not an LFM2-VL image encoder (clip.projector_type is " +
+                (pt == g.meta_s.end() ? std::string("missing: not an mmproj GGUF")
+                                      : "'" + pt->second + "'") +
+                ", expected 'lfm2' or 'lfm2v'); pass the mmproj GGUF published with the LFM2-VL model");
         if (const auto it = g.meta_i.find("clip.has_vision_encoder"); it != g.meta_i.end() && it->second != 1)
             throw std::runtime_error("lfm2 vision: " + path + " has no vision encoder");
         if (const auto it = g.meta_i.find("clip.use_gelu"); it != g.meta_i.end() && it->second != 1)
@@ -619,7 +625,8 @@ public:
             const TensorInfo* t = g.find(name);
             if (!t) throw std::runtime_error("lfm2 vision: missing " + name);
             if (std::find(types.begin(), types.end(), t->type) == types.end())
-                throw std::runtime_error("lfm2 vision: " + name + " has an unsupported type " + std::to_string(t->type));
+                throw std::runtime_error("lfm2 vision: " + name + " has an unsupported type " + std::to_string(t->type) +
+                                         " (the encoder reads F32 / F16 / BF16 mmproj tensors only)");
             if (t->n_dims != shape.size()) throw std::runtime_error("lfm2 vision: " + name + " has an unexpected rank");
             size_t i = 0, count = 1;
             for (uint64_t ne : shape) {
@@ -738,7 +745,11 @@ public:
         sh.update(&g.file.size, sizeof(g.file.size));
         sh.update(pos_host.data(), std::min<size_t>(pos_host.size() * sizeof(float), 1u << 16));
         identity = sh.digest();
+#ifdef B70_XE_LPG
+        identity_fast = identity;   // SIMT FP32 GEMMs only: there is no 1-pass precision to keep apart
+#else
         identity_fast = ::b70::vit_fast_fp16_identity(identity);
+#endif
     }
 
     int max_picture_rows() const { return max_tokens; }
@@ -747,7 +758,11 @@ public:
     double last_seconds() const { return last_s; }
     // Wave-16U: tagged while the XMX GEMMs run 1-pass (balanced / speed), so a mode switch never reuses rows.
     const std::array<uint8_t, 32>& projector_identity() const {
+#ifdef B70_XE_LPG
+        return identity;
+#else
         return (use_xmx && ::b70::vit_fast_fp16_enabled()) ? identity_fast : identity;
+#endif
     }
     Geometry geometry(int w, int h) const { return plan_geometry(w, h, PS, MERGE, min_tokens, max_tokens); }
 
@@ -811,9 +826,12 @@ public:
             matmul(b.wq, d_xn, d_q, b.qb, C, C, n, false, false);
             matmul(b.wk, d_xn, d_k, b.kb, C, C, n, false, false);
             matmul(b.wv, d_xn, d_v, b.vb, C, C, n, false, false);
+#ifndef B70_XE_LPG
             if (use_xmx && (HD == 64 || HD == 72)) {
                 vit_xe2::attention(q, d_q, d_k, d_v, d_att, n, NH, HD, C, scale, d_ff, ff_bytes);
-            } else {
+            } else
+#endif
+            {
                 q.parallel_for(detail::flat(size_t(n) * NH, 64),
                                detail::Attention{{}, d_q, d_k, d_v, d_att, n, NH, HD, C, scale});
             }
@@ -856,7 +874,11 @@ private:
     int C = 0, NH = 0, HD = 0, FF = 0, NL = 0, PS = 0, MERGE = 0, KP = 0, MC = 0, PH = 0, GRID = 0, proj = 0;
     int max_tokens = 0, min_tokens = 1, cached_gw_ = 0, cached_gh_ = 0;
     float eps = 1e-6f, mean[3] = {}, stdv[3] = {};
+#ifdef B70_XE_LPG
+    [[maybe_unused]] const bool use_xmx = false;   // Issue #417: no XMX on Xe-LPG; SIMT Gemm / Attention run
+#else
     const bool use_xmx = vit_xe2::enabled();
+#endif
     size_t dev_bytes = 0;
     double last_s = 0.0;
     std::array<uint8_t, 32> identity{}, identity_fast{};   // identity_fast: 1-pass ViT GEMM (Wave-16U)
@@ -875,6 +897,7 @@ private:
     template<class WT>
     void matmul_t(const WT* w, const float* x, float* y, const float* bias, int rows, int cols, int n, bool add,
                   bool gelu) {
+#ifndef B70_XE_LPG
         const bool aligned = rows % 16 == 0 && cols % 16 == 0 && size_t(cols) * sizeof(WT) >= 64 &&
                              ((reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(x)) & 63u) == 0 &&
                              ((reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(bias)) & 15u) == 0;
@@ -883,6 +906,7 @@ private:
                                 gelu ? vit_xe2::Activation::gelu_tanh : vit_xe2::Activation::none);
             return;
         }
+#endif
         q.parallel_for(detail::flat(size_t(rows) * n),
                        detail::Gemm<WT>{{}, w, x, y, bias, rows, cols, n, add, gelu ? 1 : 0});
     }

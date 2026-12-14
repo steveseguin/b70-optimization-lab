@@ -41,9 +41,27 @@
 #include <type_traits>
 #include <vector>
 #include <sys/stat.h>
+#include <stdlib.h>   // setenv / unsetenv (POSIX), _putenv_s (Windows CRT)
 #if defined(__linux__)
 #include <unistd.h>
 #endif
+
+// Private CLI-to-factory handoffs (--vision paths, drafter paths) on every platform. Issue #417: the Windows build
+// used to skip them, which silently dropped --vision. _putenv_s with an empty value deletes the variable.
+static bool set_env_var(const char* key, const char* val) {
+#ifdef _WIN32
+    return ::_putenv_s(key, val) == 0;
+#else
+    return ::setenv(key, val, 1) == 0;
+#endif
+}
+static void unset_env_var(const char* key) {
+#ifdef _WIN32
+    (void)::_putenv_s(key, "");
+#else
+    (void)::unsetenv(key);
+#endif
+}
 
 // --draft for deepseek41 (DSpark): an existing, readable, non-empty regular file, checked before any weight loads.
 static bool readable_nonempty_file(const std::string& path) {
@@ -1080,13 +1098,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Cannot set binary mode on stdin/stdout\n");
         return 1;
     }
-#if defined(__linux__)
-    // These are private CLI-to-factory handoffs. An inherited path must never attach an encoder.
-    unsetenv("B70_QWEN35_VISION_PATH");
-    unsetenv("B70_GEMMA4_VISION_PATH");
-    unsetenv("B70_QWEN4_VISION_PATH");
-    unsetenv("B70_LFM_VISION_PATH");
-#endif
+    // These are private CLI-to-factory handoffs. An inherited path must never attach an encoder (any platform).
+    unset_env_var("B70_QWEN35_VISION_PATH");
+    unset_env_var("B70_GEMMA4_VISION_PATH");
+    unset_env_var("B70_QWEN4_VISION_PATH");
+    unset_env_var("B70_LFM_VISION_PATH");
     // 1) M9: the retired Mega-Win #62 entry points (ink_run / ink_run_multi names, explicit submodes, positional
     //    `<gguf> <card> <tokens> ...` invocation) exit 2 with an explanation instead of running anything.
     const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
@@ -1408,10 +1424,13 @@ int main(int argc, char** argv) {
 #endif
 #ifdef B70_XE_LPG
             std::printf("Arcane Xe-LPG SIMD worker (experimental, one GPU, dense GGUF only)\n"
-                        "Architectures: llama, qwen2, qwen3, phi3, minicpm5\n"
+                        "Architectures: llama, qwen2, qwen3, phi3, minicpm5, gemma4 (text-only dense E4B/12B; --slots 1),\n"
+                        "               lfm2 (dense LFM2 / LFM2-VL; --slots 1)\n"
                         "Usage: %s --model <file.gguf> [--card 0] [--ctx 8192] [--gen 64]\n"
                         "       --chat <message> | --prompt <text> | --tokens <ids> | --serve\n"
-                        "       [--prefix-cache-dir <dir> [--prefix-cache-max-bytes <n>]]  (--serve: PC save|load <id>)\n",
+                        "       [--vision <mmproj.gguf>]  (lfm2 LFM2-VL only on Xe-LPG)\n"
+                        "       [--prefix-cache-dir <dir> [--prefix-cache-max-bytes <n>]]  (--serve: PC save|load <id>)\n"
+                        "No MoE GGUFs and no speculative drafters (--draft, --dflash, --mtp, --spec) on Xe-LPG.\n",
                         command);
 #else
             std::printf(
@@ -1618,7 +1637,13 @@ int main(int argc, char** argv) {
             detected_arch = peek_gguf_architecture(model_path);
         }
 #ifdef B70_XE_LPG
-        if (!tokenize_only) b70::UniversalEngine::check_xe_lpg_target(detected_arch, cards.size());
+        if (!tokenize_only) {
+            b70::UniversalEngine::check_xe_lpg_target(detected_arch, cards.size());
+            // Issues #385 / #417: no drafter is built into the Xe-LPG worker. Fail before --print-dispatch or a load.
+            if (!draft_path.empty() || !dflash_dir.empty() || (mtp_explicit && mtp_draft > 0) || spec_explicit)
+                throw std::invalid_argument(
+                    "Xe-LPG worker does not support --draft, --dflash, --mtp, or --spec speculative drafters");
+        }
 #endif
         if (!mtp_weights.empty()) {
             if (detected_arch != "qwen4exp")
@@ -2016,6 +2041,15 @@ int main(int argc, char** argv) {
 #endif
     // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
     if (!vision_path.empty()) {
+#ifdef B70_XE_LPG
+        // Issue #417: the only Xe-LPG image encoder is the SIMT LFM2-VL one (Gemma 4 is text-only there).
+        if (detected_arch != "lfm2") {
+            std::fprintf(stderr, "ERROR: Xe-LPG --vision supports only dense lfm2 (LFM2-VL) GGUFs with a matching "
+                                 "mmproj (got %s)\n",
+                         detected_arch.empty() ? "unknown" : detected_arch.c_str());
+            return 2;
+        }
+#endif
         if (detected_arch != "qwen35" && detected_arch != "qwen35moe" && detected_arch != "gemma4" &&
             detected_arch != "qwen4exp" && detected_arch != "lfm3" && detected_arch != "lfm2" &&
             detected_arch != "lfm2moe") {
@@ -2068,6 +2102,14 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+
+#ifdef B70_XE_LPG
+    // Issue #385: the Xe-LPG Gemma 4 graph runs one sequence (check_xe_lpg_target already required one card).
+    if (detected_arch == "gemma4" && (slots != 1 || wide_bench > 0)) {
+        std::fprintf(stderr, "ERROR: Xe-LPG gemma4 runs one sequence (--slots 1, no --wide-bench)\n");
+        return 2;
+    }
+#endif
 
     // Wave-13B: Gemma-4 tensor parallel (--cards a,b[,c,d]) runs one sequence on 2 or 4 cards. Model dimensions
     // (heads, per-layer K/V heads, FFN, experts divisible by TP; no per-layer embeddings) are checked at load.
@@ -2240,49 +2282,58 @@ int main(int argc, char** argv) {
 
     // Wave-12A: pass validated Gemma-4 MTP draft path/depth via env (always clearing stale env when omitted).
 // Wave-17J: the deepseek41 DSpark draft path / depth travel the same way and are always cleared otherwise.
-#if defined(__linux__)
-    unsetenv("B70_QWEN35_MTP_DRAFT");
-    unsetenv("B70_QWEN35_MTP_K");
-    unsetenv("B70_DSV41_DSPARK_DRAFT");
-    unsetenv("B70_DSV41_DSPARK_K");
+    auto set_handoff_env = [&](const char* k, const char* v) -> bool {
+        if (set_env_var(k, v)) return true;
+        std::fprintf(stderr, "ERROR: failed to set environment variable %s\n", k);
+        return false;
+    };
+    unset_env_var("B70_QWEN35_MTP_DRAFT");
+    unset_env_var("B70_QWEN35_MTP_K");
+    unset_env_var("B70_DSV41_DSPARK_DRAFT");
+    unset_env_var("B70_DSV41_DSPARK_K");
     if (detected_arch == "deepseek41" && dsv41_spec_k > 0) {
-        unsetenv("B70_GEMMA4_MTP_DRAFT");
-        unsetenv("B70_GEMMA4_MTP_K");
-        setenv("B70_DSV41_DSPARK_DRAFT", draft_path.c_str(), 1);
-        setenv("B70_DSV41_DSPARK_K", std::to_string(dsv41_spec_k).c_str(), 1);
+        unset_env_var("B70_GEMMA4_MTP_DRAFT");
+        unset_env_var("B70_GEMMA4_MTP_K");
+        if (!set_handoff_env("B70_DSV41_DSPARK_DRAFT", draft_path.c_str()) ||
+            !set_handoff_env("B70_DSV41_DSPARK_K", std::to_string(dsv41_spec_k).c_str()))
+            return 2;
         std::fprintf(stderr, "[b70_engine] spec=dspark(k=%d) draft=%s\n", dsv41_spec_k, draft_path.c_str());
     } else if (is_qwen35_family && (!draft_path.empty() || qwen35_mtp_k > 0)) {
-        unsetenv("B70_GEMMA4_MTP_DRAFT");
-        unsetenv("B70_GEMMA4_MTP_K");
-        if (!draft_path.empty()) setenv("B70_QWEN35_MTP_DRAFT", draft_path.c_str(), 1);
-        setenv("B70_QWEN35_MTP_K", std::to_string(qwen35_mtp_k).c_str(), 1);
+        unset_env_var("B70_GEMMA4_MTP_DRAFT");
+        unset_env_var("B70_GEMMA4_MTP_K");
+        if (!draft_path.empty() && !set_handoff_env("B70_QWEN35_MTP_DRAFT", draft_path.c_str())) return 2;
+        if (!set_handoff_env("B70_QWEN35_MTP_K", std::to_string(qwen35_mtp_k).c_str())) return 2;
         std::fprintf(stderr, "[b70_engine] spec=qwen35-mtp(k=%d) draft=%s\n",
                      qwen35_mtp_k, draft_path.empty() ? "embedded-nextn" : draft_path.c_str());
     } else if (!draft_path.empty()) {
-        setenv("B70_GEMMA4_MTP_DRAFT", draft_path.c_str(), 1);
-        setenv("B70_GEMMA4_MTP_K", std::to_string(gemma_mtp_k).c_str(), 1);
+        if (!set_handoff_env("B70_GEMMA4_MTP_DRAFT", draft_path.c_str()) ||
+            !set_handoff_env("B70_GEMMA4_MTP_K", std::to_string(gemma_mtp_k).c_str()))
+            return 2;
         std::fprintf(stderr, "[b70_engine] spec=gemma4-mtp(k=%d) draft=%s\n", gemma_mtp_k, draft_path.c_str());
     } else {
-        unsetenv("B70_GEMMA4_MTP_DRAFT");
-        unsetenv("B70_GEMMA4_MTP_K");
+        unset_env_var("B70_GEMMA4_MTP_DRAFT");
+        unset_env_var("B70_GEMMA4_MTP_K");
     }
-#endif
 
     try {
         auto tok = load_tokenizer();
-#if defined(__linux__)
         // The factory consumes the path before loading weights. Also clear it on failures before dispatch.
+        // Every platform (Issue #417): Windows used to skip this block and silently dropped --vision.
+        static constexpr const char* kVisionKeys[] = {"B70_GEMMA4_VISION_PATH", "B70_QWEN4_VISION_PATH",
+                                                      "B70_LFM_VISION_PATH", "B70_QWEN35_VISION_PATH"};
         struct VisionPath {
             const char* key;
-            ~VisionPath() { if (key) unsetenv(key); }
+            ~VisionPath() { if (key) unset_env_var(key); }
         } handoff{vision_path.empty() ? nullptr : (detected_arch == "gemma4"     ? "B70_GEMMA4_VISION_PATH"
                                                    : detected_arch == "qwen4exp" ? "B70_QWEN4_VISION_PATH"
                                                    : (detected_arch == "lfm3" || detected_arch == "lfm2" ||
                                                       detected_arch == "lfm2moe") ? "B70_LFM_VISION_PATH"
                                                                                  : "B70_QWEN35_VISION_PATH")};
-        if (handoff.key && setenv(handoff.key, vision_path.c_str(), 1) != 0)
+        // No stale handoff may reach a factory: clear every key except the one set for this launch.
+        for (const char* key : kVisionKeys)
+            if (!handoff.key || std::strcmp(key, handoff.key) != 0) unset_env_var(key);
+        if (handoff.key && !set_env_var(handoff.key, vision_path.c_str()))
             throw std::runtime_error("failed to pass --vision path to model factory");
-#endif
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,

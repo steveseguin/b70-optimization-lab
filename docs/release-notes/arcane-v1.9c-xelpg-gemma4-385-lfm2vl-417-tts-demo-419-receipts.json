@@ -1,0 +1,70 @@
+{
+  "wave": "Wave-19C",
+  "version": "v1.9c",
+  "label": "Z119",
+  "timestamp_utc": "2026-12-14T01:33:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "klog_since": "2026-12-13 19:27:15",
+  "xe2_binary_sha256": "a3684f3e3b1c7d31fae58642e15952973c8e16e9c8422823fd4d459cc797da88",
+  "xe2_tokenizer_sha256": "407a212b550f22302f7e25198b9347a37b1e3d89e703ea39f4d1c6ff3f7c5578",
+  "xe_lpg_spir64_binary_sha256": "7de0a19731003cdcafeed8e7c1d6eaa4f788a9fca475baac4aac23044d999452",
+  "spirv_purity": {
+    "build_flags": "cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DB70_XE_LPG=ON -DB70_AOT_TARGET=spir64",
+    "offload_modules": 19,
+    "disassembled_with_llvm_spirv": 18,
+    "simt_modules": "mod_6, 8, 10..16 hold all reachable Gemma4, LFM2, lfm3_vision, vit_preproc, launch_gemm_typed, launch_gqa_attn_kernel, launch_embed_lookup, launch_rmsnorm, and sampler kernels with 0 CooperativeMatrixKHR and 0 VectorComputeINTEL capabilities (SYCL aspect split isolates pre-existing unreachable XMX/ESIMD kernels into mod_0..5, 7, 9)."
+  },
+  "offline_gates": {
+    "pr_420_issue_419_node_test": "5/5 PASS on Node v18.19.1 (tts_browser_demo.test.cjs)",
+    "test_windows_portability_cpu": "17/17 PASS (3.648s)",
+    "cli_unittest": "324/324 OK (10.686s)",
+    "serve_unittest_subset": "27/28 modules OK (451+ tests OK; test_video_and_291.py unchanged from main waited >180s in SingleDecode.test_all_64_thresholds_at_fractional_rate)",
+    "tu_coupling": "0 boundary violations",
+    "lint_do_not_repeat": "OK",
+    "carbon_pro_audit": "0 P0, 0 P1, 5 minor P2 (applied pre-build P2 fixes in gemma4_graph.hpp and b70_engine.cpp)"
+  },
+  "gate_a_xelpg_dense_regression": {
+    "model": "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+    "model_sha256": "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32",
+    "prompts": 3,
+    "greedy_parity_vs_xe2": "100% exact token-ID match",
+    "prefix_ckpt_pc_save_load_parity": true
+  },
+  "gate_b_issue_385_gemma4_dense": {
+    "model": "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+    "size_bytes": 6180446624,
+    "sha256": "813360d24b7a366bd376f6ad479d4064d33c00568a9ca69eee514832f31f6514",
+    "cap": "@@CAP g2=1 sampling=1 host_cache=1 vision=0 wide_mask=0 slot_chunk=0 lookup=0 video=0 json_schema=0 prefix_ckpt=0",
+    "load_ms": 16942.35,
+    "vram_gib": 3.0,
+    "vm_hwm_kib": 344040,
+    "prompts_tested": 4,
+    "xe_lpg_32tok_ms_range": "512.97..520.32",
+    "xe2_reference_32tok_ms_range": "338.34..345.91",
+    "greedy_parity_vs_xe2_lossless": "100% exact token-ID match across all 4 prompts",
+    "fail_closed_negative_checks": "5/5 exit code 2 before @@READY (gemma-4-26B-A4B MoE 128 experts, --cards 0,1, --slots 2, --vision on gemma4, --draft)"
+  },
+  "gate_c_issue_417_lfm2_vl": {
+    "model": "LFM2-VL-1.6B-Q8_0.gguf",
+    "model_size_bytes": 1246252448,
+    "model_sha256": "4c3b66c0a6bf25d5ef876edf118a96deebc15de04d58f4e280cdcfda708b7932",
+    "mmproj": "mmproj-LFM2-VL-1.6B-F16.gguf",
+    "mmproj_size_bytes": 830339008,
+    "mmproj_sha256": "b637bfa6060be2bc7503ec23ba48b407843d08c2ca83f52be206ea8563ccbae2",
+    "text_only_cap": "vision=0",
+    "text_only_vram_gib": 1.25,
+    "text_only_vm_hwm_kib": 230676,
+    "text_only_load_ms": 6824.14,
+    "text_only_greedy_parity_vs_xe2": "100% exact token-ID match (2 prompts, ~206 tok/s)",
+    "vision_cap": "vision=1",
+    "vision_vram_gib": 2.36,
+    "vision_encoder_mib": 1133,
+    "vision_vm_hwm_kib": 977788,
+    "vision_load_ms": 7179.49,
+    "vision_parity_vs_xe2_simt": "100% exact token-ID match across img1_red_384 (144 rows, 1.372s -> 'Red.'), follow-up ('Warm.'), R reset text ('4'), img2_green_384 (144 rows, 0.927s -> 'Green.'), and wide img3_640x320 (200 rows, 1.376s -> blue left / yellow right)",
+    "temp_rgb_unlinked_before_F": true,
+    "fail_closed_negative_checks": "3/3 exit code 2 before @@READY (Qwen3.5 qwen3vl_merger projector mismatch, qwen2 --vision, LiquidAI_LFM2-VL-1.6B-Q2_K unsupported quant)"
+  },
+  "platform_boundary_note": "Verified on Linux using both the actual CMake -DB70_XE_LPG=ON -DB70_AOT_TARGET=spir64 binary on Arc Pro B70 Card 5 and the standard Xe2 AOT binary (arcane/build/b70_engine). Physical Windows Core Ultra 7 265K iGPU execution and desktop browser AudioWorklet GUI playback remain to be validated on the Windows host."
+}

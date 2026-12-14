@@ -69,7 +69,11 @@ if(B70_XE_LPG)
     if(NOT B70_AOT_TARGET STREQUAL "spir64")
         message(FATAL_ERROR "B70_XE_LPG requires -DB70_AOT_TARGET=spir64 in a separate build directory")
     endif()
-    set(engine_sources src/models/other_models_tu.cpp tools/b70_engine.cpp)
+    set(engine_sources
+        src/models/other_models_tu.cpp
+        src/models/lfm3_tu.cpp
+        tools/b70_engine.cpp
+    )
 endif()
 add_executable(b70_engine ${engine_sources})
 if(B70_XE_LPG)

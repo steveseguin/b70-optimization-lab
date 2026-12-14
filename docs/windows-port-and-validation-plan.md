@@ -15,7 +15,7 @@ The only Intel GPU on this host was a Core Ultra 7 265K iGPU (`8086:7D67`).
 | --- | --- | --- |
 | B70 Xe2 (`intel_gpu_bmg_g31`) | All seven engine sources compiled, device linking succeeded, and the [startup and tokenizer check](../arcane/tests/check_windows_build.py) passed. | [Run one physical B70](#verify-one-card) and compare token IDs against Linux before testing multiple cards. |
 | Portable Xe2 (`spir64`) | Build, startup and CPU tokenization passed. | Driver compilation and inference on Xe2 hardware. |
-| [Xe-LPG](#xe-lpg-dense-worker) (`-XeLpg`) | GPU inference matched 153 reference token IDs across ten prompts on two small Qwen models. | Other iGPU models and workloads. |
+| [Xe-LPG](#xe-lpg-dense-worker) (`-XeLpg`) | GPU inference matched 153 reference token IDs across ten prompts on two small Qwen models. | Windows build, driver JIT and inference checks for [Gemma 4 and LFM2-VL](#gemma-4-and-lfm2-vl-on-xe-lpg). |
 
 **Impact on the Linux lab.** The [Linux build](../arcane/scripts/build.sh)
 keeps its G31 default, per-source kernel grouping and `b70_engine` executable.
@@ -37,11 +37,12 @@ Expand-Archive -LiteralPath .\arcane-src.zip -DestinationPath .
 ```
 
 The engine, tokenizer and Xe-LPG checks are self-contained under `arcane\`.
-For the optional CLI inventory and host tests, also export `cli\`.
+For the optional CLI inventory and host tests, also export `cli\` and the two
+documents checked by the portability suite.
 
 ```powershell
-git --git-dir=arcane-source.git archive --prefix=cli/ -o cli-src.zip main:cli
-Expand-Archive -LiteralPath .\cli-src.zip -DestinationPath .
+git --git-dir=arcane-source.git archive -o host-checks.zip main cli docs/windows-port-and-validation-plan.md docs/intel-gpu-support-matrix.md
+Expand-Archive -LiteralPath .\host-checks.zip -DestinationPath .
 ```
 
 ## 2. Check the Windows host
@@ -133,9 +134,10 @@ python -B arcane/tests/check_xe_lpg.py $engine $model
 ```
 
 For CMake, set `-DB70_XE_LPG=ON -DB70_AOT_TARGET=spir64` in a fresh build
-directory. Use one GPU, a dense text GGUF and FP16 KV. The first prompt
+directory. The Xe-LPG build uses three engine sources, `other_models_tu.cpp`,
+`lfm3_tu.cpp` and `b70_engine.cpp`. Use one GPU and FP16 KV. The first prompt
 can take several seconds while the driver compiles the kernels. MoE,
-Gemma 4, Qwen3.5+, vision, MTP and multi-card inference are excluded.
+Qwen3.5+, MTP and multi-card inference remain excluded.
 
 **Windows 11 validation, December 12, 2026.** With oneAPI `2026.2.1`
 and drivers `32.0.101.6881` and `32.0.101.9261`, the [worker test](../arcane/tests/check_xe_lpg.py)
@@ -145,6 +147,52 @@ Pass the second file as another test argument to check both. For each
 prediction, an independent CPU calculation used dequantized FP32 weights,
 FP32 activations and FP16 KV. A separate llama.cpp CPU comparison matched
 seven of the ten complete sequences. Linux B70 parity remains untested.
+
+#### Gemma 4 and LFM2-VL on Xe-LPG
+
+Both paths are **experimental, with hardware validation pending**. The Qwen
+reference IDs above cover only the two named Qwen files. Use the same `$engine`
+from the `-XeLpg` build, one GPU and `--slots 1`. Check that weights, FP16 KV,
+workspace and any projector fit the [shared memory budget](intel-gpu-support-matrix.md#adjust-for-real-memory).
+
+**#385 · Text-only dense Gemma 4 E4B and 12B** (`gemma4`). Set `$gemma` to the
+local GGUF path and run each model separately. The [graph](../arcane/src/models/gemma4_graph.hpp)
+keeps the raw GGUF layout. Token embeddings and projections, including E4B
+per-layer embeddings, accept `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`,
+`Q4_K`, `Q5_K` and `Q6_K`. Each tensor must qualify even in a mixed-quant
+file. Gemma 4 MoE, MTP (`--draft`) and `--vision` are unavailable on Xe-LPG.
+
+```powershell
+& $engine --model $gemma --card 0 --slots 1 --ctx 512 --mode lossless --kv f16 --temp 0 --tokens '1,2,3' --gen 8
+```
+
+Compare the generated IDs with a matching reference as in [Verify one card](#verify-one-card).
+With `--serve`, expect `vision=0` and `@@ERR no_vision` for an image request.
+
+**#417 · Dense LFM2 with optional vision** (`lfm2`). For LFM2-VL, set `$models`
+to the directory holding this matching pair. The [vision transformer](../arcane/src/models/lfm3_vision.hpp)
+(ViT) uses pure SIMT kernels on Xe-LPG. The worker excludes `lfm2moe` and
+`lfm3` NVFP4.
+
+```powershell
+$lfm = Join-Path $models 'LFM2-VL-1.6B-Q8_0.gguf'
+$proj = Join-Path $models 'mmproj-LFM2-VL-1.6B-F16.gguf'
+& $engine --model $lfm --card 0 --slots 1 --ctx 2048 --mode lossless --kv f16 --serve --vision $proj
+```
+
+Check for `vision=1` on the `@@CAP` line and `arch=lfm2` on `@@READY`.
+Exercise the [pipe commands](../arcane/tools/b70_engine.cpp) in order.
+
+1. Send `I <key> <width> <height> <rgb-file>` with a path without spaces.
+   The file must contain exactly `width × height × 3` bytes of 8-bit RGB, top
+   row first. Read `@@IMG <key> <rows> <first-id> <seconds>`.
+2. Send `F` followed by the prompt token IDs, inserting every image ID from
+   `first-id` through `first-id + rows - 1` in order at the image position.
+   Check for `@@FED` and compare its next token with the same image and prompt
+   on the reference build.
+3. Send `R` to reset the sequence and expect `@@OK`. Send `Q` to exit.
+
+For text only, omit `--vision $proj`. Check for `vision=0` on `@@CAP`.
 
 ### Xe2 with direct CMake and Ninja
 
@@ -161,7 +209,7 @@ $bin = '.\build'
 
 ### Check the host code and inventory
 
-With both `arcane` and `cli` present, run the host suite in the oneAPI shell.
+With the [host test files](#1-get-the-windows-build-sources) present, run the host suite in the oneAPI shell.
 For a real high-offset read, set `ARCANE_TEST_FILE` to a local file larger
 than **4 GiB + 6 bytes**.
 Otherwise the suite uses a tiny fixture.
@@ -174,7 +222,7 @@ python -B arcane/tests/test_windows_portability_cpu.py
 python -B cli/b70 doctor --json
 ```
 
-Require six passes from the host tests. Check the GPU list, SYCL runtime
+Require the host suite to pass. Check the GPU list, SYCL runtime
 and Level Zero loader. For B70 look for PCI `8086:e223`. A null ReBAR field
 means unknown.
 

@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ARCANE = ROOT / "arcane"
 INSTALLER = ARCANE / "windows/installer"
 RUNTIME = ARCANE / "include/runtime"
+LOADERS = ARCANE / "include/loaders"
 WINDOWS = sys.platform == "win32"
 
 
@@ -26,10 +27,10 @@ def compile_host(work, name, code, *flags):
     exe = work / (name + (".exe" if WINDOWS else ""))
     if WINDOWS:
         command = ["icx", "/nologo", "/std:c++20", "/EHsc", "/W4", "/WX", "/D_CRT_SECURE_NO_WARNINGS", "/I" + str(RUNTIME),
-                   "/Fe:" + str(exe), str(src)]
+                   "/I" + str(LOADERS), "/Fe:" + str(exe), str(src)]
     else:
         command = [os.environ.get("CXX_HOST", "g++"), "-std=c++20", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
-                   "-pthread", "-I", str(RUNTIME), str(src), "-o", str(exe), *flags, "-ldl"]
+                   "-pthread", "-I", str(RUNTIME), "-I", str(LOADERS), str(src), "-o", str(exe), *flags, "-ldl"]
     subprocess.run(command, cwd=work, check=True, timeout=90)
     return exe
 
@@ -61,6 +62,20 @@ class BuildTests(unittest.TestCase):
         self.assertIn("add_executable(arcane_tokenizer " + sidecar + ")", cmake)
         self.assertIn("$tokenizerSource = '" + sidecar + "'", ps)
         self.assertIn("arcane_tokenizer PRIVATE B70_SHARED_HOST_ONLY=1", cmake)
+
+    def test_xe_lpg_translation_units(self):
+        cmake = (ARCANE / "CMakeLists.txt").read_text(encoding="utf-8")
+        ps = (ARCANE / "scripts/build_windows.ps1").read_text(encoding="utf-8")
+        expected = ["src/models/other_models_tu.cpp", "src/models/lfm3_tu.cpp", "tools/b70_engine.cpp"]
+        lpg = cmake.split("if(B70_XE_LPG)", 1)[1].split("add_executable(b70_engine", 1)[0]
+        self.assertIn('B70_AOT_TARGET STREQUAL "spir64"', lpg)
+        self.assertEqual(re.search(r"set\(engine_sources\s+([^)]+)\)", lpg)[1].split(), expected)
+        self.assertIn("$activeEngineSources = $engineSources", ps)
+        selected = re.search(r"if\s*\(\$XeLpg\)\s*\{\s*\$activeEngineSources\s*=\s*@\(([^)]+)\)", ps)
+        self.assertIsNotNone(selected)
+        self.assertEqual(re.findall(r"""['"]([^'"]+\.cpp)['"]""", selected[1].replace("\\", "/")), expected)
+        self.assertIn("$activeEngineSources + $tokenizerSource", ps)
+        self.assertIn("-DB70_XE_LPG=$($XeLpg.IsPresent)", ps)
 
     def test_compile_and_device_link(self):
         cmake = (ARCANE / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -127,6 +142,164 @@ int main() {
         with tempfile.TemporaryDirectory() as tmp:
             exe = compile_host(Path(tmp), "loader", code, "-Wl,--wrap=dlopen,--wrap=dlsym,--wrap=dlclose")
             subprocess.run([exe], check=True, timeout=10)
+
+
+class XeLpgTests(unittest.TestCase):
+    @staticmethod
+    def preprocess(path, *, windows=True):
+        # Evaluate real platform guards without a oneAPI SDK. Keep active include
+        # names as ordinary text so the test also detects Xe2-only headers.
+        source = (ARCANE / path).read_text(encoding="utf-8").replace("#pragma once", "")
+        source = re.sub(r"(?m)^[ \t]*#\s*include\s+", "included ", source)
+        platform = "_WIN32" if windows else "__linux__"
+        defines = f"#undef _WIN32\n#undef __linux__\n#define {platform} 1\n#define B70_XE_LPG 1\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "guards.cpp"
+            src.write_text(defines + source, encoding="utf-8")
+            cmd = (["icx", "/nologo", "/EP", "/utf-8"] if WINDOWS
+                   else [os.environ.get("CXX_HOST", "g++"), "-E", "-P"])
+            return subprocess.check_output([*cmd, src], cwd=tmp, timeout=30, encoding="utf-8")
+
+    def test_vision_handoff(self):
+        for windows in (True, False):
+            with self.subTest(windows=windows):
+                cli = self.preprocess("tools/b70_engine.cpp", windows=windows)
+                factory = self.preprocess("src/models/lfm3_tu.cpp", windows=windows)
+                self.assertRegex(cli, r"\b_putenv_s\(" if windows else r"\bsetenv\(")
+                self.assertIn("_putenv_s(" if windows else "unsetenv(", factory)
+                self.assertRegex(cli, r'detected_arch\s*!=\s*"lfm2"\s*\)\s*\{[^}]*--vision')
+                handoff = cli.split("struct VisionPath", 1)[1].split("UniversalEngine eng", 1)[0]
+                self.assertIn('"B70_LFM_VISION_PATH"', handoff)
+                self.assertIn('"lfm2"', handoff)
+                self.assertRegex(handoff, r"set_env_var\(\s*handoff\.key,\s*vision_path\.c_str\(\)")
+                self.assertIn('getenv("B70_LFM_VISION_PATH")', factory)
+                self.assertIn("attach_vision(", factory)
+
+    def test_simd_graphs(self):
+        engine = self.preprocess("src/engine.hpp")
+        targets = engine.split("check_xe_lpg_target(", 1)[1].split("}", 1)[0]
+        for arch in ("gemma4", "lfm2"):
+            self.assertIn(f'"{arch}"', targets)
+        for arch in ("lfm2moe", "lfm3"):
+            self.assertNotIn(f'"{arch}"', targets)
+        self.assertIn("make_gemma4_graph(", engine)
+        self.assertIn("make_lfm3_graph(", self.preprocess("src/models/other_models_tu.cpp"))
+        gemma = self.preprocess("src/models/gemma4_graph.hpp")
+        self.assertLess(gemma.index("cfg(checked_xe_lpg_config("), gemma.index("dev(open_devices("))
+        self.assertLess(gemma.index("Invalid Gemma4 token ID"), gemma.index("hc_glue::prefill("))
+        for name in ("supports_vision", "supports_mtp"):
+            self.assertRegex(gemma, rf"{name}\(\)\s*const\s*override\s*\{{\s*return false;")
+        for forbidden in ("gemma4_mtp.hpp", "gemma4_vision.hpp", "xe2_gemma4_moe_esimd.hpp",
+                          "xe2_q8p_dpas_m8.hpp", "xe2_f32_smalln.hpp", "Gemma4Mtp", "picture_swa",
+                          "forward_multimodal", "run_layers<true>", "launch_moe_ffn", "launch_moe_route"):
+            self.assertNotIn(forbidden, gemma)
+        lfm = self.preprocess("src/models/lfm3_graph.hpp")
+        self.assertRegex(lfm, r'cfg\.arch\s*!=\s*"lfm2"\s*\|\|\s*cfg\.expert_count')
+        for graph in (gemma, lfm):
+            self.assertNotRegex(graph, r"repack_(?:q8_0|kquant)_dev_weight\(")
+        vision = self.preprocess("src/models/lfm3_vision.hpp")
+        self.assertNotIn("xe2_vit_ops.hpp", vision)
+        self.assertNotIn("vit_xe2::", vision)
+        self.assertIn("detail::Gemm", vision)
+        self.assertIn("detail::Attention", vision)
+
+    def test_gemma4_preflight_and_ple(self):
+        # Exercise the actual graph helpers and GGUF directory without a SYCL context.
+        graph = (ARCANE / "src/models/gemma4_graph.hpp").read_text(encoding="utf-8")
+        code = r"""
+#define B70_SHARED_HOST_ONLY 1
+#define B70_XE_LPG 1
+#include "../kernels/dpas/xe2_gemv.hpp"
+#include <cassert>
+using namespace b70;
+"""
+        for name in ("check_xe_lpg_weight_type", "checked_xe_lpg_config", "decode_ple_row"):
+            method = re.search(rf"^    static [^\n]*\b{name}\(.*?^    \}}", graph, re.M | re.S)
+            self.assertIsNotNone(method, name)
+            code += method[0] + "\n"
+        code += r"""
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    GGUFFile g(argv[1], GGUFFile::SingleFileOnly{});
+    g.cfg.arch = "gemma4";
+    g.cfg.vocab_size = 262144;
+    g.cfg.n_layers = 2;
+    g.cfg.shared_kv_layers = 1;
+    g.cfg.n_embd_per_layer = 256;
+    auto reject = [&](std::vector<int> cards, int slots, const std::string& reason) {
+        try { checked_xe_lpg_config(g, cards, slots); assert(false); }
+        catch (const std::invalid_argument& e) {
+            assert(std::string(e.what()).find(reason) != std::string::npos);
+        }
+    };
+    // No tensors exist yet. Invalid configs must fail before even the first lookup.
+    reject({}, 1, "single-GPU");
+    reject({0, 1}, 1, "single-GPU");
+    reject({0}, 0, "single-GPU");
+    reject({0}, 2, "single-GPU");
+    g.cfg.arch = "llama";
+    reject({0}, 1, "single-GPU");
+    g.cfg.arch = "gemma4";
+    g.cfg.expert_count = 128;
+    reject({0}, 1, "single-GPU");
+    g.cfg.expert_count = 0;
+    for (auto name : {"token_embd.weight", "output.weight", "per_layer_token_embd.weight",
+                      "per_layer_model_proj.weight", "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                      "blk.0.attn_v.weight", "blk.0.attn_output.weight", "blk.0.ffn_gate.weight",
+                      "blk.0.ffn_up.weight", "blk.0.ffn_down.weight", "blk.0.inp_gate.weight", "blk.0.proj.weight",
+                      "blk.1.attn_q.weight", "blk.1.attn_output.weight", "blk.1.ffn_gate.weight", "blk.1.ffn_up.weight",
+                      "blk.1.ffn_down.weight", "blk.1.inp_gate.weight", "blk.1.proj.weight"}) {
+        auto& ti = g.tensors[name];
+        ti.name = name;
+        ti.type = GGML_Q8_0;
+    }
+    checked_xe_lpg_config(g, {0}, 1);
+    for (auto& [name, ti] : g.tensors) {
+        ti.type = GGML_Q8_0_P;
+        reject({0}, 1, name);
+        ti.type = GGML_Q6_K_P;
+        reject({0}, 1, "Q6_K_P");
+        ti.type = GGML_Q8_0;
+    }
+    g.tensors.erase("output.weight");  // tied head
+    g.tensors.erase("blk.0.attn_v.weight");  // K also supplies V
+    g.tensors.at("token_embd.weight").type = GGML_IQ4_XS;
+    reject({0}, 1, "IQ4_XS");  // legal embedding lookup, unsupported as a projection
+    uint8_t row[256 * sizeof(float)]{};
+    float out[256]{};
+    for (auto type : {GGML_F32, GGML_F16, GGML_BF16, GGML_Q8_0, GGML_Q4_0, GGML_Q5_0,
+                      GGML_Q4_K, GGML_Q5_K, GGML_Q6_K}) {
+        g.tensors.at("token_embd.weight").type = type;
+        checked_xe_lpg_config(g, {0}, 1);
+        assert(is_embed_lookup_supported(type));
+        decode_ple_row(type, row, out, 256);
+    }
+    // Two Q5_0 blocks, scale 1, high bits at opposite ends of each block.
+    row[1] = row[23] = 0x3c;
+    row[2] = 1;
+    row[27] = 0x80;
+    decode_ple_row(GGML_Q5_0, row, out, 64);
+    for (int i = 0; i < 64; ++i) assert(out[i] == (i == 0 || i == 63 ? 0.f : -16.f));
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            header = work / "empty.gguf"
+            header.write_bytes(b"GGUF\x03" + bytes(27))
+            exe = compile_host(work, "gemma4_preflight", code)
+            subprocess.run([exe, header], check=True, timeout=10)
+
+    def test_xe_lpg_docs(self):
+        for name in ("windows-port-and-validation-plan.md", "intel-gpu-support-matrix.md"):
+            doc = (ROOT / "docs" / name).read_text(encoding="utf-8")
+            for term in ("-XeLpg", "#385", "gemma4", "E4B", "12B", "--slots 1", "MoE", "MTP",
+                         "F32", "F16", "BF16", "Q8_0", "Q4_0", "Q5_0", "Q4_K", "Q5_K", "Q6_K", "#417", "lfm2",
+                         "LFM2-VL-1.6B-Q8_0.gguf", "mmproj-LFM2-VL-1.6B-F16.gguf", "--serve --vision",
+                         "@@CAP", "vision=1", "SIMT", "lfm2moe", "lfm3", "NVFP4"):
+                with self.subTest(document=name, term=term):
+                    self.assertIn(term, doc)
+            for command in "IFR":
+                self.assertRegex(doc, rf"`{command}[` ]")
 
 
 class InstallerPathTests(unittest.TestCase):

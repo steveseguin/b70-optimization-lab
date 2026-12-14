@@ -24,15 +24,19 @@
 #include "device.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_gemv.hpp"
+#ifndef B70_XE_LPG
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_f32_smalln.hpp"
 #include "xe2_gemma4_moe_esimd.hpp"
+#endif
 #include "xe2_ops.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
 #endif
+#ifndef B70_XE_LPG
 #include "gemma4_mtp.hpp"
 #include "gemma4_vision.hpp"
+#endif
 #include "gemma4_ple_ops.hpp"
 #include "gemma4_shared_kv_ops.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
@@ -153,6 +157,7 @@ inline sycl::event launch_gemma4_ple_tail_attn_norm(
 }
 // END Wave-15I PLE fusion kernels
 
+#ifndef B70_XE_LPG
 // BEGIN Wave-15J post fusion kernels (experiments/own-xpu-runtime/b70-engine/tests/test_wave15i_ple_fuse_mrope_mtp.py
 // compiles this block verbatim)
 // Bit-exact fusion of the Gemma-4 MoE layer tail (B70_GEMMA4_POST_FUSE):
@@ -253,13 +258,73 @@ inline sycl::event launch_gemma4_moe_merge_post_norm_add(
     });
 }
 // END Wave-15J post fusion kernels
+#endif
 
 class Gemma4Graph final : public ModelGraph {
+#ifdef B70_XE_LPG
+    // The Xe2 barrier-based profiler lives in gemma4_mtp.hpp. The SIMD kernels report their own events.
+    struct Gemma4ProfSpan : ScopedProfSink {
+        Gemma4ProfSpan(sycl::queue&, ProfAccum* acc, const char* label) : ScopedProfSink(acc, label) {}
+    };
+
+    static void check_xe_lpg_weight_type(const TensorInfo& ti) {
+        // Raw types supported by both launch_gemm and launch_embed_lookup on Xe-LPG.
+        switch (ti.type) {
+            case GGML_F32: case GGML_F16: case GGML_BF16:
+            case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0:
+            case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+                return;
+            default:
+                throw std::invalid_argument("Unsupported Xe-LPG Gemma 4 weight " + ti.name + ": " +
+                                            ggml_type_name(ti.type) + " (" + std::to_string(ti.type) + ")");
+        }
+    }
+
+    // Check the original slot count and all projection metadata before opening a SYCL context.
+    static const ModelConfig& checked_xe_lpg_config(const GGUFFile& gguf, const std::vector<int>& cards, int num_slots) {
+        const auto& cfg = gguf.cfg;
+        if (cfg.arch != "gemma4" || cfg.expert_count != 0 || cards.size() != 1 || num_slots != 1)
+            throw std::invalid_argument("Xe-LPG supports only single-GPU text-only dense Gemma 4 GGUFs "
+                                        "(E4B/12B; MoE, TP>1, and --slots>1 require Xe2)");
+        if (cfg.vocab_size <= 0) throw std::invalid_argument("Gemma4 requires a positive vocabulary size");
+        if (cfg.n_layers <= 0 || cfg.shared_kv_layers < 0 || cfg.shared_kv_layers >= cfg.n_layers)
+            throw std::runtime_error("Gemma4Graph: invalid n_layers/shared_kv_layers (" +
+                                     std::to_string(cfg.n_layers) + "/" + std::to_string(cfg.shared_kv_layers) + ")");
+
+        check_xe_lpg_weight_type(gguf.require("token_embd.weight"));
+        if (const auto* out = gguf.find("output.weight")) check_xe_lpg_weight_type(*out);
+        if (cfg.n_embd_per_layer > 0) {
+            check_xe_lpg_weight_type(gguf.require("per_layer_token_embd.weight"));
+            check_xe_lpg_weight_type(gguf.require("per_layer_model_proj.weight"));
+        }
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            for (const char* name : {"attn_q.weight", "attn_output.weight", "ffn_gate.weight",
+                                     "ffn_up.weight", "ffn_down.weight"})
+                check_xe_lpg_weight_type(gguf.require(pre + name));
+            // The shared suffix reads an earlier layer's K/V and has no K/V weights of its own.
+            if (cfg.n_layers - l > cfg.shared_kv_layers) {
+                check_xe_lpg_weight_type(gguf.require(pre + "attn_k.weight"));
+                if (const auto* v = gguf.find(pre + "attn_v.weight")) check_xe_lpg_weight_type(*v);
+            }
+            if (cfg.n_embd_per_layer > 0) {
+                check_xe_lpg_weight_type(gguf.require(pre + "inp_gate.weight"));
+                check_xe_lpg_weight_type(gguf.require(pre + "proj.weight"));
+            }
+        }
+        return cfg;
+    }
+#endif
+
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     static constexpr int MAX_WIDE_BATCH = 64;
     static constexpr int MAX_PREFILL_CHUNK = 256;
     static constexpr int MAX_BATCH = MAX_WIDE_BATCH;
+    static constexpr int kMaxMtpDraft = 4;
+#ifndef B70_XE_LPG
+    static_assert(kMaxMtpDraft == Gemma4Mtp::MAX_DRAFT);
+#endif
 
     struct Layer {
         bool is_swa = false;
@@ -322,7 +387,9 @@ public:
     int slot_ctx = 8192;
     bool q8_kv = false;
     QualityMode quality_mode = QualityMode::Lossless;
+#ifndef B70_XE_LPG
     const bool q8p_dpas_enabled = env_flag("B70_Q8P_DPAS_M8", true);
+#endif
     bool fuse_shared_kv_norm = false;
     bool has_moe = false;
     bool has_ple = false;
@@ -465,7 +532,12 @@ public:
     // (TP > 1 then keeps its two shared K/V layers whole on rank 0, so the drafter needs no K/V communication).
     Gemma4Graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots,
                 bool want_mtp_kv_rank0)
-        : cfg(gguf.cfg), wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))), q8_kv(use_q8_kv),
+#ifdef B70_XE_LPG
+        : cfg(checked_xe_lpg_config(gguf, cards, num_slots)),
+#else
+        : cfg(gguf.cfg),
+#endif
+          wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))), q8_kv(use_q8_kv),
           dev(open_devices(cards)) {
         if (cfg.vocab_size <= 0) throw std::invalid_argument("Gemma4 requires a positive vocabulary size");
         if (cfg.shared_kv_layers < 0 || cfg.shared_kv_layers >= cfg.n_layers) {
@@ -557,7 +629,7 @@ public:
             // Exercise the row decoder on one real block so its supported types stay authoritative.
             const int block_elems = static_cast<int>(ggml_block_elems(ple_emb_type));
             std::vector<float> first_block(block_elems);
-            dequant_row(ple_emb_type, ple_table_ptr, first_block.data(), block_elems);
+            decode_ple_row(ple_emb_type, ple_table_ptr, first_block.data(), block_elems);
 
             ple_model_proj = dev.upload_weight(gguf.require("per_layer_model_proj.weight"), stage, mf);
             if (ple_model_proj.K != cfg.n_embd || ple_model_proj.N != ple_total_dim) {
@@ -815,13 +887,13 @@ public:
         // every rank holds only its [v_local] shard row.
         if (lm_shard) {
             d_logits = dev.alloc_dev<float>(static_cast<size_t>(v_local));
-            d_pick_ids = dev.alloc_dev<int32_t>(Gemma4Mtp::MAX_DRAFT + 1);
-            d_pick_vals = dev.alloc_dev<float>(Gemma4Mtp::MAX_DRAFT + 1);
+            d_pick_ids = dev.alloc_dev<int32_t>(kMaxMtpDraft + 1);
+            d_pick_vals = dev.alloc_dev<float>(kMaxMtpDraft + 1);
             for (int r = 1; r < tp; ++r) {
                 auto& pr = peer(r);
                 pr.d_logits = devs[r].alloc_dev<float>(static_cast<size_t>(v_local));
-                pr.d_pick_ids = devs[r].alloc_dev<int32_t>(Gemma4Mtp::MAX_DRAFT + 1);
-                pr.d_pick_vals = devs[r].alloc_dev<float>(Gemma4Mtp::MAX_DRAFT + 1);
+                pr.d_pick_ids = devs[r].alloc_dev<int32_t>(kMaxMtpDraft + 1);
+                pr.d_pick_vals = devs[r].alloc_dev<float>(kMaxMtpDraft + 1);
             }
         } else {
             d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots) * cfg.vocab_size);
@@ -913,7 +985,9 @@ public:
 
     void reset() override {
         cur_pos = 0;
+#ifndef B70_XE_LPG
         mtp_h_valid_ = false;
+#endif
         wide_slot_len.fill(0);
         hc.on_reset();
         // TP > 1: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
@@ -956,26 +1030,38 @@ public:
     // VMM K/V rows bounce through d_x; Q8_0 scale buffers are plain allocations.
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Gemma4", wide_slots); }
+#ifdef B70_XE_LPG
+    bool supports_host_prefill() const override { return hc.active(wide_slots); }
+#else
     bool supports_host_prefill() const override { return vision_ || hc.active(wide_slots); }
+#endif
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+#ifndef B70_XE_LPG
         // A full prefix hit returns the cached next token without a forward pass: no target h row then, and the
         // first generation step runs plain (that step captures h). forward_chunk re-validates it otherwise.
         mtp_h_valid_ = false;
+#endif
         hc.last = {};
         if (n == 0) return -1;
         if (!tokens) throw std::invalid_argument("Null Gemma4 prompt");
         if (n > static_cast<size_t>(slot_ctx - cur_pos)) throw std::out_of_range("Gemma4 context limit exceeded");
         // Validate the entire request before a cache restore or the first asynchronous copy.
+#ifdef B70_XE_LPG
+        if (const size_t bad = first_non_vocab(tokens, n); bad != n)
+            throw std::out_of_range("Invalid Gemma4 token ID: " + std::to_string(tokens[bad]));
+#else
         if (first_non_vocab(tokens, n) != n) {
             const int32_t next = forward_multimodal(tokens, n, max_chunk, true);
             hc.last.evaluated = n;
             return next;
         }
+#endif
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
         if (hc.hist_ok && hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+#ifndef B70_XE_LPG
         if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
             std::fprintf(stderr, "[Gemma4 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
                          mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
@@ -983,6 +1069,7 @@ public:
                          static_cast<double>(mtp_req_tokens_) / static_cast<double>(mtp_req_steps_));
         }
         mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
+#endif
     }
     int hc_wide_slots() const noexcept { return wide_slots; }
     int hc_max_ctx() const noexcept { return slot_ctx; }
@@ -1049,8 +1136,12 @@ public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (M <= 0 || !tokens) throw std::invalid_argument("Invalid Gemma4 chunk");
         if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
+#ifdef B70_XE_LPG
+        validate_token_ids(tokens, M, cfg.vocab_size);
+#else
         if (first_non_vocab(tokens, static_cast<size_t>(M)) != static_cast<size_t>(M))
             return forward_multimodal(tokens, static_cast<size_t>(M), MAX_PREFILL_CHUNK, compute_logits);
+#endif
         if (M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid text chunk size");
         ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
         run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
@@ -1062,17 +1153,21 @@ private:
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
         hc.on_tokens(wide_slots, tokens, M);
+#ifndef B70_XE_LPG
         mtp_h_valid_ = false;
+#endif
         if (!compute_logits) return -1;
 
         auto& q = dev.q;
         const float* last_x = d_x + static_cast<size_t>(last_row) * cfg.n_embd;
         launch_rmsnorm(q, last_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
+#ifndef B70_XE_LPG
         if (mtp_) {
             // gemma4-assistant h input = the target's post-output_norm hidden row (llama.cpp gemma4.cpp h_nextn).
             q.memcpy(mtp_->d_h, d_norm, static_cast<size_t>(cfg.n_embd) * sizeof(float));
             mtp_h_valid_ = true;
         }
+#endif
         if (lm_shard) {
             // Every rank holds the same post-allreduce d_x; each norms its last row and scores its vocab shard.
             {
@@ -1134,7 +1229,9 @@ public:
         }
         validate_token_ids(tokens, B, cfg.vocab_size);  // each wide row is a separate sequence
         hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
+#ifndef B70_XE_LPG
         mtp_h_valid_ = false;
+#endif
         ProfStep prof_step(this, prof_decode_, B);
         run_layers(tokens, slots, pos_arr, B, true);
 
@@ -1153,6 +1250,30 @@ public:
         cur_pos = wide_slot_len[0];
     }
 
+#ifdef B70_XE_LPG
+    void attach_vision(const std::string&) {
+        throw std::invalid_argument("Xe-LPG Gemma 4 is text-only (--vision is not supported on Xe-LPG for gemma4)");
+    }
+    bool supports_vision() const override { return false; }
+    size_t vision_vram_bytes() const { return 0; }
+    int max_picture_rows() const { return 0; }
+    bool is_picture(int32_t) const noexcept override { return false; }
+    void add_picture(int, int, int, const std::string&, std::string&) override { throw NoVisionError(); }
+
+    void attach_mtp(const std::string&, int) {
+        throw std::invalid_argument("Xe-LPG does not support Gemma 4 MTP (--draft)");
+    }
+    bool supports_mtp() const override { return false; }
+    int mtp_draft_count() const override { return 0; }
+    bool set_runtime_option(const std::string&, int) override { return false; }
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted = nullptr,
+                         int* out_accepted = nullptr, const std::vector<int32_t>* = nullptr) override {
+        out_tokens.clear();
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        if (max_new > 0) out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+    }
+#else
     void attach_vision(const std::string& mmproj) {
         if (vision_) throw std::logic_error("Gemma4: an image encoder is already attached");
         if (wide_slots != 1) throw std::invalid_argument("gemma4uv image prefill requires --slots 1");
@@ -1260,7 +1381,7 @@ public:
     // ---- Wave-12A: official gemma4-assistant MTP drafter (gemma4_mtp.hpp). One sequence; the drafter reads the
     // target's last SWA and last full-attention K/V, so rollback of rejected drafts is just cur_pos (pure KV).
     void attach_mtp(const std::string& path, int k) {
-        if (k < 0 || k > Gemma4Mtp::MAX_DRAFT)
+        if (k < 0 || k > kMaxMtpDraft)
             throw std::invalid_argument("Gemma-4 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
         if (wide_slots != 1)
             throw std::invalid_argument("Gemma-4 MTP drafting needs --slots 1 (got " + std::to_string(wide_slots) + ")");
@@ -1287,7 +1408,7 @@ public:
         ti.full_kv = view(cfg.n_layers - 1);
         // TP > 1: the drafter's 262K-row lm_head is vocab-sharded over every card (B70_GEMMA4_MTP_LM_SHARD).
         mtp_ = std::make_unique<Gemma4Mtp>(dev, path, ti, tp > 1 ? &devs : nullptr);
-        const size_t rows = static_cast<size_t>(Gemma4Mtp::MAX_DRAFT + 1);
+        const size_t rows = static_cast<size_t>(kMaxMtpDraft + 1);
         d_vlogits = dev.alloc_dev<float>(rows * static_cast<size_t>(v_local));
         if (lm_shard)
             for (int r = 1; r < tp; ++r) peer(r).d_vlogits = devs[r].alloc_dev<float>(rows * static_cast<size_t>(v_local));
@@ -1305,7 +1426,7 @@ public:
     int mtp_draft_count() const override { return mtp_ ? mtp_k_ : 0; }
     void set_spec_stats(bool on) override { spec_stats_ = on; }
     bool set_runtime_option(const std::string& key, int val) override {
-        if ((key == "mtp" || key == "spec") && mtp_ && val >= 0 && val <= Gemma4Mtp::MAX_DRAFT) {
+        if ((key == "mtp" || key == "spec") && mtp_ && val >= 0 && val <= kMaxMtpDraft) {
             mtp_k_ = val;
             return true;
         }
@@ -1329,7 +1450,7 @@ public:
             return;
         }
         validate_token_ids(&cur_tok, 1, cfg.vocab_size);
-        int32_t toks[Gemma4Mtp::MAX_DRAFT + 1];
+        int32_t toks[kMaxMtpDraft + 1];
         toks[0] = cur_tok;
         ProfStep prof_step(this, prof_decode_, 1);
         mtp_->draft(dev.q, tok_embd, cur_tok, P, k, toks + 1, active_prof_);
@@ -1359,15 +1480,15 @@ public:
         }
         std::optional<Gemma4ProfSpan> sample_span;
         if (active_prof_) sample_span.emplace(q, active_prof_, "argmax_sample");
-        int32_t tgt[Gemma4Mtp::MAX_DRAFT + 1];
+        int32_t tgt[kMaxMtpDraft + 1];
         if (sampling_active()) {
-            uint64_t abs_pos[Gemma4Mtp::MAX_DRAFT + 1];
+            uint64_t abs_pos[kMaxMtpDraft + 1];
             std::vector<std::vector<int32_t>> hist(static_cast<size_t>(M));
             for (int m = 0; m < M; ++m) {
                 abs_pos[m] = static_cast<uint64_t>(P + m);
                 hist[static_cast<size_t>(m)] = sampling_row_history(toks + 1, static_cast<size_t>(m));
             }
-            uint32_t picks[Gemma4Mtp::MAX_DRAFT + 1];
+            uint32_t picks[kMaxMtpDraft + 1];
             if (lm_shard)
                 sampler::sample_rows_tp(shard_logits(true), static_cast<uint32_t>(M), sampling_, abs_pos, hist, picks,
                                         &sampler_scratch_);
@@ -1406,6 +1527,7 @@ public:
         mtp_req_accepted_ += commit - 1;
         mtp_req_tokens_ += commit;
     }
+#endif
 
     ~Gemma4Graph() override {
         for (auto& d : devs) {
@@ -1418,6 +1540,7 @@ public:
     }
 
 private:
+#ifndef B70_XE_LPG
     static constexpr int32_t picture_id0 = int32_t(1) << 30;
     struct Picture {
         int key, w, h, count;
@@ -1431,12 +1554,14 @@ private:
     size_t picture_bytes_ = 0;
     uint64_t picture_clock_ = 0;
     std::array<float*, TP_MAX_RANKS> picture_hidden_{};
+#endif
 
     size_t first_non_vocab(const int32_t* tokens, size_t n) const {
         for (size_t i = 0; i < n; ++i)
             if (static_cast<uint32_t>(tokens[i]) >= static_cast<uint32_t>(cfg.vocab_size)) return i;
         return n;
     }
+#ifndef B70_XE_LPG
     int32_t forward_multimodal(const int32_t* tokens, size_t n, int max_chunk, bool logits) {
         struct Part { size_t offset; int count; Picture* picture; };
         std::vector<Part> parts;
@@ -1474,6 +1599,7 @@ private:
         }
         return next;
     }
+#endif
 
     PeerRank& peer(int r) { return peers[static_cast<size_t>(r - 1)]; }
     std::vector<Layer>& rank_layers(int r) { return r == 0 ? layers : peer(r).layers; }
@@ -1551,6 +1677,7 @@ private:
     }
 
     void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int N, int K, int M) const {
+#ifndef B70_XE_LPG
         if (quality_mode != QualityMode::Lossless && w.N == N && w.K == K) {
             // Gemma passes a complete rank-local weight at every M, including a fused gate/up or vocab shard.
             if (w.type == GGML_Q8_0_P && q8p_dpas_enabled && M <= 8 &&
@@ -1559,6 +1686,7 @@ private:
             if (w.type == GGML_F32 && dispatch_m(M) >= 2 &&
                 f32_smalln::launch_f32_smalln(q, reinterpret_cast<const float*>(w.ptr), x, y, N, K, M)) return;
         }
+#endif
         b70::launch_gemm(q, w.type, w.ptr, x, y, N, K, M);
     }
 
@@ -1669,11 +1797,11 @@ private:
         }
     };
     void sharded_argmax(bool verify, int B, int32_t* out) {
-        if (B <= 0 || B > Gemma4Mtp::MAX_DRAFT + 1) throw std::runtime_error("Gemma4: bad sharded argmax rows");
+        if (B <= 0 || B > kMaxMtpDraft + 1) throw std::runtime_error("Gemma4: bad sharded argmax rows");
         if (v_local <= 0) throw std::runtime_error("Gemma4: invalid sharded vocab size");
         if (tp > TP_MAX_RANKS) throw std::runtime_error("Gemma4: sharded argmax rank count");
-        int32_t ids[TP_MAX_RANKS][Gemma4Mtp::MAX_DRAFT + 1];
-        float vals[TP_MAX_RANKS][Gemma4Mtp::MAX_DRAFT + 1];
+        int32_t ids[TP_MAX_RANKS][kMaxMtpDraft + 1];
+        float vals[TP_MAX_RANKS][kMaxMtpDraft + 1];
         for (int r = 0; r < tp; ++r) {
             auto& q = devs[static_cast<size_t>(r)].q;
             if (!q.is_in_order()) throw std::runtime_error("Gemma4: sharded_argmax requires an in-order SYCL queue");
@@ -1773,13 +1901,17 @@ private:
         ProfStep& operator=(const ProfStep&) = delete;
     };
 
+#ifndef B70_XE_LPG
     std::unique_ptr<Gemma4Mtp> mtp_;   // device buffers belong to dev (declared earlier, destroyed later)
     int mtp_k_ = 0;
     bool mtp_h_valid_ = false;
     bool spec_stats_ = false;
     long long mtp_req_steps_ = 0, mtp_req_drafted_ = 0, mtp_req_accepted_ = 0, mtp_req_tokens_ = 0;
+#endif
     float* d_vlogits = nullptr;
+#ifndef B70_XE_LPG
     int32_t* d_vids = nullptr;
+#endif
 
     const bool stop_at_last_kv_write = [] {
         const char* env = std::getenv("B70_GEMMA4_STOP_AT_LAST_KV_WRITE");
@@ -1890,7 +2022,7 @@ private:
 #endif
     }
 
-    // Only the block-local host decoders covered by #239's prefix parity check.
+#ifndef B70_XE_LPG
     // Gemma4's non-causal mask applies only on SWA layers. The left edge follows the query's
     // normal window; its right edge is the end of this one image (excluding the closing token).
     // One SIMD16 subgroup owns one 256-dimensional query head and streams the visible KV rows.
@@ -1956,7 +2088,20 @@ private:
             PictureSwaKernel<Q8>{queries, kv.k_f16, kv.v_f16, kv.k_sc, kv.v_sc, kv.k_q8, kv.v_q8, out,
                                  heads, kv.n_kv_heads, pos0, end, cfg.swa_window}));
     }
+#endif
 
+    static void decode_ple_row(uint32_t type, const uint8_t* src, float* dst, int width) {
+#ifdef B70_XE_LPG
+        // dequant_row lacks Q5_0. Use the same bytewise decoder as launch_embed_lookup.
+        if (type == GGML_Q5_0) {
+            for (int i = 0; i < width; ++i) dst[i] = dequant_q5_0_elem_cpu(src, i);
+            return;
+        }
+#endif
+        dequant_row(type, src, dst, width);
+    }
+
+    // Only the block-local host decoders covered by #239's prefix parity check.
     static bool gemma4_ple_can_decode_prefix(uint32_t type, int width) {
         switch (type) {
             case GGML_F32: case GGML_F16: case GGML_BF16:
@@ -1972,13 +2117,21 @@ private:
     // unchanged on the calling thread. TP > 1 runs every rank's whole trunk in ONE run_parallel: per layer one
     // collective after attn_output (summed before post_attention_norm) and one after the FFN half (summed before
     // post_ffw_norm; a MoE layer reduces [dense | MoE] partials together, each then gets its own post-norm).
+#ifdef B70_XE_LPG
+    void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int rows, bool wide,
+                    bool kv_only = false) {
+        constexpr bool Image = false;
+#else
     template<bool Image = false>
     void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int rows, bool wide,
                     bool kv_only = false, const Picture* picture = nullptr) {
+#endif
         const int M = Image ? std::min(rows, MAX_PREFILL_CHUNK) : rows;
         const size_t tile_elems = static_cast<size_t>(M) * cfg.n_embd;
         const float emb_scale = std::sqrt(static_cast<float>(cfg.n_embd));
+#ifndef B70_XE_LPG
         const float inv_sqrt_e = 1.0f / emb_scale;
+#endif
         const bool tp1 = tp == 1;
         if (!tp1 && wide) throw std::logic_error("Gemma4: wide batch at TP>1");
         if (!tp1 && static_cast<size_t>(has_moe ? 2 : 1) * tile_elems > partial_elems)
@@ -2001,18 +2154,19 @@ private:
                     throw std::out_of_range("Gemma4Graph: token id out of range for per_layer_token_embd");
                 }
                 const uint8_t* src = ple_table_ptr + static_cast<size_t>(tok) * ple_row_bytes;
-                dequant_row(ple_emb_type, src,
-                            h_ple_stage.data() + static_cast<size_t>(m) * token_dim,
-                            token_dim);
+                decode_ple_row(ple_emb_type, src, h_ple_stage.data() + static_cast<size_t>(m) * token_dim, token_dim);
             }
         }
         // tokens is caller host memory: every rank's H2D copy finishes here, before any worker thread runs.
         try {
             for (int r = 0; r < tp; ++r) {
+#ifndef B70_XE_LPG
                 if constexpr (Image) {
                     // Projected embeddings already have the target scale. Only token table rows get sqrt(E).
                     devs[r].q.memcpy(picture_hidden_[r], picture->rows.data(), picture->rows.size() * sizeof(float));
-                } else {
+                } else
+#endif
+                {
                     devs[r].q.memcpy(r == 0 ? d_tokens : peer(r).d_tokens, tokens, sizeof(int32_t) * M);
                 }
             }
@@ -2094,10 +2248,12 @@ private:
                 const bool last_write_only = (Image && stage_kv) || (write_only_tail && lw.has_kv && l + 1 == layer_limit);
                 // Each SWA writer fills the entire image's KV before its first query tile runs.
                 const bool write_kv = lw.has_kv && (!Image || !lw.is_swa || stage_kv);
+#ifndef B70_XE_LPG
                 if constexpr (Image) {
                     if (stage_kv && lw.attn_skip) return;
                     q.memcpy(rk.d_x, picture_hidden_[r] + size_t(pos0 - cur_pos) * cfg.n_embd, x_elems * sizeof(float));
                 }
+#endif
                 const int n_heads = lw.n_heads;
                 const int q_dim = n_heads * lw.head_dim;
                 const int kv_dim = lw.n_kv_heads * lw.head_dim;
@@ -2161,11 +2317,14 @@ private:
                             if (last_write_only) return;
                         }
                         phase("attn_core");
+#ifndef B70_XE_LPG
                         if (Image && lw.is_swa) {
                             const int end = cur_pos + rows;
                             if (q8_kv) picture_swa<true>(q, rk.d_q, rk.d_attn, kv_src, M, n_heads, pos0, end);
                             else       picture_swa<false>(q, rk.d_q, rk.d_attn, kv_src, M, n_heads, pos0, end);
-                        } else if (!q8_kv) {
+                        } else
+#endif
+                        if (!q8_kv) {
                             launch_gqa_attn_impl<false>(q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                         rk.d_attn, M, pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                         } else {
@@ -2216,6 +2375,7 @@ private:
                         launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
                     }
                 } else {
+#ifndef B70_XE_LPG
                     // Parallel Branch 1: Dense shared FFN -> post_ffw_norm_1 (TP > 1: partial -> d_partial[0, M*E))
                     launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
                     dense_gate_up_geglu(q, lw, rk.d_norm, rk.d_gate, rk.d_up, rk.d_act, M);
@@ -2287,6 +2447,9 @@ private:
                         launch_rmsnorm(q, rk.d_dense_out, lw.post_ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
                         launch_add_inplace(q, rk.d_x, rk.d_norm, x_elems);
                     }
+#else
+                    throw std::logic_error("Xe-LPG does not support Gemma 4 MoE");
+#endif
                 }
 
                 if (has_ple) {   // TP = 1 only
@@ -2310,12 +2473,15 @@ private:
                 } else if (lw.layer_output_scale && !tail_scale) {
                     launch_scale_by_dev_scalar(q, rk.d_x, lw.layer_output_scale, x_elems);
                 }
+#ifndef B70_XE_LPG
                 if constexpr (Image) {
                     if (l + 1 < layer_limit)
                         q.memcpy(picture_hidden_[r] + size_t(pos0 - cur_pos) * cfg.n_embd, rk.d_x, x_elems * sizeof(float));
                 }
+#endif
             };
             for (int l = 0; l < layer_limit; ++l) {
+#ifndef B70_XE_LPG
                 if constexpr (Image) {
                     // Dense layers stay causal and can compute/write each tile in order.
                     // SWA reads all future image keys, including keys beyond the 256-row GEMM scratch.
@@ -2326,7 +2492,9 @@ private:
                     }
                     for (int off = 0; off < rows; off += MAX_PREFILL_CHUNK)
                         layer_tile(l, cur_pos + off, std::min(MAX_PREFILL_CHUNK, rows - off), false);
-                } else {
+                } else
+#endif
+                {
                     layer_tile(l, cur_pos, M, false);
                 }
             }
@@ -2350,6 +2518,11 @@ private:
     // Rank r's weights on devs[r] (rank 0: also PLE; an untied lm_head or its shard). TP slices repack like whole
     // weights.
     void repack_planar_weights(int r) {
+#ifdef B70_XE_LPG
+        // The SIMD16 projection dispatcher accepts only raw GGUF layouts, including for untied heads.
+        (void)r;
+        return;
+#else
         DeviceContext& rdev = devs[static_cast<size_t>(r)];
         std::vector<Layer>& rlayers = rank_layers(r);
         // Rank r's lm_head (rank 0's whole head, or its vocab shard when lm_shard; empty on ranks > 0 otherwise).
@@ -2428,6 +2601,7 @@ private:
             }
             if (allow_lm && !lm_tied && rank_lm.ptr) rpk(rank_lm);
         }
+#endif
     }
 };
 

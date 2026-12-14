@@ -8,7 +8,9 @@
 #include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "xe2_gemv.hpp"
-#include "xe2_q8p_gate_up_r2.hpp"
+#ifndef B70_XE_LPG
+#include "xe2_q8p_gate_up_r2.hpp"   // ESIMD; Issue #417: never in the Xe-LPG SPIR-V module
+#endif
 #include "xe2_ops.hpp"
 #include "hc_glue.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
@@ -515,6 +517,16 @@ public:
         // Wave-16C: the same hybrid short-conv / GQA graph runs LFM2.5 (lfm2) and LFM2.5 MoE (lfm2moe).
         if (cfg.arch != "lfm3" && cfg.arch != "lfm2" && cfg.arch != "lfm2moe")
             throw std::invalid_argument("Lfm3Graph requires the lfm3, lfm2 or lfm2moe architecture");
+#ifdef B70_XE_LPG
+        // Issue #417: Xe-LPG runs dense LFM2 (LFM2.5 / LFM2-VL text) through the SIMD16 launch_gemm fallback only.
+        // Reject everything else here, before a DeviceContext is opened or a byte is uploaded.
+        if (cfg.arch != "lfm2" || cfg.expert_count > 0)
+            throw std::invalid_argument("Xe-LPG supports only dense LFM2 (lfm2) GGUFs, not " + cfg.arch +
+                                        (cfg.expert_count > 0 ? " with " + std::to_string(cfg.expert_count) +
+                                                                " experts"
+                                                              : std::string()));
+        xe_lpg_check_weight_types(gguf);
+#endif
         set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
         if (q8_kv) quality_mode_ = QualityMode::Balanced;
         is_lfm3 = cfg.arch == "lfm3";
@@ -1430,6 +1442,7 @@ private:
                                                    d_x, M, cfg.n_embd, cfg.rms_eps);
 
             launch_rmsnorm(dev->q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
+#ifndef B70_XE_LPG
             if (lw.is_moe) {
                 launch_gemm(dev->q, lw.w_router.type, lw.w_router.ptr, d_norm, d_router_logits,
                             n_experts, cfg.n_embd, M);
@@ -1443,14 +1456,19 @@ private:
                                quality_mode_ == QualityMode::Lossless);
                 lfm3_detail::launch_post_norm_residual(dev->q, d_op, 1.0f, lw.post_ffn_norm,
                                                        d_x, M, cfg.n_embd, cfg.rms_eps);
-            } else {
+            } else
+#endif
+            {
+#ifndef B70_XE_LPG
                 if (q8p_gate_up_fused_ &&
                     can_launch_q8p_gate_up_r2(M, lw.wgate.type, lw.wgate.ptr, lw.wup.type, lw.wup.ptr,
                                              d_norm, d_gate, d_up, cfg.n_ff, cfg.n_embd)) {
                     launch_gemv_q8p_gate_up_r2(dev->q, static_cast<const uint8_t*>(lw.wgate.ptr),
                                                static_cast<const uint8_t*>(lw.wup.ptr), d_norm, d_gate, d_up,
                                                cfg.n_ff, cfg.n_embd, M);
-                } else {
+                } else
+#endif
+                {
                     launch_gemm(dev->q, lw.wgate.type, lw.wgate.ptr, d_norm, d_gate, cfg.n_ff, cfg.n_embd, M);
                     launch_gemm(dev->q, lw.wup.type, lw.wup.ptr, d_norm, d_up, cfg.n_ff, cfg.n_embd, M);
                 }
@@ -1463,6 +1481,10 @@ private:
     }
 
     void repack_planar_weights() {
+#ifdef B70_XE_LPG
+        // Issue #417: the Xe-LPG launch_gemm reads raw Q8_0 / Q6_K only; GGML_Q8_0_P / GGML_Q6_K_P would be rejected.
+        return;
+#else
         struct TmpRepackGuard {
             DeviceContext& ctx_dev;
             uint8_t* ptr = nullptr;
@@ -1527,14 +1549,55 @@ private:
                 rpk(lm_head, allow_q6k && !fast_q6k_lm);
             }
         }
+#endif
     }
+
+#ifdef B70_XE_LPG
+    // Issue #417: every matrix Lfm3Graph hands to launch_gemm (and the token embedding, which is also the tied
+    // lm_head) must be a type the Xe-LPG SIMD16 launch_gemm fallback implements. Checked over the GGUF's tensor
+    // table before the device is opened, so an NVFP4 / Q4_1 / Q5_1 / IQ* / low-bit K-quant release fails at once.
+    static void xe_lpg_check_weight_types(const GGUFFile& gguf) {
+        auto lpg_gemm_type = [](uint32_t t) {
+            switch (t) {
+                case GGML_F32: case GGML_F16: case GGML_BF16: case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0:
+                case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        static constexpr const char* kSuffixes[] = {
+            "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight", "shortconv.in_proj.weight",
+            "shortconv.out_proj.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+            "attn_gate.weight",
+        };
+        auto check = [&](const TensorInfo& ti) {
+            if (!lpg_gemm_type(ti.type))
+                throw std::invalid_argument(
+                    "Xe-LPG lfm2 supports F32, F16, BF16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K and Q6_K weights only; " +
+                    ti.name + " is " + std::string(ggml_type_name(ti.type)) + " (" + std::to_string(ti.type) +
+                    "). Use a Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 or F16/BF16 GGUF of this model");
+        };
+        check(gguf.require("token_embd.weight"));
+        if (const auto* out = gguf.find("output.weight")) check(*out);
+        for (int l = 0; l < gguf.cfg.n_layers; ++l) {
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            for (const char* suf : kSuffixes)
+                if (const auto* ti = gguf.find(pre + suf)) check(*ti);
+        }
+    }
+#endif
 
     ModelConfig cfg;
     int max_ctx = 0;
     bool q8_kv = false;
     bool is_lfm3 = false;
+#ifdef B70_XE_LPG
+    const bool q8p_gate_up_fused_ = false;   // Issue #417: the fused gate/up kernel is ESIMD
+#else
     const bool q8p_gate_up_fused_ =
         env_flag("B70_LFM_Q8P_GATE_UP_FUSED", true) && env_flag("B70_ESIMD_DECODE", true);
+#endif
     QualityMode quality_mode_ = QualityMode::Lossless;
     int l_cache = 7;                 // shortconv.l_cache: 7 (lfm3) or 3 (lfm2 / lfm2moe)
     int d_conv() const noexcept { return l_cache - 1; }

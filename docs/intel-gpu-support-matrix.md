@@ -71,6 +71,26 @@ distinguish the per-core SLM pool from the work-group limit. Compare the
 [Arc Pro B-series specifications](https://dgpu-docs.intel.com/overview/architecture/gpu-architecture.html)
 for an example of boards that share an architecture but have different core counts.
 
+### Xe-LPG model coverage
+
+On the Core Ultra 7 265K, select `-XeLpg` or configure CMake with
+`-DB70_XE_LPG=ON -DB70_AOT_TARGET=spir64`. The [Windows validation](windows-port-and-validation-plan.md#xe-lpg-dense-worker)
+on this GPU covers Qwen2.5-0.5B Q8_0 and Qwen3-0.6B Q4_K_M. The following
+source paths still need Windows driver JIT and token checks. Both use a
+single GPU, `--slots 1` and FP16 KV.
+
+| Experimental model | Xe-LPG scope | Exclusions |
+| --- | --- | --- |
+| #385 · Dense Gemma 4 E4B and 12B (`gemma4`) | Text-only inference with raw GGUF embeddings and projections, including E4B per-layer embeddings | MoE, MTP (`--draft`), `--vision` and tensor parallelism |
+| #417 · Dense LFM2 (`lfm2`) | Text or optional `--vision` with the pure SIMT LFM2-VL vision transformer (ViT) | `lfm2moe` and `lfm3` NVFP4 |
+
+The SIMD16 worker accepts raw `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`,
+`Q4_K`, `Q5_K` and `Q6_K` projection weights. Both graphs skip Xe2 planar
+repacking. For the [image test](windows-port-and-validation-plan.md#gemma-4-and-lfm2-vl-on-xe-lpg),
+pair `LFM2-VL-1.6B-Q8_0.gguf` with `--serve --vision mmproj-LFM2-VL-1.6B-F16.gguf`.
+Expect `vision=1` on the `@@CAP` line before using `I` to register RGB pixels,
+`F` to feed the prompt with the returned image IDs and `R` to reset.
+
 ## Model sizing
 
 Start with the **smallest available budget per card**. The following are the

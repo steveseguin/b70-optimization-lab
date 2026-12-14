@@ -35,7 +35,14 @@ $engineSources = @(
     'tools/b70_engine.cpp'  # b70_engine_main
 )
 $tokenizerSource = 'tools/arcane_tokenizer.cpp'
-if ($XeLpg) { $engineSources = @('src/models/other_models_tu.cpp', 'tools/b70_engine.cpp') }
+$activeEngineSources = $engineSources
+if ($XeLpg) {
+    $activeEngineSources = @(
+        'src\models\other_models_tu.cpp'
+        'src\models\lfm3_tu.cpp'
+        'tools\b70_engine.cpp'
+    )
+}
 foreach ($tool in @('cmake', 'ninja', $Compiler)) {
     if (!(Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
         throw "Cannot find $tool. Start PowerShell from the x64 Intel oneAPI command prompt."
@@ -53,12 +60,12 @@ if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 
 $database = Get-Content -Raw -LiteralPath (Join-Path $BuildDir 'compile_commands.json') | ConvertFrom-Json
 $actual = @($database | ForEach-Object { [IO.Path]::GetFullPath($_.file) })
-$expected = @(($engineSources + $tokenizerSource) | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $root $_)) })
+$expected = @(($activeEngineSources + $tokenizerSource) | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $root $_)) })
 if (Compare-Object -ReferenceObject $expected -DifferenceObject $actual) {
     throw 'Unexpected compiler inputs. Check scripts/build.sh, CMakeLists.txt and build_windows.ps1.'
 }
 if ($ConfigureOnly) {
-    Write-Host "SKIPPED compilation and link (-ConfigureOnly). Verified $($engineSources.Count) engine sources and the tokenizer."
+    Write-Host "SKIPPED compilation and link (-ConfigureOnly). Verified $($activeEngineSources.Count) engine sources and the tokenizer."
     return
 }
 $targets = @('arcane_tokenizer')

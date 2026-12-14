@@ -6,15 +6,32 @@
 #include "model_factories.hpp"
 #include "dense_graph.hpp"
 #include "dense_prefix_ckpt.hpp"
-#ifndef B70_XE_LPG
-#include "gemma4_graph.hpp"
-#endif
+#include "gemma4_graph.hpp"   // Issue #385: also the Xe-LPG text-only dense Gemma 4 path
+
+#include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
 
 namespace b70 {
 
+namespace {
+
+// Removes a private CLI-to-factory handoff variable on every platform. _putenv_s with an empty value deletes the
+// variable from the CRT environment, so std::getenv returns nullptr afterwards.
+void clear_env_var(const char* key) noexcept {
+#ifdef _WIN32
+    (void)::_putenv_s(key, "");
+#else
+    (void)::unsetenv(key);
+#endif
+}
+
+} // namespace
+
 std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots) {
-#ifndef B70_XE_LPG
+#ifdef B70_XE_LPG
+    // Issue #417: dense LFM2 / LFM2-VL only (Lfm3Graph rejects lfm3, lfm2moe and non-SIMD weight types itself).
+    if (gguf.cfg.arch == "lfm2") return make_lfm3_graph(gguf, cards, ctx_limit, use_q8_kv, num_slots);
+#else
     // Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) share the native LFM3 hybrid graph.
     if (gguf.cfg.arch == "lfm3" || gguf.cfg.arch == "lfm2" || gguf.cfg.arch == "lfm2moe") {
         return make_lfm3_graph(gguf, cards, ctx_limit, use_q8_kv, num_slots);
@@ -23,9 +40,30 @@ std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std
     return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
 }
 
-#ifndef B70_XE_LPG
 std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv, int num_slots) {
+#ifdef B70_XE_LPG
+    // Issue #385: text-only dense Gemma 4 (E4B / 12B class) on one card and one sequence. The handoff variables are
+    // read so an inherited value is reported instead of silently ignored, and cleared on every platform first.
+    const auto env_set = [](const char* key) {
+        const char* v = std::getenv(key);
+        return v && *v;
+    };
+    const bool draft = env_set("B70_GEMMA4_MTP_DRAFT");
+    const bool vision = env_set("B70_GEMMA4_VISION_PATH");
+    clear_env_var("B70_GEMMA4_MTP_DRAFT");
+    clear_env_var("B70_GEMMA4_MTP_K");
+    clear_env_var("B70_GEMMA4_VISION_PATH");
+    if (draft) throw std::invalid_argument("Xe-LPG does not support Gemma 4 MTP (--draft)");
+    if (vision)
+        throw std::invalid_argument("Xe-LPG Gemma 4 is text-only (--vision supports only lfm2 on Xe-LPG)");
+    if (gguf.cfg.expert_count > 0 || cards.size() != 1 || num_slots != 1)
+        throw std::invalid_argument("Xe-LPG Gemma 4 runs only dense (non-MoE) GGUFs on one GPU with --slots 1 (got " +
+                                    std::to_string(gguf.cfg.expert_count) + " experts, " +
+                                    std::to_string(cards.size()) + " GPUs, " + std::to_string(num_slots) +
+                                    " slots)");
+    return std::make_unique<Gemma4Graph>(gguf, cards, ctx_limit, use_q8_kv, num_slots, false);
+#else
     // Wave-12A: the official gemma4-assistant MTP drafter. b70_engine sets these from --draft / --spec / --mtp.
     // Wave-13B: read (and cleared) before the target load, which needs to know whether TP > 1 keeps the drafter's
     // shared K/V layers whole on rank 0.
@@ -35,11 +73,9 @@ std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const st
     const std::string ks = (k_env && *k_env) ? std::string(k_env) : std::string();
     const char* vision_env = std::getenv("B70_GEMMA4_VISION_PATH");
     const std::string vision_path = vision_env ? vision_env : "";
-#if defined(__linux__)
-    unsetenv("B70_GEMMA4_MTP_DRAFT");
-    unsetenv("B70_GEMMA4_MTP_K");
-    unsetenv("B70_GEMMA4_VISION_PATH");
-#endif
+    clear_env_var("B70_GEMMA4_MTP_DRAFT");
+    clear_env_var("B70_GEMMA4_MTP_K");
+    clear_env_var("B70_GEMMA4_VISION_PATH");
     int k = 3;
     if (!draft.empty() && !ks.empty()) {
         char* end = nullptr;
@@ -57,8 +93,10 @@ std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const st
                      g->max_picture_rows());
     }
     return g;
+#endif
 }
 
+#ifndef B70_XE_LPG
 void engine_set_shared_multi_gpu(const std::vector<int>& cards) {
     bool all_neo_2644 = false;
     if (cards.size() > 1) {
