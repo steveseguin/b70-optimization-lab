@@ -1762,6 +1762,10 @@ public:
     HostPrefixCache host_cache;
     bool host_cache_serve_mode = false;
     bool host_cache_prompt_only = false;
+    bool host_cache_protect_prompt = true;
+    bool host_cache_stats_ = false;
+    size_t last_prompt_snapshot_len_ = 0;
+    double last_finish_keep_ms_ = 0.0;
     bool host_cache_logged = false;
     bool host_cache_warned = false;
     PrefillCacheStats last_prefill{};
@@ -4475,6 +4479,8 @@ public:
         reset_picture_sequence();
         prefill_future_tokens = 0;
         last_prefill = {};
+        last_prompt_snapshot_len_ = 0;
+        last_finish_keep_ms_ = 0.0;
         for (auto& h : slot_token_history) h.clear();
         slot_active_slab.fill(0);
         slot_has_mtp_h.fill(false);
@@ -5316,6 +5322,11 @@ public:
 
         size_t restored = 0;
         int32_t next_tok = -1;
+        // The standalone host-cache harness has no per-request snapshot state.
+        auto remember_snapshot = [](auto& graph, size_t len) {
+            if constexpr (requires { graph.last_prompt_snapshot_len_; })
+                graph.last_prompt_snapshot_len_ = len;
+        };
         // Always recompute the final row under the current sampler/schema. Only an
         // unconstrained greedy prediction can be saved or reused as next_tok.
         const bool reuse_prediction = host_cache_active(/*require_greedy=*/true);
@@ -5332,6 +5343,7 @@ public:
                 }
                 last_prefill.restore_ms = (now_s() - rt0) * 1e3;
                 restored = hit->tokens.size();
+                remember_snapshot(*this, restored);
                 if (restored == n) next_tok = hit->next_tok;
             }
         }
@@ -5357,6 +5369,7 @@ public:
                 const double kt0 = now_s();
                 if (save_host_snapshot(next_tok)) {
                     last_prefill.keep_ms = (now_s() - kt0) * 1e3;
+                    remember_snapshot(*this, static_cast<size_t>(cur_pos));
                 }
             }
         }
@@ -5368,9 +5381,33 @@ public:
 
     void finish_request() override {
         df2_finish_request_stats();
-        if (host_cache_active(/*require_greedy=*/true) && !host_cache_prompt_only) {
-            (void)save_host_snapshot(/*next_tok=*/-1);
-        }
+        const bool keep = host_cache_active(/*require_greedy=*/true) && !host_cache_prompt_only;
+        [keep](auto& graph) {
+            // The standalone host-cache stub only implements the original one-argument save.
+            if constexpr (requires { graph.save_host_snapshot(-1, size_t{}); }) {
+                graph.last_finish_keep_ms_ = 0.0;
+                const size_t prot_len = keep && graph.host_cache_protect_prompt ? graph.last_prompt_snapshot_len_ : 0;
+                if (keep) {
+                    const double kt0 = now_s();
+                    if (graph.save_host_snapshot(/*next_tok=*/-1, prot_len))
+                        graph.last_finish_keep_ms_ = (now_s() - kt0) * 1e3;
+                }
+                const auto& cache = graph.host_cache;
+                if (graph.host_cache_stats_ && cache.enabled()) {
+                    const auto& prefill = graph.last_prefill;
+                    std::fprintf(stderr, "[Qwen4-HC] prefill_restored=%zu prefill_eval=%zu prefill_restore_ms=%.3f "
+                                 "prefill_keep_ms=%.3f finish_keep_ms=%.3f entries=%zu used_bytes=%zu max_bytes=%zu "
+                                 "hits=%zu misses=%zu evictions=%zu skips_oversize=%zu skips_protected=%zu "
+                                 "prot_len=%zu cur_pos=%d\n",
+                                 prefill.restored, prefill.evaluated, prefill.restore_ms, prefill.keep_ms,
+                                 graph.last_finish_keep_ms_, cache.entry_count(), cache.used_bytes(), cache.max_bytes(),
+                                 cache.hits(), cache.misses(), cache.evictions(), cache.skips_oversize(),
+                                 cache.skips_protected(), prot_len, graph.cur_pos);
+                }
+            } else if (keep) {
+                (void)graph.save_host_snapshot(-1);
+            }
+        }(*this);
     }
 
 private:
@@ -5482,14 +5519,25 @@ private:
                              ec.raw_min_flag.c_str());
                 host_cache_warned = true;
             }
+            if (ec.invalid_protect_flag) {
+                std::fprintf(stderr, "[Qwen4] invalid B70_QWEN4_HOST_CACHE_PROTECT_PROMPT=%s; using auto\n",
+                             ec.raw_protect_flag.c_str());
+                host_cache_warned = true;
+            }
         }
         host_cache_prompt_only = ec.prompt_only;
+        [&](auto& graph) {
+            if constexpr (requires { graph.host_cache_protect_prompt; }) {
+                graph.host_cache_protect_prompt = ec.protect_prompt;
+                graph.host_cache_stats_ = env_int("B70_HOST_CACHE_STATS", 0) != 0;
+            }
+        }(*this);
         host_cache.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
         if (host_cache.enabled() && !host_cache_logged) {
             host_cache_logged = true;
             std::fprintf(stderr, "[Qwen4] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable%s)\n",
                          host_cache.max_bytes() >> 20, host_cache.min_tokens(),
-                         host_cache_prompt_only ? ", prompt-only" : "");
+                         host_cache_prompt_only ? ", prompt-only" : ec.protect_prompt ? ", protect-prompt" : "");
         }
     }
 
@@ -5623,7 +5671,7 @@ private:
         else devs[r].q.memcpy(host_ptr, dev_ptr, bytes);
     }
 
-    bool save_host_snapshot(int32_t next_tok) {
+    bool save_host_snapshot(int32_t next_tok, size_t protected_prefix_len = 0) {
         if (!host_cache_active()) return false;
         const int pos = cur_pos;
         if (pos < static_cast<int>(host_cache.min_tokens())) return false;
@@ -5633,11 +5681,11 @@ private:
         const int df2_lo = df2 ? std::min(pos, std::max(df2_slots[0].valid_from, std::max(0, pos - qdf2::WIN))) : 0;
         const int df2_hi = df2 ? pos : 0;
 
-        std::vector<size_t> rank_bytes;
+        // Even the sizing pass must be allocation-free on a protected skip.
+        std::array<size_t, TP_MAX_RANKS> rank_bytes{};
         size_t total_bytes = 0;
         HostCacheEntry entry;
         try {
-            rank_bytes.assign(static_cast<size_t>(tp), 0);
             for (int r = 0; r < tp; ++r) {
                 const size_t rb = visit_rank_snapshot_slices(
                     r, pos, key.has_mtp, df2_lo, df2_hi, /*capture_mode=*/true,
@@ -5648,7 +5696,7 @@ private:
             }
 
             const auto& hist = slot_token_history[0];
-            if (!host_cache.prepare_slot(key, hist.data(), hist.size(), total_bytes, next_tok)) {
+            if (!host_cache.prepare_slot(key, hist.data(), hist.size(), total_bytes, next_tok, protected_prefix_len)) {
                 return false;
             }
 
@@ -5680,7 +5728,7 @@ private:
         });
 
         try {
-            return host_cache.insert(std::move(entry));
+            return host_cache.insert(std::move(entry), protected_prefix_len);
         } catch (const std::bad_alloc&) {
             return false;
         }

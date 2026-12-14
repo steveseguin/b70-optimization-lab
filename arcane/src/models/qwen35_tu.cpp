@@ -1,7 +1,19 @@
 #include "model_factories.hpp"
 #include "qwen35_graph.hpp"
 
+#include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
+
 namespace b70 {
+
+namespace {
+void clear_env_var(const char* key) noexcept {
+#ifdef _WIN32
+    (void)::_putenv_s(key, "");
+#else
+    (void)::unsetenv(key);
+#endif
+}
+} // namespace
 
 std::unique_ptr<ModelGraphBase> make_qwen35_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv) {
@@ -11,16 +23,12 @@ std::unique_ptr<ModelGraphBase> make_qwen35_graph(const GGUFFile& gguf, const st
     const std::string draft = (draft_env && *draft_env) ? std::string(draft_env) : std::string();
     const char* k_env = std::getenv("B70_QWEN35_MTP_K");
     const std::string ks = (k_env && *k_env) ? std::string(k_env) : std::string();
-#if defined(__linux__)
-    unsetenv("B70_QWEN35_MTP_DRAFT");
-    unsetenv("B70_QWEN35_MTP_K");
-#endif
+    clear_env_var("B70_QWEN35_MTP_DRAFT");
+    clear_env_var("B70_QWEN35_MTP_K");
     // Wave-14B: b70_engine sets this from --vision <mmproj.gguf> (Qwen3-VL image encoder, qwen3vl_merger).
     const char* vis_env = std::getenv("B70_QWEN35_VISION_PATH");
     const std::string vis_path = (vis_env && *vis_env) ? std::string(vis_env) : std::string();
-#if defined(__linux__)
-    unsetenv("B70_QWEN35_VISION_PATH");
-#endif
+    clear_env_var("B70_QWEN35_VISION_PATH");
     int k = 3;
     if (!ks.empty()) {
         char* end = nullptr;

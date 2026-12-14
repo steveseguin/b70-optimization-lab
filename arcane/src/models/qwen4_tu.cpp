@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <memory>
+#include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
 #include <string>
 #include <vector>
 
@@ -91,14 +92,20 @@ void validate_qwen4_mtp_layer(const Qwen4MtpWeights& weights, const ModelConfig&
 }
 
 namespace {
+void clear_env_var(const char* key) noexcept {
+#ifdef _WIN32
+    (void)::_putenv_s(key, "");
+#else
+    (void)::unsetenv(key);
+#endif
+}
+
 // Wave-16O Track B: b70_engine sets B70_QWEN4_VISION_PATH from --vision <mmproj.gguf> on qwen4exp. Consumed (and
 // cleared) before the weights load so a failed launch never leaks the path into a later factory.
 std::string take_qwen4_vision_path() {
     const char* env = std::getenv("B70_QWEN4_VISION_PATH");
     std::string path = (env && *env) ? std::string(env) : std::string();
-#if defined(__linux__)
-    unsetenv("B70_QWEN4_VISION_PATH");
-#endif
+    clear_env_var("B70_QWEN4_VISION_PATH");
     return path;
 }
 } // namespace

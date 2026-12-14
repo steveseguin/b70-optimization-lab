@@ -69,6 +69,7 @@ struct HostCacheEntry {
 struct HostCacheEnvConfig {
     bool enabled = false;
     bool prompt_only = false;
+    bool protect_prompt = true;
     size_t max_bytes = 0;
     size_t min_tokens = 16;
     bool invalid_flag = false;
@@ -77,6 +78,8 @@ struct HostCacheEnvConfig {
     std::string raw_mb_flag;
     bool invalid_min_flag = false;
     std::string raw_min_flag;
+    bool invalid_protect_flag = false;
+    std::string raw_protect_flag;
 };
 
 inline HostCacheEnvConfig parse_host_cache_env(int wide_slots, bool serve_mode = true) {
@@ -141,6 +144,16 @@ inline HostCacheEnvConfig parse_host_cache_env(int wide_slots, bool serve_mode =
     // Steve Seguin, PR #286 (bba602154c). Only the literal "1" opts in.
     if (const char* mode = std::getenv("B70_QWEN4_HOST_CACHE_PROMPT_ONLY"))
         cfg.prompt_only = mode[0] == '1' && mode[1] == '\0';
+    if (const char* value = std::getenv("B70_QWEN4_HOST_CACHE_PROTECT_PROMPT"); value && *value) {
+        std::string flag(value);
+        for (char& c : flag) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (flag == "0" || flag == "false" || flag == "off") {
+            cfg.protect_prompt = false;
+        } else if (flag != "auto" && flag != "1" && flag != "true" && flag != "on") {
+            cfg.invalid_protect_flag = true;
+            cfg.raw_protect_flag = value;
+        }
+    }
     return cfg;
 }
 
@@ -172,6 +185,7 @@ public:
     size_t misses() const noexcept { return misses_; }
     size_t evictions() const noexcept { return evictions_; }
     size_t skips_oversize() const noexcept { return skips_oversize_; }
+    size_t skips_protected() const noexcept { return skips_protected_; }
 
     void clear() noexcept {
         lru_.clear();
@@ -211,9 +225,9 @@ public:
 
     // Checks eligibility & deduplication and performs strict LRU eviction BEFORE the caller
     // allocates `needed_bytes` of PageAlignedBuffer<uint8_t> for a new snapshot.
-    // Returns false if disabled, below min_tokens_, oversize (without evicting!), or already cached.
+    // Reject oversize or conflicting saves before allocating or copying any snapshot data.
     bool prepare_slot(const HostCacheKey& key, const int32_t* tokens, size_t n, size_t needed_bytes,
-                      int32_t next_tok = -1) {
+                      int32_t next_tok = -1, size_t protected_prefix_len = 0) {
         if (!enabled_ || !tokens || n < min_tokens_ || needed_bytes == 0) return false;
         if (needed_bytes > max_bytes_) {
             ++skips_oversize_;
@@ -233,12 +247,11 @@ public:
                 return false;
             }
         }
-        evict_to_fit(needed_bytes);
-        return true;
+        return make_room(key, tokens, n, needed_bytes, protected_prefix_len);
     }
 
     // Inserts a prepared snapshot into the MRU front, enforcing max_bytes_ via LRU eviction.
-    bool insert(HostCacheEntry&& entry) {
+    bool insert(HostCacheEntry&& entry, size_t protected_prefix_len = 0) {
         size_t total = 0;
         for (const auto& b : entry.rank_blobs) {
             if (b.count > std::numeric_limits<size_t>::max() - total) {
@@ -260,13 +273,34 @@ public:
                 break;
             }
         }
-        evict_to_fit(total);
+        if (!make_room(entry.key, entry.tokens.data(), entry.tokens.size(), total, protected_prefix_len))
+            return false;
         lru_.push_front(std::move(entry));
         used_bytes_ += total;
         return true;
     }
 
 private:
+    bool make_room(const HostCacheKey& key, const int32_t* tokens, size_t n, size_t needed_bytes,
+                   size_t protected_prefix_len) noexcept {
+        if (protected_prefix_len > 0 && protected_prefix_len < n) {
+            auto prot_it = std::find_if(lru_.begin(), lru_.end(), [&](const HostCacheEntry& e) {
+                return e.tokens.size() == protected_prefix_len && e.key == key &&
+                       std::equal(e.tokens.begin(), e.tokens.end(), tokens);
+            });
+            if (prot_it != lru_.end()) {
+                if (needed_bytes > max_bytes_ - prot_it->payload_bytes) {
+                    ++skips_protected_;
+                    return false;
+                }
+                // Both fit, so eviction from the back must stop before reaching this prompt.
+                if (prot_it != lru_.begin()) lru_.splice(lru_.begin(), lru_, prot_it);
+            }
+        }
+        evict_to_fit(needed_bytes);
+        return true;
+    }
+
     void evict_to_fit(size_t needed_bytes) noexcept {
         while (!lru_.empty() &&
                (used_bytes_ > max_bytes_ || needed_bytes > (max_bytes_ - used_bytes_))) {
@@ -284,6 +318,7 @@ private:
     size_t misses_ = 0;
     size_t evictions_ = 0;
     size_t skips_oversize_ = 0;
+    size_t skips_protected_ = 0;
     std::list<HostCacheEntry> lru_;
 };
 
