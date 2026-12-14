@@ -36,18 +36,23 @@
 #include <bit>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -458,16 +463,9 @@ inline bool hash_mapped_file(Sha256& h, const MappedFile& mf, std::string& err) 
     return true;
 }
 
-// The weight revision a loaded GGUFFile (gguf.hpp; a template so this header needs no loader include) runs:
-//   SHA-256 of ["ARCPCKP2/weights" | u32 shard_count | hash_mapped_file(file) | hash_mapped_file(each extra file) |
-//               u64 tensor count | per tensor, sorted by name: u64 name length, name, u32 type, u32 n_dims, u64 ne[4],
-//               u64 offset, u64 nbytes, u32 shard (0 primary, 1 + i extra_files[i], UINT32_MAX unknown),
-//               u64 absolute byte offset in that shard (UINT64_MAX unknown)]
-// The tensor table binds which file serves which tensor (split shards, a --ple override of the PLE table).
-// shard_count = 1 + extra_files.size(); total_bytes = the sum of their sizes. Reads every weight byte once.
+// shard_count = 1 + extra_files.size(), total_bytes = the sum of their sizes; fails on a missing shard or overflow.
 template <class GGUF>
-bool gguf_loaded_weights_digest(const GGUF& gguf, uint64_t& total_bytes, uint32_t& shard_count, Digest& out,
-                                std::string& err) {
+bool weights_shard_totals(const GGUF& gguf, uint64_t& total_bytes, uint32_t& shard_count, std::string& err) {
     if (gguf.extra_files.size() >= std::numeric_limits<uint32_t>::max()) {
         err = "too many weights shards";
         return false;
@@ -486,13 +484,14 @@ bool gguf_loaded_weights_digest(const GGUF& gguf, uint64_t& total_bytes, uint32_
         }
         total_bytes += sz;
     }
-    Sha256 h;
-    h.update("ARCPCKP2/weights", 16);
-    hash_u32(h, shard_count);
-    if (!hash_mapped_file(h, gguf.file, err)) return false;
-    for (const auto& ef : gguf.extra_files)
-        if (!hash_mapped_file(h, *ef, err)) return false;
+    return true;
+}
 
+// The loaded tensor table part of the weights digest (see gguf_loaded_weights_digest): u64 tensor count, then per
+// tensor sorted by name its name, type, shape, offset, size, owning shard and absolute byte offset in that shard.
+// Shared by gguf_loaded_weights_digest and StreamedWeightsDigest::finish so both produce the same bytes.
+template <class GGUF>
+void hash_tensor_directory(Sha256& h, const GGUF& gguf) {
     struct Row {
         const std::string* name;
         uint32_t type, n_dims, shard;
@@ -535,9 +534,432 @@ bool gguf_loaded_weights_digest(const GGUF& gguf, uint64_t& total_bytes, uint32_
         hash_u32(h, r.shard);
         hash_u64(h, r.abs);
     }
+}
+
+// The weight revision a loaded GGUFFile (gguf.hpp; a template so this header needs no loader include) runs:
+//   SHA-256 of ["ARCPCKP2/weights" | u32 shard_count | hash_mapped_file(file) | hash_mapped_file(each extra file) |
+//               u64 tensor count | per tensor, sorted by name: u64 name length, name, u32 type, u32 n_dims, u64 ne[4],
+//               u64 offset, u64 nbytes, u32 shard (0 primary, 1 + i extra_files[i], UINT32_MAX unknown),
+//               u64 absolute byte offset in that shard (UINT64_MAX unknown)]
+// The tensor table binds which file serves which tensor (split shards, a --ple override of the PLE table).
+// shard_count = 1 + extra_files.size(); total_bytes = the sum of their sizes. Reads every weight byte once.
+template <class GGUF>
+bool gguf_loaded_weights_digest(const GGUF& gguf, uint64_t& total_bytes, uint32_t& shard_count, Digest& out,
+                                std::string& err) {
+    if (!weights_shard_totals(gguf, total_bytes, shard_count, err)) return false;
+    Sha256 h;
+    h.update("ARCPCKP2/weights", 16);
+    hash_u32(h, shard_count);
+    if (!hash_mapped_file(h, gguf.file, err)) return false;
+    for (const auto& ef : gguf.extra_files)
+        if (!hash_mapped_file(h, *ef, err)) return false;
+    hash_tensor_directory(h, gguf);
     out = h.finish();
     return true;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Issue #422: the same weights digest, computed while the Dense graph uploads the weights.
+// ---------------------------------------------------------------------------------------------------------------
+// gguf_loaded_weights_digest runs after the graph is built. The upload has already released each tensor's pages by
+// then, so every weight byte is read from disk twice and the hash adds its whole duration to the cold start.
+// StreamedWeightsDigest hashes the mapped shards on one worker thread in file order, in 16 MiB windows, while the
+// uploader reads the same pages, and a window's pages are released only once it is both hashed and uploaded:
+//   - hashing ahead of the upload holds at most kMaxAheadWindows hashed windows that still wait for their upload;
+//     the worker then waits (backpressure), so a multi-GiB GGUF is never pinned by the hash side;
+//   - uploading ahead of the hash holds at most kMaxBehindWindows uploaded windows that still wait for the hash;
+//     past that a finished window is released at once and the worker reads it again (counted, never wrong).
+// The bytes fed to SHA-256 are exactly gguf_loaded_weights_digest's, so the digest, total_bytes and shard_count are
+// bit-identical (tests/test_dense_prefix_ckpt.py). Protocol: init_from_gguf, expect_tensor for every tensor the
+// uploader reads, start, on_tensor_uploaded once per expected tensor (any thread), finish. A mismatch between
+// expected and uploaded tensors costs page residency or a re-read, never a different digest; finish lifts the
+// backpressure first, so it cannot wait on an upload that never comes. The destructor aborts and joins the worker,
+// so an exception that unwinds the graph constructor never leaves it reading an unmapped file.
+inline constexpr size_t kStreamWindow = size_t{16} << 20;   // 16 MiB (a multiple of 4 KiB and 2 MiB pages)
+inline constexpr size_t kMaxAheadWindows = 4;              // 64 MiB hashed, waiting for the upload
+inline constexpr size_t kMaxBehindWindows = 64;            // 1 GiB uploaded, waiting for the hash
+
+namespace detail {
+inline bool env_flag(const char* key, bool dflt) noexcept {
+    const char* v = std::getenv(key);
+    if (!v || !*v) return dflt;
+    std::string s(v);
+    for (char& c : s) c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    if (s == "1" || s == "true" || s == "on" || s == "yes") return true;
+    return dflt;
+}
+
+// One "<key> <integer>" field of a /proc/self file; -1 when it is missing or unreadable.
+inline long long proc_self_field(const char* file, const char* key) noexcept {
+#if defined(__linux__)
+    std::FILE* f = std::fopen(file, "r");
+    if (!f) return -1;
+    char line[256];
+    long long v = -1;
+    const size_t klen = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, klen) != 0) continue;
+        long long x = 0;
+        if (std::sscanf(line + klen, " %lld", &x) == 1) v = x;
+        break;
+    }
+    std::fclose(f);
+    return v;
+#else
+    (void)file;
+    (void)key;
+    return -1;
+#endif
+}
+}  // namespace detail
+
+// B70_PCKPT_OVERLAP_DIGEST: 0 / false / off hashes after the load instead (gguf_loaded_weights_digest). Default on.
+inline bool overlap_digest_enabled() noexcept { return detail::env_flag("B70_PCKPT_OVERLAP_DIGEST", true); }
+// B70_PCKPT_PROFILE=1: one "[b70_engine] prefix checkpoints profile:" line per weights digest. Default off.
+inline bool profile_digest_enabled() noexcept { return detail::env_flag("B70_PCKPT_PROFILE", false); }
+// Bytes this process caused to be fetched from storage (/proc/self/io read_bytes); -1 off Linux or when unreadable.
+inline long long io_read_bytes() noexcept { return detail::proc_self_field("/proc/self/io", "read_bytes:"); }
+// Peak resident set size in KiB (/proc/self/status VmHWM); -1 off Linux or when unreadable.
+inline long long vm_hwm_kib() noexcept { return detail::proc_self_field("/proc/self/status", "VmHWM:"); }
+
+class StreamedWeightsDigest {
+public:
+    // force_scalar: hash with the portable SHA-256 rounds (the differential tests compare both paths).
+    explicit StreamedWeightsDigest(bool force_scalar = false) noexcept : h_(force_scalar) {}
+    StreamedWeightsDigest(const StreamedWeightsDigest&) = delete;
+    StreamedWeightsDigest& operator=(const StreamedWeightsDigest&) = delete;
+
+    ~StreamedWeightsDigest() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            abort_ = true;
+        }
+        cv_.notify_all();
+        try {
+            if (worker_.joinable()) worker_.join();
+        } catch (...) {
+        }
+    }
+
+    template <class GGUF>
+    bool init_from_gguf(const GGUF& gguf, std::string& err) {
+        if (initialized_ || started_) {
+            err = "streamed weights digest already initialized";
+            return false;
+        }
+        if (!weights_shard_totals(gguf, total_bytes_, shard_count_, err)) return false;
+        shards_.clear();
+        shards_.push_back(&gguf.file);
+        for (const auto& ef : gguf.extra_files) shards_.push_back(ef.get());
+        win_.assign(shards_.size(), {});
+        for (size_t s = 0; s < shards_.size(); ++s) {
+            const MappedFile* mf = shards_[s];
+            if (mf->size == 0) {
+                err = "empty weights file " + mf->path;
+                return false;
+            }
+            if (mf->data) win_[s].assign((mf->size + kStreamWindow - 1) / kStreamWindow, Window{});
+        }
+        initialized_ = true;
+        return true;
+    }
+
+    // Registers one upload of `ti` (before start()). Tensors outside every mapped shard are ignored.
+    template <class Tensor>
+    void expect_tensor(const Tensor& ti) {
+        if (!initialized_ || started_) return;
+        size_t s = 0, w0 = 0, w1 = 0;
+        if (!locate(ti, s, w0, w1)) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t w = w0; w <= w1; ++w) ++win_[s][w].uploads;
+        ++expected_;
+    }
+
+    bool start() {
+        if (!initialized_ || started_) return false;
+        h_.update("ARCPCKP2/weights", 16);
+        hash_u32(h_, shard_count_);
+        t_start_ = std::chrono::steady_clock::now();
+        started_ = true;
+        try {
+            worker_ = std::thread([this] { run(); });
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(mu_);
+            worker_err_ = std::string("cannot start the weights digest thread: ") + e.what();
+            has_error_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    // `ti` is on the device; no later upload reads its bytes again. One call per expect_tensor.
+    template <class Tensor>
+    void on_tensor_uploaded(const Tensor& ti) {
+        size_t s = 0, w0 = 0, w1 = 0;
+        if (!locate(ti, s, w0, w1)) return;
+        const MappedFile* mf = shards_[s];
+        struct Span {
+            size_t off, len;
+        };
+        Span spans[8];
+        size_t n_spans = 0;
+        bool wake = false;
+        auto flush = [&] {
+            for (size_t i = 0; i < n_spans; ++i) mf->release_pages(mf->data + spans[i].off, spans[i].len);
+            n_spans = 0;
+        };
+        std::unique_lock<std::mutex> lk(mu_);
+        ++uploaded_;
+        for (size_t w = w0; w <= w1; ++w) {
+            Window& win = win_[s][w];
+            if (win.uploads == 0) continue;   // more notifications than expect_tensor calls: ignore the extra one
+            if (--win.uploads != 0) continue;
+            const size_t off = w * kStreamWindow, len = std::min(kStreamWindow, mf->size - off);
+            if (win.hashed) {
+                if (win.released) continue;
+                win.released = true;
+                --unreleased_hashed_;
+                wake = true;
+            } else if (uploaded_unhashed_ < kMaxBehindWindows) {
+                win.behind = true;   // keep it for the worker
+                ++uploaded_unhashed_;
+                continue;
+            } else {
+                ++early_released_;   // the worker reads this window again
+            }
+            spans[n_spans++] = {off, len};
+            if (n_spans == sizeof(spans) / sizeof(spans[0])) {
+                lk.unlock();
+                flush();
+                lk.lock();
+            }
+        }
+        lk.unlock();
+        if (wake) cv_.notify_one();
+        flush();
+    }
+
+    template <class GGUF>
+    bool finish(const GGUF& gguf, uint64_t& total_bytes, uint32_t& shard_count, Digest& out, std::string& err) {
+        if (!started_ || finished_) {
+            err = finished_ ? "streamed weights digest already finished" : "streamed weights digest was not started";
+            return false;
+        }
+        finished_ = true;
+        const auto t_join = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            draining_ = true;   // never wait for an upload that will not come
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        join_wait_ms_ = ms_since(t_join);
+        // worker_ is joined: release any leftover mapped pages lock-free.
+        for (size_t s = 0; s < shards_.size(); ++s) {
+            const MappedFile* mf = shards_[s];
+            for (size_t w = 0; w < win_[s].size(); ++w) {
+                Window& win = win_[s][w];
+                if (win.released) continue;
+                win.released = true;
+                const size_t off = w * kStreamWindow;
+                mf->release_pages(mf->data + off, std::min(kStreamWindow, mf->size - off));
+            }
+        }
+        if (has_error_ || aborted_) {
+            err = has_error_ ? worker_err_ : "streamed weights digest aborted";
+            return false;
+        }
+        hash_tensor_directory(h_, gguf);
+        out = h_.finish();
+        total_bytes = total_bytes_;
+        shard_count = shard_count_;
+        finish_ms_ = ms_since(t_start_);
+        return true;
+    }
+
+    // Telemetry. The times are final after finish(); the counters may be read at any time.
+    bool started() const noexcept { return started_; }
+    bool uses_sha_ni() const noexcept { return h_.uses_sha_ni(); }
+    double hash_ms() const noexcept { return hash_ms_; }              // worker: start() to the last shard byte
+    double join_wait_ms() const noexcept { return join_wait_ms_; }    // finish(): waiting for the worker
+    double finish_ms() const noexcept { return finish_ms_; }          // start() to the digest
+    double hash_wait_ms() const { return locked(hash_wait_ms_); }     // worker: backpressure waits
+    uint64_t backpressure_waits() const { return locked(backpressure_waits_); }
+    size_t peak_unreleased_hashed() const { return locked(peak_unreleased_hashed_); }
+    uint64_t early_released_windows() const { return locked(early_released_); }
+    uint64_t expected_tensors() const { return locked(expected_); }
+    uint64_t uploaded_tensors() const { return locked(uploaded_); }
+    size_t unreleased_windows() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& v : win_)
+            for (const Window& w : v) n += w.released ? 0u : 1u;
+        return n;
+    }
+
+private:
+    struct Window {
+        uint32_t uploads = 0;   // expected uploads not yet notified
+        bool hashed = false;
+        bool released = false;  // final release done (hashed, and every upload notified or finish() swept it)
+        bool behind = false;    // counted in uploaded_unhashed_
+    };
+
+    Sha256 h_;
+    std::vector<const MappedFile*> shards_;
+    std::vector<std::vector<Window>> win_;   // [shard][window]; empty for an unmapped shard
+    uint64_t total_bytes_ = 0;
+    uint32_t shard_count_ = 0;
+    bool initialized_ = false;
+    bool started_ = false;
+    bool finished_ = false;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    bool abort_ = false;
+    bool aborted_ = false;
+    bool draining_ = false;
+    bool has_error_ = false;
+    std::string worker_err_;
+    size_t unreleased_hashed_ = 0;
+    size_t uploaded_unhashed_ = 0;
+    size_t peak_unreleased_hashed_ = 0;
+    uint64_t backpressure_waits_ = 0;
+    uint64_t early_released_ = 0;
+    uint64_t expected_ = 0;
+    uint64_t uploaded_ = 0;
+
+    std::chrono::steady_clock::time_point t_start_{};
+    double hash_ms_ = 0.0, hash_wait_ms_ = 0.0, join_wait_ms_ = 0.0, finish_ms_ = 0.0;
+
+    template <class T>
+    T locked(const T& v) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return v;
+    }
+
+    static double ms_since(std::chrono::steady_clock::time_point t) noexcept {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    }
+
+    // The mapped shard and the windows [w0, w1] holding `ti`'s bytes (clipped to the shard).
+    template <class Tensor>
+    bool locate(const Tensor& ti, size_t& s, size_t& w0, size_t& w1) const noexcept {
+        if (shards_.empty() || !ti.host_ptr || ti.nbytes == 0) return false;
+        if (ti.file_ptr == nullptr || ti.file_ptr == shards_[0]) {
+            s = 0;
+        } else {
+            s = shards_.size();
+            for (size_t i = 1; i < shards_.size(); ++i)
+                if (ti.file_ptr == shards_[i]) {
+                    s = i;
+                    break;
+                }
+            if (s == shards_.size()) return false;
+        }
+        const MappedFile* mf = shards_[s];
+        if (!mf->data) return false;
+        const auto base = reinterpret_cast<std::uintptr_t>(mf->data);
+        const auto p = reinterpret_cast<std::uintptr_t>(ti.host_ptr);
+        if (p < base || p - base >= mf->size) return false;
+        const size_t b = static_cast<size_t>(p - base);
+        const size_t e = b + std::min(static_cast<size_t>(ti.nbytes), mf->size - b);
+        w0 = b / kStreamWindow;
+        w1 = (e - 1) / kStreamWindow;
+        return true;
+    }
+
+    void run() noexcept {
+        try {
+            for (size_t s = 0; s < shards_.size(); ++s) {
+                const MappedFile* mf = shards_[s];
+                hash_u64(h_, static_cast<uint64_t>(mf->size));
+                if (mf->data) {
+                    if (!hash_mapped_shard(s)) return;
+                } else {
+                    std::vector<uint8_t> buf(std::min(kHashChunk, mf->size));
+                    for (size_t off = 0; off < mf->size;) {
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            if (abort_) {
+                                aborted_ = true;
+                                return;
+                            }
+                        }
+                        const size_t n = std::min(buf.size(), mf->size - off);
+                        try {
+                            mf->read_at(buf.data(), n, static_cast<uint64_t>(off));
+                        } catch (const std::exception& e) {
+                            throw std::runtime_error(std::string(e.what()) + ": " + mf->path);
+                        }
+                        h_.update(buf.data(), n);
+                        off += n;
+                    }
+                }
+            }
+            hash_ms_ = ms_since(t_start_);
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(mu_);
+            worker_err_ = e.what();
+            has_error_ = true;
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            worker_err_ = "weights digest worker failed";
+            has_error_ = true;
+        }
+    }
+
+    bool hash_mapped_shard(size_t s) {
+        const MappedFile* mf = shards_[s];
+        std::vector<Window>& wins = win_[s];
+        for (size_t w = 0; w < wins.size(); ++w) {
+            const size_t off = w * kStreamWindow, len = std::min(kStreamWindow, mf->size - off);
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (unreleased_hashed_ >= kMaxAheadWindows && !abort_ && !draining_) {
+                    ++backpressure_waits_;
+                    const auto tw = std::chrono::steady_clock::now();
+                    cv_.wait(lk, [&] { return unreleased_hashed_ < kMaxAheadWindows || abort_ || draining_; });
+                    hash_wait_ms_ += ms_since(tw);
+                }
+                if (abort_) {
+                    aborted_ = true;
+                    return false;
+                }
+            }
+            if (off + len < mf->size) {
+                const size_t next = std::min(kStreamWindow, mf->size - off - len);
+#ifndef _WIN32
+                mf->advise_fd_willneed(static_cast<uint64_t>(off + len), next);
+#else
+                mf->advise_willneed(mf->data + off + len, next);
+#endif
+            }
+            h_.update(mf->data + off, len);
+            bool release_now = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                Window& win = wins[w];
+                win.hashed = true;
+                if (win.behind) {
+                    win.behind = false;
+                    --uploaded_unhashed_;
+                }
+                if (win.uploads == 0) {
+                    win.released = true;
+                    release_now = true;
+                } else {
+                    ++unreleased_hashed_;
+                    peak_unreleased_hashed_ = std::max(peak_unreleased_hashed_, unreleased_hashed_);
+                }
+            }
+            if (release_now) mf->release_pages(mf->data + off, len);
+        }
+        return true;
+    }
+};
 
 // Standalone counterpart of hash_mapped_file for one file on disk (host tests and fixtures): SHA-256 of
 // [u64 size (little endian) | every byte], streamed in 1 MiB chunks. total_bytes = the file size.
@@ -1357,3 +1779,14 @@ private:
 };
 
 }  // namespace b70::pckpt
+
+namespace b70 {
+class GGUFFile;
+// Issue #422, defined in src/models/other_models_tu.cpp: make_dense_graph that, with a non-null ckpt_digest set up by
+// StreamedWeightsDigest::init_from_gguf, builds the DenseGraph in file order and feeds the digest while it uploads
+// (expect_tensor + start before the first upload, on_tensor_uploaded after each). The caller calls finish() after.
+// Declared here rather than in models/model_factories.hpp so that header stays free of this one.
+std::unique_ptr<ModelGraphBase> make_dense_graph_with_ckpt_digest(const GGUFFile& gguf, const std::vector<int>& cards,
+                                                                  int ctx_limit, bool use_q8_kv, int num_slots,
+                                                                  pckpt::StreamedWeightsDigest* ckpt_digest);
+}  // namespace b70

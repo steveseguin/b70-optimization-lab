@@ -1,0 +1,95 @@
+{
+  "wave": "Wave-19D",
+  "version": "v1.9d",
+  "label": "Z120",
+  "timestamp_utc": "2026-12-14T02:43:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "klog_since": "2026-12-13 20:35:07",
+  "xe2_binary_sha256": "f1c1f9b50745c240e0492402e0d361497fd4a56059d4c4f29413ff6683cf9c5b",
+  "xe2_tokenizer_sha256": "407a212b550f22302f7e25198b9347a37b1e3d89e703ea39f4d1c6ff3f7c5578",
+  "prs_merged": {
+    "pr_421": "6e14e64983bd461bc1ab6b12886ca00cfc89e33f (test_b70_engine_cli_flags.py + test_tts_and_session_406.py)",
+    "pr_423": "e70c147b74df23563c02576bb02ccab2e0b67591 (arcane/benchmarks/bench_prefix_ckpt_hash.cpp; Qwen2.5-0.5B 491,400,064 B SHA-NI mapped 2737.916/1482.671 ms, buffered 1201.123/940.278 ms)"
+  },
+  "offline_gates": {
+    "tu_coupling": "0 boundary violations (dense_prefix_ckpt.hpp stays in 2 TUs: other_models, b70_engine; inkling2_tu.o reused cleanly)",
+    "carbon_pro_audit": "0 P0, 0 P1, 5 minor P2 (3 non-blocking P2 cleanups applied pre-build in dense_prefix_ckpt.hpp and xe2_host_cache.hpp)",
+    "test_qwen4_host_cache_285": "2/2 OK (-O2 and ASan/UBSan across 8 capacities x 3 policies)",
+    "test_dense_prefix_ckpt_offline": "2/2 OK (-O2, ASan/UBSan, plus TSan clean during Track B; StreamedWeightsDigest == gguf_loaded_weights_digest bit-exact across <16 MiB, 16 MiB, 33 MiB+17B, flips, split shards + owner override, 82 MiB 4-window backpressure)",
+    "test_b70_engine_cli_flags": "5/5 OK",
+    "test_windows_portability_cpu": "17/17 OK (plus POSIX + mocked Windows CRT checks on qwen4_tu.cpp & qwen35_tu.cpp)",
+    "cli_unittest": "324/324 OK (10.739s)",
+    "test_tts_and_session_406": "20/20 OK (1.683s)"
+  },
+  "gate_1_issue_422_dense_ckpt_overlap": {
+    "live_ckpt_roundtrip_test": "DensePrefixCkptLiveTests OK (23.891s; tokens=570, restored=569, cold_feed_ms=493.30, res_feed_ms=96.57, restore_h2d_ms=1.58)",
+    "qwen25_model": {
+      "path": "/media/steve/extended-ssd/llm-models/canary-bench-p2/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+      "size_bytes": 491400064,
+      "sha256": "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32",
+      "card": 5,
+      "cross_compat_and_parity": "PASS (0-ULP greedy + seed=42 temp=0.7 top_k=40 across OVERLAP=0 <-> OVERLAP=1)",
+      "medians_3_rounds": {
+        "cold_p570": {
+          "disabled": {"ready_ms": 2816.61, "first_tok_ms": 3304.38, "read_bytes": 500203520, "vm_hwm_kib": 225300},
+          "v2_post_load": {"ready_ms": 5489.99, "first_tok_ms": 5591.79, "read_bytes": 970326016, "vm_hwm_kib": 252524},
+          "v2_overlapped": {"ready_ms": 2575.87, "first_tok_ms": 2679.37, "read_bytes": 485240832, "vm_hwm_kib": 345720, "hash_ms": 2240.0, "hash_wait_ms": 617.0, "join_wait_ms": 0.0, "peak_ahead_windows": 4}
+        },
+        "cold_p2048": {
+          "disabled": {"ready_ms": 2823.46, "first_tok_ms": 5315.32, "read_bytes": 500203520, "vm_hwm_kib": 225308},
+          "v2_post_load": {"ready_ms": 5488.19, "first_tok_ms": 5622.23, "read_bytes": 970326016, "vm_hwm_kib": 252636},
+          "v2_overlapped": {"ready_ms": 2572.16, "first_tok_ms": 2687.83, "read_bytes": 485240832, "vm_hwm_kib": 345728, "hash_ms": 2236.6, "hash_wait_ms": 616.5, "join_wait_ms": 0.0, "peak_ahead_windows": 4}
+        },
+        "warm_p570": {
+          "disabled": {"ready_ms": 307.1, "first_tok_ms": 787.38, "read_bytes": 131072, "vm_hwm_kib": 244948},
+          "v2_post_load": {"ready_ms": 2646.58, "first_tok_ms": 2727.33, "read_bytes": 410779648, "vm_hwm_kib": 272260},
+          "v2_overlapped": {"ready_ms": 553.85, "first_tok_ms": 630.59, "read_bytes": 0, "vm_hwm_kib": 482820, "hash_ms": 245.6, "join_wait_ms": 134.2, "peak_ahead_windows": 2}
+        },
+        "warm_p2048": {
+          "disabled": {"ready_ms": 308.55, "first_tok_ms": 2789.29, "read_bytes": 131072, "vm_hwm_kib": 244992},
+          "v2_post_load": {"ready_ms": 2650.95, "first_tok_ms": 2759.14, "read_bytes": 410779648, "vm_hwm_kib": 272272},
+          "v2_overlapped": {"ready_ms": 558.72, "first_tok_ms": 658.05, "read_bytes": 0, "vm_hwm_kib": 482972, "hash_ms": 250.0, "join_wait_ms": 135.2, "peak_ahead_windows": 3}
+        }
+      }
+    },
+    "smollm2_interior_flip_418": {
+      "path": "/media/steve/extended-ssd/llm-models/canary-bench-p2/SmolLM2-135M-Instruct-Q8_0.gguf",
+      "sha256": "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83",
+      "result": "PASS (@@PCMISS model_mismatch 0.04 under OVERLAP=1; fallback fresh prefill parity 16/16)"
+    },
+    "minicpm5_2b_cold_rss_proof": {
+      "path": "/media/steve/extended-ssd/llm-models/canary-bench/MiniCPM5-2B-GGUF/MiniCPM5-2B-Q4_K_M.gguf",
+      "size_bytes": 1561318368,
+      "sha256": "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
+      "card": 5,
+      "disabled": {"ready_ms": 8441.95, "read_bytes": 1571336192, "vm_hwm_kib": 220776},
+      "v2_post_load": {"ready_ms": 17083.72, "read_bytes": 3111325696, "vm_hwm_kib": 249084},
+      "v2_overlapped": {"ready_ms": 6612.49, "read_bytes": 1555947520, "vm_hwm_kib": 413584, "hash_ms": 6292.9, "join_wait_ms": 0.0, "peak_ahead_windows": 4, "early_released_windows": 0}
+    }
+  },
+  "gate_2_issue_285_qwen4_host_cache": {
+    "target_model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+    "drafter": "/mnt/fast-ai/llm-models/DBlaze-FT-Qwen4-35B-A3B",
+    "card": 5,
+    "mode": "--ctx 16384 --kv f16 --mode lossless --serve",
+    "measured_snapshot_bytes": {
+      "prompt_1024": 93028352,
+      "seq_1279": 99732992,
+      "sum_two": 192761344,
+      "tight_budget_mb": 139,
+      "tight_budget_bytes": 145752064
+    },
+    "regime_1_tight_139mb": {
+      "protect_0_naive_lru": {"vm_hwm_kib": 1655596, "t1_fin_keep_ms": 23.453, "t2_retry_restored": 0, "t2_feed_ms": 211.40, "t2_fin_keep_ms": 22.576, "t3_retry2_restored": 0, "t3_feed_ms": 209.97, "t4_branch_restored": 0, "t5_followup_restored": 0, "parity": "0-ULP"},
+      "prompt_only_1": {"vm_hwm_kib": 1655544, "t1_fin_keep_ms": 0.0, "t2_retry_restored": 1024, "t2_feed_ms": 10.36, "t3_retry2_restored": 1024, "t3_feed_ms": 6.12, "t4_branch_restored": 1024, "t4_feed_ms": 54.95, "t5_followup_restored": 0, "parity": "0-ULP vs B70_HOST_CACHE=0 boundary oracle"},
+      "protect_1_default": {"vm_hwm_kib": 1655080, "t1_fin_keep_ms": 0.0, "t1_skips_protected": 1, "t1_evictions": 0, "t2_retry_restored": 1024, "t2_feed_ms": 10.51, "t2_restore_ms": 10.508, "t3_retry2_restored": 1024, "t3_feed_ms": 6.38, "t4_branch_restored": 1024, "t4_feed_ms": 49.18, "t5_followup_restored": 0, "t6_unrelated_evictions": 3, "parity": "0-ULP vs B70_HOST_CACHE=0 boundary oracle"}
+    },
+    "regime_2_spacious_1024mb": {
+      "prompt_only_1": {"vm_hwm_kib": 1655160, "t1_entries": 1, "t2_followup_restored": 1024, "t2_followup_eval": 141, "t2_feed_ms": 79.44, "t3_branch_restored": 1024, "parity": "0-ULP vs B70_HOST_CACHE=0 boundary oracle"},
+      "protect_1_default": {"vm_hwm_kib": 1655308, "t1_entries": 2, "t1_fin_keep_ms": 19.896, "t2_followup_restored": 1151, "t2_followup_eval": 14, "t2_feed_ms": 51.71, "t3_branch_restored": 1024, "t3_feed_ms": 48.56, "parity": "0-ULP vs B70_HOST_CACHE=0 boundary oracle"}
+    },
+    "uncached_golden_hwm_kib": 1655572
+  },
+  "platform_boundary_note": "Verified on Linux x86_64 against Intel Arc Pro B70 Card 5 with POSIX_FADV_DONTNEED cold OS page-cache drops, unbuffered binary ServeSession, and ASan/UBSan/TSan host unit tests; native Windows MSVC/CRT _putenv_s path was verified in Linux cross-platform tests with mocked Windows CRT semantics and remains unrun on physical Windows."
+}

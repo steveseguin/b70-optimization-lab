@@ -5,7 +5,10 @@ Runs offline C++ Store/Session unit tests by default (host g++ only, no GPU), ea
 compiled twice: -O2 and -fsanitize=address,undefined. They cover format 2 (#418):
 SHA-NI vs portable SHA-256 equality, clean option_mismatch for legacy format-1
 entries, and a same-layout GGUF revision pair that the format-1 sampled digest
-could not tell apart. Pass --live (or set ARCANE_TEST_CKPT_LIVE=1) after building
+could not tell apart. Issue #422 adds differential tests of the overlapped
+StreamedWeightsDigest against gguf_loaded_weights_digest (SHA-NI and scalar,
+mapped and read_at, 1-3 window files, 1-byte flips, split shards, backpressure
+with out-of-order uploads). Pass --live (or set ARCANE_TEST_CKPT_LIVE=1) after building
 arcane/build/b70_engine to exercise the full Card-0 cross-process Qwen2.5-0.5B +
 SmolLM2-135M live hardware matrix.
 """
@@ -52,6 +55,8 @@ CPP_UNIT_SRC = r"""
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace pc = b70::pckpt;
@@ -335,6 +340,314 @@ static void gguf_revision(const fs::path& root, const std::string& rev_a, const 
     std::puts("PASS same-layout GGUF revision -> model_mismatch, same revision -> hit");
 }
 
+// ---- Issue #422: StreamedWeightsDigest == gguf_loaded_weights_digest ------------------------------------------
+struct FakeGguf {
+    b70::MappedFile file;
+    std::vector<std::unique_ptr<b70::MappedFile>> extra_files;
+    std::unordered_map<std::string, b70::TensorInfo> tensors;
+    explicit FakeGguf(const std::string& p) : file(p) {}
+};
+
+static void write_pattern(const fs::path& p, size_t size, uint64_t seed) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    std::vector<uint64_t> buf(size_t{1} << 17);   // 1 MiB
+    uint64_t x = seed * 0x9e3779b97f4a7c15ull + 1;
+    for (size_t done = 0; done < size;) {
+        for (auto& v : buf) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            v = x;
+        }
+        const size_t n = std::min(size - done, buf.size() * sizeof(uint64_t));
+        f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(n));
+        done += n;
+    }
+    assert(f.good());
+}
+
+static void flip_byte(const fs::path& p, uint64_t off) {
+    std::fstream f(p, std::ios::binary | std::ios::in | std::ios::out);
+    f.seekg(static_cast<std::streamoff>(off));
+    char c = 0;
+    f.read(&c, 1);
+    c = static_cast<char>(c ^ 0x01);
+    f.seekp(static_cast<std::streamoff>(off));
+    f.write(&c, 1);
+    assert(f.good());
+}
+
+// Tensors of uneven sizes (some inside one window, some across several) cover [4096, size) of `mf`.
+static void add_tensors(FakeGguf& g, const b70::MappedFile& mf, const std::string& prefix, size_t first = 4096) {
+    static const size_t sizes[] = {3u << 20 | 5u, 700u << 10, 17u << 20 | 1u, 1u, 9u << 20, 65537u, 5u << 20};
+    size_t off = first, i = 0;
+    while (off < mf.size) {
+        const size_t n = std::min(sizes[i % (sizeof(sizes) / sizeof(sizes[0]))], mf.size - off);
+        b70::TensorInfo t;
+        t.name = prefix + std::to_string(i);
+        t.n_dims = 1;
+        t.ne[0] = n;
+        t.type = static_cast<uint32_t>(i % 3);
+        t.offset = off - first;
+        t.nbytes = n;
+        t.host_ptr = mf.data + off;
+        t.file_ptr = (&mf == &g.file) ? nullptr : &mf;
+        g.tensors[t.name] = t;
+        off += n;
+        ++i;
+    }
+}
+
+static std::vector<const b70::TensorInfo*> by_offset(const FakeGguf& g) {
+    std::vector<const b70::TensorInfo*> v;
+    for (const auto& kv : g.tensors) v.push_back(&kv.second);
+    std::sort(v.begin(), v.end(), [](const b70::TensorInfo* a, const b70::TensorInfo* b) {
+        return std::make_pair(a->file_ptr != nullptr, a->host_ptr) < std::make_pair(b->file_ptr != nullptr, b->host_ptr);
+    });
+    return v;
+}
+
+static volatile uint64_t g_sink = 0;
+static void touch(const b70::TensorInfo& t) {   // the "upload": read every page of the tensor
+    uint64_t s = 0;
+    for (size_t i = 0; i < t.nbytes; i += 4096) s += t.host_ptr[i];
+    s += t.host_ptr[t.nbytes - 1];
+    g_sink = g_sink + s;
+}
+
+struct Ref {
+    uint64_t total = 0;
+    uint32_t shards = 0;
+    pc::Digest d{};
+};
+
+static Ref reference(const FakeGguf& g) {
+    Ref r;
+    std::string err;
+    const bool ok = pc::gguf_loaded_weights_digest(g, r.total, r.shards, r.d, err);
+    if (!ok) std::fprintf(stderr, "reference digest failed: %s\n", err.c_str());
+    assert(ok);
+    return r;
+}
+
+enum class Order { File, Reverse, Interleaved };
+
+// Expects every tensor, uploads them in `order`, and checks the streamed digest against `ref`.
+static void stream_check(const FakeGguf& g, const Ref& ref, bool force_scalar, Order order, const char* what) {
+    pc::StreamedWeightsDigest sd(force_scalar);
+    std::string err;
+    assert(sd.init_from_gguf(g, err));
+    std::vector<const b70::TensorInfo*> ts = by_offset(g);
+    for (const auto* t : ts) sd.expect_tensor(*t);
+    assert(sd.start());
+    if (order == Order::Reverse) std::reverse(ts.begin(), ts.end());
+    if (order == Order::Interleaved) {
+        std::vector<const b70::TensorInfo*> v;
+        for (size_t i = 1; i < ts.size(); i += 2) v.push_back(ts[i]);
+        for (size_t i = 0; i < ts.size(); i += 2) v.push_back(ts[i]);
+        ts.swap(v);
+    }
+    for (const auto* t : ts) {
+        touch(*t);
+        sd.on_tensor_uploaded(*t);
+    }
+    Ref got;
+    const bool ok = sd.finish(g, got.total, got.shards, got.d, err);
+    if (!ok) std::fprintf(stderr, "streamed digest failed (%s): %s\n", what, err.c_str());
+    assert(ok);
+    if (got.d != ref.d) std::fprintf(stderr, "digest mismatch: %s\n", what);
+    assert(got.d == ref.d && got.total == ref.total && got.shards == ref.shards);
+    assert(sd.unreleased_windows() == 0);
+    assert(sd.peak_unreleased_hashed() <= pc::kMaxAheadWindows);
+    assert(sd.expected_tensors() == sd.uploaded_tensors());
+}
+
+// Every combination on one fixture: SHA-NI / scalar, three upload orders, and the unmapped (read_at) path.
+static Ref stream_matrix(FakeGguf& g, const char* what, bool full = true) {
+    const Ref ref = reference(g);
+    stream_check(g, ref, false, Order::File, what);
+    stream_check(g, ref, true, Order::Interleaved, what);
+    if (full) {
+        stream_check(g, ref, false, Order::Reverse, what);
+        stream_check(g, ref, true, Order::File, what);
+        // Unmapped shards hash through read_at; the table then records unknown absolute offsets, for both.
+        std::vector<const uint8_t*> keep{g.file.data};
+        for (auto& ef : g.extra_files) keep.push_back(ef->data);
+        g.file.data = nullptr;
+        for (auto& ef : g.extra_files) ef->data = nullptr;
+        const Ref ref_unmapped = reference(g);
+        stream_check(g, ref_unmapped, false, Order::File, what);
+        stream_check(g, ref_unmapped, true, Order::Reverse, what);
+        g.file.data = keep[0];
+        for (size_t i = 0; i < g.extra_files.size(); ++i) g.extra_files[i]->data = keep[i + 1];
+        assert(ref_unmapped.d != ref.d);
+    }
+    return ref;
+}
+
+static void streamed_digest_tests(const fs::path& root) {
+    static_assert(pc::kStreamWindow == (size_t{16} << 20) && pc::kMaxAheadWindows == 4);
+    const fs::path dir = root / "stream";
+    fs::create_directories(dir);
+    const size_t W = pc::kStreamWindow;
+
+    // 1. A small file (< one window), exactly one window, and 33 MiB + 17 B (three windows, short tail).
+    for (const auto& [name, size] : std::vector<std::pair<std::string, size_t>>{
+             {"small", (5u << 20) + 7u}, {"exact", W}, {"multi", 2 * W + (1u << 20) + 17u}}) {
+        const fs::path p = dir / (name + ".bin");
+        write_pattern(p, size, size);
+        FakeGguf g(p.string());
+        add_tensors(g, g.file, "t.");
+        stream_matrix(g, name.c_str());
+        // A tensor table entry the digest cannot place (foreign owner) hashes as unknown in both.
+        b70::MappedFile foreign(p.string());
+        b70::TensorInfo t;
+        t.name = "foreign";
+        t.nbytes = 64;
+        t.host_ptr = foreign.data;
+        t.file_ptr = &foreign;
+        g.tensors[t.name] = t;
+        stream_matrix(g, (name + "+foreign").c_str(), false);
+    }
+    std::puts("PASS streamed digest == loaded digest: < 1 window, exactly 1 window, 33 MiB + 17 B");
+
+    // 2. One flipped byte inside window 1 and inside window 2 changes the digest; streamed still matches.
+    {
+        const fs::path p = dir / "multi.bin";
+        Ref base;
+        {
+            FakeGguf g(p.string());
+            add_tensors(g, g.file, "t.");
+            base = reference(g);
+        }
+        for (const uint64_t off : {uint64_t(W) + 12345u, uint64_t(2 * W) + 5u}) {
+            flip_byte(p, off);
+            FakeGguf g(p.string());
+            add_tensors(g, g.file, "t.");
+            const Ref r = stream_matrix(g, "flip", false);
+            assert(r.d != base.d && r.total == base.total);
+            flip_byte(p, off);
+        }
+    }
+    std::puts("PASS streamed digest: 1-byte flips in window 1 and window 2 detected");
+
+    // 3. Split shards and a --ple-style owner override (a primary-named tensor served by the extra shard).
+    {
+        const fs::path p0 = dir / "split0.bin", p1 = dir / "split1.bin";
+        write_pattern(p0, W + (3u << 20) + 1u, 7);
+        write_pattern(p1, (6u << 20) + 333u, 8);
+        FakeGguf g(p0.string());
+        g.extra_files.push_back(std::make_unique<b70::MappedFile>(p1.string()));
+        add_tensors(g, g.file, "blk.");
+        add_tensors(g, *g.extra_files[0], "shard1.", 0);
+        b70::TensorInfo& ple = g.tensors["blk.1"];   // override: same name, bytes from the extra shard
+        ple.file_ptr = g.extra_files[0].get();
+        ple.host_ptr = g.extra_files[0]->data + 1000;
+        ple.nbytes = 4096;
+        const Ref r = stream_matrix(g, "split");
+        assert(r.shards == 2 && r.total == fs::file_size(p0) + fs::file_size(p1));
+    }
+    std::puts("PASS streamed digest == loaded digest: split shards + owner override");
+
+    // 4. Backpressure: > 5 windows, the uploads of the first four windows held back. The worker stops after kMaxAheadWindows
+    //    hashed-but-unuploaded windows and resumes as uploads land (in an interleaved order).
+    {
+        const fs::path p = dir / "big.bin";
+        write_pattern(p, 5 * W + (2u << 20) + 4099u, 9);
+        FakeGguf g(p.string());
+        add_tensors(g, g.file, "t.");
+        const Ref ref = reference(g);
+        for (const bool scalar : {false, true}) {
+            pc::StreamedWeightsDigest sd(scalar);
+            std::string err;
+            assert(sd.init_from_gguf(g, err));
+            std::vector<const b70::TensorInfo*> ts = by_offset(g);
+            for (const auto* t : ts) sd.expect_tensor(*t);
+            std::vector<const b70::TensorInfo*> tail, held;
+            for (const auto* t : ts)
+                (static_cast<size_t>(t->host_ptr - g.file.data) >= 4 * W ? tail : held).push_back(t);
+            assert(!tail.empty() && held.size() >= 4);
+            assert(sd.start());
+            for (const auto* t : tail) {
+                touch(*t);
+                sd.on_tensor_uploaded(*t);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            while (sd.backpressure_waits() == 0 &&
+                   std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60))
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            assert(sd.backpressure_waits() > 0);
+            assert(sd.peak_unreleased_hashed() == pc::kMaxAheadWindows);
+            std::vector<const b70::TensorInfo*> order;
+            for (size_t i = 1; i < held.size(); i += 2) order.push_back(held[i]);
+            for (size_t i = 0; i < held.size(); i += 2) order.push_back(held[i]);
+            for (const auto* t : order) {
+                touch(*t);
+                sd.on_tensor_uploaded(*t);
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+            Ref got;
+            assert(sd.finish(g, got.total, got.shards, got.d, err));
+            assert(got.d == ref.d && got.total == ref.total && got.shards == ref.shards);
+            assert(sd.unreleased_windows() == 0 && sd.peak_unreleased_hashed() <= pc::kMaxAheadWindows);
+        }
+        stream_check(g, ref, false, Order::Reverse, "big reverse");
+
+        // An expected upload that never lands: finish() lifts the backpressure instead of waiting forever.
+        {
+            pc::StreamedWeightsDigest sd;
+            std::string err;
+            assert(sd.init_from_gguf(g, err));
+            for (const auto* t : by_offset(g)) sd.expect_tensor(*t);
+            assert(sd.start());
+            Ref got;
+            assert(sd.finish(g, got.total, got.shards, got.d, err));
+            assert(got.d == ref.d && sd.unreleased_windows() == 0);
+        }
+        // Destroyed while the worker waits (an exception unwinding the graph): joins, no hang, no digest.
+        {
+            auto sd = std::make_unique<pc::StreamedWeightsDigest>();
+            std::string err;
+            assert(sd->init_from_gguf(g, err));
+            for (const auto* t : by_offset(g)) sd->expect_tensor(*t);
+            assert(sd->start());
+            const auto t0 = std::chrono::steady_clock::now();
+            while (sd->backpressure_waits() == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60))
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            assert(sd->backpressure_waits() > 0);
+            sd.reset();
+        }
+        // Protocol errors fail closed.
+        {
+            pc::StreamedWeightsDigest sd;
+            std::string err;
+            Ref got;
+            assert(!sd.finish(g, got.total, got.shards, got.d, err) && !err.empty());
+            assert(!sd.start());
+        }
+    }
+    std::puts("PASS streamed digest backpressure: <= 4 windows ahead, out-of-order uploads, finish/abort never hang");
+
+    // 5. Environment switches.
+    {
+        ::unsetenv("B70_PCKPT_OVERLAP_DIGEST");
+        ::unsetenv("B70_PCKPT_PROFILE");
+        assert(pc::overlap_digest_enabled() && !pc::profile_digest_enabled());
+        for (const char* off : {"0", "false", "off", "OFF"}) {
+            ::setenv("B70_PCKPT_OVERLAP_DIGEST", off, 1);
+            assert(!pc::overlap_digest_enabled());
+        }
+        for (const char* on : {"1", "true", "on"}) {
+            ::setenv("B70_PCKPT_PROFILE", on, 1);
+            assert(pc::profile_digest_enabled());
+        }
+        ::unsetenv("B70_PCKPT_OVERLAP_DIGEST");
+        ::unsetenv("B70_PCKPT_PROFILE");
+        assert(pc::vm_hwm_kib() > 0);
+        assert(pc::io_read_bytes() >= -1);
+    }
+    std::puts("PASS streamed digest env switches + /proc profile readers");
+    fs::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
     sha_differential();
     // 1. Strict id validation
@@ -488,6 +801,7 @@ int main(int argc, char** argv) {
 
     legacy_v1_rejected(root, base_id);
     assert(fs::exists(keep_file));
+    streamed_digest_tests(root);
 
     if (argc == 4) {
         gguf_revision(root, argv[1], argv[2], argv[3]);
@@ -770,7 +1084,7 @@ class DensePrefixCkptOfflineTests(unittest.TestCase):
             exe = tdp / f"test_pckpt_{flavour}"
             src.write_text(CPP_UNIT_SRC, encoding="utf-8")
             subprocess.run(
-                [compiler, "-std=c++20", "-Wall", "-Wextra", *self.FLAVOURS[flavour],
+                [compiler, "-std=c++20", "-pthread", "-Wall", "-Wextra", *self.FLAVOURS[flavour],
                  f"-I{inc}", f"-I{inc / 'runtime'}", f"-I{inc / 'loaders'}", str(src), "-o", str(exe)],
                 check=True,
             )
@@ -786,6 +1100,14 @@ class DensePrefixCkptOfflineTests(unittest.TestCase):
                     print(f"[{flavour}] {line}", flush=True)
             self.assertIn("PASS sha256 differential 0..8193 + 2 MiB", res.stdout)
             self.assertIn("PASS legacy format-1 entry -> option_mismatch", res.stdout)
+            for line in (
+                "PASS streamed digest == loaded digest: < 1 window, exactly 1 window, 33 MiB + 17 B",
+                "PASS streamed digest: 1-byte flips in window 1 and window 2 detected",
+                "PASS streamed digest == loaded digest: split shards + owner override",
+                "PASS streamed digest backpressure: <= 4 windows ahead, out-of-order uploads, finish/abort never hang",
+                "PASS streamed digest env switches + /proc profile readers",
+            ):
+                self.assertIn(line, res.stdout)
             self.assertIn("PASS same-layout GGUF revision -> model_mismatch, same revision -> hit", res.stdout)
             self.assertIn("PASS C++ host dense_prefix_ckpt unit tests", res.stdout)
 

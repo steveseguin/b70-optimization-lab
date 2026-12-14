@@ -216,9 +216,8 @@ public:
         if ((cfg.arch == "gemma4" || cfg.arch == "lfm2") && wide_slots != 1)
             throw std::invalid_argument("Xe-LPG " + cfg.arch + " requires --slots 1");
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
-        graph = (cfg.arch == "gemma4") ? make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots)
-                                       : make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
-        if (want_prefix_ckpt) digest_weights_for_prefix_ckpt(gguf, quality);
+        if (cfg.arch == "gemma4") graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+        else                      build_dense_graph(gguf, want_prefix_ckpt, quality);
 #else
         auto apply_mtp = [&](auto& reader) {
             if (mtp_weights.empty()) return;
@@ -267,8 +266,7 @@ public:
             if (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
                 cfg.arch == "phi3"  || cfg.arch == "qwen3moe" || cfg.arch == "minicpm5" ||
                 cfg.arch == "lfm3"  || cfg.arch == "lfm2"  || cfg.arch == "lfm2moe") {
-                graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
-                if (want_prefix_ckpt) digest_weights_for_prefix_ckpt(gguf, quality);
+                build_dense_graph(gguf, want_prefix_ckpt, quality);
             } else if (cfg.arch == "gemma4") {
                 // Wave-13B: TP over cards.size() ranks; Gemma4Graph validates slots / head / FFN / expert divisibility.
                 graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
@@ -351,6 +349,79 @@ public:
     }
 
 private:
+    // Builds the Dense-family graph (make_dense_graph). With want_prefix_ckpt it also computes the weights digest
+    // (Issue #418) when this launch can hold prefix checkpoints. Issue #422: on the eligible DenseGraph archs the
+    // digest streams through the upload (pckpt::StreamedWeightsDigest, same bytes, same digest), so the weights are
+    // read from disk once; B70_PCKPT_OVERLAP_DIGEST=0 hashes after the load instead. B70_PCKPT_PROFILE=1 adds one
+    // profile line (load + digest wall time, storage bytes read, peak RSS) for comparing the two.
+    void build_dense_graph(const GGUFFile& gguf, bool want_prefix_ckpt, QualityMode quality) {
+        if (!want_prefix_ckpt) {
+            graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+            return;
+        }
+        const QualityMode ckpt_eff_quality = (q8_kv && quality == QualityMode::Lossless) ? QualityMode::Balanced : quality;
+        const bool eligible_ckpt_arch = (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
+                                         cfg.arch == "phi3" || cfg.arch == "minicpm5");
+        const bool eligible = eligible_ckpt_arch && cards.size() == 1 && wide_slots == 1 && !q8_kv &&
+                              ckpt_eff_quality == QualityMode::Lossless && cfg.expert_count == 0;
+        const bool profile = pckpt::profile_digest_enabled();
+        const long long read0 = profile ? pckpt::io_read_bytes() : -1;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto report = [&](const char* mode, double hash_wait_ms) {
+            if (!profile) return;
+            const long long read1 = pckpt::io_read_bytes();
+            std::fprintf(stderr,
+                         "[b70_engine] prefix checkpoints profile: mode=%s elapsed_s=%.3f hash_wait_ms=%.1f "
+                         "read_bytes_delta=%lld vm_hwm_kib=%lld\n",
+                         mode, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                         hash_wait_ms, (read0 >= 0 && read1 >= 0) ? read1 - read0 : -1LL, pckpt::vm_hwm_kib());
+        };
+        if (eligible && pckpt::overlap_digest_enabled()) {
+            // Declared after `gguf` (the caller's), so it is joined before any shard is unmapped, also on a throw.
+            pckpt::StreamedWeightsDigest streamer;
+            std::string init_err;
+            const bool init_ok = streamer.init_from_gguf(gguf, init_err);
+            graph = make_dense_graph_with_ckpt_digest(gguf, cards, max_ctx, q8_kv, wide_slots,
+                                                      init_ok ? &streamer : nullptr);
+            if (streamer.started()) {
+                if (graph->supports_vision() || graph->mtp_draft_count() != 0) return;   // ~streamer aborts it
+                has_weights_digest = streamer.finish(gguf, weights_total_bytes, weights_shard_count,
+                                                     weights_full_digest, weights_digest_err);
+                if (has_weights_digest) {
+                    std::fprintf(stderr,
+                                 "[b70_engine] prefix checkpoints: weights digest over %llu bytes in %u file(s), "
+                                 "%.2fs (overlapped)\n",
+                                 static_cast<unsigned long long>(weights_total_bytes), weights_shard_count,
+                                 streamer.hash_ms() / 1000.0);
+                    if (profile)
+                        std::fprintf(stderr,
+                                     "[b70_engine] prefix checkpoints overlap: hash_ms=%.1f join_wait_ms=%.1f "
+                                     "backpressure_waits=%llu peak_ahead_windows=%zu early_released_windows=%llu "
+                                     "tensors=%llu/%llu sha_ni=%d\n",
+                                     streamer.hash_ms(), streamer.join_wait_ms(),
+                                     static_cast<unsigned long long>(streamer.backpressure_waits()),
+                                     streamer.peak_unreleased_hashed(),
+                                     static_cast<unsigned long long>(streamer.early_released_windows()),
+                                     static_cast<unsigned long long>(streamer.uploaded_tensors()),
+                                     static_cast<unsigned long long>(streamer.expected_tensors()),
+                                     streamer.uses_sha_ni() ? 1 : 0);
+                    report("overlap", streamer.hash_wait_ms());
+                    return;
+                }
+                std::fprintf(stderr, "[b70_engine] prefix checkpoints: overlapped weights digest failed (%s); "
+                             "hashing after the load\n", weights_digest_err.c_str());
+                weights_digest_err.clear();
+            } else if (!init_ok) {
+                std::fprintf(stderr, "[b70_engine] prefix checkpoints: overlapped weights digest unavailable (%s); "
+                             "hashing after the load\n", init_err.c_str());
+            }
+        } else {
+            graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+        }
+        digest_weights_for_prefix_ckpt(gguf, quality);
+        if (has_weights_digest) report("post_load", 0.0);
+    }
+
     // Issue #418: hash every loaded weight byte once, right after the Dense graph is built, when this launch can
     // hold prefix checkpoints (the same eligibility open_prefix_ckpt checks again before it opens a session).
     void digest_weights_for_prefix_ckpt(const GGUFFile& gguf, QualityMode quality) {

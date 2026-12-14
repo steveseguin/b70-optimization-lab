@@ -13,6 +13,7 @@
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "hc_glue.hpp"
+#include "dense_prefix_ckpt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -127,7 +128,10 @@ public:
     std::vector<RankState> ranks;
     TPAllReduce allreduce;
 
-    DenseGraph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots = 1)
+    // ckpt_digest (Issue #422): a StreamedWeightsDigest after init_from_gguf; the constructor registers and starts
+    // it, feeds it as tensors land, and the caller finishes it. Null: the uploads release their own pages.
+    DenseGraph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots = 1,
+               pckpt::StreamedWeightsDigest* ckpt_digest = nullptr)
         : cfg(gguf.cfg), wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))), q8_kv(use_q8_kv), tp(static_cast<int>(cards.size())) {
         lookup_draft_k_ = wide_slots == 1 ? std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1) : 0;
         lookup_.configure(lookup_draft_k_);
@@ -174,7 +178,10 @@ public:
         const size_t partial_elems = (max_rows * static_cast<size_t>(cfg.n_embd) + 15u) & ~size_t{15};
 
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
-        const MappedFile* mf = &gguf.file;
+        // Issue #422: with a streamed weights digest, the digest releases each 16 MiB window once it is both hashed
+        // and uploaded, so the uploads must not release pages themselves (that is what made the digest re-read
+        // every weight byte from disk).
+        const MappedFile* mf = ckpt_digest ? nullptr : &gguf.file;
 
         const TensorInfo& emb_ti = gguf.require("token_embd.weight");
         require_embed_lookup_supported(emb_ti.name, emb_ti.type);
@@ -185,16 +192,6 @@ public:
             : gguf.find("rope_factors_short.weight");
         rope_factor_kind_ = rope_ti ? (slot_ctx > cfg.orig_ctx_len ? 2 : 1) : 0;
 
-        for (int r = 0; r < tp; ++r) {
-            const MappedFile* mf_r = (r == tp - 1) ? mf : nullptr;
-            ranks[r].tok_embd = devs[r].upload_weight(emb_ti, stage, mf_r);
-            if (rope_ti) ranks[r].rope_factors = devs[r].upload_f32(*rope_ti);
-            ranks[r].layers.resize(cfg.n_layers);
-        }
-        ranks[0].output_norm = devs[0].upload_f32(out_norm_ti);
-        if (out_w_ti) ranks[0].lm_head = devs[0].upload_weight(*out_w_ti, stage, mf);
-        else          ranks[0].lm_head = ranks[0].tok_embd;
-
         const int q_dim_full = cfg.n_heads * cfg.head_dim;
         const int kv_dim_full = cfg.n_kv_heads * cfg.head_dim;
         const int q_dim_loc = h_local * cfg.head_dim;
@@ -203,110 +200,228 @@ public:
         const size_t total_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
         bool any_fused_qkv = false;
 
+        // Every tensor a layer reads, resolved once (the upload below and the digest registration share it).
+        struct LayerTensors {
+            const TensorInfo* an = nullptr;
+            const TensorInfo* fn = nullptr;
+            const TensorInfo* qkv = nullptr;
+            const TensorInfo* wq = nullptr;
+            const TensorInfo* wk = nullptr;
+            const TensorInfo* wv = nullptr;
+            const TensorInfo* bq = nullptr;
+            const TensorInfo* bk = nullptr;
+            const TensorInfo* bv = nullptr;
+            const TensorInfo* wo = nullptr;
+            const TensorInfo* qn = nullptr;
+            const TensorInfo* kn = nullptr;
+            const TensorInfo* router = nullptr;
+            bool moe = false;
+            const TensorInfo* gu = nullptr;   // MoE fused gate/up experts
+            const TensorInfo* ge = nullptr;   // MoE separate gate experts
+            const TensorInfo* ue = nullptr;   // MoE separate up experts
+            const TensorInfo* de = nullptr;   // MoE down experts
+            const TensorInfo* wg = nullptr;   // dense FFN gate (null: ffn_up holds gate and up)
+            const TensorInfo* wu = nullptr;
+            const TensorInfo* wd = nullptr;
+            // The tensors the upload reads, once each (biases are not read with a fused QKV).
+            std::vector<const TensorInfo*> reads() const {
+                std::vector<const TensorInfo*> v{an, fn};
+                if (qkv) {
+                    v.push_back(qkv);
+                } else {
+                    v.insert(v.end(), {wq, wk, wv, bq, bk, bv});
+                }
+                v.insert(v.end(), {wo, qn, kn});
+                if (moe) v.insert(v.end(), {router, gu, ge, ue, de});
+                else     v.insert(v.end(), {wg, wu, wd});
+                v.erase(std::remove(v.begin(), v.end(), nullptr), v.end());
+                return v;
+            }
+        };
+        std::vector<LayerTensors> lts(static_cast<size_t>(std::max(cfg.n_layers, 0)));
         for (int l = 0; l < cfg.n_layers; ++l) {
-            std::string pre = "blk." + std::to_string(l) + ".";
-            const TensorInfo& an_ti = gguf.require(pre + "attn_norm.weight");
-            const TensorInfo& fn_ti = gguf.require(pre + "ffn_norm.weight");
-            const TensorInfo* qkv_ti = gguf.find(pre + "attn_qkv.weight");
-            const TensorInfo* wq_ti = qkv_ti ? nullptr : &gguf.require(pre + "attn_q.weight");
-            const TensorInfo* wk_ti = qkv_ti ? nullptr : &gguf.require(pre + "attn_k.weight");
-            const TensorInfo* wv_ti = qkv_ti ? nullptr : &gguf.require(pre + "attn_v.weight");
-            const TensorInfo* bq_ti = gguf.find(pre + "attn_q.bias");
-            const TensorInfo* bk_ti = gguf.find(pre + "attn_k.bias");
-            const TensorInfo* bv_ti = gguf.find(pre + "attn_v.bias");
-            const TensorInfo& wo_ti = gguf.require(pre + "attn_output.weight");
-            const TensorInfo* qn_ti = gguf.find(pre + "attn_q_norm.weight");
-            const TensorInfo* kn_ti = gguf.find(pre + "attn_k_norm.weight");
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            LayerTensors& t = lts[static_cast<size_t>(l)];
+            t.an = &gguf.require(pre + "attn_norm.weight");
+            t.fn = &gguf.require(pre + "ffn_norm.weight");
+            t.qkv = gguf.find(pre + "attn_qkv.weight");
+            t.wq = t.qkv ? nullptr : &gguf.require(pre + "attn_q.weight");
+            t.wk = t.qkv ? nullptr : &gguf.require(pre + "attn_k.weight");
+            t.wv = t.qkv ? nullptr : &gguf.require(pre + "attn_v.weight");
+            t.bq = t.qkv ? nullptr : gguf.find(pre + "attn_q.bias");
+            t.bk = t.qkv ? nullptr : gguf.find(pre + "attn_k.bias");
+            t.bv = t.qkv ? nullptr : gguf.find(pre + "attn_v.bias");
+            t.wo = &gguf.require(pre + "attn_output.weight");
+            t.qn = gguf.find(pre + "attn_q_norm.weight");
+            t.kn = gguf.find(pre + "attn_k_norm.weight");
+            t.router = gguf.find(pre + "ffn_gate_inp.weight");
+            t.moe = has_moe && t.router != nullptr;
+            if (t.moe) {
+                t.gu = gguf.find(pre + "ffn_gate_up_exps.weight");
+                if (!t.gu) {
+                    t.ge = &gguf.require(pre + "ffn_gate_exps.weight");
+                    t.ue = &gguf.require(pre + "ffn_up_exps.weight");
+                }
+                t.de = &gguf.require(pre + "ffn_down_exps.weight");
+            } else {
+                t.router = nullptr;
+                t.wg = gguf.find(pre + "ffn_gate.weight");
+                t.wu = &gguf.require(pre + "ffn_up.weight");
+                t.wd = &gguf.require(pre + "ffn_down.weight");
+            }
+        }
 
-            const TensorInfo* router_ti = gguf.find(pre + "ffn_gate_inp.weight");
-            bool layer_moe = (has_moe && router_ti != nullptr);
+        // Upload units: -1 embedding (+ rope factors), 0..L-1 the layers, L the output norm, L + 1 the LM head.
+        // The output norm and LM head go after the layers (neither is read by a layer). With a streamed digest the
+        // units are taken in file order (shard, then byte offset of the unit's first tensor), so the uploads and the
+        // hash worker sweep the file in the same direction; GGUF writers often store output.weight first and the
+        // layers in name order (blk.0, blk.1, blk.10, ...).
+        const int unit_out_norm = cfg.n_layers, unit_lm_head = cfg.n_layers + 1;
+        std::vector<int> units;
+        units.reserve(static_cast<size_t>(cfg.n_layers) + 3u);
+        units.push_back(-1);
+        for (int l = 0; l < cfg.n_layers; ++l) units.push_back(l);
+        units.push_back(unit_out_norm);
+        if (out_w_ti) units.push_back(unit_lm_head);
+        if (ckpt_digest) {
+            auto file_pos = [&](const TensorInfo* t) -> std::pair<size_t, uintptr_t> {
+                const MappedFile* owner = t->file_ptr ? t->file_ptr : &gguf.file;
+                size_t s = (owner == &gguf.file) ? 0 : gguf.extra_files.size() + 1;
+                for (size_t i = 0; s != 0 && i < gguf.extra_files.size(); ++i)
+                    if (owner == gguf.extra_files[i].get()) s = i + 1;
+                const auto p = reinterpret_cast<uintptr_t>(t->host_ptr);
+                const auto b = reinterpret_cast<uintptr_t>(owner->data);
+                return {s, (owner->data && p >= b) ? p - b : p};
+            };
+            auto unit_pos = [&](int u) {
+                if (u < 0) return file_pos(&emb_ti);
+                if (u == unit_out_norm) return file_pos(&out_norm_ti);
+                if (u == unit_lm_head) return file_pos(out_w_ti);
+                std::pair<size_t, uintptr_t> best{std::numeric_limits<size_t>::max(), 0};
+                for (const TensorInfo* t : lts[static_cast<size_t>(u)].reads()) best = std::min(best, file_pos(t));
+                return best;
+            };
+            std::vector<std::pair<std::pair<size_t, uintptr_t>, int>> keyed;
+            keyed.reserve(units.size());
+            for (int u : units) keyed.push_back({unit_pos(u), u});
+            std::stable_sort(keyed.begin(), keyed.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (size_t i = 0; i < units.size(); ++i) units[i] = keyed[i].second;
 
+            // Register every read the last rank makes (the digest releases a window after the last one), then
+            // start hashing. From here an exception unwinds through ~StreamedWeightsDigest, which joins the worker.
+            ckpt_digest->expect_tensor(emb_ti);
+            if (rope_ti) ckpt_digest->expect_tensor(*rope_ti);
+            for (const LayerTensors& t : lts)
+                for (const TensorInfo* ti : t.reads()) ckpt_digest->expect_tensor(*ti);
+            ckpt_digest->expect_tensor(out_norm_ti);
+            if (out_w_ti) ckpt_digest->expect_tensor(*out_w_ti);
+            ckpt_digest->start();
+        }
+        // After the last read of `ti` (rank tp - 1 reads each tensor last).
+        auto uploaded = [&](int r, const TensorInfo* ti) {
+            if (ckpt_digest && ti && r == tp - 1) ckpt_digest->on_tensor_uploaded(*ti);
+        };
+
+        for (int r = 0; r < tp; ++r) ranks[r].layers.resize(cfg.n_layers);
+
+        auto upload_layer = [&](int l) {
+            const LayerTensors& t = lts[static_cast<size_t>(l)];
             for (int r = 0; r < tp; ++r) {
                 auto& lw = ranks[r].layers[l];
                 const MappedFile* mf_r = (r == tp - 1) ? mf : nullptr;
 
-                lw.attn_norm = devs[r].upload_f32(an_ti);
-                lw.ffn_norm  = devs[r].upload_f32(fn_ti);
+                lw.attn_norm = devs[r].upload_f32(*t.an);
+                uploaded(r, t.an);
+                lw.ffn_norm  = devs[r].upload_f32(*t.fn);
+                uploaded(r, t.fn);
 
-                if (qkv_ti) {
+                if (t.qkv) {
                     if (tp == 1) {
                         lw.fused_qkv = true; any_fused_qkv = true;
-                        lw.wqkv = devs[r].upload_weight(*qkv_ti, stage, mf_r);
+                        lw.wqkv = devs[r].upload_weight(*t.qkv, stage, mf_r);
                     } else {
-                        lw.wq = devs[r].upload_weight_row_slice(*qkv_ti, r * q_dim_loc, q_dim_loc, stage, nullptr);
-                        lw.wk = devs[r].upload_weight_row_slice(*qkv_ti, q_dim_full + r * kv_dim_loc, kv_dim_loc, stage, nullptr);
-                        lw.wv = devs[r].upload_weight_row_slice(*qkv_ti, q_dim_full + kv_dim_full + r * kv_dim_loc, kv_dim_loc, stage, mf_r);
+                        lw.wq = devs[r].upload_weight_row_slice(*t.qkv, r * q_dim_loc, q_dim_loc, stage, nullptr);
+                        lw.wk = devs[r].upload_weight_row_slice(*t.qkv, q_dim_full + r * kv_dim_loc, kv_dim_loc, stage, nullptr);
+                        lw.wv = devs[r].upload_weight_row_slice(*t.qkv, q_dim_full + kv_dim_full + r * kv_dim_loc, kv_dim_loc, stage, mf_r);
                     }
+                    uploaded(r, t.qkv);
                 } else {
                     if (tp == 1) {
-                        lw.wq = devs[r].upload_weight(*wq_ti, stage, mf_r);
-                        lw.wk = devs[r].upload_weight(*wk_ti, stage, mf_r);
-                        lw.wv = devs[r].upload_weight(*wv_ti, stage, mf_r);
-                        if (bq_ti) lw.bq = devs[r].upload_f32(*bq_ti);
-                        if (bk_ti) lw.bk = devs[r].upload_f32(*bk_ti);
-                        if (bv_ti) lw.bv = devs[r].upload_f32(*bv_ti);
+                        lw.wq = devs[r].upload_weight(*t.wq, stage, mf_r);
+                        lw.wk = devs[r].upload_weight(*t.wk, stage, mf_r);
+                        lw.wv = devs[r].upload_weight(*t.wv, stage, mf_r);
+                        if (t.bq) lw.bq = devs[r].upload_f32(*t.bq);
+                        if (t.bk) lw.bk = devs[r].upload_f32(*t.bk);
+                        if (t.bv) lw.bv = devs[r].upload_f32(*t.bv);
                     } else {
-                        lw.wq = devs[r].upload_weight_row_slice(*wq_ti, r * q_dim_loc, q_dim_loc, stage, mf_r);
-                        lw.wk = devs[r].upload_weight_row_slice(*wk_ti, r * kv_dim_loc, kv_dim_loc, stage, mf_r);
-                        lw.wv = devs[r].upload_weight_row_slice(*wv_ti, r * kv_dim_loc, kv_dim_loc, stage, mf_r);
-                        if (bq_ti) lw.bq = devs[r].upload_f32(*bq_ti, r * q_dim_loc, q_dim_loc);
-                        if (bk_ti) lw.bk = devs[r].upload_f32(*bk_ti, r * kv_dim_loc, kv_dim_loc);
-                        if (bv_ti) lw.bv = devs[r].upload_f32(*bv_ti, r * kv_dim_loc, kv_dim_loc);
+                        lw.wq = devs[r].upload_weight_row_slice(*t.wq, r * q_dim_loc, q_dim_loc, stage, mf_r);
+                        lw.wk = devs[r].upload_weight_row_slice(*t.wk, r * kv_dim_loc, kv_dim_loc, stage, mf_r);
+                        lw.wv = devs[r].upload_weight_row_slice(*t.wv, r * kv_dim_loc, kv_dim_loc, stage, mf_r);
+                        if (t.bq) lw.bq = devs[r].upload_f32(*t.bq, r * q_dim_loc, q_dim_loc);
+                        if (t.bk) lw.bk = devs[r].upload_f32(*t.bk, r * kv_dim_loc, kv_dim_loc);
+                        if (t.bv) lw.bv = devs[r].upload_f32(*t.bv, r * kv_dim_loc, kv_dim_loc);
                     }
+                    for (const TensorInfo* ti : {t.wq, t.wk, t.wv, t.bq, t.bk, t.bv}) uploaded(r, ti);
                 }
 
-                if (tp == 1) lw.wo = devs[r].upload_weight(wo_ti, stage, mf_r);
-                else         lw.wo = devs[r].upload_weight_col_slice(wo_ti, r * q_dim_loc, q_dim_loc, stage, mf_r);
-                if (qn_ti) lw.q_norm = devs[r].upload_f32(*qn_ti);
-                if (kn_ti) lw.k_norm = devs[r].upload_f32(*kn_ti);
+                if (tp == 1) lw.wo = devs[r].upload_weight(*t.wo, stage, mf_r);
+                else         lw.wo = devs[r].upload_weight_col_slice(*t.wo, r * q_dim_loc, q_dim_loc, stage, mf_r);
+                uploaded(r, t.wo);
+                if (t.qn) lw.q_norm = devs[r].upload_f32(*t.qn);
+                if (t.kn) lw.k_norm = devs[r].upload_f32(*t.kn);
+                uploaded(r, t.qn);
+                uploaded(r, t.kn);
 
-                if (layer_moe) {
+                if (t.moe) {
                     lw.is_moe = true;
-                    lw.w_router = devs[r].upload_weight(*router_ti, stage, mf_r);
-                    if (const TensorInfo* gu_ti = gguf.find(pre + "ffn_gate_up_exps.weight")) {
+                    lw.w_router = devs[r].upload_weight(*t.router, stage, mf_r);
+                    uploaded(r, t.router);
+                    if (t.gu) {
                         lw.fused_moe_gu = true;
                         lw.w_gate_exps = (tp == 1)
-                            ? devs[r].upload_weight(*gu_ti, stage, mf_r)
-                            : devs[r].upload_weight_expert_slice(*gu_ti, r * exp_local, exp_local, stage, mf_r);
+                            ? devs[r].upload_weight(*t.gu, stage, mf_r)
+                            : devs[r].upload_weight_expert_slice(*t.gu, r * exp_local, exp_local, stage, mf_r);
+                        uploaded(r, t.gu);
                     } else {
-                        const TensorInfo& ge_ti = gguf.require(pre + "ffn_gate_exps.weight");
-                        const TensorInfo& ue_ti = gguf.require(pre + "ffn_up_exps.weight");
                         lw.w_gate_exps = (tp == 1)
-                            ? devs[r].upload_weight(ge_ti, stage, mf_r)
-                            : devs[r].upload_weight_expert_slice(ge_ti, r * exp_local, exp_local, stage, mf_r);
+                            ? devs[r].upload_weight(*t.ge, stage, mf_r)
+                            : devs[r].upload_weight_expert_slice(*t.ge, r * exp_local, exp_local, stage, mf_r);
+                        uploaded(r, t.ge);
                         lw.w_up_exps = (tp == 1)
-                            ? devs[r].upload_weight(ue_ti, stage, mf_r)
-                            : devs[r].upload_weight_expert_slice(ue_ti, r * exp_local, exp_local, stage, mf_r);
+                            ? devs[r].upload_weight(*t.ue, stage, mf_r)
+                            : devs[r].upload_weight_expert_slice(*t.ue, r * exp_local, exp_local, stage, mf_r);
+                        uploaded(r, t.ue);
                     }
-                    const TensorInfo& de_ti = gguf.require(pre + "ffn_down_exps.weight");
                     lw.w_down_exps = (tp == 1)
-                        ? devs[r].upload_weight(de_ti, stage, mf_r)
-                        : devs[r].upload_weight_expert_slice(de_ti, r * exp_local, exp_local, stage, mf_r);
+                        ? devs[r].upload_weight(*t.de, stage, mf_r)
+                        : devs[r].upload_weight_expert_slice(*t.de, r * exp_local, exp_local, stage, mf_r);
+                    uploaded(r, t.de);
                 } else {
-                    const TensorInfo* wg_ti = gguf.find(pre + "ffn_gate.weight");
-                    const TensorInfo& wu_ti = gguf.require(pre + "ffn_up.weight");
-                    const TensorInfo& wd_ti = gguf.require(pre + "ffn_down.weight");
-                    if (wg_ti) {
+                    if (t.wg) {
                         lw.fused_ffn = false;
                         if (tp == 1) {
-                            lw.wgate = devs[r].upload_weight(*wg_ti, stage, mf_r);
-                            lw.wup   = devs[r].upload_weight(wu_ti, stage, mf_r);
+                            lw.wgate = devs[r].upload_weight(*t.wg, stage, mf_r);
+                            lw.wup   = devs[r].upload_weight(*t.wu, stage, mf_r);
                         } else {
-                            lw.wgate = devs[r].upload_weight_row_slice(*wg_ti, r * ff_local, ff_local, stage, mf_r);
-                            lw.wup   = devs[r].upload_weight_row_slice(wu_ti,  r * ff_local, ff_local, stage, mf_r);
+                            lw.wgate = devs[r].upload_weight_row_slice(*t.wg, r * ff_local, ff_local, stage, mf_r);
+                            lw.wup   = devs[r].upload_weight_row_slice(*t.wu, r * ff_local, ff_local, stage, mf_r);
                         }
+                        uploaded(r, t.wg);
                     } else {
                         if (tp == 1) {
                             lw.fused_ffn = true;
-                            lw.wup = devs[r].upload_weight(wu_ti, stage, mf_r);
+                            lw.wup = devs[r].upload_weight(*t.wu, stage, mf_r);
                         } else {
                             lw.fused_ffn = false;
-                            lw.wgate = devs[r].upload_weight_row_slice(wu_ti, r * ff_local, ff_local, stage, nullptr);
-                            lw.wup   = devs[r].upload_weight_row_slice(wu_ti, cfg.n_ff + r * ff_local, ff_local, stage, mf_r);
+                            lw.wgate = devs[r].upload_weight_row_slice(*t.wu, r * ff_local, ff_local, stage, nullptr);
+                            lw.wup   = devs[r].upload_weight_row_slice(*t.wu, cfg.n_ff + r * ff_local, ff_local, stage, mf_r);
                         }
                     }
-                    if (tp == 1) lw.wdown = devs[r].upload_weight(wd_ti, stage, mf_r);
-                    else         lw.wdown = devs[r].upload_weight_col_slice(wd_ti, r * ff_local, ff_local, stage, mf_r);
+                    uploaded(r, t.wu);   // after its last read (wup), also when it holds gate and up
+                    if (tp == 1) lw.wdown = devs[r].upload_weight(*t.wd, stage, mf_r);
+                    else         lw.wdown = devs[r].upload_weight_col_slice(*t.wd, r * ff_local, ff_local, stage, mf_r);
+                    uploaded(r, t.wd);
                 }
 
                 size_t kv_elems = total_kv_pos * kv_dim_loc;
@@ -322,7 +437,28 @@ public:
                 }
                 devs[r].q.wait();
             }
+        };
+
+        for (const int u : units) {
+            if (u < 0) {
+                for (int r = 0; r < tp; ++r) {
+                    const MappedFile* mf_r = (r == tp - 1) ? mf : nullptr;
+                    ranks[r].tok_embd = devs[r].upload_weight(emb_ti, stage, mf_r);
+                    uploaded(r, &emb_ti);
+                    if (rope_ti) ranks[r].rope_factors = devs[r].upload_f32(*rope_ti);
+                    uploaded(r, rope_ti);
+                }
+            } else if (u == unit_out_norm) {
+                ranks[0].output_norm = devs[0].upload_f32(out_norm_ti);
+                if (ckpt_digest) ckpt_digest->on_tensor_uploaded(out_norm_ti);
+            } else if (u == unit_lm_head) {
+                ranks[0].lm_head = devs[0].upload_weight(*out_w_ti, stage, mf);
+                if (ckpt_digest) ckpt_digest->on_tensor_uploaded(*out_w_ti);
+            } else {
+                upload_layer(u);
+            }
         }
+        if (!out_w_ti) ranks[0].lm_head = ranks[0].tok_embd;
 
         for (int r = 0; r < tp; ++r) {
             auto& rk = ranks[r];

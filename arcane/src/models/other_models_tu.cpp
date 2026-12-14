@@ -40,6 +40,18 @@ std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std
     return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots);
 }
 
+// Issue #422: the DenseGraph with the prefix-checkpoint weights digest streamed through its upload. Any family
+// make_dense_graph routes elsewhere (LFM) loads unchanged and leaves the digest unstarted, so finish() reports that and
+// the engine hashes after the load instead.
+std::unique_ptr<ModelGraphBase> make_dense_graph_with_ckpt_digest(const GGUFFile& gguf, const std::vector<int>& cards,
+                                                                  int ctx_limit, bool use_q8_kv, int num_slots,
+                                                                  pckpt::StreamedWeightsDigest* ckpt_digest) {
+    const std::string& arch = gguf.cfg.arch;
+    if (!ckpt_digest || arch == "lfm3" || arch == "lfm2" || arch == "lfm2moe")
+        return make_dense_graph(gguf, cards, ctx_limit, use_q8_kv, num_slots);
+    return std::make_unique<DenseGraph>(gguf, cards, ctx_limit, use_q8_kv, num_slots, ckpt_digest);
+}
+
 std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv, int num_slots) {
 #ifdef B70_XE_LPG

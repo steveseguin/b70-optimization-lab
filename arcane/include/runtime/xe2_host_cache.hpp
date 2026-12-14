@@ -266,6 +266,11 @@ public:
             ++skips_oversize_;
             return false;
         }
+        auto prot_it = find_protected_prefix(entry.key, entry.tokens.data(), entry.tokens.size(), protected_prefix_len);
+        if (prot_it != lru_.end() && total > max_bytes_ - prot_it->payload_bytes) {
+            ++skips_protected_;
+            return false;
+        }
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
             if (it->key == entry.key && it->tokens == entry.tokens) {
                 used_bytes_ -= it->payload_bytes;
@@ -281,21 +286,25 @@ public:
     }
 
 private:
+    std::list<HostCacheEntry>::iterator find_protected_prefix(const HostCacheKey& key, const int32_t* tokens, size_t n,
+                                                              size_t protected_prefix_len) noexcept {
+        if (protected_prefix_len == 0 || protected_prefix_len >= n) return lru_.end();
+        return std::find_if(lru_.begin(), lru_.end(), [&](const HostCacheEntry& e) {
+            return e.tokens.size() == protected_prefix_len && e.key == key &&
+                   std::equal(e.tokens.begin(), e.tokens.end(), tokens);
+        });
+    }
+
     bool make_room(const HostCacheKey& key, const int32_t* tokens, size_t n, size_t needed_bytes,
                    size_t protected_prefix_len) noexcept {
-        if (protected_prefix_len > 0 && protected_prefix_len < n) {
-            auto prot_it = std::find_if(lru_.begin(), lru_.end(), [&](const HostCacheEntry& e) {
-                return e.tokens.size() == protected_prefix_len && e.key == key &&
-                       std::equal(e.tokens.begin(), e.tokens.end(), tokens);
-            });
-            if (prot_it != lru_.end()) {
-                if (needed_bytes > max_bytes_ - prot_it->payload_bytes) {
-                    ++skips_protected_;
-                    return false;
-                }
-                // Both fit, so eviction from the back must stop before reaching this prompt.
-                if (prot_it != lru_.begin()) lru_.splice(lru_.begin(), lru_, prot_it);
+        auto prot_it = find_protected_prefix(key, tokens, n, protected_prefix_len);
+        if (prot_it != lru_.end()) {
+            if (needed_bytes > max_bytes_ - prot_it->payload_bytes) {
+                ++skips_protected_;
+                return false;
             }
+            // Both fit, so eviction from the back must stop before reaching this prompt.
+            if (prot_it != lru_.begin()) lru_.splice(lru_.begin(), lru_, prot_it);
         }
         evict_to_fit(needed_bytes);
         return true;
