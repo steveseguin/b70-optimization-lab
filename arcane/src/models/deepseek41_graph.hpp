@@ -71,6 +71,7 @@
 #include "xe2_dsv41_mla_dpas.hpp"
 #include "dsv41_ep.hpp"
 #include "deepseek41_engram.hpp"
+#include "deepseek41_weight_upload.hpp"
 
 #include <algorithm>
 #include <array>
@@ -792,6 +793,24 @@ class DeepSeek41Graph final : public ModelGraph {
             }
         }
 
+        // Only the FP32-native tensor loader requests this conversion; raw
+        // Q8_0 projections still use read_upload_bytes unchanged.
+        void read_upload_q8_as_f32(const TensorInfo& t, float* dst) {
+            using namespace dsv41_weight_upload;
+            const size_t step = q8_input_capacity(stage->size());
+            if (!step) throw std::invalid_argument("DeepSeek41: Q8_0 FP32 staging buffer too small");
+            for (size_t off = 0; off < t.nbytes;) {
+                const size_t n = std::min(step, t.nbytes - off);
+                read_staged(t, off, stage->data(), n);
+                widen_q8_0_inplace(*stage, n, dsv41_engram::half_value);
+                const size_t values = n / kQ8StoredBytes * kQ8Values;
+                d->q.memcpy(dst, stage->data(), values * sizeof(float));
+                d->q.wait_and_throw();
+                dst += values;
+                off += n;
+            }
+        }
+
         DevWeight allocate_weight(const TensorInfo& t, int count) {
             DevWeight w;
             w.type = t.type;
@@ -859,17 +878,23 @@ class DeepSeek41Graph final : public ModelGraph {
             return w;
         }
         // Count the widened device bytes in preflight, even for BF16 sources.
-        float* f32(const TensorInfo& t) {
-            if (t.type != GGML_F32 && t.type != GGML_BF16)
-                throw std::invalid_argument("DeepSeek41: expected F32 or BF16 for " + t.name + ", got " +
+        float* f32(const TensorInfo& t, bool allow_q8 = false) {
+            using namespace dsv41_weight_upload;
+            const bool expand_q8 = allow_q8 && t.type == GGML_Q8_0;
+            if (t.type != GGML_F32 && t.type != GGML_BF16 && !expand_q8)
+                throw std::invalid_argument("DeepSeek41: expected F32/BF16" +
+                                            std::string(allow_q8 ? "/Q8_0" : "") + " for " + t.name + ", got " +
                                             dsv41_graph_detail::shape_str(t));
             const size_t n = size_t(t.ne[0]) * t.ne[1] * t.ne[2] * t.ne[3];
-            if (t.nbytes != n * (t.type == GGML_F32 ? sizeof(float) : sizeof(uint16_t)))
+            const size_t stored = expand_q8 ? n / kQ8Values * kQ8StoredBytes
+                : n * (t.type == GGML_F32 ? sizeof(float) : sizeof(uint16_t));
+            if ((expand_q8 && (t.ne[0] % kQ8Values || n % kQ8Values)) || t.nbytes != stored)
                 throw std::invalid_argument("DeepSeek41: float tensor size mismatch for " + t.name);
             bytes += n * sizeof(float);
             if (!d) return nullptr;
             float* ptr = d->alloc_dev<float>(n);
-            read_upload_bytes(t, 0, reinterpret_cast<uint8_t*>(ptr), t.nbytes);
+            if (expand_q8) read_upload_q8_as_f32(t, ptr);
+            else read_upload_bytes(t, 0, reinterpret_cast<uint8_t*>(ptr), t.nbytes);
             return ptr;
         }
     };
@@ -893,10 +918,10 @@ class DeepSeek41Graph final : public ModelGraph {
             throw std::invalid_argument("DeepSeek41: attn_output_a group offset is not 4-byte aligned: " + wo_a.name);
         b.wo_a = L.dense(wo_a);
         b.wo_b = L.dense(T("attn_output_b.weight", {kOCat, kEmbd}));
-        b.hc_attn_fn = L.f32(T("hc_attn_fn.weight", {kStream, kMix}));
+        b.hc_attn_fn = L.f32(T("hc_attn_fn.weight", {kStream, kMix}), true);
         b.hc_attn_base = L.f32(T("hc_attn_base.weight", {kMix}));
         b.hc_attn_scale = L.f32(T("hc_attn_scale.weight", {3}));
-        b.hc_ffn_fn = L.f32(T("hc_ffn_fn.weight", {kStream, kMix}));
+        b.hc_ffn_fn = L.f32(T("hc_ffn_fn.weight", {kStream, kMix}), true);
         b.hc_ffn_base = L.f32(T("hc_ffn_base.weight", {kMix}));
         b.hc_ffn_scale = L.f32(T("hc_ffn_scale.weight", {3}));
         b.ffn_norm = L.f32(T("ffn_norm.weight", {kEmbd}));
@@ -908,15 +933,15 @@ class DeepSeek41Graph final : public ModelGraph {
         b.sh_up = L.dense(T("ffn_up_shexp.weight", {kEmbd, kFf}));
         b.sh_down = L.dense(T("ffn_down_shexp.weight", {kFf, kEmbd}));
         if (b.kv_source) {
-            b.comp_kv = L.f32(T("attn_compressor_kv.weight", {kEmbd, kHeadDim}));
+            b.comp_kv = L.f32(T("attn_compressor_kv.weight", {kEmbd, kHeadDim}), true);
             b.comp_norm = L.f32(T("attn_compressor_norm.weight", {kHeadDim}));
-            if (b.ratio > 1) b.comp_gate = L.f32(T("attn_compressor_gate.weight", {kEmbd, kHeadDim}));
-            b.idx_attn_k = L.f32(T("indexer.attn_k.weight", {kHeadDim, kIdxDim}));
+            if (b.ratio > 1) b.comp_gate = L.f32(T("attn_compressor_gate.weight", {kEmbd, kHeadDim}), true);
+            b.idx_attn_k = L.f32(T("indexer.attn_k.weight", {kHeadDim, kIdxDim}), true);
             b.idx_k_norm = L.f32(T("indexer.k_norm.weight", {kIdxDim}));
         }
         if (b.topk_source) {
-            b.idx_q_b = L.f32(T("indexer.attn_q_b.weight", {kQLora, kIdxQ}));
-            b.idx_proj = L.f32(T("indexer.proj.weight", {kEmbd, kIdxHeads}));
+            b.idx_q_b = L.f32(T("indexer.attn_q_b.weight", {kQLora, kIdxQ}), true);
+            b.idx_proj = L.f32(T("indexer.proj.weight", {kEmbd, kIdxHeads}), true);
         }
         if (b.engram >= 0) {
             b.engram_kv = L.dense(T("engram_kv.weight", {kEngramIn, kEngramOut}));

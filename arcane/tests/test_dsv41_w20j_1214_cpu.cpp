@@ -23,6 +23,7 @@
 #endif
 
 #include "../src/models/deepseek41_engram.hpp"
+#include "../src/models/deepseek41_weight_upload.hpp"
 #include "../src/models/deepseek41_dspark_core.hpp"
 
 #include <algorithm>
@@ -983,12 +984,43 @@ void test_q4_k_engram() {
     section(before, "(a2) Q4_K Engram: bit-exact rows, AD-IQ1_M shard-3 envelope, duplicate/prefetch/stale batches");
 }
 
+void test_q8_fp32_staging() {
+    using namespace b70::dsv41_weight_upload;
+    const int before = g_failures;
+    SplitMix64 rng{0xad1214};
+    for (size_t blocks : {size_t(1), size_t(2), size_t(3), size_t(257)}) {
+        const size_t stored = blocks * kQ8StoredBytes;
+        std::vector<uint8_t> stage(blocks * kQ8FloatBytes + 7, 0xed);
+        std::vector<float> want(blocks * kQ8Values), got(want.size());
+        for (size_t i = 0; i < blocks; ++i) {
+            uint8_t* block = stage.data() + i * kQ8StoredBytes;
+            const uint16_t scale = i == 0 ? 0x8000 : i == 1 ? 0x0001 : uint16_t(rng.next() & 0x7bff);
+            block[0] = uint8_t(scale); block[1] = uint8_t(scale >> 8);
+            for (size_t j = 0; j < kQ8Values; ++j) {
+                const int q = j == 0 ? -128 : j == 1 ? 127 : int(rng.next() & 255) - 128;
+                block[j+2] = uint8_t(q);
+                want[i*kQ8Values + j] = ref_half(scale) * float(q);
+            }
+        }
+        CHECK(q8_input_capacity(stage.size()) == stored, "Q8 staging whole-block capacity");
+        widen_q8_0_inplace(stage, stored, eg::half_value);
+        std::memcpy(got.data(), stage.data(), got.size() * sizeof(float));
+        CHECK(same_bits(got.data(), want.data(), want.size()), "overlapping Q8_0 expansion (%zu blocks)", blocks);
+        CHECK(std::all_of(stage.end() - 7, stage.end(), [](uint8_t v) { return v == 0xed; }), "Q8 staging canary");
+    }
+    std::array<uint8_t, 128> small{};
+    must_reject([&] { widen_q8_0_inplace(small, 33, eg::half_value); }, "fractional Q8 block", "whole blocks");
+    must_reject([&] { widen_q8_0_inplace(small, 68, eg::half_value); }, "undersized Q8 slab", "room");
+    section(before, "(a3) Q8_0 FP32 weight staging: bit-exact overlap and bounds checks");
+}
+
 }  // namespace
 
 int main() {
     try {
         test_iq4_nl_decoder();
         test_q4_k_engram();
+        test_q8_fp32_staging();
         test_engram_1214();
         test_dspark();
     } catch (const std::exception& e) {
