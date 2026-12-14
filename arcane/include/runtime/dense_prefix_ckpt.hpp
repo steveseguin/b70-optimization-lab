@@ -34,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <condition_variable>
@@ -48,6 +49,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -60,6 +62,7 @@
 #include <process.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -1383,6 +1386,72 @@ private:
 #endif
 };
 
+// Cooperating writers share a budget on local filesystems with coherent flock or Win32 LockFileEx.
+// This cannot synchronize legacy writers that ignore the lock or network filesystems without coherent locks.
+// cfg_.max_bytes bounds retained committed entries (ckpt_<64hex>.arcpckp). Concurrent staging files
+// (*.tmp.*), hashing and reads stay outside the lock, so peak disk use can exceed the budget.
+// Never unlink the lock file on release: waiters may already have its inode open.
+class StoreMutationLock {
+public:
+    explicit StoreMutationLock(const fs::path& dir) {
+        const auto path = dir / ".arcane-prefix-cache.lock";
+#ifdef _WIN32
+        file_ = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file_ == INVALID_HANDLE_VALUE) fail(path, ::GetLastError(), std::system_category());
+        OVERLAPPED range{};
+        if (!::LockFileEx(file_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range)) {
+            const auto error = ::GetLastError();
+            ::CloseHandle(file_);
+            file_ = INVALID_HANDLE_VALUE;
+            fail(path, error, std::system_category());
+        }
+#else
+        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd_ < 0) fail(path, errno, std::generic_category());
+        int rc;
+        do { rc = ::flock(fd_, LOCK_EX); } while (rc < 0 && errno == EINTR);
+        if (rc < 0) {
+            const int error = errno;
+            ::close(fd_);
+            fd_ = -1;
+            fail(path, error, std::generic_category());
+        }
+#endif
+    }
+
+    StoreMutationLock(const StoreMutationLock&) = delete;
+    StoreMutationLock& operator=(const StoreMutationLock&) = delete;
+
+    ~StoreMutationLock() {
+#ifdef _WIN32
+        if (file_ != INVALID_HANDLE_VALUE) {
+            OVERLAPPED range{};
+            (void)::UnlockFileEx(file_, 0, 1, 0, &range);
+            (void)::CloseHandle(file_);
+            file_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd_ >= 0) {
+            (void)::close(fd_);   // releases flock
+            fd_ = -1;
+        }
+#endif
+    }
+
+private:
+    [[noreturn]] static void fail(const fs::path& path, int error, const std::error_category& category) {
+        throw fs::filesystem_error("cannot lock prefix checkpoint directory", path, std::error_code(error, category));
+    }
+
+#ifdef _WIN32
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
 struct StoreConfig {
     fs::path dir;
     uint64_t max_bytes = kDefaultMaxBytes;
@@ -1452,6 +1521,7 @@ public:
             const Digest d = h.finish();
             if (!f.write(d.data(), d.size()) || !f.close()) throw std::runtime_error("cannot write " + tmp.string());
         }
+        const StoreMutationLock mutation(cfg_.dir);
         auto entries = list_entries();
         uint64_t total = 0;
         for (const auto& e : entries)
@@ -1460,7 +1530,7 @@ public:
             return a.mtime != b.mtime ? a.mtime < b.mtime : a.name < b.name;
         });
         for (const auto& e : entries) {
-            if (total + bytes <= cfg_.max_bytes) break;
+            if (total <= cfg_.max_bytes - bytes) break;
             if (e.name == name) continue;
             std::error_code ec;
             const bool removed = fs::remove(e.path, ec);
@@ -1468,7 +1538,7 @@ public:
             total -= e.bytes;
             if (removed) ++r.evicted;
         }
-        if (total + bytes > cfg_.max_bytes) throw std::runtime_error("cannot evict enough older checkpoints");
+        if (total > cfg_.max_bytes - bytes) throw std::runtime_error("cannot evict enough older checkpoints");
         fs::rename(tmp, target);
         cleanup.p = nullptr;
         r.file_bytes = bytes;
@@ -1558,6 +1628,8 @@ public:
 
     // 1 when the entry existed and was removed, 0 when there was none.
     int remove(std::string_view id) {
+        const auto mutation = try_lock_existing_dir();
+        if (!mutation) return 0;
         std::error_code ec;
         const bool removed = fs::remove(entry_path(cfg_.dir, id), ec);
         if (ec) throw fs::filesystem_error("cannot remove the entry", entry_path(cfg_.dir, id), ec);
@@ -1566,6 +1638,8 @@ public:
 
     // Removes every entry (ckpt_<64 hex>.arcpckp) and nothing else.
     int purge() {
+        const auto mutation = try_lock_existing_dir();
+        if (!mutation) return 0;
         int n = 0;
         for (const auto& e : list_entries()) {
             std::error_code ec;
@@ -1588,6 +1662,23 @@ private:
         fs::file_time_type mtime{};
     };
     StoreConfig cfg_;
+
+    std::optional<StoreMutationLock> try_lock_existing_dir() const {
+        std::error_code ec;
+        if (!fs::is_directory(cfg_.dir, ec) || ec) return std::nullopt;
+        try {
+            return std::optional<StoreMutationLock>(std::in_place, cfg_.dir);
+        } catch (const fs::filesystem_error& e) {
+            // The directory may have disappeared between is_directory and opening the lock file.
+            if (e.code() == std::errc::no_such_file_or_directory) return std::nullopt;
+#ifdef _WIN32
+            if (e.code().category() == std::system_category() &&
+                (e.code().value() == ERROR_FILE_NOT_FOUND || e.code().value() == ERROR_PATH_NOT_FOUND))
+                return std::nullopt;
+#endif
+            throw;
+        }
+    }
 
     void ensure_dir() {
         std::error_code ec;

@@ -15,6 +15,7 @@ SmolLM2-135M live hardware matrix.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import queue
@@ -648,7 +649,67 @@ static void streamed_digest_tests(const fs::path& root) {
     fs::remove_all(dir);
 }
 
+// Issue #424: separate worker processes use the real v2 header and FakeGraph KV layout.
+static int store_race(int argc, char** argv) {
+    const std::string_view mode = argv[1];
+    const fs::path dir = argv[2];
+    const std::string id = argv[3];
+    FakeGraph graph;
+    auto identity = make_id(1);
+    identity.contract.engine_tag = graph.engine_tag();
+    identity.contract.prefill_flags = graph.prefill_flags();
+    const uint64_t payload_bytes = argc >= 6 ? std::stoull(argv[5]) : graph.payload_bytes(10);
+    const uint32_t positions = static_cast<uint32_t>(payload_bytes / graph.payload_bytes(1));
+    assert(positions > 0 && payload_bytes == graph.payload_bytes(positions));
+    const auto header = pc::encode_header({identity, id, positions, positions * sizeof(int32_t), payload_bytes});
+    const auto bytes = pc::Store::entry_bytes(header.size(), positions, payload_bytes);
+    pc::Store store({dir, argc >= 5 ? std::stoull(argv[4]) : bytes});
+    if (mode == "--store-race-size") {
+        std::printf("%" PRIu64 "\n", bytes);
+    } else if (mode == "--store-race-writer") {
+        // <dir> <id> [<max_bytes> <payload_bytes> [<pattern>]]
+        const int pattern = argc >= 7 ? std::stoi(argv[6]) : 1;
+        const std::vector<int32_t> tokens(positions, pattern);
+        const std::vector<uint8_t> payload(payload_bytes, static_cast<uint8_t>(pattern));
+        try {
+            const auto result = store.save(header, id, tokens.data(), positions, payload.data(), payload_bytes);
+            if (!result.error.empty()) {
+                std::puts(result.error.c_str());
+                return 1;
+            }
+            assert(result.file_bytes == bytes);
+            std::printf("bytes=%" PRIu64 " evicted=%d\n", result.file_bytes, result.evicted);
+        } catch (const fs::filesystem_error& e) {
+            if (e.path2() == pc::entry_path(dir, id)) std::puts("rename failed");
+            else if (e.path1() == dir / ".arcane-prefix-cache.lock") std::puts("lock failed");
+            else throw;
+            return 1;
+        }
+    } else if (mode == "--store-race-load") {
+        const auto result = store.load(identity, id, graph.max_ctx(), graph.vocab_size(),
+                                       [&](uint32_t n) { return graph.payload_bytes(n); });
+        if (result.miss == pc::Miss::NotFound) {
+            std::puts("not_found");
+            return 0;
+        }
+        assert(result.miss == pc::Miss::None && result.positions == positions && result.file_bytes == bytes);
+        const int pattern = result.tokens.at(0);
+        assert(result.tokens == std::vector<int32_t>(positions, pattern));
+        assert(result.payload.count == payload_bytes);
+        for (size_t i = 0; i < payload_bytes; ++i) assert(result.payload.data()[i] == pattern);
+        std::printf("pattern=%d\n", pattern);
+    } else if (mode == "--store-race-remove") {
+        std::printf("removed=%d\n", store.remove(id));
+    } else if (mode == "--store-race-purge") {
+        std::printf("removed=%d\n", store.purge());
+    } else {
+        return 2;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 4 && std::string_view(argv[1]).starts_with("--store-race-")) return store_race(argc, argv);
     sha_differential();
     // 1. Strict id validation
     assert(pc::id_error("chat_01.v2-a").empty());
@@ -1071,7 +1132,165 @@ class DensePrefixCkptOfflineTests(unittest.TestCase):
         "O2": ["-O2"],
         "asan_ubsan": ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined",
                        "-fno-sanitize-recover=undefined"],
+        "tsan": ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=thread"],
     }
+
+    def test_store_mutation_lock_contract(self) -> None:
+        source = (ARCANE_DIR / "include/runtime/dense_prefix_ckpt.hpp").read_text(encoding="utf-8")
+        lock = source.split("class StoreMutationLock {", 1)[1].split("struct StoreConfig", 1)[0]
+        acquire, release = lock.split("~StoreMutationLock()", 1)
+        for fragment in (
+            "#ifdef _WIN32", "::CreateFileW(", "FILE_SHARE_READ | FILE_SHARE_WRITE", "OPEN_ALWAYS",
+            "::LockFileEx(file_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range)", "::GetLastError()",
+            "::CloseHandle(file_)", "file_ = INVALID_HANDLE_VALUE", "::open(",
+            "O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW", "::flock(fd_, LOCK_EX)",
+            "while (rc < 0 && errno == EINTR)", "::close(fd_)", "fd_ = -1",
+        ):
+            self.assertIn(fragment, acquire)
+        for fragment in (
+            "if (file_ != INVALID_HANDLE_VALUE)", "::UnlockFileEx(file_, 0, 1, 0, &range)",
+            "::CloseHandle(file_)", "file_ = INVALID_HANDLE_VALUE", "if (fd_ >= 0)", "::close(fd_)", "fd_ = -1",
+        ):
+            self.assertIn(fragment, release.split("private:", 1)[0])
+
+    def _check_concurrent_budget(self, exe: Path, td: Path, env: dict[str, str]) -> None:
+        def command(cache, mode, key, *args):
+            return [str(exe), f"--store-race-{mode}", str(cache), key, *map(str, args)]
+
+        def run(cache, mode, key, *args, expected_rc=0):
+            result = subprocess.run(command(cache, mode, key, *args), capture_output=True, text=True,
+                                    env=env, timeout=15)
+            self.assertEqual(result.returncode, expected_rc, msg=result.stderr or result.stdout)
+            return result.stdout.strip()
+
+        def check_cache(cache, expected_sizes):
+            committed = [p for p in cache.glob("ckpt_*.arcpckp") if p.is_file()]
+            self.assertCountEqual([p.stat().st_size for p in committed], expected_sizes)
+            self.assertEqual(list(cache.glob("*.tmp.*")), [])
+
+        def race(cache, workers, staged_sizes, committed_sizes):
+            # Hold the native lock independently. Writers must finish staging, but no
+            # worker may publish, delete or purge until the parent releases the lock.
+            children = []
+            lock_path = cache / ".arcane-prefix-cache.lock"
+            try:
+                with lock_path.open("a+b") as lock:
+                    if os.name == "nt":
+                        import msvcrt
+                        lock.seek(0)
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    inode = lock_path.stat().st_ino
+                    for args in workers:
+                        children.append(subprocess.Popen(command(cache, *args), stdout=subprocess.PIPE,
+                                                         stderr=subprocess.PIPE, text=True, env=env))
+                    deadline = time.monotonic() + 15
+                    while True:
+                        for child in children:
+                            if child.poll() is not None:
+                                self.fail(f"worker finished while locked: {child.communicate()}")
+                        staged = [p.stat().st_size for p in cache.glob("*.tmp.*")]
+                        if sorted(staged) == sorted(staged_sizes):
+                            break
+                        self.assertLess(time.monotonic(), deadline, f"incomplete staging: {staged}")
+                        time.sleep(0.01)
+                    self.assertEqual(sum(staged), sum(staged_sizes))
+                    for child in children:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            child.wait(timeout=0.1)
+                    self.assertCountEqual([p.stat().st_size for p in cache.glob("ckpt_*.arcpckp")], committed_sizes)
+                replies = []
+                for child in children:
+                    out, err = child.communicate(timeout=15)
+                    self.assertEqual(child.returncode, 0, msg=err or out)
+                    replies.append(out.strip())
+                self.assertEqual(lock_path.stat().st_ino, inode)
+                return replies
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                    child.communicate()
+
+        # The encoded header includes the id, so query each case's exact one-entry cap.
+        payload = 10 * 256
+        for first, second in (("sess_a", "sess_b"), ("same_id", "same_id")):
+            cache = td / first
+            cache.mkdir()
+            size = int(run(cache, "size", first))
+            replies = race(cache, [("writer", first, size, payload, 1), ("writer", second, size, payload, 2)],
+                           [size, size], [])
+            self.assertCountEqual(replies, [f"bytes={size} evicted=0", f"bytes={size} evicted={int(first != second)}"])
+            check_cache(cache, [size])
+            if first == second:
+                self.assertIn(run(cache, "load", first), ("pattern=1", "pattern=2"))
+            else:
+                self.assertIn((run(cache, "load", first), run(cache, "load", second)),
+                              (("pattern=1", "not_found"), ("not_found", "pattern=2")))
+
+        cache = td / "serial"
+        size = int(run(cache, "size", "a"))
+        self.assertEqual(run(cache, "writer", "a"), f"bytes={size} evicted=0")
+        time.sleep(0.02)
+        self.assertEqual(run(cache, "writer", "b"), f"bytes={size} evicted=1")
+        self.assertEqual(run(cache, "load", "a"), "not_found")
+        self.assertEqual(run(cache, "load", "b"), "pattern=1")
+        check_cache(cache, [size])
+
+        for operation in ("remove", "purge"):
+            cache = td / operation
+            self.assertEqual(run(cache, operation, "a"), "removed=0")
+            self.assertFalse(cache.exists())
+            run(cache, "writer", "a")
+            replies = race(cache, [("writer", "a", size, payload, 2), (operation, "a")], [size], [size])
+            self.assertEqual(replies, [f"bytes={size} evicted=0", "removed=1"])
+            # If deletion ran first, only the replacement can survive.
+            result = run(cache, "load", "a")
+            self.assertIn(result, ("not_found", "pattern=2"))
+            check_cache(cache, [] if result == "not_found" else [size])
+
+        cache = td / "errors"
+        size = int(run(cache, "size", "keep"))
+        run(cache, "writer", "keep")
+        keep = next(cache.glob("ckpt_*.arcpckp"))
+        original = keep.read_bytes()
+        self.assertEqual(run(cache, "writer", "keep", size, payload * 2, expected_rc=1), "prefix_ckpt_too_large")
+        check_cache(cache, [size])
+        # Leave room for both entries so the failure exercises rename without first evicting keep.
+        conflict = cache / f"ckpt_{hashlib.sha256(b'fail').hexdigest()}.arcpckp"
+        conflict.mkdir()
+        self.assertEqual(run(cache, "writer", "fail", 2 * size, payload, expected_rc=1), "rename failed")
+        check_cache(cache, [size])
+        self.assertEqual(keep.read_bytes(), original)
+        self.assertEqual(run(cache, "load", "keep"), "pattern=1")
+
+        cache = td / "lock-error"
+        (cache / ".arcane-prefix-cache.lock").mkdir(parents=True)
+        self.assertEqual(run(cache, "writer", "a", expected_rc=1), "lock failed")
+        check_cache(cache, [])
+
+    def _tsan_compiler(self, td: Path) -> str:
+        # Some hosts can link TSan but cannot reserve its shadow memory at startup.
+        oneapi = Path(os.environ.get("ONEAPI_ROOT", "/opt/intel/oneapi"))
+        candidates = [os.environ["CXX_HOST"]] if os.environ.get("CXX_HOST") else [
+            "clang++", str(oneapi / "compiler/latest/bin/compiler/clang++"), "g++",
+        ]
+        probe = td / "tsan_probe"
+        errors = []
+        for candidate in candidates:
+            compiler = shutil.which(candidate)
+            if not compiler:
+                continue
+            res = subprocess.run([compiler, "-std=c++20", "-pthread", "-fsanitize=thread", "-x", "c++",
+                                  "-", "-o", str(probe)], input="int main() {}", text=True, capture_output=True)
+            if res.returncode == 0:
+                res = subprocess.run([str(probe)], text=True, capture_output=True, timeout=15)
+                if res.returncode == 0:
+                    return compiler
+            errors.append(f"{compiler}: {res.stderr.strip() or res.returncode}")
+        self.skipTest("ThreadSanitizer probe failed: " + " / ".join(errors))
 
     def _run(self, flavour: str) -> None:
         compiler = os.environ.get("CXX_HOST") or shutil.which("g++") or shutil.which("clang++")
@@ -1080,6 +1299,8 @@ class DensePrefixCkptOfflineTests(unittest.TestCase):
         inc = ARCANE_DIR / "include"
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
+            if flavour == "tsan":
+                compiler = self._tsan_compiler(tdp)
             src = tdp / "test_pckpt.cpp"
             exe = tdp / f"test_pckpt_{flavour}"
             src.write_text(CPP_UNIT_SRC, encoding="utf-8")
@@ -1088,10 +1309,13 @@ class DensePrefixCkptOfflineTests(unittest.TestCase):
                  f"-I{inc}", f"-I{inc / 'runtime'}", f"-I{inc / 'loaders'}", str(src), "-o", str(exe)],
                 check=True,
             )
-            rev_a, rev_b, side = write_revision_pair(tdp)
             env = os.environ.copy()
             env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
             env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+            self._check_concurrent_budget(exe, tdp, env)
+            if flavour == "tsan":
+                return
+            rev_a, rev_b, side = write_revision_pair(tdp)
             res = subprocess.run([str(exe), str(rev_a), str(rev_b), str(side)], capture_output=True, text=True,
                                  env=env, timeout=600)
             self.assertEqual(res.returncode, 0, msg=f"stderr={res.stderr}\nstdout={res.stdout}")
@@ -1116,6 +1340,9 @@ class DensePrefixCkptOfflineTests(unittest.TestCase):
 
     def test_cpp_host_store_and_session_asan_ubsan(self) -> None:
         self._run("asan_ubsan")
+
+    def test_cpp_host_concurrent_budget_tsan(self) -> None:
+        self._run("tsan")
 
 
 class DensePrefixCkptLiveTests(unittest.TestCase):

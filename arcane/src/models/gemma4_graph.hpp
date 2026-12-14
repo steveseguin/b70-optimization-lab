@@ -1023,13 +1023,62 @@ public:
     }
     int current_pos() const override { return cur_pos; }
 
-    // ---- Wave-10A host prefix cache: K/V rows [0..pos) of ONLY the KV-owning layers (has_kv; shared-KV layers read
+    // ---- Wave-10A host prefix cache: K/V of ONLY the KV-owning layers (has_kv; shared-KV layers read
     // layers[kv_source] and are never copied twice), each with its own n_kv_heads x head_dim (256 SWA / 512 full).
-    // SWA layers index the same linear slot_ctx buffer as full attention, so the whole prefix is saved (exact; no
-    // stale rows below the window). PLE is computed per token from tok_id + h: there is no recurrent state.
-    // VMM K/V rows bounce through d_x; Q8_0 scale buffers are plain allocations.
+    // Full-attention layers save rows [0, pos). SWA layers index the same linear slot_ctx buffer as full attention;
+    // Wave-19E (#256, B70_GEMMA4_HC_SWA_TAIL, default 1) saves only their tail rows [row0, pos) with
+    // row0 = max(0, pos - swa_window + 1) (swa_snapshot_row0): every later query runs at q_pos >= pos and every SWA
+    // reader (GQA flash/XMX, split-K, picture_swa, the MTP drafter at pos0 = P - 1 with win = swa_window - 1) reads
+    // only keys >= q_pos - swa_window + 1 >= row0, and a restore always covers a whole entry (never a mid-entry
+    // rewind), so the dropped rows are never read again (exact). B70_GEMMA4_HC_SWA_TAIL=0 saves the whole prefix
+    // (Wave-10A); the flag is part of the cache key. PLE is computed per token from tok_id + h: there is no
+    // recurrent state. VMM K/V rows bounce through d_x; Q8_0 scale buffers are plain allocations.
+    // B70_GEMMA4_HC_POISON_OMITTED_SWA=nan|finite (test only, default off) overwrites the unsaved rows [0, row0)
+    // after a restore so a gate can prove nothing reads them; B70_HOST_CACHE_STATS=1 prints one line per request.
+    enum class SwaPoisonMode : uint8_t { Off = 0, Nan = 1, Finite = 2 };
+    static SwaPoisonMode parse_swa_poison_mode(const char* raw) noexcept {
+        if (!raw || !*raw) return SwaPoisonMode::Off;
+        char buf[16] = {};
+        size_t n = 0;
+        for (; raw[n] && n + 1 < sizeof(buf); ++n)
+            buf[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(raw[n])));
+        if (raw[n]) return SwaPoisonMode::Off;   // longer than any accepted word
+        auto is = [&](const char* w) noexcept {
+            size_t i = 0;
+            for (; w[i] && i < n; ++i)
+                if (buf[i] != w[i]) return false;
+            return w[i] == '\0' && i == n;
+        };
+        if (is("nan") || is("1") || is("true")) return SwaPoisonMode::Nan;
+        if (is("finite")) return SwaPoisonMode::Finite;
+        return SwaPoisonMode::Off;   // "0" / "off" / "false" / anything else
+    }
+    const bool hc_swa_tail = env_flag("B70_GEMMA4_HC_SWA_TAIL", true);
+    const bool hc_stats = env_flag("B70_HOST_CACHE_STATS", false);
+    const SwaPoisonMode hc_poison_mode = parse_swa_poison_mode(std::getenv("B70_GEMMA4_HC_POISON_OMITTED_SWA"));
+    bool hc_swa_logged = false;
+    std::vector<uint8_t> hc_poison_data;    // pageable poison source for K/V planes (<= 512 KiB, test mode only)
+    std::vector<uint8_t> hc_poison_scale;   // pageable poison source for Q8_0 scale planes (<= 512 KiB)
+    // First snapshot row of one layer's K/V for a prefix of `pos` rows. 0 = whole prefix: tail mode off, a full-
+    // attention layer, no usable window, or a Q8_0 row that does not start on a 32-element scale block.
+    static int swa_snapshot_row0(bool swa_tail_on, bool is_swa, int swa_window, bool q8_kv,
+                                 int pos, size_t kv_dim) noexcept {
+        if (!swa_tail_on || !is_swa || swa_window < 2 || pos <= 0 || kv_dim == 0) return 0;
+        if (q8_kv && (kv_dim % 32u) != 0u) return 0;
+        return std::max(0, pos - swa_window + 1);
+    }
     hc_glue::GraphHostCache hc;
-    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Gemma4", wide_slots); }
+    void set_serve_mode(bool serve) override {
+        hc.serve_mode = serve;
+        hc.init("Gemma4", wide_slots);
+        if (hc.active(wide_slots) && !hc_swa_logged) {
+            hc_swa_logged = true;
+            std::fprintf(stderr, "[Gemma4] Host prefix cache SWA tail mode: %s (B70_GEMMA4_HC_SWA_TAIL)%s\n",
+                         hc_swa_tail ? "on" : "off",
+                         hc_poison_mode == SwaPoisonMode::Off ? ""
+                         : hc_poison_mode == SwaPoisonMode::Nan ? " poison=nan" : " poison=finite");
+        }
+    }
 #ifdef B70_XE_LPG
     bool supports_host_prefill() const override { return hc.active(wide_slots); }
 #else
@@ -1060,7 +1109,22 @@ public:
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
-        if (hc.hist_ok && hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        double finish_keep_ms = 0.0;
+        if (hc.hist_ok && hc.active(wide_slots)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+            finish_keep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        if (hc_stats && hc.active(wide_slots)) {
+            std::fprintf(stderr,
+                         "[Gemma4-HC] req_done: pos=%d swa_tail=%d restored=%zu eval=%zu restore_ms=%.2f keep_ms=%.2f "
+                         "finish_keep_ms=%.2f entries=%zu used_bytes=%zu max_bytes=%zu hits=%zu misses=%zu "
+                         "evictions=%zu skips_oversize=%zu\n",
+                         cur_pos, hc_swa_tail ? 1 : 0, hc.last.restored, hc.last.evaluated, hc.last.restore_ms,
+                         hc.last.keep_ms, finish_keep_ms, hc.cache.entry_count(), hc.cache.used_bytes(),
+                         hc.cache.max_bytes(), hc.cache.hits(), hc.cache.misses(), hc.cache.evictions(),
+                         hc.cache.skips_oversize());
+        }
 #ifndef B70_XE_LPG
         if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
             std::fprintf(stderr, "[Gemma4 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
@@ -1076,11 +1140,14 @@ public:
     HostCacheKey hc_key() const noexcept {
         auto key = hc_glue::make_key(q8_kv);
         key.quality_mode = static_cast<int>(quality_mode);
+        // Tail (1) and whole-prefix (0) snapshots have different layouts: never share entries across the A/B switch.
+        key.decode_wire_req = hc_swa_tail ? 1 : 0;
         return key;
     }
     int hc_ranks() const noexcept { return tp; }
     sycl::queue& hc_queue(int r) { return devs[static_cast<size_t>(r)].q; }
     // Rank r's own K/V slices (its kv heads; rank 0 also the whole drafter-shared layers; skipped layers emit none).
+    // Sizing, save and restore all go through here, so all three use the same [row0, pos) rows per layer.
     template <class Fn>
     size_t hc_visit(int r, int pos, Fn&& fn) {
         size_t off = 0;
@@ -1092,8 +1159,19 @@ public:
         for (Layer& lw : rank_layers(r)) {
             if (!lw.has_kv || lw.attn_skip) continue;
             const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * static_cast<size_t>(lw.head_dim);
-            hc_glue::emit_kv(emit, q8_kv, static_cast<size_t>(pos), kv_dim, lw.k_f16, lw.v_f16, lw.k_q8, lw.k_sc,
-                             lw.v_q8, lw.v_sc);
+            const int row0 = swa_snapshot_row0(hc_swa_tail, lw.is_swa, cfg.swa_window, q8_kv, pos, kv_dim);
+            const size_t rows = static_cast<size_t>(pos - row0);
+            const size_t elem_off = static_cast<size_t>(row0) * kv_dim;
+            if (!q8_kv) {
+                hc_glue::emit_kv(emit, false, rows, kv_dim, lw.k_f16 ? lw.k_f16 + elem_off : nullptr,
+                                 lw.v_f16 ? lw.v_f16 + elem_off : nullptr, nullptr, nullptr, nullptr, nullptr);
+            } else {
+                hc_glue::emit_kv(emit, true, rows, kv_dim, nullptr, nullptr,
+                                 lw.k_q8 ? lw.k_q8 + elem_off : nullptr,
+                                 lw.k_sc ? lw.k_sc + (elem_off / 32u) : nullptr,
+                                 lw.v_q8 ? lw.v_q8 + elem_off : nullptr,
+                                 lw.v_sc ? lw.v_sc + (elem_off / 32u) : nullptr);
+            }
         }
         return off;
     }
@@ -1119,6 +1197,53 @@ public:
     void hc_after_restore(int pos) {
         cur_pos = pos;
         wide_slot_len[0] = pos;
+        if (hc_poison_mode != SwaPoisonMode::Off) hc_poison_omitted_swa(pos);
+    }
+    // Test mode only: fill the unsaved SWA rows [0, row0) of K and V (and both Q8_0 planes) with a deterministic
+    // poison so a gate proves nothing reads them. FP16: 0x7e00 (NaN) / 0x7bff (65504). Q8_0: data 0x7f (127) and
+    // scale 0x7e00 (NaN) / 0x6008 (516). Pageable sources of <= 512 KiB each, reused chunk by chunk.
+    void hc_poison_omitted_swa(int pos) {
+        constexpr size_t kStage = 512u * 1024u;
+        const bool nan = hc_poison_mode == SwaPoisonMode::Nan;
+        auto fill_words = [](std::vector<uint8_t>& buf, uint16_t w) {
+            buf.resize(kStage);
+            for (size_t i = 0; i + 1 < kStage; i += 2) {
+                buf[i] = static_cast<uint8_t>(w & 0xffu);
+                buf[i + 1] = static_cast<uint8_t>(w >> 8);
+            }
+        };
+        if (hc_poison_data.empty()) {
+            if (q8_kv) hc_poison_data.assign(kStage, static_cast<uint8_t>(0x7fu));
+            else       fill_words(hc_poison_data, nan ? uint16_t{0x7e00u} : uint16_t{0x7bffu});
+        }
+        if (q8_kv && hc_poison_scale.empty()) fill_words(hc_poison_scale, nan ? uint16_t{0x7e00u} : uint16_t{0x6008u});
+        for (int r = 0; r < tp; ++r) {
+            with_host_cache_copy_batch(hc_queue(r), [&] {
+                auto poison = [&](void* dev_ptr, size_t bytes, bool vmm, std::vector<uint8_t>& src) {
+                    if (!dev_ptr) return;
+                    for (size_t off = 0; off < bytes; off += kStage) {
+                        const size_t n = std::min(kStage, bytes - off);
+                        hc_copy(r, /*to_dev=*/true, static_cast<uint8_t*>(dev_ptr) + off, src.data(), n, vmm);
+                    }
+                };
+                for (Layer& lw : rank_layers(r)) {
+                    if (!lw.has_kv || lw.attn_skip) continue;
+                    const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * static_cast<size_t>(lw.head_dim);
+                    const int row0 = swa_snapshot_row0(hc_swa_tail, lw.is_swa, cfg.swa_window, q8_kv, pos, kv_dim);
+                    if (row0 <= 0) continue;
+                    const size_t elems = static_cast<size_t>(row0) * kv_dim;
+                    if (!q8_kv) {
+                        poison(lw.k_f16, elems * sizeof(sycl::half), true, hc_poison_data);
+                        poison(lw.v_f16, elems * sizeof(sycl::half), true, hc_poison_data);
+                    } else {
+                        poison(lw.k_q8, elems * sizeof(int8_t), true, hc_poison_data);
+                        poison(lw.k_sc, (elems / 32u) * sizeof(sycl::half), false, hc_poison_scale);
+                        poison(lw.v_q8, elems * sizeof(int8_t), true, hc_poison_data);
+                        poison(lw.v_sc, (elems / 32u) * sizeof(sycl::half), false, hc_poison_scale);
+                    }
+                }
+            });
+        }
     }
 
     size_t total_vram_bytes() const override {

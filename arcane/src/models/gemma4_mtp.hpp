@@ -263,14 +263,26 @@ public:
     // Wave-14A vocab-sharded LM head (shard_tp > 1). Rank 0 is this object's dev (tok_embd = its shard, d_norm its
     // input, d_logits its scores); ranks 1.. live in shard_ranks[r] on their own cards.
     static constexpr int MAX_SHARD_RANKS = 8;
+    // Wave-19E (#277): one shard's (argmax id, its raw logit) as a single 8-byte record, so each rank pays one
+    // argmax+gather launch and one 8-byte read-back instead of argmax + gather launches and two 4-byte read-backs.
+    struct alignas(8) PickRecord {
+        int32_t id = 0;
+        float val = -1e38f;
+    };
+    static_assert(sizeof(PickRecord) == 8, "PickRecord must be 8 bytes");
+    // B70_GEMMA4_MTP_PICK_RECORD (default 0 per #277 noise floor: TP2 +0.44% wall < +0.5% threshold;
+    // 1 enables the single-launch PickRecord path while preserving exact (id, logit bits)).
+    // Both paths are allocated so the switch never changes the load; both pick the same (id, logit bits).
+    const bool pick_record = env_flag("B70_GEMMA4_MTP_PICK_RECORD", false);
     struct ShardRank {
         sycl::queue* q = nullptr;
         DevWeight lm;                  // [shard_v x n_embd] rows of the tied head (Q6_K_P when planar)
         const float* d_in = nullptr;   // n_embd floats: rank 0 d_norm, else d_h_in
         float* d_h_in = nullptr;       // ranks > 0: copy of rank 0's output_norm row
         float* d_logits = nullptr;     // [shard_v]
-        int32_t* d_pick_id = nullptr;  // [1] shard-local argmax
-        float* d_pick_val = nullptr;   // [1] its logit
+        int32_t* d_pick_id = nullptr;  // [1] shard-local argmax           (B70_GEMMA4_MTP_PICK_RECORD=0 path)
+        float* d_pick_val = nullptr;   // [1] its logit                    (B70_GEMMA4_MTP_PICK_RECORD=0 path)
+        PickRecord* d_pick_rec = nullptr;  // [1] (id, logit) from one fused launch (B70_GEMMA4_MTP_PICK_RECORD=1)
     };
     int shard_tp = 1;
     int shard_v = 0;
@@ -278,6 +290,7 @@ public:
     std::vector<float> h_norm;                         // pageable staging for the n_embd-float fan-out
     std::array<int32_t, MAX_SHARD_RANKS> h_pick_id{};  // pageable read-back of (id, val) per rank
     std::array<float, MAX_SHARD_RANKS> h_pick_val{};
+    std::array<PickRecord, MAX_SHARD_RANKS> h_pick_rec{};  // pageable read-back of the 8-byte record per rank
     std::array<int32_t, MAX_DRAFT + 1> h_draft_ids{};  // pageable source of each picked draft id's d_ids upload
 
     static int64_t meta_int(const GGUFFile& g, const std::string& key, int64_t def) {
@@ -464,6 +477,7 @@ public:
                 }
                 sr.d_pick_id = d.alloc_dev<int32_t>(1);
                 sr.d_pick_val = d.alloc_dev<float>(1);
+                sr.d_pick_rec = d.alloc_dev<PickRecord>(1);
                 d.q.wait_and_throw();
             }
             tok_embd = shard_ranks[0].lm;
@@ -559,6 +573,7 @@ public:
                          : std::string(" gate/up=") + ggml_type_name(l0.wgate.type);
         s += std::string(" down=") + ggml_type_name(l0.wdown.type);
         s += post_fuse ? " post_fuse=on" : " post_fuse=off";
+        if (shard_tp > 1) s += pick_record ? " pick_rec=on" : " pick_rec=off";
         return s;
     }
 
@@ -583,9 +598,74 @@ public:
             pval[0] = L[clamped];
         }
     };
+    // Wave-19E (#277): launch_argmax_batched (B = 1) + Gemma4MtpPickGatherKernel in one work-group. Same scan
+    // (-1e38f start, strict >), same SLM tree (larger value, or equal value and lower id), and the record's val is
+    // the RAW L[clamped idx] like the gather (not the reduction's smax[0]): an all-NaN or all-<= -1e38f shard
+    // reports L[0] exactly as before, so the host comparator sees identical (id, logit bits).
+    struct Gemma4MtpShardPickRecordKernel {
+        static constexpr int WG = 256;
+        const float* L;
+        PickRecord* out;
+        int V;
+        sycl::local_accessor<float, 1> smax;
+        sycl::local_accessor<int32_t, 1> sidx;
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>};
+        }
+        void operator()(sycl::nd_item<1> it) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            const int tid = static_cast<int>(it.get_local_id(0));
+            float best_v = -1e38f;
+            int32_t best_i = 0;
+            for (int i = tid; i < V; i += WG) {
+                const float v = L[i];
+                if (v > best_v) { best_v = v; best_i = i; }
+            }
+            smax[tid] = best_v;
+            sidx[tid] = best_i;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int stride = WG / 2; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    const float ov = smax[tid + stride];
+                    const int32_t oi = sidx[tid + stride];
+                    if (ov > smax[tid] || (ov == smax[tid] && oi < sidx[tid])) {
+                        smax[tid] = ov;
+                        sidx[tid] = oi;
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            if (tid == 0) {
+                const int32_t idx = sidx[0];
+                const size_t clamped =
+                    (idx >= 0 && static_cast<size_t>(idx) < static_cast<size_t>(V)) ? static_cast<size_t>(idx) : 0u;
+                PickRecord rec;
+                rec.id = idx;
+                rec.val = L[clamped];
+                out[0] = rec;
+            }
+        }
+    };
     void shard_score(ShardRank& sr, int r) {
         sycl::queue& rq = *sr.q;
         launch_gemm(rq, sr.lm.type, sr.lm.ptr, sr.d_in, sr.d_logits, shard_v, n_embd, 1);
+        if (pick_record) {
+            constexpr int WG = Gemma4MtpShardPickRecordKernel::WG;
+            const float* L = sr.d_logits;
+            PickRecord* rec = sr.d_pick_rec;
+            const int V = shard_v;
+            prof_emit(rq.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> smax(WG, h);
+                sycl::local_accessor<int32_t, 1> sidx(WG, h);
+                h.parallel_for(sycl::nd_range<1>(WG, WG), Gemma4MtpShardPickRecordKernel{L, rec, V, smax, sidx});
+            }));
+            rq.memcpy(&h_pick_rec[static_cast<size_t>(r)], sr.d_pick_rec, sizeof(PickRecord));
+            return;
+        }
         launch_argmax(rq, sr.d_logits, shard_v, sr.d_pick_id);
         rq.parallel_for(sycl::nd_range<1>(16, 16),
                         Gemma4MtpPickGatherKernel{sr.d_logits, sr.d_pick_id, sr.d_pick_val, static_cast<size_t>(shard_v)});
@@ -605,12 +685,20 @@ public:
             shard_score(sr, r);
         }
         for (int r = 0; r < shard_tp; ++r) shard_ranks[static_cast<size_t>(r)].q->wait_and_throw();
+        auto id_at = [&](int r) {
+            const size_t i = static_cast<size_t>(r);
+            return pick_record ? h_pick_rec[i].id : h_pick_id[i];
+        };
+        auto val_at = [&](int r) {
+            const size_t i = static_cast<size_t>(r);
+            return pick_record ? h_pick_rec[i].val : h_pick_val[i];
+        };
         int best = 0;
         for (int r = 1; r < shard_tp; ++r) {
-            const float v = h_pick_val[static_cast<size_t>(r)], bv = h_pick_val[static_cast<size_t>(best)];
+            const float v = val_at(r), bv = val_at(best);
             if (v > bv || (std::isnan(bv) && !std::isnan(v))) best = r;
         }
-        h_draft_ids[static_cast<size_t>(s + 1)] = h_pick_id[static_cast<size_t>(best)] + best * shard_v;
+        h_draft_ids[static_cast<size_t>(s + 1)] = id_at(best) + best * shard_v;
         q.memcpy(d_ids + s + 1, &h_draft_ids[static_cast<size_t>(s + 1)], sizeof(int32_t));
     }
 

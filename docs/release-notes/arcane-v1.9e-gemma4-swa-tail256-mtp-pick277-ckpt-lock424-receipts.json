@@ -1,0 +1,115 @@
+{
+  "wave": "Wave-19E",
+  "version": "v1.9e",
+  "label": "Z121",
+  "timestamp_utc": "2026-12-14T04:32:54Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "klog_since": "2026-12-13 22:51:00",
+  "fault_window_note": "FAULTS_BEFORE_KILL=0 (21:43:58..22:50:41 across Gate 1); 138 teardown entries logged at 22:50:42 on Card 5 when timeout 1200 SIGKILLed task-50984 mid-P32768 submit; FAULTS_SINCE_225100=0 across full clean Gate 2, Gate 3, rebuild, and default-off vs opt-in TP2 smoke check.",
+  "xe2_binary_sha256": "7407d6ea24b3290122b0f34af705400e981dde02faf6aed2d47a9982b6eb28c2",
+  "xe2_tokenizer_sha256": "407a212b550f22302f7e25198b9347a37b1e3d89e703ea39f4d1c6ff3f7c5578",
+  "prs_and_issues_closed": {
+    "pr_425_adapted_and_closed": "Serialized Store::save scan/evict/finalize and remove/purge under cross-process StoreMutationLock (CreateFileW+LockFileEx on _WIN32, open(O_NOFOLLOW)+flock on POSIX) while keeping temp staging and SHA-256 outside lock",
+    "issue_424_closed": "Shared --prefix-cache-dir disk budget enforced across concurrent 2-replica workers",
+    "issue_256_closed": "Gemma-4 SWA tail pageable prefix snapshots (-53.7% bytes, 100% 0-ULP poison-tested parity)",
+    "issue_277_closed": "Gemma-4 sharded MTP single-launch 8-byte PickRecord implemented under B70_GEMMA4_MTP_PICK_RECORD=1 opt-in; default kept false per noise-floor gate (+0.44% wall)"
+  },
+  "offline_gates": {
+    "tu_coupling": "0 boundary violations (only dense_prefix_ckpt.hpp, gemma4_graph.hpp, gemma4_mtp.hpp, test_dense_prefix_ckpt.py, test_gemma4_swa_tail_256_277.py modified)",
+    "carbon_pro_audit": "0 P0, 0 P1, 5 minor P2 (applied __clang__ guard on fp_contract in gemma4_mtp.hpp and overflow-safe max_bytes-bytes arithmetic in dense_prefix_ckpt.hpp)",
+    "xelpg_and_windows_syntax": "PASS (Xe2 and -DB70_XE_LPG=1 compile checks clean; test_windows_portability_cpu.py OK)",
+    "test_dense_prefix_ckpt_offline": "PASS (-O2, ASan/UBSan, TSan incl. --store-race-{writer,remove,purge,size,load})",
+    "test_gemma4_swa_tail_256_277": "5/5 OK (29.313s, updated after default=false flip, 9556+ shard scans / 4096 merges 0 mismatches)",
+    "test_wave15k_add_norm_fuse": "PASS",
+    "test_b70_engine_cli_flags": "5/5 OK",
+    "test_tts_and_session_406": "20/20 OK",
+    "cli_unittest": "324/324 OK"
+  },
+  "gate_1_pr425_issue424_concurrent_replica_budget": {
+    "live_ckpt_roundtrip_test": "DensePrefixCkptLiveTests OK (23.315s; tokens=570 restored=569 cold_feed_ms=493.22 res_feed_ms=93.45 restore_h2d_ms=1.62)",
+    "model": "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+    "replicas": 2,
+    "cards": "4,5",
+    "one_entry_bytes": 7535349,
+    "cap_1x_bytes": 7535605,
+    "uncontended_rounds": 12,
+    "uncontended_p50_ms": 535.19,
+    "uncontended_p95_ms": 536.69,
+    "contended_responses": 24,
+    "contended_p50_ms": 537.87,
+    "contended_p95_ms": 539.02,
+    "peak_transient_total_bytes": 7535355,
+    "peak_tmp_bytes": 0,
+    "max_post_return_retained_bytes": 7535355,
+    "all_post_return_within_cap": true,
+    "all_post_return_single_entry": true,
+    "cross_replica_tested": true,
+    "cross_replica_0ulp_greedy_and_seeded": true
+  },
+  "gate_2_issue256_gemma4_swa_tail_prefix_cache": {
+    "model": "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+    "card": "5",
+    "poison_suite_p2048": {
+      "f16_full_bytes": 236658688,
+      "f16_swa_tail_bytes": 109477888,
+      "f16_reduction_pct": 53.74,
+      "q8_0_full_bytes": 125724928,
+      "q8_0_swa_tail_bytes": 58160128,
+      "q8_0_reduction_pct": 53.74,
+      "exact_nan_and_finite_poison_plus_simt_fallback": true,
+      "exact_0_1_8_32_256_and_sampled_seed42": true
+    },
+    "matrix_f16_lossless": {
+      "p1024_5_continuations": {
+        "cache_off": {"ttft_p50_ms": 359.99, "ttft_p95_ms": 435.93},
+        "full_snapshot": {"entries": 3, "used_bytes": 180117504, "restore_p50_ms": 4.87, "ttft_p50_ms": 90.8, "ttft_p95_ms": 91.79},
+        "swa_tail": {"entries": 3, "used_bytes": 114253824, "restore_p50_ms": 3.68, "ttft_p50_ms": 84.49, "ttft_p95_ms": 86.55}
+      },
+      "p8192_5_continuations": {
+        "cache_off": {"ttft_p50_ms": 3376.22, "ttft_p95_ms": 3413.03},
+        "full_snapshot": {"entries": 2, "used_bytes": 943480832, "evictions": 9, "restored": [8192, 0, 0, 0, 0], "ttft_p50_ms": 3442.83, "ttft_p95_ms": 3497.72},
+        "swa_tail": {"entries": 3, "used_bytes": 466575360, "evictions": 5, "restored": [8192, 8192, 8192, 8192, 8192], "restore_p50_ms": 15.6, "ttft_p50_ms": 196.56, "ttft_p95_ms": 247.31}
+      },
+      "p32768_3_continuations": {
+        "cache_off": {"ttft_p50_ms": 26965.37, "ttft_p95_ms": 27016.8},
+        "full_snapshot": {"entries": 0, "used_bytes": 0, "skips_oversize": 7, "restored": [0, 0, 0], "ttft_p50_ms": 26789.97},
+        "swa_tail": {"entries": 1, "used_bytes": 558555136, "skips_oversize": 0, "evictions": 6, "restored": [32768, 0, 0], "note": "admitted P32768 FP16 cleanly inside default 1 GiB budget (round 0 restored=32768; round 0 P32768+32 evicted P32768 under 1 GiB cap)"}
+      }
+    },
+    "p32768_q8_0_balanced": {
+      "full_snapshot": {"entries": 1, "used_bytes": 999919872, "restore_ms": 106.42, "restored": 32768, "ttft_ms": 576.18},
+      "swa_tail": {"entries": 3, "used_bytes": 889753344, "restore_ms": 31.48, "restored": 32768, "ttft_ms": 319.85}
+    }
+  },
+  "gate_3_issue277_gemma4_mtp_pick_record": {
+    "model": "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+    "draft": "gemma-4-26B-A4B-it-Q4_0-MTP.gguf",
+    "cards": "4,5",
+    "tp4_status": "not_applicable (Gemma-4 26B-A4B ff_full=2112 -> ff_loc=528 fails block-32 alignment on TP=4 cleanly with rc=2; offline 4-rank shard tests pass)",
+    "tp2_spec2_code": {
+      "pick0_tok_s": 142.58,
+      "pick1_tok_s": 143.01,
+      "delta_pct": 0.3,
+      "prof_lmhead_pick0_ms": 1.691,
+      "prof_lmhead_pick1_ms": 1.582,
+      "zero_ulp_exact_vs_spec0": true
+    },
+    "tp2_spec4_abba_3_prompts": {
+      "pick0_mean_tok_s": 146.11,
+      "pick1_mean_tok_s": 146.75,
+      "delta_pct": 0.44,
+      "pick0_mean_ms": 905.63,
+      "pick1_mean_ms": 901.72,
+      "delta_ms": -3.91,
+      "prof_lmhead_pick0_ms": 3.33,
+      "prof_lmhead_pick1_ms": 3.12,
+      "prof_lmhead_reduction_pct": 6.31,
+      "accept_code": "92/136 (67.6%), 3.63 tok/step",
+      "accept_math": "97/120 (80.8%), 4.23 tok/step",
+      "accept_prose": "77/198 (38.9%), 2.54 tok/step",
+      "zero_ulp_exact_vs_spec0": true
+    },
+    "default_promotion_decision": "Kept B70_GEMMA4_MTP_PICK_RECORD default false (opt-in =1) because +0.44% ABBA wall delta < +0.5% threshold; post-flip TP2 smoke confirmed pick_rec=off (172.58 tok/s) == pick_rec=on (174.31 tok/s) 0-ULP."
+  }
+}
