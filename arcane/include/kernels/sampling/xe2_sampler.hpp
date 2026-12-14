@@ -883,6 +883,19 @@ struct LocalTopKKernel {
         }
     }
 };
+
+// Wave-20D (#288): gather up to ARCANE_SPARSE_MASK_MAX allowed FP32 logits per row.
+struct SparseMaskGatherKernel {
+    const float* logits;
+    const uint32_t* flat_idx;
+    float* out;
+    uint32_t count;
+    B70_SAMPLER_PROPS
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t k = it.get_global_linear_id();
+        if (k < count) out[k] = logits[flat_idx[k]];
+    }
+};
 #undef B70_SAMPLER_PROPS
 
 // ---- launchers (all rows in one launch)
@@ -992,6 +1005,21 @@ inline sycl::event launch_local_topk(sycl::queue& q, const float* logits, uint32
 // out[m] = sampled id, or kNoToken if the row has no live logit.
 struct RankLogits { sycl::queue* q; float* logits; uint32_t local_V; uint32_t vocab_offset; };
 
+inline void launch_sparse_mask_gather(sycl::queue& q, const float* logits, const uint32_t* flat_idx,
+                                      float* out, uint32_t count) {
+#if defined(SYCL_LANGUAGE_VERSION) && !defined(B70_SHARED_HOST_ONLY)
+    if (!q.is_in_order() || !logits || !flat_idx || !out)
+        throw std::invalid_argument("sparse mask gather requires an in-order queue and non-null buffers");
+    if (!count) return;
+    const size_t global = ((size_t(count) + 63u) / 64u) * 64u;
+    q.parallel_for(sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(64)),
+                   SparseMaskGatherKernel{logits, flat_idx, out, count});
+#else
+    (void)q; (void)logits; (void)flat_idx; (void)out;
+    if (count) throw std::logic_error("launch_sparse_mask_gather requires SYCL");
+#endif
+}
+
 template <class T>
 struct SamplerDevBuf {
     sycl::queue* q = nullptr; T* p = nullptr;
@@ -1047,6 +1075,7 @@ struct RankScratch {
         hist.release(q); hn.release(q); ban.release(q); rm.release(q); gmax.release(q); cut.release(q);
         pos.release(q); mass.release(q); best.release(q); cand.release(q); cand_n.release(q);
         d_mask.release(q);
+        d_sparse_idx.release(q); d_sparse_val.release(q);
     }
     RankScratch(const RankScratch&) = delete;
     RankScratch& operator=(const RankScratch&) = delete;
@@ -1054,17 +1083,18 @@ struct RankScratch {
         return hist.cap * sizeof(int32_t) + hn.cap * sizeof(int32_t) + ban.cap * sizeof(int32_t) +
                rm.cap * sizeof(RowMax) + gmax.cap * sizeof(float) + cut.cap * sizeof(uint64_t) +
                pos.cap * sizeof(uint64_t) + mass.cap * sizeof(MassCount) + best.cap * sizeof(ScoredTok) +
-               cand.cap * sizeof(Cand) + (cand_n.cap + d_mask.cap) * sizeof(uint32_t);
+               cand.cap * sizeof(Cand) + (cand_n.cap + d_mask.cap + d_sparse_idx.cap) * sizeof(uint32_t) +
+               d_sparse_val.cap * sizeof(float);
     }
     sycl::queue q;
     SamplerGrowBuf<int32_t> hist, hn, ban;
     SamplerGrowBuf<RowMax> rm;
-    SamplerGrowBuf<float> gmax;
+    SamplerGrowBuf<float> gmax, d_sparse_val;
     SamplerGrowBuf<uint64_t> cut, pos;
     SamplerGrowBuf<MassCount> mass;
     SamplerGrowBuf<ScoredTok> best;
     SamplerGrowBuf<Cand> cand;
-    SamplerGrowBuf<uint32_t> cand_n, d_mask;
+    SamplerGrowBuf<uint32_t> cand_n, d_mask, d_sparse_idx;
 };
 
 // Per-owner (e.g. per ModelGraph) scratch: rank i's buffers live on ranks[i]'s queue. sample_rows_tp holds mu
@@ -1073,6 +1103,11 @@ struct SamplerScratch {
     // Host staging shares the device pool's lock and drain guards. Resize to
     // the actual row count on each call, reusing storage across decode steps.
     struct Host {
+        struct SparseItem {
+            uint32_t rank, gid, val_pos;
+            float val;
+            bool rep_seen;
+        };
         std::vector<int32_t> hn, hist;
         std::vector<RowMax> rm, gm;
         std::vector<float> gmax;
@@ -1086,6 +1121,13 @@ struct SamplerScratch {
         std::vector<uint64_t> bisect_cuts, bisect_targets, bisect_res;
         std::vector<MassCount> bisect_acc;
         std::vector<uint8_t> needs_bisect, bisect_active;
+
+        // Sparse constrained-mask staging (Issue #288).
+        std::vector<SparseItem> sparse_items;
+        std::vector<size_t> sparse_row_end;
+        std::vector<std::vector<uint32_t>> sparse_idx;
+        std::vector<std::vector<float>> sparse_val;
+        std::vector<ShardView> sparse_shards;
 
         // PromptLookup batches greedy rows, but samples penalized or
         // stochastic rows one at a time (including their accepted ancestors).
@@ -1164,6 +1206,18 @@ inline bool tp_narrow_bisect_enabled() {
     return on;
 }
 
+// Default-on (Wave-20D / #288): exact sparse logit gather for small allowed-token
+// bitsets on real LLM vocabularies. Set ARCANE_SPARSE_MASK_MAX=0 to force dense masking.
+inline uint32_t sparse_mask_max() noexcept {
+    const char* value = std::getenv("ARCANE_SPARSE_MASK_MAX");
+    if (!value || !value[0]) return 256u;
+    if (std::strcmp(value, "false") == 0 || std::strcmp(value, "off") == 0) return 0u;
+    char* end = nullptr;
+    const long v = std::strtol(value, &end, 10);
+    if (!end || *end != '\0' || v <= 0) return 0u;
+    return v > 1024 ? 1024u : uint32_t(v);
+}
+
 inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
                            const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
                            uint32_t* out, SamplerScratch* scratch = nullptr, const AllowedMaskRows* masks = nullptr) {
@@ -1174,6 +1228,8 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     for (const auto& r : ranks) {
         if (!r.q || !r.logits) throw std::invalid_argument("sample_rows_tp: missing rank logits");
         if (!r.q->is_in_order()) throw std::invalid_argument("sample_rows_tp: requires in-order queues");
+        validate_shard({r.logits, r.local_V, r.vocab_offset});
+        validate_sampler_extent(M, r.local_V, sizeof(float));
         vocab += r.local_V;
     }
     if (vocab > kNoToken) throw std::overflow_error("sampler vocabulary exceeds live-count capacity");
@@ -1204,9 +1260,123 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     // The mask upload, penalties and global row max share the same in-order
     // queues and scratch lock. No extra wait, even on the greedy path. Drain
     // pending reads of the borrowed host rows on any exceptional exit.
+    const bool has_ban = p.banned_tokens && p.n_banned > 0;
     DrainOnException mask_drain{ranks};
     if (masks) {
         masks->validate(M);
+        const uint32_t sp_max = sparse_mask_max();
+        if (sp_max > 0 && vocab > std::max<uint64_t>(uint64_t(sp_max) * 16u, 4095u)) {
+            bool all_sparse = true;
+            for (const auto& r : ranks) {
+                if (r.local_V > 0 && uint64_t(M) * r.local_V > UINT32_MAX) { all_sparse = false; break; }
+            }
+            if (all_sparse) {
+                host.sparse_idx.resize(R);
+                host.sparse_val.resize(R);
+                for (size_t i = 0; i < R; ++i) host.sparse_idx[i].clear();
+                host.sparse_items.clear();
+                host.sparse_row_end.resize(M);
+                const uint32_t active_words = mask_words(masks->bits);
+                for (uint32_t m = 0; m < M && all_sparse; ++m) {
+                    const auto row_words = masks->words.subspan(size_t(m) * masks->stride, active_words);
+                    uint32_t row_allowed = 0;
+                    for (size_t i = 0; i < R && all_sparse; ++i) {
+                        const auto& r = ranks[i];
+                        const uint64_t end64 = std::min<uint64_t>(uint64_t(r.vocab_offset) + r.local_V, masks->bits);
+                        if (end64 <= r.vocab_offset) continue;
+                        const uint32_t lo = r.vocab_offset, hi = uint32_t(end64);
+                        const uint32_t w0 = lo >> 5u, w1 = (hi - 1u) >> 5u;
+                        for (uint32_t wi = w0; wi <= w1; ++wi) {
+                            uint32_t word = row_words[wi];
+                            if (wi == w0) word &= (~0u << (lo & 31u));
+                            if (wi == w1) {
+                                const uint32_t keep_bits = ((hi - 1u) & 31u) + 1u;
+                                if (keep_bits < 32u) word &= ((1u << keep_bits) - 1u);
+                            }
+                            while (word) {
+                                const uint32_t b = uint32_t(std::countr_zero(word));
+                                word &= (word - 1u);
+                                if (row_allowed >= sp_max) { all_sparse = false; break; }
+                                ++row_allowed;
+                                const uint32_t gid = (wi << 5u) + b;
+                                const uint32_t vpos = uint32_t(host.sparse_idx[i].size());
+                                host.sparse_idx[i].push_back(uint32_t(m * uint64_t(r.local_V) + (gid - r.vocab_offset)));
+                                host.sparse_items.push_back({uint32_t(i), gid, vpos, 0.0f, false});
+                            }
+                            if (!all_sparse) break;
+                        }
+                    }
+                    host.sparse_row_end[m] = host.sparse_items.size();
+                }
+            }
+            if (all_sparse) {
+                {
+                    DrainOnException sparse_drain{ranks};
+                    for (size_t i = 0; i < R; ++i) {
+                        if (host.sparse_idx[i].empty()) continue;
+                        const auto& r = ranks[i];
+                        const uint32_t cnt = uint32_t(host.sparse_idx[i].size());
+                        host.sparse_val[i].resize(cnt);
+                        uint32_t* d_idx = sc[i]->d_sparse_idx.get(*r.q, cnt);
+                        float* d_val = sc[i]->d_sparse_val.get(*r.q, cnt);
+                        r.q->memcpy(d_idx, host.sparse_idx[i].data(), size_t(cnt) * sizeof(uint32_t));
+                        launch_sparse_mask_gather(*r.q, r.logits, d_idx, d_val, cnt);
+                        r.q->memcpy(host.sparse_val[i].data(), d_val, size_t(cnt) * sizeof(float));
+                    }
+                    for (size_t i = 0; i < R; ++i) ranks[i].q->wait_and_throw();
+                }
+                auto by_gid = [](const SamplerScratch::Host::SparseItem& a, const SamplerScratch::Host::SparseItem& b) {
+                    return a.gid < b.gid;
+                };
+                size_t row_b0 = 0;
+                for (uint32_t m = 0; m < M; ++m) {
+                    const size_t row_b1 = host.sparse_row_end[m];
+                    auto items_begin = host.sparse_items.begin() + ptrdiff_t(row_b0);
+                    auto items_end = host.sparse_items.begin() + ptrdiff_t(row_b1);
+                    row_b0 = row_b1;
+                    for (auto it = items_begin; it != items_end; ++it)
+                        it->val = host.sparse_val[it->rank][it->val_pos];
+                    if (p.has_rep() || has_ban) std::sort(items_begin, items_end, by_gid);
+                    if (p.has_rep() && p.repetition_last_n != 0) {
+                        const auto& h = rows_hist[m];
+                        const size_t win = p.repetition_last_n < 0 ? h.size() : std::min<size_t>(h.size(), size_t(p.repetition_last_n));
+                        const size_t h0 = h.size() - win;
+                        for (size_t j = h0; j < h.size(); ++j) {
+                            const int32_t t = h[j];
+                            if (t < 0) continue;
+                            SamplerScratch::Host::SparseItem key{};
+                            key.gid = uint32_t(t);
+                            auto eq = std::equal_range(items_begin, items_end, key, by_gid);
+                            for (auto it = eq.first; it != eq.second; ++it) {
+                                if (!it->rep_seen) {
+                                    it->rep_seen = true;
+                                    it->val = apply_rep(it->val, p.repetition_penalty);
+                                }
+                            }
+                        }
+                    }
+                    if (has_ban) {
+                        for (int32_t j = 0; j < p.n_banned; ++j) {
+                            const int32_t t = p.banned_tokens[j];
+                            if (t < 0) continue;
+                            SamplerScratch::Host::SparseItem key{};
+                            key.gid = uint32_t(t);
+                            auto eq = std::equal_range(items_begin, items_end, key, by_gid);
+                            for (auto it = eq.first; it != eq.second; ++it)
+                                it->val = -std::numeric_limits<float>::infinity();
+                        }
+                    }
+                    host.sparse_shards.clear();
+                    for (auto it = items_begin; it != items_end; ++it)
+                        host.sparse_shards.push_back(ShardView{&it->val, 1, it->gid});
+                    const uint32_t tok = host.sparse_shards.empty() ? kNoToken
+                                                                    : sample_tp_reference(host.sparse_shards, p, abs_pos[m]);
+                    if (m == 0) check_masked_token(tok);
+                    out[m] = tok;
+                }
+                return;
+            }
+        }
         pool.mask_words = masks->stride;
         const size_t count = size_t(M) * pool.mask_words;
         // Experimental A/B only; leave unmasked, TP1 and multirow paths unchanged.
@@ -1231,7 +1401,6 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     }
 
     // 1) repetition penalty + bans (in place, every rank).
-    const bool has_ban = p.banned_tokens && p.n_banned > 0;
     if (p.has_rep() || has_ban) {
         uint32_t stride = 1;
         auto& hn = host.hn;

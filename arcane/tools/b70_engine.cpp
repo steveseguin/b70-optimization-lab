@@ -2174,7 +2174,7 @@ int main(int argc, char** argv) {
     }
 
     // Wave-12A: validate Gemma-4 + --draft <gemma4-assistant MTP gguf> BEFORE --print-dispatch so invalid
-    // invocations always exit 2. Depth: --spec 1..4, else --mtp 0..4, else 3.
+    // invocations always exit 2. Depth: --spec 1..4, else --mtp 0..4, else 4 (Wave-20D #259).
     // Wave-12C: qwen35 + --draft <mtp-Qwen3.8-*.gguf> (official blk.N nextn drafter), one sequence, TP 1/2/4.
     int gemma_mtp_k = 0;
     int qwen35_mtp_k = 0;
@@ -2213,7 +2213,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: Gemma-4 MTP drafting runs one sequence (--slots 1, no --wide-bench)\n");
             return 2;
         }
-        gemma_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);
+        gemma_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 4);
     }
 
     if (detected_arch == "deepseek41" && !p2p_explicit) {

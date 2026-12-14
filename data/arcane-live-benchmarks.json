@@ -1,10 +1,10 @@
 {
-  "version": "v2.0c",
-  "wave": "Wave-20C",
-  "timestamp_utc": "2026-12-14T09:53:00+00:00",
-  "commit": "9709eea4b3",
+  "version": "v2.0d",
+  "wave": "Wave-20D",
+  "timestamp_utc": "2026-12-14T11:14:00+00:00",
+  "commit": null,
   "date": "2026-12-14",
-  "latest_receipt": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -513,6 +513,14 @@
       "wave": "Wave-20C",
       "timestamp_utc": "2026-12-14T09:53:00+00:00",
       "commit": "9709eea4b3"
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json",
+      "sha256": "77ab781c81553133fe59f6387c0f64f297075df11cafe752522568738ebc1088",
+      "version": "v2.0d",
+      "wave": "Wave-20D",
+      "timestamp_utc": "2026-12-14T11:14:00+00:00",
+      "commit": null
     }
   ],
   "architectures": {
@@ -8799,6 +8807,168 @@
         "all_sha_match_k0_greedy_and_temp06_seed42": true,
         "unsharded": true,
         "exact_internal_0ulp_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_a_sparse_sampler_288/live_2x_qwen4_xebit4_abba/search_flights_greedy",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "dense_0_tok_s": 466.6,
+        "sparse_default_tok_s": 464.76
+      },
+      "checks": {
+        "all_4_visits_0ulp_parity": true,
+        "all_schema_json_valid": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_a_sparse_sampler_288/live_2x_qwen4_xebit4_abba/search_flights_sampled",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "dense_0_tok_s": 499.25,
+        "sparse_default_tok_s": 489.59
+      },
+      "checks": {
+        "all_4_visits_0ulp_parity": true,
+        "all_schema_json_valid": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_a_sparse_sampler_288/live_2x_qwen4_xebit4_abba/classification_greedy",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "dense_0_tok_s": 339.59,
+        "sparse_default_tok_s": 339.57
+      },
+      "checks": {
+        "all_4_visits_0ulp_parity": true,
+        "all_schema_json_valid": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_a_sparse_sampler_288/live_2x_qwen4_xebit4_abba/classification_sampled",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "dense_0_tok_s": 290.12,
+        "sparse_default_tok_s": 282.69
+      },
+      "checks": {
+        "all_4_visits_0ulp_parity": true,
+        "all_schema_json_valid": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_a_sparse_sampler_288/live_2x_qwen4_xebit4_abba/unmasked_greedy",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "dense_0_tok_s": 505.23,
+        "sparse_default_tok_s": 492.23
+      },
+      "checks": {
+        "all_4_visits_0ulp_parity": true,
+        "all_schema_json_valid": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_a_sparse_sampler_288/live_2x_qwen4_xebit4_abba/unmasked_sampled",
+      "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2 (spec=7)",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "dense_0_tok_s": 446.02,
+        "sparse_default_tok_s": 437.38
+      },
+      "checks": {
+        "all_4_visits_0ulp_parity": true,
+        "all_schema_json_valid": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_b_gemma4_default_k4_and_budget_cap_259/abba_1x_card0/cap_256",
+      "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "old_k3_nocap_mean_tok_s": 149.83,
+        "new_k4_cap_mean_tok_s": 159.99
+      },
+      "checks": {
+        "all_0ulp_parity_vs_k0": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_b_gemma4_default_k4_and_budget_cap_259/abba_1x_card0/cap_32",
+      "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "old_k3_nocap_mean_tok_s": 117.88,
+        "new_k4_cap_mean_tok_s": 118.24
+      },
+      "checks": {
+        "all_0ulp_parity_vs_k0": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_b_gemma4_default_k4_and_budget_cap_259/abba_1x_card0/cap_8",
+      "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "old_k3_nocap_mean_tok_s": 88.86,
+        "new_k4_cap_mean_tok_s": 109.53
+      },
+      "checks": {
+        "all_0ulp_parity_vs_k0": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_b_gemma4_default_k4_and_budget_cap_259/abba_2x_cards01/cap_256",
+      "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "old_k3_nocap_mean_tok_s": 193.52,
+        "new_k4_cap_mean_tok_s": 220.1
+      },
+      "checks": {
+        "all_0ulp_parity_vs_k0": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_b_gemma4_default_k4_and_budget_cap_259/abba_2x_cards01/cap_32",
+      "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "old_k3_nocap_mean_tok_s": 173.39,
+        "new_k4_cap_mean_tok_s": 189.08
+      },
+      "checks": {
+        "all_0ulp_parity_vs_k0": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.0d-sparse-sampler288-gemma4-mtp259-receipts.json#/track_b_gemma4_default_k4_and_budget_cap_259/abba_2x_cards01/cap_8",
+      "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP",
+      "cards": "2x",
+      "mode": null,
+      "metrics": {
+        "old_k3_nocap_mean_tok_s": 136.48,
+        "new_k4_cap_mean_tok_s": 148.57
+      },
+      "checks": {
+        "all_0ulp_parity_vs_k0": true
       }
     }
   ],

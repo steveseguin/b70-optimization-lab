@@ -88,7 +88,7 @@ std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const st
     clear_env_var("B70_GEMMA4_MTP_DRAFT");
     clear_env_var("B70_GEMMA4_MTP_K");
     clear_env_var("B70_GEMMA4_VISION_PATH");
-    int k = 3;
+    int k = 4;
     if (!draft.empty() && !ks.empty()) {
         char* end = nullptr;
         const long v = std::strtol(ks.c_str(), &end, 10);

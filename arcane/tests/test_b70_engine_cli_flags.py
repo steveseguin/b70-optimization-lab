@@ -28,10 +28,17 @@ def host_source():
     # Omit the serve/benchmark functions and stop before model or device setup.
     end = src.index("#if defined(__linux__)", src.index("std::vector<int32_t> cli_tokens"))
     parser = src[:src.index("static bool serve_host_cache_active")] + src[src.index("static std::string path_basename"):end]
+    dispatch_check = src[src.index("int gemma_mtp_k = 0;"):src.index("#if defined(__linux__)\n    if (p2p_explicit)")]
     start = src.index("auto t0 =", src.index("auto run_loaded ="))
     generation = src[start:src.index('std::printf("TOKENS ', start)]
     # Echo the prompt's first token so a prompt of 2 gives immediate EOS. Each timed interval is 10 ms.
     return parser + r"""
+    if (const char* ta = std::getenv("TEST_DETECTED_ARCH"); ta && *ta) {
+        const std::string detected_arch(ta);
+        const std::string cards_joined = "0";
+        const int dsv41_spec_k = 0, effective_lookup_k = 0;
+        """ + dispatch_check + r"""
+    }
     if (cli_tokens.empty()) return 0;
     const auto& prompt = cli_tokens;
     const std::vector<int32_t> chat_stops;
@@ -65,11 +72,22 @@ class EngineCliTest(unittest.TestCase):
                         *include_flags(), f"-I{ARCANE / 'tools'}", "-x", "c++", "-", "-o", str(cls.exe)],
                        input=host_source(), text=True, check=True)
 
-    def cli(self, *args, code=0):
-        proc = subprocess.run([self.exe, "--model", "fake.gguf", *args], env={}, capture_output=True,
+    def cli(self, *args, code=0, env=None):
+        proc = subprocess.run([self.exe, "--model", "fake.gguf", *args], env=env or {}, capture_output=True,
                               text=True, timeout=5)
         self.assertEqual(proc.returncode, code, proc.stderr)
         return proc
+
+    def test_gemma4_default_mtp_depth(self):
+        p4 = self.cli("--draft", "d.gguf", "--print-dispatch", env={"TEST_DETECTED_ARCH": "gemma4"})
+        self.assertIn(" spec=4 ", p4.stdout)
+        p3 = self.cli("--draft", "d.gguf", "--spec", "3", "--print-dispatch", env={"TEST_DETECTED_ARCH": "gemma4"})
+        self.assertIn(" spec=3 ", p3.stdout)
+        p2 = self.cli("--draft", "d.gguf", "--mtp", "2", "--print-dispatch", env={"TEST_DETECTED_ARCH": "gemma4"})
+        self.assertIn(" spec=2 ", p2.stdout)
+        self.cli("--draft", "d.gguf", "--spec", "5", "--print-dispatch", code=2, env={"TEST_DETECTED_ARCH": "gemma4"})
+        pq = self.cli("--draft", "d.gguf", "--print-dispatch", env={"TEST_DETECTED_ARCH": "qwen35"})
+        self.assertIn(" spec=3 ", pq.stdout)
 
     def test_caller_flags(self):
         planner = ast.parse((ARCANE.parent / "cli/b70_cli/planner.py").read_text())

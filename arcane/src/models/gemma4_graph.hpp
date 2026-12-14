@@ -993,10 +993,19 @@ public:
         }
     }
 
+    void prepare_kv_append(size_t /*rows*/, int max_new = 0) override {
+#ifndef B70_XE_LPG
+        if (max_new <= 0) mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
+#else
+        (void)max_new;
+#endif
+    }
+
     void reset() override {
         cur_pos = 0;
 #ifndef B70_XE_LPG
         mtp_h_valid_ = false;
+        mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
 #endif
         wide_slot_len.fill(0);
         hc.on_reset();
@@ -1100,6 +1109,7 @@ public:
         // A full prefix hit returns the cached next token without a forward pass: no target h row then, and the
         // first generation step runs plain (that step captures h). forward_chunk re-validates it otherwise.
         mtp_h_valid_ = false;
+        mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
 #endif
         hc.last = {};
         if (n == 0) return -1;
@@ -1596,7 +1606,13 @@ public:
         out_tokens.clear();
         if (max_new <= 0) return;
         const int P = cur_pos;
-        int k = std::min({mtp_ ? mtp_k_ : 0, max_new - 1, slot_ctx - P - 1});
+        const long long req_budget = mtp_req_tokens_ + max_new;
+        int eff_k = mtp_ ? mtp_k_ : 0;
+        if (mtp_budget_cap_ && eff_k > 0) {
+            if (req_budget <= 8) eff_k = std::min(eff_k, tp > 1 ? 2 : 1);
+            else if (tp == 1 && req_budget <= 32) eff_k = std::min(eff_k, 3);
+        }
+        int k = std::min({eff_k, max_new - 1, slot_ctx - P - 1});
         if (!mtp_h_valid_ || P <= 0 || k <= 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));   // its own decode prof step
             if (mtp_) { ++mtp_req_steps_; ++mtp_req_tokens_; }
@@ -2057,6 +2073,7 @@ private:
 #ifndef B70_XE_LPG
     std::unique_ptr<Gemma4Mtp> mtp_;   // device buffers belong to dev (declared earlier, destroyed later)
     int mtp_k_ = 0;
+    const bool mtp_budget_cap_ = env_flag("B70_GEMMA4_MTP_BUDGET_CAP", true);
     bool mtp_h_valid_ = false;
     bool spec_stats_ = false;
     long long mtp_req_steps_ = 0, mtp_req_drafted_ = 0, mtp_req_accepted_ = 0, mtp_req_tokens_ = 0;
