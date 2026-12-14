@@ -55,6 +55,7 @@
 #include <process.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -961,6 +962,62 @@ private:
 #endif
 };
 
+// A stable sibling shared by cooperating writers. Never unlink it on release: a waiter
+// may already hold an open handle to its inode. Only committed directory mutations
+// take this lock; staging, hashing, and reading/checking checkpoints stay outside it.
+class StoreMutationLock {
+public:
+    explicit StoreMutationLock(const fs::path& dir) {
+        const auto path = dir / ".arcane-prefix-cache.lock";
+#ifdef _WIN32
+        file_ = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file_ == INVALID_HANDLE_VALUE) fail(path, ::GetLastError(), std::system_category());
+        OVERLAPPED range{};
+        if (!::LockFileEx(file_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range)) {
+            const auto error = ::GetLastError();
+            ::CloseHandle(file_);
+            fail(path, error, std::system_category());
+        }
+#else
+        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd_ < 0) fail(path, errno, std::generic_category());
+        int rc;
+        do { rc = ::flock(fd_, LOCK_EX); } while (rc < 0 && errno == EINTR);
+        if (rc < 0) {
+            const int error = errno;
+            ::close(fd_);
+            fail(path, error, std::generic_category());
+        }
+#endif
+    }
+
+    StoreMutationLock(const StoreMutationLock&) = delete;
+    StoreMutationLock& operator=(const StoreMutationLock&) = delete;
+
+    ~StoreMutationLock() {
+#ifdef _WIN32
+        OVERLAPPED range{};
+        (void)::UnlockFileEx(file_, 0, 1, 0, &range);
+        (void)::CloseHandle(file_);
+#else
+        (void)::close(fd_);
+#endif
+    }
+
+private:
+    [[noreturn]] static void fail(const fs::path& path, int error, const std::error_category& category) {
+        throw fs::filesystem_error("cannot lock prefix checkpoint directory", path, std::error_code(error, category));
+    }
+
+#ifdef _WIN32
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
 struct StoreConfig {
     fs::path dir;
     uint64_t max_bytes = kDefaultMaxBytes;
@@ -1030,6 +1087,7 @@ public:
             const Digest d = h.finish();
             if (!f.write(d.data(), d.size()) || !f.close()) throw std::runtime_error("cannot write " + tmp.string());
         }
+        const StoreMutationLock mutation(cfg_.dir);
         auto entries = list_entries();
         uint64_t total = 0;
         for (const auto& e : entries)
@@ -1136,6 +1194,8 @@ public:
 
     // 1 when the entry existed and was removed, 0 when there was none.
     int remove(std::string_view id) {
+        if (!fs::exists(cfg_.dir)) return 0;
+        const StoreMutationLock mutation(cfg_.dir);
         std::error_code ec;
         const bool removed = fs::remove(entry_path(cfg_.dir, id), ec);
         if (ec) throw fs::filesystem_error("cannot remove the entry", entry_path(cfg_.dir, id), ec);
@@ -1144,6 +1204,8 @@ public:
 
     // Removes every entry (ckpt_<64 hex>.arcpckp) and nothing else.
     int purge() {
+        if (!fs::exists(cfg_.dir)) return 0;
+        const StoreMutationLock mutation(cfg_.dir);
         int n = 0;
         for (const auto& e : list_entries()) {
             std::error_code ec;
