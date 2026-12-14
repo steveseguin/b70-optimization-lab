@@ -244,6 +244,14 @@ inline bool valid(uint32_t type, const uint8_t* W, const float* X, float* Y,
     }
 }
 
+// Shapes where overriding M8 select_cfg with {2, 1, 4} (MT_M=4) beat M8 on B70:
+// - Q5_K ffn_down_shexp (5120x2304): 1.66x-2.01x for M >= 16 (avoids Q5_K K=1280 -24% loss).
+// - Q6_K attn_q_b (32768x1280): +13.8-19.5% for M >= 64 (M8 already picks MT_M=4 for K >= 2048).
+inline constexpr bool mt_wins(uint32_t type, int N, int K, int M) {
+    return (type == GGML_Q5_K && N >= 4096 && K >= 2048 && K <= 4096 && M >= 16) ||
+           (type == GGML_Q6_K && N >= 4096 && K < 2048 && M >= 64);
+}
+
 // Match the dense multi-panel schedule even for shapes whose usual M8
 // configuration has a different K split. Return the first unscheduled row.
 template<class Submit>
@@ -319,12 +327,12 @@ struct EsimdDsv41KQuantGroupedWoAKernel {
         const size_t row = rows ? size_t(l.row()) : 0;
         const float* xp = X + row * kquant::x_pitch + g * K;
         float* yp = Y + row * kquant::y_pitch + g * N;
-        const unsigned height = unsigned(std::max(1, rows)) - 1u;
         es::simd<float, 128> acc[2];
         acc[0] = 0.0f;
         acc[1] = 0.0f;
         dp::dense_blocks(l, W + size_t(g) * group_bytes, N, nb, [&](int b) SYCL_ESIMD_FUNCTION {
             if (!rows) return;
+            const unsigned height = static_cast<unsigned>(rows - 1);
             #pragma nounroll
             for (int s = 0; s < 8; ++s) {
                 const kquant::Subgroup sg{s};

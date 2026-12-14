@@ -237,6 +237,16 @@ void cpu_tests() {
         const int rem = M % 32;
         check(next == tail && M - tail == (rem < 16 ? rem : rem >= 24 ? rem - 24 : 0), "tail extent");
     }
+    check(!kquant::mt_wins(GGML_Q5_K, 32768, 1280, 256), "skip Q5_K attn_q_b regression");
+    check(kquant::mt_wins(GGML_Q5_K, 5120, 2304, 16) && !kquant::mt_wins(GGML_Q5_K, 5120, 2304, 15),
+          "Q5_K ffn_down_shexp win");
+    check(!kquant::mt_wins(GGML_Q5_K, 5120, 8192, 256) && !kquant::mt_wins(GGML_Q5_K, 2304, 5120, 256),
+          "skip Q5_K shapes already MT4 or narrow");
+    check(!kquant::mt_wins(GGML_Q6_K, 32768, 1280, 63) && kquant::mt_wins(GGML_Q6_K, 32768, 1280, 64),
+          "Q6_K attn_q_b M>=64 win");
+    check(!kquant::mt_wins(GGML_Q6_K, 5120, 2304, 256) && !kquant::mt_wins(GGML_Q6_K, 5120, 8192, 256) &&
+              !kquant::mt_wins(GGML_Q6_K, 2304, 5120, 256),
+          "skip Q6_K shapes where M8 uses MT4");
     std::printf("CPU checks=%d failures=0\n", checks);
 }
 

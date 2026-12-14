@@ -282,6 +282,7 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
     if (xmx_packed) {
         if (w.type == GGML_Q5_K || w.type == GGML_Q6_K) {
             if (fast_kquant_prefill && M >= 16 && !verify_mode_on() &&
+                dsv41_fast::kquant::mt_wins(w.type, w.N, w.K, M) &&
                 dsv41_fast::launch_dsv41_kquant_prefill_mt(q, w.type, w.ptr, x, y, w.N, w.K, M))
                 return;
             // Raw kernels cannot read the in-place XMX tiles.
