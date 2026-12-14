@@ -468,7 +468,9 @@ public:
     bool tp_p2p_req = false;        // tp > 1 && B70_TP_P2P: two-phase d_partial allocated
     bool tp_p2p_on = false;         // ... and every card pair mapped (TPAllReduce::init_p2p succeeded)
     bool mtp_kv_rank0 = false;      // TP > 1: the drafter's shared K/V layers (and their readers) run whole on rank 0
-    size_t partial_elems = 0;       // FP32 elements per d_partial phase: (MoE ? 2 : 1) * MAX_PREFILL_CHUNK * E
+    size_t allreduce_elems = 0;     // FP32 elements reduced per phase: (MoE ? 2 : 1) * MAX_PREFILL_CHUNK * E
+    size_t partial_elems = 0;       // allreduce_elems (+ 64B-aligned Wave-20C MTP P2P pick mailbox tail)
+    size_t mtp_p2p_box_off = 0;     // phase-0 offset for Wave-20C MTP P2P pick mailbox (0 if unreserved)
 
     DevWeight tok_embd;
     DevWeight lm_head;               // rank 0's head: the whole vocab, or rows [0, v_local) when lm_shard
@@ -910,10 +912,18 @@ public:
         // TP > 1: the direct GPU P2P allreduce double-buffers d_partial (2 * partial_elems per card; the MoE layer's
         // packed [dense | MoE] collective needs 2 * MAX_PREFILL_CHUNK * E per phase = 5.5 MiB at E = 2816).
         // B70_TP_P2P=0 / --p2p off keeps one buffer and the host AVX-512F path.
-        partial_elems = static_cast<size_t>(has_moe ? 2 : 1) * MAX_PREFILL_CHUNK * cfg.n_embd;
+        allreduce_elems = static_cast<size_t>(has_moe ? 2 : 1) * MAX_PREFILL_CHUNK * cfg.n_embd;
         tp_p2p_req = tp > 1 && tp_p2p_env_enabled() && all_queues_in_order();
         tp_p2p_on = false;
-        if (tp > 1) allreduce.init(tp, partial_elems);
+#ifndef B70_XE_LPG
+        const size_t mtp_box_aligned = (allreduce_elems + 15u) & ~size_t(15);
+        const bool reserve_mtp_box = tp_p2p_req && mtp_kv_rank0;
+        if (reserve_mtp_box) mtp_p2p_box_off = mtp_box_aligned;
+        partial_elems = reserve_mtp_box ? (mtp_p2p_box_off + Gemma4Mtp::kMtpP2pMailboxFloats) : allreduce_elems;
+#else
+        partial_elems = allreduce_elems;
+#endif
+        if (tp > 1) allreduce.init(tp, allreduce_elems);
         auto alloc_rank = [&](auto& rk, DeviceContext& d) {
             const size_t chunk = MAX_PREFILL_CHUNK;
             if (!rk.d_tokens) rk.d_tokens = d.alloc_dev<int32_t>(chunk);
@@ -1531,8 +1541,26 @@ public:
         ti.rms_eps = cfg.rms_eps;
         ti.swa_kv = view(cfg.n_layers - 2);
         ti.full_kv = view(cfg.n_layers - 1);
-        // TP > 1: the drafter's 262K-row lm_head is vocab-sharded over every card (B70_GEMMA4_MTP_LM_SHARD).
-        mtp_ = std::make_unique<Gemma4Mtp>(dev, path, ti, tp > 1 ? &devs : nullptr);
+        // TP > 1: when direct GPU P2P barriers are active, auto-enable vocab-sharding of the drafter's 262K-row lm_head
+        // across TP cards and merge picks directly over P2P (B70_GEMMA4_MTP_LM_SHARD overrides auto).
+        const bool can_mtp_p2p = tp > 1 && tp_p2p_on && allreduce.p2p_gpu_ready && !allreduce.p2p_bf16_storage &&
+                                 mtp_p2p_box_off > 0 &&
+                                 mtp_p2p_box_off + Gemma4Mtp::kMtpP2pMailboxFloats <= allreduce.p2p_cap;
+        mtp_ = std::make_unique<Gemma4Mtp>(dev, path, ti, tp > 1 ? &devs : nullptr, can_mtp_p2p);
+        if (can_mtp_p2p && mtp_->shard_tp > 1) {
+            Gemma4Mtp::P2pPickBoxes boxes{};
+            boxes.n_ranks = tp;
+            for (int r = 0; r < tp; ++r) {
+                const size_t ri = static_cast<size_t>(r);
+                boxes.own_box[ri] = reinterpret_cast<uint32_t*>(allreduce.p2p_own[ri][0] + mtp_p2p_box_off);
+                for (int k = 0; k < tp; ++k) {
+                    const size_t ki = static_cast<size_t>(k);
+                    boxes.peer_box[ri][ki] = reinterpret_cast<uint32_t*>(
+                        const_cast<float*>(allreduce.p2p_src[ri][ki][0] + mtp_p2p_box_off));
+                }
+            }
+            mtp_->init_p2p_pick(boxes);
+        }
         const size_t rows = static_cast<size_t>(kMaxMtpDraft + 1);
         d_vlogits = dev.alloc_dev<float>(rows * static_cast<size_t>(v_local));
         if (lm_shard)
@@ -2259,7 +2287,7 @@ private:
 #endif
         const bool tp1 = tp == 1;
         if (!tp1 && wide) throw std::logic_error("Gemma4: wide batch at TP>1");
-        if (!tp1 && static_cast<size_t>(has_moe ? 2 : 1) * tile_elems > partial_elems)
+        if (!tp1 && static_cast<size_t>(has_moe ? 2 : 1) * tile_elems > allreduce_elems)
             throw std::runtime_error("Gemma4: allreduce rows exceed the partial buffer");
 
         if (wide) {

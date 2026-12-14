@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -189,6 +190,251 @@ inline sycl::event launch_gemma4_mtp_tail_norm(
 }
 // END Wave-15K Gemma4 MTP tail kernel
 
+// BEGIN Wave-20C Gemma4 MTP P2P pick kernels (arcane/tests/test_gemma4_mtp_p2p_pick.py compiles this block verbatim)
+struct alignas(8) Gemma4MtpP2pPickRecord {
+    int32_t id = 0;
+    float val = -1e38f;
+};
+static_assert(sizeof(Gemma4MtpP2pPickRecord) == 8, "Gemma4MtpP2pPickRecord must be 8 bytes");
+
+struct Gemma4MtpP2pLayout {
+    static constexpr int kMaxRanks = 8;
+    static constexpr size_t kMailboxFloats = 4096u;
+    static constexpr int kMaxNormElems = 3584;
+    static constexpr size_t kNormSeqWord = 3584u;
+    static constexpr size_t kPickSlotBase = 3600u;
+    static constexpr size_t kPickSlotStride = 16u;
+    static constexpr size_t kTimeoutWord = 3728u;
+    static constexpr uint32_t kDefaultPollLimit = 18000000u;
+    static_assert(kNormSeqWord <= kPickSlotBase, "MTP P2P norm seq word overlaps pick slots");
+    static_assert(kPickSlotBase + kMaxRanks * kPickSlotStride <= kTimeoutWord,
+                  "MTP P2P timeout word overlaps peer pick slots");
+    static_assert(kTimeoutWord + 16u <= kMailboxFloats, "MTP P2P pick mailbox overflow");
+};
+
+template <int WG>
+inline void gemma4_mtp_pick_wg(
+    const sycl::nd_item<1>& it,
+    const float* L,
+    int V,
+    sycl::local_accessor<float, 1> smax,
+    sycl::local_accessor<int32_t, 1> sidx,
+    int32_t& out_idx,
+    float& out_raw_val
+) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const int tid = static_cast<int>(it.get_local_id(0));
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    for (int i = tid; i < V; i += WG) {
+        const float v = L[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    smax[tid] = best_v;
+    sidx[tid] = best_i;
+    it.barrier(sycl::access::fence_space::local_space);
+    for (int stride = WG / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float ov = smax[tid + stride];
+            const int32_t oi = sidx[tid + stride];
+            if (ov > smax[tid] || (ov == smax[tid] && oi < sidx[tid])) {
+                smax[tid] = ov;
+                sidx[tid] = oi;
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+    }
+    if (tid == 0) {
+        const int32_t idx = sidx[0];
+        const size_t clamped =
+            (idx >= 0 && static_cast<size_t>(idx) < static_cast<size_t>(V)) ? static_cast<size_t>(idx) : 0u;
+        out_idx = idx;
+        out_raw_val = L[clamped];
+    }
+}
+
+struct Gemma4MtpP2pBroadcastNormKernel {
+    static constexpr int WG = 16;
+    const float* d_norm;
+    uint32_t* own_box0;
+    std::array<uint32_t*, Gemma4MtpP2pLayout::kMaxRanks> peer_boxes{};
+    int n_embd;
+    int world;
+    uint32_t seq;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr auto system = sycl::memory_scope::system;
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, system,
+                                      sycl::access::address_space::global_space>;
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const uint32_t timed_out = sycl::group_broadcast(
+            it.get_group(),
+            tid == 0 ? Slot(own_box0[Gemma4MtpP2pLayout::kTimeoutWord]).load(sycl::memory_order::relaxed) : 0u,
+            0);
+        if (timed_out != 0u) return;
+        for (int i = tid; i < n_embd; i += WG) {
+            const uint32_t word = sycl::bit_cast<uint32_t>(d_norm[i]);
+#pragma unroll
+            for (int r = 1; r < Gemma4MtpP2pLayout::kMaxRanks; ++r) {
+                if (r < world) peer_boxes[static_cast<size_t>(r)][i] = word;
+            }
+        }
+        sycl::group_barrier(it.get_group(), sycl::memory_scope::system);
+        if (tid == 0) {
+#pragma unroll
+            for (int r = 1; r < Gemma4MtpP2pLayout::kMaxRanks; ++r) {
+                if (r < world) {
+                    Slot(peer_boxes[static_cast<size_t>(r)][Gemma4MtpP2pLayout::kNormSeqWord])
+                        .store(seq, sycl::memory_order::release);
+                }
+            }
+            sycl::atomic_fence(sycl::memory_order::release, system);
+        }
+    }
+};
+
+struct Gemma4MtpP2pWaitNormKernel {
+    static constexpr int WG = 16;
+    uint32_t* own_box;
+    float* dst_norm;
+    int n_embd;
+    uint32_t seq;
+    uint32_t poll_limit = Gemma4MtpP2pLayout::kDefaultPollLimit;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const int tid = static_cast<int>(it.get_local_id(0));
+        constexpr auto system = sycl::memory_scope::system;
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, system,
+                                      sycl::access::address_space::global_space>;
+        uint32_t failed = 0u;
+        if (tid == 0) {
+            Slot timeout(own_box[Gemma4MtpP2pLayout::kTimeoutWord]);
+            if (timeout.load(sycl::memory_order::relaxed) != 0u) {
+                failed = 1u;
+            } else {
+                Slot seq_slot(own_box[Gemma4MtpP2pLayout::kNormSeqWord]);
+                uint32_t polls = 0;
+                while (static_cast<int32_t>(seq_slot.load(sycl::memory_order::acquire) - seq) < 0) {
+                    if (++polls == poll_limit) {
+                        timeout.store(seq, sycl::memory_order::relaxed);
+                        failed = 1u;
+                        break;
+                    }
+                }
+                if (failed == 0u) sycl::atomic_fence(sycl::memory_order::acquire, system);
+            }
+        }
+        failed = sycl::group_broadcast(it.get_group(), failed, 0);
+        if (failed != 0u) {
+            for (int i = tid; i < n_embd; i += WG) dst_norm[i] = 0.0f;
+            return;
+        }
+        for (int i = tid; i < n_embd; i += WG) dst_norm[i] = sycl::bit_cast<float>(own_box[i]);
+    }
+};
+
+struct Gemma4MtpShardPickP2pPublishKernel {
+    static constexpr int WG = 256;
+    const float* L;
+    uint32_t* own_box;
+    uint32_t* peer_box0;
+    int V;
+    int rank;
+    uint32_t seq;
+    sycl::local_accessor<float, 1> smax;
+    sycl::local_accessor<int32_t, 1> sidx;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        int32_t idx = 0;
+        float val = 0.0f;
+        gemma4_mtp_pick_wg<WG>(it, L, V, smax, sidx, idx, val);
+        if (it.get_local_id(0) == 0) {
+            constexpr auto system = sycl::memory_scope::system;
+            using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, system,
+                                          sycl::access::address_space::global_space>;
+            if (Slot(own_box[Gemma4MtpP2pLayout::kTimeoutWord]).load(sycl::memory_order::relaxed) != 0u) return;
+            const size_t base = Gemma4MtpP2pLayout::kPickSlotBase +
+                                static_cast<size_t>(rank) * Gemma4MtpP2pLayout::kPickSlotStride;
+            peer_box0[base + 0u] = static_cast<uint32_t>(idx);
+            peer_box0[base + 1u] = sycl::bit_cast<uint32_t>(val);
+            sycl::atomic_fence(sycl::memory_order::release, system);
+            Slot(peer_box0[base + 2u]).store(seq, sycl::memory_order::release);
+            sycl::atomic_fence(sycl::memory_order::release, system);
+        }
+    }
+};
+
+struct Gemma4MtpP2pMergePickKernel {
+    static constexpr int WG = 16;
+    uint32_t* own_box0;
+    const Gemma4MtpP2pPickRecord* rank0_rec;
+    int32_t* out_id;
+    int world;
+    int shard_v;
+    uint32_t seq;
+    uint32_t poll_limit = Gemma4MtpP2pLayout::kDefaultPollLimit;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        if (it.get_local_id(0) != 0) return;
+        constexpr auto system = sycl::memory_scope::system;
+        using Slot = sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, system,
+                                      sycl::access::address_space::global_space>;
+        Slot timeout(own_box0[Gemma4MtpP2pLayout::kTimeoutWord]);
+        if (timeout.load(sycl::memory_order::relaxed) != 0u) return;
+        uint32_t polls = 0;
+        for (int r = 1; r < world; ++r) {
+            const size_t base = Gemma4MtpP2pLayout::kPickSlotBase +
+                                static_cast<size_t>(r) * Gemma4MtpP2pLayout::kPickSlotStride;
+            Slot slot(own_box0[base + 2u]);
+            while (static_cast<int32_t>(slot.load(sycl::memory_order::acquire) - seq) < 0) {
+                if (++polls == poll_limit) {
+                    timeout.store(seq, sycl::memory_order::relaxed);
+                    return;
+                }
+            }
+        }
+        sycl::atomic_fence(sycl::memory_order::acquire, system);
+        const Gemma4MtpP2pPickRecord r0 = rank0_rec[0];
+        int best = 0;
+        int32_t bi = r0.id;
+        float bv = r0.val;
+        for (int r = 1; r < world; ++r) {
+            const size_t base = Gemma4MtpP2pLayout::kPickSlotBase +
+                                static_cast<size_t>(r) * Gemma4MtpP2pLayout::kPickSlotStride;
+            const int32_t ri = static_cast<int32_t>(own_box0[base + 0u]);
+            const float rv = sycl::bit_cast<float>(own_box0[base + 1u]);
+            if (rv > bv || (sycl::isnan(bv) && !sycl::isnan(rv))) {
+                best = r;
+                bi = ri;
+                bv = rv;
+            }
+        }
+        out_id[0] = bi + best * shard_v;
+    }
+};
+// END Wave-20C Gemma4 MTP P2P pick kernels
+
 // What the drafter needs to know about the target (validated against the assistant GGUF).
 struct Gemma4MtpTargetInfo {
     int n_embd = 0;
@@ -262,7 +508,7 @@ public:
 
     // Wave-14A vocab-sharded LM head (shard_tp > 1). Rank 0 is this object's dev (tok_embd = its shard, d_norm its
     // input, d_logits its scores); ranks 1.. live in shard_ranks[r] on their own cards.
-    static constexpr int MAX_SHARD_RANKS = 8;
+    static constexpr int MAX_SHARD_RANKS = Gemma4MtpP2pLayout::kMaxRanks;
     // Wave-19E (#277): one shard's (argmax id, its raw logit) as a single 8-byte record, so each rank pays one
     // argmax+gather launch and one 8-byte read-back instead of argmax + gather launches and two 4-byte read-backs.
     struct alignas(8) PickRecord {
@@ -270,6 +516,7 @@ public:
         float val = -1e38f;
     };
     static_assert(sizeof(PickRecord) == 8, "PickRecord must be 8 bytes");
+    static_assert(sizeof(PickRecord) == sizeof(Gemma4MtpP2pPickRecord), "P2P PickRecord mismatch");
     // B70_GEMMA4_MTP_PICK_RECORD (default 0 per #277 noise floor: TP2 +0.44% wall < +0.5% threshold;
     // 1 enables the single-launch PickRecord path while preserving exact (id, logit bits)).
     // Both paths are allocated so the switch never changes the load; both pick the same (id, logit bits).
@@ -292,6 +539,27 @@ public:
     std::array<float, MAX_SHARD_RANKS> h_pick_val{};
     std::array<PickRecord, MAX_SHARD_RANKS> h_pick_rec{};  // pageable read-back of the 8-byte record per rank
     std::array<int32_t, MAX_DRAFT + 1> h_draft_ids{};  // pageable source of each picked draft id's d_ids upload
+
+    // Wave-20C: direct GPU P2P broadcast + pick across vocab-sharded ranks (B70_GEMMA4_MTP_P2P_PICK, default 1).
+    // Uses the disjoint tail of target's phase-0 P2P partial allocation ([mtp_p2p_box_off .. +kMtpP2pMailboxFloats)).
+    static constexpr size_t kMtpP2pMailboxFloats = Gemma4MtpP2pLayout::kMailboxFloats;
+    static constexpr int kMtpP2pMaxNormElems = Gemma4MtpP2pLayout::kMaxNormElems;
+    static constexpr size_t kMtpP2pNormSeqWord = Gemma4MtpP2pLayout::kNormSeqWord;
+    static constexpr size_t kMtpP2pPickSlotBase = Gemma4MtpP2pLayout::kPickSlotBase;
+    static constexpr size_t kMtpP2pPickSlotStride = Gemma4MtpP2pLayout::kPickSlotStride;
+    static constexpr size_t kMtpP2pTimeoutWord = Gemma4MtpP2pLayout::kTimeoutWord;
+    static constexpr uint32_t kMtpP2pDefaultPollLimit = Gemma4MtpP2pLayout::kDefaultPollLimit;
+
+    struct P2pPickBoxes {
+        int n_ranks = 0;
+        std::array<uint32_t*, MAX_SHARD_RANKS> own_box{};
+        std::array<std::array<uint32_t*, MAX_SHARD_RANKS>, MAX_SHARD_RANKS> peer_box{}; // [sender][target]
+    };
+    const bool p2p_pick_env = env_flag("B70_GEMMA4_MTP_P2P_PICK", true);
+    bool p2p_pick_on = false;
+    uint32_t p2p_pick_seq_ = 0;
+    P2pPickBoxes p2p_boxes_{};
+    std::array<uint32_t, MAX_SHARD_RANKS> h_p2p_timeout_{};
 
     static int64_t meta_int(const GGUFFile& g, const std::string& key, int64_t def) {
         auto it = g.meta_i.find(key);
@@ -380,9 +648,10 @@ public:
         throw std::invalid_argument("gemma4-assistant drafter: " + what);
     }
 
-    // tp_devs (optional, TP > 1): every target card, tp_devs[0] == dev; the LM head is then vocab-sharded over them.
+    // tp_devs (optional, TP > 1): every target card, tp_devs[0] == dev; when allow_auto_lm_shard is true
+    // (or B70_GEMMA4_MTP_LM_SHARD=1), the LM head is vocab-sharded across TP ranks.
     Gemma4Mtp(DeviceContext& dev, const std::string& gguf_path, const Gemma4MtpTargetInfo& tgt,
-              std::vector<DeviceContext>* tp_devs = nullptr) : path(gguf_path) {
+              std::vector<DeviceContext>* tp_devs = nullptr, bool allow_auto_lm_shard = false) : path(gguf_path) {
         GGUFFile g(gguf_path, GGUFFile::SingleFileOnly{});
         auto arch_it = g.meta_s.find("general.architecture");
         const std::string arch = arch_it == g.meta_s.end() ? "" : arch_it->second;
@@ -447,7 +716,7 @@ public:
         const int tp = tp_devs ? static_cast<int>(tp_devs->size()) : 1;
         if (tp > 1 && &(*tp_devs)[0] != &dev) fail("TP card list does not start with the drafter's card");
         if (tp > 1 && lm_rows == vocab && tp <= MAX_SHARD_RANKS && (vocab % tp) == 0 && ((vocab / tp) % 32) == 0 &&
-            env_flag("B70_GEMMA4_MTP_LM_SHARD", false)) {
+            env_flag("B70_GEMMA4_MTP_LM_SHARD", allow_auto_lm_shard)) {
             shard_tp = tp;
             shard_v = vocab / tp;
         }
@@ -574,7 +843,169 @@ public:
         s += std::string(" down=") + ggml_type_name(l0.wdown.type);
         s += post_fuse ? " post_fuse=on" : " post_fuse=off";
         if (shard_tp > 1) s += pick_record ? " pick_rec=on" : " pick_rec=off";
+        if (shard_tp > 1) s += p2p_pick_on ? " p2p_pick=on" : " p2p_pick=off";
         return s;
+    }
+
+    // Wave-20C: bind disjoint tail P2P mailboxes from target's TPAllReduce allocation and run a two-step startup
+    // broadcast+pick parity check vs host sharded_pick(). Falls back cleanly to host sharded_pick on any mismatch.
+    void init_p2p_pick(const P2pPickBoxes& boxes) {
+        p2p_pick_on = false;
+        p2p_pick_seq_ = 0;
+        p2p_boxes_ = {};
+        if (!p2p_pick_env || shard_tp <= 1 || boxes.n_ranks != shard_tp || n_embd <= 0 || n_embd > kMtpP2pMaxNormElems)
+            return;
+        const auto supports_system = [](const auto& scopes) {
+            return std::find(scopes.begin(), scopes.end(), sycl::memory_scope::system) != scopes.end();
+        };
+        const auto aligned64 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0u; };
+        for (int r = 0; r < shard_tp; ++r) {
+            const size_t ri = static_cast<size_t>(r);
+            if (!shard_ranks[ri].q || !shard_ranks[ri].q->is_in_order()) return;
+            const sycl::device dev_r = shard_ranks[ri].q->get_device();
+            if (!supports_system(dev_r.get_info<sycl::info::device::atomic_memory_scope_capabilities>()) ||
+                !supports_system(dev_r.get_info<sycl::info::device::atomic_fence_scope_capabilities>()))
+                return;
+            if (!aligned64(boxes.own_box[ri])) return;
+            if (r > 0 && (!aligned64(boxes.peer_box[0][ri]) || !aligned64(boxes.peer_box[ri][0]) ||
+                          !shard_ranks[ri].d_h_in))
+                return;
+        }
+        sycl::queue& q0 = *shard_ranks[0].q;
+        auto drain_all = [&]() {
+            for (int r = 0; r < shard_tp; ++r) shard_ranks[static_cast<size_t>(r)].q->wait_and_throw();
+        };
+        auto zero_mailboxes = [&]() {
+            for (int r = 0; r < shard_tp; ++r) {
+                shard_ranks[static_cast<size_t>(r)].q->memset(
+                    boxes.own_box[static_cast<size_t>(r)], 0, kMtpP2pMailboxFloats * sizeof(uint32_t));
+            }
+            drain_all();
+        };
+        struct DrainGuard {
+            Gemma4Mtp& self;
+            bool disarm = false;
+            ~DrainGuard() {
+                if (disarm) return;
+                for (int r = 0; r < self.shard_tp; ++r) {
+                    if (self.shard_ranks[static_cast<size_t>(r)].q) {
+                        try { self.shard_ranks[static_cast<size_t>(r)].q->wait(); } catch (...) {}
+                    }
+                }
+            }
+        };
+
+        // Pre-allocate all probe host storage before queuing any asynchronous transfers.
+        const size_t nbytes = static_cast<size_t>(n_embd) * sizeof(float);
+        std::array<std::vector<float>, 2> test_norms{
+            std::vector<float>(static_cast<size_t>(n_embd)),
+            std::vector<float>(static_cast<size_t>(n_embd)),
+        };
+        for (int i = 0; i < n_embd; ++i) {
+            test_norms[0][static_cast<size_t>(i)] = static_cast<float>((i % 17) - 8) * 0.0625f;
+            test_norms[1][static_cast<size_t>(i)] = static_cast<float>((i % 23) - 11) * -0.05f;
+        }
+        std::vector<std::vector<float>> peer_norms(static_cast<size_t>(shard_tp));
+        for (int r = 1; r < shard_tp; ++r) peer_norms[static_cast<size_t>(r)].resize(static_cast<size_t>(n_embd));
+        std::array<int32_t, 2> host_ids{-1, -1}, p2p_ids{-2, -2};
+        std::array<std::array<int32_t, MAX_SHARD_RANKS>, 2> host_shard_ids{}, p2p_shard_ids{};
+        std::array<std::array<uint32_t, MAX_SHARD_RANKS>, 2> host_shard_vals{}, p2p_shard_vals{};
+
+        p2p_boxes_ = boxes;
+        try {
+            DrainGuard drain_guard{*this};
+            for (int step = 0; step < 2; ++step) {
+                q0.memcpy(d_norm, test_norms[static_cast<size_t>(step)].data(), nbytes);
+                q0.memset(d_ids, 0, static_cast<size_t>(MAX_DRAFT + 1) * sizeof(int32_t));
+                q0.wait_and_throw();
+                sharded_pick(q0, step, false);
+                q0.memcpy(&host_ids[static_cast<size_t>(step)], d_ids + step + 1, sizeof(int32_t));
+                q0.wait_and_throw();
+                for (int r = 0; r < shard_tp; ++r) {
+                    const size_t ri = static_cast<size_t>(r);
+                    host_shard_ids[static_cast<size_t>(step)][ri] = pick_record ? h_pick_rec[ri].id : h_pick_id[ri];
+                    const float fv = pick_record ? h_pick_rec[ri].val : h_pick_val[ri];
+                    std::memcpy(&host_shard_vals[static_cast<size_t>(step)][ri], &fv, sizeof(uint32_t));
+                }
+            }
+
+            zero_mailboxes();
+            std::array<PickRecord, 2> rec0_probe{};
+            std::array<std::array<uint32_t, MAX_SHARD_RANKS * 3u>, 2> slot_reads{};
+            for (int step = 0; step < 2; ++step) {
+                q0.memcpy(d_norm, test_norms[static_cast<size_t>(step)].data(), nbytes);
+                q0.memset(d_ids, 0, static_cast<size_t>(MAX_DRAFT + 1) * sizeof(int32_t));
+                q0.wait_and_throw();
+                sharded_pick_p2p_submit(q0, step, false);
+                q0.memcpy(&p2p_ids[static_cast<size_t>(step)], d_ids + step + 1, sizeof(int32_t));
+                q0.memcpy(&rec0_probe[static_cast<size_t>(step)], shard_ranks[0].d_pick_rec, sizeof(PickRecord));
+                for (int r = 1; r < shard_tp; ++r) {
+                    const size_t base = kMtpP2pPickSlotBase + static_cast<size_t>(r) * kMtpP2pPickSlotStride;
+                    q0.memcpy(&slot_reads[static_cast<size_t>(step)][static_cast<size_t>(r) * 3u],
+                              boxes.own_box[0] + base, 3u * sizeof(uint32_t));
+                }
+                q0.memcpy(&h_p2p_timeout_[0], boxes.own_box[0] + kMtpP2pTimeoutWord, sizeof(uint32_t));
+                for (int r = 1; r < shard_tp; ++r) {
+                    const size_t ri = static_cast<size_t>(r);
+                    sycl::queue& rq = *shard_ranks[ri].q;
+                    if (step == 1) rq.memcpy(peer_norms[ri].data(), shard_ranks[ri].d_h_in, nbytes);
+                    rq.memcpy(&h_p2p_timeout_[ri], boxes.own_box[ri] + kMtpP2pTimeoutWord, sizeof(uint32_t));
+                }
+                drain_all();
+                for (int r = 0; r < shard_tp; ++r) {
+                    if (h_p2p_timeout_[static_cast<size_t>(r)] != 0u) {
+                        throw std::runtime_error("probe step timeout");
+                    }
+                }
+            }
+
+            bool ok = true;
+            for (int step = 0; step < 2; ++step) {
+                const size_t si = static_cast<size_t>(step);
+                if (p2p_ids[si] != host_ids[si]) ok = false;
+                p2p_shard_ids[si][0] = rec0_probe[si].id;
+                std::memcpy(&p2p_shard_vals[si][0], &rec0_probe[si].val, sizeof(uint32_t));
+                for (int r = 1; r < shard_tp; ++r) {
+                    const size_t ri = static_cast<size_t>(r);
+                    p2p_shard_ids[si][ri] = static_cast<int32_t>(slot_reads[si][ri * 3u + 0u]);
+                    p2p_shard_vals[si][ri] = slot_reads[si][ri * 3u + 1u];
+                }
+                for (int r = 0; r < shard_tp; ++r) {
+                    const size_t ri = static_cast<size_t>(r);
+                    if (p2p_shard_ids[si][ri] != host_shard_ids[si][ri] ||
+                        p2p_shard_vals[si][ri] != host_shard_vals[si][ri]) {
+                        ok = false;
+                    }
+                }
+            }
+            for (int r = 1; r < shard_tp; ++r) {
+                if (std::memcmp(peer_norms[static_cast<size_t>(r)].data(), test_norms[1].data(), nbytes) != 0)
+                    ok = false;
+            }
+            zero_mailboxes();
+            q0.memset(d_norm, 0, nbytes);
+            q0.memset(d_ids, 0, static_cast<size_t>(MAX_DRAFT + 1) * sizeof(int32_t));
+            for (int r = 1; r < shard_tp; ++r) shard_ranks[static_cast<size_t>(r)].q->memset(shard_ranks[static_cast<size_t>(r)].d_h_in, 0, nbytes);
+            drain_all();
+            p2p_pick_seq_ = 0;
+            h_p2p_timeout_.fill(0u);
+            drain_guard.disarm = true;
+            if (!ok) {
+                std::fprintf(stderr,
+                             "[gemma4-assistant] WARN: MTP P2P pick probe mismatch (host=[%d,%d], p2p=[%d,%d]); "
+                             "using host sharded_pick\n",
+                             host_ids[0], host_ids[1], p2p_ids[0], p2p_ids[1]);
+                p2p_boxes_ = {};
+                return;
+            }
+            p2p_pick_on = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[gemma4-assistant] WARN: MTP P2P pick init failed (%s); using host sharded_pick\n",
+                         e.what());
+            p2p_pick_on = false;
+            p2p_pick_seq_ = 0;
+            p2p_boxes_ = {};
+        }
     }
 
     // Wave-14A: one draft step's vocab-sharded LM head. Rank 0's d_norm row (n_embd floats) goes to the other cards
@@ -672,6 +1103,66 @@ public:
         rq.memcpy(&h_pick_id[static_cast<size_t>(r)], sr.d_pick_id, sizeof(int32_t));
         rq.memcpy(&h_pick_val[static_cast<size_t>(r)], sr.d_pick_val, sizeof(float));
     }
+    void sharded_pick_p2p_submit(sycl::queue& q, int s, bool with_post) {
+        if (!q.is_in_order()) throw std::runtime_error("gemma4 MTP: sharded P2P pick needs an in-order queue");
+        if (p2p_pick_seq_ == UINT32_MAX) p2p_pick_seq_ = 0;
+        const uint32_t seq = ++p2p_pick_seq_;
+        constexpr int BCAST_WG = Gemma4MtpP2pBroadcastNormKernel::WG;
+        constexpr int WAIT_WG = Gemma4MtpP2pWaitNormKernel::WG;
+        constexpr int PICK_WG = Gemma4MtpShardPickP2pPublishKernel::WG;
+        constexpr int MERGE_WG = Gemma4MtpP2pMergePickKernel::WG;
+
+        // 1. Push d_norm over Level Zero P2P to every peer's own_box[0..n_embd) and release norm_seq_word = seq.
+        std::array<uint32_t*, MAX_SHARD_RANKS> peer_boxes0{};
+        for (int r = 1; r < shard_tp; ++r) peer_boxes0[static_cast<size_t>(r)] = p2p_boxes_.peer_box[0][static_cast<size_t>(r)];
+        const float* norm_src = d_norm;
+        uint32_t* own_box0 = p2p_boxes_.own_box[0];
+        const int E = n_embd;
+        const int world = shard_tp;
+        prof_emit(q.parallel_for(
+            sycl::nd_range<1>(BCAST_WG, BCAST_WG),
+            Gemma4MtpP2pBroadcastNormKernel{norm_src, own_box0, peer_boxes0, E, world, seq}));
+
+        // 2. Peer ranks wait on local norm_seq_word, copy acquired norm into local d_h_in (zeroing on timeout),
+        //    run their vocab GEMV + fused argmax, and push (id, val, seq).
+        for (int r = 1; r < shard_tp; ++r) {
+            const size_t ri = static_cast<size_t>(r);
+            ShardRank& sr = shard_ranks[ri];
+            sycl::queue& rq = *sr.q;
+            uint32_t* own_box_r = p2p_boxes_.own_box[ri];
+            uint32_t* peer_box_r0 = p2p_boxes_.peer_box[ri][0];
+            rq.parallel_for(sycl::nd_range<1>(WAIT_WG, WAIT_WG),
+                            Gemma4MtpP2pWaitNormKernel{own_box_r, sr.d_h_in, E, seq});
+            launch_gemm(rq, sr.lm.type, sr.lm.ptr, sr.d_in, sr.d_logits, shard_v, E, 1);
+            const float* L = sr.d_logits;
+            const int V = shard_v;
+            rq.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> smax(PICK_WG, h);
+                sycl::local_accessor<int32_t, 1> sidx(PICK_WG, h);
+                h.parallel_for(sycl::nd_range<1>(PICK_WG, PICK_WG),
+                               Gemma4MtpShardPickP2pPublishKernel{L, own_box_r, peer_box_r0, V, r, seq, smax, sidx});
+            });
+        }
+
+        // 3. Rank 0 runs its vocab GEMV + PickRecord + optional post_proj in parallel, then merges on GPU into d_ids[s+1].
+        ShardRank& sr0 = shard_ranks[0];
+        launch_gemm(q, sr0.lm.type, sr0.lm.ptr, sr0.d_in, sr0.d_logits, shard_v, E, 1);
+        const float* L0 = sr0.d_logits;
+        PickRecord* rec0 = sr0.d_pick_rec;
+        const int V0 = shard_v;
+        prof_emit(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> smax(PICK_WG, h);
+            sycl::local_accessor<int32_t, 1> sidx(PICK_WG, h);
+            h.parallel_for(sycl::nd_range<1>(PICK_WG, PICK_WG),
+                           Gemma4MtpShardPickRecordKernel{L0, rec0, V0, smax, sidx});
+        }));
+        if (with_post) launch_gemm(q, post_proj.type, post_proj.ptr, d_norm, d_h, n_embd_tgt, E, 1);
+        int32_t* out_id = d_ids + s + 1;
+        prof_emit(q.parallel_for(
+            sycl::nd_range<1>(MERGE_WG, MERGE_WG),
+            Gemma4MtpP2pMergePickKernel{own_box0, reinterpret_cast<const Gemma4MtpP2pPickRecord*>(rec0), out_id, world,
+                                       V0, seq}));
+    }
     void sharded_pick(sycl::queue& q, int s, bool with_post) {
         if (!q.is_in_order()) throw std::runtime_error("gemma4 MTP: sharded LM head needs an in-order queue");
         const size_t hbytes = static_cast<size_t>(n_embd) * sizeof(float);
@@ -713,6 +1204,23 @@ public:
         if (P <= 0) throw std::invalid_argument("gemma4 MTP: nothing in the target KV to attend to");
         const float emb_scale = std::sqrt(static_cast<float>(n_embd_tgt));
         const bool fused = post_fuse && q.is_in_order();   // Wave-15K (see post_fuse)
+        const bool using_p2p_pick = shard_tp > 1 && p2p_pick_on;
+        struct P2pDraftGuard {
+            Gemma4Mtp& self;
+            sycl::queue& q0;
+            bool active;
+            bool committed = false;
+            ~P2pDraftGuard() {
+                if (!active || committed) return;
+                self.p2p_pick_on = false;
+                try { q0.wait(); } catch (...) {}
+                for (int r = 0; r < self.shard_tp; ++r) {
+                    if (self.shard_ranks[static_cast<size_t>(r)].q) {
+                        try { self.shard_ranks[static_cast<size_t>(r)].q->wait(); } catch (...) {}
+                    }
+                }
+            }
+        } p2p_guard{*this, q, using_p2p_pick};
         h_pending_tok = pending_tok;
         q.memcpy(d_ids, &h_pending_tok, sizeof(int32_t));
         for (int s = 0; s < k; ++s) {
@@ -778,7 +1286,11 @@ public:
                 // The post_projection is enqueued behind rank 0's shard so it overlaps the other cards' shards
                 // (inside the mtp_draft_lmhead bucket in this mode).
                 Gemma4ProfSpan _(q, pr, "mtp_draft_lmhead");
-                sharded_pick(q, s, s + 1 < k);
+                if (using_p2p_pick) {
+                    sharded_pick_p2p_submit(q, s, s + 1 < k);
+                } else {
+                    sharded_pick(q, s, s + 1 < k);
+                }
                 continue;
             }
             {
@@ -792,6 +1304,22 @@ public:
             }
         }
         q.memcpy(out_drafts, d_ids + 1, static_cast<size_t>(k) * sizeof(int32_t));
+        if (using_p2p_pick) {
+            q.memcpy(&h_p2p_timeout_[0], p2p_boxes_.own_box[0] + kMtpP2pTimeoutWord, sizeof(uint32_t));
+            for (int r = 1; r < shard_tp; ++r) {
+                const size_t ri = static_cast<size_t>(r);
+                shard_ranks[ri].q->memcpy(&h_p2p_timeout_[ri], p2p_boxes_.own_box[ri] + kMtpP2pTimeoutWord,
+                                          sizeof(uint32_t));
+            }
+            for (int r = 0; r < shard_tp; ++r) shard_ranks[static_cast<size_t>(r)].q->wait_and_throw();
+            for (int r = 0; r < shard_tp; ++r) {
+                if (h_p2p_timeout_[static_cast<size_t>(r)] != 0u) {
+                    throw std::runtime_error("gemma4 MTP: P2P pick mailbox timeout (rank " + std::to_string(r) + ")");
+                }
+            }
+            p2p_guard.committed = true;
+            return;
+        }
         q.wait_and_throw();
     }
 };
