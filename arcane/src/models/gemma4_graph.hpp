@@ -39,6 +39,7 @@
 #endif
 #include "gemma4_ple_ops.hpp"
 #include "gemma4_shared_kv_ops.hpp"
+#include "gemma4_softcap_argmax.hpp"
 #include "dense_graph.hpp" // hc_glue: shared host prefix cache drivers
 
 #include <algorithm>
@@ -418,6 +419,9 @@ public:
         const char* env = std::getenv("B70_GEMMA4_POST_FUSE");
         return !(env && env[0] == '0' && env[1] == '\0');
     }();
+    // Wave-20F (#240, B70_GEMMA4_FUSED_SOFTCAP_ARGMAX, default 1): fuse exact softcap into
+    // 64-part parallel ID(+val) argmax without materializing the softcapped vocab slab.
+    const bool fused_softcap_argmax = env_flag("B70_GEMMA4_FUSED_SOFTCAP_ARGMAX", true);
     int n_layer_kv_from_start = 0;
     int cur_pos = 0;
     std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
@@ -462,6 +466,8 @@ public:
         float* d_vlogits = nullptr;    // [MAX_DRAFT + 1, v_local] (attach_mtp)
         int32_t* d_pick_ids = nullptr; // [MAX_DRAFT + 1]
         float* d_pick_vals = nullptr;  // [MAX_DRAFT + 1]
+        float* d_argmax_part_vals = nullptr;
+        int32_t* d_argmax_part_ids = nullptr;
     };
     std::vector<PeerRank> peers;   // ranks 1 .. tp-1 (raw pointers into devs[r]'s allocations)
     TPAllReduce allreduce;          // declared after devs: released (destructor) while every queue is drained
@@ -504,6 +510,8 @@ public:
     int32_t* d_slots = nullptr;
     int32_t* d_pos = nullptr;
     int32_t* d_argmax = nullptr;
+    float* d_argmax_part_vals = nullptr;
+    int32_t* d_argmax_part_ids = nullptr;
     float* d_x = nullptr;
     float* d_norm = nullptr;
     float* d_tmp = nullptr;
@@ -885,6 +893,8 @@ public:
         d_slots  = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
         d_pos    = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
         d_argmax = dev.alloc_dev<int32_t>(MAX_WIDE_BATCH);
+        d_argmax_part_vals = dev.alloc_dev<float>(static_cast<size_t>(MAX_WIDE_BATCH) * kGemma4ArgmaxParts);
+        d_argmax_part_ids = dev.alloc_dev<int32_t>(static_cast<size_t>(MAX_WIDE_BATCH) * kGemma4ArgmaxParts);
         // Single-sequence calls score one row; wide calls reject B > wide_slots. lm_shard (TP > 1, one sequence):
         // every rank holds only its [v_local] shard row.
         if (lm_shard) {
@@ -896,6 +906,8 @@ public:
                 pr.d_logits = devs[r].alloc_dev<float>(static_cast<size_t>(v_local));
                 pr.d_pick_ids = devs[r].alloc_dev<int32_t>(kMaxMtpDraft + 1);
                 pr.d_pick_vals = devs[r].alloc_dev<float>(kMaxMtpDraft + 1);
+                pr.d_argmax_part_vals = devs[r].alloc_dev<float>(static_cast<size_t>(kMaxMtpDraft + 1) * kGemma4ArgmaxParts);
+                pr.d_argmax_part_ids = devs[r].alloc_dev<int32_t>(static_cast<size_t>(kMaxMtpDraft + 1) * kGemma4ArgmaxParts);
             }
         } else {
             d_logits = dev.alloc_dev<float>(static_cast<size_t>(wide_slots) * cfg.vocab_size);
@@ -1313,6 +1325,7 @@ private:
             mtp_h_valid_ = true;
         }
 #endif
+        const bool greedy_fused = fused_softcap_argmax && !sampling_active();
         if (lm_shard) {
             // Every rank holds the same post-allreduce d_x; each norms its last row and scores its vocab shard.
             {
@@ -1324,7 +1337,7 @@ private:
                         launch_rmsnorm(rq, pr.d_x + static_cast<size_t>(last_row) * cfg.n_embd, pr.output_norm, pr.d_norm,
                                        1, cfg.n_embd, cfg.rms_eps);
                     }
-                    shard_lm_head(r, false, 1);
+                    shard_lm_head(r, false, 1, !greedy_fused);
                 }
             }
             Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
@@ -1343,11 +1356,17 @@ private:
         {
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
             project(q, lm_head, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, 1);
-            if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
+            if (!greedy_fused && cfg.final_logit_softcap > 0.0f)
+                launch_logit_softcap(q, d_logits, cfg.vocab_size, cfg.final_logit_softcap);
         }
         Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
         if (sampling_active()) return sample_last_row_1rank(q, d_logits, cfg.vocab_size, cur_pos);
-        launch_argmax(q, d_logits, cfg.vocab_size, d_argmax);
+        if (fused_softcap_argmax) {
+            launch_gemma4_softcap_argmax(q, d_logits, 1, cfg.vocab_size, cfg.final_logit_softcap,
+                                         d_argmax_part_vals, d_argmax_part_ids, d_argmax);
+        } else {
+            launch_argmax(q, d_logits, cfg.vocab_size, d_argmax);
+        }
         int32_t next_tok = 0;
         q.memcpy(&next_tok, d_argmax, sizeof(int32_t));
         q.wait_and_throw();
@@ -1385,10 +1404,16 @@ public:
         {
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
             project(q, lm_head, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, B);
-            if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(q, d_logits, B * cfg.vocab_size, cfg.final_logit_softcap);
+            if (!fused_softcap_argmax && cfg.final_logit_softcap > 0.0f)
+                launch_logit_softcap(q, d_logits, B * cfg.vocab_size, cfg.final_logit_softcap);
         }
         Gemma4ProfSpan sample_span(q, active_prof_, "argmax_sample");
-        launch_argmax_batched(q, d_logits, B, cfg.vocab_size, d_argmax);
+        if (fused_softcap_argmax) {
+            launch_gemma4_softcap_argmax(q, d_logits, B, cfg.vocab_size, cfg.final_logit_softcap,
+                                         d_argmax_part_vals, d_argmax_part_ids, d_argmax);
+        } else {
+            launch_argmax_batched(q, d_logits, B, cfg.vocab_size, d_argmax);
+        }
         q.memcpy(out_next_tokens, d_argmax, sizeof(int32_t) * B);
         q.wait_and_throw();
         for (int b = 0; b < B; ++b) wide_slot_len[slots[b]] = pos_arr[b] + 1;
@@ -1632,6 +1657,7 @@ public:
             run_layers(toks, nullptr, nullptr, M, false, false);
             launch_rmsnorm(q, d_x, output_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
+            const bool greedy_fused = fused_softcap_argmax && !sampling_active();
             if (lm_shard) {
                 for (int r = 0; r < tp; ++r) {
                     if (r > 0) {
@@ -1639,11 +1665,11 @@ public:
                         launch_rmsnorm(devs[static_cast<size_t>(r)].q, pr.d_x, pr.output_norm, pr.d_norm, M, cfg.n_embd,
                                        cfg.rms_eps);
                     }
-                    shard_lm_head(r, true, M);
+                    shard_lm_head(r, true, M, !greedy_fused);
                 }
             } else {
                 project(q, lm_head, d_norm, d_vlogits, cfg.vocab_size, cfg.n_embd, M);
-                if (cfg.final_logit_softcap > 0.0f)
+                if (!greedy_fused && cfg.final_logit_softcap > 0.0f)
                     launch_logit_softcap(q, d_vlogits, M * cfg.vocab_size, cfg.final_logit_softcap);
             }
         }
@@ -1668,7 +1694,12 @@ public:
         } else if (lm_shard) {
             sharded_argmax(true, M, tgt);
         } else {
-            launch_argmax_batched(q, d_vlogits, M, cfg.vocab_size, d_vids);
+            if (fused_softcap_argmax) {
+                launch_gemma4_softcap_argmax(q, d_vlogits, M, cfg.vocab_size, cfg.final_logit_softcap,
+                                             d_argmax_part_vals, d_argmax_part_ids, d_vids);
+            } else {
+                launch_argmax_batched(q, d_vlogits, M, cfg.vocab_size, d_vids);
+            }
             q.memcpy(tgt, d_vids, sizeof(int32_t) * static_cast<size_t>(M));
             q.wait_and_throw();
         }
@@ -1920,14 +1951,15 @@ private:
     }
 
     // ---- Wave-14A vocab-sharded lm_head (lm_shard) ----
-    // Rank r's shard GEMV (+ softcap) from its d_norm rows into d_logits [1, v_local] or d_vlogits [M, v_local].
-    void shard_lm_head(int r, bool verify, int M) {
+    // Rank r's shard GEMV (+ optional softcap) from its d_norm rows into d_logits [1, v_local] or d_vlogits [M, v_local].
+    void shard_lm_head(int r, bool verify, int M, bool apply_softcap = true) {
         auto& rq = devs[static_cast<size_t>(r)].q;
         const DevWeight& w = r == 0 ? lm_head : peer(r).lm_head;
         const float* xn = r == 0 ? d_norm : peer(r).d_norm;
         float* L = shard_logits_ptr(r, verify);
         project(rq, w, xn, L, v_local, cfg.n_embd, M);
-        if (cfg.final_logit_softcap > 0.0f) launch_logit_softcap(rq, L, M * v_local, cfg.final_logit_softcap);
+        if (apply_softcap && cfg.final_logit_softcap > 0.0f)
+            launch_logit_softcap(rq, L, M * v_local, cfg.final_logit_softcap);
     }
     float* shard_logits_ptr(int r, bool verify) {
         if (r == 0) return verify ? d_vlogits : d_logits;
@@ -1977,9 +2009,16 @@ private:
             int32_t* pid = r == 0 ? d_pick_ids : peer(r).d_pick_ids;
             float* pval = r == 0 ? d_pick_vals : peer(r).d_pick_vals;
             const float* L = shard_logits_ptr(r, verify);
-            launch_argmax_batched(q, L, B, v_local, pid);
-            q.parallel_for(sycl::nd_range<1>(16, 16),
-                           Gemma4LogitGatherKernel{L, pid, pval, static_cast<size_t>(v_local), B});
+            if (fused_softcap_argmax) {
+                float* part_vals = (r == 0) ? d_argmax_part_vals : peer(r).d_argmax_part_vals;
+                int32_t* part_ids = (r == 0) ? d_argmax_part_ids : peer(r).d_argmax_part_ids;
+                launch_gemma4_softcap_argmax(q, L, B, v_local, cfg.final_logit_softcap,
+                                             part_vals, part_ids, pid, pval);
+            } else {
+                launch_argmax_batched(q, L, B, v_local, pid);
+                q.parallel_for(sycl::nd_range<1>(16, 16),
+                               Gemma4LogitGatherKernel{L, pid, pval, static_cast<size_t>(v_local), B});
+            }
             q.memcpy(ids[r], pid, sizeof(int32_t) * static_cast<size_t>(B));
             q.memcpy(vals[r], pval, sizeof(float) * static_cast<size_t>(B));
         }

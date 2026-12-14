@@ -1,0 +1,115 @@
+{
+  "wave": "Wave-20F",
+  "version": "v2.0f",
+  "timestamp_utc": "2026-12-14T13:07:00+00:00",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "issue": "#240",
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_sha256": "59a332ca46e3a982e9351f706182a7c4e622073fc652f7c44f2531a7a378191c",
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "ze_info_zebins": 52,
+    "ze_info_kernel_entries": 3522,
+    "ze_info_existing_nonzero_spill_kernels": 28,
+    "new_kernels": [
+      {
+        "symbol": "_ZTSN3b7029Gemma4SoftcapArgmaxPartKernelE",
+        "grf_count": 128,
+        "simd_size": 16,
+        "spill_size": 0,
+        "private_size": 0,
+        "per_thread_memory_buffers": false
+      },
+      {
+        "symbol": "_ZTSN3b7029Gemma4SoftcapArgmaxFoldKernelE",
+        "grf_count": 128,
+        "simd_size": 16,
+        "spill_size": 0,
+        "private_size": 0,
+        "per_thread_memory_buffers": false
+      }
+    ],
+    "tu_rebuilt": "src/models/other_models_tu.cpp",
+    "tu_cached": 6,
+    "tu_boundary_violations": 0
+  },
+  "files": [
+    "arcane/src/models/gemma4_softcap_argmax.hpp",
+    "arcane/src/models/gemma4_graph.hpp",
+    "arcane/tests/test_gemma4_softcap_argmax_240.cpp",
+    "arcane/tests/test_gemma4_softcap_argmax_240.py"
+  ],
+  "env_flag": "B70_GEMMA4_FUSED_SOFTCAP_ARGMAX (default 1; 0 restores launch_logit_softcap + launch_argmax_batched)",
+  "audits_and_unit_tests": {
+    "codex_astra_6_3_high": "CLEAN (0 P0, 0 P1, 0 P2 on source)",
+    "test_gemma4_softcap_argmax_240": {
+      "tests_run": 3,
+      "ok": true,
+      "cpu_checks": 4,
+      "asan_ubsan_checks": 4,
+      "card5_gpu_checks": 720,
+      "failures": 0
+    },
+    "card5_kernel_microbench_us": {
+      "B1_V262144": { "legacy_us": 120.82, "fused_us": 9.48, "speedup": 12.74 },
+      "B5_V262144": { "legacy_us": 135.18, "fused_us": 24.80, "speedup": 5.45 },
+      "B5_V131072": { "legacy_us": 69.19, "fused_us": 15.26, "speedup": 4.53 },
+      "B64_V262144": { "legacy_us": 555.13, "fused_us": 326.22, "speedup": 1.70 }
+    },
+    "frozen_and_portability_gates": {
+      "analyze_arcane_tu_coupling": "0 boundary violations",
+      "test_wave15i_ple_fuse_mrope_mtp": "3/3 OK (icpx)",
+      "test_wave15k_add_norm_fuse": "2/2 OK (icpx)",
+      "test_gemma4_swa_tail_256_277": "5/5 OK",
+      "test_windows_portability_cpu": "17/17 OK",
+      "xe_lpg_and_xe2_syntax": "SYNTAX_OK"
+    }
+  },
+  "b70_prof_gemma4_decode": {
+    "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP (spec=4, --mode lossless --kv f16 --ctx 8192)",
+    "1x": {
+      "steps": 32,
+      "legacy": { "wall_ms_step": 29.111, "lm_head_ms_step": 1.929, "argmax_sample_ms_step": 0.205, "argmax_pct": 0.70 },
+      "fused":  { "wall_ms_step": 29.044, "lm_head_ms_step": 1.909, "argmax_sample_ms_step": 0.119, "argmax_pct": 0.41 },
+      "argmax_delta_pct": -41.95
+    },
+    "2x": {
+      "steps": 29,
+      "legacy": { "wall_ms_step": 23.011, "lm_head_ms_step": 0.974, "argmax_sample_ms_step": 0.385, "argmax_pct": 1.67 },
+      "fused":  { "wall_ms_step": 22.982, "lm_head_ms_step": 0.964, "argmax_sample_ms_step": 0.336, "argmax_pct": 1.46 },
+      "argmax_delta_pct": -12.73
+    }
+  },
+  "live_abba": {
+    "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP (--mode lossless --kv f16, B70_HOST_CACHE=0)",
+    "all_golden_spec0_0ulp_parity": true,
+    "1x_spec4_ctx8192": {
+      "cards": "0",
+      "code":         { "legacy_tok_s": 148.43, "fused_tok_s": 149.15, "delta_pct": 0.49, "visits": [148.51, 149.28, 149.01, 148.35], "sha16": "08d02b314e1f2365" },
+      "prose":        { "legacy_tok_s": 180.80, "fused_tok_s": 181.39, "delta_pct": 0.33, "visits": [180.95, 181.34, 181.44, 180.64], "sha16": "156ec0f658bb5e5d" },
+      "tool_json":    { "legacy_tok_s": 150.40, "fused_tok_s": 150.85, "delta_pct": 0.30, "visits": [150.43, 150.87, 150.82, 150.37], "sha16": "363081bbe8bf4f3f" },
+      "seeded_prose": { "legacy_tok_s": 170.86, "fused_tok_s": 170.58, "delta_pct": -0.16, "visits": [171.03, 170.50, 170.65, 170.68], "sha16": "a138c564116d788f" }
+    },
+    "2x_spec4_ctx8192": {
+      "cards": "0,1",
+      "code":         { "legacy_tok_s": 203.16, "fused_tok_s": 204.28, "delta_pct": 0.55, "visits": [202.63, 204.27, 204.29, 203.69], "sha16": "c056eb77cb843feb" },
+      "prose":        { "legacy_tok_s": 229.13, "fused_tok_s": 230.86, "delta_pct": 0.75, "visits": [228.11, 230.87, 230.84, 230.15], "sha16": "156ec0f658bb5e5d" },
+      "tool_json":    { "legacy_tok_s": 224.38, "fused_tok_s": 226.41, "delta_pct": 0.90, "visits": [221.97, 225.31, 227.51, 226.79], "sha16": "a691f85a0c6fd620" },
+      "seeded_prose": { "legacy_tok_s": 214.46, "fused_tok_s": 215.22, "delta_pct": 0.35, "visits": [213.39, 214.97, 215.47, 215.52], "sha16": "a138c564116d788f" }
+    },
+    "1x_wide_slots8_spec0_ctx2048": {
+      "cards": "0",
+      "slots": 8,
+      "steps": 64,
+      "tokens": 512,
+      "legacy_tok_s": 231.99,
+      "fused_tok_s": 232.76,
+      "delta_pct": 0.33,
+      "legacy_ms_step": 34.48,
+      "fused_ms_step": 34.37,
+      "visits": [232.03, 232.80, 232.72, 231.94],
+      "sha16": "6b0c45851cd168d2"
+    }
+  }
+}
