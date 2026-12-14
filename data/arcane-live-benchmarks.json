@@ -1,10 +1,10 @@
 {
-  "version": "v1.9a",
-  "wave": "Wave-19A",
-  "timestamp_utc": "2026-12-13T23:54:00+00:00",
+  "version": "v1.9b",
+  "wave": "Wave-19B",
+  "timestamp_utc": "2026-12-14T00:26:08+00:00",
   "commit": null,
-  "date": "2026-12-13",
-  "latest_receipt": "docs/release-notes/arcane-v1.9a-local-xpu-tts406-session-ckpt-receipts.json",
+  "date": "2026-12-14",
+  "latest_receipt": "docs/release-notes/arcane-v1.9b-ckpt-revision418-tts-pkg406-win-path382-g31-381-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v1.7i-deepseek41-fastload-ep6-dspark3a-receipts.json",
     "commit": "5b0d82f7419a443b1c8149001ccf40f311957c6d"
@@ -448,6 +448,14 @@
       "version": "v1.9a",
       "wave": "Wave-19A",
       "timestamp_utc": "2026-12-13T23:54:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v1.9b-ckpt-revision418-tts-pkg406-win-path382-g31-381-receipts.json",
+      "sha256": "bfa84a8c38d555600a97a05975bf40f618ea3fb2ba8e12fc85d85fc4ba2d0fd4",
+      "version": "v1.9b",
+      "wave": "Wave-19B",
+      "timestamp_utc": "2026-12-14T00:26:08+00:00",
       "commit": null
     }
   ],
@@ -8011,6 +8019,29 @@
       },
       "checks": {
         "verified": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v1.9b-ckpt-revision418-tts-pkg406-win-path382-g31-381-receipts.json#/track_b_dense_ckpt_revision_418",
+      "model": "Qwen2.5-Coder-0.5B-Instruct-Q4_K_M",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "disabled_cold_start_ms": 3399.09,
+        "disabled_feed_ms": 497.85,
+        "cold_with_cache_start_ms": 6021.06,
+        "cold_with_cache_feed_ms": 496.2,
+        "pc_save_ms": 6.53,
+        "warm_resume_start_ms": 5673.21,
+        "pc_load_ms": 4.91,
+        "restore_h2d_ms": 1.65,
+        "warm_resume_feed_ms": 97.59,
+        "interior_flip_miss_ms": 0.04,
+        "interior_flip_cold_feed_ms": 495.64
+      },
+      "checks": {
+        "verified": true,
+        "interior_flip_fresh_parity_ok": true
       }
     }
   ],

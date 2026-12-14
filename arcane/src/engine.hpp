@@ -16,10 +16,12 @@
 #include "pci_bdf.hpp"
 #include "safetensors.hpp"
 #include "adaptive_mtp_config.hpp"
+#include "dense_prefix_ckpt.hpp"
 #include "models/model_factories.hpp"
 #include "models/model_graph.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -164,6 +166,15 @@ public:
 
     std::unique_ptr<ModelGraphBase> graph;
 
+    // Issue #418: the full weight-revision digest a --prefix-cache-dir worker binds its checkpoints to
+    // (pckpt::gguf_loaded_weights_digest over the loaded GGUFFile). Computed only when the constructor was asked
+    // for it (want_prefix_ckpt) and the Dense graph can hold prefix checkpoints; otherwise no extra work at all.
+    bool has_weights_digest = false;
+    uint64_t weights_total_bytes = 0;
+    uint32_t weights_shard_count = 0;
+    std::array<uint8_t, 32> weights_full_digest{};
+    std::string weights_digest_err;
+
     // dflash_dir (Wave-8B): native Qwen4 DFlash-2 drafter directory; spec_k = max drafts 1..7 (-1 -> 7).
     // Only qwen4exp supports it; any other architecture throws.
     UniversalEngine(const std::string& gguf_path, const std::vector<int>& card_list,
@@ -174,7 +185,7 @@ public:
                     QualityMode quality = QualityMode::Lossless,
                     int speed_topk_cfg = -1, float speed_delta_cfg = kSpeedDeltaDefault,
                     DecodeWire decode_wire = DecodeWire::Auto, const std::string& mtp_weights = {},
-                    bool serve_mode = false)
+                    bool serve_mode = false, bool want_prefix_ckpt = false)
         : cards(card_list.empty() ? std::vector<int>{0} : card_list),
           wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))),
           q8_kv(use_q8_kv) {
@@ -197,6 +208,7 @@ public:
         check_xe_lpg_target(cfg.arch, cards.size());
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+        if (want_prefix_ckpt) digest_weights_for_prefix_ckpt(gguf, quality);
 #else
         auto apply_mtp = [&](auto& reader) {
             if (mtp_weights.empty()) return;
@@ -246,6 +258,7 @@ public:
                 cfg.arch == "phi3"  || cfg.arch == "qwen3moe" || cfg.arch == "minicpm5" ||
                 cfg.arch == "lfm3"  || cfg.arch == "lfm2"  || cfg.arch == "lfm2moe") {
                 graph = make_dense_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+                if (want_prefix_ckpt) digest_weights_for_prefix_ckpt(gguf, quality);
             } else if (cfg.arch == "gemma4") {
                 // Wave-13B: TP over cards.size() ranks; Gemma4Graph validates slots / head / FFN / expert divisibility.
                 graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
@@ -327,6 +340,24 @@ public:
         );
     }
 
+private:
+    // Issue #418: hash every loaded weight byte once, right after the Dense graph is built, when this launch can
+    // hold prefix checkpoints (the same eligibility open_prefix_ckpt checks again before it opens a session).
+    void digest_weights_for_prefix_ckpt(const GGUFFile& gguf, QualityMode quality) {
+        if (cards.size() != 1 || wide_slots != 1 || q8_kv || quality != QualityMode::Lossless || cfg.expert_count != 0 ||
+            cfg.arch == "lfm2" || cfg.arch == "lfm3" || !graph || graph->supports_vision() ||
+            graph->mtp_draft_count() != 0)
+            return;
+        const auto t0 = std::chrono::steady_clock::now();
+        has_weights_digest = pckpt::gguf_loaded_weights_digest(gguf, weights_total_bytes, weights_shard_count,
+                                                               weights_full_digest, weights_digest_err);
+        if (has_weights_digest)
+            std::fprintf(stderr, "[b70_engine] prefix checkpoints: weights digest over %llu bytes in %u file(s), %.2fs\n",
+                         static_cast<unsigned long long>(weights_total_bytes), weights_shard_count,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+
+public:
     UniversalEngine(const std::string& gguf_path, int card, int ctx_limit, bool use_q8_kv, int num_slots = 1)
         : UniversalEngine(gguf_path, std::vector<int>{card}, ctx_limit, use_q8_kv, num_slots) {}
 

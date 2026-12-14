@@ -7,9 +7,10 @@
 // Nothing here runs, allocates or touches the disk unless b70_engine was started with --prefix-cache-dir.
 //
 // One entry per id: <dir>/ckpt_<hex(SHA-256(id))>.arcpckp, so no id can name a path outside <dir>. Layout:
-//   header   "ARCPCKP1", version 1, endian tag 0x01020304, header size, then
-//            weights identity   GGUF size + SHA-256 of [u64 size | first 256 KiB | middle 64 KiB | last 64 KiB],
-//                               architecture and hyperparameters (float fields as bit patterns)
+//   header   "ARCPCKP1", version 2, endian tag 0x01020304, header size, then
+//            weights identity   total bytes and shard count of every loaded GGUF file, SHA-256 of all of their bytes
+//                               plus the loaded tensor table (gguf_loaded_weights_digest; Issue #418), architecture
+//                               and hyperparameters (float fields as bit patterns)
 //            tokenizer identity SHA-256 of the loaded vocabulary + SHA-256 of the GGUF metadata and tensor table
 //            runtime contract   layout 1, FP16 KV, lossless, TP 1, one slot, prefill flags, engine build tag
 //            entry              the exact id bytes, positions (>= 1), token bytes, payload bytes
@@ -23,6 +24,9 @@
 // Writes go to a 0600 temporary sibling (O_CREAT|O_EXCL on POSIX) and are renamed over the entry. Entries are
 // evicted oldest-first (last_write_time, then file name; a hit refreshes the time) to stay within max_bytes.
 // Host memory: ordinary pageable PageAlignedBuffer / std::vector only (no USM host memory, no mlock).
+// Version 1 entries (Wave-18N) bound the weights by a 384 KiB sample only; they now miss as option_mismatch.
+// SHA-256 runs on the x86 SHA extensions when the CPU has them (host code only, never in a SYCL device pass) and on
+// the portable scalar rounds otherwise; both produce the same digest (tests/test_dense_prefix_ckpt.py).
 
 #include "platform.hpp"
 
@@ -55,6 +59,14 @@
 #include <unistd.h>
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && !defined(__SYCL_DEVICE_ONLY__)
+#define B70_PCKPT_SHA_NI 1
+#include <cpuid.h>
+#include <immintrin.h>
+#else
+#define B70_PCKPT_SHA_NI 0
+#endif
+
 namespace b70 {
 class ModelGraphBase;
 }
@@ -66,7 +78,7 @@ using Digest = std::array<uint8_t, 32>;
 
 inline constexpr uint64_t kDefaultMaxBytes = 536870912ull;   // 512 MiB
 inline constexpr size_t kMaxIdLen = 64;
-inline constexpr uint32_t kFormatVersion = 1;
+inline constexpr uint32_t kFormatVersion = 2;   // 1 = Wave-18N sampled weights digest
 inline constexpr uint32_t kEndianTag = 0x01020304u;
 inline constexpr uint32_t kLayoutVersion = 1;
 inline constexpr char kMagic[8] = {'A', 'R', 'C', 'P', 'C', 'K', 'P', '1'};
@@ -79,15 +91,87 @@ inline constexpr size_t kMaxNameBytes = 256;        // architecture and engine t
 // ---------------------------------------------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4)
 // ---------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+
+#if B70_PCKPT_SHA_NI
+// SHA-NI + SSE4.1 + SSSE3, checked once per process with CPUID.
+inline bool sha_ni_supported() noexcept {
+    static const bool ok = [] {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+        const bool sse = (c & (1u << 19)) != 0 && (c & (1u << 9)) != 0;   // SSE4.1, SSSE3
+        if (!sse || __get_cpuid_max(0, nullptr) < 7) return false;
+        a = b = c = d = 0;
+        __cpuid_count(7, 0, a, b, c, d);
+        return (b & (1u << 29)) != 0;   // SHA
+    }();
+    return ok;
+}
+
+// `nblocks` 64-byte blocks through the SHA-NI rounds (state in the usual a..h order).
+__attribute__((target("sha,sse4.1,ssse3"))) inline void sha256_blocks_ni(uint32_t* state, const uint8_t* p,
+                                                                          size_t nblocks) noexcept {
+    const __m128i kBswap = _mm_set_epi64x(0x0c0d0e0f08090a0bll, 0x0405060700010203ll);
+    __m128i tmp = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(state));
+    __m128i st1 = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(state + 4));
+    tmp = _mm_shuffle_epi32(tmp, 0xB1);        // CDAB
+    st1 = _mm_shuffle_epi32(st1, 0x1B);        // EFGH
+    __m128i st0 = _mm_alignr_epi8(tmp, st1, 8);   // ABEF
+    st1 = _mm_blend_epi16(st1, tmp, 0xF0);     // CDGH
+    for (; nblocks > 0; --nblocks, p += 64) {
+        const __m128i save0 = st0, save1 = st1;
+        __m128i x[4];
+#pragma GCC unroll 16
+        for (int i = 0; i < 16; ++i) {
+            __m128i& w = x[i & 3];
+            if (i < 4) {
+                w = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i_u*>(p + 16 * i)), kBswap);
+            } else {
+                // W[t] = s1(W[t-2]) + W[t-7] + s0(W[t-15]) + W[t-16] for the four words of group i.
+                const __m128i prev = x[(i + 3) & 3];
+                w = _mm_add_epi32(_mm_sha256msg1_epu32(w, x[(i + 1) & 3]), _mm_alignr_epi8(prev, x[(i + 2) & 3], 4));
+                w = _mm_sha256msg2_epu32(w, prev);
+            }
+            __m128i m = _mm_add_epi32(w, _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(kSha256K + 4 * i)));
+            st1 = _mm_sha256rnds2_epu32(st1, st0, m);
+            m = _mm_shuffle_epi32(m, 0x0E);
+            st0 = _mm_sha256rnds2_epu32(st0, st1, m);
+        }
+        st0 = _mm_add_epi32(st0, save0);
+        st1 = _mm_add_epi32(st1, save1);
+    }
+    tmp = _mm_shuffle_epi32(st0, 0x1B);        // FEBA
+    st1 = _mm_shuffle_epi32(st1, 0xB1);        // DCHG
+    st0 = _mm_blend_epi16(tmp, st1, 0xF0);     // DCBA
+    st1 = _mm_alignr_epi8(st1, tmp, 8);        // HGFE
+    _mm_storeu_si128(reinterpret_cast<__m128i_u*>(state), st0);
+    _mm_storeu_si128(reinterpret_cast<__m128i_u*>(state + 4), st1);
+}
+#else
+inline bool sha_ni_supported() noexcept { return false; }
+#endif
+
 class Sha256 {
 public:
-    Sha256() noexcept { reset(); }
+    Sha256() noexcept : hw_(sha_ni_supported()) { reset(); }
+    // force_scalar: always use the portable rounds (the differential tests compare both paths).
+    explicit Sha256(bool force_scalar) noexcept : hw_(!force_scalar && sha_ni_supported()) { reset(); }
+    bool uses_sha_ni() const noexcept { return hw_; }
     void reset() noexcept {
         h_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
         used_ = 0;
         bytes_ = 0;
     }
     void update(const void* data, size_t n) noexcept {
+        if (n == 0) return;
         const auto* p = static_cast<const uint8_t*>(data);
         bytes_ += n;
         if (used_) {
@@ -97,10 +181,14 @@ public:
             p += take;
             n -= take;
             if (used_ < buf_.size()) return;
-            block(buf_.data());
+            blocks(buf_.data(), 1);
             used_ = 0;
         }
-        for (; n >= 64; p += 64, n -= 64) block(p);
+        if (n >= 64) {
+            blocks(p, n / 64);
+            p += n & ~size_t{63};
+            n &= 63;
+        }
         if (n) std::memcpy(buf_.data(), p, n);
         used_ = n;
     }
@@ -121,21 +209,24 @@ public:
     }
 
 private:
+    bool hw_ = false;
     std::array<uint32_t, 8> h_{};
     std::array<uint8_t, 64> buf_{};
     size_t used_ = 0;
     uint64_t bytes_ = 0;
 
+    void blocks(const uint8_t* p, size_t n) noexcept {
+#if B70_PCKPT_SHA_NI
+        if (hw_) {
+            sha256_blocks_ni(h_.data(), p, n);
+            return;
+        }
+#endif
+        for (; n > 0; --n, p += 64) block(p);
+    }
+
+    // The portable FIPS 180-4 rounds: the reference every accelerated path must match.
     void block(const uint8_t* p) noexcept {
-        static constexpr uint32_t K[64] = {
-            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
         uint32_t w[64];
         for (int i = 0; i < 16; ++i)
             w[i] = (uint32_t(p[4 * i]) << 24) | (uint32_t(p[4 * i + 1]) << 16) | (uint32_t(p[4 * i + 2]) << 8) |
@@ -148,7 +239,7 @@ private:
         uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6], h = h_[7];
         for (int i = 0; i < 64; ++i) {
             const uint32_t t1 = h + (std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25)) + ((e & f) ^ (~e & g)) +
-                                K[i] + w[i];
+                                kSha256K[i] + w[i];
             const uint32_t t2 = (std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
             h = g;
             g = f;
@@ -215,8 +306,9 @@ inline bool is_entry_file_name(std::string_view name) {
 // Identity: weights, tokenizer and the runtime contract a checkpoint was written under
 // ---------------------------------------------------------------------------------------------------------------
 struct WeightsIdentity {
-    uint64_t file_size = 0;
-    Digest sample{};
+    uint64_t total_bytes = 0;     // bytes of every loaded GGUF file (primary, split shards, --ple sidecar)
+    uint32_t shard_count = 1;     // loaded GGUF files
+    Digest full_digest{};         // gguf_loaded_weights_digest: all of their bytes plus the loaded tensor table
     std::string arch;
     // n_layers, n_embd, n_ff, n_heads, n_kv_heads, head_dim, rope_dim, vocab_size, max_ctx_train, orig_ctx_len,
     // rope_neox
@@ -273,8 +365,10 @@ void set_model_fields(WeightsIdentity& w, const Cfg& cfg) {
     w.float_bits = {float_bits(cfg.rms_eps), float_bits(cfg.rope_theta), float_bits(cfg.rope_freq_scale)};
 }
 
-// File size plus SHA-256 over [u64 size (little endian) | first 256 KiB | middle 64 KiB | last 64 KiB]
-// (the whole file when it is at most 256 KiB). Reads at most 384 KiB.
+// Format-1 weights fingerprint (Wave-18N): file size plus SHA-256 over [u64 size (little endian) | first 256 KiB |
+// middle 64 KiB | last 64 KiB] (the whole file when it is at most 256 KiB). Reads at most 384 KiB. Two revisions that
+// differ only outside those windows share it, which is why format 2 binds every byte (Issue #418). Kept for tests and
+// diagnostics; the identity no longer uses it.
 inline bool sample_file_digest(const fs::path& path, uint64_t& size, Digest& out, std::string& err) {
     constexpr uint64_t kHead = 256u * 1024u, kWindow = 64u * 1024u;
     std::error_code ec;
@@ -308,6 +402,175 @@ inline bool sample_file_digest(const fs::path& path, uint64_t& size, Digest& out
     if (ok && size > kHead) ok = region(size / 2 - kWindow / 2, kWindow) && region(size - kWindow, kWindow);
     if (!ok) {
         err = "short read";
+        return false;
+    }
+    out = h.finish();
+    return true;
+}
+
+inline void hash_u32(Sha256& h, uint32_t v) noexcept {
+    uint8_t b[4];
+    for (int i = 0; i < 4; ++i) b[i] = static_cast<uint8_t>(v >> (8 * i));
+    h.update(b, sizeof(b));
+}
+
+inline void hash_u64(Sha256& h, uint64_t v) noexcept {
+    uint8_t b[8];
+    for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>(v >> (8 * i));
+    h.update(b, sizeof(b));
+}
+
+inline constexpr size_t kHashChunk = size_t{1} << 20;    // pread chunk / streaming buffer
+inline constexpr size_t kHashWindow = size_t{64} << 20;  // mmap window hashed, then its pages released
+
+// Adds [u64 mf.size (little endian) | every byte of the file] to `h`. A mapped file is hashed straight from its
+// mapping (no copy) one 64 MiB window at a time: the next window is advised WILLNEED and each hashed window's pages
+// are released again, so a multi-GiB GGUF never stays resident in host memory because of this pass. An unmapped
+// file goes through MappedFile::read_at in 1 MiB chunks.
+inline bool hash_mapped_file(Sha256& h, const MappedFile& mf, std::string& err) {
+    if (mf.size == 0) {
+        err = "empty weights file " + mf.path;
+        return false;
+    }
+    hash_u64(h, static_cast<uint64_t>(mf.size));
+    if (mf.data) {
+        for (size_t off = 0; off < mf.size;) {
+            const size_t n = std::min(kHashWindow, mf.size - off);
+            if (off + n < mf.size) mf.advise_willneed(mf.data + off + n, std::min(kHashWindow, mf.size - off - n));
+            h.update(mf.data + off, n);
+            mf.release_pages(mf.data + off, n);
+            off += n;
+        }
+        return true;
+    }
+    try {
+        std::vector<uint8_t> buf(std::min(kHashChunk, mf.size));
+        for (size_t off = 0; off < mf.size;) {
+            const size_t n = std::min(buf.size(), mf.size - off);
+            mf.read_at(buf.data(), n, static_cast<uint64_t>(off));
+            h.update(buf.data(), n);
+            off += n;
+        }
+    } catch (const std::exception& e) {
+        err = std::string(e.what()) + ": " + mf.path;
+        return false;
+    }
+    return true;
+}
+
+// The weight revision a loaded GGUFFile (gguf.hpp; a template so this header needs no loader include) runs:
+//   SHA-256 of ["ARCPCKP2/weights" | u32 shard_count | hash_mapped_file(file) | hash_mapped_file(each extra file) |
+//               u64 tensor count | per tensor, sorted by name: u64 name length, name, u32 type, u32 n_dims, u64 ne[4],
+//               u64 offset, u64 nbytes, u32 shard (0 primary, 1 + i extra_files[i], UINT32_MAX unknown),
+//               u64 absolute byte offset in that shard (UINT64_MAX unknown)]
+// The tensor table binds which file serves which tensor (split shards, a --ple override of the PLE table).
+// shard_count = 1 + extra_files.size(); total_bytes = the sum of their sizes. Reads every weight byte once.
+template <class GGUF>
+bool gguf_loaded_weights_digest(const GGUF& gguf, uint64_t& total_bytes, uint32_t& shard_count, Digest& out,
+                                std::string& err) {
+    if (gguf.extra_files.size() >= std::numeric_limits<uint32_t>::max()) {
+        err = "too many weights shards";
+        return false;
+    }
+    shard_count = static_cast<uint32_t>(1 + gguf.extra_files.size());
+    total_bytes = static_cast<uint64_t>(gguf.file.size);
+    for (const auto& ef : gguf.extra_files) {
+        if (!ef) {
+            err = "missing weights shard";
+            return false;
+        }
+        const uint64_t sz = static_cast<uint64_t>(ef->size);
+        if (sz > std::numeric_limits<uint64_t>::max() - total_bytes) {
+            err = "weights size overflow";
+            return false;
+        }
+        total_bytes += sz;
+    }
+    Sha256 h;
+    h.update("ARCPCKP2/weights", 16);
+    hash_u32(h, shard_count);
+    if (!hash_mapped_file(h, gguf.file, err)) return false;
+    for (const auto& ef : gguf.extra_files)
+        if (!hash_mapped_file(h, *ef, err)) return false;
+
+    struct Row {
+        const std::string* name;
+        uint32_t type, n_dims, shard;
+        uint64_t ne[4], offset, nbytes, abs;
+    };
+    std::vector<Row> rows;
+    rows.reserve(gguf.tensors.size());
+    for (const auto& kv : gguf.tensors) {
+        const auto& t = kv.second;
+        Row r{&kv.first, static_cast<uint32_t>(t.type), static_cast<uint32_t>(t.n_dims), UINT32_MAX,
+              {static_cast<uint64_t>(t.ne[0]), static_cast<uint64_t>(t.ne[1]), static_cast<uint64_t>(t.ne[2]),
+               static_cast<uint64_t>(t.ne[3])},
+              static_cast<uint64_t>(t.offset), static_cast<uint64_t>(t.nbytes), UINT64_MAX};
+        const MappedFile* owner = nullptr;
+        if (t.file_ptr == nullptr || t.file_ptr == &gguf.file) {
+            r.shard = 0;
+            owner = &gguf.file;
+        } else {
+            for (size_t i = 0; i < gguf.extra_files.size(); ++i)
+                if (t.file_ptr == gguf.extra_files[i].get()) {
+                    r.shard = static_cast<uint32_t>(1 + i);
+                    owner = t.file_ptr;
+                    break;
+                }
+        }
+        if (owner && owner->data && t.host_ptr && t.host_ptr >= owner->data && t.host_ptr <= owner->data + owner->size)
+            r.abs = static_cast<uint64_t>(t.host_ptr - owner->data);
+        rows.push_back(r);
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return *a.name < *b.name; });
+    hash_u64(h, static_cast<uint64_t>(rows.size()));
+    for (const Row& r : rows) {
+        hash_u64(h, static_cast<uint64_t>(r.name->size()));
+        h.update(r.name->data(), r.name->size());
+        hash_u32(h, r.type);
+        hash_u32(h, r.n_dims);
+        for (const uint64_t v : r.ne) hash_u64(h, v);
+        hash_u64(h, r.offset);
+        hash_u64(h, r.nbytes);
+        hash_u32(h, r.shard);
+        hash_u64(h, r.abs);
+    }
+    out = h.finish();
+    return true;
+}
+
+// Standalone counterpart of hash_mapped_file for one file on disk (host tests and fixtures): SHA-256 of
+// [u64 size (little endian) | every byte], streamed in 1 MiB chunks. total_bytes = the file size.
+inline bool full_file_digest(const fs::path& path, uint64_t& total_bytes, Digest& out, std::string& err) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec) || ec) {
+        err = "not a regular file";
+        return false;
+    }
+    total_bytes = fs::file_size(path, ec);
+    if (ec) {
+        err = ec.message();
+        return false;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        err = "cannot open the file";
+        return false;
+    }
+    Sha256 h;
+    hash_u64(h, total_bytes);
+    std::vector<char> buf(kHashChunk);
+    for (uint64_t left = total_bytes; left > 0;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(left, buf.size()));
+        if (!f.read(buf.data(), static_cast<std::streamsize>(n))) {
+            err = "short read";
+            return false;
+        }
+        h.update(buf.data(), n);
+        left -= n;
+    }
+    if (f.peek() != std::char_traits<char>::eof()) {
+        err = "the file grew while it was hashed";
         return false;
     }
     out = h.finish();
@@ -546,8 +809,9 @@ inline std::vector<uint8_t> encode_header(const EntryHeader& e) {
     w.u32(0);                   // header size, patched below
     w.u32(0);                   // reserved
     const WeightsIdentity& wi = e.identity.weights;
-    w.u64(wi.file_size);
-    w.digest(wi.sample);
+    w.u64(wi.total_bytes);
+    w.u32(wi.shard_count);
+    w.digest(wi.full_digest);
     w.str(wi.arch);
     for (const uint32_t v : wi.dims) w.u32(v);
     for (const uint32_t v : wi.float_bits) w.u32(v);
@@ -602,8 +866,9 @@ inline Miss decode_header(const uint8_t* p, size_t n, EntryHeader& e, std::strin
         return Miss::Corrupt;
     }
     WeightsIdentity& wi = e.identity.weights;
-    wi.file_size = r.u64();
-    wi.sample = r.digest();
+    wi.total_bytes = r.u64();
+    wi.shard_count = r.u32();
+    wi.full_digest = r.digest();
     wi.arch = r.str(kMaxNameBytes);
     for (uint32_t& v : wi.dims) v = r.u32();
     for (uint32_t& v : wi.float_bits) v = r.u32();

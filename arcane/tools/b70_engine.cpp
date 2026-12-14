@@ -198,10 +198,13 @@ static std::unique_ptr<b70::pckpt::Session> open_prefix_ckpt(b70::UniversalEngin
     if (eng.cfg.expert_count != 0) return off("they need a dense model (no experts)");
     if (eng.graph->supports_vision()) return off("they are not available with an image encoder");
     if (eng.mtp_draft_count() != 0) return off("they need drafting and prompt lookup off");
+    if (!eng.has_weights_digest)
+        return off("cannot digest loaded weights: " +
+                   (eng.weights_digest_err.empty() ? std::string("not computed for this launch") : eng.weights_digest_err));
     pc::Identity id;
-    std::string err;
-    if (!pc::sample_file_digest(model_path, id.weights.file_size, id.weights.sample, err))
-        return off("cannot fingerprint " + model_path + ": " + err);
+    id.weights.total_bytes = eng.weights_total_bytes;
+    id.weights.shard_count = eng.weights_shard_count;
+    id.weights.full_digest = eng.weights_full_digest;
     pc::set_model_fields(id.weights, eng.cfg);
     if (tok) {
         id.tokenizer.has_tokenizer = 1;
@@ -2282,7 +2285,8 @@ int main(int argc, char** argv) {
 #endif
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
-                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve);
+                                 quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,
+                                 serve && !prefix_cache_dir.empty() && !(lookup_explicit && lookup_k > 0));
         if (lookup_explicit && !eng.set_runtime_option("prompt_lookup", lookup_k) && lookup_k > 0) {
             std::fprintf(stderr, "ERROR: --lookup is unsupported for architecture '%s'\n", eng.cfg.arch.c_str());
             return 2;

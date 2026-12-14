@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Issue #416 gate: opt-in exact-prefix disk checkpoints for Dense --serve workers.
+"""Issue #416 / #418 gate: opt-in exact-prefix disk checkpoints for Dense --serve workers.
 
-Runs offline C++ Store/Session unit tests by default. Pass --live (or set
-ARCANE_TEST_CKPT_LIVE=1) after building arcane/build/b70_engine to exercise
-the full Card-0 cross-process Qwen2.5-0.5B + SmolLM2-135M live hardware matrix.
+Runs offline C++ Store/Session unit tests by default (host g++ only, no GPU), each
+compiled twice: -O2 and -fsanitize=address,undefined. They cover format 2 (#418):
+SHA-NI vs portable SHA-256 equality, clean option_mismatch for legacy format-1
+entries, and a same-layout GGUF revision pair that the format-1 sampled digest
+could not tell apart. Pass --live (or set ARCANE_TEST_CKPT_LIVE=1) after building
+arcane/build/b70_engine to exercise the full Card-0 cross-process Qwen2.5-0.5B +
+SmolLM2-135M live hardware matrix.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,16 +36,21 @@ DEFAULT_SMOLLM2 = Path(
 )
 
 LIVE_REQUESTED = False
+DIGEST_LOG = "prefix checkpoints: weights digest over "
 
 CPP_UNIT_SRC = r"""
 #define B70_SHARED_HOST_ONLY 1
 #include "dense_prefix_ckpt.hpp"
+#include "gguf.hpp"
+#include "tokenizer.hpp"
 
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -102,8 +112,9 @@ struct FakeGraph final : pc::GraphOps {
 
 static pc::Identity make_id(uint64_t seed) {
     pc::Identity id{};
-    id.weights.file_size = 123456789ull + seed;
-    id.weights.sample.fill(static_cast<uint8_t>(seed & 0xffu));
+    id.weights.total_bytes = 123456789ull + seed;
+    id.weights.shard_count = 1;
+    id.weights.full_digest.fill(static_cast<uint8_t>(seed & 0xffu));
     id.weights.arch = "qwen2";
     id.weights.dims = {2, 64, 128, 4, 2, 16, 16, 32000, 32768, 32768, 0};
     id.weights.float_bits = {0x358637bdu, 0x49742400u, 0x3f800000u};
@@ -114,7 +125,218 @@ static pc::Identity make_id(uint64_t seed) {
     return id;
 }
 
-int main() {
+static std::string hexd(const pc::Digest& d) { return pc::hex(d.data(), d.size()); }
+
+// SHA-NI (when the CPU has it) against the portable rounds, one-shot and in uneven pieces.
+static void sha_differential() {
+    // FIPS 180-4 / NIST known answers pin the scalar reference itself.
+    struct Kat { std::string msg; const char* hex; };
+    const Kat kats[] = {
+        {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+        {std::string(1000000, 'a'), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"},
+    };
+    for (const Kat& k : kats)
+        for (const bool scalar : {true, false}) {
+            pc::Sha256 h(scalar);
+            h.update(k.msg.data(), k.msg.size());
+            assert(hexd(h.finish()) == k.hex);
+        }
+    const bool hw = pc::Sha256().uses_sha_ni();
+    assert(!pc::Sha256(true).uses_sha_ni());
+    if (hw) std::puts("SHA-NI available: differential compares SHA-NI against the portable rounds");
+    else std::puts("SKIPPED SHA-NI differential: this CPU/compiler has no SHA-NI; both sides run the portable rounds");
+
+    std::mt19937_64 rng(418);
+    std::vector<uint8_t> buf((2u << 20) + 64);
+    for (auto& b : buf) b = static_cast<uint8_t>(rng());
+    for (size_t n = 0; n <= 8193; ++n) {
+        const uint8_t* p = buf.data() + (n % 7);   // unaligned starts too
+        pc::Sha256 a, b(true);
+        a.update(p, n);
+        b.update(p, n);
+        assert(a.finish() == b.finish());
+    }
+    const size_t big = 2u << 20;
+    const pc::Digest ref = [&] { pc::Sha256 h(true); h.update(buf.data() + 1, big); return h.finish(); }();
+    for (const size_t piece : {size_t{1}, size_t{3}, size_t{63}, size_t{64}, size_t{65}, size_t{4097}, size_t{1} << 20, big}) {
+        for (const bool scalar : {false, true}) {
+            if (scalar && piece < 63) continue;   // the scalar path is the reference; keep the ASan run short
+            pc::Sha256 h(scalar);
+            for (size_t off = 0; off < big; off += piece) h.update(buf.data() + 1 + off, std::min(piece, big - off));
+            assert(h.finish() == ref);
+        }
+    }
+    // finish() resets: the object hashes the next message from scratch.
+    pc::Sha256 h;
+    h.update("abc", 3);
+    (void)h.finish();
+    h.update("abc", 3);
+    assert(hexd(h.finish()) == kats[1].hex);
+    std::puts("PASS sha256 differential 0..8193 + 2 MiB");
+}
+
+// A format-1 (Wave-18N) header, byte for byte as the old encode_header wrote it.
+static std::vector<uint8_t> encode_v1_header(const pc::Identity& idn, const std::string& id, uint32_t positions,
+                                             uint64_t payload_bytes) {
+    pc::ByteWriter w;
+    w.raw(pc::kMagic, sizeof(pc::kMagic));
+    w.u32(1);
+    const uint32_t tag = pc::kEndianTag;
+    w.raw(&tag, sizeof(tag));
+    w.u32(0);
+    w.u32(0);
+    w.u64(idn.weights.total_bytes);   // v1: GGUF file size
+    w.digest(idn.weights.full_digest);   // v1: sampled digest
+    w.str(idn.weights.arch);
+    for (const uint32_t v : idn.weights.dims) w.u32(v);
+    for (const uint32_t v : idn.weights.float_bits) w.u32(v);
+    w.u8(idn.tokenizer.has_tokenizer);
+    w.digest(idn.tokenizer.tokenizer);
+    w.u8(idn.tokenizer.has_gguf_meta);
+    w.digest(idn.tokenizer.gguf_meta);
+    const pc::RuntimeContract& c = idn.contract;
+    for (const uint32_t v : {c.layout_version, c.kv_format, c.quality_mode, c.tp, c.wide_slots, c.prefill_flags}) w.u32(v);
+    w.str(c.engine_tag);
+    w.str(id);
+    w.u32(positions);
+    w.u64(uint64_t(positions) * 4u);
+    w.u64(payload_bytes);
+    const auto total = static_cast<uint32_t>(w.b.size() + 32);
+    for (int i = 0; i < 4; ++i) w.b[size_t(16 + i)] = static_cast<uint8_t>(total >> (8 * i));
+    w.digest(pc::sha256(w.b.data(), w.b.size()));
+    return std::move(w.b);
+}
+
+static void legacy_v1_rejected(const fs::path& root, const pc::Identity& base_id) {
+    static_assert(pc::kFormatVersion == 2);
+    pc::Identity v1 = base_id;
+    v1.contract.prefill_flags = pc::kFlagEsimdHcUp;
+    v1.contract.engine_tag = "test/engine v1";
+    const uint32_t positions = 10;
+    const uint64_t payload = 4ull * positions * 2 * 2 * 16;
+    const std::vector<uint8_t> hdr = encode_v1_header(v1, "legacy", positions, payload);
+    pc::EntryHeader e;
+    std::string detail;
+    assert(pc::decode_header(hdr.data(), hdr.size(), e, detail) == pc::Miss::OptionMismatch);
+    assert(detail == "format version 1");
+    {
+        std::vector<uint8_t> file = hdr;
+        for (uint32_t i = 0; i < positions; ++i) {
+            const int32_t t = int32_t(100 + i);
+            const auto* b = reinterpret_cast<const uint8_t*>(&t);
+            file.insert(file.end(), b, b + 4);
+        }
+        file.resize(file.size() + payload, 0x5a);
+        const pc::Digest d = pc::sha256(file.data(), file.size());
+        file.insert(file.end(), d.begin(), d.end());
+        std::ofstream f(root / pc::entry_file_name("legacy"), std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    }
+    auto fg = std::make_unique<FakeGraph>();
+    auto* raw = fg.get();
+    pc::Session sess({root, 1u << 20}, base_id, std::move(fg));
+    assert(sess.handle({"PC", "load", "legacy"}, {}).line.rfind("@@PCMISS option_mismatch ", 0) == 0);
+    assert(!raw->armed());
+    assert(sess.handle({"PC", "delete", "legacy"}, {}).line == "@@PCOK delete legacy removed=1");
+    std::puts("PASS legacy format-1 entry -> option_mismatch");
+}
+
+// Everything open_prefix_ckpt binds, built the same way from a loaded GGUF.
+static pc::Identity identity_of(const std::string& path, const std::string& ple = "") {
+    const b70::GGUFFile g(path, ple);
+    pc::Identity id;
+    std::string err;
+    const bool ok = pc::gguf_loaded_weights_digest(g, id.weights.total_bytes, id.weights.shard_count,
+                                                   id.weights.full_digest, err);
+    if (!ok) std::fprintf(stderr, "digest failed: %s\n", err.c_str());
+    assert(ok && err.empty());
+    pc::set_model_fields(id.weights, g.cfg);
+    const auto tok = b70::GGUFTokenizer::from_gguf(path);
+    id.tokenizer.has_tokenizer = 1;
+    id.tokenizer.tokenizer = pc::tokenizer_digest(tok);
+    id.tokenizer.has_gguf_meta = pc::gguf_metadata_digest(path, id.tokenizer.gguf_meta) ? 1 : 0;
+    return id;
+}
+
+static void gguf_revision(const fs::path& root, const std::string& rev_a, const std::string& rev_b,
+                          const std::string& side) {
+    // The pair the format-1 identity could not tell apart: same size, sampled windows, metadata, tokenizer, table.
+    uint64_t size_a = 0, size_b = 0;
+    pc::Digest sample_a{}, sample_b{}, meta_a{}, meta_b{};
+    std::string err;
+    assert(pc::sample_file_digest(rev_a, size_a, sample_a, err) && pc::sample_file_digest(rev_b, size_b, sample_b, err));
+    assert(size_a == size_b && size_a >= 640u * 1024u && sample_a == sample_b);
+    assert(pc::gguf_metadata_digest(rev_a, meta_a) && pc::gguf_metadata_digest(rev_b, meta_b) && meta_a == meta_b);
+
+    // Streaming whole-file digest == [u64 size | bytes] through the mapping and through read_at.
+    uint64_t total = 0;
+    pc::Digest file_a{}, file_b{};
+    assert(pc::full_file_digest(rev_a, total, file_a, err) && total == size_a);
+    assert(pc::full_file_digest(rev_b, total, file_b, err) && file_a != file_b);
+    {
+        b70::MappedFile mf(rev_a);
+        pc::Sha256 h1;
+        assert(pc::hash_mapped_file(h1, mf, err));
+        assert(h1.finish() == file_a);
+        pc::Sha256 h2;   // the pages released by the first pass fault back in unchanged
+        assert(pc::hash_mapped_file(h2, mf, err));
+        assert(h2.finish() == file_a);
+        const uint8_t* keep = mf.data;
+        mf.data = nullptr;   // the pread (read_at) path
+        pc::Sha256 h3;
+        const bool ok = pc::hash_mapped_file(h3, mf, err);
+        mf.data = keep;
+        assert(ok && h3.finish() == file_a);
+    }
+
+    const pc::Identity id_a = identity_of(rev_a), id_a2 = identity_of(rev_a), id_b = identity_of(rev_b);
+    assert(id_a.weights == id_a2.weights);
+    assert(id_a.weights.total_bytes == size_a && id_a.weights.shard_count == 1);
+    assert(id_a.weights.arch == id_b.weights.arch && id_a.weights.dims == id_b.weights.dims &&
+           id_a.weights.float_bits == id_b.weights.float_bits && id_a.weights.total_bytes == id_b.weights.total_bytes);
+    assert(id_a.weights.full_digest != id_b.weights.full_digest);
+    assert(id_a.tokenizer == id_b.tokenizer && id_a.tokenizer.has_tokenizer && id_a.tokenizer.has_gguf_meta);
+
+    // A sidecar (--ple path) is a second shard: it changes the count, the total and the digest.
+    const pc::Identity id_side = identity_of(rev_a, side);
+    assert(id_side.weights.shard_count == 2 && id_side.weights.total_bytes == size_a + fs::file_size(side));
+    assert(id_side.weights.full_digest != id_a.weights.full_digest);
+
+    const fs::path dir = root / "rev";
+    {
+        auto fg = std::make_unique<FakeGraph>();
+        fg->pos = 11;
+        for (int i = 0; i < 11; ++i) fg->hist.push_back(40 + i);
+        pc::Session sess({dir, 1u << 20}, id_a, std::move(fg));
+        assert(sess.handle({"PC", "save", "rev"}, {}).line.rfind("@@PCOK save rev positions=10 ", 0) == 0);
+    }
+    {
+        auto fg = std::make_unique<FakeGraph>();
+        auto* raw = fg.get();
+        pc::Session sess({dir, 1u << 20}, id_b, std::move(fg));
+        assert(sess.handle({"PC", "load", "rev"}, {}).line.rfind("@@PCMISS model_mismatch ", 0) == 0);
+        assert(!raw->armed());
+    }
+    {
+        auto fg = std::make_unique<FakeGraph>();
+        pc::Session sess({dir, 1u << 20}, id_side, std::move(fg));
+        assert(sess.handle({"PC", "load", "rev"}, {}).line.rfind("@@PCMISS model_mismatch ", 0) == 0);
+    }
+    {
+        auto fg = std::make_unique<FakeGraph>();
+        auto* raw = fg.get();
+        pc::Session sess({dir, 1u << 20}, id_a2, std::move(fg));
+        assert(sess.handle({"PC", "load", "rev"}, {}).line.rfind("@@PCOK load rev positions=10 ", 0) == 0);
+        assert(raw->armed() && raw->armed_tokens.front() == 40 && raw->armed_tokens.back() == 49);
+    }
+    std::puts("PASS same-layout GGUF revision -> model_mismatch, same revision -> hit");
+}
+
+int main(int argc, char** argv) {
+    sha_differential();
     // 1. Strict id validation
     assert(pc::id_error("chat_01.v2-a").empty());
     for (const char* bad : {"", ".", "..", "../x", "a/b", "a\\b", "a b", "a:b"}) {
@@ -188,11 +410,21 @@ int main() {
     // 3. Mismatch & corruption checks
     {
         auto fg1 = std::make_unique<FakeGraph>();
-        pc::Identity bad_w = base_id; bad_w.weights.file_size += 1;
+        pc::Identity bad_w = base_id; bad_w.weights.total_bytes += 1;
         pc::Session sw({root, 4096}, bad_w, std::move(fg1));
         assert(sw.handle({"PC", "load", "sess_a"}, {}).line.rfind("@@PCMISS model_mismatch ", 0) == 0);
 
         auto fg2 = std::make_unique<FakeGraph>();
+        auto fg_d = std::make_unique<FakeGraph>();
+        pc::Identity bad_d = base_id; bad_d.weights.full_digest[31] ^= 0x01u;
+        pc::Session sd({root, 4096}, bad_d, std::move(fg_d));
+        assert(sd.handle({"PC", "load", "sess_a"}, {}).line.rfind("@@PCMISS model_mismatch ", 0) == 0);
+
+        auto fg_s = std::make_unique<FakeGraph>();
+        pc::Identity bad_s = base_id; bad_s.weights.shard_count = 2;
+        pc::Session ss({root, 4096}, bad_s, std::move(fg_s));
+        assert(ss.handle({"PC", "load", "sess_a"}, {}).line.rfind("@@PCMISS model_mismatch ", 0) == 0);
+
         pc::Identity bad_t = base_id; bad_t.tokenizer.tokenizer[0] ^= 0xffu;
         pc::Session st({root, 4096}, bad_t, std::move(fg2));
         assert(st.handle({"PC", "load", "sess_a"}, {}).line.rfind("@@PCMISS tokenizer_mismatch ", 0) == 0);
@@ -254,11 +486,98 @@ int main() {
         assert(fs::exists(keep_file));
     }
 
+    legacy_v1_rejected(root, base_id);
+    assert(fs::exists(keep_file));
+
+    if (argc == 4) {
+        gguf_revision(root, argv[1], argv[2], argv[3]);
+    } else {
+        std::puts("SKIPPED same-layout GGUF revision test: run with <rev_a.gguf> <rev_b.gguf> <sidecar.gguf>");
+    }
+
     fs::remove_all(root);
     std::puts("PASS C++ host dense_prefix_ckpt unit tests");
     return 0;
 }
 """
+
+
+def _gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def write_gguf(path: Path, tensors: list[tuple[str, list[int], bytes]], with_model: bool = True) -> None:
+    """A valid little GGUF v3: llama hyperparameters, a GPT-2 byte tokenizer and F32 tensors (32-byte aligned)."""
+    def kv_str(k: str, v: str) -> bytes:
+        return _gguf_str(k) + struct.pack("<I", 8) + _gguf_str(v)
+
+    def kv_u32(k: str, v: int) -> bytes:
+        return _gguf_str(k) + struct.pack("<II", 4, v)
+
+    def kv_f32(k: str, v: float) -> bytes:
+        return _gguf_str(k) + struct.pack("<If", 6, v)
+
+    def kv_arr(k: str, t: int, values: list[bytes]) -> bytes:
+        return _gguf_str(k) + struct.pack("<IIQ", 9, t, len(values)) + b"".join(values)
+
+    items: list[bytes] = []
+    if with_model:
+        direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+        toks, extra = [], 256
+        for b in range(256):
+            toks.append(chr(b if b in direct else extra))
+            extra += b not in direct
+        toks += ["ab", "<|endoftext|>"]
+        items += [
+            kv_str("general.architecture", "llama"),
+            kv_str("general.name", "pckpt-418-revision"),
+            kv_u32("llama.block_count", 2),
+            kv_u32("llama.embedding_length", 64),
+            kv_u32("llama.feed_forward_length", 128),
+            kv_u32("llama.attention.head_count", 4),
+            kv_u32("llama.attention.head_count_kv", 2),
+            kv_u32("llama.context_length", 2048),
+            kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5),
+            kv_f32("llama.rope.freq_base", 10000.0),
+            kv_str("tokenizer.ggml.model", "gpt2"),
+            kv_str("tokenizer.ggml.pre", "llama-bpe"),
+            kv_arr("tokenizer.ggml.tokens", 8, [_gguf_str(t) for t in toks]),
+            kv_arr("tokenizer.ggml.merges", 8, [_gguf_str("a b")]),
+            kv_arr("tokenizer.ggml.token_type", 5, [struct.pack("<i", t) for t in [1] * 257 + [3]]),
+            kv_u32("tokenizer.ggml.eos_token_id", 257),
+        ]
+    info = b""
+    offset = 0
+    for name, ne, data in tensors:
+        info += _gguf_str(name) + struct.pack("<I", len(ne)) + b"".join(struct.pack("<Q", d) for d in ne)
+        info += struct.pack("<IQ", 0, offset)   # F32
+        offset += (len(data) + 31) & ~31
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(items)) + b"".join(items) + info
+    head += b"\0" * ((-len(head)) % 32)
+    body = b""
+    for _, _, data in tensors:
+        body += data + b"\0" * ((-len(data)) % 32)
+    path.write_bytes(head + body)
+
+
+def write_revision_pair(td: Path) -> tuple[Path, Path, Path]:
+    """rev_a / rev_b: one valid >= 640 KiB GGUF layout, equal in size, metadata, tokenizer, tensor table, first
+    256 KiB, middle 64 KiB and last 64 KiB; they differ only at byte 300 KiB (inside token_embd.weight)."""
+    n_embd, rows = 64, 4096   # 1 MiB of F32
+    data = bytearray((i * 2654435761 >> 7) & 0xFF for i in range(n_embd * rows * 4))
+    rev_a, rev_b, side = td / "rev_a.gguf", td / "rev_b.gguf", td / "side.gguf"
+    write_gguf(rev_a, [("token_embd.weight", [n_embd, rows], bytes(data))])
+    raw = bytearray(rev_a.read_bytes())
+    k = 300 * 1024
+    size = len(raw)
+    assert size >= 640 * 1024
+    head, mid0, tail0 = 256 * 1024, size // 2 - 32 * 1024, size - 64 * 1024
+    assert head <= k < mid0 or mid0 + 64 * 1024 <= k < tail0, "byte 300 KiB must sit outside every v1 window"
+    raw[k] ^= 0x01
+    rev_b.write_bytes(bytes(raw))
+    write_gguf(side, [("pckpt_side.weight", [8, 8], bytes(range(256)))], with_model=False)
+    return rev_a, rev_b, side
 
 
 def parse_kv_tokens(line: str) -> dict[str, str]:
@@ -339,6 +658,15 @@ class DenseWorker:
                 return s
             if s.startswith("@@ERR"):
                 raise RuntimeError(f"Worker error waiting for {prefix}: {s}")
+
+    def stderr_has(self, text: str, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            if any(text in line for line in list(self._stderr_lines)):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
     def cmd(self, line: str, timeout: float = 60.0) -> str:
         assert self.proc.stdin is not None
@@ -423,29 +751,49 @@ class DenseWorker:
 
 
 class DensePrefixCkptOfflineTests(unittest.TestCase):
-    def test_cpp_host_store_and_session(self) -> None:
-        compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("icpx")
+    """Host C++ only: never touches a GPU."""
+
+    FLAVOURS = {
+        "O2": ["-O2"],
+        "asan_ubsan": ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined",
+                       "-fno-sanitize-recover=undefined"],
+    }
+
+    def _run(self, flavour: str) -> None:
+        compiler = os.environ.get("CXX_HOST") or shutil.which("g++") or shutil.which("clang++")
         if not compiler:
-            self.skipTest("No C++20 compiler available")
+            self.skipTest("No host C++20 compiler available")
+        inc = ARCANE_DIR / "include"
         with tempfile.TemporaryDirectory() as td:
-            src = Path(td) / "test_pckpt.cpp"
-            exe = Path(td) / "test_pckpt"
+            tdp = Path(td)
+            src = tdp / "test_pckpt.cpp"
+            exe = tdp / f"test_pckpt_{flavour}"
             src.write_text(CPP_UNIT_SRC, encoding="utf-8")
             subprocess.run(
-                [
-                    compiler,
-                    "-std=c++20",
-                    "-O2",
-                    f"-I{ARCANE_DIR / 'include' / 'runtime'}",
-                    str(src),
-                    "-o",
-                    str(exe),
-                ],
+                [compiler, "-std=c++20", "-Wall", "-Wextra", *self.FLAVOURS[flavour],
+                 f"-I{inc}", f"-I{inc / 'runtime'}", f"-I{inc / 'loaders'}", str(src), "-o", str(exe)],
                 check=True,
             )
-            res = subprocess.run([str(exe)], capture_output=True, text=True)
+            rev_a, rev_b, side = write_revision_pair(tdp)
+            env = os.environ.copy()
+            env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
+            env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+            res = subprocess.run([str(exe), str(rev_a), str(rev_b), str(side)], capture_output=True, text=True,
+                                 env=env, timeout=600)
             self.assertEqual(res.returncode, 0, msg=f"stderr={res.stderr}\nstdout={res.stdout}")
+            for line in res.stdout.splitlines():
+                if line.startswith("SKIPPED") or line.startswith("SHA-NI"):
+                    print(f"[{flavour}] {line}", flush=True)
+            self.assertIn("PASS sha256 differential 0..8193 + 2 MiB", res.stdout)
+            self.assertIn("PASS legacy format-1 entry -> option_mismatch", res.stdout)
+            self.assertIn("PASS same-layout GGUF revision -> model_mismatch, same revision -> hit", res.stdout)
             self.assertIn("PASS C++ host dense_prefix_ckpt unit tests", res.stdout)
+
+    def test_cpp_host_store_and_session_O2(self) -> None:
+        self._run("O2")
+
+    def test_cpp_host_store_and_session_asan_ubsan(self) -> None:
+        self._run("asan_ubsan")
 
 
 class DensePrefixCkptLiveTests(unittest.TestCase):
@@ -467,6 +815,8 @@ class DensePrefixCkptLiveTests(unittest.TestCase):
             try:
                 self.assertIn("prefix_ckpt=0", w0.cap_line)
                 self.assertEqual(w0.cmd("PC purge"), "@@ERR no_prefix_ckpt")
+                # #418: no --prefix-cache-dir -> the weights are never hashed
+                self.assertFalse(w0.stderr_has(DIGEST_LOG, timeout=0.5))
             finally:
                 w0.close()
 
@@ -475,6 +825,7 @@ class DensePrefixCkptLiveTests(unittest.TestCase):
             try:
                 self.assertIn("prefix_ckpt=0", wq8.cap_line)
                 self.assertEqual(wq8.cmd("PC save a"), "@@ERR no_prefix_ckpt")
+                self.assertFalse(wq8.stderr_has(DIGEST_LOG, timeout=0.5))
             finally:
                 wq8.close()
 
@@ -482,6 +833,8 @@ class DensePrefixCkptLiveTests(unittest.TestCase):
             w1 = DenseWorker(DEFAULT_ENGINE, DEFAULT_QWEN25, ["--prefix-cache-dir", str(cdir)])
             try:
                 self.assertIn("prefix_ckpt=1", w1.cap_line)
+                # #418: an eligible worker binds checkpoints to a digest of every loaded weight byte
+                self.assertTrue(w1.stderr_has(DIGEST_LOG), "\n".join(w1._stderr_lines[-20:]))
                 base_para = (
                     "Review this deterministic Python compiler optimization snippet and explain how "
                     "constant propagation avoids redundant branch checks inside tight loops. "
