@@ -87,11 +87,21 @@ class EngineCliTest(unittest.TestCase):
             "--mtp": "2", "--lookup": "1", "--mtp-adaptive": None, "--mtp-tau": "0.9",
             "--mtp-tau-cum": "0.8", "--slots": "2", "--dflash": "draft", "--spec": "3",
             "--draft": "d.gguf", "--vision": "v.gguf",
+            "--prefix-cache-dir": "cache", "--prefix-cache-max-bytes": "536870912",
         }
         self.assertEqual(worker, set(values))
         for flag, value in values.items():
             with self.subTest(flag=flag):
-                self.cli(flag, *([] if value is None else [value]))
+                setup = []
+                if flag.startswith("--prefix-cache-"):
+                    setup = ["--serve"]
+                    if flag == "--prefix-cache-max-bytes":
+                        setup += ["--prefix-cache-dir", values["--prefix-cache-dir"]]
+                self.cli(*setup, flag, *([] if value is None else [value]))
+
+    def test_prefix_cache_budget_requires_directory(self):
+        proc = self.cli("--serve", "--prefix-cache-max-bytes", "536870912", code=2)
+        self.assertIn("--prefix-cache-max-bytes needs --prefix-cache-dir", proc.stderr)
 
     def test_unknown_option(self):
         for flag in ("--bogus-flag", "--bogus-flag=1"):
