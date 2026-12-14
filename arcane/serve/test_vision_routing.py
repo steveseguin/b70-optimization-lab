@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
 import sys
 import tempfile
@@ -892,40 +893,45 @@ class NativeVideoAudioTest(unittest.TestCase):
         self.assertEqual(args.audio_helper, "cmd:x {wav}")
 
     def test_cmd_audio_helper_runs_template_and_reaps_on_timeout(self):
-        import time
+        with tempfile.TemporaryDirectory(prefix="arcane asr ") as tmp:
+            script = Path(tmp) / "transcribe fixture.py"
+            script.write_text("""import sys
+import time
+from pathlib import Path
 
-        started = time.time() - 1
-        with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "transcribe.sh"
-            script.write_text('#!/bin/sh\nprintf "heard %s bytes from %s" "$(wc -c < "$2")" "$1"\n')
-            script.chmod(0o755)
-            helper = server.AudioHelper.from_spec(f"cmd:{script} tag {{wav}}")
+mode, wav = sys.argv[1:]
+if mode == "fail":
+    print("broken", file=sys.stderr)
+    sys.exit(3)
+if mode == "slow":
+    time.sleep(30)
+else:
+    print(f"heard {Path(wav).stat().st_size} bytes from {mode}")
+""", encoding="utf-8")
+            argv = [sys.executable, str(script)]
+            helper = server.AudioHelper.from_spec("cmd:" + shlex.join([*argv, "tag", "{wav}"]))
             clip = wav_bytes()
             self.assertEqual(helper.transcribe(clip, "wav"), f"heard {len(clip)} bytes from tag")
-            failing = Path(tmp) / "fail.sh"
-            failing.write_text("#!/bin/sh\necho broken >&2\nexit 3\n")
-            failing.chmod(0o755)
             with self.assertRaises(server.ChatRequestError) as ctx:
-                server.AudioHelper.from_spec(str(failing)).transcribe(clip, "wav")
+                server.AudioHelper.from_spec("cmd:" + shlex.join([*argv, "fail", "{wav}"])).transcribe(clip, "wav")
             self.assertIn("exited 3", str(ctx.exception))
-            slow = Path(tmp) / "slow.sh"
-            slow.write_text("#!/bin/sh\nexec sleep 30\n")
-            slow.chmod(0o755)
             launched = []
 
-            def popen(*args, **kwargs):
-                launched.append(server.subprocess.Popen(*args, **kwargs))
-                return launched[-1]
+            def popen(args, **kwargs):
+                wav = Path(args[-1])
+                self.assertTrue(wav.is_file(), "staged WAV exists while spawning")
+                child = server.subprocess.Popen(args, **kwargs)
+                launched.append((child, wav))
+                return child
 
-            helper = server.AudioHelper("cmd", [str(slow), "{wav}"], timeout=0.3, popen=popen)
+            helper = server.AudioHelper("cmd", [*argv, "slow", "{wav}"], timeout=1, popen=popen)
             with self.assertRaises(server.ChatRequestError) as ctx:
                 helper.transcribe(clip, "wav")
             self.assertIn("timed out", str(ctx.exception))
-            self.assertIsNotNone(launched[0].poll(), "the timed-out child is reaped")
-            stage = server._rgb_staging_dir()
-            self.assertFalse(any(p.endswith(".wav") and p.startswith("arcane-audio-") and
-                                 Path(stage, p).stat().st_mtime >= started for p in os.listdir(stage)),
-                             "the private WAV is unlinked even after a timeout")
+            self.assertEqual(len(launched), 1)
+            child, wav = launched[0]
+            self.assertIsNotNone(child.poll(), "the timed-out child is reaped")
+            self.assertFalse(wav.exists(), "the exact staged WAV is unlinked after a timeout")
 
     def test_managed_whisper_server_is_spawned_and_reaped(self):
         with tempfile.TemporaryDirectory() as tmp:
