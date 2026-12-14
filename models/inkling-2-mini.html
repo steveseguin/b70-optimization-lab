@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inkling 2 Mini on Intel Arc Pro B70 — neural.download</title>
-<meta name="description" content="Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v1.6, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16. Every number links to its measured proof.">
+<meta name="description" content="Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v2.0, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16. Every number links to its measured proof.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -16,7 +16,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/models/inkling-2-mini.html">
 <meta property="og:title" content="Inkling 2 Mini on Intel Arc Pro B70 — neural.download">
-<meta property="og:description" content="Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v1.6, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16. Every number links to its measured proof.">
+<meta property="og:description" content="Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v2.0, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16. Every number links to its measured proof.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -28,10 +28,10 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/models/inkling-2-mini.html">
 <meta name="twitter:title" content="Inkling 2 Mini on Intel Arc Pro B70 — neural.download">
-<meta name="twitter:description" content="Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v1.6, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16. Every number links to its measured proof.">
+<meta name="twitter:description" content="Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v2.0, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16. Every number links to its measured proof.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "Dataset", "name": "Inkling 2 Mini", "description": "Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v1.6, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16.", "url": "https://neural.download/models/inkling-2-mini.html", "dateModified": "2026-12-01", "creator": {"@type": "Organization", "name": "neural.download lab"}, "isAccessibleForFree": true}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "Dataset", "name": "Inkling 2 Mini", "description": "Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v2.0, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16.", "url": "https://neural.download/models/inkling-2-mini.html", "dateModified": "2026-12-01", "creator": {"@type": "Organization", "name": "neural.download lab"}, "isAccessibleForFree": true}</script>
 <link rel="stylesheet" href="../learn/learn.css">
 <link rel="preconnect" href="https://mlbottleneck.com">
 <style>
@@ -225,11 +225,11 @@
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="index.html">Models</a> / Inkling 2 Mini</p>
   <h1>Inkling 2 Mini</h1>
-  <p>Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v1.6, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16.</p>
+  <p>Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. In Arcane v2.0, DFlash-2 proposes tokens and Inkling verifies them. Lossless mode keeps the KV cache in FP16.</p>
   <div class="lineage"><span>Inkling-2-Mini · Target model</span><details class="artifact-disclosure"><summary>1 exact artifacts · 1 quantizations</summary><ul><li><code>inkling-2-mini-ud-iq4-xs</code> · UD-IQ4_XS · unsloth/Inkling-2-Mini-GGUF@45fd08764f2b0bf16b03a5483a80e5c7aaec8772</li></ul></details></div>
 </div></header>
 <main id="main"><div class="wrap family-main">
-  <aside class="callout key prose" aria-labelledby="runtime-notes"><strong class="tag" id="runtime-notes">Arcane v1.6 · Single-user decode</strong><p>In Lossless mode, the <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">release sweep</a> averaged 165.44 tok/s on one B70 and 244.19 tok/s on four. Each of three fixed prompts (code, math and prose) ran in a fresh process with 256 output tokens, an 8,192-token context and temperature zero. <a href="../downloads.html#universal-release">Download the tested release</a>.</p><p>After release, the <a href="../docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Wave-16X transfer test</a> measured Lossless decode at 251.48 tok/s on two B70s and 293.75 tok/s on four. Both used the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L722">original transfer path</a> (ESIMD off) and matched the one-card output bit for bit. Balanced mode is lossy.</p></aside>
+  <aside class="callout key prose" aria-labelledby="runtime-notes"><strong class="tag" id="runtime-notes">Arcane v2.0 · Single-user decode</strong><p>In Lossless mode, the <a href="../docs/release-notes/arcane-v2.0-sweep-receipts.json">release sweep</a> averaged 162.83 tok/s on one B70, 213.45 tok/s on two and 252.73 tok/s on four. Each of three fixed prompts (code, math and prose) ran in a fresh process with 256 output tokens, an 8,192-token context and temperature zero. <a href="../downloads.html#universal-release">Download the tested release</a>.</p><p>An earlier <a href="../docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Wave-16X transfer test</a> measured Lossless decode at 251.48 tok/s on two B70s and 293.75 tok/s on four. Both used the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L722">original transfer path</a> (ESIMD off) and matched the one-card output bit for bit. Balanced mode is lossy.</p></aside>
 <div class="family-cta"><a class="button" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/inkling-2-mini-iq4xs-ownrt-b70/README.md">Open standalone runtime guide</a><a class="inline" href="#packets">All packets and recipes</a></div>
   <dl class="meta-strip" aria-label="Family signals">
     <div title="One 32 GiB B70 (64K–515K ctx), scaling to 2×B70 TP=2 (1M ctx) and 4×B70 TP=4 (2M ctx), reviewed 2026-12-01"><dt>B70 fit</dt><dd>Runs on 1 card (measured)</dd></div>
@@ -251,7 +251,7 @@
   <div class="views-grid"></div>
   <details class="fine"><summary>Fine print</summary><p>Looped mixture of experts. The standalone engine and Arcane used different builds and prompt suites. Measurements, artifact hashes, outputs, quality decisions, and speed stay pinned to their exact recorded identity.</p></details>
 
-  <div class="section-head"><div><h2 id="multi-user">Batched generation</h2><p>The <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-iq4xs-ownrt-b70/README.md">standalone engine report</a> includes batched measurements. The Arcane v1.6 release sweep measured one user at a time.</p></div></div>
+  <div class="section-head"><div><h2 id="multi-user">Batched generation</h2><p>The <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/inkling-2-mini-iq4xs-ownrt-b70/README.md">standalone engine report</a> includes batched measurements. The Arcane v2.0 release sweep measured one user at a time.</p></div></div>
 
   <div class="section-head"><div><h2 id="projection">How much faster could this get? <span class="badge todo">No projection</span></h2></div></div>
   <div class="placeholder"><p>No projection is shown: this model is not in the ML Bottleneck catalog yet. The measured numbers above stand on their own.</p></div>

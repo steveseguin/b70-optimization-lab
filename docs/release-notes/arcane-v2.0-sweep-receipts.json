@@ -1,0 +1,3051 @@
+{
+  "title": "Intel Arc Pro B70",
+  "subtitle": "Arcane v2.0 · Universal Xe2 Engine · Single-user decode (tok/s)",
+  "footnote": "Arcane v2.0 sweep arcane-v16-sweep-20261213T234044: mean decode tok/s over 3 fixed prompts (code, math, prose), gen=256, ctx=8192, temp=0, cold process per prompt. Lossless = bit-exact, FP16 KV. Balanced is lossy: KV8 (Q8_0 KV) for Qwen4, Qwen3.8, Gemma-4 and Bonsai; Inkling-2-Mini & DeepSeek-V4.1 Balanced keep FP16 KV (partial TP sums / XMX DPAS). Speed is lossy. New GPU faults: 0.",
+  "series": [
+    {
+      "key": "lossless",
+      "label": "Lossless (FP16 KV)",
+      "color": "#1f77b4"
+    },
+    {
+      "key": "balanced",
+      "label": "Balanced (KV8; Inkling FP16 KV)",
+      "color": "#ff7f0e"
+    },
+    {
+      "key": "speed",
+      "label": "Speed",
+      "color": "#2ca02c"
+    }
+  ],
+  "sections": [
+    {
+      "title": "Qwen4-35B-A3B + DFlash-2",
+      "rows": [
+        {
+          "label": "1× B70 · XeBit4 (4-bit)",
+          "values": {
+            "lossless": {
+              "tps": 313.11,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-1x/lossless"
+            },
+            "balanced": {
+              "tps": 328.64,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-1x/balanced"
+            },
+            "speed": {
+              "tps": 367.79,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-1x/speed"
+            }
+          }
+        },
+        {
+          "label": "2× B70 · XeBit4 (4-bit)",
+          "values": {
+            "lossless": {
+              "tps": 413.98,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-2x/lossless"
+            },
+            "balanced": {
+              "tps": 450.32,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-2x/balanced"
+            },
+            "speed": {
+              "tps": 492.1,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-2x/speed"
+            }
+          }
+        },
+        {
+          "label": "4× B70 · XeBit4 (4-bit)",
+          "values": {
+            "lossless": {
+              "tps": 473.1,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-4x/lossless"
+            },
+            "balanced": {
+              "tps": 532.98,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-4x/balanced"
+            },
+            "speed": {
+              "tps": 573.98,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-4x/speed"
+            }
+          }
+        },
+        {
+          "label": "1× B70 · UD-Q4_K_XL (GGUF)",
+          "values": {
+            "lossless": {
+              "tps": 250.74,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-ud4-1x/lossless"
+            },
+            "balanced": {
+              "tps": 277.9,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-ud4-1x/balanced"
+            },
+            "speed": {
+              "tps": 301.7,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-ud4-1x/speed"
+            }
+          }
+        },
+        {
+          "label": "2× B70 · UD-Q4_K_XL (GGUF)",
+          "values": {
+            "lossless": {
+              "tps": 327.25,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-ud4-2x/lossless"
+            },
+            "balanced": {
+              "tps": 377.02,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-ud4-2x/balanced"
+            },
+            "speed": {
+              "tps": 437.77,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-ud4-2x/speed"
+            }
+          }
+        },
+        {
+          "label": "1× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+          "values": {
+            "lossless": {
+              "tps": 217.7,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-1x/lossless"
+            },
+            "balanced": {
+              "tps": 331.03,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-1x/balanced"
+            },
+            "speed": {
+              "tps": 343.78,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-1x/speed"
+            }
+          }
+        },
+        {
+          "label": "2× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+          "values": {
+            "lossless": {
+              "tps": 289.56,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-2x/lossless"
+            },
+            "balanced": {
+              "tps": 373.63,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-2x/balanced"
+            },
+            "speed": {
+              "tps": 398.47,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-2x/speed"
+            }
+          }
+        },
+        {
+          "label": "4× B70 · Full BF16 (unquantized)",
+          "values": {
+            "lossless": null
+          }
+        }
+      ]
+    },
+    {
+      "title": "Flagship Multi-Model Stack",
+      "rows": [
+        {
+          "label": "1× B70 · Inkling-2-Mini + DFlash-2",
+          "values": {
+            "lossless": {
+              "tps": 162.83,
+              "receipt": "arcane-v16-sweep-20261213T234044/inkling-1x/lossless"
+            },
+            "balanced": {
+              "tps": 178.71,
+              "receipt": "arcane-v16-sweep-20261213T234044/inkling-1x/balanced"
+            }
+          }
+        },
+        {
+          "label": "2× B70 · Inkling-2-Mini + DFlash-2",
+          "values": {
+            "lossless": {
+              "tps": 213.45,
+              "receipt": "arcane-v16-sweep-20261213T234044/inkling-2x/lossless"
+            },
+            "balanced": {
+              "tps": 237.14,
+              "receipt": "arcane-v16-sweep-20261213T234044/inkling-2x/balanced"
+            }
+          }
+        },
+        {
+          "label": "4× B70 · Inkling-2-Mini + DFlash-2",
+          "values": {
+            "lossless": {
+              "tps": 252.73,
+              "receipt": "arcane-v16-sweep-20261213T234044/inkling-4x/lossless"
+            },
+            "balanced": {
+              "tps": 271.56,
+              "receipt": "arcane-v16-sweep-20261213T234044/inkling-4x/balanced"
+            }
+          }
+        },
+        {
+          "label": "1× B70 · Qwen3.8-27B Q4_K_M + MTP",
+          "values": {
+            "lossless": {
+              "tps": 53.86,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen38-1x/lossless"
+            },
+            "balanced": {
+              "tps": 67.33,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen38-1x/balanced"
+            }
+          }
+        },
+        {
+          "label": "2× B70 · Qwen3.8-27B Q4_K_M + MTP",
+          "values": {
+            "lossless": {
+              "tps": 84.96,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen38-2x/lossless"
+            },
+            "balanced": {
+              "tps": 100.32,
+              "receipt": "arcane-v16-sweep-20261213T234044/qwen38-2x/balanced"
+            }
+          }
+        },
+        {
+          "label": "1× B70 · Gemma-4 26B-A4B + MTP",
+          "values": {
+            "lossless": {
+              "tps": 122.35,
+              "receipt": "arcane-v16-sweep-20261213T234044/gemma4-1x/lossless"
+            },
+            "balanced": {
+              "tps": 122.14,
+              "receipt": "arcane-v16-sweep-20261213T234044/gemma4-1x/balanced"
+            }
+          }
+        },
+        {
+          "label": "2× B70 · Gemma-4 26B-A4B + MTP",
+          "values": {
+            "lossless": {
+              "tps": 150.29,
+              "receipt": "arcane-v16-sweep-20261213T234044/gemma4-2x/lossless"
+            },
+            "balanced": {
+              "tps": 144.34,
+              "receipt": "arcane-v16-sweep-20261213T234044/gemma4-2x/balanced"
+            }
+          }
+        },
+        {
+          "label": "1× B70 · Ternary-Bonsai-2.5-27B + MTP",
+          "values": {
+            "lossless": {
+              "tps": 83.43,
+              "receipt": "arcane-v16-sweep-20261213T234044/bonsai-1x/lossless"
+            },
+            "balanced": {
+              "tps": 82.39,
+              "receipt": "arcane-v16-sweep-20261213T234044/bonsai-1x/balanced"
+            }
+          }
+        },
+        {
+          "label": "6× B70 · DeepSeek-V4.1-Flash 748B + DSpark",
+          "values": {
+            "lossless": {
+              "tps": 42.46,
+              "receipt": "arcane-v16-sweep-20261213T234044/deepseek41-6x/lossless"
+            },
+            "balanced": {
+              "tps": 69.48,
+              "receipt": "arcane-v16-sweep-20261213T234044/deepseek41-6x/balanced"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "sweep": {
+    "sweep_id": "arcane-v16-sweep-20261213T234044",
+    "created": "2026-12-14T00:35:22-05:00",
+    "host": "steve-TURIND8-2L2T",
+    "git_rev": "c238febd80",
+    "bin": "/tmp/arcane-v2.0-unpacked/arcane-v2.0-universal-bmg_g31-ubuntu2404-x86_64/bin/arcane",
+    "bin_realpath": "/tmp/arcane-v2.0-unpacked/arcane-v2.0-universal-bmg_g31-ubuntu2404-x86_64/bin/arcane",
+    "bin_sha256": "7407d6ea24b3290122b0f34af705400e981dde02faf6aed2d47a9982b6eb28c2",
+    "gen": 256,
+    "ctx": 8192,
+    "temp": 0,
+    "timeout_s": 300,
+    "extra_args": "",
+    "prompts": {
+      "code": "Write a Python function that parses an ISO-8601 date string without using the datetime module, validates month and day ranges including leap years, and returns a (year, month, day) tuple. Include docstrings and unit tests.",
+      "math": "A tank holds 1200 litres. Pipe A fills it in 6 hours, pipe B fills it in 4 hours, and a drain empties it in 12 hours. If all three are opened at once on an empty tank, how long until it is full? Show every step of the working.",
+      "prose": "Write a short essay explaining to a general reader why a city might choose to replace street parking with protected bike lanes, covering the costs, the benefits, and the objections local shop owners usually raise."
+    },
+    "prompts_sha256": "7c24a297650bdd3d22aa4d26bcb705e453e02ea3d9b4548fd6ebbd1847e2117c",
+    "kernel_log_source": "journalctl -k (cursor)",
+    "kernel_log_lost": null,
+    "total_new_gpu_faults": 0,
+    "gpu_holders_at_start": [],
+    "device_used_vram_mib_at_start": {
+      "0": 118.75390625,
+      "1": 44.15625,
+      "2": 44.15625,
+      "3": 51.28125,
+      "4": 44.15234375,
+      "5": 44.0859375
+    },
+    "busy_gpus_allowed": false,
+    "aborted": null,
+    "skipped_lanes": [
+      {
+        "lane": "qwen4-bf16-4x",
+        "reason": "missing files",
+        "missing": [
+          "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-BF16"
+        ]
+      }
+    ]
+  },
+  "receipts": [
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-1x/lossless",
+      "lane": "qwen4-xebit4-1x",
+      "label": "1× B70 · XeBit4 (4-bit)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "lossless",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 313.10999999999996,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-1x-lossless-code.log",
+          "decode_tps": 355.32,
+          "decode_tokens": 256,
+          "decode_ms": 717.66,
+          "decode_tail": "[kv=f16, tp=1, slots=1, dflash2=7, steps=53, tok/step=4.81, accept=202/324 (62.3%), mode=lossless]",
+          "prefill_tps": 1338.9,
+          "prefill_tokens": 72,
+          "prefill_ms": 53.78
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-1x-lossless-math.log",
+          "decode_tps": 376.38,
+          "decode_tokens": 256,
+          "decode_ms": 677.5,
+          "decode_tail": "[kv=f16, tp=1, slots=1, dflash2=7, steps=49, tok/step=5.20, accept=206/304 (67.8%), mode=lossless]",
+          "prefill_tps": 1138.8,
+          "prefill_tokens": 89,
+          "prefill_ms": 78.16
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-1x-lossless-prose.log",
+          "decode_tps": 207.63,
+          "decode_tokens": 256,
+          "decode_ms": 1228.13,
+          "decode_tail": "[kv=f16, tp=1, slots=1, dflash2=7, steps=117, tok/step=2.18, accept=138/367 (37.6%), mode=lossless]",
+          "prefill_tps": 1121.9,
+          "prefill_tokens": 62,
+          "prefill_ms": 55.27
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-1x/balanced",
+      "lane": "qwen4-xebit4-1x",
+      "label": "1× B70 · XeBit4 (4-bit)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "balanced",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 1,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 328.64000000000004,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-1x-balanced-code.log",
+          "decode_tps": 391.57,
+          "decode_tokens": 256,
+          "decode_ms": 651.23,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=51, tok/step=5.00, accept=204/303 (67.3%), mode=balanced]",
+          "prefill_tps": 1570.1,
+          "prefill_tokens": 72,
+          "prefill_ms": 45.86
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-1x-balanced-math.log",
+          "decode_tps": 397.61,
+          "decode_tokens": 256,
+          "decode_ms": 641.34,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=48, tok/step=5.31, accept=207/303 (68.3%), mode=balanced]",
+          "prefill_tps": 1865.5,
+          "prefill_tokens": 89,
+          "prefill_ms": 47.71
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-1x-balanced-prose.log",
+          "decode_tps": 196.74,
+          "decode_tokens": 256,
+          "decode_ms": 1296.11,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=127, tok/step=2.01, accept=128/355 (36.1%), mode=balanced]",
+          "prefill_tps": 1401.4,
+          "prefill_tokens": 62,
+          "prefill_ms": 44.24
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-1x/speed",
+      "lane": "qwen4-xebit4-1x",
+      "label": "1× B70 · XeBit4 (4-bit)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "speed",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "expected": {
+        "mode": "speed",
+        "kv": "q8_0",
+        "tp": 1,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 367.7866666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-1x-speed-code.log",
+          "decode_tps": 383.82,
+          "decode_tokens": 256,
+          "decode_ms": 664.38,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=50, tok/step=5.10, accept=205/323 (63.5%), mode=speed, topk=8, delta=1.50]",
+          "prefill_tps": 1562.0,
+          "prefill_tokens": 72,
+          "prefill_ms": 46.1
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-1x-speed-math.log",
+          "decode_tps": 494.18,
+          "decode_tokens": 256,
+          "decode_ms": 516.01,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=38, tok/step=6.71, accept=217/259 (83.8%), mode=speed, topk=8, delta=1.50]",
+          "prefill_tps": 1860.3,
+          "prefill_tokens": 89,
+          "prefill_ms": 47.84
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-1x-speed-prose.log",
+          "decode_tps": 225.36,
+          "decode_tokens": 256,
+          "decode_ms": 1131.53,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=105, tok/step=2.43, accept=150/367 (40.9%), mode=speed, topk=8, delta=1.50]",
+          "prefill_tps": 1554.8,
+          "prefill_tokens": 62,
+          "prefill_ms": 39.88
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-2x/lossless",
+      "lane": "qwen4-xebit4-2x",
+      "label": "2× B70 · XeBit4 (4-bit)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "lossless",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 2,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 413.9766666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 19.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-2x-lossless-code.log",
+          "decode_tps": 491.98,
+          "decode_tokens": 256,
+          "decode_ms": 518.31,
+          "decode_tail": "[kv=f16, tp=2, slots=1, dflash2=7, steps=47, tok/step=5.43, accept=208/318 (65.4%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1759.8,
+          "prefill_tokens": 72,
+          "prefill_ms": 40.91
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 20.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-2x-lossless-math.log",
+          "decode_tps": 494.66,
+          "decode_tokens": 256,
+          "decode_ms": 515.5,
+          "decode_tail": "[kv=f16, tp=2, slots=1, dflash2=7, steps=46, tok/step=5.54, accept=209/321 (65.1%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 2060.6,
+          "prefill_tokens": 89,
+          "prefill_ms": 43.19
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 20.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-2x-lossless-prose.log",
+          "decode_tps": 255.29,
+          "decode_tokens": 256,
+          "decode_ms": 998.88,
+          "decode_tail": "[kv=f16, tp=2, slots=1, dflash2=7, steps=122, tok/step=2.09, accept=133/378 (35.2%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1504.0,
+          "prefill_tokens": 62,
+          "prefill_ms": 41.22
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-2x/balanced",
+      "lane": "qwen4-xebit4-2x",
+      "label": "2× B70 · XeBit4 (4-bit)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "balanced",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 2,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 450.32,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 20.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-2x-balanced-code.log",
+          "decode_tps": 551.56,
+          "decode_tokens": 256,
+          "decode_ms": 462.33,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=45, tok/step=5.67, accept=210/310 (67.7%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1785.6,
+          "prefill_tokens": 72,
+          "prefill_ms": 40.32
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 20.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-2x-balanced-math.log",
+          "decode_tps": 545.21,
+          "decode_tokens": 256,
+          "decode_ms": 467.71,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=45, tok/step=5.67, accept=210/314 (66.9%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1976.0,
+          "prefill_tokens": 89,
+          "prefill_ms": 45.04
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 20.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-2x-balanced-prose.log",
+          "decode_tps": 254.19,
+          "decode_tokens": 256,
+          "decode_ms": 1003.19,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=120, tok/step=2.12, accept=135/392 (34.4%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1346.0,
+          "prefill_tokens": 62,
+          "prefill_ms": 46.06
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-2x/speed",
+      "lane": "qwen4-xebit4-2x",
+      "label": "2× B70 · XeBit4 (4-bit)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "speed",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "expected": {
+        "mode": "speed",
+        "kv": "q8_0",
+        "tp": 2,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 492.09666666666664,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 20.3,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-2x-speed-code.log",
+          "decode_tps": 566.36,
+          "decode_tokens": 256,
+          "decode_ms": 450.24,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=44, tok/step=5.80, accept=211/302 (69.9%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1434.5,
+          "prefill_tokens": 72,
+          "prefill_ms": 50.19
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 20.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-2x-speed-math.log",
+          "decode_tps": 648.79,
+          "decode_tokens": 256,
+          "decode_ms": 393.04,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=38, tok/step=6.71, accept=217/262 (82.8%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1883.5,
+          "prefill_tokens": 89,
+          "prefill_ms": 47.25
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 20.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-2x-speed-prose.log",
+          "decode_tps": 261.14,
+          "decode_tokens": 256,
+          "decode_ms": 976.48,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=116, tok/step=2.20, accept=139/397 (35.0%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1367.0,
+          "prefill_tokens": 62,
+          "prefill_ms": 45.35
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-4x/lossless",
+      "lane": "qwen4-xebit4-4x",
+      "label": "4× B70 · XeBit4 (4-bit)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "lossless",
+      "cards": "0,1,2,3",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 4,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 473.1033333333333,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-4x-lossless-code.log",
+          "decode_tps": 564.49,
+          "decode_tokens": 256,
+          "decode_ms": 451.74,
+          "decode_tail": "[kv=f16, tp=4, slots=1, dflash2=7, steps=48, tok/step=5.31, accept=207/325 (63.7%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1540.9,
+          "prefill_tokens": 72,
+          "prefill_ms": 46.73
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-4x-lossless-math.log",
+          "decode_tps": 561.02,
+          "decode_tokens": 256,
+          "decode_ms": 454.53,
+          "decode_tail": "[kv=f16, tp=4, slots=1, dflash2=7, steps=48, tok/step=5.31, accept=207/324 (63.9%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1937.7,
+          "prefill_tokens": 89,
+          "prefill_ms": 45.93
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-4x-lossless-prose.log",
+          "decode_tps": 293.8,
+          "decode_tokens": 256,
+          "decode_ms": 867.93,
+          "decode_tail": "[kv=f16, tp=4, slots=1, dflash2=7, steps=120, tok/step=2.12, accept=135/376 (35.9%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1423.0,
+          "prefill_tokens": 62,
+          "prefill_ms": 43.57
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-4x/balanced",
+      "lane": "qwen4-xebit4-4x",
+      "label": "4× B70 · XeBit4 (4-bit)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "balanced",
+      "cards": "0,1,2,3",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 4,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 532.98,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-4x-balanced-code.log",
+          "decode_tps": 633.83,
+          "decode_tokens": 256,
+          "decode_ms": 402.32,
+          "decode_tail": "[kv=q8_0, tp=4, slots=1, dflash2=7, steps=46, tok/step=5.54, accept=209/312 (67.0%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1590.2,
+          "prefill_tokens": 72,
+          "prefill_ms": 45.28
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-4x-balanced-math.log",
+          "decode_tps": 638.75,
+          "decode_tokens": 256,
+          "decode_ms": 399.22,
+          "decode_tail": "[kv=q8_0, tp=4, slots=1, dflash2=7, steps=45, tok/step=5.67, accept=210/314 (66.9%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 2060.6,
+          "prefill_tokens": 89,
+          "prefill_ms": 43.19
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-4x-balanced-prose.log",
+          "decode_tps": 326.36,
+          "decode_tokens": 256,
+          "decode_ms": 781.34,
+          "decode_tail": "[kv=q8_0, tp=4, slots=1, dflash2=7, steps=103, tok/step=2.48, accept=152/401 (37.9%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1443.6,
+          "prefill_tokens": 62,
+          "prefill_ms": 42.95
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-xebit4-4x/speed",
+      "lane": "qwen4-xebit4-4x",
+      "label": "4× B70 · XeBit4 (4-bit)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "speed",
+      "cards": "0,1,2,3",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "expected": {
+        "mode": "speed",
+        "kv": "q8_0",
+        "tp": 4,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 573.9833333333333,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.3,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-4x-speed-code.log",
+          "decode_tps": 651.18,
+          "decode_tokens": 256,
+          "decode_ms": 391.6,
+          "decode_tail": "[kv=q8_0, tp=4, slots=1, dflash2=7, steps=45, tok/step=5.67, accept=210/312 (67.3%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1676.6,
+          "prefill_tokens": 72,
+          "prefill_ms": 42.94
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-4x-speed-math.log",
+          "decode_tps": 776.21,
+          "decode_tokens": 256,
+          "decode_ms": 328.52,
+          "decode_tail": "[kv=q8_0, tp=4, slots=1, dflash2=7, steps=37, tok/step=6.89, accept=218/256 (85.2%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 2047.4,
+          "prefill_tokens": 89,
+          "prefill_ms": 43.47
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.9,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-xebit4-4x-speed-prose.log",
+          "decode_tps": 294.56,
+          "decode_tokens": 256,
+          "decode_ms": 865.68,
+          "decode_tail": "[kv=q8_0, tp=4, slots=1, dflash2=7, steps=119, tok/step=2.14, accept=136/392 (34.7%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1578.1,
+          "prefill_tokens": 62,
+          "prefill_ms": 39.29
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-ud4-1x/lossless",
+      "lane": "qwen4-ud4-1x",
+      "label": "1× B70 · UD-Q4_K_XL (GGUF)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "lossless",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 250.74,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-1x-lossless-code.log",
+          "decode_tps": 289.07,
+          "decode_tokens": 256,
+          "decode_ms": 882.15,
+          "decode_tail": "[kv=f16, tp=1, slots=1, dflash2=7, steps=50, tok/step=5.10, accept=205/302 (67.9%), mode=lossless]",
+          "prefill_tps": 1092.1,
+          "prefill_tokens": 72,
+          "prefill_ms": 65.93
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-1x-lossless-math.log",
+          "decode_tps": 292.76,
+          "decode_tokens": 256,
+          "decode_ms": 871.02,
+          "decode_tail": "[kv=f16, tp=1, slots=1, dflash2=7, steps=47, tok/step=5.43, accept=208/295 (70.5%), mode=lossless]",
+          "prefill_tps": 1257.2,
+          "prefill_tokens": 89,
+          "prefill_ms": 70.79
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 16.3,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-1x-lossless-prose.log",
+          "decode_tps": 170.39,
+          "decode_tokens": 256,
+          "decode_ms": 1496.57,
+          "decode_tail": "[kv=f16, tp=1, slots=1, dflash2=7, steps=114, tok/step=2.24, accept=141/350 (40.3%), mode=lossless]",
+          "prefill_tps": 1147.5,
+          "prefill_tokens": 62,
+          "prefill_ms": 54.03
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-ud4-1x/balanced",
+      "lane": "qwen4-ud4-1x",
+      "label": "1× B70 · UD-Q4_K_XL (GGUF)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "balanced",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 1,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 277.90000000000003,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-1x-balanced-code.log",
+          "decode_tps": 311.0,
+          "decode_tokens": 256,
+          "decode_ms": 819.93,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=57, tok/step=4.47, accept=198/317 (62.5%), mode=balanced]",
+          "prefill_tps": 1793.7,
+          "prefill_tokens": 72,
+          "prefill_ms": 40.14
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-1x-balanced-math.log",
+          "decode_tps": 347.56,
+          "decode_tokens": 256,
+          "decode_ms": 733.69,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=49, tok/step=5.20, accept=206/301 (68.4%), mode=balanced]",
+          "prefill_tps": 2111.3,
+          "prefill_tokens": 89,
+          "prefill_ms": 42.15
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 16.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-1x-balanced-prose.log",
+          "decode_tps": 175.14,
+          "decode_tokens": 256,
+          "decode_ms": 1455.94,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=118, tok/step=2.16, accept=137/367 (37.3%), mode=balanced]",
+          "prefill_tps": 1676.5,
+          "prefill_tokens": 62,
+          "prefill_ms": 36.98
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-ud4-1x/speed",
+      "lane": "qwen4-ud4-1x",
+      "label": "1× B70 · UD-Q4_K_XL (GGUF)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "speed",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "expected": {
+        "mode": "speed",
+        "kv": "q8_0",
+        "tp": 1,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 301.69666666666666,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-1x-speed-code.log",
+          "decode_tps": 307.36,
+          "decode_tokens": 256,
+          "decode_ms": 829.66,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=57, tok/step=4.47, accept=198/347 (57.1%), mode=speed, topk=8, delta=1.50]",
+          "prefill_tps": 1792.7,
+          "prefill_tokens": 72,
+          "prefill_ms": 40.16
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-1x-speed-math.log",
+          "decode_tps": 408.89,
+          "decode_tokens": 256,
+          "decode_ms": 623.64,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=40, tok/step=6.38, accept=215/275 (78.2%), mode=speed, topk=8, delta=1.50]",
+          "prefill_tps": 2110.9,
+          "prefill_tokens": 89,
+          "prefill_ms": 42.16
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 16.3,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-1x-speed-prose.log",
+          "decode_tps": 188.84,
+          "decode_tokens": 256,
+          "decode_ms": 1350.32,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=108, tok/step=2.36, accept=147/356 (41.3%), mode=speed, topk=8, delta=1.50]",
+          "prefill_tps": 1669.5,
+          "prefill_tokens": 62,
+          "prefill_ms": 37.14
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-ud4-2x/lossless",
+      "lane": "qwen4-ud4-2x",
+      "label": "2× B70 · UD-Q4_K_XL (GGUF)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "lossless",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 2,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 327.24666666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 25.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-2x-lossless-code.log",
+          "decode_tps": 390.06,
+          "decode_tokens": 256,
+          "decode_ms": 653.74,
+          "decode_tail": "[kv=f16, tp=2, slots=1, dflash2=7, steps=51, tok/step=5.00, accept=204/303 (67.3%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1363.4,
+          "prefill_tokens": 72,
+          "prefill_ms": 52.81
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-2x-lossless-math.log",
+          "decode_tps": 386.37,
+          "decode_tokens": 256,
+          "decode_ms": 659.99,
+          "decode_tail": "[kv=f16, tp=2, slots=1, dflash2=7, steps=50, tok/step=5.10, accept=205/314 (65.3%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1541.5,
+          "prefill_tokens": 89,
+          "prefill_ms": 57.74
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-2x-lossless-prose.log",
+          "decode_tps": 205.31,
+          "decode_tokens": 256,
+          "decode_ms": 1242.01,
+          "decode_tail": "[kv=f16, tp=2, slots=1, dflash2=7, steps=130, tok/step=1.96, accept=125/354 (35.3%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1292.2,
+          "prefill_tokens": 62,
+          "prefill_ms": 47.98
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-ud4-2x/balanced",
+      "lane": "qwen4-ud4-2x",
+      "label": "2× B70 · UD-Q4_K_XL (GGUF)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "balanced",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 2,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 377.0233333333333,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-2x-balanced-code.log",
+          "decode_tps": 433.79,
+          "decode_tokens": 256,
+          "decode_ms": 587.84,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=55, tok/step=4.64, accept=200/312 (64.1%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1845.6,
+          "prefill_tokens": 72,
+          "prefill_ms": 39.01
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 25.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-2x-balanced-math.log",
+          "decode_tps": 471.01,
+          "decode_tokens": 256,
+          "decode_ms": 541.39,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=49, tok/step=5.20, accept=206/307 (67.1%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 2663.8,
+          "prefill_tokens": 89,
+          "prefill_ms": 33.41
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 25.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-2x-balanced-prose.log",
+          "decode_tps": 226.27,
+          "decode_tokens": 256,
+          "decode_ms": 1126.98,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=124, tok/step=2.06, accept=131/359 (36.5%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1592.7,
+          "prefill_tokens": 62,
+          "prefill_ms": 38.93
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-ud4-2x/speed",
+      "lane": "qwen4-ud4-2x",
+      "label": "2× B70 · UD-Q4_K_XL (GGUF)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "speed",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "expected": {
+        "mode": "speed",
+        "kv": "q8_0",
+        "tp": 2,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 437.77,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 24.9,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-2x-speed-code.log",
+          "decode_tps": 476.21,
+          "decode_tokens": 256,
+          "decode_ms": 535.48,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=49, tok/step=5.20, accept=206/311 (66.2%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1784.3,
+          "prefill_tokens": 72,
+          "prefill_ms": 40.35
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 25.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-2x-speed-math.log",
+          "decode_tps": 594.62,
+          "decode_tokens": 256,
+          "decode_ms": 428.84,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=38, tok/step=6.71, accept=217/260 (83.5%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 2152.9,
+          "prefill_tokens": 89,
+          "prefill_ms": 41.34
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 25.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-ud4-2x-speed-prose.log",
+          "decode_tps": 242.48,
+          "decode_tokens": 256,
+          "decode_ms": 1051.64,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=113, tok/step=2.26, accept=142/359 (39.6%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1598.0,
+          "prefill_tokens": 62,
+          "prefill_ms": 38.8
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-1x/lossless",
+      "lane": "qwen4-iq3s-1x",
+      "label": "1× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "lossless",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 217.6966666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 10.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-1x-lossless-code.log",
+          "decode_tps": 248.34,
+          "decode_tokens": 256,
+          "decode_ms": 1026.82,
+          "decode_tail": "[kv=f16, tp=1, slots=1, dflash2=7, steps=51, tok/step=5.00, accept=204/307 (66.4%), mode=lossless]",
+          "prefill_tps": 931.7,
+          "prefill_tokens": 72,
+          "prefill_ms": 77.28
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 10.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-1x-lossless-math.log",
+          "decode_tps": 263.29,
+          "decode_tokens": 256,
+          "decode_ms": 968.52,
+          "decode_tail": "[kv=f16, tp=1, slots=1, dflash2=7, steps=47, tok/step=5.43, accept=208/295 (70.5%), mode=lossless]",
+          "prefill_tps": 1058.2,
+          "prefill_tokens": 89,
+          "prefill_ms": 84.11
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 11.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-1x-lossless-prose.log",
+          "decode_tps": 141.46,
+          "decode_tokens": 256,
+          "decode_ms": 1802.64,
+          "decode_tail": "[kv=f16, tp=1, slots=1, dflash2=7, steps=122, tok/step=2.09, accept=133/361 (36.8%), mode=lossless]",
+          "prefill_tps": 578.0,
+          "prefill_tokens": 62,
+          "prefill_ms": 107.27
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-1x/balanced",
+      "lane": "qwen4-iq3s-1x",
+      "label": "1× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "balanced",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 1,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 331.03333333333336,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 10.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-1x-balanced-code.log",
+          "decode_tps": 406.52,
+          "decode_tokens": 256,
+          "decode_ms": 627.28,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=46, tok/step=5.54, accept=209/298 (70.1%), mode=balanced]",
+          "prefill_tps": 1030.4,
+          "prefill_tokens": 72,
+          "prefill_ms": 69.88
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 10.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-1x-balanced-math.log",
+          "decode_tps": 420.05,
+          "decode_tokens": 256,
+          "decode_ms": 607.08,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=44, tok/step=5.80, accept=211/287 (73.5%), mode=balanced]",
+          "prefill_tps": 1018.3,
+          "prefill_tokens": 89,
+          "prefill_ms": 87.4
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 11.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-1x-balanced-prose.log",
+          "decode_tps": 166.53,
+          "decode_tokens": 256,
+          "decode_ms": 1531.24,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=138, tok/step=1.85, accept=117/358 (32.7%), mode=balanced]",
+          "prefill_tps": 995.3,
+          "prefill_tokens": 62,
+          "prefill_ms": 62.29
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-1x/speed",
+      "lane": "qwen4-iq3s-1x",
+      "label": "1× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "speed",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+      "expected": {
+        "mode": "speed",
+        "kv": "q8_0",
+        "tp": 1,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 343.77666666666664,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 10.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-1x-speed-code.log",
+          "decode_tps": 394.17,
+          "decode_tokens": 256,
+          "decode_ms": 646.92,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=49, tok/step=5.20, accept=206/297 (69.4%), mode=speed, topk=8, delta=1.50]",
+          "prefill_tps": 1031.0,
+          "prefill_tokens": 72,
+          "prefill_ms": 69.83
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 10.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-1x-speed-math.log",
+          "decode_tps": 439.9,
+          "decode_tokens": 250,
+          "decode_ms": 566.04,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=41, tok/step=6.07, accept=208/273 (76.2%), mode=speed, topk=8, delta=1.50]",
+          "prefill_tps": 1020.9,
+          "prefill_tokens": 89,
+          "prefill_ms": 87.18
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 10.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-1x-speed-prose.log",
+          "decode_tps": 197.26,
+          "decode_tokens": 256,
+          "decode_ms": 1292.71,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, dflash2=7, steps=112, tok/step=2.28, accept=143/371 (38.5%), mode=speed, topk=8, delta=1.50]",
+          "prefill_tps": 995.4,
+          "prefill_tokens": 62,
+          "prefill_ms": 62.28
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-2x/lossless",
+      "lane": "qwen4-iq3s-2x",
+      "label": "2× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "lossless",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 2,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 289.5566666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 18.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-2x-lossless-code.log",
+          "decode_tps": 327.83,
+          "decode_tokens": 256,
+          "decode_ms": 777.85,
+          "decode_tail": "[kv=f16, tp=2, slots=1, dflash2=7, steps=51, tok/step=5.00, accept=204/303 (67.3%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1366.6,
+          "prefill_tokens": 72,
+          "prefill_ms": 52.68
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 16.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-2x-lossless-math.log",
+          "decode_tps": 362.08,
+          "decode_tokens": 256,
+          "decode_ms": 704.26,
+          "decode_tail": "[kv=f16, tp=2, slots=1, dflash2=7, steps=45, tok/step=5.67, accept=210/281 (74.7%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 1642.0,
+          "prefill_tokens": 89,
+          "prefill_ms": 54.2
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 17.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-2x-lossless-prose.log",
+          "decode_tps": 178.76,
+          "decode_tokens": 256,
+          "decode_ms": 1426.53,
+          "decode_tail": "[kv=f16, tp=2, slots=1, dflash2=7, steps=126, tok/step=2.02, accept=129/361 (35.7%), mode=lossless, wire=p2p-f32]",
+          "prefill_tps": 869.4,
+          "prefill_tokens": 62,
+          "prefill_ms": 71.32
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-2x/balanced",
+      "lane": "qwen4-iq3s-2x",
+      "label": "2× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "balanced",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 2,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 373.6266666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 16.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-2x-balanced-code.log",
+          "decode_tps": 453.66,
+          "decode_tokens": 256,
+          "decode_ms": 562.1,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=49, tok/step=5.20, accept=206/296 (69.6%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1374.8,
+          "prefill_tokens": 72,
+          "prefill_ms": 52.37
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 17.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-2x-balanced-math.log",
+          "decode_tps": 457.95,
+          "decode_tokens": 256,
+          "decode_ms": 556.83,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=48, tok/step=5.31, accept=207/293 (70.6%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1369.2,
+          "prefill_tokens": 89,
+          "prefill_ms": 65.0
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 17.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-2x-balanced-prose.log",
+          "decode_tps": 209.27,
+          "decode_tokens": 256,
+          "decode_ms": 1218.53,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=120, tok/step=2.12, accept=135/361 (37.4%), mode=balanced, wire=p2p-bf16]",
+          "prefill_tps": 1301.8,
+          "prefill_tokens": 62,
+          "prefill_ms": 47.63
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen4-iq3s-2x/speed",
+      "lane": "qwen4-iq3s-2x",
+      "label": "2× B70 · GSQ-RCO-IQ3_S (16.8 GiB)",
+      "section": "Qwen4-35B-A3B + DFlash-2",
+      "mode": "speed",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+      "expected": {
+        "mode": "speed",
+        "kv": "q8_0",
+        "tp": 2,
+        "spec": "dflash2=7"
+      },
+      "mean_tps": 398.4666666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 16.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-2x-speed-code.log",
+          "decode_tps": 458.31,
+          "decode_tokens": 256,
+          "decode_ms": 556.39,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=48, tok/step=5.31, accept=207/296 (69.9%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1374.6,
+          "prefill_tokens": 72,
+          "prefill_ms": 52.38
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 16.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-2x-speed-math.log",
+          "decode_tps": 521.83,
+          "decode_tokens": 239,
+          "decode_ms": 456.09,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=39, tok/step=6.10, accept=199/260 (76.5%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1368.9,
+          "prefill_tokens": 89,
+          "prefill_ms": 65.02
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 17.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen4-iq3s-2x-speed-prose.log",
+          "decode_tps": 215.26,
+          "decode_tokens": 256,
+          "decode_ms": 1184.59,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, dflash2=7, steps=116, tok/step=2.20, accept=139/363 (38.3%), mode=speed, topk=8, delta=1.50, wire=p2p-bf16]",
+          "prefill_tps": 1303.6,
+          "prefill_tokens": 62,
+          "prefill_ms": 47.56
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/inkling-1x/lossless",
+      "lane": "inkling-1x",
+      "label": "1× B70 · Inkling-2-Mini + DFlash-2",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "lossless",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "mtp=7"
+      },
+      "mean_tps": 162.83,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 68.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-1x-lossless-code.log",
+          "decode_tps": 161.31,
+          "decode_tokens": 256,
+          "decode_ms": 1580.81,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=7(adapt), steps=69, avg_nd=6.06, tok/step=3.70, accept=186/418 (44.5%), mode=lossless]",
+          "prefill_tps": 519.5,
+          "prefill_tokens": 64,
+          "prefill_ms": 123.2
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 66.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-1x-lossless-math.log",
+          "decode_tps": 193.82,
+          "decode_tokens": 256,
+          "decode_ms": 1315.66,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=7(adapt), steps=59, avg_nd=6.32, tok/step=4.32, accept=196/373 (52.5%), mode=lossless]",
+          "prefill_tps": 629.8,
+          "prefill_tokens": 82,
+          "prefill_ms": 130.2
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 67.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-1x-lossless-prose.log",
+          "decode_tps": 133.36,
+          "decode_tokens": 256,
+          "decode_ms": 1912.13,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=7(adapt), steps=125, avg_nd=1.76, tok/step=2.04, accept=130/220 (59.1%), mode=lossless]",
+          "prefill_tps": 476.7,
+          "prefill_tokens": 56,
+          "prefill_ms": 117.48
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/inkling-1x/balanced",
+      "lane": "inkling-1x",
+      "label": "1× B70 · Inkling-2-Mini + DFlash-2",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "balanced",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "mtp=7"
+      },
+      "mean_tps": 178.71,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 66.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-1x-balanced-code.log",
+          "decode_tps": 179.64,
+          "decode_tokens": 256,
+          "decode_ms": 1419.54,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=7(adapt), steps=69, avg_nd=6.06, tok/step=3.70, accept=186/418 (44.5%), mode=balanced]",
+          "prefill_tps": 519.0,
+          "prefill_tokens": 64,
+          "prefill_ms": 123.31
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 66.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-1x-balanced-math.log",
+          "decode_tps": 214.3,
+          "decode_tokens": 256,
+          "decode_ms": 1189.89,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=7(adapt), steps=59, avg_nd=6.32, tok/step=4.32, accept=196/373 (52.5%), mode=balanced]",
+          "prefill_tps": 629.9,
+          "prefill_tokens": 82,
+          "prefill_ms": 130.19
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 67.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-1x-balanced-prose.log",
+          "decode_tps": 142.19,
+          "decode_tokens": 256,
+          "decode_ms": 1793.31,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=7(adapt), steps=125, avg_nd=1.78, tok/step=2.04, accept=130/222 (58.6%), mode=balanced]",
+          "prefill_tps": 481.6,
+          "prefill_tokens": 56,
+          "prefill_ms": 116.29
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/inkling-2x/lossless",
+      "lane": "inkling-2x",
+      "label": "2× B70 · Inkling-2-Mini + DFlash-2",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "lossless",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 2,
+        "spec": "mtp=7"
+      },
+      "mean_tps": 213.4466666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 68.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-2x-lossless-code.log",
+          "decode_tps": 215.65,
+          "decode_tokens": 256,
+          "decode_ms": 1182.5,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=7(adapt), steps=69, avg_nd=6.06, tok/step=3.70, accept=186/418 (44.5%), mode=lossless, wire=f32]",
+          "prefill_tps": 590.0,
+          "prefill_tokens": 64,
+          "prefill_ms": 108.47
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 87.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-2x-lossless-math.log",
+          "decode_tps": 254.54,
+          "decode_tokens": 256,
+          "decode_ms": 1001.81,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=7(adapt), steps=59, avg_nd=6.32, tok/step=4.32, accept=196/373 (52.5%), mode=lossless, wire=f32]",
+          "prefill_tps": 727.4,
+          "prefill_tokens": 82,
+          "prefill_ms": 112.72
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 69.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-2x-lossless-prose.log",
+          "decode_tps": 170.15,
+          "decode_tokens": 256,
+          "decode_ms": 1498.71,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=7(adapt), steps=125, avg_nd=1.76, tok/step=2.04, accept=130/220 (59.1%), mode=lossless, wire=f32]",
+          "prefill_tps": 556.3,
+          "prefill_tokens": 56,
+          "prefill_ms": 100.67
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/inkling-2x/balanced",
+      "lane": "inkling-2x",
+      "label": "2× B70 · Inkling-2-Mini + DFlash-2",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "balanced",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "f16",
+        "tp": 2,
+        "spec": "mtp=7"
+      },
+      "mean_tps": 237.14333333333332,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 68.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-2x-balanced-code.log",
+          "decode_tps": 243.41,
+          "decode_tokens": 256,
+          "decode_ms": 1047.62,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=7(adapt), steps=69, avg_nd=6.04, tok/step=3.70, accept=186/417 (44.6%), mode=balanced, tp_sums=partial, wire=f32]",
+          "prefill_tps": 607.3,
+          "prefill_tokens": 64,
+          "prefill_ms": 105.38
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 68.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-2x-balanced-math.log",
+          "decode_tps": 287.28,
+          "decode_tokens": 256,
+          "decode_ms": 887.64,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=7(adapt), steps=59, avg_nd=6.32, tok/step=4.32, accept=196/373 (52.5%), mode=balanced, tp_sums=partial, wire=f32]",
+          "prefill_tps": 739.0,
+          "prefill_tokens": 82,
+          "prefill_ms": 110.96
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 68.3,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-2x-balanced-prose.log",
+          "decode_tps": 180.74,
+          "decode_tokens": 256,
+          "decode_ms": 1410.84,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=7(adapt), steps=125, avg_nd=1.88, tok/step=2.04, accept=130/235 (55.3%), mode=balanced, tp_sums=partial, wire=f32]",
+          "prefill_tps": 547.6,
+          "prefill_tokens": 56,
+          "prefill_ms": 102.27
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/inkling-4x/lossless",
+      "lane": "inkling-4x",
+      "label": "4× B70 · Inkling-2-Mini + DFlash-2",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "lossless",
+      "cards": "0,1,2,3",
+      "model": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 4,
+        "spec": "mtp=7"
+      },
+      "mean_tps": 252.73333333333335,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 70.9,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-4x-lossless-code.log",
+          "decode_tps": 260.61,
+          "decode_tokens": 256,
+          "decode_ms": 978.48,
+          "decode_tail": "[kv=f16, tp=4, slots=1, mtp=7(adapt), steps=69, avg_nd=6.06, tok/step=3.70, accept=186/418 (44.5%), mode=lossless, wire=f32]",
+          "prefill_tps": 567.9,
+          "prefill_tokens": 64,
+          "prefill_ms": 112.69
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 71.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-4x-lossless-math.log",
+          "decode_tps": 301.66,
+          "decode_tokens": 256,
+          "decode_ms": 845.33,
+          "decode_tail": "[kv=f16, tp=4, slots=1, mtp=7(adapt), steps=59, avg_nd=6.32, tok/step=4.32, accept=196/373 (52.5%), mode=lossless, wire=f32]",
+          "prefill_tps": 681.1,
+          "prefill_tokens": 82,
+          "prefill_ms": 120.39
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 72.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-4x-lossless-prose.log",
+          "decode_tps": 195.93,
+          "decode_tokens": 256,
+          "decode_ms": 1301.51,
+          "decode_tail": "[kv=f16, tp=4, slots=1, mtp=7(adapt), steps=125, avg_nd=1.76, tok/step=2.04, accept=130/220 (59.1%), mode=lossless, wire=f32]",
+          "prefill_tps": 439.7,
+          "prefill_tokens": 56,
+          "prefill_ms": 127.35
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/inkling-4x/balanced",
+      "lane": "inkling-4x",
+      "label": "4× B70 · Inkling-2-Mini + DFlash-2",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "balanced",
+      "cards": "0,1,2,3",
+      "model": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "f16",
+        "tp": 4,
+        "spec": "mtp=7"
+      },
+      "mean_tps": 271.5566666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 70.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-4x-balanced-code.log",
+          "decode_tps": 290.96,
+          "decode_tokens": 256,
+          "decode_ms": 876.41,
+          "decode_tail": "[kv=f16, tp=4, slots=1, mtp=7(adapt), steps=69, avg_nd=6.06, tok/step=3.70, accept=186/418 (44.5%), mode=balanced, tp_sums=partial, wire=f32]",
+          "prefill_tps": 566.8,
+          "prefill_tokens": 64,
+          "prefill_ms": 112.91
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 70.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-4x-balanced-math.log",
+          "decode_tps": 341.11,
+          "decode_tokens": 256,
+          "decode_ms": 747.57,
+          "decode_tail": "[kv=f16, tp=4, slots=1, mtp=7(adapt), steps=59, avg_nd=6.32, tok/step=4.32, accept=196/373 (52.5%), mode=balanced, tp_sums=partial, wire=f32]",
+          "prefill_tps": 698.5,
+          "prefill_tokens": 82,
+          "prefill_ms": 117.39
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 71.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/inkling-4x-balanced-prose.log",
+          "decode_tps": 182.6,
+          "decode_tokens": 256,
+          "decode_ms": 1396.52,
+          "decode_tail": "[kv=f16, tp=4, slots=1, mtp=7(adapt), steps=125, avg_nd=1.97, tok/step=2.04, accept=130/246 (52.8%), mode=balanced, tp_sums=partial, wire=f32]",
+          "prefill_tps": 531.9,
+          "prefill_tokens": 56,
+          "prefill_ms": 105.28
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen38-1x/lossless",
+      "lane": "qwen38-1x",
+      "label": "1× B70 · Qwen3.8-27B Q4_K_M + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "lossless",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/Qwen3.8-27B-Q4_K_M.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 53.86333333333334,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-1x-lossless-code.log",
+          "decode_tps": 64.49,
+          "decode_tokens": 256,
+          "decode_ms": 3954.39,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=3, steps=70, tok/step=3.64, accept=185/207 (89.4%), mode=lossless]",
+          "prefill_tps": 174.9,
+          "prefill_tokens": 61,
+          "prefill_ms": 348.7
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-1x-lossless-math.log",
+          "decode_tps": 57.13,
+          "decode_tokens": 256,
+          "decode_ms": 4463.24,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=3, steps=79, tok/step=3.23, accept=176/233 (75.5%), mode=lossless]",
+          "prefill_tps": 200.7,
+          "prefill_tokens": 78,
+          "prefill_ms": 388.71
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-1x-lossless-prose.log",
+          "decode_tps": 39.97,
+          "decode_tokens": 256,
+          "decode_ms": 6379.74,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=3, steps=120, tok/step=2.12, accept=135/296 (45.6%), mode=lossless]",
+          "prefill_tps": 151.7,
+          "prefill_tokens": 51,
+          "prefill_ms": 336.28
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen38-1x/balanced",
+      "lane": "qwen38-1x",
+      "label": "1× B70 · Qwen3.8-27B Q4_K_M + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "balanced",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/Qwen3.8-27B-Q4_K_M.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 1,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 67.33333333333333,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 12.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-1x-balanced-code.log",
+          "decode_tps": 81.6,
+          "decode_tokens": 256,
+          "decode_ms": 3125.1,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, mtp=3, steps=70, tok/step=3.64, accept=185/207 (89.4%), mode=balanced]",
+          "prefill_tps": 217.9,
+          "prefill_tokens": 61,
+          "prefill_ms": 280.0
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-1x-balanced-math.log",
+          "decode_tps": 72.13,
+          "decode_tokens": 256,
+          "decode_ms": 3535.49,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, mtp=3, steps=79, tok/step=3.23, accept=176/233 (75.5%), mode=balanced]",
+          "prefill_tps": 249.7,
+          "prefill_tokens": 78,
+          "prefill_ms": 312.35
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-1x-balanced-prose.log",
+          "decode_tps": 48.27,
+          "decode_tokens": 256,
+          "decode_ms": 5282.31,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, mtp=3, steps=120, tok/step=2.12, accept=135/296 (45.6%), mode=balanced]",
+          "prefill_tps": 201.9,
+          "prefill_tokens": 51,
+          "prefill_ms": 252.66
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen38-2x/lossless",
+      "lane": "qwen38-2x",
+      "label": "2× B70 · Qwen3.8-27B Q4_K_M + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "lossless",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/Qwen3.8-27B-Q4_K_M.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 2,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 84.96333333333332,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-2x-lossless-code.log",
+          "decode_tps": 101.32,
+          "decode_tokens": 256,
+          "decode_ms": 2516.84,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=3, steps=70, tok/step=3.64, accept=185/207 (89.4%), mode=lossless, wire=f32]",
+          "prefill_tps": 199.2,
+          "prefill_tokens": 61,
+          "prefill_ms": 306.26
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 12.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-2x-lossless-math.log",
+          "decode_tps": 90.32,
+          "decode_tokens": 256,
+          "decode_ms": 2823.3,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=3, steps=79, tok/step=3.23, accept=176/233 (75.5%), mode=lossless, wire=f32]",
+          "prefill_tps": 236.2,
+          "prefill_tokens": 78,
+          "prefill_ms": 330.18
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 13.9,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-2x-lossless-prose.log",
+          "decode_tps": 63.25,
+          "decode_tokens": 256,
+          "decode_ms": 4031.77,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=3, steps=120, tok/step=2.12, accept=135/296 (45.6%), mode=lossless, wire=f32]",
+          "prefill_tps": 176.4,
+          "prefill_tokens": 51,
+          "prefill_ms": 289.13
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/qwen38-2x/balanced",
+      "lane": "qwen38-2x",
+      "label": "2× B70 · Qwen3.8-27B Q4_K_M + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "balanced",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/Qwen3.8-27B-Q4_K_M.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 2,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 100.31666666666666,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 12.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-2x-balanced-code.log",
+          "decode_tps": 122.42,
+          "decode_tokens": 256,
+          "decode_ms": 2082.95,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, mtp=3, steps=70, tok/step=3.64, accept=185/207 (89.4%), mode=balanced, wire=f32]",
+          "prefill_tps": 279.8,
+          "prefill_tokens": 61,
+          "prefill_ms": 217.99
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 12.4,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-2x-balanced-math.log",
+          "decode_tps": 105.73,
+          "decode_tokens": 256,
+          "decode_ms": 2411.82,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, mtp=3, steps=80, tok/step=3.19, accept=175/236 (74.2%), mode=balanced, wire=f32]",
+          "prefill_tps": 332.2,
+          "prefill_tokens": 78,
+          "prefill_ms": 234.82
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/qwen38-2x-balanced-prose.log",
+          "decode_tps": 72.8,
+          "decode_tokens": 256,
+          "decode_ms": 3502.66,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, mtp=3, steps=120, tok/step=2.12, accept=135/296 (45.6%), mode=balanced, wire=f32]",
+          "prefill_tps": 245.9,
+          "prefill_tokens": 51,
+          "prefill_ms": 207.37
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/gemma4-1x/lossless",
+      "lane": "gemma4-1x",
+      "label": "1× B70 · Gemma-4 26B-A4B + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "lossless",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 122.35333333333334,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-1x-lossless-code.log",
+          "decode_tps": 131.68,
+          "decode_tokens": 256,
+          "decode_ms": 1936.57,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=3, steps=78, tok/step=3.27, accept=177/232 (76.3%), mode=lossless]",
+          "prefill_tps": 285.4,
+          "prefill_tokens": 58,
+          "prefill_ms": 203.23
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-1x-lossless-math.log",
+          "decode_tps": 141.33,
+          "decode_tokens": 256,
+          "decode_ms": 1804.25,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=3, steps=72, tok/step=3.54, accept=183/214 (85.5%), mode=lossless]",
+          "prefill_tps": 397.7,
+          "prefill_tokens": 75,
+          "prefill_ms": 188.59
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-1x-lossless-prose.log",
+          "decode_tps": 94.05,
+          "decode_tokens": 256,
+          "decode_ms": 2711.27,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=3, steps=110, tok/step=2.32, accept=145/326 (44.5%), mode=lossless]",
+          "prefill_tps": 247.1,
+          "prefill_tokens": 48,
+          "prefill_ms": 194.27
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/gemma4-1x/balanced",
+      "lane": "gemma4-1x",
+      "label": "1× B70 · Gemma-4 26B-A4B + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "balanced",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 1,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 122.14,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-1x-balanced-code.log",
+          "decode_tps": 132.77,
+          "decode_tokens": 256,
+          "decode_ms": 1920.65,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, mtp=3, steps=78, tok/step=3.27, accept=177/231 (76.6%), mode=balanced]",
+          "prefill_tps": 298.6,
+          "prefill_tokens": 58,
+          "prefill_ms": 194.25
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-1x-balanced-math.log",
+          "decode_tps": 141.76,
+          "decode_tokens": 256,
+          "decode_ms": 1798.82,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, mtp=3, steps=72, tok/step=3.54, accept=183/214 (85.5%), mode=balanced]",
+          "prefill_tps": 407.9,
+          "prefill_tokens": 75,
+          "prefill_ms": 183.87
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-1x-balanced-prose.log",
+          "decode_tps": 91.89,
+          "decode_tokens": 256,
+          "decode_ms": 2775.07,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, mtp=3, steps=113, tok/step=2.26, accept=142/336 (42.3%), mode=balanced]",
+          "prefill_tps": 248.9,
+          "prefill_tokens": 48,
+          "prefill_ms": 192.83
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/gemma4-2x/lossless",
+      "lane": "gemma4-2x",
+      "label": "2× B70 · Gemma-4 26B-A4B + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "lossless",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 2,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 150.29333333333332,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.3,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-2x-lossless-code.log",
+          "decode_tps": 160.97,
+          "decode_tokens": 256,
+          "decode_ms": 1584.14,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=3, steps=78, tok/step=3.27, accept=177/233 (76.0%), mode=lossless, wire=f32]",
+          "prefill_tps": 238.3,
+          "prefill_tokens": 58,
+          "prefill_ms": 243.37
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-2x-lossless-math.log",
+          "decode_tps": 174.67,
+          "decode_tokens": 256,
+          "decode_ms": 1459.91,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=3, steps=72, tok/step=3.54, accept=183/214 (85.5%), mode=lossless, wire=f32]",
+          "prefill_tps": 304.5,
+          "prefill_tokens": 75,
+          "prefill_ms": 246.34
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.8,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-2x-lossless-prose.log",
+          "decode_tps": 115.24,
+          "decode_tokens": 256,
+          "decode_ms": 2212.82,
+          "decode_tail": "[kv=f16, tp=2, slots=1, mtp=3, steps=110, tok/step=2.32, accept=145/326 (44.5%), mode=lossless, wire=f32]",
+          "prefill_tps": 209.7,
+          "prefill_tokens": 48,
+          "prefill_ms": 228.93
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/gemma4-2x/balanced",
+      "lane": "gemma4-2x",
+      "label": "2× B70 · Gemma-4 26B-A4B + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "balanced",
+      "cards": "0,1",
+      "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 2,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 144.33666666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-2x-balanced-code.log",
+          "decode_tps": 147.41,
+          "decode_tokens": 256,
+          "decode_ms": 1729.88,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, mtp=3, steps=82, tok/step=3.11, accept=173/246 (70.3%), mode=balanced, wire=f32]",
+          "prefill_tps": 249.6,
+          "prefill_tokens": 58,
+          "prefill_ms": 232.33
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 14.9,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-2x-balanced-math.log",
+          "decode_tps": 167.18,
+          "decode_tokens": 256,
+          "decode_ms": 1525.3,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, mtp=3, steps=72, tok/step=3.54, accept=183/214 (85.5%), mode=balanced, wire=f32]",
+          "prefill_tps": 315.4,
+          "prefill_tokens": 75,
+          "prefill_ms": 237.83
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 15.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/gemma4-2x-balanced-prose.log",
+          "decode_tps": 118.42,
+          "decode_tokens": 256,
+          "decode_ms": 2153.42,
+          "decode_tail": "[kv=q8_0, tp=2, slots=1, mtp=3, steps=104, tok/step=2.45, accept=151/309 (48.9%), mode=balanced, wire=f32]",
+          "prefill_tps": 205.7,
+          "prefill_tokens": 48,
+          "prefill_ms": 233.36
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/bonsai-1x/lossless",
+      "lane": "bonsai-1x",
+      "label": "1× B70 · Ternary-Bonsai-2.5-27B + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "lossless",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 1,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 83.43333333333334,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 37.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/bonsai-1x-lossless-code.log",
+          "decode_tps": 100.7,
+          "decode_tokens": 256,
+          "decode_ms": 2532.22,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=3, steps=75, tok/step=3.40, accept=180/225 (80.0%), mode=lossless]",
+          "prefill_tps": 109.2,
+          "prefill_tokens": 61,
+          "prefill_ms": 558.76
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 36.7,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/bonsai-1x-lossless-math.log",
+          "decode_tps": 92.26,
+          "decode_tokens": 256,
+          "decode_ms": 2764.02,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=3, steps=82, tok/step=3.11, accept=173/245 (70.6%), mode=lossless]",
+          "prefill_tps": 113.6,
+          "prefill_tokens": 78,
+          "prefill_ms": 686.73
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 38.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/bonsai-1x-lossless-prose.log",
+          "decode_tps": 57.34,
+          "decode_tokens": 256,
+          "decode_ms": 4447.29,
+          "decode_tail": "[kv=f16, tp=1, slots=1, mtp=3, steps=145, tok/step=1.76, accept=110/269 (40.9%), mode=lossless]",
+          "prefill_tps": 103.5,
+          "prefill_tokens": 51,
+          "prefill_ms": 492.93
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/bonsai-1x/balanced",
+      "lane": "bonsai-1x",
+      "label": "1× B70 · Ternary-Bonsai-2.5-27B + MTP",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "balanced",
+      "cards": "0",
+      "model": "/mnt/fast-ai/llm-models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "q8_0",
+        "tp": 1,
+        "spec": "mtp=3"
+      },
+      "mean_tps": 82.39,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 36.0,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/bonsai-1x-balanced-code.log",
+          "decode_tps": 99.68,
+          "decode_tokens": 256,
+          "decode_ms": 2558.3,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, mtp=3, steps=75, tok/step=3.40, accept=180/225 (80.0%), mode=balanced]",
+          "prefill_tps": 245.8,
+          "prefill_tokens": 61,
+          "prefill_ms": 248.15
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 36.2,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/bonsai-1x-balanced-math.log",
+          "decode_tps": 91.1,
+          "decode_tokens": 256,
+          "decode_ms": 2798.99,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, mtp=3, steps=82, tok/step=3.11, accept=173/245 (70.6%), mode=balanced]",
+          "prefill_tps": 312.5,
+          "prefill_tokens": 78,
+          "prefill_ms": 249.62
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 37.9,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/bonsai-1x-balanced-prose.log",
+          "decode_tps": 56.39,
+          "decode_tokens": 256,
+          "decode_ms": 4521.84,
+          "decode_tail": "[kv=q8_0, tp=1, slots=1, mtp=3, steps=145, tok/step=1.76, accept=110/269 (40.9%), mode=balanced]",
+          "prefill_tps": 214.0,
+          "prefill_tokens": 51,
+          "prefill_ms": 238.29
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/deepseek41-6x/lossless",
+      "lane": "deepseek41-6x",
+      "label": "6× B70 · DeepSeek-V4.1-Flash 748B + DSpark",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "lossless",
+      "cards": "0,1,2,3,4,5",
+      "model": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
+      "expected": {
+        "mode": "lossless",
+        "kv": "f16",
+        "tp": 6,
+        "spec": "dspark=5"
+      },
+      "mean_tps": 42.46,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 51.3,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/deepseek41-6x-lossless-code.log",
+          "decode_tps": 50.96,
+          "decode_tokens": 256,
+          "decode_ms": 5003.77,
+          "decode_tail": "[kv=f16, tp=6, slots=1, dspark=5, steps=56, tok/step=4.55, accept=199/272 (73.2%), mode=lossless, wire=f32]",
+          "prefill_tps": 79.1,
+          "prefill_tokens": 97,
+          "prefill_ms": 1226.84
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 51.1,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/deepseek41-6x-lossless-math.log",
+          "decode_tps": 49.34,
+          "decode_tokens": 256,
+          "decode_ms": 5167.81,
+          "decode_tail": "[kv=f16, tp=6, slots=1, dspark=5, steps=58, tok/step=4.40, accept=197/277 (71.1%), mode=lossless, wire=f32]",
+          "prefill_tps": 83.0,
+          "prefill_tokens": 113,
+          "prefill_ms": 1362.09
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 55.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/deepseek41-6x-lossless-prose.log",
+          "decode_tps": 27.08,
+          "decode_tokens": 256,
+          "decode_ms": 9417.5,
+          "decode_tail": "[kv=f16, tp=6, slots=1, dspark=5, steps=139, tok/step=1.83, accept=116/294 (39.5%), mode=lossless, wire=f32]",
+          "prefill_tps": 74.1,
+          "prefill_tokens": 86,
+          "prefill_ms": 1161.17
+        }
+      ]
+    },
+    {
+      "run_id": "arcane-v16-sweep-20261213T234044/deepseek41-6x/balanced",
+      "lane": "deepseek41-6x",
+      "label": "6× B70 · DeepSeek-V4.1-Flash 748B + DSpark",
+      "section": "Flagship Multi-Model Stack",
+      "mode": "balanced",
+      "cards": "0,1,2,3,4,5",
+      "model": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
+      "expected": {
+        "mode": "balanced",
+        "kv": "f16",
+        "tp": 6,
+        "spec": "dspark=5"
+      },
+      "mean_tps": 69.47666666666667,
+      "status": "ok",
+      "prompts": [
+        {
+          "class": "code",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 48.3,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/deepseek41-6x-balanced-code.log",
+          "decode_tps": 82.73,
+          "decode_tokens": 256,
+          "decode_ms": 3082.36,
+          "decode_tail": "[kv=f16, tp=6, slots=1, dspark=5, steps=57, tok/step=4.47, accept=198/282 (70.2%), mode=balanced, wire=f32]",
+          "prefill_tps": 140.8,
+          "prefill_tokens": 97,
+          "prefill_ms": 688.88
+        },
+        {
+          "class": "math",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 48.5,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/deepseek41-6x-balanced-math.log",
+          "decode_tps": 83.32,
+          "decode_tokens": 256,
+          "decode_ms": 3060.55,
+          "decode_tail": "[kv=f16, tp=6, slots=1, dspark=5, steps=58, tok/step=4.40, accept=197/276 (71.4%), mode=balanced, wire=f32]",
+          "prefill_tps": 200.2,
+          "prefill_tokens": 113,
+          "prefill_ms": 564.46
+        },
+        {
+          "class": "prose",
+          "status": "ok",
+          "rc": 0,
+          "wall_s": 51.6,
+          "new_gpu_faults": [],
+          "kernel_log_lost": null,
+          "metadata_problems": [],
+          "log": "/tmp/arcane-v2.0-sweep-logs/deepseek41-6x-balanced-prose.log",
+          "decode_tps": 42.38,
+          "decode_tokens": 256,
+          "decode_ms": 6017.61,
+          "decode_tail": "[kv=f16, tp=6, slots=1, dspark=5, steps=130, tok/step=1.96, accept=125/267 (46.8%), mode=balanced, wire=f32]",
+          "prefill_tps": 170.2,
+          "prefill_tokens": 86,
+          "prefill_ms": 505.3
+        }
+      ]
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 # Intel GPU support matrix for Arcane
 
 **Arc Pro B70 (BMG-G31, 32 GB) is the qualified target for the
-[Arcane v1.6 Linux bundle](release-notes/arcane-v1.6-universal.md#download).**
+[Arcane v2.0 Linux bundle](release-notes/arcane-v2.0-universal.md#download).**
 For a B60, B50, B580 or B570, start with the experimental G21 source build.
 For other Intel GPUs, use the profiles below to plan a test.
 
@@ -107,7 +107,7 @@ quantization with its own reference.
 | 12 GB · B580 | 10.5 GiB | Qwen3.5-9B | `Q8_0` | Experimental |
 | 16 GB · B50 or confirmed A770 | 14 GiB | Gemma-4-12B | `Q8_0` | Experimental on B50, planned on A770 |
 | 24 GB · B60 | 21 GiB | Qwen3.8-27B | `Q4_K_M` | Experimental |
-| 32 GB · B70 G31 | 28 GiB | Gemma-4-26B-A4B | `UD-Q8_K_XL` | [**Qualified** with MTP](release-notes/arcane-v1.6-sweep-receipts.json#L2304-L2318) |
+| 32 GB · B70 G31 | 28 GiB | Gemma-4-26B-A4B | `UD-Q8_K_XL` | [**Qualified** with MTP](release-notes/arcane-v2.0-sweep-receipts.json) |
 | 48 or 128 GB · Max 1100 or 1550 | 42 or 112 GiB | Qwen4-35B-A3B | `UD-Q4_K_XL` | Planned |
 
 ### Check a different card offline
@@ -167,17 +167,17 @@ the floor. Mixed-device TP is unverified. A missing floor gives no recommendatio
 
 | Cards | Layout | Model and quantization | Profile floor per rank | Status |
 | --- | --- | --- | ---: | --- |
-| 2× B70 | TP2 | Qwen4-35B-A3B `UD-Q4_K_XL` + DFlash-2 | 19 GiB | [**Qualified**](release-notes/arcane-v1.6-sweep-receipts.json#L1114-L1128) |
+| 2× B70 | TP2 | Qwen4-35B-A3B `UD-Q4_K_XL` + DFlash-2 | 19 GiB | [**Qualified**](release-notes/arcane-v2.0-sweep-receipts.json) |
 | 2× B580 | TP2 | Inkling-2-Mini `UD-IQ4_XS` | 10 GiB | Experimental |
 | 3× B70 | Three single-card replicas | Qwen3.5-4B `Q4_K_M` | 5 GiB | Planned example |
-| 4× B70 | TP4 | Inkling-2-Mini `UD-IQ4_XS` + DFlash-2 | 6 GiB | [**Qualified**](release-notes/arcane-v1.6-sweep-receipts.json#L1884-L1898) |
+| 4× B70 | TP4 | Inkling-2-Mini `UD-IQ4_XS` + DFlash-2 | 6 GiB | [**Qualified**](release-notes/arcane-v2.0-sweep-receipts.json) |
 | 4× B570 | TP4 | Ornith-1.5-35B-A3B `Q4_K_M` | 7 GiB | Experimental |
 | 5× B70 | Five single-card replicas | Qwen3.5-4B `Q4_K_M` | 5 GiB | Planned example |
 | 6× B70 | Three TP2 replicas | Qwen4-35B-A3B `UD-Q4_K_XL` | 19 GiB | Planned example |
 
 The floors are advisory. For example, the Qwen4 GGUF floor is **36 GiB**
-on one card, yet the [v1.6 lossless run](release-notes/arcane-v1.6-sweep-receipts.json#L904-L918)
-worked on one B70. The [release sweep](release-notes/arcane-v1.6-universal.md#how-to-read-the-numbers)
+on one card, yet the [v2.0 lossless run](release-notes/arcane-v2.0-sweep-receipts.json)
+worked on one B70. The [release sweep](release-notes/arcane-v2.0-universal.md#how-to-read-the-numbers)
 used an 8,192-token window, three short prompts and a 256-token generation
 limit. A run at that setting establishes no larger context limit.
 
@@ -195,11 +195,11 @@ for B70 build coverage and the separate Xe-LPG inference tests. The B70
 qualification above applies to the linked Linux configuration.
 
 **Using the prebuilt Linux engine on B70.** The [CLI release pin](../cli/b70_cli/catalog.py#L21-L39)
-selects `arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz`. “Universal”
+selects `arcane-v2.0-universal-bmg_g31-ubuntu2404-x86_64.tar.gz`. “Universal”
 refers to the model families in the binary. The bundle includes SYCL and
 Level Zero libraries. The host still needs an Intel GPU driver. See the
 [installation guide](../cli/README.md#install) and
-[archive checksums](release-notes/arcane-v1.6-universal.md#download).
+[archive checksums](release-notes/arcane-v2.0-universal.md#download).
 
 **Building from source on Linux.** Run the command for your target from the repository
 root with Intel oneAPI `icpx`. Ahead-of-time (AOT) builds embed a device image.

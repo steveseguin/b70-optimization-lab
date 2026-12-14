@@ -17,7 +17,7 @@ launches and the browser dashboard.
 
 Use Ubuntu 24.04 x86-64, one B70, an Intel GPU driver with Level Zero, Python 3
 and `curl`. The [installer](../scripts/install-b70.sh) puts `b70` in `~/.local/bin`.
-The [v1.6 runtime](../docs/release-notes/arcane-v1.6-universal.md) includes its Intel
+The [v2.0 runtime](../docs/release-notes/arcane-v2.0-universal.md) includes its Intel
 libraries. No oneAPI install is needed. Budget extra time for the initial download.
 
 ```bash
@@ -37,7 +37,7 @@ chat (`/exit` to quit). While `serve` runs, open
 [the dashboard](http://127.0.0.1:8001/ui) or check
 [worker health](http://127.0.0.1:8001/health). Stop with **Ctrl+C**.
 
-Try either chat request in a second terminal with the pinned v1.6 server.
+Try OpenAI, Ollama, or Anthropic chat requests in a second terminal against the v2.0 server.
 
 ```bash
 # OpenAI chat
@@ -49,8 +49,7 @@ curl -fsS http://127.0.0.1:8001/api/chat \
   --json '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
 ```
 
-[Switch to a source build](#use-your-build-with-b70) for Anthropic Messages,
-Ollama `/api/generate`, constrained JSON, native video and transcription.
+Anthropic Messages, Ollama `/api/generate`, constrained JSON, native video, ASR, and local GPU TTS (`POST /v1/audio/speech`) are all included on the same port:
 
 ```bash
 # Anthropic Messages
@@ -78,7 +77,7 @@ capabilities for the model and version you actually loaded.
 
 The [host CLI](tools/b70_engine.cpp) and [engine](src/engine.hpp) dispatch on
 **18 GGUF architecture keys**. Only Qwen4 also loads a safetensors target directory.
-This table describes the **current source**. Use the [v1.6 sweep](../docs/release-notes/arcane-v1.6-sweep-receipts.json)
+This table describes the **current source**. Use the [v2.0 sweep](../docs/release-notes/arcane-v2.0-sweep-receipts.json)
 for release measurements and the [tracker](../notes/2026-12-06-master-tracker-and-north-star.md)
 for later changes. A model can have several weight variants and a key can cover
 several models.
@@ -121,17 +120,17 @@ to split compatible models from those families. Verify `cards`, `tp` and
 `replica_status` at `/health`.
 
 <details>
-<summary>See the v1.6 text benchmarks by topology and quality</summary>
+<summary>See the v2.0 text benchmarks by topology and quality</summary>
 
 The [release table](../README.md#intel-arc-pro-b70-benchmarks) and
-[per-prompt receipts](../docs/release-notes/arcane-v1.6-sweep-receipts.json)
+[per-prompt receipts](../docs/release-notes/arcane-v2.0-sweep-receipts.json)
 cover single-user, short-prompt decode. The 8K label describes the configured
 window. Each bar averages code, math and prose with a fresh process for each
 prompt. Blue is Lossless. Both other presets can change the output.
 
-![Qwen4 with DFlash-2, grouped by weight format and B70 count](../docs/assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2-8k-context.png)
+![Qwen4 with DFlash-2, grouped by weight format and B70 count](../docs/assets/arcane-v2.0-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png)
 
-![Inkling, Qwen3.8 and Gemma release decode with one or more B70s](../docs/assets/arcane-v1.6-b70-qwen4-chart-flagship-multi-model-stack-8k-context.png)
+![Inkling, Qwen3.8, Gemma-4, Bonsai and DeepSeek-V4.1 release decode across B70 card counts](../docs/assets/arcane-v2.0-b70-qwen4-chart-flagship-multi-model-stack.png)
 
 </details>
 
@@ -288,7 +287,7 @@ turns and an orange cached helper follow-up. Its footer describes an [earlier
 run](../docs/release-notes/arcane-v1.6p-vision-receipts.json). See the
 [chart guide](../docs/README.md#arcane-charts-and-receipts) for how to compare these.
 
-![Image and multimodal measurements across input resolutions and model configurations](../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png)
+![Image and multimodal measurements across input resolutions and model configurations](../docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png)
 
 </details>
 

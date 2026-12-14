@@ -8,42 +8,45 @@
 
 ## Arcane for Intel Xe2
 
-- [Download Arcane v1.6 universal](https://neural.download/downloads.html#universal-release) — the prebuilt `arcane-v1.6-universal` bundle for Ubuntu 24.04 x86-64 includes SYCL and Level Zero. It requires a GPU driver and separately supplied model weights.
-- [Release notes and checksums](https://neural.download/docs/release-notes/arcane-v1.6-universal.md) — 48.5 MiB archive from `ac6d3d9e0e`. The notes identify the exact executable tested.
+- [Download Arcane v2.0 universal](https://neural.download/downloads.html#universal-release) — the prebuilt `arcane-v2.0-universal` bundle for Ubuntu 24.04 x86-64 includes SYCL and Level Zero. It requires a GPU driver and separately supplied model weights.
+- [Release notes and checksums](https://neural.download/docs/release-notes/arcane-v2.0-universal.md) — 56.0 MiB archive from `c238febd80`. The notes identify the exact executable tested.
 - [Live benchmark JSON](https://neural.download/data/arcane-live-benchmarks.json) — read `release.profiles` for the binary, `lab` for individual development tests, `multimodal` for media and `sources` for receipt paths and SHA-256 hashes.
 - [Engine overview](https://neural.download/own-runtime.html#b70-universal) · [Build from source](https://neural.download/learn/runtimes.html#current-build) · [Recipes](https://neural.download/guides.html) · [Model library](https://neural.download/models/)
 - [Optimization timeline](https://neural.download/optimization-timeline.html) — dated Arcane changes, exactness checks and archived Qwen and MiniMax results.
 
 ## Release measurements
 
-[Arcane v1.6 sweep](https://neural.download/docs/release-notes/arcane-v1.6-sweep-receipts.json) · [Full results by mode](https://neural.download/downloads.html#release-results)
+[Arcane v2.0 sweep](https://neural.download/docs/release-notes/arcane-v2.0-sweep-receipts.json) · [Full results by mode](https://neural.download/downloads.html#release-results)
 
-One user, three fixed prompts (code, math, prose), fresh process per prompt, 256 generated tokens, 8,192-token context limit, temperature zero. Prefill measures prompt reading. Decode measures generation. Each column is the arithmetic mean across prompts. Lossless uses FP16 KV and target verification. Qwen4 and Inkling-2-Mini use DFlash-2. Qwen3.8 and Gemma 4 use MTP. Balanced and Speed are lossy.
+One user, three fixed prompts (code, math, prose), fresh process per prompt, 256 generated tokens, 8,192-token context limit, temperature zero. Prefill measures prompt reading. Decode measures generation. Each column is the arithmetic mean across prompts. Lossless uses FP16 KV and target verification. Qwen4 and Inkling-2-Mini use DFlash-2. Qwen3.8, Gemma 4 and Ternary-Bonsai use MTP. DeepSeek-V4.1-Flash uses DSpark on 6 B70s. Balanced and Speed are lossy.
 
 <!-- ARCANE_LIVE_DATA:START release -->
-Arcane v1.6 · Intel Arc Pro B70 · Lossless · mean prompt rates in tok/s
+Arcane v2.0 · Intel Arc Pro B70 · Lossless · mean prompt rates in tok/s
 
 | Model | Cards | Prefill | Decode |
 | --- | --- | --- | --- |
-| Qwen4-35B-A3B-XeBit4 | 1 | 1,003.9 | 306.1 |
-| Qwen4-35B-A3B-XeBit4 | 2 | 1,383.7 | 395.9 |
-| Qwen4-35B-A3B-XeBit4 | 4 | 1,285.5 | 473.4 |
-| Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf | 1 | 1,155.0 | 252.8 |
-| Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf | 2 | 1,340.0 | 329.5 |
-| Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf | 1 | 878.4 | 197.9 |
-| Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf | 2 | 1,126.8 | 279.6 |
-| Inkling-2-Mini-UD-IQ4_XS.gguf | 1 | 541.4 | 165.4 |
-| Inkling-2-Mini-UD-IQ4_XS.gguf | 4 | 566.8 | 244.2 |
-| Qwen3.8-27B-Q4_K_M.gguf | 1 | 199.8 | 54.3 |
-| Qwen3.8-27B-Q4_K_M.gguf | 2 | 224.3 | 84.5 |
-| gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf | 1 | 328.0 | 122.1 |
-| gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf | 2 | 293.2 | 151.1 |
+| Qwen4-35B-A3B-XeBit4 | 1 | 1,199.9 | 313.1 |
+| Qwen4-35B-A3B-XeBit4 | 2 | 1,774.8 | 414.0 |
+| Qwen4-35B-A3B-XeBit4 | 4 | 1,633.9 | 473.1 |
+| Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf | 1 | 1,165.6 | 250.7 |
+| Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf | 2 | 1,399.0 | 327.2 |
+| Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf | 1 | 856.0 | 217.7 |
+| Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf | 2 | 1,292.7 | 289.6 |
+| Inkling-2-Mini-UD-IQ4_XS.gguf | 1 | 542.0 | 162.8 |
+| Inkling-2-Mini-UD-IQ4_XS.gguf | 2 | 624.6 | 213.4 |
+| Inkling-2-Mini-UD-IQ4_XS.gguf | 4 | 562.9 | 252.7 |
+| Qwen3.8-27B-Q4_K_M.gguf | 1 | 175.8 | 53.9 |
+| Qwen3.8-27B-Q4_K_M.gguf | 2 | 203.9 | 85.0 |
+| gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf | 1 | 310.1 | 122.4 |
+| gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf | 2 | 250.8 | 150.3 |
+| Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf | 1 | 108.8 | 83.4 |
+| DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf | 6 | 78.7 | 42.5 |
 <!-- ARCANE_LIVE_DATA:END -->
 
 ## Source builds and lab checks
 
 <!-- ARCANE_LIVE_DATA:START -->
-Arcane v1.9e · Wave-19E · 2026-12-14 UTC
+Arcane v2.0 · release · 2026-12-14 UTC
 <!-- ARCANE_LIVE_DATA:END -->
 
 The 7-TU source build links six model translation units with one host entry point. These checks cover individual changes. Keep them separate from the single-user sweep, and exclude prompt reuse and wide batches from cold single-user rates.
@@ -51,7 +54,7 @@ The 7-TU source build links six model translation units with one host entry poin
 - [Wave-17A receipt](https://neural.download/docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json) — GPU MTP matched host MTP and plain decoding. A separate two-B70 Inkling-2-Mini Lossless test read 512 tokens at 1,920.8 tok/s and wrote at 135.28 tok/s, matching the single-card output. The receipt also covers K18 batching, LFM ShortConv, Qwen4 P2P and prompt-only cache restore.
 - [FlashMLA for MLA/MoE](https://neural.download/docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json) — GLM-4.7-Flash UD-Q4_K_XL on one B70 in Lossless mode. XMX prefill reached 2,573.1 tok/s at 256 tokens and 2,465.4 tok/s at 1,024. PromptLookup depth five decoded at 231.3 tok/s.
 - [ViT](https://neural.download/docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json) · [Video](https://neural.download/docs/release-notes/arcane-v1.6q-video-receipts.json) · [Audio](https://neural.download/docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json) — compare cold encoder time, first-token latency and end-to-end speech processing separately. Check task accuracy and temporal order for each input.
-- [Coverage and limitations](https://neural.download/downloads.html#lab-results) — six-card and 128K results are pending matching receipts in the Arcane data. An 8,192-token limit does not imply an 8,192-token input.
+- [128K filled context](https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json) · [6× DeepSeek-V4.1 lab progression](https://neural.download/docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json) · [Coverage notes](https://neural.download/downloads.html#lab-results) — cold 128K filled-context receipts (Wave-17E / 17Q) and 6-card `EP=6` receipts are included in the Arcane data. An 8,192-token limit does not imply an 8,192-token input.
 
 ## Learn guides
 

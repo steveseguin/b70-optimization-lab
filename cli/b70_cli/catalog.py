@@ -19,22 +19,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v1.6-universal",
-    "version": "v1.6-universal",
-    "asset_name": "arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.0-universal",
+    "version": "v2.0-universal",
+    "asset_name": "arcane-v2.0-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.6-universal/arcane-v1.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.0-universal/arcane-v2.0-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "c5159bd10aa5ab5805612b23eb2fb07b8941570e4b9eda45924a5e2577d464d5",
-    "asset_bytes": 50839754,
+    "asset_sha256": "83f0a8dbdea486e6cac3c42dfe2a4bed864082d41bf82f59f3e9d76056584a6d",
+    "asset_bytes": 58677314,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.6-universal/manifest.json"
+        "arcane-v2.0-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v1.6-universal/SHA256SUMS.txt"
+        "arcane-v2.0-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -170,7 +170,7 @@ def built_in_catalog() -> list[ModelEntry]:
             architecture="inkling2_loop",
             aliases=["inkling", "inkling2", "inkling-2-mini-iq4xs-ownrt-b70"],
             summary="Flagship custom Xe2 SYCL/ESIMD/XMX runtime (zero-oneAPI bundle, NVFP4 ESIMD DPAS). Lossless FP16 KV by default; balanced/speed presets opt-in when the engine declares them. DFlash-2 drafter, direct-worker mmproj vision, inkling2 tool calls. 1x/2x/4x B70 + c=32 wide.",
-            verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy): 165.4 lossless / 175.3 balanced tok/s (1x) | 244.2 / 275.7 (4x TP=4) | earlier LMX: 222.1 (1x), 278.5 (2x), 295.4 (4x), 807 (wide)",
+            verified_tps="v2.0 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy): 162.8 lossless / 178.7 balanced tok/s (1x) | 213.4 / 237.1 (2x TP=2) | 252.7 / 271.6 (4x TP=4) | Wave-18K lab (4x): 393+ lossless tok/s",
             min_b70_cards=1,
             hf_repo="unsloth/Inkling-2-Mini-GGUF",
             files=[
@@ -218,7 +218,7 @@ def built_in_catalog() -> list[ModelEntry]:
             architecture="gemma4",
             aliases=["gemma4", "gemma4-26b", "gemma4-26b-a4b-q8-b70"],
             summary="Native Xe2 Arcane runtime (128-expert MoE, Grouped MoE XMX DPAS prefill, 0-ULP ESIMD MoE decode, FP16 & Q8_0 KV). Pass the official gemma4-assistant MTP drafter with --draft (e.g. mtp-gemma-4-26B-A4B-Q4_0.gguf); gemma4 tool calls.",
-            verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), MTP drafter: 122.1 lossless / 122.3 balanced tok/s (1x) | 151.1 / 145.6 (2x TP=2) | 62.2-68.3 tok/s (1x plain, 32/32 exact)",
+            verified_tps="v2.0 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), MTP drafter: 122.4 lossless / 122.1 balanced tok/s (1x) | 150.3 / 144.3 (2x TP=2) | 62.2-68.3 tok/s (1x plain, 32/32 exact)",
             min_b70_cards=1,
             hf_repo="unsloth/gemma-4-26B-A4B-it-GGUF",
             files=[
@@ -242,7 +242,7 @@ def built_in_catalog() -> list[ModelEntry]:
                     "Use adaptive MTP or --dflash <dir> with nxtlvltech/DBlaze-FT-Qwen4-35B-A3B "
                     "(preferred for XeBit4 and agent/tool-calling) or RadixArk/Qwen4-35B-A3B-Dflash2 "
                     "(preferred for non-agentic GGUF workloads).",
-            verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), DFlash-2: 252.8 lossless / 274.0 balanced / 315.1 speed tok/s (1x) | 329.5 / 385.8 / 457.9 (2x) | LocalMaxxing v1.1 (4K ctx, FP16 KV): 165.13 (1x), 202.30 (2x), 262.27 (4x)",
+            verified_tps="v2.0 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), DFlash-2: 250.7 lossless / 277.9 balanced / 301.7 speed tok/s (1x) | 327.2 / 377.0 / 437.8 (2x) | LocalMaxxing v1.1 (4K ctx, FP16 KV): 165.13 (1x), 202.30 (2x), 262.27 (4x)",
             min_b70_cards=1,
             hf_repo="unsloth/Qwen4-35B-A3B-GGUF",
             files=[
@@ -319,8 +319,8 @@ def built_in_catalog() -> list[ModelEntry]:
                     "from NVMe. FP16 KV in every mode: lossless by default, opt-in balanced keeps FP16 KV (no Q8_0 "
                     "KV; speed runs as balanced). DSpark-MXFP4 block drafter auto-attached with --draft (--spec 1..5, "
                     "default 5; --spec 0 or --no-drafter runs the plain target).",
-            verified_tps="v1.7r, 6xB70 EP=6, lossless FP16 KV, DSpark-MXFP4 --spec 5 (lossless parity verified): "
-                         "45.9 tok/s mean decode | 95.5 tok/s mean prefill",
+            verified_tps="v2.0 sweep (6xB70 EP=6, DSpark-MXFP4 --spec 5): 42.5 lossless / 69.5 balanced tok/s mean decode | "
+                         "Wave-18M lab: 72.1 tok/s mean decode",
             min_b70_cards=DEEPSEEK41_EP_CARDS,
             hf_repo="unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
             files=[
@@ -400,7 +400,7 @@ def built_in_catalog() -> list[ModelEntry]:
             architecture="qwen35",
             aliases=["qwen38-27b", "qwen3.8-27b", "qwen38-27b-q4km-tp1-b70"],
             summary="Native Xe2 B70 Runtime (hybrid Gated DeltaNet + Full Attention, FP16 & Q8_0 KV, 1x/2x/4x TP). Direct b70_engine/universal_server.py supports nextn MTP (--draft, depth 1..4), Qwen3.x-VL mmproj with native 3D M-RoPE (v1.6+), and chatml_qwen tool calls.",
-            verified_tps="v1.6 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), nextn MTP --spec 3: 54.3 lossless / 73.2 balanced tok/s (1x) | 84.5 / 104.7 (2x TP=2) | no drafter: 16.6 (1x), 23.6 (2x)",
+            verified_tps="v2.0 sweep (gen 256, ctx 8K, 3-prompt mean; Balanced is lossy), nextn MTP --spec 3: 53.9 lossless / 67.3 balanced tok/s (1x) | 85.0 / 100.3 (2x TP=2) | no drafter: 16.6 (1x), 23.6 (2x)",
             min_b70_cards=1,
             hf_repo="unsloth/Qwen3.8-27B-GGUF",
             files=[

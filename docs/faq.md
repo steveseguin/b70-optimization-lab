@@ -12,7 +12,7 @@ how to point the CLI at a local checkpoint.
 
 ### What do I need to run Arcane?
 
-The [prebuilt v1.6 bundle](release-notes/arcane-v1.6-universal.md) targets
+The [prebuilt v2.0 bundle](release-notes/arcane-v2.0-universal.md) targets
 Intel Arc Pro B70 on Ubuntu 24.04 x86-64. It includes the Intel runtime
 libraries. Install the GPU driver with Level Zero, Python 3 and curl.
 You only need the oneAPI compiler if you build the engine yourself.
@@ -32,7 +32,7 @@ to use local file sizes. See [usable VRAM and ECC](b70-ecc-and-vram.md).
 
 ### Can I run Arcane on Windows?
 
-Native Windows support is **under validation**. The v1.6 download is a Linux
+Native Windows support is **under validation**. The v2.0 download is a Linux
 binary. If you're testing the port, follow the
 [Windows port and validation plan](windows-port-and-validation-plan.md)
 for prerequisites, build steps and checks on actual hardware.
@@ -143,9 +143,9 @@ See [media request examples](../arcane/README.md#http-and-multimodal-inputs).
 
 ### Can I require specific fields in the answer?
 
-Yes, with a [matching source build](../arcane/README.md#use-your-build-with-b70)
+Yes, with Arcane v2.0 (or a [matching source build](../arcane/README.md#use-your-build-with-b70))
 and a worker that reports **`capabilities.json_schema` as `true`** at `/health`.
-The v1.6 bundle predates this feature. The CLI's `--json` option formats
+The CLI's `--json` option formats
 command output such as `b70 info qwen3.5-4b --json`.
 
 For example, this OpenAI chat request requires a single string field named
@@ -200,8 +200,8 @@ See [formats for OpenAI, Ollama and Anthropic](../arcane/README.md#constrained-j
 
 Total throughput can include both prompt and output tokens. Compare the same
 checkpoint, quantization, actual input length and cache state. An 8K window
-can hold a short prompt. The [v1.6 sweep](../README.md#intel-arc-pro-b70-benchmarks)
-used 48–89 input tokens. [Long-context and cached tests](README.md#arcane-charts-and-receipts)
+can hold a short prompt. The [v2.0 sweep](../README.md#intel-arc-pro-b70-benchmarks)
+used 48–113 input tokens. [Long-context and cached tests](README.md#arcane-charts-and-receipts)
 measure different workloads.
 
 ### What is a quality gate?

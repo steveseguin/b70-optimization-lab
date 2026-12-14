@@ -719,9 +719,9 @@ Style genome (duotone-hixffp):
           </thead>
           <tbody>
             <tr>
-              <th scope="row"><a href="downloads.html#release-results">Qwen4-35B-A3B</a><br><small>XeBit4 + DFlash-2 · 4× · v1.6</small></th>
-              <td>1,285.5<br><small>3 short prompts</small></td>
-              <td><strong>473.4 Lossless</strong><br><small>Lossy · 510.2 Balanced<br>592.3 Speed</small></td>
+              <th scope="row"><a href="downloads.html#release-results">Qwen4-35B-A3B</a><br><small>XeBit4 + DFlash-2 · 4× · v2.0</small></th>
+              <td>1,633.9<br><small>3 short prompts</small></td>
+              <td><strong>473.1 Lossless</strong><br><small>Lossy · 533.0 Balanced<br>574.0 Speed</small></td>
             </tr>
             <tr>
               <th scope="row"><a href="docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Qwen4-35B-A3B</a><br><small>XeBit4 + DFlash-2 · 4× · lab</small></th>
@@ -760,7 +760,7 @@ Style genome (duotone-hixffp):
             </tr>
           </tbody>
         </table>
-        <p class="install-note" style="margin-top:10px;"><strong>Lossless</strong> keeps the full 16-bit KV cache and checks draft tokens against the same model. Balanced and Speed are opt-in, lossy modes. The <a href="docs/release-notes/arcane-v1.6-sweep-receipts.json">v1.6 release test</a> averages three single-user runs. Lab rows use newer builds and different prompts. “Not measured” applies only to the linked test.</p>
+        <p class="install-note" style="margin-top:10px;"><strong>Lossless</strong> keeps the full 16-bit KV cache and checks draft tokens against the same model. Balanced and Speed are opt-in, lossy modes. The <a href="docs/release-notes/arcane-v2.0-sweep-receipts.json">v2.0 release test</a> averages three single-user runs. Lab rows use separate builds and different prompts. “Not measured” applies only to the linked test.</p>
         <div class="install-links">
           <a href="downloads.html#release-results">Release numbers &rarr;</a>
           <a href="downloads.html#lab-results">Lab results &amp; test details &rarr;</a>
@@ -773,7 +773,7 @@ Style genome (duotone-hixffp):
 export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
 b70 run inkling-2-mini</pre></div>
-        <p class="install-note">The CLI checks the Arcane v1.6 download against its SHA-256 hash. You’ll need the Intel GPU driver. The bundle includes the SYCL runtime.</p>
+        <p class="install-note">The CLI checks the Arcane v2.0 download against its SHA-256 hash. You’ll need the Intel GPU driver. The bundle includes the SYCL runtime.</p>
         <div class="install-links">
           <a href="downloads.html#cli-install">CLI &amp; local API &rarr;</a>
           <a href="downloads.html#universal-release">Get the binary &rarr;</a>
@@ -792,7 +792,7 @@ b70 run inkling-2-mini</pre></div>
         <div class="install-links">
           <a href="downloads.html#multimodal">Set up images, video &amp; audio &rarr;</a>
         </div>
-        <p class="eyebrow" style="margin-top:20px;">Release · Arcane v1.6</p>
+        <p class="eyebrow" style="margin-top:20px;">Release · Arcane v2.0</p>
         <p class="install-note">Compare the same three prompts across weight formats and card counts. For longer inputs, see the separate test with up to 128,000 tokens already in the cache.</p>
         <div class="install-links"><a href="#charts">Open the chart gallery →</a></div>
       </div>
@@ -806,29 +806,29 @@ b70 run inkling-2-mini</pre></div>
     <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
     <div class="chart-gallery">
       <figure>
-        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
+        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
           <b>Single-user decode</b>
-          <img src="docs/assets/arcane-v1.6-b70-qwen4-chart.png" width="3150" height="3431" alt="Qwen4, Inkling, Qwen3.8 and Gemma 4 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
+          <img src="docs/assets/arcane-v2.0-b70-qwen4-chart.png" width="3150" height="3122" alt="Qwen4, Inkling, Qwen3.8, Gemma 4, Bonsai and DeepSeek-V4.1 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
         </a>
         <figcaption>
-          The 8K panels average three short prompts. The middle panel shows a separate test with 128,000 input tokens.
+          The 8K panels average three short prompts across 16 runnable B70 configurations from Arcane v2.0.
           <a href="downloads.html#release-results">8K release table →</a>
         </figcaption>
       </figure>
       <figure>
-        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
+        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
           <b>Long context</b>
-          <img src="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" width="3300" height="3635" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
+          <img src="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" width="3150" height="2801" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
         </a>
         <figcaption>
           Compare reply speeds after 8,192, 32,768, 65,536 and 128,000 tokens of code. Each reply is 192 tokens long.
-          <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L635">Long-context tests →</a>
+          <a href="docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json">Long-context tests →</a>
         </figcaption>
       </figure>
       <figure>
-        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
+        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
           <b>Vision and OCR</b>
-          <img src="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
+          <img src="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
         </a>
         <figcaption>
           Compare image processing time and reply speed on invoices, tables and screenshots. The helper test includes a cached follow-up.
@@ -839,8 +839,8 @@ b70 run inkling-2-mini</pre></div>
     <div id="lab-update">
       <!-- ARCANE_LIVE_DATA:headline -->
       <p class="lab-check">
-        <strong>Source build · Wave 19E</strong>
-        <a href="docs/release-notes/arcane-v1.9e-gemma4-swa-tail256-mtp-pick277-ckpt-lock424-receipts.json">Lab measurements</a>
+        <strong>Source build · v2.0</strong>
+        <a href="docs/release-notes/arcane-v2.0-sweep-receipts.json">Lab measurements</a>
       </p>
       <!-- /ARCANE_LIVE_DATA:headline -->
     </div>
@@ -850,15 +850,15 @@ b70 run inkling-2-mini</pre></div>
 <section id="by-cards" aria-labelledby="t-by-cards">
   <div class="wrap">
     <h2 id="t-by-cards">Choose by card count</h2>
-    <p class="sub">Each Arc Pro B70 has 32&nbsp;GB of VRAM. The Arcane speeds below are single-user Lossless results from the v1.6 release.</p>
+    <p class="sub">Each Arc Pro B70 has 32&nbsp;GB of VRAM. The Arcane speeds below are single-user Lossless results from the v2.0 release.</p>
     <div class="tier-grid">
       <article class="tier-card">
         <p class="eyebrow">1 card &middot; 32 GB VRAM</p>
         <h3>Everyday local chat</h3>
         <ul>
-          <li><strong>Inkling-2-Mini</strong> with DFlash-2 wrote 165.4 tok/s. Try the quick start above.</li>
-          <li><strong>Qwen4-35B-A3B</strong> with DFlash-2 wrote 306.1 tok/s on XeBit4, 252.8 on UD-Q4_K_XL and 197.9 on IQ3_S.</li>
-          <li><strong>Gemma 4 26B-A4B</strong> wrote 122.1 tok/s and <strong>Qwen3.8-27B</strong> wrote 54.3 with MTP.</li>
+          <li><strong>Inkling-2-Mini</strong> with DFlash-2 wrote 162.8 tok/s. Try the quick start above.</li>
+          <li><strong>Qwen4-35B-A3B</strong> with DFlash-2 wrote 313.1 tok/s on XeBit4, 250.7 on UD-Q4_K_XL and 217.7 on IQ3_S.</li>
+          <li><strong>Gemma 4 26B-A4B</strong> wrote 122.4 tok/s, <strong>Ternary-Bonsai-2.5-27B</strong> wrote 83.4 and <strong>Qwen3.8-27B</strong> wrote 53.9 with MTP.</li>
         </ul>
         <div class="tier-link"><a href="downloads.html?model=inkling&amp;cards=1#configurator">Configure one card &rarr;</a> &middot; <a href="downloads.html#release-results">Compare the weights &rarr;</a></div>
       </article>
@@ -867,8 +867,8 @@ b70 run inkling-2-mini</pre></div>
         <p class="eyebrow">2&ndash;4 cards &middot; 64&ndash;128 GB VRAM</p>
         <h3>Faster replies or shared chat</h3>
         <ul>
-          <li><strong>Qwen4 XeBit4 + DFlash-2</strong> wrote 395.9 tok/s on two cards and 473.4 on four.</li>
-          <li><strong>Inkling-2-Mini + DFlash-2</strong> wrote 244.2 tok/s on four cards in the release test.</li>
+          <li><strong>Qwen4 XeBit4 + DFlash-2</strong> wrote 414.0 tok/s on two cards and 473.1 on four.</li>
+          <li><strong>Inkling-2-Mini + DFlash-2</strong> wrote 213.4 tok/s on two cards and 252.7 on four in the release test.</li>
           <li><strong>Sharing a server?</strong> See the separate Qwen3.8 FP8 test with 64 users on two cards.</li>
         </ul>
         <div class="tier-link"><a href="downloads.html?model=qwen4&amp;quant=xebit4&amp;cards=4&amp;client=arcane#configurator">Configure Qwen4 &rarr;</a> &middot; <a href="#multi-user">See shared throughput &rarr;</a></div>
@@ -879,7 +879,7 @@ b70 run inkling-2-mini</pre></div>
         <h3>Room for more context</h3>
         <ul>
           <li><strong>Qwen4</strong> uses hardware-MMU paged KV in 2 MiB pages. The lab checked 128K on four cards and 262,144 tokens (about 262K) on one. These are configured limits.</li>
-          <li><strong>DeepSeek V4.1 Flash</strong> on six B70s read a 194,000-token prompt in 302 seconds, then wrote 130.3 tok/s.</li>
+          <li><strong>DeepSeek-V4.1-Flash 748B</strong> runs across six B70s (<code>EP=6</code>) at 42.5 tok/s Lossless (69.5 Balanced) in the v2.0 sweep, and read 194,000 tokens in 302s in the earlier long-prompt run.</li>
           <li><a href="#long-tasks"><strong>ctxkeeper</strong></a> keeps older turns searchable outside the live window.</li>
         </ul>
         <div class="tier-link"><a href="downloads.html#context">Context tests &rarr;</a> &middot; <a href="own-runtime.html#deepseek-v41">Six-card run &rarr;</a></div>
@@ -1932,7 +1932,7 @@ b70 run inkling-2-mini</pre></div>
       <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a>
       <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a> <small class="mut">(same author)</small>
     </span>
-    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v1.9e · Wave-19E · 2026-12-14 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.0 · release · 2026-12-14 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
   </div>
 </footer>
 

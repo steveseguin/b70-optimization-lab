@@ -63,8 +63,12 @@ class RepositoryTests(unittest.TestCase):
             raw = (ROOT / source["path"]).read_bytes()
             self.assertEqual(hashlib.sha256(raw).hexdigest(), source["sha256"])
         latest = self.documents[m["latest_receipt"]]
-        self.assertEqual(latest["wave"].split()[0], m["wave"])
-        self.assertEqual(latest["timestamp_utc"][:10], m["date"])
+        if "wave" in latest:
+            self.assertEqual(latest["wave"].split()[0], m["wave"])
+            self.assertEqual(latest["timestamp_utc"][:10], m["date"])
+        else:
+            self.assertIsNone(m["wave"])
+            self.assertEqual(m["version"], m["release"]["version"])
         if m["version"] == "v1.7a":
             self.assertEqual(m["wave"], "Wave-17A")
             self.assertIsNone(m["commit"])

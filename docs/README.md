@@ -22,7 +22,7 @@ and guides live.
 The [daemon](../cli/b70_cli/daemon.py) owns the dashboard. The
 [Python server](../arcane/serve/universal_server.py) schedules HTTP requests.
 The [engine worker](../arcane/ARCHITECTURE.md#worker-pipe-protocol) runs the model.
-The diagram describes the current checkout. See the [v1.6 release notes](release-notes/arcane-v1.6-universal.md)
+The diagram describes the current checkout. See the [v2.0 release notes](release-notes/arcane-v2.0-universal.md)
 for what ships in the prebuilt bundle.
 
 ## Arcane charts and receipts
@@ -33,38 +33,30 @@ alone does not tell you how many tokens the model read.
 
 | Question | Evidence | What to compare |
 | --- | --- | --- |
-| How fast did v1.6 generate text? | [Release table](../README.md#intel-arc-pro-b70-benchmarks) · [Per-prompt JSON](release-notes/arcane-v1.6-sweep-receipts.json) | One user, fresh process per prompt, three short inputs, 256-token output cap. Compare like weights and modes. |
-| What happened with long inputs? | [128K filled-context JSON](release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json) · [Filled-context chart](assets/arcane-v1.6-b70-long-context-128k-chart.png) | Wave-17E measured `8,192 / 32,768 / 65,536 / 128,000` C++ code tokens cold (`B70_HOST_CACHE=0`, `INK_SNAP=0`, `restored=0`, `--ctx 131072`) across `192` decode steps on 13 lanes. |
+| How fast did v2.0 generate text? | [Release table](../README.md#intel-arc-pro-b70-benchmarks) · [Per-prompt JSON](release-notes/arcane-v2.0-sweep-receipts.json) | One user, fresh process per prompt, three short inputs, 256-token output cap. Compare like weights and modes. |
+| What happened with long inputs? | [128K filled-context JSON](release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json) · [Filled-context chart](assets/arcane-v2.0-b70-long-context-128k-chart.png) | Wave-17E & Wave-17Q measured `8,192 / 32,768 / 65,536 / 128,000` C++ code tokens cold (`B70_HOST_CACHE=0`, `INK_SNAP=0`, `restored=0`, `--ctx 131072`) across `192` decode steps. |
 | How did image processing work? | [Vision and OCR](release-notes/arcane-v1.6s-vit-gdn-receipts.json) · [Chart calculations](../scripts/render_arcane_vision_chart.py) | Match image size, encoder, number of replicas and cold or cached state. |
-| What about video and speech? | [Frame-pair checks](release-notes/arcane-v1.6q-video-receipts.json) · [Preprocessing and ASR](release-notes/arcane-v1.6r-preproc-audio-receipts.json) | Video frame order, image preprocessing and speech transcription have separate tests. |
+| What about video and speech? | [Frame-pair checks](release-notes/arcane-v1.6q-video-receipts.json) · [Preprocessing and ASR](release-notes/arcane-v1.6r-preproc-audio-receipts.json) · [Local TTS](release-notes/arcane-v1.9a-local-xpu-tts406-session-ckpt-receipts.json) | Video frame order, image preprocessing, speech transcription and GPU TTS have separate tests. |
 
 <details>
 <summary>Text decode by model and card count</summary>
 
-In the **top and bottom panels**, 8K is the available window. The inputs were
-48–89 tokens long. The **middle panel** comes from the separate 128,000-token
-test. Blue denotes Lossless. Orange and green can change the output.
+8K is the available window and inputs were 48–113 tokens long. Blue denotes Lossless. Orange and green can change the output.
 
-![Combined v1.6 chart with separate short-prompt and filled-context panels](assets/arcane-v1.6-b70-qwen4-chart.png)
+![Combined v2.0 chart across Qwen4-35B-A3B and the flagship multi-model stack](assets/arcane-v2.0-b70-qwen4-chart.png)
 
-[Qwen4 panel](assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png) · [Other models](assets/arcane-v1.6-b70-qwen4-chart-flagship-multi-model-stack.png) · [Sweep script](../scripts/bench_arcane_v16_chart_sweep.py)
+[Qwen4 panel](assets/arcane-v2.0-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png) · [Other models](assets/arcane-v2.0-b70-qwen4-chart-flagship-multi-model-stack.png) · [Sweep script](../scripts/bench_arcane_v16_chart_sweep.py)
 
 </details>
 
 <details>
 <summary>Filled-context 8K → 128K tests</summary>
 
-Wave-17E measured 13 lanes across four cold input lengths (`8,192`, `32,768`,
-`65,536`, and `128,000` tokens, `B70_HOST_CACHE=0`, `INK_SNAP=0`, `restored=0`,
-`--ctx 131072`) and a 192-token pure decode cap in
-[arcane-v1.7e-128k-mla338-win344-receipts.json](release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json).
-The first chart groups Wave-17E results by quality mode, with bar colors representing
-input length. The second chart preserves the historical Wave-16L three-mode
-comparison at 128,000 prompt tokens.
+Wave-17E (Qwen4 / Inkling 2×/4×) and Wave-17Q (Inkling XMX P512..128K) measured cold input lengths (`8,192`, `32,768`, `65,536`, and `128,000` tokens, `B70_HOST_CACHE=0`, `INK_SNAP=0`, `restored=0`, `--ctx 131072`) with a 192-token pure decode cap in
+[arcane-v1.7e-128k-mla338-win344-receipts.json](release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json) and [arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json](release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json).
+The chart groups results by quality mode, with bar colors representing input length.
 
-![Decode after processing 8,192, 32,768, 65,536 or 128,000 tokens of code](assets/arcane-v1.6-b70-long-context-128k-chart.png)
-
-![Separate comparison of the tested modes after 128,000 prompt tokens](assets/arcane-v1.6-b70-qwen4-chart-long-context-decode-128k-filled-context-128-000-.png)
+![Decode after processing 8,192, 32,768, 65,536 or 128,000 tokens of code](assets/arcane-v2.0-b70-long-context-128k-chart.png)
 
 </details>
 
@@ -80,7 +72,7 @@ comparison at 128,000 prompt tokens.
   Use the [Wave 16S records](release-notes/arcane-v1.6s-vit-gdn-receipts.json)
   for the newer image measurements in the bars.
 
-![Vision chart showing encoding, replica throughput, native decode and cached helper timings](assets/arcane-v1.6-b70-vision-multimodal-chart.png)
+![Vision chart showing encoding, replica throughput, native decode and cached helper timings](assets/arcane-v2.0-b70-vision-multimodal-chart.png)
 
 </details>
 

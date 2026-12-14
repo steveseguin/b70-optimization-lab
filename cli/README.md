@@ -8,7 +8,7 @@ weights.
 
 ## Install
 
-The [prebuilt Arcane v1.6 bundle](../docs/release-notes/arcane-v1.6-universal.md)
+The [prebuilt Arcane v2.0 bundle](../docs/release-notes/arcane-v2.0-universal.md)
 targets Intel Arc Pro B70 on Ubuntu 24.04 x86-64. Start with the Intel GPU
 driver, Level Zero, Python 3 and curl. The bundle supplies the runtime libraries.
 You only need the oneAPI compiler to [build from source](../arcane/README.md#from-this-checkout).

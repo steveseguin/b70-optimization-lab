@@ -328,7 +328,7 @@
   </svg>
   <p class="eyebrow">Intel Arc Pro B70 · Setup guides</p>
   <h1>Find a recipe</h1>
-  <p>Choose a model and card count to see the exact software, commands and test results for each setup. For Arcane v1.6, start with the <a href="downloads.html#cli-install">b70 CLI</a> or the <a href="downloads.html#universal-release">Linux download</a>.</p>
+  <p>Choose a model and card count to see the exact software, commands and test results for each setup. For Arcane v2.0, start with the <a href="downloads.html#cli-install">b70 CLI</a> or the <a href="downloads.html#universal-release">Linux download</a>.</p>
   <div class="run-links">
     <a href="#catalog">Find model recipes ↓</a>
     <a href="#multimodal">Media setup</a>
@@ -346,7 +346,7 @@
     <details id="multimodal">
       <summary>Vision, video &amp; audio with Open WebUI</summary>
       <div class="recipe">
-        <p>Use the <a href="downloads.html#cli-install">current b70 CLI</a> with a <a href="downloads.html#multimodal">matching source build</a>. The v1.6 download predates native video and main-port transcription. Set <code>B70_ENGINE_DIR</code> to the current bundle containing <code>bin/b70_engine</code> and <code>serve/universal_server.py</code>.</p>
+        <p>Use the <a href="downloads.html#cli-install">current b70 CLI</a> with the <a href="downloads.html#multimodal">Arcane v2.0 bundle</a> (or a local source build). Native video, Whisper ASR, and GPU TTS are included out of the box.</p>
 
         <h3>1. Attach the projector once</h3>
         <p>On one B70, fetch the Qwen3.5-4B Q4_K_M weights and matching image projector. Put <code>start.png</code> and <code>clip.mp4</code> in a <code>media</code> directory under your current directory. Install Pillow for PNG and FFmpeg with ffprobe for video.</p>
@@ -488,29 +488,29 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
     <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
     <div class="chart-gallery">
       <figure>
-        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
+        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
           <b>Single-user decode</b>
-          <img src="docs/assets/arcane-v1.6-b70-qwen4-chart.png" width="3150" height="3431" alt="Qwen4, Inkling, Qwen3.8 and Gemma 4 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
+          <img src="docs/assets/arcane-v2.0-b70-qwen4-chart.png" width="3150" height="3122" alt="Qwen4, Inkling, Qwen3.8, Gemma 4, Bonsai and DeepSeek-V4.1 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
         </a>
         <figcaption>
-          The 8K panels average three short prompts. The middle panel shows a separate test with 128,000 input tokens.
+          The 8K panels average three short prompts across 16 runnable B70 configurations from Arcane v2.0.
           <a href="downloads.html#release-results">8K release table →</a>
         </figcaption>
       </figure>
       <figure>
-        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
+        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
           <b>Long context</b>
-          <img src="docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" width="3300" height="3814" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
+          <img src="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" width="3150" height="2801" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
         </a>
         <figcaption>
           Compare reply speeds after 8,192, 32,768, 65,536 and 128,000 tokens of code. Each reply is 192 tokens long.
-          <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L635">Long-context tests →</a>
+          <a href="docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json">Long-context tests →</a>
         </figcaption>
       </figure>
       <figure>
-        <a class="chart-image" href="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
+        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
           <b>Vision and OCR</b>
-          <img src="docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
+          <img src="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
         </a>
         <figcaption>
           Compare image processing time and reply speed on invoices, tables and screenshots. The helper test includes a cached follow-up.
@@ -521,10 +521,8 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
     <div id="lab-update">
       <!-- ARCANE_LIVE_DATA:headline -->
       <p class="lab-check">
-        <strong>Source build · Wave 17A</strong>
-        In a separate two-card test, Inkling-2-Mini read 512 tokens at <b>1,920.8 tok/s</b> and wrote at <b>135.28 tok/s</b>.
-        Output matched the single-card run.
-        <a href="docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Lab measurements</a>
+        <strong>Source build · v2.0</strong>
+        <a href="docs/release-notes/arcane-v2.0-sweep-receipts.json">Lab measurements</a>
       </p>
       <!-- /ARCANE_LIVE_DATA:headline -->
     </div>
@@ -532,14 +530,14 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
 
   <aside class="boundary">
     <h2>Where to find Arcane results</h2>
-    <p>The <a href="downloads.html#release-results">Arcane v1.6 tests</a> separate the default Lossless mode (FP16 KV) from Balanced and Speed, both of which can change answers. See <a href="own-runtime.html">how Arcane works</a> for drafting and long context. The <a href="downloads.html#multimodal">image, video and speech setup</a> uses a newer source build. Experiments without a complete recipe stay in the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/guide-catalog.json">lab records</a>.</p>
+    <p>The <a href="downloads.html#release-results">Arcane v2.0 tests</a> separate the default Lossless mode (FP16 KV) from Balanced and Speed, both of which can change answers. See <a href="own-runtime.html">how Arcane works</a> for drafting, long context, and <a href="downloads.html#multimodal">image, video and speech setup</a>. Experiments without a complete recipe stay in the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/guide-catalog.json">lab records</a>.</p>
   </aside>
 </div></main>
 
 <footer><div class="wrap">
   <span>Unofficial community lab — not affiliated with or endorsed by Intel.</span>
   <span><a href="packages/catalog.json">Machine-readable package catalog</a> · <a href="llms.txt">For AI agents</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
-  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v1.7a · Wave-17A · 2026-12-12 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.0 · release · 2026-12-14 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 
 <script>

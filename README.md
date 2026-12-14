@@ -15,7 +15,7 @@ one port. This lab also keeps the source code, test inputs and results behind ea
 ## 60-second quickstart
 
 Start with one B70, Ubuntu 24.04 x86-64, an Intel GPU driver with Level Zero,
-Python 3 and curl. The [prebuilt v1.6 bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.6-universal)
+Python 3 and curl. The [prebuilt v2.0 bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.0-universal)
 includes the Intel runtime libraries. Allow extra time for the first download.
 
 **1. Install the CLI and check the machine.** If you already have a checkout, use
@@ -55,8 +55,10 @@ With Pillow installed, drop a screenshot into **Multimodal Quick-Test** and ask
 
 ### Try the APIs
 
-With the server running, try one request in a second terminal. **OpenAI and
-Ollama chat work with v1.6.** These examples use the default loopback setup.
+With the server running, try one request in a second terminal. **OpenAI,
+Ollama, and Anthropic Messages APIs** share one server alongside native video,
+Whisper ASR (`--audio-helper`), and local GPU TTS (`--tts-helper` -> `POST /v1/audio/speech`).
+These examples use the default loopback setup.
 
 ```bash
 # OpenAI chat
@@ -68,8 +70,7 @@ curl -fsS http://127.0.0.1:8001/api/chat \
   --json '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
 ```
 
-**Anthropic Messages** requires the [current engine and server](arcane/README.md#use-your-build-with-b70),
-as do Ollama `/api/generate`, native video and audio transcription.
+**Anthropic Messages** is also served on the same port (`POST /v1/messages`):
 
 ```bash
 curl -fsS http://127.0.0.1:8001/v1/messages \
@@ -116,80 +117,86 @@ Use `--strict-quality` to reject a fallback. Check `mode` and `kv` at `/health` 
 
 ## Intel Arc Pro B70 benchmarks
 
-**Arcane v1.6-universal · Lossless · single-user decode in tokens/s**
+**Arcane v2.0-universal · Lossless · single-user decode in tokens/s**
 
-The [release sweep](docs/release-notes/arcane-v1.6-sweep-receipts.json) measures
+The [release sweep](docs/release-notes/arcane-v2.0-sweep-receipts.json) measures
 how fast one user receives generated tokens after prompt processing. Each cell
 averages three fixed prompts (code, math and prose), with a fresh process per
-prompt, a 256-token output cap and temperature 0. Inputs used **48–89 tokens**
+prompt, a 256-token output cap and temperature 0. Inputs used **48–113 tokens**
 of the 8,192-token window. A dash marks an unmeasured configuration.
 
-| Model | Weights | Draft method | 1× B70 | 2× B70 | 4× B70 |
-| --- | --- | --- | ---: | ---: | ---: |
-| Qwen4-35B-A3B | XeBit4 | DFlash-2 | **306.1** | **395.9** | **473.4** |
-| Qwen4-35B-A3B | UD-Q4_K_XL | DFlash-2 | 252.8 | 329.5 | — |
-| Qwen4-35B-A3B | GSQ-RCO-IQ3_S | DFlash-2 | 197.9 | 279.6 | — |
-| Inkling-2-Mini | UD-IQ4_XS | DFlash-2 | 165.4 | — | 244.2 |
-| Qwen3.8-27B | Q4_K_M | MTP | 54.3 | 84.5 | — |
-| Gemma-4 26B-A4B | UD-Q8_K_XL | MTP | 122.1 | 151.1 | — |
+| Model | Weights | Draft method | 1× B70 | 2× B70 | 4× B70 | 6× B70 |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B | XeBit4 | DFlash-2 | **313.1** | **414.0** | **473.1** | — |
+| Qwen4-35B-A3B | UD-Q4_K_XL | DFlash-2 | 250.7 | 327.2 | — | — |
+| Qwen4-35B-A3B | GSQ-RCO-IQ3_S | DFlash-2 | 217.7 | 289.6 | — | — |
+| Inkling-2-Mini | UD-IQ4_XS | DFlash-2 | 162.8 | 213.4 | 252.7 | — |
+| Qwen3.8-27B | Q4_K_M | MTP | 53.9 | 85.0 | — | — |
+| Gemma-4 26B-A4B | UD-Q8_K_XL | MTP | 122.4 | 150.3 | — | — |
+| Ternary-Bonsai-2.5-27B | PTQ1_0 | MTP | 83.4 | — | — | — |
+| DeepSeek-V4.1-Flash | UD-IQ2_XXS | DSpark | — | — | — | 42.5 |
 
-Prompt choice matters. The one-card XeBit4 mean of **306.1** spans **202.68 to
-367.59 tokens/s** across those three prompts. The sweep skipped four-card
-Qwen4 BF16 because the checkpoint was unavailable. See the [benchmark script](scripts/bench_arcane_v16_chart_sweep.py)
+Prompt choice matters. The one-card XeBit4 mean of **313.1** spans **207.63 to
+376.38 tokens/s** across those three prompts. The sweep skipped four-card
+Qwen4 BF16 because the checkpoint was unavailable on the fast model disk. See the [benchmark script](scripts/bench_arcane_v16_chart_sweep.py)
 for the exact drafts and flags.
 
-![Qwen4-35B-A3B with DFlash-2. Blue shows Lossless decode, orange and green show the two lossy modes.](docs/assets/arcane-v1.6-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png)
+![Qwen4-35B-A3B with DFlash-2. Blue shows Lossless decode, orange and green show the two lossy modes.](docs/assets/arcane-v2.0-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png)
 
-[Per-prompt measurements](docs/release-notes/arcane-v1.6-sweep-receipts.json) · [Release notes and checksums](docs/release-notes/arcane-v1.6-universal.md) · [Lab scoreboard](results/scoreboard.md)
+[Per-prompt measurements](docs/release-notes/arcane-v2.0-sweep-receipts.json) · [Release notes and checksums](docs/release-notes/arcane-v2.0-universal.md) · [Lab scoreboard](results/scoreboard.md)
 
 <details>
 <summary>Compare the two lossy modes on the same prompts</summary>
 
-Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed only for Qwen4. Two IQ3_S math responses in Speed mode ended early (250 tokens on one card and 239 on two).
+Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed only for Qwen4. DeepSeek-V4.1-Flash keeps FP16 KV in Balanced while enabling XMX DPAS expert kernels. Two IQ3_S math responses in Speed mode ended cleanly at EOS (250 tokens on one card and 239 on two).
 
-| Model and weights | 1× B70 | 2× B70 | 4× B70 |
-| --- | ---: | ---: | ---: |
-| Qwen4 XeBit4 | 333.2 / 387.1 | 416.3 / 525.1 | 510.2 / 592.3 |
-| Qwen4 UD-Q4_K_XL | 274.0 / 315.1 | 385.8 / 457.9 | — |
-| Qwen4 GSQ-RCO-IQ3_S | 341.2 / 333.1 | 423.2 / 426.0 | — |
-| Inkling-2-Mini UD-IQ4_XS | 175.3 / — | — | 275.7 / — |
-| Qwen3.8-27B Q4_K_M | 73.2 / — | 104.7 / — | — |
-| Gemma-4 26B-A4B UD-Q8_K_XL | 122.3 / — | 145.6 / — | — |
+| Model and weights | 1× B70 | 2× B70 | 4× B70 | 6× B70 |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 XeBit4 | 328.6 / 367.8 | 450.3 / 492.1 | 533.0 / 574.0 | — |
+| Qwen4 UD-Q4_K_XL | 277.9 / 301.7 | 377.0 / 437.8 | — | — |
+| Qwen4 GSQ-RCO-IQ3_S | 331.0 / 343.8 | 373.6 / 398.5 | — | — |
+| Inkling-2-Mini UD-IQ4_XS | 178.7 / — | 237.1 / — | 271.6 / — | — |
+| Qwen3.8-27B Q4_K_M | 67.3 / — | 100.3 / — | — | — |
+| Gemma-4 26B-A4B UD-Q8_K_XL | 122.1 / — | 144.3 / — | — | — |
+| Ternary-Bonsai-2.5-27B PTQ1_0 | 82.4 / — | — | — | — |
+| DeepSeek-V4.1-Flash UD-IQ2_XXS | — | — | — | 69.5 / — |
 
-![v1.6 Lossless and Balanced rates for Inkling, Qwen3.8 and Gemma on the tested card counts](docs/assets/arcane-v1.6-b70-qwen4-chart-flagship-multi-model-stack.png)
+![v2.0 Lossless and Balanced rates for Inkling, Qwen3.8, Gemma-4, Bonsai and DeepSeek-V4.1 on the tested card counts](docs/assets/arcane-v2.0-b70-qwen4-chart-flagship-multi-model-stack.png)
 
 </details>
 
 <details>
 <summary>Explore filled context and image inputs in separate development tests</summary>
 
-**Long prompts.** The [Wave 16L journal entry, Z62](notes/2026-12-06-master-tracker-and-north-star.md)
-records a separate test with up to 128,000 real input tokens and a 192-token
-output cap. The chart is a historical summary. The release JSON covers the
-short prompts above and lacks the individual long-context runs.
+**Long prompts.** The [Wave 17E journal entry](notes/2026-12-06-master-tracker-and-north-star.md),
+[Wave 17E 128K receipts](docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json), and
+[Wave 17Q Inkling receipts](docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json)
+record separate cold tests with up to 128,000 real input tokens and a 192-token
+output cap. The release JSON above covers the short prompts and excludes filled-context runs.
 
-![Historical decode tests at four filled context lengths, grouped by quality mode](docs/assets/arcane-v1.6-b70-long-context-128k-chart.png)
+![Decode tests at four filled context lengths, grouped by quality mode](docs/assets/arcane-v2.0-b70-long-context-128k-chart.png)
 
 **Vision.** The [image and OCR runs](docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json)
 measure a different workload. The [chart guide](docs/README.md#arcane-charts-and-receipts)
 explains the cached follow-up, replica tests and earlier measurements.
 
-![Image encoding and multimodal responses with separate replica and cached helper rows](docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png)
+![Image encoding and multimodal responses with separate replica and cached helper rows](docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png)
 
 </details>
 
 ## Supported architectures
 
-The [current engine](arcane/README.md#supported-models) recognizes **17 GGUF architecture keys**. Several models share a key. Only `qwen4exp` also loads a **safetensors** target directory. The table covers source builds, including features added after v1.6. Weights are examples, and available features depend on the checkpoint.
+The [current engine](arcane/README.md#supported-models) recognizes **18 GGUF architecture keys**. Several models share a key. Only `qwen4exp` also loads a **safetensors** target directory. Weights are examples, and available features depend on the checkpoint.
 
 | Model family | GGUF architecture keys | Weights | Drafting and native media |
 | --- | --- | --- | --- |
-| Qwen4-35B-A3B | `qwen4exp` | UD-Q4_K_XL, GSQ-RCO-IQ3_S, or XeBit4 / BF16 safetensors | Block 40 with optional 1207 MTP weights, or DFlash-2 + DDTree. Images and video. |
+| Qwen4-35B-A3B | `qwen4exp` | UD-Q4_K_XL, GSQ-RCO-IQ3_S, or XeBit4 / BF16 safetensors | Block 40 with optional 1207 MTP weights, or DFlash-2 (DBlaze-FT / RadixArk) + DDTree. Images and video. |
 | Inkling-2-Mini | `inkling2`, `inkling2_loop` | UD-IQ4_XS, IQ2_S, mixed NVFP4 experts | DFlash-2 and images on one slot. |
 | Qwen3.5 / 3.6 / 3.8, Ornith-1.5 | `qwen35`, `qwen35moe` | Q4_K_M, Q8_0 | Embedded `nextn` or external MTP. Images and video with a compatible projector. |
 | Ternary-Bonsai-2.5-27B | `qwen35` | Prism PTQ1_0 and PQ2_0 | Embedded MTP on one card. |
 | Gemma-4 26B-A4B, 12B, E4B | `gemma4` | Mixed GGUF including UD-Q8_K_XL | Matching assistant MTP. 12B supports images. |
 | GLM-4.7-Flash, DeepSeek-Coder-V2-Lite | `glm4moelite`, `deepseek2` | UD-Q4_K_XL, Q4_K_M | [Absorbed-latent FlashMLA](arcane/include/kernels/attention/xe2_mla_attn.hpp) and PromptLookup. |
+| DeepSeek-V4.1-Flash-1017 | `deepseek41` | UD-IQ2_XXS (6 shards + NVMe Q5_K Engram) | 6× B70 `EP=6` with `30/30` Level Zero IPC P2P and DSpark-MXFP4 (`--spec 5`). |
 | LFM3, LFM2 / 2.5, LFM2-VL | `lfm3`, `lfm2`, `lfm2moe` | NVFP4, Q8_0, Q2_K | PromptLookup. LFM2-VL supports images. |
 | Llama, Qwen2, Qwen3, Qwen3 MoE, Phi3, MiniCPM5 | `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Dense and MoE GGUF, including Q4_K_M | PromptLookup on one slot. |
 
@@ -260,7 +267,7 @@ the other graphs.
 <details>
 <summary>Earlier releases, result packets and other lab runtimes</summary>
 
-- **Arcane** · [v1.5 release](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.5-universal) · [v1.2 chart](docs/assets/arcane-v1.2-b70-qwen4-chart.png) · [Earlier Xe engine](experiments/own-xpu-runtime/engine/)
+- **Arcane** · [Earlier v1.6 release](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.6-universal) · [v1.5 release](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v1.5-universal) · [v1.2 chart](docs/assets/arcane-v1.2-b70-qwen4-chart.png) · [Earlier Xe engine](experiments/own-xpu-runtime/engine/)
 - **Qwen4 LocalMaxxing** · [4× XeBit4](data/localmaxxing-qwen4-35b-a3b-xebit4-b70-4x-tp4-v11-20261207.json) · [4× UD-Q4_K_XL](data/localmaxxing-qwen4-35b-a3b-ud-q4kxl-b70-4x-tp4-v11-20261207.json)
 - **Inkling-2-Mini** · [Quickstart](experiments/own-xpu-runtime/inkling2/QUICKSTART.md) · [Recipe](repro/inkling-2-mini-iq4xs-ownrt-b70/README.md) · [Scoreboard](experiments/own-xpu-runtime/inkling2/SCOREBOARD.md) · [Negative results](experiments/own-xpu-runtime/inkling2/DO-NOT-REPEAT.md)
 - **Other text benchmarks** · [Qwen3.5 4B W4A16](repro/qwen35-4b-w4a16-b70/README.md) · [Qwen3.8 27B INT4](repro/qwen38-27b-autoround-int4-b70/README.md) · [Flash-Next startup](experiments/own-xpu-runtime/research/aot-tp-2026-10-31/RESULT.md) · [Gemma 4 26B Q8](repro/gemma4-26b-a4b-q8-b70-125tps-20260701/README.md)

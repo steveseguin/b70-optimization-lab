@@ -33,7 +33,7 @@ OUT_DIR = ROOT / "models"
 BRIDGE = ROOT / "learn" / "assets" / "mlbottleneck-bridge.js"
 SITE = "https://neural.download/"
 GITHUB = "https://github.com/steveseguin/b70-optimization-lab/blob/main/"
-ARCANE_SWEEP = "docs/release-notes/arcane-v1.6-sweep-receipts.json"
+ARCANE_SWEEP = "docs/release-notes/arcane-v2.0-sweep-receipts.json"
 ARCANE_TRACKER = "notes/2026-12-06-master-tracker-and-north-star.md"
 
 METRICS = {
@@ -3178,21 +3178,21 @@ def arcane_wave_href(wave: str) -> str:
 def family_intro(family: dict[str, Any]) -> tuple[str, str]:
     """Keep newer runtime checks separate from the manifest's curated results.
 
-    The v1.6 release sweep and subsequent development builds used different
+    The v2.0 release sweep and separate development builds used different
     workloads. Neither supplies packet metrics, chart points or projections.
     """
     family_id = family["id"]
     if family_id == "inkling-2-mini":
         summary = (
             "Inkling-2-Mini fits on one Arc Pro B70 with UD-IQ4_XS weights. "
-            "In Arcane v1.6, DFlash-2 proposes tokens and Inkling verifies them. "
+            "In Arcane v2.0, DFlash-2 proposes tokens and Inkling verifies them. "
             "Lossless mode keeps the KV cache in FP16."
         )
         sweep = load_json(ROOT / ARCANE_SWEEP)
-        runs = {row["run_id"]: row for row in sweep["receipts"]}
+        runs = {(row["lane"], row["mode"]): row for row in sweep["receipts"]}
 
         def sweep_rate(cards: int) -> str:
-            run = runs[f"arcane-v16-sweep-20261211T021321/inkling-{cards}x/lossless"]
+            run = runs[(f"inkling-{cards}x", "lossless")]
             expected = {"mode": "lossless", "kv": "f16", "tp": cards, "spec": "mtp=7"}
             if run["status"] != "ok" or run["expected"] != expected:
                 raise ValueError(f"Unexpected Inkling release receipt: {run['run_id']}")
@@ -3202,14 +3202,15 @@ def family_intro(family: dict[str, Any]) -> tuple[str, str]:
         peer = load_json(ROOT / path)["track_b_inkling2_esimd_p2p"]["lossless"]
         if not all(peer[tp]["0ulp_exact_eq_1x"] is True for tp in ("2x", "4x")):
             raise ValueError(f"{path}: Inkling output differs from one card")
-        title = "Arcane v1.6 · Single-user decode"
+        title = "Arcane v2.0 · Single-user decode"
         notes = (
             f'<p>In Lossless mode, the <a href="../{ARCANE_SWEEP}">release sweep</a> averaged '
-            f'{sweep_rate(1)} tok/s on one B70 and {sweep_rate(4)} tok/s on four. '
+            f'{sweep_rate(1)} tok/s on one B70, {sweep_rate(2)} tok/s on two and '
+            f'{sweep_rate(4)} tok/s on four. '
             'Each of three fixed prompts (code, math and prose) ran in a fresh process '
             'with 256 output tokens, an 8,192-token context and temperature zero. '
             '<a href="../downloads.html#universal-release">Download the tested release</a>.</p>'
-            f'<p>After release, the <a href="../{path}">Wave-16X transfer test</a> measured '
+            f'<p>An earlier <a href="../{path}">Wave-16X transfer test</a> measured '
             f'Lossless decode at {peer["2x"]["esimd0_tok_s"]:.2f} tok/s '
             f'on two B70s and {peer["4x"]["esimd0_tok_s"]:.2f} tok/s on four. '
             f'Both used the <a href="{arcane_wave_href("16X-B")}">original transfer path</a> (ESIMD off) '
@@ -3246,7 +3247,7 @@ def family_intro(family: dict[str, Any]) -> tuple[str, str]:
                 f'{one["decode_tok_s"]:.2f} and {two["decode_tok_s"]:.2f} tok/s respectively.</p>'
             )
             plain, assisted = "135.78", "227.10"
-        title = "After Arcane v1.6 · Lossless lab checks"
+        title = "Arcane · Lossless lab checks"
         notes = first + (
             f'<p>A separate <a href="{arcane_wave_href("16G-B")}">Wave-16G test on four B70s</a> '
             f'measured {plain} tok/s with prompt lookup off and {assisted} tok/s with '
@@ -3267,7 +3268,7 @@ def family_intro(family: dict[str, Any]) -> tuple[str, str]:
         if not all(row["mtp0_eq_mtp2_0ulp"] is True for row in (two, four)):
             raise ValueError(f"{path}: Ornith MTP output differs from plain decode")
         stacked = four["sharded_stacked"]
-        title = "After Arcane v1.6 · Lossless lab checks"
+        title = "Arcane · Lossless lab checks"
         notes = (
             f'<p>On one B70, <a href="../{path}">Wave-16U</a> measured '
             f'<a href="{arcane_wave_href("16U-A")}">Ornith 1.5 35B-A3B</a> decode at '
@@ -3291,7 +3292,7 @@ def family_intro(family: dict[str, Any]) -> tuple[str, str]:
         title = "Which Qwen results apply here?"
         audit = "archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md"
         notes = (
-            f'<p>The <a href="../{ARCANE_SWEEP}">Arcane v1.6 sweep</a> measured '
+            f'<p>The <a href="../{ARCANE_SWEEP}">Arcane v2.0 sweep</a> measured '
             'Qwen3.8-27B and Qwen4-35B-A3B. It has no result for Flash-Next 125B-A6B.</p>'
             '<p>The earlier one- and two-card UD-IQ3_XXS tests used a separate Xe runtime. '
             f'Their <a href="{evidence_href(audit)}">BF16 recurrent-state checks</a> covered '
@@ -3505,7 +3506,7 @@ def family_page(family: dict[str, Any]) -> str:
 '''
     elif family["id"] == "inkling-2-mini":
         multiuser_html = f'''
-  <div class="section-head"><div><h2 id="multi-user">Batched generation</h2><p>The <a class="inline" href="{evidence_href("results/inkling-2-mini-iq4xs-ownrt-b70/README.md")}">standalone engine report</a> includes batched measurements. The Arcane v1.6 release sweep measured one user at a time.</p></div></div>
+  <div class="section-head"><div><h2 id="multi-user">Batched generation</h2><p>The <a class="inline" href="{evidence_href("results/inkling-2-mini-iq4xs-ownrt-b70/README.md")}">standalone engine report</a> includes batched measurements. The Arcane v2.0 release sweep measured one user at a time.</p></div></div>
 '''
     elif runtime_notes:
         multiuser_html = '''
