@@ -7,6 +7,7 @@ import hmac
 import http.client
 import json
 import os
+import select
 import signal
 import socket
 import sys
@@ -392,7 +393,8 @@ class DaemonController:
         st["timestamp"] = time.time()
         return st
 
-    def route_slot(self, requested_model: str | None, *, ollama: bool = False) -> ManagedSlot | None:
+    def route_slot(self, requested_model: str | None, *, ollama: bool = False,
+                   allow_fallback: bool = True) -> ManagedSlot | None:
         """Select best loaded slot by exact slot/model match (least-busy tie-break), else primary slot."""
         with self.lock:
             self._prune_dead_locked()
@@ -424,7 +426,7 @@ class DaemonController:
                 if cands:
                     return min(cands, key=lambda s: s.in_flight)
             # Leave an explicit miss for the auto-switch path to resolve.
-            if len(self.slots) == 1 and not self.auto_switch:
+            if allow_fallback and len(self.slots) == 1 and not self.auto_switch:
                 return next(iter(self.slots.values()))
             return None
 
@@ -700,18 +702,22 @@ class DaemonController:
             self._unload_all_locked()
 
 
-def _parse_ctxkeeper_intent(body: bytes | None, header_val: str | None, *, ollama: bool = False) -> tuple[bool, bytes | None, str]:
-    """Detect per-request ctxkeeper opt-in via model '+ctx' suffix or X-B70-CtxKeeper: 1 header."""
+def _request_intent(body: bytes | None, header_val: str | None, *, ollama: bool = False,
+                    speech: bool = False) -> tuple[bool, bytes | None, str, bool]:
+    """Decode the body once. A speech model is never a chat routing hint."""
     want_ck = (header_val or "").strip().lower() in ("1", "true", "yes", "on")
-    req_model = ""
+    default = (want_ck and not speech, body, "", False)
     if not body:
-        return want_ck, body, req_model
+        return default
     try:
         obj = json.loads(body.decode("utf-8"))
     except Exception:
-        return want_ck, body, req_model
+        return default
     if not isinstance(obj, dict):
-        return want_ck, body, req_model
+        return default
+    stream = obj.get("stream", ollama) is True
+    if speech:
+        return False, body, "", stream
     m = str(obj.get("model") or (obj.get("name") if ollama else "") or "")
     req_model = m
     if m.endswith("+ctx"):
@@ -719,7 +725,28 @@ def _parse_ctxkeeper_intent(body: bytes | None, header_val: str | None, *, ollam
         obj["model"] = m[:-4]
         req_model = obj["model"]
         body = json.dumps(obj).encode("utf-8")
-    return want_ck, body, req_model
+    return want_ck, body, req_model, stream
+
+
+def _watch_stream(client: socket.socket, upstream: socket.socket, done: threading.Event) -> None:
+    """Wake getresponse/read1 on downstream EOF, even during a silent prefill or PCM pause."""
+    while not done.wait(0.05):
+        try:
+            if not select.select([client], [], [], 0)[0]:
+                continue
+            if client.recv(1, socket.MSG_PEEK):
+                return  # Never consume a pipelined request.
+        except ValueError:
+            return  # Socket outside select's descriptor range. Keep ordinary write-error handling.
+        except OSError:
+            pass
+        if not done.is_set():
+            done.set()
+            try:
+                upstream.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return
 
 
 def make_handler(ctrl: DaemonController, api_key: str | None = None):
@@ -763,7 +790,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                     self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Arcane-Session")
                     self.send_header("Access-Control-Expose-Headers",
-                                     "X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                                     "X-B70-Slot, X-B70-Model, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                                      "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, X-Arcane-Audio-Sample-Format, "
                                      "X-Arcane-Audio-Voice, X-Arcane-Audio-Backend")
             super().end_headers()
@@ -854,10 +881,10 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             ))
             ollama = path_only.startswith("/api/")
             model_route = is_completion or (method == "POST" and path_only == "/api/show")
-            want_ck, body, req_model = (
-                _parse_ctxkeeper_intent(body, self.headers.get("X-B70-CtxKeeper"), ollama=ollama)
-                if model_route
-                else (False, body, "")
+            want_ck, body, req_model, streaming = (
+                _request_intent(body, self.headers.get("X-B70-CtxKeeper"), ollama=ollama, speech=speech)
+                if model_route or speech
+                else (False, body, "", False)
             )
 
             if slot_override:
@@ -878,7 +905,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                             ctrl.load_model({"model": entry.id})
                             slot = ctrl.route_slot(entry.id)
                 except SlotBusyError as exc:
-                    self._send_json(409, {"error": str(exc)})
+                    self._send_json(409, {"error": str(exc), "code": "worker_busy"})
                     return
                 except DaemonClosingError as exc:
                     self._send_json(503, {"error": str(exc)})
@@ -899,6 +926,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                                 else f"Model '{req_model}' is not loaded. Loaded slots: {loaded}"
                             ),
                             "type": "service_unavailable" if not loaded else "model_not_found",
+                            "code": "model_not_found",
                         }
                     },
                 )
@@ -944,10 +972,11 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             comp_toks = 0
             resp_status = 502
             if track_request and ctrl.begin_request(slot) is False:
-                self._send_json(409, {"error": "The requested slot changed during routing"})
+                self._send_json(409, {"error": "The requested slot changed during routing", "code": "slot_changed"})
                 return
 
             conn = resp = None
+            watch_done = None
             headers_sent = False
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=600)
@@ -963,6 +992,11 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 if body is not None:
                     fwd_headers["Content-Length"] = str(len(body))
                 conn.request(method, upstream_path or self.path, body=body, headers=fwd_headers)
+                if streaming and (is_completion or speech):
+                    # Capture the socket before getresponse() detaches a Connection: close response.
+                    watch_done = threading.Event()
+                    threading.Thread(target=_watch_stream, args=(self.connection, conn.sock, watch_done),
+                                     daemon=True).start()
                 resp = conn.getresponse()
                 resp_status = resp.status
 
@@ -1050,9 +1084,14 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         except Exception:
                             pass
             except Exception as exc:
-                if not headers_sent:
+                if watch_done is not None and watch_done.is_set():
+                    self.close_connection = True
+                    resp_status = 499  # downstream closed during the upstream read
+                elif not headers_sent:
                     self._send_json(502, {"error": {"message": f"Upstream proxy error: {exc}", "type": "bad_gateway"}})
             finally:
+                if watch_done is not None:
+                    watch_done.set()
                 if resp is not None:
                     resp.close()  # A Connection: close response owns its socket after getresponse().
                 if conn is not None:
@@ -1107,9 +1146,11 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 return
             if self.path.startswith("/health?"):
                 model = parse_qs(urlsplit(self.path).query).get("model", [""])[0]
-                slot = ctrl.route_slot(model)
-                if slot is None:
-                    self._send_json(404, {"error": "No matching loaded slot"})
+                # Mirror the +ctx aliases from /v1/models. Health always comes
+                # from the underlying worker, even when chat uses ctxkeeper.
+                slot = ctrl.route_slot(model.removesuffix("+ctx"), allow_fallback=False)
+                if slot is None or (model.endswith("+ctx") and not slot.handle.plan.ctxkeeper_port):
+                    self._send_json(404, {"error": "No matching loaded slot", "code": "model_not_found"})
                 else:
                     self._proxy("GET", slot_override=slot, upstream_path="/health")
                 return
@@ -1118,7 +1159,10 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 if st["active"]:
                     self._proxy("GET")
                 else:
-                    self._send_json(200, {"status": "idle", "daemon": st["daemon"], "slots": []})
+                    self._send_json(200, {"status": "idle", "daemon": st["daemon"], "slots": [],
+                                          "max_concurrent_generations": 0,
+                                          "client_capabilities": {"chat": False, "tts": False,
+                                                                  "audio_transcriptions": False}})
                 return
             self._proxy("GET")
 

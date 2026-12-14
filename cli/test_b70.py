@@ -768,18 +768,20 @@ class TestDaemonControlPlane(unittest.TestCase):
                 self.assertEqual(parser.parse_args([command, "fixture"]).port, 8001)
 
     def test_inline_ctxkeeper_intent_parsing(self):
-        raw = json.dumps({"model": "inkling-2-mini+ctx", "messages": []}).encode()
-        want, new_body, model = daemon._parse_ctxkeeper_intent(raw, None)
+        raw = json.dumps({"model": "inkling-2-mini+ctx", "messages": [], "stream": True}).encode()
+        want, new_body, model, streaming = daemon._request_intent(raw, None)
+        self.assertTrue(streaming)
         self.assertTrue(want)
         self.assertEqual(model, "inkling-2-mini")
         self.assertEqual(json.loads(new_body.decode())["model"], "inkling-2-mini")
 
         raw2 = json.dumps({"model": "inkling-2-mini", "messages": []}).encode()
-        want2, _, model2 = daemon._parse_ctxkeeper_intent(raw2, "1")
+        want2, _, model2, streaming = daemon._request_intent(raw2, "1")
+        self.assertFalse(streaming)
         self.assertTrue(want2)
         self.assertEqual(model2, "inkling-2-mini")
 
-        want3, _, _ = daemon._parse_ctxkeeper_intent(raw2, None)
+        want3, _, _, _ = daemon._request_intent(raw2, None)
         self.assertFalse(want3)
 
 

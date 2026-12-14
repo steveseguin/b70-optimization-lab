@@ -35,6 +35,7 @@ import os
 import queue
 import re
 import secrets
+import select
 import selectors
 import signal
 import socket
@@ -1852,6 +1853,10 @@ class ChatRequestError(ValueError):
     """A malformed chat request (unknown reasoning effort or message role): answered with HTTP 400."""
 
 
+class UnsupportedInput(ChatRequestError):
+    """A valid input type or option that the selected worker cannot serve."""
+
+
 class ContextLengthExceeded(ChatRequestError):
     """The encoded prompt leaves no room for a completion."""
 
@@ -2492,7 +2497,7 @@ def _format_inkling2_segments(
                     raise ChatRequestError("Image parts must be prepared by a vision-enabled worker")
                 else:
                     ptype = part.get("type") if isinstance(part, dict) else type(part).__name__
-                    raise ChatRequestError(f"Unsupported content part type: {ptype}")
+                    raise UnsupportedInput(f"Unsupported content part type: {ptype}")
                 if isinstance(text, _PictureMarker) and role not in ("user", "tool"):
                     raise ChatRequestError("This chat template accepts images only in user and tool turns")
                 head("<|content_image|>" if isinstance(text, _PictureMarker) else "<|content_text|>")
@@ -3355,12 +3360,12 @@ def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = No
             for part in content:
                 kind = part.get("type") if isinstance(part, dict) else None
                 if kind in ("input_audio", "audio_url", "audio"):
-                    raise ChatRequestError(_AUDIO_HELPER_HINT)
+                    raise UnsupportedInput(_AUDIO_HELPER_HINT)
                 if kind not in ("image_url", "input_image", "image", "video_url", "video"):
                     parts.append(part)
                     continue
                 if not _vision_enabled(engine) and vision_helper is None:
-                    raise ChatRequestError(_vision_hint(engine))
+                    raise UnsupportedInput(_vision_hint(engine))
                 if kind in ("video_url", "video"):
                     frames, soundtrack = _video_frames_and_audio(part, want_audio=bool(video_audio and audio_helper))
                     if soundtrack is not None:
@@ -3527,7 +3532,7 @@ def _transcribe_chat_audio(messages: list[dict], audio_helper: Any) -> list[dict
                     parts.append(part)
                     continue
                 if not audio_helper:
-                    raise ChatRequestError(_AUDIO_HELPER_HINT)
+                    raise UnsupportedInput(_AUDIO_HELPER_HINT)
                 data, fmt = _read_audio_part(part)
                 parts.append({"type": "text", "text": f"[Audio Transcript]: {audio_helper.transcribe(data, fmt)}"})
             out.append({**message, "content": parts})
@@ -5100,6 +5105,36 @@ class EngineWorker:
                         pass
 
 
+class _StreamCancel(threading.Event):
+    """Check the fully read HTTP request for EOF without consuming any bytes."""
+
+    def __init__(self, client: socket.socket):
+        super().__init__()
+        self.client = client
+        self.disconnected = False
+
+    def poll_client(self) -> None:
+        try:
+            if not select.select([self.client], [], [], 0)[0] or self.client.recv(1, socket.MSG_PEEK):
+                return
+        except ValueError:
+            return  # High descriptor numbers can exceed select's range.
+        except OSError:
+            pass
+        self.disconnected = True
+        self.set()
+
+    def watch_speech(self, upstream: socket.socket) -> None:
+        # The helper can be silent between sentences. Wake the blocking read
+        # without waiting for another PCM chunk or draining the rest.
+        while not self.wait(0.05):
+            self.poll_client()
+            if self.disconnected:
+                with suppress(OSError):
+                    upstream.shutdown(socket.SHUT_RDWR)
+                return
+
+
 @dataclass(eq=False)
 class _BatchRequest:
     prompt_ids: list[int]
@@ -5227,6 +5262,10 @@ class ContinuousBatchScheduler:
                     # An external event can fire while the scheduler is inside a native step.
                     kind, payload = req.out_queue.get(timeout=0.1 if cancel_event is not None else None)
                 except queue.Empty:
+                    # Poll only on the HTTP thread's existing idle wakeups,
+                    # never in the scheduler or on the token delivery path.
+                    if isinstance(cancel, _StreamCancel):
+                        cancel.poll_client()
                     continue
                 if kind == "tok":
                     if cancel.is_set():
@@ -6541,7 +6580,9 @@ class TtsHelper(_AudioProcess):
             helper._launch_target = target
             helper._start_timeout = start_timeout
             helper.idle_ttl = _audio_idle_ttl(idle_ttl)
-            helper._ready_health = {"model": target[2], "device": target[3] or "auto", "loaded": False}
+            # A lazy bundled helper accepts these formats before loading any voice weights.
+            helper._ready_health = {"model": target[2], "device": target[3] or "auto", "loaded": False,
+                                    "formats": ["wav", "pcm"], "streaming": True}
             if not helper.idle_ttl:
                 helper._start_child(startup_cancel)
             atexit.register(helper.close)
@@ -6555,7 +6596,8 @@ class TtsHelper(_AudioProcess):
         super().close()
 
     @contextmanager
-    def _request(self, endpoint: str, body: bytes | None = None, *, timeout: float | None = None):
+    def _request(self, endpoint: str, body: bytes | None = None, *, timeout: float | None = None,
+                 cancel: _StreamCancel | None = None):
         with ExitStack() as stack:
             if self.kind == "tts" and endpoint != "/health":
                 stack.enter_context(self._use_child())
@@ -6567,10 +6609,14 @@ class TtsHelper(_AudioProcess):
             try:
                 conn.request("GET" if body is None else "POST", path, body,
                              {"Content-Type": "application/json"} if body is not None else {})
+                if cancel is not None:
+                    threading.Thread(target=cancel.watch_speech, args=(conn.sock,), daemon=True).start()
                 # Also close the response's socket file on abort, even when the upstream sent Connection: close.
                 with conn.getresponse() as response:
                     yield response
             finally:
+                if cancel is not None:
+                    cancel.set()
                 conn.close()
 
     def metadata(self) -> dict:
@@ -6601,8 +6647,8 @@ class TtsHelper(_AudioProcess):
                 raise RuntimeError(f"voices returned HTTP {response.status}")
             return json.load(response)
 
-    def speech(self, body: bytes):
-        return self._request("/v1/audio/speech", body)
+    def speech(self, body: bytes, cancel: _StreamCancel | None = None):
+        return self._request("/v1/audio/speech", body, cancel=cancel)
 
     def synthesize(self, request: dict) -> bytes:
         text = request.get("input")
@@ -6611,12 +6657,12 @@ class TtsHelper(_AudioProcess):
         if len(text.encode("utf-8")) > 65536:
             raise ChatRequestError("Command helper speech input exceeds 64 KiB")
         if request.get("stream") is True:
-            raise ChatRequestError("Command helpers do not support streaming")
+            raise UnsupportedInput("Command helpers do not support streaming")
         raw_fmt = request.get("response_format")
         fmt = ("wav" if raw_fmt in (None, "") else
                (raw_fmt.strip().lower() if isinstance(raw_fmt, str) else ""))
         if fmt != "wav":
-            raise ChatRequestError("Command helpers produce WAV only")
+            raise UnsupportedInput("Command helpers produce WAV only")
         with tempfile.TemporaryDirectory(prefix="arcane-tts-") as directory:
             wav = Path(directory) / "speech.wav"
             argv = []
@@ -7401,6 +7447,43 @@ def make_http_handler(
         )
         return snapshot
 
+    def client_features(health: dict, ready: int) -> dict:
+        # Preserve the native @@CAP view. The HTTP layer can add vision via
+        # a helper, and only scheduled replicas can actually use wide slots.
+        states = health.get("replica_status")
+        live = ([r for r, st in zip(pool.replicas, states) if st["ready"]]
+                if states is not None else [pool.primary] if ready else [])
+        native = getattr(primary_eng, "native_text_chat", "")
+        arch = primary_eng.arch
+        chat = bool(live) and (arch not in LFM_NATIVE_ARCHS or bool(native))
+        if native:
+            thinking = (native in NATIVE_THINKING_FAMILIES and
+                        not (native == "lfm2" and lfm2_template_opens_think(chat_template or "")))
+        else:
+            thinking = arch in INKLING2_ARCHS or (
+                arch in ("qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in model_name.lower())
+        # Images are either converted to text on the primary's helper path
+        # or registered on the destination engine. A mixed pool must be safe
+        # whichever live replica the scheduler picks.
+        vision = (all(_vision_enabled(r.engine) for r in live) if _vision_enabled(primary_eng)
+                  else vision_helper is not None)
+        return {
+            "max_concurrent_generations": sum(
+                r.engine.slots if getattr(r, "scheduler", None) is not None else 1 for r in live),
+            "client_capabilities": {
+                "chat": chat,
+                "text_parts": chat,
+                "sampling": chat and all(getattr(r.engine, "supports_sampling", False) for r in live),
+                "thinking_control": chat and thinking,
+                "vision": chat and vision,
+                "audio_input": chat and bool(audio_helper),
+                "json_schema": chat and getattr(primary_eng, "supports_json_schema", False)
+                               and all(getattr(r.engine, "supports_json_schema", False) for r in live),
+                "tts": bool(tts_helper),
+                "audio_transcriptions": bool(audio_helper),
+            },
+        }
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
@@ -7464,7 +7547,8 @@ def make_http_handler(
         def do_GET(self) -> None:
             if urlsplit(self.path).path in ("/v1/audio/voices", "/audio/voices"):
                 if not tts_helper:
-                    self._json(400, {"error": {"message": _TTS_HELPER_HINT, "type": "invalid_request_error"}})
+                    self._json(400, {"error": {"message": _TTS_HELPER_HINT, "type": "invalid_request_error",
+                                               "code": "unsupported_input"}})
                     return
                 try:
                     self._json(200, tts_helper.voices())
@@ -7528,6 +7612,7 @@ def make_http_handler(
                     "native_video": vision_helper is None and _native_video_enabled(primary_eng),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
+                    **client_features(phealth, ready),
                 })
                 return
             if self.path == "/v1/models":
@@ -7547,7 +7632,8 @@ def make_http_handler(
             if tts_helper.kind == "cmd":
                 self._send_body(200, tts_helper.synthesize(req), "audio/wav", {"X-Arcane-Audio-Backend": "cmd"})
                 return
-            with tts_helper.speech(raw) as response:
+            cancel = _StreamCancel(self.connection) if req.get("stream") is True else None
+            with tts_helper.speech(raw, cancel) as response:
                 headers = {k: v for k, v in response.getheaders() if k.lower().startswith("x-arcane-audio-")}
                 content_type = response.getheader("Content-Type", "application/octet-stream")
                 raw_fmt = req.get("response_format")
@@ -7625,7 +7711,7 @@ def make_http_handler(
                     raise ChatRequestError("Content-Length must be nonnegative")
                 if speech:
                     if not tts_helper:
-                        raise ChatRequestError(_TTS_HELPER_HINT)
+                        raise UnsupportedInput(_TTS_HELPER_HINT)
                     if length > _TTS_BODY_BYTES:
                         self._json(413, error_body("Speech request exceeds 512 KiB"))
                         return
@@ -7643,7 +7729,7 @@ def make_http_handler(
                         self._json(413, error_body("Transcription upload exceeds 64 MiB"))
                         return
                     if not audio_helper:
-                        raise ChatRequestError(_AUDIO_HELPER_HINT)
+                        raise UnsupportedInput(_AUDIO_HELPER_HINT)
                     data, fmt, response_format = _transcription_upload(
                         self.rfile.read(length), self.headers.get("Content-Type", ""))
                     try:
@@ -7710,7 +7796,7 @@ def make_http_handler(
                 if json_cmd is not None:
                     if not getattr(primary_eng, "supports_json_schema", False):
                         field = "format" if ollama else "output_config.format" if anthropic else "response_format"
-                        raise ChatRequestError(f"{field} is not supported by this model or engine "
+                        raise UnsupportedInput(f"{field} is not supported by this model or engine "
                                                "(JSON constrained decoding requires json_schema=1)")
                     _check_json_thinking(body)
                     if "stop_token_ids" in body:
@@ -7722,7 +7808,10 @@ def make_http_handler(
                 if not ollama and (type(max_tokens) is not int or not 0 <= max_tokens <= _MAX_GENERATION_TOKENS):
                     raise ChatRequestError(f"{limit_field} must be an integer between 0 and {_MAX_GENERATION_TOKENS}")
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
-                self._json(400, error_body(str(exc)))
+                error = error_body(str(exc))
+                if isinstance(exc, UnsupportedInput) and not (ollama or anthropic):
+                    error["error"]["code"] = "unsupported_input"
+                self._json(400, error)
                 return
             stream = req["stream"]
             stream_opts = req.get("stream_options")
@@ -7794,14 +7883,14 @@ def make_http_handler(
                     if unsupported:
                         issue = "unsupported sampling parameters: " + ", ".join(unsupported)
                         if strict_params:
-                            raise ChatRequestError(issue)
+                            raise UnsupportedInput(issue)
                         extra_hdrs["X-Arcane-Warning"] = issue
                 else:
                     unsupported = _non_greedy_params(req)
                     if unsupported:
                         names = ", ".join(unsupported)
                         if strict_params:
-                            raise ChatRequestError(
+                            raise UnsupportedInput(
                                 f"This engine build does not support non-greedy sampling (sampling=0): {names}"
                             )
                         extra_hdrs["X-Arcane-Warning"] = (
@@ -7835,7 +7924,7 @@ def make_http_handler(
                         image_request.enter_context(replica.image_lock)
                     if eng.arch in LFM_NATIVE_ARCHS and not native_chat:
                         family = "LFM3" if eng.arch == "lfm3" else "LFM2"
-                        raise ChatRequestError(f"{family} chat requires an Arcane bundle with native {family} chat encoding")
+                        raise UnsupportedInput(f"{family} chat requires an Arcane bundle with native {family} chat encoding")
                     if native_chat:
                         opens_think = native_chat == "lfm2" and lfm2_template_opens_think(chat_template or "")
                         if json_cmd is None:
@@ -7901,7 +7990,7 @@ def make_http_handler(
                     replica = pool.acquire(prompt_ids, current=replica)
                     eng = replica.engine
                 if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
-                    raise ChatRequestError("JSON constrained decoding is not supported by this replica (json_schema=0)")
+                    raise UnsupportedInput("JSON constrained decoding is not supported by this replica (json_schema=0)")
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
                 checkpoint_session = (session_id and replica.scheduler is None and eng.slots == 1
                                       and getattr(eng, "supports_prefix_ckpt", False))
@@ -7971,7 +8060,9 @@ def make_http_handler(
                         extra_hdrs["X-Arcane-Prefix-Restored"] = str(cached_tokens or 0)
 
                 observer = _PrefillObserver(note_prefill)
-                cancel_ev = threading.Event()
+                client = getattr(self, "connection", None)
+                cancel_ev = (_StreamCancel(client) if stream and replica.scheduler is not None
+                             and isinstance(client, socket.socket) else threading.Event())
 
                 def token_piece(tid: int) -> bytes:
                     marker = marker_ids.get(tid)
@@ -8229,6 +8320,9 @@ def make_http_handler(
                         cancel_ev.set()
                     except Exception as exc:
                         cancel_ev.set()
+                        if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                            self.close_connection = True
+                            return
                         invalid = isinstance(exc, ChatRequestError)
                         if not stream_started:
                             raise
@@ -8321,6 +8415,8 @@ def make_http_handler(
                         }, extra_headers=extra_hdrs)
             except ChatRequestError as exc:
                 error = error_body(str(exc))
+                if isinstance(exc, UnsupportedInput) and not (ollama or anthropic):
+                    error["error"]["code"] = "unsupported_input"
                 failure = "invalid_request_error"
                 if isinstance(exc, ContextLengthExceeded):
                     failure = "context_length_exceeded"

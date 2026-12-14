@@ -122,6 +122,48 @@ For OpenAI and Ollama chat, see the [API examples](../README.md#try-the-apis).
 For Anthropic Messages, Ollama `/api/generate`, native video or transcription,
 use a [matching source engine and server](../arcane/README.md#use-your-build-with-b70).
 
+### Browser chat and speech
+
+Start on loopback. Allow the exact origin of your page on every slot, including
+the primary slot which answers preflight requests. For example, run
+`b70 serve qwen3.5-4b --host 127.0.0.1 --port 8001 --cors-origins https://socialstream.ninja`.
+Use `https://beta.socialstream.ninja` for the beta page. If you set an API key,
+pass the bearer token on authenticated requests.
+
+1. Choose a loaded ID from `GET /v1/models`. An idle daemon has no chat model.
+2. On the daemon, read **chat** settings from `GET /health?model=<encoded ID>`.
+   Use `encodeURIComponent(id)`, including for `+ctx` aliases. Use the same
+   ID in `POST /v1/chat/completions`. With a direct worker, use `GET /health`.
+3. Always read **speech and transcription** settings from plain `GET /health`.
+   On the daemon, audio requests go to the primary slot even if you selected
+   another chat model. The audio fields in a model-specific response describe
+   only that worker. Check `X-B70-Slot` on the actual response after a switch.
+
+Updated source builds add `client_capabilities` alongside the native
+`capabilities`. Check `chat`, `text_parts`, `sampling`, `thinking_control`
+(`enable_thinking`), `vision` (including a helper), `audio_input` and
+`json_schema` on the selected worker. `max_context` counts tokens.
+`max_concurrent_generations` counts ready generation slots, including busy
+ones. Sampling, image and schema requests can still require exclusive access.
+On the v2.0 release these new fields can be absent. Start with plain text and
+omit sampling options if support is unknown.
+
+On the audio route, check `tts.enabled`, `tts.formats` and `tts.streaming`
+before requesting WAV or streamed PCM from `POST /v1/audio/speech`.
+`audio_helper` enables `POST /v1/audio/transcriptions` with a multipart
+`file` field. These helpers are optional. The new `client_capabilities.tts`
+and `client_capabilities.audio_transcriptions` indicate configuration.
+Read PCM metadata from `X-Arcane-Audio-Sample-Rate`, `X-Arcane-Audio-Channels`
+and `X-Arcane-Audio-Sample-Format`. See the [browser demo](../arcane/serve/examples/tts_browser_demo.html).
+
+Speak only SSE `choices[0].delta.content`. On interruption, abort both fetches
+and discard queued audio. The daemon propagates stream disconnects during
+silent intervals. Scheduled generation releases the cancelled slot after the
+current device step. A single-slot worker can still need to drain its native
+generation before reuse. Read `body.error?.code ?? body.code` for `unsupported_input`,
+`context_length_exceeded`, `model_not_found`, `worker_busy` (auto-switch)
+or `slot_changed` (recheck the model list).
+
 ## Multiple GPUs
 
 Use `b70 doctor` to find the indices, then check the [model limits](../arcane/README.md#supported-models)
