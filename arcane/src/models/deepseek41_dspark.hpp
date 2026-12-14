@@ -113,7 +113,7 @@ public:
             throw std::invalid_argument("DSpark: injected rows must be 1..128");
         Arena a;
         Layout lay;
-        plan(rank, h, a, lay, max_inject_rows);
+        plan(rank, h, a, lay, kInjectMax);
         return a.bytes + (size_t{4} << 20);
     }
 
@@ -197,14 +197,18 @@ public:
         output_w_ = head_w;
     }
 
-    // The graph owns the shared output head and visits it once, after these projections.
+    // The graph owns the shared output head and visits it once, after these projections. Only Q8_0 units (raw or
+    // planar-packed) take part in the XMX layout switch; BF16 projections (1214 file) keep their GGUF layout in both
+    // modes and project_dense runs them through the generic BF16 GEMM, so they are never visited.
     template <class Visit>
     void for_each_dense_unit(Visit&& visit) {
         using namespace dsv41_graph_detail;
-        visit(L_.fc, L_.fc.ptr, L_.fc.N, true);
+        const auto q8 = [](const DevWeight& w) { return w.type == GGML_Q8_0 || w.type == GGML_Q8_0_P; };
+        if (q8(L_.fc)) visit(L_.fc, L_.fc.ptr, L_.fc.N, true);
         for (Stage& st : L_.stage) {
             for (DevWeight* w : {&st.wq_a, &st.wq_b, &st.wkv, &st.wo_b, &st.sh_gate, &st.sh_up, &st.sh_down})
-                visit(*w, w->ptr, w->N, true);
+                if (q8(*w)) visit(*w, w->ptr, w->N, true);
+            if (!q8(st.wo_a)) continue;
             for (int g = 0; g < kOGroups; ++g)
                 visit(st.wo_a, st.wo_a.ptr + size_t(g) * kOLora * st.wo_a.row_bytes, kOLora, g + 1 == kOGroups);
         }
@@ -381,6 +385,7 @@ private:
             const size_t nb = dsv41_graph_detail::round_up(std::max<size_t>(count, 1) * sizeof(T), 256);
             bytes += nb;
             if (!q) return nullptr;
+            owned->reserve(owned->size() + 1);
             void* p = sycl::malloc_device(nb, *q);
             if (!p)
                 throw std::runtime_error("DSpark: device allocation of " + std::to_string(nb >> 20) + " MiB failed");
@@ -425,12 +430,15 @@ private:
         return p;
     }
 
+    // Dense projections are Q8_0 (1017 file) or BF16 (1214 file); the type comes from the file.
     static DevWeight load_dense(Arena& a, const Header& h, const std::string& name, int K, int N) {
-        const DTensor& t = need(h, a, name, GGML_Q8_0, {uint64_t(K), uint64_t(N)});
-        if (t.row_bytes != ggml_row_bytes(GGML_Q8_0, K) || t.nbytes != t.row_bytes * uint64_t(N))
-            throw std::invalid_argument("DSpark: Q8_0 size mismatch for " + name);
+        const DTensor& file_t = h.tensor(name);
+        const uint32_t type = file_t.type == GGML_BF16 ? uint32_t(GGML_BF16) : uint32_t(GGML_Q8_0);
+        const DTensor& t = need(h, a, name, type, {uint64_t(K), uint64_t(N)});
+        if (t.row_bytes != ggml_row_bytes(type, K) || t.nbytes != t.row_bytes * uint64_t(N))
+            throw std::invalid_argument("DSpark: dense size mismatch for " + name);
         DevWeight w;
-        w.type = GGML_Q8_0;
+        w.type = type;
         w.K = K;
         w.N = N;
         w.n_experts = 1;
@@ -485,9 +493,9 @@ private:
         st.wkv = Q("attn_kv.weight", kEmbd, kHeadDim);
         st.kv_norm = F("attn_kv_a_norm.weight", {kHeadDim});
         // attn_output_a runs as eight contiguous [4096 -> 1024] groups: every group start must stay 4-byte aligned.
-        if ((size_t(kOLora) * ggml_row_bytes(GGML_Q8_0, kOGroupIn)) & 3u)
-            throw std::invalid_argument("DSpark: attn_output_a group offset is not 4-byte aligned");
         st.wo_a = Q("attn_output_a.weight", kOGroupIn, kOCat);
+        if ((size_t(kOLora) * st.wo_a.row_bytes) & 3u)
+            throw std::invalid_argument("DSpark: attn_output_a group offset is not 4-byte aligned");
         st.wo_b = Q("attn_output_b.weight", kOCat, kEmbd);
         st.hc_attn_fn = F("hc_attn_fn.weight", {kStream, kMix});
         st.hc_attn_base = F("hc_attn_base.weight", {kMix});

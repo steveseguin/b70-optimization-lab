@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace b70::dsv41_fast {
 
@@ -156,7 +157,250 @@ inline bool build_global_grouped_moe_plan(
     return placed == n_hits;
 }
 
+// Wave-20J. A narrowing store can race another work-item's float load even
+// when the two pointers are equal. Always use distinct storage (including sh_a).
+inline bool valid_half_pack(const float* src, const void* dst, size_t count) {
+    return src && dst && count && count <= SIZE_MAX / sizeof(float) &&
+           !(reinterpret_cast<uintptr_t>(src) & 3u) && !(reinterpret_cast<uintptr_t>(dst) & 1u) &&
+           !dsv41_ep::ranges_overlap_bytes(src, count * sizeof(float), dst, count * 2);
+}
+
+inline bool valid_q8p_gemm(const uint8_t* W, const void* P, const void* Y, int N, int K, int M,
+                            int p_pitch, int y_pitch, bool half_out, int groups = 1) {
+    constexpr size_t kMax2d = size_t(1) << 24;
+    if (!W || !P || !Y || M < 1 || N < 16 || K < 256 || N % 16 || K % 256 ||
+        (groups != 1 && groups != 8) || K > p_pitch / groups || N > y_pitch / groups ||
+        p_pitch % 32 || y_pitch % (half_out ? 32 : 16)) return false;
+    if (size_t(M) > kMax2d || size_t(K) > kMax2d || size_t(N) > kMax2d ||
+        size_t(p_pitch) > kMax2d / 2u || size_t(y_pitch) > kMax2d / (half_out ? 2u : 4u))
+        return false;
+    if (groups == 8 && (p_pitch != 8 * K || y_pitch != 8 * N || (half_out && (N % 32) != 0)))
+        return false;
+    if (size_t(N) > SIZE_MAX / size_t(K)) return false;
+    const size_t plane = size_t(N) * size_t(K);
+    const size_t group_w = plane + plane / 16u;
+    if (plane / 16u > SIZE_MAX - plane || group_w > SIZE_MAX / size_t(groups) ||
+        size_t(M) > SIZE_MAX / size_t(p_pitch) / 2u ||
+        size_t(M) > SIZE_MAX / size_t(y_pitch) / (half_out ? 2u : 4u))
+        return false;
+    const auto w = reinterpret_cast<uintptr_t>(W);
+    if ((w | (w + plane) | reinterpret_cast<uintptr_t>(P) | reinterpret_cast<uintptr_t>(Y)) & 63u)
+        return false;
+    const size_t wb = group_w * size_t(groups);
+    const size_t pb = size_t(M) * size_t(p_pitch) * 2u;
+    const size_t yb = size_t(M) * size_t(y_pitch) * (half_out ? 2u : 4u);
+    return !dsv41_ep::ranges_overlap_bytes(P, pb, Y, yb) &&
+           !dsv41_ep::ranges_overlap_bytes(W, wb, Y, yb);
+}
+
 #ifndef B70_SHARED_HOST_ONLY
+
+struct PackF32ToFp16Kernel {
+    const float* src;
+    sycl::half* dst;
+    size_t count;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        // Eight coalesced float4 loads per item. vec::load/store accept
+        // scalar alignment, including a short final vector.
+        const size_t first = it.get_group(0) * 128 * 32 + it.get_local_id(0) * 4;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const size_t i = first + j * 128 * 4;
+            if (i + 4 <= count) {
+                sycl::float4 x;
+                x.load(0, src + i);
+                sycl::clamp(x, -65504.0f, 65504.0f).convert<sycl::half, sycl::rounding_mode::rte>().store(0, dst + i);
+            } else {
+                for (size_t k = i; k < count; ++k) {
+                    const sycl::vec<float, 1> sv(sycl::clamp(src[k], -65504.0f, 65504.0f));
+                    dst[k] = sv.convert<sycl::half, sycl::rounding_mode::rte>()[0];
+                }
+            }
+        }
+    }
+};
+
+inline void launch_dsv41_pack_f32_to_fp16(sycl::queue& q, const float* src, sycl::half* dst, size_t n) {
+    if (!q.is_in_order() || !valid_half_pack(src, dst, n))
+        throw std::invalid_argument("DSV41 invalid FP16 pack");
+    prof_emit(q.parallel_for(sycl::nd_range<1>(((n + 4095) / 4096) * 128, 128),
+                             PackF32ToFp16Kernel{src, dst, n}));
+}
+
+struct SwiGluClampF16Kernel {
+    const float *gate, *up;
+    sycl::half* dst;
+    size_t count;
+    float limit;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i >= count) return;
+        const float g = sycl::fmin(gate[i], limit);
+        const float u = sycl::fmax(-limit, sycl::fmin(up[i], limit));
+        const sycl::vec<float, 1> val(sycl::clamp((g / (1.0f + sycl::exp(-g))) * u, -65504.0f, 65504.0f));
+        dst[i] = val.convert<sycl::half, sycl::rounding_mode::rte>()[0];
+    }
+};
+
+inline void launch_dsv41_swiglu_clamp_f16(sycl::queue& q, const float* gate, const float* up,
+                                           sycl::half* dst, size_t n, float limit) {
+    if (!q.is_in_order() || !valid_half_pack(gate, dst, n) || !valid_half_pack(up, dst, n) ||
+        !(limit > 0 && limit <= std::numeric_limits<float>::max()))
+        throw std::invalid_argument("DSV41 invalid FP16 SwiGLU");
+    prof_emit(q.parallel_for(sycl::nd_range<1>(((n + 255) / 256) * 256, 256),
+                             SwiGluClampF16Kernel{gate, up, dst, n, limit}));
+}
+
+template<int MT = 4, int WG_N = 8, int NT = 1>
+struct EsimdDsv41Q8PFp16GroupedWoAKernel {
+    static_assert(MT == 4 && WG_N == 8 && (NT == 1 || NT == 2));
+    const uint8_t* W;
+    const sycl::half* P;
+    sycl::half* Y;
+    int M;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        using hf = sycl::half;
+        constexpr int N = 1024, K = 4096, tiles = N / (WG_N * NT * 16);
+        const int gn_all = int(it.get_group(0)), g = gn_all / tiles, gn = gn_all % tiles;
+        const int lane = int(it.get_local_id(0));
+        const int n0 = (gn * WG_N + lane) * (16 * NT);
+        const int m0 = int(it.get_group(1)) * (MT * 8);
+
+        // Repacking creates eight independent [bytes | half scales] pairs.
+        const uint8_t* Wg = W + size_t(g) * N * (K / 32 * 34);
+        const hf* Pg = P + g * K;
+        hf* Yg = Y + g * N;
+        const auto* W32 = reinterpret_cast<const uint32_t*>(Wg);
+        const auto* D32 = reinterpret_cast<const uint32_t*>(Wg + size_t(N) * K);
+        const unsigned ww = K - 1, dw = K / 16 - 1, height = N - 1;
+        const unsigned pw = unsigned(K * sizeof(hf)) - 1u;
+        const unsigned ppitch = unsigned(8 * K * sizeof(hf)) - 1u;
+        const unsigned mh = unsigned(M) - 1u;
+
+        es::simd<float, 128> acc[NT][MT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            #pragma unroll
+            for (int mi = 0; mi < MT; ++mi) acc[t][mi] = 0.0f;
+        }
+        for (int b0 = 0; b0 < K / 32; b0 += 8) {
+            es::simd<uint32_t, 64> scales[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                scales[t] = esx::lsc_load_2d<uint32_t, 4, 16, 1, true, false>(
+                    D32, dw, height, dw, b0 / 2, n0 + t * 16);
+            }
+            for (int bj = 0; bj < 8; ++bj) {
+                const int b = b0 + bj;
+                es::simd<uint32_t, 128> w[NT];
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    w[t] = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                        W32, ww, height, ww, b * 8, n0 + t * 16);
+                }
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    es::simd<hf, 128> a[MT];
+                    #pragma unroll
+                    for (int mi = 0; mi < MT; ++mi) {
+                        a[mi] = 0;
+                        if (m0 + mi * 8 < M) {
+                            a[mi] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(
+                                Pg, pw, mh, ppitch, unsigned(b * 32 + h * 16), unsigned(m0 + mi * 8));
+                        }
+                    }
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const es::simd<uint32_t, 16> dp = scales[t].template select<16, 1>((bj / 2) * 16);
+                        es::simd<uint16_t, 16> d = (bj & 1) ? (dp >> 16) : (dp & 0xffffu);
+                        const es::simd<hf, 16> dh = d.template bit_cast_view<hf>();
+                        es::simd<hf, 256> vnni;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const es::simd<uint32_t, 16> u = w[t].template select<16, 1>(h * 64 + j * 16);
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const es::simd<int8_t, 16> code = (u >> (8 * c)) & 255u;
+                                vnni.template select<16, 2>(j * 64 + (c / 2) * 32 + c % 2) =
+                                    es::simd<hf, 16>(code) * dh;
+                            }
+                        }
+                        #pragma unroll
+                        for (int mi = 0; mi < MT; ++mi) {
+                            acc[t][mi] = es::xmx::dpas<8, 8, float>(acc[t][mi], vnni, a[mi]);
+                        }
+                    }
+                }
+            }
+        }
+        const unsigned yw = unsigned(N * sizeof(hf)) - 1u;
+        const unsigned ypitch = unsigned(8 * N * sizeof(hf)) - 1u;
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int n = n0 + t * 16;
+            #pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                const int row = m0 + mi * 8;
+                if (row >= M) continue;
+                if (row + 7 < M) {
+                    es::simd<hf, 128> v = es::min(es::max(acc[t][mi], -65504.0f), 65504.0f);
+                    esx::lsc_store_2d<hf, 16, 8>(Yg, yw, mh, ypitch, unsigned(n), unsigned(row), v);
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        if (row + r >= M) continue;
+                        es::simd<float, 16> v = acc[t][mi].template select<16, 1>(r * 16);
+                        es::block_store<hf, 16>(Yg + size_t(row + r) * (8 * N) + n,
+                                                es::simd<hf, 16>(es::min(es::max(v, -65504.0f), 65504.0f)));
+                    }
+                }
+            }
+        }
+    }
+};
+
+inline bool launch_dsv41_q8p_fp16_prepacked(sycl::queue& q, const uint8_t* W, const sycl::half* P,
+                                            float* Y, int N, int K, int M) {
+    if (!q.is_in_order() || !valid_q8p_gemm(W, P, Y, N, K, M, K, N, false)) return false;
+    const auto* p_bf = reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(P);
+    if (N < 1024) {
+        const int Mpad = ((M + 15) / 16) * 16;
+        return try_launch_esimd_xmx_q8p_fp16<GGML_Q8_0_P, 2, 4, false, true>(
+            q, W, p_bf, Y, nullptr, N, K, M, Mpad, false, 1);
+    }
+    const int Mpad = ((M + 31) / 32) * 32;
+    return try_launch_esimd_xmx_q8p_fp16<GGML_Q8_0_P, 4, 8, false, true>(
+        q, W, p_bf, Y, nullptr, N, K, M, Mpad, false, 1);
+}
+
+inline void launch_dsv41_q8p_fp16_grouped_wo_a(sycl::queue& q, const uint8_t* W, const sycl::half* P,
+                                                sycl::half* Y, int M) {
+    if (!q.is_in_order() || !valid_q8p_gemm(W, P, Y, 1024, 4096, M, 32768, 8192, true, 8))
+        throw std::invalid_argument("DSV41 invalid grouped wo_a");
+    prof_emit(q.parallel_for(sycl::nd_range<2>({8 * 8 * 8, (size_t(M) + 31) / 32}, {8, 1}),
+                             EsimdDsv41Q8PFp16GroupedWoAKernel<>{W, P, Y, M}));
+}
 
 struct Dsv41DeinterleaveWoAInKernel {
     const float* src;
@@ -215,17 +459,15 @@ inline void check_wo_a_buffers(sycl::queue& q, const float* a, const float* b, s
     if (!q.is_in_order()) throw std::invalid_argument("DSV41 wo_a layout requires an in-order queue");
     if (!a || !b || ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b)) & 15u) != 0)
         throw std::invalid_argument("DSV41 wo_a layout requires 16-byte aligned non-null pointers");
-    const size_t bytes = floats * sizeof(float);
-    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
-    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
-    if (pa < pb + bytes && pb < pa + bytes)
+    const size_t bytes = dsv41_ep::checked_mul(floats, sizeof(float), "DSV41 wo_a layout byte overflow");
+    if (dsv41_ep::ranges_overlap_bytes(a, bytes, b, bytes))
         throw std::invalid_argument("DSV41 wo_a layout buffers overlap");
 }
 
 inline void launch_dsv41_deinterleave_wo_a_in(sycl::queue& q, const float* attn, float* out_groups, int M) {
     if (M < 1) throw std::invalid_argument("DSV41 invalid M for wo_a deinterleave");
     constexpr size_t kRowFloats = dsv41_attn::kHeads * dsv41_attn::kHeadDim; // 32768
-    const size_t floats = size_t(M) * kRowFloats;
+    const size_t floats = dsv41_ep::checked_mul(size_t(M), kRowFloats, "DSV41 wo_a deinterleave overflow");
     check_wo_a_buffers(q, attn, out_groups, floats);
     const size_t total_vec = floats / 4u;
     constexpr size_t wg = 256u;
@@ -236,7 +478,7 @@ inline void launch_dsv41_deinterleave_wo_a_in(sycl::queue& q, const float* attn,
 inline void launch_dsv41_interleave_wo_a_out(sycl::queue& q, const float* in_groups, float* cat, int M) {
     if (M < 1) throw std::invalid_argument("DSV41 invalid M for wo_a interleave");
     constexpr size_t kCatFloats = dsv41_attn::kOGroups * dsv41_attn::kOLora; // 8192
-    const size_t floats = size_t(M) * kCatFloats;
+    const size_t floats = dsv41_ep::checked_mul(size_t(M), kCatFloats, "DSV41 wo_a interleave overflow");
     check_wo_a_buffers(q, in_groups, cat, floats);
     const size_t total_vec = floats / 4u;
     constexpr size_t wg = 256u;

@@ -89,8 +89,12 @@ static_assert(kMarkovRank % kSubGroup == 0 && kConfIn == 5376 && kTapWidth == 15
 
 inline constexpr uint32_t kGgmlF32 = 0, kGgmlQ8_0 = 8, kGgmlBF16 = 30;
 inline constexpr uint32_t kGgmlMxfp4 = uint32_t(b70::dsv41_mxfp4::kTypeMxfp4);
-inline constexpr uint64_t kTensorCount = 78, kKvCount = 57;
+// kKvCount / kCountQ8_0 / kCountBF16 are the 1017 file's values (kept for existing tests). Wave-20J: the parser
+// accepts any KV count in [kMinKvCount, kMaxKvCount] (1214 has 54: no general.base_model.*) and 27 dense + Markov
+// tensors in any Q8_0 / BF16 mix (1017: 25 Q8_0 + 2 BF16; 1214: 27 BF16). Markov weights are always BF16.
+inline constexpr uint64_t kTensorCount = 78, kKvCount = 57, kMinKvCount = 20, kMaxKvCount = 10000;
 inline constexpr int kCountMxfp4 = 9, kCountQ8_0 = 25, kCountF32 = 42, kCountBF16 = 2;
+inline constexpr int kCountDense = kCountQ8_0 + kCountBF16;
 
 // ---------------------------------------------------------------------------
 // Six-rank expert partition 22/22/21/21/21/21.
@@ -303,7 +307,9 @@ private:
         const uint64_t n_tensors = c.get<uint64_t>();
         h.n_kv = c.get<uint64_t>();
         if (n_tensors != kTensorCount) fail("expected 78 tensors, got " + std::to_string(n_tensors));
-        if (h.n_kv != kKvCount) fail("expected 57 KVs, got " + std::to_string(h.n_kv));
+        if (h.n_kv < kMinKvCount || h.n_kv > kMaxKvCount)
+            fail("expected " + std::to_string(kMinKvCount) + ".." + std::to_string(kMaxKvCount) + " KVs, got " +
+                 std::to_string(h.n_kv));
 
         std::unordered_set<std::string> seen_keys;
         seen_keys.reserve(size_t(h.n_kv));
@@ -427,24 +433,40 @@ private:
         }
 
         need_eq(h.count_mxfp4, kCountMxfp4, "MXFP4 tensor count");
-        need_eq(h.count_q8_0, kCountQ8_0, "Q8_0 tensor count");
         need_eq(h.count_f32, kCountF32, "F32 tensor count");
-        need_eq(h.count_bf16, kCountBF16, "BF16 tensor count");
+        need_eq(h.count_q8_0 + h.count_bf16, kCountDense, "dense+Markov (Q8_0 + BF16) tensor count");
+        if (h.count_bf16 < kCountBF16) fail("missing BF16 Markov weights");
 
-        auto expect = [&](const std::string& name, uint32_t type, std::array<uint64_t, 4> ne) {
+        auto expect = [&](const std::string& name, uint32_t type, std::array<uint64_t, 4> ne,
+                          uint32_t req_dims = 0) {
             const TensorInfo& t = h.tensor(name);
-            if (t.type != type || t.ne != ne) fail(name + ": unexpected type or shape");
+            if (t.type != type || t.ne != ne || (req_dims && t.n_dims != req_dims))
+                fail(name + ": unexpected type or shape");
+        };
+        // Dense projections: Q8_0 (1017) or BF16 (1214).
+        auto expect_dense = [&](const std::string& name, std::array<uint64_t, 4> ne) {
+            const TensorInfo& t = h.tensor(name);
+            if ((t.type != kGgmlQ8_0 && t.type != kGgmlBF16) || t.ne != ne)
+                fail(name + ": unexpected type or shape (dense projections are Q8_0 or BF16)");
         };
         for (int b = 0; b < kStages; ++b) {
             const std::string p = "blk." + std::to_string(b) + ".";
-            expect(p + "ffn_gate_exps.weight", kGgmlMxfp4, {kHidden, kFfn, kExperts, 1});
-            expect(p + "ffn_up_exps.weight", kGgmlMxfp4, {kHidden, kFfn, kExperts, 1});
-            expect(p + "ffn_down_exps.weight", kGgmlMxfp4, {kFfn, kHidden, kExperts, 1});
+            expect(p + "ffn_gate_exps.weight", kGgmlMxfp4, {kHidden, kFfn, kExperts, 1}, 3);
+            expect(p + "ffn_up_exps.weight", kGgmlMxfp4, {kHidden, kFfn, kExperts, 1}, 3);
+            expect(p + "ffn_down_exps.weight", kGgmlMxfp4, {kFfn, kHidden, kExperts, 1}, 3);
+            expect_dense(p + "attn_q_a.weight", {kHidden, kQLora, 1, 1});
+            expect_dense(p + "attn_q_b.weight", {kQLora, kQDim, 1, 1});
+            expect_dense(p + "attn_kv.weight", {kHidden, kHeadDim, 1, 1});
+            expect_dense(p + "attn_output_a.weight", {kOGroupIn, kOCat, 1, 1});
+            expect_dense(p + "attn_output_b.weight", {kOCat, kHidden, 1, 1});
+            expect_dense(p + "ffn_gate_shexp.weight", {kHidden, kFfn, 1, 1});
+            expect_dense(p + "ffn_up_shexp.weight", {kHidden, kFfn, 1, 1});
+            expect_dense(p + "ffn_down_shexp.weight", {kFfn, kHidden, 1, 1});
         }
         expect("markov_w1.weight", kGgmlBF16, {kMarkovRank, kVocab, 1, 1});
         expect("markov_w2.weight", kGgmlBF16, {kMarkovRank, kVocab, 1, 1});
         expect("conf_proj.weight", kGgmlF32, {kConfIn, 1, 1, 1});
-        expect("fc.weight", kGgmlQ8_0, {kTapWidth, kHidden, 1, 1});
+        expect_dense("fc.weight", {kTapWidth, kHidden, 1, 1});
         expect("enc.output_norm.weight", kGgmlF32, {kHidden, 1, 1, 1});
         return h;
     }

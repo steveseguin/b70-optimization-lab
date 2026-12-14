@@ -29,6 +29,16 @@
 namespace b70::dsv41_engram {
 
 inline constexpr size_t kModules = 2, kCols = 24, kWidth = 256, kRowBytes = 176;
+// Wave-20J: the Engram table is GGML_Q5_K (1017, 176 B per 256-element row) or GGML_IQ4_NL (1214, 144 B per row).
+inline constexpr uint32_t kTypeQ5K = 13, kTypeIq4Nl = 20;
+inline constexpr size_t kRowBytesQ5K = kRowBytes, kRowBytesIq4Nl = 144;
+inline constexpr uint64_t kMaxSplits = 64, kSplitTensors = 1043;
+inline constexpr unsigned kAnySplit = ~0u;
+
+// Bytes of one 256-element row, or 0 for an unsupported Engram tensor type.
+constexpr size_t engram_row_bytes(uint32_t type) noexcept {
+    return type == kTypeQ5K ? kRowBytesQ5K : type == kTypeIq4Nl ? kRowBytesIq4Nl : 0;
+}
 inline constexpr uint64_t kRows = 768022850;
 inline constexpr uint32_t kRaw = 129280, kCompressed = 99092, kVocab = 16000000;
 
@@ -85,6 +95,7 @@ class Header {
     };
     const MappedFile& file_;
     uint64_t pos_ = 0;
+    uint64_t n_tensors_ = 0, split_no_ = 0, split_count_ = 0;
     std::unordered_map<std::string_view, Value> kv_;
 
     const uint8_t* take(uint64_t n) {
@@ -107,6 +118,26 @@ class Header {
         const Value& v = value(key);
         if (v.array || (v.type > I32 && v.type != U64 && v.type != I64))
             throw std::runtime_error("expected integer " + std::string(key));
+        if (v.type == I8 || v.type == I16 || v.type == I32 || v.type == I64) {
+            int64_t s = 0;
+            if (v.type == I8) {
+                int8_t x = 0;
+                std::memcpy(&x, v.data, 1);
+                s = x;
+            } else if (v.type == I16) {
+                int16_t x = 0;
+                std::memcpy(&x, v.data, 2);
+                s = x;
+            } else if (v.type == I32) {
+                int32_t x = 0;
+                std::memcpy(&x, v.data, 4);
+                s = x;
+            } else {
+                std::memcpy(&s, v.data, 8);
+            }
+            if (s < 0) throw std::runtime_error("negative integer GGUF metadata " + std::string(key));
+            return uint64_t(s);
+        }
         uint64_t u = 0;
         std::memcpy(&u, v.data, width(v.type));
         return u;
@@ -145,10 +176,13 @@ public:
         if (v.count) std::memcpy(out.data(), v.data, out.size() * sizeof(float));
         return true;
     }
+    // split == 0: the metadata shard (split.no 0). split == kAnySplit: any shard of the set; otherwise
+    // split.no must equal `split`. split.count is read from the file (1017: 6, 1214: 7), never assumed.
     Header(const MappedFile& file, unsigned split) : file_(file) {
-        if (get<uint32_t>() != 0x46554747 || get<uint32_t>() != 3 ||
-            get<uint64_t>() != (split == 0 ? 0u : 1u))
+        if (get<uint32_t>() != 0x46554747 || get<uint32_t>() != 3)
             throw std::runtime_error("expected DeepSeek41 split GGUF v3");
+        n_tensors_ = get<uint64_t>();
+        if (n_tensors_ > kSplitTensors) throw std::runtime_error("oversized GGUF tensor table");
         const uint64_t count = get<uint64_t>();
         if (count > 100000) throw std::runtime_error("oversized GGUF dictionary");
         for (uint64_t i = 0; i < count; ++i) {
@@ -171,9 +205,12 @@ public:
             if (!kv_.emplace(key, Value{type, array, n, data}).second)
                 throw std::runtime_error("duplicate GGUF key");
         }
-        expect("split.no", split);
-        expect("split.count", 6);
-        expect("split.tensors.count", 1043);
+        split_count_ = number("split.count");
+        split_no_ = number("split.no");
+        if (split_count_ < 1 || split_count_ > kMaxSplits) throw std::runtime_error("unexpected split.count");
+        if (split_no_ >= split_count_ || (split != kAnySplit && split_no_ != split))
+            throw std::runtime_error("unexpected split.no");
+        expect("split.tensors.count", kSplitTensors);
         if (split == 0) {
             const auto& arch = value("general.architecture");
             if (arch.array || arch.type != STR) throw std::runtime_error("bad architecture type");
@@ -184,18 +221,119 @@ public:
             }
         }
     }
-    uint64_t table_offset() {
-        if (str() != "per_layer_token_embd.weight" || get<uint32_t>() != 2 ||
-            get<uint64_t>() != kWidth || get<uint64_t>() != kRows || get<uint32_t>() != 13)
-            throw std::runtime_error("wrong Engram tensor descriptor");
-        const auto offset = get<uint64_t>();
+    bool has(std::string_view key) const { return kv_.contains(key); }
+    uint64_t split_no() const noexcept { return split_no_; }
+    uint64_t split_count() const noexcept { return split_count_; }
+    uint64_t n_tensors() const noexcept { return n_tensors_; }
+
+    struct TableInfo {
+        uint64_t offset;       // absolute file offset of row 0
+        uint32_t tensor_type;  // kTypeQ5K or kTypeIq4Nl
+        size_t row_bytes;      // 176 or 144
+    };
+    // Walk this shard's tensor table (call once, right after construction). Returns false when the shard does
+    // not hold per_layer_token_embd.weight; throws on a malformed table or a bad Engram descriptor.
+    bool find_table(TableInfo& out) {
+        static auto ggml_type_layout = [](uint32_t t, uint64_t& bs, uint64_t& tb) -> bool {
+            switch (t) {
+                case 0:  bs = 1;   tb = 4;   return true; // F32
+                case 1:  bs = 1;   tb = 2;   return true; // F16
+                case 2:  bs = 32;  tb = 18;  return true; // Q4_0
+                case 3:  bs = 32;  tb = 20;  return true; // Q4_1
+                case 6:  bs = 32;  tb = 22;  return true; // Q5_0
+                case 7:  bs = 32;  tb = 24;  return true; // Q5_1
+                case 8:  bs = 32;  tb = 34;  return true; // Q8_0
+                case 9:  bs = 32;  tb = 36;  return true; // Q8_1
+                case 10: bs = 256; tb = 84;  return true; // Q2_K
+                case 11: bs = 256; tb = 110; return true; // Q3_K
+                case 12: bs = 256; tb = 144; return true; // Q4_K
+                case 13: bs = 256; tb = 176; return true; // Q5_K
+                case 14: bs = 256; tb = 210; return true; // Q6_K
+                case 15: bs = 256; tb = 292; return true; // Q8_K
+                case 16: bs = 256; tb = 66;  return true; // IQ2_XXS
+                case 17: bs = 256; tb = 74;  return true; // IQ2_XS
+                case 18: bs = 256; tb = 110; return true; // IQ3_XXS
+                case 19: bs = 256; tb = 50;  return true; // IQ1_S
+                case 20: bs = 32;  tb = 18;  return true; // IQ4_NL
+                case 21: bs = 256; tb = 110; return true; // IQ3_S
+                case 22: bs = 256; tb = 82;  return true; // IQ2_S
+                case 23: bs = 256; tb = 136; return true; // IQ4_XS
+                case 24: bs = 1;   tb = 1;   return true; // I8
+                case 25: bs = 1;   tb = 2;   return true; // I16
+                case 26: bs = 1;   tb = 4;   return true; // I32
+                case 27: bs = 1;   tb = 8;   return true; // I64
+                case 28: bs = 1;   tb = 8;   return true; // F64
+                case 29: bs = 256; tb = 56;  return true; // IQ1_M
+                case 30: bs = 1;   tb = 2;   return true; // BF16
+                case 39: bs = 32;  tb = 17;  return true; // MXFP4
+                default: return false;
+            }
+        };
+        struct OtherSpan {
+            uint64_t off;
+            uint64_t bytes;
+        };
+        std::vector<OtherSpan> others;
+        others.reserve(n_tensors_);
+        bool found = false;
+        uint64_t rel = 0;
+        for (uint64_t i = 0; i < n_tensors_; ++i) {
+            const auto name = str();
+            const uint32_t n_dims = get<uint32_t>();
+            if (n_dims < 1 || n_dims > 4) throw std::runtime_error("bad GGUF tensor rank");
+            uint64_t ne[4] = {1, 1, 1, 1};
+            for (uint32_t d = 0; d < n_dims; ++d) ne[d] = get<uint64_t>();
+            const uint32_t type = get<uint32_t>();
+            const uint64_t offset = get<uint64_t>();
+            if (name != "per_layer_token_embd.weight") {
+                uint64_t bs = 0, tb = 0, span_bytes = 0;
+                if (ggml_type_layout(type, bs, tb) && ne[0] % bs == 0) {
+                    const uint64_t blocks = ne[0] / bs;
+                    if (blocks <= UINT64_MAX / tb) {
+                        uint64_t rb = blocks * tb;
+                        bool ov = false;
+                        for (uint32_t d = 1; d < 4; ++d) {
+                            if (ne[d] > 0 && rb > UINT64_MAX / ne[d]) { ov = true; break; }
+                            rb *= ne[d];
+                        }
+                        if (!ov) span_bytes = rb;
+                    }
+                }
+                others.push_back({offset, span_bytes});
+                continue;
+            }
+            if (found) throw std::runtime_error("duplicate Engram tensor");
+            if (n_dims != 2 || ne[0] != kWidth || ne[1] != kRows || !engram_row_bytes(type))
+                throw std::runtime_error("wrong Engram tensor descriptor");
+            found = true;
+            rel = offset;
+            out.tensor_type = type;
+            out.row_bytes = engram_row_bytes(type);
+        }
+        if (!found) return false;
         const auto align = kv_.contains("general.alignment") ? number("general.alignment") : 32;
-        if (!align || (align & (align - 1)) || offset % align)
+        if (!align || (align & (align - 1)) || rel % align)
             throw std::runtime_error("invalid GGUF alignment");
         take((0 - pos_) & (align - 1));
-        if (offset > file_.size - pos_ || kRows * kRowBytes > file_.size - pos_ - offset)
-            throw std::runtime_error("Engram Q5_K table outside shard 6");
-        return pos_ + offset;
+        const uint64_t table_bytes = kRows * out.row_bytes;
+        if (rel > file_.size - pos_ || table_bytes > file_.size - pos_ - rel)
+            throw std::runtime_error("Engram table outside its shard");
+        for (const auto& sp : others) {
+            if (sp.bytes > 0) {
+                const uint64_t sp_end = sp.off <= UINT64_MAX - sp.bytes ? sp.off + sp.bytes : UINT64_MAX;
+                if (sp.off < rel + table_bytes && rel < sp_end)
+                    throw std::runtime_error("Engram table overlaps another tensor");
+            } else if (sp.off >= rel && sp.off < rel + table_bytes) {
+                throw std::runtime_error("Engram table overlaps another tensor");
+            }
+        }
+        out.offset = pos_ + rel;
+        return true;
+    }
+    TableInfo table_offset() {
+        TableInfo t{};
+        if (!find_table(t)) throw std::runtime_error("shard holds no per_layer_token_embd.weight");
+        return t;
     }
 };
 } // namespace detail
@@ -205,8 +343,10 @@ inline EngramMetadata load_metadata(const std::filesystem::path& shard1) {
     detail::Header h(file, 0);
     h.expect("deepseek41.block_count", 40);
     h.expect("deepseek41.embedding_length_per_layer_input", kWidth);
-    h.expect("deepseek41.engram.vocab_size", kVocab);
-    h.expect("deepseek41.engram.compressed_vocab_size", kCompressed);
+    // AtomicChat 1214 omits both sizes; validate() still derives and checks every bucket from the primes.
+    if (h.has("deepseek41.engram.vocab_size")) h.expect("deepseek41.engram.vocab_size", kVocab);
+    if (h.has("deepseek41.engram.compressed_vocab_size"))
+        h.expect("deepseek41.engram.compressed_vocab_size", kCompressed);
     h.expect("deepseek41.engram.pad_token_id", 2);
     h.expect("deepseek41.ple.ngram_size", 4);
     h.expect("deepseek41.ple.heads_per_ngram", 8);
@@ -250,25 +390,103 @@ inline SwigluClampLimits load_swiglu_clamp_limits(const std::filesystem::path& s
 struct EngramTable {
     std::shared_ptr<const MappedFile> file;
     uint64_t table_base_off;
+    uint32_t tensor_type = kTypeQ5K;
+    size_t row_bytes = kRowBytesQ5K;
 
-    static EngramTable open(const std::filesystem::path& shard6) {
-        auto f = std::make_shared<const MappedFile>(shard6.string(), true);
-        return {f, detail::Header(*f, 5).table_offset()};
+    // expected_split: split.no the shard must carry, or kAnySplit.
+    static EngramTable open(const std::filesystem::path& shard, unsigned expected_split = kAnySplit) {
+        auto f = std::make_shared<const MappedFile>(shard.string(), true);
+        detail::Header h(*f, expected_split);
+        const auto t = h.table_offset();
+        return {f, t.offset, t.tensor_type, t.row_bytes};
     }
 };
+
+namespace detail {
+// "<stem>-00001-of-NNNNN.gguf" -> NNNNN (1..64) and the position of the first index; 0 when not split-named.
+inline uint64_t split_name_count(const std::string& name, size_t& at) {
+    at = name.rfind("-00001-of-");
+    if (at == std::string::npos || name.size() < at + 15) return 0;
+    uint64_t n = 0;
+    for (size_t i = at + 10; i < at + 15; ++i) {
+        if (name[i] < '0' || name[i] > '9') return 0;
+        n = n * 10 + uint64_t(name[i] - '0');
+    }
+    if (name.compare(at + 15, std::string::npos, ".gguf") != 0) return 0;
+    return n >= 1 && n <= kMaxSplits ? n : 0;
+}
+inline bool parse_split_suffix(const std::string& name, uint64_t& idx, uint64_t& count) {
+    // Expect "...-NNNNN-of-MMMMM.gguf" at the tail of the filename (1+5+4+5+5 = 20 chars).
+    constexpr size_t kSuffix = 20;
+    const size_t n = name.size();
+    if (n <= kSuffix || name.compare(n - 5, 5, ".gguf") != 0 ||
+        name.compare(n - 14, 4, "-of-") != 0 || name[n - kSuffix] != '-')
+        return false;
+    auto parse5 = [&](size_t off, uint64_t& v) {
+        v = 0;
+        for (size_t i = 0; i < 5; ++i) {
+            const char ch = name[off + i];
+            if (ch < '0' || ch > '9') return false;
+            v = v * 10 + uint64_t(ch - '0');
+        }
+        return v >= 1 && v <= kMaxSplits;
+    };
+    return parse5(n - 19, idx) && parse5(n - 10, count) && idx <= count;
+}
+} // namespace detail
 
 struct EngramModel {
     EngramMetadata metadata;
     EngramTable table;
 
-    static EngramModel open(const std::filesystem::path& shard1, std::filesystem::path shard6 = {}) {
-        if (shard6.empty()) {
-            auto name = shard1.filename().string();
-            const auto at = name.rfind("-00001-of-");
-            if (at == std::string::npos) throw std::invalid_argument("supply explicit shard 6 path");
-            shard6 = shard1.parent_path() / name.replace(at + 1, 5, "00006");
+    // Without an explicit table shard, find the one shard of "<stem>-00001-of-NNNNN.gguf" that holds
+    // per_layer_token_embd.weight: 1017 keeps it in the last shard (6 of 6), 1214 in shard 3 of 7. The last shard
+    // is probed first, then 2..N-1, then shard 1; a candidate's split.no must match its file index.
+    static EngramModel open(const std::filesystem::path& shard1, std::filesystem::path shard_override = {}) {
+        auto metadata = load_metadata(shard1);
+        uint64_t shard1_splits = 0;
+        {
+            MappedFile f(shard1.string(), true);
+            shard1_splits = detail::Header(f, 0).split_count();
         }
-        return {load_metadata(shard1), EngramTable::open(shard6)};
+        if (!shard_override.empty()) {
+            uint64_t file_idx = 0, file_total = 0;
+            unsigned expected_split = kAnySplit;
+            if (detail::parse_split_suffix(shard_override.filename().string(), file_idx, file_total)) {
+                if (file_total != shard1_splits)
+                    throw std::runtime_error("shard override split.count disagrees with shard 1");
+                expected_split = unsigned(file_idx - 1);
+            }
+            auto f = std::make_shared<const MappedFile>(shard_override.string(), true);
+            detail::Header h(*f, expected_split);
+            if (h.split_count() != shard1_splits)
+                throw std::runtime_error("shard override split.count differs from shard 1");
+            const auto t = h.table_offset();
+            return {std::move(metadata), EngramTable{f, t.offset, t.tensor_type, t.row_bytes}};
+        }
+        const auto name = shard1.filename().string();
+        size_t at = 0;
+        const uint64_t n = detail::split_name_count(name, at);
+        if (!n) throw std::invalid_argument("supply the Engram table shard path explicitly");
+        if (shard1_splits != n)
+            throw std::runtime_error("split.count disagrees with the shard file name");
+        std::vector<uint64_t> order{n};
+        for (uint64_t k = 2; k < n; ++k) order.push_back(k);
+        if (n > 1) order.push_back(1);
+        for (uint64_t k : order) {
+            auto candidate = name;
+            const auto idx = std::to_string(k);
+            candidate.replace(at + 1, 5, std::string(5 - idx.size(), '0') + idx);
+            const auto path = shard1.parent_path() / candidate;
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(path, ec)) continue;
+            auto f = std::make_shared<const MappedFile>(path.string(), true);
+            detail::Header h(*f, unsigned(k - 1));
+            if (h.split_count() != n) throw std::runtime_error("split.count differs across shards: " + candidate);
+            detail::Header::TableInfo t{};
+            if (h.find_table(t)) return {std::move(metadata), EngramTable{f, t.offset, t.tensor_type, t.row_bytes}};
+        }
+        throw std::runtime_error("no shard of " + name + " holds per_layer_token_embd.weight");
     }
 };
 
@@ -358,12 +576,43 @@ inline void q5_k_dequant_row(const uint8_t* blk_176, float* dst_256) {
     }
 }
 
+// GGML ggml-quants.c::dequantize_row_iq4_nl (block_iq4_nl: F16 d + 16 packed nibbles per 32 elements).
+inline constexpr int8_t kValuesIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+inline void iq4_nl_dequant_row(const uint8_t* blk_144, float* dst_256) {
+    for (int b = 0; b < 8; ++b) {
+        const uint8_t* blk = blk_144 + 18 * b;
+        const float d = half_value(blk);
+        const uint8_t* qs = blk + 2;
+        float* y = dst_256 + 32 * b;
+        for (int j = 0; j < 16; ++j) {
+            y[j] = d * float(kValuesIq4Nl[qs[j] & 0xF]);
+            y[j + 16] = d * float(kValuesIq4Nl[qs[j] >> 4]);
+        }
+    }
+}
+
+// Distinct decoder types, so each expansion instantiation inlines its own row decoder.
+struct Q5KRow {
+    void operator()(const uint8_t* row, float* dst) const { q5_k_dequant_row(row, dst); }
+};
+struct Iq4NlRow {
+    void operator()(const uint8_t* row, float* dst) const { iq4_nl_dequant_row(row, dst); }
+};
+
+// One Engram row of either supported type.
+inline void engram_dequant_row(uint32_t tensor_type, const uint8_t* row, float* dst_256) {
+    if (tensor_type == kTypeQ5K) q5_k_dequant_row(row, dst_256);
+    else if (tensor_type == kTypeIq4Nl) iq4_nl_dequant_row(row, dst_256);
+    else throw std::invalid_argument("unsupported Engram tensor type");
+}
+
 namespace detail {
 // launch() numbers unique rows in order of first appearance. A repeated
 // index therefore always names an already expanded destination in this batch.
-template<class Index>
-inline void expand_duplicate_q5_k_rows(const uint8_t* slab, const size_t* indices, size_t count,
-                                       float* out_f32, Index* first_dst) {
+template<class Index, class Decode>
+inline void expand_duplicate_rows(const uint8_t* slab, size_t row_bytes, Decode decode, const size_t* indices,
+                                  size_t count, float* out_f32, Index* first_dst) {
     size_t seen_unique = 0;
     for (size_t i = 0; i < count; ++i) {
         const size_t u = indices[i];
@@ -371,11 +620,23 @@ inline void expand_duplicate_q5_k_rows(const uint8_t* slab, const size_t* indice
         if (u == seen_unique) {
             first_dst[u] = Index(i);
             ++seen_unique;
-            q5_k_dequant_row(slab + u * kRowBytes, dst);
+            decode(slab + u * row_bytes, dst);
         } else {
             std::memcpy(dst, out_f32 + size_t(first_dst[u]) * kWidth, kWidth * sizeof(float));
         }
     }
+}
+
+template<class Index>
+inline void expand_duplicate_q5_k_rows(const uint8_t* slab, const size_t* indices, size_t count,
+                                       float* out_f32, Index* first_dst) {
+    expand_duplicate_rows(slab, kRowBytesQ5K, Q5KRow{}, indices, count, out_f32, first_dst);
+}
+
+template<class Index>
+inline void expand_duplicate_iq4_nl_rows(const uint8_t* slab, const size_t* indices, size_t count,
+                                         float* out_f32, Index* first_dst) {
+    expand_duplicate_rows(slab, kRowBytesIq4Nl, Iq4NlRow{}, indices, count, out_f32, first_dst);
 }
 } // namespace detail
 
@@ -421,8 +682,9 @@ private:
             size_t done = 0;
             try {
                 for (size_t j = id; j < s.unique.size() && !s.cancel.load(); j += kWorkers) {
-                    const uint64_t off = table_.table_base_off + uint64_t(s.unique[j]) * kRowBytes;
-                    table_.file->read_at(s.slab.data() + j * kRowBytes, kRowBytes, off);
+                    const size_t rb = table_.row_bytes;
+                    const uint64_t off = table_.table_base_off + uint64_t(s.unique[j]) * rb;
+                    table_.file->read_at(s.slab.data() + j * rb, rb, off);
                     ++done;
                 }
                 lock.lock();
@@ -474,7 +736,7 @@ private:
             if (fresh) s.unique.push_back(rows[i]);
             s.indices[i] = it->second;
         }
-        const size_t bytes = s.unique.size() * kRowBytes;
+        const size_t bytes = s.unique.size() * table_.row_bytes;
         if (bytes > s.slab.count) s.slab.resize(bytes);
         lock.lock();
         if (stopping_ || cancel_epoch_ != epoch0) {
@@ -491,10 +753,30 @@ private:
         return s.gen;
     }
 
+    // The row type is fixed per table, so the decoder is a template argument and the hot loop has no type branch.
+    template<class Decode>
+    void expand(Slot& s, size_t count, float* out_f32, Decode decode) {
+        const size_t rb = table_.row_bytes;
+        if (s.unique.size() == count) {
+            for (size_t i = 0; i < count; ++i)
+                decode(s.slab.data() + i * rb, out_f32 + i * kWidth);
+        } else if (count <= size_t(UINT16_MAX) + 1) {
+            std::array<uint16_t, kMaxPositions * kCols> first_dst;
+            detail::expand_duplicate_rows(s.slab.data(), rb, decode, s.indices.data(), count, out_f32,
+                                          first_dst.data());
+        } else {
+            // Up to 4096 * 24 rows. Reuse consumed indices for wide destinations:
+            // u <= i and launch() rebuilds every index before the next consume.
+            detail::expand_duplicate_rows(s.slab.data(), rb, decode, s.indices.data(), count, out_f32,
+                                          s.indices.data());
+        }
+    }
+
 public:
     explicit DeepSeek41EngramReader(EngramTable table) : table_(std::move(table)) {
-        if (!table_.file || table_.table_base_off > table_.file->size ||
-            kRows * kRowBytes > table_.file->size - table_.table_base_off)
+        if (!table_.file || !engram_row_bytes(table_.tensor_type) ||
+            table_.row_bytes != engram_row_bytes(table_.tensor_type) || table_.table_base_off > table_.file->size ||
+            kRows * table_.row_bytes > table_.file->size - table_.table_base_off)
             throw std::invalid_argument("invalid Engram table extent");
         try {
             threads_.reserve(kModules * kWorkers);
@@ -548,17 +830,8 @@ public:
         lock.unlock();
         if (out_wait_ns)
             *out_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
-        if (s.unique.size() == count) {
-            for (size_t i = 0; i < count; ++i)
-                q5_k_dequant_row(s.slab.data() + i * kRowBytes, out_f32 + i * kWidth);
-        } else if (count <= size_t(UINT16_MAX) + 1) {
-            std::array<uint16_t, kMaxPositions * kCols> first_dst;
-            detail::expand_duplicate_q5_k_rows(s.slab.data(), s.indices.data(), count, out_f32, first_dst.data());
-        } else {
-            // Up to 4096 * 24 rows. Reuse consumed indices for wide destinations:
-            // u <= i and launch() rebuilds every index before the next consume.
-            detail::expand_duplicate_q5_k_rows(s.slab.data(), s.indices.data(), count, out_f32, s.indices.data());
-        }
+        if (table_.tensor_type == kTypeIq4Nl) expand(s, count, out_f32, Iq4NlRow{});
+        else expand(s, count, out_f32, Q5KRow{});
     }
 
     // Per-worker successful preads in the most recently completed batch.

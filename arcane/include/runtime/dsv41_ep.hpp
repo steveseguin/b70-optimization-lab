@@ -1583,6 +1583,8 @@ public:
 
     sycl::queue& queue(int r) const { return q(r); }
     bool overlap_enabled() const noexcept { return overlap_; }
+    // Borrowed only while on_owner_ready submits work on the in-order owner queue.
+    const sycl::half* active_owner_x_hf() const noexcept { return active_owner_x_hf_; }
     bool parallel_pull_enabled() const noexcept { return parallel_pull_; }
     bool large_direct_combine_enabled() const noexcept { return large_direct_combine_; }
     bool direct_combine_enabled() const noexcept { return direct_combine_; }
@@ -1843,7 +1845,7 @@ public:
                                            float* owner_out_dev, OnOwnerReady&& on_owner_ready,
                                            PrepareRank&& prepare_local_experts, const Ep6BlockPlacement* place = nullptr,
                                            bool fp16_x_pull = false) {
-        return exchange_impl<kTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
+        return exchange_impl<kTopK, true>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
                                     owner_shexp_dev, owner_out_dev, on_owner_ready, prepare_local_experts, place,
                                     fp16_x_pull);
     }
@@ -2185,7 +2187,7 @@ private:
         account(kExchange, t0, static_cast<size_t>(M) * TopK * row);
     }
 
-    template <int TopK, class Fn, class OnOwnerReady, class PrepareRank>
+    template <int TopK, bool Prepared = false, class Fn, class OnOwnerReady, class PrepareRank>
     Ep6RoutePlan exchange_impl(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                const float* host_weights, Fn& run_local_experts, const float* owner_shexp_dev,
                                float* owner_out_dev, OnOwnerReady& on_owner_ready,
@@ -2225,6 +2227,15 @@ private:
         const size_t x_off = off_norm_x_[ph];
         uint8_t* host_x = stage(owner_rank);
         bool exported = !fp16_x_pull && was_preexported, staged = false;
+        const auto owner_ready = [&] {
+            struct ClearView {
+                const sycl::half*& view;
+                ~ClearView() { view = nullptr; }
+            } clear{active_owner_x_hf_};
+            if (fp16_x_pull)
+                active_owner_x_hf_ = reinterpret_cast<const sycl::half*>(own(owner_rank) + x_off);
+            on_owner_ready();
+        };
         const auto active = [&](int r) { return !plan.rank_hits[r].empty(); };
         const auto remote_x = [&](int r) { return own(r) + x_off; };
         const auto prepare = [&](int r) {
@@ -2286,9 +2297,8 @@ private:
         try {
             const double tp_pre0 = profile_ep_ ? now_s() : 0.0;
             wait_phase_combine(ph);
-            if (!overlap_) on_owner_ready();
-            if (was_preexported) pre_ev.wait_and_throw();
-            else qo.wait_and_throw();  // norm_x ready, and any precomputed shared result
+            if (exported) pre_ev.wait_and_throw();
+            else qo.wait_and_throw();  // norm_x ready before packing or dispatch
             if (fp16_x_pull) {
                 const size_t n_elems = static_cast<size_t>(M) * static_cast<size_t>(kEmbd);
                 constexpr size_t kPackWg = 256u;
@@ -2303,6 +2313,7 @@ private:
                     sycl::nd_range<1>(groups * kPackWg, kPackWg),
                     gpu_route_detail::Dsv41EpPackXHalfKernel{owner_norm_x_dev, dst_hf, n_elems});
             }
+            if (!overlap_) owner_ready();
             // Prepare peers before draining qo so peer H2D metadata overlaps owner's x_hf pack;
             // keep owner's prepare_local_experts after peer prepare() so peers never wait on owner's d_meta H2D.
             for (int r = 0; r < kEpRanks; ++r) {
@@ -2320,7 +2331,10 @@ private:
                                       static_cast<int>(plan.rank_hits[owner_rank].size()));
             }
             if (overlap_) {
-                on_owner_ready();
+                // Legacy target and DSpark callbacks expect owner-ready before
+                // any local run. Prepared peers need only read-only activations.
+                const bool peers_first = Prepared && peer_first_;
+                if (!peers_first) owner_ready();
                 // A local expert can wait for pageable metadata on its in-order
                 // queue. Start every direct DMA before the first such wait.
                 if (parallel_pull_) {
@@ -2334,6 +2348,7 @@ private:
                         run(r);
                     }
                 }
+                if (peers_first) owner_ready();
                 if (active(owner_rank)) run(owner_rank);
             } else {
                 for (int r = 0; r < kEpRanks; ++r)
@@ -2459,6 +2474,9 @@ private:
     const bool coalesce_gather_ = ep6_gather_runs_enabled(std::getenv("B70_DSV41_EP_GATHER_RUNS"));
     const bool share_cand_ = env_flag_on_default_true("B70_DSV41_CAND_SHARE");
     const bool overlap_ = env_flag_on_default_true("B70_DSV41_EP_OVERLAP");
+    // Wave-20J 6x B70 ablation: peer_first=1 regressed decode -2.0% by delaying rank-0 shared_expert.
+    const bool peer_first_ = env_flag("B70_DSV41_EP_PEER_FIRST", false);
+    const sycl::half* active_owner_x_hf_ = nullptr;
     const bool parallel_pull_ = env_flag_on_default_true("B70_DSV41_EP_PARALLEL_PULL");
     const bool large_direct_combine_ = env_flag_on_default_true("B70_DSV41_EP_LARGE_DIRECT_COMBINE");
     const bool direct_combine_ = env_flag_on_default_true("B70_DSV41_EP_DIRECT_COMBINE");
