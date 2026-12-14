@@ -14,6 +14,7 @@
 
 #ifndef B70_SHARED_HOST_ONLY
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
@@ -63,6 +64,18 @@ inline void check_buffers(std::initializer_list<Span> writes, std::initializer_l
         for (auto p = writes.begin(); p != &dst; ++p) check(*p);
         for (const auto& src : reads) check(src);
     }
+}
+
+enum class F32Path { direct, slm, esimd };
+
+inline F32Path validate_matmul_f32(const float* W, const float* X, float* Y, int M, int N, int K,
+                                    const float* bias, bool slm_tiled, bool esimd_exact) {
+    require(M > 0 && N > 0 && K > 0, "DSV41 invalid matmul");
+    check_buffers({{Y, product(M, N)}}, {{W, product(N, K)}, {X, product(M, K)},
+                                        {bias, bias ? size_t(N) : 0}});
+    if (K % 64) return F32Path::direct;
+    if (esimd_exact) return F32Path::esimd;
+    return slm_tiled && M >= 5 ? F32Path::slm : F32Path::direct;
 }
 
 inline int end_pos(int pos0, int M) {
@@ -394,6 +407,123 @@ inline void launch_matmul_f32_slm(sycl::queue& q, const float* W_nk, const float
                        MatmulF32SlmExactKernel<MT>{W_nk, X_mk, Y_mn, bias_n, M, N, K, n_groups, x_slm});
     });
 }
+
+namespace es = sycl::ext::intel::esimd;
+
+// Lane zero of sum16 above. Preserve both the pairing and operand order.
+ESIMD_INLINE float esimd_sum16(es::simd<float, 16> v) {
+    es::simd<float, 8> s8 = v.select<8, 1>(0) + v.select<8, 1>(8);
+    es::simd<float, 4> s4 = s8.select<4, 1>(0) + s8.select<4, 1>(4);
+    es::simd<float, 2> s2 = s4.select<2, 1>(0) + s4.select<2, 1>(2);
+    return float(s2[0]) + float(s2[1]);
+}
+
+// VC emits mad even with -ffp-contract=off. As in tp_p2p_ink.hpp's
+// burst::rounded, an opaque zero kernel argument keeps the product rounded
+// separately without changing any of its bits.
+ESIMD_INLINE es::simd<float, 16> rounded_product(es::simd<float, 16> x, es::simd<float, 16> w,
+                                                 uint32_t zero) {
+    es::simd<float, 16> p = x * w;
+    es::simd<uint32_t, 16> bits = p.bit_cast_view<uint32_t>().read() ^ zero;
+    return bits.bit_cast_view<float>();
+}
+
+// Prefill uses GM x TM threads. Each stages one 64-float X row, then
+// computes a TM x TN register tile. GM=0 gives independent decode threads.
+template<int TM, int TN, int GM>
+struct MatmulF32EsimdExactKernel {
+    static constexpr int rows = GM ? GM * TM : TM;
+    static constexpr int cols = GM ? TM * TN : TN;
+    static constexpr int threads = GM ? rows : 1;
+    const float *W, *X;
+    float* Y;
+    const float* bias;
+    size_t M, N, K;
+    uint32_t zero;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto cached = es::properties{es::alignment<4>, es::cache_hint_L1<es::cache_hint::cached>,
+                                               es::cache_hint_L2<es::cache_hint::cached>};
+        constexpr unsigned row_bytes = 64 * sizeof(float);
+        if constexpr (GM) es::slm_init<2 * rows * row_bytes>();
+        const unsigned tid = it.get_local_linear_id();
+        const size_t base = it.get_group(0) * rows;
+        const unsigned rm = (tid / TM) * TM;
+        const size_t m = base + rm, n = it.get_group(1) * cols + (tid % TM) * TN;
+        es::simd<float, 16> acc[TM][TN];
+#pragma unroll
+        for (int i = 0; i < TM; ++i) {
+#pragma unroll
+            for (int j = 0; j < TN; ++j) acc[i][j] = 0.0f;
+        }
+
+        // Give short batches several independent loads in flight. No K
+        // splitting: each lane has one chain all the way through the dot.
+        constexpr int unroll_k = GM ? 1 : 4;
+#pragma unroll(unroll_k)
+        for (size_t k = 0; k < K; k += 64) {
+            es::simd<float, 64> w[TN], x[TM];
+#pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                // Redirect inactive tail loads to a valid row. Only live
+                // outputs are stored, and all threads reach every barrier.
+                const size_t col = n + j < N ? n + j : 0;
+                w[j] = es::block_load<float, 64>(W + col * K + k, cached);
+            }
+            if constexpr (GM) {
+                // Alternate banks: the next barrier retires all reads of
+                // this bank before it can be reused two iterations later.
+                const unsigned bank = (k & 64) ? rows * row_bytes : 0;
+                const size_t row = base + tid < M ? base + tid : 0;
+                es::slm_block_store<float, 64>(bank + tid * row_bytes,
+                    es::block_load<float, 64>(X + row * K + k, cached));
+                es::barrier();
+#pragma unroll
+                for (int i = 0; i < TM; ++i)
+                    x[i] = es::slm_block_load<float, 64>(bank + (rm + i) * row_bytes);
+            } else {
+#pragma unroll
+                for (int i = 0; i < TM; ++i)
+                    x[i] = es::block_load<float, 64>(X + (m + i < M ? m + i : m) * K + k, cached);
+            }
+#pragma unroll
+            for (int s = 0; s < 64; s += 16) {
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+#pragma unroll
+                    for (int j = 0; j < TN; ++j)
+                        acc[i][j] += rounded_product(x[i].template select<16, 1>(s),
+                                                     w[j].template select<16, 1>(s), zero);
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            if (n + j >= N) continue;
+            const float b = bias ? bias[n + j] : 0.0f;
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                if (m + i >= M) continue;
+                const float v = esimd_sum16(acc[i][j]);
+                Y[(m + i) * N + n + j] = bias ? v + b : v;
+            }
+        }
+    }
+};
+
+template<int TM, int TN, int GM>
+inline void launch_matmul_f32_esimd(sycl::queue& q, const float* W, const float* X, float* Y,
+                                    size_t M, size_t N, size_t K, const float* bias) {
+    using Tile = MatmulF32EsimdExactKernel<TM, TN, GM>;
+    const size_t mg = (M + Tile::rows - 1) / Tile::rows;
+    const size_t ng = (N + Tile::cols - 1) / Tile::cols;
+    q.parallel_for(sycl::nd_range<2>{{mg, ng * Tile::threads}, {1, Tile::threads}},
+                   Tile{W, X, Y, bias, M, N, K, 0u});
+}
 } // namespace detail
 
 inline void rms_norm_f32(sycl::queue& q, const float* x, const float* w, float* y,
@@ -422,13 +552,21 @@ inline void scale_f32(sycl::queue& q, float* x, size_t n, float scale) {
 }
 
 inline void matmul_f32_f32acc(sycl::queue& q, const float* W_nk, const float* X_mk, float* Y_mn,
-                              int M, int N, int K, const float* bias_n = nullptr, bool slm_tiled = false) {
+                              int M, int N, int K, const float* bias_n = nullptr,
+                              bool slm_tiled = false, bool esimd_exact = false) {
     detail::ordered(q);
-    detail::require(M > 0 && N > 0 && K > 0, "DSV41 invalid matmul");
-    const size_t outputs = detail::product(M, N);
-    detail::check_buffers({{Y_mn, outputs}}, {{W_nk, detail::product(N, K)}, {X_mk, detail::product(M, K)},
-                                             {bias_n, bias_n ? size_t(N) : 0}});
-    if (slm_tiled && M >= 5 && (K % 64) == 0) {
+    const auto path = detail::validate_matmul_f32(W_nk, X_mk, Y_mn, M, N, K, bias_n, slm_tiled, esimd_exact);
+    if (path == detail::F32Path::esimd) {
+        using detail::launch_matmul_f32_esimd;
+        if (M < 16) {
+            if (M == 1 || N < 64) return launch_matmul_f32_esimd<1, 1, 0>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
+            return launch_matmul_f32_esimd<2, 1, 0>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
+        }
+        if (N <= 64) return launch_matmul_f32_esimd<2, 1, 2>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
+        if (M < 64) return launch_matmul_f32_esimd<2, 2, 4>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
+        return launch_matmul_f32_esimd<4, 4, 4>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
+    }
+    if (path == detail::F32Path::slm) {
         if (M <= 8) return detail::launch_matmul_f32_slm<8>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
         if (M <= 16) return detail::launch_matmul_f32_slm<16>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
         return detail::launch_matmul_f32_slm<32>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
