@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "adaptive_mtp_config.hpp"
+#include "dispatch_m.hpp"
 
 #ifndef B70_SHARED_HOST_ONLY
   #include "device.hpp"
@@ -2560,8 +2561,29 @@ inline void launch_gqa_flash_decode_256_nsg(
     if (n_splits > 32) n_splits = 32;
 
     if (n_splits > 1) {
-        const size_t need = static_cast<size_t>(M) * static_cast<size_t>(n_heads) * static_cast<size_t>(n_splits) * (256u + 2u);
-        if (split_scratch == nullptr || split_scratch_floats < need) {
+        const size_t row_need = static_cast<size_t>(n_heads) * static_cast<size_t>(n_splits) * (256u + 2u);
+        const size_t need = static_cast<size_t>(M) * row_need;
+        if (split_scratch != nullptr && split_scratch_floats < need) {
+            if constexpr (!TREE) {
+                if (detail::verify_mode_flag() && M > 1 &&
+                    split_scratch_floats >= static_cast<size_t>(n_heads) * 2u * (256u + 2u)) {
+                    const int chunk_m = (split_scratch_floats >= row_need)
+                        ? std::max(1, static_cast<int>(split_scratch_floats / row_need))
+                        : 1;
+                    for (int off = 0; off < M; off += chunk_m) {
+                        const int sub_m = std::min(chunk_m, M - off);
+                        launch_gqa_flash_decode_256_nsg<Q8_KV, NSG, false>(
+                            q, Q + static_cast<size_t>(off) * n_heads * 256u,
+                            k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
+                            out + static_cast<size_t>(off) * n_heads * 256u,
+                            split_scratch, split_scratch_floats,
+                            sub_m, pos0 + off, n_heads, n_kv_heads, scale);
+                    }
+                    return;
+                }
+            }
+            n_splits = 1;
+        } else if (split_scratch == nullptr) {
             n_splits = 1;
         }
     }
@@ -2686,10 +2708,22 @@ inline void launch_gqa_attn_impl(
     static const bool use_flash_dec = env_flag("B70_FLASH_DECODE", true);
     if (use_flash_dec && head_dim == 256 && swa_window == 0 &&
         (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 4) == 0 &&
-        (split_scratch != nullptr || M * (n_heads / 4) >= 32)) {
+        (split_scratch != nullptr || (dispatch_m(M) * (n_heads / 4) >= 32))) {
         launch_gqa_flash_decode_256<Q8_KV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
+        return;
+    }
+    if (M > 1 && M <= 8 && pos0 >= 0 && swa_window >= 0 &&
+        detail::gqa_splitk_enabled() && detail::gqa_splitk_straddles_128(pos0, M, swa_window)) {
+        for (int m = 0; m < M; ++m) {
+            launch_gqa_attn_impl<Q8_KV>(
+                q, Q + static_cast<size_t>(m) * n_heads * head_dim,
+                k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
+                out + static_cast<size_t>(m) * n_heads * head_dim,
+                1, pos0 + m, n_heads, n_kv_heads, head_dim, scale, swa_window,
+                split_scratch, split_scratch_floats);
+        }
         return;
     }
     if (launch_gqa_splitk_if_applicable<Q8_KV>(

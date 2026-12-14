@@ -1751,10 +1751,13 @@ private:
             }
             const bool ignore_merges = (pre_type == "minicpm5" || pre_type == "lfm2");
             if (!ignore_merges && seg.size() >= 4096) {
-                // Off by default. 1 probes every eligible piece, 2 backs off on misses.
+                // #405 ship-gate winner: adaptive periodic-retry memo (2) on by default;
+                // ARCANE_TOK_SEGMENT_MEMO=0 disables and 1 forces fixed 64-slot memo.
                 const char* mode = std::getenv("ARCANE_TOK_SEGMENT_MEMO");
-                if (mode && (std::strcmp(mode, "1") == 0 || std::strcmp(mode, "2") == 0)) {
-                    encode_memoized_spans(seg, spans, out, mode[0] == '2');
+                const int memo_mode = (!mode || !mode[0] || std::strcmp(mode, "2") == 0) ? 2
+                                    : (std::strcmp(mode, "1") == 0) ? 1 : 0;
+                if (memo_mode > 0) {
+                    encode_memoized_spans(seg, spans, out, memo_mode == 2);
                     return;
                 }
             }

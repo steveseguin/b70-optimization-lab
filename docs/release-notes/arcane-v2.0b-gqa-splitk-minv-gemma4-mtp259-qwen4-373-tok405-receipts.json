@@ -1,0 +1,249 @@
+{
+  "wave": "Wave-20B",
+  "version": "v2.0b",
+  "timestamp_utc": "2026-12-14T08:52:20+00:00",
+  "git_rev": "793da8af75",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_sha256": "3e2f3c9748302965a33085861a4fd7e531d49011f2877d0c9405419d4510c0fa",
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "ze_info_zebins": 52,
+    "ze_info_spills": 0,
+    "gqa_splitk_and_flash_decode_grf128_zero_spill": true,
+    "tu_boundary_violations": 0
+  },
+  "track_a_gqa_splitk_m_invariance_fix": {
+    "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP",
+    "mode": "lossless",
+    "kv": "f16",
+    "files": [
+      "arcane/include/kernels/attention/xe2_gqa_splitk.hpp",
+      "arcane/include/kernels/norm_hc/xe2_ops.hpp",
+      "arcane/tests/test_gqa_splitk_minvariance_gpu.cpp"
+    ],
+    "card5_minvariance_cases_passed": 105,
+    "max_ulp_diff": 0,
+    "exact_0ulp_minvariance": true,
+    "root_cause": "B70_GQA_SPLITK batched speculative verify M>1 summed KV partials across fixed/straddled splits differently from sequential M=1 decode, fixed via position-major canonical reductions + bounded 8 MiB scratch chunking",
+    "long_2k_speedup_with_splitk": {
+      "cards": "1x",
+      "prefill_tokens": 2382,
+      "k3_splitk_off_tok_s": 66.63,
+      "k3_splitk_on_tok_s": 149.63,
+      "k4_splitk_on_tok_s": 155.18,
+      "k0_splitk_on_tok_s": 75.12,
+      "parity_sha16": "8cee7be91e3b88c8",
+      "exact_0ulp_parity": true
+    },
+    "total_new_gpu_faults": 0
+  },
+  "track_a1_gemma4_mtp_depth_and_p2p": {
+    "issues": ["#259", "#240"],
+    "model": "Gemma-4 26B-A4B UD-Q8_K_XL + Q4_0-MTP",
+    "mode": "lossless",
+    "kv": "f16",
+    "ctx": 8192,
+    "all_sha_match_k0_greedy_and_temp06_seed42": true,
+    "temp10_seed42_parity": {
+      "cards": "1x",
+      "differs_from_greedy": true,
+      "k0_equal_k3_equal_k4": true,
+      "k0_tok_s": 70.9,
+      "k3_tok_s": 124.71,
+      "k4_tok_s": 125.02
+    },
+    "single_card": {
+      "cards": "1x",
+      "nodraft_code_tok_s": 76.06,
+      "nodraft_prose_tok_s": 76.25,
+      "nodraft_tool_json_tok_s": 75.68,
+      "cap256_greedy": {
+        "code_k0_tok_s": 76.27,
+        "code_k3_tok_s": 137.07,
+        "code_k4_tok_s": 148.41,
+        "long_2k_k0_tok_s": 75.12,
+        "long_2k_k3_tok_s": 149.63,
+        "long_2k_k4_tok_s": 155.18,
+        "prose_k0_tok_s": 76.52,
+        "prose_k3_tok_s": 170.28,
+        "prose_k4_tok_s": 180.69,
+        "tool_json_k0_tok_s": 75.92,
+        "tool_json_k3_tok_s": 165.72,
+        "tool_json_k4_tok_s": 175.93
+      },
+      "cap32_greedy": {
+        "code_k3_tok_s": 110.44,
+        "code_k4_tok_s": 107.67,
+        "prose_k3_tok_s": 142.16,
+        "prose_k4_tok_s": 140.66,
+        "tool_json_k3_tok_s": 138.36,
+        "tool_json_k4_tok_s": 136.26
+      },
+      "cap8_greedy": {
+        "code_k1_tok_s": 88.04,
+        "prose_k1_tok_s": 94.51,
+        "tool_json_k1_tok_s": 109.55
+      }
+    },
+    "two_card": {
+      "cards": "2x",
+      "p2p_vs_nop2p_exact_0ulp": true,
+      "p2p_auto_cap256_greedy": {
+        "code_k0_tok_s": 94.77,
+        "code_k3_tok_s": 146.81,
+        "code_k4_tok_s": 190.81,
+        "prose_k0_tok_s": 95.03,
+        "prose_k3_tok_s": 204.53,
+        "prose_k4_tok_s": 215.94,
+        "tool_json_k0_tok_s": 94.3,
+        "tool_json_k3_tok_s": 199.06,
+        "tool_json_k4_tok_s": 212.16
+      },
+      "nop2p_cap256_greedy": {
+        "code_k0_tok_s": 87.97,
+        "code_k3_tok_s": 138.53,
+        "code_k4_tok_s": 180.38,
+        "prose_k0_tok_s": 88.19,
+        "prose_k3_tok_s": 191.85,
+        "prose_k4_tok_s": 202.32,
+        "tool_json_k0_tok_s": 87.39,
+        "tool_json_k3_tok_s": 187.22,
+        "tool_json_k4_tok_s": 199.63
+      }
+    },
+    "issue_240_b70_prof_gemma4_argmax": {
+      "cards": "1x",
+      "nodraft_M1_argmax_sample_ms": 0.191,
+      "spec3_argmax_sample_ms": 0.197,
+      "parked_near_1pct_threshold": true
+    },
+    "tp2_b70_prof_gemma4_mtp_breakdown": {
+      "cards": "2x",
+      "argmax_sample_ms": 0.33,
+      "mtp_draft_lmhead_ms": 2.127,
+      "mtp_draft_layers_ms": 1.543,
+      "tp_allreduce_ms": 1.302
+    },
+    "total_new_gpu_faults": 0
+  },
+  "track_a2_qwen4_p2p_and_draft_policy": {
+    "issues": ["#373", "#363"],
+    "model": "Qwen4-35B-A3B-XeBit4 + DFlash-2",
+    "mode": "lossless",
+    "kv": "f16",
+    "p2p_abba": {
+      "all_golden_0ulp_exact": true,
+      "tp2": {
+        "cards": "2x",
+        "p2p_auto_mean_tok_s": 372.79,
+        "p2p_off_mean_tok_s": 309.76,
+        "p2p_auto_code_tok_s": 466.62,
+        "p2p_auto_math_tok_s": 386.23,
+        "p2p_auto_prose_tok_s": 265.52,
+        "prof_p2p_wall_ms": 11.937,
+        "prof_nop2p_wall_ms": 16.297
+      },
+      "tp4": {
+        "cards": "4x",
+        "p2p_auto_mean_tok_s": 438.42,
+        "p2p_off_mean_tok_s": 319.42,
+        "p2p_auto_code_tok_s": 582.21,
+        "p2p_auto_math_tok_s": 412.42,
+        "p2p_auto_prose_tok_s": 320.63,
+        "prof_p2p_wall_ms": 9.552,
+        "prof_nop2p_wall_ms": 14.057,
+        "prof_p2p_hc_fused_ms": 1.046,
+        "prof_p2p_allreduce_moe_ms": 1.013,
+        "prof_p2p_allreduce_attn_ms": 1.001
+      }
+    },
+    "draft_policy_matrix": {
+      "all_golden_0ulp_exact": true,
+      "tp1": {
+        "cards": "1x",
+        "code_k0_tok_s": 160.46,
+        "code_k3_fixed_tok_s": 335.67,
+        "code_k5_fixed_tok_s": 363.16,
+        "code_k7_fixed_tok_s": 387.88,
+        "code_k7_adapt_tok_s": 392.99,
+        "math_k3_fixed_tok_s": 264.27,
+        "math_k5_fixed_tok_s": 269.92,
+        "math_k7_adapt_tok_s": 268.53,
+        "prose_k3_fixed_tok_s": 214.47,
+        "prose_k5_fixed_tok_s": 201.88,
+        "prose_k7_fixed_tok_s": 180.12,
+        "prose_k7_adapt_tok_s": 210.19,
+        "chat_k3_fixed_tok_s": 215.73,
+        "chat_k7_adapt_tok_s": 206.42,
+        "chat_k7_fixed_tok_s": 181.95,
+        "debug_chat_k3_fixed_tok_s": 187.42,
+        "debug_chat_k7_adapt_tok_s": 180.44,
+        "debug_chat_k7_fixed_tok_s": 160.0
+      },
+      "tp4": {
+        "cards": "4x",
+        "code_k0_tok_s": 221.37,
+        "code_k3_fixed_tok_s": 515.52,
+        "code_k5_fixed_tok_s": 571.51,
+        "code_k7_fixed_tok_s": 588.57,
+        "code_k7_adapt_tok_s": 597.67,
+        "math_k3_fixed_tok_s": 414.5,
+        "math_k5_fixed_tok_s": 422.52,
+        "math_k7_adapt_tok_s": 413.51,
+        "prose_k3_fixed_tok_s": 338.17,
+        "prose_k5_fixed_tok_s": 310.69,
+        "prose_k7_fixed_tok_s": 269.77,
+        "prose_k7_adapt_tok_s": 321.77,
+        "chat_k3_fixed_tok_s": 338.96,
+        "chat_k7_adapt_tok_s": 332.53,
+        "chat_k7_fixed_tok_s": 297.52,
+        "debug_chat_k3_fixed_tok_s": 301.32,
+        "debug_chat_k5_fixed_tok_s": 301.34,
+        "debug_chat_k7_adapt_tok_s": 290.61,
+        "debug_chat_k7_fixed_tok_s": 266.44
+      }
+    },
+    "total_new_gpu_faults": 0
+  },
+  "track_b1_tokenizer_segment_memo_405": {
+    "issue": "#405",
+    "file": "arcane/include/loaders/tokenizer.hpp",
+    "default_promoted": "ARCANE_TOK_SEGMENT_MEMO=2 (adaptive)",
+    "cpu_benchmark_rows": 252,
+    "exact_token_id_cells_84_of_84": true,
+    "asan_ubsan_36_of_36_pass": true,
+    "gguf_e0_128k_tool_wrappers_m0_ms": 14.393,
+    "gguf_e0_128k_tool_wrappers_m2_ms": 5.309,
+    "gguf_e0_128k_repeated_code_m0_ms": 18.735,
+    "gguf_e0_128k_repeated_code_m2_ms": 8.96,
+    "gguf_e0_128k_prose_m0_ms": 27.252,
+    "gguf_e0_128k_prose_m2_ms": 15.118,
+    "gguf_e0_128k_cjk_m0_ms": 12.858,
+    "gguf_e0_128k_cjk_m2_ms": 6.6,
+    "gguf_e0_128k_diverse_prefix_rep_suffix_m0_ms": 17.861,
+    "gguf_e0_128k_diverse_prefix_rep_suffix_m2_ms": 9.275,
+    "gguf_e0_128k_random_unique_m0_ms": 17.888,
+    "gguf_e0_128k_random_unique_m2_ms": 17.598,
+    "live_qwen4_30k_serve": {
+      "cards": "1x",
+      "input_tokens": 29709,
+      "encode_m0_ms": 14.22,
+      "encode_m2_ms": 11.52,
+      "exact_29709_ids_and_16_gen_match": true
+    },
+    "total_new_gpu_faults": 0
+  },
+  "track_b2_json_mask_401_parked": {
+    "issue": "#401",
+    "file": "arcane/include/loaders/json_schema_mask.hpp",
+    "promoted": false,
+    "decision": "parked_unchanged_sub_1pct_gpu_step",
+    "probe_rows_31_pairs_512_steps": true,
+    "all_hits_cached_256_copy_us": 40.02,
+    "all_hits_cached_256_read_us": 37.95,
+    "all_misses_branched_ms": 1.712,
+    "reason": "Simulated decode hits ~157/512 and read-through saves 0.3-7.5 us (<0.1% of a 9.5-12 ms GPU step), so extra complexity is not justified"
+  }
+}

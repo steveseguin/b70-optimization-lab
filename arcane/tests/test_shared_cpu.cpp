@@ -6475,7 +6475,7 @@ static void test_tokenizer_segment_memo() {
     std::string text;
     for (int i = 0; i < 512; ++i) text += " ab zz a b";
     wave8v::EnvGuard memo("ARCANE_TOK_SEGMENT_MEMO");
-    for (const char* mode : {"0", "1", "2"}) {
+    for (const char* mode : {static_cast<const char*>(nullptr), "", "false", "0", "1", "2"}) {
         memo.set(mode);
         for (int id : {2, 3, 2}) {
             std::vector<int32_t> expected;

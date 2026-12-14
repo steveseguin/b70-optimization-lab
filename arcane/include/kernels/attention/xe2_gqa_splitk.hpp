@@ -25,10 +25,43 @@ inline bool gqa_splitk_enabled() {
     return enabled;
 }
 
+inline constexpr int kGqaSplitkMaxSplits = 32;
+inline constexpr int kGqaSplitkMinKeys = 64;
+inline constexpr int kGqaSplitkNsg = 8;
+inline constexpr size_t kGqaSplitkRowCapFloats = 2u * 1024u * 1024u; // 8 MiB/device cap (never grows ScratchPool)
+
+// Exact M=1 split count for one query row with active history length `row_len` (`end - start`).
+// Keeping split count and partition boundaries a function ONLY of `row_len` preserves 0-ULP M-invariance
+// across M=1 serial decode and M=2..8 speculative verify.
+inline constexpr int gqa_splitk_row_splits(int row_len, int n_heads, int hd) noexcept {
+    if (row_len < 128 || n_heads <= 0 || hd <= 0) return 0;
+    const size_t min_floats = static_cast<size_t>(n_heads) * static_cast<size_t>(hd + 2);
+    if (min_floats > kGqaSplitkRowCapFloats) return 0;
+    const int head_groups = (n_heads + kGqaSplitkNsg - 1) / kGqaSplitkNsg;
+    int splits = std::min(kGqaSplitkMaxSplits, std::max(1, (128 + head_groups - 1) / head_groups));
+    splits = std::min(splits, std::max(1, row_len / kGqaSplitkMinKeys));
+    splits = std::min(splits, static_cast<int>(kGqaSplitkRowCapFloats / min_floats));
+    return std::max(1, splits);
+}
+
+inline constexpr bool gqa_splitk_straddles_128(int pos0, int M, int swa_window) noexcept {
+    if (M <= 1 || pos0 < 0 || swa_window < 0 || pos0 > std::numeric_limits<int>::max() - M) return false;
+    bool has_splitk = false;
+    bool missing_splitk = false;
+    for (int m = 0; m < M; ++m) {
+        const int64_t end = static_cast<int64_t>(pos0) + m + 1;
+        const int64_t start = (swa_window > 0 && end > swa_window) ? end - swa_window : 0;
+        const int64_t row_len = end - start;
+        if (row_len >= 128) has_splitk = true;
+        else missing_splitk = true;
+    }
+    return has_splitk && missing_splitk;
+}
+
 template <bool Q8_KV, int HD>
 struct GqaSplitKPartKernel {
     static constexpr int SG = 16;
-    static constexpr int NSG = 8;
+    static constexpr int NSG = kGqaSplitkNsg;
     static constexpr int CHUNKS = HD / (SG * 8);
 
     const float* Q;
@@ -40,7 +73,7 @@ struct GqaSplitKPartKernel {
     const sycl::half* v_sc;
     float* part_o;
     float* part_ms;
-    int M, pos0, n_heads, n_kv_heads, gqa_ratio, n_splits, block, swa_window;
+    int M, pos0, n_heads, n_kv_heads, gqa_ratio, n_splits, swa_window;
     float scale;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -65,10 +98,16 @@ struct GqaSplitKPartKernel {
 
         const int kvh = h / gqa_ratio;
         const size_t head_idx = static_cast<size_t>(m) * n_heads + h;
-        const int end = pos0 + m + 1;
-        const int start = (swa_window > 0 && end > swa_window) ? end - swa_window : 0;
-        const int k0 = start + sp * block;
-        const int k1 = std::min(end, k0 + block);
+        const int64_t end = static_cast<int64_t>(pos0) + m + 1;
+        const int64_t start = (swa_window > 0 && end > swa_window) ? end - swa_window : 0;
+        const int64_t row_len = end - start;
+        const int row_len_i = row_len > std::numeric_limits<int>::max()
+                            ? std::numeric_limits<int>::max()
+                            : static_cast<int>(row_len);
+        const int row_splits = gqa_splitk_row_splits(row_len_i, n_heads, HD);
+        const int64_t row_block = (row_splits > 0) ? ((row_len + row_splits - 1) / row_splits) : 0;
+        const int64_t k0 = start + static_cast<int64_t>(sp) * row_block;
+        const int64_t k1 = (sp < row_splits) ? std::min(end, k0 + row_block) : k0;
         const size_t part_idx = head_idx * n_splits + sp;
         float* po = part_o + part_idx * HD;
 
@@ -103,7 +142,7 @@ struct GqaSplitKPartKernel {
         const int kv_dim = n_kv_heads * HD;
         const int kv_blks = kv_dim / 32;
         constexpr int hd_blks = HD / 32;
-        for (int t = k0; t < k1; ++t) {
+        for (int64_t t = k0; t < k1; ++t) {
             const size_t kv_off = static_cast<size_t>(t) * kv_dim + static_cast<size_t>(kvh) * HD;
             float dot = 0.0f;
             h8 vf16[CHUNKS];
@@ -297,6 +336,7 @@ struct GqaSplitKScratchPool {
                     if (e->dev == dev && e->ctx == ctx) { found = e.get(); break; }
                 }
                 if (!found) continue;
+                if (found->queue != *wait_q) continue;
                 if (found->cap < floats) {
                     if (found->ptr) {
                         sycl::free(found->ptr, found->ctx);
@@ -331,34 +371,49 @@ inline bool launch_gqa_splitk_hd(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads,
     float scale, int swa_window) {
-    constexpr int MAX_SPLITS = 32;
-    constexpr int MIN_KEYS = 64;
-    constexpr int NSG = 8;
-    constexpr size_t MAX_SCRATCH_FLOATS = 2u * 1024u * 1024u; // 8 MiB/device
-    const int end_max = pos0 + M;
-    const int max_len = (swa_window > 0) ? std::min(end_max, swa_window) : end_max;
-    const size_t min_floats = static_cast<size_t>(M) * n_heads * (HD + 2);
-    if (max_len < 128 || min_floats > MAX_SCRATCH_FLOATS) return false;
-    const int head_groups = (n_heads + NSG - 1) / NSG;
-    int splits = std::min(MAX_SPLITS, std::max(1, (128 + M * head_groups - 1) / (M * head_groups)));
-    splits = std::min(splits, std::max(1, max_len / MIN_KEYS));
-    splits = std::min(splits, static_cast<int>(MAX_SCRATCH_FLOATS / min_floats));
-    splits = std::max(1, splits);
-    const int block = (max_len + splits - 1) / splits;
+    int max_splits = 0;
+    int min_splits = std::numeric_limits<int>::max();
+    for (int m = 0; m < M; ++m) {
+        const int64_t end = static_cast<int64_t>(pos0) + m + 1;
+        const int64_t start = (swa_window > 0 && end > swa_window) ? end - swa_window : 0;
+        const int64_t rl = end - start;
+        const int rl_i = rl > std::numeric_limits<int>::max() ? std::numeric_limits<int>::max() : static_cast<int>(rl);
+        const int rs = gqa_splitk_row_splits(rl_i, n_heads, HD);
+        max_splits = std::max(max_splits, rs);
+        min_splits = std::min(min_splits, rs);
+    }
+    if (min_splits <= 0 || max_splits <= 0) return false;
     const size_t heads = static_cast<size_t>(M) * n_heads;
-    const size_t part_o_floats = heads * splits * HD;
-    float* scratch = gqa_splitk_scratch_pool().acquire(q, heads * splits * (HD + 2));
+    const size_t row_floats = static_cast<size_t>(n_heads) * static_cast<size_t>(max_splits) * (HD + 2);
+    const size_t total_floats = static_cast<size_t>(M) * row_floats;
+    if (M > 1 && total_floats > kGqaSplitkRowCapFloats) {
+        const int chunk_m = std::max(1, static_cast<int>(kGqaSplitkRowCapFloats / row_floats));
+        for (int off = 0; off < M; off += chunk_m) {
+            const int sub_m = std::min(chunk_m, M - off);
+            if (!launch_gqa_splitk_hd<Q8_KV, HD>(
+                    q, Q + static_cast<size_t>(off) * n_heads * HD,
+                    k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
+                    out + static_cast<size_t>(off) * n_heads * HD,
+                    sub_m, pos0 + off, n_heads, n_kv_heads, scale, swa_window)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const int head_groups = (n_heads + kGqaSplitkNsg - 1) / kGqaSplitkNsg;
+    const size_t part_o_floats = heads * static_cast<size_t>(max_splits) * HD;
+    float* scratch = gqa_splitk_scratch_pool().acquire(q, total_floats);
     float* part_o = scratch;
     float* part_ms = scratch + part_o_floats;
     const int gqa_ratio = n_heads / n_kv_heads;
 
     prof_emit(q.parallel_for(
-        sycl::nd_range<1>(static_cast<size_t>(M) * head_groups * splits * NSG * 16, NSG * 16),
+        sycl::nd_range<1>(static_cast<size_t>(M) * head_groups * max_splits * kGqaSplitkNsg * 16, kGqaSplitkNsg * 16),
         GqaSplitKPartKernel<Q8_KV, HD>{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            part_o, part_ms, M, pos0, n_heads, n_kv_heads, gqa_ratio, splits, block, swa_window, scale}));
+            part_o, part_ms, M, pos0, n_heads, n_kv_heads, gqa_ratio, max_splits, swa_window, scale}));
     prof_emit(q.parallel_for(
-        sycl::nd_range<1>(static_cast<size_t>(M) * head_groups * NSG * 16, NSG * 16),
-        GqaSplitKMergeKernel<HD>{part_o, part_ms, out, n_heads, splits}));
+        sycl::nd_range<1>(static_cast<size_t>(M) * head_groups * kGqaSplitkNsg * 16, kGqaSplitkNsg * 16),
+        GqaSplitKMergeKernel<HD>{part_o, part_ms, out, n_heads, max_splits}));
     return true;
 }
 
