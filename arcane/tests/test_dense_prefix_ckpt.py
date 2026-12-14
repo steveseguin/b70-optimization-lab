@@ -336,6 +336,14 @@ static void gguf_revision(const fs::path& root, const std::string& rev_a, const 
 }
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--store-race-writer") {
+        const std::vector<uint8_t> header(4), payload(1000);
+        const int32_t token = 1;
+        pc::Store store({argv[2], pc::Store::entry_bytes(header.size(), 1, payload.size())});
+        const auto result = store.save(header, argv[3], &token, 1, payload.data(), payload.size());
+        std::printf("bytes=%" PRIu64 " evicted=%d\n", result.file_bytes, result.evicted);
+        return result.error.empty() && result.file_bytes == 1040 ? 0 : 1;
+    }
     sha_differential();
     // 1. Strict id validation
     assert(pc::id_error("chat_01.v2-a").empty());
@@ -759,6 +767,47 @@ class DensePrefixCkptOfflineTests(unittest.TestCase):
                        "-fno-sanitize-recover=undefined"],
     }
 
+    def _check_concurrent_budget(self, exe: Path, td: Path) -> None:
+        # Independently hold the directory's native lock. Both workers must finish
+        # staging while held, but neither may publish until the parent releases it.
+        import fcntl
+
+        cache = td / "shared-cache"
+        cache.mkdir()
+        children = []
+        try:
+            with (cache / ".arcane-prefix-cache.lock").open("wb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                for key in ("a", "b"):
+                    children.append(subprocess.Popen(
+                        [str(exe), "--store-race-writer", str(cache), key],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    ))
+                deadline = time.monotonic() + 10
+                while len(list(cache.glob("*.tmp.*"))) != 2:
+                    self.assertTrue(all(p.poll() is None for p in children),
+                                    "a worker finished before the native lock was released")
+                    self.assertLess(time.monotonic(), deadline, "both workers must stage before taking the lock")
+                    time.sleep(0.01)
+                self.assertEqual(list(cache.glob("ckpt_*.arcpckp")), [])
+                for worker in children:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        worker.wait(timeout=0.1)
+            replies = []
+            for worker in children:
+                out, err = worker.communicate(timeout=10)
+                self.assertEqual(worker.returncode, 0, msg=err)
+                replies.append(out.strip())
+            self.assertCountEqual(replies, ["bytes=1040 evicted=0", "bytes=1040 evicted=1"])
+            committed = list(cache.glob("ckpt_*.arcpckp"))
+            self.assertEqual([p.stat().st_size for p in committed], [1040])
+            self.assertEqual(list(cache.glob("*.tmp.*")), [])
+        finally:
+            for worker in children:
+                if worker.poll() is None:
+                    worker.kill()
+                worker.communicate()
+
     def _run(self, flavour: str) -> None:
         compiler = os.environ.get("CXX_HOST") or shutil.which("g++") or shutil.which("clang++")
         if not compiler:
@@ -788,6 +837,8 @@ class DensePrefixCkptOfflineTests(unittest.TestCase):
             self.assertIn("PASS legacy format-1 entry -> option_mismatch", res.stdout)
             self.assertIn("PASS same-layout GGUF revision -> model_mismatch, same revision -> hit", res.stdout)
             self.assertIn("PASS C++ host dense_prefix_ckpt unit tests", res.stdout)
+            if flavour == "O2" and sys.platform == "linux":
+                self._check_concurrent_budget(exe, tdp)
 
     def test_cpp_host_store_and_session_O2(self) -> None:
         self._run("O2")
