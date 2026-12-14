@@ -135,6 +135,7 @@
               this.offset = 0;
             }
           }
+          if (written) this.port.postMessage(written);
           return true;
         }
       }
@@ -143,9 +144,7 @@
 
     const el = (id) => document.getElementById(id);
     let currentBlobUrl = null;
-    let activeAbort = null;
-    let audioCtx = null;
-    let workletNode = null;
+    let activeStream = null;
 
     function setStatus(msg, isError = false) {
       const node = el('status');
@@ -185,22 +184,74 @@
       }
     }
 
-    async function ensureWorklet(sampleRate) {
-      if (!audioCtx || audioCtx.sampleRate !== sampleRate) {
-        if (audioCtx) await audioCtx.close();
-        audioCtx = new AudioContext({ sampleRate });
-        const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: 'application/javascript' }));
-        await audioCtx.audioWorklet.addModule(blobUrl);
-        URL.revokeObjectURL(blobUrl);
-        workletNode = new AudioWorkletNode(audioCtx, 'arcane-pcm-ring', {
-          numberOfInputs: 0,
-          numberOfOutputs: 1,
-          outputChannelCount: [1],
-        });
-        workletNode.connect(audioCtx.destination);
+    async function openWorklet(session, rate) {
+      const context = session.context = new AudioContext({ sampleRate: rate });
+      const url = URL.createObjectURL(new Blob([WORKLET_CODE], { type: 'application/javascript' }));
+      try {
+        await context.audioWorklet.addModule(url);
+      } finally {
+        URL.revokeObjectURL(url);
       }
-      if (audioCtx.state === 'suspended') await audioCtx.resume();
-      workletNode.port.postMessage('clear');
+      session.ctrl.signal.throwIfAborted();
+      const node = session.node = new AudioWorkletNode(context, 'arcane-pcm-ring', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      });
+      node.port.onmessage = ({ data }) => {
+        if (session.ctrl.signal.aborted || !Number.isInteger(data) || data <= 0) return;
+        session.pending = Math.max(0, session.pending - data);
+        session.wake?.();
+      };
+      node.connect(context.destination);
+      if (context.state === 'suspended') await context.resume();
+      session.ctrl.signal.throwIfAborted();
+    }
+
+    async function waitForFrames(session, limit) {
+      const signal = session.ctrl.signal;
+      while (session.pending > limit) {
+        signal.throwIfAborted();
+        await new Promise(resolve => { session.wake = resolve; });
+        session.wake = null;
+      }
+      signal.throwIfAborted();
+    }
+
+    function closePlayback(session) {
+      if (session.node) {
+        session.node.port.onmessage = null;
+        session.node.disconnect();
+        session.node.port.close();
+        session.node = null;
+      }
+      if (session.context) {
+        const context = session.context;
+        session.context = null;
+        if (context.state !== 'closed') void context.close().catch(() => {});
+      }
+    }
+
+    function stopPlayback(session) {
+      session.ctrl.abort();
+      session.wake?.();
+      closePlayback(session);
+    }
+
+    function waitForOutput(session, rate) {
+      // Frame acknowledgments mean rendered, not yet heard. Let the last
+      // quantum reach the device before closing the context on normal EOF.
+      const context = session.context;
+      const ms = 1000 * ((context.baseLatency || 0) + (context.outputLatency || 0) + 128 / rate);
+      return new Promise(resolve => {
+        const finish = () => {
+          clearTimeout(timer);
+          session.wake = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        session.wake = finish;
+      });
     }
 
     el('btnRefresh').addEventListener('click', refreshHealth);
@@ -242,21 +293,23 @@
     });
 
     el('btnStream').addEventListener('click', async () => {
-      if (activeAbort) activeAbort.abort();
-      const ctrl = new AbortController();
-      activeAbort = ctrl;
+      if (activeStream) stopPlayback(activeStream);
+      const session = { ctrl: new AbortController(), pending: 0 };
+      activeStream = session;
+      const signal = session.ctrl.signal;
       el('btnStop').disabled = false;
       const base = el('baseUrl').value.replace(/\/+$/, '');
       const t0 = performance.now();
-      let ttfa = null;
+      let firstBytesMs = null;
       let totalBytes = 0;
-      let carry = new Uint8Array(0);
+      let low = null;
+      let reader;
       setStatus('Opening streaming PCM...');
       try {
         const res = await fetch(`${base}/v1/audio/speech`, {
           method: 'POST',
           mode: 'cors',
-          signal: ctrl.signal,
+          signal,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             model: 'tts',
@@ -272,58 +325,66 @@
           throw new Error(`HTTP ${res.status}: ${txt}`);
         }
         const sr = Number(res.headers.get('X-Arcane-Audio-Sample-Rate') || '24000') || 24000;
-        await ensureWorklet(sr);
-        const reader = res.body.getReader();
+        signal.throwIfAborted();
+        await openWorklet(session, sr);
+        reader = res.body.getReader();
+        const high = Math.floor(sr);
+        const refill = Math.floor(high / 2);
         while (true) {
+          if (session.pending >= high) await waitForFrames(session, refill);
           const { value, done } = await reader.read();
+          signal.throwIfAborted();
           if (done) break;
-          if (!value || value.byteLength === 0) continue;
-          if (ttfa === null) {
-            ttfa = (performance.now() - t0).toFixed(1);
-            setStatus(`Streaming PCM (${sr} Hz) · TTFA=${ttfa} ms`);
+          if (!value?.byteLength) continue;
+          if (firstBytesMs === null) {
+            firstBytesMs = (performance.now() - t0).toFixed(1);
+            setStatus(`Streaming PCM (${sr} Hz) · first read ${firstBytesMs} ms`);
           }
-          let merged;
-          if (carry.byteLength > 0) {
-            merged = new Uint8Array(carry.byteLength + value.byteLength);
-            merged.set(carry, 0);
-            merged.set(value, carry.byteLength);
-          } else {
-            merged = value;
-          }
-          const evenLen = merged.byteLength & ~1;
-          carry = merged.subarray(evenLen);
-          if (evenLen > 0) {
-            const view = new DataView(merged.buffer, merged.byteOffset, evenLen);
-            const samples = new Float32Array(evenLen / 2);
-            for (let i = 0; i < samples.length; i++) {
-              samples[i] = view.getInt16(i * 2, true) / 32768.0;
+          let i = 0;
+          // A single fetch read can be larger than our entire playback budget.
+          // Send only what fits, including samples split across network reads.
+          while (i < value.length) {
+            const frames = Math.floor((value.length - i + Number(low !== null)) / 2);
+            if (frames === 0) {
+              low = value[i++];
+              continue;
             }
-            workletNode.port.postMessage(samples, [samples.buffer]);
-            totalBytes += evenLen;
+            if (session.pending >= high) await waitForFrames(session, refill);
+            signal.throwIfAborted();
+            const samples = new Float32Array(Math.min(frames, high - session.pending));
+            for (let j = 0; j < samples.length; j++) {
+              const lo = low === null ? value[i++] : low;
+              low = null;
+              samples[j] = ((lo | value[i++] << 8) << 16 >> 16) / 32768;
+            }
+            session.pending += samples.length;
+            totalBytes += samples.length * 2;
+            session.node.port.postMessage(samples, [samples.buffer]);
           }
         }
-        const dt = (performance.now() - t0).toFixed(1);
-        setStatus(`Stream complete: ${totalBytes} PCM bytes in ${dt} ms (TTFA=${ttfa || dt} ms).`);
+        if (low !== null) throw new Error('Incomplete PCM sample at end of stream.');
+        setStatus('Audio received. Finishing playback…');
+        await waitForFrames(session, 0);
+        await waitForOutput(session, sr);
+        signal.throwIfAborted();
+        setStatus(`Playback complete: ${totalBytes} PCM bytes.`);
       } catch (err) {
-        if (activeAbort === ctrl) {
-          if (err.name === 'AbortError') {
-            if (workletNode) workletNode.port.postMessage('clear');
-            setStatus('Stream cancelled.');
-          } else {
-            setStatus(`Stream failed: ${err.message}`, true);
-          }
+        if (activeStream === session) {
+          if (signal.aborted) setStatus('Stream cancelled.');
+          else setStatus(`Stream failed: ${err.message}`, true);
         }
       } finally {
-        if (activeAbort === ctrl) {
-          activeAbort = null;
+        stopPlayback(session);
+        reader?.releaseLock();
+        if (activeStream === session) {
+          activeStream = null;
           el('btnStop').disabled = true;
         }
       }
     });
 
     el('btnStop').addEventListener('click', () => {
-      if (activeAbort) activeAbort.abort();
-      if (workletNode) workletNode.port.postMessage('clear');
+      if (activeStream) stopPlayback(activeStream);
     });
 
     refreshHealth();
