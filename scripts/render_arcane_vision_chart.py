@@ -30,7 +30,7 @@ import sys
 import zlib
 from typing import Any
 
-DEFAULT_TITLE = "Intel Arc Pro B70 · Arcane v1.6 Multimodal Vision & Video"
+DEFAULT_TITLE = "Intel Arc Pro B70 · Arcane v2.0 Multimodal Vision & Video"
 DEFAULT_SUBTITLE = "Xe2 Zero-SLM Pre-Packed ViT FA2 + 16×32 DPAS + GPU Preproc + Conv3D Video · 512×512 / 1024×1024 / 1920×1080 Browser UI"
 SELF_TEST_OUT = Path("/tmp/test_vision_chart.png")
 DEFAULT_MPL_VENV = Path("/tmp/arcane-mpl-venv/bin/python")

@@ -48,7 +48,7 @@ import zlib
 from pathlib import Path
 
 DEFAULT_TITLE = "Intel Arc Pro B70"
-DEFAULT_SUBTITLE = "Arcane v1.6 · Universal Xe2 Engine · Single-user decode (tok/s)"
+DEFAULT_SUBTITLE = "Arcane v2.0 · Universal Xe2 Engine · Single-user decode (tok/s)"
 DEFAULT_SERIES = [
     {"key": "lossless", "label": "Lossless (KV16)", "color": "#1f77b4"},
     {"key": "balanced", "label": "Balanced (KV8)", "color": "#ff7f0e"},

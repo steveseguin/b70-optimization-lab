@@ -13,17 +13,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v1.2-universal"
-TAG="arcane-v1.2-universal"
-INK_VER="native-v1.2"
+VERSION="v2.0-universal"
+TAG="arcane-v2.0-universal"
+INK_VER="native-v2.0"
 INK_COMMIT="native-unified"
-UNIV_VER="v1.2"
+UNIV_VER="v2.0"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 INK_SRC_DIR=""
-UNIV_BIN=""
-OUT_DIR="/tmp/arcane-dist"
+UNIV_BIN="$REPO_ROOT/arcane/build/b70_engine"
+OUT_DIR="/tmp/arcane-v2.0-dist"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -129,6 +129,17 @@ fi
 [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/scripts/run-server.sh" ]] && cp -p "$INK_SRC_DIR/scripts/run-server.sh" "$STAGE/scripts/run-server.sh"
 cp -p "$UNIV_SERVER" "$STAGE/serve/universal_server.py"
 chmod 0755 "$STAGE/serve/universal_server.py"
+for helper in audio_helper_server.py tts_helper_server.py; do
+  if [[ -f "$REPO_ROOT/arcane/serve/$helper" ]]; then
+    cp -p "$REPO_ROOT/arcane/serve/$helper" "$STAGE/serve/$helper"
+    chmod 0755 "$STAGE/serve/$helper"
+  fi
+done
+if [[ -f "$REPO_ROOT/arcane/serve/examples/tts_browser_demo.html" ]]; then
+  mkdir -p "$STAGE/serve/examples"
+  cp -p "$REPO_ROOT/arcane/serve/examples/tts_browser_demo.html" "$STAGE/serve/examples/tts_browser_demo.html"
+  chmod 0644 "$STAGE/serve/examples/tts_browser_demo.html"
+fi
 cp -p "$INK_DRAFT_VOCAB" "$STAGE/share/dsp-vocab-freq.txt"
 chmod 0644 "$STAGE/share/dsp-vocab-freq.txt"
 
@@ -329,8 +340,8 @@ manifest = {
         },
         "arcane-universal": {
             "version": univ_ver,
-            "architectures": ["inkling2", "inkling2_loop", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "gemma4", "lfm2", "lfm3", "qwen35", "qwen35moe", "qwen4exp"],
-            "tensor_parallel": [1, 2, 4],
+            "architectures": ["qwen4exp", "inkling2", "inkling2_loop", "qwen35", "qwen35moe", "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5"],
+            "tensor_parallel": [1, 2, 4, 6],
             "wide_batch_max_slots": 64,
             "continuous_wide_batching": True,
             "multi_replica_dp": True,
@@ -342,14 +353,16 @@ manifest = {
             "priority_prefill_preemption": True,
             "native_tokenizer": True,
             "xmx_dpas_prefill": True,
+            "local_tts_audio": (stage / "serve" / "tts_helper_server.py").is_file(),
+            "local_asr_audio": (stage / "serve" / "audio_helper_server.py").is_file(),
             "supported_quants": ["XeBit4", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q5_0", "Q2_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "PTQ1_0", "PQ2_0", "NVFP4", "F16", "BF16", "F32"],
             "binary": "bin/arcane",
             "compat_symlinks": ["bin/b70_engine"],
             "server": "serve/universal_server.py",
-            "python_deps": "none (Python 3 stdlib only)",
+            "python_deps": "none (Python 3 stdlib only for core server; optional helpers in serve/)",
             "qualities": {
                 "lossless": {"supported": True, "default": True, "kv_cache": "FP16"},
-                "balanced": {"supported": True, "kv_cache": "Q8_0 (-47% KV VRAM & bandwidth)"},
+                "balanced": {"supported": True, "kv_cache": "Q8_0 (-47% KV VRAM & bandwidth; FP16 KV on Inkling-2 & DeepSeek-V4.1)"},
                 "speed": {"supported": True, "fallback": "balanced", "kv_cache": "Q8_0"},
             },
         },
@@ -372,6 +385,9 @@ manifest = {
     "server": {
         "inkling_entrypoint": finfo("server.py"),
         "universal_entrypoint": finfo("serve/universal_server.py"),
+        **({"tts_helper": finfo("serve/tts_helper_server.py")} if (stage / "serve" / "tts_helper_server.py").is_file() else {}),
+        **({"audio_helper": finfo("serve/audio_helper_server.py")} if (stage / "serve" / "audio_helper_server.py").is_file() else {}),
+        **({"tts_browser_demo": finfo("serve/examples/tts_browser_demo.html")} if (stage / "serve" / "examples" / "tts_browser_demo.html").is_file() else {}),
         "on_card": finfo("scripts/on-card.sh"),
     },
 }
@@ -391,7 +407,9 @@ tar -C "$VDIR" -xzf "$TARBALL"
 UNP="$VDIR/$PKG"
 (cd "$UNP" && sha256sum -c SHA256SUMS.txt >/dev/null)
 bash -n "$UNP/scripts/on-card.sh"
-python3 -m py_compile "$UNP/server.py" "$UNP/serve/universal_server.py"
+python3 -m py_compile "$UNP/server.py" "$UNP/serve/universal_server.py" \
+  "$UNP/serve/audio_helper_server.py" "$UNP/serve/tts_helper_server.py"
+[[ -s "$UNP/serve/examples/tts_browser_demo.html" ]] || { echo "ERROR: missing serve/examples/tts_browser_demo.html" >&2; exit 1; }
 cmp -s "$INK_DRAFT_VOCAB" "$UNP/share/dsp-vocab-freq.txt" || { echo "ERROR: share/dsp-vocab-freq.txt missing or differs" >&2; exit 1; }
 python3 "$UNP/serve/universal_server.py" --help >/dev/null
 for link in b70_engine ink_run ink_run_multi inkling2; do

@@ -40,7 +40,7 @@ def release_rates(manifest):
     for profile in manifest["release"]["profiles"]:
         lane, cards = profile["lane"].rsplit("-", 1)
         key = lane.removeprefix("qwen4-")
-        key = {"gemma4": "gemma", "iq3s": "iq3"}.get(key, key)
+        key = {"gemma4": "gemma", "iq3s": "iq3", "deepseek41": "deepseek41"}.get(key, key)
         row = rates.setdefault(key + "-" + cards.removesuffix("x"), {})
         row[profile["mode"]] = profile["mean_tps"]
         if profile["mode"] == "lossless":
@@ -85,7 +85,8 @@ def labelled_rows(text, rates, manifest):
 def release_key(line):
     line = line.lower()
     for token, key in (("xebit4", "xebit4"), ("ud-q4_k_xl", "ud4"), ("iq3_s", "iq3"),
-                       ("inkling-2", "inkling"), ("qwen3.8-27b", "qwen38"), ("gemma", "gemma")):
+                       ("inkling-2", "inkling"), ("qwen3.8-27b", "qwen38"), ("gemma", "gemma"),
+                       ("bonsai", "bonsai"), ("deepseek-v4.1", "deepseek41"), ("deepseek41", "deepseek41")):
         if token in line:
             return key
     return None

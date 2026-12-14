@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_BIN = REPO_ROOT / "experiments/own-xpu-runtime/b70-engine/build/arcane"
+DEFAULT_BIN = REPO_ROOT / "arcane/build/b70_engine"
 DEFAULT_MODELS = Path("/mnt/fast-ai/llm-models")
 RENDERER = REPO_ROOT / "scripts/render_arcane_v16_chart.py"
 
@@ -144,6 +144,15 @@ def _lanes() -> list[Lane]:
     gem = "gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"
     gem_mtp = ("--draft", "{models}/gemma4-26b-a4b-it-q8-gguf/MTP/gemma-4-26B-A4B-it-Q4_0-MTP.gguf", "--spec", "3")
     gem_req = ("gemma4-26b-a4b-it-q8-gguf/MTP/gemma-4-26B-A4B-it-Q4_0-MTP.gguf",)
+    bon = "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"
+    bon_mtp = ("--spec", "3")
+    dsv = "DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"
+    dsv_draft = ("--draft", "{models}/DeepSeek-V4.1-Flash-1017-GGUF/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf", "--spec", "5")
+    dsv_req = (
+        *(f"DeepSeek-V4.1-Flash-1017-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-{i:05d}-of-00006.gguf"
+          for i in range(2, 7)),
+        "DeepSeek-V4.1-Flash-1017-GGUF/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
+    )
     return [
         Lane("qwen4-xebit4-1x", SECTION_QWEN4, "1× B70 · XeBit4 (4-bit)", 1, xb4, all3, xb4_args,
              xb4_req + df2_req, weight_format="xebit4", **df2_spec),
@@ -169,6 +178,8 @@ def _lanes() -> list[Lane]:
         # its Balanced row is partial TP sums / NVFP4 DPAS, not KV8, and b70_engine prints mtp=7(adapt).
         Lane("inkling-1x", SECTION_STACK, "1× B70 · Inkling-2-Mini + DFlash-2", 1, ink, two, ink_df, ink_req,
              kv_balanced="f16", spec_kind="mtp", spec_depth=7),
+        Lane("inkling-2x", SECTION_STACK, "2× B70 · Inkling-2-Mini + DFlash-2", 2, ink, two, ink_df, ink_req,
+             kv_balanced="f16", spec_kind="mtp", spec_depth=7),
         Lane("inkling-4x", SECTION_STACK, "4× B70 · Inkling-2-Mini + DFlash-2", 4, ink, two, ink_df, ink_req,
              kv_balanced="f16", spec_kind="mtp", spec_depth=7),
         Lane("qwen38-1x", SECTION_STACK, "1× B70 · Qwen3.8-27B Q4_K_M + MTP", 1, q38, two, q38_mtp, q38_req,
@@ -179,6 +190,11 @@ def _lanes() -> list[Lane]:
              spec_kind="mtp", spec_depth=3),
         Lane("gemma4-2x", SECTION_STACK, "2× B70 · Gemma-4 26B-A4B + MTP", 2, gem, two, gem_mtp, gem_req,
              spec_kind="mtp", spec_depth=3),
+        Lane("bonsai-1x", SECTION_STACK, "1× B70 · Ternary-Bonsai-2.5-27B + MTP", 1, bon, two, bon_mtp, (),
+             spec_kind="mtp", spec_depth=3),
+        # DeepSeek-V4.1-Flash keeps an FP16 KV cache in Balanced (Balanced activates MoE/Dense/MLA/DSpark XMX DPAS).
+        Lane("deepseek41-6x", SECTION_STACK, "6× B70 · DeepSeek-V4.1-Flash 748B + DSpark", 6, dsv, two, dsv_draft,
+             dsv_req, kv_balanced="f16", spec_kind="dspark", spec_depth=5),
     ]
 
 
@@ -253,15 +269,16 @@ def validate_decode(lane: Lane, mode: str, tail: str | None) -> list[str]:
     want("tp", str(lane.cards))
     want("slots", "1")
     if lane.spec_kind is None:
-        for k in ("dflash2", "steps"):
+        for k in ("dflash2", "dspark", "steps"):
             if k in f:
                 problems.append(f"{k}={f[k]} (lane has no draft)")
         want("mtp", "0")
     else:
-        other = "mtp" if lane.spec_kind == "dflash2" else "dflash2"
+        others = tuple(k for k in ("mtp", "dflash2", "dspark") if k != lane.spec_kind)
         m = SPEC_VALUE_RE.match(f.get(lane.spec_kind, ""))
-        if other in f:
-            problems.append(f"{other}={f[other]} (expected {lane.spec_kind}={lane.spec_depth})")
+        for other in others:
+            if other in f:
+                problems.append(f"{other}={f[other]} (expected {lane.spec_kind}={lane.spec_depth})")
         if not m or m.group(1) != str(lane.spec_depth):
             problems.append(f"{lane.spec_kind}={f.get(lane.spec_kind, '<missing>')} (expected {lane.spec_depth})")
         elif m.group(2) and lane.spec_kind != "mtp":
@@ -769,12 +786,12 @@ def build_chart_spec(lanes: list[Lane], results: dict[tuple[str, str], dict], me
     busy_txt = " Cards were NOT idle (--allow-busy-gpus)." if meta.get("busy_gpus_allowed") else ""
     return {
         "title": "Intel Arc Pro B70",
-        "subtitle": "Arcane v1.6 · Universal Xe2 Engine · Single-user decode (tok/s)",
-        "footnote": (f"Arcane v1.6 sweep {meta.get('sweep_id', '')}: mean decode tok/s over 3 fixed prompts "
+        "subtitle": "Arcane v2.0 · Universal Xe2 Engine · Single-user decode (tok/s)",
+        "footnote": (f"Arcane v2.0 sweep {meta.get('sweep_id', '')}: mean decode tok/s over 3 fixed prompts "
                      f"(code, math, prose), gen={gen}, ctx={ctx}, temp=0, cold process per prompt. "
                      f"Lossless = bit-exact, FP16 KV. Balanced is lossy: KV8 (Q8_0 KV) for Qwen4, "
-                     f"Qwen3.8 and Gemma-4; Inkling-2-Mini Balanced keeps FP16 KV (its lossy part is "
-                     f"partial TP sums / NVFP4 DPAS). Speed is lossy. "
+                     f"Qwen3.8, Gemma-4 and Bonsai; Inkling-2-Mini & DeepSeek-V4.1 Balanced keep FP16 KV "
+                     f"(partial TP sums / XMX DPAS). Speed is lossy. "
                      f"New GPU faults: {faults_txt}.{busy_txt}"),
         "series": [
             {"key": "lossless", "label": "Lossless (FP16 KV)", "color": "#1f77b4"},

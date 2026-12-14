@@ -124,13 +124,17 @@ class ParseTests(unittest.TestCase):
             with self.subTest(before=before, after=after):
                 self.assertTrue(sweep.validate_decode(lane, "lossless", original.replace(before, after)))
 
-    def test_inkling_balanced_has_fp16_kv(self):
-        for key, tp in (("inkling-1x", 1), ("inkling-4x", 4)):
+    def test_inkling_and_dsv41_balanced_have_fp16_kv(self):
+        for key, tp, spec_tag in (("inkling-1x", 1, "mtp=7(adapt)"), ("inkling-2x", 2, "mtp=7(adapt)"),
+                                  ("inkling-4x", 4, "mtp=7(adapt)"), ("deepseek41-6x", 6, "dspark=5")):
             lane, = sweep.select_lanes(key)
-            tail = f"[kv=f16, tp={tp}, slots=1, mtp=7(adapt), steps=60, mode=balanced]"
+            tail = f"[kv=f16, tp={tp}, slots=1, {spec_tag}, steps=60, mode=balanced]"
             with self.subTest(lane=key):
                 self.assertEqual(sweep.validate_decode(lane, "balanced", tail), [])
                 self.assertTrue(sweep.validate_decode(lane, "balanced", tail.replace("f16", "q8_0")))
+        bon, = sweep.select_lanes("bonsai-1x")
+        self.assertEqual(sweep.validate_decode(bon, "lossless", "[kv=f16, tp=1, slots=1, mtp=3, steps=60, mode=lossless]"), [])
+        self.assertEqual(sweep.validate_decode(bon, "balanced", "[kv=q8_0, tp=1, slots=1, mtp=3, steps=60, mode=balanced]"), [])
 
     def test_summarize_requires_all_prompts_ok(self):
         ok = [{"status": "ok", "decode_tps": v} for v in (100.0, 200.0, 300.0)]
@@ -242,7 +246,7 @@ class SchemaTests(unittest.TestCase):
         row = norm["sections"][0]["rows"][0]
         self.assertEqual(row["values"]["lossless"], 123.46)
         self.assertEqual(row["receipts"]["lossless"], "t/qwen4-xebit4-1x/lossless")
-        gem2 = norm["sections"][1]["rows"][-1]
+        gem2 = next(r for r in norm["sections"][1]["rows"] if "Gemma-4" in r["label"] and "2×" in r["label"])
         self.assertIsNone(gem2["values"]["lossless"])
         self.assertIsNone(gem2["values"]["speed"])
         self.assertEqual([s["key"] for s in norm["series"]], list(sweep.SERIES_KEYS))
@@ -295,17 +299,29 @@ class EndToEndTests(unittest.TestCase):
         # Fake engine: decode tok/s depends on mode so the means are checkable.
         self.bin.write_text("""#!/bin/sh
 draft='mtp=0'
+fp16_bal=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --mode) mode=$2 ;;
         --dflash) draft='dflash2=7, steps=60' ;;
-        --draft) draft='mtp=3, steps=80' ;;
+        --draft)
+            case "$2" in
+                *dspark*) draft='dspark=5, steps=60'; fp16_bal=1 ;;
+                *dflash*) draft='mtp=7(adapt), steps=60'; fp16_bal=1 ;;
+                *) draft='mtp=3, steps=80' ;;
+            esac
+            ;;
+        --spec)
+            case "$draft" in
+                mtp=0) [ "$2" = "3" ] && draft='mtp=3, steps=80' ;;
+            esac
+            ;;
     esac
     shift
 done
 case "$mode" in
     lossless) t=100.00; kv=f16 ;;
-    balanced) t=110.00; kv=q8_0 ;;
+    balanced) t=110.00; kv=q8_0; [ "$fp16_bal" = "1" ] && kv=f16 ;;
     speed) t=120.00; kv=q8_0 ;;
 esac
 echo 'PREFILL 50 tok in 10.00 ms (5000.0 tok/s)'
@@ -329,13 +345,17 @@ echo "DECODE  256 tok in 2000.00 ms ($t tok/s) [kv=$kv, tp=1, slots=1, $draft, m
         return rc, buf.getvalue()
 
     def test_dry_run_prints_commands_and_skips_bf16(self):
-        rc, out = self._main("--dry-run")
+        rc, out = self._main("--dry-run", "--cards", "0,1,2,3,4,5")
         self.assertEqual(rc, 0)
         self.assertIn("SKIPPED qwen4-bf16-4x", out)
         self.assertIn("DRY-RUN: nothing executed", out)
         n_cmds = sum(1 for ln in out.splitlines() if ln.startswith("["))
         n_modes = sum(len(ln.modes) for ln in sweep.LANES if ln.key != "qwen4-bf16-4x")
         self.assertEqual(n_cmds, n_modes * len(sweep.PROMPTS))
+        # Default 4-card pool skips 6-card DeepSeek-V4.1 cleanly
+        rc4, out4 = self._main("--dry-run")
+        self.assertEqual(rc4, 0)
+        self.assertIn("SKIPPED deepseek41-6x", out4)
         self.assertIn("--temp 0", out)
         self.assertIn("--gen 256 ", out)
         self.assertIn("--ctx 8192 ", out)
