@@ -59,7 +59,7 @@ Arcane links **seven translation units (TUs)** into one engine. The
 | Inkling single and wide execution | [`inkling2_tu.cpp`](arcane/src/models/inkling2_tu.cpp) |
 | Qwen3.5/3.6/3.8, Ornith and Bonsai | [`qwen35_tu.cpp`](arcane/src/models/qwen35_tu.cpp) |
 | LFM3, LFM2/2.5 and LFM2-VL | [`lfm3_tu.cpp`](arcane/src/models/lfm3_tu.cpp) |
-| GLM and DeepSeek MLA | [`mla_moe_tu.cpp`](arcane/src/models/mla_moe_tu.cpp) |
+| GLM, DeepSeek MLA and DeepSeek-V4.1-Flash | [`mla_moe_tu.cpp`](arcane/src/models/mla_moe_tu.cpp) |
 | Gemma-4, DenseGraph and shared XeBit4 switches | [`other_models_tu.cpp`](arcane/src/models/other_models_tu.cpp) |
 
 Keep device headers behind [model factories](arcane/src/models/model_factories.hpp)
