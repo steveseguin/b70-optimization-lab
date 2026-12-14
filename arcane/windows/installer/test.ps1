@@ -22,37 +22,77 @@ function Invoke-SetupTest([string]$File) {
 function Get-TestPathValue {
     (Get-Item "$base\Environment").GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 }
+function Assert-TestPath([string]$Expected, [string]$Kind, [string]$Step) {
+    if ((Get-TestPathValue) -cne $Expected -or
+        (Get-Item "$base\Environment").GetValueKind('Path').ToString() -cne $Kind) {
+        throw "Unexpected PATH value or registry type during $Step"
+    }
+}
 function Get-TestUpdateCommand {
     (Get-Item "$base\Run").GetValue('ArcaneEngineUpdateCheck')
 }
 
-$original = '%USERPROFILE%\bin;' + ('C:\example\path;' * 110) + 'C:\other'
 New-Item -Path "$base\Environment" -Force | Out-Null
-New-ItemProperty -Path "$base\Environment" -Name Path -PropertyType ExpandString -Value $original | Out-Null
-Invoke-SetupTest $setup
-if ((Get-TestPathValue) -cne "$original;$dest") { throw 'PATH was truncated or expanded' }
-if ((Get-TestUpdateCommand) -notlike "* check $Target 0.1.0") { throw 'Missing default update check' }
-python -B "$root\tests\check_windows_build.py" $dest $Model
-if ($LASTEXITCODE) { throw 'Installed engine check failed' }
-Invoke-SetupTest $setup
-if ((Get-TestPathValue) -cne "$original;$dest") { throw 'Duplicate PATH entry' }
-
-# Simulate saved choices on an upgrade. Preserve unrelated files on uninstall.
-Set-ItemProperty "$base\App" -Name PathEnabled -Value 0
-Set-ItemProperty "$base\App" -Name UpdatesEnabled -Value 0
-Invoke-SetupTest $setup
-if ((Get-TestPathValue) -cne $original -or (Get-TestUpdateCommand)) { throw 'Saved choices ignored' }
-Set-Content -LiteralPath "$dest\user-notes.txt" -Value 'Keep'
-Invoke-SetupTest "$dest\Uninstall.exe"
-if ((Test-Path "$base\App") -or (Test-Path "$dest\arcane.exe") -or
-    !(Test-Path "$dest\user-notes.txt")) { throw 'Uninstall failed' }
-Remove-Item -LiteralPath "$dest\user-notes.txt"
-[IO.Directory]::Delete($dest)
-
-Set-ItemProperty "$base\Environment" -Name Path -Value "$original;$dest"
-Invoke-SetupTest $setup
-Invoke-SetupTest "$dest\Uninstall.exe"
-if ((Get-TestPathValue) -cne "$original;$dest" -or (Get-TestUpdateCommand)) { throw 'Preexisting PATH changed' }
+# The smoke install lives under $out. Give the helper an expandable alias for that folder.
+$env:ARCANE_SMOKE_ROOT = $out
+$aliasEntry = '%ARCANE_SMOKE_ROOT%\Arcane'
+$plain = 'C:\first;;C:\last'
+$lower = $dest.ToLowerInvariant()
+$longPath = '%USERPROFILE%\bin;' + ('C:\example\path;' * 160) + 'C:\other'
+if ($longPath.Length -le 2048) { throw 'Long PATH fixture is too short' }
+$pathCases = @(
+    @{ Name='normal'; Before=$plain; Expected=$plain; Kind='String' }
+    @{ Name='pre-existing literal'; Before="$plain;$dest"; Preexisting=$true; Expected="$plain;$dest" }
+    @{ Name='pre-existing alias'; Before="$plain;$aliasEntry"; Preexisting=$true; Expected="$plain;$aliasEntry" }
+    @{ Name='alias appended'; Before=$plain; Edited="$plain;$dest;$aliasEntry"; Expected="$plain;$aliasEntry" }
+    @{ Name='alias substituted'; Before=$plain; Edited="$plain;$aliasEntry"; Expected="$plain;$aliasEntry" }
+    @{ Name='case changed'; Before=$plain; Edited="$plain;$lower"; Expected="$plain;$lower" }
+    @{ Name='exact duplicates'; Before=$plain; Edited="$plain;$dest;$dest"; Expected="$plain;$dest;$dest" }
+    @{ Name='long PATH'; Before=$longPath; Edited="$longPath;$dest;C:\new"; Expected="$longPath;C:\new" }
+)
+foreach ($action in 'preferences-off','uninstall') {
+    foreach ($case in $pathCases) {
+        $step = "$action / $($case.Name)"
+        $kind = if ($case.Kind) { $case.Kind } else { 'ExpandString' }
+        New-ItemProperty "$base\Environment" -Name Path -PropertyType $kind -Value $case.Before -Force | Out-Null
+        Invoke-SetupTest $setup
+        $installed = if ($case.Preexisting) { $case.Before } else { "$($case.Before);$dest" }
+        Assert-TestPath $installed $kind "install / $step"
+        $state = Get-ItemProperty "$base\App"
+        if ($case.Preexisting) {
+            if ($null -ne $state.PathOwned -or $null -ne $state.PathAddedEntry) { throw "Claimed $step" }
+        } elseif ($state.PathOwned -ne 1 -or $state.PathAddedEntry -cne $dest) {
+            throw "Missing PATH ownership for $step"
+        }
+        if ($action -eq 'preferences-off' -and $case.Name -eq 'normal') {
+            if ((Get-TestUpdateCommand) -notlike "* check $Target 0.1.0") { throw 'Missing default update check' }
+            python -B "$root\tests\check_windows_build.py" $dest $Model
+            if ($LASTEXITCODE) { throw 'Installed engine check failed' }
+            Invoke-SetupTest $setup
+            Assert-TestPath $installed $kind 'upgrade'
+        }
+        if ($case.Edited) {
+            New-ItemProperty "$base\Environment" -Name Path -PropertyType $kind -Value $case.Edited -Force | Out-Null
+        }
+        if ($action -eq 'preferences-off') {
+            Set-ItemProperty "$base\App" -Name PathEnabled -Value 0
+            Set-ItemProperty "$base\App" -Name UpdatesEnabled -Value 0
+            Invoke-SetupTest $setup
+            Assert-TestPath $case.Expected $kind $step
+            $state = Get-ItemProperty "$base\App"
+            if ($null -ne $state.PathOwned -or $null -ne $state.PathAddedEntry -or (Get-TestUpdateCommand)) {
+                throw "Saved choices ignored for $step"
+            }
+        }
+        Set-Content -LiteralPath "$dest\user-notes.txt" -Value 'Keep'
+        Invoke-SetupTest "$dest\Uninstall.exe"
+        Assert-TestPath $case.Expected $kind "uninstall / $step"
+        if ((Test-Path "$base\App") -or (Test-Path "$dest\arcane.exe") -or
+            !(Test-Path "$dest\user-notes.txt") -or (Get-TestUpdateCommand)) { throw "Uninstall failed for $step" }
+        Remove-Item -LiteralPath "$dest\user-notes.txt"
+        [IO.Directory]::Delete($dest)
+    }
+}
 foreach ($key in 'Run','Environment','') {
     [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey("Software\ArcaneSetupSmoke\$key".TrimEnd('\'))
 }

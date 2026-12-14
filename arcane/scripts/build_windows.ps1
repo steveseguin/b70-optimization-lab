@@ -76,6 +76,14 @@ foreach ($name in $outputs) {
     if (!$output.Length) { throw "Empty executable $output" }
     Write-Host "Built $($output.FullName)"
 }
+if (!$TokenizerOnly) {
+    $exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath "$BuildDir\arcane.exe").Hash.ToLowerInvariant()
+    [ordered]@{
+        aot_target = $B70_AOT_TARGET
+        xe_lpg = [bool]$XeLpg.IsPresent
+        arcane_exe_sha256 = $exeHash
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $BuildDir 'arcane-build-provenance.json') -Encoding UTF8
+}
 
 # Optional local deployment for shells without the oneAPI environment.
 # Resolve the release DLLs from the same compiler, never from the system PATH.

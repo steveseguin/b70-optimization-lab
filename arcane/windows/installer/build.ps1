@@ -23,16 +23,42 @@ if ($Smoke) {
     $compile += '/define:SMOKE'
     $defines += "/DSMOKE=$out"
 }
-$help = & "$Bin\arcane.exe" --help
+$exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath "$Bin\arcane.exe").Hash.ToLowerInvariant()
+$provPath = Join-Path $Bin 'arcane-build-provenance.json'
+$cache = Join-Path $Bin 'CMakeCache.txt'
+if (Test-Path -LiteralPath $provPath) {
+    $prov = Get-Content -Raw -LiteralPath $provPath -Encoding UTF8 | ConvertFrom-Json
+    if ($prov.aot_target -isnot [string] -or $prov.xe_lpg -isnot [bool] -or
+        $prov.arcane_exe_sha256 -isnot [string]) {
+        throw "Invalid build provenance in $provPath"
+    }
+    $targetMatches = if ($Target -eq 'b70') {
+        $prov.aot_target -ceq 'intel_gpu_bmg_g31' -and $prov.xe_lpg -eq $false
+    } else {
+        $prov.aot_target -ceq 'spir64' -and $prov.xe_lpg -eq $true
+    }
+    if (!$targetMatches) {
+        throw "Cannot package $Target with aot_target=$($prov.aot_target) xe_lpg=$($prov.xe_lpg) from $provPath"
+    }
+    $hashMatches = $prov.arcane_exe_sha256 -ceq $exeHash
+    if (!$hashMatches) {
+        throw "arcane.exe SHA-256 does not match $provPath. Rebuild with build_windows.ps1."
+    }
+} elseif ($Target -eq 'b70') {
+    throw "Missing $provPath. Build the G31 engine with build_windows.ps1 before packaging B70."
+}
+if ($Target -eq 'b70' -and (Test-Path -LiteralPath $cache)) {
+    if (!(Select-String -LiteralPath $cache -Quiet -CaseSensitive -Pattern '^B70_AOT_TARGET:STRING=intel_gpu_bmg_g31$') -or
+        (Select-String -LiteralPath $cache -Quiet -Pattern '^B70_XE_LPG:BOOL=(ON|TRUE|1)$')) {
+        throw "Expected a G31 build with Xe-LPG disabled in $cache"
+    }
+}
+$help = @(& "$Bin\arcane.exe" --help)
 $signature = if ($Target -eq 'xe-lpg') { 'Xe-LPG SIMD' } else { 'Xe2 SYCL' }
 if ($LASTEXITCODE -ne 0 -or !$help -or $help[0] -notmatch $signature) {
     throw "Expected a staged $Target build in $Bin"
 }
-$cache = Join-Path $Bin 'CMakeCache.txt'
-if ($Target -eq 'b70' -and (Test-Path -LiteralPath $cache) -and
-    !(Select-String -LiteralPath $cache -Quiet -Pattern '^B70_AOT_TARGET:STRING=intel_gpu_bmg_g31$')) {
-    throw 'Choose a G31 build for the B70 installer.'
-}
+Write-Host "Verified target=$Target arcane.exe sha256=$exeHash"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 New-Item -ItemType Directory -Path $obj -Force | Out-Null
 $helper = Join-Path $obj 'ArcaneSetupHelper.exe'

@@ -29,20 +29,26 @@ internal static class SetupHelper {
             var raw = (string)env.GetValue("Path", null, RegistryValueOptions.DoNotExpandEnvironmentNames);
             var parts = (raw ?? "").Split(';').ToList();
             int owned = (int)state.GetValue("PathOwned", 0);
-            int index = parts.FindLastIndex(SameFolder);
+            int index = enable ? parts.FindLastIndex(SameFolder) : -1;
             var kind = raw == null ? RegistryValueKind.ExpandString : env.GetValueKind("Path");
             if (enable && index < 0) {
                 string next = string.IsNullOrEmpty(raw) ? Folder : raw + ";" + Folder;
                 if (next.Length >= 32767) throw new InvalidOperationException("User PATH is too long.");
                 env.SetValue("Path", next, kind);
                 state.SetValue("PathOwned", raw == null ? 2 : 1);
+                state.SetValue("PathAddedEntry", Folder, RegistryValueKind.String);
             } else if (!enable && owned != 0) {
-                if (index >= 0) {
-                    parts.RemoveAt(index);
+                // Older installs recorded only PathOwned. Never guess between duplicate entries.
+                string added = state.GetValue("PathAddedEntry", Folder) as string ?? Folder;
+                var matches = Enumerable.Range(0, parts.Count)
+                    .Where(i => string.Equals(parts[i], added, StringComparison.Ordinal)).ToList();
+                if (matches.Count == 1) {
+                    parts.RemoveAt(matches[0]);
                     if (owned == 2 && parts.Count == 0) env.DeleteValue("Path");
                     else env.SetValue("Path", string.Join(";", parts), kind);
                 }
-                state.DeleteValue("PathOwned");
+                state.DeleteValue("PathOwned", false);
+                state.DeleteValue("PathAddedEntry", false);
             }
         }
     }

@@ -44,6 +44,15 @@ if [[ -f "$ENG_ROOT/serve/audio_helper_server.py" ]]; then
   cp -p "$ENG_ROOT/serve/audio_helper_server.py" "$STAGE/serve/audio_helper_server.py"
   chmod 0755 "$STAGE/serve/audio_helper_server.py"
 fi
+if [[ -f "$ENG_ROOT/serve/tts_helper_server.py" ]]; then
+  cp -p "$ENG_ROOT/serve/tts_helper_server.py" "$STAGE/serve/tts_helper_server.py"
+  chmod 0755 "$STAGE/serve/tts_helper_server.py"
+fi
+if [[ -f "$ENG_ROOT/serve/examples/tts_browser_demo.html" ]]; then
+  mkdir -p "$STAGE/serve/examples"
+  cp -p "$ENG_ROOT/serve/examples/tts_browser_demo.html" "$STAGE/serve/examples/tts_browser_demo.html"
+  chmod 0644 "$STAGE/serve/examples/tts_browser_demo.html"
+fi
 if [[ -f "$TOKHELPER" ]]; then
   cp -p "$TOKHELPER" "$STAGE/bin/tokhelper"
   chmod 0755 "$STAGE/bin/tokhelper"
@@ -152,6 +161,8 @@ manifest = {
     },
     "server": {
         "entrypoint": finfo("serve/universal_server.py"),
+        **({"audio_helper": finfo("serve/audio_helper_server.py")} if (stage / "serve/audio_helper_server.py").is_file() else {}),
+        **({"tts_helper": finfo("serve/tts_helper_server.py")} if (stage / "serve/tts_helper_server.py").is_file() else {}),
         "on_card": finfo("scripts/on-card.sh"),
     },
 }
@@ -173,6 +184,12 @@ UNP="$VDIR/$PKG"
 (cd "$UNP" && sha256sum -c SHA256SUMS.txt >/dev/null)
 bash -n "$UNP/scripts/on-card.sh"
 python3 -m py_compile "$UNP/serve/universal_server.py"
+if [[ -f "$UNP/serve/audio_helper_server.py" ]]; then
+  python3 -m py_compile "$UNP/serve/audio_helper_server.py"
+fi
+if [[ -f "$UNP/serve/tts_helper_server.py" ]]; then
+  python3 -m py_compile "$UNP/serve/tts_helper_server.py"
+fi
 for b in "$UNP/bin/b70_engine" "$UNP/lib/libur_adapter_level_zero.so.0"; do
   if env -u LD_LIBRARY_PATH LD_LIBRARY_PATH="$UNP/lib" ldd "$b" | grep -q "not found"; then
     echo "ERROR: unresolved shared lib in $b" >&2

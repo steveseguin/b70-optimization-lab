@@ -15,14 +15,22 @@ The two choices start checked. Run the same installer again to change them.
 Upgrades remember your selections.
 
 - **Add Arcane to my user PATH** makes `arcane --help` available in new
-  terminals. Setup preserves existing PATH entries and removes only its own
-  addition when you clear this option or uninstall.
+  terminals. If an existing entry points to the install folder, even through
+  an alias like `%LOCALAPPDATA%\Programs\Arcane`, Setup leaves it alone.
 - **Check GitHub for updates when I sign in** registers a one-shot check in
   the current user's Windows Run key. At sign-in the helper reads the
   [public releases](https://github.com/steveseguin/b70-optimization-lab/releases)
   and exits. If a stable installer for this GPU has a newer version, it
   asks whether to open the releases page. You choose what to download
   and run. Clearing the option removes the sign-in command.
+
+Clearing the PATH option (`PathEnabled=0`) and uninstalling follow the same
+rule. Setup removes the exact entry it added only if it appears once. An
+alias you append later stays in place. If you replace the entry with an
+alias, change its capitalization, delete it or create an exact duplicate,
+Setup leaves PATH untouched. It preserves entry order, the registry value
+type and unexpanded variables such as `%USERPROFILE%`, even on paths longer
+than 2 KiB.
 
 The installer contains the engine, the tokenizer, Intel runtime DLLs,
 notices, the setup helper and an uninstaller. Supply your own GGUF and
@@ -47,6 +55,11 @@ $setup = @{
 ```
 
 For B70 set `Target` to `b70` and `Bin` to the staged G31 output folder.
+Keep `arcane-build-provenance.json` from `build_windows.ps1` beside
+`arcane.exe`. B70 packaging requires a matching G31 target and executable
+SHA-256 and checks `CMakeCache.txt` when present. Xe-LPG packaging checks
+the `Xe-LPG SIMD` help banner and verifies the provenance file if present.
+
 The [test](installer/test.ps1) builds a separate installer under
 `arcane\build\installer-smoke` and redirects settings to
 `HKCU\Software\ArcaneSetupSmoke`. It exercises local installation, tokenization,

@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """Host-only checks for the integrated Windows build, loader, I/O and inventory."""
+import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCANE = ROOT / "arcane"
+INSTALLER = ARCANE / "windows/installer"
 RUNTIME = ARCANE / "include/runtime"
 WINDOWS = sys.platform == "win32"
 
@@ -123,6 +127,237 @@ int main() {
         with tempfile.TemporaryDirectory() as tmp:
             exe = compile_host(Path(tmp), "loader", code, "-Wl,--wrap=dlopen,--wrap=dlsym,--wrap=dlclose")
             subprocess.run([exe], check=True, timeout=10)
+
+
+class InstallerPathTests(unittest.TestCase):
+    def test_path_ownership_and_smoke_coverage(self):
+        helper = (INSTALLER / "SetupHelper.cs").read_text(encoding="utf-8")
+        method = helper.split("static void SetPath(")[1].split("\n    }")[0]
+        enable, disable = method.split("else if (!enable && owned != 0)")
+        for check in ("RegistryValueOptions.DoNotExpandEnvironmentNames", 'env.GetValueKind("Path")',
+                      "parts.FindLastIndex(SameFolder)", "enable && index < 0",
+                      'state.SetValue("PathOwned", raw == null ? 2 : 1)',
+                      'state.SetValue("PathAddedEntry", Folder, RegistryValueKind.String)'):
+            self.assertIn(check, enable)
+        self.assertNotIn("SameFolder", disable)
+        self.assertIn('state.GetValue("PathAddedEntry", Folder) as string ?? Folder', disable)
+        self.assertIn("string.Equals(parts[i], added, StringComparison.Ordinal)", disable)
+        remove, cleanup = disable.split("if (matches.Count == 1) {")[1].split("}", 1)
+        self.assertIn("parts.RemoveAt(matches[0])", remove)
+        self.assertIn('if (owned == 2 && parts.Count == 0) env.DeleteValue("Path")', remove)
+        self.assertIn('env.SetValue("Path", string.Join(";", parts), kind)', remove)
+        for key in ("PathOwned", "PathAddedEntry"):
+            self.assertIn(f'state.DeleteValue("{key}", false)', cleanup)
+
+        smoke = (INSTALLER / "test.ps1").read_text(encoding="utf-8")
+        for check in ("foreach ($action in 'preferences-off','uninstall')", "foreach ($case in $pathCases)",
+                      "-Name PathEnabled -Value 0", 'Invoke-SetupTest "$dest\\Uninstall.exe"',
+                      "DoNotExpandEnvironmentNames", "GetValueKind('Path')", "$dest.ToLowerInvariant()",
+                      "%ARCANE_SMOKE_ROOT%\\Arcane", "%USERPROFILE%", "$longPath.Length -le 2048",
+                      'Edited="$plain;$dest;$aliasEntry"', 'Edited="$plain;$aliasEntry"',
+                      'Edited="$plain;$lower"', 'Edited="$plain;$dest;$dest"'):
+            self.assertIn(check, smoke)
+        self.assertEqual(smoke.count("Assert-TestPath $case.Expected"), 2)
+
+    def test_path_removal(self):
+        local = r"C:\Users\Test\AppData\Local"
+        folder = local + r"\Programs\Arcane"
+        alias = r"%LOCALAPPDATA%\Programs\Arcane"
+
+        def set_path(raw, state, enable):
+            parts = (raw or "").split(";")
+            if enable:
+                expanded = (part.strip().strip('"').replace("%LOCALAPPDATA%", local).rstrip("\\") for part in parts)
+                if any(path.casefold() == folder.casefold() for path in expanded):
+                    return raw
+                state.update(PathOwned=2 if raw is None else 1, PathAddedEntry=folder)
+                return raw + ";" + folder if raw else folder
+            owned = state.pop("PathOwned", 0)
+            added = state.pop("PathAddedEntry", folder)
+            if owned and parts.count(added) == 1:
+                parts.remove(added)
+                return None if owned == 2 and not parts else ";".join(parts)
+            return raw
+
+        plain = r"C:\first;;C:\last"
+        long_path = r"%USERPROFILE%\bin;" + r"C:\example\path;" * 160 + r"C:\other"
+        self.assertGreater(len(long_path), 2048)
+        initial = f"{plain};{folder}"
+        preexisting = f"{plain};{alias}"
+        changed = f"{plain};{folder.lower()}"
+        duplicate = f"{initial};{folder}"
+        cases = [
+            ("normal", plain, None, plain),
+            ("pre-existing alias", preexisting, None, preexisting),
+            ("alias appended", plain, f"{initial};{alias}", preexisting),
+            ("alias substituted", plain, preexisting, preexisting),
+            ("case changed", plain, changed, changed),
+            ("exact duplicates", plain, duplicate, duplicate),
+            ("long PATH", long_path, fr"{long_path};{folder};C:\new", fr"{long_path};C:\new"),
+        ]
+        smoke = (INSTALLER / "test.ps1").read_text(encoding="utf-8")
+        for name, before, edited, expected in cases:
+            self.assertIn(f"Name='{name}'", smoke)
+            for action in ("preferences-off", "uninstall"):
+                with self.subTest(case=name, action=action):
+                    state = {}
+                    installed = set_path(before, state, True)
+                    if name == "pre-existing alias":
+                        self.assertEqual(installed, before)
+                        self.assertEqual(state, {})
+                    else:
+                        self.assertEqual(installed, f"{before};{folder}")
+                        self.assertEqual(state, {"PathOwned": 1, "PathAddedEntry": folder})
+                    current = installed if edited is None else edited
+                    if action == "preferences-off":
+                        current = set_path(current, state, False)
+                        self.assertEqual(current, expected)
+                        self.assertEqual(state, {})
+                    self.assertEqual(set_path(current, state, False), expected)
+                    self.assertEqual(state, {})
+        # Legacy installs have only PathOwned. Distinguish an absent PATH from an empty one.
+        for before in (None, ""):
+            state = {}
+            installed = set_path(before, state, True)
+            del state["PathAddedEntry"]
+            self.assertEqual(set_path(installed, state, False), before)
+
+
+class PackagingTests(unittest.TestCase):
+    def test_windows_build_provenance(self):
+        build = (ARCANE / "scripts/build_windows.ps1").read_text(encoding="utf-8")
+        package = (INSTALLER / "build.ps1").read_text(encoding="utf-8")
+        writer = build.split('throw "Empty executable $output"')[1].split("if ($StageRuntime)")[0]
+        self.assertIn("if (!$TokenizerOnly) {", writer)
+        for field in ("aot_target = $B70_AOT_TARGET", "xe_lpg = [bool]$XeLpg.IsPresent",
+                      "arcane_exe_sha256 = $exeHash", "ConvertTo-Json | Set-Content",
+                      "Join-Path $BuildDir 'arcane-build-provenance.json'"):
+            self.assertIn(field, writer)
+        gate, compiler = package.split("& $csc ")
+        hash_command = r'$exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath "{}\arcane.exe").Hash.ToLowerInvariant()'
+        self.assertIn(hash_command.format("$BuildDir"), writer)
+        self.assertIn(hash_command.format("$Bin"), gate)
+        for check in ("$ErrorActionPreference = 'Stop'", "Join-Path $Bin 'arcane-build-provenance.json'",
+                      "if (Test-Path -LiteralPath $provPath)", "Get-Content -Raw -LiteralPath $provPath",
+                      "ConvertFrom-Json", "$prov.xe_lpg -isnot [bool]",
+                      "$hashMatches = $prov.arcane_exe_sha256 -ceq $exeHash", "Join-Path $Bin 'CMakeCache.txt'",
+                      "if ($Target -eq 'b70' -and (Test-Path -LiteralPath $cache))",
+                      "--help", "'Xe-LPG SIMD'", "$help[0] -notmatch $signature",
+                      "Verified target=$Target arcane.exe sha256=$exeHash"):
+            self.assertIn(check, gate)
+        self.assertRegex(gate, r"elseif \(\$Target -eq 'b70'\) \{\s*throw ")
+        for condition in ("targetMatches", "hashMatches"):
+            self.assertRegex(gate, rf"if \(!\${condition}\) \{{\s*throw ")
+        self.assertIn("& $MakeNSIS ", compiler)
+        self.assertIn("Get-FileHash -LiteralPath $setup", compiler)
+
+    def test_windows_provenance_matrix(self):
+        # Exercise the predicates from the installer without a Windows toolchain.
+        package = (INSTALLER / "build.ps1").read_text(encoding="utf-8")
+        gate = package.split("$targetMatches = if ($Target -eq 'b70')")[1].split("$help =")[0]
+        target_checks = re.findall(r"\$prov\.aot_target -ceq '([^']+)' -and \$prov\.xe_lpg -eq \$(true|false)", gate)
+        self.assertEqual(target_checks, [("intel_gpu_bmg_g31", "false"), ("spir64", "true")])
+        targets = dict(zip(("b70", "xe-lpg"), target_checks))
+        require, reject = re.findall(r"-Pattern '([^']+)'", gate)
+        self.assertEqual(require, "^B70_AOT_TARGET:STRING=intel_gpu_bmg_g31$")
+        self.assertEqual(reject, "^B70_XE_LPG:BOOL=(ON|TRUE|1)$")
+
+        def accepts(target, prov, exe, cache):
+            if prov is None:
+                return target == "xe-lpg"
+            aot, xe = targets[target]
+            if (prov["aot_target"] != aot or prov["xe_lpg"] is not (xe == "true") or
+                    prov["arcane_exe_sha256"] != hashlib.sha256(exe).hexdigest()):
+                return False
+            if target == "b70" and cache is not None:
+                return bool(re.search(require, cache, re.M) and not re.search(reject, cache, re.M | re.I))
+            return True
+
+        exe = b"fixture arcane.exe"
+        g31 = dict(aot_target="intel_gpu_bmg_g31", xe_lpg=False, arcane_exe_sha256=hashlib.sha256(exe).hexdigest())
+        g21 = dict(g31, aot_target="intel_gpu_bmg_g21")
+        spir = dict(g31, aot_target="spir64")
+        xe = dict(spir, xe_lpg=True)
+        cache = "B70_AOT_TARGET:STRING=intel_gpu_bmg_g31\nB70_XE_LPG:BOOL=OFF\n"
+        cases = [
+            ("valid G31", "b70", g31, exe, cache, True),
+            ("G21", "b70", g21, exe, None, False),
+            ("spir64", "b70", spir, exe, None, False),
+            ("cacheless missing provenance", "b70", None, exe, None, False),
+            ("swapped executable", "b70", g31, b"another arcane.exe", cache, False),
+            ("mismatched cache", "b70", g31, exe, cache.replace("g31", "g21"), False),
+            ("valid Xe-LPG", "xe-lpg", xe, exe, None, True),
+            ("mismatched Xe-LPG provenance", "xe-lpg", spir, exe, None, False),
+        ]
+        for name, target, prov, binary, cmake, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(accepts(target, prov, binary, cmake), expected)
+        for enabled in ("ON", "TRUE", "1"):
+            self.assertFalse(accepts("b70", g31, exe, cache.replace("OFF", enabled)))
+
+    def test_release_server_files(self):
+        script = (ARCANE / "scripts/make-release.sh").read_text(encoding="utf-8")
+        staging, verify = script.split('UNP="$VDIR/$PKG"')
+        self.assertIn('mkdir -p "$STAGE/serve/examples"', staging)
+        for name in ("audio_helper_server.py", "tts_helper_server.py", "examples/tts_browser_demo.html"):
+            rel = "serve/" + name
+            self.assertIn(f'if [[ -f "$ENG_ROOT/{rel}" ]]; then', staging)
+            self.assertIn(f'cp -p "$ENG_ROOT/{rel}" "$STAGE/{rel}"', staging)
+            mode = "0644" if name.endswith(".html") else "0755"
+            self.assertIn(f'chmod {mode} "$STAGE/{rel}"', staging)
+        for name in ("universal_server.py", "audio_helper_server.py", "tts_helper_server.py"):
+            self.assertIn(f'python3 -m py_compile "$UNP/serve/{name}"', verify)
+
+    @unittest.skipIf(WINDOWS, "Linux tarball needs Bash and GNU coreutils")
+    def test_release_tarball_with_and_without_helpers(self):
+        # Run the real packager with empty stand-ins for the Intel libraries and engine.
+        harness = r'''
+cp() {
+    if [[ $1 == -L && $2 == /opt/intel/oneapi/* ]]; then
+        : > "$3"
+    else
+        command cp "$@"
+    fi
+}
+export PATH="$(dirname "$0"):$PATH"
+source "$0"
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "scripts/make-release.sh"
+            script.parent.mkdir()
+            (script.parent / "ldd").symlink_to("/bin/true")
+            script.write_bytes((ARCANE / "scripts/make-release.sh").read_bytes())
+            (root / "serve/examples").mkdir(parents=True)
+            engine = root / "b70_engine"
+            engine.touch()
+            entry = "serve/universal_server.py"
+            demo = "serve/examples/tts_browser_demo.html"
+            helpers = {"audio_helper": "serve/audio_helper_server.py", "tts_helper": "serve/tts_helper_server.py"}
+            for present in (False, True):
+                files = [entry, *helpers.values(), demo] if present else [entry]
+                for rel in files:
+                    (root / rel).write_bytes((ARCANE / rel).read_bytes())
+                out = root / str(present)
+                subprocess.run(["bash", "-c", harness, str(script), "--engine-bin", str(engine), "--out-dir", str(out)],
+                               check=True, stdout=subprocess.PIPE, timeout=30)
+                archive, = out.glob("*.tar.gz")
+                with tarfile.open(archive) as tar:
+                    prefix = archive.name.removesuffix(".tar.gz") + "/"
+                    server = json.load(tar.extractfile(prefix + "manifest.json"))["server"]
+                    for key, rel in helpers.items():
+                        self.assertEqual(key in server, present)
+                        self.assertEqual(prefix + rel in tar.getnames(), present)
+                        if present:
+                            data = (ARCANE / rel).read_bytes()
+                            self.assertEqual(tar.getmember(prefix + rel).mode, 0o755)
+                            self.assertEqual(tar.extractfile(prefix + rel).read(), data)
+                            self.assertEqual(server[key], {"path": rel, "bytes": len(data),
+                                                           "sha256": hashlib.sha256(data).hexdigest()})
+                    self.assertEqual(prefix + demo in tar.getnames(), present)
+                    if present:
+                        self.assertEqual(tar.getmember(prefix + demo).mode, 0o644)
+                        self.assertEqual(tar.extractfile(prefix + demo).read(), (ARCANE / demo).read_bytes())
 
 
 # Simulate immediate completion, a pending short read, EOF and I/O failure.
