@@ -337,6 +337,7 @@ struct Dsv41GateUpScalarPack36 {
 struct Dsv41DownScalarPack36 {
     PackedU16x36 local_expert;
     PackedU16x36 meta_slot;
+    PackedU16x36 out_slot;
     PackedF32x36 weight;
 };
 
@@ -358,11 +359,15 @@ inline constexpr Dsv41GateUpScalarPack36 make_gate_up_scalar_pack(const Dsv41Gro
     return s;
 }
 
-inline constexpr Dsv41DownScalarPack36 make_down_scalar_pack(const Dsv41GroupedHitPack36& gpack, int n_hits) {
+inline constexpr Dsv41DownScalarPack36 make_down_scalar_pack(const Dsv41GroupedHitPack36& gpack, int n_hits,
+                                                             const uint16_t* out_slots = nullptr) {
     Dsv41DownScalarPack36 s{};
     for (int g = 0; g < gpack.n_groups; ++g) s.local_expert.set(g, gpack.local_expert[g]);
     s.meta_slot = pack_meta_slots(gpack, n_hits);
-    for (int i = 0; i < n_hits; ++i) s.weight.set(i, gpack.weight[i]);
+    for (int i = 0; i < n_hits; ++i) {
+        s.out_slot.set(i, out_slots ? out_slots[gpack.hit_slot[i]] : uint16_t(gpack.hit_slot[i] & 0x3Fu));
+        s.weight.set(i, gpack.weight[i]);
+    }
     return s;
 }
 
@@ -649,9 +654,9 @@ struct Dsv41DownScaleHitsKernel : dsv41_graph_detail::HitKernelProperties {
             const float dv0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>());
             const float dv1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>());
             if (lane == 0) {
-                const int slot = int(spack.meta_slot.get(slot_idx) & 0x3Fu);
+                const int oslot = int(spack.out_slot.get(slot_idx));
                 const float wt = spack.weight.get(slot_idx);
-                float* y = out + size_t(slot) * E + e0;
+                float* y = out + size_t(oslot) * E + e0;
                 y[0] = dv0 * wt;
                 if (e0 + 1 < E) y[1] = dv1 * wt;
             }
@@ -785,13 +790,32 @@ inline void launch_dsv41_routed_hits_down_scale(
     sycl::queue& q, uint32_t wtype, const uint8_t* W_down, size_t exp_bytes_down,
     const float* act_in, float* out, const Dsv41HitPack36& pack, int n_hits, int n_local_experts, int E, int FF,
     bool group_hits = dsv41_group_expert_hits_enabled(),
-    bool uniform_cnt = dsv41_hits_uniform_cnt_enabled()) {
+    bool uniform_cnt = dsv41_hits_uniform_cnt_enabled(),
+    const uint16_t* out_slots = nullptr, int out_rows = 0) {
     using namespace dsv41_hits_detail;
     const size_t rb = validate(q, wtype, act_in, out, pack, n_hits, n_local_experts, E, FF, n_hits, false);
+    const int effective_out_rows = out_slots ? out_rows : n_hits;
+    if (effective_out_rows < n_hits)
+        throw std::invalid_argument("DSV41 invalid routed down output row extent");
+    if (out_slots) {
+        for (int j = 0; j < n_hits; ++j) {
+            const uint16_t slot = out_slots[j];
+            if (int(slot) >= effective_out_rows)
+                throw std::invalid_argument("DSV41 routed down out_slot out of range");
+            for (int k = 0; k < j; ++k) {
+                if (out_slots[k] == slot)
+                    throw std::invalid_argument("DSV41 routed down duplicate out_slot");
+            }
+        }
+        if (effective_out_rows > n_hits) {
+            dsv41::moe_detail::disjoint(out, dsv41::moe_detail::product(effective_out_rows, E),
+                                        act_in, dsv41::moe_detail::product(n_hits, FF));
+        }
+    }
     const auto gpack = make_grouped_hit_pack(pack, n_hits, group_hits);
-    const auto spack = make_down_scalar_pack(gpack, n_hits);
+    const auto spack = make_down_scalar_pack(gpack, n_hits, out_slots);
     const Layout layout(rb, E, gpack.n_groups);
-    check_bank(W_down, exp_bytes_down, n_local_experts, layout.rb, out, n_hits, E);
+    check_bank(W_down, exp_bytes_down, n_local_experts, layout.rb, out, effective_out_rows, E);
     dispatch(q, wtype, [&]<uint32_t T>(const iquant_detail::DeviceLut* lut) {
         dispatch_max_cnt(gpack.max_group_len, [&]<int MaxCnt>() {
             iquant_detail::launch_nd(q, layout.jobs, Dsv41DownScaleHitsKernel<T, MaxCnt>{

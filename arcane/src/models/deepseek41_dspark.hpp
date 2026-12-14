@@ -744,7 +744,8 @@ private:
         auto* ids = reinterpret_cast<int32_t*>(L_.route_packet);
         auto* w = reinterpret_cast<float*>(L_.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
         // FP32 router logits, sqrt(softplus) top-3 of 128 (+ exp_probs_b for selection), normalized, x 1.5.
-        dsv41_attn::matmul_f32_f32acc(q, st.router, L_.cur, L_.router_logits, B_, dsv41_dspark::kExperts, kEmbd);
+        dsv41_attn::matmul_f32_f32acc(q, st.router, L_.cur, L_.router_logits, B_, dsv41_dspark::kExperts, kEmbd,
+                                      nullptr, b70::env_flag("B70_DSV41_FAST_F32_MATMUL", true));
         dsv41::launch_dsv41_route_topk(q, L_.router_logits, st.exp_probs_b, ids, w, B_, dsv41_dspark::kExperts,
                                        kTopK, w_scale_, 1e-20f);
         const auto shared = [&] {

@@ -66,6 +66,7 @@
 #include "xe2_dsv41_moe.hpp"
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 #include "deepseek41_moe_hits.hpp"
+#include "deepseek41_prefill_fast.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_dsv41_mla_dpas.hpp"
 #include "dsv41_ep.hpp"
@@ -274,7 +275,8 @@ inline void project_rows(sycl::queue& q, const DevWeight& w, const float* x, flo
 }
 
 inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M,
-                          bool xmx_packed, bool q8p_fp16_prefill = false) {
+                          bool xmx_packed, bool q8p_fp16_prefill = false, bool reuse_p = false,
+                          bool lossless_m32 = false) {
     if (xmx_packed) {
         if (w.type == GGML_Q5_K || w.type == GGML_Q6_K) {
             // Raw kernels cannot read the in-place XMX tiles.
@@ -290,10 +292,14 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
                 if (q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, w.N))
                     return;
             } else if (q8p_fp16_prefill && w.N >= 128) {
-                launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, w.N, w.K, M, false, nullptr, false, true);
+                const bool can_reuse = reuse_p && !verify_mode_on() && M >= 64 && (M % 32) == 0 && w.N >= 1024;
+                launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, w.N, w.K, M, can_reuse, nullptr, false, true);
                 return;
             }
         }
+    } else if (lossless_m32 && w.type == GGML_Q8_0) {
+        if (dsv41_fast::launch_lossless_q8_0_m32_exact(q, w.type, w.ptr, x, y, w.N, w.K, M))
+            return;
     }
     project_rows(q, w, x, y, M);
 }
@@ -302,21 +308,37 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
 // Shared by the target blocks and the DSpark stages.
 inline void project_attn_out_dense(sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b, const float* attn,
                                    float* grp_in, float* grp_out, float* cat, float* out, int M, bool xmx_packed,
-                                   bool q8p_fp16_prefill = false) {
+                                   bool q8p_fp16_prefill = false, bool lossless_m32 = false,
+                                   float* scratch_in_32k = nullptr, float* attn_scratch_8k = nullptr) {
+    if (M > 8 && scratch_in_32k && attn_scratch_8k) {
+        dsv41_fast::launch_dsv41_deinterleave_wo_a_in(q, attn, scratch_in_32k, M);
+        for (int g = 0; g < kOGroups; ++g) {
+            DevWeight wg = wo_a;
+            wg.ptr = wo_a.ptr + size_t(g) * kOLora * wo_a.row_bytes;
+            wg.N = kOLora;
+            project_dense(q, wg, scratch_in_32k + size_t(g) * size_t(M) * kOGroupIn,
+                          attn_scratch_8k + size_t(g) * size_t(M) * kOLora, M, xmx_packed, q8p_fp16_prefill,
+                          false, lossless_m32);
+        }
+        dsv41_fast::launch_dsv41_interleave_wo_a_out(q, attn_scratch_8k, cat, M);
+        project_dense(q, wo_b, cat, out, M, xmx_packed, q8p_fp16_prefill, false, lossless_m32);
+        return;
+    }
     for (int g = 0; g < kOGroups; ++g) {
         DevWeight wg = wo_a;
         wg.ptr = wo_a.ptr + size_t(g) * kOLora * wo_a.row_bytes;
         wg.N = kOLora;
         if (M == 1) {
             // Both group views are contiguous for a single token.
-            project_dense(q, wg, attn + size_t(g) * kOGroupIn, cat + size_t(g) * kOLora, 1, xmx_packed, q8p_fp16_prefill);
+            project_dense(q, wg, attn + size_t(g) * kOGroupIn, cat + size_t(g) * kOLora, 1, xmx_packed,
+                          q8p_fp16_prefill, false, lossless_m32);
             continue;
         }
         dsv41_attn::extract_wo_a_group_in(q, attn, grp_in, M, g);
-        project_dense(q, wg, grp_in, grp_out, M, xmx_packed, q8p_fp16_prefill);
+        project_dense(q, wg, grp_in, grp_out, M, xmx_packed, q8p_fp16_prefill, false, lossless_m32);
         dsv41_attn::insert_wo_a_group_out(q, grp_out, cat, M, g);
     }
-    project_dense(q, wo_b, cat, out, M, xmx_packed, q8p_fp16_prefill);
+    project_dense(q, wo_b, cat, out, M, xmx_packed, q8p_fp16_prefill, false, lossless_m32);
 }
 
 // hc_visit overwrites all live rows and the odd pending pair. Clear exactly the complement.
@@ -413,6 +435,12 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_xmx_packed_ = false;
     bool moe_layout_valid_ = true;
     bool fast_lightning_topk_ = env_flag("B70_DSV41_FAST_LIGHTNING_TOPK", true);
+    bool fast_f32_matmul_ = env_flag("B70_DSV41_FAST_F32_MATMUL", true);
+    bool preupload_moe_meta_ = env_flag("B70_DSV41_PREUPLOAD_MOE_META", true);
+    bool fast_wo_a_ = env_flag("B70_DSV41_FAST_WO_A", true);
+    bool q8p_reuse_split_ = env_flag("B70_DSV41_Q8P_REUSE_SPLIT", true);
+    bool lossless_dense_m32_ = env_flag("B70_DSV41_LOSSLESS_DENSE_M32", true);
+    bool global_group_hits_ = env_flag("B70_DSV41_GLOBAL_GROUP_HITS", true);
     bool balanced_q8p_fp16_prefill_ = env_flag("B70_DSV41_BALANCED_Q8P_FP16_PREFILL", true);
     bool block_profile_ = env_flag("B70_DSV41_BLOCK_PROFILE", false);
     bool balanced_dense_dpas_ = env_flag("B70_DSV41_BALANCED_DENSE_DPAS", true);
@@ -433,6 +461,8 @@ class DeepSeek41Graph final : public ModelGraph {
     int hc_iters = 20;
     std::vector<Block> blocks;
     std::vector<std::array<ExpertBank, dsv41_graph_detail::kRanks>> experts;
+    std::array<std::optional<dsv41_moe_dpas::Dsv41MoEDpasPreparedPlan>, dsv41_graph_detail::kRanks> dpas_prepared_plans_;
+    dsv41_fast::Dsv41GlobalGroupedPlan global_moe_plan_;
 
     // ---- Engram (host) --------------------------------------------------------------------------------------------
     std::unique_ptr<dsv41_engram::EngramHistoryState> engram_hist;
@@ -1774,14 +1804,19 @@ private:
     // Forward
     // =================================================================================================================
     // Dense dispatch follows the target pass's VerifyScope.
-    void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
-        dsv41_graph_detail::project_dense(q, w, x, y, M, dense_xmx_packed_, balanced_q8p_fp16_prefill_);
+    void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M, bool reuse_p = false) {
+        const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
+        dsv41_graph_detail::project_dense(q, w, x, y, M, dense_xmx_packed_, balanced_q8p_fp16_prefill_,
+                                          reuse_p, l_m32);
     }
 
     void project_attn_out(sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b, const float* attn,
-                          float* grp_in, float* grp_out, float* cat, float* out, int M) {
+                          float* grp_in, float* grp_out, float* cat, float* out, int M,
+                          float* scratch_in_32k = nullptr, float* attn_scratch_8k = nullptr) {
+        const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
         dsv41_graph_detail::project_attn_out_dense(q, wo_a, wo_b, attn, grp_in, grp_out, cat, out, M,
-                                                   dense_xmx_packed_, balanced_q8p_fp16_prefill_);
+                                                   dense_xmx_packed_, balanced_q8p_fp16_prefill_, l_m32,
+                                                   scratch_in_32k, attn_scratch_8k);
     }
 
     void start_engram(const int32_t* tokens, int M) {
@@ -1840,11 +1875,12 @@ private:
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
-        dsv41_attn::matmul_f32_f32acc(q, b.comp_kv, rk.cur, rk.state_kv, M, kHeadDim, kEmbd);
+        dsv41_attn::matmul_f32_f32acc(q, b.comp_kv, rk.cur, rk.state_kv, M, kHeadDim, kEmbd, nullptr, fast_f32_matmul_);
         // Ratio 1 pools one row per block, so llama's zero-filled gate never changes a value: Track A takes no gate.
         const float* gate = nullptr;
         if (b.ratio > 1) {
-            dsv41_attn::matmul_f32_f32acc(q, b.comp_gate, rk.cur, rk.state_gate, M, kHeadDim, kEmbd);
+            dsv41_attn::matmul_f32_f32acc(q, b.comp_gate, rk.cur, rk.state_gate, M, kHeadDim, kEmbd, nullptr,
+                                          fast_f32_matmul_);
             gate = rk.state_gate;
         }
         if (verify_rows_ > 0 && b.ratio == 2) {
@@ -1855,8 +1891,9 @@ private:
         }
         // Index K from the normalized, RoPE-free latent: [rows, 512] -> [rows, 128] (BF16 weight widened to FP32).
         const float* idx_k_w = b.idx_attn_k;
-        const auto idx_k = [&q, idx_k_w](const float* latent, float* out, int rows) {
-            dsv41_attn::matmul_f32_f32acc(q, idx_k_w, latent, out, rows, kIdxDim, kHeadDim);
+        const bool fast_matmul = fast_f32_matmul_;
+        const auto idx_k = [&q, idx_k_w, fast_matmul](const float* latent, float* out, int rows) {
+            dsv41_attn::matmul_f32_f32acc(q, idx_k_w, latent, out, rows, kIdxDim, kHeadDim, nullptr, fast_matmul);
         };
         const dsv41_attn::CommitRange cr = dsv41_attn::commit_compressed_source(
             q, sources[size_t(b.il)], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, M, rms_eps,
@@ -1868,9 +1905,9 @@ private:
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
-        dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora);
+        dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_);
         dsv41_attn::rope_last64_inplace_f32(q, rk.iq, pos0, nullptr, M, kIdxHeads, kIdxDim, b.ratio, true);
-        dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd);
+        dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_);
         dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
         const bool pick = b.cand_source;
         const bool use = !pick && b.il > kCandSource && last_k_blk > 0;  // level two: score inside source 20's blocks
@@ -1928,7 +1965,8 @@ private:
                                                  pos0, M, b.ratio, rk.win_scratch, rk.attn);
         }
         profile_end(q, bp_.mla_attn_s);
-        project_attn_out(q, b.wo_a, b.wo_b, rk.attn, rk.grp_in, rk.grp_out, rk.cat, rk.attn_out, M);
+        project_attn_out(q, b.wo_a, b.wo_b, rk.attn, rk.grp_in, rk.grp_out, rk.cat, rk.attn_out, M,
+                         fast_wo_a_ ? rk.q : nullptr, fast_wo_a_ ? rk.attn : nullptr);
     }
 
     // Verify rows [m0, m1) (1 <= m0) <-> win_save rows m - 1 of block b: ring slots (pos0 + m) % 128, at most two runs.
@@ -2041,9 +2079,18 @@ private:
                 cur_rank_hits_[size_t(rank)] += uint64_t(n_hits);
                 if (dpas_down) ++hp.launches_down_fused;
             }
-            const bool down_done = dsv41_moe_dpas::launch_dsv41_routed_moe_dpas(
-                q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch, hits, n_hits,
-                M, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, rk.dpas_host_stage);
+            std::optional<dsv41_moe_dpas::Dsv41MoEDpasPreparedPlan> prepared;
+            if (auto& slot = dpas_prepared_plans_[size_t(rank)]; slot.has_value()) {
+                prepared = *slot;
+                slot.reset();
+            }
+            const bool down_done = prepared.has_value()
+                ? dsv41_moe_dpas::launch_dsv41_routed_moe_dpas_prepared(
+                      q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch,
+                      *prepared, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws)
+                : dsv41_moe_dpas::launch_dsv41_routed_moe_dpas(
+                      q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch,
+                      hits, n_hits, M, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, rk.dpas_host_stage);
             if (down_done != dpas_down)
                 throw std::logic_error("DeepSeek41: XMX routed MoE down contract mismatch at block " +
                                        std::to_string(b.il));
@@ -2086,6 +2133,49 @@ private:
         // Verification always uses M=1 arithmetic, even with grouped prefill enabled.
         if (independent) {
             if (fuse) {
+                auto record_slice_hist = [&](const Dsv41HitPack36& pack, int slice) {
+                    if (!hits_hist) return;
+                    HitsPhaseHist& hp = hist_for(M);
+                    const auto gp = make_grouped_hit_pack(pack, slice, group_routed_hits);
+                    ++hp.slices;
+                    hp.total_hits += uint64_t(slice);
+                    hp.total_groups += uint64_t(gp.n_groups);
+                    const uint64_t sched = uint64_t(gp.n_groups) * uint64_t(gp.max_group_len);
+                    const uint64_t pad = sched - uint64_t(slice);
+                    hp.sched_slots_w17l += sched;
+                    hp.padded_slots_w17l += pad;
+                    if (gp.max_group_len >= 1 && gp.max_group_len <= 4)
+                        ++hp.slice_maxlen_hist[size_t(gp.max_group_len)];
+                    int min_len = gp.max_group_len;
+                    for (int g = 0; g < gp.n_groups; ++g) {
+                        const int gl = gp.group_len[g];
+                        if (gl >= 1 && gl <= 4) ++hp.group_len_hist[size_t(gl)];
+                        if (gl < min_len) min_len = gl;
+                    }
+                    if (min_len < gp.max_group_len) ++hp.mixed_slices;
+                    if (pad > 0) ++hp.padded_slices;
+                    cur_rank_hits_[size_t(rank)] += uint64_t(slice);
+                    cur_rank_sched_[size_t(rank)] += sched;
+                    cur_rank_padded_[size_t(rank)] += pad;
+                    ++hp.launches_gate_up;
+                };
+                if (global_group_hits_ && group_routed_hits && fuse_down && n_hits > kDsv41HitPackMax &&
+                    dsv41_fast::build_global_grouped_moe_plan(hits, n_hits, M, kLocalExperts, global_moe_plan_)) {
+                    for (int si = 0; si < global_moe_plan_.n_slices; ++si) {
+                        const auto& sl = global_moe_plan_.slices[size_t(si)];
+                        const Dsv41HitPack36 pack = sl.to_hit_pack();
+                        record_slice_hist(pack, sl.n_hits);
+                        launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
+                            e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, sl.n_hits, M, kLocalExperts,
+                            kFf, kEmbd, b.clamp_exp, group_routed_hits, uniform_cnt_hits);
+                        if (hits_hist) ++hist_for(M).launches_down_fused;
+                        launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
+                            rk.ex_a_batch, out, pack, sl.n_hits, kLocalExperts, kEmbd, kFf,
+                            group_routed_hits, uniform_cnt_hits, sl.out_slots, n_hits);
+                    }
+                    record_rank_time();
+                    return;
+                }
                 // The in-order queue finishes each slice's down reads before reusing ex_a_batch.
                 for (int base = 0; base < n_hits; base += kDsv41HitPackMax) {
                     const int slice = std::min(n_hits - base, kDsv41HitPackMax);
@@ -2096,31 +2186,7 @@ private:
                         pack.local_expert[j] = uint16_t(h.local_expert);
                         pack.weight[j] = h.weight;
                     }
-                    if (hits_hist) {
-                        HitsPhaseHist& hp = hist_for(M);
-                        const auto gp = make_grouped_hit_pack(pack, slice, group_routed_hits);
-                        ++hp.slices;
-                        hp.total_hits += uint64_t(slice);
-                        hp.total_groups += uint64_t(gp.n_groups);
-                        const uint64_t sched = uint64_t(gp.n_groups) * uint64_t(gp.max_group_len);
-                        const uint64_t pad = sched - uint64_t(slice);
-                        hp.sched_slots_w17l += sched;
-                        hp.padded_slots_w17l += pad;
-                        if (gp.max_group_len >= 1 && gp.max_group_len <= 4)
-                            ++hp.slice_maxlen_hist[size_t(gp.max_group_len)];
-                        int min_len = gp.max_group_len;
-                        for (int g = 0; g < gp.n_groups; ++g) {
-                            const int gl = gp.group_len[g];
-                            if (gl >= 1 && gl <= 4) ++hp.group_len_hist[size_t(gl)];
-                            if (gl < min_len) min_len = gl;
-                        }
-                        if (min_len < gp.max_group_len) ++hp.mixed_slices;
-                        if (pad > 0) ++hp.padded_slices;
-                        cur_rank_hits_[size_t(rank)] += uint64_t(slice);
-                        cur_rank_sched_[size_t(rank)] += sched;
-                        cur_rank_padded_[size_t(rank)] += pad;
-                        ++hp.launches_gate_up;
-                    }
+                    record_slice_hist(pack, slice);
                     launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
                         e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, slice, M, kLocalExperts, kFf, kEmbd,
                         b.clamp_exp, group_routed_hits, uniform_cnt_hits);
@@ -2195,7 +2261,8 @@ private:
         Rank& rk = ranks[size_t(b.owner)];
         // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
         const double t_rt0 = ep_profile ? now_s() : 0.0;
-        dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd);
+        dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd, nullptr,
+                                      fast_f32_matmul_);
         const size_t slots = size_t(M) * kTopK;
         auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
         auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
@@ -2205,7 +2272,9 @@ private:
         const auto shared = [&] {
             profile_end(q, bp_.ep_moe_s);
             project(q, b.sh_gate, rk.cur, rk.sh_g, M);
-            project(q, b.sh_up, rk.cur, rk.sh_u, M);
+            const bool sh_reuse = q8p_reuse_split_ && dense_xmx_packed_ && balanced_q8p_fp16_prefill_ &&
+                                  b.sh_gate.type == GGML_Q8_0_P && b.sh_up.type == GGML_Q8_0_P;
+            project(q, b.sh_up, rk.cur, rk.sh_u, M, sh_reuse);
             dsv41::launch_dsv41_swiglu_clamp(q, rk.sh_g, rk.sh_u, rk.sh_a, size_t(M) * kFf, b.clamp_shexp);
             project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
             profile_end(q, bp_.shexp_s);
@@ -2271,12 +2340,26 @@ private:
             cur_rank_sched_.fill(0);
             cur_rank_padded_.fill(0);
         }
-        const auto plan = ep_comm->exchange_moe_ep6(
+        struct ClearPrepared {
+            std::array<std::optional<dsv41_moe_dpas::Dsv41MoEDpasPreparedPlan>, dsv41_graph_detail::kRanks>& p;
+            ~ClearPrepared() {
+                for (auto& s : p) s.reset();
+            }
+        } clear_prepared{dpas_prepared_plans_};
+        auto prepare_rank = [&](int rank, const dsv41_ep::EpRankHit* hits, int n) {
+            if (!preupload_moe_meta_ || !moe_xmx_packed_ || n <= 0) return;
+            const ExpertBank& e = experts[size_t(b.il)][size_t(rank)];
+            if (!dsv41_moe_dpas::is_dsv41_dpas_type(e.gate.type)) return;
+            dpas_prepared_plans_[size_t(rank)] = dsv41_moe_dpas::prepare_dsv41_routed_moe_dpas_meta(
+                devs[size_t(rank)].q, hits, n, M, kLocalExperts,
+                ranks[size_t(rank)].dpas_ws, ranks[size_t(rank)].dpas_host_stage);
+        };
+        const auto plan = ep_comm->exchange_moe_ep6_prepared(
             b.owner, M, rk.cur, host_ids.data(), host_w.data(),
             [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
                 run_local_experts(b, M, rank, hits, n, x, out);
             },
-            rk.sh_out, rk.moe_out, [&] { if (overlap) shared(); }, place);
+            rk.sh_out, rk.moe_out, [&] { if (overlap) shared(); }, prepare_rank, place);
         if (hits_hist) {
             HitsPhaseHist& hp = hist_for(M);
             ++hp.moe_layers;

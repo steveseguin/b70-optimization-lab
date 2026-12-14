@@ -1,0 +1,170 @@
+{
+  "wave": "Wave-20H",
+  "version": "v2.0h",
+  "label": "Z130",
+  "timestamp_utc": "2026-12-14T15:18:22Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "klog_since": "2026-12-14 10:01:44",
+  "issues": ["#373"],
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_sha256": "b22098e9507791b82642ae4b4fdb0f82b443f94fda8406458e28c0ad9a581584",
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "ze_info_zebins": 52,
+    "ze_info_kernel_entries": 6102,
+    "ze_info_matched_w20h_entries": 66,
+    "ze_info_nonzero_spill_lines": 0,
+    "new_nonzero_spill_kernels": 0,
+    "tu_rebuilt": "src/models/mla_moe_tu.cpp",
+    "tu_cached": 6,
+    "tu_boundary_violations": 0
+  },
+  "files": [
+    "arcane/include/kernels/attention/xe2_dsv41_attn.hpp",
+    "arcane/include/kernels/moe/xe2_dsv41_iquant_moe_dpas.hpp",
+    "arcane/include/runtime/dsv41_ep.hpp",
+    "arcane/src/models/deepseek41_dspark.hpp",
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/src/models/deepseek41_moe_hits.hpp",
+    "arcane/src/models/deepseek41_prefill_fast.hpp",
+    "arcane/tests/test_dsv41_w20h_prefill_gpu.cpp",
+    "arcane/tests/test_dsv41_w20h_prefill_gpu.py"
+  ],
+  "env_flags": {
+    "B70_DSV41_FAST_F32_MATMUL": {
+      "default": true,
+      "scope": "H1: SLM Conflict-Free Tiled 0-ULP MatmulF32SlmExactKernel<8/16/32> across M>=5, K%64==0 FP32 projections"
+    },
+    "B70_DSV41_PREUPLOAD_MOE_META": {
+      "default": true,
+      "scope": "H2: Pre-upload DPAS routed MoE tile metadata after EP6 wait_and_throw before peer expert dispatch (with workspace+gen validation)"
+    },
+    "B70_DSV41_FAST_WO_A": {
+      "default": true,
+      "scope": "H3: Single-pass float4 deinterleave/interleave for wo_a on M>8 prefill chunks"
+    },
+    "B70_DSV41_Q8P_REUSE_SPLIT": {
+      "default": true,
+      "scope": "H3: Balanced shared-expert Q8_0_P gate/up split-activation reuse on M>=64 (M%32==0)"
+    },
+    "B70_DSV41_LOSSLESS_DENSE_M32": {
+      "default": true,
+      "scope": "H4: Exact row-invariant M<=32 GGML_Q8_0 dense projection in lossless non-verify prefill"
+    },
+    "B70_DSV41_GLOBAL_GROUP_HITS": {
+      "default": true,
+      "scope": "H4: Chunk-global expert-grouped routed MoE hit packing preserving original out_slots scatter (exact 0-ULP)"
+    }
+  },
+  "audits_and_unit_tests": {
+    "codex_astra_6_3_high": "1 P1 + 11 P2s reported and all fixed/re-verified before AOT build",
+    "test_dsv41_w20h_prefill_gpu": {
+      "tests_run": 3,
+      "ok": true,
+      "cpu_checks": 24,
+      "asan_ubsan_checks": 24,
+      "card5_gpu_checks": 229,
+      "failures": 0,
+      "card5_microbench_us": {
+        "h1_m6_384_5120": { "legacy_us": 130.91, "slm_us": 51.98, "speedup": 2.52 },
+        "h1_m256_384_5120": { "legacy_us": 1686.63, "slm_us": 718.26, "speedup": 2.35 },
+        "h1_m256_4096_1280": { "legacy_us": 5190.56, "slm_us": 1968.15, "speedup": 2.64 },
+        "h3_wo_a_m32": { "legacy_us": 967.12, "fast_us": 863.28, "speedup": 1.12 },
+        "h3_wo_a_m256": { "legacy_us": 8845.56, "fast_us": 7965.21, "speedup": 1.11 },
+        "h4_q8_m32_2304_5120_m256": { "chunk8_us": 2462.00, "m32_us": 1871.86, "speedup": 1.32 },
+        "h4_moe_iq2xxs_nh256": { "tok_order_us": 23418.41, "global_grp_us": 12625.34, "speedup": 1.85 }
+      }
+    },
+    "regression_gates": {
+      "analyze_arcane_tu_coupling": "0 boundary violations",
+      "xe_lpg_and_xe2_syntax": "SYNTAX_OK",
+      "test_dsv41_w18m_gpu": "384 EP6/DSpark exchanges PASS",
+      "test_dsv41_attn_moe_w18n_gpu": "ALL PASS prior to final dsv41_ep.hpp/test cleanup; w20h 3/3 + w18m passed on final source"
+    }
+  },
+  "live_6x_deepseek41_balanced_abba": {
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0",
+    "cards": "0,1,2,3,4,5",
+    "mode": "balanced",
+    "ctx": 16384,
+    "kv": "f16",
+    "spec": 5,
+    "off_p256_ms": 538.66,
+    "on_p256_ms": 462.66,
+    "off_p256_tok_s": 475.25,
+    "on_p256_tok_s": 553.32,
+    "p256_delta_pct": 16.43,
+    "off_p2048_ms": 4404.97,
+    "on_p2048_ms": 3752.34,
+    "off_p2048_tok_s": 464.93,
+    "on_p2048_tok_s": 545.79,
+    "p2048_delta_pct": 17.39,
+    "off_p8192_ms": 18070.54,
+    "on_p8192_ms": 15521.89,
+    "off_p8192_tok_s": 453.33,
+    "on_p8192_tok_s": 527.77,
+    "p8192_delta_pct": 16.42,
+    "off_canon_mean_tok_s": 70.14,
+    "on_canon_mean_tok_s": 75.25,
+    "canon_mean_delta_pct": 7.29,
+    "on_code_tok_s": 91.33,
+    "on_math_tok_s": 91.08,
+    "on_prose_tok_s": 43.36,
+    "off_on_same_sha16": true
+  },
+  "live_6x_deepseek41_lossless_abba": {
+    "model": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS + dspark-Q8_0",
+    "cards": "0,1,2,3,4,5",
+    "mode": "lossless",
+    "ctx": 16384,
+    "kv": "f16",
+    "spec": 5,
+    "off_p256_ms": 2376.44,
+    "on_p256_ms": 2204.97,
+    "off_p256_tok_s": 107.72,
+    "on_p256_tok_s": 116.10,
+    "p256_delta_pct": 7.78,
+    "off_p2048_ms": 23000.89,
+    "on_p2048_ms": 21584.20,
+    "off_p2048_tok_s": 89.04,
+    "on_p2048_tok_s": 94.88,
+    "p2048_delta_pct": 6.56,
+    "off_code_tok_s": 50.95,
+    "on_code_tok_s": 53.55,
+    "code_delta_pct": 5.10,
+    "lossless_golden_code_sha16": "5d0c1632251b76fb",
+    "exact_0ulp_all_arms": true,
+    "roundtrip": {
+      "balanced_o_mode_1_sha16": "944382ddba4e5966",
+      "balanced_o_mode_1_code_tok_s": 91.23,
+      "balanced_o_mode_1_p2048_ms": 3765.46,
+      "lossless_roundtrip_sha16": "5d0c1632251b76fb",
+      "lossless_roundtrip_tok_s": 53.37,
+      "roundtrip_matches_balanced_startup": true
+    }
+  },
+  "block_profile": {
+    "env": "B70_DSV41_BLOCK_PROFILE=1",
+    "off_prefill_2048": {
+      "commit_src_s": 0.162255,
+      "select_topk_s": 0.408801,
+      "router_top6_s": 0.646451
+    },
+    "on_prefill_2048": {
+      "commit_src_s": 0.057710,
+      "select_topk_s": 0.215150,
+      "router_top6_s": 0.281614
+    },
+    "off_decode_code128": {
+      "commit_src_s": 0.039613,
+      "select_topk_s": 0.099474,
+      "router_top6_s": 0.208941
+    },
+    "on_decode_code128": {
+      "commit_src_s": 0.023863,
+      "select_topk_s": 0.063120,
+      "router_top6_s": 0.117013
+    }
+  }
+}

@@ -312,6 +312,88 @@ inline float sum256(sycl::nd_item<1> it, LocalFloats partial, float x) {
     it.barrier(sycl::access::fence_space::local_space);
     return sum16(sg, partial[lane]);
 }
+
+template<int MT>
+struct MatmulF32SlmExactKernel {
+    const float* W_nk;
+    const float* X_mk;
+    float* Y_mn;
+    const float* bias_n;
+    int M, N, K;
+    size_t n_groups;
+    LocalFloats x_slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int wg_id = int(it.get_group(0));
+        const int lid = int(it.get_local_linear_id());
+        const int sg_id = int(sg.get_group_linear_id());
+        const int lane = int(sg.get_local_linear_id());
+        const int m0 = (wg_id / int(n_groups)) * MT;
+        const size_t n = size_t(wg_id % int(n_groups)) * 8u + size_t(sg_id);
+        const int r_cnt = sycl::min(MT, M - m0);
+        const bool active_n = n < size_t(N);
+        const float* w = active_n ? (W_nk + n * size_t(K)) : nullptr;
+
+        float d[MT];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) d[m] = 0.0f;
+
+        for (size_t k0 = 0; k0 < size_t(K); k0 += 64u) {
+            if (k0 > 0u) it.barrier(sycl::access::fence_space::local_space);
+            for (int i = lid; i < MT * 64; i += 128) {
+                const int rm = i >> 6;
+                const int rk = i & 63;
+                x_slm[i] = (rm < r_cnt) ? X_mk[size_t(m0 + rm) * size_t(K) + k0 + size_t(rk)] : 0.0f;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (active_n) {
+                const float w0 = w[k0 + size_t(lane)];
+                const float w1 = w[k0 + 16u + size_t(lane)];
+                const float w2 = w[k0 + 32u + size_t(lane)];
+                const float w3 = w[k0 + 48u + size_t(lane)];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    d[m] += x_slm[m * 64 + lane] * w0;
+                    d[m] += x_slm[m * 64 + 16 + lane] * w1;
+                    d[m] += x_slm[m * 64 + 32 + lane] * w2;
+                    d[m] += x_slm[m * 64 + 48 + lane] * w3;
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m < r_cnt) {
+                const float red = sum16(sg, d[m]);
+                if (lane == 0 && active_n) {
+                    const float b = bias_n ? bias_n[n] : 0.0f;
+                    Y_mn[size_t(m0 + m) * size_t(N) + n] = bias_n ? red + b : red;
+                }
+            }
+        }
+    }
+};
+
+template<int MT>
+inline void launch_matmul_f32_slm(sycl::queue& q, const float* W_nk, const float* X_mk, float* Y_mn,
+                                  int M, int N, int K, const float* bias_n) {
+    constexpr size_t local_size = 128;
+    const size_t n_groups = (size_t(N) + 7u) / 8u;
+    const size_t row_groups = (size_t(M) + size_t(MT - 1)) / size_t(MT);
+    const size_t total_wgs = product(row_groups, n_groups);
+    const size_t global_threads = product(total_wgs, local_size);
+    q.submit([&](sycl::handler& h) {
+        LocalFloats x_slm(size_t(MT) * 64u, h);
+        h.parallel_for(sycl::nd_range<1>{global_threads, local_size},
+                       MatmulF32SlmExactKernel<MT>{W_nk, X_mk, Y_mn, bias_n, M, N, K, n_groups, x_slm});
+    });
+}
 } // namespace detail
 
 inline void rms_norm_f32(sycl::queue& q, const float* x, const float* w, float* y,
@@ -340,12 +422,17 @@ inline void scale_f32(sycl::queue& q, float* x, size_t n, float scale) {
 }
 
 inline void matmul_f32_f32acc(sycl::queue& q, const float* W_nk, const float* X_mk, float* Y_mn,
-                               int M, int N, int K, const float* bias_n = nullptr) {
+                              int M, int N, int K, const float* bias_n = nullptr, bool slm_tiled = false) {
     detail::ordered(q);
     detail::require(M > 0 && N > 0 && K > 0, "DSV41 invalid matmul");
     const size_t outputs = detail::product(M, N);
     detail::check_buffers({{Y_mn, outputs}}, {{W_nk, detail::product(N, K)}, {X_mk, detail::product(M, K)},
                                              {bias_n, bias_n ? size_t(N) : 0}});
+    if (slm_tiled && M >= 5 && (K % 64) == 0) {
+        if (M <= 8) return detail::launch_matmul_f32_slm<8>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
+        if (M <= 16) return detail::launch_matmul_f32_slm<16>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
+        return detail::launch_matmul_f32_slm<32>(q, W_nk, X_mk, Y_mn, M, N, K, bias_n);
+    }
     constexpr size_t wg_sg = 8, local_size = wg_sg * 16;
     const size_t row_blocks = (size_t(M) + 3) / 4;
     const size_t total_sg = detail::product(row_blocks, size_t(N));

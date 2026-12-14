@@ -1807,8 +1807,18 @@ public:
                                   const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
                                   float* owner_out_dev, OnOwnerReady&& on_owner_ready = []() {},
                                   const Ep6BlockPlacement* place = nullptr) {
+        auto noop_prepare = [](int, const EpRankHit*, int) {};
         return exchange_impl<kTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
-                                    owner_shexp_dev, owner_out_dev, on_owner_ready, place);
+                                    owner_shexp_dev, owner_out_dev, on_owner_ready, noop_prepare, place);
+    }
+
+    template <class Fn, class OnOwnerReady, class PrepareRank>
+    Ep6RoutePlan exchange_moe_ep6_prepared(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
+                                           const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
+                                           float* owner_out_dev, OnOwnerReady&& on_owner_ready,
+                                           PrepareRank&& prepare_local_experts, const Ep6BlockPlacement* place = nullptr) {
+        return exchange_impl<kTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
+                                    owner_shexp_dev, owner_out_dev, on_owner_ready, prepare_local_experts, place);
     }
 
     // With B70_DSV41_DRAFT_ACTIVATION_SPAN=1 / B70_DSV41_EP_ACTIVATION_SPAN=1, a direct peer callback must not read x rows
@@ -1817,8 +1827,9 @@ public:
     Ep6RoutePlan exchange_dspark_ep6(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                      const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
                                      float* owner_out_dev, OnOwnerReady&& on_owner_ready = []() {}) {
+        auto noop_prepare = [](int, const EpRankHit*, int) {};
         return exchange_impl<kDsparkTopK>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
-                                          owner_shexp_dev, owner_out_dev, on_owner_ready);
+                                          owner_shexp_dev, owner_out_dev, on_owner_ready, noop_prepare);
     }
 
     // Device-resident EP6 routing + GPU mailbox dispatch + GPU direct combine (0 per-layer host waits).
@@ -2147,10 +2158,11 @@ private:
         account(kExchange, t0, static_cast<size_t>(M) * TopK * row);
     }
 
-    template <int TopK, class Fn, class OnOwnerReady>
+    template <int TopK, class Fn, class OnOwnerReady, class PrepareRank>
     Ep6RoutePlan exchange_impl(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                               const float* host_weights, Fn& run_local_experts, const float* owner_shexp_dev,
                               float* owner_out_dev, OnOwnerReady& on_owner_ready,
+                              PrepareRank& prepare_local_experts,
                               const Ep6BlockPlacement* place = nullptr) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
         wait_gpu_route_pending();
@@ -2228,6 +2240,9 @@ private:
             if (!overlap_) on_owner_ready();
             if (was_preexported) pre_ev.wait_and_throw();
             else qo.wait_and_throw();  // norm_x ready, and any precomputed shared result
+            for (int r = 0; r < kEpRanks; ++r) {
+                if (active(r)) prepare_local_experts(r, plan.rank_hits[r].data(), static_cast<int>(plan.rank_hits[r].size()));
+            }
             const double tp_disp0 = profile_ep_ ? now_s() : 0.0;
             for (int r = 0; r < kEpRanks; ++r) {
                 if (r == owner_rank || !active(r)) continue;
