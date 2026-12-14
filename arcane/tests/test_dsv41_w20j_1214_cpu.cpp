@@ -372,7 +372,8 @@ uint64_t write_shard(const fs::path& path, const ShardOpts& o, const eg::EngramM
     uint64_t rel = 0, engram_rel = 0;
     for (int i = 0; i < o.dummies_before; ++i, rel += unit)
         h.tensor("blk." + std::to_string(o.split_no) + ".dummy" + std::to_string(i) + ".weight", {8}, 0, rel);
-    const size_t rb = o.engram_type >= 0 ? std::max<size_t>(eg::engram_row_bytes(uint32_t(o.engram_type)), 144) : 0;
+    const size_t known_rb = o.engram_type >= 0 ? eg::engram_row_bytes(uint32_t(o.engram_type)) : 0;
+    const size_t rb = known_rb ? known_rb : 144;  // width only matters for supported types
     if (o.engram_type >= 0) {
         engram_rel = rel;
         h.tensor("per_layer_token_embd.weight", {256, o.engram_rows}, uint32_t(o.engram_type), rel);
@@ -914,6 +915,66 @@ std::array<float, 256> ref_q4_k(const uint8_t* row) {
     return out;
 }
 
+void test_low_bit_engram() {
+    const int before = g_failures;
+    for (const bool q3 : {false, true}) {
+        const uint32_t type = q3 ? eg::kTypeQ3K : eg::kTypeQ2K;
+        const size_t width = q3 ? 110 : 84;
+        CHECK(eg::engram_row_bytes(type) == width, "Q%u_K row width", q3 ? 3u : 2u);
+        SplitMix64 rng{0xdcd8c3bc24c384a0ULL};
+        const auto md = synthetic_metadata(rng);
+        TempDir tmp;
+        const auto set = write_1214_set(tmp.dir, md, 3, int(type));
+        const auto shard3 = shard_path(tmp.dir, 3, 7);
+        auto model = eg::EngramModel::open(shard_path(tmp.dir, 1, 7));
+        CHECK(model.table.tensor_type == type && model.table.row_bytes == width &&
+                  model.table.table_base_off == set.base, "Q%u_K sparse descriptor", q3 ? 3u : 2u);
+        std::array<int32_t, eg::kCols> ids{};
+        std::array<std::array<float, 256>, 8> expected{};
+        // Every packed plane and scale group is different. The last and first
+        // row also detect a stride error or a read that crosses the table end.
+        for (size_t j = 0; j < expected.size(); ++j) {
+            std::vector<uint8_t> row(width);
+            for (auto& b : row) b = uint8_t(rng.next());
+            if (q3) { row[108] = 0; row[109] = 0x3c; }  // scale 1.0
+            else { row[80] = 0; row[81] = 0x3c; row[82] = 0; row[83] = 0x38; }  // 1.0, 0.5
+            for (size_t i = 0; i < 256; ++i) {
+                const size_t packed_byte = (i / 128) * 32 + i % 32;
+                const int shift = 2 * ((i % 128) / 32);
+                if (q3) {
+                    const size_t g = i / 16;
+                    const int low = g < 8 ? row[96 + g] & 15 : row[88 + g] >> 4;
+                    const int high = (row[104 + g % 4] >> (2 * (g / 4))) & 3;
+                    const int code = (row[32 + packed_byte] >> shift) & 3;
+                    const int correction = (row[i % 32] >> (i / 32)) & 1;
+                    expected[j][i] = float(low + 16 * high - 32) * (code - 4 * (1 - correction));
+                } else {
+                    const int code = (row[16 + packed_byte] >> shift) & 3;
+                    expected[j][i] = float((row[i / 16] & 15) * code) - 0.5f * (row[i / 16] >> 4);
+                }
+            }
+            std::array<float, 256> output{};
+            eg::engram_dequant_row(type, row.data(), output.data());
+            CHECK(std::memcmp(output.data(), expected[j].data(), sizeof output) == 0,
+                  "Q%u_K direct row %zu", q3 ? 3u : 2u, j);
+            ids[j] = j == 7 ? int32_t(eg::kRows - 1) : int32_t(j);
+            put_row(shard3, set.base, uint64_t(ids[j]), row);
+        }
+        for (size_t i = 8; i < ids.size(); ++i) ids[i] = ids[i % 8];
+        eg::DeepSeek41EngramReader reader(model.table);
+        std::array<float, eg::kCols * 256> output{};
+        const auto gen = reader.start_prefetch(0, ids.data(), 1);
+        reader.consume_or_read(gen, 0, ids.data(), 1, output.data());
+        bool match = true;
+        for (size_t i = 0; i < ids.size(); ++i)
+            match &= std::memcmp(output.data() + i * 256, expected[i % 8].data(), 256 * sizeof(float)) == 0;
+        CHECK(match, "Q%u_K sparse reader outputs and duplicate rows", q3 ? 3u : 2u);
+        const auto counts = reader.read_counts(0);
+        CHECK(std::accumulate(counts.begin(), counts.end(), size_t(0)) == 8, "Q%u_K deduplicated reads", q3 ? 3u : 2u);
+    }
+    section(before, "(e) Q2_K and Q3_K Engram: split discovery, packed planes, sparse stride and dedup");
+}
+
 void test_q4_k_engram() {
     const int before = g_failures;
     SplitMix64 rng{0x1214AD1C};
@@ -1020,6 +1081,7 @@ int main() {
     try {
         test_iq4_nl_decoder();
         test_q4_k_engram();
+        test_low_bit_engram();
         test_q8_fp32_staging();
         test_engram_1214();
         test_dspark();
