@@ -278,9 +278,12 @@ inline void project_rows(sycl::queue& q, const DevWeight& w, const float* x, flo
 
 inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M,
                           bool xmx_packed, bool q8p_fp16_prefill = false, bool reuse_p = false,
-                          bool lossless_m32 = false) {
+                          bool lossless_m32 = false, bool fast_kquant_prefill = false) {
     if (xmx_packed) {
         if (w.type == GGML_Q5_K || w.type == GGML_Q6_K) {
+            if (fast_kquant_prefill && M >= 16 && !verify_mode_on() &&
+                dsv41_fast::launch_dsv41_kquant_prefill_mt(q, w.type, w.ptr, x, y, w.N, w.K, M))
+                return;
             // Raw kernels cannot read the in-place XMX tiles.
             if (!dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(
                     q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, nullptr, w.N))
@@ -311,19 +314,22 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
 inline void project_attn_out_dense(sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b, const float* attn,
                                    float* grp_in, float* grp_out, float* cat, float* out, int M, bool xmx_packed,
                                    bool q8p_fp16_prefill = false, bool lossless_m32 = false,
-                                   float* scratch_in_32k = nullptr, float* attn_scratch_8k = nullptr) {
+                                   float* scratch_in_32k = nullptr, float* attn_scratch_8k = nullptr,
+                                   bool fast_kquant_prefill = false) {
+    auto project = [&](const DevWeight& w, const float* x, float* y) {
+        project_dense(q, w, x, y, M, xmx_packed, q8p_fp16_prefill, false, lossless_m32, fast_kquant_prefill);
+    };
     if (M > 8 && scratch_in_32k && attn_scratch_8k) {
         dsv41_fast::launch_dsv41_deinterleave_wo_a_in(q, attn, scratch_in_32k, M);
         for (int g = 0; g < kOGroups; ++g) {
             DevWeight wg = wo_a;
             wg.ptr = wo_a.ptr + size_t(g) * kOLora * wo_a.row_bytes;
             wg.N = kOLora;
-            project_dense(q, wg, scratch_in_32k + size_t(g) * size_t(M) * kOGroupIn,
-                          attn_scratch_8k + size_t(g) * size_t(M) * kOLora, M, xmx_packed, q8p_fp16_prefill,
-                          false, lossless_m32);
+            project(wg, scratch_in_32k + size_t(g) * size_t(M) * kOGroupIn,
+                    attn_scratch_8k + size_t(g) * size_t(M) * kOLora);
         }
         dsv41_fast::launch_dsv41_interleave_wo_a_out(q, attn_scratch_8k, cat, M);
-        project_dense(q, wo_b, cat, out, M, xmx_packed, q8p_fp16_prefill, false, lossless_m32);
+        project(wo_b, cat, out);
         return;
     }
     for (int g = 0; g < kOGroups; ++g) {
@@ -332,15 +338,14 @@ inline void project_attn_out_dense(sycl::queue& q, const DevWeight& wo_a, const 
         wg.N = kOLora;
         if (M == 1) {
             // Both group views are contiguous for a single token.
-            project_dense(q, wg, attn + size_t(g) * kOGroupIn, cat + size_t(g) * kOLora, 1, xmx_packed,
-                          q8p_fp16_prefill, false, lossless_m32);
+            project(wg, attn + size_t(g) * kOGroupIn, cat + size_t(g) * kOLora);
             continue;
         }
         dsv41_attn::extract_wo_a_group_in(q, attn, grp_in, M, g);
-        project_dense(q, wg, grp_in, grp_out, M, xmx_packed, q8p_fp16_prefill, false, lossless_m32);
+        project(wg, grp_in, grp_out);
         dsv41_attn::insert_wo_a_group_out(q, grp_out, cat, M, g);
     }
-    project_dense(q, wo_b, cat, out, M, xmx_packed, q8p_fp16_prefill, false, lossless_m32);
+    project(wo_b, cat, out);
 }
 
 // hc_visit overwrites all live rows and the odd pending pair. Clear exactly the complement.
@@ -445,6 +450,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool global_group_hits_ = env_flag("B70_DSV41_GLOBAL_GROUP_HITS", true);
     bool balanced_q8p_fp16_prefill_ = env_flag("B70_DSV41_BALANCED_Q8P_FP16_PREFILL", true);
     bool fast_q8p_prefill_ = env_flag("B70_DSV41_FAST_Q8P_PREFILL", true);
+    bool fast_kquant_prefill_ = env_flag("B70_DSV41_FAST_KQUANT_PREFILL", true);
     bool ep_fp16_pull_ = env_flag("B70_DSV41_EP_FP16_PULL", true);
     bool async_moe_meta_ = env_flag("B70_DSV41_ASYNC_MOE_META", true);
     bool moe_dpas_slm_a_ = env_flag("B70_DSV41_MOE_DPAS_SLM_A", true);
@@ -946,7 +952,9 @@ class DeepSeek41Graph final : public ModelGraph {
         };
         if (r == dsv41_ep::kEmbdOwnerRank) {
             const TensorInfo& emb = io("token_embd.weight", {kEmbd, kVocab});
-            if (emb.type != GGML_Q8_0) throw std::invalid_argument("DeepSeek41: token_embd must be Q8_0");
+            // Both the target and DSpark look up raw GGUF rows. Keep this
+            // table outside the dense XMX visitor and its scratch plan.
+            require_embed_lookup_supported("token_embd.weight", emb.type);
             const DevWeight w = L.dense(emb);
             if (L.d) tok_embd = w;
         }
@@ -1681,7 +1689,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
                      "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
                      "balanced_moe_dpas=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d) "
-                     "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d\n",
+                     "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
@@ -1692,7 +1700,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ep_comm->gpu_mailbox_ready()), int(balanced_moe_dpas_), int(balanced_dense_dpas_),
                      int(balanced_dspark_dpas_), int(balanced_mla_dpas_), balanced_mla_variant_,
                      int(fast_restore_reset_), int(fast_lightning_topk_), int(balanced_q8p_fp16_prefill_),
-                     int(fast_q8p_prefill_));
+                     int(fast_q8p_prefill_), int(fast_kquant_prefill_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -1820,7 +1828,7 @@ private:
     void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M, bool reuse_p = false) {
         const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
         dsv41_graph_detail::project_dense(q, w, x, y, M, dense_xmx_packed_, balanced_q8p_fp16_prefill_,
-                                          reuse_p, l_m32);
+                                          reuse_p, l_m32, fast_kquant_prefill_);
     }
 
     bool fast_q8p(int M) const {
@@ -1841,6 +1849,13 @@ private:
                           float* grp_in, float* grp_out, float* cat, float* out, int M,
                           float* scratch_in_32k) {
         using namespace dsv41_graph_detail;
+        if (dense_xmx_packed_ && fast_kquant_prefill_ && M >= 16 && !verify_mode_on() &&
+            (wo_a.type == GGML_Q5_K || wo_a.type == GGML_Q6_K) &&
+            wo_a.K == kOGroupIn && wo_a.N == kOCat && wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
+            dsv41_fast::launch_dsv41_kquant_grouped_wo_a(q, wo_a.type, wo_a.ptr, attn, cat, M)) {
+            project(q, wo_b, cat, out, M);
+            return;
+        }
         // MLA has consumed q. Both q and cat are separate full-size float
         // allocations, twice the storage needed by the half views.
         auto* attn_hf = reinterpret_cast<sycl::half*>(scratch_in_32k);
@@ -1858,7 +1873,7 @@ private:
         dsv41_graph_detail::project_attn_out_dense(q, wo_a, wo_b, attn, grp_in, grp_out, cat, out, M,
                                                    dense_xmx_packed_, balanced_q8p_fp16_prefill_, l_m32,
                                                    fast_wo_a_ ? scratch_in_32k : nullptr,
-                                                   fast_wo_a_ ? attn : nullptr);
+                                                   fast_wo_a_ ? attn : nullptr, fast_kquant_prefill_);
     }
 
     void start_engram(const int32_t* tokens, int M) {
@@ -2995,7 +3010,8 @@ public:
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
-        // DSpark uses bits 0..2, !fast_q8p_prefill_ uses bit 6, !balanced_q8p_fp16_prefill_ bit 7, width bits 8..16.
+        // DSpark uses bits 0..2, Balanced prefill switches bits 5..7, width bits 8..16.
+        if (balanced_mode_ && fast_kquant_prefill_) k.decode_wire_req |= 1 << 5;
         if (balanced_mode_ && !fast_q8p_prefill_) k.decode_wire_req |= 1 << 6;
         if (balanced_mode_ && !balanced_q8p_fp16_prefill_) k.decode_wire_req |= 1 << 7;
         if (balanced_mode_ && effective_prefill_chunk() != max_chunk)

@@ -3,11 +3,13 @@
 // Included ONLY from deepseek41_graph.hpp (mla_moe_tu.cpp).
 
 #include "dsv41_ep.hpp"
+#include "dispatch_m.hpp"
+#include "gguf.hpp"
+#include "xe2_dsv41_attn.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "deepseek41_moe_hits.hpp"
 #include "device.hpp"
-#include "dispatch_m.hpp"
-#include "xe2_dsv41_attn.hpp"
+#include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_gemv.hpp"
 #endif
 
@@ -193,7 +195,210 @@ inline bool valid_q8p_gemm(const uint8_t* W, const void* P, const void* Y, int N
            !dsv41_ep::ranges_overlap_bytes(W, wb, Y, yb);
 }
 
+// Wave-20K. Only Balanced can change the K reduction from the M8 geometry.
+namespace kquant {
+inline constexpr int groups = dsv41_attn::kOGroups;
+inline constexpr int x_pitch = dsv41_attn::kHeads * dsv41_attn::kHeadDim;
+inline constexpr int group_k = x_pitch / groups, group_n = dsv41_attn::kOLora;
+inline constexpr int y_pitch = groups * group_n;
+
+// Byte offsets in a packed 16-column tile. Each 4-byte field in a GGUF
+// block becomes 64 bytes. A 32-value subgroup consumes two 16-value halves.
+struct Subgroup {
+    int s; // 0..7 in K order
+    constexpr int q5_low(int j) const { return 768 + (s / 2) * 512 + j * 256; }
+    constexpr int q5_high(int j) const { return 256 + j * 256; }
+    constexpr int q6_low(int j) const { return (s / 4) * 1024 + (s % 2) * 512 + j * 256; }
+    constexpr int q6_high(int j) const { return 2048 + (s / 4) * 512 + j * 256; }
+    constexpr int q6_scales() const { return 3072 + (s / 2) * 64; }
+};
+
+// A packed band is 16 rows of unpadded GGUF blocks, permuted in place.
+// Both dense kernels mask the second N tile, including staging and stores.
+inline bool valid(uint32_t type, const uint8_t* W, const float* X, float* Y,
+                  int N, int K, int M, int x_stride, int y_stride, int ng = 1) {
+    if (M < 16 || ::b70::verify_mode_on() || (type != GGML_Q5_K && type != GGML_Q6_K) ||
+        !X || !Y || (uintptr_t(X) & 63u) || (uintptr_t(Y) & 15u)) return false;
+    if (ng == 1) {
+        if (x_stride != K || y_stride != N) return false;
+    } else if (ng != groups || K != group_k || N != group_n || x_stride != x_pitch || y_stride != y_pitch) {
+        return false;
+    }
+#ifdef B70_SHARED_HOST_ONLY
+    // Mirror is_dense_dpas_eligible without including SYCL in the host gate.
+    if (!W || (uintptr_t(W) & 15u) || N < 16 || N % 16 || K < 256 || K % 256 ||
+        K > int((1u << 24) / sizeof(float))) return false;
+#else
+    if (!dense_kquant_iq4xs_dpas::is_dense_dpas_eligible(type, W, N, K)) return false;
+#endif
+    using dsv41_ep::ranges_overlap_bytes; // Also rejects wrapping addresses.
+    auto mul = [](size_t a, size_t b) { return dsv41_ep::checked_mul(a, b, "DSV41 K-quant byte overflow"); };
+    try {
+        const size_t wb = mul(size_t(y_stride), ggml_row_bytes(type, K));
+        const size_t xb = mul(mul(size_t(M), size_t(x_stride)), sizeof(float));
+        const size_t yb = mul(mul(size_t(M), size_t(y_stride)), sizeof(float));
+        return !ranges_overlap_bytes(W, wb, X, xb) && !ranges_overlap_bytes(W, wb, Y, yb) &&
+               !ranges_overlap_bytes(X, xb, Y, yb);
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
+
+// Match the dense multi-panel schedule even for shapes whose usual M8
+// configuration has a different K split. Return the first unscheduled row.
+template<class Submit>
+inline int panels(int M, Submit submit) {
+    const int row = M / 32 * 32;
+    if (row) submit.template operator()<4, false>(0, row);
+    const int rem = M - row;
+    if (rem >= 24) {
+        submit.template operator()<3, false>(row, 24);
+        return row + 24;
+    }
+    if (rem >= 17) {
+        submit.template operator()<3, true>(row, rem);
+        return M;
+    }
+    if (rem == 16) {
+        submit.template operator()<2, false>(row, 16);
+        return M;
+    }
+    return row;
+}
+} // namespace kquant
+
 #ifndef B70_SHARED_HOST_ONLY
+
+inline bool launch_dsv41_kquant_prefill_mt(sycl::queue& q, uint32_t wtype, const uint8_t* W,
+                                            const float* X, float* Y, int N, int K, int M) {
+    namespace dp = dense_kquant_iq4xs_dpas;
+    if (!q.is_in_order() || !kquant::valid(wtype, W, X, Y, N, K, M, K, N)) return false;
+    const int row = kquant::panels(M, [&]<int MT_M, bool BOUNDED>(int first, int count) {
+        static_assert(dp::DenseLayout<GGML_Q5_K, 8, 2, 1, 4, MT_M>::BYTES <= 64 * 1024u);
+        static_assert(dp::DenseLayout<GGML_Q6_K, 8, 2, 1, 4, MT_M>::BYTES <= 64 * 1024u);
+        prof_emit(dp::launch_dense_dpas_slice<8, 2, 1, 4, MT_M, BOUNDED>(
+            q, wtype, W, X + size_t(first) * K, Y + size_t(first) * N, N, K, count, nullptr, false));
+    });
+    return row == M || dp::launch_dense_dpas_m8(q, wtype, W, X + size_t(row) * K, Y + size_t(row) * N,
+                                               N, K, M - row, nullptr, false, nullptr, N);
+}
+
+// Each work-group stages two 16-column tiles for four 8-row panels.
+// Keep just 32 activations per row live while decoding both output tiles.
+template<uint32_t WType>
+struct EsimdDsv41KQuantGroupedWoAKernel {
+    static_assert(WType == GGML_Q5_K || WType == GGML_Q6_K);
+    using Layout = dense_kquant_iq4xs_dpas::DenseLayout<WType, 8, 2, 1, 4, 4>;
+    static_assert(Layout::BYTES == (WType == GGML_Q5_K ? 38912u : 43264u));
+    static constexpr int tiles = kquant::group_n / (16 * Layout::TILES);
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    int M;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace dp = dense_kquant_iq4xs_dpas;
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        using hf = sycl::half;
+        constexpr int N = kquant::group_n, K = kquant::group_k, nb = K / 256;
+        constexpr size_t group_bytes = (N / 16) * nb * dp::xmx_tile_bytes(WType);
+        constexpr unsigned width = K * sizeof(float) - 1u, pitch = kquant::x_pitch * sizeof(float) - 1u;
+        static_assert(group_bytes == (WType == GGML_Q5_K ? 2883584u : 3440640u));
+        static_assert(pitch < (1u << 24));
+        es::slm_init<Layout::BYTES>();
+        const int gn = int(it.get_group(0)), g = gn / tiles;
+        const Layout l{int(it.get_local_id(0)), int(it.get_local_id(1)), gn % tiles, int(it.get_group(1))};
+        const int rows = std::max(0, std::min(8, M - l.row()));
+        // Empty panels still stage weights and participate in every barrier.
+        // Keep their pointers in range and give the epilogue zero store tasks.
+        const size_t row = rows ? size_t(l.row()) : 0;
+        const float* xp = X + row * kquant::x_pitch + g * K;
+        float* yp = Y + row * kquant::y_pitch + g * N;
+        const unsigned height = unsigned(std::max(1, rows)) - 1u;
+        es::simd<float, 128> acc[2];
+        acc[0] = 0.0f;
+        acc[1] = 0.0f;
+        dp::dense_blocks(l, W + size_t(g) * group_bytes, N, nb, [&](int b) SYCL_ESIMD_FUNCTION {
+            if (!rows) return;
+            #pragma nounroll
+            for (int s = 0; s < 8; ++s) {
+                const kquant::Subgroup sg{s};
+                const int k = b * 256 + s * 32;
+                const auto x0 = esx::lsc_load_2d<float, 16, 8, 1, false, false>(xp, width, height, pitch, k, 0);
+                const auto x1 = esx::lsc_load_2d<float, 16, 8, 1, false, false>(xp, width, height, pitch, k + 16, 0);
+                const es::simd<hf, 128> a0 = es::min(es::max(x0, -65504.0f), 65504.0f);
+                const es::simd<hf, 128> a1 = es::min(es::max(x1, -65504.0f), 65504.0f);
+                es::simd<float, 8> sx;
+                if constexpr (WType == GGML_Q5_K) {
+                    // Same FP32 tree as load_x_pair_hf_sum, before half rounding.
+                    es::simd<float, 128> v = x0 + x1;
+                    es::simd<float, 64> v8 = v.select<64, 2>(0) + v.select<64, 2>(1);
+                    es::simd<float, 32> v4 = v8.select<32, 2>(0) + v8.select<32, 2>(1);
+                    es::simd<float, 16> v2 = v4.select<16, 2>(0) + v4.select<16, 2>(1);
+                    sx = v2.select<8, 2>(0) + v2.select<8, 2>(1);
+                }
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const uint32_t slot = l.slot(nt);
+                    es::simd<float, 128> sum = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int lo = WType == GGML_Q5_K ? sg.q5_low(j) : sg.q6_low(j);
+                        const int hi = WType == GGML_Q5_K ? sg.q5_high(j) : sg.q6_high(j);
+                        auto ql = dp::load_local<uint32_t, 64>(slot + lo);
+                        auto qh = dp::load_local<uint32_t, 64>(slot + hi);
+                        es::simd<hf, 256> bw;
+                        if constexpr (WType == GGML_Q5_K) {
+                            dp::unpack_k45_vnni_16<true>(
+                                ql.select<16, 1>(0), ql.select<16, 1>(16), ql.select<16, 1>(32), ql.select<16, 1>(48),
+                                qh.select<16, 1>(0), qh.select<16, 1>(16), qh.select<16, 1>(32), qh.select<16, 1>(48),
+                                (s & 1) * 4, s, bw);
+                            sum = es::xmx::dpas<8, 8, float>(sum, bw, j ? a1 : a0);
+                        } else {
+                            dp::unpack_q6k_vnni_16(
+                                ql.select<16, 1>(0), ql.select<16, 1>(16), ql.select<16, 1>(32), ql.select<16, 1>(48),
+                                qh.select<16, 1>(0), qh.select<16, 1>(16), qh.select<16, 1>(32), qh.select<16, 1>(48),
+                                ((s >> 1) & 1) * 4, (s & 3) * 2, bw);
+                            auto dot = es::xmx::dpas<8, 8, float>(es::simd<float, 128>(0.0f), bw, j ? a1 : a0);
+                            auto sc = dp::load_local<uint32_t, 16>(slot + sg.q6_scales());
+                            es::simd<int8_t, 64> scales = sc.bit_cast_view<int8_t>();
+                            auto du = dp::load_local<uint16_t, 16>(slot + 3328u);
+                            const es::simd<float, 16> d = es::simd<float, 16>(du.bit_cast_view<hf>());
+                            dp::scale_acc_rc<8>(acc[nt], dot,
+                                es::simd<float, 16>(scales.select<16, 4>(2 * (s & 1) + j)) * d);
+                        }
+                    }
+                    if constexpr (WType == GGML_Q5_K) {
+                        es::simd<float, 16> d0, dm0, d1, dm1;
+                        dp::decode_k45_scales_16(dp::load_local<uint32_t, 64>(slot), s / 2, d0, dm0, d1, dm1);
+                        dp::scale_bias_acc_rc<8>(acc[nt], sum, (s & 1) ? d1 : d0, (s & 1) ? dm1 : dm0, sx);
+                    }
+                }
+            }
+        });
+        dp::epilogue_reduce_store<8, 2, 4, 0>(l.lane, l.tid, l.tile0() * 16, kquant::y_pitch,
+                                              rows, acc, yp, nullptr, false);
+    }
+};
+
+inline bool launch_dsv41_kquant_grouped_wo_a(sycl::queue& q, uint32_t wtype, const uint8_t* W,
+                                              const float* X, float* Y, int M) {
+    if (!q.is_in_order() || !kquant::valid(wtype, W, X, Y, kquant::group_n, kquant::group_k, M,
+                                          kquant::x_pitch, kquant::y_pitch, kquant::groups)) return false;
+    auto launch = [&]<uint32_t WT>() {
+        using Kernel = EsimdDsv41KQuantGroupedWoAKernel<WT>;
+        const sycl::nd_range<2> grid({kquant::groups * Kernel::tiles * 4, ((size_t(M) + 31) / 32) * 4}, {4, 4});
+        prof_emit(q.parallel_for(grid, Kernel{W, X, Y, M}));
+    };
+    if (wtype == GGML_Q5_K) launch.template operator()<GGML_Q5_K>();
+    else launch.template operator()<GGML_Q6_K>();
+    return true;
+}
 
 struct PackF32ToFp16Kernel {
     const float* src;
