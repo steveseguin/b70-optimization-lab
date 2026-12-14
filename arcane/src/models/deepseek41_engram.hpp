@@ -29,15 +29,21 @@
 namespace b70::dsv41_engram {
 
 inline constexpr size_t kModules = 2, kCols = 24, kWidth = 256, kRowBytes = 176;
-// Wave-20J: the Engram table is GGML_Q5_K (1017, 176 B per 256-element row) or GGML_IQ4_NL (1214, 144 B per row).
-inline constexpr uint32_t kTypeQ5K = 13, kTypeIq4Nl = 20;
-inline constexpr size_t kRowBytesQ5K = kRowBytes, kRowBytesIq4Nl = 144;
+// Select the Engram codec from the GGUF tensor descriptor, not the model revision.
+// Q4_K and IQ4_NL have the same row width but different bit layouts.
+inline constexpr uint32_t kTypeQ4K = 12, kTypeQ5K = 13, kTypeIq4Nl = 20;
+inline constexpr size_t kRowBytesQ4K = 144, kRowBytesQ5K = kRowBytes, kRowBytesIq4Nl = 144;
 inline constexpr uint64_t kMaxSplits = 64, kSplitTensors = 1043;
 inline constexpr unsigned kAnySplit = ~0u;
 
 // Bytes of one 256-element row, or 0 for an unsupported Engram tensor type.
 constexpr size_t engram_row_bytes(uint32_t type) noexcept {
-    return type == kTypeQ5K ? kRowBytesQ5K : type == kTypeIq4Nl ? kRowBytesIq4Nl : 0;
+    switch (type) {
+        case kTypeQ4K: return kRowBytesQ4K;
+        case kTypeQ5K: return kRowBytesQ5K;
+        case kTypeIq4Nl: return kRowBytesIq4Nl;
+        default: return 0;
+    }
 }
 inline constexpr uint64_t kRows = 768022850;
 inline constexpr uint32_t kRaw = 129280, kCompressed = 99092, kVocab = 16000000;
@@ -228,7 +234,7 @@ public:
 
     struct TableInfo {
         uint64_t offset;       // absolute file offset of row 0
-        uint32_t tensor_type;  // kTypeQ5K or kTypeIq4Nl
+        uint32_t tensor_type;  // Q4_K, Q5_K or IQ4_NL
         size_t row_bytes;      // 176 or 144
     };
     // Walk this shard's tensor table (call once, right after construction). Returns false when the shard does
@@ -561,6 +567,21 @@ inline float half_value(const uint8_t* p) {
     return std::bit_cast<float>(sign | ((exp == 31 ? 255 : exp + 112) << 23) | (frac << 13));
 }
 
+// A Q4_K superblock is two F16 super-scales, 12 packed scale/min bytes, and 128 quant bytes.
+inline void q4_k_dequant_row(const uint8_t* blk_144, float* dst_256) {
+    const float d = half_value(blk_144), dmin = half_value(blk_144 + 2);
+    const uint8_t *sc = blk_144 + 4, *qs = sc + 12;
+    for (int g = 0; g < 8; ++g) {
+        const int scale = g < 4 ? sc[g] & 63 : (sc[g+4] & 15) | ((sc[g-4] >> 6) << 4);
+        const int min = g < 4 ? sc[g+4] & 63 : (sc[g+4] >> 4) | ((sc[g] >> 6) << 4);
+        const float a = d * scale, b = dmin * min;
+        for (int l = 0; l < 32; ++l) {
+            const int q = (qs[(g / 2) * 32 + l] >> (4 * (g & 1))) & 15;
+            dst_256[32 * g + l] = a * q - b;
+        }
+    }
+}
+
 inline void q5_k_dequant_row(const uint8_t* blk_176, float* dst_256) {
     const float d = half_value(blk_176), dmin = half_value(blk_176 + 2);
     const uint8_t *sc = blk_176 + 4, *qh = sc + 12, *qs = qh + 32;
@@ -593,6 +614,9 @@ inline void iq4_nl_dequant_row(const uint8_t* blk_144, float* dst_256) {
 }
 
 // Distinct decoder types, so each expansion instantiation inlines its own row decoder.
+struct Q4KRow {
+    void operator()(const uint8_t* row, float* dst) const { q4_k_dequant_row(row, dst); }
+};
 struct Q5KRow {
     void operator()(const uint8_t* row, float* dst) const { q5_k_dequant_row(row, dst); }
 };
@@ -600,9 +624,10 @@ struct Iq4NlRow {
     void operator()(const uint8_t* row, float* dst) const { iq4_nl_dequant_row(row, dst); }
 };
 
-// One Engram row of either supported type.
+// One Engram row in its declared format.
 inline void engram_dequant_row(uint32_t tensor_type, const uint8_t* row, float* dst_256) {
-    if (tensor_type == kTypeQ5K) q5_k_dequant_row(row, dst_256);
+    if (tensor_type == kTypeQ4K) q4_k_dequant_row(row, dst_256);
+    else if (tensor_type == kTypeQ5K) q5_k_dequant_row(row, dst_256);
     else if (tensor_type == kTypeIq4Nl) iq4_nl_dequant_row(row, dst_256);
     else throw std::invalid_argument("unsupported Engram tensor type");
 }
@@ -831,6 +856,7 @@ public:
         if (out_wait_ns)
             *out_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
         if (table_.tensor_type == kTypeIq4Nl) expand(s, count, out_f32, Iq4NlRow{});
+        else if (table_.tensor_type == kTypeQ4K) expand(s, count, out_f32, Q4KRow{});
         else expand(s, count, out_f32, Q5KRow{});
     }
 
