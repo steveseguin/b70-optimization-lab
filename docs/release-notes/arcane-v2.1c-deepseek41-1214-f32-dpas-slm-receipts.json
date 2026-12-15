@@ -1,0 +1,320 @@
+{
+  "wave": "Wave-21C (Z151) — DeepSeek-V4.1-Flash-1214 SLM-Tiled F32 BF16-3DPAS GEMM & PR #450",
+  "version": "v2.1c",
+  "label": "arcane-v2.1c",
+  "timestamp_utc": "2026-12-15T18:19:10Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "d78fd490bd9c3844c917a364ff2fdca36daf201d",
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+    "draft": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+    "cards": "0,1,2,3,4,5",
+    "tp": 6,
+    "ctx": 12288,
+    "kv": "f16",
+    "spec": 5
+  },
+  "binary": {
+    "b70_engine": {
+      "path": "arcane/build/b70_engine",
+      "bytes": 168021872,
+      "sha256": "59bbf2fd00edf2435aa31aa4eb88f5ab13338956f4984edee031cd51d1879cfb"
+    },
+    "arcane_tokenizer": {
+      "path": "arcane/build/arcane_tokenizer",
+      "bytes": 325104,
+      "sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d"
+    },
+    "ze_info_audit": {
+      "zebins": 52,
+      "matched_kernels": 6483,
+      "bad_spills": 0,
+      "new_wave21c_kernels_clean": [
+        "MatmulF32DpasSlmBalancedKernel grf=128 simd=1 spill=0 priv=0 scratch=0"
+      ]
+    }
+  },
+  "issues_and_prs": {
+    "pr_450": "Landed cursor-based kernel journal fault check in arcane/tests/test_dsv41_w21a_mla_splitk_h64_gpu.py at commit d78fd490bd9c3844c917a364ff2fdca36daf201d and closed PR #450",
+    "issue_373": "DeepSeek-V4.1-Flash-1214 Wave-21C progress commented on #373"
+  },
+  "wave21c_rejected_track_a_moe_iq_pf_v2": {
+    "author": "Claude Opus 5.5 (xhigh)",
+    "experiment": "Opt-in pf_v2 (B70_DSV41_W21C_MOE_PF_V2) wider IQ1_S qs (256B/512B) and qh (128B/256B) superblock loads in xe2_dsv41_iquant_moe_dpas.hpp",
+    "card4_verification": "Strict Xe2/Xe-LPG -Werror syntax PASS, 4/4 CPU PASS, TOTAL_NEW_GPU_FAULTS=0; IQ1_S Schedule 1 Gate+Up FF=2304 mixed RC4/8/16 failed exactness parity (389,357 / 1,191,168 values differed, likely 32B-aligned 800B tile boundary on 64-dword block_load), never reached ABBA",
+    "decision": "Zero-sunk-cost revert (git checkout xe2_dsv41_iquant_moe_dpas.hpp + removed test_dsv41_w21c_moe_iq_pf_gpu.{cpp,py})"
+  },
+  "wave21c_rejected_track_b_hc_vec4": {
+    "author": "Kimi K3.1 Pro Highspeed (thinking=high)",
+    "experiment": "PostCombineCollapseRmsNormVec4 and CollapseNormCachedVec4 (float4 approx_norm=true, aligned16 guard) in xe2_dsv41_hc.hpp",
+    "card5_verification": "CPU ASan/UBSan 9/9 PASS, Card 5 correctness 148/148 PASS (out_streams memcmp=0, unaligned fallback memcmp=0), grf=128 simd=16 spill=0, TOTAL_NEW_GPU_FAULTS=0",
+    "card5_abba_vs_scalar": {
+      "M16": "fused_oop 1.2557x, fused_ip 1.2954x, collapse 1.5885x",
+      "M64": "fused_oop 1.2301x, fused_ip 1.2133x, collapse 1.5054x",
+      "M128": "fused_oop 1.0494x, fused_ip 1.1200x, collapse 1.3329x",
+      "M256": "fused_oop 1.0387x, fused_ip 1.0812x, collapse 0.5080x",
+      "M257": "fused_oop 1.0483x, fused_ip 1.0765x, collapse 0.5021x",
+      "M512": "fused_oop 1.0093x (205.769 -> 203.863 us), fused_ip 1.0182x, collapse 1.0167x"
+    },
+    "decision": "Zero-sunk-cost revert (missed >=1.25x at M=256/512; both scalar and vec4 saturate B70 memory bandwidth at M>=256)"
+  },
+  "wave21c_track_c_f32_dpas_slm": {
+    "author": "Codex Astra 6.3 (high)",
+    "header": "arcane/include/kernels/attention/xe2_dsv41_attn.hpp",
+    "test": "arcane/tests/test_dsv41_w21b_f32_dpas_gpu.{cpp,py}",
+    "features": [
+      "MatmulF32DpasSlmBalancedKernel (32x64 tile, 4x4=16 threads/WG, 24 KiB alternating-bank SLM, K=32 single barrier, es::alignment<4>, BF16 hi+lo 3-DPAS, B70_DSV41_F32_DPAS_SLM=1, Balanced M>=32 & K%32==0 & N>=64)"
+    ],
+    "card5_verification": {
+      "tests_passed": "5/5 OK in 20.742s (CPU 661/661, XE_LPG CPU 661/661, ASan/UBSan, Xe2/SPIR64/Xe-LPG syntax), TOTAL_NEW_GPU_FAULTS=0",
+      "gpu_parity": "76/76 PASS (l2_rel_err <= 4.773e-6, max_rms_rel_err <= 2.856e-5, cos >= 0.999999999988, disabled_ulp=0, fallback=0-ULP, det_repeats=152/152, incl. offset=1 non-16B alignment)",
+      "router_top6_matches": "100% (512/512, 256/256, 257/257)",
+      "ze_info": "MatmulF32DpasSlmBalancedKernel & MatmulF32DpasBalancedKernel grf=128 simd=1 spill=0 priv=0 scratch=0 (bad_spills=0)",
+      "card5_abba_v2_slm_vs_v1_and_esimd_exact": {
+        "router_M512_N384_K5120_vs_v1": "181.186 -> 112.464 us (1.6111x)",
+        "router_M512_N384_K5120_vs_esimd_exact": "404.409 -> 114.722 us (3.5251x)",
+        "idx_q_b_M512_N4096_K1280_vs_v1": "373.682 -> 304.047 us (1.2290x)",
+        "idx_q_b_M512_N4096_K1280_vs_esimd_exact": "1342.792 -> 313.789 us (4.2793x)",
+        "M512_N216_K5120_vs_v1": "130.471 -> 98.076 us (1.3303x)",
+        "M512_N216_K5120_vs_esimd_exact": "272.066 -> 96.920 us (2.8071x)",
+        "comp_kv_M512_N512_K5120_vs_v1": "170.190 -> 151.625 us (1.1224x)",
+        "comp_kv_M512_N512_K5120_vs_esimd_exact": "566.490 -> 151.369 us (3.7424x)"
+      }
+    }
+  },
+  "step2_graph_wiring_and_audit": {
+    "wiring_author": "Neon + Codex P2 follow-up",
+    "auditor": "Gemini 4 Carbon Pro (ee39d809: 0 P0, 0 P1, 3 minor P2 notes)",
+    "file": "arcane/src/models/deepseek41_graph.hpp",
+    "host_prefix_cache_bit": 22
+  },
+  "live_6x_b70_ep6_abba": {
+    "mode": "balanced --kv f16 --ctx 12288 --spec 5",
+    "arm0_w21b_off": {
+      "flags": "f32_dpas=1 f32_dpas_slm=0",
+      "load_s": 37.19,
+      "p128_ms": 148.44,
+      "p128_tok_s": 862.30,
+      "p256_ms": 242.34,
+      "p256_tok_s": 1056.37,
+      "p257_ms": 254.68,
+      "p257_tok_s": 1009.11,
+      "p2048_prefill_ms": 1731.86,
+      "p2048_prefill_tok_s": 1182.54,
+      "p2048_decode_16_ms": 351.01,
+      "p2048_decode_16_tok_s": 45.58,
+      "p2048_sha16": "81c7812891347bd1",
+      "p8192_prefill_ms": 7149.97,
+      "p8192_prefill_tok_s": 1145.74,
+      "p8192_decode_64_ms": 638.15,
+      "p8192_decode_64_tok_s": 100.29,
+      "p8192_sha16": "cad3fd75d52cb588",
+      "code_tok_s": 95.22,
+      "math_tok_s": 129.37,
+      "prose_tok_s": 66.47,
+      "paris_tok_s": 135.99,
+      "canon_mean_tok_s": 97.02,
+      "ep_exchange_s": 5.324
+    },
+    "arm1_w21c_on": {
+      "flags": "f32_dpas=1 f32_dpas_slm=1",
+      "load_s": 38.40,
+      "p128_ms": 151.33,
+      "p128_tok_s": 845.83,
+      "p256_ms": 243.79,
+      "p256_tok_s": 1050.08,
+      "p257_ms": 248.00,
+      "p257_tok_s": 1036.29,
+      "p2048_prefill_ms": 1698.44,
+      "p2048_prefill_tok_s": 1205.81,
+      "p2048_decode_16_ms": 320.62,
+      "p2048_decode_16_tok_s": 49.90,
+      "p2048_sha16": "81c7812891347bd1",
+      "p8192_prefill_ms": 7093.83,
+      "p8192_prefill_tok_s": 1154.81,
+      "p8192_decode_64_ms": 637.71,
+      "p8192_decode_64_tok_s": 100.36,
+      "p8192_sha16": "cad3fd75d52cb588",
+      "code_tok_s": 95.21,
+      "math_tok_s": 129.86,
+      "prose_tok_s": 66.38,
+      "paris_tok_s": 135.89,
+      "canon_mean_tok_s": 97.15,
+      "ep_exchange_s": 5.332
+    },
+    "arm2_w21c_on": {
+      "flags": "f32_dpas=1 f32_dpas_slm=1",
+      "load_s": 37.27,
+      "p128_ms": 150.90,
+      "p128_tok_s": 848.24,
+      "p256_ms": 244.01,
+      "p256_tok_s": 1049.14,
+      "p257_ms": 257.18,
+      "p257_tok_s": 999.30,
+      "p2048_prefill_ms": 1714.12,
+      "p2048_prefill_tok_s": 1194.78,
+      "p2048_decode_16_ms": 312.81,
+      "p2048_decode_16_tok_s": 51.15,
+      "p2048_sha16": "81c7812891347bd1",
+      "p8192_prefill_ms": 7070.12,
+      "p8192_prefill_tok_s": 1158.68,
+      "p8192_decode_64_ms": 638.68,
+      "p8192_decode_64_tok_s": 100.21,
+      "p8192_sha16": "cad3fd75d52cb588",
+      "code_tok_s": 95.05,
+      "math_tok_s": 129.71,
+      "prose_tok_s": 66.36,
+      "paris_tok_s": 135.03,
+      "canon_mean_tok_s": 97.04,
+      "ep_exchange_s": 5.304
+    },
+    "arm3_w21b_off": {
+      "flags": "f32_dpas=1 f32_dpas_slm=0",
+      "load_s": 37.75,
+      "p128_ms": 153.47,
+      "p128_tok_s": 834.04,
+      "p256_ms": 246.79,
+      "p256_tok_s": 1037.32,
+      "p257_ms": 258.94,
+      "p257_tok_s": 992.51,
+      "p2048_prefill_ms": 1725.67,
+      "p2048_prefill_tok_s": 1186.79,
+      "p2048_decode_16_ms": 313.25,
+      "p2048_decode_16_tok_s": 51.08,
+      "p2048_sha16": "81c7812891347bd1",
+      "p8192_prefill_ms": 7154.07,
+      "p8192_prefill_tok_s": 1145.08,
+      "p8192_decode_64_ms": 637.91,
+      "p8192_decode_64_tok_s": 100.33,
+      "p8192_sha16": "cad3fd75d52cb588",
+      "code_tok_s": 95.23,
+      "math_tok_s": 129.74,
+      "prose_tok_s": 66.76,
+      "paris_tok_s": 137.32,
+      "canon_mean_tok_s": 97.24,
+      "ep_exchange_s": 5.318
+    },
+    "abba_summary": {
+      "p128_on_vs_off_mean_tok_s": "847.04 vs 847.93 (-0.11%)",
+      "p256_on_vs_off_mean_tok_s": "1049.61 vs 1046.76 (+0.27%)",
+      "p257_on_vs_off_mean_tok_s": "1017.46 vs 1000.74 (+1.67%)",
+      "p2048_prefill_on_vs_off_mean_tok_s": "1200.27 vs 1184.66 (+1.32%, -22.48 ms, peak 1205.81)",
+      "p8192_prefill_on_vs_off_mean_tok_s": "1156.74 vs 1145.41 (+0.99%, -70.05 ms, peak 1158.68)",
+      "p2048_decode_16_on_vs_off_mean_tok_s": "50.52 vs 48.17 (+4.88%)",
+      "p8192_decode_64_on_vs_off_mean_tok_s": "100.28 vs 100.31",
+      "spec0_canon_mean_tok_s": {
+        "off": 41.97,
+        "on": 41.97
+      }
+    }
+  },
+  "block_and_ep_profile": {
+    "prof_off_p2048": {
+      "prefill_tok_s": 1089.19,
+      "decode_16_tok_s": 45.99,
+      "commit_src_s": 0.008285,
+      "select_topk_s": 0.046670,
+      "router_top6_s": 0.056274,
+      "shexp_s": 0.130957
+    },
+    "prof_on_p2048": {
+      "prefill_tok_s": 1113.24,
+      "decode_16_tok_s": 45.81,
+      "commit_src_s": 0.007367,
+      "select_topk_s": 0.040878,
+      "router_top6_s": 0.045345,
+      "shexp_s": 0.131490
+    },
+    "prof_off_p8192": {
+      "prefill_tok_s": 1067.99,
+      "decode_64_tok_s": 90.63,
+      "ep_moe_s": 3.185030,
+      "mla_attn_s": 1.298421,
+      "wo_ab_s": 1.055044,
+      "qkv_proj_s": 0.716471,
+      "hc_norm_s": 0.577618,
+      "shexp_s": 0.487466,
+      "handoff_engram_s": 0.419395,
+      "select_topk_s": 0.308454,
+      "router_top6_s": 0.199865,
+      "commit_src_s": 0.028153,
+      "ep_exchange_s": 4.166,
+      "router_d2h_s": 0.307,
+      "pre_wait_s": 0.219,
+      "dispatch_enq_s": 1.152,
+      "experts_wait_s": 2.781,
+      "combine_s": 0.013
+    },
+    "prof_on_p8192": {
+      "prefill_tok_s": 1075.71,
+      "decode_64_tok_s": 90.52,
+      "ep_moe_s": 3.181007,
+      "mla_attn_s": 1.297903,
+      "wo_ab_s": 1.054538,
+      "qkv_proj_s": 0.717119,
+      "hc_norm_s": 0.577819,
+      "shexp_s": 0.488494,
+      "handoff_engram_s": 0.421291,
+      "select_topk_s": 0.302824,
+      "router_top6_s": 0.156112,
+      "commit_src_s": 0.024598,
+      "ep_exchange_s": 4.126,
+      "router_d2h_s": 0.248,
+      "pre_wait_s": 0.197,
+      "dispatch_enq_s": 1.149,
+      "experts_wait_s": 2.767,
+      "combine_s": 0.013
+    }
+  },
+  "lossless_0ulp_and_runtime_checks": {
+    "mode_lossless_kv_f16_spec5": {
+      "load_s": 37.85,
+      "p256_sha16": "68e429a9799fecf0",
+      "p2048_sha16": "81c7812891347bd1",
+      "p2048_prefill_tok_s": 95.70,
+      "p2048_decode_16_tok_s": 34.35,
+      "code_sha16": "009e3278da2345ae",
+      "code_tok_s": 50.70,
+      "math_sha16": "d1724d7e6b15e8ad",
+      "math_tok_s": 63.47,
+      "prose_sha16": "e70089b77608248b",
+      "prose_tok_s": 33.33,
+      "paris_sha16": "0997125030742110",
+      "paris_tok_s": 76.03,
+      "canon_mean_tok_s": 49.17
+    },
+    "o_mode_roundtrip_0_1_0": {
+      "bal_code_tok_s": 95.00,
+      "bal_code_sha16": "66d165dd306cae97",
+      "rt_lossless_code_tok_s": 50.79,
+      "rt_lossless_code_sha16": "009e3278da2345ae",
+      "vram_rank5_free_gib": {
+        "ready": 6.805,
+        "mode_balanced": 6.207,
+        "mode_lossless": 6.754
+      },
+      "warn_lines": 0
+    },
+    "lossless_spec0": {
+      "code_tok_s": 32.56,
+      "code_sha16": "009e3278da2345ae"
+    },
+    "lossless_no_p2p": {
+      "p2p_edges": "0/30",
+      "code_tok_s": 44.92,
+      "code_sha16": "009e3278da2345ae"
+    },
+    "hostcache_p2048": {
+      "cold_ms": 2242.35,
+      "cold_tok_s": 913.33,
+      "cold_decode_16_tok_s": 41.82,
+      "hot_ms": 9.70,
+      "hot_tok_s": 211134.02,
+      "hot_decode_16_tok_s": 65.15,
+      "restored": 2048,
+      "speedup_x": 231.17,
+      "sha16": "81c7812891347bd1"
+    }
+  }
+}

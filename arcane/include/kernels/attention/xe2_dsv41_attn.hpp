@@ -69,18 +69,20 @@ inline void check_buffers(std::initializer_list<Span> writes, std::initializer_l
     }
 }
 
-enum class F32Path { direct, slm, esimd, dpas_balanced };
+enum class F32Path { direct, slm, esimd, dpas_balanced, dpas_slm_balanced };
 
 inline F32Path validate_matmul_f32(const float* W, const float* X, float* Y, int M, int N, int K,
                                     const float* bias, bool slm_tiled, bool esimd_exact,
-                                    bool dpas_balanced = false) {
+                                    bool dpas_balanced = false, bool dpas_slm = true) {
     require(M > 0 && N > 0 && K > 0, "DSV41 invalid matmul");
     check_buffers({{Y, product(M, N)}}, {{W, product(N, K)}, {X, product(M, K)},
                                         {bias, bias ? size_t(N) : 0}});
 #ifndef B70_XE_LPG
-    if (dpas_balanced && M >= 16 && K % 32 == 0 && N >= 16) return F32Path::dpas_balanced;
+    if (dpas_balanced && M >= 16 && K % 32 == 0 && N >= 16)
+        return dpas_slm && M >= 32 && N >= 64 ? F32Path::dpas_slm_balanced : F32Path::dpas_balanced;
 #else
     (void)dpas_balanced;
+    (void)dpas_slm;
 #endif
     if (K % 64) return F32Path::direct;
     if (esimd_exact) return F32Path::esimd;
@@ -537,6 +539,22 @@ inline void launch_matmul_f32_esimd(sycl::queue& q, const float* W, const float*
 #ifndef B70_XE_LPG
 namespace xmx = sycl::ext::intel::esimd::xmx;
 
+ESIMD_INLINE void store_dpas_tile(float* Y, const float* bias, size_t M, size_t N, size_t m, size_t n,
+                                  es::simd<float, 128> main_sum, es::simd<float, 128> correction) {
+    if (m >= M || n >= N) return;
+    const es::simd<uint32_t, 16> lane(0, 1);
+    const es::simd_mask<16> live = lane < uint32_t(N - n);
+    const es::simd<uint32_t, 16> bytes = lane * 4u;
+    es::simd<float, 16> b = 0.0f;
+    if (bias) b = es::gather<float, 16>(bias + n, bytes, live, b);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (m + i >= M) continue;
+        const es::simd<float, 16> v = main_sum.select<16, 1>(i * 16) + correction.select<16, 1>(i * 16);
+        es::scatter<float, 16>(Y + (m + i) * N + n, bytes, v + b, live);
+    }
+}
+
 // Opt-in approximate prefill. Each thread owns an 8x16 output tile and
 // splits both operands in registers. No prepacked weights, scratch or SLM.
 struct MatmulF32DpasBalancedKernel {
@@ -589,15 +607,80 @@ struct MatmulF32DpasBalancedKernel {
             correction = xmx::dpas<8, 8, float>(correction, wh, xl);
             correction = xmx::dpas<8, 8, float>(correction, wl, xh);
         }
-        const es::simd<uint32_t, 16> bytes = lane * 4u;
-        es::simd<float, 16> b = 0.0f;
-        if (bias) b = es::gather<float, 16>(bias + n, bytes, live, b);
+        store_dpas_tile(Y, bias, M, N, m, n, main_sum, correction);
+    }
+};
+
+// Wave-21C. A 4x4 group shares both operands across four consumers each.
+// Each 12 KiB bank holds hi and lo planes of X[2][32][16] and VNNI
+// W[4][2][8][16] (dwords). Alternating banks makes a single barrier per
+// K=32 sufficient: it also retires reads of the other bank before reuse.
+struct MatmulF32DpasSlmBalancedKernel {
+    using bf = sycl::ext::oneapi::bfloat16;
+    static constexpr unsigned rows = 32, cols = 64;
+    static constexpr unsigned x_bytes = rows * 32 * sizeof(bf);
+    static constexpr unsigned plane = x_bytes + cols * 32 * sizeof(bf);
+    const float *W, *X;
+    float* Y;
+    const float* bias;
+    size_t M, N, K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto cached = es::properties{es::alignment<4>, es::cache_hint_L1<es::cache_hint::cached>,
+                                               es::cache_hint_L2<es::cache_hint::cached>};
+        es::slm_init<4 * plane>();
+        const unsigned tm = it.get_local_id(0), tn = it.get_local_id(1), tid = tm * 4 + tn;
+        const size_t m0 = it.get_group(0) * rows, n0 = it.get_group(1) * cols;
+        // Each producer owns four adjacent W rows. Lane p writes the four
+        // packed BF16 pairs at columns 4*tn..4*tn+3 of pair row p.
+        const es::simd<uint32_t, 16> w_offsets(x_bytes + tm * 1024 + tn * 16, 64);
+        es::simd<float, 128> main_sum = 0.0f, correction = 0.0f;
+#pragma unroll 1
+        for (size_t k = 0; k < K; k += 32) {
+            const unsigned bank = (k & 32) ? 2 * plane : 0;
+            es::simd<float, 128> w;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (m + i >= M) continue;
-            const es::simd<float, 16> v = main_sum.select<16, 1>(i * 16) + correction.select<16, 1>(i * 16);
-            es::scatter<float, 16>(Y + (m + i) * N + n, bytes, v + b, live);
+            for (int j = 0; j < 4; ++j) {
+                const size_t col = n0 + tid * 4 + j;
+                w.select<32, 1>(j * 32) = es::block_load<float, 32>(W + (col < N ? col : 0) * K + k, cached);
+            }
+            es::simd<bf, 128> wh(w), wl(w - es::simd<float, 128>(wh));
+            es::slm_scatter<uint32_t, 64, 4>(w_offsets + bank, wh.bit_cast_view<uint32_t>());
+            es::slm_scatter<uint32_t, 64, 4>(w_offsets + bank + plane, wl.bit_cast_view<uint32_t>());
+
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const unsigned r = tid * 2 + i;
+                const size_t row = m0 + r;
+                const auto x = es::block_load<float, 32>(X + (row < M ? row : 0) * K + k, cached);
+                es::simd<bf, 32> xh(x), xl(x - es::simd<float, 32>(xh));
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const unsigned dst = bank + (s * rows + r) * 32;
+                    es::slm_block_store<bf, 16>(dst, xh.select<16, 1>(s * 16));
+                    es::slm_block_store<bf, 16>(dst + plane, xl.select<16, 1>(s * 16));
+                }
+            }
+            es::barrier();
+            // Keep V1's K order and separate cross-term accumulator.
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const unsigned a = bank + (s * rows + tm * 8) * 32;
+                const unsigned b = bank + x_bytes + (tn * 2 + s) * 512;
+                const auto ah = es::slm_block_load<bf, 128>(a);
+                const auto bh = es::slm_block_load<bf, 256>(b);
+                main_sum = xmx::dpas<8, 8, float>(main_sum, bh, ah);
+                const auto al = es::slm_block_load<bf, 128>(a + plane);
+                correction = xmx::dpas<8, 8, float>(correction, bh, al);
+                const auto bl = es::slm_block_load<bf, 256>(b + plane);
+                correction = xmx::dpas<8, 8, float>(correction, bl, ah);
+            }
         }
+        store_dpas_tile(Y, bias, M, N, m0 + tm * 8, n0 + tn * 16, main_sum, correction);
     }
 };
 
@@ -753,11 +836,19 @@ inline void scale_f32(sycl::queue& q, float* x, size_t n, float scale) {
 
 inline void matmul_f32_f32acc(sycl::queue& q, const float* W_nk, const float* X_mk, float* Y_mn,
                               int M, int N, int K, const float* bias_n = nullptr,
-                              bool slm_tiled = false, bool esimd_exact = false, bool dpas_balanced = false) {
+                              bool slm_tiled = false, bool esimd_exact = false, bool dpas_balanced = false,
+                              bool dpas_slm = true) {
     detail::ordered(q);
     const auto path = detail::validate_matmul_f32(W_nk, X_mk, Y_mn, M, N, K, bias_n, slm_tiled, esimd_exact,
-                                                  dpas_balanced);
+                                                  dpas_balanced, dpas_slm);
 #ifndef B70_XE_LPG
+    if (path == detail::F32Path::dpas_slm_balanced) {
+        using Tile = detail::MatmulF32DpasSlmBalancedKernel;
+        const size_t mg = detail::ceil_div(M, Tile::rows), ng = detail::ceil_div(N, Tile::cols);
+        q.parallel_for(sycl::nd_range<2>{{mg * 4, ng * 4}, {4, 4}},
+                       Tile{W_nk, X_mk, Y_mn, bias_n, size_t(M), size_t(N), size_t(K)});
+        return;
+    }
     if (path == detail::F32Path::dpas_balanced) {
         const size_t mg = detail::ceil_div(M, 32), ng = detail::ceil_div(N, 16);
         q.parallel_for(sycl::nd_range<2>{{mg * 4, ng}, {4, 1}},

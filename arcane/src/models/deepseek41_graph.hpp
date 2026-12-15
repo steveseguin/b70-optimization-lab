@@ -455,6 +455,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool balanced_topk_dpas_ = env_flag("B70_DSV41_BALANCED_TOPK_DPAS", true);
     bool fast_f32_matmul_ = env_flag("B70_DSV41_FAST_F32_MATMUL", true);
     bool f32_dpas_ = env_flag("B70_DSV41_F32_DPAS", true);
+    bool f32_dpas_slm_ = env_flag("B70_DSV41_F32_DPAS_SLM", true);
     bool fast_hc_ = env_flag("B70_DSV41_FAST_HC", true);
     bool hc_fuse_post_collapse_ = env_flag("B70_DSV41_HC_FUSE_POST_COLLAPSE", true);
     bool fast_f32_gemm_ = env_flag("B70_DSV41_FAST_F32_GEMM", true);
@@ -1790,7 +1791,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
                      "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d q5k_pf_v4=%d ll_strided_woa=%d dual_sh_pf=%d moe_w20w_pf=%d fuse_derope=%d topk_dpas=%d hc_fuse=%d "
                      "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d "
-                     "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d\n",
+                     "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1814,7 +1815,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ranks[0].dpas_ws.w20w_fast_pf), int(lossless_fuse_derope_), int(balanced_topk_dpas_),
                      int(hc_fuse_post_collapse_), int(mla_splitk_), int(mla_h64_split_), int(ranks[0].dpas_ws.w21a_gu_nt2),
                      int(ep_comm->prepack_meta_enabled()), int(ep_comm->early_slotmap_enabled()),
-                     int(q5k_dual_sh_v4_), int(rms_pack_fuse_), int(f32_dpas_));
+                     int(q5k_dual_sh_v4_), int(rms_pack_fuse_), int(f32_dpas_), int(f32_dpas_slm_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -2166,13 +2167,14 @@ private:
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
         const bool f32_dpas = balanced_mode_ && f32_dpas_;
+        const bool f32_dpas_slm = f32_dpas_slm_;
         dsv41_attn::matmul_f32_f32acc(q, b.comp_kv, rk.cur, rk.state_kv, M, kHeadDim, kEmbd, nullptr, fast_f32_matmul_,
-                                      fast_f32_gemm_, f32_dpas);
+                                      fast_f32_gemm_, f32_dpas, f32_dpas_slm);
         // Ratio 1 pools one row per block, so llama's zero-filled gate never changes a value: Track A takes no gate.
         const float* gate = nullptr;
         if (b.ratio > 1) {
             dsv41_attn::matmul_f32_f32acc(q, b.comp_gate, rk.cur, rk.state_gate, M, kHeadDim, kEmbd, nullptr,
-                                          fast_f32_matmul_, fast_f32_gemm_, f32_dpas);
+                                          fast_f32_matmul_, fast_f32_gemm_, f32_dpas, f32_dpas_slm);
             gate = rk.state_gate;
         }
         if (verify_rows_ > 0 && b.ratio == 2) {
@@ -2185,9 +2187,10 @@ private:
         const float* idx_k_w = b.idx_attn_k;
         const bool fast_matmul = fast_f32_matmul_;
         const bool fast_gemm = fast_f32_gemm_;
-        const auto idx_k = [&q, idx_k_w, fast_matmul, fast_gemm, f32_dpas](const float* latent, float* out, int rows) {
+        const auto idx_k = [&q, idx_k_w, fast_matmul, fast_gemm, f32_dpas, f32_dpas_slm](
+                               const float* latent, float* out, int rows) {
             dsv41_attn::matmul_f32_f32acc(q, idx_k_w, latent, out, rows, kIdxDim, kHeadDim, nullptr, fast_matmul,
-                                          fast_gemm, f32_dpas);
+                                          fast_gemm, f32_dpas, f32_dpas_slm);
         };
         const dsv41_attn::CommitRange cr = dsv41_attn::commit_compressed_source(
             q, sources[size_t(b.il)], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, M, rms_eps,
@@ -2201,10 +2204,10 @@ private:
         Rank& rk = ranks[size_t(b.owner)];
         const bool f32_dpas = balanced_mode_ && f32_dpas_;
         dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_,
-                                      fast_f32_gemm_, f32_dpas);
+                                      fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
         dsv41_attn::rope_last64_inplace_f32(q, rk.iq, pos0, nullptr, M, kIdxHeads, kIdxDim, b.ratio, true, fast_rope_);
         dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_,
-                                      fast_f32_gemm_, f32_dpas);
+                                      fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
         dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
         const bool pick = b.cand_source;
         const bool use = !pick && b.il > kCandSource && last_k_blk > 0;  // level two: score inside source 20's blocks
@@ -2626,7 +2629,7 @@ private:
         // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
         const double t_rt0 = ep_profile ? now_s() : 0.0;
         dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd, nullptr,
-                                      fast_f32_matmul_, fast_f32_gemm_, balanced_mode_ && f32_dpas_);
+                                      fast_f32_matmul_, fast_f32_gemm_, balanced_mode_ && f32_dpas_, f32_dpas_slm_);
         const size_t slots = size_t(M) * kTopK;
         auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
         auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
@@ -3426,11 +3429,13 @@ public:
         const int mla_splitk_bit = (balanced_mode_ && balanced_mla_dpas_ && mla_splitk_) ? (1 << 18) : 0;
         const int mla_h64_bit = (balanced_mode_ && balanced_mla_dpas_ && mla_h64_split_) ? (1 << 19) : 0;
         const int moe_gu_nt2_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.w21a_gu_nt2) ? (1 << 20) : 0;
-        const int f32_dpas_bit = uint64_t(balanced_mode_ && f32_dpas_) << 21;
+        const int f32_dpas_bit = (balanced_mode_ && f32_dpas_) ? (1 << 21) : 0;
+        const int f32_dpas_slm_bit = (balanced_mode_ && f32_dpas_ && f32_dpas_slm_) ? (1 << 22) : 0;
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
                       moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit |
-                      topk_dpas_bit | mla_splitk_bit | mla_h64_bit | moe_gu_nt2_bit | f32_dpas_bit;
+                      topk_dpas_bit | mla_splitk_bit | mla_h64_bit | moe_gu_nt2_bit | f32_dpas_bit |
+                      f32_dpas_slm_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
