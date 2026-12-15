@@ -62,6 +62,7 @@ enum GGMLType : uint32_t {
     GGML_MXFP4   = 39,
     GGML_NVFP4   = 40,
     GGML_Q2_0    = 42,
+    GGML_MXFP8   = 43,
     GGML_PQ2_0   = 142,
     GGML_PTQ1_0  = 143,
     // IDs from GGML_Q8_0_P onward are reserved for runtime layouts, never GGUF tensor types.
@@ -124,7 +125,9 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_IQ3_S:   return 256;
         case GGML_IQ4_NL:  return 32;
         case GGML_IQ4_XS:  return 256;
+        case GGML_MXFP4:  return 32;
         case GGML_NVFP4:  return 64;
+        case GGML_MXFP8:  return 32;
         case GGML_XEBIT4: return 64;
         case GGML_PLE_INT8_BF16: return 128;
         default: throw std::runtime_error("Unsupported GGML tensor type: " + std::to_string(t));
@@ -163,7 +166,9 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_IQ3_S:   return 110;
         case GGML_IQ4_NL:  return 18;
         case GGML_IQ4_XS:  return 136;
+        case GGML_MXFP4:  return 17;
         case GGML_NVFP4:  return 36;
+        case GGML_MXFP8:  return 33; // E8M0 scale followed by 32 E4M3FN values
         case GGML_XEBIT4: return 34; // 32B q_pack + 2B u_pack per 64 elems (excluding 4B/row d_row)
         case GGML_PLE_INT8_BF16: return 130;
         default: throw std::runtime_error("Unsupported GGML tensor type: " + std::to_string(t));
@@ -212,7 +217,9 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_IQ3_S:   return "IQ3_S";
         case GGML_IQ4_NL:  return "IQ4_NL";
         case GGML_IQ4_XS:  return "IQ4_XS";
+        case GGML_MXFP4:  return "MXFP4";
         case GGML_NVFP4:  return "NVFP4";
+        case GGML_MXFP8:  return "MXFP8";
         case GGML_XEBIT4: return "XEBIT4";
         case GGML_PLE_INT8_BF16: return "PLE_INT8_BF16";
         case GGML_PLE_BF16_SHARDED: return "PLE_BF16_SHARDED";
