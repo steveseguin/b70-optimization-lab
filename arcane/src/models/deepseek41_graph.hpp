@@ -75,6 +75,7 @@
 #include "dsv41_ep.hpp"
 #include "deepseek41_engram.hpp"
 #include "deepseek41_weight_upload.hpp"
+#include "deepseek41_verify_width.hpp"
 
 #include <algorithm>
 #include <array>
@@ -542,6 +543,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // ---- DSpark (configured before any target weight loads) -------------------------------------------------------
     std::string dspark_path_;
     int dspark_k_ = 0;
+    int dspark_verify_cap_ = 0;
     std::optional<dsv41_dspark::DsparkHeader> dspark_header_;
     int prefill_future_tokens_ = 0;
     int tap_first_ = 0, tap_rows_ = 0;   // this pass: chunk rows [tap_first_, tap_first_ + tap_rows_) feed the taps
@@ -1856,6 +1858,11 @@ public:
             if (dspark_k_ < 1 || dspark_k_ > DeepSeek41DsparkDrafter::kBlockMax)
                 throw std::invalid_argument("DeepSeek41: B70_DSV41_DSPARK_K must be 1..5, got " +
                                             std::to_string(dspark_k_));
+            dspark_verify_cap_ = dsv41_verify_width::parse_cap(
+                std::getenv("B70_DSV41_DSPARK_VERIFY_CAP"), dspark_k_);
+            if (dspark_verify_cap_ < dspark_k_)
+                std::fprintf(stderr, "[DeepSeek41] DSpark verifier cap %d, attached draft depth %d\n",
+                             dspark_verify_cap_, dspark_k_);
             dspark_header_ = DeepSeek41DsparkDrafter::validate_file(draft);
             dspark_path_ = draft;
             // A verify pass is one chunk of up to 6 rows. forward_chunk still bounds every chunk by the context.
@@ -1903,6 +1910,11 @@ public:
                          spec_steps ? double(spec_tokens) / double(spec_steps) : 0.0, (unsigned long long)spec_empty,
                          (unsigned long long)s.rejected_nonfinite,
                          s.draft_s, spec_verify_s, (unsigned long long)s.inject_rows, s.inject_s);
+        }
+        if (dspark && dspark_verify_cap_ < dspark_k_ && (spec_steps || spec_empty)) {
+            std::fprintf(stderr, "[DeepSeek41] DSpark cap: proposal budget %d, drafter produced %llu, target verified %llu\n",
+                         dspark_verify_cap_, (unsigned long long)dspark->stats().proposed,
+                         (unsigned long long)spec_drafted);
         }
         if (hits_hist && (hist_prefill_.moe_layers || hist_verify_.moe_layers || hist_decode_.moe_layers)) {
             auto emit = [](const char* phase, const HitsPhaseHist& h) {
@@ -3135,6 +3147,9 @@ public:
             }
             throw;
         }
+        // Run the same drafter and discard only the unverified tail. The
+        // JSON plan, row verification, and rollback all use the kept prefix.
+        nd = dsv41_verify_width::limit_proposals(nd, dspark_verify_cap_);
         if (nd <= 0) {
             ++spec_empty;
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
