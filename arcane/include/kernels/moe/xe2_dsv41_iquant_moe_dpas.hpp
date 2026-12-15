@@ -31,6 +31,15 @@ inline bool moe_dpas_ksplit_enabled() {
     return env_flag("B70_DSV41_MOE_DPAS_KSPLIT", false);
 }
 
+// Wave-20T. Uniform WG_K=4 GateUp for every non-SLM-A M<=8 tile (RC 2, 4 and 8):
+// each row sees the same K order and fold whatever its tile height, so the
+// M=1 (--spec 0) and M=2..8 (--spec 5) outputs stay 0-ULP. Takes precedence over ksplit.
+// Opt-in (false): Card 4 cold-DRAM ABBA, all 7 I-quants, E2E GateUp+Down was
+// 0.85-0.92x at M=1, 0.89-0.99x at M=2, ~flat at M=4, 1.05-1.09x only for IQ1 at M=6.
+inline bool moe_dpas_dec_ksplit_enabled() {
+    return env_flag("B70_DSV41_MOE_DEC_KSPLIT", false);
+}
+
 inline bool moe_dpas_wgn16_enabled() {
     return env_flag("B70_DSV41_MOE_DPAS_WGN16", true);
 }
@@ -901,7 +910,7 @@ struct EsimdDsv41GateUpDpasKernel {
     // IQ1 needs the packed 4 KiB LUT for SLM A; every other format fits with its own LUT.
     static constexpr bool WIDE_OK = USE_SLM_A && (Packed || !is_iq1(WType));
     static_assert(RC == 4 || RC == 8 || (WIDE_OK && RC == 16) ||
-                  (RC == 2 && !USE_SLM_A && ((WType == GGML_IQ1_M && Packed) || WType == GGML_IQ2_XXS)));
+                  (RC == 2 && !USE_SLM_A && (WG_K == 4 || (WType == GGML_IQ1_M && Packed) || WType == GGML_IQ2_XXS)));
     static constexpr int META_RC = RC == 16 ? 16 : 8;
     static constexpr int WG_N = WG_N_;
     static constexpr int LUT_DW = Packed ? 1024 : lut_dw_for<WType>();
@@ -910,12 +919,13 @@ struct EsimdDsv41GateUpDpasKernel {
     static constexpr uint32_t SLM_A_BASE = SLM_GRID_BYTES;
     static constexpr int THREADS = WG_N * WG_K;
     static_assert((WG_K == 1 && (WG_N == 8 || (WG_N == 16 && WIDE_OK))) ||
-                  (WG_K == 4 && WG_N == 4 && RC == 2));
+                  (WG_K == 4 && !USE_SLM_A && (WG_N == 4 || WG_N == 2) && RC <= 8));
     static constexpr uint32_t PARTIAL_BYTES = RC * 16 * sizeof(float);
     static constexpr uint32_t SLM_TOTAL_BYTES = SLM_GRID_BYTES + (USE_SLM_A ? RC * 512u : 0u)
         + (WG_K > 1 ? 2 * THREADS * PARTIAL_BYTES : 0u);
     // Legacy RC4/RC8 IQ1 SLM A (32 KiB LUT) stays unbounded; the wide variants fit in 32 KiB.
-    static_assert(!(RC == 2 || RC == 16 || WG_N == 16) || SLM_TOTAL_BYTES <= (RC == 2 ? 16384u : 32768u));
+    static_assert(!(RC == 2 || RC == 16 || WG_N == 16 || WG_K > 1) ||
+                  SLM_TOTAL_BYTES <= (RC == 2 && WG_K == 1 ? 16384u : 32768u));
 
     const uint32_t* W_gate;
     const uint32_t* W_up;
@@ -1237,6 +1247,7 @@ struct Dsv41MoeDpasWorkspace {
     size_t meta_bytes = 0;
     bool packed_lut = env_flag("B70_DSV41_IQ1_PACKED_LUT", true);
     bool ksplit = moe_dpas_ksplit_enabled();
+    bool dec_ksplit = moe_dpas_dec_ksplit_enabled();
     bool wgn16 = moe_dpas_wgn16_enabled();
     bool m16 = env_flag("B70_DSV41_MOE_DPAS_M16", true);
     bool m16_all = moe_dpas_m16_all_enabled();
@@ -1364,6 +1375,8 @@ inline void launch_dsv41_pack_x_half(
 }
 
 inline constexpr int kMinM16Tiles = 12;
+// Wave-20T RC8 K-split GateUp workgroup width (Card 4 ABBA, test_dsv41_w20t_moe_dec_ksplit_gpu).
+inline constexpr int kDecRc8WgN = 4;
 
 // Host-only grouping, also exercised by the sanitizer test. Preserve original slot
 // order within each expert, including experts that span several full tiles.
@@ -1524,7 +1537,7 @@ inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
     if (!q.is_in_order() || ws.max_m < M || ws.max_hits < n_hits || !iq3_moe_dpas::aligned16(ws.d_meta))
         throw std::invalid_argument("prepare_dsv41_routed_moe_dpas_meta: invalid argument or alignment");
     auto plan = pack_dsv41_moe_meta(hits, n_hits, M, n_local_experts, host_stage,
-                                    allow_m16 && ws.packed_lut && ws.m16, ws.ksplit);
+                                    allow_m16 && ws.packed_lut && ws.m16, ws.ksplit || ws.dec_ksplit);
     if (!plan.use_inline) {
         if (plan.meta_bytes > ws.meta_bytes) throw std::invalid_argument("DSV41 meta capacity exceeded");
         const uint64_t next_gen = ++ws.meta_upload_gen;
@@ -1658,7 +1671,9 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
     // The hybrid plan keeps small buckets and appends the 9..16 row bucket.
     const bool shape = E == 5120 && FF == 2304;
     const bool wgn16 = ws.wgn16 && shape && run_down && (M == 512 || (ws.m16_all && M == 256));
-    const int small = ws.ksplit && shape && !use_slm_a && M <= 8 && run_down ? plan.n_tiles_le2 : 0;
+    // Wave-20T: dec covers every tile height; the RC2 prefix stays a pure bucket boundary.
+    const bool dec = ws.dec_ksplit && shape && !use_slm_a && M <= 8 && run_down;
+    const int small = !dec && ws.ksplit && shape && !use_slm_a && M <= 8 && run_down ? plan.n_tiles_le2 : 0;
     auto buckets = [&]<bool Wide>(auto launch, int first = 0) {
         const int end8 = n_tiles - large;
         if (n_tiles_le4 > first) launch.template operator()<4>(first, n_tiles_le4 - first);
@@ -1688,6 +1703,18 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
         auto dispatch_gu = [&]<uint32_t WT, bool ACT_OUT_FP32, bool SLM_A>() {
             // Only the experimental RC2 path needs the compressed IQ1 LUT on decode.
             int first = 0;
+            if constexpr (!SLM_A && !ACT_OUT_FP32) {
+                // IQ1 needs the 4 KiB packed LUT to fit the K-split partials in 32 KiB SLM.
+                if (dec && (!is_iq1(WT) || ws.packed_lut)) {
+                    constexpr bool P = is_iq1(WT);
+                    const int le2 = plan.n_tiles_le2;
+                    const int le4 = std::max(le2, n_tiles_le4);
+                    if (le2) launch_gu.template operator()<WT, false, 2, false, P, 4, 4>(0, le2);
+                    if (le4 > le2) launch_gu.template operator()<WT, false, 4, false, P, 4, 4>(le2, le4 - le2);
+                    if (n_tiles > le4) launch_gu.template operator()<WT, false, 8, false, P, kDecRc8WgN, 4>(le4, n_tiles - le4);
+                    return;
+                }
+            }
             if constexpr (!SLM_A && !ACT_OUT_FP32 && (WT == GGML_IQ1_M || WT == GGML_IQ2_XXS)) {
                 if (small && (WT != GGML_IQ1_M || ws.packed_lut)) {
                     launch_gu.template operator()<WT, false, 2, false, WT == GGML_IQ1_M, 4, 4>(0, small);

@@ -1728,7 +1728,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d,pack=%d) "
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
                      "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
-                     "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d q5k_pf_v3=%d ll_strided_woa=%d\n",
+                     "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d ll_strided_woa=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1747,7 +1747,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      dspark ? int(dspark->fast_markov_enabled()) : 0,
                      int(ep_fp16_combine_), int(fast_hc_), int(fast_f32_gemm_),
                      int(dsv41_moe_dpas::moe_dpas_ksplit_enabled()), int(dsv41_moe_dpas::moe_dpas_wgn16_enabled()),
-                     int(ranks[0].dpas_ws.m16_all), int(q5k_prefill_v3_), int(lossless_strided_woa_));
+                     int(ranks[0].dpas_ws.m16_all), int(ranks[0].dpas_ws.dec_ksplit), int(q5k_prefill_v3_), int(lossless_strided_woa_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -3249,8 +3249,10 @@ public:
         const int dspark_q8p_bit = (dspark_on() && dspark->q8p_shadow_active()) ? (1 << 10) : 0;
         const int moe_ksplit_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.ksplit) ? (1 << 11) : 0;
         const int moe_m16_all_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.m16_all) ? (1 << 12) : 0;
+        const int moe_dec_ksplit_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.dec_ksplit) ? (1 << 13) : 0;
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
-                      q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit | moe_m16_all_bit;
+                      q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
+                      moe_m16_all_bit | moe_dec_ksplit_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.

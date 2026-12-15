@@ -1030,20 +1030,20 @@ inline constexpr int q5k_v2_woa_rp(int M) noexcept {
 // Card 5 ABBA vs the shipped V2/Wave-20M dispatch (test_dsv41_w20r_q5k_v3_lossless_woa_gpu);
 // only >= 1.05x winners. Encoding: 0 = keep V2/Wave-20M; 42 -> <4, 2, 4>, 46 -> <4, 2, 6>, 84 -> <8, 2, 4>
 // (`MT_M * 10 + RP` with `WG_N = 2` for `MT_M in {4, 8}`, `RP in {4, 6}`).
-// Card 5 ABBA 2026-12-14 (V3 MT4 WN2 RP4 unless noted, speedup vs shipped):
-//   wo_b    M=256 1.43x, 512 1.47x (M=64 0.88x)    sh_down M=256 1.44x, 512 1.53x (M=64 1.00x)
-//   wq_b    M=64 1.11x, 256 1.44x, 512 1.38x       wq_a    M=256 1.10x, 512 1.56x (M=64 0.85x)
-//   wkv     M=512 1.06x (M=256 0.86x)              sh_gate/up M=256 1.72x, 512 RP6 1.94x (M=64 0.89x)
-//   wo_a(grp, CAT_HF) M=256 1.56x, 512 1.31x (M=64 0.74x). All 0-ULP. MT8 RP4 was within noise of
-//   MT4 RP4 everywhere (not selected); RP6 only wins sh_gate/up at M=512.
+// Wave-20T (#444) Card 5 ABBA added M=64..512 partial chunks (and real kQLora=1280) on 2026-12-15,
+// all 0-ULP. MT2/WN2/RP4 never won a bucket and stays uninstantiated in production. Grouped CAT_HF
+// RP6 needs 24 KiB SLM and is not a candidate. Exceptions at M=192 use RP6 for N=5120/32768;
+// wq_b (32768x1280) prefers RP6 at 192/512; wq_a (1280x5120) enables V3 at M>=255 (1.10x-1.57x).
 inline constexpr int q5k_v3_dense_cfg(int N, int M) noexcept {
     if (N == 2304 && M >= 512) return 46;
-    if (N == 32768 && M >= 64) return 42;
-    if ((N == 5120 || N == 2304 || N == 1280) && M >= 256) return 42;
+    if (N == 2304 && (M >= 255 || (M >= 96 && M <= 128))) return 42;
+    if (N == 32768 && M >= 64) return M == 192 || M == 512 ? 46 : 42;
+    if (N == 5120 && M >= 96) return M == 192 ? 46 : 42;
+    if (N == 1280 && M >= 255) return 42;
     if (N == 512 && M >= 512) return 42;
     return 0;
 }
-inline constexpr int q5k_v3_woa_cfg(int M) noexcept { return M >= 256 ? 42 : 0; }
+inline constexpr int q5k_v3_woa_cfg(int M) noexcept { return M >= 96 ? 42 : 0; }
 
 // Wave-20R (Z140) issue #440 lossless wo_a (raw GGUF Q5_K, M = 2..8): one deinterleave, eight
 // raw project_rows-style launch_gemm calls on contiguous [M, 4096] group slices, one interleave.
