@@ -48,12 +48,12 @@
 <header class="hero">
   <div class="wrap intro">
     <div>
-      <p class="eyebrow">Windows x64 · Preview 0.6.0</p>
+      <p class="eyebrow">Windows x64 · Preview 0.8.0</p>
       <h1>Arcane Desktop</h1>
       <p class="pitch">Chat, talk and make things on your PC.</p>
-      <p>Make a game, plan a month or design a 3D tray. These starters work offline and save to Documents. Load a model on your Intel GPU to chat by text or voice.</p>
+      <p>Make a game, plan a month or design a 3D tray offline. Your work goes in Documents. Load a model on your Intel GPU to chat by voice or ask about another app.</p>
       <div class="actions">
-        <a class="button" href="#install" id="primary-action">Download for Windows ↓</a>
+        <a class="button" href="#install" id="primary-action">Windows setup ↓</a>
         <a class="button ghost" href="https://github.com/steveseguin/arcane-desktop">View on GitHub ↗</a>
       </div>
       <a class="text-link" href="#hardware">Check my GPU and driver requirements ↓</a>
@@ -80,13 +80,13 @@
   <section id="install" aria-labelledby="setup-title">
     <p class="eyebrow">Get started</p>
     <h2 id="setup-title">Set up Arcane Desktop</h2>
-    <p class="lead">Upgrading from 0.4.0? Close Desktop first, including the tray icon. Choose <strong>Desktop only</strong> to keep your engine. Models, speech packs and drivers download separately.</p>
+    <p class="lead">Already have Desktop? Close Desktop first, including the tray icon. Choose <strong>Desktop only</strong> to keep your engine. Models, speech packs and drivers download separately.</p>
     <div class="availability" id="availability">
       <div>
-        <strong id="release-status">Windows x64 · Desktop 0.6.0 + engine 0.1.0 · 23.6 MiB</strong>
-        <p id="release-note">Experimental, unsigned preview. Check the <a class="detail" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.6.0-preview.1/SHA256SUMS.txt" id="checksums">SHA-256 checksums</a> before installing.</p>
+        <strong id="release-status">Windows x64 · Desktop 0.8.0 + engine 0.1.0 · 23.7 MiB</strong>
+        <p id="release-note">Experimental, unsigned preview. Check the <a class="detail" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.8.0-preview.1/SHA256SUMS.txt" id="checksums">SHA-256 checksums</a> before installing.</p>
       </div>
-      <a class="button" id="bundle" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.6.0-preview.1/Arcane-Setup-x64-0.6.0.exe">Download setup ↓</a>
+      <a class="button" id="bundle" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.8.0-preview.1/Arcane-Setup-x64-0.8.0.exe">Download setup ↓</a>
     </div>
     <ol class="steps">
       <li>
@@ -97,7 +97,7 @@
       <li>
         <h3>Make a project</h3>
         <p>Open <strong>New chat</strong>, choose a starter and press Enter. Use <strong>Edit</strong> to save a new version. Find your work in <strong>Creations</strong>, even when chat history is off.</p>
-        <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.6.0-preview.1/docs/creations.md">Projects and shortcuts ↗</a>
+        <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.8.0-preview.1/docs/creations.md">Projects and shortcuts ↗</a>
       </li>
       <li>
         <h3>Chat or talk</h3>
@@ -105,12 +105,13 @@
         <a class="detail" href="#models">Compare starter models ↓</a>
       </li>
     </ol>
-    <p><strong>Camera</strong> lets you review, retake or save a photo locally. To ask a question about it, add it to a message and send it to a vision model. The Xe-LPG engine is text-only. You can connect to a trusted vision server instead.</p>
-    <p>For <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.6.0-preview.1/docs/services.md">browser speech ↗</a>, go to <strong>Advanced → Local services → Start server → Open demo</strong>. The local API is off by default. For longer server chats, see the <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.6.0-preview.1/docs/context.md">ctxkeeper guide ↗</a>.</p>
+    <p><strong>Keep Arcane beside you.</strong> Pin the compact window to dictate a draft or talk hands-free. With a vision model, preview a camera or one window and start <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.8.0-preview.1/docs/guide.md">voice guidance ↗</a>. Each spoken question shares one view. The Xe-LPG worker is text-only. Connect to a trusted vision server for images.</p>
+    <p><strong>Connect your apps.</strong> Open <strong>Apps</strong> to enable SSNapp. Try “Check SSNapp status, then list my sources.” You choose which apps stay enabled. To use Arcane from Codex or another AI client, see the <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.8.0-preview.1/docs/mcp.md">MCP setup guide ↗</a>.</p>
+    <p>For <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.8.0-preview.1/docs/services.md">browser speech ↗</a>, go to <strong>Advanced → Local services → Start server → Open demo</strong>. The local API is off by default. For longer server chats, see the <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.8.0-preview.1/docs/context.md">ctxkeeper guide ↗</a>.</p>
     <p class="files" id="files">
-      <a id="desktop" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.6.0-preview.1/ArcaneDesktop-Setup-x64-0.6.0.exe">Desktop-only setup</a> ·
-      <a id="portable" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.6.0-preview.1/ArcaneDesktop.exe">Portable Desktop (.exe)</a> ·
-      <a id="release-link" href="https://github.com/steveseguin/arcane-desktop/releases/tag/v0.6.0-preview.1">Release notes and individual engines ↗</a>
+      <a id="desktop" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.8.0-preview.1/ArcaneDesktop-Setup-x64-0.8.0.exe">Desktop-only setup</a> ·
+      <a id="portable" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.8.0-preview.1/ArcaneDesktop.exe">Portable Desktop (.exe)</a> ·
+      <a id="release-link" href="https://github.com/steveseguin/arcane-desktop/releases/tag/v0.8.0-preview.1">Release notes and individual engines ↗</a>
     </p>
   </section>
 
