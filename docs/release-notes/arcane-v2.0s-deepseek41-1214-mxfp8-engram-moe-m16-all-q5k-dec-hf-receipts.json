@@ -1,0 +1,246 @@
+{
+  "wave": "Wave-20S",
+  "version": "v2.0s",
+  "label": "Z141",
+  "timestamp_utc": "2026-12-15T07:22:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "issues": [
+    "#373"
+  ],
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_bytes": 164825432,
+    "b70_engine_sha256": "26d0494948299da1b1b09e65aa6c788e9dafe61737c8354d6e313567154d521a",
+    "arcane_tokenizer_bytes": 325104,
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "toolchain": "ocloc 26.44.40734.8 + IGC 2.43.9",
+    "ze_info_zebins": 52,
+    "ze_info_kernel_entries": 6429,
+    "ze_info_bad_spills": 0,
+    "ze_info_targeted_filter": "EsimdDsv41GateUpDpasKernel|EsimdDsv41DownScaleDpasKernel|EsimdDsv41Q5KDecodeHfKernel",
+    "ze_info_targeted_entries": 214,
+    "ze_info_targeted_bad_spills": 0,
+    "tu_rebuilt": "all 7 TUs (gguf.hpp header change, B70_COMPILE_JOBS=1)"
+  },
+  "files": [
+    "arcane/include/kernels/moe/xe2_dsv41_iquant_moe_dpas.hpp",
+    "arcane/include/loaders/gguf.hpp",
+    "arcane/src/models/deepseek41_engram.hpp",
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/src/models/deepseek41_prefill_fast.hpp",
+    "arcane/tests/test_dsv41_w20s_moe_m16_all_gpu.cpp",
+    "arcane/tests/test_dsv41_w20s_moe_m16_all_gpu.py",
+    "arcane/tests/test_dsv41_w20s_mxfp8_engram_cpu.cpp",
+    "arcane/tests/test_dsv41_w20s_mxfp8_engram_cpu.py",
+    "arcane/tests/test_dsv41_w20s_q5k_dec_hf_gpu.cpp",
+    "arcane/tests/test_dsv41_w20s_q5k_dec_hf_gpu.py"
+  ],
+  "env_flags": {
+    "default_on": [
+      "B70_DSV41_MOE_M16_ALL=1",
+      "B70_DSV41_Q5K_DEC_HF=1"
+    ]
+  },
+  "model_checkpoint": {
+    "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "quant": "GSQ-RCO-IQ2_XXS (40/40 Q5_K dense, IQ1_M/IQ2_XXS/IQ2_XS routed experts) + DSpark-BF16 (572 MiB Balanced Q8_0_P shadow on rank 5, k=5, p_min=0.30, min_nd=1)",
+    "p2p_edges": "30/30",
+    "vram_lossless_gib": 141.37,
+    "vram_balanced_shadow_gib": 141.93
+  },
+  "audits_and_unit_tests": {
+    "carbon_pro_445a07b5": "0 P0, 2 P1 + clean P2s fixed (valid_q5k_decode_hf_io x_pitch % 128 for >=16 B SX pitch + pad_sx GPU test, ws.m16_all forwarded in supports_m16 + wrapper test, iq1_rc4_ -> moe_m16_rc4_, case 18 IQ3_XXS tb=98, mla_moe_tu.cpp -DB70_XE_LPG=1 syntax test)",
+    "test_dsv41_w20s_mxfp8_engram_cpu": "Ran 2 tests OK (-O2 & ASan/UBSan: 168745 checks each, live HF MXFP8 vs BF16 row-0 256/256 bit-identical, standalone --ple sidecar & invalid override rejection)",
+    "test_dsv41_w20s_moe_m16_all_gpu_card4": "Ran 4 tests in 151.467s OK (CPU/ASan 273/0, XELPG_SYNTAX_OK, GPU 3001/0, exact=216 memcmp=0, all 7 I-quant formats M=256/512 E2E 1.15x-1.27x & IQ1_S/IQ2_XXS/IQ2_S/IQ3_XXS/IQ3_S GateUp WN16 1.22x-1.49x, 144 JIT kernels grf=128 simd=1 bad_spills=0, TOTAL_NEW_GPU_FAULTS=0)",
+    "test_dsv41_w20s_q5k_dec_hf_gpu_card5": "Ran 4 tests in 218.466s OK (CPU/ASan 133/0, XELPG_SYNTAX_OK incl. mla_moe_tu.cpp, GPU 217/0, 42/42 + pad_sx x_pitch=640 0-ULP memcmp==0, wo_a M=1/6 1.091x/1.168x, wo_b M=4/6 1.104x/1.186x, sh_down M=1/6 1.081x/1.171x, 10 JIT kernels grf=128 bad_spills=0, TOTAL_NEW_GPU_FAULTS=0)"
+  },
+  "live_6x_deepseek41_1214_balanced_abba": {
+    "toggle_env": "B70_DSV41_MOE_M16_ALL=0/1/1/0 + B70_DSV41_Q5K_DEC_HF=0/1/1/0",
+    "intra_arm_reproducible": true,
+    "off_vs_on_zero_ulp": true,
+    "code_sha16": "9b47f38e7411a482",
+    "off_p256_ms": 252.28,
+    "on_p256_ms": 230.97,
+    "off_p256_tok_s": 1014.75,
+    "on_p256_tok_s": 1108.37,
+    "p256_delta_pct": 9.23,
+    "off_p2048_ms": 1949.55,
+    "on_p2048_ms": 1862.93,
+    "off_p2048_tok_s": 1050.5,
+    "on_p2048_tok_s": 1099.34,
+    "p2048_delta_pct": 4.65,
+    "off_p8192_ms": 8246.67,
+    "on_p8192_ms": 7988.95,
+    "off_p8192_tok_s": 993.37,
+    "on_p8192_tok_s": 1025.42,
+    "p8192_delta_pct": 3.23,
+    "off_canon_mean_tok_s": 95.86,
+    "on_canon_mean_tok_s": 95.9,
+    "canon_mean_delta_pct": 0.04,
+    "off_code_tok_s": 105.56,
+    "on_code_tok_s": 105.29,
+    "off_math_tok_s": 123.13,
+    "on_math_tok_s": 122.97,
+    "off_prose_tok_s": 58.88,
+    "on_prose_tok_s": 59.43,
+    "dspark_accept": "59.0% (3.06 tok/step)",
+    "arms": {
+      "arm0_off_canon": {
+        "code": 105.57,
+        "math": 123.11,
+        "prose": 58.76,
+        "mean": 95.81
+      },
+      "arm1_on_canon": {
+        "code": 105.38,
+        "math": 122.97,
+        "prose": 60.31,
+        "mean": 96.22
+      },
+      "arm2_on_canon": {
+        "code": 105.21,
+        "math": 122.98,
+        "prose": 58.55,
+        "mean": 95.58
+      },
+      "arm3_off_canon": {
+        "code": 105.55,
+        "math": 123.16,
+        "prose": 59.01,
+        "mean": 95.91
+      }
+    }
+  },
+  "live_6x_deepseek41_1214_ablation": {
+    "m16_all_off": {
+      "p256_tok_s": 1087.97,
+      "p2048_tok_s": 1055.76,
+      "p8192_tok_s": 988.98,
+      "canon_mean_tok_s": 95.48,
+      "code_tok_s": 105.12,
+      "math_tok_s": 122.79,
+      "prose_tok_s": 58.52,
+      "code_sha16": "9b47f38e7411a482"
+    },
+    "q5k_dec_hf_off": {
+      "p256_tok_s": 1092.48,
+      "p2048_tok_s": 1099.7,
+      "p8192_tok_s": 1025.33,
+      "canon_mean_tok_s": 95.8,
+      "code_tok_s": 105.5,
+      "math_tok_s": 123.19,
+      "prose_tok_s": 58.7,
+      "code_sha16": "9b47f38e7411a482"
+    },
+    "balanced_spec0_code": {
+      "decode_tok_s": 40.34,
+      "prefill_ms": 256.29,
+      "sha16": "9b47f38e7411a482",
+      "m_invariance_vs_spec5": true
+    },
+    "balanced_no_p2p": {
+      "p2048_ms": 5249.95,
+      "code_tok_s": 80.78,
+      "code_sha16": "fb30c29bd32d106e"
+    }
+  },
+  "live_6x_deepseek41_1214_lossless": {
+    "zero_ulp_golden": true,
+    "load_wall_s": 37.63,
+    "paris_chat_tok_s": 66.63,
+    "code_sha16": "656d6261e889d554",
+    "math_sha16": "d1ced34657f571d9",
+    "prose_sha16": "59adfd95ae546108",
+    "p256_ms": 1975.05,
+    "p256_tok_s": 129.62,
+    "p2048_ms": 20482.15,
+    "p2048_tok_s": 99.99,
+    "canon_mean_tok_s": 48.84,
+    "code_tok_s": 52.56,
+    "math_tok_s": 59.65,
+    "prose_tok_s": 34.31,
+    "o_mode_roundtrip": {
+      "o_mode_1_code_tok_s": 105.31,
+      "o_mode_1_code_sha16": "9b47f38e7411a482",
+      "o_mode_1_p2048_ms": 1875.67,
+      "o_mode_0_roundtrip_tok_s": 52.62,
+      "o_mode_0_roundtrip_sha16": "656d6261e889d554",
+      "vram_rank5_free_gib": {
+        "ready": 6.808,
+        "mode_balanced_shadow_572mib": 6.21,
+        "mode_lossless_released": 6.758
+      }
+    },
+    "no_p2p": {
+      "code_tok_s": 46.98,
+      "code_sha16": "656d6261e889d554"
+    }
+  },
+  "live_6x_deepseek41_1214_hostcache": {
+    "cold_feed_ms": 2021.7,
+    "hot_feed_ms": 9.59,
+    "restored_tokens": 2048,
+    "restore_ms": 9.58,
+    "sha16": "d9ec523223334001",
+    "speedup_x": 210.81
+  },
+  "block_profile": {
+    "lossless_prefill_2048": {
+      "prefill_ms": 22125.29,
+      "handoff_engram_s": 0.310314,
+      "hc_norm_s": 0.156531,
+      "qkv_proj_s": 2.127457,
+      "commit_src_s": 0.018212,
+      "select_topk_s": 0.099219,
+      "mla_attn_s": 6.008545,
+      "wo_ab_s": 4.536829,
+      "router_top6_s": 0.086629,
+      "shexp_s": 1.737575,
+      "ep_moe_s": 7.189307,
+      "head_s": 0.004678
+    },
+    "lossless_decode_code128": {
+      "decode_tok_s": 45.88,
+      "ep_moe_s": 1.202756,
+      "wo_ab_s": 0.512188,
+      "qkv_proj_s": 0.320001,
+      "shexp_s": 0.233505,
+      "mla_attn_s": 0.232198,
+      "hc_norm_s": 0.124754,
+      "handoff_engram_s": 0.115219,
+      "router_top6_s": 0.06747,
+      "head_s": 0.063163,
+      "select_topk_s": 0.040888,
+      "commit_src_s": 0.012746
+    },
+    "balanced_prefill_2048": {
+      "prefill_ms": 2203.92,
+      "handoff_engram_s": 0.146554,
+      "hc_norm_s": 0.157686,
+      "qkv_proj_s": 0.33653,
+      "commit_src_s": 0.018063,
+      "select_topk_s": 0.091416,
+      "mla_attn_s": 0.297666,
+      "wo_ab_s": 0.288112,
+      "router_top6_s": 0.085133,
+      "shexp_s": 0.140626,
+      "ep_moe_s": 0.742868,
+      "head_s": 0.003878
+    },
+    "balanced_decode_code128": {
+      "decode_tok_s": 83.39,
+      "ep_moe_s": 0.529685,
+      "wo_ab_s": 0.209679,
+      "qkv_proj_s": 0.17038,
+      "handoff_engram_s": 0.120809,
+      "hc_norm_s": 0.119919,
+      "shexp_s": 0.111409,
+      "mla_attn_s": 0.083683,
+      "router_top6_s": 0.066124,
+      "select_topk_s": 0.040249,
+      "head_s": 0.038277,
+      "commit_src_s": 0.01262
+    }
+  }
+}

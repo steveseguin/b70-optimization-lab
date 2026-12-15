@@ -29,20 +29,21 @@
 namespace b70::dsv41_engram {
 
 inline constexpr size_t kModules = 2, kCols = 24, kWidth = 256, kRowBytes = 176;
-// Select the Engram codec from the GGUF tensor descriptor, not the model revision.
-// Q4_K and IQ4_NL have the same row width but different bit layouts.
-inline constexpr uint32_t kTypeQ4K = 12, kTypeQ5K = 13, kTypeIq4Nl = 20;
-inline constexpr size_t kRowBytesQ4K = 144, kRowBytesQ5K = kRowBytes, kRowBytesIq4Nl = 144;
+// Select the Engram codec from its GGUF descriptor. Q4_K and IQ4_NL have distinct bit layouts.
+inline constexpr uint32_t kTypeQ4K = 12, kTypeQ5K = 13, kTypeIq4Nl = 20, kTypeBf16 = 30, kTypeMxfp8 = 43;
+inline constexpr size_t kRowBytesQ4K = 144, kRowBytesQ5K = kRowBytes, kRowBytesIq4Nl = 144, kRowBytesBf16 = 512, kRowBytesMxfp8 = 264;
 inline constexpr uint64_t kMaxSplits = 64, kSplitTensors = 1043;
 inline constexpr unsigned kAnySplit = ~0u;
 
 // Bytes of one 256-element row, or 0 for an unsupported Engram tensor type.
 constexpr size_t engram_row_bytes(uint32_t type) noexcept {
     switch (type) {
-        case kTypeQ4K: return kRowBytesQ4K;
-        case kTypeQ5K: return kRowBytesQ5K;
+        case kTypeQ4K:   return kRowBytesQ4K;
+        case kTypeQ5K:   return kRowBytesQ5K;
         case kTypeIq4Nl: return kRowBytesIq4Nl;
-        default: return 0;
+        case kTypeBf16:  return kRowBytesBf16;
+        case kTypeMxfp8: return kRowBytesMxfp8;
+        default:         return 0;
     }
 }
 inline constexpr uint64_t kRows = 768022850;
@@ -234,8 +235,8 @@ public:
 
     struct TableInfo {
         uint64_t offset;       // absolute file offset of row 0
-        uint32_t tensor_type;  // Q4_K, Q5_K or IQ4_NL
-        size_t row_bytes;      // 176 or 144
+        uint32_t tensor_type;
+        size_t row_bytes;
     };
     // Walk this shard's tensor table (call once, right after construction). Returns false when the shard does
     // not hold per_layer_token_embd.weight; throws on a malformed table or a bad Engram descriptor.
@@ -258,7 +259,7 @@ public:
                 case 15: bs = 256; tb = 292; return true; // Q8_K
                 case 16: bs = 256; tb = 66;  return true; // IQ2_XXS
                 case 17: bs = 256; tb = 74;  return true; // IQ2_XS
-                case 18: bs = 256; tb = 110; return true; // IQ3_XXS
+                case 18: bs = 256; tb = 98;  return true; // IQ3_XXS
                 case 19: bs = 256; tb = 50;  return true; // IQ1_S
                 case 20: bs = 32;  tb = 18;  return true; // IQ4_NL
                 case 21: bs = 256; tb = 110; return true; // IQ3_S
@@ -272,6 +273,7 @@ public:
                 case 29: bs = 256; tb = 56;  return true; // IQ1_M
                 case 30: bs = 1;   tb = 2;   return true; // BF16
                 case 39: bs = 32;  tb = 17;  return true; // MXFP4
+                case 43: bs = 32;  tb = 33;  return true; // MXFP8
                 default: return false;
             }
         };
@@ -458,14 +460,18 @@ struct EngramModel {
         if (!shard_override.empty()) {
             uint64_t file_idx = 0, file_total = 0;
             unsigned expected_split = kAnySplit;
-            if (detail::parse_split_suffix(shard_override.filename().string(), file_idx, file_total)) {
+            const bool has_split_suffix = detail::parse_split_suffix(shard_override.filename().string(), file_idx, file_total);
+            if (has_split_suffix) {
                 if (file_total != shard1_splits)
                     throw std::runtime_error("shard override split.count disagrees with shard 1");
                 expected_split = unsigned(file_idx - 1);
             }
             auto f = std::make_shared<const MappedFile>(shard_override.string(), true);
             detail::Header h(*f, expected_split);
-            if (h.split_count() != shard1_splits)
+            // Unsloth's standalone .gguf_file stores just the table as its own one-part split.
+            const bool standalone_ple =
+                !has_split_suffix && h.split_count() == 1 && h.split_no() == 0 && h.n_tensors() == 1;
+            if (h.split_count() != shard1_splits && !standalone_ple)
                 throw std::runtime_error("shard override split.count differs from shard 1");
             const auto t = h.table_offset();
             return {std::move(metadata), EngramTable{f, t.offset, t.tensor_type, t.row_bytes}};
@@ -613,6 +619,56 @@ inline void iq4_nl_dequant_row(const uint8_t* blk_144, float* dst_256) {
     }
 }
 
+inline void bf16_dequant_row(const uint8_t* blk_512, float* dst_256) {
+    for (size_t i = 0; i < kWidth; ++i) {
+        const uint8_t* p = blk_512 + 2 * i;
+        const uint16_t u16 = uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+        dst_256[i] = std::bit_cast<float>(uint32_t(u16) << 16);
+    }
+}
+
+inline constexpr float e8m0_to_fp32(uint8_t e) {
+    if (e == 255) return std::bit_cast<float>(0x7FC00000u);
+    if (e == 0) return std::bit_cast<float>(0x00400000u); // 2^-127
+    return std::bit_cast<float>(uint32_t(e) << 23);
+}
+
+// OCP E4M3FN reserves only the all-ones magnitude for NaN. Both zeros retain their sign.
+inline constexpr auto kE4M3ToF32 = []() consteval {
+    std::array<float, 256> table{};
+    for (uint32_t q = 0; q < table.size(); ++q) {
+        const uint32_t sign = (q & 0x80u) << 24;
+        const uint32_t exp = (q >> 3) & 0xFu;
+        uint32_t man = q & 7u;
+        uint32_t bits = sign;
+        if (exp == 15 && man == 7) {
+            bits |= 0x7FC00000u;
+        } else if (exp != 0) {
+            bits |= ((exp + 120u) << 23) | (man << 20);
+        } else if (man != 0) {
+            // Normalize man * 2^-9, starting from the minimum normal exponent (-6).
+            uint32_t biased = 121;
+            while (man < 8) {
+                man <<= 1;
+                --biased;
+            }
+            bits |= (biased << 23) | ((man & 7u) << 20);
+        }
+        table[q] = std::bit_cast<float>(bits);
+    }
+    return table;
+}();
+
+inline void mxfp8_dequant_row(const uint8_t* blk_264, float* dst_256) {
+    for (size_t b = 0; b < kWidth / 32; ++b) {
+        const uint8_t* blk = blk_264 + 33 * b;
+        const float scale = e8m0_to_fp32(blk[0]);
+        const uint8_t* qs = blk + 1;
+        for (size_t i = 0; i < 32; ++i)
+            dst_256[32 * b + i] = scale * kE4M3ToF32[qs[i]];
+    }
+}
+
 // Distinct decoder types, so each expansion instantiation inlines its own row decoder.
 struct Q4KRow {
     void operator()(const uint8_t* row, float* dst) const { q4_k_dequant_row(row, dst); }
@@ -624,11 +680,19 @@ struct Iq4NlRow {
     void operator()(const uint8_t* row, float* dst) const { iq4_nl_dequant_row(row, dst); }
 };
 
-// One Engram row in its declared format.
+struct Bf16Row {
+    void operator()(const uint8_t* row, float* dst) const { bf16_dequant_row(row, dst); }
+};
+struct Mxfp8Row {
+    void operator()(const uint8_t* row, float* dst) const { mxfp8_dequant_row(row, dst); }
+};
+
 inline void engram_dequant_row(uint32_t tensor_type, const uint8_t* row, float* dst_256) {
     if (tensor_type == kTypeQ4K) q4_k_dequant_row(row, dst_256);
     else if (tensor_type == kTypeQ5K) q5_k_dequant_row(row, dst_256);
     else if (tensor_type == kTypeIq4Nl) iq4_nl_dequant_row(row, dst_256);
+    else if (tensor_type == kTypeBf16) bf16_dequant_row(row, dst_256);
+    else if (tensor_type == kTypeMxfp8) mxfp8_dequant_row(row, dst_256);
     else throw std::invalid_argument("unsupported Engram tensor type");
 }
 
@@ -856,6 +920,8 @@ public:
         if (out_wait_ns)
             *out_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
         if (table_.tensor_type == kTypeIq4Nl) expand(s, count, out_f32, Iq4NlRow{});
+        else if (table_.tensor_type == kTypeBf16) expand(s, count, out_f32, Bf16Row{});
+        else if (table_.tensor_type == kTypeMxfp8) expand(s, count, out_f32, Mxfp8Row{});
         else if (table_.tensor_type == kTypeQ4K) expand(s, count, out_f32, Q4KRow{});
         else expand(s, count, out_f32, Q5KRow{});
     }

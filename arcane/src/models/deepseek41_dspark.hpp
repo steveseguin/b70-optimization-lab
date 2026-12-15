@@ -169,6 +169,7 @@ public:
     // Releases every drafter allocation (idempotent). Call while the DeviceContexts and the communicator are alive.
     void free() noexcept {
         live_ = false;
+        release_q8p_shadow();
         for (int r = 0; r < kRanks && size_t(r) < devs_.size(); ++r) {
             auto& owned = owned_[size_t(r)];
             if (owned.empty()) continue;
@@ -184,6 +185,8 @@ public:
     }
 
     size_t vram_bytes() const noexcept {
+        // The graph adds this to DeviceContext::total_vram_bytes. The optional
+        // shadow is in that counter, while these allocations match estimate_vram_bytes().
         size_t b = 0;
         for (size_t v : bytes_) b += v;
         return b;
@@ -192,26 +195,42 @@ public:
     float p_min() const noexcept { return p_min_; }
     const Stats& stats() const noexcept { return stats_; }
     bool dense_xmx() const noexcept { return dense_xmx_; }
+    bool q8p_shadow_active() const noexcept { return q8p_shadow_buf_ != nullptr; }
+    bool fast_markov_enabled() const noexcept { return fast_markov_; }
     void set_dense_xmx(bool packed, const DevWeight& head_w) noexcept {
         dense_xmx_ = packed;
         output_w_ = head_w;
+        if (!packed) {
+            release_q8p_shadow();
+            return;
+        }
+#ifndef B70_XE_LPG
+        if (live_ && q8p_enabled_ && !q8p_shadow_buf_ && header_.count_bf16 > dsv41_dspark::kCountBF16) {
+            // The graph has already converted the target in place. Failure to
+            // create an optional drafter shadow must leave that switch intact.
+            try {
+                build_q8p_shadow();
+            } catch (const std::exception& e) {
+                release_q8p_shadow();
+                std::fprintf(stderr, "[DeepSeek41] DSpark Q8P SKIPPED: %s, using BF16\n", e.what());
+            } catch (...) {
+                release_q8p_shadow();
+                std::fprintf(stderr, "[DeepSeek41] DSpark Q8P SKIPPED: unknown error, using BF16\n");
+            }
+        }
+#endif
     }
 
-    // The graph owns the shared output head and visits it once, after these projections. Only Q8_0 units (raw or
-    // planar-packed) take part in the XMX layout switch; BF16 projections (1214 file) keep their GGUF layout in both
-    // modes and project_dense runs them through the generic BF16 GEMM, so they are never visited.
+    // The graph converts only the original Q8_0 weights in place. BF16
+    // originals stay intact, including when the shadow is active.
     template <class Visit>
     void for_each_dense_unit(Visit&& visit) {
-        using namespace dsv41_graph_detail;
-        const auto q8 = [](const DevWeight& w) { return w.type == GGML_Q8_0 || w.type == GGML_Q8_0_P; };
-        if (q8(L_.fc)) visit(L_.fc, L_.fc.ptr, L_.fc.N, true);
-        for (Stage& st : L_.stage) {
-            for (DevWeight* w : {&st.wq_a, &st.wq_b, &st.wkv, &st.wo_b, &st.sh_gate, &st.sh_up, &st.sh_down})
-                if (q8(*w)) visit(*w, w->ptr, w->N, true);
-            if (!q8(st.wo_a)) continue;
-            for (int g = 0; g < kOGroups; ++g)
-                visit(st.wo_a, st.wo_a.ptr + size_t(g) * kOLora * st.wo_a.row_bytes, kOLora, g + 1 == kOGroups);
-        }
+        visit_projections(L_.fc, L_.stage, [&](DevWeight& w, int groups) {
+            if (w.type != GGML_Q8_0 && w.type != GGML_Q8_0_P) return;
+            const int rows = w.N / groups;
+            for (int g = 0; g < groups; ++g)
+                visit(w, w.ptr + size_t(g) * rows * w.row_bytes, rows, g + 1 == groups);
+        });
     }
 
     // Stage s's injected-KV ring ([128, 512] FP16 on rank 5, slot = pos % 128), for the target's host prefix cache.
@@ -245,9 +264,9 @@ public:
         VerifyScope scope(row_invariant_);
         auto& q = devs_[size_t(kOwner)].q;
         dsv41_dspark::launch_concat_target_taps(q, t0, t1, t2, L_.taps_cat, n, kEmbd);
-        project_dense(q, L_.fc, L_.taps_cat, L_.inp_g_raw, n, dense_xmx_);
+        project_dense(q, q8p_shadow_buf_ ? L_.q8p_fc : L_.fc, L_.taps_cat, L_.inp_g_raw, n, dense_xmx_);
         dsv41_attn::rms_norm_f32(q, L_.inp_g_raw, L_.enc_norm, L_.inp_g, n, kEmbd, rms_eps_);
-        for (const Stage& st : L_.stage) {
+        for (const Stage& st : active_stages()) {
             project_dense(q, st.wkv, L_.inp_g, L_.inj_kv_raw, n, dense_xmx_);
             dsv41_attn::rms_norm_f32(q, L_.inj_kv_raw, st.kv_norm, L_.inj_kv, n, kHeadDim, rms_eps_);
             dsv41_attn::rope_last64_inplace_f32(q, L_.inj_kv, pos0, nullptr, n, 1, kHeadDim, 0, true);
@@ -273,7 +292,10 @@ public:
         for (int s = 0; s < kStages; ++s) run_stage(s, pos0);
         dsv41_hc::launch_dsv41_hc_collapse_and_rmsnorm(q, L_.streams, L_.pre_prev, L_.out_norm, L_.hc_out, L_.head_in,
                                                        uint32_t(B_), dsv41_hc::D, rms_eps_, fast_hc_);
-        project_dense(q, output_w_, L_.head_in, L_.base_logits, nd, dense_xmx_);
+        if (!(dense_xmx_ && output_w_.type == GGML_Q5_K && fast_q5k_decode_ &&
+              dsv41_prefill_fast::try_launch_dsv41_q5k_decode(
+                  q, output_w_.ptr, L_.head_in, L_.base_logits, nd, kVocab, kEmbd, q5k_decode_exact_order_)))
+            project_dense(q, output_w_, L_.head_in, L_.base_logits, nd, dense_xmx_);
         const bool conf = p_min_ > 0.0f;
         dsv41_dspark::MarkovDeviceArgs a;
         a.anchor = anchor;
@@ -290,7 +312,7 @@ public:
         a.tok = tok_conf_tok();
         a.part_val = L_.part_val;
         a.part_idx = L_.part_idx;
-        dsv41_dspark::launch_markov_head(q, a);
+        dsv41_dspark::launch_markov_head(q, a, fast_markov_);
         q.memcpy(&host_tc_, L_.tok_conf, sizeof(host_tc_));
         q.wait_and_throw();
         comm_.wait_gpu_route_pending();
@@ -344,6 +366,8 @@ private:
         std::array<RankBufs, kRanks> rank{};
         std::array<Stage, kStages> stage{};
         DevWeight fc;
+        DevWeight q8p_fc;
+        std::array<Stage, kStages> q8p_stage{};
         float *enc_norm = nullptr, *out_norm = nullptr, *conf_proj = nullptr;
         const uint16_t *markov_w1 = nullptr, *markov_w2 = nullptr;   // raw BF16 bits [129280, 256]
         // Injection scratch, [128, ...].
@@ -363,6 +387,87 @@ private:
         float* part_val = nullptr;
         int32_t* part_idx = nullptr;
     };
+
+    const std::array<Stage, kStages>& active_stages() const noexcept {
+        return q8p_shadow_buf_ ? L_.q8p_stage : L_.stage;
+    }
+
+    template <class Visit>
+    static void visit_projections(DevWeight& fc, std::array<Stage, kStages>& stages, Visit visit) {
+        visit(fc, 1);
+        for (Stage& st : stages) {
+            for (DevWeight* w : {&st.wq_a, &st.wq_b, &st.wkv, &st.wo_b, &st.sh_gate, &st.sh_up, &st.sh_down})
+                visit(*w, 1);
+            visit(st.wo_a, dsv41_graph_detail::kOGroups);
+        }
+    }
+
+#ifndef B70_XE_LPG
+    void build_q8p_shadow() {
+        size_t bytes = 0;
+        visit_projections(L_.fc, L_.stage, [&](const DevWeight& w, int) {
+            if (w.type == GGML_BF16) bytes += size_t(w.N) * ggml_row_bytes(GGML_Q8_0_P, w.K);
+        });
+        if (!bytes) return;
+        auto& d = devs_[size_t(kOwner)];
+        const size_t avail = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        if (avail < bytes + (size_t{1} << 30)) {
+            std::fprintf(stderr, "[DeepSeek41] DSpark Q8P SKIPPED: rank %d free %zu MiB, need %zu MiB + 1 GiB\n",
+                         kOwner, avail >> 20, bytes >> 20);
+            return;
+        }
+        // Register once on the owning device so log_rank_vram and total_vram_bytes
+        // both see the live shadow without changing the static arena estimate.
+        d.allocs.reserve(d.allocs.size() + 1);
+        q8p_shadow_buf_ = d.alloc_dev<uint8_t>(bytes);
+        q8p_shadow_bytes_ = bytes;
+        L_.q8p_fc = L_.fc;
+        L_.q8p_stage = L_.stage;  // share all rings, norms, router and existing planar weights
+        uint8_t* next = q8p_shadow_buf_;
+        visit_projections(L_.q8p_fc, L_.q8p_stage, [&](DevWeight& w, int groups) {
+            if (w.type != GGML_BF16) return;
+            const int rows = w.N / groups;
+            const size_t rb = ggml_row_bytes(GGML_Q8_0_P, w.K);
+            // wo_a has eight independent [qs | scales] planes, exactly as in the 1017 repack.
+            for (int g = 0; g < groups; ++g) {
+                const size_t row = size_t(g) * rows;
+                dsv41_prefill_fast::launch_bf16_to_q8p(d.q, w.ptr + row * w.row_bytes, next + row * rb, rows, w.K);
+            }
+            w.ptr = next;
+            w.type = GGML_Q8_0_P;
+            w.row_bytes = rb;
+            w.nbytes = w.expert_bytes = size_t(w.N) * rb;
+            next += w.nbytes;
+        });
+        d.q.wait_and_throw();
+        std::fprintf(stderr, "[DeepSeek41] DSpark BF16 -> Q8P shadow: rank %d, %zu MiB\n", kOwner, bytes >> 20);
+    }
+#endif
+
+    void release_q8p_shadow() noexcept {
+        if (!q8p_shadow_buf_) return;
+        if (size_t(kOwner) < devs_.size()) {
+            auto& d = devs_[size_t(kOwner)];
+            try {
+                d.q.wait();
+                const auto it = std::find(d.allocs.begin(), d.allocs.end(), q8p_shadow_buf_);
+                if (it != d.allocs.end()) {
+                    sycl::free(q8p_shadow_buf_, d.ctx);
+                    d.allocs.erase(it);
+                    d.total_vram_bytes -= q8p_shadow_bytes_;
+                }
+            } catch (const std::exception& e) {
+                // DeviceContext retains ownership if the drain or free failed.
+                std::fprintf(stderr, "[DeepSeek41] WARN: DSpark Q8P shadow release: %s\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "[DeepSeek41] WARN: DSpark Q8P shadow release: unknown error\n");
+            }
+        }
+        q8p_shadow_buf_ = nullptr;
+        q8p_shadow_bytes_ = 0;
+        L_.q8p_fc = {};
+        L_.q8p_stage = {};
+    }
 
     struct Upload {
         const DTensor* t = nullptr;
@@ -386,7 +491,9 @@ private:
             bytes += nb;
             if (!q) return nullptr;
             owned->reserve(owned->size() + 1);
-            void* p = sycl::malloc_device(nb, *q);
+            // Rounding the size alone is insufficient for the 64 B 2D-load
+            // contract of head_in, base_logits and the grouped projections.
+            void* p = sycl::aligned_alloc_device(256, nb, *q);
             if (!p)
                 throw std::runtime_error("DSpark: device allocation of " + std::to_string(nb >> 20) + " MiB failed");
             owned->push_back(p);
@@ -712,6 +819,13 @@ private:
         dsv41_attn::rms_norm_f32(q, L_.kv_raw, st.kv_norm, L_.kv, B_, kHeadDim, rms_eps_);
         dsv41_attn::rope_last64_inplace_f32(q, L_.kv, pos0, nullptr, B_, 1, kHeadDim, 0, true);
         dsv41_dspark::attend_dspark_block(q, st.ring, L_.q, L_.kv, st.attn_sinks, pos0, B_, L_.win_scratch, L_.attn);
+#ifndef B70_XE_LPG
+        if (dense_xmx_ && st.wo_a.type == GGML_Q8_0_P &&
+            dsv41_prefill_fast::try_launch_q8p_grouped_wo_a(q, st.wo_a.ptr, L_.attn, L_.cat, B_)) {
+            project_dense(q, st.wo_b, L_.cat, L_.attn_out, B_, dense_xmx_);
+            return;
+        }
+#endif
         project_attn_out_dense(q, st.wo_a, st.wo_b, L_.attn, L_.grp_in, L_.grp_out, L_.cat, L_.attn_out,
                                B_, dense_xmx_);
     }
@@ -746,7 +860,7 @@ private:
 
     void ffn(int s) {
         using namespace dsv41_graph_detail;
-        const Stage& st = L_.stage[size_t(s)];
+        const Stage& st = active_stages()[size_t(s)];
         auto& q = devs_[size_t(kOwner)].q;
         const size_t slots = size_t(B_) * kTopK;
         auto* ids = reinterpret_cast<int32_t*>(L_.route_packet);
@@ -798,7 +912,7 @@ private:
     // with this stage's attention pre; the next stage (or the head) lags on this stage's FFN pre.
     void run_stage(int s, int pos0) {
         using namespace dsv41_graph_detail;
-        const Stage& st = L_.stage[size_t(s)];
+        const Stage& st = active_stages()[size_t(s)];
         auto& q = devs_[size_t(kOwner)].q;
         const uint32_t m = uint32_t(B_);
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, L_.streams, st.hc_attn_fn, st.hc_attn_scale, st.hc_attn_base,
@@ -830,6 +944,14 @@ private:
     int hc_iters_ = 20;
     bool row_invariant_ = true;
     bool dense_xmx_ = false;
+    bool fast_q5k_decode_ = b70::env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
+    bool q5k_decode_exact_order_ = b70::env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
+#ifndef B70_XE_LPG
+    bool q8p_enabled_ = b70::env_flag("B70_DSV41_DSPARK_Q8P", true);
+#endif
+    bool fast_markov_ = b70::env_flag("B70_DSV41_DSPARK_FAST_MARKOV", true);
+    uint8_t* q8p_shadow_buf_ = nullptr;
+    size_t q8p_shadow_bytes_ = 0;
     bool fast_hc_ = b70::env_flag("B70_DSV41_FAST_HC", true);
     bool fast_f32_gemm_ = b70::env_flag("B70_DSV41_FAST_F32_GEMM", true);
     float w_scale_ = 1.5f, p_min_ = 0.0f;

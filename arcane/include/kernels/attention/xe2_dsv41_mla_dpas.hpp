@@ -212,7 +212,27 @@ ESIMD_INLINE void store_chunk_to_slm(es::simd<uint32_t, W> rows[16], int tid, ui
     }
 }
 
-template <int H_GROUPS, bool SHARE_KV_SLM, bool Q_EXACT2, bool P_EXACT2>
+// Wave-20Q. Clamped round-to-nearest-even FP16 store of 64 consecutive dims plus
+// the two FP32 per-32 sums of the unclamped values, in PackF16SumKernel<false> /
+// host_block_sum32 order: x[i] + x[i + 16], then adjacent pairs (2i, 2i + 1).
+// Returns {sum(dims 0..31), sum(dims 32..63)}.
+ESIMD_INLINE es::simd<float, 2> pack_hf_sum64(sycl::half* dst, es::simd<float, 64> v) {
+    constexpr auto a4 = es::properties{es::alignment<4>};
+    const es::simd<float, 64> c = es::min<float>(es::max<float>(v, -65504.0f), 65504.0f);
+    es::block_store<sycl::half, 64>(dst, es::simd<sycl::half, 64>(c), a4);
+    es::simd<float, 32> t;
+    t.template select<16, 1>(0) = v.template select<16, 1>(0) + v.template select<16, 1>(16);
+    t.template select<16, 1>(16) = v.template select<16, 1>(32) + v.template select<16, 1>(48);
+    es::simd<float, 16> t16 = t.template select<16, 2>(0) + t.template select<16, 2>(1);
+    es::simd<float, 8> t8 = t16.template select<8, 2>(0) + t16.template select<8, 2>(1);
+    es::simd<float, 4> t4 = t8.template select<4, 2>(0) + t8.template select<4, 2>(1);
+    return t4.template select<2, 2>(0) + t4.template select<2, 2>(1);
+}
+
+// PACK_HF_SX (H32_SPLIT_SLM only): write [M, 32768] clamped FP16 and [M, 1024]
+// FP32 per-32 sums instead of FP32, bit-identical to the FP32 epilogue followed
+// by PackF16SumKernel<false>.
+template <int H_GROUPS, bool SHARE_KV_SLM, bool Q_EXACT2, bool P_EXACT2, bool PACK_HF_SX = false>
 struct GroupedMlaDpasKernel {
     static constexpr int RC = 8;
     static constexpr int D_SLICES = 8; // 8 * 64 = 512 dims
@@ -254,6 +274,10 @@ struct GroupedMlaDpasKernel {
     int selected;
     float scale;
     detail::Rope rope;
+    sycl::half* attn_out_hf_dev;
+    float* attn_out_sx_dev;
+
+    static_assert(!PACK_HF_SX || P_EXACT2, "fused FP16 pack is qualified on P_EXACT2 only");
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -488,6 +512,10 @@ struct GroupedMlaDpasKernel {
 
         const es::simd<float, 8> invs = es::slm_block_load<float, 8>(
             SLM_ALPHA_OFF + static_cast<uint32_t>(qg * 32));
+        if constexpr (PACK_HF_SX) {
+            store_packed(m, pos, h0, ds, invs, acc);
+            return;
+        } else {
         float* out_m = attn_derope_out_dev + static_cast<size_t>(m) * kHeads * kHeadDim;
 
         if (ds < 7) {
@@ -533,6 +561,68 @@ struct GroupedMlaDpasKernel {
                 }
             }
         }
+        }
+    }
+
+    // Same arithmetic as the FP32 epilogue above (normalize, then inverse RoPE on
+    // dims 448..511), gathered per head into 64 dims before pack_hf_sum64.
+    ESIMD_INLINE void store_packed(int m, int pos, int h0, int ds, const es::simd<float, 8>& invs,
+                                   es::simd<float, RC * 16> (&acc)[4]) const {
+        constexpr int kBlocksPerToken = kHeads * kHeadDim / 32;
+        sycl::half* hf_m = attn_out_hf_dev + static_cast<size_t>(m) * kHeads * kHeadDim;
+        es::simd<float, 2 * RC> sums;
+        if (ds < 7) {
+            #pragma unroll
+            for (int r = 0; r < RC; ++r) {
+                const float inv = invs[r];
+                es::simd<float, 64> v;
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    v.template select<16, 1>(dt * 16) = acc[dt].template select<16, 1>(r * 16) * inv;
+                }
+                sums.template select<2, 1>(2 * r) =
+                    pack_hf_sum64(hf_m + static_cast<size_t>(h0 + r) * kHeadDim + ds * 64, v);
+            }
+        } else {
+            es::simd<float, 32> c32, neg_s32;
+            float theta = static_cast<float>(pos);
+            for (int p = 0; p < 32; ++p) {
+                float a = theta;
+                if (rope.yarn) {
+                    const float y = (static_cast<float>(p) - rope.low) / (rope.high - rope.low);
+                    const float ramp = 1.0f - (y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y));
+                    a = (theta * (1.0f / 16.0f)) * (1.0f - ramp) + theta * ramp;
+                }
+                c32[p] = sycl::cos(a) * rope.magnitude;
+                neg_s32[p] = -sycl::sin(a) * rope.magnitude;
+                theta *= rope.theta_step;
+            }
+
+            #pragma unroll
+            for (int r = 0; r < RC; ++r) {
+                const float inv = invs[r];
+                es::simd<float, 64> v64;
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    es::simd<float, 16> v = acc[dt].template select<16, 1>(r * 16) * inv;
+                    const es::simd<float, 8> c8 = c32.template select<8, 1>(dt * 8);
+                    const es::simd<float, 8> s8 = neg_s32.template select<8, 1>(dt * 8);
+                    const es::simd<float, 8> x = v.template select<8, 2>(0);
+                    const es::simd<float, 8> y = v.template select<8, 2>(1);
+                    v.template select<8, 2>(0) = x * c8 - y * s8;
+                    v.template select<8, 2>(1) = x * s8 + y * c8;
+                    v64.template select<16, 1>(dt * 16) = v;
+                }
+                sums.template select<2, 1>(2 * r) =
+                    pack_hf_sum64(hf_m + static_cast<size_t>(h0 + r) * kHeadDim + 448, v64);
+            }
+        }
+        // Head h0 + r owns sums [16 * (h0 + r) + 2 * ds, + 1]: one scatter per thread.
+        const es::simd<uint32_t, 2 * RC> lane(0u, 1u);
+        const es::simd<uint32_t, 2 * RC> byte_off = (lane >> 1) * (16u * 4u) + (lane & 1u) * 4u;
+        float* sx = attn_out_sx_dev + static_cast<size_t>(m) * kBlocksPerToken +
+                    static_cast<size_t>(h0) * 16 + static_cast<size_t>(ds) * 2;
+        es::scatter<float, 2 * RC>(sx, byte_off, sums);
     }
 };
 
@@ -542,18 +632,32 @@ inline void attend_and_update_window_dpas(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
     const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
     int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev,
-    MlaDpasVariant variant = MlaDpasVariant::H16_SHARED_SLM) {
+    MlaDpasVariant variant = MlaDpasVariant::H16_SHARED_SLM,
+    sycl::half* attn_out_hf_dev = nullptr, float* attn_out_sx_dev = nullptr) {
     detail::ordered(q);
     variant = dpas_detail::resolve_variant(variant, M);
     const int end = detail::end_pos(pos0, M);
     detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK,
                     "DSV41 invalid attention arguments");
+    // Exactly one output: FP32 attn_derope_out_dev, or the fused (FP16, per-32 sum)
+    // pair that the Q5_K wo_a prefill consumes (H32_SPLIT_SLM only).
+    const bool pack = attn_out_hf_dev || attn_out_sx_dev;
+    detail::require(bool(attn_out_hf_dev) == bool(attn_out_sx_dev),
+                    "DSV41 MLA fused pack needs both FP16 output and sums");
+    detail::require(pack != bool(attn_derope_out_dev),
+                    "DSV41 MLA DPAS needs exactly one of FP32 output or fused FP16 output");
+    detail::require(!pack || variant == MlaDpasVariant::H32_SPLIT_SLM,
+                    "DSV41 MLA fused FP16 pack requires H32_SPLIT_SLM");
+    const auto aligned64 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 64 == 0; };
+    detail::require(!pack || (aligned64(attn_out_hf_dev) && aligned64(attn_out_sx_dev)),
+                    "DSV41 MLA fused FP16 pack requires 64-byte aligned outputs");
     const int selected = ratio ? k_sel : 0;
     const int n_comp = selected ? end / ratio : 0;
     const size_t n = size_t(M) * kHeads * kHeadDim;
     auto* ring = raw_cache.ring_f16;
     detail::check_buffers({{ring, kSwa * kHeadDim}, {scratch_win_f16, (size_t(M) + kSwa) * kHeadDim},
-                           {attn_derope_out_dev, n}},
+                           {attn_derope_out_dev, pack ? 0 : n}, {attn_out_hf_dev, pack ? n : 0},
+                           {attn_out_sx_dev, pack ? n / 32 : 0}},
                           {{q_rot_dev, n}, {kv_rot_dev, size_t(M) * kHeadDim}, {attn_sinks_dev, kHeads},
                            {comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
                            {topk_sorted_dev, size_t(M) * selected}});
@@ -579,13 +683,14 @@ inline void attend_and_update_window_dpas(
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
     const detail::Rope rope = detail::resolve_rope(ratio);
 
-    auto launch = [&]<int H_GROUPS, bool SHARE_KV_SLM, bool Q_EXACT2, bool P_EXACT2>() {
-        using K = dpas_detail::GroupedMlaDpasKernel<H_GROUPS, SHARE_KV_SLM, Q_EXACT2, P_EXACT2>;
+    auto launch = [&]<int H_GROUPS, bool SHARE_KV_SLM, bool Q_EXACT2, bool P_EXACT2, bool PACK = false>() {
+        using K = dpas_detail::GroupedMlaDpasKernel<H_GROUPS, SHARE_KV_SLM, Q_EXACT2, P_EXACT2, PACK>;
         const size_t n_wgs = static_cast<size_t>(M) * K::WGs_PER_TOKEN;
         q.parallel_for(
             sycl::nd_range<2>{sycl::range<2>{n_wgs, K::WG_THREADS}, sycl::range<2>{1, K::WG_THREADS}},
             K{q_rot_dev, attn_sinks_dev, scratch_win_f16, comp_rows_f16, topk_sorted_dev,
-              attn_derope_out_dev, pos0, prev, ratio, selected, scale, rope});
+              attn_derope_out_dev, pos0, prev, ratio, selected, scale, rope,
+              PACK ? attn_out_hf_dev : nullptr, PACK ? attn_out_sx_dev : nullptr});
     };
 
     using V = MlaDpasVariant;
@@ -593,7 +698,10 @@ inline void attend_and_update_window_dpas(
     case V::H16_SHARED_SLM: launch.template operator()<2, true, true, true>(); break;
     case V::H16_Q2P1_OPT:   launch.template operator()<2, true, true, false>(); break;
     case V::H32_SHARED_SLM: launch.template operator()<4, true, true, true>(); break;
-    case V::H32_SPLIT_SLM:  launch.template operator()<4, false, true, true>(); break;
+    case V::H32_SPLIT_SLM:
+        if (pack) launch.template operator()<4, false, true, true, true>();
+        else launch.template operator()<4, false, true, true>();
+        break;
     case V::H64_SHARED_SLM: launch.template operator()<8, true, true, true>(); break;
     case V::H32_Q2P1:       launch.template operator()<4, true, true, false>(); break;
     case V::H64_Q2P1:       launch.template operator()<8, true, true, false>(); break;
