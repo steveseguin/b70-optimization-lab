@@ -3224,6 +3224,7 @@ public:
         ++spec_steps;
         spec_drafted += uint64_t(nd);
         spec_accepted += uint64_t(accepted);
+        dspark->observe_accepted(nd, accepted);
         spec_tokens += uint64_t(accepted + 1);
         spec_verify_s += now_s() - t0;
         if (trace)

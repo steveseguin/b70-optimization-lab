@@ -38,8 +38,10 @@
 #endif
 
 #include "deepseek41_dspark_core.hpp"
+#include "deepseek41_verify_width.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <filesystem>
 #include <unordered_set>
 
@@ -133,6 +135,9 @@ public:
             throw std::invalid_argument("DSpark: invalid RMS / HC epsilon, Sinkhorn iterations or weight scale");
         p_min_ = read_p_min();
         min_nd_ = read_min_nd();
+        tail_from_ = dsv41_verify_width::parse_tail_from(std::getenv("B70_DSV41_DSPARK_TAIL_FROM"), B_);
+        tail_p_min_ = dsv41_verify_width::parse_tail_p_min(std::getenv("B70_DSV41_DSPARK_TAIL_PMIN"));
+        conf_stats_ = env_flag("B70_DSV41_DSPARK_CONF_STATS", false);
         test_reject_every_ = read_test_reject_every();
         const double t0 = now_s();
         try {
@@ -156,13 +161,20 @@ public:
         live_ = true;
         size_t peers = 0;
         for (int r = 0; r < kRanks; ++r) peers = r == kOwner ? peers : std::max(peers, bytes_[size_t(r)]);
-        std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min=%.3f min_nd=%d | rank 5 %.3f GiB, other ranks <= %.3f GiB | "
+        char conf_options[96]{};
+        if (tail_p_min_ > 0.0f || conf_stats_)
+            std::snprintf(conf_options, sizeof(conf_options), " tail_from=%d tail_p_min=%.6g conf_stats=%d",
+                          tail_from_, double(tail_p_min_), int(conf_stats_));
+        std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min=%.3f min_nd=%d%s | rank 5 %.3f GiB, other ranks <= %.3f GiB | "
                      "%.1f s | MemAvailable %lld MiB\n", header_.path.filename().string().c_str(), B_, double(p_min_),
-                     min_nd_, double(bytes_[size_t(kOwner)]) / double(1ull << 30), double(peers) / double(1ull << 30),
-                     now_s() - t0, mem_available_mib());
+                     min_nd_, conf_options, double(bytes_[size_t(kOwner)]) / double(1ull << 30),
+                     double(peers) / double(1ull << 30), now_s() - t0, mem_available_mib());
     }
 
-    ~DeepSeek41DsparkDrafter() { free(); }
+    ~DeepSeek41DsparkDrafter() {
+        if (conf_stats_ && stats_.drafts > 0) print_conf_stats();
+        free();
+    }
     DeepSeek41DsparkDrafter(const DeepSeek41DsparkDrafter&) = delete;
     DeepSeek41DsparkDrafter& operator=(const DeepSeek41DsparkDrafter&) = delete;
 
@@ -193,7 +205,23 @@ public:
     }
     int block_rows() const noexcept { return B_; }
     float p_min() const noexcept { return p_min_; }
+    int tail_from() const noexcept { return tail_from_; }
+    float tail_p_min() const noexcept { return tail_p_min_; }
+    bool conf_stats_enabled() const noexcept { return conf_stats_; }
     const Stats& stats() const noexcept { return stats_; }
+
+    // The verifier can shorten the draft again (verify cap, JSON plan). Only
+    // count widths reported by the target, excluding the anchor and bonus token.
+    void observe_accepted(int nd_verified, int accepted) noexcept {
+        if (!conf_stats_ || nd_verified < 0 || nd_verified > B_ || accepted < 0 || accepted > nd_verified) return;
+        ++observations_;
+        ++accepted_hist_[size_t(accepted)];
+        for (int i = 0; i < nd_verified; ++i) {
+            ++verified_by_pos_[size_t(i)];
+            if (i < accepted) ++accepted_by_pos_[size_t(i)];
+        }
+    }
+
     bool dense_xmx() const noexcept { return dense_xmx_; }
     bool q8p_shadow_active() const noexcept { return q8p_shadow_buf_ != nullptr; }
     bool fast_markov_enabled() const noexcept { return fast_markov_; }
@@ -278,8 +306,8 @@ public:
     }
 
     // Up to nd (1..k) proposals for the tokens after `anchor`, the target's next input at position pos0. Waits for
-    // its readback; never writes a ring. With B70_DSV41_DSPARK_PMIN > 0 the proposals stop at the first row whose
-    // confidence is below it (at least min_nd_ proposals kept when min_nd_ > 0; 0 possible with min_nd_ == 0).
+    // its readback; never writes a ring. After min_nd_ proposals, stop at the first row below the base confidence
+    // cutoff or, from tail_from_ onward, the optional stricter tail cutoff.
     int draft_block(int32_t anchor, int nd, int pos0, int32_t* out) {
         using namespace dsv41_graph_detail;
         if (!live_) throw std::logic_error("DSpark: drafter released");
@@ -296,19 +324,19 @@ public:
               dsv41_prefill_fast::try_launch_dsv41_q5k_decode(
                   q, output_w_.ptr, L_.head_in, L_.base_logits, nd, kVocab, kEmbd, q5k_decode_exact_order_)))
             project_dense(q, output_w_, L_.head_in, L_.base_logits, nd, dense_xmx_);
-        const bool conf = p_min_ > 0.0f;
+        const bool need_conf = p_min_ > 0.0f || tail_p_min_ > 0.0f || conf_stats_;
         dsv41_dspark::MarkovDeviceArgs a;
         a.anchor = anchor;
         a.M = nd;
         a.V = kVocab;
         a.H = kEmbd;
         a.base = L_.base_logits;
-        a.hc_out = conf ? L_.hc_out : nullptr;
+        a.hc_out = need_conf ? L_.hc_out : nullptr;
         a.w1 = L_.markov_w1;
         a.w2 = L_.markov_w2;
-        a.conf_proj = conf ? L_.conf_proj : nullptr;
+        a.conf_proj = need_conf ? L_.conf_proj : nullptr;
         a.col = L_.col_logits;
-        a.conf = conf ? tok_conf_conf() : nullptr;
+        a.conf = need_conf ? tok_conf_conf() : nullptr;
         a.tok = tok_conf_tok();
         a.part_val = L_.part_val;
         a.part_idx = L_.part_idx;
@@ -321,18 +349,25 @@ public:
         for (int i = 0; i < nd; ++i) {
             const int32_t t = host_tc_.tok[i + 1];
             const bool bad_tok = (t < 0 || t >= kVocab);
-            const bool bad_conf = conf && !(host_tc_.conf[i] >= 0.0f && host_tc_.conf[i] <= 1.0f);
+            const bool bad_conf = need_conf && !(host_tc_.conf[i] >= 0.0f && host_tc_.conf[i] <= 1.0f);
             if (bad_tok || bad_conf) {
                 ++stats_.drafts;
                 ++stats_.rejected_nonfinite;
+                if (conf_stats_) ++proposed_hist_[0];
                 stats_.draft_s += now_s() - t0;
                 return 0;
             }
         }
-        int n = 0;
-        for (; n < nd; ++n) {
-            if (conf && n >= min_nd_ && !(host_tc_.conf[n] >= p_min_)) break;
-            out[n] = host_tc_.tok[n + 1];
+        const int n = dsv41_verify_width::select_verify_proposals(
+            need_conf ? host_tc_.conf : nullptr, nd, {p_min_, min_nd_, tail_from_, tail_p_min_, nd});
+        std::copy_n(host_tc_.tok + 1, n, out);
+        if (conf_stats_) {
+            ++proposed_hist_[size_t(n)];
+            // Include the discarded tail so its confidence distribution stays visible.
+            for (int i = 0; i < nd; ++i) {
+                conf_sum_[size_t(i)] += host_tc_.conf[i];
+                ++conf_cnt_[size_t(i)];
+            }
         }
         ++stats_.drafts;
         stats_.proposed += uint64_t(n);
@@ -341,6 +376,28 @@ public:
     }
 
 private:
+    void print_conf_stats() const noexcept {
+        std::fprintf(stderr, "[DeepSeek41] DSpark conf_stats: drafts=%llu observations=%llu mean_conf=",
+                     static_cast<unsigned long long>(stats_.drafts), static_cast<unsigned long long>(observations_));
+        for (int i = 0; i < B_; ++i) {
+            if (i) std::fputc(',', stderr);
+            const auto count = conf_cnt_[size_t(i)];
+            if (count) std::fprintf(stderr, "%.4f", conf_sum_[size_t(i)] / double(count));
+            else std::fputc('-', stderr);
+        }
+        const auto print_counts = [](const char* name, const auto& counts, int size) {
+            std::fprintf(stderr, " %s=", name);
+            for (int i = 0; i < size; ++i)
+                std::fprintf(stderr, "%s%llu", i ? "," : "", static_cast<unsigned long long>(counts[size_t(i)]));
+        };
+        print_counts("samples", conf_cnt_, B_);
+        print_counts("verified", verified_by_pos_, B_);
+        print_counts("accepted", accepted_by_pos_, B_);
+        print_counts("proposed_hist", proposed_hist_, B_ + 1);
+        print_counts("accepted_hist", accepted_hist_, B_ + 1);
+        std::fputc('\n', stderr);
+    }
+
     // ---- layout ---------------------------------------------------------------------------------------------------
     struct ExpertSlice {
         const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
@@ -956,6 +1013,13 @@ private:
     bool fast_f32_gemm_ = b70::env_flag("B70_DSV41_FAST_F32_GEMM", true);
     float w_scale_ = 1.5f, p_min_ = 0.0f;
     int min_nd_ = 1;
+    int tail_from_ = 3;
+    float tail_p_min_ = 0.0f;
+    bool conf_stats_ = false;
+    uint64_t observations_ = 0;
+    std::array<double, kBlockMax> conf_sum_{};
+    std::array<uint64_t, kBlockMax> conf_cnt_{}, verified_by_pos_{}, accepted_by_pos_{};
+    std::array<uint64_t, kBlockMax + 1> proposed_hist_{}, accepted_hist_{};
     uint64_t test_reject_every_ = 0;
     bool live_ = false;
     Layout L_{};
