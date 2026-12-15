@@ -1,0 +1,153 @@
+{
+  "wave": "Wave-21J (Z158) — DeepSeek-V4.1-Flash-1214 Per-Mode DSpark Telemetry (#459), PRs #456-#458 Hygiene, & Track A/B NO-GO Audit",
+  "version": "v2.1j",
+  "label": "arcane-v2.1j",
+  "timestamp_utc": "2026-12-15T23:57:52Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "8d07553404dd8fbb8d8d03dddcd012124d1ce0b4",
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+    "draft": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+    "cards": "0,1,2,3,4,5",
+    "tp": 6,
+    "ctx": 12288,
+    "kv": "f16",
+    "spec": 5
+  },
+  "binary": {
+    "b70_engine": {
+      "path": "arcane/build/b70_engine",
+      "bytes": 168428488,
+      "sha256": "902f6d74ba1bd1e797cb60f0d7c0af661673b729828e8b9b6ac8074835fa4a43"
+    },
+    "arcane_tokenizer": {
+      "path": "arcane/build/arcane_tokenizer",
+      "bytes": 325104,
+      "sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d"
+    },
+    "ze_info_audit": {
+      "zebins": 52,
+      "matched_kernels": 6504,
+      "bad_spills": 0
+    }
+  },
+  "track_c_hygiene_and_issue_459": {
+    "author": "Codex Astra 6.3 (high) + Gemini 4 Carbon Pro audit (9c018784: 0 P0, P1 freshness sync & P2 size_t casts resolved and re-verified)",
+    "prs_and_issues_resolved": {
+      "pr_456": "arcane/tests/test_dsv41_w21g_hc_dpas_mix_gpu.py: cursor-based kernel journal fault check replacing silent fallback; verified live on Card 4 (5/5 PASS in 5.519s, M=512 1.762x, 18/18 grf=128 simd=16 spill=0 bad_spills=0, TOTAL_NEW_GPU_FAULTS=0)",
+      "pr_457": "arcane-v2.1g-deepseek41-1214-hc-single-pass-lossless-woa-1launch-receipts.json: fixed git_base_rev to git/GitHub-verified b1a24dab1eb5c5fc4a7187ed8099db380c2223ab, clarified pr_455 applied-on-main & parity scopes, synced data/arcane-live-benchmarks.json (21/21 test_arcane_site_freshness.py OK)",
+      "pr_458": "suggestions/findings/sources.md: scoped EPYC Q8 Engram experiment (#454) to AD-IQ1_M without reviving #452 or verbatim TP8 ports",
+      "issue_459": "arcane/src/models/deepseek41_dspark.hpp + test_deepseek41_dspark_verify_cap_cpu.cpp: added separate bounded per-mode [lossless, balanced] confidence/proposal/verified/acceptance counters & histograms while keeping lifetime conf_stats line byte-identical and leaving failed transitions / unattached drafter untouched"
+    },
+    "offline_gates": [
+      "icpx -std=c++20 -O2 -Wall -Wextra -Werror -Wshadow -Wconversion test_deepseek41_dspark_verify_cap_cpu.cpp: 2,460/2,460 CPU cases PASS",
+      "g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -fsanitize=address,undefined test_deepseek41_dspark_verify_cap_cpu.cpp: 2,460/2,460 PASS",
+      "100,000 mixed-mode randomized drafts: 1,100/1,100 lifetime conf_stats records byte-identical",
+      "icpx -fsycl BMG & -DB70_XE_LPG=1 mla_moe_tu.cpp syntax checks: PASS",
+      "tools/analyze_arcane_tu_coupling.py --check: 0 boundary violations"
+    ]
+  },
+  "live_6x_b70_verification": {
+    "cursor": "s=f9eb8adad7c64132bb19269dbf832eb5;i=6d02ce;b=e05c74b5e76144c897358634924f296a;m=e540eeaf35;t=662b42030326b;x=d17ecea8d69f13c6",
+    "bal_default": {
+      "load_wall_s": 37.95,
+      "canon_mean_tok_s": 100.01,
+      "canon": {
+        "code": {"decode_tok_s": 110.47, "decode_ms": 2317.31, "prefill_ms": 124.61, "sha16": "9b47f38e7411a482"},
+        "math": {"decode_tok_s": 127.95, "decode_ms": 2000.77, "prefill_ms": 116.11, "sha16": "4efc65677fbd5825"},
+        "prose": {"decode_tok_s": 61.60, "decode_ms": 4156.07, "prefill_ms": 120.00, "sha16": "d138fd5cb07b4508"},
+        "paris": {"decode_tok_s": 125.29, "prefill_ms": 56.05, "sha16": "70a012834451e580"}
+      },
+      "prefill": {
+        "p2048_raw_ms": [1732.07, 1598.70],
+        "p2048_ms_med": 1665.38,
+        "p2048_tok_s_med": 1229.75,
+        "p2048_sha16": "c02158340f92e73a",
+        "p8192_ms": 6647.42,
+        "p8192_tok_s": 1232.36,
+        "p8192_sha16": "76dadf593b9fd157"
+      },
+      "conf_stats": {
+        "lifetime_raw": "[DeepSeek41] DSpark conf_stats: drafts=261 observations=261 mean_conf=0.7058,0.6286,0.5361,0.4748,0.4401 samples=261,255,254,248,248 verified=261,216,170,139,121 accepted=183,121,95,78,62 proposed_hist=0,45,46,31,18,121 accepted_hist=78,62,26,17,16,62",
+        "mode_raw": [
+          "[DeepSeek41] DSpark conf_stats_mode: mode=balanced cutoff=0.3 draft_calls=261 proposed=907 verified=907 accepted=539 observations=261 mean_conf=0.7058,0.6286,0.5361,0.4748,0.4401 samples=261,255,254,248,248 verified_by_pos=261,216,170,139,121 accepted_by_pos=183,121,95,78,62 proposed_hist=0,45,46,31,18,121 verified_hist=0,45,46,31,18,121 accepted_hist=78,62,26,17,16,62"
+        ]
+      },
+      "spec_dspark_raw": "[DeepSeek41] spec dspark(k=5): 261 verify steps, 907 drafted, 539 accepted (59.4%), 3.07 tokens/step, 0 empty drafts (0 reject) | draft 1.237 s, verify 7.620 s, inject 1379 rows 0.010 s",
+      "total_new_gpu_faults": 0
+    },
+    "loss_default": {
+      "load_wall_s": 38.11,
+      "canon_mean_tok_s": 53.65,
+      "canon": {
+        "code": {"decode_tok_s": 58.91, "decode_ms": 4345.62, "prefill_ms": 376.84, "sha16": "656d6261e889d554"},
+        "math": {"decode_tok_s": 64.48, "decode_ms": 3970.46, "prefill_ms": 502.90, "sha16": "d1ced34657f571d9"},
+        "prose": {"decode_tok_s": 37.56, "decode_ms": 6815.80, "prefill_ms": 307.32, "sha16": "59adfd95ae546108"},
+        "paris": {"decode_tok_s": 75.64, "prefill_ms": 96.08, "sha16": "70a012834451e580"}
+      },
+      "conf_stats": {
+        "lifetime_raw": "[DeepSeek41] DSpark conf_stats: drafts=277 observations=277 mean_conf=0.7171,0.6098,0.5191,0.4615,0.4296 samples=277,276,274,271,271 verified=277,159,113,88,76 accepted=197,115,86,64,52 proposed_hist=0,118,46,25,12,76 accepted_hist=80,82,29,22,12,52",
+        "mode_raw": [
+          "[DeepSeek41] DSpark conf_stats_mode: mode=lossless cutoff=0.5 draft_calls=277 proposed=713 verified=713 accepted=514 observations=277 mean_conf=0.7171,0.6098,0.5191,0.4615,0.4296 samples=277,276,274,271,271 verified_by_pos=277,159,113,88,76 accepted_by_pos=197,115,86,64,52 proposed_hist=0,118,46,25,12,76 verified_hist=0,118,46,25,12,76 accepted_hist=80,82,29,22,12,52"
+        ]
+      },
+      "spec_dspark_raw": "[DeepSeek41] spec dspark(k=5): 277 verify steps, 713 drafted, 514 accepted (72.1%), 2.86 tokens/step, 0 empty drafts (0 reject) | draft 1.923 s, verify 13.467 s, inject 983 rows 0.042 s",
+      "total_new_gpu_faults": 0
+    },
+    "o_mode_roundtrip_0_1_0": {
+      "load_wall_s": 37.84,
+      "lossless0_tok_s": 58.71,
+      "lossless0_sha16": "656d6261e889d554",
+      "balanced_tok_s": 110.00,
+      "balanced_sha16": "9b47f38e7411a482",
+      "lossless_rt_tok_s": 58.30,
+      "lossless_rt_sha16": "656d6261e889d554",
+      "per_mode_reconciles_to_lifetime": true,
+      "conf_stats": {
+        "lifetime_raw": "[DeepSeek41] DSpark conf_stats: drafts=205 observations=205 mean_conf=0.8308,0.7682,0.7150,0.6581,0.6023 samples=205,204,204,201,201 verified=205,179,158,139,115 accepted=170,129,112,84,68 proposed_hist=0,26,21,19,24,115 accepted_hist=35,41,17,28,16,68",
+        "mode_raw": [
+          "[DeepSeek41] DSpark conf_stats_mode: mode=lossless cutoff=0.5 draft_calls=140 proposed=492 verified=492 accepted=372 observations=140 mean_conf=0.8282,0.7524,0.7010,0.6474,0.5953 samples=140,140,140,138,138 verified_by_pos=140,116,96,80,60 accepted_by_pos=118,88,74,52,40 proposed_hist=0,24,20,16,20,60 verified_hist=0,24,20,16,20,60 accepted_hist=22,30,14,22,12,40",
+          "[DeepSeek41] DSpark conf_stats_mode: mode=balanced cutoff=0.3 draft_calls=65 proposed=304 verified=304 accepted=191 observations=65 mean_conf=0.8363,0.8029,0.7457,0.6814,0.6175 samples=65,64,64,63,63 verified_by_pos=65,63,62,59,55 accepted_by_pos=52,41,38,32,28 proposed_hist=0,2,1,3,4,55 verified_hist=0,2,1,3,4,55 accepted_hist=13,11,3,6,4,28"
+        ]
+      },
+      "warn_lines": 0,
+      "total_new_gpu_faults": 0
+    },
+    "lossless_spec0": {
+      "code_tok_s": 32.47,
+      "code_sha16": "656d6261e889d554",
+      "total_new_gpu_faults": 0
+    },
+    "lossless_no_p2p": {
+      "p2p_edges": "0/30",
+      "code_tok_s": 51.43,
+      "code_sha16": "656d6261e889d554",
+      "total_new_gpu_faults": 0
+    },
+    "hostcache_p2048": {
+      "cold_ms": 1744.98,
+      "hot_ms": 2.24,
+      "restored": 2048,
+      "speedup_x": 779.01,
+      "sha16": "e5ea8b706d624fae",
+      "mode0_miss_restored": 0,
+      "mode1_rehit_restored": 2048,
+      "total_new_gpu_faults": 0
+    }
+  },
+  "reverted_no_gos_wave_21j": [
+    {
+      "wave": "Wave-21J Track A",
+      "author": "Claude Opus 5.5 (xhigh) on Card 4",
+      "target": "Balanced decode EsimdDsv41DownScaleDpasKernel (Packed=true 4 KiB LUT, RC=2 split, WK=3 K-split, WG_N=4) in xe2_dsv41_iquant_moe_dpas.hpp",
+      "result": "Clean NO-GO (<1.15x gate): C1 (Packed LUT + RC=2) 0.708x weighted (0.683x IQ1_M, 0.766x IQ2_XXS, 0.774x IQ2_XS, 72/72 bit-identical); C2 (WK=3 K-split) 0.890x weighted; C3 (WG_N=4 + packed LUT) 0.967x weighted (0.952x IQ1_M, 1.005x IQ2_XXS, 0.995x IQ2_XS, 72/72 bit-identical); TOTAL_NEW_GPU_FAULTS=0. Proved decode Down is dominated by ~79-84 us fixed per-launch cost (~79 us 1 tile vs ~84 us 5 tiles), so splitting launches loses while fusing Gate+Up+Down is the real lever. Reverted cleanly."
+    },
+    {
+      "wave": "Wave-21J Track B",
+      "author": "Kimi K3.1 Pro Highspeed (high) on Card 5",
+      "target": "100% 0-ULP Lossless EP MoE hits fast path (4 KiB packed IQ1 LUT + wider rows/WG) in xe2_dsv41_lossless_hits_fast.hpp",
+      "result": "Clean NO-GO (<1.25x combined gate): 336/336 memcmp==0, 24/24 grf=128 simd=16 spill=0 priv=0 scratch=0, TOTAL_NEW_GPU_FAULTS=0. Combined weighted cold-DRAM ABBA: C1 1.0205x (673.56->660.06 us), C2 1.2404x (674.38->543.69 us), C3 1.2278x (673.96->548.90 us). Notably C3 on IQ1_M alone (70% of down / 40% of gate_up layers) achieved 1.4918x-1.9165x across hits=1..6 (89->60 us @ 1 hit, 455->262 us @ 6 hits) while IQ2_XXS/XS averaged ~1.00x-1.15x. Deleted cleanly for Wave-21K IQ1_M-only evaluation."
+    }
+  ]
+}

@@ -1,13 +1,18 @@
 // CPU-only regression for confidence narrowing and the post-draft ceiling. This does not run
 // the DeepSeek graph or establish GPU token parity.
-#include "../src/models/deepseek41_verify_width.hpp"
+#ifndef B70_SHARED_HOST_ONLY
+#define B70_SHARED_HOST_ONLY
+#endif
+#include "../src/models/deepseek41_dspark.hpp"
 
 #include <cassert>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <string>
 
 using namespace b70::dsv41_verify_width;
+using ConfidenceStats = b70::dsv41_dspark::ConfidenceStats<5>;
 
 static bool rejects(auto parse) {
     try { parse(); }
@@ -90,6 +95,56 @@ static unsigned test_parsers() {
     return cases;
 }
 
+static std::string report(const ConfidenceStats& stats) {
+    std::FILE* file = std::tmpfile();
+    assert(file);
+    stats.print(file);
+    std::rewind(file);
+    std::string text;
+    char line[1024];
+    while (std::fgets(line, sizeof(line), file)) text += line;
+    assert(!std::ferror(file));
+    std::fclose(file);
+    return text;
+}
+
+static void check_totals(const ConfidenceStats& stats) {
+    const auto& total = stats.lifetime();
+    const auto& lossless = stats.mode(false);
+    const auto& balanced = stats.mode(true);
+    assert(total.draft_calls == lossless.draft_calls + balanced.draft_calls);
+    assert(total.observations == lossless.observations + balanced.observations);
+    assert(total.proposed == lossless.proposed + balanced.proposed);
+    assert(total.verified == lossless.verified + balanced.verified);
+    assert(total.accepted == lossless.accepted + balanced.accepted);
+    const auto check_bins = [&](auto member) {
+        for (size_t i = 0; i < (total.*member).size(); ++i)
+            assert((total.*member)[i] == (lossless.*member)[i] + (balanced.*member)[i]);
+    };
+    using Counts = ConfidenceStats::Counts;
+    check_bins(&Counts::hist);
+    check_bins(&Counts::verified_hist);
+    check_bins(&Counts::acc_hist);
+    check_bins(&Counts::samples);
+    check_bins(&Counts::conf_sum);
+    check_bins(&Counts::verified_by_pos);
+    check_bins(&Counts::accepted_by_pos);
+
+    const auto sum = [](const auto& bins) { return std::accumulate(bins.begin(), bins.end(), uint64_t{0}); };
+    const auto tokens = [](const auto& bins) {
+        uint64_t n = 0;
+        for (size_t i = 1; i < bins.size(); ++i) n += i * bins[i];
+        return n;
+    };
+    for (const auto* c : {&total, &lossless, &balanced}) {
+        assert(sum(c->hist) == c->draft_calls && tokens(c->hist) == c->proposed);
+        assert(sum(c->verified_hist) == c->observations && tokens(c->verified_hist) == c->verified);
+        assert(sum(c->acc_hist) == c->observations && tokens(c->acc_hist) == c->accepted);
+        assert(sum(c->verified_by_pos) == c->verified && sum(c->accepted_by_pos) == c->accepted);
+        assert(c->accepted <= c->verified && c->verified <= c->proposed);
+    }
+}
+
 static unsigned test_mode_cutoffs() {
     unsigned cases = 0;
     const struct {
@@ -111,16 +166,27 @@ static unsigned test_mode_cutoffs() {
     };
     const float scores[] = {0.0f, 0.50f, 0.40f, 0.30f, 0.20f};
     for (const auto& input : inputs) {
+        ConfidenceStats stats(5, true, input.p_min, input.lossless_p_min);
         VerifyWidthPolicy policy;
         for (bool balanced : {false, true, false, true}) {
-            policy.p_min = resolve_p_min_for_mode(balanced, input.p_min, input.lossless_p_min);
+            stats.set_balanced_mode(balanced);
+            policy.p_min = stats.effective_p_min();
             assert(policy.p_min == (balanced ? input.balanced : input.lossless));
             assert(policy.needs_confidence() == (policy.p_min > 0.0f));
             assert(policy.needs_confidence(true));  // Telemetry still needs scores at zero cutoff.
             const float* conf = policy.needs_confidence() ? scores : nullptr;
-            assert(select_verify_proposals(conf, 5, policy) ==
-                   (balanced ? input.balanced_width : input.lossless_width));
+            const int width = select_verify_proposals(conf, 5, policy);
+            assert(width == (balanced ? input.balanced_width : input.lossless_width));
+            stats.observe_draft(width, 5, scores);
+            stats.observe_accepted(width, width);
+            check_totals(stats);
             ++cases;
+        }
+        // A common global override (even zero) must never collapse the two modes.
+        for (bool balanced : {false, true}) {
+            const auto& c = stats.mode(balanced);
+            const int width = balanced ? input.balanced_width : input.lossless_width;
+            assert(c.draft_calls == 2 && c.samples[4] == 2 && c.hist[size_t(width)] == 2 && c.acc_hist[size_t(width)] == 2);
         }
     }
     for (const char* bad : {"0.5x", "NaN", "inf", "-0.01", "1.001"}) {
@@ -134,6 +200,131 @@ static unsigned test_mode_cutoffs() {
         assert(policy.needs_confidence());
         assert(select_verify_proposals(scores, 5, policy) == (balanced ? 3 : 2));
         ++cases;
+    }
+    return cases;
+}
+
+static unsigned test_mode_stats() {
+    ConfidenceStats stats(5, true, nullptr, nullptr);
+    assert(report(stats).empty());
+    // Model the graph's nullable attachment and commit boundary, without device layouts.
+    ConfidenceStats* drafter = nullptr;
+    const auto transition = [&](int mode, bool layout_ok = true) {
+        if ((mode != 0 && mode != 1) || !layout_ok) return false;
+        if (drafter) drafter->set_balanced_mode(mode == 1);
+        return true;
+    };
+    assert(transition(1));
+    assert(stats.lifetime().draft_calls == 0 && stats.effective_p_min() == 0.50f);
+    drafter = &stats;
+    const float mixed[] = {1.0f, 0.75f, 0.375f, 0.375f, 0.125f};
+    const float full[] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+    const auto step = [&](const float* scores, int expected, int cap, int accepted) {
+        const int width = select_verify_proposals(scores, 5, {.p_min = stats.effective_p_min()});
+        assert(width == expected);
+        stats.observe_draft(width, 5, scores);
+        stats.observe_accepted(limit_proposals(width, cap), accepted);
+        check_totals(stats);
+    };
+    assert(transition(0) && stats.effective_p_min() == 0.50f);
+    step(mixed, 2, 5, 1);
+    const auto first = report(stats);
+    assert(first.find("mode=balanced") == std::string::npos);
+    assert(!transition(2) && !transition(1, false));
+    assert(stats.effective_p_min() == 0.50f && report(stats) == first);
+
+    assert(transition(1) && stats.effective_p_min() == 0.30f);
+    step(mixed, 4, 3, 2);
+    stats.observe_draft(0, 0, nullptr);  // nonfinite proposal, no verification
+    const auto both = report(stats);
+    assert(!transition(0, false));
+    assert(stats.effective_p_min() == 0.30f && report(stats) == both);
+    assert(transition(1) && report(stats) == both);
+    assert(transition(0) && stats.effective_p_min() == 0.50f);
+    step(full, 5, 5, 4);
+
+    const auto& balanced = stats.mode(true);
+    const auto& lossless = stats.mode(false);
+    assert(balanced.draft_calls == 2 && balanced.observations == 1);
+    assert(balanced.proposed == 4 && balanced.verified == 3 && balanced.accepted == 2);
+    assert(balanced.hist[0] == 1 && balanced.hist[4] == 1 && balanced.verified_hist[3] == 1 && balanced.acc_hist[2] == 1);
+    assert(lossless.draft_calls == 2 && lossless.observations == 2);
+    assert(lossless.proposed == 7 && lossless.verified == 7 && lossless.accepted == 5);
+    assert(lossless.hist[2] == 1 && lossless.hist[5] == 1 && lossless.acc_hist[1] == 1 && lossless.acc_hist[4] == 1);
+    assert(balanced.samples[4] == 1 && balanced.conf_sum[4] == 0.125);
+    assert(lossless.samples[4] == 2 && lossless.conf_sum[4] == 0.625);
+    const auto lines = report(stats);
+    assert(std::count(lines.begin(), lines.end(), '\n') == 3);
+    assert(lines.starts_with("[DeepSeek41] DSpark conf_stats: drafts=4 observations=3 "
+                             "mean_conf=0.8333,0.6667,0.4167,0.4167,0.2500 samples=3,3,3,3,3 "
+                             "verified=3,3,2,1,1 accepted=3,2,1,1,0 proposed_hist=1,0,1,0,1,1 "
+                             "accepted_hist=0,1,1,0,1,0\n"));
+    assert(lines.find("conf_stats_mode: mode=balanced cutoff=0.3 draft_calls=2 proposed=4 verified=3 accepted=2 "
+                      "observations=1 mean_conf=1.0000,0.7500,0.3750,0.3750,0.1250") != std::string::npos);
+    assert(lines.find("proposed_hist=1,0,0,0,1,0 verified_hist=0,0,0,1,0,0 accepted_hist=0,0,1,0,0,0\n")
+           != std::string::npos);
+    assert(lines.find("conf_stats_mode: mode=lossless cutoff=0.5 draft_calls=2 proposed=7 verified=7 accepted=5 "
+                      "observations=2") != std::string::npos);
+    return 7;  // unattached, two rejected switches, three committed modes and the report
+}
+
+static unsigned test_stats_boundaries() {
+    unsigned cases = 0;
+    const float scores[5] = {1, 1, 1, 1, 1};
+    for (int bad_depth : {0, 6}) {
+        assert(rejects([&] { ConfidenceStats(bad_depth, true, nullptr, nullptr); }));
+        ++cases;
+    }
+    ConfidenceStats partial(3, true, "0.625", "0");
+    partial.set_balanced_mode(true);
+    partial.observe_draft(0, 0, nullptr);
+    assert(report(partial).starts_with("[DeepSeek41] DSpark conf_stats: drafts=1 observations=0 "
+                                       "mean_conf=-,-,- samples=0,0,0 verified=0,0,0 accepted=0,0,0 "
+                                       "proposed_hist=1,0,0,0 accepted_hist=0,0,0,0\n"));
+    partial.observe_draft(1, 2, scores);
+    partial.observe_accepted(0, 0);
+    check_totals(partial);
+    const auto short_report = report(partial);
+    assert(short_report.find("mode=balanced cutoff=0.625 ") != std::string::npos);
+    assert(short_report.find("mean_conf=1.0000,1.0000,- samples=1,1,0") != std::string::npos);
+    assert(short_report.find("mode=lossless") == std::string::npos);
+    cases += 2;
+    for (int depth = 1; depth <= 5; ++depth) {
+        ConfidenceStats disabled(depth, false, nullptr, nullptr);
+        disabled.observe_draft(depth, depth, scores);
+        disabled.observe_accepted(depth, depth);
+        assert(disabled.lifetime().draft_calls == 0 && disabled.lifetime().observations == 0);
+        assert(report(disabled).empty());
+        check_totals(disabled);
+        ++cases;
+
+        ConfidenceStats stats(depth, true, "0", "0");
+        stats.observe_draft(-1, depth, scores);
+        stats.observe_draft(0, depth + 1, scores);
+        stats.observe_draft(depth, depth - 1, scores);
+        stats.observe_draft(depth, depth, nullptr);
+        stats.observe_accepted(-1, 0);
+        stats.observe_accepted(depth + 1, 0);
+        stats.observe_accepted(depth, -1);
+        stats.observe_accepted(depth, depth + 1);
+        assert(!stats.lifetime().draft_calls && !stats.lifetime().observations);
+        check_totals(stats);
+        ++cases;
+        for (int width = 0; width <= depth; ++width) {
+            for (int verified = 0; verified <= width; ++verified) {
+                for (int accepted = 0; accepted <= verified; ++accepted) {
+                    stats.set_balanced_mode((cases & 1) != 0);
+                    stats.observe_draft(width, depth, scores);
+                    stats.observe_accepted(verified, accepted);
+                    check_totals(stats);
+                    ++cases;
+                }
+            }
+        }
+        assert(stats.lifetime().acc_hist[size_t(depth)] == 1 && stats.lifetime().verified_hist[0] == uint64_t(depth + 1));
+        const auto text = report(stats);
+        assert(text.find("mode=lossless cutoff=0 ") != std::string::npos);
+        assert(text.find("mode=balanced cutoff=0 ") != std::string::npos);
     }
     return cases;
 }
@@ -194,6 +385,8 @@ static unsigned test_selection() {
 
 int main() {
     const unsigned cap = test_cap(), parsers = test_parsers(), modes = test_mode_cutoffs(), selection = test_selection();
-    std::cout << "DeepSeek41 DSpark verify cap: " << cap + parsers + modes + selection << " CPU cases passed ("
-              << cap << " cap, " << parsers << " parser, " << modes << " mode, " << selection << " selection)\n";
+    const unsigned stats = test_mode_stats() + test_stats_boundaries();
+    std::cout << "DeepSeek41 DSpark verify cap: " << cap + parsers + modes + selection + stats << " CPU cases passed ("
+              << cap << " cap, " << parsers << " parser, " << modes << " mode, " << selection << " selection, "
+              << stats << " stats)\n";
 }

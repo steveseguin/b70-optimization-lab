@@ -5,7 +5,8 @@
   "timestamp_utc": "2026-12-15T20:50:40Z",
   "status": "ok",
   "total_new_gpu_faults": 0,
-  "git_base_rev": "b1a24dab1eeef64e97c36a0ee9e3b2d9a8c3c09d",
+  "git_base_rev": "b1a24dab1eb5c5fc4a7187ed8099db380c2223ab",
+  "git_base_rev_verification": "The original SHA b1a24dab1eeef64e97c36a0ee9e3b2d9a8c3c09d did not resolve. Git and GitHub confirm the corrected commit, the direct parent of Wave-21G (f741dc3d02).",
   "model": {
     "target": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
     "draft": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
@@ -37,7 +38,7 @@
     }
   },
   "issues_and_prs": {
-    "pr_455": "96d7607138 merged: B70_DSV41_DSPARK_VERIFY_CAP verifier budget control (1..dspark_k_, 255 CPU+ASan checks PASS); live 6x B70 verification recorded below",
+    "pr_455": "Applied on main in 96d7607138. PR #455 closed without a GitHub merge. B70_DSV41_DSPARK_VERIFY_CAP controls the verifier budget (1..dspark_k_, 255 CPU+ASan checks PASS). Live 6x B70 verification is recorded below.",
     "issue_453": "b1a24dab1e landed arcane/include/runtime/dsv41_ep_bcs.hpp + arcane/tests/test_dsv41_w21e_ep_bcs_gpu.{cpp,py} (4/4 PASS in 24.073s, 30/30 IPC edges, 1.378x concurrent compute+BCS overlap)",
     "issue_440": "Resolved cleanly in Wave-21G Track C (1-launch 0-ULP strided Q5_K wo_a M=1..8, +3.24% live Lossless canon mean / +3.76% code)",
     "issue_373": "DeepSeek-V4.1-Flash-1214 Wave-21G progress commented on #373",
@@ -154,6 +155,7 @@
     "summary": {
       "intra_arm_reproducible": true,
       "off_vs_on_canon_zero_ulp": true,
+      "parity_scope": "The canonical check excludes P8192. The P8192 sha16 repeats within each arm but differs between Balanced mixer off and on. The separate Lossless wo_a parity result is unchanged.",
       "off_p2048_tok_s": 1252.08,
       "on_p2048_tok_s": 1276.13,
       "p2048_delta": "+1.92% (-30.82 ms, peak 1277.96)",
@@ -187,6 +189,7 @@
     "prose_off_vs_on_tok_s": "34.88/34.89 -> 35.66/35.64 (+2.19%)",
     "paris_off_vs_on_tok_s": "67.49/67.57 -> 69.40/69.31 (+2.70%)"
   },
+  "pr455_parity_scope": "The recorded code_sha16 agrees for caps 3, 4 and 5. No per-cap hashes for math or prose or a cap-specific no-drafter comparison are recorded here.",
   "live_pr455_verify_cap_balanced": {
     "cap_3": {"canon_mean_tok_s": 85.29, "code": 95.95, "math": 99.72, "prose": 60.21, "code_sha16": "9b47f38e7411a482"},
     "cap_4": {"canon_mean_tok_s": 89.78, "code": 101.18, "math": 107.29, "prose": 60.87, "code_sha16": "9b47f38e7411a482"},
