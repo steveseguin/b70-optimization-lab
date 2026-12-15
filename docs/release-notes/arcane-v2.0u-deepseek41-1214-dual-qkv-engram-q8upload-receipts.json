@@ -1,0 +1,214 @@
+{
+  "wave": "Wave-20U",
+  "version": "v2.0u",
+  "label": "Z143",
+  "timestamp_utc": "2026-12-15T09:57:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "issues": [
+    "#373",
+    "#429",
+    "#430",
+    "#431",
+    "#432",
+    "#433",
+    "#443",
+    "#445"
+  ],
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_bytes": 166286632,
+    "b70_engine_sha256": "6d0891ce375ce4f6ec74211d4afa8746c08e337c39c0f743e5bf624df9d48baa",
+    "arcane_tokenizer_bytes": 325104,
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "toolchain": "ocloc 26.44.40734.8 + IGC 2.43.9",
+    "ze_info_zebins": 52,
+    "ze_info_kernel_entries": 6452,
+    "ze_info_bad_spills": 0,
+    "ze_info_targeted_filter": "DualQkvDecode",
+    "ze_info_targeted_entries": 4,
+    "ze_info_targeted_bad_spills": 0,
+    "tu_rebuilt": "mla_moe_tu.o only (6/7 TUs cached, B70_COMPILE_JOBS=1)"
+  },
+  "files": [
+    ".github/workflows/repository-hygiene.yml",
+    "arcane/README.md",
+    "arcane/src/models/deepseek41_engram.hpp",
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/src/models/deepseek41_prefill_fast.hpp",
+    "arcane/src/models/deepseek41_weight_upload.hpp",
+    "arcane/tests/test_dsv41_w20j_1214_cpu.cpp",
+    "arcane/tests/test_dsv41_w20s_mxfp8_engram_cpu.cpp",
+    "arcane/tests/test_dsv41_w20u_q5k_qkv_wgn4_gpu.cpp",
+    "arcane/tests/test_dsv41_w20u_q5k_qkv_wgn4_gpu.py",
+    "docs/release-notes/arcane-v2.0l-deepseek41-1214-iq1m-hits-receipts.json"
+  ],
+  "env_flags": {
+    "default_on": [
+      "B70_DSV41_Q5K_DUAL_QKV=1"
+    ],
+    "default_off_opt_in": []
+  },
+  "model_checkpoint": {
+    "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "quant": "GSQ-RCO-IQ2_XXS (40/40 Q5_K dense, IQ1_M/IQ2_XXS/IQ2_XS routed experts) + DSpark-BF16 (572 MiB Balanced Q8_0_P shadow on rank 5, k=5, p_min=0.30, min_nd=1)",
+    "p2p_edges": "30/30",
+    "vram_lossless_gib": 141.37,
+    "vram_balanced_shadow_gib": 141.93
+  },
+  "audits_and_unit_tests": {
+    "track_c_prs_443_432_430_engram": "Pushed earlier on main (7aebcde06f, 20084a6215): integrated PR #443 (arcane/README.md), PR #432 (Q2_K/Q3_K Engram tables, #431), and self-contained Q4_K Engram decoder from PR #430 (256/256 O2+ASan, 168750 w20s O2+ASan, ggml 7d7f0287530b 48758784 FP32 0 bit diffs)",
+    "pr_430_q8_fp32_upload_and_pr_433": "Folded remaining PR #430 hunks (deepseek41_weight_upload.hpp, deepseek41_graph.hpp 7 allow_q8=true sites, test_q8_fp32_staging 270/270 O2+ASan/UBSan PASS, repository-hygiene.yml Wave-20J CPU check) + PR #433 publisher_reference in v2.0l receipt; analyze_arcane_tu_coupling 0 violations; check-repository-hygiene 0 errors; mla_moe_tu.cpp Xe2 + B70_XE_LPG=1 syntax PASS",
+    "track_a_no_go_mla_q1p1_q2p1_card4": "Reverted (NO-GO <1.15x): Card-4 7-round ABBA for Balanced MLA variants v10/v11/v12 achieved 0.970x-1.067x vs v5 (min_cos >= 0.9999999736, max_abs <= 7.7e-5, 11 JIT kernels grf=128 bad_spills=0, TOTAL_NEW_GPU_FAULTS=0). Reverted xe2_dsv41_mla_dpas.hpp and removed test_dsv41_w20u_mla_fast_gpu.* to keep binary clean",
+    "track_b_target2_wgn4_v3_no_go_card5": "Test-only (NO-GO <1.05x): EsimdDsv41Q5KPrefillV3Kernel <MT_M=4, WG_N=4, RP=4> scored 0.7620x-1.0340x at M=256/512 vs V3; q5k_v3_dense_cfg left unchanged",
+    "track_b_target1_dual_qkv_card5_post_fix": "GO (Uniform Layout B, 112 WGs, direct FP32 X, WG_K=10 Balanced / WG_K=4 exact_order). Carbon Pro c3261fdf: 0 P0, 1 latent WG_N>1 P1 + 2 P2s fixed (halved UNIFORM RED SLM 10240->5120 B, do_kv hdr_kv guard). Post-fix Card-5 test_dsv41_w20u_q5k_qkv_wgn4_gpu.py --gpu: 4/4 OK in 301.021s (CPU/ASan 55/0, Xe2+XE_LPG syntax incl. mla_moe_tu.cpp PASS, Balanced Layout B vs shipped WG_K=10 1.6177x M=1 [27.837->17.208 us], 1.8480x M=2, 1.8444x M=4, 1.8451x M=6, 1.8294x M=8; exact_order=true WG_K=4 1.9536x-1.9605x; 84/84 0-ULP memcmp==0; 288/288 M-invariance; 19477/0 GPU checks; 9/9 JIT kernels grf=128 bad_spills=0; TOTAL_NEW_GPU_FAULTS=0)"
+  },
+  "live_6x_deepseek41_1214_balanced_abba_dual_qkv": {
+    "toggle_env": "B70_DSV41_Q5K_DUAL_QKV=0/1/1/0 (default 1)",
+    "intra_arm_reproducible": true,
+    "off_vs_on_zero_ulp": true,
+    "code_sha16": "9b47f38e7411a482",
+    "off_p256_ms": 229.03,
+    "on_p256_ms": 231.05,
+    "off_p256_tok_s": 1117.76,
+    "on_p256_tok_s": 1107.99,
+    "off_p2048_ms": 1868.41,
+    "on_p2048_ms": 1853.93,
+    "off_p2048_tok_s": 1096.12,
+    "on_p2048_tok_s": 1104.68,
+    "off_p8192_ms": 7984.4,
+    "on_p8192_ms": 7990.85,
+    "off_p8192_tok_s": 1026.0,
+    "on_p8192_tok_s": 1025.17,
+    "off_canon_mean_tok_s": 95.77,
+    "on_canon_mean_tok_s": 95.87,
+    "dual_qkv_canon_delta_pct": 0.1,
+    "off_code_tok_s": 105.49,
+    "on_code_tok_s": 105.56,
+    "off_math_tok_s": 123.15,
+    "on_math_tok_s": 123.37,
+    "off_prose_tok_s": 58.67,
+    "on_prose_tok_s": 58.66
+  },
+  "live_6x_deepseek41_1214_ablation": {
+    "balanced_spec0_code": {
+      "decode_tok_s": 40.49,
+      "prefill_ms": 261.54,
+      "sha16": "9b47f38e7411a482",
+      "matches_spec5": true
+    },
+    "paris_chat_balanced": {
+      "decode_tok_s": 41.94,
+      "sha16": "70a012834451e580"
+    },
+    "issue_445_identical_prefix_unprofiled": {
+      "P255": {"raw_ms": [370.06, 234.26, 233.74], "median_ms": 234.26, "tok_s_med": 1088.53, "sha16": "693cc797240f951d"},
+      "P256": {"raw_ms": [228.67, 226.75, 226.8], "median_ms": 226.8, "tok_s_med": 1128.75, "sha16": "a35cda469866bd20"},
+      "P257": {"raw_ms": [246.71, 245.71, 246.25], "median_ms": 246.25, "tok_s_med": 1043.65, "sha16": "c92d3aba5da98a55"},
+      "P258": {"raw_ms": [246.54, 247.3, 247.03], "median_ms": 247.03, "tok_s_med": 1044.41, "sha16": "e34a81779c2aa5dc"}
+    },
+    "issue_445_identical_prefix_profiled": {
+      "P255": {"prefill_ms": 410.28, "chunks": 2, "tokens": 259, "forward_calls": 2, "handoff_engram_s": 0.013877, "hc_norm_s": 0.016751, "qkv_proj_s": 0.176452, "commit_src_s": 0.002541, "select_topk_s": 0.009196, "mla_attn_s": 0.020045, "wo_ab_s": 0.044057, "router_top6_s": 0.012246, "shexp_s": 0.023544, "ep_moe_s": 0.119828, "head_s": 0.001978},
+      "P256": {"prefill_ms": 251.39, "chunks": 2, "tokens": 260, "forward_calls": 2, "handoff_engram_s": 0.013532, "hc_norm_s": 0.016477, "qkv_proj_s": 0.028669, "commit_src_s": 0.002491, "select_topk_s": 0.008114, "mla_attn_s": 0.0198, "wo_ab_s": 0.044235, "router_top6_s": 0.012094, "shexp_s": 0.023529, "ep_moe_s": 0.110168, "head_s": 0.00197},
+      "P257": {"prefill_ms": 267.57, "chunks": 2, "tokens": 261, "forward_calls": 2, "handoff_engram_s": 0.013756, "hc_norm_s": 0.01785, "qkv_proj_s": 0.03057, "commit_src_s": 0.002835, "select_topk_s": 0.009142, "mla_attn_s": 0.020216, "wo_ab_s": 0.046911, "router_top6_s": 0.014387, "shexp_s": 0.022996, "ep_moe_s": 0.116644, "head_s": 0.001985},
+      "P258": {"prefill_ms": 268.28, "chunks": 2, "tokens": 262, "forward_calls": 2, "handoff_engram_s": 0.013395, "hc_norm_s": 0.017952, "qkv_proj_s": 0.030626, "commit_src_s": 0.002866, "select_topk_s": 0.009282, "mla_attn_s": 0.020466, "wo_ab_s": 0.047061, "router_top6_s": 0.014423, "shexp_s": 0.022904, "ep_moe_s": 0.116977, "head_s": 0.001978}
+    }
+  },
+  "live_6x_deepseek41_1214_lossless": {
+    "load_wall_s": 37.86,
+    "paris_chat_tok_s": 66.19,
+    "code_sha16": "656d6261e889d554",
+    "math_sha16": "d1ced34657f571d9",
+    "prose_sha16": "59adfd95ae546108",
+    "p256_ms": 1963.62,
+    "p256_tok_s": 130.37,
+    "p2048_ms": 20423.75,
+    "p2048_tok_s": 100.28,
+    "canon_mean_tok_s": 48.74,
+    "code_tok_s": 52.57,
+    "math_tok_s": 59.33,
+    "prose_tok_s": 34.31,
+    "o_mode_roundtrip": {
+      "o_mode_1_code_tok_s": 105.25,
+      "o_mode_1_code_sha16": "9b47f38e7411a482",
+      "o_mode_1_p2048_ms": 1912.87,
+      "o_mode_0_roundtrip_tok_s": 52.72,
+      "o_mode_0_roundtrip_sha16": "656d6261e889d554",
+      "vram_rank5_free_gib": {
+        "ready": 6.808,
+        "mode_balanced_shadow_572mib": 6.21,
+        "mode_lossless_released": 6.757
+      }
+    },
+    "no_p2p": {
+      "code_tok_s": 47.6,
+      "code_sha16": "656d6261e889d554"
+    }
+  },
+  "live_6x_deepseek41_1214_hostcache": {
+    "cold_feed_ms": 2051.68,
+    "hot_feed_ms": 9.65,
+    "restored_tokens": 2048,
+    "restore_ms": 9.64,
+    "sha16": "d9ec523223334001",
+    "speedup_x": 212.61
+  },
+  "block_profile": {
+    "lossless_prefill_2048": {
+      "prefill_ms": 22078.16,
+      "handoff_engram_s": 0.307882,
+      "hc_norm_s": 0.156027,
+      "qkv_proj_s": 2.117989,
+      "commit_src_s": 0.018688,
+      "select_topk_s": 0.098224,
+      "mla_attn_s": 5.996066,
+      "wo_ab_s": 4.536759,
+      "router_top6_s": 0.086539,
+      "shexp_s": 1.736492,
+      "ep_moe_s": 7.168974,
+      "head_s": 0.004559
+    },
+    "lossless_decode_code128": {
+      "decode_tok_s": 45.92,
+      "ep_moe_s": 1.201788,
+      "wo_ab_s": 0.511489,
+      "qkv_proj_s": 0.319314,
+      "shexp_s": 0.233735,
+      "mla_attn_s": 0.232291,
+      "hc_norm_s": 0.124139,
+      "handoff_engram_s": 0.113691,
+      "router_top6_s": 0.067584,
+      "head_s": 0.063286,
+      "select_topk_s": 0.040832,
+      "commit_src_s": 0.012653
+    },
+    "balanced_prefill_2048": {
+      "prefill_ms": 2236.46,
+      "handoff_engram_s": 0.154206,
+      "hc_norm_s": 0.157908,
+      "qkv_proj_s": 0.333337,
+      "commit_src_s": 0.01808,
+      "select_topk_s": 0.091506,
+      "mla_attn_s": 0.296677,
+      "wo_ab_s": 0.288404,
+      "router_top6_s": 0.085315,
+      "shexp_s": 0.140521,
+      "ep_moe_s": 0.772065,
+      "head_s": 0.003884
+    },
+    "balanced_decode_code128": {
+      "decode_tok_s": 83.58,
+      "ep_moe_s": 0.529888,
+      "wo_ab_s": 0.203305,
+      "qkv_proj_s": 0.170604,
+      "handoff_engram_s": 0.124537,
+      "hc_norm_s": 0.120478,
+      "shexp_s": 0.111546,
+      "mla_attn_s": 0.081416,
+      "router_top6_s": 0.066119,
+      "select_topk_s": 0.040244,
+      "head_s": 0.03811,
+      "commit_src_s": 0.012698
+    }
+  }
+}

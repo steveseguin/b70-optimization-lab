@@ -74,6 +74,7 @@
 #include "xe2_dsv41_mla_dpas.hpp"
 #include "dsv41_ep.hpp"
 #include "deepseek41_engram.hpp"
+#include "deepseek41_weight_upload.hpp"
 
 #include <algorithm>
 #include <array>
@@ -468,6 +469,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool q5k_decode_exact_order_ = env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
     bool q5k_dual_shexp_ = env_flag("B70_DSV41_Q5K_DUAL_SHEXP", true);
+    bool q5k_dual_qkv_ = env_flag("B70_DSV41_Q5K_DUAL_QKV", true);
     bool q5k_dec_hf_ = env_flag("B70_DSV41_Q5K_DEC_HF", true);
     bool ep_fp16_pull_ = env_flag("B70_DSV41_EP_FP16_PULL", true);
     bool ep_fp16_combine_ = env_flag("B70_DSV41_EP_FP16_COMBINE", true);
@@ -815,6 +817,24 @@ class DeepSeek41Graph final : public ModelGraph {
             }
         }
 
+        // Only the FP32-native tensor loader requests this conversion; raw
+        // Q8_0 projections still use read_upload_bytes unchanged.
+        void read_upload_q8_as_f32(const TensorInfo& t, float* dst) {
+            using namespace dsv41_weight_upload;
+            const size_t step = q8_input_capacity(stage->size());
+            if (!step) throw std::invalid_argument("DeepSeek41: Q8_0 FP32 staging buffer too small");
+            for (size_t off = 0; off < t.nbytes;) {
+                const size_t n = std::min(step, t.nbytes - off);
+                read_staged(t, off, stage->data(), n);
+                widen_q8_0_inplace(*stage, n, dsv41_engram::half_value);
+                const size_t values = n / kQ8StoredBytes * kQ8Values;
+                d->q.memcpy(dst, stage->data(), values * sizeof(float));
+                d->q.wait_and_throw();
+                dst += values;
+                off += n;
+            }
+        }
+
         DevWeight allocate_weight(const TensorInfo& t, int count) {
             DevWeight w;
             w.type = t.type;
@@ -881,18 +901,24 @@ class DeepSeek41Graph final : public ModelGraph {
             }
             return w;
         }
-        // Count the widened device bytes in preflight, even for BF16 sources.
-        float* f32(const TensorInfo& t) {
-            if (t.type != GGML_F32 && t.type != GGML_BF16)
-                throw std::invalid_argument("DeepSeek41: expected F32 or BF16 for " + t.name + ", got " +
+        // Count the widened device bytes in preflight, even for BF16 or Q8_0 sources.
+        float* f32(const TensorInfo& t, bool allow_q8 = false) {
+            using namespace dsv41_weight_upload;
+            const bool expand_q8 = allow_q8 && t.type == GGML_Q8_0;
+            if (t.type != GGML_F32 && t.type != GGML_BF16 && !expand_q8)
+                throw std::invalid_argument("DeepSeek41: expected F32/BF16" +
+                                            std::string(allow_q8 ? "/Q8_0" : "") + " for " + t.name + ", got " +
                                             dsv41_graph_detail::shape_str(t));
             const size_t n = size_t(t.ne[0]) * t.ne[1] * t.ne[2] * t.ne[3];
-            if (t.nbytes != n * (t.type == GGML_F32 ? sizeof(float) : sizeof(uint16_t)))
+            const size_t stored = expand_q8 ? n / kQ8Values * kQ8StoredBytes
+                                            : n * (t.type == GGML_F32 ? sizeof(float) : sizeof(uint16_t));
+            if ((expand_q8 && (t.ne[0] % kQ8Values || n % kQ8Values)) || t.nbytes != stored)
                 throw std::invalid_argument("DeepSeek41: float tensor size mismatch for " + t.name);
             bytes += n * sizeof(float);
             if (!d) return nullptr;
             float* ptr = d->alloc_dev<float>(n);
-            read_upload_bytes(t, 0, reinterpret_cast<uint8_t*>(ptr), t.nbytes);
+            if (expand_q8) read_upload_q8_as_f32(t, ptr);
+            else read_upload_bytes(t, 0, reinterpret_cast<uint8_t*>(ptr), t.nbytes);
             return ptr;
         }
     };
@@ -916,10 +942,10 @@ class DeepSeek41Graph final : public ModelGraph {
             throw std::invalid_argument("DeepSeek41: attn_output_a group offset is not 4-byte aligned: " + wo_a.name);
         b.wo_a = L.dense(wo_a);
         b.wo_b = L.dense(T("attn_output_b.weight", {kOCat, kEmbd}));
-        b.hc_attn_fn = L.f32(T("hc_attn_fn.weight", {kStream, kMix}));
+        b.hc_attn_fn = L.f32(T("hc_attn_fn.weight", {kStream, kMix}), true);
         b.hc_attn_base = L.f32(T("hc_attn_base.weight", {kMix}));
         b.hc_attn_scale = L.f32(T("hc_attn_scale.weight", {3}));
-        b.hc_ffn_fn = L.f32(T("hc_ffn_fn.weight", {kStream, kMix}));
+        b.hc_ffn_fn = L.f32(T("hc_ffn_fn.weight", {kStream, kMix}), true);
         b.hc_ffn_base = L.f32(T("hc_ffn_base.weight", {kMix}));
         b.hc_ffn_scale = L.f32(T("hc_ffn_scale.weight", {3}));
         b.ffn_norm = L.f32(T("ffn_norm.weight", {kEmbd}));
@@ -931,15 +957,15 @@ class DeepSeek41Graph final : public ModelGraph {
         b.sh_up = L.dense(T("ffn_up_shexp.weight", {kEmbd, kFf}));
         b.sh_down = L.dense(T("ffn_down_shexp.weight", {kFf, kEmbd}));
         if (b.kv_source) {
-            b.comp_kv = L.f32(T("attn_compressor_kv.weight", {kEmbd, kHeadDim}));
+            b.comp_kv = L.f32(T("attn_compressor_kv.weight", {kEmbd, kHeadDim}), true);
             b.comp_norm = L.f32(T("attn_compressor_norm.weight", {kHeadDim}));
-            if (b.ratio > 1) b.comp_gate = L.f32(T("attn_compressor_gate.weight", {kEmbd, kHeadDim}));
-            b.idx_attn_k = L.f32(T("indexer.attn_k.weight", {kHeadDim, kIdxDim}));
+            if (b.ratio > 1) b.comp_gate = L.f32(T("attn_compressor_gate.weight", {kEmbd, kHeadDim}), true);
+            b.idx_attn_k = L.f32(T("indexer.attn_k.weight", {kHeadDim, kIdxDim}), true);
             b.idx_k_norm = L.f32(T("indexer.k_norm.weight", {kIdxDim}));
         }
         if (b.topk_source) {
-            b.idx_q_b = L.f32(T("indexer.attn_q_b.weight", {kQLora, kIdxQ}));
-            b.idx_proj = L.f32(T("indexer.proj.weight", {kEmbd, kIdxHeads}));
+            b.idx_q_b = L.f32(T("indexer.attn_q_b.weight", {kQLora, kIdxQ}), true);
+            b.idx_proj = L.f32(T("indexer.proj.weight", {kEmbd, kIdxHeads}), true);
         }
         if (b.engram >= 0) {
             b.engram_kv = L.dense(T("engram_kv.weight", {kEngramIn, kEngramOut}));
@@ -1727,7 +1753,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
                      "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d,pack=%d) "
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
-                     "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
+                     "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
                      "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d ll_strided_woa=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
@@ -1743,7 +1769,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(fast_restore_reset_), int(fast_lightning_topk_), int(balanced_q8p_fp16_prefill_),
                      int(fast_q8p_prefill_), int(fast_kquant_prefill_), int(fast_q5k_wg1_),
                      int(q5k_prefill_v2_), int(fast_q5k_decode_), int(q5k_decode_exact_order_), int(q5k_dual_shexp_),
-                     int(q5k_dec_hf_), dspark ? int(dspark->q8p_shadow_active()) : 0,
+                     int(q5k_dual_qkv_), int(q5k_dec_hf_), dspark ? int(dspark->q8p_shadow_active()) : 0,
                      dspark ? int(dspark->fast_markov_enabled()) : 0,
                      int(ep_fp16_combine_), int(fast_hc_), int(fast_f32_gemm_),
                      int(dsv41_moe_dpas::moe_dpas_ksplit_enabled()), int(dsv41_moe_dpas::moe_dpas_wgn16_enabled()),
@@ -2154,12 +2180,17 @@ private:
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
-        const bool qa_q5k = can_project_q5k(b.wq_a, M);
-        const bool kv_q5k = can_project_q5k(b.wkv, M);
+        const bool dual_qkv = q5k_dual_qkv_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
+                              fast_q5k_decode_ && M >= 1 && M <= 8 &&
+                              b.wq_a.type == GGML_Q5_K && b.wkv.type == GGML_Q5_K &&
+                              dsv41_prefill_fast::try_launch_dsv41_q5k_dual_qkv_decode(
+                                  q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M, q5k_decode_exact_order_);
+        const bool qa_q5k = !dual_qkv && can_project_q5k(b.wq_a, M);
+        const bool kv_q5k = !dual_qkv && can_project_q5k(b.wkv, M);
         const bool pack_q5k = qa_q5k || kv_q5k;
         // Preserve the Wave-20J dispatch gate (formerly depended on MoE workspace
         // allocation). Q8_0_P can share the rounded halves or use the idle MLA output.
-        const bool q8p = fast_q8p(M) && balanced_moe_dpas_;
+        const bool q8p = !dual_qkv && fast_q8p(M) && balanced_moe_dpas_;
         auto* p = q8p ? (pack_q5k ? rk.q5k_hf : reinterpret_cast<sycl::half*>(rk.attn)) : nullptr;
         const bool qa_half = p && can_project_half(b.wq_a, p, rk.qa, M);
         const bool kv_half = p && can_project_half(b.wkv, p, rk.kv_raw, M);
@@ -2167,11 +2198,13 @@ private:
             dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.cur, rk.q5k_hf, rk.q5k_sx, M, kEmbd);
         else if (qa_half || kv_half)
             dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, p, size_t(M) * kEmbd);
-        if (qa_half) project_half(q, b.wq_a, p, rk.qa, M);
-        else if (!qa_q5k || !try_project_q5k(q, rk, b.wq_a, rk.qa, M))
-            project(q, b.wq_a, rk.cur, rk.qa, M);
-        if (kv_half) project_half(q, b.wkv, p, rk.kv_raw, M);
-        const bool kv_done = kv_half || (kv_q5k && try_project_q5k(q, rk, b.wkv, rk.kv_raw, M));
+        if (!dual_qkv) {
+            if (qa_half) project_half(q, b.wq_a, p, rk.qa, M);
+            else if (!qa_q5k || !try_project_q5k(q, rk, b.wq_a, rk.qa, M))
+                project(q, b.wq_a, rk.cur, rk.qa, M);
+            if (kv_half) project_half(q, b.wkv, p, rk.kv_raw, M);
+        }
+        const bool kv_done = dual_qkv || kv_half || (kv_q5k && try_project_q5k(q, rk, b.wkv, rk.kv_raw, M));
         dsv41_attn::rms_norm_f32(q, rk.qa, b.q_a_norm, rk.qr, M, kQLora, rms_eps);
         if (can_project_q5k(b.wq_b, M)) {
             dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.qr, rk.q5k_hf, rk.q5k_sx, M, kQLora);
@@ -3250,9 +3283,11 @@ public:
         const int moe_ksplit_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.ksplit) ? (1 << 11) : 0;
         const int moe_m16_all_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.m16_all) ? (1 << 12) : 0;
         const int moe_dec_ksplit_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.dec_ksplit) ? (1 << 13) : 0;
+        const int dual_qkv_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
+                                  fast_q5k_decode_ && q5k_dual_qkv_) ? (1 << 14) : 0;
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
-                      moe_m16_all_bit | moe_dec_ksplit_bit;
+                      moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
