@@ -69,13 +69,19 @@ inline void check_buffers(std::initializer_list<Span> writes, std::initializer_l
     }
 }
 
-enum class F32Path { direct, slm, esimd };
+enum class F32Path { direct, slm, esimd, dpas_balanced };
 
 inline F32Path validate_matmul_f32(const float* W, const float* X, float* Y, int M, int N, int K,
-                                    const float* bias, bool slm_tiled, bool esimd_exact) {
+                                    const float* bias, bool slm_tiled, bool esimd_exact,
+                                    bool dpas_balanced = false) {
     require(M > 0 && N > 0 && K > 0, "DSV41 invalid matmul");
     check_buffers({{Y, product(M, N)}}, {{W, product(N, K)}, {X, product(M, K)},
                                         {bias, bias ? size_t(N) : 0}});
+#ifndef B70_XE_LPG
+    if (dpas_balanced && M >= 16 && K % 32 == 0 && N >= 16) return F32Path::dpas_balanced;
+#else
+    (void)dpas_balanced;
+#endif
     if (K % 64) return F32Path::direct;
     if (esimd_exact) return F32Path::esimd;
     return slm_tiled && M >= 5 ? F32Path::slm : F32Path::direct;
@@ -531,6 +537,70 @@ inline void launch_matmul_f32_esimd(sycl::queue& q, const float* W, const float*
 #ifndef B70_XE_LPG
 namespace xmx = sycl::ext::intel::esimd::xmx;
 
+// Opt-in approximate prefill. Each thread owns an 8x16 output tile and
+// splits both operands in registers. No prepacked weights, scratch or SLM.
+struct MatmulF32DpasBalancedKernel {
+    using bf = sycl::ext::oneapi::bfloat16;
+    const float *W, *X;
+    float* Y;
+    const float* bias;
+    size_t M, N, K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto cached = es::properties{es::alignment<4>, es::cache_hint_L1<es::cache_hint::cached>,
+                                               es::cache_hint_L2<es::cache_hint::cached>};
+        const size_t m = it.get_global_id(0) * 8, n = it.get_global_id(1) * 16;
+        if (m >= M) return;
+        const es::simd<uint32_t, 16> lane(0, 1);
+        const es::simd_mask<16> live = lane < uint32_t(N - n);
+        const es::simd<uint64_t, 16> offsets(0, K * sizeof(float));
+        es::simd<float, 128> main_sum = 0.0f, correction = 0.0f;
+#pragma unroll 1
+        for (size_t k = 0; k < K; k += 16) {
+            // Each gather returns eight K planes of 16 columns. Interleave
+            // adjacent planes into VNNI pairs at dword (k/2)*16 + column.
+            es::simd<bf, 256> wh, wl;
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const auto w = es::gather<float, 128, 8>(W + n * K + k + t * 8, offsets, live,
+                                                         es::simd<float, 128>(0.0f), cached);
+                es::simd<bf, 128> hi(w), lo(w - es::simd<float, 128>(hi));
+#pragma unroll
+                for (int d = 0; d < 8; ++d) {
+                    const int p = t * 128 + (d / 2) * 32 + d % 2;
+                    wh.select<16, 2>(p) = hi.select<16, 1>(d * 16);
+                    wl.select<16, 2>(p) = lo.select<16, 1>(d * 16);
+                }
+            }
+            es::simd<float, 128> x;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const size_t row = m + i < M ? m + i : m;
+                x.select<16, 1>(i * 16) = es::block_load<float, 16>(X + row * K + k, cached);
+            }
+            const es::simd<bf, 128> xh(x), xl(x - es::simd<float, 128>(xh));
+            // Accumulate the small cross terms separately to avoid rounding
+            // each one into the much larger running high product.
+            main_sum = xmx::dpas<8, 8, float>(main_sum, wh, xh);
+            correction = xmx::dpas<8, 8, float>(correction, wh, xl);
+            correction = xmx::dpas<8, 8, float>(correction, wl, xh);
+        }
+        const es::simd<uint32_t, 16> bytes = lane * 4u;
+        es::simd<float, 16> b = 0.0f;
+        if (bias) b = es::gather<float, 16>(bias + n, bytes, live, b);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (m + i >= M) continue;
+            const es::simd<float, 16> v = main_sum.select<16, 1>(i * 16) + correction.select<16, 1>(i * 16);
+            es::scatter<float, 16>(Y + (m + i) * N + n, bytes, v + b, live);
+        }
+    }
+};
+
 // Wave-20Y opt-in Lightning scorer (lossy: different reduction order). One
 // 16-thread WG per (query, key span); each thread scores 8 keys per step.
 // Per head the query is scaled by 2^e (max |q| -> [2^14, 2^15)) and split into
@@ -683,9 +753,18 @@ inline void scale_f32(sycl::queue& q, float* x, size_t n, float scale) {
 
 inline void matmul_f32_f32acc(sycl::queue& q, const float* W_nk, const float* X_mk, float* Y_mn,
                               int M, int N, int K, const float* bias_n = nullptr,
-                              bool slm_tiled = false, bool esimd_exact = false) {
+                              bool slm_tiled = false, bool esimd_exact = false, bool dpas_balanced = false) {
     detail::ordered(q);
-    const auto path = detail::validate_matmul_f32(W_nk, X_mk, Y_mn, M, N, K, bias_n, slm_tiled, esimd_exact);
+    const auto path = detail::validate_matmul_f32(W_nk, X_mk, Y_mn, M, N, K, bias_n, slm_tiled, esimd_exact,
+                                                  dpas_balanced);
+#ifndef B70_XE_LPG
+    if (path == detail::F32Path::dpas_balanced) {
+        const size_t mg = detail::ceil_div(M, 32), ng = detail::ceil_div(N, 16);
+        q.parallel_for(sycl::nd_range<2>{{mg * 4, ng}, {4, 1}},
+                       detail::MatmulF32DpasBalancedKernel{W_nk, X_mk, Y_mn, bias_n, size_t(M), size_t(N), size_t(K)});
+        return;
+    }
+#endif
     if (path == detail::F32Path::esimd) {
         using detail::launch_matmul_f32_esimd;
         if (M < 16) {

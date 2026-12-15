@@ -14,8 +14,8 @@
 // block's attention pre, the head with block 39's FFN pre. Engram injects into the streams before block 1 (module 0,
 // rank 0) and block 14 (module 1, rank 2); the NVMe rows of both modules are prefetched before the embedding.
 //
-// Both modes: FP16 KV (full 16-bit compressed rows and raw windows), FP32 router logits for every M
-// (dsv41_attn::matmul_f32_f32acc, never the FP16 XMX path), BF16 compressor / indexer weights widened exactly to FP32.
+// Both modes: FP16 KV (full 16-bit compressed rows and raw windows), FP32 router logits for every M,
+// BF16 compressor / indexer weights widened exactly to FP32. Only Balanced may use DPAS for these FP32 matmuls.
 // Lossless is row-invariant by default (B70_DSV41_ROW_INVARIANT=1): projections run under VerifyScope in chunks of at most
 // kVerifyChunkMax rows, routed experts with independent M=1 dots, so a token's arithmetic does not depend on how the prompt
 // was split into chunks. EP6 transport moves bytes only; staged and P2P give the same bits (B70_TP_P2P=0 forces staged).
@@ -454,6 +454,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool fast_lightning_topk_ = env_flag("B70_DSV41_FAST_LIGHTNING_TOPK", true);
     bool balanced_topk_dpas_ = env_flag("B70_DSV41_BALANCED_TOPK_DPAS", true);
     bool fast_f32_matmul_ = env_flag("B70_DSV41_FAST_F32_MATMUL", true);
+    bool f32_dpas_ = env_flag("B70_DSV41_F32_DPAS", true);
     bool fast_hc_ = env_flag("B70_DSV41_FAST_HC", true);
     bool hc_fuse_post_collapse_ = env_flag("B70_DSV41_HC_FUSE_POST_COLLAPSE", true);
     bool fast_f32_gemm_ = env_flag("B70_DSV41_FAST_F32_GEMM", true);
@@ -474,6 +475,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q5k_decode_exact_order_ = env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
     bool q5k_dual_shexp_ = env_flag("B70_DSV41_Q5K_DUAL_SHEXP", true);
     bool q5k_dual_shexp_pf_ = env_flag("B70_DSV41_Q5K_DUAL_SHEXP_PF", true);
+    bool q5k_dual_sh_v4_ = env_flag("B70_DSV41_Q5K_DUAL_SH_V4", true);
+    bool rms_pack_fuse_ = env_flag("B70_DSV41_RMS_PACK_FUSE", true);
     bool q5k_dual_qkv_ = env_flag("B70_DSV41_Q5K_DUAL_QKV", true);
     bool q5k_dec_hf_ = env_flag("B70_DSV41_Q5K_DEC_HF", true);
     bool ep_fp16_pull_ = env_flag("B70_DSV41_EP_FP16_PULL", true);
@@ -1786,7 +1789,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
                      "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
                      "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d q5k_pf_v4=%d ll_strided_woa=%d dual_sh_pf=%d moe_w20w_pf=%d fuse_derope=%d topk_dpas=%d hc_fuse=%d "
-                     "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d\n",
+                     "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d "
+                     "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1809,7 +1813,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_prefill_v4_), int(lossless_strided_woa_), int(q5k_dual_shexp_pf_),
                      int(ranks[0].dpas_ws.w20w_fast_pf), int(lossless_fuse_derope_), int(balanced_topk_dpas_),
                      int(hc_fuse_post_collapse_), int(mla_splitk_), int(mla_h64_split_), int(ranks[0].dpas_ws.w21a_gu_nt2),
-                     int(ep_comm->prepack_meta_enabled()), int(ep_comm->early_slotmap_enabled()));
+                     int(ep_comm->prepack_meta_enabled()), int(ep_comm->early_slotmap_enabled()),
+                     int(q5k_dual_sh_v4_), int(rms_pack_fuse_), int(f32_dpas_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -2160,13 +2165,14 @@ private:
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
+        const bool f32_dpas = balanced_mode_ && f32_dpas_;
         dsv41_attn::matmul_f32_f32acc(q, b.comp_kv, rk.cur, rk.state_kv, M, kHeadDim, kEmbd, nullptr, fast_f32_matmul_,
-                                      fast_f32_gemm_);
+                                      fast_f32_gemm_, f32_dpas);
         // Ratio 1 pools one row per block, so llama's zero-filled gate never changes a value: Track A takes no gate.
         const float* gate = nullptr;
         if (b.ratio > 1) {
             dsv41_attn::matmul_f32_f32acc(q, b.comp_gate, rk.cur, rk.state_gate, M, kHeadDim, kEmbd, nullptr,
-                                          fast_f32_matmul_, fast_f32_gemm_);
+                                          fast_f32_matmul_, fast_f32_gemm_, f32_dpas);
             gate = rk.state_gate;
         }
         if (verify_rows_ > 0 && b.ratio == 2) {
@@ -2179,9 +2185,9 @@ private:
         const float* idx_k_w = b.idx_attn_k;
         const bool fast_matmul = fast_f32_matmul_;
         const bool fast_gemm = fast_f32_gemm_;
-        const auto idx_k = [&q, idx_k_w, fast_matmul, fast_gemm](const float* latent, float* out, int rows) {
+        const auto idx_k = [&q, idx_k_w, fast_matmul, fast_gemm, f32_dpas](const float* latent, float* out, int rows) {
             dsv41_attn::matmul_f32_f32acc(q, idx_k_w, latent, out, rows, kIdxDim, kHeadDim, nullptr, fast_matmul,
-                                          fast_gemm);
+                                          fast_gemm, f32_dpas);
         };
         const dsv41_attn::CommitRange cr = dsv41_attn::commit_compressed_source(
             q, sources[size_t(b.il)], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, M, rms_eps,
@@ -2193,11 +2199,12 @@ private:
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
+        const bool f32_dpas = balanced_mode_ && f32_dpas_;
         dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_,
-                                      fast_f32_gemm_);
+                                      fast_f32_gemm_, f32_dpas);
         dsv41_attn::rope_last64_inplace_f32(q, rk.iq, pos0, nullptr, M, kIdxHeads, kIdxDim, b.ratio, true, fast_rope_);
         dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_,
-                                      fast_f32_gemm_);
+                                      fast_f32_gemm_, f32_dpas);
         dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
         const bool pick = b.cand_source;
         const bool use = !pick && b.il > kCandSource && last_k_blk > 0;  // level two: score inside source 20's blocks
@@ -2250,9 +2257,19 @@ private:
             if (kv_half) project_half(q, b.wkv, p, rk.kv_raw, M);
         }
         const bool kv_done = dual_qkv || kv_half || (kv_q5k && try_project_q5k(q, rk, b.wkv, rk.kv_raw, M));
-        dsv41_attn::rms_norm_f32(q, rk.qa, b.q_a_norm, rk.qr, M, kQLora, rms_eps);
-        if (can_project_q5k(b.wq_b, M)) {
-            dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.qr, rk.q5k_hf, rk.q5k_sx, M, kQLora);
+        const bool qb_q5k = can_project_q5k(b.wq_b, M);
+#ifndef B70_XE_LPG
+        if (balanced_mode_ && rms_pack_fuse_ && qb_q5k && M >= 16) {
+            dsv41_prefill_fast::launch_rms_norm_pack_f16_sum(
+                q, rk.qa, b.q_a_norm, rk.qr, rk.q5k_hf, rk.q5k_sx, M, kQLora, rms_eps);
+        } else
+#endif
+        {
+            dsv41_attn::rms_norm_f32(q, rk.qa, b.q_a_norm, rk.qr, M, kQLora, rms_eps);
+            if (qb_q5k)
+                dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.qr, rk.q5k_hf, rk.q5k_sx, M, kQLora);
+        }
+        if (qb_q5k) {
             if (!try_project_q5k(q, rk, b.wq_b, rk.q, M)) project(q, b.wq_b, rk.qr, rk.q, M);
         } else if (p && can_project_half(b.wq_b, p, rk.q, M)) {
             dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, p, size_t(M) * kQLora);
@@ -2609,7 +2626,7 @@ private:
         // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
         const double t_rt0 = ep_profile ? now_s() : 0.0;
         dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd, nullptr,
-                                      fast_f32_matmul_, fast_f32_gemm_);
+                                      fast_f32_matmul_, fast_f32_gemm_, balanced_mode_ && f32_dpas_);
         const size_t slots = size_t(M) * kTopK;
         auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
         auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
@@ -2639,9 +2656,12 @@ private:
                 auto* act_hf = reinterpret_cast<sycl::half*>(rk.sh_g);
                 float* act_sx = rk.sh_u;
                 if (q5k_dual_shexp_pf_ && gate_q5k && up_q5k && can_project_q5k(b.sh_down, M) &&
-                    dsv41_prefill_fast::try_launch_dsv41_q5k_dual_shexp_prefill_v3(
-                        q, b.sh_gate.ptr, b.sh_up.ptr, rk.q5k_hf, rk.q5k_sx, act_hf, act_sx,
-                        b.clamp_shexp, M, kFf, kEmbd)) {
+                    ((q5k_dual_sh_v4_ && dsv41_prefill_fast::try_launch_dsv41_q5k_dual_shexp_prefill_v4(
+                         q, b.sh_gate.ptr, b.sh_up.ptr, rk.q5k_hf, rk.q5k_sx, act_hf, act_sx,
+                         b.clamp_shexp, M, kFf, kEmbd)) ||
+                     dsv41_prefill_fast::try_launch_dsv41_q5k_dual_shexp_prefill_v3(
+                         q, b.sh_gate.ptr, b.sh_up.ptr, rk.q5k_hf, rk.q5k_sx, act_hf, act_sx,
+                         b.clamp_shexp, M, kFf, kEmbd))) {
                     if (!try_project_q5k_buf(q, b.sh_down, act_hf, act_sx, rk.sh_out, M))
                         throw std::logic_error("DeepSeek41: Q5_K sh_down prefill rejected after fused dual_shexp_pf");
                     profile_end(q, bp_.shexp_s);
@@ -3406,10 +3426,11 @@ public:
         const int mla_splitk_bit = (balanced_mode_ && balanced_mla_dpas_ && mla_splitk_) ? (1 << 18) : 0;
         const int mla_h64_bit = (balanced_mode_ && balanced_mla_dpas_ && mla_h64_split_) ? (1 << 19) : 0;
         const int moe_gu_nt2_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.w21a_gu_nt2) ? (1 << 20) : 0;
+        const int f32_dpas_bit = uint64_t(balanced_mode_ && f32_dpas_) << 21;
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
                       moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit |
-                      topk_dpas_bit | mla_splitk_bit | mla_h64_bit | moe_gu_nt2_bit;
+                      topk_dpas_bit | mla_splitk_bit | mla_h64_bit | moe_gu_nt2_bit | f32_dpas_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
