@@ -47,10 +47,25 @@ for flag in ("--gpu", "--bench"):
         sys.argv.remove(flag)
 
 
-def kernel_faults():
-    out = subprocess.run(["journalctl", "-k", "-b", "--no-pager", "-o", "cat"], text=True,
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-    return sum(bool(FAULTS.search(line)) for line in out.splitlines())
+def kernel_journal(*args):
+    result = subprocess.run(["journalctl", "-k", "-b", "--no-pager", "-o", "cat", *args],
+                            text=True, capture_output=True, timeout=60)
+    if result.returncode or result.stderr.strip():
+        detail = result.stderr.strip() or f"exit status {result.returncode}"
+        raise AssertionError(f"could not verify kernel journal: {detail}")
+    return result.stdout
+
+
+def kernel_journal_cursor():
+    cursors = re.findall(r"^-- cursor: ([^\s]+)$", kernel_journal("-n", "1", "--show-cursor"), re.M)
+    if len(cursors) != 1:
+        raise AssertionError("expected one kernel journal cursor before the GPU test")
+    return cursors[0]
+
+
+def new_kernel_faults(cursor):
+    out = kernel_journal("--after-cursor", cursor)
+    return [line for line in out.splitlines() if FAULTS.search(line)]
 
 
 def pack_kernel_text(text):
@@ -125,7 +140,7 @@ class Wave20ZMla(unittest.TestCase):
     @unittest.skipUnless(GPU, "SKIPPED Card 4 AOT/JIT gates (use --gpu)")
     def test_gpu(self):
         self.assertTrue(AUDIT.is_file(), f"Missing audit_zeinfo.py at {AUDIT}")
-        before = kernel_faults()
+        cursor = kernel_journal_cursor()
         aot = self.root / "AOT"
         self.run_out(*ONEAPI, *SYCL, "-fsycl-targets=intel_gpu_bmg_g31", SOURCE, "-o", aot)
         self.audit(aot)
@@ -146,9 +161,11 @@ class Wave20ZMla(unittest.TestCase):
                     dst.write(bytes(64))
                     dst.write(data)
         self.audit(padded)
-        new_faults = kernel_faults() - before
-        print(f"TOTAL_NEW_GPU_FAULTS={new_faults}", flush=True)
-        self.assertEqual(new_faults, 0)
+        faults = new_kernel_faults(cursor)
+        for line in faults:
+            print("FAULT:", line, flush=True)
+        print(f"TOTAL_NEW_GPU_FAULTS={len(faults)}", flush=True)
+        self.assertEqual(len(faults), 0)
 
 
 if __name__ == "__main__":
