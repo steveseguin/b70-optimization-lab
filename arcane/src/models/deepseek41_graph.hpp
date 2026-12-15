@@ -469,6 +469,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool q5k_decode_exact_order_ = env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
     bool q5k_dual_shexp_ = env_flag("B70_DSV41_Q5K_DUAL_SHEXP", true);
+    bool q5k_dual_shexp_pf_ = env_flag("B70_DSV41_Q5K_DUAL_SHEXP_PF", true);
     bool q5k_dual_qkv_ = env_flag("B70_DSV41_Q5K_DUAL_QKV", true);
     bool q5k_dec_hf_ = env_flag("B70_DSV41_Q5K_DEC_HF", true);
     bool ep_fp16_pull_ = env_flag("B70_DSV41_EP_FP16_PULL", true);
@@ -1754,7 +1755,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d,pack=%d) "
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
                      "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
-                     "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d ll_strided_woa=%d\n",
+                     "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d ll_strided_woa=%d dual_sh_pf=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1773,7 +1774,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      dspark ? int(dspark->fast_markov_enabled()) : 0,
                      int(ep_fp16_combine_), int(fast_hc_), int(fast_f32_gemm_),
                      int(dsv41_moe_dpas::moe_dpas_ksplit_enabled()), int(dsv41_moe_dpas::moe_dpas_wgn16_enabled()),
-                     int(ranks[0].dpas_ws.m16_all), int(ranks[0].dpas_ws.dec_ksplit), int(q5k_prefill_v3_), int(lossless_strided_woa_));
+                     int(ranks[0].dpas_ws.m16_all), int(ranks[0].dpas_ws.dec_ksplit), int(q5k_prefill_v3_),
+                     int(lossless_strided_woa_), int(q5k_dual_shexp_pf_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -1927,9 +1929,14 @@ private:
         return fast_q5k(M) && dsv41_prefill_fast::can_dsv41_q5k_prefill_fp16(w.type, w.ptr, M, w.N, w.K);
     }
 
-    bool try_project_q5k(sycl::queue& q, const Rank& rk, const DevWeight& w, float* y, int M) const {
+    bool try_project_q5k_buf(sycl::queue& q, const DevWeight& w, const sycl::half* x_hf, const float* sx,
+                             float* y, int M) const {
         return dsv41_prefill_fast::try_launch_dsv41_q5k_prefill_fp16(
-            q, w.ptr, rk.q5k_hf, rk.q5k_sx, y, M, w.N, w.K, q5k_prefill_v2_, q5k_prefill_v3_);
+            q, w.ptr, x_hf, sx, y, M, w.N, w.K, q5k_prefill_v2_, q5k_prefill_v3_);
+    }
+
+    bool try_project_q5k(sycl::queue& q, const Rank& rk, const DevWeight& w, float* y, int M) const {
+        return try_project_q5k_buf(q, w, rk.q5k_hf, rk.q5k_sx, y, M);
     }
 
     static bool can_project_half(const DevWeight& w, const sycl::half* p, float* y, int M) {
@@ -2586,6 +2593,17 @@ private:
             if (gate_q5k || up_q5k) {
                 // Sums must come from the FP32 input, before EP's half rounding.
                 dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.cur, rk.q5k_hf, rk.q5k_sx, M, kEmbd);
+                auto* act_hf = reinterpret_cast<sycl::half*>(rk.sh_g);
+                float* act_sx = rk.sh_u;
+                if (q5k_dual_shexp_pf_ && gate_q5k && up_q5k && can_project_q5k(b.sh_down, M) &&
+                    dsv41_prefill_fast::try_launch_dsv41_q5k_dual_shexp_prefill_v3(
+                        q, b.sh_gate.ptr, b.sh_up.ptr, rk.q5k_hf, rk.q5k_sx, act_hf, act_sx,
+                        b.clamp_shexp, M, kFf, kEmbd)) {
+                    if (!try_project_q5k_buf(q, b.sh_down, act_hf, act_sx, rk.sh_out, M))
+                        throw std::logic_error("DeepSeek41: Q5_K sh_down prefill rejected after fused dual_shexp_pf");
+                    profile_end(q, bp_.shexp_s);
+                    return;
+                }
                 if (!gate_q5k || !try_project_q5k(q, rk, b.sh_gate, rk.sh_g, M))
                     project(q, b.sh_gate, rk.cur, rk.sh_g, M);
                 if (!up_q5k || !try_project_q5k(q, rk, b.sh_up, rk.sh_u, M))
@@ -3285,9 +3303,11 @@ public:
         const int moe_dec_ksplit_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.dec_ksplit) ? (1 << 13) : 0;
         const int dual_qkv_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
                                   fast_q5k_decode_ && q5k_dual_qkv_) ? (1 << 14) : 0;
+        const int dual_sh_pf_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
+                                    fast_q5k_wg1_ && q5k_dual_shexp_pf_) ? (1 << 15) : 0;
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
-                      moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit;
+                      moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.

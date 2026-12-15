@@ -1,0 +1,183 @@
+{
+  "wave": "Wave-20V",
+  "version": "v2.0v",
+  "label": "Z144",
+  "timestamp_utc": "2026-12-15T11:42:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "issues": [
+    "#373",
+    "#440",
+    "#441"
+  ],
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_bytes": 166338792,
+    "b70_engine_sha256": "076268a23f6c1ff8b80a5784ad9442869f85ceff223e3cb07131c5f791fc728f",
+    "arcane_tokenizer_bytes": 325104,
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "toolchain": "ocloc 26.44.40734.8 + IGC 2.43.9",
+    "ze_info_targeted_filter": "PrefillV3DualShexp",
+    "ze_info_targeted_kernel": "EsimdDsv41Q5KPrefillV3DualShexpKernel<8, 2>",
+    "ze_info_targeted_grf": 128,
+    "ze_info_targeted_simd": 1,
+    "ze_info_targeted_bad_spills": 0,
+    "tu_rebuilt": "mla_moe_tu.o only (6/7 TUs cached, B70_COMPILE_JOBS=1)"
+  },
+  "files": [
+    "arcane/src/models/deepseek41_prefill_fast.hpp",
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/tests/test_dsv41_w20v_dual_shexp_pf_gpu.cpp",
+    "arcane/tests/test_dsv41_w20v_dual_shexp_pf_gpu.py"
+  ],
+  "env_flags": {
+    "default_on": [
+      "B70_DSV41_Q5K_DUAL_SHEXP_PF=1"
+    ],
+    "default_off_opt_in": []
+  },
+  "model_checkpoint": {
+    "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "quant": "GSQ-RCO-IQ2_XXS (40/40 Q5_K dense, IQ1_M/IQ2_XXS/IQ2_XS routed experts) + DSpark-BF16 (572 MiB Balanced Q8_0_P shadow on rank 5, k=5)",
+    "p2p_edges": "30/30"
+  },
+  "audits_and_unit_tests": {
+    "track_c_issue_441_440_investigation": "Carbon Pro (b18371a9) + coordinator read-only investigation verified 0 bugs in HEAD (04a4e9f1ab); documented -9.0pp UD-Q4_K_XL vs -2.3pp XeBit4 Balanced delta, --mtp 3 --mtp-adaptive flat 1x B70 behavior, --slots 8 2048 context clamp, ms-swift .q_pack mismatch (#441), and ll_strided_woa=1 (#440) on GitHub.",
+    "track_a_no_go_wgk3_down_ksplit_card4": "Reverted (NO-GO): Claude Opus 5.5 WG_K=3 Down K-split passed 37,056,458 GPU checks (132 kernels grf=128 bad_spills=0, TOTAL_NEW_GPU_FAULTS=0) but Card-4 cold-DRAM ABBA scored 0.657x-0.976x (IQ1_M 0.66x-0.90x). Cleanly reverted xe2_dsv41_iquant_moe_dpas.hpp and deleted test_dsv41_w20v_moe_dpas_gpu.*.",
+    "track_a_deliverable_a2_m512_profile_card4": {
+      "notes": "M=512, 512 hits across 64 experts on Card 4 (queued for Wave-20W GateUp targeting)",
+      "IQ1_M": {"gate_up_us": 1587.3, "gate_up_pct": 66.5, "down_us": 798.2, "down_pct": 33.5, "host_pack_us": 2.4, "pack_h2d_wait_us": 13.1},
+      "IQ2_XXS": {"gate_up_us": 1470.0, "gate_up_pct": 66.2, "down_us": 752.0},
+      "IQ2_XS": {"gate_up_us": 1571.0, "gate_up_pct": 66.6, "down_us": 787.0}
+    },
+    "track_b_dual_shexp_pf_card5_post_fix": "GO (EsimdDsv41Q5KPrefillV3DualShexpKernel<MT_M, RP=2>, M=64..512, N=2304, K=5120). Carbon Pro audit (e6cf3d8e): 0 P0, 0 P1, 3 P2s fixed. Post-fix Card-5 gate (test_dsv41_w20v_dual_shexp_pf_gpu.py --gpu): Ran 4 tests in 335.008s OK (test_cpu 48/0, test_sanitizers 48/0, test_syntax mla_moe_tu.cpp Xe2 + -DB70_XE_LPG=1 OK, test_gpu 1612/0, <=1-ULP parity 27/27 max_hf_ulp=1, deterministic repeats memcmp==0 18/18, 2 JIT kernels grf=128 bad_spills=0, TOTAL_NEW_GPU_FAULTS=0). MT8 vs 3-launch V3/V2 ABBA: M=64 2.6443x (371.1->91.5 us), M=96 2.4934x (265.3->106.4 us), M=128 2.5059x (277.6->111.8 us), M=192 1.5687x (360.3->231.9 us), M=255 1.1587x (321.4->287.4 us), M=256 1.1777x (333.7->288.7 us), M=257 1.2509x (325.3->271.8 us), M=384 1.2935x (386.4->308.6 us), M=512 1.2965x (568.7->449.9 us)."
+  },
+  "live_6x_deepseek41_1214_balanced_abba_dual_shexp_pf": {
+    "toggle_env": "B70_DSV41_Q5K_DUAL_SHEXP_PF=0/1/1/0 (default 1, B70_HOST_CACHE_MB=0 uncached)",
+    "arms": {
+      "arm0_off": {"p128_ms": 149.84, "p256_ms": 350.21, "p2048_ms": 2124.26, "p8192_ms": 8374.15, "canon_think_mean_tok_s": 83.69, "code_think_tok_s": 94.07, "math_think_tok_s": 89.35, "prose_think_tok_s": 67.64},
+      "arm1_on": {"p128_ms": 148.58, "p256_ms": 348.51, "p2048_ms": 2114.87, "p8192_ms": 8178.30, "canon_think_mean_tok_s": 82.86, "code_think_tok_s": 91.45, "math_think_tok_s": 89.51, "prose_think_tok_s": 67.62},
+      "arm2_on": {"p128_ms": 184.61, "p256_ms": 349.76, "p2048_ms": 2126.17, "p8192_ms": 8197.96, "canon_think_mean_tok_s": 82.87, "code_think_tok_s": 91.43, "math_think_tok_s": 89.53, "prose_think_tok_s": 67.66, "chat_canon_mean_tok_s": 94.63, "chat_code_tok_s": 94.22, "chat_math_tok_s": 125.55, "chat_prose_tok_s": 64.13},
+      "arm3_off": {"p128_ms": 186.91, "p256_ms": 345.87, "p2048_ms": 2115.55, "p8192_ms": 8167.93, "canon_think_mean_tok_s": 83.70, "code_think_tok_s": 94.09, "math_think_tok_s": 89.41, "prose_think_tok_s": 67.59}
+    },
+    "off_p128_ms": 168.38,
+    "on_p128_ms": 166.60,
+    "off_p256_ms": 348.04,
+    "on_p256_ms": 349.14,
+    "off_p2048_ms": 2119.91,
+    "on_p2048_ms": 2120.52,
+    "off_p2048_tok_s": 966.08,
+    "on_p2048_tok_s": 965.80,
+    "off_p8192_ms": 8271.04,
+    "on_p8192_ms": 8188.13,
+    "off_p8192_tok_s": 990.44,
+    "on_p8192_tok_s": 1000.47,
+    "off_canon_think_mean_tok_s": 83.70,
+    "on_canon_think_mean_tok_s": 82.87,
+    "real_prompt_off_on_same_sha16": true,
+    "code_think_sha16": "1ca553edf50ce698",
+    "math_think_sha16": "d26c659c85f1f0bc",
+    "prose_think_sha16": "c42afc971828a710",
+    "p2048_sha16": "81c7812891347bd1",
+    "p8192_sha16": "b3ccdd586d84639d",
+    "paris_chat_tok_s": 131.29,
+    "paris_chat_sha16": "0997125030742110",
+    "arm4_nodraft_on": {
+      "code_think_tok_s": 40.18,
+      "code_think_sha16": "1ca553edf50ce698",
+      "code_chat_tok_s": 41.22,
+      "code_chat_sha16": "66d165dd306cae97"
+    },
+    "note": "On 6x B70 EP=6, owner_rank shared() runs overlapped behind peers executing ep_moe (0.77s), so -11.7% shexp_s does not move the P2048 critical path; code_think remained 100% token-identical (1ca553edf50ce698) while <=1-ULP prefill state tiebreak at p_n=83 shifted DSpark verification from 37 to 38 chunks."
+  },
+  "live_6x_deepseek41_1214_lossless": {
+    "load_wall_s": 37.08,
+    "paris_chat_tok_s": 74.77,
+    "paris_chat_sha16": "0997125030742110",
+    "code_tok_s": 49.69,
+    "code_sha16": "009e3278da2345ae",
+    "math_tok_s": 62.55,
+    "math_sha16": "d1724d7e6b15e8ad",
+    "prose_tok_s": 32.78,
+    "prose_sha16": "e70089b77608248b",
+    "canon_mean_tok_s": 48.34,
+    "p256_ms": 2110.50,
+    "p256_tok_s": 121.30,
+    "p2048_ms": 21350.65,
+    "p2048_tok_s": 95.92,
+    "spec0_code_tok_s": 32.29,
+    "spec0_code_sha16": "009e3278da2345ae",
+    "o_mode_roundtrip": {
+      "o_mode_1_code_tok_s": 93.66,
+      "o_mode_1_code_sha16": "66d165dd306cae97",
+      "o_mode_1_p2048_ms": 2137.78,
+      "o_mode_0_roundtrip_tok_s": 49.72,
+      "o_mode_0_roundtrip_sha16": "009e3278da2345ae",
+      "warn_count": 0,
+      "vram_rank5_free_gib": {
+        "ready": 6.823,
+        "mode_balanced_shadow_572mib": 6.225,
+        "mode_lossless_released": 6.772
+      }
+    },
+    "no_p2p": {
+      "code_tok_s": 44.32,
+      "code_sha16": "009e3278da2345ae"
+    }
+  },
+  "live_6x_deepseek41_1214_hostcache": {
+    "cold_feed_ms": 21832.33,
+    "hot_feed_ms": 9.59,
+    "restored_tokens": 2048,
+    "sha16": "5e52cd7115ebdbd8",
+    "speedup_x": 2276.57
+  },
+  "block_profile": {
+    "balanced_prefill_2048_dual_shexp_off": {
+      "prefill_ms": 2290.81,
+      "handoff_engram_s": 0.310879,
+      "hc_norm_s": 0.148868,
+      "qkv_proj_s": 0.178149,
+      "commit_src_s": 0.017380,
+      "select_topk_s": 0.086542,
+      "mla_attn_s": 0.283106,
+      "wo_ab_s": 0.275321,
+      "router_top6_s": 0.080929,
+      "shexp_s": 0.133232,
+      "ep_moe_s": 0.772622,
+      "head_s": 0.001007
+    },
+    "balanced_prefill_2048_dual_shexp_on": {
+      "prefill_ms": 2271.37,
+      "handoff_engram_s": 0.310575,
+      "hc_norm_s": 0.149136,
+      "qkv_proj_s": 0.179088,
+      "commit_src_s": 0.017364,
+      "select_topk_s": 0.086377,
+      "mla_attn_s": 0.284390,
+      "wo_ab_s": 0.276325,
+      "router_top6_s": 0.081507,
+      "shexp_s": 0.117657,
+      "ep_moe_s": 0.765210,
+      "head_s": 0.000999
+    },
+    "balanced_warmup_512_shexp_s_delta": "0.033265 -> 0.029605 (-11.00%)",
+    "balanced_p2048_shexp_s_delta": "0.133232 -> 0.117657 (-11.69%)",
+    "balanced_decode_code_think_off_on": {
+      "off_37chunks_295tok_shexp_s": 0.109273,
+      "on_38chunks_300tok_shexp_s": 0.103924,
+      "off_ep_moe_s": 0.536757,
+      "on_ep_moe_s": 0.551432
+    },
+    "balanced_decode_code_chat_off_on": {
+      "off_37chunks_258tok_shexp_s": 0.109135,
+      "on_37chunks_258tok_shexp_s": 0.109124,
+      "off_tok_s": 85.77,
+      "on_tok_s": 85.71
+    },
+    "ep_profile_totals": {
+      "off": "calls=3376 router_d2h=0.302s pre_wait=0.076s dispatch_enq=0.778s experts_wait=1.396s combine=0.012s",
+      "on": "calls=3419 router_d2h=0.289s pre_wait=0.069s dispatch_enq=0.746s experts_wait=1.398s combine=0.012s"
+    }
+  }
+}
