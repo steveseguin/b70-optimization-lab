@@ -39,17 +39,18 @@ void require_ok(bool ok, const char* message) {
 void test_cpu() {
     using dpas_detail::resolve_variant;
     using dpas_detail::supports_fused_pack;
-    // Legacy 1..9 exactly as Wave-20O defines them; 3, 10 and 15 stay invalid.
-    for (int i : {-1, 0, 3, 10, 15, 16, 255}) {
+    // Legacy 1..9 exactly as Wave-20O defines them; Wave-21A adds H64_SPLIT_SLM.
+    for (int i : {-1, 0, 3, 10, 16, 255}) {
         bool threw = false;
         try { (void)resolve_variant(V(i), 1); } catch (const std::invalid_argument&) { threw = true; }
         require_ok(threw, "invalid variant accepted");
     }
     static_assert(int(V::H32_SPLIT_Q2P1) == 11 && int(V::H32_SPLIT_Q1P1) == 12 &&
                   int(V::H64_SHARED_Q1P1) == 13 && int(V::AUTO_FAST_V2) == 14);
+    static_assert(int(V::H64_SPLIT_SLM) == 15);
     constexpr int measured[] = {1, 6, 16, 64, 256, 512};
     for (int m = 1; m <= 4096; ++m) {
-        for (int i : {1, 2, 4, 5, 6, 7, 8, 11, 12, 13})
+        for (int i : {1, 2, 4, 5, 6, 7, 8, 11, 12, 13, 15})
             require_ok(resolve_variant(V(i), m) == V(i), "explicit variant remapped");
         const bool meas = std::find(std::begin(measured), std::end(measured), m) != std::end(measured);
         require_ok(resolve_variant(V::AUTO_FAST, m) == (meas ? V::H32_SPLIT_SLM : V::H16_SHARED_SLM),
@@ -61,7 +62,7 @@ void test_cpu() {
         require_ok((int(v2) & 15) == int(v2) && int(v2) != 0, "variant fits the 4-bit cache key");
     }
     for (int i = -1; i <= 16; ++i) {
-        const bool want = i == 5 || i == 11 || i == 12 || i == 13;
+        const bool want = i == 5 || i == 11 || i == 12 || i == 13 || i == 15;
         require_ok(supports_fused_pack(V(i)) == want, "supports_fused_pack table");
     }
     // q1_head_exponent: scaled max in [2^14, 2^15) (FP16 normal, no overflow),
@@ -172,6 +173,7 @@ const char* name(V v) {
     case V::H32_SPLIT_Q1P1: return "H32_SPLIT_Q1P1";
     case V::H64_SHARED_Q1P1: return "H64_SHARED_Q1P1";
     case V::AUTO_FAST_V2: return "AUTO_FAST_V2";
+    case V::H64_SPLIT_SLM: return "H64_SPLIT_SLM";
     }
     return "?";
 }

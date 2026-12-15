@@ -23,6 +23,9 @@ enum class MlaDpasVariant : int {
     H32_SPLIT_Q1P1  = 12,
     H64_SHARED_Q1P1 = 13,
     AUTO_FAST_V2    = 14,
+    // Wave-21A. Exact Q2P2 with 64 heads per WG and split K / V SLM: the P / alpha
+    // staging aliases the dead K tile and the tile mask stays in registers.
+    H64_SPLIT_SLM   = 15,
 };
 
 namespace dpas_detail {
@@ -50,6 +53,7 @@ constexpr MlaDpasVariant resolve_variant(MlaDpasVariant variant, int M) {
         (variant >= V::H32_SHARED_SLM && variant <= V::H64_Q2P1)) return variant;
     if (variant >= V::H32_SPLIT_Q2P1 && variant <= V::H64_SHARED_Q1P1) return variant;
     if (variant == V::AUTO_FAST_V2) return auto_fast_v2(M);
+    if (variant == V::H64_SPLIT_SLM) return variant;
     throw std::invalid_argument("DSV41 invalid MLA DPAS variant");
 }
 
@@ -57,7 +61,34 @@ constexpr MlaDpasVariant resolve_variant(MlaDpasVariant variant, int M) {
 constexpr bool supports_fused_pack(MlaDpasVariant v) {
     using V = MlaDpasVariant;
     return v == V::H32_SPLIT_SLM || v == V::H32_SPLIT_Q2P1 || v == V::H32_SPLIT_Q1P1 ||
-           v == V::H64_SHARED_Q1P1;
+           v == V::H64_SHARED_Q1P1 || v == V::H64_SPLIT_SLM;
+}
+
+// Resolved variants with exact Q2P2 arithmetic; split-K (H32 split Q2P2 partials)
+// only replaces these, so it never silently changes a lossy request.
+constexpr bool is_exact_q2p2(MlaDpasVariant v) {
+    using V = MlaDpasVariant;
+    return v == V::H16_SHARED_SLM || v == V::H32_SHARED_SLM || v == V::H32_SPLIT_SLM ||
+           v == V::H64_SHARED_SLM || v == V::H64_SPLIT_SLM;
+}
+
+// Wave-21A split-K flash decoding. (token, split) partial slots in MlaSplitKScratch.
+inline constexpr int kSplitKMaxSlots = 64;
+
+// Splits per token for M tokens whose first token sees total_tiles 16-key tiles;
+// 0 means "use the whole-token kernel". S = min(8, 64 / M, total_tiles / 4), S >= 2.
+constexpr int splitk_splits(int M, int total_tiles) {
+    if (M < 1 || M > 16 || total_tiles < 16) return 0;
+    int s = 8;
+    if (kSplitKMaxSlots / M < s) s = kSplitKMaxSlots / M;
+    if (total_tiles / 4 < s) s = total_tiles / 4;
+    return s >= 2 ? s : 0;
+}
+
+// 16-key tiles seen by token pos (raw SWA window + selected compressed rows).
+constexpr int mla_total_tiles(int pos, int selected) {
+    const int len = (pos + 1 < kSwa) ? (pos + 1) : kSwa;
+    return (len + 15) / 16 + (selected + 15) / 16;
 }
 
 // Q1 per-head exponent from the largest |q| bit pattern (sign cleared): the
@@ -285,14 +316,21 @@ struct GroupedMlaDpasKernel {
     static constexpr uint32_t SLM_V_OFF = SHARE_KV_SLM ? SLM_K_OFF : SLM_K_BYTES;
     static constexpr uint32_t SLM_SCORE_OFF = SLM_V_OFF + SLM_K_BYTES;
     static constexpr uint32_t SLM_SCORE_BYTES = static_cast<uint32_t>(H_GROUPS) * 4096u;
-    static constexpr uint32_t SLM_PHI_OFF = SLM_SCORE_OFF + SLM_SCORE_BYTES;
+    // H64_SPLIT_SLM: K + V + scores fill all 64 KiB, so P hi / P lo / alpha live in
+    // the K tile (dead after the Q*K^T barrier, rewritten only after the end-of-tile
+    // barrier) and the 16 tile-valid flags stay in a register.
+    static constexpr bool ALIAS_P = (H_GROUPS == 8 && !SHARE_KV_SLM);
+    static constexpr uint32_t SLM_PHI_OFF = ALIAS_P ? SLM_K_OFF : SLM_SCORE_OFF + SLM_SCORE_BYTES;
     static constexpr uint32_t SLM_PHI_BYTES = static_cast<uint32_t>(H_GROUPS) * 256u;
     static constexpr uint32_t SLM_PLO_OFF = SLM_PHI_OFF + SLM_PHI_BYTES;
     static constexpr uint32_t SLM_ALPHA_OFF = SLM_PLO_OFF + (P_EXACT2 ? SLM_PHI_BYTES : 0u);
     static constexpr uint32_t SLM_ALPHA_BYTES = static_cast<uint32_t>(H_GROUPS) * 32u;
     static constexpr uint32_t SLM_MASK_OFF = SLM_ALPHA_OFF + SLM_ALPHA_BYTES;
     static constexpr uint32_t SLM_MASK_BYTES = 64u; // 16 x int32_t valid flags
-    static constexpr uint32_t SLM_TOTAL_BYTES = SLM_MASK_OFF + SLM_MASK_BYTES;
+    static constexpr uint32_t SLM_TOTAL_BYTES =
+        ALIAS_P ? (SLM_SCORE_OFF + SLM_SCORE_BYTES) : (SLM_MASK_OFF + SLM_MASK_BYTES);
+    static_assert(!ALIAS_P || SLM_MASK_OFF <= SLM_K_OFF + SLM_K_BYTES, "aliased P / alpha must fit in SLM_K");
+    static_assert(!ALIAS_P || SLM_TOTAL_BYTES == 65536u);
 
     static_assert(kHeads % H_PER_WG == 0, "kHeads must be divisible by H_PER_WG");
     static_assert(H_GROUPS == 2 || H_GROUPS == 4 || H_GROUPS == 8);
@@ -315,10 +353,11 @@ struct GroupedMlaDpasKernel {
     sycl::half* attn_out_hf_dev;
     float* attn_out_sx_dev;
 
-    // Fused FP16 pack: H32 split Q2P2 / Q2P1 / Q1P1 and H64 shared Q1P1 only.
+    // Fused FP16 pack: H32 split Q2P2 / Q2P1 / Q1P1, H64 shared Q1P1 and H64 split Q2P2 only.
     static_assert(!PACK_HF_SX || (H_GROUPS == 4 && !SHARE_KV_SLM && (Q_EXACT2 || !P_EXACT2)) ||
-                  (H_GROUPS == 8 && SHARE_KV_SLM && !Q_EXACT2 && !P_EXACT2),
-                  "fused FP16 pack is qualified on H32_SPLIT_SLM and the Wave-20Z variants only");
+                  (H_GROUPS == 8 && SHARE_KV_SLM && !Q_EXACT2 && !P_EXACT2) ||
+                  (H_GROUPS == 8 && !SHARE_KV_SLM && Q_EXACT2 && P_EXACT2),
+                  "fused FP16 pack is qualified on H32_SPLIT_SLM, H64_SPLIT_SLM and the Wave-20Z variants only");
     // Q1 per-head max exchange reuses the score area before the first tile.
     static_assert(H_GROUPS * 64u * 4u <= SLM_SCORE_BYTES);
 
@@ -329,13 +368,24 @@ struct GroupedMlaDpasKernel {
     }
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM_TOTAL_BYTES>();
+        run<false>(it, 1, nullptr, nullptr);
+    }
+
+    // SPLITK (Wave-21A partial): WG group = (m * n_splits + split) * WGs_PER_TOKEN + h_wg
+    // runs tiles [split * T / n_splits, (split + 1) * T / n_splits) and writes the
+    // unnormalized accumulator plus (running max, running sum) to slot m * n_splits + split.
+    // Only split 0 starts from the attention sink.
+    template <bool SPLITK>
+    ESIMD_INLINE void run(sycl::nd_item<2> it, int n_splits, float* part_o, float* part_ml) const {
         using hf = sycl::half;
         constexpr auto a4 = es::properties{es::alignment<4>};
-        es::slm_init<SLM_TOTAL_BYTES>();
 
         const size_t group = it.get_group(0);
         const int tid = static_cast<int>(it.get_local_id(1));
-        const int m = group / WGs_PER_TOKEN;
+        const int slot = static_cast<int>(group / WGs_PER_TOKEN);
+        const int m = SPLITK ? slot / n_splits : slot;
+        const int split = SPLITK ? slot % n_splits : 0;
         const int h_wg = group % WGs_PER_TOKEN;
 
         const int qg = tid >> 3;
@@ -376,12 +426,20 @@ struct GroupedMlaDpasKernel {
         const float sink = attn_sinks_dev[h0 + ds];
         float my_m_run = sink;
         float my_l_run = ((std::bit_cast<uint32_t>(sink) & 0x7f800000u) != 0x7f800000u) ? 1.0f : 0.0f;
+        if constexpr (SPLITK) {
+            if (split != 0) {
+                my_m_run = -std::numeric_limits<float>::infinity();
+                my_l_run = 0.0f;
+            }
+        }
 
         const int n_raw_tiles = (len + BK - 1) / BK;
         const int n_comp_tiles = (selected + BK - 1) / BK;
         const int total_tiles = n_raw_tiles + n_comp_tiles;
+        const int t_begin = SPLITK ? (split * total_tiles) / n_splits : 0;
+        const int t_end = SPLITK ? ((split + 1) * total_tiles) / n_splits : total_tiles;
 
-        for (int t_idx = 0; t_idx < total_tiles; ++t_idx) {
+        for (int t_idx = t_begin; t_idx < t_end; ++t_idx) {
             const bool is_raw = (t_idx < n_raw_tiles);
             const int tile_base = is_raw ? (t_idx * BK) : ((t_idx - n_raw_tiles) * BK);
 
@@ -428,7 +486,11 @@ struct GroupedMlaDpasKernel {
                 }
             }
 
-            if (tid == 0) {
+            es::simd<int32_t, 16> tile_vmask;
+            if constexpr (ALIAS_P) {
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) tile_vmask[k] = valid_flag[k];
+            } else if (tid == 0) {
                 es::simd<int32_t, 16> vmask;
                 #pragma unroll
                 for (int k = 0; k < 16; ++k) vmask[k] = valid_flag[k];
@@ -483,7 +545,9 @@ struct GroupedMlaDpasKernel {
                 }
                 s_vec *= head_scale;
 
-                const es::simd<int32_t, 16> vmask = es::slm_block_load<int32_t, 16>(SLM_MASK_OFF);
+                es::simd<int32_t, 16> vmask;
+                if constexpr (ALIAS_P) vmask = tile_vmask;
+                else vmask = es::slm_block_load<int32_t, 16>(SLM_MASK_OFF);
                 const bool any_valid = (vmask != 0).any();
                 es::simd<hf, 16> p_hi_row(hf(0.0f));
                 es::simd<hf, 16> p_lo_row(hf(0.0f));
@@ -545,11 +609,29 @@ struct GroupedMlaDpasKernel {
                     if constexpr (P_EXACT2) acc[dt] = xmx::dpas<8, RC, float>(acc[dt], vb, p_lo);
                 }
             }
-            // Split mode can start the next K and mask writes while P*V finishes.
-            if constexpr (SHARE_KV_SLM) es::barrier();
+            // Split mode can start the next K and mask writes while P*V finishes,
+            // except H64 split, whose P / alpha staging lives in the next K tile.
+            if constexpr (SHARE_KV_SLM || ALIAS_P) es::barrier();
         }
-        // Protect the final alpha reads before writing normalization factors.
-        if constexpr (!SHARE_KV_SLM) es::barrier();
+        if constexpr (SPLITK) {
+            // Unnormalized partial: heads h0..h0+7, dims ds*64..+63; thread ds owns
+            // (m, l) of head h0 + ds. No SLM writes follow, so no barrier.
+            float* po = part_o + static_cast<size_t>(slot) * kHeads * kHeadDim;
+            #pragma unroll
+            for (int r = 0; r < RC; ++r) {
+                float* dst = po + static_cast<size_t>(h0 + r) * kHeadDim + ds * 64;
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt)
+                    es::block_store<float, 16>(dst + dt * 16, acc[dt].template select<16, 1>(r * 16), a4);
+            }
+            float* pml = part_ml + (static_cast<size_t>(slot) * kHeads + h0 + ds) * 2;
+            pml[0] = my_m_run;
+            pml[1] = my_l_run;
+            return;
+        }
+        // Protect the final alpha reads before writing normalization factors
+        // (H64 split already ended every tile on a barrier).
+        if constexpr (!SHARE_KV_SLM && !ALIAS_P) es::barrier();
 
         // 5. Epilogue: normalize + fused inverse YaRN RoPE on ds == 7 (dims 448..511)
         const float inv_l = (my_l_run > 0.0f) ? (1.0f / my_l_run) : 0.0f;
@@ -729,14 +811,161 @@ struct GroupedMlaDpasKernel {
     }
 };
 
+// Wave-21A split-K flash decoding, partial pass: H32_SPLIT_SLM (exact Q2P2) math over
+// one contiguous tile range per (token, split, 32-head group).
+struct MlaSplitKPartialKernel {
+    using Base = GroupedMlaDpasKernel<4, false, true, true>;
+    Base base;
+    float* partial_o;   // [slot, kHeads, kHeadDim] unnormalized
+    float* partial_ml;  // [slot, kHeads, 2] (running max, running sum)
+    int n_splits;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<Base::SLM_TOTAL_BYTES>();
+        base.template run<true>(it, n_splits, partial_o, partial_ml);
+    }
+};
+
+// Merge pass: one thread per (token, head, 64-dim slice). Splits merge in index
+// order 0..S-1; empty splits (l == 0, m == -inf) are skipped, an all-empty head
+// writes 0 like the whole-token kernel. Normalize, inverse YaRN RoPE on dims
+// 448..511, then FP32 or the fused FP16 + per-32 sum pack (pack_hf_sum64).
+template <bool PACK_HF_SX>
+struct MlaSplitKMergeKernel {
+    static constexpr int WG_THREADS = 64;
+    static constexpr int D_SLICES = kHeadDim / 64;
+    const float* partial_o;
+    const float* partial_ml;
+    float* attn_derope_out_dev;
+    sycl::half* attn_out_hf_dev;
+    float* attn_out_sx_dev;
+    int pos0;
+    int n_splits;
+    detail::Rope rope;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        const size_t gid = it.get_global_linear_id();
+        const int ds = static_cast<int>(gid % D_SLICES);
+        const int h = static_cast<int>((gid / D_SLICES) % kHeads);
+        const int m = static_cast<int>(gid / (D_SLICES * kHeads));
+        const int pos = pos0 + m;
+
+        float mg = -std::numeric_limits<float>::infinity();
+        for (int s = 0; s < n_splits; ++s) {
+            const size_t i = ((static_cast<size_t>(m) * n_splits + s) * kHeads + h) * 2;
+            const float ms = partial_ml[i], ls = partial_ml[i + 1];
+            if (ls > 0.0f && ms > mg) mg = ms;
+        }
+        es::simd<float, 64> o = 0.0f;
+        float lg = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            const size_t slot = static_cast<size_t>(m) * n_splits + s;
+            const float ms = partial_ml[(slot * kHeads + h) * 2], ls = partial_ml[(slot * kHeads + h) * 2 + 1];
+            if (ls > 0.0f) {
+                const float w = (ms == mg) ? 1.0f : sycl::exp(ms - mg);
+                const float* src = partial_o + (slot * kHeads + h) * kHeadDim + ds * 64;
+                es::simd<float, 64> a;
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt)
+                    a.template select<16, 1>(dt * 16) = es::block_load<float, 16>(src + dt * 16, a4);
+                o += a * w;
+                lg += ls * w;
+            }
+        }
+        const float inv = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+        es::simd<float, 64> v = o * inv;
+        if (ds == D_SLICES - 1) {
+            es::simd<float, 32> c32, neg_s32;
+            float theta = static_cast<float>(pos);
+            for (int p = 0; p < 32; ++p) {
+                float a = theta;
+                if (rope.yarn) {
+                    const float y = (static_cast<float>(p) - rope.low) / (rope.high - rope.low);
+                    const float ramp = 1.0f - (y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y));
+                    a = (theta * (1.0f / 16.0f)) * (1.0f - ramp) + theta * ramp;
+                }
+                c32[p] = sycl::cos(a) * rope.magnitude;
+                neg_s32[p] = -sycl::sin(a) * rope.magnitude;
+                theta *= rope.theta_step;
+            }
+            #pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                es::simd<float, 16> u = v.template select<16, 1>(dt * 16);
+                const es::simd<float, 8> c8 = c32.template select<8, 1>(dt * 8);
+                const es::simd<float, 8> s8 = neg_s32.template select<8, 1>(dt * 8);
+                const es::simd<float, 8> x = u.template select<8, 2>(0);
+                const es::simd<float, 8> y = u.template select<8, 2>(1);
+                u.template select<8, 2>(0) = x * c8 - y * s8;
+                u.template select<8, 2>(1) = x * s8 + y * c8;
+                v.template select<16, 1>(dt * 16) = u;
+            }
+        }
+        const size_t off = (static_cast<size_t>(m) * kHeads + h) * kHeadDim + ds * 64;
+        if constexpr (PACK_HF_SX) {
+            const es::simd<float, 2> sums = pack_hf_sum64(attn_out_hf_dev + off, v);
+            const es::simd<uint32_t, 2> byte_off(0u, 4u);
+            es::scatter<float, 2>(attn_out_sx_dev + off / 32, byte_off, sums);
+        } else {
+            #pragma unroll
+            for (int dt = 0; dt < 4; ++dt)
+                es::block_store<float, 16>(attn_derope_out_dev + off + dt * 16, v.template select<16, 1>(dt * 16), a4);
+        }
+    }
+};
+
 } // namespace dpas_detail
+
+// Wave-21A split-K partials: kSplitKMaxSlots (token, split) slots of 64 heads x 512
+// unnormalized FP32 dims plus (max, sum) per head: 8 MiB + 32 KiB. Explicit
+// allocate / free like RawWindowCache.
+struct MlaSplitKScratch {
+    static constexpr int kMaxSplitSlots = dpas_detail::kSplitKMaxSlots;
+    static constexpr size_t kPartialOFloats = size_t(kMaxSplitSlots) * kHeads * kHeadDim;
+    static constexpr size_t kPartialMLFloats = size_t(kMaxSplitSlots) * kHeads * 2;
+    float* d_partial_o = nullptr;
+    float* d_partial_ml = nullptr;
+    size_t vram_bytes = 0;
+
+    void allocate(sycl::queue& q) {
+        detail::ordered(q);
+        detail::require(!d_partial_o && !d_partial_ml && !vram_bytes, "DSV41 split-K scratch already allocated");
+        d_partial_o = sycl::aligned_alloc_device<float>(64, kPartialOFloats, q);
+        d_partial_ml = sycl::aligned_alloc_device<float>(64, kPartialMLFloats, q);
+        if (!d_partial_o || !d_partial_ml) { free(q); throw std::bad_alloc(); }
+        vram_bytes = (kPartialOFloats + kPartialMLFloats) * sizeof(float);
+    }
+    void free(sycl::queue& q) noexcept {
+        try {
+            q.wait();
+            if (d_partial_o) sycl::free(d_partial_o, q);
+            if (d_partial_ml) sycl::free(d_partial_ml, q);
+        } catch (...) {}
+        d_partial_o = nullptr;
+        d_partial_ml = nullptr;
+        vram_bytes = 0;
+    }
+};
 
 inline void attend_and_update_window_dpas(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
     const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
     int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev,
     MlaDpasVariant variant = MlaDpasVariant::H16_SHARED_SLM,
-    sycl::half* attn_out_hf_dev = nullptr, float* attn_out_sx_dev = nullptr) {
+    sycl::half* attn_out_hf_dev = nullptr, float* attn_out_sx_dev = nullptr,
+    MlaSplitKScratch* splitk_ws = nullptr, bool enable_splitk = false) {
     detail::ordered(q);
     variant = dpas_detail::resolve_variant(variant, M);
     const int end = detail::end_pos(pos0, M);
@@ -750,17 +979,28 @@ inline void attend_and_update_window_dpas(
     detail::require(pack != bool(attn_derope_out_dev),
                     "DSV41 MLA DPAS needs exactly one of FP32 output or fused FP16 output");
     detail::require(!pack || dpas_detail::supports_fused_pack(variant),
-                    "DSV41 MLA fused FP16 pack requires H32_SPLIT_SLM or a Wave-20Z H32 split / H64 Q1P1 variant");
+                    "DSV41 MLA fused FP16 pack requires H32_SPLIT_SLM, H64_SPLIT_SLM or a Wave-20Z H32 split / H64 Q1P1 variant");
     const auto aligned64 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 64 == 0; };
     detail::require(!pack || (aligned64(attn_out_hf_dev) && aligned64(attn_out_sx_dev)),
                     "DSV41 MLA fused FP16 pack requires 64-byte aligned outputs");
     const int selected = ratio ? k_sel : 0;
     const int n_comp = selected ? end / ratio : 0;
     const size_t n = size_t(M) * kHeads * kHeadDim;
+    // Wave-21A split-K: M <= 16 and >= 16 tiles on the first token, exact Q2P2
+    // requests only. Otherwise the whole-token kernel below runs unchanged.
+    detail::require(!enable_splitk || (splitk_ws && splitk_ws->d_partial_o && splitk_ws->d_partial_ml),
+                    "DSV41 MLA split-K needs an allocated MlaSplitKScratch");
+    const int n_splits = (enable_splitk && dpas_detail::is_exact_q2p2(variant))
+        ? dpas_detail::splitk_splits(M, dpas_detail::mla_total_tiles(pos0, selected)) : 0;
+    detail::require(M * n_splits <= MlaSplitKScratch::kMaxSplitSlots, "DSV41 MLA split-K slots exceeded");
+    const size_t split_o_n = n_splits ? size_t(M) * size_t(n_splits) * kHeads * kHeadDim : 0;
+    const size_t split_ml_n = n_splits ? size_t(M) * size_t(n_splits) * kHeads * 2 : 0;
     auto* ring = raw_cache.ring_f16;
     detail::check_buffers({{ring, kSwa * kHeadDim}, {scratch_win_f16, (size_t(M) + kSwa) * kHeadDim},
                            {attn_derope_out_dev, pack ? 0 : n}, {attn_out_hf_dev, pack ? n : 0},
-                           {attn_out_sx_dev, pack ? n / 32 : 0}},
+                           {attn_out_sx_dev, pack ? n / 32 : 0},
+                           {splitk_ws ? splitk_ws->d_partial_o : nullptr, split_o_n},
+                           {splitk_ws ? splitk_ws->d_partial_ml : nullptr, split_ml_n}},
                           {{q_rot_dev, n}, {kv_rot_dev, size_t(M) * kHeadDim}, {attn_sinks_dev, kHeads},
                            {comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
                            {topk_sorted_dev, size_t(M) * selected}});
@@ -786,6 +1026,28 @@ inline void attend_and_update_window_dpas(
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
     const detail::Rope rope = detail::resolve_rope(ratio);
 
+    if (n_splits) {
+        using P = dpas_detail::MlaSplitKPartialKernel;
+        using B = P::Base;
+        q.parallel_for(
+            sycl::nd_range<2>{sycl::range<2>{size_t(M) * n_splits * B::WGs_PER_TOKEN, B::WG_THREADS},
+                              sycl::range<2>{1, B::WG_THREADS}},
+            P{B{q_rot_dev, attn_sinks_dev, scratch_win_f16, comp_rows_f16, topk_sorted_dev, nullptr, pos0, prev,
+                ratio, selected, scale, rope, nullptr, nullptr},
+              splitk_ws->d_partial_o, splitk_ws->d_partial_ml, n_splits});
+        constexpr int kMergeWG = dpas_detail::MlaSplitKMergeKernel<false>::WG_THREADS;
+        const sycl::nd_range<1> merge_range{size_t(M) * kHeads * (kHeadDim / 64), kMergeWG};
+        if (pack) {
+            q.parallel_for(merge_range, dpas_detail::MlaSplitKMergeKernel<true>{
+                splitk_ws->d_partial_o, splitk_ws->d_partial_ml, nullptr, attn_out_hf_dev, attn_out_sx_dev,
+                pos0, n_splits, rope});
+        } else {
+            q.parallel_for(merge_range, dpas_detail::MlaSplitKMergeKernel<false>{
+                splitk_ws->d_partial_o, splitk_ws->d_partial_ml, attn_derope_out_dev, nullptr, nullptr,
+                pos0, n_splits, rope});
+        }
+    }
+
     auto launch = [&]<int H_GROUPS, bool SHARE_KV_SLM, bool Q_EXACT2, bool P_EXACT2, bool PACK = false>() {
         using K = dpas_detail::GroupedMlaDpasKernel<H_GROUPS, SHARE_KV_SLM, Q_EXACT2, P_EXACT2, PACK>;
         const size_t n_wgs = static_cast<size_t>(M) * K::WGs_PER_TOKEN;
@@ -797,7 +1059,7 @@ inline void attend_and_update_window_dpas(
     };
 
     using V = MlaDpasVariant;
-    switch (variant) {
+    if (!n_splits) switch (variant) {
     case V::H16_SHARED_SLM: launch.template operator()<2, true, true, true>(); break;
     case V::H16_Q2P1_OPT:   launch.template operator()<2, true, true, false>(); break;
     case V::H32_SHARED_SLM: launch.template operator()<4, true, true, true>(); break;
@@ -819,6 +1081,10 @@ inline void attend_and_update_window_dpas(
     case V::H64_SHARED_Q1P1:
         if (pack) launch.template operator()<8, true, false, false, true>();
         else launch.template operator()<8, true, false, false>();
+        break;
+    case V::H64_SPLIT_SLM:
+        if (pack) launch.template operator()<8, false, true, true, true>();
+        else launch.template operator()<8, false, true, true>();
         break;
     case V::AUTO_FAST:
     case V::AUTO_FAST_V2:   throw std::logic_error("unresolved MLA DPAS variant");
