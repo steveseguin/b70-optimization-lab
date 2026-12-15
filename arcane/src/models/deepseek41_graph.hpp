@@ -47,6 +47,8 @@
 // Balanced MLA (Wave-18K/20O, B70_DSV41_BALANCED_MLA_DPAS=1) groups 16 or 32 heads of one token for decode,
 // verify and prefill. B70_DSV41_BALANCED_MLA_VARIANT: 1 = H16_SHARED_SLM, 2 = H16_Q2P1_OPT, 5 = H32_SPLIT_SLM (default),
 // 9 = AUTO_FAST (H32_SPLIT_SLM on measured widths).
+// Wave-20P: B70_DSV41_Q5K_PREFILL_V2=1 (wo_a RP=2 + null FP32 cat + V2 RP=4 prefill),
+// B70_DSV41_Q5K_DUAL_SHEXP=1 (fused sh_gate+sh_up+SwiGLU decode), B70_DSV41_EP_FP16_COMBINE=1 (FP16 EP6 combine wire).
 //
 // DSpark speculative decoding (Wave-17J, b70_engine --draft <dspark.gguf> [--spec 1..5] sets B70_DSV41_DSPARK_DRAFT /
 // B70_DSV41_DSPARK_K): deepseek41_dspark.hpp proposes up to k tokens per step from the HC means at the input of
@@ -459,9 +461,12 @@ class DeepSeek41Graph final : public ModelGraph {
     bool fast_q8p_prefill_ = env_flag("B70_DSV41_FAST_Q8P_PREFILL", true);
     bool fast_kquant_prefill_ = env_flag("B70_DSV41_FAST_KQUANT_PREFILL", true);
     bool fast_q5k_wg1_ = env_flag("B70_DSV41_FAST_Q5K_WG1", true);
+    bool q5k_prefill_v2_ = env_flag("B70_DSV41_Q5K_PREFILL_V2", true);
     bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool q5k_decode_exact_order_ = env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
+    bool q5k_dual_shexp_ = env_flag("B70_DSV41_Q5K_DUAL_SHEXP", true);
     bool ep_fp16_pull_ = env_flag("B70_DSV41_EP_FP16_PULL", true);
+    bool ep_fp16_combine_ = env_flag("B70_DSV41_EP_FP16_COMBINE", true);
     bool async_moe_meta_ = env_flag("B70_DSV41_ASYNC_MOE_META", true);
     bool moe_dpas_slm_a_ = env_flag("B70_DSV41_MOE_DPAS_SLM_A", true);
     bool iq1_packed_lut_ = env_flag("B70_DSV41_IQ1_PACKED_LUT", true);
@@ -1712,7 +1717,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
                      "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d) "
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
-                     "fast_q5k_dec=%d(exact=%d) fast_hc=%d fast_f32_gemm=%d\n",
+                     "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d) ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
@@ -1725,7 +1730,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(balanced_dspark_dpas_), int(balanced_mla_dpas_), balanced_mla_variant_,
                      int(fast_restore_reset_), int(fast_lightning_topk_), int(balanced_q8p_fp16_prefill_),
                      int(fast_q8p_prefill_), int(fast_kquant_prefill_), int(fast_q5k_wg1_),
-                     int(fast_q5k_decode_), int(q5k_decode_exact_order_), int(fast_hc_), int(fast_f32_gemm_));
+                     int(q5k_prefill_v2_), int(fast_q5k_decode_), int(q5k_decode_exact_order_), int(q5k_dual_shexp_),
+                     int(ep_fp16_combine_), int(fast_hc_), int(fast_f32_gemm_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -1879,9 +1885,9 @@ private:
         return fast_q5k(M) && dsv41_prefill_fast::can_dsv41_q5k_prefill_fp16(w.type, w.ptr, M, w.N, w.K);
     }
 
-    static bool try_project_q5k(sycl::queue& q, const Rank& rk, const DevWeight& w, float* y, int M) {
+    bool try_project_q5k(sycl::queue& q, const Rank& rk, const DevWeight& w, float* y, int M) const {
         return dsv41_prefill_fast::try_launch_dsv41_q5k_prefill_fp16(
-            q, w.ptr, rk.q5k_hf, rk.q5k_sx, y, M, w.N, w.K);
+            q, w.ptr, rk.q5k_hf, rk.q5k_sx, y, M, w.N, w.K, q5k_prefill_v2_);
     }
 
     static bool can_project_half(const DevWeight& w, const sycl::half* p, float* y, int M) {
@@ -1918,11 +1924,17 @@ private:
             static_assert(sizeof(sycl::half) * 2 == sizeof(float) && kQDim / 2 + kQDim / 32 <= kQDim);
             float* attn_sx = can_wo_b ? rk.q + size_t(M) * (kQDim / 2) : rk.q5k_sx;
             pf::launch_pack_f32_to_fp16_sum(q, attn, attn_hf, attn_sx, M, kQDim);
-            if (pf::try_launch_dsv41_q5k_grouped_woa_fp16(q, wo_a.ptr, attn_hf, attn_sx, cat,
+            const bool skip_cat_f32 = can_wo_b && q5k_prefill_v2_;
+            if (pf::try_launch_dsv41_q5k_grouped_woa_fp16(q, wo_a.ptr, attn_hf, attn_sx,
+                                                          skip_cat_f32 ? nullptr : cat,
                                                           can_wo_b ? rk.q5k_hf : nullptr,
-                                                          can_wo_b ? rk.q5k_sx : nullptr, M)) {
-                if (!can_wo_b || !try_project_q5k(q, rk, wo_b, out, M))
+                                                          can_wo_b ? rk.q5k_sx : nullptr, M, q5k_prefill_v2_)) {
+                if (!can_wo_b) {
                     project(q, wo_b, cat, out, M);
+                } else if (!try_project_q5k(q, rk, wo_b, out, M)) {
+                    if (skip_cat_f32) throw std::logic_error("DeepSeek41: Q5_K wo_b prefill rejected after null cat");
+                    project(q, wo_b, cat, out, M);
+                }
                 return;
             }
         }
@@ -2150,15 +2162,18 @@ private:
         return verify_rows_ > 0 || M == 1 || (balanced_mode_ ? balanced_fused_hits : row_invariant);
     }
 
-    // Each hit is scaled exactly once, in FP32, before the owner combines slots.
+    // Each hit is scaled exactly once, in FP32 (or clamped FP16 wire on direct P2P DPAS), before the owner combines slots.
     void run_local_experts(const Block& b, int M, int rank, const dsv41_ep::EpRankHit* hits, int n_hits,
-                           const float* x, float* out, const sycl::half* prepacked_x_hf = nullptr) {
+                           const float* x, float* out, const sycl::half* prepacked_x_hf = nullptr,
+                           sycl::half* out_hf = nullptr) {
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(rank)].q;
         Rank& rk = ranks[size_t(rank)];
         const ExpertBank& e = experts[size_t(b.il)][size_t(rank)];
         if (n_hits < 1 || n_hits > M * kTopK || M > max_chunk)
             throw std::runtime_error("DeepSeek41: invalid routed hit count");
+        if (!out && !out_hf)
+            throw std::logic_error("DeepSeek41: null routed expert output");
         const bool independent = independent_hits(M);
         auto can_fuse_type = [&](uint32_t t) {
             return dsv41_hits_iquant_supported(t) && (fuse_k23_hits || !dsv41_hits_k23_type(t));
@@ -2178,6 +2193,8 @@ private:
             throw std::logic_error("DeepSeek41: block " + std::to_string(b.il) +
                                    " routed bank cannot run on the XMX layout");
         const bool dpas_down = dpas_bank && dsv41_moe_dpas::is_dsv41_dpas_type(e.down.type);
+        if (out_hf && !dpas_down)
+            throw std::logic_error("DeepSeek41: FP16 routed MoE output requires DPAS gate/up/down");
         const bool dpas_fused_fallback = dpas_bank && !dpas_down && independent && fused_routed_hits &&
                                          can_fuse_type(e.down.type);
         const bool needs_scale = dpas_bank ? (!dpas_down && !dpas_fused_fallback) : !fuse_down;
@@ -2250,11 +2267,11 @@ private:
                 ? dsv41_moe_dpas::launch_dsv41_routed_moe_dpas_prepared(
                       q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch,
                       *prepared, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws,
-                      prepacked_x_hf, use_slm_a, use_rc4)
+                      prepacked_x_hf, use_slm_a, use_rc4, out_hf)
                 : dsv41_moe_dpas::launch_dsv41_routed_moe_dpas(
                       q, e.gate.type, e.gate.ptr, e.up.ptr, e.down.type, e.down.ptr, x, out, rk.ex_a_batch,
                       hits, n_hits, M, kLocalExperts, kFf, kEmbd, b.clamp_exp, rk.dpas_ws, rk.dpas_host_stage,
-                      prepacked_x_hf, use_slm_a, use_rc4);
+                      prepacked_x_hf, use_slm_a, use_rc4, out_hf);
             if (down_done != dpas_down)
                 throw std::logic_error("DeepSeek41: XMX routed MoE down contract mismatch at block " +
                                        std::to_string(b.il));
@@ -2435,6 +2452,16 @@ private:
         profile_end(q, bp_.router_top6_s);
         const auto shared = [&] {
             profile_end(q, bp_.ep_moe_s);
+            if (q5k_dual_shexp_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
+                fast_q5k_decode_ && M >= 1 && M <= 8 &&
+                b.sh_gate.type == GGML_Q5_K && b.sh_up.type == GGML_Q5_K &&
+                dsv41_prefill_fast::try_launch_dsv41_q5k_dual_shexp_decode(
+                    q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, b.clamp_shexp, M, kFf, kEmbd,
+                    q5k_decode_exact_order_)) {
+                project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
             const bool fast = fast_q8p(M);
             const auto* x = ep_comm->active_owner_x_hf();
             const bool gate_q5k = can_project_q5k(b.sh_gate, M);
@@ -2515,7 +2542,15 @@ private:
                 all_ranks_dpas_bank = false;
             }
         }
+        bool all_ranks_dpas_down = all_ranks_dpas_bank;
+        for (int r = 0; all_ranks_dpas_down && r < kRanks; ++r) {
+            const ExpertBank& e = experts[size_t(b.il)][size_t(r)];
+            if (!dsv41_moe_dpas::is_dsv41_dpas_type(e.down.type)) {
+                all_ranks_dpas_down = false;
+            }
+        }
         const bool fp16_pull = ep_fp16_pull_ && all_ranks_dpas_bank;
+        const bool fp16_combine = ep_fp16_combine_ && all_ranks_dpas_down;
         if (!fp16_pull) {
             ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
         }
@@ -2559,10 +2594,11 @@ private:
         };
         const auto plan = ep_comm->exchange_moe_ep6_prepared(
             b.owner, M, rk.cur, host_ids.data(), host_w.data(),
-            [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out, const sycl::half* x_hf) {
-                run_local_experts(b, M, rank, hits, n, x, out, x_hf);
+            [&](int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out,
+                const sycl::half* x_hf, sycl::half* out_hf) {
+                run_local_experts(b, M, rank, hits, n, x, out, x_hf, out_hf);
             },
-            rk.sh_out, rk.moe_out, shared, prepare_rank, place, fp16_pull);
+            rk.sh_out, rk.moe_out, shared, prepare_rank, place, fp16_pull, fp16_combine);
         if (hits_hist) {
             HitsPhaseHist& hp = hist_for(M);
             ++hp.moe_layers;
@@ -3119,7 +3155,11 @@ public:
         const int dspark_bit = (dspark_on() && dspark_xmx_packed_) ? (1 << 6) : 0;
         const int q5k_dec_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
                                  fast_q5k_decode_ && !q5k_decode_exact_order_) ? (1 << 7) : 0;
-        k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit | q5k_dec_bit;
+        const int fp16_comb_bit = (balanced_mode_ && moe_xmx_packed_ && ep_fp16_combine_) ? (1 << 8) : 0;
+        const int dual_sh_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
+                                 fast_q5k_decode_ && q5k_dual_shexp_) ? (1 << 9) : 0;
+        k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
+                      q5k_dec_bit | fp16_comb_bit | dual_sh_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
