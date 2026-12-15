@@ -134,7 +134,7 @@ of the 8,192-token window. A dash marks an unmeasured configuration.
 | Qwen3.8-27B | Q4_K_M | MTP | 53.9 | 85.0 | — | — |
 | Gemma-4 26B-A4B | UD-Q8_K_XL | MTP | 122.4 | 150.3 | — | — |
 | Ternary-Bonsai-2.5-27B | PTQ1_0 | MTP | 83.4 | — | — | — |
-| DeepSeek-V4.1-Flash | UD-IQ2_XXS | DSpark | — | — | — | 42.5 |
+| DeepSeek-V4.1-Flash-1017 | UD-IQ2_XXS | DSpark | — | — | — | 42.5 |
 
 Prompt choice matters. The one-card XeBit4 mean of **313.1** spans **207.63 to
 376.38 tokens/s** across those three prompts. The sweep skipped four-card
@@ -159,11 +159,20 @@ Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed o
 | Qwen3.8-27B Q4_K_M | 67.3 / — | 100.3 / — | — | — |
 | Gemma-4 26B-A4B UD-Q8_K_XL | 122.1 / — | 144.3 / — | — | — |
 | Ternary-Bonsai-2.5-27B PTQ1_0 | 82.4 / — | — | — | — |
-| DeepSeek-V4.1-Flash UD-IQ2_XXS | — | — | — | 69.5 / — |
+| DeepSeek-V4.1-Flash-1017 UD-IQ2_XXS | — | — | — | 69.5 / — |
 
 ![v2.0 Lossless and Balanced rates for Inkling, Qwen3.8, Gemma-4, Bonsai and DeepSeek-V4.1 on the tested card counts](docs/assets/arcane-v2.0-b70-qwen4-chart-flagship-multi-model-stack.png)
 
 </details>
+
+**DeepSeek-V4.1-Flash source benchmarks (6× B70 `EP=6`, through Wave-20Y)**
+
+| Model release | Weights &amp; Engram | Lossless (tok/s) | Balanced FP16 KV (tok/s) | Prefill &amp; HostCache |
+| --- | --- | --- | --- | --- |
+| [DeepSeek-V4.1-Flash-1214](docs/release-notes/arcane-v2.0y-deepseek41-1214-topk-dpas-hc-fuse-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | **49.1** mean (`50.6` code / `63.4` math / `33.3` prose) | **98.2** mean (`98.3` code / `129.7` math / `66.5` prose) | Balanced uncached `1,000.4` (`P256`) / `1,090.8` (`P2048`) / `1,056.8` (`P8192`); Lossless `126.2` (`P256`) / `95.2` (`P2048`); `HostCache` `9.6 ms` (`244×` Balanced, `2,281×` Lossless) |
+| [DeepSeek-V4.1-Flash-1017](docs/release-notes/arcane-v2.0k-deepseek41-kquant-prefill-1214-embd-receipts.json) | `UD-IQ2_XXS` (`Q5_K` NVMe Engram) + `DSpark-MXFP4` (`k=5`) | **53.4** (`code`; v2.0 sweep mean `42.5`) | **75.1** mean (v2.0 sweep `69.5`) | Balanced `686.6` (`P256`) / `667.9` (`P2048`) / `634.2` (`P8192`); Lossless `117.2` (`P256`) / `94.4` (`P2048`) |
+
+> Source builds also support **Unsloth `UD-IQ2_XXS` (v3.1)** + standalone lossless `MXFP8` NVMe Engram (`--ple`, GGML type `43`, verified CPU `0-ULP` in [Wave-20S](docs/release-notes/arcane-v2.0s-deepseek41-1214-mxfp8-engram-moe-m16-all-q5k-dec-hf-receipts.json) and [Wave-20X](docs/release-notes/arcane-v2.0x-deepseek41-1214-engram-fast-live-audio437-receipts.json)) and `AD-IQ1_M` (`Q4_K` Engram, [#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)); live multi-card runs on those checkpoints are pending.
 
 <details>
 <summary>Explore filled context and image inputs in separate development tests</summary>
@@ -195,8 +204,9 @@ The [current engine](arcane/README.md#supported-models) recognizes **18 GGUF arc
 | Qwen3.5 / 3.6 / 3.8, Ornith-1.5 | `qwen35`, `qwen35moe` | Q4_K_M, Q8_0 | Embedded `nextn` or external MTP. Images and video with a compatible projector. |
 | Ternary-Bonsai-2.5-27B | `qwen35` | Prism PTQ1_0 and PQ2_0 | Embedded MTP on one card. |
 | Gemma-4 26B-A4B, 12B, E4B | `gemma4` | Mixed GGUF including UD-Q8_K_XL | Matching assistant MTP. 12B supports images. |
-| GLM-4.7-Flash, DeepSeek-Coder-V2-Lite | `glm4moelite`, `deepseek2` | UD-Q4_K_XL, Q4_K_M | [Absorbed-latent FlashMLA](arcane/include/kernels/attention/xe2_mla_attn.hpp) and PromptLookup. |
-| DeepSeek-V4.1-Flash-1017 | `deepseek41` | UD-IQ2_XXS (6 shards + NVMe Q5_K Engram) | 6× B70 `EP=6` with `30/30` Level Zero IPC P2P and DSpark-MXFP4 (`--spec 5`). |
+| GLM-4.7-Flash, DeepSeek-Coder-V2-Lite | `glm4moelite`, `deepseek2` | UD-Q4_K_XL, Q4_K_M | [Absorbed-latent FlashMLA](arcane/include/kernels/attention/xe2_mla_attn.hpp) and PromptLookup (`1×` B70). |
+| DeepSeek-V4.1-Flash-1214 | `deepseek41` | `GSQ-RCO-IQ2_XXS`, `UD-IQ2_XXS`, `AD-IQ1_M` + 7-format NVMe Engram (incl. lossless `MXFP8` `--ple`) | 6× B70 `EP=6` with `30/30` Level Zero IPC P2P, `DSpark-BF16` (`--spec 5`), and `mmproj-BF16` vision. |
+| DeepSeek-V4.1-Flash-1017 | `deepseek41` | `UD-IQ2_XXS` (6 shards + NVMe `Q5_K` Engram) | 6× B70 `EP=6` with `30/30` Level Zero IPC P2P and `DSpark-MXFP4` (`--spec 5`). |
 | LFM3, LFM2 / 2.5, LFM2-VL | `lfm3`, `lfm2`, `lfm2moe` | NVFP4, Q8_0, Q2_K | PromptLookup. LFM2-VL supports images. |
 | Llama, Qwen2, Qwen3, Qwen3 MoE, Phi3, MiniCPM5 | `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Dense and MoE GGUF, including Q4_K_M | PromptLookup on one slot. |
 
