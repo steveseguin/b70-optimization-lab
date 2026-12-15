@@ -1,0 +1,367 @@
+{
+  "wave": "Wave-21I (Z157) \u2014 DeepSeek-V4.1-Flash-1214 Mode-Specific DSpark Cutoffs (Balanced 0.30 / Lossless 0.50: +4.83% Live Lossless 51.18 -> 53.65 tok/s, 100% 0-ULP) + Track A/B NO-GO Audit",
+  "version": "v2.1i",
+  "label": "arcane-v2.1i",
+  "timestamp_utc": "2026-12-15T23:12:24Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_commit": "adc4fa4968",
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+    "draft": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+    "cards": "0,1,2,3,4,5",
+    "tp": 6,
+    "ctx": 12288,
+    "kv": "f16",
+    "spec": 5
+  },
+  "binary": {
+    "b70_engine": {
+      "path": "arcane/build/b70_engine",
+      "bytes": 168428456,
+      "sha256": "9cf80da3f7f66c5de820901d63c30113a47aeb586bba9c0a77c930ae3aa41459"
+    },
+    "arcane_tokenizer": {
+      "path": "arcane/build/arcane_tokenizer",
+      "bytes": 325104,
+      "sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d"
+    },
+    "ze_info_audit": {
+      "zebins": 52,
+      "matched_kernels": 6504,
+      "bad_spills": 0
+    }
+  },
+  "step0_lossless_pmin_sweep": {
+    "pmin_0.30_w21h_baseline": {
+      "canon_mean_tok_s": 51.18,
+      "code": 55.48,
+      "math": 62.39,
+      "prose": 35.68,
+      "paris": 69.53,
+      "zero_ulp": true,
+      "faults": 0
+    },
+    "pmin_0.50_w21h_winner": {
+      "canon_mean_tok_s": 53.58,
+      "delta_pct": 4.69,
+      "code": 58.83,
+      "math": 64.31,
+      "prose": 37.59,
+      "paris": 69.54,
+      "accept_pct": 72.0,
+      "tokens_per_step": 2.86,
+      "zero_ulp": true,
+      "faults": 0
+    },
+    "pmin_0.55": {
+      "canon_mean_tok_s": 52.89,
+      "code": 58.05,
+      "math": 63.28,
+      "prose": 37.34,
+      "paris": 69.37,
+      "verify_steps": 285,
+      "drafted": 698,
+      "accepted": 506,
+      "accept_pct": 72.5,
+      "tokens_per_step": 2.78,
+      "draft_s": 1.982,
+      "verify_s": 13.598,
+      "zero_ulp": true,
+      "faults": 0
+    },
+    "pmin_0.60": {
+      "canon_mean_tok_s": 52.79,
+      "code": 57.66,
+      "math": 62.99,
+      "prose": 37.71,
+      "paris": 69.2,
+      "verify_steps": 289,
+      "drafted": 671,
+      "accepted": 502,
+      "accept_pct": 74.8,
+      "tokens_per_step": 2.74,
+      "draft_s": 2.015,
+      "verify_s": 13.565,
+      "zero_ulp": true,
+      "faults": 0
+    },
+    "pmin_0.65": {
+      "canon_mean_tok_s": 52.11,
+      "code": 56.32,
+      "math": 62.27,
+      "prose": 37.74,
+      "paris": 69.39,
+      "verify_steps": 295,
+      "drafted": 657,
+      "accepted": 496,
+      "accept_pct": 75.5,
+      "tokens_per_step": 2.68,
+      "draft_s": 2.056,
+      "verify_s": 13.653,
+      "zero_ulp": true,
+      "faults": 0
+    }
+  },
+  "track_c_mode_specific_pmin": {
+    "author": "Codex Astra 6.3 (high, adc4fa4968) + Gemini 4 Carbon Pro audit (3b914107: CLEAN 0 P0 / 0 P1 / 3 non-blocking P2)",
+    "files": [
+      "arcane/src/models/deepseek41_verify_width.hpp",
+      "arcane/src/models/deepseek41_dspark.hpp",
+      "arcane/src/models/deepseek41_graph.hpp",
+      "arcane/tests/test_deepseek41_dspark_verify_cap_cpu.cpp"
+    ],
+    "defaults": {
+      "balanced_p_min": 0.3,
+      "lossless_p_min": 0.5
+    },
+    "override_precedence": "B70_DSV41_DSPARK_LOSSLESS_PMIN overrides Lossless cutoff cleanly (strict [0,1]); else explicit non-empty B70_DSV41_DSPARK_PMIN applies to both modes; else Balanced=0.30, Lossless=0.50",
+    "offline_gates": [
+      "test_deepseek41_dspark_verify_cap_cpu.cpp (-O2 -Werror): 2314 CPU cases PASS",
+      "test_deepseek41_dspark_verify_cap_cpu.cpp (-O1 -g -fsanitize=address,undefined): 2314/2314 PASS",
+      "test_dsv41_dspark_gpu.cpp (-DB70_SHARED_HOST_ONLY -O2 -Werror): 41/41 PASS",
+      "icpx -fsycl -fsycl-targets=intel_gpu_bmg_g21 -Werror -fsyntax-only mla_moe_tu.cpp & b70_engine.cpp: PASS (0 warnings)",
+      "icpx -fsycl -fsycl-targets=intel_gpu_mtl_u -DB70_XE_LPG=1 -fsyntax-only mla_moe_tu.cpp: PASS",
+      "tools/analyze_arcane_tu_coupling.py --check: 0 boundary violations"
+    ]
+  },
+  "live_6x_b70_verification": {
+    "lossless_default": {
+      "load_wall_s": 37.5,
+      "canon_mean_tok_s": 53.65,
+      "delta_vs_w21g_pct": 4.85,
+      "canon": {
+        "code": {
+          "decode_tok_s": 58.92,
+          "decode_ms": 4344.51,
+          "decode_steps": 256,
+          "prefill_ms": 375.83,
+          "sha16": "656d6261e889d554"
+        },
+        "math": {
+          "decode_tok_s": 64.43,
+          "decode_ms": 3973.2,
+          "decode_steps": 256,
+          "prefill_ms": 506.49,
+          "sha16": "d1ced34657f571d9"
+        },
+        "prose": {
+          "decode_tok_s": 37.6,
+          "decode_ms": 6807.8,
+          "decode_steps": 256,
+          "prefill_ms": 306.74,
+          "sha16": "59adfd95ae546108"
+        },
+        "paris": {
+          "decode_tok_s": 69.53,
+          "decode_ms": 115.05,
+          "decode_steps": 8,
+          "prefill_ms": 96.04,
+          "sha16": "70a012834451e580"
+        }
+      },
+      "banner_lines": [
+        "[DeepSeek41] DSpark DeepSeek-V4.1-Flash-1214-DSpark.gguf: k=5 p_min_balanced=0.300 p_min_lossless=0.500 min_nd=1 tail_from=3 tail_p_min=0 conf_stats=1 | rank 5 2.318 GiB, other ranks <= 1.156 GiB | 2.4 s | MemAvailable 5806 MiB",
+        "[DeepSeek41] DSpark BF16 -> Q8P shadow: rank 5, 572 MiB",
+        "[DeepSeek41] DSpark mode=balanced p_min=0.300",
+        "[DeepSeek41] DSpark mode=lossless p_min=0.500",
+        "[DeepSeek41] DSpark conf_stats: drafts=412 observations=412 mean_conf=0.7548,0.6645,0.5848,0.5285,0.4865 samples=412,411,409,404,404 verified=412,281,223,187,161 accepted=308,200,161,122,100 proposed_hist=0,131,58,36,26,161 accepted_hist=104,108,39,39,22,100"
+      ],
+      "conf_stats": {
+        "drafts": 412,
+        "observations": 412,
+        "mean_conf": [
+          0.7548,
+          0.6645,
+          0.5848,
+          0.5285,
+          0.4865
+        ],
+        "samples": [
+          412,
+          411,
+          409,
+          404,
+          404
+        ],
+        "verified": [
+          412,
+          281,
+          223,
+          187,
+          161
+        ],
+        "accepted": [
+          308,
+          200,
+          161,
+          122,
+          100
+        ],
+        "proposed_hist": [
+          0,
+          131,
+          58,
+          36,
+          26,
+          161
+        ],
+        "accepted_hist": [
+          104,
+          108,
+          39,
+          39,
+          22,
+          100
+        ],
+        "raw": "[DeepSeek41] DSpark conf_stats: drafts=412 observations=412 mean_conf=0.7548,0.6645,0.5848,0.5285,0.4865 samples=412,411,409,404,404 verified=412,281,223,187,161 accepted=308,200,161,122,100 proposed_hist=0,131,58,36,26,161 accepted_hist=104,108,39,39,22,100"
+      },
+      "spec_dspark": {
+        "k": 5,
+        "verify_steps": 412,
+        "drafted": 1264,
+        "accepted": 891,
+        "accept_pct": 70.5,
+        "tokens_per_step": 3.16,
+        "empty_drafts": 0,
+        "rejects": 0,
+        "draft_s": 2.793,
+        "verify_s": 19.424,
+        "inject_rows": 1603,
+        "inject_s": 0.053,
+        "raw": "[DeepSeek41] spec dspark(k=5): 412 verify steps, 1264 drafted, 891 accepted (70.5%), 3.16 tokens/step, 0 empty drafts (0 reject) | draft 2.793 s, verify 19.424 s, inject 1603 rows 0.053 s"
+      },
+      "warn_lines": 0,
+      "total_new_gpu_faults": 0
+    },
+    "balanced_default": {
+      "load_wall_s": 38.11,
+      "canon_mean_tok_s": 98.09,
+      "canon": {
+        "code": {
+          "decode_tok_s": 108.34,
+          "decode_ms": 2363.04,
+          "decode_steps": 256,
+          "prefill_ms": 124.94,
+          "sha16": "9b47f38e7411a482"
+        },
+        "math": {
+          "decode_tok_s": 125.29,
+          "decode_ms": 2043.34,
+          "decode_steps": 256,
+          "prefill_ms": 116.31,
+          "sha16": "4efc65677fbd5825"
+        },
+        "prose": {
+          "decode_tok_s": 60.64,
+          "decode_ms": 4221.72,
+          "decode_steps": 256,
+          "prefill_ms": 119.55,
+          "sha16": "d138fd5cb07b4508"
+        },
+        "paris": {
+          "decode_tok_s": 120.61,
+          "decode_ms": 66.33,
+          "decode_steps": 8,
+          "prefill_ms": 56.76,
+          "sha16": "70a012834451e580"
+        }
+      },
+      "prefill": {
+        "p2048_raw_ms": [
+          1749.5,
+          1609.8
+        ],
+        "p2048_ms_med": 1679.65,
+        "p2048_tok_s_med": 1219.3,
+        "p2048_sha16": "c02158340f92e73a",
+        "p8192_ms": 6662.71,
+        "p8192_tok_s": 1229.53,
+        "p8192_sha16": "76dadf593b9fd157"
+      },
+      "banner_lines": [
+        "[DeepSeek41] DSpark DeepSeek-V4.1-Flash-1214-DSpark.gguf: k=5 p_min_balanced=0.300 p_min_lossless=0.500 min_nd=1 | rank 5 2.318 GiB, other ranks <= 1.156 GiB | 2.4 s | MemAvailable 5899 MiB",
+        "[DeepSeek41] DSpark BF16 -> Q8P shadow: rank 5, 572 MiB",
+        "[DeepSeek41] DSpark mode=balanced p_min=0.300"
+      ],
+      "spec_dspark": {
+        "k": 5,
+        "verify_steps": 261,
+        "drafted": 908,
+        "accepted": 539,
+        "accept_pct": 59.4,
+        "tokens_per_step": 3.07,
+        "empty_drafts": 0,
+        "rejects": 0,
+        "draft_s": 1.24,
+        "verify_s": 7.778,
+        "inject_rows": 1379,
+        "inject_s": 0.01,
+        "raw": "[DeepSeek41] spec dspark(k=5): 261 verify steps, 908 drafted, 539 accepted (59.4%), 3.07 tokens/step, 0 empty drafts (0 reject) | draft 1.240 s, verify 7.778 s, inject 1379 rows 0.010 s"
+      },
+      "warn_lines": 0,
+      "total_new_gpu_faults": 0
+    },
+    "overrides": {
+      "lossless_pmin_0.30_compat": {
+        "code_tok_s": 55.44,
+        "code_sha16": "656d6261e889d554",
+        "banner_lines": [
+          "[DeepSeek41] DSpark DeepSeek-V4.1-Flash-1214-DSpark.gguf: k=5 p_min_balanced=0.300 p_min_lossless=0.300 min_nd=1 | rank 5 2.318 GiB, other ranks <= 1.156 GiB | 2.5 s | MemAvailable 7562 MiB"
+        ],
+        "total_new_gpu_faults": 0
+      },
+      "lossless_pmin_0.30_and_lossless_pmin_0.50": {
+        "code_tok_s": 58.79,
+        "code_sha16": "656d6261e889d554",
+        "banner_lines": [
+          "[DeepSeek41] DSpark DeepSeek-V4.1-Flash-1214-DSpark.gguf: k=5 p_min_balanced=0.300 p_min_lossless=0.500 min_nd=1 | rank 5 2.318 GiB, other ranks <= 1.156 GiB | 2.4 s | MemAvailable 7518 MiB"
+        ],
+        "total_new_gpu_faults": 0
+      }
+    }
+  },
+  "runtime_checks": {
+    "o_mode_roundtrip_0_1_0": {
+      "lossless0_tok_s": 58.92,
+      "lossless0_sha16": "656d6261e889d554",
+      "balanced_tok_s": 108.67,
+      "balanced_sha16": "9b47f38e7411a482",
+      "lossless_rt_tok_s": 58.1,
+      "lossless_rt_sha16": "656d6261e889d554",
+      "warn_lines": 0
+    },
+    "lossless_spec0": {
+      "code_tok_s": 32.47,
+      "code_sha16": "656d6261e889d554"
+    },
+    "lossless_no_p2p": {
+      "p2p_edges": "0/30",
+      "code_tok_s": 50.99,
+      "code_sha16": "656d6261e889d554"
+    },
+    "hostcache_p2048": {
+      "cold_ms": 1772.05,
+      "hot_ms": 9.67,
+      "restored": 2048,
+      "speedup_x": 183.25,
+      "sha16": "e5ea8b706d624fae",
+      "mode0_miss_restored": 0,
+      "mode1_rehit_restored": 2048
+    }
+  },
+  "reverted_no_gos_wave_21i": [
+    {
+      "wave": "Wave-21I Track A",
+      "author": "Claude Opus 5.5 (xhigh) on Card 4",
+      "target": "Balanced decode wq_b (GGML_Q5_K, M=1..8) + fused rope_last64 epilogue (xe2_dsv41_wqb_dec.hpp)",
+      "result": "Confirmed live wq_b uses K=1280 (kQLora=1280, not 1536) and existing rms_norm_f32+q5k_decode+rope_last64 already runs at 460-474 GB/s (62.53 us M=4, 65.49 us M=6, 129.5 us combined for 28.8 MB), making 1.25x (~610 GB/s) past B70 608 GB/s DRAM spec; Candidate 1 (252/252 cos=1.0000000000 max_rel<=3.2e-7, 12/12 grf=128 spill=0, 0 faults) measured 0.907x (K=1280) and 0.946x (K=1536) on Card-4 cold-DRAM ABBA (137.5 MiB ring). Cleanly deleted."
+    },
+    {
+      "wave": "Wave-21I Track B",
+      "author": "Kimi K3.1 Pro Highspeed (high) on Card 5",
+      "target": "0-ULP Lossless attend_and_update_window M=1..6 optimization (xe2_dsv41_mla_lossless_fast.hpp)",
+      "result": "Candidate 1 failed bitwise memcmp==0 (bd869ec8 vs bd869ec6); Candidates 2 & 3 (staged window + 4-row / 8-row V unroll & prefetch) passed all 240 cases / 480 output+ring memcmp==0 checks (grf=128 spill=0, 0 faults) but achieved only 1.021x-1.060x at M=4..6 (missing 1.35x gate because 0-ULP ascending-j V reduction order strictly serializes accumulation). Cleanly deleted."
+    }
+  ]
+}
