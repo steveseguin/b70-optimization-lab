@@ -6690,6 +6690,13 @@ class TtsHelper(_AudioProcess):
             return data
 
 
+def _nonnegative_int(value: str) -> int:
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer (0 disables the limit)")
+    return n
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
@@ -6733,6 +6740,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
     ap.add_argument("--slots", type=int, default=1, help="Wide-batch slot count 1..64 (>1 enables continuous wide-batching)")
+    ap.add_argument("--max-in-flight", type=_nonnegative_int, default=0, metavar="N",
+                    help="Limit running plus queued generation requests across all replicas (default 0: unlimited)")
     ap.add_argument("--dflash", default="", help="Native Qwen4 DFlash-2 drafter directory (qwen4exp; --slots 1..8, no --mtp > 0)")
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
                     help="Maximum drafts per step (1..7 for Qwen4 or Inkling-2 DFlash-2, 1..4 for Gemma-4 or Qwen3.5-family MTP, "
@@ -7364,6 +7373,45 @@ def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict 
     return event
 
 
+_GENERATION_PATHS = frozenset({
+    "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages",
+    "/api/chat", "/api/generate",
+})
+
+
+class AdmissionLimiter:
+    """One permit per HTTP request, independent of replica selection and transfers."""
+
+    def __init__(self, limit: int) -> None:
+        if limit <= 0:
+            raise ValueError("Admission limit must be positive")
+        self.limit = limit
+        self._in_flight = 0
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def admit(self):
+        with self._lock:
+            accepted = self._in_flight < self.limit
+            if accepted:
+                self._in_flight += 1
+        try:
+            yield accepted
+        finally:
+            if accepted:
+                with self._lock:
+                    self._in_flight -= 1
+
+    def health_summary(self) -> dict[str, Any]:
+        with self._lock:
+            current = self._in_flight
+        return {
+            "max_in_flight": self.limit,
+            "in_flight_admitted": current,
+            "admission": {"enabled": True, "max_in_flight": self.limit, "in_flight": current},
+        }
+
+
 class ThreadingHTTPServer(_ThreadingHTTPServer):
     # ThreadingMixIn tracks non-daemon threads and joins them in server_close.
     daemon_threads = False
@@ -7413,7 +7461,9 @@ def make_http_handler(
     cors_origins: str | None = None,
     prefix_cache_dir: str | None = None,
     prefix_cache_max_bytes: int | None = None,
+    max_in_flight: int = 0,
 ) -> type[BaseHTTPRequestHandler]:
+    admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
     primary_eng = pool.primary.engine
     if isinstance(tts_helper, str):
         tts_helper = TtsHelper.from_spec(tts_helper) if tts_helper else None
@@ -7517,7 +7567,8 @@ def make_http_handler(
                 self.send_header("Access-Control-Expose-Headers",
                                  "X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                                  "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
-                                 "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend")
+                                 "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
+                                 + (", Retry-After, X-Arcane-Admission" if admission else ""))
             super().end_headers()
 
         def do_OPTIONS(self) -> None:
@@ -7532,7 +7583,8 @@ def make_http_handler(
                     if failure == "context_length_exceeded":
                         errors["context_length_exceeded"] += 1
                     errors["last_error"] = f"HTTP {code} {failure or 'request_error'}"
-            raw = (json.dumps(obj) + "\n").encode("utf-8")
+            raw = (json.dumps(obj, separators=(",", ":")) if failure == "server_busy"
+                   else json.dumps(obj) + "\n").encode("utf-8")
             self._send_body(code, raw, "application/json", extra_headers)
 
         def _send_body(self, code: int, raw: bytes, content_type: str,
@@ -7620,6 +7672,7 @@ def make_http_handler(
                     "native_video": vision_helper is None and _native_video_enabled(primary_eng),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
+                    **(admission.health_summary() if admission else {}),
                     **client_features(phealth, ready),
                 })
                 return
@@ -7692,10 +7745,50 @@ def make_http_handler(
             self._json(200, result)
 
         def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            if admission is None or path not in _GENERATION_PATHS:
+                return self._post(path)
+
+            # _post writes the entire response synchronously, including stream
+            # callbacks and the final flush. Cover early validation and cleanup too.
+            with admission.admit() as accepted:
+                if accepted:
+                    return self._post(path)
+                message = "Generation capacity is full."
+                if path == "/v1/messages":
+                    error = {"type": "error", "error": {"type": "overloaded_error", "message": message}}
+                elif path.startswith("/api/"):
+                    error = {"error": message}
+                else:
+                    error = {"error": {"code": "server_busy", "message": message}}
+                self._json(503, error, {"Retry-After": "1", "X-Arcane-Admission": "rejected"},
+                           failure="server_busy")
+                self._discard_upload()
+
+        def _discard_upload(self) -> None:
+            # The 503 is already on the wire. Closing with unread data can reset
+            # a large POST before a send-then-read client sees that response.
+            # Discard in small chunks with a deadline so a stalled sender cannot
+            # keep the request thread around for the full socket timeout.
+            if not isinstance(getattr(self, "connection", None), socket.socket):
+                return
+            with suppress(OSError, ValueError):
+                remaining = int(self.headers.get("Content-Length") or 0)
+                deadline = time.monotonic() + 1
+                while remaining > 0:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        break
+                    self.connection.settimeout(timeout)
+                    chunk = self.rfile.read1(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+
+        def _post(self, path: str) -> None:
             clock = _GenerationClock(time.perf_counter_ns())
             ollama = self.path in ("/api/chat", "/api/show", "/api/generate")
             ollama_generate = self.path == "/api/generate"
-            path = urlsplit(self.path).path
             anthropic = path == "/v1/messages"
             transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
             speech = path in ("/v1/audio/speech", "/audio/speech")
@@ -7752,7 +7845,13 @@ def make_http_handler(
                     else:
                         self._json(200, {"text": text})
                     return
-                req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                raw = self.rfile.read(length)
+                if admission and path in _GENERATION_PATHS and len(raw) != length:
+                    # An early EOF can leave a valid JSON prefix, even an empty
+                    # prompt. Release admission without launching abandoned work.
+                    raise ChatRequestError("Truncated request body")
+                req = json.loads(raw.decode("utf-8") or "{}")
+                del raw
                 if not isinstance(req, dict):
                     raise ChatRequestError("Request must be a JSON object")
                 if checkpoint:
@@ -8666,6 +8765,7 @@ def main(argv: list[str] | None = None) -> int:
             video_audio=args.video_audio,
             tts_helper=tts_helper,
             cors_origins=args.cors_origins,
+            max_in_flight=args.max_in_flight,
             prefix_cache_dir=args.prefix_cache_dir,
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
         )

@@ -234,10 +234,11 @@ def _configure_dashboard_launch(plan: LaunchPlan, payload: dict[str, Any], arch:
 class DaemonController:
     """Thread-safe multi-card controller owning a pool of concurrent model slots + smart routing."""
 
-    def __init__(self, host: str, port: int, auto_switch: bool = False):
+    def __init__(self, host: str, port: int, auto_switch: bool = False, max_in_flight: int = 0):
         self.host = host
         self.port = port
         self.auto_switch = auto_switch
+        self.max_in_flight = max_in_flight
         self.lock = threading.RLock()
         self.closing = threading.Event()
         self.slots: dict[str, ManagedSlot] = {}
@@ -488,6 +489,9 @@ class DaemonController:
         model_query = str(payload.get("model") or "").strip()
         if not model_query:
             raise ValueError("Missing 'model' field")
+        max_in_flight = payload.get("max_in_flight", self.max_in_flight)
+        if type(max_in_flight) is not int or max_in_flight < 0:
+            raise ValueError("max_in_flight must be a nonnegative integer")
         use_vision = payload.get("use_vision", "auto")
         if type(use_vision) is not bool and use_vision != "auto":
             raise ValueError("use_vision must be a boolean or 'auto'")
@@ -630,6 +634,12 @@ class DaemonController:
                 if retained_cards.intersection(plan.reserved_cards):
                     raise ValueError("Selected cards are in use by another loaded slot")
                 _configure_dashboard_launch(plan, payload, entry.architecture or "")
+                if max_in_flight:
+                    cmd = plan.command
+                    if (len(cmd) < 2 or Path(cmd[1]).name != "universal_server.py"
+                            or not _server_supports_flag(Path(cmd[1]), "--max-in-flight")):
+                        raise ValueError("--max-in-flight requires an Arcane universal server that supports it")
+                    cmd.extend(["--max-in-flight", str(max_in_flight)])
                 wait_ready_s = float(payload.get("timeout_s") or 300.0)
                 self._ensure_open()
                 for old in replacing:
@@ -754,6 +764,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        admission_rejected = False
 
         def parse_request(self) -> bool:
             # OPTIONS has no model body. Use the primary slot until we route an actual request.
@@ -792,7 +803,8 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     self.send_header("Access-Control-Expose-Headers",
                                      "X-B70-Slot, X-B70-Model, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                                      "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, X-Arcane-Audio-Sample-Format, "
-                                     "X-Arcane-Audio-Voice, X-Arcane-Audio-Backend")
+                                     "X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
+                                     + (", Retry-After, X-Arcane-Admission" if self.admission_rejected else ""))
             super().end_headers()
 
         def do_OPTIONS(self) -> None:
@@ -991,7 +1003,13 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         fwd_headers[k] = v
                 if body is not None:
                     fwd_headers["Content-Length"] = str(len(body))
-                conn.request(method, upstream_path or self.path, body=body, headers=fwd_headers)
+                try:
+                    conn.request(method, upstream_path or self.path, body=body, headers=fwd_headers)
+                except (BrokenPipeError, ConnectionResetError):
+                    # A full server can send its 503 and close while we are still
+                    # uploading media. Read that response below, never replay the POST.
+                    if conn.sock is None or not (is_completion or (method == "POST" and path_only == "/v1/responses")):
+                        raise
                 if streaming and (is_completion or speech):
                     # Capture the socket before getresponse() detaches a Connection: close response.
                     watch_done = threading.Event()
@@ -1012,6 +1030,10 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         ct = v.lower()
                     if kl == "content-length":
                         has_cl = True
+                    if kl == "x-arcane-admission" and resp.status == 503 and v == "rejected":
+                        # Upstream CORS is stripped above. Expose the forwarded
+                        # rejection and retry delay under the daemon's policy.
+                        self.admission_rejected = True
                     self.send_header(k, v)
                 self.send_header("X-B70-Model", active_model)
                 self.send_header("X-B70-Slot", slot.name)
@@ -1241,11 +1263,12 @@ def run_daemon(
     auto_switch: bool = False,
     api_key: str | None = None,
     allow_unauthenticated: bool = False,
+    max_in_flight: int = 0,
 ) -> int:
     key = daemon_api_key(api_key)
     if not daemon_bind_allowed(host, key, allow_unauthenticated):
         return 2
-    ctrl = DaemonController(host=host, port=port, auto_switch=auto_switch)
+    ctrl = DaemonController(host=host, port=port, auto_switch=auto_switch, max_in_flight=max_in_flight)
     server_type = _IPv6HTTPServer if ":" in host else ThreadingHTTPServer
     server = server_type((host, port), make_handler(ctrl, key))
     server.daemon_threads = True

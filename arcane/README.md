@@ -228,6 +228,39 @@ the calls streamed as `delta.tool_calls`.
 | `POST /v1/sessions/checkpoints` | [Inspect or manage disk checkpoints](#switching-sessions-over-http) on the primary worker. |
 | `GET /ui` | The [b70d dashboard](../cli/b70_cli/dashboard.py) served by `b70 serve` shows model capabilities, helper presets and a drag-and-drop media tester. Direct `universal_server.py` launches expose the APIs only. |
 
+### Limit running and queued requests
+
+Add `--max-in-flight N` to `b70 serve` or `universal_server.py`. The default
+is `0` (unlimited). A positive limit counts each generation request once across
+all replicas, from admission through the last response write. For example,
+`b70 serve qwen3.5-4b --slots 1 --max-in-flight 3` allows one generation to
+run while two wait. Health, model discovery, session management and standalone
+audio endpoints remain available when the limit is full.
+
+`b70d` applies the limit separately to each model server it launches. Later
+loads inherit the daemon setting. Use `b70 load` or `b70 switch` with
+`--max-in-flight N` to override it for one model, or `--max-in-flight 0` to
+disable it. The corresponding `/admin/models/load` field is `max_in_flight`.
+If the installed server lacks this option, `b70d` refuses the requested
+limit before replacing a loaded model. Use a [current build](#use-your-build-with-b70).
+
+When full, Arcane returns **HTTP 503** with `Retry-After: 1`,
+`X-Arcane-Admission: rejected` and an `application/json` error, even for
+`"stream": true`. The header confirms that generation never started. Clients
+can retry after at least one second with bounded backoff. A 503 without that
+header, a timeout or a broken stream leaves the outcome uncertain.
+OpenAI clients receive `error.code: server_busy`, Anthropic clients receive
+`error.type: overloaded_error` and Ollama clients receive a string in `error`.
+The same capacity check applies to `POST /v1/responses`, which otherwise
+returns 404 because this server does not implement the Responses API.
+
+With the limit enabled, `GET /health` adds `max_in_flight` and
+`in_flight_admitted`, also available as `admission.max_in_flight` and
+`admission.in_flight` with `admission.enabled` set to `true`. The admitted
+count includes requests preparing media before worker selection. The existing
+`in_flight` counts replica reservations. These admission fields are absent
+when the limit is disabled.
+
 ### Constrained JSON
 
 Use the [current engine and server](#use-your-build-with-b70). Check

@@ -253,6 +253,13 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     p.add_argument("--port", type=int, default=default_port, help=port_help)
 
 
+def _nonnegative_int(value: str) -> int:
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer (0 disables the limit)")
+    return n
+
+
 def _http_options(args: argparse.Namespace) -> dict[str, Any]:
     """Keep worker options identical for direct, detached and daemon launches."""
     return {name: getattr(args, name) for name in (
@@ -647,6 +654,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if http_options and not args.model:
         flag = next(iter(http_options)).replace("_", "-")
         raise ValueError(f"--{flag} requires an initial model for serve")
+    if args.max_in_flight:
+        http_options["max_in_flight"] = args.max_in_flight
     if not args.model and (
         args.tool_dialect != "auto"
         or args.strict_params
@@ -825,6 +834,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         port=args.port,
         initial_load=initial_load,
         auto_switch=args.auto_switch,
+        max_in_flight=args.max_in_flight,
         api_key=key,
         allow_unauthenticated=args.allow_unauthenticated,
     )
@@ -877,6 +887,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "video_audio": bool(getattr(args, "video_audio", False)),
         **_http_options(args),
     }
+    if args.max_in_flight is not None:
+        payload["max_in_flight"] = args.max_in_flight
     res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
     slots = res.get("slots") or ([res["active"]] if res.get("active") else [])
     target_slot = payload.get("slot")
@@ -1394,6 +1406,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_srv.add_argument("model", nargs="?", default=None, help="Optional initial model to load at startup.")
     _add_launch_args(p_srv)
+    p_srv.add_argument("--max-in-flight", type=_nonnegative_int, default=0, metavar="N",
+                       help="Limit running plus queued generations per Arcane model server across all its replicas "
+                            "(default 0: unlimited). Applies to later model loads too.")
     p_srv.add_argument("--auto-switch", action="store_true", help="Auto-swap models on OpenAI /v1/* requests.")
     p_srv.add_argument("--api-key", help="Require this bearer token on API and control routes (or set B70_API_KEY).")
     p_srv.add_argument("--allow-unauthenticated", action="store_true",
@@ -1413,6 +1428,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_load.add_argument("--alias", default=None, help="Slot/router alias name (e.g. 'fast', 'code').")
     _add_launch_args(p_load, default_port=None)
     p_load.set_defaults(func=cmd_switch, keep_existing=True)
+    for subparser in (p_sw, p_load):
+        subparser.add_argument("--max-in-flight", type=_nonnegative_int, metavar="N",
+                               help="Override the daemon's generation limit for this model (0: unlimited).")
 
     p_un = sub.add_parser("unload", help="Unload one model slot (or 'all') without stopping b70d.")
     p_un.add_argument("slot", nargs="?", default="all", help="Slot name or 'all' (default: all).")
