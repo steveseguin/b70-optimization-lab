@@ -18,6 +18,8 @@
 //   B70_DSV41_EP_GATHER_RUNS=0 restores one owner gather copy per hit.
 //   B70_DSV41_CAND_SHARE=0 restores independent candidate exports for the two mirrors.
 //   B70_DSV41_EP_OVERLAP=0 restores waited dispatch and per-rank gather fences.
+//   B70_DSV41_EP_PREPACK_META=0 prepares peer metadata after the phase and activation waits.
+//   B70_DSV41_EP_EARLY_SLOTMAP=0 uploads large direct slot maps after the experts.
 //   B70_DSV41_EP_PARALLEL_PULL=0 pairs each pull with its local expert submission.
 //   B70_DSV41_EP_LARGE_DIRECT_COMBINE=0 restores the gather above 96 slots.
 //   Queues sharing one SYCL context (the --single-card 6-queue test) use direct device copies unless mode 0.
@@ -513,6 +515,20 @@ inline bool ep6_direct_hits_readable(const Ep6RoutePlan& plan, int owner, const 
         if (n > 8192 || (r != owner && n && !peer_ok[r])) return false;
     }
     return true;
+}
+
+// Both the inline map and the large pageable map use the same rank-local hit order.
+// ep6_direct_hits_readable bounds the hit index to 13 bits before packing.
+template <int TopK, class Set>
+inline void pack_ep6_direct_slots(const Ep6RoutePlan& plan, Set set) {
+    static_assert(TopK == kTopK || TopK == kDsparkTopK);
+    for (int r = 0; r < kEpRanks; ++r) {
+        const auto& hits = plan.rank_hits[r];
+        for (size_t j = 0; j < hits.size(); ++j) {
+            const int slot = hits[j].token_idx * TopK + hits[j].slot_idx;
+            set(slot, uint16_t((uint16_t(r) & 7u) | (uint16_t(j) << 3)));
+        }
+    }
 }
 
 struct EpDirectSlotMap96 {
@@ -1621,6 +1637,8 @@ public:
 
     sycl::queue& queue(int r) const { return q(r); }
     bool overlap_enabled() const noexcept { return overlap_; }
+    bool prepack_meta_enabled() const noexcept { return prepack_meta_; }
+    bool early_slotmap_enabled() const noexcept { return early_slotmap_; }
     // Borrowed only while on_owner_ready submits work on the in-order owner queue.
     const sycl::half* active_owner_x_hf() const noexcept { return active_owner_x_hf_; }
     bool parallel_pull_enabled() const noexcept { return parallel_pull_; }
@@ -1884,6 +1902,8 @@ public:
 
     // A seven-argument callback also receives x_hf and out_hf. Exactly one
     // output is non-null. Staged exchanges always require FP32 hit rows.
+    // Peer preparation may precede the phase fence. It may use the host hits
+    // and rank-local metadata only, never activation or hit buffers.
     template <class Fn, class OnOwnerReady, class PrepareRank>
     Ep6RoutePlan exchange_moe_ep6_prepared(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                            const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
@@ -1952,8 +1972,8 @@ public:
     // issue, so a matching fp16_x_pull exchange skips its pack. Same safety
     // invariants as the FP32 path: every earlier reader of off_norm_x_[target_ph]
     // (peer pulls and run() two exchanges ago) finished before that exchange
-    // returned, because exchange_impl drains every active peer queue and qo before
-    // its combine. A mismatched exchange (FP32 wire, other owner/src/M or phase)
+    // returned, because exchange_impl drains every active peer queue and qo
+    // before returning. A mismatched exchange (FP32 wire, other owner/src/M or phase)
     // ignores the buffer and repacks or recopies on the same in-order queue.
     bool try_enqueue_preexport_x_half(int owner_rank, const float* owner_norm_x_dev, int M) {
         reset_preexport_state();
@@ -2386,11 +2406,36 @@ private:
                 run_local_experts(r, hits.data(), n, x, out);
             }
         };
+        const auto prepare_peers = [&] {
+            for (int r = 0; r < kEpRanks; ++r) {
+                if (r != owner_rank && active(r))
+                    prepare_local_experts(r, plan.rank_hits[r].data(), static_cast<int>(plan.rank_hits[r].size()));
+            }
+        };
+        const bool needs_map = can_direct && large;
+        const bool early_map = early_slotmap_ && needs_map;
+        auto* d_slot_map = reinterpret_cast<uint16_t*>(own(owner_rank) + off_gather_[ph]);
+        const auto pack_host_map = [&] {
+            pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) { host_slot_map_[size_t(slot)] = e; });
+        };
+        const auto upload_map = [&] {
+            // NEO 26.44: enter with qo drained, and finish this pageable copy
+            // before reusing host_slot_map_ or submitting another pageable copy.
+            qo.memcpy(d_slot_map, host_slot_map_.data(), slots * sizeof(uint16_t));
+            qo.wait_and_throw();
+        };
         try {
             const double tp_pre0 = profile_ep_ ? now_s() : 0.0;
+            // Previous experts have drained (including any GPU route). Pending
+            // combines read device hits and maps, never peer metadata or the host map.
+            if (prepack_meta_) prepare_peers();
+            if (early_map) pack_host_map();
             wait_phase_combine(ph);
-            if (exported) pre_ev.wait_and_throw();
-            else qo.wait_and_throw();  // norm_x ready before packing or dispatch
+            // The phase fence releases off_gather_[ph]. For an early upload,
+            // drain even work submitted after the pre-export on the in-order qo.
+            if (exported && !early_map) pre_ev.wait_and_throw();
+            else qo.wait_and_throw();
+            if (early_map) upload_map();
             if (fp16_x_pull && was_preexported_half) {
                 ++preexport_half_consumed_;  // pre_ev (the same pack) already completed above
             } else if (fp16_x_pull) {
@@ -2401,12 +2446,8 @@ private:
                 enqueue_pack_x_half(qo, owner_norm_x_dev, dst_hf, n_elems);
             }
             if (!overlap_) owner_ready();
-            // Prepare peers before draining qo so peer H2D metadata overlaps owner's x_hf pack;
-            // keep owner's prepare_local_experts after peer prepare() so peers never wait on owner's d_meta H2D.
-            for (int r = 0; r < kEpRanks; ++r) {
-                if (r != owner_rank && active(r))
-                    prepare_local_experts(r, plan.rank_hits[r].data(), static_cast<int>(plan.rank_hits[r].size()));
-            }
+            if (!prepack_meta_) prepare_peers();
+            // Keep owner metadata after prepare(r) so peers never wait on its H2D.
             const double tp_disp0 = profile_ep_ ? now_s() : 0.0;
             for (int r = 0; r < kEpRanks; ++r) {
                 if (r == owner_rank || !active(r)) continue;
@@ -2441,29 +2482,13 @@ private:
                 for (int r = 0; r < kEpRanks; ++r)
                     if (active(r)) run(r);
             }
-            const auto pack = [&](auto set) {
-                for (int r = 0; r < kEpRanks; ++r) {
-                    const auto& hits = plan.rank_hits[r];
-                    for (size_t j = 0; j < hits.size(); ++j) {
-                        const int slot = hits[j].token_idx * TopK + hits[j].slot_idx;
-                        set(slot, uint16_t((uint16_t(r) & 7u) | (uint16_t(j) << 3)));
-                    }
-                }
-            };
-            // wait_phase_combine(ph) released gather scratch. Pack host_slot_map_ on
-            // CPU while peers/owner execute, then drain qo before the pageable
-            // H2D copy so NEO 26.44 never event-chains d_slot_map behind async
-            // d_meta or prior pageable copies; wait immediately after upload.
-            auto* d_slot_map = reinterpret_cast<uint16_t*>(own(owner_rank) + off_gather_[ph]);
-            if (can_direct && large) {
-                pack([&](int slot, uint16_t e) { host_slot_map_[size_t(slot)] = e; });
-            }
+            if (needs_map && !early_map) pack_host_map();
             const double tp_wait0 = profile_ep_ ? now_s() : 0.0;
-            qo.wait_and_throw();
-            if (can_direct && large) {
-                qo.memcpy(d_slot_map, host_slot_map_.data(), slots * sizeof(uint16_t));
-                qo.wait_and_throw();
-            }
+            // A synchronous combine drains qo on return. An async return must
+            // still release the owner's host metadata for the next exchange,
+            // where this rank may be prepared as a peer. Profiling times all experts.
+            if (!early_map || async_combine_ || profile_ep_) qo.wait_and_throw();
+            if (needs_map && !early_map) upload_map();
             for (int r = 0; r < kEpRanks; ++r)
                 if (r != owner_rank && active(r)) q(r).wait_and_throw();
             const double tp_comb0 = profile_ep_ ? now_s() : 0.0;
@@ -2477,7 +2502,7 @@ private:
                     };
                     if (!large) {
                         EpDirectSlotMap96 slot_map{};
-                        pack([&](int slot, uint16_t e) { slot_map.set(slot, e); });
+                        pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) { slot_map.set(slot, e); });
                         return launch_direct_combine<TopK, HalfWire>(
                             qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
                             owner_shexp_dev, owner_out_dev, slot_map, M, kEmbd);
@@ -2564,6 +2589,8 @@ private:
     const bool coalesce_gather_ = ep6_gather_runs_enabled(std::getenv("B70_DSV41_EP_GATHER_RUNS"));
     const bool share_cand_ = env_flag_on_default_true("B70_DSV41_CAND_SHARE");
     const bool overlap_ = env_flag_on_default_true("B70_DSV41_EP_OVERLAP");
+    const bool prepack_meta_ = env_flag_on_default_true("B70_DSV41_EP_PREPACK_META");
+    const bool early_slotmap_ = env_flag_on_default_true("B70_DSV41_EP_EARLY_SLOTMAP");
     // Wave-20J 6x B70 ablation: peer_first=1 regressed decode -2.0% by delaying rank-0 shared_expert.
     const bool peer_first_ = env_flag("B70_DSV41_EP_PEER_FIRST", false);
     const sycl::half* active_owner_x_hf_ = nullptr;
