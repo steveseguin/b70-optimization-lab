@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
 import sys
 import tempfile
@@ -13,8 +14,12 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-import audio_helper_server as asr_helper
-import universal_server as server
+if __package__:
+    from . import audio_helper_server as asr_helper
+    from . import universal_server as server
+else:
+    import audio_helper_server as asr_helper
+    import universal_server as server
 
 
 PIXELS = bytes((255, 0, 0, 0, 123, 255))
@@ -127,7 +132,22 @@ class VisionRoutingTest(unittest.TestCase):
             url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
         self.assertEqual(server._read_image(url), (1, 1, b"{{{"))
 
+    def test_local_images_require_safe_directory_open(self):
+        with patch.object(os, "supports_dir_fd", set()), patch.object(Path, "resolve") as resolve:
+            for url in ("test.ppm", "file:///test.ppm"):
+                with self.subTest(url=url), self.assertRaisesRegex(server.ChatRequestError, "Local image files are unsupported"):
+                    server._read_image(url)
+            resolve.assert_not_called()
+
     def test_local_file_and_http_url_decode_to_same_rgb(self):
+        if server._supports_local_image_open():
+            self._check_local_image_root()
+        else:
+            with self.assertRaisesRegex(server.ChatRequestError, "Local image files are unsupported"):
+                server._read_image("test.ppm")
+        self._check_http_image()
+
+    def _check_local_image_root(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"ARCANE_IMAGE_ROOT": root}):
             source = Path(root) / "test.ppm"
             source.write_bytes(PPM)
@@ -137,6 +157,8 @@ class VisionRoutingTest(unittest.TestCase):
             for name in ("../outside.ppm", "escape.ppm"):
                 with self.subTest(name=name), self.assertRaisesRegex(server.ChatRequestError, "ARCANE_IMAGE_ROOT"):
                     server._read_image(name)
+
+    def _check_http_image(self):
         address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))
         with (patch.object(server.socket, "getaddrinfo", return_value=[address]) as dns,
               patch.object(server.socket, "socket") as conn_socket,
@@ -892,40 +914,45 @@ class NativeVideoAudioTest(unittest.TestCase):
         self.assertEqual(args.audio_helper, "cmd:x {wav}")
 
     def test_cmd_audio_helper_runs_template_and_reaps_on_timeout(self):
-        import time
+        with tempfile.TemporaryDirectory(prefix="arcane asr ") as tmp:
+            script = Path(tmp) / "transcribe fixture.py"
+            script.write_text("""import sys
+import time
+from pathlib import Path
 
-        started = time.time() - 1
-        with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "transcribe.sh"
-            script.write_text('#!/bin/sh\nprintf "heard %s bytes from %s" "$(wc -c < "$2")" "$1"\n')
-            script.chmod(0o755)
-            helper = server.AudioHelper.from_spec(f"cmd:{script} tag {{wav}}")
+mode, wav = sys.argv[1:]
+if mode == "fail":
+    print("broken", file=sys.stderr)
+    sys.exit(3)
+if mode == "slow":
+    time.sleep(30)
+else:
+    print(f"heard {Path(wav).stat().st_size} bytes from {mode}")
+""", encoding="utf-8")
+            argv = [sys.executable, str(script)]
+            helper = server.AudioHelper.from_spec("cmd:" + shlex.join([*argv, "tag", "{wav}"]))
             clip = wav_bytes()
             self.assertEqual(helper.transcribe(clip, "wav"), f"heard {len(clip)} bytes from tag")
-            failing = Path(tmp) / "fail.sh"
-            failing.write_text("#!/bin/sh\necho broken >&2\nexit 3\n")
-            failing.chmod(0o755)
             with self.assertRaises(server.ChatRequestError) as ctx:
-                server.AudioHelper.from_spec(str(failing)).transcribe(clip, "wav")
+                server.AudioHelper.from_spec("cmd:" + shlex.join([*argv, "fail", "{wav}"])).transcribe(clip, "wav")
             self.assertIn("exited 3", str(ctx.exception))
-            slow = Path(tmp) / "slow.sh"
-            slow.write_text("#!/bin/sh\nexec sleep 30\n")
-            slow.chmod(0o755)
             launched = []
 
-            def popen(*args, **kwargs):
-                launched.append(server.subprocess.Popen(*args, **kwargs))
-                return launched[-1]
+            def popen(args, **kwargs):
+                wav = Path(args[-1])
+                self.assertTrue(wav.is_file(), "staged WAV exists while spawning")
+                child = server.subprocess.Popen(args, **kwargs)
+                launched.append((child, wav))
+                return child
 
-            helper = server.AudioHelper("cmd", [str(slow), "{wav}"], timeout=0.3, popen=popen)
+            helper = server.AudioHelper("cmd", [*argv, "slow", "{wav}"], timeout=1, popen=popen)
             with self.assertRaises(server.ChatRequestError) as ctx:
                 helper.transcribe(clip, "wav")
             self.assertIn("timed out", str(ctx.exception))
-            self.assertIsNotNone(launched[0].poll(), "the timed-out child is reaped")
-            stage = server._rgb_staging_dir()
-            self.assertFalse(any(p.endswith(".wav") and p.startswith("arcane-audio-") and
-                                 Path(stage, p).stat().st_mtime >= started for p in os.listdir(stage)),
-                             "the private WAV is unlinked even after a timeout")
+            self.assertEqual(len(launched), 1)
+            child, wav = launched[0]
+            self.assertIsNotNone(child.poll(), "the timed-out child is reaped")
+            self.assertFalse(wav.exists(), "the exact staged WAV is unlinked after a timeout")
 
     def test_managed_whisper_server_is_spawned_and_reaped(self):
         with tempfile.TemporaryDirectory() as tmp:

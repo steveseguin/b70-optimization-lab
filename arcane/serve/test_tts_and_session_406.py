@@ -15,8 +15,14 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-import universal_server as server
-from test_worker_capabilities import worker_with_handshake
+if __package__:
+    from . import universal_server as server
+    # The shared handshake fixture imports the server as a standalone script.
+    with patch.dict(sys.modules, universal_server=server):
+        from .test_worker_capabilities import worker_with_handshake
+else:
+    import universal_server as server
+    from test_worker_capabilities import worker_with_handshake
 
 
 SPEECH = "/v1/audio/speech"
@@ -378,6 +384,57 @@ class SpeechTests(HttpCase):
             self.assertEqual(self.request("/audio/voices")[0], 200)
             self.assertEqual(launch.call_count, 2)
 
+    def test_windows_managed_child_reaps_on_close_and_idle(self):
+        class WindowsChild:
+            pid = 42
+
+            def __init__(self):
+                self.calls = []
+
+            def poll(self):
+                return None
+
+            def send_signal(self, sig):
+                raise ValueError(f"Unsupported signal: {sig}")
+
+            def terminate(self):
+                self.calls.append("terminate")
+
+            def wait(self, timeout):
+                self.calls.append(("wait", timeout))
+                return 1
+
+        for phase in ("close", "idle"):
+            with self.subTest(phase=phase):
+                child = WindowsChild()
+                helper = server.TtsHelper("http", "http://127.0.0.1:1/v1", process=child)
+                with (patch.object(server.os, "name", "nt"),
+                      patch.object(server.subprocess, "Popen", WindowsChild)):
+                    if phase == "close":
+                        helper.close()
+                    else:
+                        helper._idle_timer = threading.current_thread()
+                        helper._reap_idle()
+                self.assertIsNone(helper.process)
+                self.assertEqual(len(child.calls), 2)
+                self.assertEqual(child.calls[0], "terminate")
+                self.assertEqual(child.calls[1][0], "wait")
+                self.assertGreater(child.calls[1][1], 0)
+                self.assertIsNone(helper._idle_timer)
+
+    def test_windows_managed_child_timeout_escalates_and_waits(self):
+        child = Mock(spec=subprocess.Popen)
+        child.poll.return_value = None
+        child.wait.side_effect = [subprocess.TimeoutExpired("helper", 60), 1]
+        with patch.object(server.os, "name", "nt"):
+            server.VisionHelper._reap(child)
+        child.send_signal.assert_not_called()
+        child.terminate.assert_called_once_with()
+        child.kill.assert_called_once_with()
+        self.assertEqual(len(child.wait.call_args_list), 2)
+        for wait in child.wait.call_args_list:
+            self.assertGreater(wait.kwargs["timeout"], 0)
+
     def test_managed_loopback_process(self):
         # Use the fixture as the child even in source bundles without a synthesis backend.
         child_code = """
@@ -408,7 +465,27 @@ with server.ThreadingHTTPServer((a.host, int(a.port)), SpeechFixture) as listene
         self.assertEqual(self.health()["tts"]["sample_rate"], 24000)
         self.assertEqual(self.request(SPEECH, {"input": "hello"})[2], make_wav())
         helper.close()
-        self.assertIsNotNone(child.poll())
+
+        def assert_stopped(owner, original):
+            self.assertIsNone(owner.process)
+            self.assertIsNotNone(original.returncode)
+            address = ("127.0.0.1", server.urlsplit(owner.target).port)
+            with self.assertRaises(ConnectionRefusedError), socket.create_connection(address, timeout=5):
+                pass
+
+        assert_stopped(helper, child)
+        lazy = server.TtsHelper.from_spec("tts:mms@cpu", popen=launch, start_timeout=8, idle_ttl=.05)
+        self.addCleanup(lazy.close)
+        with lazy._use_child():
+            child = lazy.process
+            self.assertIsNone(child.poll())
+        # The timer clears its own reference under this lock before reaping.
+        with lazy._child_lock:
+            timer = lazy._idle_timer
+        if timer is not None:
+            timer.join(timeout=8)
+            self.assertFalse(timer.is_alive())
+        assert_stopped(lazy, child)
 
     def test_listener_failure_reaps_helper_and_forwards_cache_args(self):
         pool = Mock()
@@ -434,6 +511,7 @@ with server.ThreadingHTTPServer((a.host, int(a.port)), SpeechFixture) as listene
     def test_live_tone(self):
         helper = server.TtsHelper.from_spec("tts:tone", start_timeout=20)
         self.addCleanup(helper.close)
+        child = helper.process
         self.start(tts_helper=helper)
         self.assertTrue(self.health()["tts"]["enabled"])
         self.assertEqual(self.request("/v1/audio/voices")[0], 200)
@@ -448,6 +526,8 @@ with server.ThreadingHTTPServer((a.host, int(a.port)), SpeechFixture) as listene
         self.assertEqual(metadata["device"], "cpu")
         self.assertEqual(metadata["sample_rate"], int(headers["X-Arcane-Audio-Sample-Rate"]))
         self.assertEqual(metadata["sample_format"], headers["X-Arcane-Audio-Sample-Format"])
+        helper.close()
+        self.assertIsNotNone(child.poll())
 
 
 class SessionTests(HttpCase):

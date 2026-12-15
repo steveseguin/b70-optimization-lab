@@ -3720,7 +3720,14 @@ def _fetch_image(url: str) -> bytes:
     raise ChatRequestError("Too many redirects fetching the image")
 
 
+def _supports_local_image_open() -> bool:
+    return (os.open in os.supports_dir_fd and
+            all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")))
+
+
 def _read_local_image(name: str) -> bytes:
+    if not _supports_local_image_open():
+        raise ChatRequestError("Local image files are unsupported on this platform. Use an inline image data URL.")
     root = Path(os.environ.get("ARCANE_IMAGE_ROOT", ".")).resolve()
     path = (root / name).resolve()
     if not path.is_relative_to(root):
@@ -6084,7 +6091,8 @@ class VisionHelper:
             return
         # Give Python helpers a chance to unwind their own workers and flush
         # before escalating. A second signal can interrupt that cleanup.
-        if isinstance(process, subprocess.Popen):
+        # Windows Popen rejects SIGINT and our children are not console groups.
+        if os.name != "nt" and isinstance(process, subprocess.Popen):
             try:
                 process.send_signal(signal.SIGINT)
                 process.wait(timeout=3)
