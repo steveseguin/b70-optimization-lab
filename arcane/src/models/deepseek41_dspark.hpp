@@ -133,7 +133,10 @@ public:
             throw std::invalid_argument("DSpark: target token_embd / output.weight not loaded");
         if (!(rms_eps_ > 0.0f) || !(hc_eps_ > 0.0f) || hc_iters_ < 1 || !(w_scale_ > 0.0f))
             throw std::invalid_argument("DSpark: invalid RMS / HC epsilon, Sinkhorn iterations or weight scale");
-        p_min_ = read_p_min();
+        const char* p_min = std::getenv("B70_DSV41_DSPARK_PMIN");
+        const char* lossless_p_min = std::getenv("B70_DSV41_DSPARK_LOSSLESS_PMIN");
+        p_min_balanced_ = dsv41_verify_width::resolve_p_min_for_mode(true, p_min, lossless_p_min);
+        p_min_lossless_ = dsv41_verify_width::resolve_p_min_for_mode(false, p_min, lossless_p_min);
         min_nd_ = read_min_nd();
         tail_from_ = dsv41_verify_width::parse_tail_from(std::getenv("B70_DSV41_DSPARK_TAIL_FROM"), B_);
         tail_p_min_ = dsv41_verify_width::parse_tail_p_min(std::getenv("B70_DSV41_DSPARK_TAIL_PMIN"));
@@ -165,8 +168,10 @@ public:
         if (tail_p_min_ > 0.0f || conf_stats_)
             std::snprintf(conf_options, sizeof(conf_options), " tail_from=%d tail_p_min=%.6g conf_stats=%d",
                           tail_from_, double(tail_p_min_), int(conf_stats_));
-        std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min=%.3f min_nd=%d%s | rank 5 %.3f GiB, other ranks <= %.3f GiB | "
-                     "%.1f s | MemAvailable %lld MiB\n", header_.path.filename().string().c_str(), B_, double(p_min_),
+        // The engine can apply the requested mode after graph construction.
+        std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min_balanced=%.3f p_min_lossless=%.3f min_nd=%d%s | "
+                     "rank 5 %.3f GiB, other ranks <= %.3f GiB | %.1f s | MemAvailable %lld MiB\n",
+                     header_.path.filename().string().c_str(), B_, double(p_min_balanced_), double(p_min_lossless_),
                      min_nd_, conf_options, double(bytes_[size_t(kOwner)]) / double(1ull << 30),
                      double(peers) / double(1ull << 30), now_s() - t0, mem_available_mib());
     }
@@ -204,7 +209,9 @@ public:
         return b;
     }
     int block_rows() const noexcept { return B_; }
-    float p_min() const noexcept { return p_min_; }
+    void set_balanced_mode(bool balanced) noexcept { balanced_mode_ = balanced; }
+    float effective_p_min() const noexcept { return balanced_mode_ ? p_min_balanced_ : p_min_lossless_; }
+    float p_min() const noexcept { return effective_p_min(); }
     int tail_from() const noexcept { return tail_from_; }
     float tail_p_min() const noexcept { return tail_p_min_; }
     bool conf_stats_enabled() const noexcept { return conf_stats_; }
@@ -324,7 +331,8 @@ public:
               dsv41_prefill_fast::try_launch_dsv41_q5k_decode(
                   q, output_w_.ptr, L_.head_in, L_.base_logits, nd, kVocab, kEmbd, q5k_decode_exact_order_)))
             project_dense(q, output_w_, L_.head_in, L_.base_logits, nd, dense_xmx_);
-        const bool need_conf = p_min_ > 0.0f || tail_p_min_ > 0.0f || conf_stats_;
+        const dsv41_verify_width::VerifyWidthPolicy policy{effective_p_min(), min_nd_, tail_from_, tail_p_min_, nd};
+        const bool need_conf = policy.needs_confidence(conf_stats_);
         dsv41_dspark::MarkovDeviceArgs a;
         a.anchor = anchor;
         a.M = nd;
@@ -359,7 +367,7 @@ public:
             }
         }
         const int n = dsv41_verify_width::select_verify_proposals(
-            need_conf ? host_tc_.conf : nullptr, nd, {p_min_, min_nd_, tail_from_, tail_p_min_, nd});
+            need_conf ? host_tc_.conf : nullptr, nd, policy);
         std::copy_n(host_tc_.tok + 1, n, out);
         if (conf_stats_) {
             ++proposed_hist_[size_t(n)];
@@ -741,16 +749,6 @@ private:
     }
 
     // ---- loading ---------------------------------------------------------------------------------------------------
-    static float read_p_min() {
-        const char* s = std::getenv("B70_DSV41_DSPARK_PMIN");
-        if (!s || !*s) return 0.30f;
-        char* end = nullptr;
-        const float v = std::strtof(s, &end);
-        if (end == s || *end || !std::isfinite(v) || v < 0.0f || v > 1.0f)
-            throw std::invalid_argument(std::string("DSpark: B70_DSV41_DSPARK_PMIN must be in [0, 1], got ") + s);
-        return v;
-    }
-
     static int read_min_nd() {
         const char* name = "B70_DSV41_DSPARK_MIN_ND";
         const char* s = std::getenv(name);
@@ -1011,7 +1009,9 @@ private:
     size_t q8p_shadow_bytes_ = 0;
     bool fast_hc_ = b70::env_flag("B70_DSV41_FAST_HC", true);
     bool fast_f32_gemm_ = b70::env_flag("B70_DSV41_FAST_F32_GEMM", true);
-    float w_scale_ = 1.5f, p_min_ = 0.0f;
+    float w_scale_ = 1.5f;
+    float p_min_balanced_, p_min_lossless_;
+    bool balanced_mode_ = false;
     int min_nd_ = 1;
     int tail_from_ = 3;
     float tail_p_min_ = 0.0f;

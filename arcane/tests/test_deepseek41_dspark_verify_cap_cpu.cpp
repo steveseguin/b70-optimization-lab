@@ -46,7 +46,7 @@ static unsigned test_cap() {
     return cases;
 }
 
-static unsigned test_tail_parsers() {
+static unsigned test_parsers() {
     unsigned cases = 0;
     for (int depth = 1; depth <= 5; ++depth) {
         assert(parse_tail_from(nullptr, depth) == std::min(3, depth - 1));
@@ -71,9 +71,68 @@ static unsigned test_tail_parsers() {
     assert(parse_tail_p_min(".625") == 0.625f);
     assert(parse_tail_p_min("3e-1") == 0.30f);
     cases += 5;
+    assert(parse_lossless_p_min(nullptr) == 0.50f);
+    assert(parse_lossless_p_min(nullptr, 0.55f) == 0.55f);
+    assert(parse_lossless_p_min(nullptr, 0.0f) == 0.0f);
+    assert(parse_lossless_p_min("0", 0.55f) == 0.0f);
+    assert(parse_lossless_p_min("1.0") == 1.0f);
+    assert(parse_lossless_p_min(".625") == 0.625f);
+    assert(parse_lossless_p_min("3e-1") == 0.30f);
+    cases += 7;
     for (const char* bad : {"", " ", " 0.5", "0.5 ", "\t0", "\n1", "\v.4", "\f.4", "\r.4", "1\n",
-                            "0. 5", "0.5x", ".", "nan", "NaN", "inf", "-Inf", "-0.01", "1.001", "1e99", "1e-50"}) {
+                            "0. 5", "0.5x", ".", "nan", "NaN", "inf", "-Inf", "-0.01", "1.001", "1e99", "1e-50",
+                            "-1e-50"}) {
         assert(rejects([&] { parse_tail_p_min(bad); }));
+        assert(rejects([&] { parse_lossless_p_min(bad, 0.55f); }));
+        assert(rejects([&] { resolve_p_min_for_mode(false, "0.55", bad); }));
+        cases += 3;
+    }
+    return cases;
+}
+
+static unsigned test_mode_cutoffs() {
+    unsigned cases = 0;
+    const struct {
+        const char* p_min;
+        const char* lossless_p_min;
+        float balanced, lossless;
+        int balanced_width, lossless_width;
+    } inputs[] = {
+        {nullptr, nullptr, 0.30f, 0.50f, 4, 2},
+        {"",      nullptr, 0.30f, 0.50f, 4, 2},
+        {"0.30",  nullptr, 0.30f, 0.30f, 4, 4},  // Explicit even when equal to the Balanced default.
+        {"0.55",  nullptr, 0.55f, 0.55f, 1, 1},
+        {"0.0",   nullptr, 0.00f, 0.00f, 5, 5},
+        {nullptr, "0.40",  0.30f, 0.40f, 4, 3},
+        {"",      "0.0",   0.30f, 0.00f, 4, 5},
+        {"0.55",  "0.40",  0.55f, 0.40f, 1, 3},
+        {"0.0",   "0.50",  0.00f, 0.50f, 5, 2},
+        {"0.55",  "0.0",   0.55f, 0.00f, 1, 5},
+    };
+    const float scores[] = {0.0f, 0.50f, 0.40f, 0.30f, 0.20f};
+    for (const auto& input : inputs) {
+        VerifyWidthPolicy policy;
+        for (bool balanced : {false, true, false, true}) {
+            policy.p_min = resolve_p_min_for_mode(balanced, input.p_min, input.lossless_p_min);
+            assert(policy.p_min == (balanced ? input.balanced : input.lossless));
+            assert(policy.needs_confidence() == (policy.p_min > 0.0f));
+            assert(policy.needs_confidence(true));  // Telemetry still needs scores at zero cutoff.
+            const float* conf = policy.needs_confidence() ? scores : nullptr;
+            assert(select_verify_proposals(conf, 5, policy) ==
+                   (balanced ? input.balanced_width : input.lossless_width));
+            ++cases;
+        }
+    }
+    for (const char* bad : {"0.5x", "NaN", "inf", "-0.01", "1.001"}) {
+        assert(rejects([&] { resolve_p_min_for_mode(true, bad, "0.50"); }));
+        assert(rejects([&] { resolve_p_min_for_mode(false, bad, nullptr); }));
+        cases += 2;
+    }
+    // A tail-only cutoff still runs the confidence head, and cannot relax the Lossless cutoff.
+    for (bool balanced : {true, false, true}) {
+        const VerifyWidthPolicy policy{.p_min = resolve_p_min_for_mode(balanced, "0", "0.50"), .tail_p_min = 0.40f};
+        assert(policy.needs_confidence());
+        assert(select_verify_proposals(scores, 5, policy) == (balanced ? 3 : 2));
         ++cases;
     }
     return cases;
@@ -134,7 +193,7 @@ static unsigned test_selection() {
 }
 
 int main() {
-    const unsigned cap = test_cap(), parsers = test_tail_parsers(), selection = test_selection();
-    std::cout << "DeepSeek41 DSpark verify cap: " << cap + parsers + selection << " CPU cases passed ("
-              << cap << " cap, " << parsers << " tail parser, " << selection << " selection)\n";
+    const unsigned cap = test_cap(), parsers = test_parsers(), modes = test_mode_cutoffs(), selection = test_selection();
+    std::cout << "DeepSeek41 DSpark verify cap: " << cap + parsers + modes + selection << " CPU cases passed ("
+              << cap << " cap, " << parsers << " parser, " << modes << " mode, " << selection << " selection)\n";
 }

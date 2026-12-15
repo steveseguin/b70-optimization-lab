@@ -5,8 +5,12 @@
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace b70::dsv41_verify_width {
+
+inline constexpr float kDefaultBalancedPMin = 0.30f;
+inline constexpr float kDefaultLosslessPMin = 0.50f;
 
 // A lab-only ceiling on proposals submitted to target verification, not on
 // the attached drafter's block allocation or the proposals it computes.
@@ -22,11 +26,15 @@ inline int limit_proposals(int proposed, int verify_cap) noexcept {
 }
 
 struct VerifyWidthPolicy {
-    float p_min = 0.30f;
+    float p_min = kDefaultBalancedPMin;
     int min_nd = 1;
     int tail_from = 3;         // First zero-based proposal index subject to the tail cutoff (0..draft_depth-1).
     float tail_p_min = 0.0f;   // Zero disables the extra cutoff.
     int verify_cap = 5;
+
+    bool needs_confidence(bool conf_stats = false) const noexcept {
+        return p_min > 0.0f || tail_p_min > 0.0f || conf_stats;
+    }
 };
 
 inline int parse_tail_from(const char* value, int draft_depth) {
@@ -43,15 +51,35 @@ inline int parse_tail_from(const char* value, int draft_depth) {
     return static_cast<int>(index);
 }
 
-inline float parse_tail_p_min(const char* value) {
-    if (!value) return 0.0f;
+inline float parse_confidence_cutoff(const char* value, float fallback, const char* error) {
+    if (!value) return fallback;
     errno = 0;
     char* end = nullptr;
     const float p = std::strtof(value, &end);
     // strtof skips leading whitespace. Require the whole string to be the number and avoid underflow to 0.
     if (*value == ' ' || (*value >= '\t' && *value <= '\r') || end == value || *end ||
         (errno == ERANGE && p == 0.0f) || !std::isfinite(p) || p < 0.0f || p > 1.0f)
-        throw std::invalid_argument("DeepSeek41: B70_DSV41_DSPARK_TAIL_PMIN must be in [0, 1]");
+        throw std::invalid_argument(error);
+    return p;
+}
+
+inline float parse_tail_p_min(const char* value) {
+    return parse_confidence_cutoff(value, 0.0f, "DeepSeek41: B70_DSV41_DSPARK_TAIL_PMIN must be in [0, 1]");
+}
+
+inline float parse_lossless_p_min(const char* value, float fallback = kDefaultLosslessPMin) {
+    return parse_confidence_cutoff(value, fallback, "DeepSeek41: B70_DSV41_DSPARK_LOSSLESS_PMIN must be in [0, 1]");
+}
+
+inline float resolve_p_min_for_mode(bool balanced, const char* p_min, const char* lossless_p_min) {
+    if (!balanced && lossless_p_min) return parse_lossless_p_min(lossless_p_min);
+    if (!p_min || !*p_min) return balanced ? kDefaultBalancedPMin : kDefaultLosslessPMin;
+
+    // Preserve the original PMIN parser and its explicit overrides (including zero) in both modes.
+    char* end = nullptr;
+    const float p = std::strtof(p_min, &end);
+    if (end == p_min || *end || !std::isfinite(p) || p < 0.0f || p > 1.0f)
+        throw std::invalid_argument(std::string("DSpark: B70_DSV41_DSPARK_PMIN must be in [0, 1], got ") + p_min);
     return p;
 }
 
@@ -60,7 +88,7 @@ inline float parse_tail_p_min(const char* value) {
 inline int select_verify_proposals(const float* conf, int produced, const VerifyWidthPolicy& policy) noexcept {
     if (produced <= 0) return 0;
     const int cap = std::max(0, std::min(produced, policy.verify_cap));
-    if (!conf || (!(policy.p_min > 0.0f) && !(policy.tail_p_min > 0.0f))) return cap;
+    if (!conf || !policy.needs_confidence()) return cap;
     for (int n = 0; n < cap; ++n) {
         if (n < policy.min_nd) continue;
         float threshold = std::max(0.0f, policy.p_min);

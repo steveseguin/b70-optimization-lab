@@ -1770,9 +1770,11 @@ class DeepSeek41Graph final : public ModelGraph {
                                                            true);
         // The control arm needs the original descriptor when it discards its separate packed target head.
         raw_head_ = output_w;
-        if (dspark_header_)
+        if (dspark_header_) {
             dspark = std::make_unique<DeepSeek41DsparkDrafter>(devs, *ep_comm, *dspark_header_, dspark_k_, tok_embd,
                                                                output_w, rms_eps, hc_eps, hc_iters, row_invariant);
+            dspark->set_balanced_mode(balanced_mode_);
+        }
         for (auto& d : devs) check_reserve(d, "after the runtime buffers");
 
         const size_t M = size_t(max_chunk);
@@ -3353,6 +3355,13 @@ public:
         }
         const bool changed = balanced_mode_ != want_bal;
         balanced_mode_ = want_bal;
+        // Confidence follows the committed quality mode even when dense packing is disabled or skipped.
+        if (dspark) {
+            dspark->set_balanced_mode(balanced_mode_);
+            if (changed)
+                std::fprintf(stderr, "[DeepSeek41] DSpark mode=%s p_min=%.3f\n",
+                             balanced_mode_ ? "balanced" : "lossless", double(dspark->effective_p_min()));
+        }
         if (ready_ && changed) log_rank_vram(want_bal ? "mode_balanced" : "mode_lossless");
         return true;
     }
