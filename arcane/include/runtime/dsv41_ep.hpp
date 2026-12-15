@@ -1610,8 +1610,8 @@ public:
     bool can_gpu_route_dspark_ep6(int M) const noexcept {
         return draft_gpu_route_ && can_gpu_route_ep6(M) && static_cast<size_t>(M) * kDsparkTopK <= kGpuRouteMaxSlots;
     }
-    size_t per_rank_bytes() const noexcept { return region_bytes_; }
-    size_t total_exchange_bytes() const noexcept { return region_bytes_ * static_cast<size_t>(kEpRanks); }
+    size_t per_rank_bytes() const noexcept { return region_bytes_ + recv_bytes_; }
+    size_t total_exchange_bytes() const noexcept { return per_rank_bytes() * static_cast<size_t>(kEpRanks); }
     const EpPrimitiveStats& stats(int primitive) const { return stats_.at(static_cast<size_t>(primitive)); }
     const EpSubProfile& sub_profile() const noexcept { return sub_prof_; }
     enum Primitive { kEmbdHandoff = 0, kOwnerState = 1, kMirror = 2, kExchange = 3 };
@@ -2415,13 +2415,13 @@ private:
                 // Only the staged path reuses recv within this phase. Peer hit rows
                 // remain immutable through the final owner combine fence.
                 uint8_t* gather = own(owner_rank) + off_gather_[ph];
-                uint8_t* recv = own(owner_rank) + off_recv_[ph];
                 for (int r = 0; r < kEpRanks; ++r) {
                     const auto& hits = plan.rank_hits[r];
                     if (hits.empty()) continue;
                     const bool use_recv = r != owner_rank && !peer_ok_[owner_rank][r];
                     const uint8_t* src;
                     if (use_recv) {
+                        auto* recv = buf_[size_t(owner_rank)].recv + off_recv_[ph];
                         copy_staged(r, owner_rank, own(r) + off_hit_[ph], recv, hits.size() * row);
                         src = recv;
                     } else {
@@ -2465,6 +2465,7 @@ private:
 
     struct RankBuf {
         uint8_t* base = nullptr;
+        uint8_t* recv = nullptr;  // local only, never exported
         bool ze_alloc = false;
     };
 
@@ -2517,7 +2518,7 @@ private:
     std::array<PageAlignedBuffer<uint8_t>, kEpRanks> host_stage_{};
     PageAlignedBuffer<uint16_t> host_slot_map_{};
     size_t stage_bytes_ = 0;
-    size_t region_bytes_ = 0;
+    size_t region_bytes_ = 0, recv_bytes_ = 0;
     uint32_t tag_base_ = 0;
     int phase_ = 1;
     int ex_phase_ = 1;
@@ -2611,7 +2612,7 @@ private:
             off_norm_x_[ph] = o; o = al(o + cap_embd_);
             off_hit_[ph] = o; o = al(o + hit);
             off_gather_[ph] = o; o = al(o + hit);
-            off_recv_[ph] = o; o = al(o + hit);
+            off_recv_[ph] = size_t(ph) * al(hit);  // relative to RankBuf::recv
             off_rows_[ph] = o; o = al(o + cap_rows_);
             off_cand_[ph] = o; o = al(o + cap_cand_);
             off_gpu_owner_plan_[ph] = o; o = al(o + sizeof(Dsv41Ep6GpuOwnerPlan36));
@@ -2715,7 +2716,18 @@ private:
                 }
             }
         }
-        gpu_mailbox_supported_ = !same_device_ && direct_combine_ && (p2p_edge_count() == kEpRanks * (kEpRanks - 1));
+        // A failed import or tag check can turn any edge into a staged copy.
+        // Defer both local receive phases until all directed edges are known.
+        const bool all_p2p = p2p_edge_count() == kEpRanks * (kEpRanks - 1);
+        if (!all_p2p) {
+            recv_bytes_ = 2 * off_recv_[1];
+            for (int r = 0; r < kEpRanks; ++r) {
+                auto& b = buf_[size_t(r)];
+                b.recv = sycl::malloc_device<uint8_t>(recv_bytes_, q(r));
+                if (!b.recv) throw std::bad_alloc();
+            }
+        }
+        gpu_mailbox_supported_ = !same_device_ && direct_combine_ && all_p2p;
         for (int r = 0; gpu_mailbox_supported_ && r < kEpRanks; ++r) {
             if (!device_supports_system_scope(q(r).get_device()) ||
                 (reinterpret_cast<uintptr_t>(own(r)) & 255u) != 0u) {
@@ -2786,6 +2798,10 @@ private:
         }
         for (int r = 0; r < kEpRanks; ++r) {
             RankBuf& b = buf_[static_cast<size_t>(r)];
+            if (b.recv) {
+                try { sycl::free(b.recv, q(r)); } catch (...) {}
+                b.recv = nullptr;
+            }
             if (!b.base) {
                 exported_ipc_[static_cast<size_t>(r)] = false;
                 continue;

@@ -1,7 +1,38 @@
 #pragma once
 // DeepSeek-V4.1 Balanced Flash-MLA. Each group shares the same 16 KV rows across
-// 16 heads of one token, keeping the reduction order independent of batch size.
+// 16, 32 or 64 heads of one token, keeping the reduction order independent of batch size.
 #include "xe2_dsv41_attn.hpp"
+
+namespace b70::dsv41_attn {
+
+enum class MlaDpasVariant : int {
+    H16_SHARED_SLM = 1, // split both Q and P into high and residual halves
+    H16_Q2P1_OPT   = 2, // split Q only
+    // 3 remains invalid for existing callers.
+    H32_SHARED_SLM = 4,
+    H32_SPLIT_SLM  = 5,
+    H64_SHARED_SLM = 6,
+    H32_Q2P1       = 7,
+    H64_Q2P1       = 8,
+    AUTO_FAST      = 9,
+};
+
+namespace dpas_detail {
+constexpr MlaDpasVariant resolve_variant(MlaDpasVariant variant, int M) {
+    using V = MlaDpasVariant;
+    if (variant == V::AUTO_FAST) {
+        // Card 5 ABBA, 128 SWA + 512 selected. Keep H16 for unmeasured sizes.
+        switch (M) {
+        case 1: case 6: case 16: case 64: case 256: case 512: return V::H32_SPLIT_SLM;
+        default: return V::H16_SHARED_SLM;
+        }
+    }
+    if (variant == V::H16_SHARED_SLM || variant == V::H16_Q2P1_OPT ||
+        (variant >= V::H32_SHARED_SLM && variant <= V::H64_Q2P1)) return variant;
+    throw std::invalid_argument("DSV41 invalid MLA DPAS variant");
+}
+} // namespace dpas_detail
+} // namespace b70::dsv41_attn
 
 #ifndef B70_SHARED_HOST_ONLY
 #include <sycl/sycl.hpp>
@@ -21,11 +52,6 @@ namespace b70::dsv41_attn {
 
 namespace es = sycl::ext::intel::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
-
-enum class MlaDpasVariant : int {
-    H16_SHARED_SLM  = 1, // split both Q and P into high and residual halves
-    H16_Q2P1_OPT    = 2, // split Q only
-};
 
 namespace dpas_detail {
 
@@ -107,32 +133,33 @@ struct UpdateRingEsimdKernel {
     }
 };
 
-// Transpose 16 rows x 8 uint32_t (16 keys x 16 FP16 dims) into SLM_K VNNI layout:
-// kb[p * 16 + k] = r[k][p] for p in 0..7, k in 0..15.
+// Transpose 16 rows x W uint32_t (16 keys x 2W FP16 dims) into SLM_K VNNI layout:
+// kb[p * 16 + k] = r[k][p] for p in 0..W-1, k in 0..15.
 // Uses <= 2-GRF QWord stride-2 + contiguous 16B DWord moves so both stock spir64 JIT IGC and AOT IGC 2.43.9 are exact.
-ESIMD_INLINE es::simd<uint32_t, 128> transpose_16x8_u32_to_vnni_k(es::simd<uint32_t, 8> r[16]) {
-    es::simd<uint64_t, 8> t64[8];
+template<int W>
+ESIMD_INLINE es::simd<uint32_t, 16 * W> transpose_vnni_k(es::simd<uint32_t, W> r[16]) {
+    es::simd<uint64_t, W> t64[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        es::simd<uint32_t, 16> t;
-        t.template select<8, 2>(0) = r[2 * j];
-        t.template select<8, 2>(1) = r[2 * j + 1];
+        es::simd<uint32_t, 2 * W> t;
+        t.template select<W, 2>(0) = r[2 * j];
+        t.template select<W, 2>(1) = r[2 * j + 1];
         t64[j] = t.template bit_cast_view<uint64_t>();
     }
 
-    es::simd<uint64_t, 16> u[4];
+    es::simd<uint64_t, 2 * W> u[4];
     #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        u[q].template select<8, 2>(0) = t64[2 * q];
-        u[q].template select<8, 2>(1) = t64[2 * q + 1];
+        u[q].template select<W, 2>(0) = t64[2 * q];
+        u[q].template select<W, 2>(1) = t64[2 * q + 1];
     }
 
-    es::simd<uint32_t, 128> kb;
+    es::simd<uint32_t, 16 * W> kb;
     #pragma unroll
     for (int q = 0; q < 4; ++q) {
         auto u32 = u[q].template bit_cast_view<uint32_t>();
         #pragma unroll
-        for (int p = 0; p < 8; ++p) {
+        for (int p = 0; p < W; ++p) {
             kb.template select<4, 1>(16 * p + 4 * q) = u32.template select<4, 1>(4 * p);
         }
     }
@@ -151,31 +178,37 @@ ESIMD_INLINE es::simd<sycl::half, 256> pack_16x8_u32_to_vnni_v(es::simd<uint32_t
     return vb;
 }
 
-// Write one 32-half (2 x 16-dim tiles) chunk to SLM_K (or SLM_V).
-template <bool WRITE_K, bool WRITE_V>
-ESIMD_INLINE void store_wide_chunk_to_slm(
-    es::simd<uint32_t, 16> r_wide[16], int chunk_idx, uint32_t slm_k_off, uint32_t slm_v_off) {
-    const uint32_t t0_off = static_cast<uint32_t>((chunk_idx * 2 + 0) * 512);
-    const uint32_t t1_off = static_cast<uint32_t>((chunk_idx * 2 + 1) * 512);
-
-    es::simd<uint32_t, 8> r0[16];
-    #pragma unroll
-    for (int k = 0; k < 16; ++k) r0[k] = r_wide[k].template select<8, 1>(0);
-    if constexpr (WRITE_K) {
-        es::slm_block_store<uint32_t, 128>(slm_k_off + t0_off, transpose_16x8_u32_to_vnni_k(r0));
-    }
-    if constexpr (WRITE_V) {
-        es::slm_block_store<sycl::half, 256>(slm_v_off + t0_off, pack_16x8_u32_to_vnni_v(r0));
-    }
-
-    es::simd<uint32_t, 8> r1[16];
-    #pragma unroll
-    for (int k = 0; k < 16; ++k) r1[k] = r_wide[k].template select<8, 1>(8);
-    if constexpr (WRITE_K) {
-        es::slm_block_store<uint32_t, 128>(slm_k_off + t1_off, transpose_16x8_u32_to_vnni_k(r1));
-    }
-    if constexpr (WRITE_V) {
-        es::slm_block_store<sycl::half, 256>(slm_v_off + t1_off, pack_16x8_u32_to_vnni_v(r1));
+// H16/H32 own two/one whole 512-byte tiles. H64 neighbors each own
+// half a tile, contiguous for K but interleaved by key pair for V.
+template <bool WRITE_K, int W>
+ESIMD_INLINE void store_chunk_to_slm(es::simd<uint32_t, W> rows[16], int tid, uint32_t base) {
+    static_assert(W == 16 || W == 8 || W == 4);
+    if constexpr (W == 4) {
+        if constexpr (WRITE_K) {
+            es::slm_block_store<uint32_t, 64>(base + tid * 256, transpose_vnni_k(rows));
+        } else {
+            const uint32_t off = base + (tid / 2) * 512 + (tid & 1) * 32;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                es::simd<sycl::half, 16> pair;
+                pair.template select<8, 2>(0) = rows[2 * p].template bit_cast_view<sycl::half>();
+                pair.template select<8, 2>(1) = rows[2 * p + 1].template bit_cast_view<sycl::half>();
+                es::slm_block_store<sycl::half, 16>(off + p * 64, pair);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int t = 0; t < W / 8; ++t) {
+            const uint32_t off = base + (tid * (W / 8) + t) * 512;
+            es::simd<uint32_t, 8> r[16];
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) r[k] = rows[k].template select<8, 1>(t * 8);
+            if constexpr (WRITE_K) {
+                es::slm_block_store<uint32_t, 128>(off, transpose_vnni_k(r));
+            } else {
+                es::slm_block_store<sycl::half, 256>(off, pack_16x8_u32_to_vnni_v(r));
+            }
+        }
     }
 }
 
@@ -187,11 +220,12 @@ struct GroupedMlaDpasKernel {
     static constexpr int H_PER_WG = H_GROUPS * RC;
     static constexpr int WG_THREADS = H_GROUPS * D_SLICES;
     static constexpr int WGs_PER_TOKEN = kHeads / H_PER_WG;
+    static constexpr int ROW_DWORDS = kHeadDim / (2 * WG_THREADS);
 
     static constexpr uint32_t SLM_K_OFF = 0u;
     static constexpr uint32_t SLM_K_BYTES = 32u * 512u; // 16,384 B
-    static constexpr uint32_t SLM_V_OFF = SLM_K_OFF;
-    static constexpr uint32_t SLM_SCORE_OFF = SLM_K_BYTES;
+    static constexpr uint32_t SLM_V_OFF = SHARE_KV_SLM ? SLM_K_OFF : SLM_K_BYTES;
+    static constexpr uint32_t SLM_SCORE_OFF = SLM_V_OFF + SLM_K_BYTES;
     static constexpr uint32_t SLM_SCORE_BYTES = static_cast<uint32_t>(H_GROUPS) * 4096u;
     static constexpr uint32_t SLM_PHI_OFF = SLM_SCORE_OFF + SLM_SCORE_BYTES;
     static constexpr uint32_t SLM_PHI_BYTES = static_cast<uint32_t>(H_GROUPS) * 256u;
@@ -203,9 +237,10 @@ struct GroupedMlaDpasKernel {
     static constexpr uint32_t SLM_TOTAL_BYTES = SLM_MASK_OFF + SLM_MASK_BYTES;
 
     static_assert(kHeads % H_PER_WG == 0, "kHeads must be divisible by H_PER_WG");
-    static_assert(SHARE_KV_SLM && WG_THREADS == 16 && Q_EXACT2);
+    static_assert(Q_EXACT2 && (H_GROUPS == 2 || H_GROUPS == 4 || H_GROUPS == 8));
+    static_assert(ROW_DWORDS * WG_THREADS * 2 == kHeadDim);
     static_assert(kHeadDim == 512 && kCompRowHalfs >= kHeadDim && kCompRowHalfs % 2 == 0);
-    static_assert(SLM_TOTAL_BYTES <= 64u * 1024u, "Keep SLM <= 64 KB for >= 2 WGs/core");
+    static_assert(SLM_TOTAL_BYTES <= 64u * 1024u, "MLA SLM budget exceeded");
 
     const float* q_rot_dev;
     const float* attn_sinks_dev;
@@ -304,6 +339,11 @@ struct GroupedMlaDpasKernel {
                     const int n_rem = selected - tile_base;
                     for (int k = 0; k < n_rem; ++k) ids[k] = topk_m[tile_base + k];
                 }
+                // All work-items see the same IDs, including -1 tail padding.
+                // Skip uniformly before touching SLM or entering any tile barrier.
+                if constexpr (H_GROUPS > 2) {
+                    if (!((ids >= 0) & (ids < visible)).any()) continue;
+                }
                 #pragma unroll
                 for (int k = 0; k < 16; ++k) {
                     const int32_t id = ids[k];
@@ -325,17 +365,20 @@ struct GroupedMlaDpasKernel {
                 es::slm_block_store<int32_t, 16>(SLM_MASK_OFF, vmask);
             }
 
-            // 1. Keep each thread's 32 dimensions in registers for both K and V.
-            es::simd<uint32_t, 16> r_wide[16];
-            const int d_u32 = tid * 16; // 32 halfs = 16 uint32_t per thread
+            // 1. Each thread loads 32, 16 or 8 dimensions once for both K and V.
+            es::simd<uint32_t, ROW_DWORDS> r_wide[16];
+            const int d_u32 = tid * ROW_DWORDS;
             #pragma unroll
             for (int k = 0; k < 16; ++k) {
                 r_wide[k] = row_ptrs[k]
-                    ? es::block_load<uint32_t, 16>(row_ptrs[k] + d_u32, a4)
-                    : es::simd<uint32_t, 16>(0u);
+                    ? es::block_load<uint32_t, ROW_DWORDS>(row_ptrs[k] + d_u32, a4)
+                    : es::simd<uint32_t, ROW_DWORDS>(0u);
             }
-            store_wide_chunk_to_slm<true, false>(r_wide, tid, SLM_K_OFF, SLM_V_OFF);
+            store_chunk_to_slm<true>(r_wide, tid, SLM_K_OFF);
             es::barrier();
+            // In split mode this barrier also retires the previous tile's V reads.
+            // Publish V alongside scores so the loaded rows die before DPAS.
+            if constexpr (!SHARE_KV_SLM) store_chunk_to_slm<false>(r_wide, tid, SLM_V_OFF);
 
             // 2. Q * K^T via xmx::dpas<8, 8, float>
             {
@@ -357,8 +400,8 @@ struct GroupedMlaDpasKernel {
             }
             es::barrier();
 
-            // 3. Reuse K storage for V and update the online softmax.
-            store_wide_chunk_to_slm<false, true>(r_wide, tid, SLM_K_OFF, SLM_V_OFF);
+            // 3. Shared mode can overwrite K now. Update the online softmax.
+            if constexpr (SHARE_KV_SLM) store_chunk_to_slm<false>(r_wide, tid, SLM_V_OFF);
 
             {
                 es::simd<float, 16> s_vec = 0.0f;
@@ -432,8 +475,11 @@ struct GroupedMlaDpasKernel {
                     if constexpr (P_EXACT2) acc[dt] = xmx::dpas<8, RC, float>(acc[dt], vb, p_lo);
                 }
             }
-            es::barrier();
+            // Split mode can start the next K and mask writes while P*V finishes.
+            if constexpr (SHARE_KV_SLM) es::barrier();
         }
+        // Protect the final alpha reads before writing normalization factors.
+        if constexpr (!SHARE_KV_SLM) es::barrier();
 
         // 5. Epilogue: normalize + fused inverse YaRN RoPE on ds == 7 (dims 448..511)
         const float inv_l = (my_l_run > 0.0f) ? (1.0f / my_l_run) : 0.0f;
@@ -498,8 +544,7 @@ inline void attend_and_update_window_dpas(
     int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev,
     MlaDpasVariant variant = MlaDpasVariant::H16_SHARED_SLM) {
     detail::ordered(q);
-    detail::require(variant == MlaDpasVariant::H16_SHARED_SLM || variant == MlaDpasVariant::H16_Q2P1_OPT,
-                    "DSV41 invalid MLA DPAS variant");
+    variant = dpas_detail::resolve_variant(variant, M);
     const int end = detail::end_pos(pos0, M);
     detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK,
                     "DSV41 invalid attention arguments");
@@ -543,10 +588,16 @@ inline void attend_and_update_window_dpas(
               attn_derope_out_dev, pos0, prev, ratio, selected, scale, rope});
     };
 
-    if (variant == MlaDpasVariant::H16_SHARED_SLM) {
-        launch.template operator()<2, true, true, true>();
-    } else {
-        launch.template operator()<2, true, true, false>();
+    using V = MlaDpasVariant;
+    switch (variant) {
+    case V::H16_SHARED_SLM: launch.template operator()<2, true, true, true>(); break;
+    case V::H16_Q2P1_OPT:   launch.template operator()<2, true, true, false>(); break;
+    case V::H32_SHARED_SLM: launch.template operator()<4, true, true, true>(); break;
+    case V::H32_SPLIT_SLM:  launch.template operator()<4, false, true, true>(); break;
+    case V::H64_SHARED_SLM: launch.template operator()<8, true, true, true>(); break;
+    case V::H32_Q2P1:       launch.template operator()<4, true, true, false>(); break;
+    case V::H64_Q2P1:       launch.template operator()<8, true, true, false>(); break;
+    case V::AUTO_FAST:      throw std::logic_error("unresolved MLA DPAS variant");
     }
 
     // Write each slot only once even for chunks longer than the ring.

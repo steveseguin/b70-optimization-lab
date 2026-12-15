@@ -1,0 +1,248 @@
+{
+  "wave": "Wave-20O",
+  "version": "v2.0o",
+  "label": "Z137",
+  "timestamp_utc": "2026-12-15T01:32:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "klog_since": "2026-12-14 20:16:16",
+  "issues": [
+    "#373"
+  ],
+  "commits": {
+    "track_b": "d85a41181a",
+    "track_a": "a9d52a4b12"
+  },
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_bytes": 157245592,
+    "b70_engine_sha256": "a8dfdd4dffeffabc260d6798b15d746e3ce223885292e0360a7268562690e068",
+    "arcane_tokenizer_bytes": 325104,
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "ze_info_zebins": 52,
+    "ze_info_kernel_entries": 6266,
+    "ze_info_bad_spills": 0,
+    "ze_info_targeted_filter": "Dsv41Q5K|GroupedMlaDpasKernel|StageWindow|UpdateRing",
+    "ze_info_targeted_entries": 29,
+    "ze_info_targeted_bad_spills": 0,
+    "tu_rebuilt": "arcane/src/models/mla_moe_tu.cpp",
+    "tu_cached": 6,
+    "tu_boundary_violations": 0,
+    "syntax_checks": [
+      "XE2_SYNTAX_OK",
+      "XELPG_SYNTAX_OK"
+    ]
+  },
+  "files": [
+    "arcane/include/kernels/attention/xe2_dsv41_mla_dpas.hpp",
+    "arcane/src/models/deepseek41_prefill_fast.hpp",
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/tests/test_dsv41_w20o_mla_dpas_gpu.cpp",
+    "arcane/tests/test_dsv41_w20o_mla_dpas_gpu.py",
+    "arcane/tests/test_dsv41_w20o_q5k_fast_gpu.cpp",
+    "arcane/tests/test_dsv41_w20o_q5k_fast_gpu.py"
+  ],
+  "env_flags": {
+    "default_on": [
+      "B70_DSV41_FAST_Q5K_DECODE=1",
+      "B70_DSV41_Q5K_DECODE_EXACT_ORDER=0",
+      "B70_DSV41_BALANCED_MLA_VARIANT=5"
+    ]
+  },
+  "model_checkpoint": {
+    "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "quant": "GSQ-RCO-IQ2_XXS (40/40 Q5_K dense, IQ1_M active experts) + DSpark-BF16 (k=5, p_min=0.30, min_nd=1)",
+    "p2p_edges": "30/30",
+    "vram_total_gib": 141.37
+  },
+  "audits_and_unit_tests": {
+    "carbon_pro_a977e749": "0 P0, 2 P1, 4 P2 (all P1/P2 fixed in prefill_fast, graph, and w20o tests)",
+    "test_dsv41_w20o_q5k_fast_gpu_card4": "PASS (M=1/M=6 ABBA exact_order=true 0-ULP wo_a 1.79x/1.78x, wo_b 2.00x/1.72x, sh_gate/up 1.94x/1.82x, wq_a 1.96x/1.85x, wkv 1.97x/1.86x; exact_order=false sh_gate/up 3.78x/3.47x, sh_down 2.09x/2.15x, wq_a 4.34x/4.13x, wkv 4.45x/4.25x, wo_b 2.16x/1.95x; 1470/1470 M-invariance memcmp==0; GPU checks=38504 failures=0; 28 kernels grf=128 bad_spills=0)",
+    "test_dsv41_w20o_mla_dpas_gpu_card5": "PASS (H32_SPLIT_SLM AOT 1.07504x M=1 to 1.14410x M=16, 1.13278x M=512; JIT 1.07560x-1.14452x; 148/148 0-ULP parity; 58/58 regression; 222/222 ring/scratch; 9/9 kernels grf=128 simd=1 spill=0)",
+    "post_fix_cpu_unittest": "Ran 8 tests in 4.938s OK (skipped=3 GPU tests after CPU+ASan/UBSan rerun on w20o_q5k + w20o_mla + w20m_q5k: 61+1045 CPU checks failures=0)",
+    "analyze_arcane_tu_coupling": "Boundary violations (0)"
+  },
+  "live_6x_deepseek41_1214_balanced_abba": {
+    "toggle_env": "B70_DSV41_FAST_Q5K_DECODE=0/1/1/0 + B70_DSV41_BALANCED_MLA_VARIANT=1/5/5/1",
+    "intra_arm_reproducible": true,
+    "off_vs_on_zero_ulp_code": false,
+    "off_code_sha16": "fb30c29bd32d106e",
+    "on_code_sha16": "0435a28e177241b6",
+    "off_p256_ms": 328.48,
+    "on_p256_ms": 324.08,
+    "off_p256_tok_s": 779.35,
+    "on_p256_tok_s": 789.93,
+    "p256_delta_pct": 1.36,
+    "off_p2048_ms": 2635.94,
+    "on_p2048_ms": 2587.84,
+    "off_p2048_tok_s": 776.95,
+    "on_p2048_tok_s": 791.39,
+    "p2048_delta_pct": 1.86,
+    "off_p8192_ms": 10898.25,
+    "on_p8192_ms": 10792.64,
+    "off_p8192_tok_s": 751.68,
+    "on_p8192_tok_s": 759.04,
+    "p8192_delta_pct": 0.98,
+    "off_canon_mean_tok_s": 74.92,
+    "on_canon_mean_tok_s": 83.36,
+    "canon_mean_delta_pct": 11.27,
+    "arms": {
+      "arm0_off_canon": {
+        "code": 80.20,
+        "math": 99.25,
+        "prose": 45.28,
+        "mean": 74.91
+      },
+      "arm1_on_canon": {
+        "code": 90.44,
+        "math": 106.04,
+        "prose": 53.65,
+        "mean": 83.38
+      },
+      "arm2_on_canon": {
+        "code": 90.43,
+        "math": 106.00,
+        "prose": 53.61,
+        "mean": 83.35
+      },
+      "arm3_off_canon": {
+        "code": 80.19,
+        "math": 99.33,
+        "prose": 45.27,
+        "mean": 74.93
+      }
+    }
+  },
+  "live_6x_deepseek41_1214_ablation": {
+    "trackA_exact_only": {
+      "p256_tok_s": 771.13,
+      "p2048_tok_s": 778.56,
+      "p8192_tok_s": 752.00,
+      "canon_mean_tok_s": 84.67,
+      "code_tok_s": 90.05,
+      "math_tok_s": 111.94,
+      "prose_tok_s": 52.02,
+      "code_sha16": "fb30c29bd32d106e",
+      "zero_ulp_vs_baseline": true
+    },
+    "trackA_reordered_only": {
+      "p256_tok_s": 777.76,
+      "p2048_tok_s": 778.00,
+      "p8192_tok_s": 752.40,
+      "canon_mean_tok_s": 83.59,
+      "code_tok_s": 90.67,
+      "math_tok_s": 106.41,
+      "prose_tok_s": 53.70,
+      "code_sha16": "0435a28e177241b6",
+      "zero_ulp_vs_baseline": false
+    },
+    "trackB_mla_only": {
+      "p256_tok_s": 789.30,
+      "p2048_tok_s": 791.51,
+      "p8192_tok_s": 759.11,
+      "canon_mean_tok_s": 74.86,
+      "code_tok_s": 80.14,
+      "math_tok_s": 99.21,
+      "prose_tok_s": 45.22,
+      "code_sha16": "fb30c29bd32d106e",
+      "zero_ulp_vs_baseline": true
+    },
+    "balanced_spec0_code": {
+      "decode_tok_s": 40.70,
+      "prefill_ms": 256.72,
+      "sha16": "0435a28e177241b6",
+      "m_invariance_vs_spec5": true
+    }
+  },
+  "live_6x_deepseek41_1214_lossless": {
+    "zero_ulp_golden": true,
+    "code_sha16": "656d6261e889d554",
+    "math_sha16": "d1ced34657f571d9",
+    "prose_sha16": "59adfd95ae546108",
+    "p256_ms": 1947.11,
+    "p256_tok_s": 131.48,
+    "p2048_ms": 20364.19,
+    "p2048_tok_s": 100.57,
+    "canon_mean_tok_s": 48.44,
+    "code_tok_s": 52.49,
+    "math_tok_s": 59.37,
+    "prose_tok_s": 33.47,
+    "o_mode_roundtrip": {
+      "o_mode_1_code_tok_s": 91.98,
+      "o_mode_1_code_sha16": "0435a28e177241b6",
+      "o_mode_1_p2048_ms": 2588.53,
+      "o_mode_0_roundtrip_tok_s": 53.34,
+      "o_mode_0_roundtrip_sha16": "656d6261e889d554"
+    },
+    "no_p2p": {
+      "code_tok_s": 47.48,
+      "code_sha16": "656d6261e889d554"
+    }
+  },
+  "live_6x_deepseek41_1214_hostcache": {
+    "cold_feed_ms": 2701.43,
+    "hot_feed_ms": 9.68,
+    "restored_tokens": 2048,
+    "restore_ms": 9.68,
+    "sha16": "d9ec523223334001",
+    "speedup_x": 279.07
+  },
+  "block_profile": {
+    "lossless_prefill_2048": {
+      "prefill_ms": 22060.39,
+      "handoff_engram_s": 0.311145,
+      "hc_norm_s": 0.156176,
+      "qkv_proj_s": 2.121785,
+      "commit_src_s": 0.018910,
+      "select_topk_s": 0.097955,
+      "mla_attn_s": 6.002860,
+      "wo_ab_s": 4.532762,
+      "router_top6_s": 0.086401,
+      "shexp_s": 1.735701,
+      "ep_moe_s": 7.145496,
+      "head_s": 0.004645
+    },
+    "lossless_decode_code128": {
+      "decode_tok_s": 46.09,
+      "ep_moe_s": 1.195938,
+      "wo_ab_s": 0.482380,
+      "qkv_proj_s": 0.319661,
+      "shexp_s": 0.233216,
+      "mla_attn_s": 0.231117,
+      "hc_norm_s": 0.124251,
+      "handoff_engram_s": 0.083007,
+      "router_top6_s": 0.067399,
+      "head_s": 0.063284,
+      "select_topk_s": 0.040810,
+      "commit_src_s": 0.012626
+    },
+    "balanced_prefill_2048": {
+      "prefill_ms": 2913.58,
+      "handoff_engram_s": 0.152034,
+      "hc_norm_s": 0.157365,
+      "qkv_proj_s": 0.404174,
+      "commit_src_s": 0.017932,
+      "select_topk_s": 0.090555,
+      "mla_attn_s": 0.280927,
+      "wo_ab_s": 0.595556,
+      "router_top6_s": 0.084448,
+      "shexp_s": 0.239806,
+      "ep_moe_s": 0.980691,
+      "head_s": 0.003959
+    },
+    "balanced_decode_code128": {
+      "decode_tok_s": 75.21,
+      "ep_moe_s": 0.567670,
+      "wo_ab_s": 0.216861,
+      "qkv_proj_s": 0.179113,
+      "hc_norm_s": 0.127308,
+      "shexp_s": 0.122927,
+      "handoff_engram_s": 0.083651,
+      "mla_attn_s": 0.083411,
+      "router_top6_s": 0.069629,
+      "select_topk_s": 0.042407,
+      "head_s": 0.040352,
+      "commit_src_s": 0.013590
+    }
+  }
+}

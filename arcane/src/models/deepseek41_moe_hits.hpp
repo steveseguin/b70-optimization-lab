@@ -84,7 +84,7 @@ inline constexpr Dsv41GroupedHitPack36 make_grouped_hit_pack(const Dsv41HitPack3
 }
 
 inline constexpr bool dsv41_hits_iquant_supported(uint32_t t) {
-    return t == GGML_IQ1_S || t == GGML_IQ2_XXS || t == GGML_IQ2_XS ||
+    return t == GGML_IQ1_S || t == GGML_IQ1_M || t == GGML_IQ2_XXS || t == GGML_IQ2_XS ||
            t == GGML_IQ2_S || t == GGML_IQ3_XXS || t == GGML_Q2_K || t == GGML_Q3_K;
 }
 
@@ -231,6 +231,7 @@ inline void dispatch(sycl::queue& q, uint32_t type, Launch launch) {
     if (!lut) throw std::runtime_error("DSV41 I-quant LUT allocation failed");
     switch (type) {
         case GGML_IQ1_S:   return launch.template operator()<GGML_IQ1_S>(lut);
+        case GGML_IQ1_M:   return launch.template operator()<GGML_IQ1_M>(lut);
         case GGML_IQ2_XXS: return launch.template operator()<GGML_IQ2_XXS>(lut);
         case GGML_IQ2_XS:  return launch.template operator()<GGML_IQ2_XS>(lut);
         case GGML_IQ2_S:   return launch.template operator()<GGML_IQ2_S>(lut);

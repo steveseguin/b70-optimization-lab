@@ -30,6 +30,15 @@ inline constexpr bool is_dsv41_dpas_type(uint32_t wtype) noexcept {
     return iq12_moe_dpas::is_iq12_dpas_type(wtype) || iq3_moe_dpas::is_iq3_dpas_type(wtype);
 }
 
+inline constexpr bool is_iq1(uint32_t type) noexcept {
+    return type == GGML_IQ1_M || type == GGML_IQ1_S;
+}
+
+// One common hit plan feeds both passes. Other DPAS formats only accept up to eight rows.
+inline constexpr bool supports_m16(uint32_t gu, uint32_t dn, bool slm_a) noexcept {
+    return slm_a && is_iq1(gu) && (is_iq1(dn) || !is_dsv41_dpas_type(dn));
+}
+
 namespace detail {
 
 inline constexpr size_t round_up_256(size_t v) noexcept {
@@ -86,7 +95,87 @@ inline constexpr int lut_dw_for() noexcept {
     }
 }
 
+// Carbon Pro, Wave-20M. IQ1_M and IQ1_S share the eight-trit grid.
+// Each 16-bit entry holds magnitude bits 0..7 and sign bits 8..15.
+// Replicate it 15 bits apart to generate two adjacent FP16 values per dword.
+consteval auto make_iq1m_packed2b(const uint64_t (&grid)[2048]) {
+    std::array<uint32_t, 1024> packed{};
+    for (size_t i = 0; i < 2048; ++i) {
+        uint32_t m_bits = 0;
+        uint32_t s_bits = 0;
+        for (size_t j = 0; j < 8; ++j) {
+            const int8_t v = static_cast<int8_t>((grid[i] >> (8 * j)) & 255u);
+            if (v != -1 && v != 0 && v != 1) {
+                throw "unexpected non-trit in iq1s_grid";
+            }
+            if (v != 0) m_bits |= (1u << j);
+            if (v < 0)  s_bits |= (1u << j);
+        }
+        const uint32_t code16 = m_bits | (s_bits << 8u);
+        packed[i >> 1] |= code16 << ((i & 1u) * 16u);
+    }
+    return packed;
+}
+
+consteval bool verify_iq1m_packed2b_roundtrip(
+    const std::array<uint32_t, 1024>& packed,
+    const std::array<uint32_t, 4 * 2048>& ref_quads
+) {
+    for (size_t i = 0; i < 2048; ++i) {
+        const uint32_t raw = packed[i >> 1];
+        const uint32_t code16 = (raw >> ((i & 1u) * 16u)) & 0xFFFFu;
+        const uint32_t c32 = code16 | (code16 << 15u);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t t = (k == 0) ? c32 : (c32 >> static_cast<uint32_t>(2 * k));
+            const uint32_t mag = (t & 0x00010001u) * 0x3C00u;
+            const uint32_t sgn = (t & 0x01000100u) << 7u;
+            const uint32_t w = mag | sgn;
+            if (w != ref_quads[4 * i + k]) return false;
+        }
+    }
+    return true;
+}
+
+alignas(64) inline constexpr auto kIq1mPacked2b = make_iq1m_packed2b(iquant_detail::iq1s_grid);
+static_assert(sizeof(kIq1mPacked2b) == 4096u, "4 KiB LUT expected");
+static_assert(verify_iq1m_packed2b_roundtrip(kIq1mPacked2b, iq12_moe_dpas::iq1m_hf),
+              "iq1m_packed2b must decode bit-for-bit identically to iq1m_hf");
+
+ESIMD_INLINE void unpack_iq1_packed2b_vnni_16(
+    es::simd<uint32_t, 16> ix0,
+    es::simd<uint32_t, 16> ix1,
+    es::simd<uint32_t, 16> delta_signs,
+    es::simd<hf, 256>& bw
+) SYCL_ESIMD_FUNCTION {
+    const es::simd<uint32_t, 16> raw0 = es::slm_gather<uint32_t, 16>((ix0 & ~1u) << 1u);
+    const es::simd<uint32_t, 16> raw1 = es::slm_gather<uint32_t, 16>((ix1 & ~1u) << 1u);
+
+    es::simd<uint32_t, 16> d0_u =
+        0x30003000u | ((delta_signs & 0x08u) << 12u) | ((delta_signs & 0x08u) << 28u);
+    es::simd<uint32_t, 16> d1_u =
+        0x30003000u | ((delta_signs & 0x80u) <<  8u) | ((delta_signs & 0x80u) << 24u);
+    const es::simd<hf, 32> d0_h = d0_u.template bit_cast_view<hf>();
+    const es::simd<hf, 32> d1_h = d1_u.template bit_cast_view<hf>();
+
+    auto emit8 = [&](int g, const es::simd<uint32_t, 16>& raw,
+                     const es::simd<uint32_t, 16>& ix, const es::simd<hf, 32>& dh) SYCL_ESIMD_FUNCTION {
+        const es::simd<uint32_t, 16> code16 = (raw >> ((ix & 1u) << 4u)) & 0xFFFFu;
+        const es::simd<uint32_t, 16> c32 = code16 | (code16 << 15u);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const es::simd<uint32_t, 16> t = (k == 0) ? c32 : (c32 >> static_cast<uint32_t>(2 * k));
+            const es::simd<uint32_t, 16> mag = (t & 0x00010001u) * 0x3C00u;
+            const es::simd<uint32_t, 16> sgn = (t & 0x01000100u) << 7u;
+            es::simd<uint32_t, 16> w = mag | sgn;
+            bw.template select<32, 1>((4 * g + k) * 32) = w.template bit_cast_view<hf>() + dh;
+        }
+    };
+    emit8(0, raw0, ix0, d0_h);
+    emit8(1, raw1, ix1, d1_h);
+}
+
 inline constexpr size_t kTotalLutDw =
+    kIq1mPacked2b.size() +
     iq12_moe_dpas::iq2s_hf.size() +
     iq12_moe_dpas::iq2xs_hf.size() +
     iq12_moe_dpas::iq2xxs_hf.size() +
@@ -103,15 +192,19 @@ struct MetaOffsets {
     size_t total = 0;
 };
 
-inline MetaOffsets compute_meta_offsets(int n_tiles) {
+inline MetaOffsets compute_meta_offsets(int n_tiles, int stride = 8) {
+    if (n_tiles < 0 || (stride != 8 && stride != 16))
+        throw std::invalid_argument("DSV41 invalid tile layout");
+    // Five aligned regions, at most 200 bytes per tile plus alignment padding.
+    static_assert(sizeof(size_t) >= 8);
     const size_t n = static_cast<size_t>(n_tiles);
     MetaOffsets o{};
     o.exp   = 0u;
     o.cnt   = o.exp  + round_up_256(checked_mul(n, sizeof(int32_t), "DSV41 meta overflow"));
     o.tok   = o.cnt  + round_up_256(checked_mul(n, sizeof(int32_t), "DSV41 meta overflow"));
-    o.slot  = o.tok  + round_up_256(checked_mul(n, 8u * sizeof(int32_t), "DSV41 meta overflow"));
-    o.wt    = o.slot + round_up_256(checked_mul(n, 8u * sizeof(int32_t), "DSV41 meta overflow"));
-    o.total = o.wt   + round_up_256(checked_mul(n, 8u * sizeof(float), "DSV41 meta overflow"));
+    o.slot  = o.tok  + round_up_256(checked_mul(n, size_t(stride) * sizeof(int32_t), "DSV41 meta overflow"));
+    o.wt    = o.slot + round_up_256(checked_mul(n, size_t(stride) * sizeof(int32_t), "DSV41 meta overflow"));
+    o.total = o.wt   + round_up_256(checked_mul(n, size_t(stride) * sizeof(float), "DSV41 meta overflow"));
     return o;
 }
 
@@ -226,9 +319,35 @@ ESIMD_INLINE void scale_acc_rc(
     }
 }
 
-// Unified single (Down, Paired=false) or paired (Gate+Up, Paired=true) tile evaluation for IQ1/IQ2.
-// When Paired=true, loads a0, a1 once per blk32 and reuses across Gate and Up; supports RC=4 or RC=8.
-template <uint32_t WType, bool Paired, int RC = 8, typename LoadA>
+template <bool Packed>
+ESIMD_INLINE void unpack_iq1(es::simd<uint32_t, 16> lo, es::simd<uint32_t, 16> hi,
+                             es::simd<uint32_t, 16> signs, es::simd<hf, 256>& bw) SYCL_ESIMD_FUNCTION {
+    if constexpr (Packed) unpack_iq1_packed2b_vnni_16(lo, hi, signs, bw);
+    else iq12_moe_dpas::unpack_iq1_vnni_16(lo, hi, signs, bw);
+}
+
+// RC=16 reuses each VNNI weight tile for two independent eight-row DPAS
+// instructions. IQ1_S accumulates both K halves before scaling, IQ1_M scales each.
+template <int RC>
+ESIMD_INLINE es::simd<float, RC * 16> iq1_dpas(
+    es::simd<float, RC * 16> acc, const es::simd<hf, 256>& bw,
+    es::simd<hf, RC * 16> a
+) SYCL_ESIMD_FUNCTION {
+    if constexpr (RC == 16) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const es::simd<float, 128> src = acc.template select<128, 1>(i * 128);
+            const es::simd<hf, 128> rows = a.template select<128, 1>(i * 128);
+            acc.template select<128, 1>(i * 128) = xmx::dpas<8, 8, float>(src, bw, rows);
+        }
+        return acc;
+    } else {
+        return xmx::dpas<8, RC, float>(acc, bw, a);
+    }
+}
+
+// Paired tiles share A across Gate+Up or two adjacent Down output tiles.
+template <uint32_t WType, bool Paired, int RC = 8, bool Packed = false, typename LoadA>
 ESIMD_INLINE void eval_iq12_tile_rc(
     const uint32_t* t0,
     const uint32_t* t1,
@@ -256,7 +375,6 @@ ESIMD_INLINE void eval_iq12_tile_rc(
     using iq12_moe_dpas::kIq2xxsOffSvDw;
     using iq12_moe_dpas::load_stream_cached;
     using iq12_moe_dpas::parity7_to_8;
-    using iq12_moe_dpas::unpack_iq1_vnni_16;
     using iq12_moe_dpas::unpack_iq2_vnni_16;
 
     if constexpr (WType == GGML_IQ2_S) {
@@ -467,14 +585,14 @@ ESIMD_INLINE void eval_iq12_tile_rc(
                     const es::simd<float, 16> db = d * es::simd<float, 16>(1u + 2u * ((qh >> 12u) & 7u));
                     const es::simd<uint32_t, 16> delta_signs = (qh >> 15u) * 0x88u;
                     es::simd<hf, 256> bw;
-                    unpack_iq1_vnni_16(
+                    unpack_iq1<Packed>(
                         (qs & 0xFFu)         | ((qh & 7u) << 8u),
                         ((qs >> 8u) & 0xFFu) | (((qh >> 3u) & 7u) << 8u), delta_signs, bw);
-                    es::simd<float, RC * 16> sub_acc = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0);
-                    unpack_iq1_vnni_16(
+                    es::simd<float, RC * 16> sub_acc = iq1_dpas<RC>(es::simd<float, RC * 16>(0.0f), bw, a0);
+                    unpack_iq1<Packed>(
                         ((qs >> 16u) & 0xFFu) | (((qh >> 6u) & 7u) << 8u),
                         (qs >> 24u)           | (((qh >> 9u) & 7u) << 8u), delta_signs, bw);
-                    sub_acc = xmx::dpas<8, RC, float>(sub_acc, bw, a1);
+                    sub_acc = iq1_dpas<RC>(sub_acc, bw, a1);
                     scale_acc_rc<RC>(acc, sub_acc, db);
                 };
                 run_one(t0, qh0_pair, d0, acc0);
@@ -537,19 +655,19 @@ ESIMD_INLINE void eval_iq12_tile_rc(
                     {
                         const es::simd<uint32_t, 16> qh_lo = qh_ib & 0xFFu;
                         const es::simd<float, 16> db0 = dv * es::simd<float, 16>(1u + 2u * ((sc_h >> sc_sh) & 7u));
-                        unpack_iq1_vnni_16(
+                        unpack_iq1<Packed>(
                             (qs_ib & 0xFFu)         | ((qh_lo & 0x07u) << 8u),
                             ((qs_ib >> 8u) & 0xFFu) | (((qh_lo >> 4u) & 0x07u) << 8u), qh_lo, bw);
-                        const es::simd<float, RC * 16> s0 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0);
+                        const es::simd<float, RC * 16> s0 = iq1_dpas<RC>(es::simd<float, RC * 16>(0.0f), bw, a0);
                         scale_acc_rc<RC>(acc, s0, db0);
                     }
                     {
                         const es::simd<uint32_t, 16> qh_hi = (qh_ib >> 8u) & 0xFFu;
                         const es::simd<float, 16> db1 = dv * es::simd<float, 16>(1u + 2u * ((sc_h >> (sc_sh + 3u)) & 7u));
-                        unpack_iq1_vnni_16(
+                        unpack_iq1<Packed>(
                             ((qs_ib >> 16u) & 0xFFu) | ((qh_hi & 0x07u) << 8u),
                             (qs_ib >> 24u)           | (((qh_hi >> 4u) & 0x07u) << 8u), qh_hi, bw);
-                        const es::simd<float, RC * 16> s1 = xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a1);
+                        const es::simd<float, RC * 16> s1 = iq1_dpas<RC>(es::simd<float, RC * 16>(0.0f), bw, a1);
                         scale_acc_rc<RC>(acc, s1, db1);
                     }
                 };
@@ -703,12 +821,14 @@ struct InlineDnMeta12 {
     float wt[kInlineMaxTiles * 8];
 };
 
-template <uint32_t WType, bool ACT_OUT_FP32, int RC = 8, bool USE_SLM_A = false>
+template <uint32_t WType, bool ACT_OUT_FP32, int RC = 8, bool USE_SLM_A = false, bool Packed = false>
 struct EsimdDsv41GateUpDpasKernel {
     static_assert(is_dsv41_dpas_type(WType));
-    static_assert(RC == 4 || RC == 8);
+    static_assert(!Packed || is_iq1(WType));
+    static_assert(RC == 4 || RC == 8 || (Packed && USE_SLM_A && RC == 16));
+    static constexpr int META_RC = RC == 16 ? 16 : 8;
     static constexpr int WG_N = 8;
-    static constexpr int LUT_DW = lut_dw_for<WType>();
+    static constexpr int LUT_DW = Packed ? 1024 : lut_dw_for<WType>();
     static constexpr size_t TILE_DW = tile_dw<WType>();
     static constexpr uint32_t SLM_GRID_BYTES = static_cast<uint32_t>(LUT_DW) * 4u;
     static constexpr uint32_t SLM_A_BASE = SLM_GRID_BYTES;
@@ -729,6 +849,7 @@ struct EsimdDsv41GateUpDpasKernel {
     int FF, K;
     float clamp_exp;
     int tile_offset = 0;
+    int stride = 8;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -752,13 +873,13 @@ struct EsimdDsv41GateUpDpasKernel {
         }
 
         int le = 0, cnt = 0;
-        es::simd<int32_t, 8> toks = 0;
-        es::simd<int32_t, 8> slots = 0;
-        if (d_u_exp) {
+        es::simd<int32_t, META_RC> toks = 0;
+        es::simd<int32_t, META_RC> slots = 0;
+        if (RC == 16 || d_u_exp) {
             le = d_u_exp[u_blk];
             cnt = d_u_cnt[u_blk];
-            toks = es::block_load<int32_t, 8>(d_u_tok + u_blk * 8u);
-            slots = es::block_load<int32_t, 8>(d_u_slot + u_blk * 8u);
+            toks = es::block_load<int32_t, META_RC>(d_u_tok + u_blk * stride);
+            slots = es::block_load<int32_t, META_RC>(d_u_slot + u_blk * stride);
         } else {
             #pragma unroll
             for (int k = 0; k < kInlineMaxTiles; ++k) {
@@ -823,7 +944,7 @@ struct EsimdDsv41GateUpDpasKernel {
                     }
                 };
                 if constexpr (iq12_moe_dpas::is_iq12_dpas_type(WType)) {
-                    eval_iq12_tile_rc<WType, true, RC>(tg, tu, b, load_a, acc_g, acc_u);
+                    eval_iq12_tile_rc<WType, true, RC, Packed>(tg, tu, b, load_a, acc_g, acc_u);
                 } else {
                     eval_iq3_tile<WType, true, RC>(tg, tu, b, load_a, acc_g, acc_u);
                 }
@@ -852,12 +973,15 @@ struct EsimdDsv41GateUpDpasKernel {
     }
 };
 
-template <uint32_t WType, int RC = 8, bool USE_SLM_A = false>
+template <uint32_t WType, int RC = 8, bool USE_SLM_A = false, bool Packed = false, int N_TILES = 1>
 struct EsimdDsv41DownScaleDpasKernel {
     static_assert(is_dsv41_dpas_type(WType));
-    static_assert(RC == 4 || RC == 8);
+    static_assert(N_TILES == 1 || (N_TILES == 2 && Packed && USE_SLM_A));
+    static_assert(!Packed || is_iq1(WType));
+    static_assert(RC == 4 || RC == 8 || (Packed && USE_SLM_A && RC == 16));
+    static constexpr int META_RC = RC == 16 ? 16 : 8;
     static constexpr int WG_N = 8;
-    static constexpr int LUT_DW = lut_dw_for<WType>();
+    static constexpr int LUT_DW = Packed ? 1024 : lut_dw_for<WType>();
     static constexpr size_t TILE_DW = tile_dw<WType>();
     static constexpr uint32_t SLM_GRID_BYTES = static_cast<uint32_t>(LUT_DW) * 4u;
     static constexpr uint32_t SLM_A_BASE = SLM_GRID_BYTES;
@@ -875,6 +999,7 @@ struct EsimdDsv41DownScaleDpasKernel {
     size_t exp_dw;
     int E, FF;
     int tile_offset = 0;
+    int stride = 8;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -890,7 +1015,8 @@ struct EsimdDsv41DownScaleDpasKernel {
         iq3_moe_dpas::load_lut_slm<LUT_DW, WG_N>(grid_lut, loc_flat);
         es::barrier();
 
-        const int wg_n = static_cast<int>(it.get_group(1)) * WG_N + loc_flat;
+        // E is a multiple of 256, so an NT=2 workgroup always has both tiles.
+        const int wg_n = (static_cast<int>(it.get_group(1)) * WG_N + loc_flat) * N_TILES;
         const int n0 = wg_n * 16;
         const bool valid_n = (n0 < E);
         if constexpr (!USE_SLM_A) {
@@ -898,13 +1024,13 @@ struct EsimdDsv41DownScaleDpasKernel {
         }
 
         int le = 0, cnt = 0;
-        es::simd<int32_t, 8> slots = 0;
-        es::simd<float, 8> wts = 0.0f;
-        if (d_u_exp) {
+        es::simd<int32_t, META_RC> slots = 0;
+        es::simd<float, META_RC> wts = 0.0f;
+        if (RC == 16 || d_u_exp) {
             le = d_u_exp[u_blk];
             cnt = d_u_cnt[u_blk];
-            slots = es::block_load<int32_t, 8>(d_u_slot + u_blk * 8u);
-            wts = es::block_load<float, 8>(d_u_wt + u_blk * 8u);
+            slots = es::block_load<int32_t, META_RC>(d_u_slot + u_blk * stride);
+            wts = es::block_load<float, META_RC>(d_u_wt + u_blk * stride);
         } else {
             #pragma unroll
             for (int k = 0; k < kInlineMaxTiles; ++k) {
@@ -925,6 +1051,7 @@ struct EsimdDsv41DownScaleDpasKernel {
         const uint32_t* w_exp = W_down + (valid_n ? (static_cast<size_t>(le) * exp_dw) : 0u);
 
         es::simd<float, RC * 16> acc = 0.0f;
+        es::simd<float, RC * 16> acc1 = 0.0f;
 
         #pragma nounroll
         for (int b = 0; b < nb; ++b) {
@@ -962,11 +1089,10 @@ struct EsimdDsv41DownScaleDpasKernel {
                     }
                 };
                 if constexpr (iq12_moe_dpas::is_iq12_dpas_type(WType)) {
-                    es::simd<float, RC * 16> unused_acc;
-                    eval_iq12_tile_rc<WType, false, RC>(tile, nullptr, b, load_a, acc, unused_acc);
+                    const auto* tile1 = N_TILES == 2 ? tile + size_t(nb) * TILE_DW : nullptr;
+                    eval_iq12_tile_rc<WType, N_TILES == 2, RC, Packed>(tile, tile1, b, load_a, acc, acc1);
                 } else {
-                    es::simd<float, RC * 16> unused_acc;
-                    eval_iq3_tile<WType, false, RC>(tile, nullptr, b, load_a, acc, unused_acc);
+                    eval_iq3_tile<WType, false, RC>(tile, nullptr, b, load_a, acc, acc1);
                 }
             }
         }
@@ -979,6 +1105,11 @@ struct EsimdDsv41DownScaleDpasKernel {
                 es::block_store<float, 16>(
                     out + static_cast<size_t>(slot) * E + n0,
                     acc.template select<16, 1>(c * 16) * wt);
+                if constexpr (N_TILES == 2) {
+                    es::block_store<float, 16>(
+                        out + static_cast<size_t>(slot) * E + n0 + 16,
+                        acc1.template select<16, 1>(c * 16) * wt);
+                }
             }
         }
     }
@@ -1011,7 +1142,11 @@ struct Dsv41MoeDpasWorkspace {
     sycl::half* d_x_hf = nullptr;        // [max_m * E]
     sycl::half* d_act_hf = nullptr;      // [max_hits * FF]
     uint8_t*    d_meta = nullptr;        // packed device tile metadata + slot weights
-    uint32_t*   d_luts = nullptr;        // device copy of iq2s_hf, iq2xs_hf, iq2xxs_hf, iq1m_hf, iq3s_hf, iq3xxs_hf
+    uint32_t*   d_luts = nullptr;
+    const uint32_t* d_packed2b = nullptr;
+    size_t meta_bytes = 0;
+    bool packed_lut = env_flag("B70_DSV41_IQ1_PACKED_LUT", true);
+    bool m16 = env_flag("B70_DSV41_MOE_DPAS_M16", true);
     const uint32_t *d_iq2s_hf = nullptr, *d_iq2xs_hf = nullptr, *d_iq2xxs_hf = nullptr,
                    *d_iq1m_hf = nullptr, *d_iq3s_hf = nullptr, *d_iq3xxs_hf = nullptr;
     int max_m = 0, max_hits = 0, alloc_e = 0, alloc_ff = 0;
@@ -1039,7 +1174,8 @@ struct Dsv41MoeDpasWorkspace {
         const size_t act_elems  = checked_mul(static_cast<size_t>(max_hits_in), static_cast<size_t>(FF), "DSV41 ws overflow");
         const size_t x_bytes    = round_up_256(checked_mul(x_elems, sizeof(hf), "DSV41 ws overflow"));
         const size_t act_bytes  = round_up_256(checked_mul(act_elems, sizeof(hf), "DSV41 ws overflow"));
-        const size_t meta_bytes = compute_meta_offsets(max_hits_in).total;
+        // One tile per hit is the worst case, including every aligned array.
+        meta_bytes = compute_meta_offsets(max_hits_in, 16).total;
         const size_t lut_bytes  = round_up_256(kTotalLutDw * sizeof(uint32_t));
         if (x_bytes > std::numeric_limits<size_t>::max() - act_bytes) throw std::invalid_argument("DSV41 ws overflow");
         size_t total = x_bytes + act_bytes;
@@ -1066,6 +1202,7 @@ struct Dsv41MoeDpasWorkspace {
             dst += arr.size();
             return p;
         };
+        d_packed2b  = bind_lut(kIq1mPacked2b);
         d_iq2s_hf   = bind_lut(iq12_moe_dpas::iq2s_hf);
         d_iq2xs_hf  = bind_lut(iq12_moe_dpas::iq2xs_hf);
         d_iq2xxs_hf = bind_lut(iq12_moe_dpas::iq2xxs_hf);
@@ -1080,6 +1217,7 @@ struct Dsv41MoeDpasWorkspace {
             std::memcpy(hp, arr.data(), arr.size() * sizeof(uint32_t));
             hp += arr.size();
         };
+        copy_lut(kIq1mPacked2b);
         copy_lut(iq12_moe_dpas::iq2s_hf);
         copy_lut(iq12_moe_dpas::iq2xs_hf);
         copy_lut(iq12_moe_dpas::iq2xxs_hf);
@@ -1099,6 +1237,8 @@ struct Dsv41MoEDpasPreparedPlan {
     int max_tok = -1;
     int n_tiles = 0;
     int n_tiles_le4 = 0;
+    int n_tiles_9to16 = 0;
+    int stride() const noexcept { return n_tiles_9to16 ? 16 : 8; }
     bool use_inline = false;
     bool meta_uploaded = false;
     size_t meta_bytes = 0;
@@ -1129,26 +1269,20 @@ inline void launch_dsv41_pack_x_half(
     ::b70::prof_emit(ev_pack);
 }
 
-inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
-    sycl::queue& q,
-    const dsv41_ep::EpRankHit* hits, int n_hits, int M,
-    int n_local_experts,
-    const Dsv41MoeDpasWorkspace& ws,
-    PageAlignedBuffer<uint8_t>& host_stage,
-    bool async_upload = false
+inline constexpr int kMinM16Tiles = 12;
+
+// Host-only grouping, also exercised by the sanitizer test. Preserve original slot
+// order within each expert, including experts that span several full tiles.
+inline Dsv41MoEDpasPreparedPlan pack_dsv41_moe_meta(
+    const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts,
+    PageAlignedBuffer<uint8_t>& host_stage, bool allow_m16
 ) {
     using namespace detail;
-    using iq3_moe_dpas::aligned16;
-
-    if (!q.is_in_order() || !hits || n_hits < 1 || M < 1 || n_local_experts <= 0 ||
-        ws.max_m < M || ws.max_hits < n_hits || !aligned16(ws.d_meta)) {
-        throw std::invalid_argument("prepare_dsv41_routed_moe_dpas_meta: invalid argument or alignment");
-    }
-
-    // Group hits by local_expert into tiles of 1..8 hits without heap allocations on normal shapes.
+    if (!hits || n_hits < 1 || M < 1 || n_local_experts < 1)
+        throw std::invalid_argument("pack_dsv41_moe_meta: invalid dimensions");
     std::array<int, 512> stack_head{};
     std::array<int, 512> stack_cnt{};
-    std::array<int, 2048> stack_next{};
+    std::array<int, 512 * dsv41_ep::kTopK> stack_next;
     std::vector<int> heap_head, heap_cnt, heap_next;
     int* head = nullptr;
     int* exp_cnt = nullptr;
@@ -1163,7 +1297,7 @@ inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
         head = heap_head.data();
         exp_cnt = heap_cnt.data();
     }
-    if (n_hits <= 2048) {
+    if (size_t(n_hits) <= stack_next.size()) {
         next = stack_next.data();
     } else {
         heap_next.resize(static_cast<size_t>(n_hits));
@@ -1186,29 +1320,31 @@ inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
         ++exp_cnt[h.local_expert];
     }
 
-    int n_tiles = 0;
-    int n_tiles_le4 = 0;
+    // Count full 16s and remainders of 9..15 first. If the third launch
+    // would be too small, repartition all experts at 8, including long tails.
+    int large = 0;
+    if (allow_m16) {
+        for (int le = 0; le < n_local_experts; ++le)
+            large += exp_cnt[le] / 16 + (exp_cnt[le] % 16 > 8);
+    }
+    Dsv41MoEDpasPreparedPlan plan{};
+    plan.n_tiles_9to16 = large >= kMinM16Tiles ? large : 0;
+    const int stride = plan.stride();
     for (int le = 0; le < n_local_experts; ++le) {
         const int ec = exp_cnt[le];
-        if (ec <= 0) continue;
-        const int t = (ec + 7) / 8;
-        n_tiles += t;
-        const int last_c = ec - (t - 1) * 8;
-        if (last_c <= 4) ++n_tiles_le4;
+        plan.n_tiles += ec / stride + (ec % stride != 0);
+        if (ec % stride && ec % stride <= 4) ++plan.n_tiles_le4;
     }
-
-    Dsv41MoEDpasPreparedPlan plan{};
     plan.n_hits = n_hits;
     plan.M = M;
     plan.min_tok = min_tok;
     plan.max_tok = max_tok;
-    plan.n_tiles = n_tiles;
-    plan.n_tiles_le4 = n_tiles_le4;
-    plan.use_inline = (n_tiles <= kInlineMaxTiles) && (n_hits <= kInlineMaxTiles * 8);
+    plan.use_inline = stride == 8 && plan.n_tiles <= kInlineMaxTiles &&
+                      max_tok <= UINT16_MAX && n_local_experts <= UINT16_MAX;
 
-    // Emit tiles with cnt <= 4 first ([0, n_tiles_le4)) and cnt > 4 second ([n_tiles_le4, n_tiles)).
     int le4_u = 0;
-    int gt4_u = n_tiles_le4;
+    int gt4_u = plan.n_tiles_le4;
+    int gt8_u = plan.n_tiles - plan.n_tiles_9to16;
     if (plan.use_inline) {
         for (int le = 0; le < n_local_experts; ++le) {
             int rem = exp_cnt[le];
@@ -1233,7 +1369,7 @@ inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
             }
         }
     } else {
-        const MetaOffsets mo = compute_meta_offsets(n_tiles);
+        const MetaOffsets mo = compute_meta_offsets(plan.n_tiles, stride);
         if (host_stage.count < mo.total || !host_stage.data()) {
             host_stage.resize(mo.total);
         }
@@ -1248,34 +1384,51 @@ inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
             int rem = exp_cnt[le];
             int j = head[le];
             while (j != -1) {
-                const int expected_c = rem < 8 ? rem : 8;
-                const int u = (expected_c <= 4) ? (le4_u++) : (gt4_u++);
+                const int expected_c = std::min(rem, stride);
+                const int u = expected_c <= 4 ? le4_u++ : expected_c <= 8 ? gt4_u++ : gt8_u++;
+                const size_t base = size_t(u) * stride;
                 h_exp[u] = le;
                 int c = 0;
-                while (j != -1 && c < 8) {
-                    h_tok[u * 8 + c]  = hits[j].token_idx;
-                    h_slot[u * 8 + c] = j;
-                    h_wt[u * 8 + c]   = hits[j].weight;
+                while (j != -1 && c < stride) {
+                    h_tok[base + c]  = hits[j].token_idx;
+                    h_slot[base + c] = j;
+                    h_wt[base + c]   = hits[j].weight;
                     j = next[j];
                     ++c;
                 }
                 h_cnt[u] = c;
-                for (int p = c; p < 8; ++p) {
-                    h_tok[u * 8 + p]  = 0;
-                    h_slot[u * 8 + p] = 0;
-                    h_wt[u * 8 + p]   = 0.0f;
+                for (int p = c; p < stride; ++p) {
+                    h_tok[base + p]  = 0;
+                    h_slot[base + p] = 0;
+                    h_wt[base + p]   = 0.0f;
                 }
                 rem -= c;
             }
         }
 
+        plan.meta_bytes = mo.total;
+    }
+    return plan;
+}
+
+inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
+    sycl::queue& q,
+    const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts,
+    const Dsv41MoeDpasWorkspace& ws, PageAlignedBuffer<uint8_t>& host_stage,
+    bool async_upload = false, bool allow_m16 = false
+) {
+    if (!q.is_in_order() || ws.max_m < M || ws.max_hits < n_hits || !iq3_moe_dpas::aligned16(ws.d_meta))
+        throw std::invalid_argument("prepare_dsv41_routed_moe_dpas_meta: invalid argument or alignment");
+    auto plan = pack_dsv41_moe_meta(hits, n_hits, M, n_local_experts, host_stage,
+                                    allow_m16 && ws.packed_lut && ws.m16);
+    if (!plan.use_inline) {
+        if (plan.meta_bytes > ws.meta_bytes) throw std::invalid_argument("DSV41 meta capacity exceeded");
         const uint64_t next_gen = ++ws.meta_upload_gen;
-        q.memcpy(ws.d_meta, host_stage.data(), mo.total);
+        q.memcpy(ws.d_meta, host_stage.data(), plan.meta_bytes);
         if (!async_upload) {
             q.wait_and_throw();
         }
         plan.meta_uploaded = true;
-        plan.meta_bytes = mo.total;
         plan.ws_meta = ws.d_meta;
         plan.upload_gen = next_gen;
     }
@@ -1302,9 +1455,15 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
     const int min_tok = plan.min_tok;
     const int max_tok = plan.max_tok;
     const int n_tiles = plan.n_tiles;
+    const int large = plan.n_tiles_9to16;
+    const bool hybrid = large > 0;
     if (!q.is_in_order() || !is_dsv41_dpas_type(gu_type) ||
         n_hits < 1 || M < 1 || min_tok < 0 || max_tok < min_tok || max_tok >= M ||
-        n_tiles < 1 || plan.n_tiles_le4 < 0 || plan.n_tiles_le4 > n_tiles || n_local_experts <= 0 ||
+        n_tiles < 1 || n_tiles > n_hits || large < 0 || large > n_tiles ||
+        plan.n_tiles_le4 < 0 || plan.n_tiles_le4 > n_tiles - large || n_local_experts <= 0 ||
+        (hybrid && (large < kMinM16Tiles || !ws.m16 || !ws.packed_lut ||
+                    !supports_m16(gu_type, dn_type, use_slm_a))) ||
+        (plan.use_inline && (hybrid || n_tiles > kInlineMaxTiles || n_hits > 8 * n_tiles)) ||
         FF <= 0 || (FF % 256) != 0 || E <= 0 || (E % 256) != 0 ||
         !(clamp_exp > 0.0f) || !std::isfinite(clamp_exp) ||
         ws.max_m < M || ws.max_hits < n_hits || ws.alloc_e != E || ws.alloc_ff != FF ||
@@ -1365,7 +1524,9 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
             plan.upload_gen != ws.meta_upload_gen) {
             throw std::invalid_argument("launch_dsv41_routed_moe_dpas_prepared: metadata not uploaded or stale");
         }
-        const MetaOffsets mo = compute_meta_offsets(n_tiles);
+        const MetaOffsets mo = compute_meta_offsets(n_tiles, plan.stride());
+        if (plan.meta_bytes != mo.total || mo.total > ws.meta_bytes)
+            throw std::invalid_argument("DSV41 invalid metadata extent");
         d_u_exp  = reinterpret_cast<const int32_t*>(ws.d_meta + mo.exp);
         d_u_cnt  = reinterpret_cast<const int32_t*>(ws.d_meta + mo.cnt);
         d_u_tok  = reinterpret_cast<const int32_t*>(ws.d_meta + mo.tok);
@@ -1383,28 +1544,45 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
         x_hf_src = ws.d_x_hf;
     }
 
+    // The hybrid plan keeps small buckets and appends the 9..16 row bucket.
+    auto buckets = [&]<bool Wide>(auto launch) {
+        const int end8 = n_tiles - large;
+        if (n_tiles_le4) launch.template operator()<4>(0, n_tiles_le4);
+        if (end8 > n_tiles_le4) launch.template operator()<8>(n_tiles_le4, end8 - n_tiles_le4);
+        if constexpr (Wide) {
+            if (large) launch.template operator()<16>(end8, large);
+        }
+    };
+
     // 2. Gate + Up + Clamped SwiGLU -> ws.d_act_hf (or fallback_act_f32 when dn_type falls back).
     {
         const size_t exp_dw_gu = gu_exp_bytes / sizeof(uint32_t);
-        auto launch_gu = [&]<uint32_t WT, bool ACT_OUT_FP32, int RC, bool SLM_A>(int offset, int count) {
-            using Kernel = EsimdDsv41GateUpDpasKernel<WT, ACT_OUT_FP32, RC, SLM_A>;
-            const uint32_t* lut = ws.lut_for<WT>();
+        auto launch_gu = [&]<uint32_t WT, bool ACT_OUT_FP32, int RC, bool SLM_A, bool Packed>(int offset, int count) {
+            using Kernel = EsimdDsv41GateUpDpasKernel<WT, ACT_OUT_FP32, RC, SLM_A, Packed>;
+            const uint32_t* lut = Packed ? ws.d_packed2b : ws.lut_for<WT>();
             if (!aligned16(lut)) throw std::invalid_argument("launch_dsv41_routed_moe_dpas: null gate/up LUT");
             const size_t groups = (static_cast<size_t>(FF / 16) + Kernel::WG_N - 1u) / Kernel::WG_N;
             auto ev_gu = q.parallel_for(
                 sycl::nd_range<2>({static_cast<size_t>(count), groups * Kernel::WG_N}, {1, Kernel::WG_N}),
                 Kernel{reinterpret_cast<const uint32_t*>(w_gate), reinterpret_cast<const uint32_t*>(w_up),
                        x_hf_src, lut, d_u_exp, d_u_cnt, d_u_tok, d_u_slot, plan.gu_inl,
-                       ws.d_act_hf, fallback_act_f32, exp_dw_gu, FF, E, clamp_exp, offset});
+                       ws.d_act_hf, fallback_act_f32, exp_dw_gu, FF, E, clamp_exp, offset, plan.stride()});
             ::b70::prof_emit(ev_gu);
         };
         auto dispatch_gu = [&]<uint32_t WT, bool ACT_OUT_FP32, bool SLM_A>() {
-            if (n_tiles_le4 > 0) {
-                launch_gu.template operator()<WT, ACT_OUT_FP32, 4, SLM_A>(0, n_tiles_le4);
+            // Keep Packed=true only on SLM_A prefill tiles (M >= 16), where saving 20 KiB SLM enables higher occupancy;
+            // on M < 16 decode, the raw-LUT Packed=false kernel is faster.
+            if constexpr (SLM_A && is_iq1(WT)) {
+                if (ws.packed_lut) {
+                    buckets.template operator()<SLM_A>([&]<int RC>(int off, int count) {
+                        launch_gu.template operator()<WT, ACT_OUT_FP32, RC, SLM_A, true>(off, count);
+                    });
+                    return;
+                }
             }
-            if (n_tiles > n_tiles_le4) {
-                launch_gu.template operator()<WT, ACT_OUT_FP32, 8, SLM_A>(n_tiles_le4, n_tiles - n_tiles_le4);
-            }
+            buckets.template operator()<false>([&]<int RC>(int off, int count) {
+                launch_gu.template operator()<WT, ACT_OUT_FP32, RC, SLM_A, false>(off, count);
+            });
         };
         dispatch_dsv41_type(gu_type, [&]<uint32_t WT>() {
             if (run_down) {
@@ -1424,24 +1602,35 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
     // 3. Down + fused slot weight scale -> FP32 out[slot * E + n0].
     {
         const size_t exp_dw_dn = dn_exp_bytes / sizeof(uint32_t);
-        auto launch_dn = [&]<uint32_t WT, int RC, bool SLM_A>(int offset, int count) {
-            using Kernel = EsimdDsv41DownScaleDpasKernel<WT, RC, SLM_A>;
-            const uint32_t* lut = ws.lut_for<WT>();
+        auto launch_dn = [&]<uint32_t WT, int RC, bool SLM_A, bool Packed, int NT>(int offset, int count) {
+            using Kernel = EsimdDsv41DownScaleDpasKernel<WT, RC, SLM_A, Packed, NT>;
+            const uint32_t* lut = Packed ? ws.d_packed2b : ws.lut_for<WT>();
             if (!aligned16(lut)) throw std::invalid_argument("launch_dsv41_routed_moe_dpas: null down LUT");
-            const size_t groups = (static_cast<size_t>(E / 16) + Kernel::WG_N - 1u) / Kernel::WG_N;
+            const size_t groups = (static_cast<size_t>(E / 16 / NT) + Kernel::WG_N - 1u) / Kernel::WG_N;
             auto ev_dn = q.parallel_for(
                 sycl::nd_range<2>({static_cast<size_t>(count), groups * Kernel::WG_N}, {1, Kernel::WG_N}),
                 Kernel{reinterpret_cast<const uint32_t*>(w_down), ws.d_act_hf, lut,
-                       d_u_exp, d_u_cnt, d_u_slot, d_u_wt, plan.dn_inl, out, exp_dw_dn, E, FF, offset});
+                       d_u_exp, d_u_cnt, d_u_slot, d_u_wt, plan.dn_inl, out, exp_dw_dn, E, FF, offset, plan.stride()});
             ::b70::prof_emit(ev_dn);
         };
         auto dispatch_dn = [&]<uint32_t WT, bool SLM_A>() {
-            if (n_tiles_le4 > 0) {
-                launch_dn.template operator()<WT, 4, SLM_A>(0, n_tiles_le4);
+            if constexpr (SLM_A && is_iq1(WT)) {
+                if (ws.packed_lut) {
+                    if (hybrid) {
+                        buckets.template operator()<true>([&]<int RC>(int off, int count) {
+                            launch_dn.template operator()<WT, RC, true, true, 2>(off, count);
+                        });
+                        return;
+                    }
+                    buckets.template operator()<false>([&]<int RC>(int off, int count) {
+                        launch_dn.template operator()<WT, RC, true, true, 1>(off, count);
+                    });
+                    return;
+                }
             }
-            if (n_tiles > n_tiles_le4) {
-                launch_dn.template operator()<WT, 8, SLM_A>(n_tiles_le4, n_tiles - n_tiles_le4);
-            }
+            buckets.template operator()<false>([&]<int RC>(int off, int count) {
+                launch_dn.template operator()<WT, RC, SLM_A, false, 1>(off, count);
+            });
         };
         dispatch_dsv41_type(dn_type, [&]<uint32_t WT>() {
             if (use_slm_a) dispatch_dn.template operator()<WT, true>();
@@ -1466,7 +1655,8 @@ inline bool launch_dsv41_routed_moe_dpas(
     bool use_rc4 = true
 ) {
     const Dsv41MoEDpasPreparedPlan plan =
-        prepare_dsv41_routed_moe_dpas_meta(q, hits, n_hits, M, n_local_experts, ws, host_stage);
+        prepare_dsv41_routed_moe_dpas_meta(q, hits, n_hits, M, n_local_experts, ws, host_stage,
+                                          false, supports_m16(gu_type, dn_type, use_slm_a));
     return launch_dsv41_routed_moe_dpas_prepared(
         q, gu_type, w_gate, w_up, dn_type, w_down, x, out, fallback_act_f32,
         plan, n_local_experts, FF, E, clamp_exp, ws, prepacked_x_hf, use_slm_a, use_rc4);
