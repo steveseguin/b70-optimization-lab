@@ -41,7 +41,8 @@ class Wave20OMla(unittest.TestCase):
         return exe
 
     def output(self, *args):
-        result = subprocess.run(args, cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE)
+        result = subprocess.run(args, cwd=self.root, env=self.env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
         print(result.stdout, end="", flush=True)
         result.check_returncode()
         return result.stdout

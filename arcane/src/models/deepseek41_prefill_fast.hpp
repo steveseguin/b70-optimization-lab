@@ -923,11 +923,15 @@ inline constexpr int kWoaDecodeWgK = 16;
 // Structural eligibility for the decode kernels (no speed gate). x/y pitches in
 // elements; the 2D X load needs a 64-byte base and a pitch below 2^24 bytes.
 inline bool valid_q5k_decode_io(const void* W, size_t w_bytes, const void* x, const void* y, int M, int N,
-                                int K, int x_pitch, int y_pitch) noexcept {
-    if (!W || !x || !y || M < 1 || M > 8 || N < 16 || N % 16 || K < 256 || K % 256 || x_pitch < K ||
-        y_pitch < N || x_pitch % 16 || y_pitch % 4 || (uintptr_t(W) & 15u) || (uintptr_t(x) & 63u) ||
+                                int K, int x_pitch, int y_pitch, int groups = 1) noexcept {
+    if (!W || !x || !y || groups < 1 || M < 1 || M > 8 || N < 16 || N % 16 || K < 256 || K % 256 ||
+        size_t(groups) > SIZE_MAX / size_t(N) || size_t(groups) > SIZE_MAX / size_t(K) ||
+        size_t(x_pitch) < size_t(groups) * size_t(K) || size_t(y_pitch) < size_t(groups) * size_t(N) ||
+        x_pitch % 16 || y_pitch % 4 || (uintptr_t(W) & 15u) || (uintptr_t(x) & 63u) ||
         (uintptr_t(y) & 63u) || size_t(x_pitch) * 4u > kMax2dBytes)
         return false;
+    const size_t min_wb = size_t(groups) * size_t(N / 16) * size_t(K / 256) * kQ5KTileBytes;
+    if (w_bytes < min_wb) return false;
     const size_t xb = size_t(M) * size_t(x_pitch) * 4u, yb = size_t(M) * size_t(y_pitch) * 4u;
     for (auto [p, b] : {std::pair<const void*, size_t>{W, w_bytes}, {x, xb}, {y, yb}})
         if (b > UINTPTR_MAX - uintptr_t(p)) return false;
@@ -1293,6 +1297,12 @@ struct EsimdDsv41Q5KDecodeKernel {
 template<int WG_N, int WG_K, bool GROUPED = false>
 inline void launch_dsv41_q5k_decode_cfg(sycl::queue& q, const uint8_t* W, const float* X, float* Y, int M,
                                         int N, int K, int G, int x_pitch, int y_pitch) {
+    if (!q.is_in_order() || M < 1 || M > 8 || N < 16 || N % 16 || K < 256 || K % 256 ||
+        (GROUPED ? G < 1 : G != 1) ||
+        !valid_q5k_decode_io(W, size_t(G) * size_t(N / 16) * size_t(K / 256) * kQ5KTileBytes,
+                             X, Y, M, N, K, x_pitch, y_pitch, G)) {
+        throw std::invalid_argument("DSV41 invalid Q5_K decode launch arguments");
+    }
     const size_t n_wg = size_t((N / 16 + WG_N - 1) / WG_N) * size_t(G);
     const sycl::nd_range<2> grid({n_wg * WG_N, WG_K}, {size_t(WG_N), size_t(WG_K)});
     const auto* w = reinterpret_cast<const uint32_t*>(W);
@@ -1413,7 +1423,7 @@ inline bool try_launch_dsv41_q5k_grouped_woa_decode(sycl::queue& q, const void* 
 #else
     const size_t wb = size_t(kWoaGroups) * (kWoaN / 16) * (kWoaK / 256) * kQ5KTileBytes;
     if (!q.is_in_order() || M < 1 || M > 8 || !w_woa_q5k || (uintptr_t(w_woa_q5k) & 15u) ||
-        !valid_q5k_decode_io(w_woa_q5k, wb, attn_f32, cat_f32, M, kWoaN, kWoaK, kWoaXPitch, kWoaYPitch))
+        !valid_q5k_decode_io(w_woa_q5k, wb, attn_f32, cat_f32, M, kWoaN, kWoaK, kWoaXPitch, kWoaYPitch, kWoaGroups))
         return false;
     const auto* W = static_cast<const uint8_t*>(w_woa_q5k);
     if (exact_order)

@@ -68,6 +68,10 @@ void cpu_tests() {
     check(!pf::valid_q5k_decode_io(W, wb, X, Y, 1, 5120, 8192, 8191, 5120), "x pitch < K");
     check(!pf::valid_q5k_decode_io(W, wb, X, Y, 1, 5120, 8192, 8192, 5119), "y pitch < N");
     check(!pf::valid_q5k_decode_io(W, wb, X, Y, 1, 5120, 8192, (1 << 22) + 16, 5120), "x pitch > 2^24 bytes");
+    check(pf::valid_q5k_decode_io(W, wb, X, Y, 1, 5120, 8192, (1 << 22), 5120), "x pitch == 2^24 bytes");
+    check(!pf::valid_q5k_decode_io(W, wb, X, Y, 1, 5120, 8192, 8196, 5120), "x pitch % 16");
+    check(!pf::valid_q5k_decode_io(W, wb, X, Y, 1, 5120, 8192, 8192, 5122), "y pitch % 4");
+    check(!pf::valid_q5k_decode_io(W, wb - 16, X, Y, 1, 5120, 8192, 8192, 5120), "w_bytes too small");
     // Overlap: Y against W or X.
     check(!pf::valid_q5k_decode_io(W, wb, X, const_cast<void*>(A(0x10000000 + wb - 64)), 1, 5120, 8192, 8192, 5120),
           "Y overlaps W");
@@ -78,11 +82,15 @@ void cpu_tests() {
           "Y adjacent to X");
     // Wrap.
     check(!pf::valid_q5k_decode_io(A(UINTPTR_MAX - 4095), wb, X, Y, 1, 5120, 8192, 8192, 5120), "W wrap");
+    check(!pf::valid_q5k_decode_io(W, wb, A(UINTPTR_MAX - 4095), Y, 1, 5120, 8192, 8192, 5120), "X wrap");
     check(!pf::valid_q5k_decode_io(W, wb, X, const_cast<void*>(A(UINTPTR_MAX - 4095)), 1, 5120, 8192, 8192, 5120),
           "Y wrap");
     // Grouped wo_a geometry: attn [M, 32768] -> cat [M, 8192].
     const size_t gwb = size_t(pf::kWoaGroups) * (pf::kWoaN / 16) * (pf::kWoaK / 256) * pf::kQ5KTileBytes;
-    check(pf::valid_q5k_decode_io(W, gwb, X, Y, 8, pf::kWoaN, pf::kWoaK, pf::kWoaXPitch, pf::kWoaYPitch), "woa io");
+    check(pf::valid_q5k_decode_io(W, gwb, X, Y, 8, pf::kWoaN, pf::kWoaK, pf::kWoaXPitch, pf::kWoaYPitch,
+                                  pf::kWoaGroups), "woa io");
+    check(!pf::valid_q5k_decode_io(W, gwb / 2, X, Y, 8, pf::kWoaN, pf::kWoaK, pf::kWoaXPitch, pf::kWoaYPitch,
+                                   pf::kWoaGroups), "woa w_bytes");
     check(pf::kWoaXPitch == 32768 && pf::kWoaYPitch == 8192 && size_t(pf::kWoaXPitch) * 4 < pf::kMax2dBytes,
           "woa pitch");
     check((pf::kWoaK / 256) % pf::kWoaDecodeWgK == 0, "woa exact WG_K divisor");
@@ -203,8 +211,9 @@ void m_invariance(sycl::queue& q, Run run, float* y, int rows_out, int y_pitch, 
                 if (!ok) std::fprintf(stderr, "%s M=%d row=%d not 0-ULP vs M=1\n", what, M, m);
                 check(ok, "M-invariance");
             } else {
-                // Rows past M untouched.
-                check(v[size_t(m) * y_pitch] == -777.0f, "no write past M");
+                // Rows past M untouched across all output columns.
+                for (int c = 0; c < rows_out; ++c)
+                    check(v[size_t(m) * y_pitch + size_t(c)] == -777.0f, "no write past M");
             }
         }
     }

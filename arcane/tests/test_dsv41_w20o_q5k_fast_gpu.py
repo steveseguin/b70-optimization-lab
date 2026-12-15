@@ -13,7 +13,17 @@ from arcane_include import include_flags
 SOURCE = Path(__file__).resolve().with_suffix(".cpp")
 MODELS = SOURCE.parents[1] / "src/models"
 AUDIT = Path(os.environ.get("B70_ZEINFO_AUDIT",
-    "/home/steve/.gemini/antigravity/brain/745ee54f-d29b-4ebf-b1dd-584ff980d2e2/scratch/audit_zeinfo.py"))
+    "/home/steve/.gemini/antigravity/brain/745ee54f-d29b-4ebf-b1dd-584ff980d2e2/scratch/audit_zeinfo.py")).resolve()
+EXPECTED_KERNELS = (
+    b"EsimdDsv41Q5KDecodeKernelILi4ELi1ELi10ELb0E",
+    b"EsimdDsv41Q5KDecodeKernelILi8ELi1ELi10ELb0E",
+    b"EsimdDsv41Q5KDecodeKernelILi4ELi1ELi5ELb0E",
+    b"EsimdDsv41Q5KDecodeKernelILi8ELi1ELi5ELb0E",
+    b"EsimdDsv41Q5KDecodeKernelILi4ELi1ELi16ELb1E",
+    b"EsimdDsv41Q5KDecodeKernelILi8ELi1ELi16ELb1E",
+    b"EsimdDsv41Q5KDecodeKernelILi4ELi2ELi8ELb1E",
+    b"EsimdDsv41Q5KDecodeKernelILi8ELi2ELi8ELb1E",
+)
 GPU = "--gpu" in sys.argv
 if GPU:
     sys.argv.remove("--gpu")
@@ -22,8 +32,7 @@ if GPU:
 def audit_binary(exe):
     """AOT (intel_gpu_bmg_g31) binaries carry the zebin, so audit_zeinfo.py reads the executable directly."""
     if not AUDIT.is_file():
-        print(f"SKIPPED audit_zeinfo.py (missing {AUDIT})")
-        return
+        raise AssertionError(f"Missing audit_zeinfo.py at {AUDIT}")
     out = subprocess.run([sys.executable, "-I", str(AUDIT), str(exe), "Dsv41Q5K|PackF16Sum"],
                          text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
     print(out.stdout, end="")
@@ -31,6 +40,10 @@ def audit_binary(exe):
         raise AssertionError("audit_zeinfo.py failed")
     if re.search(r"\b(?:spill|private|scratch)\w*[=:]\s*[1-9]", out.stdout):
         raise AssertionError("non-zero spill/private/scratch in audit")
+    out_b = out.stdout.encode("utf-8", errors="replace")
+    missing = [k.decode("ascii") for k in EXPECTED_KERNELS if k not in out_b]
+    if missing:
+        raise AssertionError(f"Missing expected .ze_info kernels: {missing}")
 
 
 def build_and_run(*, sanitize=False, gpu=False):

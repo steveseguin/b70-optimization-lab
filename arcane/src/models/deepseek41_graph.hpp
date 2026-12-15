@@ -44,8 +44,9 @@
 // clears only state missing from the matched prefix (Steve Seguin, PR #410, d810cec24f).
 // B70_DSV41_HC_COPY_CONCURRENCY defaults to one rank per window. Save and restore can override it separately.
 //
-// Balanced MLA (Wave-18K, B70_DSV41_BALANCED_MLA_DPAS=1) groups 16 heads of one token for decode, verify
-// and prefill. B70_DSV41_BALANCED_MLA_VARIANT splits both Q and P (1) or only Q (2) for FP16 DPAS.
+// Balanced MLA (Wave-18K/20O, B70_DSV41_BALANCED_MLA_DPAS=1) groups 16 or 32 heads of one token for decode,
+// verify and prefill. B70_DSV41_BALANCED_MLA_VARIANT: 1 = H16_SHARED_SLM, 2 = H16_Q2P1_OPT, 5 = H32_SPLIT_SLM (default),
+// 9 = AUTO_FAST (H32_SPLIT_SLM on measured widths).
 //
 // DSpark speculative decoding (Wave-17J, b70_engine --draft <dspark.gguf> [--spec 1..5] sets B70_DSV41_DSPARK_DRAFT /
 // B70_DSV41_DSPARK_K): deepseek41_dspark.hpp proposes up to k tokens per step from the HC means at the input of
@@ -458,6 +459,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool fast_q8p_prefill_ = env_flag("B70_DSV41_FAST_Q8P_PREFILL", true);
     bool fast_kquant_prefill_ = env_flag("B70_DSV41_FAST_KQUANT_PREFILL", true);
     bool fast_q5k_wg1_ = env_flag("B70_DSV41_FAST_Q5K_WG1", true);
+    bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
+    bool q5k_decode_exact_order_ = env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
     bool ep_fp16_pull_ = env_flag("B70_DSV41_EP_FP16_PULL", true);
     bool async_moe_meta_ = env_flag("B70_DSV41_ASYNC_MOE_META", true);
     bool moe_dpas_slm_a_ = env_flag("B70_DSV41_MOE_DPAS_SLM_A", true);
@@ -473,7 +476,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool dense_xmx_packed_ = false;
     bool dense_layout_valid_ = true;
     bool balanced_mla_dpas_ = env_flag("B70_DSV41_BALANCED_MLA_DPAS", true);
-    int balanced_mla_variant_ = std::clamp(env_int("B70_DSV41_BALANCED_MLA_VARIANT", 1), 1, 2);
+    int balanced_mla_variant_ = env_int("B70_DSV41_BALANCED_MLA_VARIANT",
+                                        static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM));
     bool ep_place_active_ = false;
     std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> placements_;
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> route_trace_{nullptr, &std::fclose};
@@ -1708,7 +1712,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
                      "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d) "
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
-                     "fast_hc=%d fast_f32_gemm=%d\n",
+                     "fast_q5k_dec=%d(exact=%d) fast_hc=%d fast_f32_gemm=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
@@ -1721,7 +1725,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(balanced_dspark_dpas_), int(balanced_mla_dpas_), balanced_mla_variant_,
                      int(fast_restore_reset_), int(fast_lightning_topk_), int(balanced_q8p_fp16_prefill_),
                      int(fast_q8p_prefill_), int(fast_kquant_prefill_), int(fast_q5k_wg1_),
-                     int(fast_hc_), int(fast_f32_gemm_));
+                     int(fast_q5k_decode_), int(q5k_decode_exact_order_), int(fast_hc_), int(fast_f32_gemm_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -1730,6 +1734,10 @@ public:
                     std::optional<QualityMode> initial_mode = std::nullopt)
         : cfg(gguf.cfg) {
         using namespace dsv41_graph_detail;
+        if (balanced_mla_dpas_) {
+            (void)dsv41_attn::dpas_detail::resolve_variant(
+                static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_), 1);
+        }
         validate_and_plan(gguf, cards.size(), use_q8_kv, num_slots);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         if (max_ctx <= 0) throw std::invalid_argument("DeepSeek41: invalid context limit");
@@ -1847,6 +1855,12 @@ private:
     // =================================================================================================================
     // Dense dispatch follows the target pass's VerifyScope.
     void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M, bool reuse_p = false) {
+        if (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_decode_ &&
+            M >= 1 && M <= 8 && w.type == GGML_Q5_K &&
+            dsv41_prefill_fast::try_launch_dsv41_q5k_decode(
+                q, w.ptr, x, y, M, w.N, w.K, q5k_decode_exact_order_)) {
+            return;
+        }
         const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
         dsv41_graph_detail::project_dense(q, w, x, y, M, dense_xmx_packed_, balanced_q8p_fp16_prefill_,
                                           reuse_p, l_m32, fast_kquant_prefill_);
@@ -1887,6 +1901,13 @@ private:
         // MLA is the last reader of rk.q on this in-order queue. Top-k reads rk.qr.
         auto* attn_hf = reinterpret_cast<sycl::half*>(rk.q);
         static_assert(kOGroups == pf::kWoaGroups && kOGroupIn == pf::kWoaK && kOLora == pf::kWoaN);
+        if (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_decode_ &&
+            M >= 1 && M <= 8 && wo_a.type == GGML_Q5_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
+            wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
+            pf::try_launch_dsv41_q5k_grouped_woa_decode(q, wo_a.ptr, attn, cat, M, q5k_decode_exact_order_)) {
+            project(q, wo_b, cat, out, M);
+            return;
+        }
         if (fast_q5k(M) && wo_a.type == GGML_Q5_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
             pf::q5k_shape_ok(wo_a.type, wo_a.ptr, M, kOLora, kOGroupIn) &&
@@ -2096,8 +2117,7 @@ private:
         if (balanced_mode_ && balanced_mla_dpas_) {
             dsv41_attn::attend_and_update_window_dpas(
                 q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
-                rk.win_scratch, rk.attn, balanced_mla_variant_ == 2 ? dsv41_attn::MlaDpasVariant::H16_Q2P1_OPT
-                                                                   : dsv41_attn::MlaDpasVariant::H16_SHARED_SLM);
+                rk.win_scratch, rk.attn, static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_));
         } else {
             dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks,
                                                  pos0, M, b.ratio, rk.win_scratch, rk.attn, fast_rope_);
@@ -3095,9 +3115,11 @@ public:
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k = hc_glue::make_key(false);
         k.quality_mode = balanced_mode_ ? 1 : 0;
-        const int mla_bits = (balanced_mode_ && balanced_mla_dpas_) ? (balanced_mla_variant_ << 2) : 0;
-        const int dspark_bit = (dspark_on() && dspark_xmx_packed_) ? 16 : 0;
-        k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit;
+        const int mla_bits = (balanced_mode_ && balanced_mla_dpas_) ? ((balanced_mla_variant_ & 15) << 2) : 0;
+        const int dspark_bit = (dspark_on() && dspark_xmx_packed_) ? (1 << 6) : 0;
+        const int q5k_dec_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
+                                 fast_q5k_decode_ && !q5k_decode_exact_order_) ? (1 << 7) : 0;
+        k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit | q5k_dec_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
