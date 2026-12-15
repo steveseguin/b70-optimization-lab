@@ -7868,7 +7868,8 @@ def make_http_handler(
             if not wildcard:
                 self.send_header("Vary", "Origin")
             if origin in origins:
-                live_route = getattr(self, "path", "").startswith(_LIVE_PATH)
+                req_path = urlsplit(getattr(self, "path", "")).path
+                live_route = req_path == _LIVE_PATH or req_path.startswith(_LIVE_PATH + "/")
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                  + (", DELETE" if live_route else ""))
@@ -8125,7 +8126,6 @@ def make_http_handler(
                     self._json(200, live_manager.delete(match[1]))
                     return
                 sid, action = match.groups()
-                turn_id = live_manager.turn_id(sid) if sid else None
                 lengths = self.headers.get_all("Content-Length", [])
                 value = lengths[0].strip() if lengths else "0"
                 if ("Transfer-Encoding" in self.headers or len(lengths) > 1
@@ -8139,6 +8139,7 @@ def make_http_handler(
                     max_bytes += 4 * ((_LIVE_FRAME_BYTES + 2) // 3)
                 if len(value) > 12 or int(value) > max_bytes:
                     raise _LiveError(413, "Live audio request too large")
+                turn_id = live_manager.turn_id(sid) if sid else None
                 length = int(value)
                 raw = self.rfile.read(length)
                 unread = False

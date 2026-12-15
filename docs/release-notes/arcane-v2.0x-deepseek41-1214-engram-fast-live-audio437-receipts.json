@@ -1,0 +1,864 @@
+{
+  "wave": "Wave-20X",
+  "version": "v2.0x",
+  "label": "Z146",
+  "timestamp_utc": "2026-12-15T13:25:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "issues_and_prs": [
+    "#373",
+    "#437",
+    "#446"
+  ],
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_bytes": 166401944,
+    "b70_engine_sha256": "6b2ee07b18c818274e34f63d1fa1894d0a9fd70cc3d087c43fcb6e9e41dc5f24",
+    "arcane_tokenizer_bytes": 325104,
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "toolchain": "ocloc 26.44.40734.8 + IGC 2.43.9",
+    "ze_info_total_entries": 6455,
+    "ze_info_real_spill_mem_nonzero": 0,
+    "tu_rebuilt": "mla_moe_tu.o only (6/7 TUs cached, B70_COMPILE_JOBS=1)"
+  },
+  "files": [
+    "arcane/src/models/deepseek41_engram.hpp",
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/tests/test_dsv41_w20x_engram_fast_cpu.cpp",
+    "arcane/tests/test_dsv41_w20x_engram_fast_cpu.py",
+    "arcane/tests/test_dsv41_w20v_dual_shexp_pf_gpu.cpp",
+    "arcane/serve/universal_server.py",
+    "arcane/serve/test_live_audio_437.py",
+    "cli/b70_cli/daemon.py",
+    "cli/b70_cli/planner.py",
+    "cli/test_b70_daemon_live_audio.py",
+    "arcane/README.md"
+  ],
+  "env_flags": {
+    "default_on": [
+      "B70_DSV41_ENGRAM_FAST=1",
+      "B70_DSV41_ENGRAM_WORKERS=32",
+      "B70_DSV41_ENGRAM_LOOKAHEAD=1"
+    ],
+    "default_off_opt_in": [
+      "--audio-helper live:<spec> (opt-in bounded live PCM16 partial transcripts & immediate turn cancellation; --max-live-audio-sessions 2)"
+    ]
+  },
+  "model_checkpoint": {
+    "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "quant": "GSQ-RCO-IQ2_XXS (40/40 Q5_K dense, IQ1_M/IQ2_XXS/IQ2_XS routed experts, IQ4_NL Engram shard 3) + DSpark-BF16 (572 MiB Balanced Q8_0_P shadow on rank 5, k=5)",
+    "p2p_edges": "30/30"
+  },
+  "audits_and_unit_tests": {
+    "carbon_pro_audit_80cfb41f": "0 P0, 0 P1 across Tracks A, B (96e198b399), and C (PR #446); 4 minor P2 nits fixed & regression-tested (engram_lookahead_ initialized from engram_reader->fast_mode(), exact _LIVE_PATH boundary match + Content-Length check before turn_id in universal_server.py, live: prefix stripping in planner.py).",
+    "track_a_opus_engram_fast": {
+      "features": "Shared FIFO-priority 32-worker pool, packed uint64 sort-dedup (0 alloc warm), parallel worker dequantization across all 7 Engram formats (IQ4_NL/MXFP8/BF16/Q5_K/Q4_K/Q3_K/Q2_K), idempotent start_prefetch cache hit, read-only EngramHistoryState::peek_batch, cross-chunk prefill lookahead.",
+      "nvme_abba_shard3_m256_median_ms": {
+        "fast0_x4": "102.0 / 102.8 (mod0 / both)",
+        "fast1_x16": "28.1 / 55.1 (1.86x)",
+        "fast1_x24": "20.6 / 39.7 (2.59x)",
+        "fast1_x32": "17.1 / 32.3 (3.18x)"
+      },
+      "nvme_abba_shard3_m512_median_ms": {
+        "fast0_x4": "201.0 / 202.4 (mod0 / both)",
+        "fast1_x16": "55.2 / 108.4 (1.87x)",
+        "fast1_x24": "40.1 / 78.0 (2.60x)",
+        "fast1_x32": "33.2 / 63.6 (3.18x)"
+      },
+      "verification": "Post-P2 test_dsv41_w20x_engram_fast_cpu.py: -O2 (1418497 checks), ASan+UBSan (1418017 checks), TSan (1418017 checks) 3/3 OK (8595000 rows 0-ULP memcmp==0 across all 7 formats); legacy test_deepseek41_engram_cpu, test_dsv41_w20j_1214_cpu, test_dsv41_w20s_mxfp8_engram_cpu PASS (FAST=0 and =1); mla_moe_tu.cpp Xe2 & -DB70_XE_LPG=1 syntax OK."
+    },
+    "track_b_codex_live_audio_437": {
+      "commit": "96e198b399 + post-audit P2 fixes",
+      "synthetic_latency_post_p2_ms": {
+        "http": {
+          "first_partial_p50": 1.09,
+          "first_partial_p95": 1.17,
+          "final_p50": 1.37,
+          "final_p95": 1.45,
+          "after_cancel_p50": 1.64,
+          "after_cancel_p95": 1.74
+        },
+        "cmd": {
+          "first_partial_p50": 15.79,
+          "first_partial_p95": 16.17,
+          "final_p50": 16.08,
+          "final_p95": 16.24,
+          "after_cancel_p50": 16.62,
+          "after_cancel_p95": 16.93
+        }
+      },
+      "verification": "Post-P2 test_live_audio_437.py + test_b70_daemon_live_audio.py Ran 18 tests in 2.096s OK; full server (497 tests) + CLI suites pass."
+    },
+    "track_c_pr446": "Folded matched MT4_base_us / MT8_base_us printouts in arcane/tests/test_dsv41_w20v_dual_shexp_pf_gpu.cpp."
+  },
+  "live_6x_deepseek41_1214_balanced_abba_engram_fast": {
+    "toggle_env": "B70_DSV41_ENGRAM_FAST=0/1/1/0 (default 1, workers=32, lookahead=1, B70_HOST_CACHE_MB=0 uncached)",
+    "arms": {
+      "arm0": {
+        "arm": 0,
+        "engram_fast": 0,
+        "use_draft": true,
+        "ready": "@@READY arch=deepseek41 ctx=12288 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 mode=balanced wire=f32",
+        "load_s": 37.42,
+        "p128": {
+          "p_n": 128,
+          "p_ms": 198.65,
+          "p_tok_s": 644.35,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "1bdb4831683965c5"
+        },
+        "p256": {
+          "p_n": 256,
+          "p_ms": 348.05,
+          "p_tok_s": 735.53,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "bf51d710d3827599"
+        },
+        "p257": {
+          "p_n": 257,
+          "p_ms": 366.56,
+          "p_tok_s": 701.11,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "68e429a9799fecf0"
+        },
+        "p2048": {
+          "p_n": 2048,
+          "p_ms": 2129.29,
+          "p_tok_s": 961.82,
+          "g_n": 16,
+          "g_ms": 341.81,
+          "g_tok_s": 46.81,
+          "sha16": "81c7812891347bd1"
+        },
+        "p8192": {
+          "p_n": 8192,
+          "p_ms": 8337.86,
+          "p_tok_s": 982.51,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "b3ccdd586d84639d"
+        },
+        "code": {
+          "p_n": 54,
+          "p_ms": 154.71,
+          "p_tok_s": 349.04,
+          "g_n": 128,
+          "g_ms": 1363.33,
+          "g_tok_s": 93.89,
+          "sha16": "66d165dd306cae97"
+        },
+        "math": {
+          "p_n": 70,
+          "p_ms": 138.37,
+          "p_tok_s": 505.89,
+          "g_n": 128,
+          "g_ms": 1020.74,
+          "g_tok_s": 125.4,
+          "sha16": "180c0ab1c9116392"
+        },
+        "prose": {
+          "p_n": 43,
+          "p_ms": 134.27,
+          "p_tok_s": 320.25,
+          "g_n": 128,
+          "g_ms": 1997.1,
+          "g_tok_s": 64.09,
+          "sha16": "8157b0bc26fcf8e1"
+        },
+        "paris": {
+          "p_n": 11,
+          "p_ms": 59.1,
+          "p_tok_s": 186.13,
+          "g_n": 9,
+          "g_ms": 68.52,
+          "g_tok_s": 131.35,
+          "sha16": "0997125030742110"
+        },
+        "canon_mean_tok_s": 94.46,
+        "engram_log": [
+          "[DeepSeek41] Engram reader: fast=0 workers=4 threads=8 lookahead=0 (B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD)"
+        ]
+      },
+      "arm1": {
+        "arm": 1,
+        "engram_fast": 1,
+        "use_draft": true,
+        "ready": "@@READY arch=deepseek41 ctx=12288 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 mode=balanced wire=f32",
+        "load_s": 37.95,
+        "p128": {
+          "p_n": 128,
+          "p_ms": 147.09,
+          "p_tok_s": 870.22,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "1bdb4831683965c5"
+        },
+        "p256": {
+          "p_n": 256,
+          "p_ms": 256.31,
+          "p_tok_s": 998.79,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "bf51d710d3827599"
+        },
+        "p257": {
+          "p_n": 257,
+          "p_ms": 271.4,
+          "p_tok_s": 946.94,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "68e429a9799fecf0"
+        },
+        "p2048": {
+          "p_n": 2048,
+          "p_ms": 1951.58,
+          "p_tok_s": 1049.41,
+          "g_n": 16,
+          "g_ms": 331.99,
+          "g_tok_s": 48.19,
+          "sha16": "81c7812891347bd1"
+        },
+        "p8192": {
+          "p_n": 8192,
+          "p_ms": 8178.82,
+          "p_tok_s": 1001.61,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "b3ccdd586d84639d"
+        },
+        "code": {
+          "p_n": 54,
+          "p_ms": 136.72,
+          "p_tok_s": 394.97,
+          "g_n": 128,
+          "g_ms": 1307.57,
+          "g_tok_s": 97.89,
+          "sha16": "66d165dd306cae97"
+        },
+        "math": {
+          "p_n": 70,
+          "p_ms": 116.94,
+          "p_tok_s": 598.6,
+          "g_n": 128,
+          "g_ms": 987.32,
+          "g_tok_s": 129.64,
+          "sha16": "180c0ab1c9116392"
+        },
+        "prose": {
+          "p_n": 43,
+          "p_ms": 121.19,
+          "p_tok_s": 354.81,
+          "g_n": 128,
+          "g_ms": 1931.3,
+          "g_tok_s": 66.28,
+          "sha16": "8157b0bc26fcf8e1"
+        },
+        "paris": {
+          "p_n": 11,
+          "p_ms": 56.4,
+          "p_tok_s": 195.04,
+          "g_n": 9,
+          "g_ms": 66.53,
+          "g_tok_s": 135.28,
+          "sha16": "0997125030742110"
+        },
+        "canon_mean_tok_s": 97.94,
+        "engram_log": [
+          "[DeepSeek41] Engram reader: fast=1 workers=32 threads=32 lookahead=1 (B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD)"
+        ]
+      },
+      "arm2": {
+        "arm": 2,
+        "engram_fast": 1,
+        "use_draft": true,
+        "ready": "@@READY arch=deepseek41 ctx=12288 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 mode=balanced wire=f32",
+        "load_s": 37.92,
+        "p128": {
+          "p_n": 128,
+          "p_ms": 156.47,
+          "p_tok_s": 818.05,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "1bdb4831683965c5"
+        },
+        "p256": {
+          "p_n": 256,
+          "p_ms": 255.12,
+          "p_tok_s": 1003.45,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "bf51d710d3827599"
+        },
+        "p257": {
+          "p_n": 257,
+          "p_ms": 271.85,
+          "p_tok_s": 945.37,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "68e429a9799fecf0"
+        },
+        "p2048": {
+          "p_n": 2048,
+          "p_ms": 1913.43,
+          "p_tok_s": 1070.33,
+          "g_n": 16,
+          "g_ms": 329.19,
+          "g_tok_s": 48.6,
+          "sha16": "81c7812891347bd1"
+        },
+        "p8192": {
+          "p_n": 8192,
+          "p_ms": 8183.19,
+          "p_tok_s": 1001.08,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "b3ccdd586d84639d"
+        },
+        "code": {
+          "p_n": 54,
+          "p_ms": 136.94,
+          "p_tok_s": 394.33,
+          "g_n": 128,
+          "g_ms": 1306.7,
+          "g_tok_s": 97.96,
+          "sha16": "66d165dd306cae97"
+        },
+        "math": {
+          "p_n": 70,
+          "p_ms": 116.72,
+          "p_tok_s": 599.73,
+          "g_n": 128,
+          "g_ms": 987.21,
+          "g_tok_s": 129.66,
+          "sha16": "180c0ab1c9116392"
+        },
+        "prose": {
+          "p_n": 43,
+          "p_ms": 120.5,
+          "p_tok_s": 356.85,
+          "g_n": 128,
+          "g_ms": 1931.56,
+          "g_tok_s": 66.27,
+          "sha16": "8157b0bc26fcf8e1"
+        },
+        "paris": {
+          "p_n": 11,
+          "p_ms": 56.36,
+          "p_tok_s": 195.17,
+          "g_n": 9,
+          "g_ms": 66.39,
+          "g_tok_s": 135.56,
+          "sha16": "0997125030742110"
+        },
+        "canon_mean_tok_s": 97.96,
+        "engram_log": [
+          "[DeepSeek41] Engram reader: fast=1 workers=32 threads=32 lookahead=1 (B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD)"
+        ]
+      },
+      "arm3": {
+        "arm": 3,
+        "engram_fast": 0,
+        "use_draft": true,
+        "ready": "@@READY arch=deepseek41 ctx=12288 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=5 mtp_adaptive=0 tok=1 spec=dspark wide_mtp=0 mode=balanced wire=f32",
+        "load_s": 37.56,
+        "p128": {
+          "p_n": 128,
+          "p_ms": 199.3,
+          "p_tok_s": 642.25,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "1bdb4831683965c5"
+        },
+        "p256": {
+          "p_n": 256,
+          "p_ms": 349.03,
+          "p_tok_s": 733.46,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "bf51d710d3827599"
+        },
+        "p257": {
+          "p_n": 257,
+          "p_ms": 366.27,
+          "p_tok_s": 701.67,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "68e429a9799fecf0"
+        },
+        "p2048": {
+          "p_n": 2048,
+          "p_ms": 1933.55,
+          "p_tok_s": 1059.19,
+          "g_n": 16,
+          "g_ms": 331.15,
+          "g_tok_s": 48.32,
+          "sha16": "81c7812891347bd1"
+        },
+        "p8192": {
+          "p_n": 8192,
+          "p_ms": 8205.04,
+          "p_tok_s": 998.41,
+          "g_n": 1,
+          "g_ms": 0.0,
+          "g_tok_s": 0.0,
+          "sha16": "b3ccdd586d84639d"
+        },
+        "code": {
+          "p_n": 54,
+          "p_ms": 151.4,
+          "p_tok_s": 356.67,
+          "g_n": 128,
+          "g_ms": 1361.56,
+          "g_tok_s": 94.01,
+          "sha16": "66d165dd306cae97"
+        },
+        "math": {
+          "p_n": 70,
+          "p_ms": 135.97,
+          "p_tok_s": 514.82,
+          "g_n": 128,
+          "g_ms": 1011.24,
+          "g_tok_s": 126.58,
+          "sha16": "180c0ab1c9116392"
+        },
+        "prose": {
+          "p_n": 43,
+          "p_ms": 131.12,
+          "p_tok_s": 327.94,
+          "g_n": 128,
+          "g_ms": 1997.46,
+          "g_tok_s": 64.08,
+          "sha16": "8157b0bc26fcf8e1"
+        },
+        "paris": {
+          "p_n": 11,
+          "p_ms": 58.16,
+          "p_tok_s": 189.13,
+          "g_n": 9,
+          "g_ms": 68.81,
+          "g_tok_s": 130.79,
+          "sha16": "0997125030742110"
+        },
+        "canon_mean_tok_s": 94.89,
+        "engram_log": [
+          "[DeepSeek41] Engram reader: fast=0 workers=4 threads=8 lookahead=0 (B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD)"
+        ]
+      },
+      "arm4": {
+        "arm": 4,
+        "engram_fast": 1,
+        "use_draft": false,
+        "ready": "@@READY arch=deepseek41 ctx=12288 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode=balanced wire=f32",
+        "load_s": 35.82,
+        "code": {
+          "p_n": 54,
+          "p_ms": 606.98,
+          "p_tok_s": 88.97,
+          "g_n": 128,
+          "g_ms": 3050.56,
+          "g_tok_s": 41.96,
+          "sha16": "66d165dd306cae97"
+        },
+        "engram_log": [
+          "[DeepSeek41] Engram reader: fast=1 workers=32 threads=32 lookahead=1 (B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD)"
+        ]
+      }
+    },
+    "off_p128_ms": 198.98,
+    "on_p128_ms": 151.78,
+    "off_p128_tok_s": 643.28,
+    "on_p128_tok_s": 843.33,
+    "p128_speedup_x": 1.311,
+    "p128_sha16": "1bdb4831683965c5",
+    "off_p256_ms": 348.54,
+    "on_p256_ms": 255.72,
+    "off_p256_tok_s": 734.49,
+    "on_p256_tok_s": 1001.09,
+    "p256_speedup_x": 1.363,
+    "p256_sha16": "bf51d710d3827599",
+    "off_p257_ms": 366.41,
+    "on_p257_ms": 271.62,
+    "off_p257_tok_s": 701.4,
+    "on_p257_tok_s": 946.17,
+    "p257_speedup_x": 1.349,
+    "p257_sha16": "68e429a9799fecf0",
+    "off_p2048_ms": 2031.42,
+    "on_p2048_ms": 1932.51,
+    "off_p2048_tok_s": 1008.16,
+    "on_p2048_tok_s": 1059.76,
+    "p2048_speedup_x": 1.0512,
+    "p2048_sha16": "81c7812891347bd1",
+    "off_p8192_ms": 8271.45,
+    "on_p8192_ms": 8181.0,
+    "off_p8192_tok_s": 990.39,
+    "on_p8192_tok_s": 1001.34,
+    "p8192_speedup_x": 1.0111,
+    "p8192_sha16": "b3ccdd586d84639d",
+    "off_code_tok_s": 93.95,
+    "on_code_tok_s": 97.92,
+    "code_sha16": "66d165dd306cae97",
+    "off_math_tok_s": 125.99,
+    "on_math_tok_s": 129.65,
+    "math_sha16": "180c0ab1c9116392",
+    "off_prose_tok_s": 64.09,
+    "on_prose_tok_s": 66.28,
+    "prose_sha16": "8157b0bc26fcf8e1",
+    "off_paris_tok_s": 131.07,
+    "on_paris_tok_s": 135.42,
+    "paris_sha16": "0997125030742110",
+    "off_canon_mean_tok_s": 94.67,
+    "on_canon_mean_tok_s": 97.95,
+    "off_vs_on_zero_ulp": true,
+    "arm4_nodraft_on": {
+      "code_tok_s": 41.96,
+      "code_sha16": "66d165dd306cae97",
+      "matches_spec5": true
+    }
+  },
+  "live_6x_deepseek41_1214_cold_nvme_block_profile": {
+    "fast0": {
+      "fast": 0,
+      "p256": {
+        "p_n": 256,
+        "p_ms": 352.83
+      },
+      "p2048": {
+        "p_n": 2048,
+        "p_ms": 2918.92
+      },
+      "p8192": {
+        "p_n": 8192,
+        "p_ms": 12116.48
+      },
+      "block_profile": [
+        "[DeepSeek41] block_profile: chunks=1 tokens=128 forward_calls=1 handoff_engram_s=0.032156 hc_norm_s=0.017815 qkv_proj_s=0.218234 commit_src_s=0.020156 select_topk_s=0.017210 mla_attn_s=0.006740 wo_ab_s=0.021638 router_top6_s=0.012588 shexp_s=0.009371 ep_moe_s=0.218666 head_s=0.010337",
+        "[DeepSeek41] block_profile: chunks=1 tokens=256 forward_calls=1 handoff_engram_s=0.110552 hc_norm_s=0.013481 qkv_proj_s=0.024853 commit_src_s=0.002150 select_topk_s=0.006994 mla_attn_s=0.017086 wo_ab_s=0.039764 router_top6_s=0.010596 shexp_s=0.018650 ep_moe_s=0.104905 head_s=0.001012",
+        "[DeepSeek41] block_profile: chunks=4 tokens=2048 forward_calls=4 handoff_engram_s=0.922628 hc_norm_s=0.149211 qkv_proj_s=0.180524 commit_src_s=0.017896 select_topk_s=0.088696 mla_attn_s=0.285340 wo_ab_s=0.277768 router_top6_s=0.081969 shexp_s=0.118673 ep_moe_s=0.792382 head_s=0.001003",
+        "[DeepSeek41] block_profile: chunks=16 tokens=8192 forward_calls=16 handoff_engram_s=3.649016 hc_norm_s=0.597921 qkv_proj_s=0.722162 commit_src_s=0.072646 select_topk_s=0.711253 mla_attn_s=1.264734 wo_ab_s=1.116316 router_top6_s=0.328630 shexp_s=0.475951 ep_moe_s=3.173674 head_s=0.001014"
+      ],
+      "trace_tail": [
+        "[DeepSeek41] chunk pos=0 M=128 597.4 ms | Engram wait 0.002 / 0.001 ms total",
+        "[DeepSeek41] chunk pos=0 M=256 352.8 ms | Engram wait 97.164 / 0.002 ms total",
+        "[DeepSeek41] chunk pos=0 M=512 696.7 ms | Engram wait 300.572 / 0.004 ms total",
+        "[DeepSeek41] chunk pos=512 M=512 733.2 ms | Engram wait 504.003 / 0.006 ms total",
+        "[DeepSeek41] chunk pos=1024 M=512 740.1 ms | Engram wait 707.222 / 0.008 ms total",
+        "[DeepSeek41] chunk pos=1536 M=512 748.8 ms | Engram wait 911.316 / 0.010 ms total",
+        "[DeepSeek41] chunk pos=0 M=512 689.4 ms | Engram wait 1114.090 / 0.012 ms total",
+        "[DeepSeek41] chunk pos=512 M=512 732.5 ms | Engram wait 1316.917 / 0.014 ms total",
+        "[DeepSeek41] chunk pos=1024 M=512 739.6 ms | Engram wait 1519.133 / 0.016 ms total",
+        "[DeepSeek41] chunk pos=1536 M=512 743.2 ms | Engram wait 1721.057 / 0.018 ms total",
+        "[DeepSeek41] chunk pos=2048 M=512 748.9 ms | Engram wait 1922.632 / 0.020 ms total",
+        "[DeepSeek41] chunk pos=2560 M=512 750.3 ms | Engram wait 2123.554 / 0.022 ms total",
+        "[DeepSeek41] chunk pos=3072 M=512 752.2 ms | Engram wait 2324.422 / 0.024 ms total",
+        "[DeepSeek41] chunk pos=3584 M=512 757.9 ms | Engram wait 2524.631 / 0.026 ms total",
+        "[DeepSeek41] chunk pos=4096 M=512 765.1 ms | Engram wait 2725.372 / 0.028 ms total",
+        "[DeepSeek41] chunk pos=4608 M=512 765.3 ms | Engram wait 2925.004 / 0.030 ms total",
+        "[DeepSeek41] chunk pos=5120 M=512 767.0 ms | Engram wait 3125.538 / 0.032 ms total",
+        "[DeepSeek41] chunk pos=5632 M=512 774.3 ms | Engram wait 3326.575 / 0.034 ms total",
+        "[DeepSeek41] chunk pos=6144 M=512 779.3 ms | Engram wait 3527.555 / 0.036 ms total",
+        "[DeepSeek41] chunk pos=6656 M=512 782.7 ms | Engram wait 3727.683 / 0.038 ms total",
+        "[DeepSeek41] chunk pos=7168 M=512 783.4 ms | Engram wait 3927.909 / 0.040 ms total",
+        "[DeepSeek41] chunk pos=7680 M=512 785.1 ms | Engram wait 4119.854 / 0.042 ms total",
+        "[DeepSeek41] 22 chunks, 10624 tokens, 15.985 s forward | Engram wait 4119.854 / 0.042 ms | handoffs 110, routed hits 2549760"
+      ]
+    },
+    "fast1": {
+      "fast": 1,
+      "p256": {
+        "p_n": 256,
+        "p_ms": 267.52
+      },
+      "p2048": {
+        "p_n": 2048,
+        "p_ms": 2092.07
+      },
+      "p8192": {
+        "p_n": 8192,
+        "p_ms": 8771.7
+      },
+      "block_profile": [
+        "[DeepSeek41] block_profile: chunks=1 tokens=128 forward_calls=1 handoff_engram_s=0.025566 hc_norm_s=0.017547 qkv_proj_s=0.222593 commit_src_s=0.020417 select_topk_s=0.016548 mla_attn_s=0.006609 wo_ab_s=0.021022 router_top6_s=0.012552 shexp_s=0.009039 ep_moe_s=0.231123 head_s=0.002561",
+        "[DeepSeek41] block_profile: chunks=1 tokens=256 forward_calls=1 handoff_engram_s=0.024590 hc_norm_s=0.013402 qkv_proj_s=0.024909 commit_src_s=0.002140 select_topk_s=0.006992 mla_attn_s=0.017067 wo_ab_s=0.039684 router_top6_s=0.010558 shexp_s=0.018869 ep_moe_s=0.105485 head_s=0.001017",
+        "[DeepSeek41] block_profile: chunks=4 tokens=2048 forward_calls=4 handoff_engram_s=0.133568 hc_norm_s=0.149206 qkv_proj_s=0.178154 commit_src_s=0.017207 select_topk_s=0.086869 mla_attn_s=0.282988 wo_ab_s=0.275319 router_top6_s=0.081202 shexp_s=0.117628 ep_moe_s=0.766082 head_s=0.001000",
+        "[DeepSeek41] block_profile: chunks=16 tokens=8192 forward_calls=16 handoff_engram_s=0.434138 hc_norm_s=0.596004 qkv_proj_s=0.712605 commit_src_s=0.068555 select_topk_s=0.696741 mla_attn_s=1.254904 wo_ab_s=1.102450 router_top6_s=0.325275 shexp_s=0.471667 ep_moe_s=3.105162 head_s=0.001020"
+      ],
+      "trace_tail": [
+        "[DeepSeek41] chunk pos=0 M=128 598.2 ms | Engram wait 0.001 / 0.001 ms total",
+        "[DeepSeek41] chunk pos=0 M=256 267.5 ms | Engram wait 10.927 / 0.002 ms total",
+        "[DeepSeek41] chunk pos=0 M=512 517.8 ms | Engram wait 41.779 / 0.007 ms total",
+        "[DeepSeek41] chunk pos=512 M=512 514.9 ms | Engram wait 41.780 / 0.009 ms total",
+        "[DeepSeek41] chunk pos=1024 M=512 529.5 ms | Engram wait 41.781 / 0.011 ms total",
+        "[DeepSeek41] chunk pos=1536 M=512 529.9 ms | Engram wait 41.782 / 0.014 ms total",
+        "[DeepSeek41] chunk pos=0 M=512 515.2 ms | Engram wait 72.037 / 0.016 ms total",
+        "[DeepSeek41] chunk pos=512 M=512 514.5 ms | Engram wait 72.038 / 0.018 ms total",
+        "[DeepSeek41] chunk pos=1024 M=512 527.6 ms | Engram wait 72.039 / 0.021 ms total",
+        "[DeepSeek41] chunk pos=1536 M=512 532.2 ms | Engram wait 72.040 / 0.023 ms total",
+        "[DeepSeek41] chunk pos=2048 M=512 535.0 ms | Engram wait 72.042 / 0.025 ms total",
+        "[DeepSeek41] chunk pos=2560 M=512 539.5 ms | Engram wait 72.043 / 0.028 ms total",
+        "[DeepSeek41] chunk pos=3072 M=512 542.7 ms | Engram wait 72.044 / 0.030 ms total",
+        "[DeepSeek41] chunk pos=3584 M=512 549.4 ms | Engram wait 72.045 / 0.032 ms total",
+        "[DeepSeek41] chunk pos=4096 M=512 551.2 ms | Engram wait 72.047 / 0.034 ms total",
+        "[DeepSeek41] chunk pos=4608 M=512 554.7 ms | Engram wait 72.048 / 0.036 ms total",
+        "[DeepSeek41] chunk pos=5120 M=512 557.8 ms | Engram wait 72.050 / 0.039 ms total",
+        "[DeepSeek41] chunk pos=5632 M=512 561.5 ms | Engram wait 72.051 / 0.041 ms total",
+        "[DeepSeek41] chunk pos=6144 M=512 566.4 ms | Engram wait 72.053 / 0.043 ms total",
+        "[DeepSeek41] chunk pos=6656 M=512 570.0 ms | Engram wait 72.054 / 0.045 ms total",
+        "[DeepSeek41] chunk pos=7168 M=512 574.4 ms | Engram wait 72.055 / 0.047 ms total",
+        "[DeepSeek41] chunk pos=7680 M=512 579.3 ms | Engram wait 72.057 / 0.049 ms total",
+        "[DeepSeek41] 22 chunks, 10624 tokens, 11.729 s forward | Engram wait 72.057 / 0.049 ms | handoffs 110, routed hits 2549760"
+      ]
+    },
+    "cumulative_engram_wait_mod0_ms": {
+      "fast0": 4119.854,
+      "fast1": 72.057,
+      "reduction_x": 57.17
+    },
+    "cold_p256_wall_ms": {
+      "fast0": 352.83,
+      "fast1": 267.52,
+      "speedup_pct": 31.89
+    },
+    "cold_p2048_wall_ms": {
+      "fast0": 2918.92,
+      "fast1": 2092.07,
+      "speedup_pct": 39.52
+    },
+    "cold_p8192_wall_ms": {
+      "fast0": 12116.48,
+      "fast1": 8771.7,
+      "speedup_pct": 38.13
+    }
+  },
+  "live_6x_deepseek41_1214_lossless": {
+    "fast1": {
+      "tag": "fast1",
+      "fast": 1,
+      "load_s": 38.06,
+      "p256": {
+        "p_n": 256,
+        "p_ms": 2031.1,
+        "p_tok_s": 126.04,
+        "g_n": 1,
+        "g_ms": 0.0,
+        "g_tok_s": 0.0,
+        "sha16": "98784c4f91ec5cdb"
+      },
+      "p2048": {
+        "p_n": 2048,
+        "p_ms": 21355.26,
+        "p_tok_s": 95.9,
+        "g_n": 16,
+        "g_ms": 510.01,
+        "g_tok_s": 31.37,
+        "sha16": "98cdd698661787b8"
+      },
+      "code": {
+        "p_n": 54,
+        "p_ms": 374.34,
+        "p_tok_s": 144.25,
+        "g_n": 128,
+        "g_ms": 2535.32,
+        "g_tok_s": 50.49,
+        "sha16": "009e3278da2345ae"
+      },
+      "math": {
+        "p_n": 70,
+        "p_ms": 500.8,
+        "p_tok_s": 139.78,
+        "g_n": 128,
+        "g_ms": 2019.37,
+        "g_tok_s": 63.39,
+        "sha16": "d1724d7e6b15e8ad"
+      },
+      "prose": {
+        "p_n": 43,
+        "p_ms": 303.8,
+        "p_tok_s": 141.54,
+        "g_n": 128,
+        "g_ms": 3846.13,
+        "g_tok_s": 33.28,
+        "sha16": "e70089b77608248b"
+      },
+      "paris": {
+        "p_n": 11,
+        "p_ms": 95.12,
+        "p_tok_s": 115.64,
+        "g_n": 9,
+        "g_ms": 118.91,
+        "g_tok_s": 75.69,
+        "sha16": "0997125030742110"
+      },
+      "canon_mean_tok_s": 49.05,
+      "o_mode_rt": {
+        "om1": "@@OK",
+        "om0": "@@OK",
+        "bal_code": {
+          "p_n": 54,
+          "p_ms": 460.82,
+          "p_tok_s": 117.18,
+          "g_n": 128,
+          "g_ms": 1313.27,
+          "g_tok_s": 97.47,
+          "sha16": "66d165dd306cae97"
+        },
+        "rt_code": {
+          "p_n": 54,
+          "p_ms": 379.14,
+          "p_tok_s": 142.43,
+          "g_n": 128,
+          "g_ms": 2562.33,
+          "g_tok_s": 49.95,
+          "sha16": "009e3278da2345ae"
+        }
+      },
+      "vram_lines": [
+        "[DeepSeek41] vram phase=ready rank5_free=6.823 min_free=6.823 GiB",
+        "[DeepSeek41] vram phase=mode_balanced rank5_free=6.225 min_free=6.225 GiB",
+        "[DeepSeek41] vram phase=mode_lossless rank5_free=6.772 min_free=6.772 GiB"
+      ],
+      "warn_lines": []
+    },
+    "fast0": {
+      "tag": "fast0",
+      "fast": 0,
+      "load_s": 37.83,
+      "p256": {
+        "p_n": 256,
+        "p_ms": 2125.54,
+        "p_tok_s": 120.44,
+        "g_n": 1,
+        "g_ms": 0.0,
+        "g_tok_s": 0.0,
+        "sha16": "319bb901abeb60ae"
+      },
+      "p2048": {
+        "p_n": 2048,
+        "p_ms": 21475.21,
+        "p_tok_s": 95.37,
+        "g_n": 16,
+        "g_ms": 409.81,
+        "g_tok_s": 39.04,
+        "sha16": "e0889f4cba371f29"
+      },
+      "code": {
+        "p_n": 54,
+        "p_ms": 392.84,
+        "p_tok_s": 137.46,
+        "g_n": 128,
+        "g_ms": 2575.06,
+        "g_tok_s": 49.71,
+        "sha16": "009e3278da2345ae"
+      },
+      "math": {
+        "p_n": 70,
+        "p_ms": 528.75,
+        "p_tok_s": 132.39,
+        "g_n": 128,
+        "g_ms": 2040.35,
+        "g_tok_s": 62.73,
+        "sha16": "d1724d7e6b15e8ad"
+      },
+      "prose": {
+        "p_n": 43,
+        "p_ms": 313.16,
+        "p_tok_s": 137.31,
+        "g_n": 128,
+        "g_ms": 3910.18,
+        "g_tok_s": 32.74,
+        "sha16": "e70089b77608248b"
+      },
+      "paris": {
+        "p_n": 11,
+        "p_ms": 97.05,
+        "p_tok_s": 113.34,
+        "g_n": 9,
+        "g_ms": 120.75,
+        "g_tok_s": 74.53,
+        "sha16": "0997125030742110"
+      },
+      "canon_mean_tok_s": 48.39,
+      "vram_lines": [
+        "[DeepSeek41] vram phase=ready rank5_free=6.823 min_free=6.823 GiB"
+      ],
+      "warn_lines": []
+    },
+    "spec0": {
+      "tag": "spec0",
+      "fast": 1,
+      "load_s": 35.1,
+      "code": {
+        "p_n": 54,
+        "p_ms": 849.06,
+        "p_tok_s": 63.6,
+        "g_n": 128,
+        "g_ms": 3933.43,
+        "g_tok_s": 32.54,
+        "sha16": "009e3278da2345ae"
+      },
+      "vram_lines": [
+        "[DeepSeek41] vram phase=ready rank5_free=9.158 min_free=9.158 GiB"
+      ],
+      "warn_lines": []
+    },
+    "no_p2p": {
+      "tag": "nop2p",
+      "fast": 1,
+      "load_s": 37.5,
+      "code": {
+        "p_n": 54,
+        "p_ms": 935.17,
+        "p_tok_s": 57.74,
+        "g_n": 128,
+        "g_ms": 2874.56,
+        "g_tok_s": 44.53,
+        "sha16": "009e3278da2345ae"
+      },
+      "vram_lines": [
+        "[DeepSeek41] vram phase=ready rank5_free=6.706 min_free=6.706 GiB"
+      ],
+      "warn_lines": []
+    },
+    "zero_ulp_canon": true
+  },
+  "live_6x_deepseek41_1214_hostcache": {
+    "cold": {
+      "p_n": 2048,
+      "p_ms": 21809.25,
+      "p_tok_s": 93.91,
+      "g_n": 16,
+      "g_ms": 464.49,
+      "g_tok_s": 34.45,
+      "restored": 0,
+      "sha16": "81c7812891347bd1"
+    },
+    "hot": {
+      "p_n": 2048,
+      "p_ms": 9.56,
+      "p_tok_s": 214225.94,
+      "g_n": 16,
+      "g_ms": 439.44,
+      "g_tok_s": 36.41,
+      "restored": 2048,
+      "sha16": "81c7812891347bd1"
+    },
+    "speedup_x": 2281.3
+  }
+}

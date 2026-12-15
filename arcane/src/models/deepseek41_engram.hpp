@@ -550,14 +550,42 @@ public:
             std::fill_n(t, 4, p_.token_map[p_.pad_token_id]);
             for (size_t s = 0; s < 4 && s <= pos && history_[pos - s] >= 0; ++s)
                 t[s] = history_[pos - s];
-            for (size_t e = 0; e < kModules; ++e) {
-                uint64_t rolling = t[0] * p_.mult[4 * e];
-                for (size_t s = 1; s < 4; ++s) {
-                    rolling ^= t[s] * p_.mult[4 * e + s];
-                    for (size_t h = 0; h < 8; ++h) {
-                        const size_t k = e * kCols + (s - 1) * 8 + h;
-                        out_rows[i * kModules * kCols + k] = int32_t(p_.offsets[k] + rolling % p_.primes[k]);
-                    }
+            hash_rows(t, out_rows.data() + i * kModules * kCols);
+        }
+    }
+
+    // Wave-20X: the exact [n,2,24] rows a following push_batch(token_ids, is_text_or_null, n) would return, without
+    // touching the history. Offset i looks back s positions into this batch (s <= i) or into the committed history.
+    void peek_batch(const int32_t* token_ids, const uint8_t* is_text_or_null, size_t n,
+                    std::vector<int32_t>& out_rows) const {
+        if (n && !token_ids) throw std::invalid_argument("null Engram tokens");
+        if (n > out_rows.max_size() / (kModules * kCols) || n > history_.max_size() - history_.size())
+            throw std::length_error("Engram batch too large");
+        out_rows.resize(n * kModules * kCols);
+        const size_t start = history_.size();
+        for (size_t i = 0; i < n; ++i) {
+            const size_t pos = start + i;
+            uint64_t t[4];
+            std::fill_n(t, 4, p_.token_map[p_.pad_token_id]);
+            for (size_t s = 0; s < 4 && s <= pos; ++s) {
+                const int32_t v = s <= i ? mapped_token(token_ids[i - s], !is_text_or_null || is_text_or_null[i - s])
+                                         : history_[pos - s];
+                if (v < 0) break;
+                t[s] = uint64_t(v);
+            }
+            hash_rows(t, out_rows.data() + i * kModules * kCols);
+        }
+    }
+
+private:
+    void hash_rows(const uint64_t (&t)[4], int32_t* out) const noexcept {
+        for (size_t e = 0; e < kModules; ++e) {
+            uint64_t rolling = t[0] * p_.mult[4 * e];
+            for (size_t s = 1; s < 4; ++s) {
+                rolling ^= t[s] * p_.mult[4 * e + s];
+                for (size_t h = 0; h < 8; ++h) {
+                    const size_t k = e * kCols + (s - 1) * 8 + h;
+                    out[k] = int32_t(p_.offsets[k] + rolling % p_.primes[k]);
                 }
             }
         }
@@ -770,52 +798,131 @@ inline void expand_duplicate_iq4_nl_rows(const uint8_t* slab, const size_t* indi
 }
 } // namespace detail
 
-// One reusable slab per module, four persistent readers per slab. The input
-// is one module's compact [n_text,24] slice, containing global row numbers.
-// Generation zero requests a synchronous read. A miss always reads the
-// caller's rows again, never the contents of a superseded request.
+// One reusable buffer per module. The input is one module's compact [n_text,24] slice of global row numbers.
+// Generation zero requests a synchronous read. A miss always reads the caller's rows again, never the contents of a
+// superseded request.
+//
+// Wave-20X: B70_DSV41_ENGRAM_FAST (default 1) switches to a shared pool of B70_DSV41_ENGRAM_WORKERS readers
+// (default 32, clamped 1..32) that serves both modules in launch order, a module with a waiting consumer first. launch()
+// deduplicates through a reusable sorted scratch, so every worker reads a contiguous run of ascending file offsets,
+// and each worker decodes its rows into FP32 as soon as they arrive. consume_or_read() then only gathers rows by
+// index. start_prefetch() of the rows already pending returns the pending generation. The decoders are the same
+// functions, so the output is bit-identical. The default of 32 comes from the 1214 IQ2_XXS shard-3 ABBA in
+// arcane/tests/test_dsv41_w20x_engram_fast_cpu.cpp (M=256, module 0: 103 ms legacy, 28 ms x16, 17 ms x32); the
+// NVMe still scales with queue depth there and idle readers cost no host memory. B70_DSV41_ENGRAM_FAST=0 keeps the
+// earlier reader: four (WORKERS) readers bound to each module, first-appearance dedup, raw slab and serial expansion
+// on the consumer thread.
 class DeepSeek41EngramReader {
 public:
     static constexpr size_t kMaxPositions = 4096;
-    static constexpr size_t kWorkers = 4;
+    static constexpr size_t kWorkers = 4;  // legacy readers per module
+    static constexpr size_t kDefaultFastWorkers = 32, kMaxWorkers = 32, kMaxRowBytes = 512;
+    static_assert(kRowBytesBf16 == kMaxRowBytes && kRowBytesMxfp8 <= kMaxRowBytes && kRowBytesQ5K <= kMaxRowBytes &&
+                  kRowBytesQ4K <= kMaxRowBytes && kRowBytesIq4Nl <= kMaxRowBytes && kRowBytesQ3K <= kMaxRowBytes &&
+                  kRowBytesQ2K <= kMaxRowBytes);
+    static_assert(kMaxPositions * kCols <= UINT32_MAX);
 
 private:
     struct Slot {
-        std::mutex api;  // serialize producers and consumers of this slab only
-        std::condition_variable work, idle;
+        std::mutex api;  // serialize producers and consumers of this buffer only
+        std::condition_variable work, idle;  // `work` wakes this module's legacy readers
         std::vector<int32_t> rows, unique;
         std::vector<size_t> indices;
-        PageAlignedBuffer<uint8_t> slab;
+        std::vector<uint64_t> order;         // fast: (row << 32 | position) sort scratch, reused across launches
+        PageAlignedBuffer<uint8_t> slab;     // legacy: raw rows in first-appearance order
+        PageAlignedBuffer<float> dequant;    // fast: FP32 rows in ascending row order, [unique, 256]
         uint64_t epoch = 0;  // worker launch serial, distinct from the valid generation
         uint64_t gen = 0;
-        size_t active = 0;
+        uint64_t queued = 0;  // reader-wide launch order, for the fast pool's priority
+        size_t active = 0, consumer_waiting = 0;
         std::atomic<bool> cancel{false};
         std::exception_ptr failure;
-        std::array<size_t, kWorkers> reads{};
+        std::vector<size_t> reads;
     };
     EngramTable table_;
+    bool fast_ = true;
+    size_t n_workers_ = kDefaultFastWorkers;
     Slot slots_[kModules];
     std::mutex mu_;
+    std::condition_variable work_;  // fast: wakes the shared pool
     uint64_t serial_ = 0;
     uint64_t cancel_epoch_ = 0;
+    uint64_t prefetch_hits_ = 0, launches_ = 0;
     bool stopping_ = false;
     std::vector<std::thread> threads_;
 
-    void worker(Slot& s, size_t id) {
-        uint64_t seen = 0;
+    // The row type is fixed per table, so the decoder is a template argument and hot loops have no type branch.
+    template<class F>
+    void with_decoder(F&& f) const {
+        switch (table_.tensor_type) {
+            case kTypeIq4Nl: f(Iq4NlRow{}); break;
+            case kTypeBf16:  f(Bf16Row{}); break;
+            case kTypeMxfp8: f(Mxfp8Row{}); break;
+            case kTypeQ2K:   f(Q2KRow{}); break;
+            case kTypeQ3K:   f(Q3KRow{}); break;
+            case kTypeQ4K:   f(Q4KRow{}); break;
+            default:         f(Q5KRow{}); break;
+        }
+    }
+
+    // Requires mu_. Module whose current epoch this worker has not served yet, or -1. A module with a waiting
+    // consumer goes first, then launch order: start_engram() launches module 0 before module 1, and a next-chunk
+    // lookahead launched after module e is consumed does not overtake the other module's current-chunk read.
+    int pick(const std::array<uint64_t, kModules>& seen, int only) const {
+        if (only >= 0) return slots_[only].epoch != seen[size_t(only)] ? only : -1;
+        int best = -1;
+        for (size_t e = 0; e < kModules; ++e) {
+            const Slot& s = slots_[e];
+            if (s.epoch == seen[e]) continue;
+            if (best < 0) {
+                best = int(e);
+                continue;
+            }
+            const Slot& b = slots_[size_t(best)];
+            if ((s.consumer_waiting && !b.consumer_waiting) ||
+                (bool(s.consumer_waiting) == bool(b.consumer_waiting) && s.queued < b.queued))
+                best = int(e);
+        }
+        return best;
+    }
+
+    // Worker `id` of n_workers_ reads rows [id * U / n, (id + 1) * U / n): ascending offsets, and at least one row
+    // each whenever U >= n.
+    template<class Decode>
+    void fast_rows(Slot& s, size_t id, size_t& done, Decode decode) {
+        const size_t n = s.unique.size(), rb = table_.row_bytes;
+        const size_t j1 = (id + 1) * n / n_workers_;
+        alignas(64) uint8_t raw[kMaxRowBytes];
+        for (size_t j = id * n / n_workers_; j < j1 && !s.cancel.load(); ++j) {
+            table_.file->read_at(raw, rb, table_.table_base_off + uint64_t(s.unique[j]) * rb);
+            decode(raw, s.dequant.data() + j * kWidth);
+            ++done;
+        }
+    }
+
+    // only < 0: a shared fast-pool worker serving both modules; otherwise a legacy reader bound to module `only`.
+    void worker(size_t id, int only) {
+        std::array<uint64_t, kModules> seen{};
+        std::condition_variable& cv = only < 0 ? work_ : slots_[only].work;
         std::unique_lock lock(mu_);
         for (;;) {
-            s.work.wait(lock, [&] { return stopping_ || s.epoch != seen; });
+            int e = -1;
+            cv.wait(lock, [&] { return stopping_ || (e = pick(seen, only)) >= 0; });
             if (stopping_) return;
-            seen = s.epoch;
+            Slot& s = slots_[e];
+            seen[size_t(e)] = s.epoch;
             lock.unlock();
             size_t done = 0;
             try {
-                for (size_t j = id; j < s.unique.size() && !s.cancel.load(); j += kWorkers) {
-                    const size_t rb = table_.row_bytes;
-                    const uint64_t off = table_.table_base_off + uint64_t(s.unique[j]) * rb;
-                    table_.file->read_at(s.slab.data() + j * rb, rb, off);
-                    ++done;
+                if (fast_) {
+                    with_decoder([&](auto decode) { fast_rows(s, id, done, decode); });
+                } else {
+                    for (size_t j = id; j < s.unique.size() && !s.cancel.load(); j += n_workers_) {
+                        const size_t rb = table_.row_bytes;
+                        const uint64_t off = table_.table_base_off + uint64_t(s.unique[j]) * rb;
+                        table_.file->read_at(s.slab.data() + j * rb, rb, off);
+                        ++done;
+                    }
                 }
                 lock.lock();
             } catch (...) {
@@ -836,6 +943,7 @@ private:
                 s.cancel = true;
                 s.work.notify_all();
             }
+            work_.notify_all();
         }
         for (auto& t : threads_) t.join();
     }
@@ -848,7 +956,20 @@ private:
         return slots_[module];
     }
 
-    // Requires s.api and mu_. No vector or slab may move until every reader
+    // Fast dedup: sort (row, position), keep each row once in ascending order (= ascending file offset) and point
+    // every position at its row. Rows are validated non-negative, so the packed key orders like the pair.
+    static void dedup_sorted(Slot& s, size_t count) {
+        s.order.resize(count);
+        for (size_t i = 0; i < count; ++i) s.order[i] = (uint64_t(uint32_t(s.rows[i])) << 32) | uint64_t(i);
+        std::sort(s.order.begin(), s.order.end());
+        for (size_t k = 0; k < count; ++k) {
+            const auto row = int32_t(uint32_t(s.order[k] >> 32));
+            if (s.unique.empty() || s.unique.back() != row) s.unique.push_back(row);
+            s.indices[size_t(uint32_t(s.order[k]))] = s.unique.size() - 1;
+        }
+    }
+
+    // Requires s.api and mu_. No vector or buffer may move until every reader
     // from the previous epoch has acknowledged completion (even on failure).
     uint64_t launch(Slot& s, const int32_t* rows, size_t count, std::unique_lock<std::mutex>& lock) {
         s.gen = 0;
@@ -859,15 +980,21 @@ private:
         s.rows.assign(rows, rows + count);
         s.indices.resize(count);
         s.unique.clear();
-        std::unordered_map<int32_t, size_t> lookup;
-        lookup.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            auto [it, fresh] = lookup.emplace(rows[i], s.unique.size());
-            if (fresh) s.unique.push_back(rows[i]);
-            s.indices[i] = it->second;
+        if (fast_) {
+            dedup_sorted(s, count);
+            const size_t floats = s.unique.size() * kWidth;
+            if (floats > s.dequant.count) s.dequant.resize(floats);
+        } else {
+            std::unordered_map<int32_t, size_t> lookup;
+            lookup.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                auto [it, fresh] = lookup.emplace(rows[i], s.unique.size());
+                if (fresh) s.unique.push_back(rows[i]);
+                s.indices[i] = it->second;
+            }
+            const size_t bytes = s.unique.size() * table_.row_bytes;
+            if (bytes > s.slab.count) s.slab.resize(bytes);
         }
-        const size_t bytes = s.unique.size() * table_.row_bytes;
-        if (bytes > s.slab.count) s.slab.resize(bytes);
         lock.lock();
         if (stopping_ || cancel_epoch_ != epoch0) {
             s.gen = 0;
@@ -878,12 +1005,13 @@ private:
         s.cancel = false;
         s.gen = ++serial_;
         ++s.epoch;
-        s.active = kWorkers;
-        s.work.notify_all();
+        s.queued = ++launches_;
+        s.active = n_workers_;
+        (fast_ ? work_ : s.work).notify_all();
         return s.gen;
     }
 
-    // The row type is fixed per table, so the decoder is a template argument and the hot loop has no type branch.
+    // Legacy: decode on the consumer thread. Requires first-appearance indices from the legacy launch().
     template<class Decode>
     void expand(Slot& s, size_t count, float* out_f32, Decode decode) {
         const size_t rb = table_.row_bytes;
@@ -902,17 +1030,33 @@ private:
         }
     }
 
+    // Requires s.api: only launch() writes s.rows, and it holds s.api.
+    static bool same_rows(const Slot& s, const int32_t* rows, size_t count) {
+        return s.rows.size() == count && std::equal(s.rows.begin(), s.rows.end(), rows);
+    }
+
 public:
-    explicit DeepSeek41EngramReader(EngramTable table) : table_(std::move(table)) {
+    // fast < 0: B70_DSV41_ENGRAM_FAST (default 1). workers <= 0: B70_DSV41_ENGRAM_WORKERS (default 32 fast, 4 legacy).
+    explicit DeepSeek41EngramReader(EngramTable table, int fast = -1, int workers = 0) : table_(std::move(table)) {
         if (!table_.file || !engram_row_bytes(table_.tensor_type) ||
             table_.row_bytes != engram_row_bytes(table_.tensor_type) || table_.table_base_off > table_.file->size ||
             kRows * table_.row_bytes > table_.file->size - table_.table_base_off)
             throw std::invalid_argument("invalid Engram table extent");
+        fast_ = fast < 0 ? env_flag("B70_DSV41_ENGRAM_FAST", true) : fast != 0;
+        if (workers <= 0)
+            workers = env_int("B70_DSV41_ENGRAM_WORKERS", int(fast_ ? kDefaultFastWorkers : kWorkers));
+        n_workers_ = size_t(std::clamp(workers, 1, int(kMaxWorkers)));
+        for (auto& s : slots_) s.reads.assign(n_workers_, 0);
         try {
-            threads_.reserve(kModules * kWorkers);
-            for (auto& s : slots_)
-                for (size_t i = 0; i < kWorkers; ++i)
-                    threads_.emplace_back([this, &s, i] { worker(s, i); });
+            if (fast_) {
+                threads_.reserve(n_workers_);
+                for (size_t i = 0; i < n_workers_; ++i) threads_.emplace_back([this, i] { worker(i, -1); });
+            } else {
+                threads_.reserve(kModules * n_workers_);
+                for (size_t e = 0; e < kModules; ++e)
+                    for (size_t i = 0; i < n_workers_; ++i)
+                        threads_.emplace_back([this, e, i] { worker(i, int(e)); });
+            }
         } catch (...) {
             stop();
             throw;
@@ -920,11 +1064,31 @@ public:
     }
     ~DeepSeek41EngramReader() { stop(); }
 
+    bool fast_mode() const noexcept { return fast_; }
+    size_t workers() const noexcept { return n_workers_; }
+    size_t thread_count() const noexcept { return threads_.size(); }
+    uint64_t prefetch_hits() {
+        std::lock_guard lock(mu_);
+        return prefetch_hits_;
+    }
+    uint64_t launches() {
+        std::lock_guard lock(mu_);
+        return launches_;
+    }
+
+    // Fast mode: a request for exactly the rows still pending in this module (reading or read, not yet consumed,
+    // invalidated or failed) keeps its generation instead of cancelling and reading them again.
     uint64_t start_prefetch(int module_idx, const int32_t* rows_flat, size_t n_pos) {
         auto& s = checked(module_idx, rows_flat, n_pos);
+        const size_t count = n_pos * kCols;
         std::lock_guard guard(s.api);
+        const bool same = fast_ && same_rows(s, rows_flat, count);
         std::unique_lock lock(mu_);
-        return launch(s, rows_flat, n_pos * kCols, lock);
+        if (same && s.gen && !s.failure && !s.cancel.load()) {
+            ++prefetch_hits_;
+            return s.gen;
+        }
+        return launch(s, rows_flat, count, lock);
     }
 
     void invalidate_pending() {
@@ -937,7 +1101,7 @@ public:
         }
     }
 
-    // Wait measures the consumer stall before FP32 expansion. A rollback
+    // Wait measures the consumer stall before FP32 expansion (legacy) or the gather (fast). A rollback
     // racing a waiting consumer aborts it before it can write partial output.
     void consume_or_read(uint64_t gen, int module_idx, const int32_t* rows_flat, size_t n_pos,
                          float* out_f32, uint64_t* out_wait_ns = nullptr) {
@@ -946,31 +1110,35 @@ public:
         auto& s = checked(module_idx, rows_flat, n_pos);
         const auto begin = Clock::now();
         std::lock_guard guard(s.api);
-        std::unique_lock lock(mu_);
         const size_t count = n_pos * kCols;
-        if (!gen || s.gen != gen || s.rows.size() != count ||
-            !std::equal(s.rows.begin(), s.rows.end(), rows_flat)) {
+        const bool same = same_rows(s, rows_flat, count);
+        std::unique_lock lock(mu_);
+        if (!gen || s.gen != gen || !same) {
             gen = launch(s, rows_flat, count, lock);
             if (!gen) throw std::runtime_error("Engram request invalidated");
         }
-        s.idle.wait(lock, [&] { return !s.active; });
+        if (s.active) {
+            ++s.consumer_waiting;  // the shared pool serves this module first
+            s.idle.wait(lock, [&] { return !s.active; });
+            --s.consumer_waiting;
+        }
         if (s.gen != gen) throw std::runtime_error("Engram request invalidated");
         s.gen = 0;
         if (s.failure) std::rethrow_exception(s.failure);
         lock.unlock();
         if (out_wait_ns)
             *out_wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
-        if (table_.tensor_type == kTypeIq4Nl) expand(s, count, out_f32, Iq4NlRow{});
-        else if (table_.tensor_type == kTypeBf16) expand(s, count, out_f32, Bf16Row{});
-        else if (table_.tensor_type == kTypeMxfp8) expand(s, count, out_f32, Mxfp8Row{});
-        else if (table_.tensor_type == kTypeQ2K) expand(s, count, out_f32, Q2KRow{});
-        else if (table_.tensor_type == kTypeQ3K) expand(s, count, out_f32, Q3KRow{});
-        else if (table_.tensor_type == kTypeQ4K) expand(s, count, out_f32, Q4KRow{});
-        else expand(s, count, out_f32, Q5KRow{});
+        if (fast_) {
+            const float* src = s.dequant.data();
+            for (size_t i = 0; i < count; ++i)
+                std::memcpy(out_f32 + i * kWidth, src + s.indices[i] * kWidth, kWidth * sizeof(float));
+        } else {
+            with_decoder([&](auto decode) { expand(s, count, out_f32, decode); });
+        }
     }
 
-    // Per-worker successful preads in the most recently completed batch.
-    std::array<size_t, kWorkers> read_counts(int module_idx) {
+    // Per-worker successful preads in the most recently completed batch (n_workers_ entries).
+    std::vector<size_t> read_counts(int module_idx) {
         if (unsigned(module_idx) >= kModules) throw std::invalid_argument("invalid Engram module");
         std::lock_guard lock(mu_);
         const auto& s = slots_[module_idx];

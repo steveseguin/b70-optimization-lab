@@ -580,10 +580,11 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     if ahelper:
         flags.extend(["--audio-helper", ahelper])
         check_flags.append("--audio-helper")
-        if not ahelper.lower().startswith(("http://", "https://")):
+        inner_ahelper = ahelper[5:].strip() if ahelper[:5].lower() == "live:" else ahelper
+        if not inner_ahelper.lower().startswith(("http://", "https://")):
             # Managed whisper: and cmd: audio helpers landed in Wave-16Q alongside --video-audio.
             check_flags.append("--video-audio")
-        if ahelper.lower() == "asr" or ahelper[:4].lower() == "asr:":
+        if inner_ahelper.lower() == "asr" or inner_ahelper[:4].lower() == "asr:":
             # Wave-16R: the managed XPU/CPU speech-to-text helper ships as serve/audio_helper_server.py.
             check_files["audio_helper_server.py"] = "--audio-helper asr"
     if type(opts.video_audio) is not bool:

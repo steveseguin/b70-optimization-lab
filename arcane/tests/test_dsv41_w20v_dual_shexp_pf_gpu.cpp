@@ -261,9 +261,10 @@ void gpu_tests() {
             }
             parity(got_finite && mh_ulp <= 1 && max_gs <= 1e-3f, "shipped dual V3 <=1-ULP parity/tails");
         }
-        std::printf("ABBA M=%3d base_us=%9.3f | MT4_us=%9.3f x=%7.4f exact=%s | MT8_us=%9.3f x=%7.4f exact=%s\n",
-                    m, (tb[0] + tb[1]) * 0.5, tc[0], tb[0] / tc[0], exact[0] ? "yes" : "no",
-                    tc[1], tb[1] / tc[1], exact[1] ? "yes" : "no");
+        std::printf("ABBA M=%3d MT4_base_us=%9.3f MT4_us=%9.3f x=%7.4f exact=%s"
+                    " | MT8_base_us=%9.3f MT8_us=%9.3f x=%7.4f exact=%s\n",
+                    m, tb[0], tc[0], tb[0] / tc[0], exact[0] ? "yes" : "no",
+                    tb[1], tc[1], tb[1] / tc[1], exact[1] ? "yes" : "no");
     }
     std::printf("<=1-ULP parity: %d/%d\n", parity_ok, parity_total);
     std::printf("deterministic repeats memcmp==0: %d/18\n", deterministic_ok);

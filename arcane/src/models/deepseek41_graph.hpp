@@ -513,6 +513,16 @@ class DeepSeek41Graph final : public ModelGraph {
     std::array<std::vector<int32_t>, 2> module_rows;      // [M, 24] per module
     std::array<uint64_t, 2> engram_gen{};
     std::vector<float> engram_host;                       // [M, 6144] pageable FP32 rows
+    // Wave-20X cross-chunk lookahead (B70_DSV41_ENGRAM_LOOKAHEAD, default 1, needs B70_DSV41_ENGRAM_FAST): while a
+    // multi-chunk prefill runs chunk c, module e's rows for chunk c + 1 are prefetched as soon as chunk c has consumed
+    // module e. The rows come from EngramHistoryState::peek_batch; chunk c + 1's start_engram asks for the same rows
+    // and keeps the pending generation. A mismatch is an ordinary miss, so the output is unchanged (no hc_key bit).
+    bool engram_lookahead_ = env_flag("B70_DSV41_ENGRAM_FAST", true) && env_flag("B70_DSV41_ENGRAM_LOOKAHEAD", true);
+    const int32_t* next_prefill_tokens_ = nullptr;        // the next prefill chunk while dsv41_prefill runs, else null
+    int next_prefill_M_ = 0;
+    bool next_prefill_ready_ = false;                     // next_module_rows_ hold the next chunk's rows (this pass)
+    std::vector<int32_t> next_engram_rows_;               // [M, 2, 24]
+    std::array<std::vector<int32_t>, 2> next_module_rows_;
     std::vector<int32_t> host_ids;                        // [M, 6]
     std::vector<float> host_w;                            // [M, 6]
     std::vector<std::byte> host_route_packet;             // pageable [M * 6 ids | M * 6 weights]
@@ -1719,6 +1729,11 @@ class DeepSeek41Graph final : public ModelGraph {
             }
         }
         engram_reader = std::make_unique<dsv41_engram::DeepSeek41EngramReader>(em.table);
+        engram_lookahead_ = engram_reader->fast_mode() && env_flag("B70_DSV41_ENGRAM_LOOKAHEAD", true);
+        std::fprintf(stderr, "[DeepSeek41] Engram reader: fast=%d workers=%zu threads=%zu lookahead=%d "
+                             "(B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD)\n",
+                     int(engram_reader->fast_mode()), engram_reader->workers(), engram_reader->thread_count(),
+                     int(engram_lookahead_));
 
         // ---- Runtime buffers, Track A caches, then the EP6 communicator.
         for (int r = 0; r < kRanks; ++r) allocate_rank(r, &devs[size_t(r)]);
@@ -2104,6 +2119,10 @@ private:
                                        size_t(M), engram_host.data(), &wait_ns);
         engram_wait_ns[e] += wait_ns;
         q.memcpy(rk.engram_in, engram_host.data(), size_t(M) * kEngramIn * sizeof(float));
+        // Lookahead: this module's slot is free again, so start the next chunk's read now. Its dedup sort overlaps
+        // the copy above; the reads overlap the rest of this chunk.
+        if (next_prefill_ready_)
+            (void)engram_reader->start_prefetch(int(e), next_module_rows_[e].data(), size_t(next_prefill_M_));
         q.wait_and_throw();
         bool engram_done = false;
         if (can_project_q5k(b.engram_kv, M)) {
@@ -2886,6 +2905,7 @@ private:
             engram_hist->rewind_to(hist0);
         } catch (...) {}
         engram_gen = {};
+        next_prefill_ready_ = false;
     }
 
     // One target pass over tokens[0, M) at positions cur_pos .. cur_pos + M - 1; cur_pos is advanced by the caller.
@@ -2911,7 +2931,22 @@ private:
             last_k_blk = 0;
             last_commit20 = {};
             if (block_profile_) bp_.last = now_s();
+            struct LookaheadScope {
+                bool& ready;
+                ~LookaheadScope() { ready = false; }
+            } lookahead_scope{next_prefill_ready_};
             start_engram(tokens, M);  // NVMe reads for both modules overlap the embedding and blocks 0 / 0-13
+            if (engram_lookahead_ && !verify && next_prefill_tokens_ && next_prefill_M_ > 0) {
+                engram_hist->peek_batch(next_prefill_tokens_, nullptr, size_t(next_prefill_M_), next_engram_rows_);
+                for (size_t e = 0; e < 2; ++e) {
+                    auto& rows = next_module_rows_[e];
+                    rows.resize(size_t(next_prefill_M_) * kEngramCols);
+                    for (int m = 0; m < next_prefill_M_; ++m)
+                        std::copy_n(next_engram_rows_.data() + (size_t(m) * 2 + e) * kEngramCols, kEngramCols,
+                                    rows.data() + size_t(m) * kEngramCols);
+                }
+                next_prefill_ready_ = true;
+            }
             embed(tokens, M);
             for (const Block& b : blocks) run_block(b, M, pos0);
             if (head_rows) head(M, head_rows);
@@ -3271,12 +3306,19 @@ public:
         if (restored < n) {
             struct FutureGuard {
                 DeepSeek41Graph& g;
-                ~FutureGuard() { g.set_prefill_future_tokens(0); }
+                ~FutureGuard() {
+                    g.set_prefill_future_tokens(0);
+                    g.next_prefill_tokens_ = nullptr;
+                    g.next_prefill_M_ = 0;
+                }
             } guard{*this};
             for (size_t off = restored; off < n; ) {
                 const size_t chunk = std::min(width, n - off);
                 const size_t rem = n - off - chunk;  // bounded by max_ctx
                 set_prefill_future_tokens(int(rem));
+                // Engram lookahead target: the chunk the next iteration will run (the caller owns tokens).
+                next_prefill_tokens_ = rem ? tokens + off + chunk : nullptr;
+                next_prefill_M_ = rem ? int(std::min(width, rem)) : 0;
                 next_tok = forward_chunk(tokens + off, int(chunk), rem == 0);
                 off += chunk;
             }
