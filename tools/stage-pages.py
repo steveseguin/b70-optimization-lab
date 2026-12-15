@@ -29,7 +29,8 @@ ROOT_FILES = ("CNAME", "robots.txt", "sitemap.xml", "llms.txt", "favicon.ico",
               "favicon.svg", "apple-touch-icon.png", "og-image.png", "site.webmanifest")
 SITE_HOSTS = {"neural.download", "www.neural.download"}
 FETCH = re.compile(r"\bfetch\(\s*(['\"])(.*?)\1", re.S)
-CSS_URL = re.compile(r"url\(\s*(?:'([^']*)'|\"([^\"]*)\"|([^\s)]+))\s*\)", re.I)
+# Inline JavaScript also contains createObjectURL(blob) and revokeObjectURL(url).
+CSS_URL = re.compile(r"(?<![\w-])url\(\s*(?:'([^']*)'|\"([^\"]*)\"|([^\s)]+))\s*\)", re.I)
 CSS_IMPORT = re.compile(r"@import\s+(['\"])(.*?)\1", re.I)
 MARKDOWN_LINK = re.compile(r"!?\[[^\]\n]*\]\(\s*(<[^>]+>|[^\s)]+)")
 MARKDOWN_DEF = re.compile(r"(?m)^\s{0,3}\[[^\]\n]+\]:\s*(<[^>]+>|\S+)")

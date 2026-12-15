@@ -121,6 +121,16 @@ class PagesStaging(unittest.TestCase):
         self.assertFalse((output / archive / "unlinked.txt").exists())
         self.assertFalse((output / "archive/unrelated.txt").exists())
 
+    def test_speech_demo_blob_urls_are_not_css_assets(self):
+        self.put("index.html", '<style>body{background:URL(bg.png)}</style>'
+                 '<script>const url = URL.createObjectURL(blob); URL.revokeObjectURL(url);'
+                 'URL.revokeObjectURL(currentBlobUrl); fetch("voice.json")</script>')
+        self.put("bg.png", "image")
+        self.put("voice.json", "{}")
+        _, report = self.plan()
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(set(report["files"]), {"index.html", "bg.png", "voice.json"})
+
     def test_missing_html_asset_fails_even_if_markdown_warns(self):
         self.put("index.html", '<img src="missing.png"><a href="guide.md">Guide</a>')
         self.put("guide.md", "[Missing history](old.md)")
