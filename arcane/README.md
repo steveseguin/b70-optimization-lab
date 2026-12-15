@@ -151,6 +151,30 @@ graph checks the type and dimensions of each tensor it uses.
 | Prism | `PQ2_0` and ternary `PTQ1_0` on the dense Bonsai path | [Prism transforms](src/models/ptq10_ops.hpp) |
 | Qwen4 safetensors | XeBit4 (`xebit_qwen4/1`) or full BF16 | [Shard loader](include/loaders/safetensors.hpp) |
 
+**Qwen4 safetensors export compatibility.** Even if `config.json` declares
+`Qwen4MoeForConditionalGeneration`, Arcane needs the native tensor names and
+[grouped Gated DeltaNet layout](src/models/qwen4_graph.hpp#L3550-L3606).
+When `quantization_config.format_version` is `"xebit_qwen4/1"`, the
+[loader](include/loaders/safetensors.hpp#L736-L780) selects XeBit4. In each
+Gated DeltaNet layer, `linear_attn.in_proj_qkv`, `linear_attn.in_proj_z` and
+`linear_attn.out_proj` each need packed `.q_pack`, `.u_pack` and `.d_row`
+tensors. An unquantized BF16 export uses the corresponding `.weight` tensors.
+If the loader reports a missing `.q_pack`, check that you have all shards of
+a compatible XeBit4 export. Renaming a `.weight` tensor cannot convert it.
+You can also use a compatible BF16 export or a supported Qwen4 GGUF checkpoint.
+
+**Qwen4 wide context.** With multiple slots, Qwen4 uses dense attention.
+By default, the model's indexer top-k (usually 2,048 tokens) caps each slot.
+To try 8K per slot on builds with the
+[wide-context override](src/models/qwen4_graph.hpp#L3962-L3982), set
+`B70_WIDE_SLOT_CTX=8192` in the server environment and request `--ctx 8192`
+or higher. Check `slot_ctx` in the `[Qwen4Graph] Wide-batch` startup line.
+The runtime limits the override to the smallest of the requested context,
+the model's context limit and 131,072 tokens. More slots and longer contexts
+use more memory. For long prompts, start with `--slots 1` so Qwen4 can use
+its sparse indexer with compatible weights and context. Inkling's separate
+wide graph has its own limits.
+
 ### Drafting
 
 Choose one method per sequence. Lossless mode verifies the proposals with the
