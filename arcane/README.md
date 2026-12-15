@@ -224,6 +224,7 @@ the calls streamed as `delta.tool_calls`.
 | `POST /api/chat`, `POST /api/generate` | Ollama chat and templated generation. Set `"stream":false` for one JSON response. Discovery uses `GET /api/version`, `GET /api/tags` and `POST /api/show`. |
 | `POST /v1/messages` | Anthropic-style text and image blocks, with JSON or server-sent events. Include a positive `max_tokens`. |
 | `POST /v1/audio/transcriptions`, `POST /audio/transcriptions` | Transcribe a multipart upload on the main HTTP port with a configured audio helper. |
+| `POST /v1/audio/live/sessions` | Start [live audio input](#live-audio-input) with a helper configured for replaceable partials and cancellation. |
 | `POST /v1/audio/speech`, `GET /v1/audio/voices` | [Synthesize speech](#speech-output) or list voices. Both paths also work without `/v1`. |
 | `POST /v1/sessions/checkpoints` | [Inspect or manage disk checkpoints](#switching-sessions-over-http) on the primary worker. |
 | `GET /ui` | The [b70d dashboard](../cli/b70_cli/dashboard.py) served by `b70 serve` shows model capabilities, helper presets and a drag-and-drop media tester. Direct `universal_server.py` launches expose the APIs only. |
@@ -374,6 +375,72 @@ process on demand and unloads it after 60 idle seconds. The default `0` starts i
 launch and keeps it until shutdown. With the CLI, set `ARCANE_AUDIO_HELPER_IDLE_TTL`
 when starting the daemon, for example
 `ARCANE_AUDIO_HELPER_IDLE_TTL=60 b70 serve qwen3.5-4b --audio-helper asr:whisper-tiny.en`.
+
+### Live audio input
+
+Prefix the audio helper spec with `live:` to opt in. For example, run
+`b70 serve qwen3.5-4b --audio-helper live:asr:whisper-tiny.en` or pass
+`--audio-helper live:http://127.0.0.1:9000/v1` to `universal_server.py`.
+The direct server and `b70d` use the same routes. The daemon sends them to
+its primary worker. Ask before sending anyone's microphone audio to a helper.
+
+Check `GET /health` for `audio_live_input` and `audio_live_limits`.
+`features.audio_live_input` mirrors the flag. Ordinary helpers still support
+file uploads (`audio_transcription`) and return `501` for live input.
+The direct server accepts `--max-live-audio-sessions N` (default 2, zero
+disables live input). Live requests use their own capacity, separate from
+chat and speech output.
+
+1. `POST /v1/audio/live/sessions` with optional JSON such as `{"language":"en"}`.
+   Keep the returned `session_id` and `turn_id`. Use
+   `/v1/audio/live/sessions/{session_id}` as the base below.
+2. `POST /frames` one frame at a time. Send raw mono 16 kHz signed little-endian
+   PCM16 (`application/octet-stream`) with `X-Turn-Id` and optional
+   `X-Audio-Language`, or use query parameters `turn_id` and `language`.
+   JSON accepts `audio_b64`, `turn_id` and `language`. Each `partial` replaces
+   the previous text, including after a pause. Ignore replies for old turns
+   or with a `seq` you have already seen or passed.
+3. `POST /commit` with the turn ID and optional trailing `audio_b64` returns
+   one `final` and a fresh `next_turn_id`. Alternatively, `POST /cancel`
+   interrupts the command or closes the upstream HTTP connection, clears
+   buffered audio and returns a fresh `turn_id`. Both reset the new sequence
+   to zero. A remote helper may finish computing after a disconnect.
+4. `DELETE` the session when done. Idle sessions expire after 60 seconds.
+
+Arcane re-transcribes the buffered turn on each update without using the
+file cache. Frames can span up to 2 seconds (64,000 bytes), turns up to
+30 seconds (960,000 bytes). A `413` means split the frame or finish the
+turn. A `409` reports the current turn and sequence for a stale ID or empty
+commit. On `503`, wait for `Retry-After` before retrying the same request.
+
+This Python example cancels an initial silent frame, then transcribes a
+16 kHz mono PCM16 `speech.wav` up to 30 seconds long.
+
+```python
+import json, wave
+from urllib.request import Request, urlopen
+
+root = "http://127.0.0.1:8001/v1/audio/live/sessions"
+
+def send(url, data=None, method="POST", **headers):
+    with urlopen(Request(url, data, headers, method=method)) as response:
+        return json.load(response)
+
+s = send(root)
+base = root + "/" + s["session_id"]
+try:
+    pcm = {"Content-Type": "application/octet-stream"}
+    print(send(base + "/frames?turn_id=" + s["turn_id"], bytes(3200), **pcm)["text"])
+    turn = send(base + "/cancel?turn_id=" + s["turn_id"])["turn_id"]
+    with wave.open("speech.wav", "rb") as src:
+        assert src.getparams()[:3] == (1, 2, 16000)
+        while frame := src.readframes(8000):
+            partial = send(base + "/frames?turn_id=" + turn, frame, **pcm)
+            print(partial["seq"], partial["text"])
+    print(send(base + "/commit?turn_id=" + turn)["text"])
+finally:
+    send(base, method="DELETE")
+```
 
 ### Speech output
 

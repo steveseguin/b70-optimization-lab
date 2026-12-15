@@ -48,7 +48,7 @@ import tempfile
 import threading
 import time
 import uuid
-from urllib.parse import unquote_to_bytes, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote_to_bytes, urljoin, urlsplit, urlunsplit
 from urllib.request import url2pathname
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
@@ -3626,11 +3626,13 @@ def _audio_request_error(exc: Exception) -> ChatRequestError:
     return _AudioHelperUpstreamError(message)
 
 
-def _transcript_text(raw: bytes, *, command_stdout: bool = False) -> str:
+def _transcript_text(raw: bytes, *, command_stdout: bool = False, require_json: bool = False) -> str:
     text = raw.decode("utf-8-sig", errors="replace").strip()
     try:
         reply = json.loads(text)
     except json.JSONDecodeError:
+        if require_json:
+            raise
         return text
     if isinstance(reply, dict) and "error" in reply:
         raise _AudioHelperUpstreamError("Audio helper returned an error")
@@ -6205,12 +6207,12 @@ def _asr_python() -> str:
 
 
 def parse_audio_helper_spec(spec: str) -> tuple[str, Any]:
-    """Classify --audio-helper: ('http', url) | ('asr', (python, script, model, card)) |
+    """Classify --audio-helper [live:]: ('http', url) | ('asr', (python, script, model, card)) |
     ('whisper', (server_bin, model)) | ('cmd', argv template)."""
     import shlex
     import shutil
 
-    spec = (spec or "").strip()
+    spec = (spec or "").strip().removeprefix("live:").strip()
     if not spec:
         raise ValueError("--audio-helper must not be empty")
     parsed = urlsplit(spec)
@@ -6267,6 +6269,37 @@ def _audio_idle_ttl(value: str | float) -> float:
     if not 0 <= seconds <= threading.TIMEOUT_MAX:
         raise ValueError("Helper idle TTL must be a finite, nonnegative duration")
     return seconds
+
+
+class _LiveCancel(threading.Event):
+    """Interrupt only the current request, never a shared helper or a later turn."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._abort: Callable[[], None] | None = None
+
+    def check(self) -> None:
+        if self.is_set():
+            raise RuntimeError("Live audio turn cancelled")
+
+    @contextmanager
+    def interruptible(self, abort: Callable[[], None]):
+        with self._lock:
+            self.check()
+            self._abort = abort
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._abort = None
+
+    def set(self) -> None:
+        with self._lock:
+            super().set()
+            if self._abort is not None:
+                with suppress(OSError):
+                    self._abort()
 
 
 class _AudioProcess:
@@ -6398,29 +6431,58 @@ class _AudioProcess:
                 process.kill()
                 process.wait(timeout=2)
 
-    def _run_argv(self, argv: list[str]) -> bytes:
+    def _run_argv(self, argv: list[str], *, cancel: _LiveCancel | None = None,
+                  env: dict[str, str] | None = None) -> bytes:
         owns_pg = os.name == "posix"
         with self._child_lock:
             if self._closed:
                 raise RuntimeError("Audio helper is closed")
+            if cancel is not None:
+                cancel.check()
             try:
                 process = self._popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, start_new_session=owns_pg)
+                                      stderr=subprocess.PIPE, start_new_session=owns_pg,
+                                      **({"env": env} if env is not None else {}))
             except OSError as exc:
                 raise ChatRequestError(f"Audio helper command failed to start: {exc}") from exc
             self._commands.add(process)
         completed = False
         try:
-            out, err = process.communicate(timeout=self.timeout)
+            if cancel is None:
+                out, err = process.communicate(timeout=self.timeout)
+            else:
+                def abort():
+                    if owns_pg:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    else:
+                        process.terminate()
+
+                # A wrapper or its descendants can ignore TERM and hold a pipe.
+                # Fall through to the ordinary group reaper in that case.
+                with cancel.interruptible(abort):
+                    deadline = time.monotonic() + self.timeout
+                    while True:
+                        try:
+                            out, err = process.communicate(timeout=min(0.1, deadline - time.monotonic()))
+                            break
+                        except subprocess.TimeoutExpired:
+                            cancel.check()
+                            if time.monotonic() >= deadline:
+                                raise
             completed = True
         except subprocess.TimeoutExpired as exc:
             raise ChatRequestError("Audio helper command timed out") from exc
         finally:
+            reap_live = False
             with self._child_lock:
                 if process in self._commands:
                     self._commands.remove(process)
-                    if not completed:
+                    reap_live = not completed and cancel is not None
+                    if not completed and not reap_live:
                         self._reap_command(process, owns_pg=owns_pg)
+            if reap_live:
+                # A slow-to-exit cancelled group must not block the next turn's launch.
+                self._reap_command(process, owns_pg=owns_pg)
             for pipe in (process.stdout, process.stderr):
                 if pipe is not None:
                     pipe.close()
@@ -6439,6 +6501,7 @@ class AudioHelper(_AudioProcess):
     managed loopback ``audio_helper_server.py`` child: Whisper / Qwen3-ASR on XPU/CPU, ready once ``/health``
     says so), ``whisper`` (a managed loopback whisper.cpp ``whisper-server`` child) and ``cmd`` (an argv
     template run once per clip with ``{wav}`` replaced by a private 16 kHz WAV path; stdout is the transcript).
+    Prefix the spec with ``live:`` to also decode bounded turn snapshots without using the upload cache.
     Managed children are owned by this object: ``close()`` always reaps them.
     """
 
@@ -6447,6 +6510,7 @@ class AudioHelper(_AudioProcess):
         if kind not in ("http", "asr", "whisper", "cmd"):
             raise ValueError(f"unknown audio helper kind {kind!r}")
         super().__init__(kind, target, process=process, timeout=timeout, popen=popen)
+        self.supports_live_input = False
         self.cache_size = cache_size
         self._cache: collections.OrderedDict[str, str] = collections.OrderedDict()
         self._cache_lock = threading.Lock()
@@ -6458,6 +6522,7 @@ class AudioHelper(_AudioProcess):
                   startup_cancel: threading.Event | None = None) -> "AudioHelper":
         kind, target = parse_audio_helper_spec(spec)
         helper = cls(kind, target, popen=popen)
+        helper.supports_live_input = spec.strip().startswith("live:")
         if kind not in ("whisper", "asr"):
             return helper
         helper._launch_target = target
@@ -6504,18 +6569,252 @@ class AudioHelper(_AudioProcess):
             return _whisper_inference(self.target, data, fmt, timeout=self.timeout)
         return self._run_command(data, fmt)
 
-    def _run_command(self, data: bytes, fmt: str) -> str:
+    def transcribe_live(self, pcm: bytes, *, language: str | None, final: bool, cancel: _LiveCancel) -> str:
+        """Decode the complete turn so a later partial can replace earlier words."""
+        import wave
+
+        cancel.check()
+        clip = io.BytesIO()
+        with wave.open(clip, "wb") as wav:
+            wav.setparams((1, 2, _WAV_RATE, 0, "NONE", ""))
+            wav.writeframes(pcm)
+        if self.kind == "cmd":
+            env = dict(os.environ, ARCANE_AUDIO_LANGUAGE=language or "", ARCANE_AUDIO_FINAL=str(int(final)))
+            return self._run_command(clip.getvalue(), "wav", cancel=cancel, env=env)
+        with ExitStack() as stack:
+            if self.idle_ttl:
+                stack.enter_context(self._use_child())
+            # Retain the actual socket even when getresponse detaches a Connection: close reply.
+            url = urlsplit(self.target)
+            client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+            base = _helper_base(url.path).removesuffix("/v1")
+            endpoints = [("/inference", ("temperature", "0.0"))]
+            if self.kind != "whisper":
+                endpoints.insert(0, ("/v1/audio/transcriptions", ("model", "whisper-1")))
+            for endpoint, option in endpoints:
+                cancel.check()
+                fields = (option, ("response_format", "json"))
+                if language:
+                    fields += (("language", language),)
+                body, ctype = _audio_multipart(fields, clip.getvalue(), "wav")
+                path = base + endpoint + ("?" + url.query if url.query else "")
+                # TCP/TLS setup has no cancellable socket yet. Bound that phase separately.
+                with closing(client(url.hostname, url.port, timeout=min(5, self.timeout))) as conn:
+                    conn.connect()
+                    sock = conn.sock
+                    sock.settimeout(self.timeout)
+                    with cancel.interruptible(lambda: sock.shutdown(socket.SHUT_RDWR)):
+                        conn.request("POST", path, body, {"Content-Type": ctype,
+                                                        "X-Arcane-Audio-Final": str(int(final))})
+                        with conn.getresponse() as resp:
+                            if resp.status in (404, 405) and endpoint != "/inference":
+                                continue
+                            if resp.status in (429, 503):
+                                raise _LiveError(503, "Live audio helper busy")
+                            if resp.status != 200:
+                                raise _AudioHelperUpstreamError(f"Audio helper returned HTTP {resp.status}")
+                            # Sized reads can return a truncated 200 without raising IncompleteRead.
+                            raw = resp.read(65537)
+                            if resp.length or len(raw) > 65536:
+                                raise _AudioHelperUpstreamError("Invalid live transcript length")
+                            strict = resp.headers.get_content_type() == "application/json"
+                            return _transcript_text(raw, require_json=strict)
+
+    def _run_command(self, data: bytes, fmt: str, *, cancel: _LiveCancel | None = None,
+                     env: dict[str, str] | None = None) -> str:
         fd, name = tempfile.mkstemp(suffix="." + fmt, prefix="arcane-audio-", dir=_rgb_staging_dir())
         try:
             with os.fdopen(fd, "wb") as clip:
                 clip.write(data)
             argv = [arg.replace("{wav}", name) for arg in self.target]
-            return _transcript_text(self._run_argv(argv), command_stdout=True)
+            return _transcript_text(self._run_argv(argv, cancel=cancel, env=env), command_stdout=True)
         finally:
             try:
                 os.unlink(name)
             except FileNotFoundError:
                 pass
+
+
+_LIVE_PATH = "/v1/audio/live/sessions"
+_LIVE_FORMAT = {"sample_rate": _WAV_RATE, "channels": 1, "encoding": "pcm_s16le"}
+_LIVE_FRAME_BYTES = 2 * _WAV_RATE * 2
+_LIVE_TURN_BYTES = 2 * _WAV_RATE * 30
+_LIVE_IDLE_SECONDS = 60
+
+
+class _LiveError(Exception):
+    def __init__(self, status: int, message: str, **state):
+        super().__init__(message)
+        self.status = status
+        error = {"message": message}
+        if status == 503:
+            error["code"] = "server_busy"
+        elif status == 501:
+            error["type"] = "unsupported"
+        self.body = {"error": error, **state}
+
+
+@dataclass
+class _LiveTurn:
+    default_language: str | None
+    turn_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    seq: int = 0
+    language: str | None = None
+    pcm: bytearray = field(default_factory=bytearray)
+    cancel: _LiveCancel = field(default_factory=_LiveCancel)
+    decoding: threading.Lock = field(default_factory=threading.Lock)
+    touched: float = field(default_factory=time.monotonic)
+
+    def discard(self):
+        self.pcm.clear()
+        self.cancel.set()
+
+
+class LiveAudioManager:
+    """One current turn per session. Never wait for a helper under the session map lock."""
+
+    def __init__(self, helper: AudioHelper, max_sessions: int):
+        self.helper = helper
+        # One spare permit lets a new turn start while an interrupted call unwinds.
+        self.limits = {**_LIVE_FORMAT, "max_sessions": max_sessions, "max_decodes": max_sessions + 1,
+                       "max_frame_bytes": _LIVE_FRAME_BYTES, "max_turn_bytes": _LIVE_TURN_BYTES,
+                       "idle_seconds": _LIVE_IDLE_SECONDS}
+        self._turns: dict[str, _LiveTurn] = {}
+        self._lock = threading.Lock()
+        self._active = 0
+        self._closed = False
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for turn in self._turns.values():
+                turn.discard()
+            self._turns.clear()
+
+    def _sweep(self):
+        cutoff = time.monotonic() - self.limits["idle_seconds"]
+        for sid, turn in list(self._turns.items()):
+            if not turn.decoding.locked() and turn.touched <= cutoff:
+                self._turns.pop(sid).discard()
+
+    def create(self, options: dict) -> dict:
+        for key, value in _LIVE_FORMAT.items():
+            supplied = options.get(key, value)
+            if type(supplied) is not type(value) or supplied != value:
+                raise _LiveError(400, f"{key} must be {value}")
+        with self._lock:
+            self._sweep()
+            if self._closed or len(self._turns) >= self.limits["max_sessions"]:
+                raise _LiveError(503, "Live audio session capacity is full")
+            sid = uuid.uuid4().hex
+            turn = self._turns[sid] = _LiveTurn(options.get("language"))
+            return {"session_id": sid, "turn_id": turn.turn_id, "seq": 0,
+                    **_LIVE_FORMAT, "limits": self.limits}
+
+    def _current(self, sid: str, turn_id: str | None = None) -> _LiveTurn:
+        turn = self._turns.get(sid)
+        if turn is None:
+            raise _LiveError(404, "Unknown live audio session")
+        if turn_id is not None and turn.turn_id != turn_id:
+            raise _LiveError(409, "Stale live audio turn", turn_id=turn.turn_id, seq=turn.seq)
+        return turn
+
+    def turn_id(self, sid: str) -> str:
+        # Bind even an untagged request to the turn current before reading its body.
+        with self._lock:
+            self._sweep()
+            return self._current(sid).turn_id
+
+    def delete(self, sid: str) -> dict:
+        with self._lock:
+            self._sweep()
+            self._current(sid)
+            self._turns.pop(sid).discard()
+            return {"session_id": sid, "closed": True}
+
+    def cancel(self, sid: str, turn_id: str) -> dict:
+        with self._lock:
+            turn = self._current(sid, turn_id)
+            cleared = len(turn.pcm)
+            turn.discard()
+            fresh = self._turns[sid] = _LiveTurn(turn.default_language)
+            return {"session_id": sid, "cancelled_turn_id": turn.turn_id, "turn_id": fresh.turn_id,
+                    "seq": 0, "type": "cancelled", "cleared_bytes": cleared}
+
+    def _transcribe(self, sid: str, turn: _LiveTurn, pcm: bytes, language: str | None,
+                    final: bool, client: _StreamCancel) -> str:
+        def check_disconnect():
+            client.poll_client()
+            if client.disconnected:
+                with self._lock:
+                    if self._turns.get(sid) is turn:
+                        self._turns.pop(sid).discard()
+
+        def watch_disconnect():
+            while not client.wait(0.05):
+                check_disconnect()
+
+        if not pcm.strip(b"\0"):  # Digital silence must never prompt a guess from the ASR.
+            check_disconnect()
+            return ""
+        # Only a bounded, active live decode needs a watcher. No idle timers or work queue.
+        watcher = threading.Thread(target=watch_disconnect, daemon=True)
+        watcher.start()
+        try:
+            turn.cancel.check()
+            return self.helper.transcribe_live(pcm, language=language, final=final, cancel=turn.cancel)
+        finally:
+            client.set()
+            watcher.join()
+            if not client.disconnected:
+                check_disconnect()  # Even a fast decode may have lost its client.
+
+    def decode(self, sid: str, turn_id: str, frame: bytes, language: str | None,
+               final: bool, client: _StreamCancel) -> dict:
+        with self._lock:
+            turn = self._current(sid, turn_id)
+            before = len(turn.pcm)
+            if len(frame) > self.limits["max_frame_bytes"] or before + len(frame) > self.limits["max_turn_bytes"]:
+                raise _LiveError(413, "Live audio frame or turn exceeds the byte limit")
+            if len(frame) % 2 or (not frame and not final):
+                raise _LiveError(400, "Supply whole, nonempty PCM16 samples")
+            if final and not before and not frame:
+                raise _LiveError(409, "No audio to commit", turn_id=turn.turn_id, seq=turn.seq)
+            if self._active >= self.limits["max_decodes"] or not turn.decoding.acquire(blocking=False):
+                raise _LiveError(503, "Live audio decode busy")
+            self._active += 1
+            turn.pcm.extend(frame)
+            pcm = bytes(turn.pcm)
+            language = language or turn.language or turn.default_language
+        try:
+            try:
+                text = self._transcribe(sid, turn, pcm, language, final, client)
+                if not isinstance(text, str):
+                    raise ValueError("Expected a transcript")
+            except Exception as exc:
+                with self._lock:
+                    self._current(sid, turn_id)  # An abort supersedes an upstream error.
+                    del turn.pcm[before:]  # Retrying this frame must not duplicate it.
+                if isinstance(exc, _LiveError):
+                    raise
+                raise _LiveError(502, "Live audio helper failed") from exc
+            with self._lock:
+                self._current(sid, turn_id)
+                turn.cancel.check()
+                turn.seq += 1
+                turn.language = language
+                result = {"session_id": sid, "turn_id": turn_id, "seq": turn.seq, "language": language,
+                          "type": "final" if final else "partial", "text": text}
+                if final:
+                    turn.pcm.clear()
+                    fresh = self._turns[sid] = _LiveTurn(turn.default_language)
+                    result["next_turn_id"] = fresh.turn_id
+                return result
+        finally:
+            with self._lock:
+                turn.touched = time.monotonic()
+                turn.decoding.release()
+                self._active -= 1
 
 
 _TTS_HELPER_HINT = ("Speech output requires --tts-helper tts[:<model>[@<device>]], "
@@ -6776,7 +7075,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "'asr[:<model>]' XPU/CPU helper (Whisper / Qwen3-ASR; aliases whisper-tiny.en, "
                          "whisper-base.en, whisper-small, qwen3-asr-0.6b; $ARCANE_ASR_PYTHON, "
                          "$ARCANE_AUDIO_HELPER_CARD), a managed 'whisper:[<server-bin>::]<model.bin>', "
-                         "or 'cmd:<template with {wav}>'")
+                         "or 'cmd:<template with {wav}>'. Prefix the spec with 'live:' for live PCM turns.")
+    ap.add_argument("--max-live-audio-sessions", type=_nonnegative_int, default=2, metavar="N",
+                    help="Concurrent sessions per live: audio helper (default 2, 0 disables live input)")
     ap.add_argument("--audio-helper-idle-ttl", type=_audio_idle_ttl, metavar="SECONDS",
                     default=os.environ.get("ARCANE_AUDIO_HELPER_IDLE_TTL", "0"),
                     help="Start managed ASR/Whisper on demand and unload after this many idle seconds "
@@ -7435,6 +7736,9 @@ class ThreadingHTTPServer(_ThreadingHTTPServer):
     def server_close(self):
         # serve_forever has stopped accepting. Unblock idle/partial reads,
         # leaving the write side available to finish active responses.
+        live = getattr(self.RequestHandlerClass, "live_audio", None)
+        if live is not None:
+            live.close()
         with self._clients_lock:
             for client in self._clients:
                 try:
@@ -7462,6 +7766,7 @@ def make_http_handler(
     prefix_cache_dir: str | None = None,
     prefix_cache_max_bytes: int | None = None,
     max_in_flight: int = 0,
+    max_live_audio_sessions: int = 2,
 ) -> type[BaseHTTPRequestHandler]:
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
     primary_eng = pool.primary.engine
@@ -7476,6 +7781,11 @@ def make_http_handler(
         if audio_helper is not None and audio_helper.kind in ("asr", "whisper"):
             import atexit
             atexit.register(audio_helper.close)
+    live_manager = None
+    if (max_live_audio_sessions > 0 and audio_helper
+            and getattr(audio_helper, "supports_live_input", False) is True
+            and callable(getattr(audio_helper, "transcribe_live", None))):
+        live_manager = LiveAudioManager(audio_helper, max_live_audio_sessions)
     active_dialect = detect_tool_dialect(chat_template) if tool_dialect == "auto" else (tool_dialect or "none")
     try:
         modified_at = datetime.fromtimestamp(os.path.getmtime(primary_eng.model_path), timezone.utc)
@@ -7539,10 +7849,12 @@ def make_http_handler(
                                and all(getattr(r.engine, "supports_json_schema", False) for r in live),
                 "tts": bool(tts_helper),
                 "audio_transcriptions": bool(audio_helper),
+                "audio_live_input": live_manager is not None,
             },
         }
 
     class Handler(BaseHTTPRequestHandler):
+        live_audio = live_manager
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
         timeout = 60  # Bound stalled socket I/O, independent of generation time.
@@ -7556,19 +7868,24 @@ def make_http_handler(
             if not wildcard:
                 self.send_header("Vary", "Origin")
             if origin in origins:
+                live_route = getattr(self, "path", "").startswith(_LIVE_PATH)
                 self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
+                                 + (", DELETE" if live_route else ""))
                 allowed = "Content-Type, Authorization"
                 if (self.command == "POST" or prefix_cache_dir
                         or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
                         or "x-arcane-session" in request_headers.get("Access-Control-Request-Headers", "").lower()):
                     allowed += ", X-Arcane-Session"
+                if live_route:
+                    allowed += ", X-Turn-Id, X-Audio-Language"
                 self.send_header("Access-Control-Allow-Headers", allowed)
                 self.send_header("Access-Control-Expose-Headers",
                                  "X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                                  "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
                                  "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
-                                 + (", Retry-After, X-Arcane-Admission" if admission else ""))
+                                 + (", Retry-After" if admission or live_route else "")
+                                 + (", X-Arcane-Admission" if admission else ""))
             super().end_headers()
 
         def do_OPTIONS(self) -> None:
@@ -7661,6 +7978,10 @@ def make_http_handler(
                     "tool_dialect": active_dialect,
                     "vision_helper": vision_helper is not None,
                     "audio_helper": bool(audio_helper),
+                    "audio_transcription": bool(audio_helper),
+                    "audio_live_input": live_manager is not None,
+                    "features": {"audio_transcription": bool(audio_helper), "audio_live_input": live_manager is not None},
+                    **({"audio_live_limits": live_manager.limits} if live_manager else {}),
                     "tts_helper": bool(tts_helper),
                     "tts": tts_helper.metadata() if tts_helper else {"enabled": False},
                     "prefix_checkpoint": {
@@ -7785,7 +8106,82 @@ def make_http_handler(
                         break
                     remaining -= len(chunk)
 
+        def do_DELETE(self) -> None:
+            self._live_request(urlsplit(self.path).path, delete=True)
+
+        def _live_request(self, path: str, *, delete: bool = False) -> None:
+            unread = True
+            client = None
+            try:
+                if delete:
+                    match = re.fullmatch(_LIVE_PATH + r"/([^/]+)", path)
+                else:
+                    match = re.fullmatch(_LIVE_PATH + r"(?:/([^/]+)/(frames|commit|cancel))?", path)
+                if not match:
+                    raise _LiveError(404, "Unsupported endpoint")
+                if live_manager is None:
+                    raise _LiveError(501, "Live input requires --audio-helper live:<spec> and a positive session limit")
+                if delete:
+                    self._json(200, live_manager.delete(match[1]))
+                    return
+                sid, action = match.groups()
+                turn_id = live_manager.turn_id(sid) if sid else None
+                lengths = self.headers.get_all("Content-Length", [])
+                value = lengths[0].strip() if lengths else "0"
+                if ("Transfer-Encoding" in self.headers or len(lengths) > 1
+                        or not value.isascii() or not value.isdecimal()):
+                    raise _LiveError(400, "Expected a single nonnegative Content-Length")
+                binary = self.headers.get_content_type() == "application/octet-stream"
+                if binary and action != "frames":
+                    raise _LiveError(400, "Raw PCM is only accepted by /frames")
+                max_bytes = _LIVE_FRAME_BYTES if binary else 4096
+                if not binary and action in ("frames", "commit"):
+                    max_bytes += 4 * ((_LIVE_FRAME_BYTES + 2) // 3)
+                if len(value) > 12 or int(value) > max_bytes:
+                    raise _LiveError(413, "Live audio request too large")
+                length = int(value)
+                raw = self.rfile.read(length)
+                unread = False
+                if len(raw) != length:
+                    raise _LiveError(400, "Truncated live audio request")
+                options = {} if binary or not raw else json.loads(raw.decode("utf-8"))
+                if not isinstance(options, dict):
+                    raise _LiveError(400, "Expected a JSON object")
+                params = parse_qs(urlsplit(self.path).query, keep_blank_values=True, max_num_fields=16)
+                for key, header in (("turn_id", "X-Turn-Id"), ("language", "X-Audio-Language")):
+                    values = params.get(key, []) + self.headers.get_all(header, [])
+                    if key in options:
+                        values.append(options[key])
+                    if values:
+                        if not isinstance(values[0], str) or any(v != values[0] for v in values):
+                            raise _LiveError(400, f"Invalid or conflicting {key}")
+                        options[key] = values[0]
+                language = options.get("language")
+                if language is not None and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,34}", language):
+                    raise _LiveError(400, "Invalid audio language")
+                if not sid:
+                    result = live_manager.create(options)
+                elif action == "cancel":
+                    result = live_manager.cancel(sid, options.get("turn_id", turn_id))
+                else:
+                    frame = raw if binary else base64.b64decode(options.get("audio_b64", ""), validate=True)
+                    client = _StreamCancel(self.connection)
+                    result = live_manager.decode(sid, options.get("turn_id", turn_id), frame, language,
+                                                 action == "commit", client)
+                self._json(200, result)
+            except _LiveError as exc:
+                if client is not None and client.disconnected:
+                    self.close_connection = True
+                    return
+                self._json(exc.status, exc.body, {"Retry-After": "1"} if exc.status == 503 else None)
+                if unread:
+                    self._discard_upload()
+            except (ValueError, TypeError, RecursionError):
+                self._json(400, {"error": {"message": "Invalid live audio JSON, query or base64"}})
+
         def _post(self, path: str) -> None:
+            if path == _LIVE_PATH or path.startswith(_LIVE_PATH + "/"):
+                return self._live_request(path)
             clock = _GenerationClock(time.perf_counter_ns())
             ollama = path in ("/api/chat", "/api/show", "/api/generate")
             ollama_generate = path == "/api/generate"
@@ -8762,6 +9158,7 @@ def main(argv: list[str] | None = None) -> int:
             chat_template=chat_template,
             vision_helper=vision_helper,
             audio_helper=audio_helper,
+            max_live_audio_sessions=args.max_live_audio_sessions,
             video_audio=args.video_audio,
             tts_helper=tts_helper,
             cors_origins=args.cors_origins,

@@ -41,10 +41,15 @@ from .planner import (
 
 MAX_BODY_BYTES = 64 << 20
 _SPEECH_PATHS = ("/v1/audio/speech", "/audio/speech")
+_LIVE_SESSIONS = "/v1/audio/live/sessions"
 _HOP_BY_HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
     "te", "trailer", "trailers", "transfer-encoding", "upgrade",
 }
+
+
+def _is_live_audio(path: str) -> bool:
+    return path == _LIVE_SESSIONS or path.startswith(_LIVE_SESSIONS + "/")
 
 
 def _payload_bool(value: Any, field: str) -> bool:
@@ -797,14 +802,18 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     origin = getattr(self, "headers", {}).get("Origin")
                     allowed = origin if origin in {item.strip() for item in origins.split(",")} else None
                 if allowed:
+                    live_audio = _is_live_audio(path.partition("?")[0])
                     self.send_header("Access-Control-Allow-Origin", allowed)
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Arcane-Session")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
+                                     + (", DELETE" if live_audio else ""))
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Arcane-Session"
+                                     + (", X-Turn-Id, X-Audio-Language" if live_audio else ""))
                     self.send_header("Access-Control-Expose-Headers",
                                      "X-B70-Slot, X-B70-Model, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                                      "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, X-Arcane-Audio-Sample-Format, "
                                      "X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
-                                     + (", Retry-After, X-Arcane-Admission" if self.admission_rejected else ""))
+                                     + (", Retry-After" if live_audio or self.admission_rejected else "")
+                                     + (", X-Arcane-Admission" if self.admission_rejected else ""))
             super().end_headers()
 
         def do_OPTIONS(self) -> None:
@@ -853,6 +862,10 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 self._send_json(413, {"error": "Request body exceeds the 64 MiB limit"})
                 return None
             length = int(digits)
+            # Leave room for base64 and metadata without buffering a file-sized live frame.
+            if length > 128 * 1024 and _is_live_audio(self.path.partition("?")[0]):
+                self._send_json(413, {"error": {"message": "Live audio request exceeds 128 KiB"}})
+                return None
             if length > 512 * 1024 and self.path.partition("?")[0] in _SPEECH_PATHS:
                 self._send_json(413, {"error": {"message": "Speech request exceeds 512 KiB"}})
                 return None
@@ -888,7 +901,10 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             )
             # Speech model names select a voice backend, never a language model slot.
             speech = method == "POST" and path_only in _SPEECH_PATHS
-            track_request = is_completion or speech or (method == "POST" and path_only in (
+            # Protect the primary worker during each live operation. Forward PCM,
+            # JSON and query parameters verbatim, outside generation routing.
+            live_audio = method in ("POST", "DELETE") and _is_live_audio(path_only)
+            track_request = is_completion or speech or live_audio or (method == "POST" and path_only in (
                 "/v1/audio/transcriptions", "/audio/transcriptions", "/v1/sessions/checkpoints",
             ))
             ollama = path_only.startswith("/api/")
@@ -1006,11 +1022,13 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 try:
                     conn.request(method, upstream_path or self.path, body=body, headers=fwd_headers)
                 except (BrokenPipeError, ConnectionResetError):
-                    # A full server can send its 503 and close while we are still
-                    # uploading media. Read that response below, never replay the POST.
-                    if conn.sock is None or not (is_completion or (method == "POST" and path_only == "/v1/responses")):
+                    # A worker can reject media before the upload completes.
+                    # Read that response below, never replay the request.
+                    if conn.sock is None or not (is_completion or live_audio or
+                                                 (method == "POST" and path_only == "/v1/responses")):
                         raise
-                if streaming and (is_completion or speech):
+                live_decode = live_audio and method == "POST" and path_only.endswith(("/frames", "/commit"))
+                if live_decode or (streaming and (is_completion or speech)):
                     # Capture the socket before getresponse() detaches a Connection: close response.
                     watch_done = threading.Event()
                     threading.Thread(target=_watch_stream, args=(self.connection, conn.sock, watch_done),
@@ -1183,8 +1201,11 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 else:
                     self._send_json(200, {"status": "idle", "daemon": st["daemon"], "slots": [],
                                           "max_concurrent_generations": 0,
+                                          "audio_transcription": False, "audio_live_input": False,
+                                          "features": {"audio_transcription": False, "audio_live_input": False},
                                           "client_capabilities": {"chat": False, "tts": False,
-                                                                  "audio_transcriptions": False}})
+                                                                  "audio_transcriptions": False,
+                                                                  "audio_live_input": False}})
                 return
             self._proxy("GET")
 
