@@ -63,6 +63,10 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash DSpark MXFP4 and Markov head on CPU
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY -I arcane/include/runtime arcane/tests/test_dsv41_dspark_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_dspark_cpu" && "$RUNNER_TEMP/test_dsv41_dspark_cpu"
+      - name: Test DeepSeek-V4.1-Flash DSpark verifier cap on CPU
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_deepseek41_dspark_verify_cap_cpu.cpp -o "$RUNNER_TEMP/test_deepseek41_dspark_verify_cap_cpu"
+          "$RUNNER_TEMP/test_deepseek41_dspark_verify_cap_cpu"
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2
