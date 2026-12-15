@@ -1,0 +1,200 @@
+# neural.download — Intel XPU Optimization Lab
+
+> Independent community lab for local AI on Intel Arc Pro B70. The lab publishes its Arcane inference engine, model recipes, patches and measurements. Each measurement belongs to a specific model, weight format, runtime, quality mode, GPU count and workload.
+
+## Windows
+
+- [Arcane Desktop 0.8.1 preview](https://neural.download/windows/) — Unsigned Windows x64 app with offline projects, local chat, voice, project memory, SSNapp question alerts, optional MCP and a loopback API. Camera and window guidance require a vision model. Local text chat tests used a Core Ultra 7 265K iGPU. The Linux B70 benchmarks describe different hardware and builds.
+
+## Arcane for Intel Xe2
+
+- [Download Arcane v2.0 universal](https://neural.download/downloads.html#universal-release) — the prebuilt `arcane-v2.0-universal` bundle for Ubuntu 24.04 x86-64 includes SYCL and Level Zero. It requires a GPU driver and separately supplied model weights.
+- [Release notes and checksums](https://neural.download/docs/release-notes/arcane-v2.0-universal.md) — 56.0 MiB archive from `c238febd80`. The notes identify the exact executable tested.
+- [Live benchmark JSON](https://neural.download/data/arcane-live-benchmarks.json) — read `release.profiles` for the binary, `lab` for individual development tests, `multimodal` for media and `sources` for receipt paths and SHA-256 hashes.
+- [Engine overview](https://neural.download/own-runtime.html#b70-universal) · [Build from source](https://neural.download/learn/runtimes.html#current-build) · [Recipes](https://neural.download/guides.html) · [Model library](https://neural.download/models/)
+- [Optimization timeline](https://neural.download/optimization-timeline.html) — dated Arcane changes, exactness checks and archived Qwen and MiniMax results.
+
+## Release measurements
+
+[Arcane v2.0 sweep](https://neural.download/docs/release-notes/arcane-v2.0-sweep-receipts.json) · [Full results by mode](https://neural.download/downloads.html#release-results)
+
+One user, three fixed prompts (code, math, prose), fresh process per prompt, 256 generated tokens, 8,192-token context limit, temperature zero. Prefill measures prompt reading. Decode measures generation. Each column is the arithmetic mean across prompts. Lossless uses FP16 KV and target verification. Qwen4 and Inkling-2-Mini use DFlash-2. Qwen3.8, Gemma 4 and Ternary-Bonsai use MTP. DeepSeek-V4.1-Flash uses DSpark on 6 B70s. Balanced and Speed are lossy.
+
+<!-- ARCANE_LIVE_DATA:START release -->
+Arcane v2.0 · Intel Arc Pro B70 · Lossless · mean prompt rates in tok/s
+
+| Model | Cards | Prefill | Decode |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B-XeBit4 | 1 | 1,199.9 | 313.1 |
+| Qwen4-35B-A3B-XeBit4 | 2 | 1,774.8 | 414.0 |
+| Qwen4-35B-A3B-XeBit4 | 4 | 1,633.9 | 473.1 |
+| Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf | 1 | 1,165.6 | 250.7 |
+| Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf | 2 | 1,399.0 | 327.2 |
+| Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf | 1 | 856.0 | 217.7 |
+| Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf | 2 | 1,292.7 | 289.6 |
+| Inkling-2-Mini-UD-IQ4_XS.gguf | 1 | 542.0 | 162.8 |
+| Inkling-2-Mini-UD-IQ4_XS.gguf | 2 | 624.6 | 213.4 |
+| Inkling-2-Mini-UD-IQ4_XS.gguf | 4 | 562.9 | 252.7 |
+| Qwen3.8-27B-Q4_K_M.gguf | 1 | 175.8 | 53.9 |
+| Qwen3.8-27B-Q4_K_M.gguf | 2 | 203.9 | 85.0 |
+| gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf | 1 | 310.1 | 122.4 |
+| gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf | 2 | 250.8 | 150.3 |
+| Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf | 1 | 108.8 | 83.4 |
+| DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf | 6 | 78.7 | 42.5 |
+<!-- ARCANE_LIVE_DATA:END -->
+
+## Source builds and lab checks
+
+<!-- ARCANE_LIVE_DATA:START -->
+Arcane v2.0o · Wave-20O · 2026-12-15 UTC
+<!-- ARCANE_LIVE_DATA:END -->
+
+The 7-TU source build links six model translation units with one host entry point. These checks cover individual changes. Keep them separate from the single-user sweep, and exclude prompt reuse and wide batches from cold single-user rates.
+
+- [Wave-17A receipt](https://neural.download/docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json) — GPU MTP matched host MTP and plain decoding. A separate two-B70 Inkling-2-Mini Lossless test read 512 tokens at 1,920.8 tok/s and wrote at 135.28 tok/s, matching the single-card output. The receipt also covers K18 batching, LFM ShortConv, Qwen4 P2P and prompt-only cache restore.
+- [FlashMLA for MLA/MoE](https://neural.download/docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json) — GLM-4.7-Flash UD-Q4_K_XL on one B70 in Lossless mode. XMX prefill reached 2,573.1 tok/s at 256 tokens and 2,465.4 tok/s at 1,024. PromptLookup depth five decoded at 231.3 tok/s.
+- [ViT](https://neural.download/docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json) · [Video](https://neural.download/docs/release-notes/arcane-v1.6q-video-receipts.json) · [Audio](https://neural.download/docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json) — compare cold encoder time, first-token latency and end-to-end speech processing separately. Check task accuracy and temporal order for each input.
+- [128K filled context](https://neural.download/docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json) · [6× DeepSeek-V4.1 lab progression](https://neural.download/docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json) · [Coverage notes](https://neural.download/downloads.html#lab-results) — cold 128K filled-context receipts (Wave-17E / 17Q) and 6-card `EP=6` receipts are included in the Arcane data. An 8,192-token limit does not imply an 8,192-token input.
+
+## Learn guides
+
+- [All guides](https://neural.download/learn.html)
+- [Choosing a model](https://neural.download/learn/models.html) — Read a model name, estimate memory and check which inputs the model understands.
+- [Weight formats](https://neural.download/learn/quantization-and-speed.html) — Compare XeBit4, GGUF and ternary weights without mixing up size, speed and quality.
+- [Running Arcane](https://neural.download/learn/runtimes.html) — Match the engine and server, check GPU transfers and connect a client.
+- [Context length](https://neural.download/learn/context-length.html) — Tell a configured window from a filled prompt and read the 128K chart.
+- [KV cache precision](https://neural.download/learn/kv-cache-precision.html) — See what FP16 stores and how Arcane maps 2 MiB pages as your chat grows.
+- [Prefill and decode](https://neural.download/learn/prefill-vs-clockrate.html) — Find out why a long pause before the first word can lead to a fast reply.
+- [Speculative decoding](https://neural.download/learn/speculative-methods.html) — Try DFlash-2 with DDTree, Qwen4’s 1207 MTP head or PromptLookup.
+- [MTP depth](https://neural.download/learn/mtp-ladder.html) — Test how many tokens to draft ahead and when verification costs too much.
+- [Serving multiple users](https://neural.download/learn/multi-user.html) — Compare one person’s wait with the total work a batch can finish.
+- [Choosing hardware](https://neural.download/learn/hardware.html) — Check memory, the PCIe connection and software support before adding cards.
+- [ECC and usable VRAM](https://neural.download/learn/b70-ecc-and-vram.html) — Check how much memory your B70 exposes with error correction enabled.
+- [Host tuning](https://neural.download/learn/host-tuning.html) — Look for delays between CPU submissions and GPU work on your machine.
+- [Host stability](https://neural.download/learn/host-stability.html) — Separate memory pressure, hardware errors and driver faults using the logs.
+
+## Results and evidence
+
+- [Performance index](https://neural.download/results/scoreboard.md) — metric definitions and rules for comparing results
+- [Claims registry](https://neural.download/claims/README.md) — accepted claims, recipe identity, evidence and dated changes
+- [Results index](https://neural.download/results/README.md) — model packets and promotion criteria
+- [DeepSeek V4.1 Flash](https://neural.download/own-runtime.html#deepseek-v41) · [SC117 Flash-Next](https://neural.download/own-runtime.html#current-sc117) · [SC117 research recipe](https://neural.download/repro/sc117-iq3s-b70-research-draft-20261028/README.md) — separate engine histories
+- [Inkling-2-Mini standalone engine](https://neural.download/repro/inkling-2-mini-iq4xs-ownrt-b70/README.md) — historical lab replay with its own suite and verification rules
+
+The lab distinguishes B70 measurements from contributor reports. ML Bottleneck comparisons are projected, not measured. Model weights, credentials and complete raw benchmark trees are excluded from the public site.
+
+## Repository references
+
+- [AGENTS.md](https://neural.download/AGENTS.md): canonical agent instructions — reading order, folder contracts, what must not change
+- [CURRENT.md](https://neural.download/CURRENT.md): sole authority for live service state, active lane, protected work, next actions
+- [README.md](https://neural.download/README.md): project overview, audience map, hardware scope
+- [Docs index](https://neural.download/docs/README.md): navigation layer for all guides
+
+## Core guides
+
+- [Model optimization guide](https://neural.download/docs/model-optimization-guide.md): start-to-finish playbook for optimizing a new model lane
+- [Research workflow playbook](https://neural.download/docs/research-workflow-playbook.md): prompts, validation ladders, experiment discipline
+- [Current reproducibility map](https://neural.download/docs/current-reproducibility-map.md): stable promoted reproduction catalog and host/service map
+- [Model effort index](https://neural.download/docs/model-effort-index.md): cross-model status, closed lanes, where new packets go
+- [Model recipes](https://neural.download/docs/model-recipes.md): which recipe folder per model/build target
+- [Model intake queue](https://neural.download/model-intake/README.md): revision-pinned candidate downloads, external-store checks, and already-covered families
+- [Model intake catalog](https://neural.download/model-intake/catalog.json): machine-readable revisions, artifact sizes, checksums, fit, and status
+- [Distribution and packaging roadmap](https://neural.download/docs/model-distribution-and-packaging-roadmap.md): novice one/two-GPU, Docker, Windows, and contributor-recognition path
+- [Reproduction certification](https://neural.download/docs/reproduction-guide-certification.md): authoritative starter/candidate/lab/record classifications and clean-host promotion gates
+- [Reproduction catalog](https://neural.download/repro/guide-catalog.json): machine-readable classification and missing dependencies for every repro README
+- [Model packages](https://neural.download/packages/README.md): user-facing package layer; statuses are explicit and no current package is starter-certified
+- [Searchable guide library](https://neural.download/guides.html): human-facing package browser with model, quant, card-count, OS, delivery, and status filters
+- [Package catalog](https://neural.download/packages/catalog.json): generated machine-readable discovery and exact-contributor metadata for every user-facing package
+- [LocalMaxxing submissions](https://neural.download/docs/localmaxxing.md): competition submission records and audit trail
+
+## Model families
+
+[Family catalog](https://neural.download/families/catalog.json) · [All models and setups](https://neural.download/models/)
+
+- [DeepSeek Coder V2 · Lite Instruct](https://neural.download/models/deepseek-coder-v2.html) · [Family manifest](https://neural.download/families/deepseek-coder-v2.json)
+- [DeepSeek V4 · Flash 180B](https://neural.download/models/deepseek-v4.html) · [Family manifest](https://neural.download/families/deepseek-v4.json)
+- [Gemma 4 · 26B A4B](https://neural.download/models/gemma-4.html) · [Family manifest](https://neural.download/families/gemma-4.json)
+- [GLM 4.7 · Flash 30B-A3B](https://neural.download/models/glm-4-7.html) · [Family manifest](https://neural.download/families/glm-4-7.json)
+- [Inkling 2 Mini](https://neural.download/models/inkling-2-mini.html) · [Family manifest](https://neural.download/families/inkling-2-mini.json)
+- [Laguna S · 2.1](https://neural.download/models/laguna-s.html) · [Family manifest](https://neural.download/families/laguna-s.json)
+- [LFM2.5 2.6B](https://neural.download/models/lfm-2-5.html) · [Family manifest](https://neural.download/families/lfm-2-5.json)
+- [LFM2.5 24B A2B](https://neural.download/models/lfm-2-5-24b-a2b.html) · [Family manifest](https://neural.download/families/lfm-2-5-24b-a2b.json)
+- [MiniMax M2.7](https://neural.download/models/minimax-m2-7.html) · [Family manifest](https://neural.download/families/minimax-m2-7.json)
+- [Mistral Small 3.2 · 24B Instruct 2506](https://neural.download/models/mistral-small-3-2.html) · [Family manifest](https://neural.download/families/mistral-small-3-2.json)
+- [Muse-Glimmer 30B](https://neural.download/models/muse-glimmer.html) · [Family manifest](https://neural.download/families/muse-glimmer.json)
+- [Nemotron 3.5 Lightning 30B-A3B](https://neural.download/models/nemotron-3-5.html) · [Family manifest](https://neural.download/families/nemotron-3-5.json)
+- [Nemotron Cascade 2 · 30B-A3B](https://neural.download/models/nemotron-cascade-2.html) · [Family manifest](https://neural.download/families/nemotron-cascade-2.json)
+- [Ornith 1.5 · dense 9B + MoE 35B-A3B](https://neural.download/models/ornith-1-5.html) · [Family manifest](https://neural.download/families/ornith-1-5.json)
+- [Phi-4 Mini · Instruct](https://neural.download/models/phi-4.html) · [Family manifest](https://neural.download/families/phi-4.json)
+- [Qwen3 14B · Instruct](https://neural.download/models/qwen-14b.html) · [Family manifest](https://neural.download/families/qwen-14b.json)
+- [Qwen 27B · 3.6 → 3.8](https://neural.download/models/qwen-27b.html) · [Family manifest](https://neural.download/families/qwen-27b.json)
+- [Qwen3 30B-A3B · General + Coder](https://neural.download/models/qwen-30b-a3b.html) · [Family manifest](https://neural.download/families/qwen-30b-a3b.json)
+- [Qwen3.6 35B A3B](https://neural.download/models/qwen-35b.html) · [Family manifest](https://neural.download/families/qwen-35b.json)
+- [Qwen3.8 Flash-Next · 125B-A6B](https://neural.download/models/qwen-flash-next.html) · [Family manifest](https://neural.download/families/qwen-flash-next.json)
+- [Qwen3.5 9B](https://neural.download/models/qwen-9b.html) · [Family manifest](https://neural.download/families/qwen-9b.json)
+- [Qwen3.5 4B](https://neural.download/models/qwen-4b.html) · [Family manifest](https://neural.download/families/qwen-4b.json)
+- [LTX 2.5 · continuing video](https://neural.download/models/ltx-25.html) · [Family manifest](https://neural.download/families/ltx-25.json)
+- [MiniMax-H3 · video with audio](https://neural.download/models/minimax-h3.html) · [Family manifest](https://neural.download/families/minimax-h3.json)
+
+## Deployment pages
+
+Each packet documents its own runtime and evidence status. Check the linked recipe before comparing older vLLM, llama.cpp and standalone engine results with Arcane.
+
+- [Gemma 4 26B A4B UD-Q8_K_XL on one Intel Arc Pro B70](https://neural.download/models/gemma4-26b-a4b-q8-b70-125tps-20260701.html)
+- [Inkling-2-Mini UD-IQ4_XS — own Xe runtime, one B70 (Plain, DSpark & DFlash2)](https://neural.download/models/inkling-2-mini-iq4xs-ownrt-b70.html)
+- [LFM2.5 2.6B Q8_0 on one Intel Arc Pro B70](https://neural.download/models/lfm25-26b-q8-b70.html)
+- [LFM2.5 24B A2B Q8_0 on one Intel Arc Pro B70 (exact fast path)](https://neural.download/models/lfm25-24b-a2b-q8-b70.html)
+- [LTX 2.5 continuous video on four B70 cards](https://neural.download/models/ltx25-continuation-stream-b70-145f-20261010.html)
+- [Laguna S 2.1 INT4 with DFlash on four Intel Arc Pro B70 cards](https://neural.download/models/laguna-s-2.1-int4-b70-125tps-20260731.html)
+- [MiniMax M2.7 AutoRound INT4 on four Intel Arc Pro B70 cards](https://neural.download/models/minimax-m27-b70-89tps-20260520.html)
+- [MiniMax-H3 video with audio on two B70 cards](https://neural.download/models/minimax-h3-pruned-bf16-tp2-b70-20261004.html)
+- [Muse-Glimmer 30B Q8/WOQ with DFlash on four Intel Arc Pro B70 cards](https://neural.download/models/muse-glimmer-30b-q8-woq-b70-100tps-20260813.html)
+- [Nemotron 3.5 Lightning 30B-A3B UD-Q4_K_M on one Intel Arc Pro B70](https://neural.download/models/nemotron-35-lightning-30b-a3b-b70.html)
+- [Ornith 1.5 35B-A3B Q4_K_M on one Intel Arc Pro B70](https://neural.download/models/ornith-15-35b-a3b-q4km-b70.html)
+- [Ornith 1.5 9B Q8_0 on one Intel Arc Pro B70](https://neural.download/models/ornith-15-9b-q8-b70.html)
+- [Qwen3.5 4B W4A16 with its own MTP head on one or two Intel Arc Pro B70](https://neural.download/models/qwen35-4b-w4a16-b70.html)
+- [Qwen3.5 9B FP8-dynamic with its own MTP head on one Intel Arc Pro B70](https://neural.download/models/qwen35-9b-fp8-b70.html)
+- [Qwen3.5 9B W4A16 with its own MTP head on one or two Intel Arc Pro B70](https://neural.download/models/qwen35-9b-w4a16-b70.html)
+- [Qwen3.8 27B 256K + vision + MTP draft on one Intel Arc Pro B70](https://neural.download/models/qwen38-27b-256k-vision-mtp-b70.html)
+- [Qwen3.8 27B AutoRound INT4, fixed-K batch-invariant profile, on two Intel Arc Pro B70 cards](https://neural.download/models/qwen38-27b-autoround-int4-b70.html)
+- [Qwen3.8 27B Q4_K_M + MTP2 on one Intel Arc Pro B70](https://neural.download/models/qwen38-27b-q4km-mtp2-tp1-b70.html)
+- [Qwen3.8 27B Q4_K_M + MTP2 on two Intel Arc Pro B70 cards](https://neural.download/models/qwen38-27b-q4km-q4mtp-mtp2-tp2-b70.html)
+- [Qwen3.8 27B Q4_K_M on one Intel Arc Pro B70](https://neural.download/models/qwen38-27b-q4km-tp1-b70.html)
+- [Qwen3.8 27B Q4_K_M on two Intel Arc Pro B70 cards](https://neural.download/models/qwen38-27b-q4km-tp2-asrock-b70.html)
+- [Qwen3.8 27B Q8_0 + MTP2 on one Intel Arc Pro B70](https://neural.download/models/qwen38-27b-q8-q4mtp-mtp2-tp1-b70.html)
+- [Qwen3.8 27B Q8_0 on one Intel Arc Pro B70](https://neural.download/models/qwen38-27b-q8-tp1-b70.html)
+- [Qwen3.8 27B Q8_0 on two Intel Arc Pro B70 cards](https://neural.download/models/qwen38-27b-q8-tp2-asrock-b70.html)
+- [Qwen3.8 27B official FP8 on one Intel Arc Pro B70](https://neural.download/models/qwen38-27b-fp8-vllm-tp1-b70.html)
+- [Qwen3.8 27B official FP8 on two Intel Arc Pro B70 cards](https://neural.download/models/qwen38-27b-fp8-vllm-tp2-asrock-b70.html)
+- [Qwen3.8 Flash-Next FP8 with lossless MTP1 and never-routed experts host-placed on four Intel Arc Pro B70 cards](https://neural.download/models/qwen38-flash-next-fp8-tp4-mtp1-placement-b70-32tps-20260906.html)
+- [Qwen3.8 Flash-Next FP8 with lossless MTP1 and the GDN verifier rows in the kernel extension's exact serial mode, on four Intel Arc Pro B70 cards](https://neural.download/models/qwen38-flash-next-fp8-tp4-mtp1-exactgdn-b70-47tps-20260913.html)
+- [Qwen3.8 Flash-Next FP8 with lossless MTP1 on four Intel Arc Pro B70 cards](https://neural.download/models/qwen38-flash-next-fp8-tp4-mtp1-lossless-b70-27tps-20260905.html)
+- [Qwen3.8 Flash-Next FP8 with lossless MTP1, never-routed experts host-placed and both reference Triton kernels restored, on four Intel Arc Pro B70 cards](https://neural.download/models/qwen38-flash-next-fp8-tp4-mtp1-qsafused-b70-38tps-20260907.html)
+- [Qwen3.8 Flash-Next FP8 with lossless MTP1, never-routed experts host-placed and the Triton hyper-connection glue on four Intel Arc Pro B70 cards](https://neural.download/models/qwen38-flash-next-fp8-tp4-mtp1-hctriton-b70-37tps-20260907.html)
+- [Qwen3.8 Flash-Next FP8 with no speculation, never-routed experts host-placed, both reference Triton kernels restored and the W13 MoE tile at the base width, on four Intel Arc Pro B70 cards](https://neural.download/models/qwen38-flash-next-fp8-tp4-mtp0-w13n64-b70-34tps-20260908.html)
+- [Qwen3.8 Flash-Next UD-IQ3_XXS — own runtime, one GPU](https://neural.download/models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html)
+- [Qwen3.8 Flash-Next UD-IQ3_XXS — own runtime, two GPUs](https://neural.download/models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html)
+- [SC117 Flash-Next IQ3_S — dedicated draft, three or four B70 cards](https://neural.download/models/sc117-iq3s-b70-research-draft-20261028.html)
+
+## Contributing
+
+- [CONTRIBUTING.md](https://neural.download/CONTRIBUTING.md): required-evidence checklist for any result or patch
+- [Contribution verification](https://neural.download/docs/contribution-verification.md): the eight-step reference-lab validation and evidence labels
+- [community/README.md](https://neural.download/community/README.md): where runnable community work lands
+- [STATUS template](https://neural.download/community/STATUS-TEMPLATE.md): required status file format for community entries
+- [Field reports](https://neural.download/community/field-reports/README.md): informational measurements without runnable assets
+
+## External
+
+- [GitHub repository (source of truth)](https://github.com/steveseguin/b70-optimization-lab)
+- [Legal and risk](https://neural.download/DISCLAIMER.md): unofficial, unaffiliated with Intel; experimental research
+
+## Additional references
+
+- [LICENSE](https://neural.download/LICENSE)
+- [Agent handoff log](https://neural.download/AGENT_HANDOFF.md): reading order for lab work
+
+## Related tools
+
+- [ML Bottleneck](https://mlbottleneck.com/) — model-based speed and memory projections
+- [Style Genome](https://style-genome.com/) — design system generator

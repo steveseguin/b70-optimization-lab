@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Why the same GPUs run at different speeds — neural.download</title>
+<meta name="description" content="Find gaps between CPU submissions and GPU work. Check Arcane transfers, compare fresh prompts and see where vLLM graph capture helped on two B70s.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/learn/host-tuning.html">
+<meta name="theme-color" content="#114ec7">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/learn/host-tuning.html">
+<meta property="og:title" content="Why the same GPUs run at different speeds — neural.download">
+<meta property="og:description" content="Find gaps between CPU submissions and GPU work. Check Arcane transfers, compare fresh prompts and see where vLLM graph capture helped on two B70s.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/learn/host-tuning.html">
+<meta name="twitter:title" content="Why the same GPUs run at different speeds — neural.download">
+<meta name="twitter:description" content="Find gaps between CPU submissions and GPU work. Check Arcane transfers, compare fresh prompts and see where vLLM graph capture helped on two B70s.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"Why the same GPUs run at different speeds","description":"Find gaps between CPU submissions and GPU work. Check Arcane transfers, compare fresh prompts and see where vLLM graph capture helped on two B70s.","url":"https://neural.download/learn/host-tuning.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Why the same GPUs run at different speeds","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Why the same GPUs run at different speeds","item":"https://neural.download/learn/host-tuning.html"}]}
+</script>
+<link rel="stylesheet" href="learn.css">
+</head>
+<body class="learn article-page" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Engines</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 10 <span>/</span> Arcane v1.7a</p>
+  <h1>Why the same GPUs run at different speeds</h1>
+  <p>The lab ran the same two-card recipe on two machines. Both produced the expected answers, but one took nearly twice as long to write them. Timing a single GPU launch helped explain why.</p>
+</div></header>
+
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#baseline">Set a baseline</a>
+    <a href="#arcane">Arcane on two cards</a>
+    <a href="#submission">Time a GPU launch</a>
+    <a href="#capture">Graph capture</a>
+    <a href="#checks">Host checklist</a>
+  </aside>
+  <article class="prose">
+  <h2 id="baseline">Separate loading, reading and writing</h2>
+  <p>Time how long it takes to load the weights, how long the first token takes and how quickly the rest arrive. Storage can delay startup. A long prompt adds <a href="prefill-vs-clockrate.html">prefill work</a>. During decode, the GPU may finish a small operation while the CPU is still preparing the next one.</p>
+  <p>Compare the same model file, binary, number of cards, cache precision, draft settings and prompt lengths. Start with one active request and fresh prompts. Check output tokens and verify zero cache hits on each run. Repeat on fresh workers before deciding a change helped.</p>
+
+  <h2 id="arcane">Check which route Arcane used</h2>
+  <p>On Arcane v1.7a, a two-card job can exchange results directly over PCIe or stage them through host RAM. Match the worker’s PCI addresses to the cards you selected. With <code>--p2p auto</code>, the log records whether direct transfers actually ran. Follow the <a href="runtimes.html#p2p">two-card comparison</a> to test the same request with peer access disabled.</p>
+  <aside class="callout key"><strong class="tag">Two different checks</strong>
+    <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A Qwen4 receipt</a> reports exact output for direct transfers versus host staging. It also checks restoring a saved prompt. A restored prompt skips work, so use <code>B70_HOST_CACHE=0</code> on both workers when measuring the transfer path.</p>
+  </aside>
+  <p>Moving work to the GPU can leave speed unchanged. In the same lab tests, Qwen3.8-27B Q4_K_M with three-token prediction ran at <strong>44.14 tok/s</strong> with the host driving the draft chain and <strong>44.12 tok/s</strong> with the GPU driving it. Both matched plain decoding. Those timings describe one implementation check, separate from the <a href="../downloads.html#release-results">v1.6 release sweep</a>.</p>
+
+  <h2 id="submission">Measure the cost of submitting work</h2>
+  <p>In a <a href="../experiments/qwen38-27b-b70/notes/2026-09-02-qwen38-fp8-r139-four-b70-host-replay.md">September 2026 vLLM XPU replay</a>, the lab used the same container image and two B70s on each host. The single-card probe timed a small kernel, then repeated the test while waiting for each launch to finish. Lower numbers mean less time spent on each operation.</p>
+  <div class="scroller" role="region" aria-label="Host latency in microseconds inside the same vLLM image" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">Operation</th><th scope="col">EPYC 9015</th><th scope="col">Threadripper PRO 5955WX</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="Operation">Submit a small add</th><td class="num" data-label="EPYC 9015">3.13 µs</td><td class="num" data-label="Threadripper PRO 5955WX">5.18 µs</td></tr>
+      <tr><th scope="row" data-label="Operation">Submit and synchronize</th><td class="num" data-label="EPYC 9015">25.98 µs</td><td class="num" data-label="Threadripper PRO 5955WX">30.22 µs</td></tr>
+      <tr><th scope="row" data-label="Operation">RMS normalization, two rows</th><td class="num" data-label="EPYC 9015">41.5 µs</td><td class="num" data-label="Threadripper PRO 5955WX">133.9 µs</td></tr>
+    </tbody>
+  </table></div>
+  <p>Small waits add up. A <a href="../experiments/qwen38-27b-b70/notes/2026-09-01-qwen38-fp8-mtp1-shape-profiler-r61.md">profile of eight decode steps</a> counted 1,056 operations per worker just to combine results across the two cards. Each synchronization gives the CPU another opportunity to delay the next step.</p>
+  <p>To repeat this historical check, use the <a href="../experiments/qwen38-27b-b70/scripts/qwen38-fp8-host-submission-latency-probe.py">probe script</a> inside the matching R139 vLLM image with one B70 visible. It imports that image’s XPU kernels. Compare the output with the <a href="../experiments/qwen38-27b-b70/data/2026-09-02-qwen38-host-submission-latency-probe-two-b70-host.json">EPYC probe data</a>.</p>
+  <pre class="command"><code>python3 qwen38-fp8-host-submission-latency-probe.py probe.json
+cat probe.json</code></pre>
+
+  <h2 id="capture">Why capturing two sizes mattered</h2>
+  <p>vLLM can record a sequence of GPU operations and replay it with less CPU work. In this Qwen3.8-27B FP8 test, one draft token meant the verifier sometimes needed two rows. Recording only the one-row case left the verification step running operation by operation.</p>
+  <div class="scroller" role="region" aria-label="Threadripper host, two B70s, one request, MTP depth one" tabindex="0"><table class="data stack">
+    <thead><tr><th scope="col">vLLM graph mode</th><th scope="col">Captured rows</th><th scope="col">Decode (tok/s)</th></tr></thead>
+    <tbody>
+      <tr><th scope="row" data-label="vLLM graph mode">Off</th><td data-label="Captured rows">None</td><td class="num" data-label="Decode (tok/s)">28.94</td></tr>
+      <tr><th scope="row" data-label="vLLM graph mode">Piecewise</th><td data-label="Captured rows">1</td><td class="num" data-label="Decode (tok/s)">28.56</td></tr>
+      <tr><th scope="row" data-label="vLLM graph mode">Piecewise</th><td data-label="Captured rows">1 and 2</td><td class="num" data-label="Decode (tok/s)">51.32</td></tr>
+      <tr><th scope="row" data-label="vLLM graph mode">Full decode only</th><td data-label="Captured rows">1 and 2</td><td class="num" data-label="Decode (tok/s)">52.05</td></tr>
+    </tbody>
+  </table></div>
+  <p>These are class-balanced median rates on the replay host. All 12 answers matched its plain-decoding reference. The <a href="../experiments/qwen38-27b-b70/notes/2026-09-02-qwen38-fp8-r139-four-b70-host-replay.md">original EPYC run</a> reached 54.63 tok/s with graphs off. In a <a href="../experiments/qwen38-27b-b70/notes/2026-09-01-qwen38-fp8-mtp1-xpugraph-r58-negative.md">separate EPYC test</a>, graph capture reduced decode from 51.81 to 51.23 tok/s.</p>
+  <p>Recording extra shapes costs memory and startup time. Test the sizes you expect to serve, then repeat the output comparison with <a href="multi-user.html#identity-kernel">concurrent requests</a>. These graph settings belong to that vLLM image.</p>
+
+  <h2 id="checks">Before changing the machine</h2>
+  <ul>
+    <li><strong>Slow load.</strong> Check storage and available host memory during the upload. Look for swap activity inside the container as well as on the host.</li>
+    <li><strong>Slow decode on several cards.</strong> Inspect the <a href="../notes/2026-06-10-qwen36-b70-host-link-audit.md">upstream PCIe links</a> and measure how long the cards spend exchanging results. The endpoint can show an internal link.</li>
+    <li><strong>Resets or missing devices.</strong> Save the kernel log and follow the <a href="host-stability.html#capture">fault checklist</a>. Discard timings from the affected run.</li>
+  </ul>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="runtimes.html"><b>Running Arcane →</b><span>Match the engine and server, check GPU transfers and connect a client.</span></a>
+      <a href="host-stability.html"><b>Host stability →</b><span>Separate memory pressure, hardware errors and driver faults using the logs.</span></a>
+      <a href="multi-user.html"><b>Serving multiple users →</b><span>Compare one person’s wait with the total work a batch can finish.</span></a>
+  </div>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
+</div></footer>
+</body>
+</html>

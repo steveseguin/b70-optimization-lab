@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KV cache precision and paging — neural.download</title>
+<meta name="description" content="Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/learn/kv-cache-precision.html">
+<meta name="theme-color" content="#114ec7">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/learn/kv-cache-precision.html">
+<meta property="og:title" content="KV cache precision and paging — neural.download">
+<meta property="og:description" content="Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/learn/kv-cache-precision.html">
+<meta name="twitter:title" content="KV cache precision and paging — neural.download">
+<meta name="twitter:description" content="Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"KV cache precision and paging","description":"Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.","url":"https://neural.download/learn/kv-cache-precision.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"KV cache precision and paging","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"KV cache precision and paging","item":"https://neural.download/learn/kv-cache-precision.html"}]}
+</script>
+<link rel="stylesheet" href="learn.css">
+</head>
+<body class="learn article-page" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Engines</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 03 <span>/</span> Arcane v1.7a</p>
+  <h1>KV cache precision and paging</h1>
+  <p>The model needs a way to look back at earlier tokens. How it stores that history affects memory use, speed and the answers you get.</p>
+</div></header>
+
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#keys">What KV holds</a>
+    <a href="#paging">How paging works</a>
+    <a href="#precision">Precision and quality</a>
+    <a href="#budget">When memory is tight</a>
+  </aside>
+  <article class="prose">
+  <h2 id="keys">What does the cache remember?</h2>
+  <p>Attention layers compute keys and values for each new token. A query uses the keys to find relevant earlier positions, then combines their values. Keeping those tensors on the GPU saves the work of recomputing them at every step.</p>
+  <p>Model weights are shared across requests. Each independent conversation has its own history. Both a longer prompt and <a href="multi-user.html">more active conversations</a> can increase the memory needed for KV.</p>
+
+  <h2 id="paging">Hardware MMU and 2 MiB VMM pages</h2>
+  <p>On supported paths, Arcane’s <strong>VMM paged KV</strong> reserves a contiguous range of virtual addresses for the cache. Level Zero maps physical GPU memory in 2 MiB pages as the sequence grows. The hardware memory management unit (MMU) translates the addresses when the kernel reads them.</p>
+  <p>That lets a kernel see a continuous array even when the underlying memory arrives in pieces. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/runtime/xe2_vmm_kv.hpp">allocator</a> checks available memory as it maps pages. A long <a href="context-length.html">configured window</a> can still run out of space as you fill it.</p>
+  <aside class="callout key"><strong class="tag">Three independent choices</strong>
+    <p>Paging controls when memory is allocated. Precision controls how many bits a value occupies. Prefix reuse controls how much work a later request can skip. A fresh prompt can use paged FP16 KV without reusing a single earlier token.</p>
+  </aside>
+
+  <h2 id="precision">Keep the cache at full precision</h2>
+  <p>Arcane v1.7a defaults to <strong>Lossless with FP16 KV</strong>. A four-bit model can still use 16-bit keys and values. Other runtimes may use BF16 for a full 16-bit cache.</p>
+  <div class="scroller" role="region" aria-label="KV formats and their trade-offs" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Format</th><th scope="col">Effect</th></tr></thead>
+    <tbody>
+      <tr><td>FP16 or BF16</td><td>Full 16-bit storage. Match the reference runtime’s format.</td></tr>
+      <tr><td>Q8_0</td><td>Quantized blocks with scale data. Conversion can add work and rounding can change the next token.</td></tr>
+      <tr><td>FP8</td><td>Eight-bit floating point. This also changes precision and requires its own quality checks.</td></tr>
+    </tbody>
+  </table></div>
+  <p>In the <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">v1.6 sweep</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling retained FP16 KV and changed expert calculations instead. <strong>Balanced and Speed are both lossy.</strong> Check <code>mode</code> and <code>kv</code> together at <code>/health</code>.</p>
+
+  <h2 id="budget">If the next turn no longer fits</h2>
+  <p>Try fewer slots, a shorter history or a supported split across GPUs. Compare the resulting output with the original task. If you change weight formats, treat the new checkpoint as a separate model. Recheck quality before measuring throughput.</p>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="context-length.html"><b>Context length →</b><span>Tell a configured window from a filled prompt and read the 128K chart.</span></a>
+      <a href="multi-user.html"><b>Serving multiple users →</b><span>Compare one person’s wait with the total work a batch can finish.</span></a>
+      <a href="quantization-and-speed.html"><b>Weight formats →</b><span>Compare XeBit4, GGUF and ternary weights without mixing up size, speed and quality.</span></a>
+  </div>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
+</div></footer>
+</body>
+</html>

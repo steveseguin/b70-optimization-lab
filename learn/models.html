@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Which model fits your job? — neural.download</title>
+<meta name="description" content="Choose among the 17+ architectures and variants in Arcane v1.7a. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/learn/models.html">
+<meta name="theme-color" content="#114ec7">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/learn/models.html">
+<meta property="og:title" content="Which model fits your job? — neural.download">
+<meta property="og:description" content="Choose among the 17+ architectures and variants in Arcane v1.7a. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/learn/models.html">
+<meta name="twitter:title" content="Which model fits your job? — neural.download">
+<meta name="twitter:description" content="Choose among the 17+ architectures and variants in Arcane v1.7a. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","name":"Which model fits your job?","description":"Choose among the 17+ architectures and variants in Arcane v1.7a. Compare dense and MoE models, estimate VRAM and read image, video and audio results.","url":"https://neural.download/learn/models.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Which model fits your job?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Which model fits your job?","item":"https://neural.download/learn/models.html"}]}
+</script>
+<link rel="stylesheet" href="learn.css">
+</head>
+<body class="learn article-page" id="top">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Engines</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="../learn.html" aria-current="location">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 01 <span>/</span> Arcane v1.7a</p>
+  <h1>Which model fits your job?</h1>
+  <p>Start with a task you can check. A code edit, a question about a table and a spoken interview each need different inputs. Then check what will fit on your cards.</p>
+</div></header>
+
+<main id="main"><div class="wrap">
+<div class="reading">
+  <aside class="contents" aria-label="Page contents">
+    <strong>On this page</strong>
+    <a href="#design">Dense and MoE</a>
+    <a href="#fit">Memory budget</a>
+    <a href="#families">Model support</a>
+    <a href="#multimodal">Vision, video and audio</a>
+  </aside>
+  <article class="prose">
+  <h2 id="design">Read the model name</h2>
+  <p>In <strong>Qwen4-35B-A3B</strong>, 35B describes the approximate total parameter count. A3B means roughly three billion parameters are active for each token. A router selects a subset of the model’s experts as it works. The other experts still need somewhere to live.</p>
+  <p>A dense model such as <strong>Qwen3.8-27B</strong> uses the same dense layers for each token. A mixture of experts (MoE) can therefore read fewer weights per token than a smaller dense model. The result also depends on the kernels, precision and prompt.</p>
+
+  <h2 id="fit">Budget for the whole request</h2>
+  <p>Start with all weight shards, then add the draft model, image projector, working buffers and <a href="kv-cache-precision.html">KV cache</a> for every active conversation. Check the busiest card individually. Tensor parallelism can leave some buffers on every GPU.</p>
+  <aside class="callout key"><strong class="tag">A quick first estimate</strong>
+    <p>Multiply the total parameter count by bits per weight and divide by eight for the raw bytes. Real <a href="quantization-and-speed.html">weight files</a> include scales, metadata and sometimes a mix of precisions. Use the actual files and a load test for the final decision.</p>
+  </aside>
+  <p>The <a href="../downloads.html#configurator">download configurator</a> helps narrow the choices. Check <a href="b70-ecc-and-vram.html">usable memory</a> before filling the context or adding slots.</p>
+
+  <h2 id="families">Find the right model family</h2>
+  <p>Arcane v1.7a recognizes 17 GGUF architecture keys. Several releases share a key. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#supported-models">support matrix</a> lists the exact limits behind these examples.</p>
+  <div class="scroller" role="region" aria-label="Selected Arcane model families" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Family</th><th scope="col">Draft choice</th><th scope="col">Input to check</th></tr></thead>
+    <tbody>
+      <tr><td>Qwen4-35B-A3B</td><td>DFlash-2 with DDTree or block 40 MTP</td><td>Images and native video with a projector</td></tr>
+      <tr><td>Qwen3.5, 3.6, 3.8 and Ornith</td><td>Compatible embedded or external MTP</td><td>Images and video on supported variants</td></tr>
+      <tr><td>Inkling-2-Mini</td><td>DFlash-2 on one slot</td><td>Images on one slot, text in wide mode</td></tr>
+      <tr><td>Gemma 4</td><td>Matching assistant MTP</td><td>12B image projector</td></tr>
+      <tr><td>GLM-4.7-Flash, DeepSeek-Coder-V2-Lite</td><td>PromptLookup</td><td>Single-slot text</td></tr>
+      <tr><td>LFM family</td><td>PromptLookup</td><td>LFM2-VL for still images</td></tr>
+    </tbody>
+  </table></div>
+  <p>For other families, see the <a href="../models/">model library</a>. A recipe may use another runtime. Verify the weight format and software before comparing results.</p>
+
+  <h2 id="multimodal">Vision, video and audio</h2>
+  <p><strong>Still images.</strong> A vision transformer encodes the picture. A matching projector maps it into the language model’s input. A text-only model can instead use a helper that supplies a caption or extracted text. Try the <a href="../guides.html#multimodal">multimodal cookbook</a> and check the worker’s capabilities at <code>/health</code>.</p>
+  <p>On the <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Wave 16S OCR test</a>, two B70s ran Qwen4-35B-A3B XeBit4 with DFlash-2 in Lossless mode. The 512 × 512 image matched the expected text. Here is how that single turn broke down.</p>
+  <div class="metrics">
+    <div class="metric"><b>40 ms</b><span>Cold image encoding</span></div>
+    <div class="metric"><b>87.7 ms</b><span>Prefill to first token</span></div>
+    <div class="metric"><b>158.8 ms</b><span>Reply generation</span></div>
+  </div>
+  <figure class="chart">
+    <a class="plot" href="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png"><img src="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Wave 16S B70 vision encoder and text generation results by model and image size. The Qwen4 OCR turn took 286.5 ms in total." loading="lazy" decoding="async"></a>
+    <figcaption>Read encoding time in milliseconds separately from text generation in tokens per second. The <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Wave 16S rows</a> include cold and repeat timings. The chart retains an older 16P footer and a cached helper comparison. Use the cold rows for a new picture. <a href="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png">Open full size</a></figcaption>
+  </figure>
+  <p><strong>Video.</strong> On supported Qwen models, paired frames and temporal positions preserve order. In the <a href="../docs/release-notes/arcane-v1.6q-video-receipts.json">four-frame Qwen3.5-4B Q4_K_M test</a>, native 512 × 512 video used 512 vision rows versus 1,024 for separate stills. The temporal-order check failed on this example. Test the answer as well as the memory use.</p>
+  <p><strong>Audio.</strong> A speech recognition helper sends a transcript to the language model. In the <a href="../docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">12-second audio test</a>, Whisper tiny.en ran on a separate XPU and passed text to two-card Qwen4. The cold end-to-end time was 508.28 ms. Transcript reuse has its own timing. See <a href="../guides.html#audio">audio setup</a> for a microphone or clip soundtrack.</p>
+  </article>
+</div>
+
+<section class="related">
+  <h2>Keep reading</h2>
+  <div class="related-grid">
+      <a href="quantization-and-speed.html"><b>Weight formats →</b><span>Compare XeBit4, GGUF and ternary weights without mixing up size, speed and quality.</span></a>
+      <a href="hardware.html"><b>Choosing hardware →</b><span>Check memory, the PCIe connection and software support before adding cards.</span></a>
+      <a href="runtimes.html"><b>Running Arcane →</b><span>Match the engine and server, check GPU transfers and connect a client.</span></a>
+  </div>
+</section>
+</div></main>
+
+<footer><div class="wrap">
+  <div><strong>neural.download</strong><p>Independent community lab. No affiliation with Intel, AMD or NVIDIA.</p></div>
+  <div class="foot-links">
+    <a href="../index.html">Home</a>
+    <a href="../learn.html">All guides</a>
+    <a href="../optimization-timeline.html">Timeline</a>
+    <a href="../guides.html">Recipes</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+    <a href="#top">Back to top ↑</a>
+  </div>
+</div></footer>
+</body>
+</html>

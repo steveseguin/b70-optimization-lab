@@ -1,0 +1,96 @@
+{
+  "format": "neural-download-model-family-v1",
+  "id": "minimax-h3",
+  "primary_packet_id": "minimax-h3-pruned-bf16-tp2-b70-20261004",
+  "name": "MiniMax-H3",
+  "display_name": "MiniMax-H3 · video with audio",
+  "publisher": "MiniMaxAI",
+  "updated_at": "2026-10-10",
+  "summary": "Comfy-Org's published pruned BF16 denoiser (minimax_h3_fl2va_pruned_bf16.safetensors): all weights bit-exact with the official checkpoint except the AdaLN tables, which that release replaces with a fitted approximation (lab analysis: below the BF16 noise floor); the 2x result is an exact scheduling speedup against that denoiser's own reference (32 MATCH / 0 DIFFERS, 8 repeat passes). Measured on turin: two B70 cards, 15 GiB RAM; 396.6 seconds per clip across one eight-clip batch. Public runtime rebuild incomplete.",
+  "architecture": {
+    "class": "MiniMax-H3 video/audio diffusion model",
+    "design": "video generation",
+    "evidence": "results/minimax-h3-b70/README.md"
+  },
+  "dimensions": {},
+  "weight_revisions": [
+    {
+      "id": "h3-comfy-published",
+      "label": "Published Comfy-Org pruned BF16 denoiser; existing turin copy hash-verified",
+      "role": "measured denoiser source; official companion files pinned in manifest",
+      "repository": "Comfy-Org/MiniMax-H3",
+      "revision": "e5eb578a89295337b8ff433a035929ce0279e0b6",
+      "model_manifest": "repro/minimax-h3-pruned-bf16-tp2-b70-20261004/model-manifest.json"
+    }
+  ],
+  "model_variants": [],
+  "transfer_scope": {
+    "status": "Chosen Comfy-Org published pruned BF16 denoiser and its own scheduling reference",
+    "transfers": [
+      "Retained eight-clip timings and session hash reports"
+    ],
+    "does_not_transfer": [
+      "Scheduling exactness to official-model parity",
+      "Ledger baseline ratio to a matched raw baseline measurement",
+      "One batch to fresh-run repeat certification",
+      "Video batch time to delivery cadence or token rates"
+    ],
+    "evidence": "results/minimax-h3-b70/README.md"
+  },
+  "model_signals": {
+    "b70_fit": {
+      "band": "two-card measured",
+      "scope": "124 frames, 960×544, 50 NFE, eight-clip batch",
+      "basis": "Eight retained receipts and session log",
+      "reviewed_at": "2026-10-10"
+    },
+    "quality_evidence": {
+      "band": "own-reference scheduling exactness",
+      "scope": "32 MATCH / 0 DIFFERS, 8 clip repeat passes in session report; original reference receipts absent",
+      "evidence": [
+        "results/minimax-h3-b70/README.md"
+      ]
+    },
+    "popularity": {
+      "state": "not-scored",
+      "reason": "Owner-selected video role; no new numerical interest score"
+    }
+  },
+  "run_measurements": [],
+  "series_measurements": [],
+  "estimates": [],
+  "packets": [
+    {
+      "id": "minimax-h3-pruned-bf16-tp2-b70-20261004",
+      "label": "Comfy-Org pruned BF16 video with audio · two B70 cards",
+      "revision": "h3-comfy-published",
+      "quantization": "Comfy-Org pruned BF16 + INT8 encoder",
+      "runtime": "Native diffusers / PyTorch XPU",
+      "cards": 2,
+      "status": "candidate",
+      "evidence_level": "Owner-approved scoped batch; public rebuild incomplete",
+      "coverage": [
+        "eight-clip timing",
+        "own-reference hash report",
+        "publisher pins verified on turin"
+      ],
+      "manifest": "packages/minimax-h3-pruned-bf16-tp2-b70-20261004/package.json",
+      "guide": "repro/minimax-h3-pruned-bf16-tp2-b70-20261004/README.md",
+      "grades": {
+        "evidence": {
+          "grade": "C",
+          "scope": "Retained one-batch evidence on the two-card host",
+          "basis": "Baseline/reference raw receipts, clean rebuild, independent full-suite repeat and public runtime release remain incomplete.",
+          "reviewed_at": "2026-10-10",
+          "evidence": [
+            "results/minimax-h3-b70/README.md"
+          ]
+        }
+      }
+    }
+  ],
+  "views": [],
+  "coverage_views": [],
+  "coverage_contracts": [],
+  "family_closures": []
+}
