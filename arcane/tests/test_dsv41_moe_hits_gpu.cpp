@@ -22,7 +22,7 @@ using dsv41_graph_detail::ScaleWeights32;
 using dsv41_graph_detail::launch_dsv41_scale_rows_f32;
 
 static_assert(dsv41_hits_iquant_supported(GGML_Q2_K) && dsv41_hits_iquant_supported(GGML_Q3_K) &&
-              !dsv41_hits_iquant_supported(GGML_IQ3_S));
+              dsv41_hits_iquant_supported(GGML_IQ1_M) && !dsv41_hits_iquant_supported(GGML_IQ3_S));
 
 // Exercise the host layout even in a syntax-only build. Expert 7 needs a
 // second group, and the repeated token in its first group has distinct weights.
@@ -170,6 +170,15 @@ struct Bank {
                     const uint16_t d = uint16_t(0x1800 + (rng() & 0x7ff));
                     bytes[off + 108] = uint8_t(d);
                     bytes[off + 109] = uint8_t(d >> 8);
+                } else if (type == GGML_IQ1_M) {
+                    const uint16_t scale = uint16_t(0x2800 + (rng() & 0x7ff));
+                    for (int s = 0; s < 4; ++s) {
+                        const size_t p = off + 48 + size_t(s) * 2;
+                        uint16_t v = uint16_t(bytes[p]) | (uint16_t(bytes[p + 1]) << 8);
+                        v = uint16_t((v & 0x0FFFu) | (((scale >> (s * 4)) & 0xFu) << 12));
+                        bytes[p] = uint8_t(v);
+                        bytes[p + 1] = uint8_t(v >> 8);
+                    }
                 } else {
                     const uint16_t scale = uint16_t((type == GGML_IQ1_S ? 0x2800 : 0x1800) + (rng() & 0x7ff));
                     bytes[off] = uint8_t(scale);
@@ -244,7 +253,8 @@ void exact(sycl::queue& q, const char* label, const float* ref, const float* got
 }
 
 template<class A, class B>
-void latency(sycl::queue& q, const char* tag, A run_a, B run_b, int hits, int unique_experts, const char* pat) {
+void latency(sycl::queue& q, const char* type_name, int K, int ff, int e, const char* tag, A run_a, B run_b,
+             int hits, int unique_experts, const char* pat) {
     // Parity has already executed both paths. Measure submission through
     // completion, excluding fixture setup, readback and comparisons.
     const auto measure = [&](auto run) {
@@ -266,9 +276,9 @@ void latency(sycl::queue& q, const char* tag, A run_a, B run_b, int hits, int un
         return (values[mid - 1] + values[mid]) / 2;
     };
     const double base_us = median(a), new_us = median(b);
-    std::printf("Card 5 IQ2_S K=5120 FF=2304 E=5120 hits=%d unique=%d (%s) %s: "
+    std::printf("Card 5 %s K=%d FF=%d E=%d hits=%d unique=%d (%s) %s: "
                 "uniform0=%.2f us uniform1=%.2f us (%.3fx)\n",
-                hits, unique_experts, pat, tag, base_us, new_us, base_us / new_us);
+                type_name, K, ff, e, hits, unique_experts, pat, tag, base_us, new_us, base_us / new_us);
 }
 
 template<int E>
@@ -359,7 +369,7 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
             run_fused(true, true, act, out);
             exact(q, "bench gate/up uniform1 vs uniform0", act0, act, size_t(n) * ff);
             exact(q, "bench down uniform1 vs uniform0", out0, out, size_t(n) * E);
-            latency(q, "group1 uniform_cnt 0 vs 1",
+            latency(q, ggml_type_name(type), K, FF, E, "group1 uniform_cnt 0 vs 1",
                 [&] { run_fused(true, false, act0, out0); },
                 [&] { run_fused(true, true, act, out); }, n, unique, bench_tag ? bench_tag : "case");
             return;
@@ -647,8 +657,9 @@ int main() {
                 throw std::runtime_error("I-quant sign lookup mismatch");
         DeviceContext dev(sycl::device{sycl::gpu_selector_v}, 5);
         negative_tests(dev);
-        for (auto type : {GGML_IQ1_S, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_Q2_K, GGML_Q3_K})
+        for (auto type : {GGML_IQ1_S, GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_Q2_K, GGML_Q3_K})
             exercise<37>(dev, type, 512, 512);
+        exercise<5120>(dev, GGML_IQ1_M, 5120, 2304, true);
         exercise<5120>(dev, GGML_IQ2_S, 5120, 2304, true);
         exercise<5120>(dev, GGML_Q2_K, 5120, 1536, true);
         std::puts("ALL PASS: Card 5 routed hits, 0-ULP");
