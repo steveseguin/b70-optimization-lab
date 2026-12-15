@@ -73,7 +73,11 @@ class Wave20YTopk(unittest.TestCase):
                           out, re.M)
         self.assertEqual(len(rows), 30)
         gate = [float(r[3]) for r in rows if r[:3] == ("pick", "512", "4096")]
-        print(f"WIRING GATE M=512 n_comp=4096 e2e_speedup={gate[0]:.3f}x (need >= 1.5x)", flush=True)
+        self.assertEqual(len(gate), 1, "expected one pick M=512 n_comp=4096 ABBA row")
+        minimum = 1.5
+        print(f"WIRING GATE M=512 n_comp=4096 e2e_speedup={gate[0]:.3f}x (need >= {minimum:.1f}x)",
+              flush=True)
+        self.assertGreaterEqual(gate[0], minimum, "pick M=512 n_comp=4096 end-to-end ABBA speedup")
         # .ze_info: every new kernel must be 128 GRF with no spill/private/scratch.
         padded = self.root / "JIT.bin"
         with padded.open("wb") as dst:
