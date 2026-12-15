@@ -1136,7 +1136,8 @@ See [2026-12-14 competitor & community radar](../../notes/2026-12-14-competitor-
     - **Score-adaptive DSpark verify narrowing (`gate88.hpp`):** Trims verify batch `5 → 3` when DSpark tail confidence `< 0.50` (+ optional 2-block `7`-proposal streak extension); builds cleanly on Arcane PR `#455` (`B70_DSV41_DSPARK_VERIFY_CAP`).
     - **Native EP=6 MXFP4 FP16 hi/lo residual DPAS (`dpas42.hpp`):** Exact E8M0+E2M1 -> FP16 bit-shift + `x_hi + (x - x_hi)*2048` 2× DPAS (queued for DSpark & future custom ~172–176 GiB `6× B70` mixed-4bit quants).
     - **Level Zero BCS copy engine (`bcs115.inc`):** Independently probed for Arcane EP=6 in Issue `#453` (`arcane/include/runtime/dsv41_ep_bcs.hpp`, `4/4 PASS`, `1.378×` concurrent compute+BCS overlap).
-    - **Rejected on this lab host:** Verbatim TP8 strip-sharded kernel copy (`dpas42.hpp` / `routed_mxfp4g_v2.hpp`, EP=6 whole-expert mismatch), `507 GB UD-Q4_K_XL` host-RAM expert streaming (Issue `#452`, blocked by 15 GiB host RAM), and TP8 Q8 Engram tiling (Issue `#454`, 1214 uses `Q5_K` `engram_kv`).
+    - **Rejected on this lab host:** Verbatim TP8 strip-sharded kernel copy (`dpas42.hpp` / `routed_mxfp4g_v2.hpp`, EP=6 whole-expert mismatch), `507 GB UD-Q4_K_XL` host-RAM expert streaming (Issue `#452`, blocked by 15 GiB host RAM).
+    - **Checkpoint-dependent:** The TP8 Q8 Engram projection tile does not apply to the GSQ-RCO-IQ2_XXS benchmark: both `engram_kv.weight` matrices are Q5_K. The pinned AtomicChat AD-IQ1_M checkpoint has two Q8_0 projection matrices of the same full owner shape, distinct from its Q4_K row table. [Issue #454](https://github.com/steveseguin/b70-optimization-lab/issues/454) retains a one-B70 benchmark for an adapted tile; runtime packing, parity and speed are unverified. This does not revive #452 or authorize a verbatim TP8 port.
 
 ## Source Hygiene Rules
 
