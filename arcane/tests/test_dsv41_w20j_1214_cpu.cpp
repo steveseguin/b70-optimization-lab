@@ -3,13 +3,14 @@
 // Wave-20J Track B (J3): DeepSeek-V4.1-Flash-1214 format readiness, host CPU only (no SYCL, no real checkpoint).
 //
 //   g++ -O2 -std=c++20 -pthread -ffp-contract=off -DB70_SHARED_HOST_ONLY -Wall -Wextra -Werror -I arcane/include/runtime arcane/tests/test_dsv41_w20j_1214_cpu.cpp -o /tmp/test_dsv41_w20j_1214_cpu
-//   g++ -O1 -g -std=c++20 -pthread -ffp-contract=off -DB70_SHARED_HOST_ONLY -Wall -Wextra -Werror -I arcane/include/runtime -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined arcane/tests/test_dsv41_w20j_1214_cpu.cpp -o /tmp/test_dsv41_w20j_1214_cpu_asan
+//   g++ -O1 -g -std=c++20 -pthread -ffp-contract=off -DB70_SHARED_HOST_ONLY -Wall -Wextra -Werror -I arcane/include/runtime -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined -no-pie arcane/tests/test_dsv41_w20j_1214_cpu.cpp -o /tmp/test_dsv41_w20j_1214_cpu_asan
 //
-// Synthetic files are sparse (110-135 GB logical Engram tables, ~8.5 GB logical DSpark file) and live under
+// Synthetic files are sparse (up to 162 GB logical Engram tables, ~8.5 GB logical DSpark file) and live under
 // $TMPDIR (default /tmp); set TMPDIR to a filesystem with sparse-file support.
 //
 // (a) iq4_nl_dequant_row vs an independent ggml dequantize_row_iq4_nl mirror: every binary16 scale bit pattern
 //     except NaN (signed zeros, subnormals, +/-inf), all 16 codes in both nibbles, 8 blocks, random rows.
+// (a2, a3) Q4_K, Q2_K and Q3_K vs independent element-wise decoders and sparse shard reads.
 // (b) 1214 Engram: synthetic 7-shard set, IQ4_NL table in shard 3 (split.no 2) behind another tensor, metadata
 //     without engram.vocab_size / compressed_vocab_size. EngramModel::open(shard1) discovery, explicit override,
 //     reader batches (unique, duplicate, >65536-row duplicate path, history-driven rows) bit-exact against the
@@ -169,7 +170,7 @@ void test_iq4_nl_decoder() {
     CHECK(halves_ok && halves == 63490, "half_value vs arithmetic decode over %zu patterns", halves);
 
     static_assert(eg::engram_row_bytes(eg::kTypeIq4Nl) == 144 && eg::engram_row_bytes(eg::kTypeQ5K) == 176 &&
-                  eg::engram_row_bytes(12) == 0 && eg::kRowBytes == 176);
+                  eg::engram_row_bytes(eg::kTypeQ4K) == 144 && eg::engram_row_bytes(14) == 0 && eg::kRowBytes == 176);
 
     // All 16 codes in both nibbles of every block, under special scales.
     const uint16_t scales[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x03FF, 0x83FF, 0x0400, 0x3C00,
@@ -220,7 +221,8 @@ void test_iq4_nl_decoder() {
         ++rows;
     }
     CHECK(random_ok, "random IQ4_NL rows");
-    must_reject([] { float o[256]; uint8_t r[176]{}; eg::engram_dequant_row(12, r, o); }, "Q4_K Engram row dispatch");
+    must_reject([] { float o[256]; uint8_t r[210]{}; eg::engram_dequant_row(14, r, o); },
+                "unsupported Q6_K Engram row dispatch");
 
     // Duplicate expansion helper: same bits as per-row decode, first destinations out of order.
     constexpr size_t kUnique = 24, kCount = 6 * 24;
@@ -371,8 +373,9 @@ uint64_t write_shard(const fs::path& path, const ShardOpts& o, const eg::EngramM
     uint64_t rel = 0, engram_rel = 0;
     for (int i = 0; i < o.dummies_before; ++i, rel += unit)
         h.tensor("blk." + std::to_string(o.split_no) + ".dummy" + std::to_string(i) + ".weight", {8}, 0, rel);
-    const size_t rb = o.engram_type >= 0 ? std::max<size_t>(eg::engram_row_bytes(uint32_t(o.engram_type)), 144) : 0;
     if (o.engram_type >= 0) {
+        // The unsupported Q6_K fixture must still have a valid physical extent.
+        const size_t rb = o.engram_type == 14 ? 210 : eg::engram_row_bytes(uint32_t(o.engram_type));
         engram_rel = rel;
         h.tensor("per_layer_token_embd.weight", {256, o.engram_rows}, uint32_t(o.engram_type), rel);
         rel += (o.engram_rows * rb + unit - 1) / unit * unit;
@@ -551,8 +554,8 @@ void test_engram_1214() {
     };
     {
         TempDir d;
-        write_1214_set(d.dir, md, 3, 12);   // Q4_K table
-        must_reject([&] { eg::EngramModel::open(shard_path(d.dir, 1, 7)); }, "Q4_K Engram tensor", "descriptor");
+        write_1214_set(d.dir, md, 3, 14);   // unsupported Q6_K table
+        must_reject([&] { eg::EngramModel::open(shard_path(d.dir, 1, 7)); }, "unsupported Q6_K Engram tensor", "descriptor");
     }
     {
         TempDir d;
@@ -653,7 +656,7 @@ void test_engram_1214() {
         must_reject([&] { eg::EngramModel::open(shard_path(d.dir, 1, 7), misnamed); },
                     "override filename index mismatch", "split.no");
     }
-    section(before, "(b) 1214 rejections: Q4_K type, truncated shard, wrong split.no, no table, missing table shard, "
+    section(before, "(b) 1214 rejections: unsupported quant type, truncated shard, wrong split.no, no table, missing table shard, "
               "split.count disagreement, wrong present vocab size, bad names, wrong shape, override mismatch");
     before = g_failures;
 
@@ -891,11 +894,170 @@ void test_dspark() {
                     "rejects Q8_0 Markov, wrong dense count/shape, 77 tensors, 19/10001 KVs, truncation");
 }
 
+// Element-major oracle for ggml Q4_K (llama.cpp ggml-quants.c @ 7d7f0287530b).
+// Independently unpack scales/mins into arrays before looking up each quant nibble.
+std::array<float, 256> ref_q4_k(const uint8_t* row) {
+    std::array<unsigned, 8> scales{}, mins{};
+    for (size_t j = 0; j < 4; ++j) {
+        const unsigned a = row[4+j], b = row[8+j], hi = row[12+j];
+        scales[j] = a % 64;
+        mins[j] = b % 64;
+        scales[j+4] = (a / 64) * 16 + hi % 16;
+        mins[j+4] = (b / 64) * 16 + hi / 16;
+    }
+    const float d = ref_half(uint16_t(row[0] + 256u * row[1]));
+    const float mn = ref_half(uint16_t(row[2] + 256u * row[3]));
+    std::array<float, 256> out{};
+    for (size_t i = 0; i < out.size(); ++i) {
+        const unsigned pair = row[16 + (i / 64) * 32 + i % 32];
+        const unsigned q = (i % 64 < 32) ? pair % 16 : pair / 16;
+        out[i] = (d * float(scales[i / 32])) * float(q) - mn * float(mins[i / 32]);
+    }
+    return out;
+}
+
+void test_low_bit_engram() {
+    const int before = g_failures;
+    // Include signed zero, a subnormal and both signs of the largest finite scale.
+    constexpr uint16_t scales[] = {0x3c00, 0x3800, 0x8000, 0x0001, 0x7bff, 0xfbff, 0xb555, 0x43ab};
+    for (const bool q3 : {false, true}) {
+        const uint32_t type = q3 ? eg::kTypeQ3K : eg::kTypeQ2K;
+        const size_t width = q3 ? 110 : 84;
+        const char* name = q3 ? "Q3_K" : "Q2_K";
+        CHECK(eg::engram_row_bytes(type) == width, "%s row width", name);
+        SplitMix64 rng{0xdcd8c3bc24c384a0ULL};
+        const auto md = synthetic_metadata(rng);
+        TempDir tmp;
+        const auto set = write_1214_set(tmp.dir, md, 3, int(type));
+        const auto shard3 = shard_path(tmp.dir, 3, 7);
+        const auto model = eg::EngramModel::open(shard_path(tmp.dir, 1, 7));
+        CHECK(model.table.tensor_type == type && model.table.row_bytes == width &&
+              model.table.table_base_off == set.base, "%s sparse descriptor", name);
+        std::array<int32_t, eg::kCols> ids{};
+        std::array<std::array<float, eg::kWidth>, std::size(scales)> expected{};
+        // Every packed plane and scale group is different. The last and first
+        // row also detect a stride error or a read that crosses the table end.
+        for (size_t j = 0; j < expected.size(); ++j) {
+            std::vector<uint8_t> row(width);
+            for (auto& b : row) b = uint8_t(rng.next());
+            const uint16_t d = scales[j], mn = scales[(j + 1) % expected.size()];
+            std::memcpy(row.data() + (q3 ? 108 : 80), &d, sizeof d);
+            if (!q3) std::memcpy(row.data() + 82, &mn, sizeof mn);
+            const float scale = ref_half(d), minimum = ref_half(mn);
+            for (size_t i = 0; i < eg::kWidth; ++i) {
+                const size_t packed_byte = (i / 128) * 32 + i % 32;
+                const int shift = 2 * ((i % 128) / 32);
+                if (q3) {
+                    const size_t g = i / 16;
+                    const int low = g < 8 ? row[96 + g] & 15 : row[88 + g] >> 4;
+                    const int high = (row[104 + g % 4] >> (2 * (g / 4))) & 3;
+                    const int code = (row[32 + packed_byte] >> shift) & 3;
+                    const int correction = (row[i % 32] >> (i / 32)) & 1;
+                    expected[j][i] = scale * (low + 16 * high - 32) * (code - 4 * (1 - correction));
+                } else {
+                    const int code = (row[16 + packed_byte] >> shift) & 3;
+                    expected[j][i] = scale * (row[i / 16] & 15) * code - minimum * (row[i / 16] >> 4);
+                }
+            }
+            std::array<float, eg::kWidth> output{};
+            eg::engram_dequant_row(type, row.data(), output.data());
+            CHECK(same_bits(output.data(), expected[j].data(), output.size()), "%s direct row %zu", name, j);
+            ids[j] = j + 1 == expected.size() ? int32_t(eg::kRows - 1) : int32_t(j);
+            put_row(shard3, set.base, uint64_t(ids[j]), row);
+        }
+        for (size_t i = expected.size(); i < ids.size(); ++i) ids[i] = ids[i % expected.size()];
+        eg::DeepSeek41EngramReader reader(model.table);
+        std::array<float, eg::kCols * eg::kWidth> output{};
+        const auto gen = reader.start_prefetch(0, ids.data(), 1);
+        CHECK(gen != 0, "%s prefetch started", name);
+        reader.consume_or_read(gen, 0, ids.data(), 1, output.data());
+        for (size_t i = 0; i < ids.size(); ++i)
+            CHECK(same_bits(output.data() + i * eg::kWidth, expected[i % expected.size()].data(), eg::kWidth),
+                  "%s sparse reader row %zu", name, i);
+        const auto counts = reader.read_counts(0);
+        CHECK(std::accumulate(counts.begin(), counts.end(), size_t{0}) == expected.size(),
+              "%s deduplicated reads", name);
+    }
+    section(before, "(a3) Q2_K and Q3_K Engram: split discovery, packed planes, sparse stride and dedup");
+}
+
+void test_q4_k_engram() {
+    const int before = g_failures;
+    SplitMix64 rng{0x1214AD1C};
+    bool exact = true;
+    std::vector<uint8_t> row(144);
+    for (uint32_t trial = 0; trial < 65536; ++trial) {
+        // Across the sweep every finite binary16 appears in each scale slot.
+        const uint16_t d = uint16_t(trial), mn = uint16_t(trial ^ 0x83ffu);
+        if ((d & 0x7c00) == 0x7c00 || (mn & 0x7c00) == 0x7c00) continue;
+        for (auto& v : row) v = uint8_t(rng.next());
+        row[0] = uint8_t(d); row[1] = uint8_t(d >> 8);
+        row[2] = uint8_t(mn); row[3] = uint8_t(mn >> 8);
+        const auto want = ref_q4_k(row.data());
+        std::array<float, 256> got{};
+        eg::engram_dequant_row(eg::kTypeQ4K, row.data(), got.data());
+        exact = exact && same_bits(got.data(), want.data(), got.size());
+    }
+    CHECK(exact, "Q4_K randomized finite dequantization is bit exact");
+
+    // Match the actual AD-IQ1_M shard 3 envelope: one tensor, split.no=2,
+    // split.count=7, default alignment, relative offset 0. Keep it sparse.
+    const auto md = synthetic_metadata(rng);
+    TempDir tmp;
+    auto set = write_1214_set(tmp.dir, md, 3, eg::kTypeQ4K);
+    const fs::path first = shard_path(tmp.dir, 1, 7), third = shard_path(tmp.dir, 3, 7);
+    ShardOpts opts;
+    opts.split_no = 2;
+    opts.split_count = 7;
+    opts.dummies_before = opts.dummies_after = 0;
+    opts.engram_type = eg::kTypeQ4K;
+    set.base = write_shard(third, opts, &md);
+    CHECK(set.base == 192 && fs::file_size(third) == 110595290592ull, "AD-IQ1_M shard-3 envelope");
+    const auto model = eg::EngramModel::open(first);
+    const auto forced = eg::EngramModel::open(first, third);
+    CHECK(model.table.tensor_type == eg::kTypeQ4K && model.table.row_bytes == 144 &&
+          model.table.table_base_off == set.base && forced.table.tensor_type == model.table.tensor_type &&
+          forced.table.table_base_off == set.base, "Q4_K Engram discovery and explicit shard");
+    std::map<int32_t, std::array<float, 256>> expected;
+    for (const int32_t id : {0, 2, 384006168, 768022849}) {
+        for (auto& v : row) v = uint8_t(rng.next());
+        row[1] = 0x35; row[3] = 0x28;
+        put_row(third, set.base, uint64_t(id), row);
+        expected.emplace(id, ref_q4_k(row.data()));
+    }
+    std::array<int32_t, eg::kCols> rows{};
+    const int32_t pattern[] = {0, 384006168, 0, 2, 768022849, 2};
+    for (size_t i = 0; i < rows.size(); ++i) rows[i] = pattern[i % std::size(pattern)];
+    {
+        eg::DeepSeek41EngramReader reader(model.table);
+        std::vector<float> out(rows.size() * eg::kWidth);
+        const auto batch = [&](uint64_t gen, int module) {
+            reader.consume_or_read(gen, module, rows.data(), 1, out.data());
+            const auto counts = reader.read_counts(module);
+            CHECK(std::accumulate(counts.begin(), counts.end(), size_t{0}) == expected.size(), "Q4_K pread dedup");
+            for (size_t i = 0; i < rows.size(); ++i)
+                CHECK(same_bits(out.data() + i * eg::kWidth, expected.at(rows[i]).data(), eg::kWidth),
+                      "Q4_K streamed row %zu, module %d", i, module);
+        };
+        batch(reader.start_prefetch(0, rows.data(), 1), 0);
+        batch(0, 1);
+        const auto stale = reader.start_prefetch(1, rows.data(), 1);
+        reader.invalidate_pending();
+        std::rotate(rows.begin(), rows.begin() + 1, rows.end());
+        batch(stale, 1);
+    }
+    fs::resize_file(third, fs::file_size(third) - 1);
+    must_reject([&] { eg::EngramModel::open(first); }, "truncated Q4_K table", "outside");
+    section(before, "(a2) Q4_K Engram: bit-exact rows, AD-IQ1_M shard-3 envelope, duplicate/prefetch/stale batches");
+}
+
 }  // namespace
 
 int main() {
     try {
         test_iq4_nl_decoder();
+        test_q4_k_engram();
+        test_low_bit_engram();
         test_engram_1214();
         test_dspark();
     } catch (const std::exception& e) {

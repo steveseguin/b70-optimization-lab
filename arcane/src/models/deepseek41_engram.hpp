@@ -29,15 +29,20 @@
 namespace b70::dsv41_engram {
 
 inline constexpr size_t kModules = 2, kCols = 24, kWidth = 256, kRowBytes = 176;
-// GGML types for embedded Engram tables and explicit --ple sidecars.
-inline constexpr uint32_t kTypeQ5K = 13, kTypeIq4Nl = 20, kTypeBf16 = 30, kTypeMxfp8 = 43;
-inline constexpr size_t kRowBytesQ5K = kRowBytes, kRowBytesIq4Nl = 144, kRowBytesBf16 = 512, kRowBytesMxfp8 = 264;
+// Embedded tables and --ple sidecars use the GGUF type. Q4_K and IQ4_NL both occupy 144 bytes.
+inline constexpr uint32_t kTypeQ2K = 10, kTypeQ3K = 11, kTypeQ4K = 12, kTypeQ5K = 13;
+inline constexpr uint32_t kTypeIq4Nl = 20, kTypeBf16 = 30, kTypeMxfp8 = 43;
+inline constexpr size_t kRowBytesQ2K = 84, kRowBytesQ3K = 110, kRowBytesQ4K = 144, kRowBytesQ5K = kRowBytes;
+inline constexpr size_t kRowBytesIq4Nl = 144, kRowBytesBf16 = 512, kRowBytesMxfp8 = 264;
 inline constexpr uint64_t kMaxSplits = 64, kSplitTensors = 1043;
 inline constexpr unsigned kAnySplit = ~0u;
 
 // Bytes of one 256-element row, or 0 for an unsupported Engram tensor type.
 constexpr size_t engram_row_bytes(uint32_t type) noexcept {
     switch (type) {
+        case kTypeQ2K:   return kRowBytesQ2K;
+        case kTypeQ3K:   return kRowBytesQ3K;
+        case kTypeQ4K:   return kRowBytesQ4K;
         case kTypeQ5K:   return kRowBytesQ5K;
         case kTypeIq4Nl: return kRowBytesIq4Nl;
         case kTypeBf16:  return kRowBytesBf16;
@@ -559,7 +564,6 @@ public:
     }
 };
 
-// GGML ggml-quants.c::dequantize_row_q5_K and get_scale_min_k4 (7d7f0287530b).
 // Expand binary16 by bits so subnormals and signed zeros survive host FP modes.
 inline float half_value(const uint8_t* p) {
     const uint32_t h = p[0] | (uint32_t(p[1]) << 8);
@@ -570,6 +574,51 @@ inline float half_value(const uint8_t* p) {
         return std::bit_cast<float>(sign | ((113 - shift) << 23) | (((frac << shift) & 1023) << 13));
     }
     return std::bit_cast<float>(sign | ((exp == 31 ? 255 : exp + 112) << 23) | (frac << 13));
+}
+
+// GGML ggml-quants.c (7d7f0287530b), dequantize_row_q2_K through q5_K and get_scale_min_k4.
+// Each row is one 256-element block laid out in little-endian bytes.
+inline void q2_k_dequant_row(const uint8_t* row, float* dst) {
+    const float d = half_value(row + 80), dmin = half_value(row + 82);
+    for (int g = 0; g < 16; ++g) {
+        const uint8_t scale = row[g];
+        const float a = d * (scale & 15), b = dmin * (scale >> 4);
+        const uint8_t* q = row + 16 + 32 * (g / 8) + 16 * (g & 1);
+        const int shift = 2 * ((g / 2) & 3);
+        for (int l = 0; l < 16; ++l)
+            dst[16 * g + l] = a * ((q[l] >> shift) & 3) - b;
+    }
+}
+
+inline void q3_k_dequant_row(const uint8_t* row, float* dst) {
+    // The first 8 scale bytes hold the low nibbles, the last 4 hold two high bits per group.
+    const uint8_t* scales = row + 96;
+    const float d = half_value(row + 108);
+    for (int g = 0; g < 16; ++g) {
+        const int packed = ((scales[g & 7] >> (4 * (g / 8))) & 15) |
+                           (((scales[8 + (g & 3)] >> (2 * (g / 4))) & 3) << 4);
+        const float a = d * (packed - 32);
+        const uint8_t* h = row + 16 * (g & 1);
+        const uint8_t* q = h + 32 + 32 * (g / 8);
+        const int shift = 2 * ((g / 2) & 3), mask = 1 << (g / 2);
+        for (int l = 0; l < 16; ++l)
+            dst[16 * g + l] = a * (((q[l] >> shift) & 3) - ((h[l] & mask) ? 0 : 4));
+    }
+}
+
+// A Q4_K superblock is two F16 super-scales, 12 packed scale/min bytes, and 128 quant bytes.
+inline void q4_k_dequant_row(const uint8_t* blk_144, float* dst_256) {
+    const float d = half_value(blk_144), dmin = half_value(blk_144 + 2);
+    const uint8_t *sc = blk_144 + 4, *qs = sc + 12;
+    for (int g = 0; g < 8; ++g) {
+        const int scale = g < 4 ? sc[g] & 63 : (sc[g+4] & 15) | ((sc[g-4] >> 6) << 4);
+        const int min = g < 4 ? sc[g+4] & 63 : (sc[g+4] >> 4) | ((sc[g] >> 6) << 4);
+        const float a = d * scale, b = dmin * min;
+        for (int l = 0; l < 32; ++l) {
+            const int q = (qs[(g / 2) * 32 + l] >> (4 * (g & 1))) & 15;
+            dst_256[32 * g + l] = a * q - b;
+        }
+    }
 }
 
 inline void q5_k_dequant_row(const uint8_t* blk_176, float* dst_256) {
@@ -654,6 +703,15 @@ inline void mxfp8_dequant_row(const uint8_t* blk_264, float* dst_256) {
 }
 
 // Distinct decoder types, so each expansion instantiation inlines its own row decoder.
+struct Q2KRow {
+    void operator()(const uint8_t* row, float* dst) const { q2_k_dequant_row(row, dst); }
+};
+struct Q3KRow {
+    void operator()(const uint8_t* row, float* dst) const { q3_k_dequant_row(row, dst); }
+};
+struct Q4KRow {
+    void operator()(const uint8_t* row, float* dst) const { q4_k_dequant_row(row, dst); }
+};
 struct Q5KRow {
     void operator()(const uint8_t* row, float* dst) const { q5_k_dequant_row(row, dst); }
 };
@@ -669,7 +727,10 @@ struct Mxfp8Row {
 };
 
 inline void engram_dequant_row(uint32_t tensor_type, const uint8_t* row, float* dst_256) {
-    if (tensor_type == kTypeQ5K) q5_k_dequant_row(row, dst_256);
+    if (tensor_type == kTypeQ2K) q2_k_dequant_row(row, dst_256);
+    else if (tensor_type == kTypeQ3K) q3_k_dequant_row(row, dst_256);
+    else if (tensor_type == kTypeQ4K) q4_k_dequant_row(row, dst_256);
+    else if (tensor_type == kTypeQ5K) q5_k_dequant_row(row, dst_256);
     else if (tensor_type == kTypeIq4Nl) iq4_nl_dequant_row(row, dst_256);
     else if (tensor_type == kTypeBf16) bf16_dequant_row(row, dst_256);
     else if (tensor_type == kTypeMxfp8) mxfp8_dequant_row(row, dst_256);
@@ -902,6 +963,9 @@ public:
         if (table_.tensor_type == kTypeIq4Nl) expand(s, count, out_f32, Iq4NlRow{});
         else if (table_.tensor_type == kTypeBf16) expand(s, count, out_f32, Bf16Row{});
         else if (table_.tensor_type == kTypeMxfp8) expand(s, count, out_f32, Mxfp8Row{});
+        else if (table_.tensor_type == kTypeQ2K) expand(s, count, out_f32, Q2KRow{});
+        else if (table_.tensor_type == kTypeQ3K) expand(s, count, out_f32, Q3KRow{});
+        else if (table_.tensor_type == kTypeQ4K) expand(s, count, out_f32, Q4KRow{});
         else expand(s, count, out_f32, Q5KRow{});
     }
 

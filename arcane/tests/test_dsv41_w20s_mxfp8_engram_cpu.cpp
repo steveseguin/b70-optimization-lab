@@ -199,7 +199,9 @@ struct Shard {
     uint32_t splits = 1, index = 0;
     bool primary = false;
     uint64_t cols = 256, rows = eg::kRows;
-    uint64_t offset = 0; // When nonzero, put a 33-byte MXFP8 tensor before the table.
+    uint64_t offset = 0; // When nonzero, put another tensor before the table.
+    uint32_t prefix_type = b70::GGML_MXFP8;
+    uint64_t prefix_blocks = 1;
 };
 
 uint64_t write_shard(const fs::path& path, Shard s) {
@@ -212,7 +214,7 @@ uint64_t write_shard(const fs::path& path, Shard s) {
     w.scalar("split.count", s.splits);
     w.scalar("split.tensors.count", 1043);
     if (s.primary) w.metadata();
-    if (s.offset) w.tensor("other.weight", 43, 32, 1, 0);
+    if (s.offset) w.tensor("other.weight", s.prefix_type, b70::ggml_block_elems(s.prefix_type), s.prefix_blocks, 0);
     w.tensor(kTable, s.type, s.cols, s.rows, s.offset);
     const uint64_t base = ((uint64_t(w.f.tellp()) + 31) & ~uint64_t(31)) + s.offset;
     w.f.close();
@@ -301,6 +303,14 @@ void test_rejections(const fs::path& shard1) {
     reject("bad-00001-of-00006.gguf", {43, 1, 0, true}, "split.count");
     reject("two.gguf_file", {.type = 30, .offset = 64}, "split.count");
     reject("overlap.gguf_file", {.type = 30, .splits = 6, .offset = 32}, "overlaps");
+    // Sixteen IQ3_XXS blocks end exactly on a 32-byte boundary. A Q3_K stride would falsely overlap.
+    Shard adjacent{.type = b70::GGML_Q3_K, .splits = 6, .offset = 16 * 98,
+                   .prefix_type = b70::GGML_IQ3_XXS, .prefix_blocks = 16};
+    const auto path = shard1.parent_path() / "adjacent.gguf";
+    const auto base = write_shard(path, adjacent);
+    CHECK(eg::EngramModel::open(shard1, path).table.table_base_off == base);
+    adjacent.offset -= 32;
+    reject("overlap-iq3.gguf", adjacent, "overlaps");
     reject("short-mx.gguf_file", {43}, "outside", true);
     reject("short-bf.gguf_file", {30}, "outside", true);
     reject("cols.gguf_file", {.type = 43, .cols = 128}, "descriptor");
@@ -316,6 +326,9 @@ int main() try {
     CHECK(b70::ggml_row_bytes(43, 256) == 264 && std::string_view(b70::ggml_type_name(43)) == "MXFP8");
     CHECK(b70::GGML_MXFP4 == 39 && b70::ggml_row_bytes(39, 256) == 136);
     CHECK(std::string_view(b70::ggml_type_name(39)) == "MXFP4");
+    static_assert(eg::kTypeQ2K == b70::GGML_Q2_K && eg::kTypeQ3K == b70::GGML_Q3_K && eg::kTypeQ4K == b70::GGML_Q4_K);
+    for (const auto type : {b70::GGML_Q2_K, b70::GGML_Q3_K, b70::GGML_Q4_K})
+        CHECK(eg::engram_row_bytes(type) == b70::ggml_row_bytes(type, eg::kWidth));
     CHECK(eg::engram_row_bytes(13) == 176 && eg::engram_row_bytes(20) == 144);
     CHECK(eg::engram_row_bytes(30) == 512 && eg::engram_row_bytes(43) == 264);
     CHECK(eg::engram_row_bytes(39) == 0);
