@@ -5,7 +5,7 @@ Host checks always run (w21a dispatch + the legacy Wave-20O CPU test). --gpu run
 on Card 4 only (level_zero:4): Xe2 (spir64_gen bmg-g31) and Xe-LPG syntax checks,
 the spir64 JIT gate (accuracy vs FP32 >= 0.999999, 0-ULP legacy relations,
 determinism, fused-pack memcmp), .ze_info audit (grf=128 simd=1 spill=0) and a
-kernel-journal fault count. --gpu also runs the Card 4 ABBA unless --no-bench.
+kernel-journal fault check from a pre-run cursor. --gpu also runs the Card 4 ABBA unless --no-bench.
 No AOT link here (spir64 JIT only).
 """
 import os
@@ -44,10 +44,25 @@ for flag in ("--gpu", "--no-bench"):
         sys.argv.remove(flag)
 
 
-def kernel_faults():
-    out = subprocess.run(["journalctl", "-k", "-b", "--no-pager", "-o", "cat"], text=True,
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-    return sum(bool(FAULTS.search(line)) for line in out.splitlines())
+def kernel_journal(*args):
+    result = subprocess.run(["journalctl", "-k", "-b", "--no-pager", "-o", "cat", *args],
+                            text=True, capture_output=True, timeout=60)
+    if result.returncode or result.stderr.strip():
+        detail = result.stderr.strip() or f"exit status {result.returncode}"
+        raise AssertionError(f"could not verify kernel journal: {detail}")
+    return result.stdout
+
+
+def kernel_journal_cursor():
+    cursors = re.findall(r"^-- cursor: ([^\s]+)$", kernel_journal("-n", "1", "--show-cursor"), re.M)
+    if len(cursors) != 1:
+        raise AssertionError("expected one kernel journal cursor before the GPU test")
+    return cursors[0]
+
+
+def new_kernel_faults(cursor):
+    out = kernel_journal("--after-cursor", cursor)
+    return [line for line in out.splitlines() if FAULTS.search(line)]
 
 
 def pack_kernel_text(text):
@@ -101,7 +116,7 @@ class Wave21AMla(unittest.TestCase):
     @unittest.skipUnless(GPU, "SKIPPED Card 4 JIT gate (use --gpu)")
     def test_gpu(self):
         self.assertTrue(AUDIT.is_file(), f"Missing audit_zeinfo.py at {AUDIT}")
-        before = kernel_faults()
+        cursor = kernel_journal_cursor()
         cache = self.root / "cache"
         self.env.update(SYCL_CACHE_PERSISTENT="1", SYCL_CACHE_DIR=str(cache), SYCL_CACHE_MIN_DEVICE_IMAGE_SIZE="0")
         jit = self.root / "JIT"
@@ -138,9 +153,11 @@ class Wave21AMla(unittest.TestCase):
                     dst.write(bytes(64))
                     dst.write(data)
         self.audit(padded)
-        new_faults = kernel_faults() - before
-        print(f"TOTAL_NEW_GPU_FAULTS={new_faults}", flush=True)
-        self.assertEqual(new_faults, 0)
+        faults = new_kernel_faults(cursor)
+        for line in faults:
+            print("FAULT:", line, flush=True)
+        print(f"TOTAL_NEW_GPU_FAULTS={len(faults)}", flush=True)
+        self.assertEqual(len(faults), 0)
 
 
 if __name__ == "__main__":
