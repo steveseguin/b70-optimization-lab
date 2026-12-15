@@ -45,10 +45,26 @@ def run(cmd, env, cwd):
     return result.stdout
 
 
-def fault_lines():
-    out = subprocess.run(["journalctl", "-k", "-b", "--no-pager"], text=True, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, timeout=120).stdout
-    return sum(1 for line in out.splitlines() if FAULT_RE.search(line))
+def kernel_journal(*args):
+    result = subprocess.run(["journalctl", "-k", "-b", "--no-pager", "-o", "cat", *args],
+                            capture_output=True, text=True, timeout=120)
+    if result.returncode or result.stderr.strip():
+        raise AssertionError(f"cannot verify kernel journal: {result.stderr.strip()} rc={result.returncode}")
+    return result.stdout
+
+
+def kernel_cursor():
+    cursors = re.findall(r"^-- cursor: (\S+)$", kernel_journal("-n", "1", "--show-cursor"), re.M)
+    if len(cursors) != 1:
+        raise AssertionError("expected one kernel journal cursor before GPU work")
+    return cursors[0]
+
+
+def check_new_gpu_faults(cursor):
+    faults = [line for line in kernel_journal("--after-cursor", cursor).splitlines() if FAULT_RE.search(line)]
+    print(f"TOTAL_NEW_GPU_FAULTS={len(faults)}", flush=True)
+    if faults:
+        raise AssertionError("new GPU faults:\n" + "\n".join(faults))
 
 
 def build_and_run(*, sanitize=False, gpu=False):
@@ -75,15 +91,14 @@ def build_and_run(*, sanitize=False, gpu=False):
             symbols = subprocess.check_output(["nm", str(exe)], text=True, timeout=60)
             if "__asan_init" not in symbols or "__ubsan_handle_" not in symbols:
                 raise AssertionError("host binary lacks ASan or UBSan instrumentation")
-        if gpu:
-            before = fault_lines()
-        out = run([str(exe)], env, directory)
-        if gpu:
+        if not gpu:
+            return run([str(exe)], env, directory)
+        cursor = kernel_cursor()
+        try:
+            out = run([str(exe)], env, directory)
             out += audit(cache, directory)
-            new = fault_lines() - before
-            line = f"TOTAL_NEW_GPU_FAULTS={new}"
-            print(line, flush=True)
-            out += "\n" + line + "\n"
+        finally:
+            check_new_gpu_faults(cursor)
         return out
 
 
@@ -164,7 +179,6 @@ class DeepSeek41Wave21GHcMixTests(unittest.TestCase):
         self.assertGreaterEqual(timed[512][2], 1.60)
         self.assertIn("FALLBACK unaligned x_streams memcmp=0", out)
         self.assertIn("GPU failures=0", out)
-        self.assertIn("TOTAL_NEW_GPU_FAULTS=0", out)
         if "SKIPPED .ze_info audit" not in out:
             self.assertIn("bad_spills=0", out)
 
