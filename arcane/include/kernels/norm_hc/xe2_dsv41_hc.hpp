@@ -55,14 +55,23 @@ struct FloatRange {
 };
 
 // validate() bounds every count by M * D_FLAT. Check partial aliases too.
-inline void validate_disjoint(std::initializer_list<FloatRange> buffers) {
+// The optional exception applies only to the specific pair of buffer slots (allow_idx_a, allow_idx_b)
+// when they hold the exact same base pointer, so a 3rd buffer aliased to that pointer still fails.
+inline void validate_disjoint(std::initializer_list<FloatRange> buffers, size_t allow_idx_a = SIZE_MAX,
+                              size_t allow_idx_b = SIZE_MAX) {
     for (auto i = buffers.begin(); i != buffers.end(); ++i) {
+        const size_t idx_i = size_t(i - buffers.begin());
         const uintptr_t x = reinterpret_cast<uintptr_t>(i->ptr);
         const size_t bytes = i->count * sizeof(float);
         if (!i->ptr || bytes > UINTPTR_MAX - x)
             throw std::invalid_argument("invalid DSV41 HC buffer");
         for (auto j = buffers.begin(); j != i; ++j) {
+            const size_t idx_j = size_t(j - buffers.begin());
             const uintptr_t y = reinterpret_cast<uintptr_t>(j->ptr);
+            const bool pair_allowed = (idx_i == allow_idx_a && idx_j == allow_idx_b) ||
+                                      (idx_i == allow_idx_b && idx_j == allow_idx_a);
+            if (pair_allowed && i->ptr == j->ptr)
+                continue;
             if (x < y + j->count * sizeof(float) && y < x + bytes)
                 throw std::invalid_argument("overlapping DSV41 HC buffers");
         }
@@ -499,6 +508,67 @@ inline bool post_combine_fast_ok(uint32_t M) { return M >= 16 && M <= 128; }
 
 inline bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 
+// Wave-20Y: one work-group owns a token. Each lane preserves PostCombine's
+// read-all-then-write-all in-place contract at d = l + 256*i, then folds the
+// same 20 collapsed values and uses the same sum256 reduction as
+// CollapseNormCached. Only the redundant stream read and second launch vanish.
+struct PostCombineCollapseRmsNorm : Properties {
+    static constexpr uint32_t kElems = D / WG;
+    const float *f, *res, *post, *comb, *pre_next, *norm_w;
+    float *out_streams, *out;
+    float eps;
+    Partials partials;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t m = it.get_group(0);
+        const uint32_t l = it.get_local_linear_id();
+        const float* x = res + m * D_FLAT;
+        float* o = out_streams + m * D_FLAT;
+        float c[S * S], pj[S], p[S];
+#pragma unroll
+        for (uint32_t j = 0; j < S * S; ++j) c[j] = comb[m * S * S + j];
+#pragma unroll
+        for (uint32_t j = 0; j < S; ++j) {
+            pj[j] = post[m * S + j];
+            p[j] = pre_next[m * S + j];
+        }
+        float h[kElems];
+        float ss = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < kElems; ++i) {
+            const uint32_t d = l + WG * i;
+            const float x0 = x[d], x1 = x[D + d], x2 = x[2 * D + d], x3 = x[3 * D + d];
+            const float y = f[m * D + d];
+            float s[S];
+#pragma unroll
+            for (uint32_t j = 0; j < S; ++j) {
+                const float r = c[j] * x0 + c[S + j] * x1 + c[2 * S + j] * x2 + c[3 * S + j] * x3;
+                s[j] = pj[j] * y + r;
+            }
+#pragma unroll
+            for (uint32_t j = 0; j < S; ++j) o[j * D + d] = s[j];
+            h[i] = p[0] * s[0] + p[1] * s[1] + p[2] * s[2] + p[3] * s[3];
+            ss += h[i] * h[i];
+        }
+        const float r = sycl::rsqrt(sum256(it, partials, ss) / D + eps);
+#pragma unroll
+        for (uint32_t i = 0; i < kElems; ++i) {
+            const uint32_t d = l + WG * i;
+            out[m * D + d] = (h[i] * r) * norm_w[d];
+        }
+    }
+};
+
+// Only the exact residual/out_streams alias is legal. Check both against all
+// other ranges, including partial overlaps, without rejecting that alias.
+inline void validate_post_combine_collapse_io(
+    const float* f, const float* res, const float* post, const float* comb, const float* pre_next,
+    const float* norm_w, const float* out_streams, const float* out_normed, uint32_t M) {
+    const size_t ns = size_t(M) * D_FLAT, nd = size_t(M) * D, nc = size_t(M) * S;
+    validate_disjoint({{res, ns}, {f, nd}, {post, nc}, {comb, nc * S}, {pre_next, nc}, {norm_w, D},
+                       {out_streams, ns}, {out_normed, nd}}, 0, 6);
+}
+
 } // namespace detail
 
 // All buffers are contiguous device FP32. Outputs must be disjoint from
@@ -605,6 +675,31 @@ inline sycl::event launch_dsv41_hc_post_combine(
                               detail::PostCombineVec<4>{{}, f_out, residual_streams, post, c_mat, out_streams});
     return q.parallel_for(sycl::nd_range<1>{size_t(M) * D, detail::WG},
                           detail::PostCombine{{}, f_out, residual_streams, post, c_mat, out_streams});
+}
+
+inline sycl::event launch_dsv41_hc_post_combine_collapse_rmsnorm(
+    sycl::queue& q, const float* f_out, const float* residual_streams,
+    const float* post, const float* c_mat, const float* pre_next, const float* norm_w,
+    float* out_streams, float* out_normed, uint32_t M,
+    uint32_t width = D, float rms_eps = kRmsEps, bool fast = true) {
+    detail::validate(q, M, width);
+    detail::validate_rms_eps(rms_eps);
+    detail::validate_post_combine_collapse_io(f_out, residual_streams, post, c_mat, pre_next, norm_w,
+                                               out_streams, out_normed, M);
+    // Below 256 rows the incumbent's 20 post-combine work-groups per token
+    // outperform a single fused work-group despite the second launch. Keep the
+    // exact same dispatch as the sequential public entry points in that band.
+    if (M < 256) {
+        launch_dsv41_hc_post_combine(q, f_out, residual_streams, post, c_mat, out_streams, M, width, fast);
+        return launch_dsv41_hc_collapse_rmsnorm(q, out_streams, pre_next, norm_w, out_normed, M, width,
+                                                rms_eps, fast);
+    }
+    return q.submit([&](sycl::handler& h) {
+        detail::Partials partials(detail::SG, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * detail::WG, detail::WG},
+                       detail::PostCombineCollapseRmsNorm{{}, f_out, residual_streams, post, c_mat, pre_next,
+                                                          norm_w, out_streams, out_normed, rms_eps, partials});
+    });
 }
 
 } // namespace b70::dsv41_hc

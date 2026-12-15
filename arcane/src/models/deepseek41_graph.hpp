@@ -451,8 +451,10 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_xmx_packed_ = false;
     bool moe_layout_valid_ = true;
     bool fast_lightning_topk_ = env_flag("B70_DSV41_FAST_LIGHTNING_TOPK", true);
+    bool balanced_topk_dpas_ = env_flag("B70_DSV41_BALANCED_TOPK_DPAS", true);
     bool fast_f32_matmul_ = env_flag("B70_DSV41_FAST_F32_MATMUL", true);
     bool fast_hc_ = env_flag("B70_DSV41_FAST_HC", true);
+    bool hc_fuse_post_collapse_ = env_flag("B70_DSV41_HC_FUSE_POST_COLLAPSE", true);
     bool fast_f32_gemm_ = env_flag("B70_DSV41_FAST_F32_GEMM", true);
     bool preupload_moe_meta_ = env_flag("B70_DSV41_PREUPLOAD_MOE_META", true);
     bool fast_wo_a_ = env_flag("B70_DSV41_FAST_WO_A", true);
@@ -1771,7 +1773,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d,pack=%d) "
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
                      "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
-                     "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d ll_strided_woa=%d dual_sh_pf=%d moe_w20w_pf=%d fuse_derope=%d\n",
+                     "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d ll_strided_woa=%d dual_sh_pf=%d moe_w20w_pf=%d fuse_derope=%d topk_dpas=%d hc_fuse=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1792,7 +1794,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(dsv41_moe_dpas::moe_dpas_ksplit_enabled()), int(dsv41_moe_dpas::moe_dpas_wgn16_enabled()),
                      int(ranks[0].dpas_ws.m16_all), int(ranks[0].dpas_ws.dec_ksplit), int(q5k_prefill_v3_),
                      int(lossless_strided_woa_), int(q5k_dual_shexp_pf_), int(ranks[0].dpas_ws.w20w_fast_pf),
-                     int(lossless_fuse_derope_));
+                     int(lossless_fuse_derope_), int(balanced_topk_dpas_), int(hc_fuse_post_collapse_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -2189,7 +2191,7 @@ private:
                                           use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
                                           k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap,
                                           rk.sel_idx, rk.sel_cap, kTopKRows, kCandBlock, kCandTopKBlocks,
-                                          fast_lightning_topk_);
+                                          fast_lightning_topk_, balanced_mode_ && balanced_topk_dpas_);
         if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
             throw std::runtime_error("DeepSeek41: lightning selection returned an invalid width at block " +
                                      std::to_string(b.il));
@@ -2782,9 +2784,9 @@ private:
         n_hits += plan.total_hits();
     }
 
-    void run_block(const Block& b, int M, int pos0) {
+    bool run_block(const Block& b, int M, int pos0, bool attn_collapsed = false) {
         using namespace dsv41_graph_detail;
-        if (b.il > 0) {
+        if (b.il > 0 && !attn_collapsed) {
             const int prev = blocks[size_t(b.il - 1)].owner;
             if (prev != b.owner) {
                 ep_comm->handoff_owner_state(prev, b.owner, ranks[size_t(prev)].streams, ranks[size_t(prev)].pre_prev,
@@ -2795,34 +2797,63 @@ private:
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
         const uint32_t m = uint32_t(M);
-        if (b.engram >= 0) engram_inject(b, M);
-        // DSpark taps: HC mean of the streams entering blocks 37 / 38 / 39 (all on rank 5, next to the drafter).
-        if (tap_rows_ > 0 && b.il >= kTapLayer0 && b.il < kTapLayer0 + 3)
-            dsv41_hc::launch_dsv41_hc_mean(q, rk.streams + size_t(tap_first_) * kStream, taps[size_t(b.il - kTapLayer0)],
-                                           uint32_t(tap_rows_));
-        profile_end(q, bp_.handoff_engram_s);
+        if (!attn_collapsed) {
+            if (b.engram >= 0) engram_inject(b, M);
+            // DSpark taps: HC mean of the streams entering blocks 37 / 38 / 39 (all on rank 5, next to the drafter).
+            if (tap_rows_ > 0 && b.il >= kTapLayer0 && b.il < kTapLayer0 + 3)
+                dsv41_hc::launch_dsv41_hc_mean(q, rk.streams + size_t(tap_first_) * kStream,
+                                               taps[size_t(b.il - kTapLayer0)], uint32_t(tap_rows_));
+            profile_end(q, bp_.handoff_engram_s);
+        }
         // Attention sublayer: own mix, collapse with the lagged pre (identity at block 0), post with own post / C.
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, rk.pre_a,
                                                rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters, fast_hc_);
-        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_prev, b.attn_norm, rk.cur, m, dsv41_hc::D,
-                                                   rms_eps, fast_hc_);
+        if (!attn_collapsed) {
+            dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_prev, b.attn_norm, rk.cur, m,
+                                                       dsv41_hc::D, rms_eps, fast_hc_);
+        }
         profile_end(q, bp_.hc_norm_s);
         attention(b, M, pos0);
         profile_end(q, bp_.wo_ab_s);
-        dsv41_hc::launch_dsv41_hc_post_combine(q, rk.attn_out, rk.streams, rk.post_a, rk.comb_a, rk.streams, m,
-                                               dsv41_hc::D, fast_hc_);
-        // FFN sublayer: mix on the post-attention streams, collapse with this block's attention pre.
-        dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base, rk.pre_f,
-                                               rk.post_f, rk.comb_f, m, dsv41_hc::D, hc_eps, hc_iters, fast_hc_);
-        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_a, b.ffn_norm, rk.cur, m, dsv41_hc::D,
-                                                   rms_eps, fast_hc_);
+        // FFN sublayer: post_combine on attn_out + mix_sinkhorn + collapse_rmsnorm (fused when hc_fuse_post_collapse_).
+        if (hc_fuse_post_collapse_) {
+            dsv41_hc::launch_dsv41_hc_post_combine_collapse_rmsnorm(
+                q, rk.attn_out, rk.streams, rk.post_a, rk.comb_a, rk.pre_a, b.ffn_norm,
+                rk.streams, rk.cur, m, dsv41_hc::D, rms_eps, fast_hc_);
+            // Attention collapse_rmsnorm already consumed rk.pre_prev; write FFN pre directly there (drops q.memcpy).
+            dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base,
+                                                   rk.pre_prev, rk.post_f, rk.comb_f, m, dsv41_hc::D,
+                                                   hc_eps, hc_iters, fast_hc_);
+        } else {
+            dsv41_hc::launch_dsv41_hc_post_combine(q, rk.attn_out, rk.streams, rk.post_a, rk.comb_a, rk.streams, m,
+                                                   dsv41_hc::D, fast_hc_);
+            dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base,
+                                                   rk.pre_f, rk.post_f, rk.comb_f, m, dsv41_hc::D,
+                                                   hc_eps, hc_iters, fast_hc_);
+            dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_a, b.ffn_norm, rk.cur, m, dsv41_hc::D,
+                                                       rms_eps, fast_hc_);
+        }
         profile_end(q, bp_.hc_norm_s);
         ffn(b, M);
         profile_end(q, bp_.ep_moe_s);
+        const int next_il = b.il + 1;
+        const bool next_has_tap = tap_rows_ > 0 && next_il >= kTapLayer0 && next_il < kTapLayer0 + 3;
+        const bool fuse_next_attn = hc_fuse_post_collapse_ && (next_il < kLayers) &&
+                                    (blocks[size_t(next_il)].owner == b.owner) &&
+                                    (blocks[size_t(next_il)].engram < 0) && !next_has_tap;
+        if (fuse_next_attn) {
+            dsv41_hc::launch_dsv41_hc_post_combine_collapse_rmsnorm(
+                q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f, rk.pre_prev, blocks[size_t(next_il)].attn_norm,
+                rk.streams, rk.cur, m, dsv41_hc::D, rms_eps, fast_hc_);
+            profile_end(q, bp_.hc_norm_s);
+            return true;
+        }
         dsv41_hc::launch_dsv41_hc_post_combine(q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f, rk.streams, m,
                                                dsv41_hc::D, fast_hc_);
-        q.memcpy(rk.pre_prev, rk.pre_f, size_t(M) * kHc * sizeof(float));  // next attention (or the head) lags here
+        if (!hc_fuse_post_collapse_)
+            q.memcpy(rk.pre_prev, rk.pre_f, size_t(M) * kHc * sizeof(float));  // next attention (or the head) lags here
         profile_end(q, bp_.hc_norm_s);
+        return false;
     }
 
     // Collapse the last `rows` rows of the chunk with block 39's FFN pre, output RMSNorm, 129,280 logits per row on
@@ -2948,7 +2979,8 @@ private:
                 next_prefill_ready_ = true;
             }
             embed(tokens, M);
-            for (const Block& b : blocks) run_block(b, M, pos0);
+            bool attn_collapsed = false;
+            for (const Block& b : blocks) attn_collapsed = run_block(b, M, pos0, attn_collapsed);
             if (head_rows) head(M, head_rows);
             if (!verify && tap_rows_ > 0)
                 dspark->inject_taps(taps[0], taps[1], taps[2], pos0 + tap_first_, tap_rows_);
@@ -3351,9 +3383,11 @@ public:
         const int dual_sh_pf_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
                                     fast_q5k_wg1_ && q5k_dual_shexp_pf_) ? (1 << 15) : 0;
         const int moe_w20w_pf_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.w20w_fast_pf) ? (1 << 16) : 0;
+        const int topk_dpas_bit = (balanced_mode_ && balanced_topk_dpas_) ? (1 << 17) : 0;
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
-                      moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit;
+                      moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit |
+                      topk_dpas_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.

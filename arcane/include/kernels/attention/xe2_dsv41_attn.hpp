@@ -16,6 +16,9 @@
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#ifndef B70_XE_LPG
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#endif
 #endif
 
 namespace b70::dsv41_attn {
@@ -524,6 +527,133 @@ inline void launch_matmul_f32_esimd(sycl::queue& q, const float* W, const float*
     q.parallel_for(sycl::nd_range<2>{{mg, ng * Tile::threads}, {1, Tile::threads}},
                    Tile{W, X, Y, bias, M, N, K, 0u});
 }
+
+#ifndef B70_XE_LPG
+namespace xmx = sycl::ext::intel::esimd::xmx;
+
+// Wave-20Y opt-in Lightning scorer (lossy: different reduction order). One
+// 16-thread WG per (query, key span); each thread scores 8 keys per step.
+// Per head the query is scaled by 2^e (max |q| -> [2^14, 2^15)) and split into
+// FP16 hi + lo halves; keys are already FP16, so DPAS products are exact and
+// only the FP32 accumulation order differs. iw absorbs 2^-e exactly.
+template<bool Split>
+struct TopkDpasScorer {
+    static constexpr int kThreads = 16, kRows = 8, kParts = Split ? 2 : 1;
+    static constexpr uint32_t kTileBytes = 512, kQBytes = kTileBytes * 8 * 2 * kParts;
+    static constexpr uint32_t kSlm = kQBytes + kIdxHeads * sizeof(float);
+    static_assert(kIdxHeads == 2 * kThreads && kIdxDim == 128 && kCompRowHalfs % 128 == 0);
+
+    const sycl::half* comp;
+    const float *iq, *iw;
+    float* scores;
+    int32_t* ids;
+    int pos0, first, ratio, n_comp, base, count, bs, stride, block_offset, wgs, iters;
+    bool restricted;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using hf = sycl::half;
+        constexpr auto a16 = es::properties{es::alignment<16>};
+        es::slm_init<kSlm>();
+        const int g = it.get_group(0), tid = it.get_local_id(0);
+        const int t = g / wgs, w = g % wgs, m = first + t, off = t * stride;
+        // VNNI B tile (16 dims x 16 heads): dword p * 16 + n holds dims 2p, 2p + 1 of head n.
+        es::simd<uint32_t, 64> voff;
+#pragma unroll
+        for (int j = 0; j < 64; ++j) voff[j] = (j / 8) * kTileBytes + (j % 8) * 64;
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int h = tid * 2 + hh, ht = h / 16, n = h % 16;
+            const es::simd<float, 128> qf =
+                es::block_load<float, 128>(iq + (size_t(m) * kIdxHeads + h) * kIdxDim, a16);
+            const float mx = es::hmax<float>(es::abs<float>(qf));
+            const uint32_t bits = std::bit_cast<uint32_t>(mx);
+            int e = 0;
+            if (mx > 0.0f && (bits >> 23) < 255u)
+                e = std::min(126, std::max(-114, 15 - (int((bits >> 23) & 0xffu) - 126)));
+            const float scale = std::bit_cast<float>(uint32_t(e + 127) << 23);
+            const float inv = std::bit_cast<float>(uint32_t(127 - e) << 23);
+            const es::simd<float, 128> qs = qf * scale;
+            es::simd<hf, 128> part[2];
+            part[0] = es::simd<hf, 128>(qs);
+            if constexpr (Split) part[1] = es::simd<hf, 128>(qs - es::simd<float, 128>(part[0]));
+#pragma unroll
+            for (int p = 0; p < kParts; ++p) {
+                es::simd<uint32_t, 64> v = part[p].template bit_cast_view<uint32_t>();
+                es::simd<uint32_t, 64> o = voff + uint32_t((p * 2 + ht) * 8 * kTileBytes + n * 4);
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    es::slm_scatter<uint32_t, 16>(o.template select<16, 1>(16 * k), v.template select<16, 1>(16 * k));
+            }
+            es::simd<float, 1> wv = iw[size_t(m) * kIdxHeads + h] * inv;
+            es::slm_scatter<float, 1>(es::simd<uint32_t, 1>(kQBytes + h * 4), wv);
+        }
+        es::barrier();
+        es::simd<float, 32> iws = es::slm_block_load<float, 32>(kQBytes);
+        const int visible = (pos0 + m + 1) / ratio;
+        const int32_t* list = restricted ? ids + off + block_offset : nullptr;
+        for (int j = 0; j < iters; ++j) {
+            const int i0 = ((w * iters + j) * kThreads + tid) * kRows;
+            if (i0 >= count) break;
+            es::simd<hf, kRows * 128> keys;
+            es::simd<int32_t, kRows> row;
+            es::simd<uint16_t, kRows> live;
+#pragma unroll
+            for (int k = 0; k < kRows; ++k) {
+                const int i = i0 + k;
+                const int r = i < count ? detail::candidate_row(list, base + i, bs, n_comp) : n_comp;
+                const bool ok = i < count && r < visible;
+                row[k] = r;
+                live[k] = ok;
+                if (ok) keys.template select<128, 1>(k * 128) =
+                    es::block_load<hf, 128>(comp + size_t(r) * kCompRowHalfs + kHeadDim, a16);
+                else keys.template select<128, 1>(k * 128) = hf(0.0f);
+            }
+            es::simd<float, kRows * 16> acc[2];
+            acc[0] = 0.0f;
+            acc[1] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                es::simd<hf, kRows * 16> a;
+#pragma unroll
+                for (int r = 0; r < kRows; ++r)
+                    a.template select<16, 1>(r * 16) = keys.template select<16, 1>(r * 128 + c * 16);
+#pragma unroll
+                for (int p = 0; p < kParts; ++p) {
+#pragma unroll
+                    for (int ht = 0; ht < 2; ++ht) {
+                        const es::simd<hf, 256> b =
+                            es::slm_block_load<hf, 256>(((p * 2 + ht) * 8 + c) * kTileBytes);
+                        acc[ht] = xmx::dpas<8, kRows, float>(acc[ht], b, a);
+                    }
+                }
+            }
+            es::simd<float, kRows> sc;
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                const es::simd<float, 16> d0 = acc[0].template select<16, 1>(r * 16);
+                const es::simd<float, 16> d1 = acc[1].template select<16, 1>(r * 16);
+                const es::simd<float, 16> w0 = iws.template select<16, 1>(0), w1 = iws.template select<16, 1>(16);
+                const es::simd<float, 16> v = es::max<float>(d0, 0.0f) * w0 + es::max<float>(d1, 0.0f) * w1;
+                sc[r] = detail::esimd_sum16(v);
+            }
+            sc.merge(es::simd<float, kRows>(detail::neg_inf), live == 0);
+            if (i0 + kRows <= count) {
+                es::block_store<float, kRows>(scores + off + i0, sc);
+                es::block_store<int32_t, kRows>(ids + off + i0, row);
+            } else {
+                for (int k = 0; k < count - i0; ++k) {
+                    scores[off + i0 + k] = sc[k];
+                    ids[off + i0 + k] = row[k];
+                }
+            }
+        }
+    }
+};
+#endif // B70_XE_LPG
 } // namespace detail
 
 inline void rms_norm_f32(sycl::queue& q, const float* x, const float* w, float* y,
@@ -819,7 +949,12 @@ inline void select_lightning_topk(
     int32_t* topk_sorted_out, int& k_sel_out, float* scratch_scores_dev, size_t scratch_floats_cap,
     int32_t* scratch_idx_dev, size_t scratch_idx_cap, int top_k_rows = kTopK,
     int cand_block_size = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks,
-    bool fast_topk = false) {
+    bool fast_topk = false, bool dpas_scorer = false, unsigned stages = 7u) {
+    // dpas_scorer (Wave-20Y, opt-in, lossy order): Xe2 XMX scorer; falls back on Xe-LPG.
+    // stages: profiling mask (1 dedup, 2 score, 4 merge); results are only valid at 7.
+#ifdef B70_XE_LPG
+    (void)dpas_scorer;
+#endif
     detail::ordered(q);
     const int end = detail::end_pos(pos0, M), bs = cand_block_size;
     const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
@@ -849,7 +984,7 @@ inline void select_lightning_topk(
     const int stride = layout.stride();
     for (int first = 0; first < M;) {
         const int batch = std::min(M - first, detail::kQueries);
-        if (restricted) {
+        if (restricted && (stages & 1u)) {
             // Sort a private copy of each candidate list in SLM. Drop duplicate
             // and invalid IDs before any dot products, even across tile boundaries.
             const int cap = detail::sort_size(k_blk_in);
@@ -868,7 +1003,23 @@ inline void select_lightning_topk(
             const int count = std::min(total - base, tile);
             const bool last = base + count == total;
             const int tile_blocks = detail::ceil_div(count, bs);
-            if (!fast_topk) {
+#ifndef B70_XE_LPG
+            const bool aligned16 = (((reinterpret_cast<uintptr_t>(comp_rows_f16) |
+                                      reinterpret_cast<uintptr_t>(iq_rot_dev)) & 15u) == 0u);
+            const bool use_dpas = dpas_scorer && aligned16 && (stages & 2u);
+            if (use_dpas) {
+                using Scorer = detail::TopkDpasScorer<true>;
+                const int span = Scorer::kThreads * Scorer::kRows;
+                const int iters = batch >= 32 ? 4 : 1;
+                const int wgs = detail::ceil_div(count, span * iters);
+                q.parallel_for(sycl::nd_range<1>{size_t(batch) * wgs * Scorer::kThreads, size_t(Scorer::kThreads)},
+                               Scorer{comp_rows_f16, iq_rot_dev, iw_scaled_dev,
+                                      scratch_scores_dev, scratch_idx_dev, pos0, first, ratio, n_comp, base, count,
+                                      bs, stride, layout.block_offset(), wgs, iters, restricted});
+            } else
+#endif
+            if (!(stages & 2u)) {
+            } else if (!fast_topk) {
                 // One SG16 per row. Each lane has eight terms per head and the
                 // same fixed tree. ReLU precedes multiplication by the signed iw.
                 q.parallel_for(sycl::nd_range<1>{size_t(batch) * count * 16, 16}, detail::Kernel{[=](sycl::nd_item<1> it) {
@@ -964,7 +1115,7 @@ inline void select_lightning_topk(
             // Row and block reductions read the same untouched tile, with
             // separate carry regions. At most 4096 uint64_t keys (32 KiB SLM).
             const int cap = detail::sort_size(std::max(count + kr, kb ? tile_blocks + kb : 0));
-            q.submit([&](sycl::handler& h) {
+            if (stages & 4u) q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<uint64_t, 1> keys(cap, h);
                 const size_t groups = size_t(batch) * (kb ? 2 : 1);
                 h.parallel_for(sycl::nd_range<1>{groups * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
