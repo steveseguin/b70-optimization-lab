@@ -272,7 +272,7 @@ public:
         embed_block(anchor);
         for (int s = 0; s < kStages; ++s) run_stage(s, pos0);
         dsv41_hc::launch_dsv41_hc_collapse_and_rmsnorm(q, L_.streams, L_.pre_prev, L_.out_norm, L_.hc_out, L_.head_in,
-                                                       uint32_t(B_), dsv41_hc::D, rms_eps_);
+                                                       uint32_t(B_), dsv41_hc::D, rms_eps_, fast_hc_);
         project_dense(q, output_w_, L_.head_in, L_.base_logits, nd, dense_xmx_);
         const bool conf = p_min_ > 0.0f;
         dsv41_dspark::MarkovDeviceArgs a;
@@ -753,7 +753,7 @@ private:
         auto* w = reinterpret_cast<float*>(L_.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
         // FP32 router logits, sqrt(softplus) top-3 of 128 (+ exp_probs_b for selection), normalized, x 1.5.
         dsv41_attn::matmul_f32_f32acc(q, st.router, L_.cur, L_.router_logits, B_, dsv41_dspark::kExperts, kEmbd,
-                                      nullptr, b70::env_flag("B70_DSV41_FAST_F32_MATMUL", true));
+                                      nullptr, b70::env_flag("B70_DSV41_FAST_F32_MATMUL", true), fast_f32_gemm_);
         dsv41::launch_dsv41_route_topk(q, L_.router_logits, st.exp_probs_b, ids, w, B_, dsv41_dspark::kExperts,
                                        kTopK, w_scale_, 1e-20f);
         const auto shared = [&] {
@@ -802,17 +802,21 @@ private:
         auto& q = devs_[size_t(kOwner)].q;
         const uint32_t m = uint32_t(B_);
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, L_.streams, st.hc_attn_fn, st.hc_attn_scale, st.hc_attn_base,
-                                               L_.pre_a, L_.post_a, L_.comb_a, m, dsv41_hc::D, hc_eps_, hc_iters_);
+                                               L_.pre_a, L_.post_a, L_.comb_a, m, dsv41_hc::D, hc_eps_, hc_iters_,
+                                               fast_hc_);
         dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, L_.streams, L_.pre_prev, st.attn_norm, L_.cur, m, dsv41_hc::D,
-                                                   rms_eps_);
+                                                   rms_eps_, fast_hc_);
         attention(st, pos0);
-        dsv41_hc::launch_dsv41_hc_post_combine(q, L_.attn_out, L_.streams, L_.post_a, L_.comb_a, L_.streams, m);
+        dsv41_hc::launch_dsv41_hc_post_combine(q, L_.attn_out, L_.streams, L_.post_a, L_.comb_a, L_.streams, m,
+                                               dsv41_hc::D, fast_hc_);
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, L_.streams, st.hc_ffn_fn, st.hc_ffn_scale, st.hc_ffn_base,
-                                               L_.pre_f, L_.post_f, L_.comb_f, m, dsv41_hc::D, hc_eps_, hc_iters_);
+                                               L_.pre_f, L_.post_f, L_.comb_f, m, dsv41_hc::D, hc_eps_, hc_iters_,
+                                               fast_hc_);
         dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, L_.streams, L_.pre_a, st.ffn_norm, L_.cur, m, dsv41_hc::D,
-                                                   rms_eps_);
+                                                   rms_eps_, fast_hc_);
         ffn(s);
-        dsv41_hc::launch_dsv41_hc_post_combine(q, L_.moe_out, L_.streams, L_.post_f, L_.comb_f, L_.streams, m);
+        dsv41_hc::launch_dsv41_hc_post_combine(q, L_.moe_out, L_.streams, L_.post_f, L_.comb_f, L_.streams, m,
+                                               dsv41_hc::D, fast_hc_);
         q.memcpy(L_.pre_prev, L_.pre_f, size_t(B_) * kHc * sizeof(float));
     }
 
@@ -826,6 +830,8 @@ private:
     int hc_iters_ = 20;
     bool row_invariant_ = true;
     bool dense_xmx_ = false;
+    bool fast_hc_ = b70::env_flag("B70_DSV41_FAST_HC", true);
+    bool fast_f32_gemm_ = b70::env_flag("B70_DSV41_FAST_F32_GEMM", true);
     float w_scale_ = 1.5f, p_min_ = 0.0f;
     int min_nd_ = 1;
     uint64_t test_reject_every_ = 0;

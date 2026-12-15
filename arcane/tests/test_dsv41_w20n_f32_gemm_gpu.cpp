@@ -77,7 +77,13 @@ struct Buffer {
     }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
-    ~Buffer() { sycl::free(base, q); }
+    ~Buffer() {
+        try {
+            q.wait();
+            sycl::free(base, q);
+        } catch (...) {
+        }
+    }
 
     void fill(size_t count, std::mt19937& rng) {
         std::vector<float> data(count);

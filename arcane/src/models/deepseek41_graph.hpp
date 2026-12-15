@@ -447,6 +447,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_layout_valid_ = true;
     bool fast_lightning_topk_ = env_flag("B70_DSV41_FAST_LIGHTNING_TOPK", true);
     bool fast_f32_matmul_ = env_flag("B70_DSV41_FAST_F32_MATMUL", true);
+    bool fast_hc_ = env_flag("B70_DSV41_FAST_HC", true);
+    bool fast_f32_gemm_ = env_flag("B70_DSV41_FAST_F32_GEMM", true);
     bool preupload_moe_meta_ = env_flag("B70_DSV41_PREUPLOAD_MOE_META", true);
     bool fast_wo_a_ = env_flag("B70_DSV41_FAST_WO_A", true);
     bool q8p_reuse_split_ = env_flag("B70_DSV41_Q8P_REUSE_SPLIT", true);
@@ -1705,7 +1707,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
                      "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
                      "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d) "
-                     "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d\n",
+                     "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
+                     "fast_hc=%d fast_f32_gemm=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
@@ -1717,7 +1720,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(moe_dpas_m16_), int(balanced_dense_dpas_),
                      int(balanced_dspark_dpas_), int(balanced_mla_dpas_), balanced_mla_variant_,
                      int(fast_restore_reset_), int(fast_lightning_topk_), int(balanced_q8p_fp16_prefill_),
-                     int(fast_q8p_prefill_), int(fast_kquant_prefill_), int(fast_q5k_wg1_));
+                     int(fast_q8p_prefill_), int(fast_kquant_prefill_), int(fast_q5k_wg1_),
+                     int(fast_hc_), int(fast_f32_gemm_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -1981,12 +1985,13 @@ private:
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
-        dsv41_attn::matmul_f32_f32acc(q, b.comp_kv, rk.cur, rk.state_kv, M, kHeadDim, kEmbd, nullptr, fast_f32_matmul_);
+        dsv41_attn::matmul_f32_f32acc(q, b.comp_kv, rk.cur, rk.state_kv, M, kHeadDim, kEmbd, nullptr, fast_f32_matmul_,
+                                      fast_f32_gemm_);
         // Ratio 1 pools one row per block, so llama's zero-filled gate never changes a value: Track A takes no gate.
         const float* gate = nullptr;
         if (b.ratio > 1) {
             dsv41_attn::matmul_f32_f32acc(q, b.comp_gate, rk.cur, rk.state_gate, M, kHeadDim, kEmbd, nullptr,
-                                          fast_f32_matmul_);
+                                          fast_f32_matmul_, fast_f32_gemm_);
             gate = rk.state_gate;
         }
         if (verify_rows_ > 0 && b.ratio == 2) {
@@ -1998,8 +2003,10 @@ private:
         // Index K from the normalized, RoPE-free latent: [rows, 512] -> [rows, 128] (BF16 weight widened to FP32).
         const float* idx_k_w = b.idx_attn_k;
         const bool fast_matmul = fast_f32_matmul_;
-        const auto idx_k = [&q, idx_k_w, fast_matmul](const float* latent, float* out, int rows) {
-            dsv41_attn::matmul_f32_f32acc(q, idx_k_w, latent, out, rows, kIdxDim, kHeadDim, nullptr, fast_matmul);
+        const bool fast_gemm = fast_f32_gemm_;
+        const auto idx_k = [&q, idx_k_w, fast_matmul, fast_gemm](const float* latent, float* out, int rows) {
+            dsv41_attn::matmul_f32_f32acc(q, idx_k_w, latent, out, rows, kIdxDim, kHeadDim, nullptr, fast_matmul,
+                                          fast_gemm);
         };
         const dsv41_attn::CommitRange cr = dsv41_attn::commit_compressed_source(
             q, sources[size_t(b.il)], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, M, rms_eps,
@@ -2011,9 +2018,11 @@ private:
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
         Rank& rk = ranks[size_t(b.owner)];
-        dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_);
+        dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_,
+                                      fast_f32_gemm_);
         dsv41_attn::rope_last64_inplace_f32(q, rk.iq, pos0, nullptr, M, kIdxHeads, kIdxDim, b.ratio, true, fast_rope_);
-        dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_);
+        dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_,
+                                      fast_f32_gemm_);
         dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
         const bool pick = b.cand_source;
         const bool use = !pick && b.il > kCandSource && last_k_blk > 0;  // level two: score inside source 20's blocks
@@ -2397,7 +2406,7 @@ private:
         // FP32 router for every M (llama: ggml_prec_set_acc(logits, GGML_PREC_F32)).
         const double t_rt0 = ep_profile ? now_s() : 0.0;
         dsv41_attn::matmul_f32_f32acc(q, b.router, rk.cur, rk.router_logits, M, kExperts, kEmbd, nullptr,
-                                      fast_f32_matmul_);
+                                      fast_f32_matmul_, fast_f32_gemm_);
         const size_t slots = size_t(M) * kTopK;
         auto* route_ids = reinterpret_cast<int32_t*>(rk.route_packet);
         auto* route_w = reinterpret_cast<float*>(rk.route_packet + dsv41_ep::ep6_router_id_bytes(slots));
@@ -2577,22 +2586,24 @@ private:
         profile_end(q, bp_.handoff_engram_s);
         // Attention sublayer: own mix, collapse with the lagged pre (identity at block 0), post with own post / C.
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, rk.pre_a,
-                                               rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters);
+                                               rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters, fast_hc_);
         dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_prev, b.attn_norm, rk.cur, m, dsv41_hc::D,
-                                                   rms_eps);
+                                                   rms_eps, fast_hc_);
         profile_end(q, bp_.hc_norm_s);
         attention(b, M, pos0);
         profile_end(q, bp_.wo_ab_s);
-        dsv41_hc::launch_dsv41_hc_post_combine(q, rk.attn_out, rk.streams, rk.post_a, rk.comb_a, rk.streams, m);
+        dsv41_hc::launch_dsv41_hc_post_combine(q, rk.attn_out, rk.streams, rk.post_a, rk.comb_a, rk.streams, m,
+                                               dsv41_hc::D, fast_hc_);
         // FFN sublayer: mix on the post-attention streams, collapse with this block's attention pre.
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base, rk.pre_f,
-                                               rk.post_f, rk.comb_f, m, dsv41_hc::D, hc_eps, hc_iters);
+                                               rk.post_f, rk.comb_f, m, dsv41_hc::D, hc_eps, hc_iters, fast_hc_);
         dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_a, b.ffn_norm, rk.cur, m, dsv41_hc::D,
-                                                   rms_eps);
+                                                   rms_eps, fast_hc_);
         profile_end(q, bp_.hc_norm_s);
         ffn(b, M);
         profile_end(q, bp_.ep_moe_s);
-        dsv41_hc::launch_dsv41_hc_post_combine(q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f, rk.streams, m);
+        dsv41_hc::launch_dsv41_hc_post_combine(q, rk.moe_out, rk.streams, rk.post_f, rk.comb_f, rk.streams, m,
+                                               dsv41_hc::D, fast_hc_);
         q.memcpy(rk.pre_prev, rk.pre_f, size_t(M) * kHc * sizeof(float));  // next attention (or the head) lags here
         profile_end(q, bp_.hc_norm_s);
     }
@@ -2606,7 +2617,8 @@ private:
         Rank& rk = ranks[size_t(hr)];
         const size_t first = size_t(M - rows);
         dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams + first * kStream, rk.pre_prev + first * kHc,
-                                                   output_norm, rk.head_in, uint32_t(rows), dsv41_hc::D, rms_eps);
+                                                   output_norm, rk.head_in, uint32_t(rows), dsv41_hc::D, rms_eps,
+                                                   fast_hc_);
         project(q, output_w, rk.head_in, rk.logits, rows);
         if (!logits_selection_active()) launch_argmax_batched(q, rk.logits, rows, kVocab, rk.argmax);
         profile_end(q, bp_.head_s);

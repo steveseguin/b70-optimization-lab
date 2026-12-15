@@ -16,7 +16,7 @@ GPU = "--gpu" in sys.argv
 if GPU:
     sys.argv.remove("--gpu")
 AUDIT = Path(os.environ.get("B70_ZEINFO_AUDIT",
-    "/home/steve/.gemini/antigravity/brain/745ee54f-d29b-4ebf-b1dd-584ff980d2e2/scratch/audit_zeinfo.py"))
+    "/home/steve/.gemini/antigravity/brain/745ee54f-d29b-4ebf-b1dd-584ff980d2e2/scratch/audit_zeinfo.py")).resolve()
 COMMON = ["-std=c++20", "-Wall", "-Wextra", "-Werror", *include_flags()]
 SYCL = ["icpx", *COMMON, "-fsycl", "-O2", "-Wno-overriding-option", "-fp-model=precise",
         "-ffp-contract=off", "-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt"]
@@ -31,11 +31,11 @@ class Wave20NF32Gemm(unittest.TestCase):
         self.exe = self.directory / "w20n"
 
     def compile_test(self, flags):
-        subprocess.run([*flags, str(SOURCE), "-o", self.exe], cwd=self.directory, env=self.env, check=True)
+        subprocess.run([*flags, str(SOURCE), "-o", self.exe], cwd=self.directory, env=self.env, check=True, timeout=600)
 
     def check_cpu(self, flags):
         self.compile_test(["g++", *COMMON, "-DB70_SHARED_HOST_ONLY", "-ffp-contract=off", *flags])
-        out = subprocess.check_output([self.exe], cwd=self.directory, env=self.env, text=True)
+        out = subprocess.check_output([self.exe], cwd=self.directory, env=self.env, text=True, timeout=120)
         print(out, end="", flush=True)
         self.assertIn("CPU checks=88 failures=0", out)
 
@@ -50,7 +50,7 @@ class Wave20NF32Gemm(unittest.TestCase):
         # A real file lets both SYCL compiler passes read the entire TU.
         tu = self.directory / "include.cpp"
         tu.write_text('#include "xe2_dsv41_attn.hpp"\n')
-        subprocess.run([*flags, "-fsyntax-only", tu], cwd=self.directory, env=self.env, check=True)
+        subprocess.run([*flags, "-fsyntax-only", tu], cwd=self.directory, env=self.env, check=True, timeout=120)
 
     def test_host_header(self):
         self.syntax(["g++", *COMMON, "-DB70_SHARED_HOST_ONLY"])
@@ -65,8 +65,8 @@ class Wave20NF32Gemm(unittest.TestCase):
             print(f"SKIPPED .ze_info audit missing {AUDIT}", flush=True)
             return
         name = "MatmulF32EsimdExactKernel"
-        out = subprocess.check_output([sys.executable, "-I", str(AUDIT), self.exe, name],
-                                      cwd=self.directory, env=self.env, text=True)
+        out = subprocess.check_output([sys.executable, str(AUDIT), self.exe, name],
+                                      cwd=self.directory, env=self.env, text=True, timeout=120)
         print(out, end="", flush=True)
         self.assertIn("bad_spills=0", out)
         rows = [line for line in out.splitlines() if name in line]
@@ -81,7 +81,7 @@ class Wave20NF32Gemm(unittest.TestCase):
     def test_gpu(self):
         self.compile_test([*SYCL, "-fsycl-targets=intel_gpu_bmg_g31"])
         self.audit()
-        run = subprocess.run([self.exe], cwd=self.directory, env=self.env, text=True, stdout=subprocess.PIPE)
+        run = subprocess.run([self.exe], cwd=self.directory, env=self.env, text=True, stdout=subprocess.PIPE, timeout=600)
         print(run.stdout, end="", flush=True)
         run.check_returncode()
         self.assertIn("GPU parity=330 failures=0", run.stdout)
