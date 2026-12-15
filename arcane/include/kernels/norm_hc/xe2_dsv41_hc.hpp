@@ -559,6 +559,121 @@ struct PostCombineCollapseRmsNorm : Properties {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Wave-21G single-pass mix (Balanced, opt-in, NOT bit-exact). Uses
+// dot(w, x * r) == r * dot(w, x): x_streams is read once while the group
+// accumulates the row's sum of squares and all 24 dots, then scales by r.
+// Lane l owns token row m0 + l; each of the NSG subgroups owns a contiguous
+// D_FLAT / NSG column slice. w is loaded lane-strided (one coalesced 64-byte
+// row per output) and broadcast per column with select_from_group, so a w
+// element feeds 16 rows. The NSG partial vectors fold in a fixed SLM tree
+// (deterministic run to run), then one subgroup per row runs Sinkhorn.
+// ---------------------------------------------------------------------------
+template<uint32_t NSG>
+struct MixSinglePass : Properties {
+    static constexpr uint32_t kRows = SG;
+    static constexpr uint32_t kAcc = MIX_OUT + 1; // 24 dots + sum of squares
+    static constexpr uint32_t kCols = D_FLAT / NSG;
+    static constexpr uint32_t kStep = SG;
+    static constexpr uint32_t kRed = NSG / 2 * kAcc * SG;
+    static_assert(NSG >= kRows && (NSG & (NSG - 1)) == 0 && kCols % kStep == 0);
+    static_assert(kRows * kAcc <= kRed);
+
+    const float *streams, *fn, *scale, *base;
+    float *pre, *post, *comb;
+    float eps;
+    int iters;
+    uint32_t M;
+    Partials red;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id(), sid = sg.get_group_linear_id();
+        const size_t m0 = size_t(it.get_group(0)) * kRows;
+        const size_t row = sycl::min(m0 + lane, size_t(M) - 1);
+        const uint32_t c0 = sid * kCols;
+        const float* x = streams + row * D_FLAT + c0;
+        const float* w = fn + c0 + lane;
+
+        float acc[kAcc];
+#pragma unroll
+        for (uint32_t o = 0; o < kAcc; ++o) acc[o] = 0.0f;
+        for (uint32_t jb = 0; jb < kCols; jb += kStep) {
+            float xv[kStep];
+#pragma unroll
+            for (uint32_t q4 = 0; q4 < kStep / 4; ++q4) {
+                const auto v = *reinterpret_cast<const sycl::vec<float, 4>*>(x + jb + 4 * q4);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) xv[4 * q4 + e] = v[e];
+            }
+            float wv[MIX_OUT];
+#pragma unroll
+            for (uint32_t o = 0; o < MIX_OUT; ++o) wv[o] = w[o * D_FLAT + jb];
+#pragma unroll
+            for (uint32_t jj = 0; jj < kStep; ++jj) {
+                const float xj = xv[jj];
+                acc[MIX_OUT] = sycl::fma(xj, xj, acc[MIX_OUT]);
+#pragma unroll
+                for (uint32_t o = 0; o < MIX_OUT; ++o)
+                    acc[o] = sycl::fma(xj, sycl::select_from_group(sg, wv[o], jj), acc[o]);
+            }
+        }
+
+        for (uint32_t h = NSG / 2; h >= 1; h /= 2) {
+            if (sid >= h && sid < 2 * h)
+#pragma unroll
+                for (uint32_t o = 0; o < kAcc; ++o) red[((sid - h) * kAcc + o) * SG + lane] = acc[o];
+            it.barrier(sycl::access::fence_space::local_space);
+            if (sid < h)
+#pragma unroll
+                for (uint32_t o = 0; o < kAcc; ++o) acc[o] += red[(sid * kAcc + o) * SG + lane];
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+        if (sid == 0) {
+            const float r = sycl::rsqrt(acc[MIX_OUT] / D_FLAT + kMixRmsEps);
+#pragma unroll
+            for (uint32_t i = 0; i < MIX_OUT; ++i)
+                red[lane * kAcc + i] = (acc[i] * r) * scale[i < S ? 0 : i < 2 * S ? 1 : 2] + base[i];
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (sid < kRows && m0 + sid < M) {
+            const size_t m = m0 + sid;
+            if (lane < 2 * S) {
+                const float sigmoid = 1.0f / (1.0f + sycl::exp(-red[sid * kAcc + lane]));
+                if (lane < S) pre[m * S + lane] = sigmoid + eps;
+                else post[m * S + lane - S] = 2.0f * sigmoid;
+            }
+            comb[m * S * S + lane] = sinkhorn16(sg, red[sid * kAcc + 2 * S + lane], eps, iters);
+        }
+    }
+};
+
+template<uint32_t NSG>
+inline sycl::event launch_mix_single_pass(sycl::queue& q, const float* x, const float* fn, const float* scale,
+                                          const float* base, float* pre, float* post, float* comb, uint32_t M,
+                                          float hc_eps, int iters) {
+    using K = MixSinglePass<NSG>;
+    const size_t groups = (size_t(M) + K::kRows - 1) / K::kRows;
+    return q.submit([&](sycl::handler& h) {
+        Partials red(K::kRed, h);
+        h.parallel_for(sycl::nd_range<1>{groups * NSG * SG, NSG * SG},
+                       K{{}, x, fn, scale, base, pre, post, comb, hc_eps, iters, M, red});
+    });
+}
+
+// Wave-21G Card-4 sweep (B70_W21G_SWEEP=1 in tests/test_dsv41_w21g_hc_dpas_mix_gpu.cpp,
+// incumbent launch_mix_fast vs single pass NSG=32): M=128 35.0 vs 51.4 us (incumbent
+// wins), M=160 58.8 vs 51.8, M=256 65.1 vs 54.3, M=512 162.1 vs 90.1 us. The single pass
+// has a ~48 us per-group floor, so it engages only from M=160. NSG=64 is within 3%
+// at M<=256 and 7% slower at M=512; NSG=16 is slower everywhere.
+inline constexpr uint32_t kMixSinglePassSubgroups = 32;
+inline constexpr uint32_t kMixSinglePassMinM = 160;
+
+inline bool mix_single_pass_ok(sycl::queue& q, const float* x, uint32_t M) {
+    return M >= kMixSinglePassMinM && aligned16(x) &&
+           q.get_device().get_info<sycl::info::device::max_work_group_size>() >= kMixSinglePassSubgroups * SG;
+}
+
 // Only the exact residual/out_streams alias is legal. Check both against all
 // other ranges, including partial overlaps, without rejecting that alias.
 inline void validate_post_combine_collapse_io(
@@ -587,7 +702,8 @@ inline sycl::event launch_dsv41_hc_init_replicate(
 inline sycl::event launch_dsv41_hc_mix_sinkhorn(
     sycl::queue& q, const float* x_streams, const float* w_fn, const float* w_scale, const float* w_base,
     float* out_pre, float* out_post, float* out_c, uint32_t M, uint32_t width = D,
-    float hc_eps = kHcEps, int sinkhorn_iters = kSinkhornIters, bool fast = true) {
+    float hc_eps = kHcEps, int sinkhorn_iters = kSinkhornIters, bool fast = true,
+    bool single_pass_fast = false) {
     detail::validate(q, M, width);
     if (!x_streams || !w_fn || !w_scale || !w_base || !out_pre || !out_post || !out_c ||
         out_pre == out_post || out_pre == out_c || out_post == out_c ||
@@ -596,6 +712,12 @@ inline sycl::event launch_dsv41_hc_mix_sinkhorn(
         out_c == x_streams || out_c == w_fn || out_c == w_scale || out_c == w_base)
         throw std::invalid_argument("invalid DSV41 HC mix buffers");
     detail::validate_sinkhorn_params(hc_eps, sinkhorn_iters);
+    // Wave-21G Balanced opt-in: not bit-exact with the paths below (see
+    // detail::MixSinglePass). Ineligible shapes take the unchanged paths.
+    if (single_pass_fast && detail::mix_single_pass_ok(q, x_streams, M)) {
+        return detail::launch_mix_single_pass<detail::kMixSinglePassSubgroups>(
+            q, x_streams, w_fn, w_scale, w_base, out_pre, out_post, out_c, M, hc_eps, sinkhorn_iters);
+    }
     if (fast) {
         return detail::launch_mix_fast(q, x_streams, w_fn, w_scale, w_base, out_pre, out_post, out_c, M, hc_eps,
                                        sinkhorn_iters);

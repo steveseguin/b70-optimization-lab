@@ -1,0 +1,270 @@
+{
+  "wave": "Wave-21G (Z155) — DeepSeek-V4.1-Flash-1214 Single-Pass HC Mix (Balanced) + 1-Launch 0-ULP Lossless strided wo_a (#440) + Issue #453 BCS Probe + PR #455 Verify Cap",
+  "version": "v2.1g",
+  "label": "arcane-v2.1g",
+  "timestamp_utc": "2026-12-15T20:50:40Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "b1a24dab1eeef64e97c36a0ee9e3b2d9a8c3c09d",
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+    "draft": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+    "cards": "0,1,2,3,4,5",
+    "tp": 6,
+    "ctx": 12288,
+    "kv": "f16",
+    "spec": 5
+  },
+  "binary": {
+    "b70_engine": {
+      "path": "arcane/build/b70_engine",
+      "bytes": 168424416,
+      "sha256": "4007ee6a7afeee735be8f7909b6ad041fd1c7465e529ba6475f52f71e2638ce8"
+    },
+    "arcane_tokenizer": {
+      "path": "arcane/build/arcane_tokenizer",
+      "bytes": 325104,
+      "sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d"
+    },
+    "ze_info_audit": {
+      "zebins": 52,
+      "matched_kernels": 6504,
+      "bad_spills": 0,
+      "new_wave21g_kernels_clean": [
+        "b70::dsv41_hc::detail::MixSinglePass<32u> (zebin 31) grf=128 simd=16 spill=0 priv=0 scratch=0",
+        "b70::dsv41_prefill_fast::woa_1launch::Dsv41LosslessWoA1LaunchKernel<1..8> (zebin 28) grf=128 simd=16 spill=0 priv=0 scratch=0"
+      ]
+    }
+  },
+  "issues_and_prs": {
+    "pr_455": "96d7607138 merged: B70_DSV41_DSPARK_VERIFY_CAP verifier budget control (1..dspark_k_, 255 CPU+ASan checks PASS); live 6x B70 verification recorded below",
+    "issue_453": "b1a24dab1e landed arcane/include/runtime/dsv41_ep_bcs.hpp + arcane/tests/test_dsv41_w21e_ep_bcs_gpu.{cpp,py} (4/4 PASS in 24.073s, 30/30 IPC edges, 1.378x concurrent compute+BCS overlap)",
+    "issue_440": "Resolved cleanly in Wave-21G Track C (1-launch 0-ULP strided Q5_K wo_a M=1..8, +3.24% live Lossless canon mean / +3.76% code)",
+    "issue_373": "DeepSeek-V4.1-Flash-1214 Wave-21G progress commented on #373",
+    "issue_452": "Host-RAM 507 GB UD-Q4_K_XL expert streaming documented as NO-GO on 15 GiB RAM lab host; 100% VRAM residency retained"
+  },
+  "issue_453_ep_bcs_hardware_probe": {
+    "commit": "b1a24dab1e",
+    "test": "arcane/tests/test_dsv41_w21e_ep_bcs_gpu.{cpp,py}",
+    "cards_probed": 6,
+    "queue_groups": "ordinal=0 flags=7 (compute+copy) + ordinal=1 flags=2 numQueues=1 maxMemoryFillPatternSize=1 (dedicated copy-only BCS)",
+    "ipc_edges_validated": "2/2 (2 cards) and 30/30 (6 cards), staged=0, memcmp=0 across 4096x1 / 4099x1 / 259x17, bounded drain PASS",
+    "isolated_6card_median_us": {
+      "4KiB": {"compute": 9.880, "bcs": 8.395},
+      "64KiB": {"compute": 10.962, "bcs": 10.925},
+      "512KiB": {"compute": 26.748, "bcs": 26.813},
+      "4MiB": {"compute": 156.493, "bcs": 167.941},
+      "16MiB": {"compute": 997.744, "bcs": 1020.050}
+    },
+    "concurrent_compute_plus_bcs_overlap": {
+      "6_cards": {
+        "4KiB": "110.225 -> 105.481 us (1.045x)",
+        "64KiB": "103.135 -> 93.965 us (1.098x)",
+        "512KiB": "130.720 -> 94.895 us (1.378x)",
+        "4MiB": "384.072 -> 279.881 us (1.372x)",
+        "16MiB": "1282.401 -> 1161.035 us (1.105x)"
+      },
+      "2_cards": {
+        "512KiB": "102.291 -> 78.085 us (1.310x)",
+        "4.19MiB": "250.976 -> 170.245 us (1.474x)"
+      }
+    },
+    "total_new_gpu_faults": 0
+  },
+  "wave21g_track_a_hc_single_pass": {
+    "author": "Claude Opus 5.5 (xhigh) on Card 4",
+    "header": "arcane/include/kernels/norm_hc/xe2_dsv41_hc.hpp",
+    "test": "arcane/tests/test_dsv41_w21g_hc_dpas_mix_gpu.{cpp,py}",
+    "mechanism": "MixSinglePass<32> using linearity dot(w, x*r) = r * dot(w, x) to read 40 MiB x_streams once; opt-in single_pass_fast=true gated in deepseek41_graph.hpp to Balanced mode (balanced_mode_ && fast_hc_ && hc_dpas_mix_) with M >= 160 & 16B alignment",
+    "card4_abba_us": {
+      "M160": "58.8 -> 51.8 us (1.14x)",
+      "M256": "64.87 -> 54.18 us (1.197x)",
+      "M512": "158.37 -> 90.29 us (1.754x)"
+    },
+    "accuracy": "min_cos=1.000000000, max_abs <= 1.37e-6 (pre 9.54e-7, post 1.37e-6, comb 6.56e-7), deterministic run-to-run, 18/18 kernels grf=128 simd=16 spill=0, W20N gate PASS, TOTAL_NEW_GPU_FAULTS=0"
+  },
+  "wave21g_track_c_lossless_woa_1launch": {
+    "author": "Codex Astra 6.3 (high) + Neon Card-5 GPU gate (resolves #440)",
+    "header": "arcane/include/kernels/quant/xe2_dsv41_woa_strided.hpp",
+    "test": "arcane/tests/test_dsv41_w21g_lossless_woa_gpu.{cpp,py}",
+    "mechanism": "Single-dispatch 0-ULP raw GGML_Q5_K strided wo_a (Dsv41LosslessWoA1LaunchKernel<M>, M=1..8, B70_DSV41_LOSSLESS_STRIDED_WOA_1L=1) eliminating 8-10 project_rows/copy launches; preserves Xe-LPG and non-verify M=8 XMX fallback",
+    "card5_verification": "4/4 OK in 249.971s, 294,912 CPU + ASan/UBSan checks, Xe2 -Werror + Xe-LPG syntax OK, 36/36 GPU 0-ULP memcmp==0 (failures=0), 8/8 kernels grf=128 simd=16 spill=0, TOTAL_NEW_GPU_FAULTS=0",
+    "card5_abba": {
+      "M1_vs_project_rows": "78.018 -> 42.250 us (1.8466x)",
+      "M2_vs_wave20r": "77.658 -> 51.090 us (1.5200x)",
+      "M3_vs_wave20r": "85.861 -> 66.899 us (1.2834x)",
+      "M4_vs_wave20r": "104.131 -> 74.430 us (1.3990x)",
+      "M5_vs_wave20r": "118.011 -> 87.623 us (1.3468x)",
+      "M6_vs_wave20r": "150.258 -> 120.931 us (1.2425x)",
+      "M7_vs_wave20r": "165.787 -> 130.069 us (1.2746x)",
+      "M8_vs_wave20r": "175.717 -> 159.124 us (1.1043x)"
+    }
+  },
+  "step2_graph_wiring_and_audit": {
+    "file": "arcane/src/models/deepseek41_graph.hpp",
+    "auditor": "Gemini 4 Carbon Pro (6bf3d6ab: 0 P0, 0 P1, 4 P2 addressed & re-verified; clean 1-TU mla_moe_tu.o AOT build with 6/7 cached)",
+    "host_cache_isolation": "hc_dpas_mix_bit = (balanced_mode_ && fast_hc_ && hc_dpas_mix_) ? (1 << 23) : 0"
+  },
+  "live_6x_b70_balanced_hc_dpas_mix_abba": {
+    "mode": "balanced --kv f16 --ctx 12288 --spec 5 (B70_DSV41_HC_DPAS_MIX=0/1/1/0)",
+    "arm0_off": {
+      "load_s": 37.55,
+      "p256_tok_s": 1145.21,
+      "p2048_prefill_ms": 1633.38,
+      "p2048_prefill_tok_s": 1253.84,
+      "p8192_prefill_ms": 6770.69,
+      "p8192_prefill_tok_s": 1209.92,
+      "p8192_sha16": "5ea7c6b362685dfe",
+      "canon_mean_tok_s": 98.19,
+      "code_sha16": "9b47f38e7411a482"
+    },
+    "arm1_on": {
+      "load_s": 38.06,
+      "p256_tok_s": 1191.75,
+      "p2048_prefill_ms": 1602.56,
+      "p2048_prefill_tok_s": 1277.96,
+      "p8192_prefill_ms": 6644.05,
+      "p8192_prefill_tok_s": 1232.98,
+      "p8192_sha16": "f664ba33407c5030",
+      "canon_mean_tok_s": 98.13,
+      "code_sha16": "9b47f38e7411a482"
+    },
+    "arm2_on": {
+      "load_s": 37.43,
+      "p256_tok_s": 1182.01,
+      "p2048_prefill_ms": 1607.15,
+      "p2048_prefill_tok_s": 1274.31,
+      "p8192_prefill_ms": 6662.47,
+      "p8192_prefill_tok_s": 1229.57,
+      "p8192_sha16": "f664ba33407c5030",
+      "canon_mean_tok_s": 98.26,
+      "code_sha16": "9b47f38e7411a482"
+    },
+    "arm3_off": {
+      "load_s": 38.16,
+      "p256_tok_s": 1173.45,
+      "p2048_prefill_ms": 1637.98,
+      "p2048_prefill_tok_s": 1250.32,
+      "p8192_prefill_ms": 6803.63,
+      "p8192_prefill_tok_s": 1204.06,
+      "p8192_sha16": "5ea7c6b362685dfe",
+      "canon_mean_tok_s": 98.33,
+      "code_sha16": "9b47f38e7411a482"
+    },
+    "summary": {
+      "intra_arm_reproducible": true,
+      "off_vs_on_canon_zero_ulp": true,
+      "off_p2048_tok_s": 1252.08,
+      "on_p2048_tok_s": 1276.13,
+      "p2048_delta": "+1.92% (-30.82 ms, peak 1277.96)",
+      "off_p8192_tok_s": 1206.98,
+      "on_p8192_tok_s": 1231.28,
+      "p8192_delta": "+2.01% (-133.90 ms, peak 1232.98)",
+      "off_canon_mean_tok_s": 98.26,
+      "on_canon_mean_tok_s": 98.19
+    }
+  },
+  "live_6x_b70_lossless_woa_1l_abba": {
+    "mode": "lossless --kv f16 --ctx 12288 --spec 5 (B70_DSV41_LOSSLESS_STRIDED_WOA_1L=0/1/1/0)",
+    "zero_ulp_all_6_prompts": true,
+    "digests": {
+      "code": "656d6261e889d554",
+      "math": "d1ced34657f571d9",
+      "prose": "59adfd95ae546108",
+      "paris": "70a012834451e580",
+      "p256": "2edb27d86c6814bf",
+      "p2048": "a8972b30e78ac4f5"
+    },
+    "arm0_off_mean_tok_s": 49.55,
+    "arm1_on_mean_tok_s": 51.17,
+    "arm2_on_mean_tok_s": 51.17,
+    "arm3_off_mean_tok_s": 49.58,
+    "off_canon_mean_tok_s": 49.56,
+    "on_canon_mean_tok_s": 51.17,
+    "delta_pct": 3.24,
+    "code_off_vs_on_tok_s": "53.50/53.50 -> 55.48/55.54 (+3.76%)",
+    "math_off_vs_on_tok_s": "60.28/60.35 -> 62.38/62.33 (+3.39%)",
+    "prose_off_vs_on_tok_s": "34.88/34.89 -> 35.66/35.64 (+2.19%)",
+    "paris_off_vs_on_tok_s": "67.49/67.57 -> 69.40/69.31 (+2.70%)"
+  },
+  "live_pr455_verify_cap_balanced": {
+    "cap_3": {"canon_mean_tok_s": 85.29, "code": 95.95, "math": 99.72, "prose": 60.21, "code_sha16": "9b47f38e7411a482"},
+    "cap_4": {"canon_mean_tok_s": 89.78, "code": 101.18, "math": 107.29, "prose": 60.87, "code_sha16": "9b47f38e7411a482"},
+    "cap_5": {"canon_mean_tok_s": 98.07, "code": 108.31, "math": 125.28, "prose": 60.61, "code_sha16": "9b47f38e7411a482"}
+  },
+  "block_profile_mix_off_vs_on": {
+    "p2048_mix_off": {"prefill_tok_s": 1119.77, "hc_norm_s": 0.15299, "ep_moe_s": 0.655678, "mla_attn_s": 0.30194, "wo_ab_s": 0.279241},
+    "p2048_mix_on": {"prefill_tok_s": 1143.25, "hc_norm_s": 0.124562, "ep_moe_s": 0.658408, "mla_attn_s": 0.301447, "wo_ab_s": 0.278952},
+    "p8192_mix_off": {"prefill_tok_s": 1191.14, "hc_norm_s": 0.581028, "ep_moe_s": 2.462288, "mla_attn_s": 1.308875, "wo_ab_s": 1.068764, "qkv_proj_s": 0.721196, "shexp_s": 0.495364, "handoff_engram_s": 0.414017, "select_topk_s": 0.303688, "router_top6_s": 0.158235},
+    "p8192_mix_on": {"prefill_tok_s": 1216.6, "hc_norm_s": 0.469036, "ep_moe_s": 2.449321, "mla_attn_s": 1.314557, "wo_ab_s": 1.073112, "qkv_proj_s": 0.728268, "shexp_s": 0.498087, "handoff_engram_s": 0.40968, "select_topk_s": 0.306879, "router_top6_s": 0.159564},
+    "hc_norm_p2048_delta": "0.152990 -> 0.124562 s (-18.58%)",
+    "hc_norm_p8192_delta": "0.581028 -> 0.469036 s (-19.27%)"
+  },
+  "runtime_checks": {
+    "o_mode_roundtrip_0_1_0": {
+      "lossless0_tok_s": 55.32,
+      "lossless0_sha16": "656d6261e889d554",
+      "balanced_tok_s": 108.2,
+      "balanced_sha16": "9b47f38e7411a482",
+      "lossless_rt_tok_s": 54.84,
+      "lossless_rt_sha16": "656d6261e889d554",
+      "warn_lines": 0
+    },
+    "lossless_spec0": {
+      "code_tok_s": 32.46,
+      "code_sha16": "656d6261e889d554"
+    },
+    "lossless_no_p2p": {
+      "p2p_edges": "0/30",
+      "code_tok_s": 48.07,
+      "code_sha16": "656d6261e889d554"
+    },
+    "hostcache_p2048": {
+      "cold_ms": 1754.49,
+      "hot_ms": 9.93,
+      "restored": 2048,
+      "speedup_x": 176.69,
+      "sha16": "e5ea8b706d624fae",
+      "mode0_miss_restored": 0,
+      "mode1_rehit_restored": 2048
+    }
+  },
+  "reverted_no_gos_waves_21e_21f_21g": [
+    {
+      "wave": "Wave-21E Track A",
+      "author": "Claude Opus 5.5 (xhigh)",
+      "target": "xe2_dsv41_mla_dpas.hpp direct gather-K + barrier cut (3->2 H32, 4->2 H64)",
+      "result": "0-ULP, 26/26 grf=128 spill=0, 0 faults, but 0.780x-0.893x (re-reads K 4x/8x across head groups; H64 SLM 64/64 KiB full); reverted"
+    },
+    {
+      "wave": "Wave-21E Track B",
+      "author": "Kimi K3.1 Pro Highspeed",
+      "target": "xe2_dsv41_attn.hpp 4-pass 8-bit SLM radix histogram TopK",
+      "result": "96/96 0-ULP, 0 spills, 0 faults, but 0.73-0.75x select @ M=6 and 0.20x select / 0.305-0.522x E2E @ M=256/512; reverted"
+    },
+    {
+      "wave": "Wave-21F Track A",
+      "author": "Claude Opus 5.5 (xhigh)",
+      "target": "xe2_dsv41_hc.hpp 0-ULP out_stream_inv_rms in PostCombineCollapseRmsNorm + precomputed_inv_rms",
+      "result": "222/222 0-ULP, 0 spills, 0 faults; Mix 1.49x but PostCombine re-read +22.5 us -> 1.07x combined @ M=512 (<1.25x gate); reverted"
+    },
+    {
+      "wave": "Wave-21F Track B",
+      "author": "Kimi K3.1 Pro Highspeed",
+      "target": "xe2_dsv41_iquant_moe_dpas.hpp GGML_IQ1_M RC16 GateUp NT=2 & unrolled/two-buffer decode",
+      "result": "6/6 0-ULP, 12 kernels 0 spills, 0 faults, but 0.701x prefill / 0.978x @ M=512 / 1.006x @ M=256 / 0.987x @ M=6; reverted"
+    },
+    {
+      "wave": "Wave-21F Track C",
+      "author": "Codex Astra 6.3 + Neon",
+      "target": "dsv41_ep.hpp B70_DSV41_EP_HANDOFF_PUSH=1 posted P2P handoff_owner_state",
+      "result": "144/144 0-ULP, 0 faults, but 1.0158x (2 cards) / 1.0167x (6 cards, 8771 -> 8627 us) (<1.15x gate); reverted"
+    },
+    {
+      "wave": "Wave-21G Track B",
+      "author": "Kimi K3.1 Pro Highspeed",
+      "target": "deepseek41_prefill_fast.hpp 11-mode 2D L2 WG swizzle & axis swap across 7 Q5_K shapes",
+      "result": "280/280 0-ULP, 2,222,172 CPU checks, 140 ABBA comparisons, 9 kernels 0 spills, 0 faults; best wq_b 1.0319x, weighted 1.0000x (<1.05x gate); reverted"
+    }
+  ]
+}

@@ -70,6 +70,7 @@
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 #include "deepseek41_moe_hits.hpp"
 #include "deepseek41_prefill_fast.hpp"
+#include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_dsv41_mla_dpas.hpp"
 #include "dsv41_ep.hpp"
@@ -474,6 +475,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q5k_prefill_v4_ = env_flag("B70_DSV41_Q5K_PREFILL_V4", true);
     bool q5k_prefill_v5_ = env_flag("B70_DSV41_Q5K_PREFILL_V5", true);
     bool lossless_strided_woa_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA", true);
+    bool lossless_strided_woa_1l_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA_1L", true);
+    bool hc_dpas_mix_ = env_flag("B70_DSV41_HC_DPAS_MIX", true);
     bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool q5k_decode_exact_order_ = env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
     bool q5k_dual_shexp_ = env_flag("B70_DSV41_Q5K_DUAL_SHEXP", true);
@@ -1794,7 +1797,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
                      "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d q5k_pf_v4=%d ll_strided_woa=%d dual_sh_pf=%d moe_w20w_pf=%d fuse_derope=%d topk_dpas=%d hc_fuse=%d "
                      "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d "
-                     "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d q5k_v5=%d ep_pf_peer_first=%d ep_vec4_comb=%d\n",
+                     "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d q5k_v5=%d ep_pf_peer_first=%d ep_vec4_comb=%d hc_dpas_mix=%d ll_woa_1l=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1820,7 +1823,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ep_comm->prepack_meta_enabled()), int(ep_comm->early_slotmap_enabled()),
                      int(q5k_dual_sh_v4_), int(rms_pack_fuse_), int(f32_dpas_), int(f32_dpas_slm_),
                      int(q5k_prefill_v5_), int(ep_comm->prefill_peer_first_enabled()),
-                     int(ep_comm->vec4_combine_enabled()));
+                     int(ep_comm->vec4_combine_enabled()), int(hc_dpas_mix_), int(lossless_strided_woa_1l_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -2100,6 +2103,13 @@ private:
             dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, attn, attn_hf, size_t(M) * kQDim);
             dsv41_fast::launch_dsv41_q8p_fp16_grouped_wo_a(q, wo_a.ptr, attn_hf, cat_hf, M);
             project_half(q, wo_b, cat_hf, out, M);
+            return;
+        }
+        if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_1l_ && M >= 1 && M <= 8 &&
+            wo_a.type == GGML_Q5_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
+            wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
+            pf::launch_dsv41_lossless_strided_woa_1launch_q5k(q, wo_a.ptr, attn, cat, M)) {
+            project(q, wo_b, cat, out, M);
             return;
         }
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_ && M >= 2 && M <= 8 &&
@@ -2864,8 +2874,10 @@ private:
             profile_end(q, bp_.handoff_engram_s);
         }
         // Attention sublayer: own mix, collapse with the lagged pre (identity at block 0), post with own post / C.
+        const bool hc_single_pass = balanced_mode_ && fast_hc_ && hc_dpas_mix_;
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, rk.pre_a,
-                                               rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters, fast_hc_);
+                                               rk.post_a, rk.comb_a, m, dsv41_hc::D, hc_eps, hc_iters, fast_hc_,
+                                               hc_single_pass);
         if (!attn_collapsed) {
             dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_prev, b.attn_norm, rk.cur, m,
                                                        dsv41_hc::D, rms_eps, fast_hc_);
@@ -2881,13 +2893,13 @@ private:
             // Attention collapse_rmsnorm already consumed rk.pre_prev; write FFN pre directly there (drops q.memcpy).
             dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base,
                                                    rk.pre_prev, rk.post_f, rk.comb_f, m, dsv41_hc::D,
-                                                   hc_eps, hc_iters, fast_hc_);
+                                                   hc_eps, hc_iters, fast_hc_, hc_single_pass);
         } else {
             dsv41_hc::launch_dsv41_hc_post_combine(q, rk.attn_out, rk.streams, rk.post_a, rk.comb_a, rk.streams, m,
                                                    dsv41_hc::D, fast_hc_);
             dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, rk.streams, b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base,
                                                    rk.pre_f, rk.post_f, rk.comb_f, m, dsv41_hc::D,
-                                                   hc_eps, hc_iters, fast_hc_);
+                                                   hc_eps, hc_iters, fast_hc_, hc_single_pass);
             dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, rk.streams, rk.pre_a, b.ffn_norm, rk.cur, m, dsv41_hc::D,
                                                        rms_eps, fast_hc_);
         }
@@ -3450,11 +3462,12 @@ public:
         const int moe_gu_nt2_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.w21a_gu_nt2) ? (1 << 20) : 0;
         const int f32_dpas_bit = (balanced_mode_ && f32_dpas_) ? (1 << 21) : 0;
         const int f32_dpas_slm_bit = (balanced_mode_ && f32_dpas_ && f32_dpas_slm_) ? (1 << 22) : 0;
+        const int hc_dpas_mix_bit = (balanced_mode_ && fast_hc_ && hc_dpas_mix_) ? (1 << 23) : 0;
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
                       moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit |
                       topk_dpas_bit | mla_splitk_bit | mla_h64_bit | moe_gu_nt2_bit | f32_dpas_bit |
-                      f32_dpas_slm_bit;
+                      f32_dpas_slm_bit | hc_dpas_mix_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
