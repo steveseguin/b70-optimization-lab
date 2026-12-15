@@ -946,6 +946,55 @@ inline bool valid_q5k_decode_io(const void* W, size_t w_bytes, const void* x, co
     return !ranges_overlap_bytes(y, yb, W, w_bytes) && !ranges_overlap_bytes(y, yb, x, xb);
 }
 
+// Wave-20S Track C. X is FP16, SX holds the original FP32 sum of each
+// 32-element block. Both 2D surfaces need a 64-byte base for every group.
+// K >= 512 keeps SX >= 64 B wide; x_pitch % 128 keeps SX row pitch >= 16 B aligned.
+inline bool valid_q5k_decode_hf_io(const void* W, size_t w_bytes, const void* x_hf, const void* sx, const void* y,
+                                   int M, int N, int K, int x_pitch, int y_pitch, int groups = 1) noexcept {
+    if (!W || !x_hf || !sx || !y || (uintptr_t(W) & 15u) ||
+        ((uintptr_t(x_hf) | uintptr_t(sx) | uintptr_t(y)) & 63u) ||
+        M < 1 || M > 8 || N < 16 || N % 16 || K < 512 || K % 256 || groups < 1 ||
+        (groups > 1 && K % 512) || groups > x_pitch / K || groups > y_pitch / N ||
+        x_pitch % 128 || y_pitch % 4 || size_t(x_pitch) > kMax2dBytes / 2u ||
+        size_t(y_pitch) > SIZE_MAX / sizeof(float) / size_t(M))
+        return false;
+    // The pitch checks bound groups * N and M * x_pitch. Divide before
+    // comparing the weight extent so a large shape cannot wrap the product.
+    if (w_bytes / kQ5KTileBytes / size_t(K / 256) < size_t(groups) * size_t(N / 16)) return false;
+    const size_t xe = size_t(M) * size_t(x_pitch);
+    const std::pair<const void*, size_t> spans[] = {
+        {W, w_bytes}, {x_hf, xe * 2u}, {sx, xe / 32u * sizeof(float)}, {y, size_t(M) * y_pitch * sizeof(float)}};
+    for (int i = 0; i < 4; ++i) {
+        const auto [p, bytes] = spans[i];
+        if (bytes > UINTPTR_MAX - uintptr_t(p)) return false;
+        for (int j = 0; j < i; ++j)
+            if (dsv41_ep::ranges_overlap_bytes(p, bytes, spans[j].first, spans[j].second)) return false;
+    }
+    return true;
+}
+
+// Card 5 pack + kernel ABBA: sh_down wins at small M, wo_b clears 1.08x
+// at M=4 but misses at M=1. Keep wq_b and unmeasured projections on FP32 X.
+inline bool can_dsv41_q5k_decode_hf(int type, const void* W, int M, int N, int K, bool exact_order = true) noexcept {
+    (void)exact_order;
+#ifdef B70_XE_LPG
+    (void)type; (void)W; (void)M; (void)N; (void)K;
+    return false;
+#else
+    return type == int(GGML_Q5_K) && W && !(uintptr_t(W) & 15u) && M >= 1 && M <= 8 && N == 5120 &&
+           (K == 2304 || (K == 8192 && M >= 4));
+#endif
+}
+
+inline bool can_dsv41_q5k_grouped_woa_decode_hf(int type, const void* w_woa_q5k, int M) noexcept {
+#ifdef B70_XE_LPG
+    (void)type; (void)w_woa_q5k; (void)M;
+    return false;
+#else
+    return type == int(GGML_Q5_K) && w_woa_q5k && !(uintptr_t(w_woa_q5k) & 15u) && M >= 1 && M <= 8;
+#endif
+}
+
 inline bool can_dsv41_q5k_decode(int type, const void* W, int M, int N, int K, bool exact_order = true) noexcept {
 #ifdef B70_XE_LPG
     (void)type; (void)W; (void)M; (void)N; (void)K; (void)exact_order;
@@ -1867,6 +1916,135 @@ inline void launch_dsv41_q5k_decode_cfg(sycl::queue& q, const uint8_t* W, const 
             w, X, Y, M, N, K, x_pitch, y_pitch}));
 }
 
+// Prepacked small-M Q5_K decode. Arithmetic and ascending-tid reduction match
+// EsimdDsv41Q5KDecodeKernel; only X conversion and per-32 sums are hoisted.
+template<int RC, int WG_N, int WG_K, bool GROUPED>
+struct EsimdDsv41Q5KDecodeHfKernel {
+    static_assert((RC == 4 || RC == 8) && WG_N >= 1 && WG_K >= 1 && WG_K <= 16);
+    static constexpr uint32_t RED = WG_K > 1 ? uint32_t(WG_N * WG_K) * RC * 64u : 0u;
+    static_assert(RED <= 16u * 1024u);
+
+    using hf = sycl::half;
+    const uint32_t* W;
+    const hf* X;
+    const float* SX;
+    float* Y;
+    int M, N, K, x_pitch, y_pitch;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace dp = dense_kquant_iq4xs_dpas;
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        if constexpr (RED > 0) es::slm_init<RED>();
+        const int lane = int(it.get_local_id(0)), tid = int(it.get_local_id(1));
+        const int ntiles = N / 16, n_wg = (ntiles + WG_N - 1) / WG_N, nb = K / 256;
+        int gn = int(it.get_group(0)), g = 0;
+        if constexpr (GROUPED) {
+            g = gn / n_wg;
+            gn %= n_wg;
+        }
+        const int tile = gn * WG_N + lane;
+        const uint32_t* Wg = W + size_t(g) * size_t(ntiles) * size_t(nb) * (kQ5KTileBytes / 4u);
+        const hf* xp = X + size_t(g) * K;
+        const float* sp = SX + size_t(g) * (K / 32);
+        const unsigned mh = unsigned(M - 1);
+        const unsigned xw = unsigned(K * 2 - 1), xpitch = unsigned(x_pitch * 2 - 1);
+        const unsigned sw = unsigned(K / 32 * 4 - 1), spitch = unsigned(x_pitch / 32 * 4 - 1);
+
+        es::simd<float, RC * 16> acc = 0.0f;
+        #pragma nounroll
+        for (int base = 0; base < nb; base += WG_K) {
+            const int b = base + tid;
+            if (b >= nb || tile >= ntiles) continue;
+            const uint32_t* tp = Wg + (size_t(tile) * nb + b) * (kQ5KTileBytes / 4u);
+            auto hdr = dp::load_stream_cached<uint32_t, 64>(tp);
+            auto qh = dp::load_stream_cached<uint32_t, 128>(tp + 64u);
+            es::simd<float, RC * 8> sxv =
+                esx::lsc_load_2d<float, 8, RC, 1, false, false>(sp, sw, mh, spitch, b * 8, 0);
+            #pragma nounroll
+            for (int grp = 0; grp < 4; ++grp) {
+                es::simd<hf, RC * 16> a0[2], a1[2];
+                es::simd<float, RC> sx[2];
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int k0 = b * 256 + grp * 64 + sub * 32;
+                    a0[sub] = esx::lsc_load_2d<hf, 16, RC, 1, false, false>(xp, xw, mh, xpitch, k0, 0);
+                    a1[sub] = esx::lsc_load_2d<hf, 16, RC, 1, false, false>(xp, xw, mh, xpitch, k0 + 16, 0);
+                    sx[sub] = sxv.template select<RC, 8>(grp * 2 + sub);
+                }
+                auto qw = dp::load_stream_cached<uint32_t, 128>(tp + 192u + uint32_t(grp) * 128u);
+                es::simd<float, 16> d1, dm1, d2, dm2;
+                dp::decode_k45_scales_16(hdr, grp, d1, dm1, d2, dm2);
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int sb = grp * 2 + sub, nsh = sub * 4;
+                    es::simd<hf, 256> bw;
+                    dp::unpack_k45_vnni_16<true>(
+                        qw.template select<16, 1>(0), qw.template select<16, 1>(16),
+                        qw.template select<16, 1>(32), qw.template select<16, 1>(48),
+                        qh.template select<16, 1>(0), qh.template select<16, 1>(16),
+                        qh.template select<16, 1>(32), qh.template select<16, 1>(48), nsh, sb, bw);
+                    es::simd<float, RC * 16> s = es::xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0[sub]);
+                    dp::unpack_k45_vnni_16<true>(
+                        qw.template select<16, 1>(64), qw.template select<16, 1>(80),
+                        qw.template select<16, 1>(96), qw.template select<16, 1>(112),
+                        qh.template select<16, 1>(64), qh.template select<16, 1>(80),
+                        qh.template select<16, 1>(96), qh.template select<16, 1>(112), nsh, sb, bw);
+                    s = es::xmx::dpas<8, RC, float>(s, bw, a1[sub]);
+                    dp::scale_bias_acc_rc<RC>(acc, s, sub ? d2 : d1, sub ? dm2 : dm1, sx[sub]);
+                }
+            }
+        }
+
+        const int n0 = tile * 16;
+        float* yp = Y + size_t(g) * N;
+        if constexpr (WG_K == 1) {
+            if (tile < ntiles)
+                for (int m = 0; m < M; ++m)
+                    es::block_store<float, 16>(yp + size_t(m) * y_pitch + n0, acc.template select<16, 1>(m * 16));
+        } else {
+            constexpr uint32_t STRIDE = RC * 64u;
+            const uint32_t slice = uint32_t(lane * WG_K) * STRIDE;
+            es::slm_block_store<float, 64>(slice + uint32_t(tid) * STRIDE, acc.template select<64, 1>(0));
+            if constexpr (RC == 8)
+                es::slm_block_store<float, 64>(slice + uint32_t(tid) * STRIDE + 256u, acc.template select<64, 1>(64));
+            es::barrier();
+            if (tile >= ntiles) return;
+            for (int m = tid; m < M; m += WG_K) {
+                es::simd<float, 16> sum = es::slm_block_load<float, 16>(slice + uint32_t(m) * 64u);
+                #pragma unroll
+                for (int t = 1; t < WG_K; ++t)
+                    sum += es::slm_block_load<float, 16>(slice + uint32_t(t) * STRIDE + uint32_t(m) * 64u);
+                es::block_store<float, 16>(yp + size_t(m) * y_pitch + n0, sum);
+            }
+        }
+    }
+};
+
+template<int WG_N, int WG_K, bool GROUPED = false>
+inline bool launch_dsv41_q5k_decode_hf_cfg(sycl::queue& q, const uint8_t* W, const sycl::half* X,
+                                           const float* SX, float* Y, int M, int N, int K, int G,
+                                           int x_pitch, int y_pitch) {
+    if (!q.is_in_order() || (GROUPED ? G < 1 : G != 1) || N < 16 || K < 512 ||
+        !valid_q5k_decode_hf_io(W, size_t(G) * size_t(N / 16) * size_t(K / 256) * kQ5KTileBytes,
+                                X, SX, Y, M, N, K, x_pitch, y_pitch, G))
+        return false;
+    const size_t n_wg = size_t((N / 16 + WG_N - 1) / WG_N) * size_t(G);
+    const sycl::nd_range<2> grid({n_wg * WG_N, WG_K}, {size_t(WG_N), size_t(WG_K)});
+    const auto* w = reinterpret_cast<const uint32_t*>(W);
+    if (M <= 4)
+        prof_emit(q.parallel_for(grid, EsimdDsv41Q5KDecodeHfKernel<4, WG_N, WG_K, GROUPED>{
+            w, X, SX, Y, M, N, K, x_pitch, y_pitch}));
+    else
+        prof_emit(q.parallel_for(grid, EsimdDsv41Q5KDecodeHfKernel<8, WG_N, WG_K, GROUPED>{
+            w, X, SX, Y, M, N, K, x_pitch, y_pitch}));
+    return true;
+}
+
 // Wave-20P: X loaded and FP16-converted once per (K block, grp, sub) and fed to
 // both the gate and the up tiles. Each projection's per-tile arithmetic and the
 // ascending-tid reduction are EsimdDsv41Q5KDecodeKernel's, so sum_g / sum_u equal
@@ -2191,6 +2369,45 @@ inline bool try_launch_dsv41_q5k_grouped_woa_decode(sycl::queue& q, const void* 
         launch_dsv41_q5k_decode_cfg<2, 8, true>(q, W, attn_f32, cat_f32, M, kWoaN, kWoaK, kWoaGroups, kWoaXPitch,
                                                 kWoaYPitch);
     return true;
+#endif
+}
+
+// Wave-20S. Match the existing decode split for each order so the K-block
+// reduction (including the balanced split) stays bit-exact across M.
+inline bool try_launch_dsv41_q5k_decode_hf(sycl::queue& q, const void* w_q5k, const sycl::half* x_hf,
+                                           const float* sx_f32, float* out_f32, int M, int N, int K,
+                                           bool exact_order = true) {
+#ifdef B70_XE_LPG
+    (void)q; (void)w_q5k; (void)x_hf; (void)sx_f32; (void)out_f32; (void)M; (void)N; (void)K; (void)exact_order;
+    return false;
+#else
+    if (!can_dsv41_q5k_decode_hf(GGML_Q5_K, w_q5k, M, N, K, exact_order)) return false;
+    const Q5KDecodeCfg c = q5k_decode_cfg(N, K, exact_order);
+    const auto* W = static_cast<const uint8_t*>(w_q5k);
+    auto run = [&]<int WN, int WK>() {
+        return launch_dsv41_q5k_decode_hf_cfg<WN, WK>(q, W, x_hf, sx_f32, out_f32, M, N, K, 1, K, N);
+    };
+    if (c.wg_n == 4 && c.wg_k == 2) return run.template operator()<4, 2>();
+    if (c.wg_n == 2 && c.wg_k == 4) return run.template operator()<2, 4>();
+    if (c.wg_n == 1 && c.wg_k == 5) return run.template operator()<1, 5>();
+    return false;
+#endif
+}
+
+inline bool try_launch_dsv41_q5k_grouped_woa_decode_hf(sycl::queue& q, const void* w_woa_q5k,
+                                                       const sycl::half* attn_hf, const float* attn_sx,
+                                                       float* cat_f32, int M, bool exact_order = true) {
+#ifdef B70_XE_LPG
+    (void)q; (void)w_woa_q5k; (void)attn_hf; (void)attn_sx; (void)cat_f32; (void)M; (void)exact_order;
+    return false;
+#else
+    if (!can_dsv41_q5k_grouped_woa_decode_hf(GGML_Q5_K, w_woa_q5k, M)) return false;
+    const auto* W = static_cast<const uint8_t*>(w_woa_q5k);
+    if (exact_order)
+        return launch_dsv41_q5k_decode_hf_cfg<1, kWoaDecodeWgK, true>(
+            q, W, attn_hf, attn_sx, cat_f32, M, kWoaN, kWoaK, kWoaGroups, kWoaXPitch, kWoaYPitch);
+    return launch_dsv41_q5k_decode_hf_cfg<2, 8, true>(
+        q, W, attn_hf, attn_sx, cat_f32, M, kWoaN, kWoaK, kWoaGroups, kWoaXPitch, kWoaYPitch);
 #endif
 }
 
