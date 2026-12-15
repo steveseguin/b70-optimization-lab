@@ -21,6 +21,9 @@
 //   B70_DSV41_EP_PREPACK_META=0 prepares peer metadata after the phase and activation waits.
 //   B70_DSV41_EP_EARLY_SLOTMAP=0 uploads large direct slot maps after the experts.
 //   B70_DSV41_EP_PARALLEL_PULL=0 pairs each pull with its local expert submission.
+//   B70_DSV41_EP_PREFILL_PEER_FIRST=0 disables peer-first prepared dispatch at M >= 128
+//   unless B70_DSV41_EP_PEER_FIRST=1 explicitly requests it at every M.
+//   B70_DSV41_EP_VEC4_COMBINE=0 forces scalar loads in the device slot-table combine.
 //   B70_DSV41_EP_LARGE_DIRECT_COMBINE=0 restores the gather above 96 slots.
 //   Queues sharing one SYCL context (the --single-card 6-queue test) use direct device copies unless mode 0.
 //   Pull model: the producer stages into its OWN exported exchange region (dedicated zeMemAllocDevice BO, so
@@ -340,6 +343,22 @@ inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float*
     if (!expert_ids || !weights) throw std::invalid_argument("build_ep6_route_plan: null ids or weights");
     Ep6RoutePlan plan;
     plan.M = M;
+    // Estimate prefill skew from a small prefix instead of a full counting
+    // pass. Reserve with 50% headroom, capped at the entire batch per rank.
+    // This is only a capacity hint. The ordered loop validates every ID and
+    // grows any underestimated rank, including ranks absent from the prefix.
+    if (M >= 128) {
+        constexpr size_t sample = 16 * kTopK;
+        std::array<size_t, kEpRanks> counts{};
+        for (size_t i = 0; i < sample; ++i) {
+            const int32_t id = expert_ids[i];
+            if (id < 0 || id >= kTotalExperts) break;
+            ++counts[place ? place->rank_of[id] : id / kExpertsPerRank];
+        }
+        const size_t slots = size_t(M) * kTopK;
+        for (int r = 0; r < kEpRanks; ++r)
+            plan.rank_hits[r].reserve(std::min(slots, counts[r] * slots * 3 / (2 * sample)));
+    }
     for (int m = 0; m < M; ++m) {
         for (int k = 0; k < kTopK; ++k) {
             const size_t i = static_cast<size_t>(m) * kTopK + static_cast<size_t>(k);
@@ -442,6 +461,22 @@ inline bool target_gpu_route_from_env(bool gpu_route) noexcept {
 }
 
 namespace detail {
+inline constexpr bool ep6_peers_first(bool prepared, int M, bool peer_first, bool prefill_peer_first) noexcept {
+    return prepared && (peer_first || (prefill_peer_first && M >= 128));
+}
+
+// A pre-export has already been fenced by pre_ev or the owner queue drain.
+// Otherwise the first direct reader must fence BOTH a fresh FP32 copy and a
+// previously enqueued FP16 pack. Never publish readiness if the wait throws.
+template <class Queue>
+inline void ensure_ep6_export(Queue& qo, bool& exported, bool fp16_x_pull,
+                              void* dst, const float* src, size_t bytes) {
+    if (exported) return;
+    if (!fp16_x_pull) qo.memcpy(dst, src, bytes);
+    qo.wait_and_throw();
+    exported = true;
+}
+
 inline size_t check_combine(const float* slots, const float* shexp, float* dst, int M, int D, int top_k) {
     if (M < 1 || D < 1 || !slots || !dst)
         throw std::invalid_argument("EP6 combine: null pointer or empty shape");
@@ -530,6 +565,52 @@ inline void pack_ep6_direct_slots(const Ep6RoutePlan& plan, Set set) {
         }
     }
 }
+
+namespace detail {
+// Diagnostic gathers need only token/slot coordinates. Host routing appends
+// hits in slot order, so replaying the large map recovers their rank-local order.
+inline Ep6RoutePlan ep6_gather_plan_from_slots(const uint16_t* map, int M, int top_k) {
+    Ep6RoutePlan plan;
+    plan.M = M;
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < top_k; ++k) {
+            const uint16_t e = map[size_t(m) * top_k + k];
+            auto& hits = plan.rank_hits.at(e & 7u);
+            if (hits.size() != size_t(e >> 3)) throw std::logic_error("EP6 gather: inconsistent hit order");
+            hits.push_back({m, k, 0, 0.f});
+        }
+    }
+    return plan;
+}
+
+// Each rank's required spans are nested prefixes. Validate every slot, then
+// check the longest prefix once per active rank, including unaligned fallbacks.
+template <class Wire>
+inline bool check_ep6_ptr_inputs(const Wire* const (&ptrs)[kEpRanks], const uint16_t* map, size_t slots,
+                                 const uint16_t* device_map, const float* shexp, float* out,
+                                 int D, size_t bytes, bool allow_vec4) {
+    std::array<size_t, kEpRanks> rows{};
+    for (size_t s = 0; s < slots; ++s) {
+        const uint16_t e = map[s];
+        const int r = int(e & 7u);
+        const size_t h = size_t(e >> 3);
+        if (r >= kEpRanks || h >= slots) throw std::invalid_argument("EP6 pointer combine: invalid rank or hit");
+        rows[r] = std::max(rows[r], h + 1);
+    }
+    const size_t row_bytes = checked_mul(size_t(D), sizeof(Wire), "EP6 pointer combine row overflow");
+    const auto aligned16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
+    bool vec4 = allow_vec4 && D % 4 == 0 && aligned16(shexp) && aligned16(out);
+    for (int r = 0; r < kEpRanks; ++r) {
+        if (!rows[r]) continue;
+        const size_t span = checked_mul(rows[r], row_bytes, "EP6 pointer combine span overflow");
+        if (!ptrs[r] || ranges_overlap_bytes(ptrs[r], span, out, bytes) ||
+            ranges_overlap_bytes(ptrs[r], span, device_map, slots * sizeof(uint16_t)))
+            throw std::invalid_argument("EP6 pointer combine: missing or overlapping active rank buffer");
+        vec4 &= aligned16(ptrs[r]);
+    }
+    return vec4;
+}
+}  // namespace detail
 
 struct EpDirectSlotMap96 {
     uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
@@ -936,14 +1017,13 @@ inline sycl::event launch_direct_combine_ptr(
     const detail::EpWire<HalfWire>* p2, const detail::EpWire<HalfWire>* p3,
     const detail::EpWire<HalfWire>* p4, const detail::EpWire<HalfWire>* p5, const float* shexp,
     float* out, const uint16_t* d_slot_map, const uint16_t* host_slot_map,
-    int M, int D, int max_M) {
+    int M, int D, int max_M, bool allow_vec4 = env_flag_on_default_true("B70_DSV41_EP_VEC4_COMBINE")) {
     static_assert(TopK == kTopK || TopK == kDsparkTopK);
     detail::require(q.is_in_order(), "EP6 pointer combine: queue must be in-order");
     detail::require(M >= 1 && M <= max_M && D >= 1 && out && d_slot_map && host_slot_map,
                     "EP6 pointer combine: invalid shape or null pointer");
     const size_t slots = checked_mul(size_t(M), TopK, "EP6 pointer combine slot overflow");
     const size_t slot_bytes = checked_mul(slots, sizeof(uint16_t), "EP6 pointer combine map overflow");
-    const size_t row_bytes = checked_mul(size_t(D), sizeof(*p0), "EP6 pointer combine row overflow");
     const size_t bytes = checked_mul(checked_mul(size_t(M), size_t(D), "EP6 pointer combine overflow"),
                                      sizeof(float), "EP6 pointer combine byte overflow");
     detail::require(!ranges_overlap_bytes(shexp, shexp ? bytes : 0, out, bytes) &&
@@ -951,20 +1031,8 @@ inline sycl::event launch_direct_combine_ptr(
                     !ranges_overlap_bytes(d_slot_map, slot_bytes, out, bytes),
                     "EP6 pointer combine: overlapping shexp, slot map or output");
     const detail::EpWire<HalfWire>* rank_ptrs[kEpRanks] = {p0, p1, p2, p3, p4, p5};
-    const auto aligned16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
-    bool vec4 = D % 4 == 0 && aligned16(shexp) && aligned16(out);
-    for (size_t s = 0; s < slots; ++s) {
-        const uint16_t e = host_slot_map[s];
-        const int r = int(e & 7u);
-        const size_t h = size_t(e >> 3);
-        detail::require(r < kEpRanks && h < slots, "EP6 pointer combine: invalid rank or hit");
-        const auto* pr = rank_ptrs[r];
-        const size_t need_bytes = checked_mul(h + 1, row_bytes, "EP6 pointer combine span overflow");
-        detail::require(pr && !ranges_overlap_bytes(pr, need_bytes, out, bytes) &&
-                        !ranges_overlap_bytes(pr, need_bytes, d_slot_map, slot_bytes),
-                        "EP6 pointer combine: missing or overlapping active rank buffer");
-        vec4 &= (reinterpret_cast<uintptr_t>(pr) & (4 * sizeof(*pr) - 1)) == 0;
-    }
+    const bool vec4 = detail::check_ep6_ptr_inputs(rank_ptrs, host_slot_map, slots, d_slot_map,
+                                                   shexp, out, D, bytes, allow_vec4);
     const size_t n_items = bytes / sizeof(float) / (vec4 ? 4 : 1);
     constexpr size_t wg = 256;
     detail::require(n_items <= SIZE_MAX - (wg - 1), "EP6 pointer combine: grid overflow");
@@ -1642,6 +1710,8 @@ public:
     // Borrowed only while on_owner_ready submits work on the in-order owner queue.
     const sycl::half* active_owner_x_hf() const noexcept { return active_owner_x_hf_; }
     bool parallel_pull_enabled() const noexcept { return parallel_pull_; }
+    bool prefill_peer_first_enabled() const noexcept { return prefill_peer_first_; }
+    bool vec4_combine_enabled() const noexcept { return vec4_combine_; }
     bool large_direct_combine_enabled() const noexcept { return large_direct_combine_; }
     bool direct_combine_enabled() const noexcept { return direct_combine_; }
     bool async_combine_enabled() const noexcept { return async_combine_; }
@@ -1904,6 +1974,10 @@ public:
     // output is non-null. Staged exchanges always require FP32 hit rows.
     // Peer preparation may precede the phase fence. It may use the host hits
     // and rank-local metadata only, never activation or hit buffers.
+    // Prepared peers may run before on_owner_ready and cannot depend on shared
+    // output. The graph's rk.cur, Q5_K scratch and rk.sh_out are separate from
+    // the communication allocation. shared() may only READ active_owner_x_hf()
+    // while peers pull that same phase's off_norm_x_ into their own storage.
     template <class Fn, class OnOwnerReady, class PrepareRank>
     Ep6RoutePlan exchange_moe_ep6_prepared(int owner_rank, int M, const float* owner_norm_x_dev, const int32_t* host_ids,
                                            const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
@@ -2016,6 +2090,9 @@ public:
                     }
                 }
                 last_exchange_was_gpu_ = false;
+            } else if (size_t(last_exchange_M_) * last_exchange_topk_ > kDirectCombineMaxSlots) {
+                last_exchange_plan_ = detail::ep6_gather_plan_from_slots(
+                    host_slot_map_.data(), last_exchange_M_, last_exchange_topk_);
             }
             const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
             auto& qo = q(owner_rank);
@@ -2346,12 +2423,7 @@ private:
         const auto remote_x = [&](int r) { return own(r) + x_off; };
         const auto prepare = [&](int r) {
             if (peer_ok_[r][owner_rank]) {
-                if (exported) return;
-                if (!fp16_x_pull) {
-                    qo.memcpy(own(owner_rank) + x_off, owner_norm_x_dev, nb);
-                }
-                qo.wait_and_throw();
-                exported = true;
+                detail::ensure_ep6_export(qo, exported, fp16_x_pull, own(owner_rank) + x_off, owner_norm_x_dev, nb);
             } else if (nb_x > stage_bytes_) {
                 // Complete oversized transfers and drain any prior pageable upload on q(r) before staged copy.
                 q(r).wait_and_throw();
@@ -2461,7 +2533,7 @@ private:
             if (overlap_) {
                 // Legacy target and DSpark callbacks expect owner-ready before
                 // any local run. Prepared peers need only read-only activations.
-                const bool peers_first = Prepared && peer_first_;
+                const bool peers_first = detail::ep6_peers_first(Prepared, M, peer_first_, prefill_peer_first_);
                 if (!peers_first) owner_ready();
                 // A local expert can wait for pageable metadata on its in-order
                 // queue. Start every direct DMA before the first such wait.
@@ -2509,7 +2581,8 @@ private:
                     }
                     return launch_direct_combine_ptr<TopK, HalfWire>(
                         qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
-                        owner_shexp_dev, owner_out_dev, d_slot_map, host_slot_map_.data(), M, kEmbd, max_M_);
+                        owner_shexp_dev, owner_out_dev, d_slot_map, host_slot_map_.data(), M, kEmbd, max_M_,
+                        vec4_combine_);
                 };
                 const sycl::event cev = use_fp16_out ? launch.template operator()<true>()
                                                     : launch.template operator()<false>();
@@ -2520,7 +2593,11 @@ private:
                     qo.wait_and_throw();
                 }
                 last_exchange_phase_ = ph;
-                last_exchange_plan_ = plan;
+                // Large direct exchanges already retain the map until the next
+                // exchange invalidates last_exchange_owner_ before repacking.
+                // Avoid copying up to 3072 hits just for last_gather_dev().
+                if (!large) last_exchange_plan_ = plan;
+                last_exchange_M_ = M;
                 last_exchange_owner_ = owner_rank;
                 last_exchange_topk_ = TopK;
                 last_exchange_half_out_ = use_fp16_out;
@@ -2593,6 +2670,8 @@ private:
     const bool early_slotmap_ = env_flag_on_default_true("B70_DSV41_EP_EARLY_SLOTMAP");
     // Wave-20J 6x B70 ablation: peer_first=1 regressed decode -2.0% by delaying rank-0 shared_expert.
     const bool peer_first_ = env_flag("B70_DSV41_EP_PEER_FIRST", false);
+    const bool prefill_peer_first_ = env_flag_on_default_true("B70_DSV41_EP_PREFILL_PEER_FIRST");
+    const bool vec4_combine_ = env_flag_on_default_true("B70_DSV41_EP_VEC4_COMBINE");
     const sycl::half* active_owner_x_hf_ = nullptr;
     const bool parallel_pull_ = env_flag_on_default_true("B70_DSV41_EP_PARALLEL_PULL");
     const bool large_direct_combine_ = env_flag_on_default_true("B70_DSV41_EP_LARGE_DIRECT_COMBINE");

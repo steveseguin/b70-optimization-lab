@@ -1,0 +1,389 @@
+{
+  "wave": "Wave-21D (Z152) \u2014 DeepSeek-V4.1-Flash-1214 EP6 Prefill Peer-First & Combine Hygiene + Opt-In Q5_K V5 (`wq_a`) + PR #451",
+  "version": "v2.1d",
+  "label": "arcane-v2.1d",
+  "timestamp_utc": "2026-12-15T19:16:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "b10cc7a98f897dbf7226fa9c655995ca0eabac54",
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+    "draft": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+    "cards": "0,1,2,3,4,5",
+    "tp": 6,
+    "ctx": 12288,
+    "kv": "f16",
+    "spec": 5
+  },
+  "binary": {
+    "b70_engine": {
+      "path": "arcane/build/b70_engine",
+      "bytes": 168190040,
+      "sha256": "d6f9a0ca28bdadd23df354e735cb8614e287a0c4a5da27b3baac793e5fc7bbe6"
+    },
+    "arcane_tokenizer": {
+      "path": "arcane/build/arcane_tokenizer",
+      "bytes": 325104,
+      "sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d"
+    },
+    "ze_info_audit": {
+      "zebins": 52,
+      "matched_kernels": 6486,
+      "bad_spills": 0,
+      "new_wave21d_kernels_clean": [
+        "EsimdDsv41Q5KPrefillV5Kernel<8, 2, false, false, 2, false> grf=128 simd=1 spill=0 priv=0 scratch=0",
+        "Dsv41EpDirectCombinePtrKernel (all TopK x HalfWire x Shexp x Vec4) grf=128 simd=16 spill=0 priv=0 scratch=0"
+      ]
+    }
+  },
+  "issues_and_prs": {
+    "pr_451": "Landed Wave-21A Split-K exactness scope clarification in CURRENT.md at commit b10cc7a98f and closed PR #451",
+    "issue_373": "DeepSeek-V4.1-Flash-1214 Wave-21D progress commented on #373"
+  },
+  "wave21d_rejected_track_a_mla_prefill_prefetch": {
+    "author": "Claude Opus 5.5 (xhigh)",
+    "experiment": "3 zero-ULP candidates in xe2_dsv41_mla_dpas.hpp against H32_SPLIT_SLM: C1 (register tile_vmask + next-tile es::prefetch), C2 (register tile_vmask + 2-tile prefetch), C3 (register tile_vmask only)",
+    "card4_verification": "78/78 0-ULP (memcmp=0) across M={1,6,32,128,256,512} x pos={0,127,1536,7680} x ratio={0,1,2} (FP32 + fused PACK_HF_SX), 24/24 .ze_info grf=128 simd=1 spill=0, Xe2/Xe-LPG -Werror syntax PASS, TOTAL_NEW_GPU_FAULTS=0",
+    "card4_abba_vs_h32_split_slm": {
+      "C1_regmask_pf1": "pos 1536 M=256 0.935x/0.939x, M=512 0.935x/0.928x; pos 7680 M=256 0.942x/0.941x, M=512 0.936x/0.938x",
+      "C2_regmask_pf2": "pos 1536 M=256 0.936x/0.933x, M=512 0.932x/0.931x; pos 7680 M=256 0.937x/0.934x, M=512 0.934x/0.929x",
+      "C3_regmask_only": "pos 1536 M=256 0.968x/0.971x, M=512 0.956x/0.963x; pos 7680 M=256 0.965x/0.970x, M=512 0.960x/0.967x"
+    },
+    "diagnosis": "H32_SPLIT_SLM scales purely with M (~4.1 us/token at both pos=1536 and 7680); 512-1024 WGs + L2 already hide scattered row loads, so extra prefetch/mask instructions strictly regress.",
+    "decision": "Zero-sunk-cost revert (git checkout -- arcane/include/kernels/attention/xe2_dsv41_mla_dpas.hpp + removed temp w21d_mla_pf_gpu test files)"
+  },
+  "wave21d_track_b_q5k_v5": {
+    "author": "Kimi K3.1 Pro Highspeed (thinking=high) + Carbon Pro (05e06ca9) P1/P2 fixes",
+    "header": "arcane/src/models/deepseek41_prefill_fast.hpp",
+    "test": "arcane/tests/test_dsv41_w21d_q5k_v5_gpu.{cpp,py}",
+    "features": [
+      "EsimdDsv41Q5KPrefillV5Kernel (NT2/RP2, B70_DSV41_Q5K_PREFILL_V5=1) promoted strictly for wq_a (N=1280, K=5120, M in {256, 512}); allow_v5=false and all other shapes preserve exact V4/V3/V2 dispatch",
+      "Fixed Carbon Pro (05e06ca9) P1 stride bug in rejected PREFETCH=true test path (src + (kQ5KTileBytes / 4) instead of * nb) and P2 N % (16 * N_TILES) == 0 shape guard in launch_dsv41_q5k_v5"
+    ],
+    "card5_verification_post_fix": {
+      "tests_passed": "2/2 OK in 47.613s (22 CPU, 61/61 0-ULP memcmp==0, 601 GPU checks, Xe2/Xe-LPG syntax OK, TOTAL_NEW_GPU_FAULTS=0)",
+      "ze_info": "8/8 JIT kernels grf=128 simd=1 spill=0 priv=0 scratch=0 (bad_spills=0)",
+      "promoted_wq_a_abba": {
+        "M256_NT2_RP2": "139.674 -> 123.864 us (1.1276x, 0-ULP)",
+        "M512_NT2_RP2": "145.665 -> 128.944 us (1.1297x, 0-ULP)"
+      },
+      "rejected_per_shape_abba": {
+        "wo_a_nextK_prefetch_fixed_stride": "M=256 338.107 -> 344.433 us (0.9816x), M=512 676.745 -> 678.542 us (0.9974x)",
+        "wo_a_NT2_RP2": "M=256 336.431 -> 334.555 us (1.0056x), M=512 700.298 -> 701.540 us (0.9982x)",
+        "wo_b_NT2_RP2": "M=256 272.536 -> 287.687 us (0.9473x), M=512 369.895 -> 395.845 us (0.9344x)",
+        "wq_b_NT2_RP2": "M=256 374.331 -> 383.102 us (0.9771x), M=512 698.149 -> 715.929 us (0.9752x)",
+        "shexp_down_NT2_RP2": "M=256 164.133 -> 169.061 us (0.9708x), M=512 212.027 -> 228.950 us (0.9261x)",
+        "aggregate_weighted_M512": "2114.257 -> 2097.537 us (1.0080x)"
+      }
+    }
+  },
+  "wave21d_track_c_ep6_fast": {
+    "author": "Codex Astra 6.3 (high) + Neon Card-5 GPU gate",
+    "header": "arcane/include/runtime/dsv41_ep.hpp",
+    "test": "arcane/tests/test_dsv41_w21d_ep_fast_gpu.{cpp,py}",
+    "features": [
+      "B70_DSV41_EP_PREFILL_PEER_FIRST=1 (prefill_peer_first_enabled()): overlaps Prepared EP6 peer pulls/dispatch ahead of owner shared() when M >= 128 while preserving M <= 8 decode peers_first=false",
+      "B70_DSV41_EP_VEC4_COMBINE=1 (vec4_combine_enabled()) + check_ep6_ptr_inputs nested-prefix bounds/overlap validation",
+      "build_ep6_route_plan 16-token prefix capacity reserve (CPU M=512 distributed 12.98 -> 9.70 us, skewed 11.17 -> 8.41 us) + !large skip of last_exchange_plan_ copy with lazy ep6_gather_plan_from_slots fallback"
+    ],
+    "verification": {
+      "cpu_and_syntax": "60/60 CPU + ASan/UBSan PASS, existing EP CPU tests PASS, BMG/SPIR64/Xe-LPG syntax PASS",
+      "card5_gpu_gate": "4/4 OK in 20.175s, 112/112 0-ULP memcmp==0 (FP32 + HalfWire, skewed, off+1 unaligned fallback), 16/16 .ze_info rows (8 grf=128 simd=16 spill=0), bad_spills=0, TOTAL_NEW_GPU_FAULTS=0",
+      "card5_combine_abba": {
+        "M256_fp32": "95.561 -> 74.787 us (1.2778x)",
+        "M256_fp16": "90.811 -> 37.940 us (2.3935x)",
+        "M512_fp32": "192.540 -> 153.670 us (1.2529x)",
+        "M512_fp16": "202.850 -> 100.005 us (2.0284x)"
+      }
+    }
+  },
+  "step2_graph_wiring_and_audit": {
+    "wiring_author": "Neon + Carbon Pro fixes",
+    "auditor": "Gemini 4 Carbon Pro (05e06ca9: 0 P0, 1 P1 + 1 P2 in prefill_fast fixed and re-verified, EP6 & graph wiring clean)",
+    "file": "arcane/src/models/deepseek41_graph.hpp",
+    "host_prefix_cache_note": "No new HostCacheKey bit needed; both Q5K V5 (wq_a WG_K=1) and EP6 overlap/vec4 preserve 100% 0-ULP bit identity"
+  },
+  "live_6x_b70_ep6_abba": {
+    "mode": "balanced --kv f16 --ctx 12288 --spec 5",
+    "arm0_w21c_off": {
+      "flags": "q5k_v5=0 ep_pf_peer_first=0",
+      "load_s": 37.9,
+      "p128_ms": 151.83,
+      "p128_tok_s": 843.05,
+      "p256_ms": 243.4,
+      "p256_tok_s": 1051.77,
+      "p257_ms": 255.69,
+      "p257_tok_s": 1005.12,
+      "p2048_prefill_ms": 1730.96,
+      "p2048_prefill_tok_s": 1183.16,
+      "p2048_decode_16_ms": 327.94,
+      "p2048_decode_16_tok_s": 48.79,
+      "p2048_sha16": "81c7812891347bd1",
+      "p8192_prefill_ms": 7110.15,
+      "p8192_prefill_tok_s": 1152.16,
+      "p8192_decode_64_ms": 638.69,
+      "p8192_decode_64_tok_s": 100.21,
+      "p8192_sha16": "cad3fd75d52cb588",
+      "code_tok_s": 95.26,
+      "math_tok_s": 129.89,
+      "prose_tok_s": 66.36,
+      "paris_tok_s": 135.93,
+      "canon_mean_tok_s": 97.17,
+      "ep_exchange_s": 5.322
+    },
+    "arm1_w21d_on": {
+      "flags": "q5k_v5=1 ep_pf_peer_first=1",
+      "load_s": 37.94,
+      "p128_ms": 152.28,
+      "p128_tok_s": 840.56,
+      "p256_ms": 244.15,
+      "p256_tok_s": 1048.54,
+      "p257_ms": 248.75,
+      "p257_tok_s": 1033.17,
+      "p2048_prefill_ms": 1712.72,
+      "p2048_prefill_tok_s": 1195.76,
+      "p2048_decode_16_ms": 315.93,
+      "p2048_decode_16_tok_s": 50.64,
+      "p2048_sha16": "81c7812891347bd1",
+      "p8192_prefill_ms": 7056.97,
+      "p8192_prefill_tok_s": 1160.84,
+      "p8192_decode_64_ms": 638.0,
+      "p8192_decode_64_tok_s": 100.31,
+      "p8192_sha16": "cad3fd75d52cb588",
+      "code_tok_s": 95.25,
+      "math_tok_s": 130.02,
+      "prose_tok_s": 66.37,
+      "paris_tok_s": 135.18,
+      "canon_mean_tok_s": 97.21,
+      "ep_exchange_s": 5.311
+    },
+    "arm2_w21d_on": {
+      "flags": "q5k_v5=1 ep_pf_peer_first=1",
+      "load_s": 37.83,
+      "p128_ms": 152.36,
+      "p128_tok_s": 840.12,
+      "p256_ms": 244.2,
+      "p256_tok_s": 1048.32,
+      "p257_ms": 256.73,
+      "p257_tok_s": 1001.05,
+      "p2048_prefill_ms": 1701.22,
+      "p2048_prefill_tok_s": 1203.84,
+      "p2048_decode_16_ms": 356.32,
+      "p2048_decode_16_tok_s": 44.9,
+      "p2048_sha16": "81c7812891347bd1",
+      "p8192_prefill_ms": 7065.48,
+      "p8192_prefill_tok_s": 1159.44,
+      "p8192_decode_64_ms": 638.86,
+      "p8192_decode_64_tok_s": 100.18,
+      "p8192_sha16": "cad3fd75d52cb588",
+      "code_tok_s": 95.27,
+      "math_tok_s": 129.88,
+      "prose_tok_s": 66.33,
+      "paris_tok_s": 135.46,
+      "canon_mean_tok_s": 97.16,
+      "ep_exchange_s": 5.299
+    },
+    "arm3_w21c_off": {
+      "flags": "q5k_v5=0 ep_pf_peer_first=0",
+      "load_s": 38.63,
+      "p128_ms": 146.51,
+      "p128_tok_s": 873.66,
+      "p256_ms": 243.9,
+      "p256_tok_s": 1049.61,
+      "p257_ms": 256.36,
+      "p257_tok_s": 1002.5,
+      "p2048_prefill_ms": 1706.71,
+      "p2048_prefill_tok_s": 1199.97,
+      "p2048_decode_16_ms": 312.89,
+      "p2048_decode_16_tok_s": 51.14,
+      "p2048_sha16": "81c7812891347bd1",
+      "p8192_prefill_ms": 7103.12,
+      "p8192_prefill_tok_s": 1153.3,
+      "p8192_decode_64_ms": 637.66,
+      "p8192_decode_64_tok_s": 100.37,
+      "p8192_sha16": "cad3fd75d52cb588",
+      "code_tok_s": 95.14,
+      "math_tok_s": 130.11,
+      "prose_tok_s": 66.39,
+      "paris_tok_s": 134.93,
+      "canon_mean_tok_s": 97.21,
+      "ep_exchange_s": 5.329
+    },
+    "isolated_attribution": {
+      "attr_ep_only": {
+        "flags": "q5k_v5=0 ep_pf_peer_first=1",
+        "p128_tok_s": 875.69,
+        "p256_tok_s": 1071.58,
+        "p257_tok_s": 1000.9,
+        "p2048_prefill_ms": 1710.28,
+        "p2048_prefill_tok_s": 1197.46,
+        "p2048_decode_16_tok_s": 49.82,
+        "p8192_prefill_ms": 7092.58,
+        "p8192_prefill_tok_s": 1155.01,
+        "p8192_decode_64_tok_s": 100.28,
+        "p8192_sha16": "cad3fd75d52cb588"
+      },
+      "attr_v5_only": {
+        "flags": "q5k_v5=1 ep_pf_peer_first=0",
+        "p128_tok_s": 842.83,
+        "p256_tok_s": 1051.38,
+        "p257_tok_s": 1001.48,
+        "p2048_prefill_ms": 1699.87,
+        "p2048_prefill_tok_s": 1204.8,
+        "p2048_decode_16_tok_s": 50.15,
+        "p8192_prefill_ms": 7084.45,
+        "p8192_prefill_tok_s": 1156.34,
+        "p8192_decode_64_tok_s": 100.3,
+        "p8192_sha16": "cad3fd75d52cb588"
+      }
+    },
+    "abba_summary": {
+      "intra_arm_reproducible": true,
+      "off_vs_on_zero_ulp": true,
+      "p128_on_vs_off_mean_tok_s": "840.34 vs 858.08 (-2.07%)",
+      "p256_on_vs_off_mean_tok_s": "1048.41 vs 1050.69 (-0.22%)",
+      "p257_on_vs_off_mean_tok_s": "1016.86 vs 1003.83 (+1.30%)",
+      "p2048_prefill_on_vs_off_mean_tok_s": "1199.79 vs 1191.50 (+0.70%, -11.87 ms, peak 1203.84)",
+      "p8192_prefill_on_vs_off_mean_tok_s": "1160.14 vs 1152.72 (+0.64%, -45.41 ms, peak 1160.84)",
+      "p2048_decode_16_on_vs_off_mean_tok_s": "47.77 vs 49.97",
+      "p8192_decode_64_on_vs_off_mean_tok_s": "100.25 vs 100.29",
+      "spec0_canon_mean_tok_s": {
+        "off": 41.97,
+        "on": 41.89
+      }
+    }
+  },
+  "block_and_ep_profile": {
+    "prof_off": {
+      "p2048_prefill_tok_s": 1116.62,
+      "p2048_decode_16_tok_s": 46.73,
+      "p2048_buckets_s": {
+        "handoff_engram_s": 0.117771,
+        "hc_norm_s": 0.154547,
+        "qkv_proj_s": 0.246932,
+        "commit_src_s": 0.00731,
+        "select_topk_s": 0.040408,
+        "mla_attn_s": 0.301296,
+        "wo_ab_s": 0.280727,
+        "router_top6_s": 0.04535,
+        "shexp_s": 0.131751,
+        "ep_moe_s": 0.797039,
+        "head_s": 0.008678
+      },
+      "p8192_prefill_tok_s": 1078.14,
+      "p8192_decode_64_tok_s": 90.99,
+      "p8192_buckets_s": {
+        "handoff_engram_s": 0.415402,
+        "hc_norm_s": 0.577868,
+        "qkv_proj_s": 0.717018,
+        "commit_src_s": 0.024602,
+        "select_topk_s": 0.302632,
+        "mla_attn_s": 1.298329,
+        "wo_ab_s": 1.055623,
+        "router_top6_s": 0.156255,
+        "shexp_s": 0.487676,
+        "ep_moe_s": 3.1656,
+        "head_s": 0.017547
+      },
+      "ep_exchange_s": 4.097,
+      "ep_detail_s": {
+        "router_d2h_s": 0.25,
+        "pre_wait_s": 0.181,
+        "dispatch_enq_s": 1.129,
+        "experts_wait_s": 2.778,
+        "combine_s": 0.009
+      }
+    },
+    "prof_on": {
+      "p2048_prefill_tok_s": 1188.65,
+      "p2048_decode_16_tok_s": 45.75,
+      "p2048_buckets_s": {
+        "handoff_engram_s": 0.122199,
+        "hc_norm_s": 0.154241,
+        "qkv_proj_s": 0.246277,
+        "commit_src_s": 0.007359,
+        "select_topk_s": 0.040278,
+        "mla_attn_s": 0.300729,
+        "wo_ab_s": 0.281109,
+        "router_top6_s": 0.045579,
+        "shexp_s": 0.131863,
+        "ep_moe_s": 0.689965,
+        "head_s": 0.008684
+      },
+      "p8192_prefill_tok_s": 1146.85,
+      "p8192_decode_64_tok_s": 90.49,
+      "p8192_buckets_s": {
+        "handoff_engram_s": 0.420503,
+        "hc_norm_s": 0.577692,
+        "qkv_proj_s": 0.717261,
+        "commit_src_s": 0.024612,
+        "select_topk_s": 0.299648,
+        "mla_attn_s": 1.299415,
+        "wo_ab_s": 1.059777,
+        "router_top6_s": 0.156124,
+        "shexp_s": 0.492147,
+        "ep_moe_s": 2.702185,
+        "head_s": 0.017642
+      },
+      "ep_exchange_s": 3.515,
+      "ep_detail_s": {
+        "router_d2h_s": 0.25,
+        "pre_wait_s": 0.153,
+        "dispatch_enq_s": 1.062,
+        "experts_wait_s": 2.291,
+        "combine_s": 0.009
+      }
+    },
+    "ep_moe_p8192_delta": "3.165600 -> 2.702185 s (-14.6%)"
+  },
+  "lossless_0ulp_and_runtime_checks": {
+    "mode_lossless_kv_f16_spec5": {
+      "load_s": 37.85,
+      "p256_sha16": "68e429a9799fecf0",
+      "p2048_sha16": "81c7812891347bd1",
+      "p2048_prefill_tok_s": 95.91,
+      "p2048_decode_16_tok_s": 35.28,
+      "code_sha16": "009e3278da2345ae",
+      "code_tok_s": 50.73,
+      "math_sha16": "d1724d7e6b15e8ad",
+      "math_tok_s": 63.42,
+      "prose_sha16": "e70089b77608248b",
+      "prose_tok_s": 33.32,
+      "paris_sha16": "0997125030742110",
+      "paris_tok_s": 75.83,
+      "canon_mean_tok_s": 49.16
+    },
+    "o_mode_roundtrip_0_1_0": {
+      "bal_code_tok_s": 95.42,
+      "bal_code_sha16": "66d165dd306cae97",
+      "rt_lossless_code_tok_s": 49.91,
+      "rt_lossless_code_sha16": "009e3278da2345ae",
+      "vram_rank5_free_gib": {
+        "ready": 6.805,
+        "mode_balanced": 6.207,
+        "mode_lossless": 6.753
+      },
+      "warn_lines": 0
+    },
+    "lossless_spec0": {
+      "code_tok_s": 32.5,
+      "code_sha16": "009e3278da2345ae"
+    },
+    "lossless_no_p2p": {
+      "p2p_edges": "0/30",
+      "code_tok_s": 43.64,
+      "code_sha16": "009e3278da2345ae"
+    },
+    "hostcache_p2048": {
+      "cold_ms": 2211.06,
+      "cold_tok_s": 926.25,
+      "cold_decode_16_tok_s": 50.49,
+      "hot_ms": 9.64,
+      "hot_tok_s": 212448.13,
+      "hot_decode_16_tok_s": 65.18,
+      "restored": 2048,
+      "speedup_x": 229.36,
+      "sha16": "81c7812891347bd1"
+    }
+  }
+}
