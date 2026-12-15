@@ -1,0 +1,209 @@
+{
+  "wave": "Wave-20W",
+  "version": "v2.0w",
+  "label": "Z145",
+  "timestamp_utc": "2026-12-15T12:29:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "issues": [
+    "#373",
+    "#438",
+    "#439"
+  ],
+  "binary": {
+    "b70_engine_path": "arcane/build/b70_engine",
+    "b70_engine_bytes": 166388736,
+    "b70_engine_sha256": "97a376dba92a8b362885287c056b20f630165a13ca1758f1ff559c1a0e47a3c7",
+    "arcane_tokenizer_bytes": 325104,
+    "arcane_tokenizer_sha256": "c54635ddfdd3eef5b50449ef39163005a1697abf23eced3ff60f2bdd8e31450d",
+    "toolchain": "ocloc 26.44.40734.8 + IGC 2.43.9",
+    "ze_info_total_entries": 3837,
+    "ze_info_real_spill_mem_nonzero": 0,
+    "ze_info_targeted_entries": 122,
+    "ze_info_targeted_bad": 0,
+    "tu_rebuilt": "mla_moe_tu.o only (6/7 TUs cached, B70_COMPILE_JOBS=1)"
+  },
+  "files": [
+    "arcane/include/kernels/moe/xe2_dsv41_iquant_moe_dpas.hpp",
+    "arcane/include/kernels/attention/xe2_dsv41_attn.hpp",
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/tests/test_dsv41_w20w_moe_prefill_gpu.cpp",
+    "arcane/tests/test_dsv41_w20w_moe_prefill_gpu.py",
+    "arcane/tests/test_dsv41_w20w_mla_derope_gpu.cpp",
+    "arcane/tests/test_dsv41_w20w_mla_derope_gpu.py",
+    "arcane/serve/universal_server.py",
+    "arcane/serve/test_admission_limit_438.py",
+    "cli/b70_cli/daemon.py",
+    "cli/b70_cli/main.py",
+    "cli/test_b70_daemon_admission.py",
+    "arcane/README.md"
+  ],
+  "env_flags": {
+    "default_on": [
+      "B70_DSV41_W20W_MOE_PF=1",
+      "B70_DSV41_LOSSLESS_FUSE_DEROPE=1"
+    ],
+    "default_off_opt_in": [
+      "--max-in-flight 0 (disabled by default; opt-in per-server generation admission limit)"
+    ]
+  },
+  "model_checkpoint": {
+    "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "quant": "GSQ-RCO-IQ2_XXS (40/40 Q5_K dense, IQ1_M/IQ2_XXS/IQ2_XS routed experts) + DSpark-BF16 (572 MiB Balanced Q8_0_P shadow on rank 5, k=5)",
+    "p2p_edges": "30/30"
+  },
+  "audits_and_unit_tests": {
+    "carbon_pro_audit_281c1f61": "0 P0, 0 P1; Track A (xe2_dsv41_iquant_moe_dpas.hpp), Track B (xe2_dsv41_attn.hpp), and deepseek41_graph.hpp wiring all CLEAN. Found 1 minor P2 in Track C universal_server.py (_post checked raw self.path instead of stripped path on OpenAI/Ollama routes) — fixed and regression-tested (test_query_string_routes_consistently_free_and_busy).",
+    "track_a_opus_card4": {
+      "kept_lever": "Dsv41MoeDpasWorkspace::w20w_fast_pf (B70_DSV41_W20W_MOE_PF=1): enable SLM-A DownScale NT=2 (WG_N=8) on non-hybrid RC4/RC8 prefill plans.",
+      "reverted_no_go_candidates": {
+        "c1_gateup_rc8_wgn16_m256_512": "IQ1_M 1.022/1.024x, IQ2_XXS 0.859/0.842x, IQ2_XS 1.028/1.006x (NO-GO, reverted)",
+        "c1_downscale_rc8_nt2_wgn16": "IQ1_M 0.994/0.977x, IQ2_XXS 0.900/0.916x, IQ2_XS 0.983/1.002x (NO-GO, reverted)",
+        "c2_double_buf_slm_a_gateup_rc16": "IQ1_M 1.008/1.031x, IQ2_XXS 0.972/0.974x, IQ2_XS 0.771/0.765x (NO-GO, reverted)"
+      },
+      "kept_card4_abba_m256_m512": {
+        "downscale_rc4_plus_rc8": {"IQ1_M": "1.124x / 1.128x", "IQ2_XXS": "1.139x / 1.138x", "IQ2_XS": "1.191x / 1.208x (736.6->579.6 / 748.1->573.2 us RC8)"},
+        "whole_moe_non_hybrid_2reps": {"IQ1_M": "1.043,1.048 / 1.048,1.046x", "IQ2_XXS": "1.050,1.050 / 1.052,1.049x", "IQ2_XS": "1.068,1.075 / 1.076,1.072x"},
+        "whole_moe_hybrid_unchanged": {"IQ1_M": "1.008 / 0.996x", "IQ2_XXS": "1.002 / 1.001x", "IQ2_XS": "1.000 / 0.998x"}
+      },
+      "verification": "GPU checks=2314 failures=0 exact=224 memcmp==0 across all 7 formats (M=16/128/256/512 hybrid & non-hybrid); 130 .ze_info kernels grf=128 simd=1 bad_spills=0; CPU 13/0 + ASan/UBSan + Xe2/-DB70_XE_LPG=1 syntax OK; TOTAL_NEW_GPU_FAULTS=0."
+    },
+    "track_b_kimi_card5_issue_439": {
+      "decision": "Step 1 Card-5 profiling showed separate rope_last64_inplace_f32 at M<=8 was 6.42-10.84 us (1.04%-5.28% of strict MLA), exceeding the noise bar. Implemented converged subgroup permute_group_by_xor(sg, hi_norm, 1u) inverse-RoPE fusion gated via templated submit_strict<Fused> for fuse_derope && M <= 5 (M=8 regressed 0.9498x; M>5 & M=128/512 compile untouched).",
+      "step1_card5_profile_post_edit": {
+        "ratio1": {"M1": "main=238.483 rope=8.390 ring=10.671 us (3.52%)", "M2": "286.434 / 9.411 / 11.921 us (3.29%)", "M5": "503.347 / 6.800 / 8.340 us (1.35%)", "M8": "654.759 / 6.830 / 7.720 us (1.04%)", "M128": "7981.729 / 14.570 us (0.18%)", "M512": "31808.953 / 14.600 us (0.046%)"},
+        "ratio2": {"M1": "main=125.331 rope=6.420 ring=7.110 us (5.12%)", "M2": "130.232 / 6.530 / 7.160 us (5.01%)", "M5": "370.296 / 6.450 / 7.000 us (1.74%)", "M8": "503.637 / 6.460 / 6.990 us (1.28%)", "M128": "7983.889 / 14.491 us (0.18%)", "M512": "31845.112 / 14.491 us (0.046%)"}
+      },
+      "step2_card5_abba_off_vs_on": {
+        "ratio1": {"M1": "247.183 -> 244.244 us (1.0120x)", "M2": "295.765 -> 293.004 us (1.0094x)", "M5": "510.718 -> 508.178 us (1.0050x)", "M8_unfused": "625.840 vs 660.130 us (0.9481x variance)"},
+        "ratio2": {"M1": "130.502 -> 128.692 us (1.0141x)", "M2": "135.912 -> 134.052 us (1.0139x)", "M5": "374.916 -> 374.295 us (1.0017x)", "M8_unfused": "509.387 vs 507.578 us (1.0036x variance)"}
+      },
+      "verification": "test_dsv41_w20w_mla_derope_gpu.py PASS: GPU_BITEXACT_MEMCMP=89 FAILURES=0 (plus 8 ABBA pairs memcmp=0) across ratios 0/1/2, masked rows, pos0=127 wrap, M=1,2,5,8,16; 22 JIT .ze_info entries grf=128 bad_spills=0; mla_moe_tu.cpp Xe2 & -DB70_XE_LPG=1 SYNTAX_OK; TOTAL_NEW_GPU_FAULTS=0."
+    },
+    "track_c_codex_issue_438": {
+      "commit": "38dd5820f6 + post-audit P2 fix",
+      "features": "Opt-in --max-in-flight N (0 disabled, <0 rejected), thread-safe atomic AdmissionLimiter reserved before media/tokenization/prefill/SSE across OpenAI/Anthropic/Ollama routes, 503 + Retry-After: 1 + X-Arcane-Admission: rejected + protocol JSON even for stream=true, exactly-once release on 200/400/503/BrokenPipe/_StreamCancel disconnect, WorkerUnavailable separation, /health admission telemetry, daemon.py _proxy passthrough & large-upload early 503 catch.",
+      "verification": "arcane/serve/test_admission_limit_438.py + cli/test_b70_daemon_admission.py + arcane/serve/test_universal_server.py: Ran 153 tests in 2.709s OK (post-P2 fix); Codex initial run also verified test_server_startup_cleanup.py (147 passed) & 10x stress repeat."
+    }
+  },
+  "live_6x_deepseek41_1214_balanced_abba_w20w_moe_pf": {
+    "toggle_env": "B70_DSV41_W20W_MOE_PF=0/1/1/0 (default 1, B70_HOST_CACHE_MB=0 uncached)",
+    "arms": {
+      "arm0_off": {"p128_ms": 198.92, "p256_ms": 348.61, "p257_ms": 366.44, "p2048_ms": 2137.28, "p8192_ms": 8395.30, "canon_mean_tok_s": 94.61, "code_tok_s": 93.98, "math_tok_s": 125.65, "prose_tok_s": 64.20},
+      "arm1_on": {"p128_ms": 199.20, "p256_ms": 349.80, "p257_ms": 367.70, "p2048_ms": 2129.75, "p8192_ms": 8196.06, "canon_mean_tok_s": 94.52, "code_tok_s": 93.91, "math_tok_s": 125.58, "prose_tok_s": 64.08, "paris_tok_s": 131.06},
+      "arm2_on": {"p128_ms": 193.36, "p256_ms": 348.77, "p257_ms": 367.11, "p2048_ms": 2135.69, "p8192_ms": 8194.75, "canon_mean_tok_s": 94.57, "code_tok_s": 93.94, "math_tok_s": 125.67, "prose_tok_s": 64.10},
+      "arm3_off": {"p128_ms": 200.23, "p256_ms": 349.64, "p257_ms": 367.44, "p2048_ms": 2133.11, "p8192_ms": 8192.53, "canon_mean_tok_s": 94.42, "code_tok_s": 93.72, "math_tok_s": 125.46, "prose_tok_s": 64.07}
+    },
+    "off_p128_ms": 199.58,
+    "on_p128_ms": 196.28,
+    "off_p256_ms": 349.13,
+    "on_p256_ms": 349.29,
+    "off_p257_ms": 366.94,
+    "on_p257_ms": 367.41,
+    "off_p2048_ms": 2135.20,
+    "on_p2048_ms": 2132.72,
+    "off_p2048_tok_s": 959.16,
+    "on_p2048_tok_s": 960.28,
+    "off_p8192_ms": 8293.92,
+    "on_p8192_ms": 8195.41,
+    "off_p8192_tok_s": 987.71,
+    "on_p8192_tok_s": 999.58,
+    "off_canon_mean_tok_s": 94.52,
+    "on_canon_mean_tok_s": 94.55,
+    "off_vs_on_zero_ulp": true,
+    "code_sha16": "66d165dd306cae97",
+    "math_sha16": "180c0ab1c9116392",
+    "prose_sha16": "8157b0bc26fcf8e1",
+    "paris_sha16": "0997125030742110",
+    "p256_sha16": "bf51d710d3827599",
+    "p257_sha16": "68e429a9799fecf0",
+    "p2048_sha16": "81c7812891347bd1",
+    "p8192_sha16": "b3ccdd586d84639d",
+    "arm4_nodraft_on": {"code_tok_s": 41.32, "code_sha16": "66d165dd306cae97", "matches_spec5": true}
+  },
+  "live_6x_deepseek41_1214_lossless": {
+    "fuse_derope_on": {
+      "load_wall_s": 37.63,
+      "canon_mean_tok_s": 48.35,
+      "code_tok_s": 49.62,
+      "code_sha16": "009e3278da2345ae",
+      "math_tok_s": 62.55,
+      "math_sha16": "d1724d7e6b15e8ad",
+      "prose_tok_s": 32.87,
+      "prose_sha16": "e70089b77608248b",
+      "paris_tok_s": 74.76,
+      "paris_sha16": "0997125030742110",
+      "p256_ms": 2122.85,
+      "p256_tok_s": 120.59,
+      "p2048_ms": 21507.12,
+      "p2048_tok_s": 95.22
+    },
+    "fuse_derope_off": {
+      "load_wall_s": 37.67,
+      "canon_mean_tok_s": 48.31,
+      "code_tok_s": 49.66,
+      "code_sha16": "009e3278da2345ae",
+      "math_tok_s": 62.53,
+      "math_sha16": "d1724d7e6b15e8ad",
+      "prose_tok_s": 32.75,
+      "prose_sha16": "e70089b77608248b",
+      "zero_ulp_vs_on": true
+    },
+    "o_mode_roundtrip": {
+      "o_mode_1_code_tok_s": 94.19,
+      "o_mode_1_code_sha16": "66d165dd306cae97",
+      "o_mode_1_p2048_ms": 2132.58,
+      "o_mode_0_roundtrip_tok_s": 49.71,
+      "o_mode_0_roundtrip_sha16": "009e3278da2345ae",
+      "warn_count": 0,
+      "vram_rank5_free_gib": {
+        "ready": 6.823,
+        "mode_balanced_shadow_572mib": 6.225,
+        "mode_lossless_released": 6.772
+      }
+    },
+    "spec0": {"code_tok_s": 32.34, "code_sha16": "009e3278da2345ae"},
+    "no_p2p": {"code_tok_s": 43.52, "code_sha16": "009e3278da2345ae"}
+  },
+  "live_6x_deepseek41_1214_hostcache": {
+    "cold_feed_ms": 21891.59,
+    "hot_feed_ms": 9.60,
+    "restored_tokens": 2048,
+    "sha16": "5e52cd7115ebdbd8",
+    "speedup_x": 2280.37
+  },
+  "block_profile": {
+    "balanced_off": {
+      "p256_ms": 362.98,
+      "p256_ep_moe_s": 0.106263,
+      "p257_ms": 383.78,
+      "p257_ep_moe_s": 0.113934,
+      "p2048_ms": 2264.96,
+      "p2048_ep_moe_s": 0.766074,
+      "p2048_qkv_proj_s": 0.179089,
+      "p2048_mla_attn_s": 0.284123,
+      "p2048_wo_ab_s": 0.276890,
+      "p2048_shexp_s": 0.117799,
+      "p2048_hc_norm_s": 0.149037,
+      "p2048_handoff_engram_s": 0.302504,
+      "warmup_512_ep_moe_s": 0.350121,
+      "ep_profile_total": "calls=280 router_d2h=0.133s pre_wait=0.068s dispatch_enq=0.407s experts_wait=0.766s combine=0.003s"
+    },
+    "balanced_on": {
+      "p256_ms": 364.84,
+      "p256_ep_moe_s": 0.106341,
+      "p257_ms": 383.38,
+      "p257_ep_moe_s": 0.114954,
+      "p2048_ms": 2267.47,
+      "p2048_ep_moe_s": 0.770715,
+      "p2048_qkv_proj_s": 0.179038,
+      "p2048_mla_attn_s": 0.283335,
+      "p2048_wo_ab_s": 0.275980,
+      "p2048_shexp_s": 0.117648,
+      "p2048_hc_norm_s": 0.148959,
+      "p2048_handoff_engram_s": 0.303197,
+      "warmup_512_ep_moe_s": 0.343124,
+      "ep_profile_total": "calls=280 router_d2h=0.134s pre_wait=0.075s dispatch_enq=0.403s experts_wait=0.768s combine=0.003s"
+    }
+  }
+}

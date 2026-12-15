@@ -997,7 +997,7 @@ inline void attend_and_update_window(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
     const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
     int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev,
-    bool fast_rope = true) {
+    bool fast_rope = true, bool fuse_derope = true) {
     detail::ordered(q);
     const int end = detail::end_pos(pos0, M);
     detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK,
@@ -1022,65 +1022,89 @@ inline void attend_and_update_window(
         }
     });
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
-    q.submit([&](sycl::handler& h) {
-        detail::LocalFloats logits(kSwa + selected, h), partial(16, h);
-        sycl::local_accessor<int32_t, 1> rows(std::max(1, selected), h);
-        h.parallel_for(sycl::nd_range<1>{size_t(M) * kHeads * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
-            const size_t head = it.get_group(0);
-            const int m = head / kHeads, lane = it.get_local_linear_id();
-            const auto sg = it.get_sub_group();
-            const int pos = pos0 + m, visible = ratio ? (pos + 1) / ratio : 0;
-            const int len = sycl::min(kSwa, pos + 1), count = len + selected;
-            const auto* raw = scratch_win_f16 + size_t(prev + m + 1 - len) * kHeadDim;
-            const float* query = q_rot_dev + head * kHeadDim;
-            const float sink = attn_sinks_dev[head % kHeads];
-            for (int j = lane; j < selected; j += 256) {
-                const int id = topk_sorted_dev[size_t(m) * selected + j];
-                rows[j] = id >= 0 && id < visible ? id : -1;
-            }
-            it.barrier(sycl::access::fence_space::local_space);
-            const auto value = [&](int j) -> const sycl::half* {
-                if (j < len) return raw + j * kHeadDim;
-                const int id = rows[j - len];
-                return id < 0 ? nullptr : comp_rows_f16 + size_t(id) * kCompRowHalfs;
-            };
-            // One subgroup computes each dot. Do not touch a masked cache row.
-            float mx = sink;
-            for (int j = sg.get_group_linear_id(); j < count; j += 16) {
-                const auto* v = value(j);
-                float score = detail::neg_inf;
-                if (v) {
-                    float dot = 0;
+    // Fuse only for M <= 5 (spec=0 M=1 and DSpark M=2..5 win +0.1..+1.4% 0-ULP; M=8 regressed 0.9498x).
+    const bool fused_derope = fuse_derope && M <= 5;
+    auto submit_strict = [&]<bool Fused>() {
+        [[maybe_unused]] const auto rope = detail::resolve_rope(Fused ? ratio : 0);
+        q.submit([&](sycl::handler& h) {
+            detail::LocalFloats logits(kSwa + selected, h), partial(16, h);
+            sycl::local_accessor<int32_t, 1> rows(std::max(1, selected), h);
+            h.parallel_for(sycl::nd_range<1>{size_t(M) * kHeads * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
+                const size_t head = it.get_group(0);
+                const int m = head / kHeads, lane = it.get_local_linear_id();
+                const auto sg = it.get_sub_group();
+                const int pos = pos0 + m, visible = ratio ? (pos + 1) / ratio : 0;
+                const int len = sycl::min(kSwa, pos + 1), count = len + selected;
+                const auto* raw = scratch_win_f16 + size_t(prev + m + 1 - len) * kHeadDim;
+                const float* query = q_rot_dev + head * kHeadDim;
+                const float sink = attn_sinks_dev[head % kHeads];
+                for (int j = lane; j < selected; j += 256) {
+                    const int id = topk_sorted_dev[size_t(m) * selected + j];
+                    rows[j] = id >= 0 && id < visible ? id : -1;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const auto value = [&](int j) -> const sycl::half* {
+                    if (j < len) return raw + j * kHeadDim;
+                    const int id = rows[j - len];
+                    return id < 0 ? nullptr : comp_rows_f16 + size_t(id) * kCompRowHalfs;
+                };
+                // One subgroup computes each dot. Do not touch a masked cache row.
+                float mx = sink;
+                for (int j = sg.get_group_linear_id(); j < count; j += 16) {
+                    const auto* v = value(j);
+                    float score = detail::neg_inf;
+                    if (v) {
+                        float dot = 0;
 #pragma unroll 4
-                    for (int d = sg.get_local_linear_id(); d < kHeadDim; d += 16)
-                        dot += query[d] * float(v[d]);
-                    score = detail::sum16(sg, dot) * scale;
+                        for (int d = sg.get_local_linear_id(); d < kHeadDim; d += 16)
+                            dot += query[d] * float(v[d]);
+                        score = detail::sum16(sg, dot) * scale;
+                    }
+                    if (sg.get_local_linear_id() == 0) logits[j] = score;
+                    mx = sycl::fmax(mx, score);
                 }
-                if (sg.get_local_linear_id() == 0) logits[j] = score;
-                mx = sycl::fmax(mx, score);
-            }
-            mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
-            it.barrier(sycl::access::fence_space::local_space);
-            float sum = 0;
-            for (int j = lane; j < count; j += 256) {
-                const float weight = sycl::exp(logits[j] - mx);
-                logits[j] = weight;
-                sum += weight;
-            }
-            const float inv = 1.0f / (detail::sum256(it, partial, sum) + sycl::exp(sink - mx));
-            float lo = 0, hi = 0;
-            for (int j = 0; j < count; ++j) {
-                const auto* v = value(j);
-                if (v) {
-                    lo += logits[j] * float(v[lane]);
-                    hi += logits[j] * float(v[lane + 256]);
+                mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+                it.barrier(sycl::access::fence_space::local_space);
+                float sum = 0;
+                for (int j = lane; j < count; j += 256) {
+                    const float weight = sycl::exp(logits[j] - mx);
+                    logits[j] = weight;
+                    sum += weight;
                 }
-            }
-            attn_derope_out_dev[head * kHeadDim + lane] = lo * inv;
-            attn_derope_out_dev[head * kHeadDim + lane + 256] = hi * inv;
-        }});
-    });
-    rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, M, kHeads, kHeadDim, ratio, false, fast_rope);
+                const float inv = 1.0f / (detail::sum256(it, partial, sum) + sycl::exp(sink - mx));
+                float lo = 0, hi = 0;
+                for (int j = 0; j < count; ++j) {
+                    const auto* v = value(j);
+                    if (v) {
+                        lo += logits[j] * float(v[lane]);
+                        hi += logits[j] * float(v[lane + 256]);
+                    }
+                }
+                const float lo_norm = lo * inv;
+                const float hi_norm = hi * inv;
+                attn_derope_out_dev[head * kHeadDim + lane] = lo_norm;
+                float high = hi_norm;
+                if constexpr (Fused) {
+                    // Converged collective: every lane in every subgroup participates,
+                    // including lanes whose high half is outside the rotated suffix.
+                    const float mate_hi_norm = sycl::permute_group_by_xor(sg, hi_norm, 1u);
+                    if (lane >= 192) {
+                        const int pair = (lane - 192) / 2;
+                        const float theta = rope.angle(pos, pair);
+                        const float c = sycl::cos(theta) * rope.magnitude;
+                        const float s = -sycl::sin(theta) * rope.magnitude;
+                        high = (lane & 1) ? mate_hi_norm * s + hi_norm * c
+                                          : hi_norm * c - mate_hi_norm * s;
+                    }
+                }
+                attn_derope_out_dev[head * kHeadDim + lane + 256] = high;
+            }});
+        });
+    };
+    if (fused_derope) submit_strict.template operator()<true>();
+    else              submit_strict.template operator()<false>();
+    if (!fused_derope)
+        rope_last64_inplace_f32(q, attn_derope_out_dev, pos0, nullptr, M, kHeads, kHeadDim, ratio, false, fast_rope);
     const int retained = std::min(M, kSwa);
     detail::elements(q, size_t(retained) * kHeadDim, [=](size_t i) {
         const int m = M - retained + int(i / kHeadDim);

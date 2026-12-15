@@ -389,6 +389,31 @@ class AdmissionTests(unittest.TestCase):
             resume.set()
         self.assert_reusable()
 
+    def test_query_string_routes_consistently_free_and_busy(self):
+        self.start()
+        for ep, payload in ((CHAT, REQUESTS[CHAT]), ("/api/chat", REQUESTS["/api/chat"])):
+            status, headers, _ = self.request(f"{ep}?foo=1", payload)
+            self.assertEqual(status, 200)
+            self.assertNotIn("X-Arcane-Admission", headers)
+
+        entered, release = threading.Event(), threading.Event()
+        self.worker.generate_with_reason.side_effect = (
+            lambda *a, **k: (entered.set(), release.wait(5), generate(*a, **k))[2]
+        )
+        with futures.ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(self.request, f"{CHAT}?foo=1", REQUESTS[CHAT])
+            self.assertTrue(entered.wait(3))
+            try:
+                self.assert_busy(CHAT, self.request(f"{CHAT}?foo=1", REQUESTS[CHAT]))
+                self.assert_busy("/api/chat", self.request("/api/chat?foo=1", REQUESTS["/api/chat"]))
+            finally:
+                release.set()
+            status, headers, _ = fut.result(timeout=3)
+            self.assertEqual(status, 200)
+            self.assertNotIn("X-Arcane-Admission", headers)
+        self.worker.generate_with_reason.side_effect = generate
+        self.assert_reusable()
+
 
 if __name__ == "__main__":
     unittest.main()

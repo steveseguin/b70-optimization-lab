@@ -7787,14 +7787,14 @@ def make_http_handler(
 
         def _post(self, path: str) -> None:
             clock = _GenerationClock(time.perf_counter_ns())
-            ollama = self.path in ("/api/chat", "/api/show", "/api/generate")
-            ollama_generate = self.path == "/api/generate"
+            ollama = path in ("/api/chat", "/api/show", "/api/generate")
+            ollama_generate = path == "/api/generate"
             anthropic = path == "/v1/messages"
             transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
             speech = path in ("/v1/audio/speech", "/audio/speech")
             checkpoint = path == "/v1/sessions/checkpoints"
             if not (ollama or anthropic or transcription or speech or checkpoint
-                    or self.path in ("/v1/chat/completions", "/v1/completions")):
+                    or path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
 
@@ -7872,7 +7872,7 @@ def make_http_handler(
                     if not isinstance(requested, str) or requested.removesuffix(":latest") != model_name.removesuffix(":latest"):
                         self._json(404, {"error": f"model '{requested}' not found"})
                         return
-                    if self.path == "/api/show":
+                    if path == "/api/show":
                         caps = ["completion"]
                         if active_dialect not in ("none", "off"):
                             caps.append("tools")
@@ -7960,7 +7960,7 @@ def make_http_handler(
                 return trace_id
 
             try:
-                is_chat = ollama or anthropic or self.path == "/v1/chat/completions"
+                is_chat = ollama or anthropic or path == "/v1/chat/completions"
                 images: dict[str, Any] = {}
                 if is_chat:
                     messages = req.get("messages", [])

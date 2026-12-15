@@ -481,6 +481,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool moe_dpas_rc4_ = env_flag("B70_DSV41_MOE_DPAS_RC4", false);
     bool moe_m16_rc4_ = env_flag("B70_DSV41_MOE_DPAS_RC4", true);
     bool fast_rope_ = env_flag("B70_DSV41_FAST_ROPE", true);
+    bool lossless_fuse_derope_ = env_flag("B70_DSV41_LOSSLESS_FUSE_DEROPE", true);
     bool block_profile_ = env_flag("B70_DSV41_BLOCK_PROFILE", false);
     bool balanced_dense_dpas_ = env_flag("B70_DSV41_BALANCED_DENSE_DPAS", true);
     bool balanced_dspark_dpas_ = env_flag("B70_DSV41_BALANCED_DSPARK_DPAS", true);
@@ -1755,7 +1756,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d,pack=%d) "
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
                      "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
-                     "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d ll_strided_woa=%d dual_sh_pf=%d\n",
+                     "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d ll_strided_woa=%d dual_sh_pf=%d moe_w20w_pf=%d fuse_derope=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1775,7 +1776,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ep_fp16_combine_), int(fast_hc_), int(fast_f32_gemm_),
                      int(dsv41_moe_dpas::moe_dpas_ksplit_enabled()), int(dsv41_moe_dpas::moe_dpas_wgn16_enabled()),
                      int(ranks[0].dpas_ws.m16_all), int(ranks[0].dpas_ws.dec_ksplit), int(q5k_prefill_v3_),
-                     int(lossless_strided_woa_), int(q5k_dual_shexp_pf_));
+                     int(lossless_strided_woa_), int(q5k_dual_shexp_pf_), int(ranks[0].dpas_ws.w20w_fast_pf),
+                     int(lossless_fuse_derope_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -2251,7 +2253,8 @@ private:
                 rk.win_scratch, mla_packed ? nullptr : rk.attn, variant, packed_hf, packed_sx);
         } else {
             dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks,
-                                                 pos0, M, b.ratio, rk.win_scratch, rk.attn, fast_rope_);
+                                                 pos0, M, b.ratio, rk.win_scratch, rk.attn, fast_rope_,
+                                                 lossless_fuse_derope_);
         }
         profile_end(q, bp_.mla_attn_s);
         project_attn_out(q, b.wo_a, b.wo_b, rk, M, mla_packed);
@@ -3305,9 +3308,10 @@ public:
                                   fast_q5k_decode_ && q5k_dual_qkv_) ? (1 << 14) : 0;
         const int dual_sh_pf_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
                                     fast_q5k_wg1_ && q5k_dual_shexp_pf_) ? (1 << 15) : 0;
+        const int moe_w20w_pf_bit = (balanced_mode_ && moe_xmx_packed_ && ranks[0].dpas_ws.w20w_fast_pf) ? (1 << 16) : 0;
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
-                      moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit;
+                      moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.

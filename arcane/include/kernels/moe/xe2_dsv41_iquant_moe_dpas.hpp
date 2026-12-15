@@ -1251,6 +1251,11 @@ struct Dsv41MoeDpasWorkspace {
     bool wgn16 = moe_dpas_wgn16_enabled();
     bool m16 = env_flag("B70_DSV41_MOE_DPAS_M16", true);
     bool m16_all = moe_dpas_m16_all_enabled();
+    // Wave-20W. SLM-A DownScale runs NT=2 (WG_N=8) on non-hybrid plans too, as
+    // hybrid plans already do. 0-ULP; false restores the exact Wave-20V dispatch.
+    // Card 4 cold-DRAM ABBA, 512 hits/64 experts: RC8 Down 1.12-1.29x (IQ1_M, IQ2_XXS, IQ2_XS).
+    // WG_N=16 at RC8 and a double-buffered SLM A tile were 0-ULP but lost (W20W Track A).
+    bool w20w_fast_pf = env_flag("B70_DSV41_W20W_MOE_PF", true);
     const uint32_t *d_iq2s_hf = nullptr, *d_iq2xs_hf = nullptr, *d_iq2xxs_hf = nullptr,
                    *d_iq1m_hf = nullptr, *d_iq3s_hf = nullptr, *d_iq3xxs_hf = nullptr;
     int max_m = 0, max_hits = 0, alloc_e = 0, alloc_ff = 0;
@@ -1799,7 +1804,8 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
                         return;
                     }
                     buckets.template operator()<false>([&]<int RC>(int off, int count) {
-                        launch_dn.template operator()<WT, RC, true, true, 1>(off, count);
+                        if (ws.w20w_fast_pf) launch_dn.template operator()<WT, RC, true, true, 2>(off, count);
+                        else                 launch_dn.template operator()<WT, RC, true, true, 1>(off, count);
                     });
                     return;
                 }
@@ -1809,6 +1815,12 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
                     buckets.template operator()<true>([&]<int RC>(int off, int count) {
                         if constexpr (m16_all_nt2<WT>()) launch_dn.template operator()<WT, RC, true, false, 2>(off, count);
                         else                             launch_dn.template operator()<WT, RC, true, false, 1>(off, count);
+                    });
+                    return;
+                }
+                if (ws.w20w_fast_pf) {
+                    buckets.template operator()<false>([&]<int RC>(int off, int count) {
+                        launch_dn.template operator()<WT, RC, true, false, 2>(off, count);
                     });
                     return;
                 }
