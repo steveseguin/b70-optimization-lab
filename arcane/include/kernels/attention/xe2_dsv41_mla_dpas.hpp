@@ -15,9 +15,28 @@ enum class MlaDpasVariant : int {
     H32_Q2P1       = 7,
     H64_Q2P1       = 8,
     AUTO_FAST      = 9,
+    // 10 remains invalid for existing callers.
+    // Wave-20Z. Lossy versus the Q2P2 variants above: P (and for Q1, Q) are
+    // single FP16 operands. Q1 rescales each head of Q by an exact power of two
+    // into the FP16 normal range and folds the inverse into the softmax scale.
+    H32_SPLIT_Q2P1  = 11,
+    H32_SPLIT_Q1P1  = 12,
+    H64_SHARED_Q1P1 = 13,
+    AUTO_FAST_V2    = 14,
 };
 
 namespace dpas_detail {
+// Wave-20Z AUTO_FAST_V2 dispatch (Card 4 ABBA, whole call with fused pack, 128 SWA
+// + 512 scattered selected, pos 1536 / 7680; test_dsv41_w20z_mla_fast_gpu). No
+// variant reached the 1.10x bar: Q2P1 1.00-1.02x, Q1P1 1.03-1.07x (and fails
+// cos >= 0.99995 at |Q| = 1e3), H64 Q1P1 0.86x at M <= 6 and 1.05-1.07x above.
+// So every M stays on H32_SPLIT_SLM.
+constexpr MlaDpasVariant auto_fast_v2(int M) {
+    using V = MlaDpasVariant;
+    (void)M;
+    return V::H32_SPLIT_SLM;
+}
+
 constexpr MlaDpasVariant resolve_variant(MlaDpasVariant variant, int M) {
     using V = MlaDpasVariant;
     if (variant == V::AUTO_FAST) {
@@ -29,7 +48,26 @@ constexpr MlaDpasVariant resolve_variant(MlaDpasVariant variant, int M) {
     }
     if (variant == V::H16_SHARED_SLM || variant == V::H16_Q2P1_OPT ||
         (variant >= V::H32_SHARED_SLM && variant <= V::H64_Q2P1)) return variant;
+    if (variant >= V::H32_SPLIT_Q2P1 && variant <= V::H64_SHARED_Q1P1) return variant;
+    if (variant == V::AUTO_FAST_V2) return auto_fast_v2(M);
     throw std::invalid_argument("DSV41 invalid MLA DPAS variant");
+}
+
+// Resolved variants whose kernel may write the fused (FP16, per-32 sum) pack.
+constexpr bool supports_fused_pack(MlaDpasVariant v) {
+    using V = MlaDpasVariant;
+    return v == V::H32_SPLIT_SLM || v == V::H32_SPLIT_Q2P1 || v == V::H32_SPLIT_Q1P1 ||
+           v == V::H64_SHARED_Q1P1;
+}
+
+// Q1 per-head exponent from the largest |q| bit pattern (sign cleared): the
+// scaled maximum q * 2^-e lands in [2^14, 2^15), inside FP16's normal range.
+// Clamped to [-114, 126] so 2^-e and scale * 2^e stay finite FP32 normals.
+// A zero (or FP32 subnormal) maximum gives the low clamp or 0 for exact zero.
+constexpr int q1_head_exponent(uint32_t max_abs_bits) {
+    if (max_abs_bits == 0u) return 0;
+    const int e = int((max_abs_bits >> 23) & 0xffu) - 127 - 14;
+    return e < -114 ? -114 : (e > 126 ? 126 : e);
 }
 } // namespace dpas_detail
 } // namespace b70::dsv41_attn
@@ -229,7 +267,7 @@ ESIMD_INLINE es::simd<float, 2> pack_hf_sum64(sycl::half* dst, es::simd<float, 6
     return t4.template select<2, 2>(0) + t4.template select<2, 2>(1);
 }
 
-// PACK_HF_SX (H32_SPLIT_SLM only): write [M, 32768] clamped FP16 and [M, 1024]
+// PACK_HF_SX (H32_SPLIT_SLM and Wave-20Z 11..13): write [M, 32768] clamped FP16 and [M, 1024]
 // FP32 per-32 sums instead of FP32, bit-identical to the FP32 epilogue followed
 // by PackF16SumKernel<false>.
 template <int H_GROUPS, bool SHARE_KV_SLM, bool Q_EXACT2, bool P_EXACT2, bool PACK_HF_SX = false>
@@ -257,7 +295,7 @@ struct GroupedMlaDpasKernel {
     static constexpr uint32_t SLM_TOTAL_BYTES = SLM_MASK_OFF + SLM_MASK_BYTES;
 
     static_assert(kHeads % H_PER_WG == 0, "kHeads must be divisible by H_PER_WG");
-    static_assert(Q_EXACT2 && (H_GROUPS == 2 || H_GROUPS == 4 || H_GROUPS == 8));
+    static_assert(H_GROUPS == 2 || H_GROUPS == 4 || H_GROUPS == 8);
     static_assert(ROW_DWORDS * WG_THREADS * 2 == kHeadDim);
     static_assert(kHeadDim == 512 && kCompRowHalfs >= kHeadDim && kCompRowHalfs % 2 == 0);
     static_assert(SLM_TOTAL_BYTES <= 64u * 1024u, "MLA SLM budget exceeded");
@@ -277,7 +315,12 @@ struct GroupedMlaDpasKernel {
     sycl::half* attn_out_hf_dev;
     float* attn_out_sx_dev;
 
-    static_assert(!PACK_HF_SX || P_EXACT2, "fused FP16 pack is qualified on P_EXACT2 only");
+    // Fused FP16 pack: H32 split Q2P2 / Q2P1 / Q1P1 and H64 shared Q1P1 only.
+    static_assert(!PACK_HF_SX || (H_GROUPS == 4 && !SHARE_KV_SLM && (Q_EXACT2 || !P_EXACT2)) ||
+                  (H_GROUPS == 8 && SHARE_KV_SLM && !Q_EXACT2 && !P_EXACT2),
+                  "fused FP16 pack is qualified on H32_SPLIT_SLM and the Wave-20Z variants only");
+    // Q1 per-head max exchange reuses the score area before the first tile.
+    static_assert(H_GROUPS * 64u * 4u <= SLM_SCORE_BYTES);
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -310,20 +353,23 @@ struct GroupedMlaDpasKernel {
         // Preload Q[8 heads, 64 dims] per (qg, ds) in hi + lo FP16 for near-FP32 DPAS precision
         es::simd<hf, RC * 16> q_hi[4], q_lo[4];
         es::simd<float, RC * 16> acc[4];
-        #pragma unroll
-        for (int dt = 0; dt < 4; ++dt) {
-            acc[dt] = 0.0f;
-            const int d = ds * 64 + dt * 16;
+        float head_scale = scale;
+        if constexpr (Q_EXACT2) {
             #pragma unroll
-            for (int r = 0; r < RC; ++r) {
-                const float* q_ptr = q_m + static_cast<size_t>(h0 + r) * kHeadDim + d;
-                const es::simd<float, 16> qf = es::block_load<float, 16>(q_ptr, a4);
-                const es::simd<hf, 16> qh(qf);
-                q_hi[dt].template select<16, 1>(r * 16) = qh;
-                if constexpr (Q_EXACT2) {
+            for (int dt = 0; dt < 4; ++dt) {
+                acc[dt] = 0.0f;
+                const int d = ds * 64 + dt * 16;
+                #pragma unroll
+                for (int r = 0; r < RC; ++r) {
+                    const float* q_ptr = q_m + static_cast<size_t>(h0 + r) * kHeadDim + d;
+                    const es::simd<float, 16> qf = es::block_load<float, 16>(q_ptr, a4);
+                    const es::simd<hf, 16> qh(qf);
+                    q_hi[dt].template select<16, 1>(r * 16) = qh;
                     q_lo[dt].template select<16, 1>(r * 16) = es::simd<hf, 16>(qf - es::simd<float, 16>(qh));
                 }
             }
+        } else {
+            head_scale = load_q1(q_m, h0, qg, ds, q_hi, acc);
         }
 
         // Thread ds in Q-group qg owns softmax state for head h0 + ds (1-to-1)
@@ -435,7 +481,7 @@ struct GroupedMlaDpasKernel {
                 for (int d_it = 0; d_it < D_SLICES; ++d_it) {
                     s_vec += es::slm_block_load<float, 16>(s_base + static_cast<uint32_t>(d_it * 16 * 4));
                 }
-                s_vec *= scale;
+                s_vec *= head_scale;
 
                 const es::simd<int32_t, 16> vmask = es::slm_block_load<int32_t, 16>(SLM_MASK_OFF);
                 const bool any_valid = (vmask != 0).any();
@@ -564,6 +610,63 @@ struct GroupedMlaDpasKernel {
         }
     }
 
+    // Q1: one FP16 operand per Q element. Each head r is scaled by an exact
+    // 2^-e_r (e_r from the head's max |q| over all 512 dims, reduced across the
+    // 8 D_SLICES through the score area) before rounding, so FP16 subnormals and
+    // overflow are avoided; thread ds returns scale * 2^e_ds for its own head.
+    ESIMD_INLINE float load_q1(const float* q_m, int h0, int qg, int ds, es::simd<sycl::half, RC * 16> (&q_hi)[4],
+                               es::simd<float, RC * 16> (&acc)[4]) const {
+        constexpr auto a4 = es::properties{es::alignment<4>};
+        es::simd<float, RC * 16> qf[4];
+        es::simd<uint32_t, RC * 16> mx(0u);
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            acc[dt] = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < RC; ++r) {
+                qf[dt].template select<16, 1>(r * 16) = es::block_load<float, 16>(
+                    q_m + static_cast<size_t>(h0 + r) * kHeadDim + ds * 64 + dt * 16, a4);
+            }
+            const es::simd<uint32_t, RC * 16> bits =
+                qf[dt].template bit_cast_view<uint32_t>() & 0x7fffffffu;
+            mx = es::max<uint32_t>(mx, bits);
+        }
+        // Lanes r * 16 + j -> r.
+        using U64 = es::simd<uint32_t, 64>;
+        using U32 = es::simd<uint32_t, 32>;
+        using U16 = es::simd<uint32_t, 16>;
+        using U8 = es::simd<uint32_t, RC>;
+        U64 m64 = es::max<uint32_t>(U64(mx.template select<64, 2>(0)), U64(mx.template select<64, 2>(1)));
+        U32 m32 = es::max<uint32_t>(U32(m64.template select<32, 2>(0)), U32(m64.template select<32, 2>(1)));
+        U16 m16 = es::max<uint32_t>(U16(m32.template select<16, 2>(0)), U16(m32.template select<16, 2>(1)));
+        const U8 m8 = es::max<uint32_t>(U8(m16.template select<8, 2>(0)), U8(m16.template select<8, 2>(1)));
+        es::slm_block_store<uint32_t, RC>(SLM_SCORE_OFF + static_cast<uint32_t>((qg * D_SLICES + ds) * RC * 4), m8);
+        es::barrier();
+        es::simd<uint32_t, D_SLICES * RC> all =
+            es::slm_block_load<uint32_t, D_SLICES * RC>(SLM_SCORE_OFF + static_cast<uint32_t>(qg * D_SLICES * RC * 4));
+        U8 g = all.template select<RC, 1>(0);
+        #pragma unroll
+        for (int s = 1; s < D_SLICES; ++s) g = es::max<uint32_t>(g, U8(all.template select<RC, 1>(s * RC)));
+        // Vector form of q1_head_exponent: clamp(exp_field - 141, -114, 126), 0 for zero.
+        es::simd<int32_t, RC> e = es::simd<int32_t, RC>(g >> 23) - 141;
+        e = es::max<int32_t>(es::min<int32_t>(e, 126), -114);
+        e.merge(es::simd<int32_t, RC>(0), g == 0u);
+        // 2^-e and 2^e as FP32 bit patterns; both exponent fields stay in [1, 254].
+        U8 down_bits = U8((127 - e) << 23);
+        U8 up_bits = U8((127 + e) << 23);
+        const es::simd<float, RC> down = down_bits.template bit_cast_view<float>();
+        const es::simd<float, RC> up = up_bits.template bit_cast_view<float>();
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            #pragma unroll
+            for (int r = 0; r < RC; ++r) {
+                q_hi[dt].template select<16, 1>(r * 16) =
+                    es::simd<sycl::half, 16>(qf[dt].template select<16, 1>(r * 16) * down[r]);
+            }
+        }
+        return scale * up[ds];
+    }
+
     // Same arithmetic as the FP32 epilogue above (normalize, then inverse RoPE on
     // dims 448..511), gathered per head into 64 dims before pack_hf_sum64.
     ESIMD_INLINE void store_packed(int m, int pos, int h0, int ds, const es::simd<float, 8>& invs,
@@ -640,14 +743,14 @@ inline void attend_and_update_window_dpas(
     detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK,
                     "DSV41 invalid attention arguments");
     // Exactly one output: FP32 attn_derope_out_dev, or the fused (FP16, per-32 sum)
-    // pair that the Q5_K wo_a prefill consumes (H32_SPLIT_SLM only).
+    // pair that the Q5_K wo_a prefill consumes (H32_SPLIT_SLM or Wave-20Z fused-pack variants).
     const bool pack = attn_out_hf_dev || attn_out_sx_dev;
     detail::require(bool(attn_out_hf_dev) == bool(attn_out_sx_dev),
                     "DSV41 MLA fused pack needs both FP16 output and sums");
     detail::require(pack != bool(attn_derope_out_dev),
                     "DSV41 MLA DPAS needs exactly one of FP32 output or fused FP16 output");
-    detail::require(!pack || variant == MlaDpasVariant::H32_SPLIT_SLM,
-                    "DSV41 MLA fused FP16 pack requires H32_SPLIT_SLM");
+    detail::require(!pack || dpas_detail::supports_fused_pack(variant),
+                    "DSV41 MLA fused FP16 pack requires H32_SPLIT_SLM or a Wave-20Z H32 split / H64 Q1P1 variant");
     const auto aligned64 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 64 == 0; };
     detail::require(!pack || (aligned64(attn_out_hf_dev) && aligned64(attn_out_sx_dev)),
                     "DSV41 MLA fused FP16 pack requires 64-byte aligned outputs");
@@ -705,7 +808,20 @@ inline void attend_and_update_window_dpas(
     case V::H64_SHARED_SLM: launch.template operator()<8, true, true, true>(); break;
     case V::H32_Q2P1:       launch.template operator()<4, true, true, false>(); break;
     case V::H64_Q2P1:       launch.template operator()<8, true, true, false>(); break;
-    case V::AUTO_FAST:      throw std::logic_error("unresolved MLA DPAS variant");
+    case V::H32_SPLIT_Q2P1:
+        if (pack) launch.template operator()<4, false, true, false, true>();
+        else launch.template operator()<4, false, true, false>();
+        break;
+    case V::H32_SPLIT_Q1P1:
+        if (pack) launch.template operator()<4, false, false, false, true>();
+        else launch.template operator()<4, false, false, false>();
+        break;
+    case V::H64_SHARED_Q1P1:
+        if (pack) launch.template operator()<8, true, false, false, true>();
+        else launch.template operator()<8, true, false, false>();
+        break;
+    case V::AUTO_FAST:
+    case V::AUTO_FAST_V2:   throw std::logic_error("unresolved MLA DPAS variant");
     }
 
     // Write each slot only once even for chunks longer than the ring.
