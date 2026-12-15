@@ -151,6 +151,35 @@ graph checks the type and dimensions of each tensor it uses.
 | Prism | `PQ2_0` and ternary `PTQ1_0` on the dense Bonsai path | [Prism transforms](src/models/ptq10_ops.hpp) |
 | Qwen4 safetensors | XeBit4 (`xebit_qwen4/1`) or full BF16 | [Shard loader](include/loaders/safetensors.hpp) |
 
+**Qwen4 safetensors export compatibility.** The model architecture name in
+`config.json` does not determine tensor compatibility. Arcane expects the
+native Qwen4 tensor names and grouped Gated DeltaNet layout. With
+`quantization_config.format_version = "xebit_qwen4/1"`, the
+[loader](include/loaders/safetensors.hpp#L732-L753) takes the XeBit4 path:
+`linear_attn.in_proj_qkv`, `linear_attn.in_proj_z`, and
+`linear_attn.out_proj` require the packed `.q_pack`, `.u_pack`, and
+`.d_row` tensors under each applicable layer prefix. The unquantized BF16
+path instead expects the corresponding `.weight` tensors. See the
+[Gated DeltaNet load path](src/models/qwen4_graph.hpp#L3550-L3606) for the
+other required tensors and the layout. A community export that renames or
+repacks those tensors is not supported just because it declares
+`Qwen4MoeForConditionalGeneration`. A missing `.q_pack` on the XeBit4 path
+means the export does not meet that packed contract; renaming a `.weight`
+tensor does not convert it. Use a compatible XeBit4 or BF16 export, or a
+supported Qwen4 GGUF checkpoint.
+
+**Qwen4 wide context.** Qwen4's multi-slot graph uses dense attention and
+defaults to the model's indexer top-k (usually 2,048 tokens) per slot.
+On builds with [the wide-context override](src/models/qwen4_graph.hpp#L3962-L3982),
+set `B70_WIDE_SLOT_CTX=8192` in the server process environment and request
+`--ctx 8192` or higher to try an 8K per-slot budget. Check the
+`[Qwen4Graph] Wide-batch` startup line for the effective `slot_ctx`.
+The override cannot exceed the requested/model context or 131,072 tokens;
+it does not enable sparse attention. More slots and a larger context
+increase memory requirements. For long prompts start with `--slots 1`,
+which can use the sparse indexer with compatible weights and context.
+Inkling's separate wide graph does not change these Qwen4 limits.
+
 ### Drafting
 
 Choose one method per sequence. Lossless mode verifies the proposals with the
