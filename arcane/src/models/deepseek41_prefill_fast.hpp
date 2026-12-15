@@ -11,6 +11,9 @@
 #include "device.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_gemv.hpp"
+#ifndef B70_XE_LPG
+#include "xe2_q8p_dpas_m8.hpp"
+#endif
 #endif
 
 #include <algorithm>
@@ -906,6 +909,9 @@ struct Q5KDecodeCfg {
 //   wo_b 2.16/1.95x, wq_b 1.07/1.08x, sh_gate/up 3.76/3.49x, sh_down 2.11/2.15x,
 //   wq_a 4.35/4.12x, wkv 4.49/4.27x.
 inline constexpr Q5KDecodeCfg q5k_decode_cfg(int N, int K, bool exact_order = true) noexcept {
+    // Wave-20Q Card 4 ABBA, M=1/5/6. The head's exact split is for VerifyScope.
+    if (N == 129280 && K == 5120) return exact_order ? Q5KDecodeCfg{1, 5} : Q5KDecodeCfg{1, 4};
+    if (N == 25600 && K == 6144) return exact_order ? Q5KDecodeCfg{1, 4} : Q5KDecodeCfg{1, 8};
     if (N == 5120 && K == 8192) return exact_order ? Q5KDecodeCfg{2, 4} : Q5KDecodeCfg{1, 5};   // wo_b
     if (N == 32768 && K == 1280) return exact_order ? Q5KDecodeCfg{8, 2} : Q5KDecodeCfg{1, 5};  // wq_b
     if (N == 2304 && K == 5120) return exact_order ? Q5KDecodeCfg{1, 4} : Q5KDecodeCfg{1, 10};  // sh_gate/up
@@ -945,6 +951,10 @@ inline bool can_dsv41_q5k_decode(int type, const void* W, int M, int N, int K, b
     (void)type; (void)W; (void)M; (void)N; (void)K; (void)exact_order;
     return false;
 #else
+    // Outside verification the reference uses an eight-way split for this head at M>4.
+    if (exact_order && N == 129280 && K == 5120 && M > 4 && !verify_mode_on()) return false;
+    // Card 4 ABBA: the exact engram split lost at M=1 (247.533 vs 245.014 us).
+    if (exact_order && N == 25600 && K == 6144 && M == 1) return false;
     return type == int(GGML_Q5_K) && M >= 1 && M <= 8 && q5k_decode_cfg(N, K, exact_order).wg_n > 0 && W &&
            !(uintptr_t(W) & 15u);
 #endif
@@ -961,6 +971,7 @@ inline constexpr int q5k_v2_dense_rp(int N, int M) noexcept {
 }
 // Grouped wo_a v2 rows per thread: RP = 2 strictly wins for M >= 64 (1.55x-1.62x).
 inline constexpr int q5k_v2_woa_rp(int M) noexcept {
+    if (M == 512) return 4;
     return M >= 64 ? 2 : 1;
 }
 
@@ -1257,6 +1268,232 @@ inline void launch_dsv41_q5k_wg1(sycl::queue& q, const uint8_t* W, const sycl::h
     prof_emit(q.parallel_for(grid, Kernel{W, X, SX, Y, YH, YS, M, N, K, x_pitch, y_pitch}));
 }
 
+// Wave-20Q. A work-item owns both halves of a 32-column activation block.
+// Each 8x64 X panel feeds four projections (gate/up on each half). No SLM,
+// cross-thread exchange, or intermediate FP32 gate/up surfaces.
+template<int MT_M, int WG_N, int RP>
+struct EsimdDsv41Q5KDualShexpPrefillKernel {
+    static_assert(MT_M > 0 && WG_N > 0 && RP == 2); // RP adjacent 16-column tiles
+    const uint32_t* gate;
+    const uint32_t* up;
+    const sycl::half* X;
+    const float* SX;
+    sycl::half* act_hf;
+    float* act_sx;
+    float limit;
+    int M, FF, E;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace dp = dense_kquant_iq4xs_dpas;
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        using hf = sycl::half;
+        const int block = int(it.get_global_id(0)), row = int(it.get_global_id(1)) * 8;
+        if (block >= FF / 32 || row >= M) return;
+        const unsigned mh = M - 1, xw = E * 2 - 1, sw = E / 32 * 4 - 1, hw = FF * 2 - 1;
+        const int nb = E / 256;
+        es::simd<float, 128> acc[2 * RP];
+        #pragma unroll
+        for (int w = 0; w < 2 * RP; ++w) acc[w] = 0.0f;
+        #pragma nounroll
+        for (int b = 0; b < nb; ++b) {
+            auto sums = esx::lsc_load_2d<float, 8, 8, 1, false, false>(SX, sw, mh, sw, b * 8, row);
+            #pragma nounroll
+            for (int grp = 0; grp < 4; ++grp) {
+                es::simd<hf, 128> a0[2], a1[2];
+                es::simd<float, 8> sx[2];
+                #pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int sb = grp * 2 + sub, k = b * 256 + sb * 32;
+                    a0[sub] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(X, xw, mh, xw, k, row);
+                    a1[sub] = esx::lsc_load_2d<hf, 16, 8, 1, false, false>(X, xw, mh, xw, k + 16, row);
+                    sx[sub] = sums.template select<8, 8>(sb);
+                }
+                // Keep just one projection's weights live. Static accumulator
+                // indices avoid an indirect register array or a rotating copy.
+                #pragma nounroll
+                for (int w = 0; w < 2 * RP; ++w) {
+                    const size_t tile = size_t(block * RP + w / 2) * nb + b;
+                    const auto* p = ((w & 1) ? up : gate) + tile * (kQ5KTileBytes / 4);
+                    auto hdr = dp::load_stream_cached<uint32_t, 64>(p);
+                    auto qh = dp::load_stream_cached<uint32_t, 128>(p + 64);
+                    auto qw = dp::load_stream_cached<uint32_t, 128>(p + 192 + grp * 128);
+                    es::simd<float, 16> d1, dm1, d2, dm2;
+                    dp::decode_k45_scales_16(hdr, grp, d1, dm1, d2, dm2);
+                    #pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int sb = grp * 2 + sub;
+                        es::simd<hf, 256> bw;
+                        dp::unpack_k45_vnni_16<true>(
+                            qw.template select<16, 1>(0), qw.template select<16, 1>(16),
+                            qw.template select<16, 1>(32), qw.template select<16, 1>(48),
+                            qh.template select<16, 1>(0), qh.template select<16, 1>(16),
+                            qh.template select<16, 1>(32), qh.template select<16, 1>(48), sub * 4, sb, bw);
+                        auto s = es::xmx::dpas<8, 8, float>(es::simd<float, 128>(0.0f), bw, a0[sub]);
+                        dp::unpack_k45_vnni_16<true>(
+                            qw.template select<16, 1>(64), qw.template select<16, 1>(80),
+                            qw.template select<16, 1>(96), qw.template select<16, 1>(112),
+                            qh.template select<16, 1>(64), qh.template select<16, 1>(80),
+                            qh.template select<16, 1>(96), qh.template select<16, 1>(112), sub * 4, sb, bw);
+                        s = es::xmx::dpas<8, 8, float>(s, bw, a1[sub]);
+                        const auto d = sub ? d2 : d1, dm = sub ? dm2 : dm1;
+                        if (w == 0) dp::scale_bias_acc_rc<8>(acc[0], s, d, dm, sx[sub]);
+                        else if (w == 1) dp::scale_bias_acc_rc<8>(acc[1], s, d, dm, sx[sub]);
+                        else if (w == 2) dp::scale_bias_acc_rc<8>(acc[2], s, d, dm, sx[sub]);
+                        else dp::scale_bias_acc_rc<8>(acc[3], s, d, dm, sx[sub]);
+                    }
+                }
+            }
+        }
+
+        es::simd<float, 128> pair;
+        #pragma unroll
+        for (int t = 0; t < RP; ++t) {
+            const auto g = es::min(acc[2 * t], limit);
+            const auto u = es::max(es::min(acc[2 * t + 1], limit), -limit);
+            const es::simd<float, 128> a = (g / (1.0f + es::exp(-g))) * u;
+            es::simd<hf, 128> h = es::min(es::max(a, -65504.0f), 65504.0f);
+            const int col = block * 32 + t * 16;
+            if (row + 8 <= M)
+                esx::lsc_store_2d<hf, 16, 8>(act_hf, hw, mh, hw, col, row, h);
+            else
+                for (int r = 0; r < M - row; ++r)
+                    es::block_store<hf, 16>(act_hf + size_t(row + r) * FF + col, h.template select<16, 1>(r * 16));
+            if (t == 0) pair = a;
+            else pair += a;
+        }
+        // PackF16SumKernel sums the FP32 activations before saturation/rounding.
+        es::simd<float, 64> v8 = pair.template select<64, 2>(0) + pair.template select<64, 2>(1);
+        es::simd<float, 32> v4 = v8.template select<32, 2>(0) + v8.template select<32, 2>(1);
+        es::simd<float, 16> v2 = v4.template select<16, 2>(0) + v4.template select<16, 2>(1);
+        es::simd<float, 8> sum = v2.template select<8, 2>(0) + v2.template select<8, 2>(1);
+        const es::simd<uint32_t, 8> idx(0u, 1u);
+        const es::simd<uint32_t, 8> offs = idx * uint32_t(FF / 32 * 4);
+        const es::simd_mask<8> mask = es::simd<int, 8>(idx) < M - row;
+        es::scatter<float, 8>(act_sx + size_t(row) * (FF / 32) + block, offs, sum, mask);
+    }
+};
+
+// One subgroup per BF16 block. Use the stored half scale to quantize, including
+// when a very small block rounds to zero. wo_a calls this once per group.
+struct QuantizeBf16ToQ80PlanarKernel {
+    const uint16_t* src;
+    int8_t* qs;
+    sycl::half* scales;
+    size_t blocks;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t b = it.get_global_linear_id() / 16;
+        if (b >= blocks) return;
+        const size_t i = b * 32 + sg.get_local_linear_id();
+        const float x = sycl::bit_cast<float>(uint32_t(src[i]) << 16);
+        const float y = sycl::bit_cast<float>(uint32_t(src[i + 16]) << 16);
+        float a = sycl::fmax(sycl::fabs(x), sycl::fabs(y));
+        #pragma unroll
+        for (unsigned step = 8; step; step >>= 1)
+            a = sycl::fmax(a, sycl::permute_group_by_xor(sg, a, step));
+        const auto d = sycl::vec<float, 1>(a / 127.0f).convert<sycl::half, sycl::rounding_mode::rte>();
+        if (sg.leader()) scales[b] = d[0];
+        // IGC can fold a float -> half -> float round trip back to the
+        // unrounded quotient. Widen the actual positive half bits instead.
+        const uint32_t bits = sycl::bit_cast<uint16_t>(sycl::half(d[0]));
+        const float scale = bits < 1024u ? float(bits) * 0x1p-24f
+                                         : sycl::bit_cast<float>((bits + (112u << 10)) << 13);
+        const float inv = bits && bits < 0x7c00u ? 1.0f / scale : 0.0f;
+        const auto rounded = (sycl::float2{x, y} * inv).convert<int, sycl::rounding_mode::rte>();
+        qs[i] = int8_t(sycl::clamp(int(rounded[0]), -127, 127));
+        qs[i + 16] = int8_t(sycl::clamp(int(rounded[1]), -127, 127));
+    }
+};
+
+inline void launch_bf16_to_q8p(sycl::queue& q, const void* src, uint8_t* dst, int N, int K) {
+    if (!src || !dst || N <= 0 || K <= 0 || K % 32 || !q.is_in_order() ||
+        size_t(N) > (std::numeric_limits<size_t>::max() / 2) / size_t(K))
+        throw std::invalid_argument("DSpark invalid BF16 to Q8P conversion");
+    const size_t n = size_t(N) * size_t(K);
+    if (((uintptr_t(src) | uintptr_t(dst)) & 1) ||
+        dsv41_ep::ranges_overlap_bytes(src, n * 2, dst, n + n / 16))
+        throw std::invalid_argument("DSpark invalid BF16 to Q8P conversion");
+    prof_emit(q.parallel_for(sycl::nd_range<1>{((n / 32 + 7) / 8) * 128, 128},
+        QuantizeBf16ToQ80PlanarKernel{static_cast<const uint16_t*>(src), reinterpret_cast<int8_t*>(dst),
+                                     reinterpret_cast<sycl::half*>(dst + n), n / 32}));
+}
+
+// Same pair traversal, block scaling and ordered 16-way SLM sum as the
+// separate Q8P launches. Address X and Y on the full concatenated surfaces.
+template<int RC, int WG_N, int WG_K>
+struct EsimdDsv41Q8PGroupedWoADecodeKernel {
+    static_assert(WG_N == 1 && WG_K == 16);
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    int M;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        namespace dp = q8p_dpas;
+        using hf = sycl::half;
+        constexpr int K = kWoaK, N = kWoaN, xw = kWoaXPitch * 4 - 1, sw = K / 16 - 1;
+        es::slm_init<WG_K * RC * 64>();
+        const int n = int(it.get_group(0)) * 16, tid = int(it.get_local_id(1));
+        const int g = n / N, row = n % N;
+        const auto* w = W + size_t(g) * size_t(N) * size_t(K + K / 16);
+        const auto* scales = reinterpret_cast<const uint32_t*>(w + N * K);
+        es::simd<float, RC * 16> acc[1];
+        acc[0] = 0.0f;
+        #pragma nounroll
+        for (int p = tid; p < K / 64; p += WG_K) {
+            auto d = esx::lsc_load_2d<uint32_t, 1, 16, 1, true, false>(scales, sw, N-1, sw, p, row);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int k = p * 64 + i * 32;
+                auto a0 = dp::load_x_tile_hf<RC>(X, xw, M - 1, g*K + k);
+                auto a1 = dp::load_x_tile_hf<RC>(X, xw, M - 1, g*K + k + 16);
+                auto q = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                    reinterpret_cast<const uint32_t*>(w), K-1, N-1, K-1, k/4, row);
+                es::simd<hf, 256> bw;
+                dp::unpack_q8_vnni_16(q.template select<64, 1>(0), bw);
+                auto s = es::xmx::dpas<8, RC, float>(es::simd<float, RC * 16>(0.0f), bw, a0);
+                dp::unpack_q8_vnni_16(q.template select<64, 1>(64), bw);
+                s = es::xmx::dpas<8, RC, float>(s, bw, a1);
+                es::simd<uint16_t, 16> bits = (d >> (i * 16)) & 0xffffu;
+                dp::scale_acc_rc<RC>(acc[0], s, es::simd<float, 16>(bits.template bit_cast_view<hf>()));
+            }
+        }
+        dp::epilogue_reduce_store<RC, 1, WG_K, false>(tid, n, kWoaYPitch, M, acc, Y, nullptr, false);
+    }
+};
+
+inline bool try_launch_q8p_grouped_wo_a(sycl::queue& q, const void* W, const float* X, float* Y, int M) {
+    constexpr size_t wb = kWoaYPitch * (kWoaK + kWoaK / 16);
+    if (M < 1 || M > 8 || !W || !X || !Y || !q.is_in_order() ||
+        ((uintptr_t(W) | uintptr_t(X) | uintptr_t(Y)) & 63u) ||
+        dsv41_ep::ranges_overlap_bytes(Y, M*kWoaYPitch*4, X, M*kWoaXPitch*4) ||
+        dsv41_ep::ranges_overlap_bytes(Y, M*kWoaYPitch*4, W, wb))
+        return false;
+    const sycl::nd_range<2> grid({kWoaYPitch / 16, 16}, {1, 16});
+    const auto* w = static_cast<const uint8_t*>(W);
+    if (M <= 4) prof_emit(q.parallel_for(grid, EsimdDsv41Q8PGroupedWoADecodeKernel<4, 1, 16>{w, X, Y, M}));
+    else prof_emit(q.parallel_for(grid, EsimdDsv41Q8PGroupedWoADecodeKernel<8, 1, 16>{w, X, Y, M}));
+    return true;
+}
+
 // Wave-20O small-M decode. Work-group (WG_N, WG_K): lane = N tile, tid = K
 // worker taking blocks tid, tid + WG_K, ...; partial sums are reduced in
 // ascending tid order exactly as epilogue_reduce_store. GROUPED = wo_a: group
@@ -1547,6 +1784,32 @@ inline void launch_dsv41_q5k_dual_shexp_cfg(sycl::queue& q, const uint8_t* WG, c
 
 #endif // !B70_XE_LPG
 
+inline bool try_launch_dsv41_q5k_dual_shexp_prefill_fp16(
+    sycl::queue& q, const void* w_gate_q5k, const void* w_up_q5k, const sycl::half* x_hf, const float* sx_f32,
+    sycl::half* act_hf, float* act_sx, float clamp_exp, int M, int FF, int E) {
+#ifdef B70_XE_LPG
+    (void)q; (void)w_gate_q5k; (void)w_up_q5k; (void)x_hf; (void)sx_f32; (void)act_hf; (void)act_sx;
+    (void)clamp_exp; (void)M; (void)FF; (void)E;
+    return false;
+#else
+    if (!q.is_in_order() || FF != 2304 || E != 5120 || !(clamp_exp > 0 && clamp_exp <= std::numeric_limits<float>::max()))
+        return false;
+    const size_t wb = size_t(FF / 16) * (E / 256) * kQ5KTileBytes;
+    for (const auto* w : {w_gate_q5k, w_up_q5k})
+        if (!q5k_shape_ok(GGML_Q5_K, w, M, FF, E) ||
+            !valid_q5k_io(w, wb, x_hf, sx_f32, nullptr, M, E, FF, act_hf, act_sx))
+            return false;
+    constexpr size_t MT_M = 4, WG_N = 2;
+    using Kernel = EsimdDsv41Q5KDualShexpPrefillKernel<MT_M, WG_N, 2>;
+    const size_t rows = ((size_t(M) + 8 * MT_M - 1) / (8 * MT_M)) * MT_M;
+    const sycl::nd_range<2> grid({size_t(FF / 32), rows}, {WG_N, MT_M});
+    prof_emit(q.parallel_for(grid, Kernel{static_cast<const uint32_t*>(w_gate_q5k),
+                                         static_cast<const uint32_t*>(w_up_q5k), x_hf, sx_f32, act_hf, act_sx,
+                                         clamp_exp, M, FF, E}));
+    return true;
+#endif
+}
+
 inline void launch_pack_f32_to_fp16_sum(sycl::queue& q, const float* x_f32, sycl::half* x_hf, float* sx_f32,
                                         int M, int K) {
 #ifdef B70_XE_LPG
@@ -1613,7 +1876,10 @@ inline bool try_launch_dsv41_q5k_grouped_woa_fp16(sycl::queue& q, const void* w_
         return false;
     const auto* W = static_cast<const uint8_t*>(w_woa_q5k);
     // cat_f32 may be null only with cat_hf_opt (valid_q5k_io); the kernel then skips the FP32 store.
-    if (cat_hf_opt && allow_v2 && q5k_v2_woa_rp(M) == 2)
+    if (cat_hf_opt && allow_v2 && q5k_v2_woa_rp(M) == 4)
+        launch_dsv41_q5k_wg1<4, 2, 4, true, true, true>(q, W, attn_hf, attn_sx, cat_f32, cat_hf_opt, cat_sx_opt,
+                                                        M, kWoaN, kWoaK, kWoaGroups, kWoaXPitch, kWoaYPitch);
+    else if (cat_hf_opt && allow_v2 && q5k_v2_woa_rp(M) == 2)
         launch_dsv41_q5k_wg1<4, 4, 2, true, true>(q, W, attn_hf, attn_sx, cat_f32, cat_hf_opt, cat_sx_opt,
                                                   M, kWoaN, kWoaK, kWoaGroups, kWoaXPitch, kWoaYPitch);
     else if (cat_hf_opt)
@@ -1649,6 +1915,7 @@ inline bool try_launch_dsv41_q5k_decode(sycl::queue& q, const void* w_q5k, const
     if (c.wg_n == 1 && c.wg_k == 4) return run.template operator()<1, 4>();
     if (c.wg_n == 4 && c.wg_k == 2) return run.template operator()<4, 2>();
     if (c.wg_n == 1 && c.wg_k == 5) return run.template operator()<1, 5>();
+    if (c.wg_n == 1 && c.wg_k == 8) return run.template operator()<1, 8>();
     if (c.wg_n == 1 && c.wg_k == 10) return run.template operator()<1, 10>();
     return false;
 #endif

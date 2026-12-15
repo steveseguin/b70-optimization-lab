@@ -1628,6 +1628,9 @@ public:
     bool direct_combine_enabled() const noexcept { return direct_combine_; }
     bool async_combine_enabled() const noexcept { return async_combine_; }
     bool preexport_x_enabled() const noexcept { return preexport_x_; }
+    bool preexport_half_enabled() const noexcept { return preexport_half_; }
+    // Exchanges that consumed an FP16 pre-export instead of packing x again.
+    uint64_t preexport_half_consumed() const noexcept { return preexport_half_consumed_; }
     bool profile_ep_enabled() const noexcept { return profile_ep_; }
     bool gpu_route_enabled() const noexcept { return gpu_route_; }
     bool target_gpu_route_enabled() const noexcept { return target_gpu_route_; }
@@ -1823,6 +1826,7 @@ public:
 
     void reset_gpu_route_state() {
         drain_pending_combines();
+        reset_preexport_state();
         for (int r = 0; r < kEpRanks; ++r) q(r).wait_and_throw();
         for (int r = 0; r < kEpRanks; ++r) {
             q(r).memset(own(r) + off_mbox_, 0, gpu_route_detail::kMboxBytes);
@@ -1926,11 +1930,7 @@ public:
     // Pre-enqueue the owner's normalized input export before the router D2H wait completes
     // so exchange_*_ep6 skips the prepare wait/copy when overlap_ and all peer->owner edges are P2P.
     bool try_enqueue_preexport_x(int owner_rank, const float* owner_norm_x_dev, int M) {
-        preexported_phase_ = -1;
-        preexported_owner_ = -1;
-        preexported_src_ = nullptr;
-        preexported_M_ = 0;
-        preexported_ev_ = {};
+        reset_preexport_state();
         if (!preexport_x_ || !overlap_ || !owner_norm_x_dev) return false;
         if (owner_rank < 0 || owner_rank >= kEpRanks || M < 1 || M > max_M_) return false;
         for (int r = 0; r < kEpRanks; ++r)
@@ -1938,6 +1938,35 @@ public:
         const int target_ph = ex_phase_ ^ 1;
         const size_t nb = static_cast<size_t>(M) * static_cast<size_t>(kEmbd) * sizeof(float);
         preexported_ev_ = q(owner_rank).memcpy(own(owner_rank) + off_norm_x_[target_ph], owner_norm_x_dev, nb);
+        preexported_phase_ = target_ph;
+        preexported_owner_ = owner_rank;
+        preexported_src_ = owner_norm_x_dev;
+        preexported_M_ = M;
+        return true;
+    }
+
+    // Wave-20Q. FP16 twin of try_enqueue_preexport_x for fp16_x_pull exchanges
+    // (B70_DSV41_EP_PREEXPORT_HALF, default on): the owner packs its [M, 5120]
+    // FP32 activations straight into the next exchange phase's off_norm_x_ slot
+    // with the same Dsv41EpPackXHalfKernel launch exchange_moe_ep6_prepared would
+    // issue, so a matching fp16_x_pull exchange skips its pack. Same safety
+    // invariants as the FP32 path: every earlier reader of off_norm_x_[target_ph]
+    // (peer pulls and run() two exchanges ago) finished before that exchange
+    // returned, because exchange_impl drains every active peer queue and qo before
+    // its combine. A mismatched exchange (FP32 wire, other owner/src/M or phase)
+    // ignores the buffer and repacks or recopies on the same in-order queue.
+    bool try_enqueue_preexport_x_half(int owner_rank, const float* owner_norm_x_dev, int M) {
+        reset_preexport_state();
+        if (!preexport_x_ || !preexport_half_ || !overlap_ || !owner_norm_x_dev) return false;
+        if (owner_rank < 0 || owner_rank >= kEpRanks || M < 1 || M > max_M_) return false;
+        for (int r = 0; r < kEpRanks; ++r)
+            if (r != owner_rank && !peer_ok_[r][owner_rank]) return false;
+        const int target_ph = ex_phase_ ^ 1;
+        const size_t n_elems = static_cast<size_t>(M) * static_cast<size_t>(kEmbd);
+        auto* dst_hf = reinterpret_cast<sycl::half*>(own(owner_rank) + off_norm_x_[target_ph]);
+        if (!pack_x_half_aligned(owner_norm_x_dev, dst_hf, n_elems)) return false;
+        preexported_ev_ = enqueue_pack_x_half(q(owner_rank), owner_norm_x_dev, dst_hf, n_elems);
+        preexported_half_ = true;
         preexported_phase_ = target_ph;
         preexported_owner_ = owner_rank;
         preexported_src_ = owner_norm_x_dev;
@@ -2090,11 +2119,8 @@ private:
         detail::require(!ranges_overlap_bytes(owner_out_dev, nb, owner_norm_x_dev, nb) &&
                             !ranges_overlap_bytes(owner_out_dev, nb, owner_shexp_dev, owner_shexp_dev ? nb : 0),
                         "EP6 GPU exchange: output overlaps norm_x or shexp");
-        preexported_phase_ = -1;
-        preexported_owner_ = -1;
-        preexported_src_ = nullptr;
-        preexported_M_ = 0;
-        preexported_ev_ = {};
+        // Any FP32 or FP16 pre-export is ignored; the GPU route rewrites norm_x itself.
+        reset_preexport_state();
 
         const double t0 = now_s();
         const int ph = flip_exchange();
@@ -2245,15 +2271,15 @@ private:
                                bool fp16_x_pull = false, bool fp16_out_combine = false) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
         wait_gpu_route_pending();
-        const bool was_preexported = overlap_ && preexport_x_ && (preexported_phase_ == (ex_phase_ ^ 1)) &&
-                                     (preexported_owner_ == owner_rank) && (preexported_src_ == owner_norm_x_dev) &&
-                                     (preexported_M_ == M);
+        const bool pre_match = overlap_ && preexport_x_ && (preexported_phase_ == (ex_phase_ ^ 1)) &&
+                               (preexported_owner_ == owner_rank) && (preexported_src_ == owner_norm_x_dev) &&
+                               (preexported_M_ == M);
+        // A pre-export is consumed only when its wire matches this exchange. On a
+        // mismatch the in-order owner queue overwrites the slot before any reader.
+        const bool was_preexported_fp32 = pre_match && !preexported_half_ && !fp16_x_pull;
+        const bool was_preexported_half = pre_match && preexported_half_ && preexport_half_ && fp16_x_pull;
         sycl::event pre_ev = preexported_ev_;
-        preexported_phase_ = -1;
-        preexported_owner_ = -1;
-        preexported_src_ = nullptr;
-        preexported_M_ = 0;
-        preexported_ev_ = {};
+        reset_preexport_state();
         const char* name = TopK == kTopK ? "exchange_moe_ep6" : "exchange_dspark_ep6";
         check_rank(owner_rank, name);
         check_M(M, name);
@@ -2285,7 +2311,8 @@ private:
         auto& qo = q(owner_rank);
         const size_t x_off = off_norm_x_[ph];
         uint8_t* host_x = stage(owner_rank);
-        bool exported = !fp16_x_pull && was_preexported, staged = false;
+        // FP16 pre-export wrote own(owner_rank) + x_off directly, like the FP32 copy.
+        bool exported = was_preexported_fp32 || was_preexported_half, staged = false;
         const auto owner_ready = [&] {
             struct ClearView {
                 const sycl::half*& view;
@@ -2364,19 +2391,14 @@ private:
             wait_phase_combine(ph);
             if (exported) pre_ev.wait_and_throw();
             else qo.wait_and_throw();  // norm_x ready before packing or dispatch
-            if (fp16_x_pull) {
+            if (fp16_x_pull && was_preexported_half) {
+                ++preexport_half_consumed_;  // pre_ev (the same pack) already completed above
+            } else if (fp16_x_pull) {
                 const size_t n_elems = static_cast<size_t>(M) * static_cast<size_t>(kEmbd);
-                constexpr size_t kPackWg = 256u;
-                const size_t n_vec = n_elems / 4u;
-                const size_t groups = (n_vec + kPackWg - 1u) / kPackWg;
                 auto* dst_hf = reinterpret_cast<sycl::half*>(own(owner_rank) + x_off);
-                detail::require((reinterpret_cast<uintptr_t>(owner_norm_x_dev) % 16u) == 0 &&
-                                (reinterpret_cast<uintptr_t>(dst_hf) % 16u) == 0 &&
-                                (n_elems % 4u) == 0,
+                detail::require(pack_x_half_aligned(owner_norm_x_dev, dst_hf, n_elems),
                                 "EP6 fp16_x_pull: unaligned activation buffer");
-                qo.parallel_for(
-                    sycl::nd_range<1>(groups * kPackWg, kPackWg),
-                    gpu_route_detail::Dsv41EpPackXHalfKernel{owner_norm_x_dev, dst_hf, n_elems});
+                enqueue_pack_x_half(qo, owner_norm_x_dev, dst_hf, n_elems);
             }
             if (!overlap_) owner_ready();
             // Prepare peers before draining qo so peer H2D metadata overlaps owner's x_hf pack;
@@ -2550,6 +2572,7 @@ private:
     const bool direct_combine_ = env_flag_on_default_true("B70_DSV41_EP_DIRECT_COMBINE");
     const bool async_combine_ = env_flag_on_default_true("B70_DSV41_EP_ASYNC_COMBINE");
     const bool preexport_x_ = env_flag_on_default_true("B70_DSV41_EP_PREEXPORT_X");
+    const bool preexport_half_ = env_flag_on_default_true("B70_DSV41_EP_PREEXPORT_HALF");
     const bool profile_ep_ = env_flag("B70_DSV41_EP_PROFILE", false);
     const bool gpu_route_ = env_flag_on_default_true("B70_DSV41_EP_GPU_ROUTE");
     const bool target_gpu_route_ = target_gpu_route_from_env(gpu_route_);
@@ -2603,6 +2626,8 @@ private:
     int preexported_owner_ = -1;
     const float* preexported_src_ = nullptr;
     int preexported_M_ = 0;
+    bool preexported_half_ = false;  // preexported_ev_ is a Dsv41EpPackXHalfKernel, not an FP32 copy
+    uint64_t preexport_half_consumed_ = 0;
     sycl::event preexported_ev_{};
     std::array<sycl::event, 2> phase_combine_ev_{};
     std::array<bool, 2> phase_combine_valid_{false, false};
@@ -2624,9 +2649,28 @@ private:
     uint8_t* stage(int r) { return host_stage_[static_cast<size_t>(r)].data(); }
     int flip() noexcept { return phase_ ^= 1; }
     int flip_exchange() noexcept {
-        preexported_phase_ = -1;
-        preexported_ev_ = {};
+        reset_preexport_state();
         return ex_phase_ ^= 1;
+    }
+    void reset_preexport_state() noexcept {
+        preexported_phase_ = -1;
+        preexported_owner_ = -1;
+        preexported_src_ = nullptr;
+        preexported_M_ = 0;
+        preexported_half_ = false;
+        preexported_ev_ = {};
+    }
+    static bool pack_x_half_aligned(const float* src, const sycl::half* dst, size_t n_elems) noexcept {
+        return (reinterpret_cast<uintptr_t>(src) % 16u) == 0 && (reinterpret_cast<uintptr_t>(dst) % 16u) == 0 &&
+               (n_elems % 4u) == 0;
+    }
+    // One launch shape for both the in-exchange pack and the pre-export, so the
+    // two produce identical bits.
+    static sycl::event enqueue_pack_x_half(sycl::queue& qo, const float* src, sycl::half* dst, size_t n_elems) {
+        constexpr size_t kPackWg = 256u;
+        const size_t groups = (n_elems / 4u + kPackWg - 1u) / kPackWg;
+        return qo.parallel_for(sycl::nd_range<1>(groups * kPackWg, kPackWg),
+                               gpu_route_detail::Dsv41EpPackXHalfKernel{src, dst, n_elems});
     }
     void wait_phase_combine(int ph) {
         if (ph >= 0 && ph < 2 && phase_combine_valid_[static_cast<size_t>(ph)]) {

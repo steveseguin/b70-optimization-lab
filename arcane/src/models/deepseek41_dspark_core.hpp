@@ -870,6 +870,95 @@ struct MarkovCol : Properties {
     }
 };
 
+// One work-group produces one argmax chunk. Each of its 16 subgroups
+// walks a strictly increasing subsequence, so ties within a subgroup go
+// to the last row. Keep the column output for callers checking the logits.
+struct MarkovColArgmaxPartial : Properties {
+    static constexpr int wg = kSubGroup * kSubGroup;
+    static_assert(wg == kMarkovRank && kRankPerLane == 16);
+    const float* base;
+    const uint16_t* w1;
+    const uint16_t* w2;
+    const int32_t* tok;
+    float* col;
+    float* pv;
+    int32_t* pi;
+    int V, step;
+    sycl::local_accessor<float, 1> w1p, values;
+    sycl::local_accessor<int32_t, 1> indices;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int row = int(sg.get_group_linear_id());
+        const int c = int(it.get_group(0));
+        const int start = c * kArgmaxChunk;
+        const int end = sycl::min(start + kArgmaxChunk, V);
+        const int tid = int(it.get_local_linear_id());
+        const size_t offset = size_t(step) * V;
+        const int32_t prev = tok[step];
+        constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+        constexpr float inf = std::numeric_limits<float>::infinity();
+        if (prev < 0 || prev >= V) {
+            for (int v = start + tid; v < end; v += wg) col[offset + v] = nan;
+            if (tid == 0) {
+                pv[c] = nan;
+                pi[c] = kPoisonIdx;
+            }
+            return;
+        }
+
+        // Transpose in SLM so every subgroup can read its lane slices
+        // contiguously, then reuse those 16 coefficients for up to 64 dots.
+        w1p[lane * kSubGroup + row] = bf16_dev(w1[size_t(prev) * kMarkovRank + row * kRankPerLane + lane]);
+        it.barrier(sycl::access::fence_space::local_space);
+        float a[kRankPerLane];
+#pragma unroll
+        for (int j = 0; j < kRankPerLane; ++j) a[j] = w1p[j * kSubGroup + lane];
+
+        float bv = -inf;
+        int32_t bi = kInvalidProposal;
+        bool poison = false;
+#pragma unroll 2
+        for (int v = start + row; v < end; v += kSubGroup) {
+            const auto* b = reinterpret_cast<const sycl::uint4*>(
+                w2 + size_t(v) * kMarkovRank + lane * kRankPerLane);
+            const sycl::uint4 pairs[2] = {b[0], b[1]};
+            float s = 0.0f;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const uint32_t pair = pairs[p / 4][p % 4];
+                s = s + bf16_dev(uint16_t(pair)) * a[2 * p];
+                s = s + bf16_dev(uint16_t(pair >> 16)) * a[2 * p + 1];
+            }
+            s = sg_sum(sg, s);
+            if (lane == 0) {
+                const float x = base[offset + v] + s;
+                col[offset + v] = x;
+                poison = poison || !(x < inf);
+                if (x > -inf && (bi < 0 || x >= bv)) {
+                    bv = x;
+                    bi = v;
+                }
+            }
+        }
+        if (lane == 0) {
+            values[row] = poison ? nan : bv;
+            indices[row] = poison ? kPoisonIdx : bi;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (row == 0) {
+            bv = values[lane];
+            bi = indices[lane];
+            sg_argmax(sg, bv, bi);
+            if (lane == 0) {
+                pv[c] = bv;
+                pi[c] = bi;
+            }
+        }
+    }
+};
+
 struct ConfHead : Properties {
     const float* hc;
     const uint16_t* w1;
@@ -1012,7 +1101,8 @@ struct MarkovDeviceArgs {
     int32_t* part_idx = nullptr;
 };
 
-inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a) {
+inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
+                                      bool fast = b70::env_flag("B70_DSV41_DSPARK_FAST_MARKOV", true)) {
     using namespace detail;
     using b70::dsv41_mxfp4::detail::ranges_disjoint;
     validate_markov(a.anchor, a.M, a.V, a.H, a.hc_out != nullptr, a.conf_proj != nullptr);
@@ -1052,16 +1142,30 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a)
     }
     const size_t col_groups = (size_t(a.V) + kRowsPerWg - 1) / kRowsPerWg;
     const size_t arg_groups = (size_t(chunks) + kRowsPerWg - 1) / kRowsPerWg;
+    // The public API also accepts BF16 subviews without vector alignment.
+    const bool fused = fast && reinterpret_cast<uintptr_t>(a.w2) % alignof(sycl::uint4) == 0;
     sycl::event ev = q.parallel_for(sycl::nd_range<1>{size_t(kSubGroup), size_t(kSubGroup)},
                                     SetAnchor{{}, a.tok, a.anchor});
     for (int i = 0; i < a.M; ++i) {
-        q.parallel_for(sycl::nd_range<1>{col_groups * kWg, size_t(kWg)},
-                       MarkovCol{{}, a.base, a.w1, a.w2, a.tok, a.col, a.V, i});
+        if (fused) {
+            q.submit([&](sycl::handler& h) {
+                constexpr size_t wg = MarkovColArgmaxPartial::wg;
+                sycl::local_accessor<float, 1> w1p(kMarkovRank, h), values(kSubGroup, h);
+                sycl::local_accessor<int32_t, 1> indices(kSubGroup, h);
+                h.parallel_for(sycl::nd_range<1>{size_t(chunks) * wg, wg},
+                               MarkovColArgmaxPartial{{}, a.base, a.w1, a.w2, a.tok, a.col,
+                                                      a.part_val, a.part_idx, a.V, i, w1p, values, indices});
+            });
+        } else {
+            q.parallel_for(sycl::nd_range<1>{col_groups * kWg, size_t(kWg)},
+                           MarkovCol{{}, a.base, a.w1, a.w2, a.tok, a.col, a.V, i});
+        }
         if (a.conf_proj)
             q.parallel_for(sycl::nd_range<1>{size_t(kSubGroup), size_t(kSubGroup)},
                            ConfHead{{}, a.hc_out, a.w1, a.conf_proj, a.tok, a.conf, a.H, i});
-        q.parallel_for(sycl::nd_range<1>{arg_groups * kWg, size_t(kWg)},
-                       ArgmaxPartial{{}, a.col, a.part_val, a.part_idx, a.V, i, chunks});
+        if (!fused)
+            q.parallel_for(sycl::nd_range<1>{arg_groups * kWg, size_t(kWg)},
+                           ArgmaxPartial{{}, a.col, a.part_val, a.part_idx, a.V, i, chunks});
         ev = q.parallel_for(sycl::nd_range<1>{size_t(kSubGroup), size_t(kSubGroup)},
                             ArgmaxFinal{{}, a.part_val, a.part_idx, a.tok, chunks, i});
     }

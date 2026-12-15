@@ -481,6 +481,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool dense_xmx_packed_ = false;
     bool dense_layout_valid_ = true;
     bool balanced_mla_dpas_ = env_flag("B70_DSV41_BALANCED_MLA_DPAS", true);
+    bool mla_fused_q5k_pack_ = env_flag("B70_DSV41_MLA_FUSED_Q5K_PACK", true);
     int balanced_mla_variant_ = env_int("B70_DSV41_BALANCED_MLA_VARIANT",
                                         static_cast<int>(dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM));
     bool ep_place_active_ = false;
@@ -1343,7 +1344,7 @@ class DeepSeek41Graph final : public ModelGraph {
         rk.cat = F(M * kOCat);
         rk.attn_out = F(M * kEmbd);
         if (balanced_dense_dpas_ && fast_q5k_wg1_) {
-            static_assert(kOCat >= kEmbd && kOCat >= kQLora && kOCat >= kFf);
+            static_assert(kOCat >= kEmbd && kOCat >= kQLora && kOCat >= kFf && kOCat >= kEngramIn);
             rk.q5k_hf = take<sycl::half>(d, M * size_t(kOCat), b);
             rk.q5k_sx = F(M * size_t(kQDim / 32));
         }
@@ -1712,14 +1713,15 @@ class DeepSeek41Graph final : public ModelGraph {
         ready_ = true;
         const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d prefill_chunk=%d ctx=%d kv=f16 "
-                     "row_invariant=%d parallel_load=%d ep_overlap=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
+                     "row_invariant=%d parallel_load=%d ep_overlap=%d ep_pre_hf=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
                      "ep_par_pull=%d ep_large_direct=%d async_combine=%d gpu_route=%d draft_gpu_route=%d gpu_mbox=%d "
-                     "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d) "
+                     "balanced_moe_dpas=%d iq1_lut=%d moe_m16=%d balanced_dense_dpas=%d balanced_dspark_dpas=%d balanced_mla_dpas=%d(v%d,pack=%d) "
                      "fast_restore_reset=%d fast_topk=%d balanced_q8p_pf=%d fast_q8p_pf=%d fast_kq_pf=%d fast_q5k_wg1=%d "
-                     "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d) ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d\n",
+                     "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
-                     int(ep_comm->overlap_enabled()), dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
+                     int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
+                     dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
                      int(packed_router_readback), spec.c_str(), double(total_vram_bytes()) / double(1ull << 30),
                      int(fused_routed_hits), int(group_routed_hits), int(uniform_cnt_hits), int(fuse_k23_hits),
                      int(ep_comm->direct_combine_enabled()), int(ep_comm->parallel_pull_enabled()),
@@ -1727,10 +1729,11 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ep_comm->target_gpu_route_enabled()), int(ep_comm->draft_gpu_route_enabled()),
                      int(ep_comm->gpu_mailbox_ready()), int(balanced_moe_dpas_), int(iq1_packed_lut_),
                      int(moe_dpas_m16_), int(balanced_dense_dpas_),
-                     int(balanced_dspark_dpas_), int(balanced_mla_dpas_), balanced_mla_variant_,
+                     int(balanced_dspark_dpas_), int(balanced_mla_dpas_), balanced_mla_variant_, int(mla_fused_q5k_pack_),
                      int(fast_restore_reset_), int(fast_lightning_topk_), int(balanced_q8p_fp16_prefill_),
                      int(fast_q8p_prefill_), int(fast_kquant_prefill_), int(fast_q5k_wg1_),
                      int(q5k_prefill_v2_), int(fast_q5k_decode_), int(q5k_decode_exact_order_), int(q5k_dual_shexp_),
+                     dspark ? int(dspark->q8p_shadow_active()) : 0, dspark ? int(dspark->fast_markov_enabled()) : 0,
                      int(ep_fp16_combine_), int(fast_hc_), int(fast_f32_gemm_));
         hc.init("DeepSeek41", 1);
     }
@@ -1900,30 +1903,40 @@ private:
             throw std::runtime_error("DSV41 prepacked Q8_0_P FP16 projection rejected");
     }
 
-    void project_attn_out(sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b, Rank& rk, int M) {
+    bool can_woa_q5k_pf(const DevWeight& wo_a, int M) const noexcept {
+        namespace pf = dsv41_prefill_fast;
+        return fast_q5k(M) && wo_a.type == GGML_Q5_K &&
+               wo_a.K == dsv41_graph_detail::kOGroupIn && wo_a.N == dsv41_graph_detail::kOCat &&
+               wo_a.row_bytes == ggml_row_bytes(wo_a.type, dsv41_graph_detail::kOGroupIn) &&
+               pf::q5k_shape_ok(wo_a.type, wo_a.ptr, M, dsv41_graph_detail::kOLora, dsv41_graph_detail::kOGroupIn) &&
+               pf::q5k_wins(dsv41_graph_detail::kOLora, dsv41_graph_detail::kOGroupIn, M, true);
+    }
+
+    void project_attn_out(sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b, Rank& rk, int M,
+                          bool mla_packed = false) {
         using namespace dsv41_graph_detail;
         namespace pf = dsv41_prefill_fast;
         auto *attn = rk.attn, *cat = rk.cat, *out = rk.attn_out;
         // MLA is the last reader of rk.q on this in-order queue. Top-k reads rk.qr.
-        auto* attn_hf = reinterpret_cast<sycl::half*>(rk.q);
+        auto* attn_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : reinterpret_cast<sycl::half*>(rk.q);
         static_assert(kOGroups == pf::kWoaGroups && kOGroupIn == pf::kWoaK && kOLora == pf::kWoaN);
-        if (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_decode_ &&
+        if (!mla_packed && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_decode_ &&
             M >= 1 && M <= 8 && wo_a.type == GGML_Q5_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
             pf::try_launch_dsv41_q5k_grouped_woa_decode(q, wo_a.ptr, attn, cat, M, q5k_decode_exact_order_)) {
             project(q, wo_b, cat, out, M);
             return;
         }
-        if (fast_q5k(M) && wo_a.type == GGML_Q5_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
-            wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
-            pf::q5k_shape_ok(wo_a.type, wo_a.ptr, M, kOLora, kOGroupIn) &&
-            pf::q5k_wins(kOLora, kOGroupIn, M, true)) {
+        if (can_woa_q5k_pf(wo_a, M)) {
             const bool can_wo_b = can_project_q5k(wo_b, M);
             // Fused wo_a reads attention sums while writing cat sums. Keep the former
-            // after the FP16 rows in rk.q so the two surfaces never overlap.
-            static_assert(sizeof(sycl::half) * 2 == sizeof(float) && kQDim / 2 + kQDim / 32 <= kQDim);
-            float* attn_sx = can_wo_b ? rk.q + size_t(M) * (kQDim / 2) : rk.q5k_sx;
-            pf::launch_pack_f32_to_fp16_sum(q, attn, attn_hf, attn_sx, M, kQDim);
+            // in rk.attn (when mla_packed) or after the FP16 rows in rk.q so the two surfaces never overlap.
+            static_assert(sizeof(sycl::half) * 2 == sizeof(float) && kQDim / 2 + kQDim / 32 <= kQDim &&
+                          ((kQDim / 2) * sizeof(float)) % 64 == 0);
+            float* attn_sx = mla_packed
+                ? (rk.attn + size_t(M) * (kQDim / 2))
+                : (can_wo_b ? rk.q + size_t(M) * (kQDim / 2) : rk.q5k_sx);
+            if (!mla_packed) pf::launch_pack_f32_to_fp16_sum(q, attn, attn_hf, attn_sx, M, kQDim);
             const bool skip_cat_f32 = can_wo_b && q5k_prefill_v2_;
             if (pf::try_launch_dsv41_q5k_grouped_woa_fp16(q, wo_a.ptr, attn_hf, attn_sx,
                                                           skip_cat_f32 ? nullptr : cat,
@@ -1938,6 +1951,7 @@ private:
                 return;
             }
         }
+        if (mla_packed) throw std::logic_error("DeepSeek41: Q5_K wo_a prefill rejected after fused MLA pack");
         if (dense_xmx_packed_ && fast_kquant_prefill_ && M >= 16 && !verify_mode_on() &&
             (wo_a.type == GGML_Q5_K || wo_a.type == GGML_Q6_K) &&
             wo_a.K == kOGroupIn && wo_a.N == kOCat && wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
@@ -2004,7 +2018,12 @@ private:
         engram_wait_ns[e] += wait_ns;
         q.memcpy(rk.engram_in, engram_host.data(), size_t(M) * kEngramIn * sizeof(float));
         q.wait_and_throw();
-        project(q, b.engram_kv, rk.engram_in, rk.engram_kv_out, M);
+        bool engram_done = false;
+        if (can_project_q5k(b.engram_kv, M)) {
+            dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.engram_in, rk.q5k_hf, rk.q5k_sx, M, kEngramIn);
+            engram_done = try_project_q5k(q, rk, b.engram_kv, rk.engram_kv_out, M);
+        }
+        if (!engram_done) project(q, b.engram_kv, rk.engram_in, rk.engram_kv_out, M);
         dsv41::launch_dsv41_engram_inject(q, rk.streams, rk.engram_kv_out, b.engram_gate, nullptr, rk.streams, M,
                                           kEmbd, rms_eps);
     }
@@ -2126,16 +2145,24 @@ private:
         const int32_t* topk = b.ratio ? topk_rows[size_t(b.topk_src)] : nullptr;
         const int ks = b.ratio ? k_sel[size_t(b.topk_src)] : 0;
         if (verify_rows_ > 1) copy_window_rows(b, pos0, 1, M, true);   // slots rows 1..M-1 overwrite (row 0 is kept)
+        bool mla_packed = false;
         if (balanced_mode_ && balanced_mla_dpas_) {
+            const auto variant = static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_);
+            mla_packed = mla_fused_q5k_pack_ &&
+                         dsv41_attn::dpas_detail::resolve_variant(variant, M) ==
+                             dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM &&
+                         can_woa_q5k_pf(b.wo_a, M);
+            auto* packed_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr;
+            float* packed_sx = mla_packed ? (rk.attn + size_t(M) * (kQDim / 2)) : nullptr;
             dsv41_attn::attend_and_update_window_dpas(
                 q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
-                rk.win_scratch, rk.attn, static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_));
+                rk.win_scratch, mla_packed ? nullptr : rk.attn, variant, packed_hf, packed_sx);
         } else {
             dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks,
                                                  pos0, M, b.ratio, rk.win_scratch, rk.attn, fast_rope_);
         }
         profile_end(q, bp_.mla_attn_s);
-        project_attn_out(q, b.wo_a, b.wo_b, rk, M);
+        project_attn_out(q, b.wo_a, b.wo_b, rk, M, mla_packed);
     }
 
     // Verify rows [m0, m1) (1 <= m0) <-> win_save rows m - 1 of block b: ring slots (pos0 + m) % 128, at most two runs.
@@ -2551,7 +2578,9 @@ private:
         }
         const bool fp16_pull = ep_fp16_pull_ && all_ranks_dpas_bank;
         const bool fp16_combine = ep_fp16_combine_ && all_ranks_dpas_down;
-        if (!fp16_pull) {
+        if (fp16_pull) {
+            ep_comm->try_enqueue_preexport_x_half(b.owner, rk.cur, M);
+        } else {
             ep_comm->try_enqueue_preexport_x(b.owner, rk.cur, M);
         }
         // Routes to pageable host memory: one waited copy of the packet, or (packed readback off) two waited copies.
@@ -3158,8 +3187,9 @@ public:
         const int fp16_comb_bit = (balanced_mode_ && moe_xmx_packed_ && ep_fp16_combine_) ? (1 << 8) : 0;
         const int dual_sh_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
                                  fast_q5k_decode_ && q5k_dual_shexp_) ? (1 << 9) : 0;
+        const int dspark_q8p_bit = (dspark_on() && dspark->q8p_shadow_active()) ? (1 << 10) : 0;
         k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
-                      q5k_dec_bit | fp16_comb_bit | dual_sh_bit;
+                      q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit;
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.

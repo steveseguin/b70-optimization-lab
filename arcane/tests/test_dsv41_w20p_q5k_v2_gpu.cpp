@@ -69,7 +69,7 @@ void cpu_tests() {
     check(pf::q5k_rows_per_thread(512, 256) == 1 && pf::q5k_rows_per_thread(5120, 512) == 2, "rows per thread");
     for (int m : {16, 64, 256, 512}) {
         const int rp = pf::q5k_v2_woa_rp(m);
-        check(rp == 1 || rp == 2, "woa v2 rp");
+        check(rp == 1 || rp == 2 || rp == 4, "woa v2 rp");
     }
     for (int n : {5120, 32768, 2304, 1280, 512})
         for (int m : {64, 256, 512}) {
