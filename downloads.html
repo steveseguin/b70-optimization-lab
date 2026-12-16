@@ -547,10 +547,10 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
       <p>For an existing CLI install, <code>b70 pull --engine-only</code> fetches the published bundle without fetching model weights. See the <a href="docs/release-notes/arcane-v2.1-universal.md">v2.1 release notes</a> for file hashes and tested features.</p>
     </div>
 
-    <h3 id="release-v21-results">What Arcane v2.1-universal measured (DeepSeek-V4.1-Flash-1214 · 6× B70 EP=6)</h3>
-    <p>Measurements below were recorded on the shipped <code>bin/arcane</code> binary (<code>d1a770d30b</code>, <code>6,658</code> kernels with <code>0</code> spills, <code>TOTAL_NEW_GPU_FAULTS=0</code>) using <code>FP16 KV</code> and <code>DSpark-BF16</code> (<code>--spec 5</code>). The remaining models stay on the unchanged v2.0 sweep table directly below.</p>
+    <h3 id="release-v21-results">DeepSeek benchmarks: shipped Arcane v2.1-universal and source build (DeepSeek-V4.1-Flash-1214 · 6× B70 EP=6)</h3>
+    <p>The first two rows were measured on the shipped <code>bin/arcane</code> binary (<code>d1a770d30b</code>, <code>6,658</code> kernels with <code>0</code> spills, <code>TOTAL_NEW_GPU_FAULTS=0</code>) using <code>FP16 KV</code> and <code>DSpark-BF16</code> (<code>--spec 5</code>). The separately labeled Wave-21U row is from a lab source build, not the downloadable Universal bundle. The remaining models stay on the unchanged v2.0 sweep table directly below.</p>
     <div class="table-wrap" tabindex="0" role="region" aria-labelledby="release-v21-results">
-      <table class="dl-table" aria-label="Arcane v2.1-universal DeepSeek-V4.1-Flash-1214 benchmarks on 6x B70 EP=6">
+      <table class="dl-table" aria-label="Shipped Universal and Wave-21U source DeepSeek-V4.1-Flash-1214 benchmarks on 6x B70 EP=6">
         <thead>
           <tr>
             <th scope="col">Model &amp; Engram</th>
@@ -579,7 +579,7 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
             <td>—</td>
           </tr>
           <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214 (Unsloth v3.1, Wave-21U)<br><small>UD-IQ2_XXS (shards 1..5) · --ple lossless MXFP8 Engram · Q8_0_P qtile (40/40) + Q6_K dec + DSpark fast dense + sliced 0-ULP pf (dspark-Q8_0 k=5)</small></th>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 (Unsloth v3.1, Wave-21U source build only)<br><small>UD-IQ2_XXS (shards 1..5) · --ple lossless MXFP8 Engram · qtile (40/40 blocks overall, including 27 Q8_0_P) + Q6_K dec + DSpark fast dense + sliced 0-ULP pf (dspark-Q8_0 k=5)</small></th>
             <td>32,768</td>
             <td><strong>56.6 tok/s</strong><br><small>58.7 / 74.3 / 36.6 · P4096 pf <strong>136.4</strong> (+22.1%, 0-ULP)</small></td>
             <td><strong>93.9</strong> Bal / <strong>96.7</strong> Spd<br><small>Speed: 108.5 / 130.5 (0-ULP) / 51.2</small></td>
