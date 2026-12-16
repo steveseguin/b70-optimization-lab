@@ -1,5 +1,5 @@
 #pragma once
-// models/deepseek41_dspark.hpp — DSpark block drafter for DeepSeek-V4.1-Flash-1017 on six Arc Pro B70 (EP6).
+// models/deepseek41_dspark.hpp — DSpark block drafter for DeepSeek-V4.1-Flash on six Arc Pro B70 (EP6).
 // Wave-17J Track B. Reference: llama.cpp b12588-dsv41 (2026-11-08) src/models/dflash.cpp graph_dsv41 and
 // build_dspark_markov_head; device kernels and the GGUF parser are Track A's (deepseek41_dspark_core.hpp,
 // xe2_dsv41_mxfp4.hpp, xe2_dsv41_hc.hpp, xe2_dsv41_moe.hpp, dsv41_ep.hpp).
@@ -7,7 +7,7 @@
 // Part of deepseek41_graph.hpp: include ONLY from there (after namespace dsv41_graph_detail, whose ScaleWeights32,
 // launch_dsv41_scale_rows_f32, project_dense, project_attn_out_dense and mem_available_mib this file reuses).
 //
-// Placement. Every rank holds its 22/22/21/21/21/21 slice of the 128 MXFP4 experts of all three stages. Everything
+// Placement. Every rank holds its 22/22/21/21/21/21 slice of the 128 MXFP4 or IQ2_XXS experts of all three stages. Everything
 // else (fc, norms, attention, HC, router, shared expert, Markov head, the three FP16 rings, block scratch) lives on
 // rank 5 next to the target head, whose output.weight the drafter shares (never copies). Block rows are embedded
 // with the target's token_embd on rank 4 and handed to rank 5 through the EP6 communicator.
@@ -162,6 +162,7 @@ private:
 #endif
 
 #include "deepseek41_dspark_core.hpp"
+#include "deepseek41_moe_hits.hpp"
 
 #include <atomic>
 #include <filesystem>
@@ -172,7 +173,7 @@ namespace b70 {
 class DeepSeek41DsparkDrafter {
 public:
     using Header = dsv41_dspark::DsparkHeader;
-    using DTensor = dsv41_dspark::TensorInfo;   // not b70::TensorInfo
+    using DTensor = dsv41_dspark::DsparkTensorInfo;   // not b70::TensorInfo
 
     static constexpr int kRanks = dsv41_graph_detail::kRanks;
     static constexpr int kOwner = dsv41_ep::kHeadOwnerRank;
@@ -202,7 +203,9 @@ public:
     static_assert(dsv41_ep::block_owner(37) == kOwner && dsv41_ep::block_owner(39) == kOwner,
                   "the target taps must be produced on the drafter's card");
     static_assert(GGML_F32 == dsv41_dspark::kGgmlF32 && GGML_Q8_0 == dsv41_dspark::kGgmlQ8_0 &&
+                  GGML_Q6_K == dsv41_dspark::kGgmlQ6_K && GGML_IQ2_XXS == dsv41_dspark::kGgmlIQ2_XXS &&
                   GGML_BF16 == dsv41_dspark::kGgmlBF16);
+    static_assert(kBlockMax * kTopK <= kDsv41HitPackMax);
     static_assert(kBlockMax < 8, "InlineTokens8 carries the whole block");
     static_assert(kBlockMax * kTopK <= 32, "ScaleWeights32 carries every routed hit of one rank");
 
@@ -239,7 +242,8 @@ public:
         Arena a;
         Layout lay;
         plan(rank, h, a, lay, kInjectMax);
-        return a.bytes + (size_t{4} << 20);
+        // The raw IQ path shares a per-context LUT with the target. Budget even a cold cache.
+        return a.bytes + (h.count_iq2_xxs ? sizeof(iquant_detail::DeviceLut) : 0) + (size_t{4} << 20);
     }
 
     // block_rows = k (1..5): the drafter runs k block rows and proposes at most k tokens per step.
@@ -271,6 +275,10 @@ public:
                 plan(r, header_, a, L_, kInjectMax);
                 bytes_[size_t(r)] = a.bytes;
             }
+            // Resolve the LUT before any rank can be waiting for a peer in the GPU route.
+            if (header_.count_iq2_xxs)
+                for (auto& dev : devs_)
+                    if (!iquant_detail::device_lut(dev.q)) throw std::bad_alloc();
             load(jobs);
             reset(devs_[size_t(kOwner)].q);
             devs_[size_t(kOwner)].q.wait_and_throw();
@@ -370,12 +378,12 @@ public:
 #endif
     }
 
-    // The graph converts only the original Q8_0 weights in place. BF16
-    // originals stay intact, including when the shadow is active.
+    // Q8_0 becomes planar, Q6_K keeps its type tag but switches to/from XMX tiles.
+    // Visit each wo_a group independently in both directions. BF16 originals stay intact.
     template <class Visit>
     void for_each_dense_unit(Visit&& visit) {
         visit_projections(L_.fc, L_.stage, [&](DevWeight& w, int groups) {
-            if (w.type != GGML_Q8_0 && w.type != GGML_Q8_0_P) return;
+            if (w.type != GGML_Q8_0 && w.type != GGML_Q8_0_P && w.type != GGML_Q6_K) return;
             const int rows = w.N / groups;
             for (int g = 0; g < groups; ++g)
                 visit(w, w.ptr + size_t(g) * rows * w.row_bytes, rows, g + 1 == groups);
@@ -493,6 +501,7 @@ public:
 private:
     // ---- layout ---------------------------------------------------------------------------------------------------
     struct ExpertSlice {
+        uint32_t type = 0;
         const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
         size_t gate_bytes = 0, up_bytes = 0, down_bytes = 0;   // one expert
         int count = 0;
@@ -624,7 +633,6 @@ private:
         uint64_t src_off = 0;   // tensor-relative
         uint8_t* dst = nullptr;
         size_t nbytes = 0;
-        bool mxfp4 = false;
     };
 
     // One rank's planner: counts bytes, and with a queue also allocates and records the uploads.
@@ -679,18 +687,19 @@ private:
         return t;
     }
 
-    static uint8_t* upload(Arena& a, const DTensor& t, uint64_t src_off, size_t nbytes, bool mxfp4) {
+    static uint8_t* upload(Arena& a, const DTensor& t, uint64_t src_off, size_t nbytes) {
         if (src_off > t.nbytes || nbytes > t.nbytes - src_off)
             throw std::invalid_argument("DSpark: upload range outside " + t.name);
         uint8_t* p = a.take<uint8_t>(nbytes);
-        if (a.q) a.jobs->push_back(Upload{&t, src_off, p, nbytes, mxfp4});
+        if (a.q) a.jobs->push_back(Upload{&t, src_off, p, nbytes});
         return p;
     }
 
-    // Dense projections are Q8_0 (1017 file) or BF16 (1214 file); the type comes from the file.
+    // Preserve the GGUF layout until sync_dense_xmx_layout converts the complete projection set.
     static DevWeight load_dense(Arena& a, const Header& h, const std::string& name, int K, int N) {
-        const DTensor& file_t = h.tensor(name);
-        const uint32_t type = file_t.type == GGML_BF16 ? uint32_t(GGML_BF16) : uint32_t(GGML_Q8_0);
+        const uint32_t type = h.tensor(name).type;
+        if (type != GGML_Q8_0 && type != GGML_BF16 && type != GGML_Q6_K)
+            throw std::invalid_argument("DSpark: unsupported dense type for " + name);
         const DTensor& t = need(h, a, name, type, {uint64_t(K), uint64_t(N)});
         if (t.row_bytes != ggml_row_bytes(type, K) || t.nbytes != t.row_bytes * uint64_t(N))
             throw std::invalid_argument("DSpark: dense size mismatch for " + name);
@@ -702,34 +711,38 @@ private:
         w.row_bytes = size_t(t.row_bytes);
         w.expert_bytes = w.row_bytes * size_t(N);
         w.nbytes = size_t(t.nbytes);
-        w.ptr = upload(a, t, 0, w.nbytes, false);
+        w.ptr = upload(a, t, 0, w.nbytes);
         return w;
     }
 
     static float* load_f32(Arena& a, const Header& h, const std::string& name, std::initializer_list<uint64_t> ne) {
         const DTensor& t = need(h, a, name, GGML_F32, ne);
-        return reinterpret_cast<float*>(upload(a, t, 0, size_t(t.nbytes), false));
+        return reinterpret_cast<float*>(upload(a, t, 0, size_t(t.nbytes)));
     }
 
     static const uint16_t* load_bf16(Arena& a, const Header& h, const std::string& name) {
         const DTensor& t = need(h, a, name, GGML_BF16, {uint64_t(dsv41_dspark::kMarkovRank), uint64_t(dsv41_dspark::kVocab)});
-        return reinterpret_cast<const uint16_t*>(upload(a, t, 0, size_t(t.nbytes), false));
+        return reinterpret_cast<const uint16_t*>(upload(a, t, 0, size_t(t.nbytes)));
     }
 
     // Experts [rank_expert_begin(r), + rank_expert_count(r)) of stage s: one contiguous range per bank.
-    static ExpertSlice load_mxfp4_slices(Arena& a, const Header& h, int s, int r) {
+    static ExpertSlice load_expert_slices(Arena& a, const Header& h, const dsv41_dspark::DsparkPlan& weights,
+                                          int s, int r) {
         using namespace dsv41_graph_detail;
         const std::string p = "blk." + std::to_string(s) + ".";
-        const int begin = dsv41_dspark::rank_expert_begin(r);
+        const auto& slice = weights.ranks[size_t(r)];
         ExpertSlice e;
-        e.count = dsv41_dspark::rank_expert_count(r);
+        e.type = weights.expert_type;
+        e.count = slice.count;
         const auto bank = [&](const char* name, int K, int N, const uint8_t*& ptr, size_t& eb) {
-            const DTensor& t = need(h, a, p + name, dsv41_dspark::kGgmlMxfp4,
+            const DTensor& t = need(h, a, p + name, e.type,
                                     {uint64_t(K), uint64_t(N), uint64_t(dsv41_dspark::kExperts)});
-            eb = size_t(dsv41_dspark::DsparkWeights::expert_bytes(t));
-            if (eb != dsv41_mxfp4::row_bytes(K) * size_t(N) || eb % dsv41_mxfp4::kBlockBytes)
-                throw std::invalid_argument("DSpark: MXFP4 expert size mismatch for " + t.name);
-            ptr = upload(a, t, uint64_t(begin) * eb, size_t(e.count) * eb, true);
+            eb = size_t(weights.expert_bytes);
+            const size_t row = e.type == GGML_IQ2_XXS ? iquant_detail::row_bytes(e.type, K)
+                                                       : dsv41_mxfp4::row_bytes(K);
+            if (eb != row * size_t(N))
+                throw std::invalid_argument("DSpark: expert size mismatch for " + t.name);
+            ptr = upload(a, t, slice.offset, size_t(slice.bytes));
         };
         bank("ffn_gate_exps.weight", kEmbd, kFf, e.gate, e.gate_bytes);
         bank("ffn_up_exps.weight", kEmbd, kFf, e.up, e.up_bytes);
@@ -773,7 +786,8 @@ private:
     static void plan(int r, const Header& h, Arena& a, Layout& L, int inject_rows) {
         using namespace dsv41_graph_detail;
         RankBufs& rb = L.rank[size_t(r)];
-        for (int s = 0; s < kStages; ++s) rb.experts[size_t(s)] = load_mxfp4_slices(a, h, s, r);
+        const auto weights = dsv41_dspark::build_dspark_plan(h);
+        for (int s = 0; s < kStages; ++s) rb.experts[size_t(s)] = load_expert_slices(a, h, weights, s, r);
         rb.ex_g = a.take<float>(kFf);
         rb.ex_u = a.take<float>(kFf);
         rb.ex_a = a.take<float>(kFf);
@@ -868,12 +882,14 @@ private:
                                      std::to_string(rank));
     }
 
-    // One tensor range through the pageable stage: bounded pread, NaN-scale check for MXFP4 (every chunk starts on
-    // a 17-byte block), waited copy, page cache of the chunk dropped. Returns false when another rank failed.
+    // Whole blocks per pageable chunk so scale validation never reads across a staging boundary.
     static bool upload_staged(const MappedFile& file, const Upload& u, PageAlignedBuffer<uint8_t>& stage,
                               sycl::queue& q, const std::atomic<bool>& cancel) {
-        constexpr size_t kBlk = dsv41_mxfp4::kBlockBytes;
-        const size_t cap = u.mxfp4 ? stage.count / kBlk * kBlk : stage.count;
+        uint64_t elems = 0, block = 0;
+        if (!dsv41_dspark::type_block(u.t->type, elems, block) || stage.count < block ||
+            u.src_off % block || u.nbytes % block)
+            throw std::invalid_argument("DSpark: invalid upload block range for " + u.t->name);
+        const size_t cap = stage.count / block * block;
         const uint64_t base = u.t->file_offset + u.src_off;
         if (base > file.size || u.nbytes > file.size - base)
             throw std::runtime_error("DSpark: " + u.t->name + " extends past the end of the file");
@@ -881,7 +897,10 @@ private:
             if (cancel.load(std::memory_order_relaxed)) return false;
             const size_t n = std::min(cap, u.nbytes - off);
             file.read_at(stage.data(), n, base + off);
-            if (u.mxfp4) dsv41_mxfp4::validate_mxfp4_scales(stage.data(), n / kBlk, u.t->name.c_str());
+            if (u.t->type == dsv41_dspark::kGgmlMxfp4)
+                dsv41_mxfp4::validate_mxfp4_scales(stage.data(), n / block, u.t->name.c_str());
+            else if (u.t->type == GGML_IQ2_XXS || u.t->type == GGML_Q6_K)
+                dsv41_dspark::validate_mre_scales(u.t->type, stage.data(), n, u.t->name);
             q.memcpy(u.dst + off, stage.data(), n);
             q.wait_and_throw();
             file.release_pages(file.data + base + off, n);
@@ -970,8 +989,8 @@ private:
                                B_, dense_xmx_);
     }
 
-    // Pre-weighted rows for the communicator: per hit gate / up / clamp(10) / down (MXFP4 GEMMs are row-invariant
-    // for any M, so one-row launches are the simple choice), then one weight scale over all hits.
+    // Both EP paths keep IQ2_XXS in GGUF layout in both modes. The raw hit kernels preserve
+    // the per-row FP32 dot order and apply the route weight once, after down.
     void run_local_experts(int s, int rank, const dsv41_ep::EpRankHit* hits, int n, const float* x, float* out) {
         using namespace dsv41_graph_detail;
         auto& q = devs_[size_t(rank)].q;
@@ -985,6 +1004,19 @@ private:
                 !std::isfinite(h.weight))
                 throw std::runtime_error("DSpark: invalid routed hit at stage " + std::to_string(s));
             small.w[j] = h.weight;
+        }
+        if (e.type == GGML_IQ2_XXS) {
+            Dsv41HitPack36 pack{};
+            for (int j = 0; j < n; ++j) {
+                pack.local_expert[j] = uint16_t(hits[j].local_expert);
+                pack.token_idx[j] = uint16_t(hits[j].token_idx);
+                pack.weight[j] = hits[j].weight;
+            }
+            launch_dsv41_routed_hits_gate_up_clamp(q, e.type, e.gate, e.gate_bytes, e.up, e.up_bytes,
+                x, rb.ex_a_batch, pack, n, B_, e.count, kFf, kEmbd, kSwigluClamp);
+            launch_dsv41_routed_hits_down_scale(q, e.type, e.down, e.down_bytes, rb.ex_a_batch, out,
+                pack, n, e.count, kEmbd, kFf);
+            return;
         }
         for (int j = 0; j < n; ++j) {
             const size_t le = size_t(hits[j].local_expert);
@@ -1025,6 +1057,16 @@ private:
                     auto& qr = devs_[size_t(rank)].q;
                     const RankBufs& rb = L_.rank[size_t(rank)];
                     const ExpertSlice& e = rb.experts[size_t(s)];
+                    if (max_hits != B_ * kTopK) throw std::runtime_error("DSpark: invalid GPU hit capacity");
+                    if (e.type == GGML_IQ2_XXS) {
+                        launch_dsv41_routed_hits_gate_up_clamp_gpu_plan(
+                            qr, e.type, e.gate, e.gate_bytes, e.up, e.up_bytes, xr, rb.ex_a_batch,
+                            d_plan, max_hits, B_, e.count, kFf, kEmbd, kSwigluClamp);
+                        launch_dsv41_routed_hits_down_scale_gpu_plan(
+                            qr, e.type, e.down, e.down_bytes, rb.ex_a_batch, outr,
+                            d_plan, max_hits, e.count, kEmbd, kFf);
+                        return;
+                    }
                     dsv41_mxfp4::launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
                         qr, e.gate, e.gate_bytes, e.up, e.up_bytes, xr, rb.ex_a_batch, d_plan, max_hits, e.count,
                         kFf, kEmbd, B_, kSwigluClamp);

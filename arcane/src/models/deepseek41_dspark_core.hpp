@@ -87,11 +87,12 @@ inline constexpr int kSubGroup = 16;
 inline constexpr int kRankPerLane = kMarkovRank / kSubGroup;
 static_assert(kMarkovRank % kSubGroup == 0 && kConfIn == 5376 && kTapWidth == 15360);
 
-inline constexpr uint32_t kGgmlF32 = 0, kGgmlQ8_0 = 8, kGgmlBF16 = 30;
+inline constexpr uint32_t kGgmlF32 = 0, kGgmlQ8_0 = 8, kGgmlQ6_K = 14, kGgmlIQ2_XXS = 16, kGgmlBF16 = 30;
 inline constexpr uint32_t kGgmlMxfp4 = uint32_t(b70::dsv41_mxfp4::kTypeMxfp4);
 // kKvCount / kCountQ8_0 / kCountBF16 are the 1017 file's values (kept for existing tests). Wave-20J: the parser
 // accepts any KV count in [kMinKvCount, kMaxKvCount] (1214 has 54: no general.base_model.*) and 27 dense + Markov
-// tensors in any Q8_0 / BF16 mix (1017: 25 Q8_0 + 2 BF16; 1214: 27 BF16). Markov weights are always BF16.
+// tensors in any Q8_0 / BF16 mix for MXFP4 drafts. MRE has nine IQ2_XXS banks and mixed Q6_K / Q8_0
+// projections. Markov weights are always BF16.
 inline constexpr uint64_t kTensorCount = 78, kKvCount = 57, kMinKvCount = 20, kMaxKvCount = 10000;
 inline constexpr int kCountMxfp4 = 9, kCountQ8_0 = 25, kCountF32 = 42, kCountBF16 = 2;
 inline constexpr int kCountDense = kCountQ8_0 + kCountBF16;
@@ -136,11 +137,15 @@ struct TensorInfo {
     uint64_t nbytes = 0;
 };
 
-inline bool type_block(uint32_t type, uint64_t& elems, uint64_t& bytes) {
+using DsparkTensorInfo = TensorInfo;
+
+inline constexpr bool type_block(uint32_t type, uint64_t& elems, uint64_t& bytes) {
     switch (type) {
         case kGgmlF32: elems = 1; bytes = 4; return true;
         case kGgmlBF16: elems = 1; bytes = 2; return true;
         case kGgmlQ8_0: elems = 32; bytes = 34; return true;
+        case kGgmlQ6_K: elems = 256; bytes = 210; return true;
+        case kGgmlIQ2_XXS: elems = 256; bytes = 66; return true;
         case kGgmlMxfp4: elems = 32; bytes = 17; return true;
         default: return false;
     }
@@ -253,6 +258,34 @@ inline double read_float(Cursor& c, uint32_t t, const std::string& key) {
 
 }  // namespace detail
 
+// IQ2_XXS starts with an FP16 scale. Q6_K ends with one. Both permit signed scales.
+inline void validate_mre_scales(uint32_t type, const uint8_t* data, size_t bytes, const std::string& name) {
+    uint64_t elems = 0, block = 0;
+    if ((type != kGgmlIQ2_XXS && type != kGgmlQ6_K) || !type_block(type, elems, block) ||
+        bytes % block || (!data && bytes))
+        detail::fail(name + ": invalid scale validation range");
+    const size_t high_byte = type == kGgmlIQ2_XXS ? 1 : block - 1;
+    for (size_t off = 0; off < bytes; off += block)
+        if ((data[off + high_byte] & 0x7cu) == 0x7cu)
+            detail::fail(name + ": nonfinite FP16 scale");
+}
+
+// Weight ranges only. Arena adds device alignment, scratch and reserve separately.
+// All nine banks have the same expert stride, even though down transposes K and N.
+struct DsparkPlan {
+    struct Slice {
+        int count;
+        uint64_t offset, bytes;  // relative to each bank
+    };
+    uint32_t expert_type;
+    uint64_t expert_bytes;
+    std::array<Slice, kRanks> ranks;
+    uint64_t owner_bytes;  // non-routed weights, stored once on the head owner
+};
+
+struct DsparkHeader;
+inline DsparkPlan build_dspark_plan(const DsparkHeader& h);
+
 struct DsparkHeader {
     std::filesystem::path path;
     uint64_t file_size = 0;
@@ -271,6 +304,7 @@ struct DsparkHeader {
     uint64_t n_tokens = 0, n_merges = 0;
     std::vector<TensorInfo> tensors;
     std::unordered_map<std::string, size_t> index;
+    int count_q6_k = 0, count_iq2_xxs = 0;
     int count_mxfp4 = 0, count_q8_0 = 0, count_f32 = 0, count_bf16 = 0;
 
     const TensorInfo& tensor(std::string_view name) const {
@@ -333,6 +367,9 @@ private:
             else if (key == "dflash.expert_used_count") as_int(h.expert_used_count);
             else if (key == "dflash.expert_feed_forward_length") as_int(h.expert_feed_forward_length);
             else if (key == "dflash.expert_shared_count") as_int(h.expert_shared_count);
+            else if (key == "dflash.attention.sliding_window") {
+                if (detail::read_int(c, t, key) != kSwa) fail(key + ": expected 128");
+            }
             else if (key == "dflash.block_size") as_int(h.block_size);
             else if (key == "tokenizer.ggml.mask_token_id") as_int(h.mask_token_id);
             else if (key == "dflash.expert_weights_scale") h.expert_weights_scale = detail::read_float(c, t, key);
@@ -410,7 +447,10 @@ private:
                 case kGgmlMxfp4: ++h.count_mxfp4; break;
                 case kGgmlQ8_0: ++h.count_q8_0; break;
                 case kGgmlF32: ++h.count_f32; break;
-                default: ++h.count_bf16; break;
+                case kGgmlBF16: ++h.count_bf16; break;
+                case kGgmlQ6_K: ++h.count_q6_k; break;
+                case kGgmlIQ2_XXS: ++h.count_iq2_xxs; break;
+                default: fail(t.name + ": unsupported type");
             }
             h.tensors.push_back(std::move(t));
         }
@@ -432,45 +472,91 @@ private:
             end = t.offset + t.nbytes;
         }
 
-        need_eq(h.count_mxfp4, kCountMxfp4, "MXFP4 tensor count");
+        need_eq(h.count_mxfp4 + h.count_iq2_xxs, kCountMxfp4, "routed expert tensor count");
         need_eq(h.count_f32, kCountF32, "F32 tensor count");
-        need_eq(h.count_q8_0 + h.count_bf16, kCountDense, "dense+Markov (Q8_0 + BF16) tensor count");
+        need_eq(h.count_q8_0 + h.count_q6_k + h.count_bf16, kCountDense, "dense+Markov tensor count");
         if (h.count_bf16 < kCountBF16) fail("missing BF16 Markov weights");
-
-        auto expect = [&](const std::string& name, uint32_t type, std::array<uint64_t, 4> ne,
-                          uint32_t req_dims = 0) {
-            const TensorInfo& t = h.tensor(name);
-            if (t.type != type || t.ne != ne || (req_dims && t.n_dims != req_dims))
-                fail(name + ": unexpected type or shape");
-        };
-        // Dense projections: Q8_0 (1017) or BF16 (1214).
-        auto expect_dense = [&](const std::string& name, std::array<uint64_t, 4> ne) {
-            const TensorInfo& t = h.tensor(name);
-            if ((t.type != kGgmlQ8_0 && t.type != kGgmlBF16) || t.ne != ne)
-                fail(name + ": unexpected type or shape (dense projections are Q8_0 or BF16)");
-        };
-        for (int b = 0; b < kStages; ++b) {
-            const std::string p = "blk." + std::to_string(b) + ".";
-            expect(p + "ffn_gate_exps.weight", kGgmlMxfp4, {kHidden, kFfn, kExperts, 1}, 3);
-            expect(p + "ffn_up_exps.weight", kGgmlMxfp4, {kHidden, kFfn, kExperts, 1}, 3);
-            expect(p + "ffn_down_exps.weight", kGgmlMxfp4, {kFfn, kHidden, kExperts, 1}, 3);
-            expect_dense(p + "attn_q_a.weight", {kHidden, kQLora, 1, 1});
-            expect_dense(p + "attn_q_b.weight", {kQLora, kQDim, 1, 1});
-            expect_dense(p + "attn_kv.weight", {kHidden, kHeadDim, 1, 1});
-            expect_dense(p + "attn_output_a.weight", {kOGroupIn, kOCat, 1, 1});
-            expect_dense(p + "attn_output_b.weight", {kOCat, kHidden, 1, 1});
-            expect_dense(p + "ffn_gate_shexp.weight", {kHidden, kFfn, 1, 1});
-            expect_dense(p + "ffn_up_shexp.weight", {kHidden, kFfn, 1, 1});
-            expect_dense(p + "ffn_down_shexp.weight", {kFfn, kHidden, 1, 1});
-        }
-        expect("markov_w1.weight", kGgmlBF16, {kMarkovRank, kVocab, 1, 1});
-        expect("markov_w2.weight", kGgmlBF16, {kMarkovRank, kVocab, 1, 1});
-        expect("conf_proj.weight", kGgmlF32, {kConfIn, 1, 1, 1});
-        expect_dense("fc.weight", {kTapWidth, kHidden, 1, 1});
-        expect("enc.output_norm.weight", kGgmlF32, {kHidden, 1, 1, 1});
+        (void)build_dspark_plan(h);
         return h;
     }
 };
+
+inline uint64_t checked_expert_bytes(const TensorInfo& t) {
+    if ((t.type != kGgmlMxfp4 && t.type != kGgmlIQ2_XXS) || t.n_dims != 3 || t.ne[2] != kExperts ||
+        t.ne[3] != 1 || !((t.ne[0] == kHidden && t.ne[1] == kFfn) || (t.ne[0] == kFfn && t.ne[1] == kHidden)))
+        throw std::invalid_argument("dspark: not an expert bank: " + t.name);
+    uint64_t be = 0, bb = 0;
+    if (!type_block(t.type, be, bb) || t.row_bytes != t.ne[0] / be * bb ||
+        t.n_rows != t.ne[1] * kExperts || t.nbytes != t.row_bytes * t.n_rows)
+        throw std::invalid_argument("dspark: invalid expert stride: " + t.name);
+    return t.row_bytes * t.ne[1];
+}
+
+inline DsparkPlan build_dspark_plan(const DsparkHeader& h) {
+    using detail::fail;
+    DsparkPlan plan{};
+    const auto& first = h.tensor("blk.0.ffn_gate_exps.weight");
+    plan.expert_type = first.type;
+    plan.expert_bytes = checked_expert_bytes(first);
+    const bool mre = plan.expert_type == kGgmlIQ2_XXS;
+    for (int r = 0; r < kRanks; ++r) {
+        const int count = rank_expert_count(r);
+        plan.ranks[size_t(r)] = {count, rank_expert_begin(r) * plan.expert_bytes, count * plan.expert_bytes};
+    }
+
+    auto expect = [&](const std::string& name, uint32_t type, std::array<uint64_t, 4> ne, uint32_t dims = 0) {
+        const TensorInfo& t = h.tensor(name);
+        if (t.type != type || t.ne != ne || (dims && t.n_dims != dims))
+            fail(name + ": unexpected type or shape");
+        if (t.file_offset > h.file_size || t.nbytes > h.file_size - t.file_offset)
+            fail(name + ": extends past end of file");
+        if (type == plan.expert_type) {
+            if (checked_expert_bytes(t) != plan.expert_bytes) fail(name + ": inconsistent expert stride");
+        } else {
+            plan.owner_bytes += t.nbytes;
+        }
+    };
+    // Match by tensor role, never by filename, general.file_type or counts alone.
+    auto dense = [&](const std::string& name, uint64_t K, uint64_t N, uint32_t mre_type) {
+        const uint32_t type = h.tensor(name).type;
+        if (mre ? type != mre_type : (type != kGgmlQ8_0 && type != kGgmlBF16))
+            fail(name + ": unexpected dense type");
+        expect(name, type, {K, N, 1, 1}, 2);
+    };
+    for (int b = 0; b < kStages; ++b) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        expect(p + "ffn_gate_exps.weight", plan.expert_type, {kHidden, kFfn, kExperts, 1}, 3);
+        expect(p + "ffn_up_exps.weight", plan.expert_type, {kHidden, kFfn, kExperts, 1}, 3);
+        expect(p + "ffn_down_exps.weight", plan.expert_type, {kFfn, kHidden, kExperts, 1}, 3);
+        dense(p + "attn_q_a.weight", kHidden, kQLora, kGgmlQ8_0);
+        dense(p + "attn_q_b.weight", kQLora, kQDim, kGgmlQ6_K);
+        dense(p + "attn_kv.weight", kHidden, kHeadDim, kGgmlQ8_0);
+        dense(p + "attn_output_a.weight", kOGroupIn, kOCat, kGgmlQ6_K);
+        dense(p + "attn_output_b.weight", kOCat, kHidden, kGgmlQ6_K);
+        dense(p + "ffn_gate_shexp.weight", kHidden, kFfn, kGgmlQ6_K);
+        dense(p + "ffn_up_shexp.weight", kHidden, kFfn, kGgmlQ6_K);
+        dense(p + "ffn_down_shexp.weight", kFfn, kHidden, kGgmlQ8_0);
+        expect(p + "attn_sinks.weight", kGgmlF32, {kHeads, 1, 1, 1});
+        expect(p + "attn_norm.weight", kGgmlF32, {kHidden, 1, 1, 1});
+        expect(p + "attn_q_a_norm.weight", kGgmlF32, {kQLora, 1, 1, 1});
+        expect(p + "attn_kv_a_norm.weight", kGgmlF32, {kHeadDim, 1, 1, 1});
+        expect(p + "ffn_norm.weight", kGgmlF32, {kHidden, 1, 1, 1});
+        expect(p + "ffn_gate_inp.weight", kGgmlF32, {kHidden, kExperts, 1, 1});
+        expect(p + "exp_probs_b.bias", kGgmlF32, {kExperts, 1, 1, 1});
+        for (const auto* part : {"hc_attn_", "hc_ffn_"}) {
+            expect(p + part + "fn.weight", kGgmlF32, {4 * kHidden, 24, 1, 1});
+            expect(p + part + "base.weight", kGgmlF32, {24, 1, 1, 1});
+            expect(p + part + "scale.weight", kGgmlF32, {3, 1, 1, 1});
+        }
+    }
+    expect("markov_w1.weight", kGgmlBF16, {kMarkovRank, kVocab, 1, 1});
+    expect("markov_w2.weight", kGgmlBF16, {kMarkovRank, kVocab, 1, 1});
+    expect("conf_proj.weight", kGgmlF32, {kConfIn, 1, 1, 1});
+    dense("fc.weight", kTapWidth, kHidden, kGgmlQ6_K);
+    expect("enc.output_norm.weight", kGgmlF32, {kHidden, 1, 1, 1});
+    expect("output_norm.weight", kGgmlF32, {kHidden, 1, 1, 1});
+    return plan;
+}
 
 // ---------------------------------------------------------------------------
 // Bounded pread access into caller-owned pageable buffers.
@@ -504,8 +590,7 @@ public:
         read_tensor_bytes(t, off, dst, size_t(n));
     }
     static uint64_t expert_bytes(const TensorInfo& t) {
-        if (t.n_dims != 3 || t.ne[2] != uint64_t(kExperts)) throw std::invalid_argument("dspark: not an expert bank: " + t.name);
-        return t.row_bytes * t.ne[1];
+        return checked_expert_bytes(t);
     }
     void read_expert_slice(const TensorInfo& t, int expert, void* dst, size_t dst_bytes) const {
         if (expert < 0 || expert >= kExperts) throw std::out_of_range("dspark: expert out of range");
