@@ -165,11 +165,11 @@ Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed o
 
 </details>
 
-**DeepSeek-V4.1-Flash source benchmarks (6× B70 `EP=6`, through Wave-21M)**
+**DeepSeek-V4.1-Flash source benchmarks (6× B70 `EP=6`, through Wave-21N)**
 
 | Model release | Weights &amp; Engram | Lossless (tok/s) | Balanced FP16 KV (tok/s) | Prefill &amp; HostCache |
 | --- | --- | --- | --- | --- |
-| [DeepSeek-V4.1-Flash-1214](docs/release-notes/arcane-v2.1m-deepseek41-1214-q5k-pf-v6-lossless-hits-mr-ux441-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | **56.7** mean (`61.8` code / `67.5` math / `40.7` prose) | **99.8** mean (`110.2` code / `127.7` math / `61.5` prose) | Balanced uncached `1,362.3` (`P2048`) / `1,383.3` (`P8192`); `HostCache` `2.2 ms` (`717×` Balanced) |
+| [DeepSeek-V4.1-Flash-1214](docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | **57.2** mean (`62.8` code / `68.2` math / `40.6` prose) | **99.9** mean (`110.4` code / `127.6` math / `61.5` prose) | Balanced uncached `1,375.1` (`P2048`) / `1,397.1` (`P8192`); `HostCache` `2.2 ms` (`711×` Balanced) |
 
 > Source builds also support **Unsloth `UD-IQ2_XXS` (v3.1)** + standalone lossless `MXFP8` NVMe Engram (`--ple`, GGML type `43`, verified CPU `0-ULP` in [Wave-20S](docs/release-notes/arcane-v2.0s-deepseek41-1214-mxfp8-engram-moe-m16-all-q5k-dec-hf-receipts.json) and [Wave-20X](docs/release-notes/arcane-v2.0x-deepseek41-1214-engram-fast-live-audio437-receipts.json)) — currently downloading `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` for live cutover — plus `AD-IQ1_M` (`Q4_K` Engram, [#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)).
 

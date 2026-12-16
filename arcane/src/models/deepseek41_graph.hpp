@@ -74,6 +74,7 @@
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 #include "deepseek41_prefill_fast.hpp"
 #include "xe2_dsv41_q5k_prefill_v6.hpp"
+#include "deepseek41_q5k_dual_shexp_v6.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_dsv41_mla_dpas.hpp"
@@ -493,6 +494,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q5k_prefill_v4_ = env_flag("B70_DSV41_Q5K_PREFILL_V4", true);
     bool q5k_prefill_v5_ = env_flag("B70_DSV41_Q5K_PREFILL_V5", true);
     bool q5k_prefill_v6_ = env_flag("B70_DSV41_Q5K_PREFILL_V6", true);
+    bool q5k_dual_sh_v6_ = env_flag("B70_DSV41_Q5K_DUAL_SH_V6", true);
     bool lossless_strided_woa_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA", true);
     bool lossless_strided_woa_1l_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA_1L", true);
     bool lossless_dual_shexp_ = true;
@@ -1825,7 +1827,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d "
                      "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d q5k_v5=%d ep_pf_peer_first=%d ep_vec4_comb=%d "
                      "hc_dpas_mix=%d ll_woa_1l=%d lossless_dual_shexp=%d "
-                     "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d lossless_hits_mr=%d\n",
+                     "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d q5k_dual_sh_v6=%d lossless_hits_mr=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1853,7 +1855,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_prefill_v5_), int(ep_comm->prefill_peer_first_enabled()),
                      int(ep_comm->vec4_combine_enabled()), int(hc_dpas_mix_), int(lossless_strided_woa_1l_),
                      int(lossless_dual_shexp_), int(mla_qtile_), int(lossless_dual_qkv_), int(lossless_q5k_mr_),
-                     int(q5k_prefill_v6_), int(lossless_hits_mr_));
+                     int(q5k_prefill_v6_), int(q5k_dual_sh_v6_), int(lossless_hits_mr_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -2789,8 +2791,22 @@ private:
                 dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.cur, rk.q5k_hf, rk.q5k_sx, M, kEmbd);
                 auto* act_hf = reinterpret_cast<sycl::half*>(rk.sh_g);
                 float* act_sx = rk.sh_u;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+                // Only omit activation sums when try_project_q5k_buf will take V6.
+                const bool sh_down_v6 = q5k_prefill_v6_ &&
+                    dsv41_q5k_v6::q5k_v6_cfg(b.sh_down.N, b.sh_down.K, 1, M) != 0 &&
+                    can_project_q5k(b.sh_down, M) && q.is_in_order() &&
+                    dsv41_q5k_v6::valid_v6_io(b.sh_down.ptr, act_hf, rk.sh_out, nullptr, nullptr,
+                                               M, b.sh_down.N, b.sh_down.K, 1, b.sh_down.K, b.sh_down.N);
+#else
+                constexpr bool sh_down_v6 = false;
+#endif
                 if (q5k_dual_shexp_pf_ && gate_q5k && up_q5k && can_project_q5k(b.sh_down, M) &&
-                    ((q5k_dual_sh_v4_ && dsv41_prefill_fast::try_launch_dsv41_q5k_dual_shexp_prefill_v4(
+                    ((q5k_prefill_v6_ && q5k_dual_sh_v6_ &&
+                      dsv41_q5k_dual_shexp_v6::try_launch_dsv41_q5k_dual_shexp_prefill_v6(
+                          q, b.sh_gate.ptr, b.sh_up.ptr, rk.q5k_hf, act_hf, sh_down_v6 ? nullptr : act_sx,
+                          b.clamp_shexp, M, kFf, kEmbd)) ||
+                     (q5k_dual_sh_v4_ && dsv41_prefill_fast::try_launch_dsv41_q5k_dual_shexp_prefill_v4(
                          q, b.sh_gate.ptr, b.sh_up.ptr, rk.q5k_hf, rk.q5k_sx, act_hf, act_sx,
                          b.clamp_shexp, M, kFf, kEmbd)) ||
                      dsv41_prefill_fast::try_launch_dsv41_q5k_dual_shexp_prefill_v3(
@@ -3582,7 +3598,8 @@ public:
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
                       moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit |
                       topk_dpas_bit | mla_splitk_bit | mla_h64_bit | moe_gu_nt2_bit | f32_dpas_bit |
-                      f32_dpas_slm_bit | hc_dpas_mix_bit | mla_qtile_bit | (uint32_t(q5k_prefill_v6_ ? 1u : 0u) << 25);
+                      f32_dpas_slm_bit | hc_dpas_mix_bit | mla_qtile_bit | (uint32_t(q5k_prefill_v6_ ? 1u : 0u) << 25) |
+                      ((balanced_mode_ && q5k_dual_shexp_pf_ && q5k_prefill_v6_ && q5k_dual_sh_v6_) ? (1u << 26) : 0u);
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
