@@ -138,9 +138,13 @@ public:
         try {
             ops_.fence(src);
             const auto send = [&](Receiver d) {
-                ops_.reset(d.rank);
+                // NEO 26.44 permits BCS waits on imported events, but both
+                // BCS signals and SYCL joins must use the local pool.
+                ops_.reset(src, d.rank);
+                ops_.reset(d.rank, d.rank);
                 if (pre.bytes) ops_.copy(src, d.imported + pre.offset, pre.data, pre.bytes, -1, -1);
                 ops_.copy(src, d.imported + data.offset, data.data, data.bytes, -1, d.rank);
+                ops_.relay(d.rank, src, d.rank);
             };
             const auto receive = [&](Receiver d) {
                 ops_.join(d.rank);
@@ -171,11 +175,11 @@ public:
             throw std::logic_error("invalid EP BCS pull");
         if (owner_ < 0) {
             owner_ = owner;
-            ops_.reset(owner);
+            ops_.reset(owner, owner);
             ops_.fence(owner);
             ops_.publish(owner);
         }
-        ops_.reset(r);
+        ops_.reset(r, r);
         ops_.fence(r);
         ops_.copy(r, dst, src, bytes, owner, r);
         pending_ |= bit(r);
@@ -201,9 +205,10 @@ class NativeOps {
         ze_context_handle_t ctx = nullptr;
         ze_device_handle_t dev = nullptr;
         ze_command_list_handle_t list = nullptr;
-        // pool[s] and event[s] are this context's views of rank s's slot.
+        // In pool[s], slot s publishes or completes local work. Each other
+        // slot d completes a push from s to d. Imported views are wait-only.
         std::array<ze_event_pool_handle_t, pipe_ranks> pool{};
-        std::array<ze_event_handle_t, pipe_ranks> event{};
+        std::array<std::array<ze_event_handle_t, pipe_ranks>, pipe_ranks> event{};
         ze_ipc_event_pool_handle_t ipc{};
         bool exported = false, submitted = false;
         std::vector<sycl::event> keep;
@@ -238,8 +243,8 @@ class NativeOps {
         if (rc != ZE_RESULT_SUCCESS)
             throw std::runtime_error(std::string("EP BCS ") + op + " failed: " + std::to_string(rc));
     }
-    static sycl::event wrap(Rank& x, size_t slot) {
-        return sycl::make_event<backend>({x.event[slot], sycl::ext::oneapi::level_zero::ownership::keep},
+    static sycl::event wrap(Rank& x, size_t s) {
+        return sycl::make_event<backend>({x.event[s][s], sycl::ext::oneapi::level_zero::ownership::keep},
                                          x.q->get_context());
     }
 
@@ -292,27 +297,32 @@ public:
         ze_event_pool_desc_t pd{};
         pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
         pd.flags = ZE_EVENT_POOL_FLAG_IPC | ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
-        pd.count = 1;
+        pd.count = pipe_ranks;
         check_result(zeEventPoolCreate(x.ctx, &pd, 1, &x.dev, &x.pool[s]), "pool");
         check_result(zeEventPoolGetIpcHandle(x.pool[s], &x.ipc), "export pool");
         x.exported = true;
         // A foreign ze_event_handle_t is illegal even in the same process.
-        // Import the pool into each context and use its own index-0 handle.
+        // Import the pool into each context and create its own slot handles.
         ze_event_desc_t ed{};
         ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
         ed.signal = ed.wait = ZE_EVENT_SCOPE_FLAG_DEVICE | ZE_EVENT_SCOPE_FLAG_HOST;
         for (auto& y : ranks_) {
             if (&y != &x) check_result(zeEventPoolOpenIpcHandle(y.ctx, x.ipc, &y.pool[s]), "import pool");
-            check_result(zeEventCreate(y.pool[s], &ed, &y.event[s]), "event");
+            for (uint32_t slot = 0; slot < pipe_ranks; ++slot) {
+                ed.index = slot;
+                check_result(zeEventCreate(y.pool[s], &ed, &y.event[s][slot]), "event");
+            }
         }
-        // Verify every alias and SYCL event import before admitting the pipe.
-        check_result(zeEventHostSignal(x.event[s]), "probe signal");
-        for (auto& y : ranks_) check_result(zeEventQueryStatus(y.event[s]), "probe alias");
-        (void)wrap(x, s);
-        reset(r);
-        for (auto& y : ranks_)
-            if (zeEventQueryStatus(y.event[s]) != ZE_RESULT_NOT_READY)
-                throw std::runtime_error("EP BCS stale IPC event");
+        // Probe every IPC alias, but wrap only the local completion in SYCL.
+        for (uint32_t slot = 0; slot < pipe_ranks; ++slot) {
+            check_result(zeEventHostSignal(x.event[s][slot]), "probe signal");
+            for (auto& y : ranks_) check_result(zeEventQueryStatus(y.event[s][slot]), "probe alias");
+            if (slot == s) (void)wrap(x, s);
+            reset(r, static_cast<int>(slot));
+            for (auto& y : ranks_)
+                if (zeEventQueryStatus(y.event[s][slot]) != ZE_RESULT_NOT_READY)
+                    throw std::runtime_error("EP BCS stale IPC event");
+        }
     }
 
     bool device_pointer(int r, const void* p) {
@@ -323,8 +333,9 @@ public:
         return zeMemGetAllocProperties(x.ctx, p, &props, &dev) == ZE_RESULT_SUCCESS &&
                props.type == ZE_MEMORY_TYPE_DEVICE && dev == x.dev;
     }
-    void reset(int r) {
-        check_result(zeEventHostReset(at(r).event[static_cast<size_t>(r)]), "reset");
+    void reset(int r, int slot = -1) {
+        if (slot < 0) slot = r;
+        check_result(zeEventHostReset(at(r).event[static_cast<size_t>(r)][static_cast<size_t>(slot)]), "reset");
     }
     void fence(int r) {
         auto& x = at(r);
@@ -343,15 +354,24 @@ public:
     }
     void publish(int r) {
         auto& x = at(r);
+        const size_t s = static_cast<size_t>(r);
         x.submitted = true;
-        check_result(zeCommandListAppendBarrier(x.list, x.event[static_cast<size_t>(r)], 0, nullptr), "publish");
+        check_result(zeCommandListAppendBarrier(x.list, x.event[s][s], 0, nullptr), "publish");
     }
-    void copy(int r, void* dst, const void* src, size_t bytes, int wait, int signal) {
+    void copy(int r, void* dst, const void* src, size_t bytes, int wait_owner, int signal_slot) {
         auto& x = at(r);
         x.submitted = true;
-        auto* dep = wait < 0 ? nullptr : &x.event[static_cast<size_t>(wait)];
-        auto done = signal < 0 ? nullptr : x.event[static_cast<size_t>(signal)];
+        const size_t owner = static_cast<size_t>(wait_owner);
+        auto* dep = wait_owner < 0 ? nullptr : &x.event[owner][owner];
+        auto done = signal_slot < 0 ? nullptr : x.event[static_cast<size_t>(r)][static_cast<size_t>(signal_slot)];
         check_result(zeCommandListAppendMemoryCopy(x.list, dst, src, bytes, done, dep ? 1u : 0u, dep), "copy");
+    }
+    void relay(int dst, int wait_owner, int wait_slot) {
+        auto& x = at(dst);
+        x.submitted = true;
+        const size_t d = static_cast<size_t>(dst);
+        auto dep = x.event[static_cast<size_t>(wait_owner)][static_cast<size_t>(wait_slot)];
+        check_result(zeCommandListAppendBarrier(x.list, x.event[d][d], 1, &dep), "relay");
     }
     void join(int r) {
         auto& x = at(r);
@@ -383,7 +403,9 @@ public:
     }
     void close() noexcept {
         for (auto& x : ranks_) if (x.list) (void)zeCommandListDestroy(x.list);
-        for (auto& x : ranks_) for (auto e : x.event) if (e) (void)zeEventDestroy(e);
+        for (auto& x : ranks_)
+            for (const auto& slots : x.event)
+                for (auto e : slots) if (e) (void)zeEventDestroy(e);
         for (size_t s = 0; s < ranks_.size(); ++s)
             for (auto& x : ranks_)
                 if (&x != &ranks_[s] && x.pool[s]) (void)zeEventPoolCloseIpcHandle(x.pool[s]);

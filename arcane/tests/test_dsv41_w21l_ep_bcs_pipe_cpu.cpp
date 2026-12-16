@@ -15,8 +15,10 @@ using namespace b70::dsv41_ep::bcs;
 
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #expr); } while (0)
 
-template<class Fn> void rejects(Fn fn) {
-    try { fn(); } catch (const std::exception&) { return; }
+struct InjectedFailure : std::runtime_error { using std::runtime_error::runtime_error; };
+
+template<class Error = std::exception, class Fn> void rejects(Fn fn) {
+    try { fn(); } catch (const Error&) { return; }
     throw std::runtime_error("expected an exception");
 }
 
@@ -39,13 +41,20 @@ struct Transfer {
 // Distinct in-order streams. Submission only records a copy. The consumer
 // cannot see any payload until its wait retires the matching BCS signal.
 struct State {
+    struct Event {
+        int owner = -1;
+        bool armed = false, signaled = false;
+    };
     struct Rank {
-        bool created = false, fenced = false, armed = false, signaled = false, joined = false;
+        Event event[pipe_ranks];
+        bool created = false, fenced = false, joined = false;
+        int push_slot = -1;
         uint32_t ordinal = 0;
         std::vector<Transfer> dma, local;
     } ranks[pipe_ranks];
     int opens = 0, destroys = 0, fail_create = -1, missing = -1;
     int fail_copy = -1, copies = 0, publishes = 0, drains = 0, syncs = 0, async_checks = 0;
+    int fail_relay = -1, relays = 0, joins = 0;
     int first_sync_copies = 0, first_join_copies = 0;
     bool fail_drain = false, fail_sync = false, ordering_error = false;
     const void* pageable = nullptr;
@@ -70,15 +79,27 @@ struct MockOps {
         auto& x = st->ranks[r];
         CHECK(!x.created);
         x.created = true;
+        for (auto& e : x.event) e.owner = r;
         x.ordinal = ordinal;
         if (r == st->fail_create) throw std::runtime_error("partial pool creation");
     }
     bool device_pointer(int, const void* p) const { return p && p != st->pageable; }
-    void reset(int r) {
+    void reset(int r, int slot = -1) {
+        if (slot < 0) slot = r;
+        CHECK(slot < pipe_ranks);
         auto& x = st->ranks[r];
-        CHECK(x.created && !x.armed && !x.joined && x.dma.empty() && x.local.empty());
-        x.armed = true;
-        x.signaled = false;
+        auto& e = x.event[slot];
+        CHECK(x.created && !e.armed && !x.joined && x.dma.empty() && x.local.empty());
+        if (slot != r) {
+            CHECK(x.fenced && x.push_slot == -1 && !st->ranks[slot].event[slot].armed);
+            x.push_slot = slot;
+        }
+        e.armed = true;
+        e.signaled = false;
+    }
+    static void signal(int executor, State::Event& e) {
+        CHECK(e.owner == executor && e.armed && !e.signaled);
+        e.signaled = true;
     }
     void fence(int r) {
         auto& x = st->ranks[r];
@@ -87,28 +108,45 @@ struct MockOps {
     }
     void publish(int r) {
         auto& x = st->ranks[r];
-        CHECK(x.armed && x.fenced && !x.signaled);
-        x.signaled = true;
+        CHECK(x.fenced);
+        signal(r, x.event[r]);
         ++st->publishes;
     }
-    void copy(int r, void* dst, const void* src, size_t bytes, int dep, int signal) {
-        CHECK(st->ranks[r].fenced && bytes && src != st->pageable);
-        CHECK((dep >= 0) == (r == signal));
-        if (dep >= 0) CHECK(dep != r && st->ranks[dep].signaled && signal == r);
-        if (signal >= 0) CHECK(st->ranks[signal].armed && !st->ranks[signal].signaled);
-        // A pre copy is on the same in-order list as the following stream copy.
-        auto& queued = st->ranks[r].dma;
-        queued.push_back({dst, src, bytes});
-        if (++st->copies == st->fail_copy) throw std::runtime_error("partially submitted copy");
-        if (signal >= 0) {
-            auto& x = st->ranks[signal];
-            if (signal != r) x.dma.swap(queued);
-            x.signaled = true;
+    void copy(int r, void* dst, const void* src, size_t bytes, int wait_owner, int signal_slot) {
+        auto& x = st->ranks[r];
+        CHECK(x.fenced && bytes && src != st->pageable);
+        if (wait_owner >= 0) {
+            CHECK(wait_owner < pipe_ranks && wait_owner != r && signal_slot == r);
+            const auto& dep = st->ranks[wait_owner].event[wait_owner];
+            CHECK(dep.armed && dep.signaled);
+        } else {
+            const int d = x.push_slot;
+            CHECK(d >= 0 && st->ranks[d].event[d].armed && !x.event[d].signaled);
+            CHECK(signal_slot == d || (signal_slot == -1 && x.dma.empty()));
         }
+        x.dma.push_back({dst, src, bytes});
+        if (++st->copies == st->fail_copy) throw InjectedFailure("partially submitted copy");
+        if (signal_slot >= 0) signal(r, x.event[signal_slot]);
+    }
+    void relay(int dst, int wait_owner, int wait_slot) {
+        CHECK(wait_owner >= 0 && wait_owner < pipe_ranks && wait_owner != dst && wait_slot == dst);
+        auto& src = st->ranks[wait_owner];
+        auto& x = st->ranks[dst];
+        const auto& dep = src.event[wait_slot];
+        CHECK(src.push_slot == wait_slot && dep.armed && dep.signaled);
+        CHECK(!src.dma.empty() && x.dma.empty() && !x.joined);
+        if (++st->relays == st->fail_relay) throw InjectedFailure("relay failure");
+        // The receiver's local completion covers both pre and data on the source list.
+        x.dma.swap(src.dma);
+        src.push_slot = -1;
+        signal(dst, x.event[dst]);
     }
     void join(int r) {
         auto& x = st->ranks[r];
-        CHECK(x.signaled && !x.joined && !x.dma.empty());
+        const auto& e = x.event[r];
+        CHECK(e.owner == r && e.armed && e.signaled && !x.joined && !x.dma.empty());
+        for (const auto& rank : st->ranks) CHECK(rank.push_slot == -1);
+        ++st->joins;
         if (!st->first_join_copies) st->first_join_copies = st->copies;
         x.joined = true;
     }
@@ -121,7 +159,7 @@ struct MockOps {
         auto& x = st->ranks[r];
         CHECK(x.joined);
         if (!st->syncs++) st->first_sync_copies = st->copies;
-        if (st->fail_sync) throw std::runtime_error("queue failure");
+        if (st->fail_sync) throw InjectedFailure("queue failure");
         complete(x);
     }
     static void complete(State::Rank& x) noexcept {
@@ -130,8 +168,8 @@ struct MockOps {
         x.dma.clear();
         x.local.clear();
     }
-    void check_async(int) {
-        CHECK(st->empty());
+    void check_async(int r) {
+        CHECK(st->ranks[r].fenced && st->empty());
         ++st->async_checks;
     }
     bool drain() noexcept {
@@ -142,7 +180,11 @@ struct MockOps {
     }
     void retire() noexcept {
         if (!st->empty()) st->ordering_error = true;
-        for (auto& x : st->ranks) x.armed = x.fenced = x.joined = false;
+        for (auto& x : st->ranks) {
+            for (auto& e : x.event) e.armed = false;
+            x.push_slot = -1;
+            x.fenced = x.joined = false;
+        }
     }
     void close() noexcept {
         if (!st->empty()) st->ordering_error = true;
@@ -219,9 +261,11 @@ void pushes() {
         dst.fill(guard);
         pre_out.fill(guard);
         const int before = st.copies;
+        const int relays = st.relays;
         CHECK(pipe.push(2, {input.data(), 129, 7}, a, {}, {pre.data(), with_pre ? 16u : 0u, 184},
                         with_pre ? pre_out.data() : nullptr));
         CHECK(st.copies - before == (with_pre ? 2 : 1));
+        CHECK(st.relays == relays + 1 && st.joins == st.relays);
         CHECK(std::memcmp(input.data(), dst.data() + 3, 129) == 0 && dst[2] == guard && dst[132] == guard);
         CHECK(first[6] == guard && first[136] == guard && first[183] == guard && first[200] == guard);
         CHECK(with_pre ? std::memcmp(pre.data(), pre_out.data(), 16) == 0 : pre_out[0] == guard);
@@ -248,7 +292,7 @@ void pushes() {
     }
     CHECK(dst == mirror && dst[2] == guard && dst[204] == guard);
     CHECK(std::memcmp(dst.data() + 3, input.data() + 5, 201) == 0);
-    CHECK(st.async_checks == 9 && !st.ordering_error);
+    CHECK(st.relays == 14 && st.joins == st.relays && st.async_checks == 9 && !st.ordering_error);
 }
 
 void pulls() {
@@ -285,7 +329,7 @@ void pulls() {
         }
         pipe.finish_pulls();
     }
-    CHECK(!st.ordering_error && st.empty());
+    CHECK(st.relays == 0 && st.joins == st.copies && !st.ordering_error && st.empty());
 }
 
 // Exercise the actual row widths, including signed zero, infinities, NaN
@@ -327,14 +371,27 @@ void failures() {
         TestPipe pipe;
         CHECK(pipe.init(true, false, 30, st));
         st.fail_copy = 2;
-        rejects([&] { pipe.push(3, {input.data(), 48, 12}, a, b); });
-        CHECK(st.empty() && st.drains == 1);
+        const auto push_both = [&] { return pipe.push(3, {input.data(), 48, 12}, a, b); };
+        rejects<InjectedFailure>(push_both);
+        CHECK(st.empty() && st.drains == 1 && st.relays == 1 && st.joins == 0);
+        // The second source signal was submitted, but its receiver barrier failed.
+        first.fill(guard);
+        second.fill(guard);
+        dst.fill(guard);
+        dst2.fill(guard);
+        st.fail_relay = st.relays + 2;
+        rejects<InjectedFailure>(push_both);
+        CHECK(st.empty() && st.drains == 2 && st.relays == st.fail_relay && st.joins == 0);
+        CHECK(!std::memcmp(first.data() + 12, input.data(), 48) && first == second);
+        CHECK(dst[0] == guard && dst2[0] == guard);
         st.fail_sync = true;
-        rejects([&] { pipe.push(3, {input.data(), 48, 12}, a, b); });
-        CHECK(st.empty() && st.drains == 2);
+        rejects<InjectedFailure>(push_both);
+        CHECK(st.empty() && st.drains == 3 && st.joins == 2);
+        CHECK(!std::memcmp(dst.data(), input.data(), 48) && dst == dst2);
         st.fail_sync = false;
+        CHECK(push_both() && st.joins == 4 && st.async_checks == 1);
         st.fail_copy = st.copies + 1;
-        rejects([&] { pipe.pull(1, 4, dst.data(), input.data(), 48); });
+        rejects<InjectedFailure>([&] { pipe.pull(1, 4, dst.data(), input.data(), 48); });
         CHECK(pipe.drain() && st.empty());
         pipe.pull(1, 4, dst.data(), input.data(), 48);
         pipe.pull(1, 5, dst2.data(), input.data(), 48);
