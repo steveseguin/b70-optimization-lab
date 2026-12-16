@@ -79,6 +79,7 @@
 #include "deepseek41_q5k_dual_shexp_v6.hpp"
 #include "deepseek41_q5k_qkv_v6.hpp"
 #include "deepseek41_q6k_qkv_v6.hpp"
+#include "deepseek41_q6k_decode_fast.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_dsv41_qkv_norm_rope_fuse.hpp"
@@ -147,6 +148,29 @@ inline constexpr int kExpertBatch = 64;
 inline constexpr int kVerifyMax = 6;      // DSpark verify rows: cur_tok + at most 5 drafts
 inline constexpr int kTapLayer0 = 37;     // DSpark taps: HC means at the input of blocks 37, 38, 39
 static_assert(kVerifyMax <= kVerifyChunkMax && kVerifyMax <= kDefaultChunk);
+
+// W21S-CONE-BEGIN (test_dsv41_w21s_causal_cone_cpu.py compiles this region verbatim)
+// Wave-21S causal-cone prefill (B70_DSV41_CAUSAL_CONE_PREFILL, default 1): a non-final dsv41_prefill chunk runs blocks
+// [0, causal_cone_blocks(rem, width)) and skips a suffix inside 21..39. Those blocks keep nothing across chunks except
+// their 128-slot window rings: KV sources and the source-20 mirror are written at blocks <= 20, and top-k rows,
+// candidates and k_sel are rebuilt every pass. A row at p reads ring positions [p - 127, p - 1].
+// No row-invariance is assumed. A block runs a chunk only when every input row of that chunk is exact; its first chunk
+// after a skip (stale ring reads) only writes exact ring rows and feeds no later block. Every chunk but the last is
+// `width` wide, so g = ceil(127 / width) chunks cover one window: block b may start g chunks after block b - 1 and
+// block 39 g chunks before the last. Block b runs the chunk followed by `future` chunks iff g * (40 - b) >= future;
+// the last chunk (head, taps, final rings) runs every block. Running more blocks than this in any chunk is also exact.
+constexpr int causal_cone_blocks(int64_t rem, int64_t width) noexcept {
+    if (rem <= 0 || width <= 0) return kLayers;
+    const int64_t g = (int64_t(kSwa) - 1 + width - 1) / width;
+    const int64_t future = (rem + width - 1) / width;
+    const int64_t steps = (future + g - 1) / g;
+    return int(std::clamp<int64_t>(int64_t(kLayers) + 1 - steps, int64_t(kCandSource) + 1, kLayers));
+}
+// W21S-CONE-END
+static_assert(causal_cone_blocks(0, 512) == 40 && causal_cone_blocks(1, 512) == 40 &&
+              causal_cone_blocks(513, 512) == 39 && causal_cone_blocks(19 * 512, 512) == 22 &&
+              causal_cone_blocks(20 * 512, 512) == 21 && causal_cone_blocks(1 << 30, 512) == 21 &&
+              causal_cone_blocks(8 * 64, 64) == 37 && causal_cone_blocks(5, 0) == 40);
 static_assert(kDsv41HitPackMax == kVerifyMax * kTopK && kDsv41HitPackMax <= kExpertBatch);
 static_assert(kExpertBatch * (2 * kEmbd + 3 * kFf) * sizeof(float) <= (5u << 20));
 static_assert(kMaxChunk * kTopK <= 8192 /* 13-bit EP slot index */ && kLocalExperts <= kExpertBatch);
@@ -517,6 +541,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_hits_mr_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR", true);
     bool hc_dpas_mix_ = env_flag("B70_DSV41_HC_DPAS_MIX", true);
     bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
+    bool fast_q6k_raw_decode_ = env_flag("B70_DSV41_FAST_Q6K_RAW_DECODE", true);
     bool q5k_decode_exact_order_ = env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
     bool q5k_dual_shexp_ = env_flag("B70_DSV41_Q5K_DUAL_SHEXP", true);
     bool q5k_dual_shexp_pf_ = env_flag("B70_DSV41_Q5K_DUAL_SHEXP_PF", true);
@@ -589,6 +614,11 @@ class DeepSeek41Graph final : public ModelGraph {
     int dspark_verify_cap_ = 0;
     std::optional<dsv41_dspark::DsparkHeader> dspark_header_;
     int prefill_future_tokens_ = 0;
+    // Wave-21S causal cone (dsv41_graph_detail::causal_cone_blocks). cone_width_ is dsv41_prefill's chunk width while
+    // it runs and 0 otherwise, so a forward_chunk from any other caller runs all 40 blocks.
+    bool causal_cone_prefill_ = env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true);
+    int cone_width_ = 0;
+    uint64_t cone_skipped_blocks_ = 0, cone_skipped_rows_ = 0;
     int tap_first_ = 0, tap_rows_ = 0;   // this pass: chunk rows [tap_first_, tap_first_ + tap_rows_) feed the taps
     int verify_rows_ = 0;                // > 0 during a verify pass: exact rows + rollback saves
 
@@ -1702,6 +1732,7 @@ class DeepSeek41Graph final : public ModelGraph {
             // Exclusive creation prevents truncating a mapped shard or a previous capture.
             route_trace_.reset(std::fopen(rtrace, "wbx"));
             if (!route_trace_) throw std::runtime_error(std::string("DeepSeek41: cannot create new route trace ") + rtrace);
+            causal_cone_prefill_ = false;  // a route trace records every block's routing for every prompt row
         }
         std::fprintf(stderr, "[DeepSeek41] EP placement: %s file=%s route_trace=%s\n",
                      ep_place_active_ ? "per-block" : "identity", use_file ? path : "none",
@@ -1861,7 +1892,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "hc_dpas_mix=%d ll_woa_1l=%d lossless_dual_shexp=%d "
                      "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d q5k_dual_sh_v6=%d lossless_hits_mr=%d "
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
-                     "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d\n",
+                     "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d causal_cone_pf=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1891,7 +1922,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(lossless_dual_shexp_), int(mla_qtile_), int(lossless_dual_qkv_), int(lossless_q5k_mr_),
                      int(q5k_prefill_v6_), int(q5k_dual_sh_v6_), int(lossless_hits_mr_),
                      int(q5k_dual_qkv_v6_), int(q5k_wqb_rope_v6_), int(qkv_norm_rope_fuse_),
-                     int(q6k_prefill_v6_), int(q6k_dual_qkv_v6_), int(q6k_wqb_rope_v6_), int(lossless_q6k_mr_));
+                     int(q6k_prefill_v6_), int(q6k_dual_qkv_v6_), int(q6k_wqb_rope_v6_), int(lossless_q6k_mr_),
+                     int(causal_cone_prefill_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -1957,6 +1989,9 @@ public:
                          "handoffs %llu, routed hits %llu\n", (unsigned long long)n_chunks,
                          (unsigned long long)n_tokens, forward_s, double(engram_wait_ns[0]) * 1e-6,
                          double(engram_wait_ns[1]) * 1e-6, (unsigned long long)n_handoffs, (unsigned long long)n_hits);
+            if (cone_skipped_blocks_)
+                std::fprintf(stderr, "[DeepSeek41] causal_cone_pf skipped %llu block passes, %llu block rows\n",
+                             (unsigned long long)cone_skipped_blocks_, (unsigned long long)cone_skipped_rows_);
             static const char* names[] = {"embd_handoff", "owner_state", "mirror", "exchange"};
             for (int p = 0; p < 4; ++p) {
                 const auto& s = ep_comm->stats(p);
@@ -2062,6 +2097,16 @@ private:
     bool fast_q5k(int M) const noexcept {
         // A VRAM preflight skip can leave Balanced projections in raw GGUF layout.
         return balanced_mode_ && balanced_dense_dpas_ && fast_q5k_wg1_ && M >= 16 && dense_xmx_packed_;
+    }
+
+    bool can_raw_q6k_decode(int M) const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)M;
+        return false;
+#else
+        return balanced_mode_ && !dense_xmx_packed_ && fast_q6k_raw_decode_ &&
+               M >= 1 && M <= 8 && verify_chunk_cap(M, kVerifyChunkMax) == M;
+#endif
     }
 
     bool can_project_q5k(const DevWeight& w, int M) const {
@@ -2287,6 +2332,35 @@ private:
             project(q, wo_b, cat, out, M);
             return;
         }
+        // Raw-GGUF Balanced fallback (never invoked when dense weights are XMX-repacked).
+        if (can_raw_q6k_decode(M) && wo_a.type == GGML_Q6_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
+            wo_a.row_bytes == ggml_row_bytes(GGML_Q6_K, kOGroupIn) && rk.q &&
+            dsv41_q6k_decode::detail::q6k_decode_cfg(kOLora, kOGroupIn, kOGroups, M) != 0 &&
+            dsv41_q6k_decode::detail::valid_pack_io(q.is_in_order(), attn, reinterpret_cast<const void*>(rk.q),
+                                                    size_t(M) * kQDim) &&
+            dsv41_q6k_decode::detail::valid_dense_io(
+                q.is_in_order(), wo_a.ptr, reinterpret_cast<const void*>(rk.q), cat, M, kOLora, kOGroupIn, kOGroups,
+                dsv41_q6k_decode::detail::q6k_decode_cfg(kOLora, kOGroupIn, kOGroups, M), kQDim, kOCat)) {
+            auto* dec_attn_hf = reinterpret_cast<sycl::half*>(rk.q);
+            dsv41_q6k_decode::launch_dsv41_q6k_pack_f32_to_f16(q, attn, dec_attn_hf, size_t(M) * kQDim);
+            if (!dsv41_q6k_decode::try_launch_dsv41_q6k_decode(q, wo_a.ptr, dec_attn_hf, cat, M, kOLora, kOGroupIn,
+                                                               kOGroups, kQDim, kOCat))
+                throw std::logic_error("DeepSeek41: raw Q6_K wo_a decode rejected after validation");
+            if (rk.q5k_hf && wo_b.type == GGML_Q6_K && wo_b.K == kOCat && wo_b.N == kEmbd &&
+                wo_b.row_bytes == ggml_row_bytes(GGML_Q6_K, kOCat) &&
+                dsv41_q6k_decode::detail::q6k_decode_cfg(kEmbd, kOCat, 1, M) != 0 &&
+                dsv41_q6k_decode::detail::valid_pack_io(q.is_in_order(), cat, rk.q5k_hf, size_t(M) * kOCat) &&
+                dsv41_q6k_decode::detail::valid_dense_io(
+                    q.is_in_order(), wo_b.ptr, rk.q5k_hf, out, M, kEmbd, kOCat, 1,
+                    dsv41_q6k_decode::detail::q6k_decode_cfg(kEmbd, kOCat, 1, M), kOCat, kEmbd)) {
+                dsv41_q6k_decode::launch_dsv41_q6k_pack_f32_to_f16(q, cat, rk.q5k_hf, size_t(M) * kOCat);
+                if (!dsv41_q6k_decode::try_launch_dsv41_q6k_decode(q, wo_b.ptr, rk.q5k_hf, out, M, kEmbd, kOCat))
+                    throw std::logic_error("DeepSeek41: raw Q6_K wo_b decode rejected after validation");
+            } else {
+                project(q, wo_b, cat, out, M);
+            }
+            return;
+        }
         const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
         dsv41_graph_detail::project_attn_out_dense(q, wo_a, wo_b, attn, rk.grp_in, rk.grp_out, cat, out, M,
                                                    dense_xmx_packed_, balanced_q8p_fp16_prefill_, l_m32,
@@ -2454,8 +2528,28 @@ private:
                                      b.wkv.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
                                      dsv41_lossless_q6k::try_launch_dsv41_lossless_dual_qkv_q6k(
                                          q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M);
+        const bool raw_dual_qkv_q6k = !ll_dual_qkv && !ll_dual_qkv_q6k && can_raw_q6k_decode(M) && rk.q5k_hf &&
+                                      b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
+                                      b.wq_a.K == kEmbd && b.wq_a.N == kQLora &&
+                                      b.wkv.K == kEmbd && b.wkv.N == kHeadDim &&
+                                      b.wq_a.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
+                                      b.wkv.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
+                                      dsv41_q6k_decode::detail::q6k_pair_cfg(kQLora, kHeadDim, kEmbd, M) != 0 &&
+                                      dsv41_q6k_decode::detail::valid_pack_io(q.is_in_order(), rk.cur, rk.q5k_hf,
+                                                                              size_t(M) * kEmbd) &&
+                                      dsv41_q6k_decode::detail::valid_pair_io(
+                                          q.is_in_order(), b.wq_a.ptr, b.wkv.ptr, rk.q5k_hf, rk.qa, rk.kv_raw, M,
+                                          kQLora, kHeadDim, kEmbd,
+                                          dsv41_q6k_decode::detail::q6k_pair_cfg(kQLora, kHeadDim, kEmbd, M));
+        if (raw_dual_qkv_q6k) {
+            dsv41_q6k_decode::launch_dsv41_q6k_pack_f32_to_f16(q, rk.cur, rk.q5k_hf, size_t(M) * kEmbd);
+            if (!dsv41_q6k_decode::try_launch_dsv41_q6k_pair(q, b.wq_a.ptr, b.wkv.ptr, rk.q5k_hf, rk.qa, rk.kv_raw,
+                                                             M, kQLora, kHeadDim, kEmbd))
+                throw std::logic_error("DeepSeek41: raw Q6_K dual QKV decode rejected after validation");
+        }
         // The dual kernel has its own speed gate. Standalone wkv loses at M=256.
-        const bool dual_qkv_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && q5k_prefill_v6_ && q5k_dual_qkv_v6_ &&
+        const bool dual_qkv_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !raw_dual_qkv_q6k &&
+            q5k_prefill_v6_ && q5k_dual_qkv_v6_ &&
             fast_q5k(M) && !verify_mode_on() && dsv41_qkv_v6::cfg_dual_qkv(M) != 0 &&
             dsv41_prefill_fast::q5k_shape_ok(b.wq_a.type, b.wq_a.ptr, M, b.wq_a.N, b.wq_a.K) &&
             dsv41_prefill_fast::q5k_shape_ok(b.wkv.type, b.wkv.ptr, M, b.wkv.N, b.wkv.K) &&
@@ -2469,7 +2563,7 @@ private:
                     q, b.wq_a.ptr, b.wkv.ptr, rk.q5k_hf, rk.qa, rk.kv_raw, M, b.wq_a.N, b.wkv.N, b.wq_a.K))
                 throw std::logic_error("DSV41 Q5_K dual QKV V6 rejected validated inputs");
         }
-        const bool dual_qkv_q6k_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !dual_qkv_v6 &&
+        const bool dual_qkv_q6k_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !raw_dual_qkv_q6k && !dual_qkv_v6 &&
             q6k_prefill_v6_ && q6k_dual_qkv_v6_ && q6k_v6_scales_ok_.load(std::memory_order_relaxed) && fast_q5k(M) && !verify_mode_on() &&
             dsv41_q6k_qkv_v6::cfg_dual_qkv(M) != 0 &&
             b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
@@ -2483,7 +2577,8 @@ private:
                     q, b.wq_a.ptr, b.wkv.ptr, rk.q5k_hf, rk.qa, rk.kv_raw, M, b.wq_a.N, b.wkv.N, b.wq_a.K))
                 throw std::logic_error("DSV41 Q6_K dual QKV V6 rejected validated inputs");
         }
-        const bool any_dual_qkv = dual_qkv || ll_dual_qkv || ll_dual_qkv_q6k || dual_qkv_v6 || dual_qkv_q6k_v6;
+        const bool any_dual_qkv = dual_qkv || ll_dual_qkv || ll_dual_qkv_q6k || raw_dual_qkv_q6k || dual_qkv_v6 ||
+                                  dual_qkv_q6k_v6;
         const bool qa_q5k = !any_dual_qkv && can_project_q5k(b.wq_a, M);
         const bool kv_q5k = !any_dual_qkv && can_project_q5k(b.wkv, M);
         const bool pack_q5k = qa_q5k || kv_q5k;
@@ -2576,6 +2671,18 @@ private:
             } else if (p && can_project_half(b.wq_b, p, rk.q, M)) {
                 dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, p, size_t(M) * kQLora);
                 project_half(q, b.wq_b, p, rk.q, M);
+            } else if (can_raw_q6k_decode(M) && rk.q5k_hf && b.wq_b.type == GGML_Q6_K &&
+                       b.wq_b.K == kQLora && b.wq_b.N == kQDim &&
+                       b.wq_b.row_bytes == ggml_row_bytes(GGML_Q6_K, kQLora) &&
+                       dsv41_q6k_decode::detail::q6k_decode_cfg(kQDim, kQLora, 1, M) != 0 &&
+                       dsv41_q6k_decode::detail::valid_pack_io(q.is_in_order(), rk.qr, rk.q5k_hf,
+                                                               size_t(M) * kQLora) &&
+                       dsv41_q6k_decode::detail::valid_dense_io(
+                           q.is_in_order(), b.wq_b.ptr, rk.q5k_hf, rk.q, M, kQDim, kQLora, 1,
+                           dsv41_q6k_decode::detail::q6k_decode_cfg(kQDim, kQLora, 1, M), kQLora, kQDim)) {
+                dsv41_q6k_decode::launch_dsv41_q6k_pack_f32_to_f16(q, rk.qr, rk.q5k_hf, size_t(M) * kQLora);
+                if (!dsv41_q6k_decode::try_launch_dsv41_q6k_decode(q, b.wq_b.ptr, rk.q5k_hf, rk.q, M, kQDim, kQLora))
+                    throw std::logic_error("DeepSeek41: raw Q6_K wq_b decode rejected after validation");
             } else project(q, b.wq_b, rk.qr, rk.q, M);
             dsv41_attn::rope_last64_inplace_f32(q, rk.q, pos0, nullptr, M, kHeads, kHeadDim, b.ratio, true, fast_rope_);
         }
@@ -2988,6 +3095,24 @@ private:
                 profile_end(q, bp_.shexp_s);
                 return;
             }
+            if (can_raw_q6k_decode(M) && rk.q5k_hf && b.sh_gate.type == GGML_Q6_K && b.sh_up.type == GGML_Q6_K &&
+                b.sh_gate.K == kEmbd && b.sh_gate.N == kFf && b.sh_up.K == kEmbd && b.sh_up.N == kFf &&
+                b.sh_gate.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
+                b.sh_up.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
+                dsv41_q6k_decode::detail::q6k_pair_cfg(kFf, kFf, kEmbd, M) != 0 &&
+                dsv41_q6k_decode::detail::valid_pack_io(q.is_in_order(), rk.cur, rk.q5k_hf, size_t(M) * kEmbd) &&
+                dsv41_q6k_decode::detail::valid_pair_io(
+                    q.is_in_order(), b.sh_gate.ptr, b.sh_up.ptr, rk.q5k_hf, rk.sh_g, rk.sh_u, M, kFf, kFf, kEmbd,
+                    dsv41_q6k_decode::detail::q6k_pair_cfg(kFf, kFf, kEmbd, M))) {
+                dsv41_q6k_decode::launch_dsv41_q6k_pack_f32_to_f16(q, rk.cur, rk.q5k_hf, size_t(M) * kEmbd);
+                if (!dsv41_q6k_decode::try_launch_dsv41_q6k_pair(q, b.sh_gate.ptr, b.sh_up.ptr, rk.q5k_hf,
+                                                                 rk.sh_g, rk.sh_u, M, kFf, kFf, kEmbd))
+                    throw std::logic_error("DeepSeek41: raw Q6_K dual shexp decode rejected after validation");
+                dsv41::launch_dsv41_swiglu_clamp(q, rk.sh_g, rk.sh_u, rk.sh_a, size_t(M) * kFf, b.clamp_shexp);
+                project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
             const bool fast = fast_q8p(M);
             const auto* x = ep_comm->active_owner_x_hf();
             const bool gate_q5k = can_project_q5k(b.sh_gate, M);
@@ -3342,6 +3467,14 @@ private:
         next_prefill_ready_ = false;
     }
 
+    // Blocks this pass runs: all 40, except a full-width non-final dsv41_prefill chunk with no head and no tap rows.
+    int cone_blocks(int M, int head_rows, bool verify) const noexcept {
+        using namespace dsv41_graph_detail;
+        if (verify || head_rows || tap_rows_ || !causal_cone_prefill_ || cone_width_ <= 0 || M != cone_width_)
+            return kLayers;
+        return causal_cone_blocks(prefill_future_tokens_, cone_width_);
+    }
+
     // One target pass over tokens[0, M) at positions cur_pos .. cur_pos + M - 1; cur_pos is advanced by the caller.
     // head_rows: 0, 1 (last row) or M (verify). A verify pass forces exact rows, saves its rollback state and leaves the
     // DSpark rings to the caller (only the accepted prefix is injected). Fails closed.
@@ -3383,7 +3516,11 @@ private:
             }
             embed(tokens, M);
             bool attn_collapsed = false;
-            for (const Block& b : blocks) attn_collapsed = run_block(b, M, pos0, attn_collapsed);
+            const int n_blocks = cone_blocks(M, head_rows, verify);
+            for (int il = 0; il < n_blocks; ++il)
+                attn_collapsed = run_block(blocks[size_t(il)], M, pos0, attn_collapsed);
+            cone_skipped_blocks_ += uint64_t(kLayers - n_blocks);
+            cone_skipped_rows_ += uint64_t(kLayers - n_blocks) * uint64_t(M);
             if (head_rows) head(M, head_rows);
             if (!verify && tap_rows_ > 0)
                 dspark->inject_taps(taps[0], taps[1], taps[2], pos0 + tap_first_, tap_rows_);
@@ -3754,10 +3891,12 @@ public:
                 DeepSeek41Graph& g;
                 ~FutureGuard() {
                     g.set_prefill_future_tokens(0);
+                    g.cone_width_ = 0;
                     g.next_prefill_tokens_ = nullptr;
                     g.next_prefill_M_ = 0;
                 }
             } guard{*this};
+            cone_width_ = int(width);  // every chunk below is `width` wide but the last (the cone's layout contract)
             for (size_t off = restored; off < n; ) {
                 const size_t chunk = std::min(width, n - off);
                 const size_t rem = n - off - chunk;  // bounded by max_ctx
@@ -3829,6 +3968,8 @@ public:
         if (balanced_mode_ && !balanced_q8p_fp16_prefill_) k.decode_wire_req |= 1 << 7;
         if (balanced_mode_)
             k.decode_wire_req |= effective_prefill_chunk() << 8;
+        if (can_raw_q6k_decode(1))
+            k.decode_wire_req |= 1 << 18;
         return k;
     }
     int hc_ranks() const noexcept { return dsv41_graph_detail::kRanks; }

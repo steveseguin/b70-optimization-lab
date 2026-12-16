@@ -451,7 +451,12 @@ public:
                                                        uint32_t(B_), dsv41_hc::D, rms_eps_, fast_hc_);
         if (!(dense_xmx_ && output_w_.type == GGML_Q5_K && fast_q5k_decode_ &&
               dsv41_prefill_fast::try_launch_dsv41_q5k_decode(
-                  q, output_w_.ptr, L_.head_in, L_.base_logits, nd, kVocab, kEmbd, q5k_decode_exact_order_)))
+                  q, output_w_.ptr, L_.head_in, L_.base_logits, nd, kVocab, kEmbd, q5k_decode_exact_order_)) &&
+            !(!dense_xmx_ && lossless_q6k_mr_ && output_w_.type == GGML_Q6_K &&
+              verify_chunk_cap(nd, kVerifyChunkMax) == nd &&
+              output_w_.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
+              dsv41_lossless_q6k::try_launch_dsv41_lossless_multirow_q6k(
+                  q, output_w_.ptr, L_.head_in, L_.base_logits, nd, kVocab, kEmbd)))
             project_dense(q, output_w_, L_.head_in, L_.base_logits, nd, dense_xmx_);
         const dsv41_verify_width::VerifyWidthPolicy policy{effective_p_min(), min_nd_, tail_from_, tail_p_min_, nd};
         const bool need_conf = policy.needs_confidence(conf_stats_enabled());
@@ -1127,6 +1132,7 @@ private:
     bool row_invariant_ = true;
     bool dense_xmx_ = false;
     bool fast_q5k_decode_ = b70::env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
+    bool lossless_q6k_mr_ = b70::env_flag("B70_DSV41_LOSSLESS_Q6K_MR", true);
     bool q5k_decode_exact_order_ = b70::env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
 #ifndef B70_XE_LPG
     bool q8p_enabled_ = b70::env_flag("B70_DSV41_DSPARK_Q8P", true);
