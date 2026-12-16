@@ -33,7 +33,7 @@
 // Host memory (15 GiB host): one 16 MiB pageable stage per loader thread, every copy waited before the stage is
 // reused, page cache dropped per chunk and once more per tensor after all six readers finish. No pinned memory.
 
-#include "../include/runtime/deepseek41_speed_cone.hpp"
+#include "../../include/runtime/deepseek41_speed_cone.hpp"
 #include "deepseek41_verify_width.hpp"
 
 #include <array>
@@ -180,6 +180,7 @@ private:
 #include "deepseek41_moe_hits.hpp"
 
 #include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <unordered_set>
 
@@ -278,6 +279,7 @@ public:
         min_nd_ = read_min_nd();
         tail_from_ = dsv41_verify_width::parse_tail_from(std::getenv("B70_DSV41_DSPARK_TAIL_FROM"), B_);
         tail_p_min_ = dsv41_verify_width::parse_tail_p_min(std::getenv("B70_DSV41_DSPARK_TAIL_PMIN"));
+        cum_p_min_ = dsv41_verify_width::parse_cum_p_min(std::getenv("B70_DSV41_DSPARK_CUM_PMIN"));
         test_reject_every_ = read_test_reject_every();
         const double t0 = now_s();
         try {
@@ -309,6 +311,10 @@ public:
         if (tail_p_min_ > 0.0f || conf_stats_enabled())
             std::snprintf(conf_options, sizeof(conf_options), " tail_from=%d tail_p_min=%.6g conf_stats=%d",
                           tail_from_, double(tail_p_min_), int(conf_stats_enabled()));
+        if (cum_p_min_ > 0.0f) {
+            const auto used = std::strlen(conf_options);
+            std::snprintf(conf_options + used, sizeof(conf_options) - used, " cum_p_min=%.6g", double(cum_p_min_));
+        }
         // The engine can apply the requested mode after graph construction.
         std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min_balanced=%.3f p_min_lossless=%.3f p_min_speed=%.3f min_nd=%d%s | "
                      "rank 5 %.3f GiB, other ranks <= %.3f GiB | %.1f s | MemAvailable %lld MiB\n",
@@ -452,8 +458,8 @@ public:
     }
 
     // Up to nd (1..k) proposals for the tokens after `anchor`, the target's next input at position pos0. Waits for
-    // its readback; never writes a ring. After min_nd_ proposals, stop at the first row below the base confidence
-    // cutoff or, from tail_from_ onward, the optional stricter tail cutoff.
+    // its readback; never writes a ring. After min_nd_ proposals, stop at the first row that fails
+    // the base, tail or cumulative confidence cutoff.
     int draft_block(int32_t anchor, int nd, int pos0, int32_t* out) {
         using namespace dsv41_graph_detail;
         if (!live_) throw std::logic_error("DSpark: drafter released");
@@ -475,7 +481,8 @@ public:
               dsv41_lossless_q6k::try_launch_dsv41_lossless_multirow_q6k(
                   q, output_w_.ptr, L_.head_in, L_.base_logits, nd, kVocab, kEmbd)))
             project_dense(q, output_w_, L_.head_in, L_.base_logits, nd, dense_xmx_);
-        const dsv41_verify_width::VerifyWidthPolicy policy{effective_p_min(), min_nd_, tail_from_, tail_p_min_, nd};
+        const dsv41_verify_width::VerifyWidthPolicy policy{
+            effective_p_min(), min_nd_, tail_from_, tail_p_min_, nd, cum_p_min_};
         const bool need_conf = policy.needs_confidence(conf_stats_enabled());
         dsv41_dspark::MarkovDeviceArgs a;
         a.anchor = anchor;
@@ -1259,6 +1266,7 @@ private:
     int min_nd_ = 1;
     int tail_from_ = 3;
     float tail_p_min_ = 0.0f;
+    float cum_p_min_ = 0.0f;
     uint64_t test_reject_every_ = 0;
     bool live_ = false;
     Layout L_{};
