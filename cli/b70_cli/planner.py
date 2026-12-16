@@ -461,18 +461,39 @@ def inkling_engine_mode_support(engine_bin: Path) -> dict[str, bool]:
 # Wave-17H..18G b70_engine binaries refuse DeepSeek-V4.1 --mode balanced with this message; Wave-18H Track A engines
 # run deepseek41 balanced (XMX dense prefill, FP16 KV) and no longer carry it.
 _DSV41_LOSSLESS_ONLY_MARKER = b"deepseek41 requires lossless FP16 KV"
+_DSV41_NO_SPEED_MARKER = b"deepseek41 supports --mode lossless or --mode balanced only"
 
 
-def deepseek41_engine_supports_balanced(engine_bin: Path) -> bool:
-    """Whether a bundled engine runs DeepSeek-V4.1 --mode balanced. Missing or 0-byte stand-ins (unit tests) count as
-    supporting it, like the prompt-lookup probe; an unreadable image does not."""
+def _deepseek41_engine_supports(engine_bin: Path, *refusals: bytes) -> bool:
+    """Missing or empty stand-ins count as capable, like the lookup probe. Unreadable images do not."""
     try:
         if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
             return True
         with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
-            return image.find(_DSV41_LOSSLESS_ONLY_MARKER) < 0
+            return all(image.find(marker) < 0 for marker in refusals)
     except (OSError, ValueError):
         return False
+
+
+def deepseek41_engine_supports_balanced(engine_bin: Path) -> bool:
+    return _deepseek41_engine_supports(engine_bin, _DSV41_LOSSLESS_ONLY_MARKER)
+
+
+def deepseek41_engine_supports_speed(engine_bin: Path) -> bool:
+    return _deepseek41_engine_supports(engine_bin, _DSV41_LOSSLESS_ONLY_MARKER, _DSV41_NO_SPEED_MARKER)
+
+
+def _deepseek41_server_supports_speed(server_py: Path) -> bool:
+    """Some bundles accept --mode speed generally but restrict DeepSeek in resolve_mode_kv."""
+    try:
+        tree = ast.parse(server_py.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DEEPSEEK41_MODES"
+                                                    for t in node.targets):
+                return "speed" in ast.literal_eval(node.value)
+    except (OSError, SyntaxError, ValueError, TypeError):
+        return False
+    return True
 
 
 def _manifest_declares_inkling_quality(manifest: dict[str, Any], quality: str) -> bool:
@@ -1773,9 +1794,8 @@ class B70UniversalAdapter:
         self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int], draft_override: str | None,
         *, ple_override: str | None = None,
     ) -> LaunchPlan:
-        """Wave-18H: DeepSeek-V4.1-Flash on b70_engine. One engine over exactly six cards (EP=6), one sequence, a 16-bit
-        KV cache in both engine modes (lossless; balanced = XMX dense prefill, can change tokens) and the DSpark block
-        drafter (--draft dspark-*.gguf --spec 1..5, default 5). Mirrors the deepseek41 guard in tools/b70_engine.cpp."""
+        """DeepSeek-V4.1-Flash uses six cards (EP=6), one sequence and FP16 KV in all modes.
+        The optional DSpark block drafter accepts --spec 1..5 (default 5)."""
         name = "DeepSeek-V4.1-Flash (deepseek41)"
         if ple_override is None and opts.ple is not None:
             ple_override = validate_ple(entry, opts.ple, backend=self.name)
@@ -1815,29 +1835,31 @@ class B70UniversalAdapter:
         engine_bin = executable(engine_dir / "bin" / "b70_engine")
         on_card = engine_dir / "scripts" / "on-card.sh"
 
-        # FP16 KV in every mode: the engine refuses --kv q8_0 and --mode speed for deepseek41.
+        # DeepSeek keeps FP16 KV even in Speed. A bundle may predate either mode.
         quality_warning: str | None = None
         warnings: list[str] = []
         effective_quality = opts.quality
-        if opts.quality == "speed":
-            if opts.strict_quality:
-                raise ValueError(f"Engine 'b70-universal' runs {name} at lossless or balanced (FP16 KV only); "
-                                 "--quality speed is not implemented (--strict-quality set).")
-            effective_quality = "balanced"
-            warnings.append(f"{name} has no speed tier (FP16 KV only, no Q8_0 KV); running at 'balanced' "
-                            "(FP16 KV, XMX dense prefill, can change tokens).")
-        if effective_quality == "balanced":
+        has_mode = _server_supports_flag(server_py, "--mode")
+        if opts.quality != "lossless":
             missing = None
-            if not deepseek41_engine_supports_balanced(engine_bin):
-                missing = f"the bundled engine ({engine_bin.name}) predates deepseek41 --mode balanced (Wave-18H)"
-            elif server_py.is_file() and not _server_supports_flag(server_py, "--mode"):
+            if not has_mode:
                 missing = "the installed universal_server.py predates --mode"
+                effective_quality = "lossless"
+            elif opts.quality == "speed":
+                if not deepseek41_engine_supports_speed(engine_bin):
+                    missing = f"the bundled engine ({engine_bin.name}) predates deepseek41 --mode speed (Wave-21T)"
+                elif not _deepseek41_server_supports_speed(server_py):
+                    missing = "the installed universal_server.py predates deepseek41 --mode speed"
+                if missing:
+                    effective_quality = "balanced"
+            if effective_quality == "balanced" and not deepseek41_engine_supports_balanced(engine_bin):
+                missing = f"the bundled engine ({engine_bin.name}) predates deepseek41 --mode balanced (Wave-18H)"
+                effective_quality = "lossless"
             if missing:
                 if opts.strict_quality:
                     raise ValueError(f"Engine 'b70-universal' cannot run {name} at --quality {opts.quality}: {missing} "
                                      "(--strict-quality set).")
-                effective_quality = "lossless"
-                warnings.append(f"{missing}; falling back honestly to 'lossless' (FP16 KV).")
+                warnings.append(f"{missing}; falling back honestly to '{effective_quality}' (FP16 KV).")
 
         default_ctx = {"single": 8192, "long-ctx": 32768}[opts.profile]
         eff_ctx = opts.ctx or default_ctx
@@ -1888,7 +1910,7 @@ class B70UniversalAdapter:
             "--host", opts.host,
             "--port", str(opts.port),
         ]
-        if _server_supports_flag(server_py, "--mode") or effective_quality != "lossless":
+        if has_mode:
             cmd.extend(["--mode", effective_quality])
         if ple_path is not None:
             if not _server_supports_flag(server_py, "--ple"):
@@ -1915,6 +1937,9 @@ class B70UniversalAdapter:
         n = len(cards)
         if effective_quality == "lossless":
             fidelity_badge = f"LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2) | {drafter_label} | {n}xB70 EP={n}"
+        elif effective_quality == "speed":
+            fidelity_badge = (f"SPEED | FP16 KV | MoE top-k (can change tokens) | {drafter_label} | "
+                              f"{n}xB70 EP={n}")
         else:
             fidelity_badge = (f"BALANCED | FP16 KV | XMX dense prefill (can change tokens) | {drafter_label} | "
                               f"{n}xB70 EP={n}")
@@ -2610,7 +2635,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         notes.append("This opt-in quality mode can change output tokens.")
         if not ink and not dsv41:  # DeepSeek-V4.1 keeps FP16 KV in every mode
             dtype = "Q4_0" if backend == "llama-server" and opts.quality == "speed" else "Q8_0"
-        if backend == "b70-universal" and opts.quality == "speed" and arch != "qwen4exp":
+        if backend == "b70-universal" and opts.quality == "speed" and arch != "qwen4exp" and not dsv41:
             notes.append(f"The planner falls back to balanced for {arch}.")
     if dsv41:
         notes.append(f"DeepSeek-V4.1-Flash runs expert-parallel over exactly {DEEPSEEK41_EP_CARDS} cards (EP="

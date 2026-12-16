@@ -14,6 +14,7 @@
 #define B70_GGUF_METADATA_ONLY
 #include "../src/engine.hpp"
 #undef B70_GGUF_METADATA_ONLY
+#include "../src/models/deepseek41_speed_cone.hpp"
 #include "../src/models/model_factories.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "tp_p2p_ink_host.hpp"
@@ -1462,13 +1463,16 @@ int main(int argc, char** argv) {
                 "                    instead of read from NVMe (bit-identical). full: every head or NVMe fallback;\n"
                 "                    partial: the heads that fit. Budget per card keeps B70_MEM_RESERVE_MB (512) free\n"
                 "                    plus B70_PLE_VRAM_MARGIN_MB (512) for runtime pools\n"
-                "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <nats>]\n"
+                "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <d>]\n"
                 "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"
                 "                    deepseek41 balanced uses XMX dense prefill with FP16 KV (can change tokens)\n"
                 "                    speed   : balanced + MoE top-k pruning (--speed-topk; default 6, but every expert\n"
                 "                              while DFlash-2 drafts) + relaxed speculative acceptance within\n"
                 "                              --speed-delta nats of the target argmax (default 1.50); lossy\n"
+                "                    deepseek41 speed keeps FP16 KV, with DSpark p_min=0.20 and routed expert pruning\n"
+                "                              (top-k 4..8, capped by router width, default 6, 0 = all; delta is\n"
+                "                              a router weight gap, default 0 = off). Can change tokens.\n"
                 "                    an explicit --kv wins over the mode's KV; --kv q8_0 without --mode means balanced\n"
                 "                    Inkling-2 always uses FP16 KV. On one sequence, balanced/speed enable FP16 NVFP4\n"
                 "                    DPAS for 4..8 rows (INK_NVFP4_DPAS_NONLOSSLESS=0 disables it).\n"
@@ -1601,10 +1605,7 @@ int main(int argc, char** argv) {
     } else {
         q8_kv = (quality != b70::QualityMode::Lossless);
     }
-    // Wave-8J: -1 (no --speed-topk) leaves the graph's automatic default: kSpeedTopKDefault for serial / MTP
-    // decode, every expert while a DFlash-2 drafter is active. Any --speed-topk N >= 0 is explicit and always wins.
-    const int speed_topk_cfg = speed_topk_cli;
-    const float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
+    // Wave-8J: -1 leaves DFlash-2's automatic top-k default in place. DeepSeek resolves its own defaults below.
     if (quality != b70::QualityMode::Speed && (speed_topk_cli >= 0 || speed_delta_set)) {
         std::fprintf(stderr, "[b70_engine] WARN: --speed-topk/--speed-delta take effect only with --mode speed "
                              "(stored for `O mode 2`)\n");
@@ -2126,8 +2127,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    int speed_topk_cfg = speed_topk_cli;
+    float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
     // Wave-17H: DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly six cards (blocks split 8/6/6/8/4/8,
-    // 64 routed experts of every block per card), one sequence, FP16 KV in both supported modes. Checked before
+    // 64 routed experts of every block per card), one sequence, FP16 KV in every mode. Checked before
     // --print-dispatch so a wrong topology exits 2 without touching 154 GiB of weights.
     int dsv41_spec_k = 0;   // deepseek41 DSpark depth (0 = no drafter)
     if (detected_arch == "deepseek41") {
@@ -2140,15 +2143,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: deepseek41 runs one sequence (--slots 1, no --wide-bench)\n");
             return 2;
         }
-        if (quality != b70::QualityMode::Lossless && quality != b70::QualityMode::Balanced) {
-            std::fprintf(stderr, "ERROR: deepseek41 supports --mode lossless or --mode balanced only (no --mode speed)\n");
-            return 2;
-        }
         if (kv_explicit && q8_kv) {
             std::fprintf(stderr, "ERROR: deepseek41 requires FP16 KV (no --kv q8_0)\n");
             return 2;
         }
-        q8_kv = false;  // Override the generic balanced KV default before dispatch and engine construction.
+        q8_kv = false;
+        // Resolve even at mode 0/1 startup: O mode 2 reuses the graph's stored options.
+        speed_topk_cfg = b70::dsv41_speed_cone::speed_topk(speed_topk_cli);
+        speed_delta_cfg = std::isfinite(speed_delta_cli) ? speed_delta_cli : 0.0f;
         if (!dflash_dir.empty() || (mtp_explicit && mtp_draft != 0)) {
             std::fprintf(stderr, "ERROR: deepseek41 has no --dflash or --mtp drafter; use --draft <dspark.gguf> "
                                  "[--spec 1..5]\n");
@@ -2230,7 +2232,7 @@ int main(int argc, char** argv) {
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
         const std::string prefix_disp = prefix_cache_dir.empty() ? std::string()
             : " prefix_cache_dir=" + prefix_cache_dir + " prefix_cache_max_bytes=" + std::to_string(prefix_cache_max_bytes);
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s lookup=%d%s\n",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s lookup=%d%s",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, q8_kv ? "q8_0" : "f16", serve ? 1 : 0,
@@ -2239,6 +2241,12 @@ int main(int argc, char** argv) {
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
                     vision_path.empty() ? "none" : vision_path.c_str(),
                     effective_lookup_k, prefix_disp.c_str());
+        if (detected_arch == "deepseek41" && quality == b70::QualityMode::Speed) {
+            std::printf(" topk=%d delta=%g", speed_topk_cfg, double(speed_delta_cfg));
+            if (dsv41_spec_k > 0)
+                std::printf(" dspark_p_min_default=%.2f", double(b70::dsv41_speed_cone::kDsparkPMinSpeed));
+        }
+        std::putchar('\n');
         return 0;
     }
 #if defined(__linux__)
@@ -2340,6 +2348,8 @@ int main(int argc, char** argv) {
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,
                                  serve && !prefix_cache_dir.empty() && !(lookup_explicit && lookup_k > 0));
+        if (eng.cfg.arch == "deepseek41" && eng.mode != quality)
+            throw std::runtime_error("deepseek41 graph did not activate the requested quality mode");
         if (lookup_explicit && !eng.set_runtime_option("prompt_lookup", lookup_k) && lookup_k > 0) {
             std::fprintf(stderr, "ERROR: --lookup is unsupported for architecture '%s'\n", eng.cfg.arch.c_str());
             return 2;

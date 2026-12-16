@@ -2283,6 +2283,20 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
             self.assertEqual(probe.returncode, 0, probe.stderr)
             self.assertIn("arch=deepseek41", probe.stdout)
             self.assertIn(" spec=0 ", probe.stdout)
+            for mode in ("lossless", "balanced", "speed"):
+                with self.subTest(mode=mode):
+                    r = self._dispatch(binary, gguf, *six, "--mode", mode,
+                                       extra_env={"B70_DSV41_SPEED_TOPK": ""})
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(f" mode={mode} ", r.stdout)
+                    self.assertIn(" kv=f16 ", r.stdout)
+                    self.assertEqual(" topk=6 delta=0" in r.stdout, mode == "speed")
+            r = self._dispatch(binary, gguf, *six, "--mode", "speed", "--draft", str(draft),
+                               "--speed-topk", "5", "--speed-delta", "0.125",
+                               extra_env={"B70_DSV41_SPEED_TOPK": "4"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(" spec=5 mode=speed ", r.stdout)
+            self.assertIn(" topk=5 delta=0.125 dspark_p_min_default=0.20", r.stdout)
             for args, spec in ((["--draft", str(draft)], 5), (["--draft", str(draft), "--spec", "1"], 1),
                                (["--draft", str(draft), "--spec", "5"], 5)):
                 with self.subTest("accepted", args=args):
@@ -2291,7 +2305,8 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                     self.assertIn(f" spec={spec} ", r.stdout)
             for args in (["--spec", "3"], ["--draft", str(draft), "--spec", "0"], ["--draft", str(draft), "--spec", "6"],
                          ["--draft", str(Path(td) / "missing.gguf")], ["--draft", str(empty)], ["--draft", td],
-                         ["--draft", str(draft), "--mtp", "2"], ["--dflash", td]):
+                         ["--draft", str(draft), "--mtp", "2"], ["--dflash", td],
+                         ["--mode", "speed", "--kv", "q8_0"], ["--mode", "speed", "--speed-topk", "-1"]):
                 with self.subTest("refused", args=args):
                     r = self._dispatch(binary, gguf, *six, *args)
                     self.assertEqual(r.returncode, 2, f"{args}: rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}")
@@ -3115,7 +3130,7 @@ def _make_dsv41_tree(base: Path, *, dspark: bool = True) -> dict[str, Path]:
 
 class TestDeepSeek41Wave18H(unittest.TestCase):
     """Wave-18H Track B: first-class DeepSeek-V4.1-Flash (deepseek41) catalog, discovery, EP=6 planning, FP16 KV in
-    lossless and balanced, and DSpark auto-attach. Offline: synthetic GGUFs and a stub Arcane bundle, no GPU work."""
+    all three modes, and DSpark auto-attach. Offline: synthetic GGUFs and a stub Arcane bundle, no GPU work."""
 
     SIX = [0, 1, 2, 3, 4, 5]
 
@@ -3284,15 +3299,40 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.assertNotIn("Q8_0", plan.fidelity_badge)
         self.assertEqual(self.flag(cmd, "--spec"), "5")
 
-    def test_speed_runs_as_balanced_with_fp16_kv_or_fails_strict(self):
+    def test_speed_keeps_fp16_kv_with_or_without_dspark(self):
+        engine = self.eng / "bin" / "b70_engine"
+        self.assertTrue(planner.deepseek41_engine_supports_speed(engine))
+        engine.write_bytes(b"\0deepseek41 requires FP16 KV (no --kv q8_0)\0")
+        self.assertTrue(planner.deepseek41_engine_supports_speed(engine))
+        server = self.eng / "serve" / "universal_server.py"
+        server.write_text(_DSV41_STUB_SERVER + 'DEEPSEEK41_MODES = ("lossless", "balanced", "speed")\n',
+                          encoding="utf-8")
+        for spec in (0, 5):
+            with self.subTest(spec=spec):
+                plan = self.plan(quality="speed", strict_quality=True, spec=spec)
+                cmd = plan.command
+                self.assertEqual((self.flag(cmd, "--kv"), self.flag(cmd, "--mode")), ("f16", "speed"))
+                self.assertEqual((plan.effective_quality, plan.requested_quality), ("speed", "speed"))
+                self.assertIsNone(plan.quality_warning)
+                self.assertTrue(plan.fidelity_badge.startswith("SPEED | FP16 KV"))
+                self.assertIn("can change tokens", plan.fidelity_badge)
+                self.assertEqual("--draft" in cmd, bool(spec))
+                self.assertIn("DSpark k=5" if spec else "plain", plan.fidelity_badge)
+
+    def test_old_server_can_restrict_speed_independently_of_engine(self):
+        server = self.eng / "serve" / "universal_server.py"
+        server.write_text(_DSV41_STUB_SERVER + "DEEPSEEK41_MODES = ('lossless', 'balanced')\n", encoding="utf-8")
         plan = self.plan(quality="speed")
-        cmd = plan.command
-        self.assertEqual((self.flag(cmd, "--kv"), self.flag(cmd, "--mode")), ("f16", "balanced"))
-        self.assertEqual((plan.effective_quality, plan.requested_quality), ("balanced", "speed"))
-        self.assertIn("no speed tier", plan.quality_warning)
-        self.assertIn("FP16 KV", plan.fidelity_badge)
-        with self.assertRaisesRegex(ValueError, "lossless or balanced.*--strict-quality"):
+        self.assertEqual(self.flag(plan.command, "--mode"), "balanced")
+        self.assertIn("universal_server.py predates deepseek41 --mode speed", plan.quality_warning)
+        with self.assertRaisesRegex(ValueError, "universal_server.py.*--strict-quality"):
             self.plan(quality="speed", strict_quality=True)
+        server.write_text(_DSV41_STUB_SERVER.replace("ap.add_argument('--mode', '--quality')\n", ""),
+                          encoding="utf-8")
+        plan = self.plan(quality="speed")
+        self.assertNotIn("--mode", plan.command)
+        self.assertEqual(plan.effective_quality, "lossless")
+        self.assertIn("predates --mode", plan.quality_warning)
 
     def test_fewer_than_six_gpus_is_a_clear_error(self):
         for free in ([0, 1, 2, 3], [0], []):
@@ -3374,6 +3414,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         engine = self.eng / "bin" / "b70_engine"
         engine.write_bytes(b"\0ERROR: deepseek41 requires lossless FP16 KV (--mode lossless, no --kv q8_0)\n\0")
         self.assertFalse(planner.deepseek41_engine_supports_balanced(engine))
+        self.assertFalse(planner.deepseek41_engine_supports_speed(engine))
         for quality in ("balanced", "speed"):
             with self.subTest(quality=quality):
                 plan = self.plan(quality=quality)
@@ -3385,7 +3426,15 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                     self.plan(quality=quality, strict_quality=True)
         engine.write_bytes(b"\0ERROR: deepseek41 supports --mode lossless or --mode balanced only\n\0")
         self.assertTrue(planner.deepseek41_engine_supports_balanced(engine))
+        self.assertFalse(planner.deepseek41_engine_supports_speed(engine))
         self.assertEqual(self.plan(quality="balanced").effective_quality, "balanced")
+        plan = self.plan(quality="speed")
+        self.assertEqual((plan.effective_quality, plan.requested_quality), ("balanced", "speed"))
+        self.assertEqual((self.flag(plan.command, "--mode"), self.flag(plan.command, "--kv")), ("balanced", "f16"))
+        self.assertTrue(plan.fidelity_badge.startswith("BALANCED"))
+        self.assertIn("predates deepseek41 --mode speed", plan.quality_warning)
+        with self.assertRaisesRegex(ValueError, "predates deepseek41 --mode speed.*--strict-quality"):
+            self.plan(quality="speed", strict_quality=True)
         # A server without --draft cannot carry the DSpark drafter.
         (self.eng / "serve" / "universal_server.py").write_text(
             _DSV41_STUB_SERVER.replace("ap.add_argument('--draft')\n", ""), encoding="utf-8")
@@ -3428,11 +3477,12 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
 
     def test_info_plans_six_cards_and_excludes_the_engram_shard(self):
         with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
-            for quality in ("lossless", "balanced"):
+            for quality in ("lossless", "balanced", "speed"):
                 with self.subTest(quality=quality):
                     info = planner.estimate_model_info(self.entry, planner.LaunchOptions(quality=quality,
                                                                                          use_vision="auto"))
                     self.assertEqual((info["rank_count"], info["recommended_cards"], info["kv_dtype"]), (6, 6, "FP16"))
+                    self.assertFalse(any("falls back to balanced" in w for w in info["warnings"]))
                     backbone = sum((self.tree["quant"] / n).stat().st_size for n in _DSV41_SHARDS[:5])
                     self.assertAlmostEqual(info["weights_per_rank_gib"] * 1024**3, (backbone + 5) // 6, delta=1)
                     self.assertTrue(any("Excluded NVMe Engram shard" in w for w in info["warnings"]))
