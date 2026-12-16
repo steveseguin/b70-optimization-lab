@@ -255,8 +255,15 @@ def _install_engine_release(
     else:
         dest_dir = engines_root / target_name
 
+    # The shared managed pin is Universal even when called through the Inkling installer.
+    # Do not impose this layout on legacy releases or explicitly supplied local archives.
+    pinned_universal = local_tarball is None and rel["asset_name"] == B70_UNIVERSAL_RELEASE["asset_name"]
+    server_relpath = "serve/universal_server.py"
     if not force and (dest_dir / "manifest.json").is_file():
-        if executable(dest_dir / check_relpath).is_file() or executable(dest_dir / "bin/b70_engine").is_file():
+        if pinned_universal:
+            if executable(dest_dir / "bin/b70_engine").is_file() and (dest_dir / server_relpath).is_file():
+                return dest_dir
+        elif executable(dest_dir / check_relpath).is_file() or executable(dest_dir / "bin/b70_engine").is_file():
             return dest_dir
 
     if local_tarball is None:
@@ -303,6 +310,11 @@ def _install_engine_release(
                     raise ValueError(f"Missing binary {key} ({info['path']}) in release")
                 if info.get("sha256") and sha256_file(bpath) != info["sha256"]:
                     raise ValueError(f"Checksum mismatch for {info['path']} inside release")
+
+        if pinned_universal:
+            for required in (manifest_path, executable(extracted / "bin/b70_engine"), extracted / server_relpath):
+                if not required.is_file():
+                    raise ValueError(f"Missing {required.relative_to(extracted)} in pinned Universal engine release")
 
         if dest_dir.exists():
             shutil.rmtree(dest_dir)
