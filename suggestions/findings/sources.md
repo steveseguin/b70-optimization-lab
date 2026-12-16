@@ -1139,6 +1139,29 @@ See [2026-12-14 competitor & community radar](../../notes/2026-12-14-competitor-
     - **Rejected on this lab host.** The TP8 strip-sharded kernels (`dpas42.hpp` / `routed_mxfp4g_v2.hpp`) cannot be copied verbatim to EP=6 whole experts. The 15 GiB host RAM limit still rules out streaming experts from `507 GB UD-Q4_K_XL` (Issue `#452`).
     - **Q8 Engram projection experiment.** [Issue #454](https://github.com/steveseguin/b70-optimization-lab/issues/454) scopes the adapted tile to a one-B70 test on the pinned AtomicChat `AD-IQ1_M` checkpoint. Both `engram_kv.weight` projections are `Q8_0` at the full owner shape, distinct from the `Q4_K` row table. Both projections on the benchmark `GSQ-RCO-IQ2_XXS` checkpoint are `Q5_K`, so the tile does not apply there. Runtime packing, parity and speed remain unverified.
 
+## B70 & DeepSeek community sources refreshed 2026-12-16
+
+- **gh14rekt/deepseek-v41-b70-epyc** (refreshed 2026-12-16: `fb37c8e8`, `2d4cf62d`, `06427ab7`, read-only survey — never cloned/executed):
+  - URL: https://github.com/gh14rekt/deepseek-v41-b70-epyc
+  - Hardware / metrics (`community-reported`): 8× Arc Pro B70 (`TP=8`) + dual EPYC running Unsloth 1214 `UD-Q4_K_XL` (507 GB, 150/384 late-layer experts pinned, rest streamed) + `Q8_0` DSpark; jumped 16K–128K prefill `418.7 -> 948–1,048 tok/s` (`107.2 tok/s` 16K decode) via:
+    - **Causal-cone upper-layer suffix pruning (`publish167_plan.inc`, `band166_plan.inc`):** Since block 20 is the last compressed KV/indexer source (`{2,8,14,20}`) and blocks `20..39` maintain only `kSwa = 128` windows + tap rings `37..39`, walking backward 19 layers (`128 + 19 × 127 = 2,541` rows) lets chunks with `prefill_future_tokens_ >= 2541` skip blocks `20..39` after block 20's `commit_source` + `mirror_source20_rows` (`100% 0-ULP` & HostPrefixCache identical).
+    - **Confidence-gated bidirectional DSpark verify (`gate88.hpp`):** Widens to `M=8` (`k=7`) when high confidence, narrows `M=6->4->2` on low confidence (`< 0.45–0.50`).
+    - **Adjacent attention/expert transfer overlap (`visit178.inc`, `ff179.inc`, `06427ab7`)** with strict reader-fence ordering.
+
+- **SergiioB/xe-serve (`v0.15.0`, 2026-12-15: `80d16e0e`, `8480e1dd`, `9817d271`, read-only survey):**
+  - URLs: https://github.com/SergiioB/xe-serve · https://huggingface.co/SergiioB/Glimpse-Qwen4-35B-A3B
+  - Actionable DeepSeek-1214 & serving leads: native `deepseek_dsml` tool calling + joined-string scaffold tokenization (`45/45` HF parity vs `33/45`), `reasoning_effort` (`off..xhigh` + `1..100`), GPU `dsv41_markov_bias_topk64` + raw `264 B` `dsv41_engram_dequant` + host LRU, `--compact-threshold 0.85` / Anthropic auto-compact `400`, and `ML65K` 16-aligned draft vocab shortlist (`PR #154`, `+8.7%` Qwen4 Glimpse).
+
+- **Strata / DeepSeek-1214 Forks & Copy-First Ecosystems (2026-12-14 to 2026-12-16, read-only survey):**
+  - **yhfgyyf/strata-deepseek-v4.1-flash** (`82179a65` / `c56ec196`) & **toor11/Strata-deepseekv4.1-flash-1214-rtx3090**: https://github.com/yhfgyyf/strata-deepseek-v4.1-flash · https://github.com/toor11/Strata-deepseekv4.1-flash-1214-rtx3090 (dual-chunk layer-major prefill overlap, `Q8_0` DSpark dense + column-half gate/up, calibrated step-cost table, fused `derope -> fp16` pack).
+  - **Picom-code/pico-dgx-ds4** (`0580fe6d`, `c490763a`, `922dddb1`) & **CyberZenSec/DeepSeek-V4.1-Flash-1214-4x-DGX-Spark** (`COPY=1`, `PREFILL_INTERLEAVE=2`, `END_EARLY=1`, `DSGB10_ABLIT_OVERLAY`): copy-first `k=7` + DSpark fallback + OpenAI `prediction` (`110 -> 265 tok/s` Claude Code `0-ULP`), ~520 MiB runtime abliterated dense overlay (`a4.0`), and opt-in CJK leak mask.
+  - **jeff-defuser/DeepSeek-V4.1-DGX-Spark-Surgical-V3-Golden**, **MiaAI-Lab (`PR #37`)**, & **`lxe/inference-optimization` (`3c012f3d`, `dsx-metal` Dec 14)**: `verify-consensus-singleton-tail-pruning` (`keep rank < 4 || u_cnt >= 2` for `--mode speed`), `io_uring` + `IORING_REGISTER_IOWQ_AFF` + 264B 4K sector coalescing + NVMe APST keepalive, and Stage-B spine + top-32/layer hot MXFP4 hybrid pack (DSpark `55% -> 80%`).
+
+- **Non-DeepSeek Intel Xe2 / HF Drafter Backlog (2026-12-14 to 2026-12-16, read-only survey):**
+  - **nxtlvlyt/b-line** (`#31` `bd82075a` 32-tile-pair Qwen4 MoE +10–11%, `#33` `c39904f1` `<=32 MiB` WSL2 pinned host cap), **Niluthon/Xenithium** (`17eaeff1` client-disconnect media abort), **avra-m3/c0ven** (`#323/#324` huge-page streamed `mmproj`), **urakozz/intel-arc-inference-server** (`1a602d28`, `0bc30ae1`), **rizagp/inferzero** (`fbb3cdb1` Windows DXGI `--ctx auto` budget).
+  - **vllm-project/vllm-xpu-kernels** (`#750`/`#776` `HiSparse` GPU-LRU + host KV `256K–1M` ctx, `#760` `317e3fe7` 2 MiB exportable L0 VMM `dma-buf` warm attach, `#764` `79ada582` BMG `-12%` payload-GRF trap), **ggml-org/llama.cpp** (`PR #32486` Xe2 direct `fattn-dpas` F16-KV `+9.1%` & `17.7 KB` SLM Q8_0 `+10.1%`, `#32058`), **ikawrakow/ik_llama.cpp** (`#3166`, `#3173`, `#3180`).
+  - **HF Drafters (checked 2026-12-16):** `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` (`dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`, `7.43 GiB`), `MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE` (`3.85 GiB` MIT `IQ2_XXS+Q6_K`), `incoai/Qwen4-35B-A3B-DFlash2` (`26.2K` DL), `san-digital/Qwen4-35B-A3B-tokspur-DFlash2` (`2.1K` DL), `tencent/Qwen3.8-27B-DSpine-b16` (`212–230 tok/s` `1× B70`), `ARRANCORE/DFlash2-Ternary-Bonsai-2.5-27B-llama.cpp`, and `rasyosef/oneiron-dev` small-model DSparks.
+
 ## Source Hygiene Rules
 
 - Prefer GitHub repos, PRs/issues, official docs, and local benchmark artifacts.

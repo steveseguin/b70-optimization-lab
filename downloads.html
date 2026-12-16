@@ -324,7 +324,7 @@
   <p>On Linux, use the <strong>b70 CLI</strong> or download Arcane for Intel Arc Pro B70. On Windows, try the <strong>Arcane Desktop</strong> preview. Offline starters and Windows voices work without a model. Local GPU chat needs an Intel driver and model weights.</p>
   <div class="run-links">
     <a href="#configurator">Build a Linux command &darr;</a>
-    <a class="windows-link" href="windows/">Windows Desktop · 0.11.0 preview →</a>
+    <a class="windows-link" href="windows/">Windows Desktop · 0.12.0 preview →</a>
     <a href="#cli-install">Install b70</a>
     <a href="#universal-release">Download Arcane for Linux</a>
     <a href="#release-results">Benchmarks</a>
@@ -578,6 +578,14 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
             <td><strong>1,322.5</strong> / <strong>1,396.2 tok/s</strong><br><small>1,548.6 / 5,867.4 ms</small></td>
             <td>—</td>
           </tr>
+          <tr>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 (Unsloth v3.1, Wave-21R)<br><small>UD-IQ2_XXS (shards 1..5) · --ple lossless MXFP8 Engram · dspark-Q8_0 / BF16 (k=5)</small></th>
+            <td>32,768</td>
+            <td><strong>51.4 / 51.3 tok/s</strong><br><small>54.3 / 66.9 / 33.0</small></td>
+            <td><strong>90.0 / 89.5 tok/s</strong><br><small>97.4 / 119.3 / 53.3</small></td>
+            <td><strong>1,276.4</strong> / <strong>1,233.3 tok/s</strong><br><small>1,604.5 / 6,642.6 ms</small></td>
+            <td><strong>2.9 ms</strong><br><small>727× (2,048 tok)</small></td>
+          </tr>
         </tbody>
       </table>
     </div>
@@ -720,8 +728,8 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
       <div id="lab-update">
         <!-- ARCANE_LIVE_DATA:headline -->
         <p class="lab-check">
-          <strong>Source build · Wave 21O</strong>
-          <a href="docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json">Lab measurements</a>
+          <strong>Source build · Wave 21R</strong>
+          <a href="docs/release-notes/arcane-v2.1r-deepseek41-1214-unsloth-q6k-v6-prefill-lossless-q6k-462-receipts.json">Lab measurements</a>
         </p>
         <!-- /ARCANE_LIVE_DATA:headline -->
       </div>
@@ -903,7 +911,7 @@ b70 ui</pre>
 
 <footer class="site-footer"><div class="wrap">
   <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
-  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1o · Wave-21O · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1r · Wave-21R · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 
 <script>

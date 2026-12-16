@@ -786,7 +786,7 @@ b70 run inkling-2-mini</pre></div>
         <section class="desktop-preview" aria-labelledby="t-windows">
           <div>
             <h3 class="eyebrow" id="t-windows">Windows · Preview</h3>
-            <p class="install-note">Try offline projects, voice guidance and file requests on paired computers in Arcane Desktop 0.11.0.</p>
+            <p class="install-note">Start a local chat, talk hands-free or make a project offline in the signed Arcane Desktop 0.12.0 preview.</p>
             <div class="install-links"><a href="windows/">Download the Windows preview →</a></div>
           </div>
           <img src="windows/gallery.png" width="1120" height="724" loading="lazy" decoding="async" alt="A game, calendar and 3D tray in Arcane Desktop">
@@ -844,8 +844,8 @@ b70 run inkling-2-mini</pre></div>
     <div id="lab-update">
       <!-- ARCANE_LIVE_DATA:headline -->
       <p class="lab-check">
-        <strong>Source build · Wave 21O</strong>
-        <a href="docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json">Lab measurements</a>
+        <strong>Source build · Wave 21R</strong>
+        <a href="docs/release-notes/arcane-v2.1r-deepseek41-1214-unsloth-q6k-v6-prefill-lossless-q6k-462-receipts.json">Lab measurements</a>
       </p>
       <!-- /ARCANE_LIVE_DATA:headline -->
     </div>
@@ -884,7 +884,7 @@ b70 run inkling-2-mini</pre></div>
         <h3>Room for more context</h3>
         <ul>
           <li><strong>Qwen4</strong> uses hardware-MMU paged KV in 2 MiB pages. The lab checked 128K on four cards and 262,144 tokens (about 262K) on one. These are configured limits.</li>
-          <li><strong>DeepSeek-V4.1-Flash-1214 (748B, 6&times; B70 EP=6, <a href="docs/release-notes/arcane-v2.1-universal.md">v2.1-universal</a>)</strong> reaches <strong>57.2 tok/s Lossless</strong> and <strong>99.9 tok/s Balanced</strong> (127.6 math / 110.4 code, FP16 KV) at 16K with <strong>1,375.1</strong> P2048 / <strong>1,397.1</strong> P8192 uncached prefill and 2.2 ms HostCache (<a href="docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json">Wave-21N</a>), plus <strong>55.0 Lossless</strong> / <strong>96.4 Balanced</strong> / <strong>1,396.2</strong> P8192 prefill at <strong>32K context</strong> with Unsloth's standalone lossless <code>MXFP8</code> NVMe Engram (<code>--ple</code>, <a href="docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json">Wave-21O</a>). Supports GSQ-RCO-IQ2_XXS, Unsloth UD-IQ2_XXS, 7 Engram formats, DSpark-BF16 and <code>mmproj-BF16</code> vision.</li>
+          <li><strong>DeepSeek-V4.1-Flash-1214 (748B, 6&times; B70 EP=6, <a href="docs/release-notes/arcane-v2.1-universal.md">v2.1-universal</a>)</strong> reaches <strong>57.2 tok/s Lossless</strong> and <strong>99.9 tok/s Balanced</strong> (127.6 math / 110.4 code, FP16 KV) on GSQ-RCO-IQ2_XXS with <strong>1,448.1</strong> warm P2048 / <strong>1,402.8</strong> P8192 prefill and 2.3 ms HostCache (797&times;, <a href="docs/release-notes/arcane-v2.1p-deepseek41-1214-q5k-dual-qkv-wqb-rope-v6-norm-rope-fuse-460-receipts.json">Wave-21P</a>), and on <strong>Unsloth UD-IQ2_XXS (v3.1)</strong> + standalone lossless <code>MXFP8</code> NVMe Engram (<code>--ple</code>, <a href="docs/release-notes/arcane-v2.1r-deepseek41-1214-unsloth-q6k-v6-prefill-lossless-q6k-462-receipts.json">Wave-21R</a>) reaches <strong>51.4 Lossless</strong> / <strong>90.0 Balanced</strong> on catalog <code>dspark-Q8_0</code> (51.3 / 89.5 BF16 DSpark), <strong>1,276.4</strong> P2048 / <strong>1,233.3</strong> P8192 Balanced prefill (+28%), and 2.9 ms HostCache 727&times;. Supports Unsloth UD-IQ2_XXS, GSQ-RCO-IQ2_XXS, AD-IQ1_M, 7 Engram formats, DSpark and <code>mmproj-BF16</code> vision.</li>
           <li><strong>DeepSeek-Coder-V2-Lite</strong> (<code>deepseek2</code>) is also supported on 1&times; B70 via FlashMLA.</li>
           <li><a href="#long-tasks"><strong>ctxkeeper</strong></a> keeps older turns searchable outside the live window.</li>
         </ul>
@@ -1938,7 +1938,7 @@ b70 run inkling-2-mini</pre></div>
       <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a>
       <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a> <small class="mut">(same author)</small>
     </span>
-    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1o · Wave-21O · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1r · Wave-21R · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
   </div>
 </footer>
 

@@ -1,0 +1,154 @@
+{
+  "wave": "Wave-21Q (Z165) \u2014 Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (v3.1) + Lossless MXFP8 Engram Cutover & b70 CLI Support",
+  "version": "v2.1q",
+  "label": "arcane-v2.1q",
+  "timestamp_utc": "2026-12-16T13:35:17Z",
+  "status": "ok",
+  "summary": "Executed Stage-4 cutover from AtomicChat GSQ-RCO-IQ2_XXS to Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (v3.1, shards 00001..00005, 153.95 GiB) + standalone lossless MXFP8 NVMe Engram (--ple, 188.83 GiB) + DSpark (k=5). Verified 100% 0-ULP Lossless parity across spec=5 (50.21 tok/s mean: 52.88 code / 65.63 math / 32.13 prose), plain spec=0 (25.16 tok/s mean, 3/3 exact), O mode 0->1->0 (52.99 rt == 52.88, 95.07 bal), and --no-p2p (45.83 tok/s, 0/30 p2p_edges, exact), plus Balanced (89.40 tok/s mean: 97.49 code / 117.00 math / 53.71 prose; 986.36 P256 / 992.60 P2048 / 963.20 P8192 prefill), HostCache P2048 (2,510.43 -> 2.82 ms, 890.22x, mode0=0, mode1=2048), --ctx 65536 Balanced smoke check, and BLOCK_PROFILE/EP_PROFILE hotspot diagnosis (identifying GGML_Q6_K across 13 attention blocks + 2 engram_kv + output.weight for Wave-21R) with TOTAL_NEW_GPU_FAULTS=0. Retired GSQ-RCO-IQ2_XXS (~138 GiB freed, 162 GiB free on /mnt/fast-ai) and updated b70 CLI catalog/discovery/planner/info (--ple) with 350/350 offline CLI tests passing.",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "3cd298aa7a5c5c823518a445ee463be06955aada",
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+    "hf_repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+    "hf_revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+    "ple": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+    "draft": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+    "cards": "0,1,2,3,4,5",
+    "ep": 6,
+    "ctx": 32768,
+    "kv": "f16",
+    "spec": 5
+  },
+  "sha256_verification": {
+    "status": "pass",
+    "shards": {
+      "00001-of-00006": {"bytes": 5782365, "sha256": "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0"},
+      "00002-of-00006": {"bytes": 49955898528, "sha256": "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0"},
+      "00003-of-00006": {"bytes": 49950677152, "sha256": "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993"},
+      "00004-of-00006": {"bytes": 48971472032, "sha256": "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0"},
+      "00005-of-00006": {"bytes": 16419623840, "sha256": "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773"}
+    },
+    "engram_mxfp8": {"bytes": 202758032592, "sha256": "74c016d8a6e0a60c42691bf811750b8de39001e46262bd93334d692270ebbb80"},
+    "dspark": {"bytes": 8506279680, "sha256": "d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c"}
+  },
+  "live_6xb70_ep6": {
+    "status": "pass",
+    "cards": "6x",
+    "total_new_gpu_faults": 0,
+    "lossless": {
+      "status": "pass",
+      "mode": "lossless",
+      "load_wall_s": 44.76,
+      "paris": {
+        "prompt_toks": 54,
+        "prefill_ms": 961.76,
+        "prefill_tok_s": 56.15,
+        "gen_n": 7,
+        "decode_ms": 135.15,
+        "decode_tok_s": 51.79,
+        "out_sha16": "365a909b9d81f82b",
+        "text": "The capital of France is Paris."
+      },
+      "p256": {"prompt_toks": 256, "prefill_ms": 2115.93, "prefill_tok_s": 120.99, "out_sha16": "63354b7f00b0ab90"},
+      "p2048_cold": {"prompt_toks": 2048, "prefill_ms": 21053.38, "prefill_tok_s": 97.28, "out_sha16": "3848f5120551f0d1"},
+      "p2048_warm": {"prompt_toks": 2048, "prefill_ms": 21075.88, "prefill_tok_s": 97.17, "out_sha16": "3848f5120551f0d1"},
+      "canon_mean_tok_s": 50.21,
+      "canon": {
+        "code": {"prompt_toks": 97, "prefill_ms": 775.74, "prefill_tok_s": 125.04, "gen_n": 256, "decode_ms": 4841.30, "decode_tok_s": 52.88, "out_sha16": "302b8a2d713ae412"},
+        "math": {"prompt_toks": 113, "prefill_ms": 896.07, "prefill_tok_s": 126.11, "gen_n": 256, "decode_ms": 3900.53, "decode_tok_s": 65.63, "out_sha16": "5f428559cf001e2b"},
+        "prose": {"prompt_toks": 86, "prefill_ms": 667.05, "prefill_tok_s": 128.93, "gen_n": 256, "decode_ms": 7968.04, "decode_tok_s": 32.13, "out_sha16": "ad3cea267461d582"}
+      },
+      "plain_spec0": {
+        "canon_mean_tok_s": 25.16,
+        "code": {"gen_n": 256, "decode_tok_s": 25.17, "out_sha16": "302b8a2d713ae412", "exact_0ulp": true},
+        "math": {"gen_n": 256, "decode_tok_s": 24.85, "out_sha16": "5f428559cf001e2b", "exact_0ulp": true},
+        "prose": {"gen_n": 256, "decode_tok_s": 25.46, "out_sha16": "ad3cea267461d582", "exact_0ulp": true}
+      },
+      "o_mode_roundtrip_0_1_0": {
+        "status": "pass",
+        "balanced": {"gen_n": 256, "decode_tok_s": 95.07, "out_sha16": "302b8a2d713ae412"},
+        "lossless_rt": {"gen_n": 256, "decode_tok_s": 52.99, "out_sha16": "302b8a2d713ae412"},
+        "exact_0ulp": true
+      },
+      "no_p2p": {
+        "status": "pass",
+        "p2p_edges": "0/30",
+        "code_decode_tok_s": 45.83,
+        "out_sha16": "302b8a2d713ae412",
+        "exact_0ulp": true
+      }
+    },
+    "balanced": {
+      "status": "pass",
+      "mode": "balanced",
+      "load_wall_s": 44.77,
+      "p256": {"prompt_toks": 256, "prefill_ms": 259.54, "prefill_tok_s": 986.36},
+      "p2048": {"prompt_toks": 2048, "prefill_ms": 2063.26, "prefill_tok_s": 992.60},
+      "p8192": {"prompt_toks": 8192, "prefill_ms": 8504.95, "prefill_tok_s": 963.20},
+      "canon_mean_tok_s": 89.40,
+      "canon": {
+        "code": {"prompt_toks": 97, "prefill_ms": 147.88, "prefill_tok_s": 655.95, "gen_n": 256, "decode_ms": 2626.03, "decode_tok_s": 97.49, "out_sha16": "302b8a2d713ae412"},
+        "math": {"prompt_toks": 113, "prefill_ms": 153.57, "prefill_tok_s": 735.83, "gen_n": 256, "decode_ms": 2188.05, "decode_tok_s": 117.00, "out_sha16": "5f428559cf001e2b"},
+        "prose": {"prompt_toks": 86, "prefill_ms": 128.41, "prefill_tok_s": 669.71, "gen_n": 256, "decode_ms": 4766.67, "decode_tok_s": 53.71, "out_sha16": "a05023ca3fda5c33"}
+      },
+      "matches_omode_bal_sha16": true,
+      "hostcache_p2048": {
+        "status": "pass",
+        "cold_ms": 2510.43,
+        "hot_ms": 2.82,
+        "speedup_x": 890.22,
+        "hot_restored": 2048,
+        "mode0_miss_restored": 0,
+        "mode1_rehit_restored": 2048,
+        "hot_sha16": "3848f5120551f0d1"
+      },
+      "ctx65536_smoke": {
+        "status": "pass",
+        "ctx": 65536,
+        "load_wall_s": 44.60,
+        "p2048": {"prefill_ms": 2497.81, "prefill_tok_s": 819.92},
+        "code64": {"gen_n": 64, "decode_ms": 713.49, "decode_tok_s": 89.70, "out_sha16": "5682fa8512dc3c7f"}
+      }
+    },
+    "profile_diagnosis": {
+      "status": "pass",
+      "note": "Unsloth UD-IQ2_XXS uses GGML_Q6_K (type 14) on 13 attention blocks (wq_a, wq_b, wkv, wo_a, wo_b), 2 engram_kv blocks, and output.weight (plus GGML_Q5_K on 13 shexp blocks and mixed Q2_K/IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ3_XXS on routed experts), explaining the Balanced P8192 (963.20 vs 1,402.76 tok/s) and decode (89.40 vs 97.61 tok/s) headroom targeted in Wave-21R.",
+      "balanced_p8192_s": {
+        "ep_moe_s": 2.742828,
+        "wo_ab_s": 1.615863,
+        "mla_attn_s": 1.262203,
+        "qkv_proj_s": 1.215490,
+        "handoff_engram_s": 0.466402,
+        "shexp_s": 0.430933,
+        "hc_norm_s": 0.409828
+      },
+      "balanced_ep_profile": {
+        "calls": 6418,
+        "ep_exchange_s": 5.319,
+        "dispatch_enq_s": 1.558,
+        "experts_wait_s": 3.453,
+        "dspark_draft_s": 0.618,
+        "dspark_verify_s": 4.826,
+        "accepted": "253/457 (55.4%, 3.01 tok/step)"
+      }
+    }
+  },
+  "storage_cutover": {
+    "status": "pass",
+    "retired_dir": "/mnt/fast-ai/llm-models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "nvme_free_after": "162G"
+  },
+  "cli_update": {
+    "status": "pass",
+    "files": [
+      "cli/b70_cli/gguf.py",
+      "cli/b70_cli/catalog.py",
+      "cli/b70_cli/planner.py",
+      "cli/b70_cli/main.py",
+      "cli/b70_cli/daemon.py",
+      "cli/test_b70.py"
+    ],
+    "unit_tests": "110 tests OK in test_b70.py (skipped=1 GPU/local); full discover -s cli exit 0",
+    "carbon_pro_audit": "Fixed 1 P0 (_weight_bytes default entry.ple_path), 3 P1 (_complete_shard_set split-engram guard, backbone shard guard + _ple_has_engram_table, b70 info --ple), and P2s (case-insensitive & relative find_dsv41_engram_ple, exact-token non-contamination)"
+  }
+}

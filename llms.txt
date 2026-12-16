@@ -4,7 +4,7 @@
 
 ## Windows
 
-- [Arcane Desktop 0.11.0 preview](https://neural.download/windows/) — Unsigned Windows x64 app with offline projects, local chat, voice, project memory, SSNapp question alerts, optional MCP, a loopback API and paired tasks over Ninja. Optional workers support live chat, one photo per question with explicit vision permission, file requests and two-worker draft and review. Accepted saved jobs can finish while the requesting PC is offline. Back up previous worker data before starting 0.11. It encrypts the journal in place. Keep the new key. Camera and window guidance require a vision model. Local text chat tests used a Core Ultra 7 265K iGPU. The Linux B70 benchmarks describe different hardware and builds.
+- [Arcane Desktop 0.12.0 preview](https://neural.download/windows/) — Windows x64 preview signed by Steve Seguin. Make offline projects, load a local GGUF on Intel graphics or choose a verified model download. Interrupt voice replies or attach a photo. Camera and window guidance require a vision model. Optional features include SSNapp, MCP, a loopback API and sharing one local model between two Windows PCs. Accepted saved requests can finish while the requesting PC is offline. Back up a 0.10 worker before upgrading. The new worker encrypts the journal in place. Keep the key separate. Local text chat tests used a Core Ultra 7 265K iGPU. The Linux B70 benchmarks describe different hardware and builds.
 
 ## Arcane for Intel Xe2
 
@@ -46,7 +46,7 @@ Arcane v2.0 · Intel Arc Pro B70 · Lossless · mean prompt rates in tok/s
 ## Source builds and lab checks
 
 <!-- ARCANE_LIVE_DATA:START -->
-Arcane v2.1o · Wave-21O · 2026-12-16 UTC
+Arcane v2.1r · Wave-21R · 2026-12-16 UTC
 <!-- ARCANE_LIVE_DATA:END -->
 
 The 7-TU source build links six model translation units with one host entry point. These checks cover individual changes. Keep them separate from the single-user sweep, and exclude prompt reuse and wide batches from cold single-user rates.

@@ -68,13 +68,6 @@ To discover existing files, use `b70 config add-dir /path/to/models` and
 `b70 list`. You can also pass a GGUF path directly. Use the first shard for a
 split GGUF, or the checkpoint directory for Qwen4 XeBit4 or BF16 safetensors.
 
-**DeepSeek‑V4.1‑Flash‑1214 with a standalone MXFP8 Engram:** The 32K setup
-uses native `arcane` with `--ple <path>` to select the separate Engram file.
-`b70 pull deepseek-v4.1-flash-1214-gsq` still expects the original Engram
-shard and can download about 103 GiB even if you already have the replacement.
-See the [v2.1 benchmark notes](../docs/release-notes/arcane-v2.1-universal.md#standalone-mxfp8-engram-and-b70-pull)
-for the distinction. `b70 pull --engine-only` does not download model weights.
-
 ## Chat in the terminal
 
 For one answer, supply a prompt. The temporary worker exits when the command ends.
@@ -181,6 +174,7 @@ These are alternative launches. Stop the previous server before trying another.
 | --- | --- |
 | Estimate a split across two cards | `b70 info qwen3.5-4b --cards 0,1 --ctx 8k` |
 | Split one compatible model with tensor parallelism | `b70 serve qwen3.5-4b --cards 0,1` |
+| Pass a standalone Engram / PLE table (`deepseek41`, `qwen4exp`) | `b70 run deepseek-v4.1-flash-1214 --cards 0,1,2,3,4,5 --ple /path/to/engram-MXFP8.gguf_file` |
 | Stage transfers through host RAM (`--p2p off`) | `b70 serve qwen3.5-4b --cards 0,1 --no-p2p` |
 | Serve independent copies for different requests | `b70 serve qwen3.5-4b --replicas 2 --replica-cards '0;1'` |
 

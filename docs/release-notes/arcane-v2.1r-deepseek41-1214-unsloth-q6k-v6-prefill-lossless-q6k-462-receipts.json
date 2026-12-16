@@ -1,0 +1,205 @@
+{
+  "wave": "Wave-21R (Z166) \u2014 Unsloth DeepSeek-V4.1-Flash-1214 GGML_Q6_K V6 Prefill + 0-ULP Lossless Q6_K Decode + #462 CLI --ple + #465 Q8_0 DSpark",
+  "version": "v2.1r",
+  "label": "arcane-v2.1r",
+  "timestamp_utc": "2026-12-16T15:16:34Z",
+  "status": "ok",
+  "summary": "Balanced GGML_Q6_K V6 prefill (+23.09% P256, +28.35% P2048, +27.79% P8192; qkv_proj_s -54.0%, wo_ab_s -45.8%, handoff_engram_s -42.5%) + 100% 0-ULP Lossless raw GGML_Q6_K multi-row/Dual-QKV/1-launch wo_a (+2.52% to 51.30 tok/s BF16 / 51.37 tok/s catalog Q8_0 DSpark; 90.02 tok/s Balanced) + Issue #462 standalone --ple MXFP8 CLI hardening (351 tests OK) + Issue #465 catalog dspark-Q8_0.gguf verification, with 0 kernel spills and TOTAL_NEW_GPU_FAULTS=0.",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "1294dae555eb37c25f4322148f17057e89c23e63",
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 173918904,
+    "sha256": "55dd3eebf50be61f01a2a44f21fc9ed71c6d17e501b6b65bac6b6c7c8ec62abd",
+    "ze_info_q6k_kernels": 137,
+    "ze_info_bad_spills": 0,
+    "tu_coupling_violations": 0
+  },
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+    "ple": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+    "draft_bf16": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+    "draft_q8_0": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "draft_q8_0_sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887",
+    "cards": "0,1,2,3,4,5",
+    "ep": 6,
+    "ctx": 32768,
+    "kv": "f16",
+    "spec": 5
+  },
+  "tracks": {
+    "track_a_balanced_q6k_v6_prefill": {
+      "status": "pass",
+      "author": "Claude Opus 5.5 (xhigh, Card 4)",
+      "files": [
+        "arcane/include/kernels/dpas/xe2_dsv41_q6k_prefill_v6.hpp",
+        "arcane/src/models/deepseek41_q6k_qkv_v6.hpp",
+        "arcane/tests/test_dsv41_w21r_q6k_prefill_v6_gpu.cpp",
+        "arcane/tests/test_dsv41_w21r_q6k_prefill_v6_gpu.py"
+      ],
+      "env_flags": {
+        "B70_DSV41_Q6K_PF_V6": 1,
+        "B70_DSV41_Q6K_DUAL_QKV_V6": 1,
+        "B70_DSV41_Q6K_WQB_ROPE_V6": 1
+      },
+      "card4_gate": "8/8 OK (24096 GPU checks, min_cos=0.999999952, WQB_0ULP=72/72, grf=128 bad_spills=0, faults=0; wo_a 3.39-3.63x, wo_b 4.81-4.98x, wq_b 6.38-7.09x, engram_kv 4.71-4.83x, output 7.25-7.26x, wq_a 1.89-3.09x, wkv@512 1.82-1.83x, dual 2.74-4.32x, wqb_rope 5.5-6.1x)"
+    },
+    "track_b_lossless_q6k_decode": {
+      "status": "pass",
+      "author": "Kimi (highspeed, Card 5) + Neon/Carbon P0-1 fix",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q6k.hpp",
+        "arcane/tests/test_dsv41_w21r_lossless_q6k_gpu.cpp",
+        "arcane/tests/test_dsv41_w21r_lossless_q6k_gpu.py"
+      ],
+      "env_flags": {
+        "B70_DSV41_LOSSLESS_Q6K_MR": 1,
+        "B70_DSV41_LOSSLESS_DUAL_QKV": 1,
+        "B70_DSV41_LOSSLESS_STRIDED_WOA_1L": 1
+      },
+      "card5_gate": "5/5 OK (336/336 GPU 0-ULP + M=1 row-invariant memcmp=0, 82944/82944 CPU+ASan/UBSan memcmp=0, bad_spills=0, faults=0; dual_qkv 1.38-1.81x, wo_a 1.25-2.04x, wo_b@M1..4 1.13-1.23x, wq_b@M5..8 1.06-1.23x)"
+    },
+    "track_c_issue_462_cli_ple": {
+      "status": "pass",
+      "author": "Codex Astra 6.3 (high) + Carbon Pro (clean)",
+      "files": [
+        "cli/b70_cli/catalog.py",
+        "cli/b70_cli/daemon.py",
+        "cli/b70_cli/downloader.py",
+        "cli/b70_cli/main.py",
+        "cli/b70_cli/planner.py",
+        "cli/test_b70.py"
+      ],
+      "cli_tests": "351 tests in 12.086s (skipped=1 local/GPU)"
+    }
+  },
+  "live_6xb70_ep6": {
+    "status": "pass",
+    "cards": "6x",
+    "total_new_gpu_faults": 0,
+    "balanced_abba_0110": {
+      "status": "pass",
+      "mode": "balanced",
+      "draft": "DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+      "intra_arm_deterministic": true,
+      "off_p256_tok_s": 983.99,
+      "on_p256_tok_s": 1211.16,
+      "p256_delta_pct": 23.09,
+      "off_p2048_tok_s": 994.50,
+      "on_p2048_tok_s": 1276.43,
+      "on_p2048_ms_mean": 1604.48,
+      "p2048_delta_pct": 28.35,
+      "off_p8192_tok_s": 965.07,
+      "on_p8192_tok_s": 1233.26,
+      "on_p8192_ms_mean": 6642.61,
+      "p8192_delta_pct": 27.79,
+      "off_canon_mean_tok_s": 89.25,
+      "on_canon_mean_tok_s": 89.48,
+      "decode_delta_pct": 0.26,
+      "on_code_tok_s": 97.55,
+      "on_math_tok_s": 117.12,
+      "on_prose_tok_s": 53.79,
+      "accept_pct": 60.7,
+      "tok_per_step": 3.12
+    },
+    "lossless_abba_0110": {
+      "status": "pass",
+      "mode": "lossless",
+      "draft": "DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+      "exact_0ulp_all_arms": true,
+      "off_canon_mean_tok_s": 50.04,
+      "on_canon_mean_tok_s": 51.30,
+      "decode_delta_pct": 2.52,
+      "off_code_tok_s": 52.83,
+      "on_code_tok_s": 54.13,
+      "off_math_tok_s": 65.19,
+      "on_math_tok_s": 66.87,
+      "off_prose_tok_s": 32.11,
+      "on_prose_tok_s": 32.91,
+      "golden_sha16": {
+        "code": "302b8a2d713ae412",
+        "math": "5f428559cf001e2b",
+        "prose": "ad3cea267461d582",
+        "paris64": "365a909b9d81f82b"
+      },
+      "accept_pct": 70.0,
+      "tok_per_step": 2.95
+    },
+    "contract_gates": {
+      "status": "pass",
+      "o_mode_0_1_0": {
+        "lossless0_tok_s": 54.04,
+        "balanced_tok_s": 95.73,
+        "lossless_rt_tok_s": 54.25,
+        "code_sha16": "302b8a2d713ae412",
+        "vram_warns": 0
+      },
+      "plain_spec0": {
+        "canon_mean_tok_s": 25.89,
+        "code_tok_s": 25.92,
+        "math_tok_s": 25.55,
+        "prose_tok_s": 26.20,
+        "exact_0ulp_3of3": true
+      },
+      "no_p2p": {
+        "code_tok_s": 46.81,
+        "p2p_edges": "0/30",
+        "code_sha16": "302b8a2d713ae412",
+        "exact_0ulp": true
+      },
+      "hostcache_p2048": {
+        "cold_ms": 2085.37,
+        "hot_ms": 2.87,
+        "speedup_x": 726.61,
+        "hot_restored": 2048,
+        "mode0_miss_restored": 0,
+        "mode1_rehit_restored": 2048,
+        "hot_sha16": "3848f5120551f0d1"
+      }
+    },
+    "block_profile_p8192_s": {
+      "status": "pass",
+      "ep_moe_s": 2.536304,
+      "mla_attn_s": 1.206301,
+      "wo_ab_s": 0.875661,
+      "qkv_proj_s": 0.559592,
+      "shexp_s": 0.434684,
+      "hc_norm_s": 0.411403,
+      "handoff_engram_s": 0.268373,
+      "select_topk_s": 0.251255,
+      "router_top6_s": 0.136227,
+      "commit_src_s": 0.021278
+    },
+    "issue_465_catalog_dspark_q8_0": {
+      "status": "pass",
+      "draft_file": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+      "bytes": 7976914912,
+      "sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887",
+      "rank5_vram_gib": 1.825,
+      "lossless": {
+        "status": "pass",
+        "mode": "lossless",
+        "canon_mean_tok_s": 51.37,
+        "code_tok_s": 54.26,
+        "math_tok_s": 66.89,
+        "prose_tok_s": 32.95,
+        "p256_tok_s": 122.55,
+        "accept_pct": 70.2,
+        "tok_per_step": 2.96,
+        "exact_0ulp_vs_spec0": true
+      },
+      "balanced": {
+        "status": "pass",
+        "mode": "balanced",
+        "canon_mean_tok_s": 90.02,
+        "code_tok_s": 97.43,
+        "math_tok_s": 119.32,
+        "prose_tok_s": 53.30,
+        "p256_tok_s": 1212.15,
+        "p2048_tok_s": 1277.90,
+        "accept_pct": 61.0,
+        "tok_per_step": 3.12
+      }
+    }
+  }
+}

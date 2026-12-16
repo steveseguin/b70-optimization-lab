@@ -338,6 +338,7 @@ def pull_model(
     include_drafter: bool = True,
     include_vision: bool = False,
     include_engine: bool = True,
+    ple_override: str | None = None,
 ) -> ModelEntry:
     """Download model GGUF(s) from HuggingFace + matching Tier-1 engine release if needed."""
     if include_engine and entry.engine == "inkling2":
@@ -370,6 +371,8 @@ def pull_model(
             continue
         if spec.role == "drafter" and not include_drafter:
             continue
+        if spec.role == "engram" and ple_override is not None:
+            continue
 
         dest = dest_dir / spec.filename
         url = hf_download_url(spec)
@@ -398,4 +401,16 @@ def pull_model(
 
     if entry.local_path:
         entry.size_bytes = split_shard_total_bytes(entry.local_path)
+        if ple_override is not None:
+            ple_p = Path(ple_override).expanduser()
+            entry.ple_path = str(ple_p)
+            try:
+                is_split_in_dest = (
+                    re.search(r"-(\d+)-of-(\d+)\.gguf$", ple_p.name) is not None
+                    and ple_p.parent.resolve() == dest_dir.resolve()
+                )
+                if not is_split_in_dest and ple_p.is_file():
+                    entry.size_bytes += ple_p.stat().st_size
+            except OSError:
+                pass
     return entry
