@@ -640,6 +640,57 @@ class TestDownloaderAndReleaseInstall(unittest.TestCase):
             srv.server_close()
             t.join()
 
+    def test_pinned_universal_repair_requires_server_and_preserves_old_tree(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            release = catalog.B70_RUNTIME_RELEASE
+            name = release["asset_name"].removesuffix(".tar.gz")
+            old = home / "engines" / name
+            stage = root / name
+            for tree in (old, stage):
+                (tree / "bin").mkdir(parents=True)
+                binary = downloader.executable(tree / "bin" / "b70_engine")
+                binary.write_bytes(b"fake engine")
+                (tree / "manifest.json").write_text(json.dumps({"binaries": {"engine": {
+                    "path": binary.relative_to(tree).as_posix(),
+                    "sha256": hashlib.sha256(b"fake engine").hexdigest(),
+                }}}), encoding="utf-8")
+            marker = old / "old-tree"
+            marker.touch()
+            archive = root / "fixture.tar.gz"
+
+            def fake_download(url, dest, expected_sha256):
+                self.assertEqual(url, release["asset_url"])
+                self.assertEqual(expected_sha256, release["asset_sha256"])
+                dest.write_bytes(archive.read_bytes())
+
+            with (
+                mock.patch.dict(os.environ, {"B70_HOME": str(home)}, clear=True),
+                mock.patch.object(downloader, "WINDOWS", False),
+                mock.patch.object(downloader, "download_file", side_effect=fake_download) as download,
+            ):
+                self.assertIsNone(downloader.find_installed_universal_engine())
+                with tarfile.open(archive, "w:gz") as tf:
+                    tf.add(stage, arcname=name)
+                with self.assertRaisesRegex(ValueError, "serve/universal_server.py"):
+                    downloader.install_inkling2_release()
+                self.assertTrue(marker.is_file())
+                download.assert_called_once()
+                download.reset_mock()
+
+                (stage / "serve").mkdir()
+                (stage / "serve" / "universal_server.py").write_text("# fixture server", encoding="utf-8")
+                with tarfile.open(archive, "w:gz") as tf:
+                    tf.add(stage, arcname=name)
+                self.assertEqual(downloader.install_inkling2_release(), old)
+                self.assertFalse(marker.exists())
+                self.assertEqual(downloader.find_installed_universal_engine(), old)
+                download.assert_called_once()
+                download.reset_mock()
+                self.assertEqual(downloader.install_universal_release(), old)
+                download.assert_not_called()
+
     def test_install_inkling2_release_from_local_tarball(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

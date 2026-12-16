@@ -57,8 +57,11 @@
 // agreeing prefix plus its own next token. Rejected rows are rolled back: the raw window slots they overwrote, the
 // ratio-2 pending compressor row, the Engram history; compressed rows past the prefix are rewritten before any
 // query can see them. The output is the unchanged target's, greedy or sampled.
+// Prompt lookup (O lookup 0..5) uses the same verifier. With DSpark attached, B70_DSV41_COPY_FIRST=1
+// tries a history match before running the drafter. Neither proposal source writes the drafter's rings.
 
 #include "model_sampling.hpp"
+#include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "dispatch_m.hpp"
 #include "hc_glue.hpp"
@@ -154,7 +157,7 @@ constexpr int prefill_width(int requested, int capacity) noexcept {
 static_assert(prefill_width(0, 128) == 128 && prefill_width(-1, 64) == 64 &&
               prefill_width(1, 256) == 1 && prefill_width(127, 256) == 127 && prefill_width(256, 64) == 64);
 inline constexpr int kExpertBatch = 64;
-inline constexpr int kVerifyMax = 6;      // DSpark verify rows: cur_tok + at most 5 drafts
+inline constexpr int kVerifyMax = 6;      // cur_tok + at most 5 drafts from lookup or DSpark
 inline constexpr int kTapLayer0 = 37;     // DSpark taps: HC means at the input of blocks 37, 38, 39
 static_assert(kVerifyMax <= kVerifyChunkMax && kVerifyMax <= kDefaultChunk);
 
@@ -632,6 +635,13 @@ class DeepSeek41Graph final : public ModelGraph {
     std::vector<float> host_w;                            // [M, 6]
     std::vector<std::byte> host_route_packet;             // pageable [M * 6 ids | M * 6 weights]
     std::vector<std::vector<int32_t>> sample_histories_;
+
+    // Engram stores mapped IDs, the sampler can truncate its history and HostCache is optional.
+    // Keep raw committed inputs even at depth zero so O lookup can change between decode steps.
+    RuntimePromptLookup lookup_;
+    std::vector<int32_t> lookup_hist_;
+    int lookup_draft_k_ = 0;
+    bool copy_first_ = false;
 
     // ---- DSpark (configured before any target weight loads) -------------------------------------------------------
     std::string dspark_path_;
@@ -1586,7 +1596,8 @@ class DeepSeek41Graph final : public ModelGraph {
         if (r == dsv41_ep::kEmbdOwnerRank) rk.tokens = I(M);
         if (r == dsv41_ep::kEmbdOwnerRank || r == 0) rk.embd = F(M * kEmbd);
         if (r == dsv41_ep::kHeadOwnerRank) {
-            const size_t rows = dspark_on() ? size_t(kVerifyMax) : 1;   // a verify pass needs every row's logits
+            // Lookup can be enabled after load. Budget logits and rollback buffers in the same preflight.
+            const size_t rows = std::min(M, size_t(kVerifyMax));
             rk.head_in = F(rows * kEmbd);
             rk.logits = F(rows * kVocab);
             rk.argmax = I(16);
@@ -1596,8 +1607,7 @@ class DeepSeek41Graph final : public ModelGraph {
             int32_t* t = I(M * kTopKRows);
             if (d) topk_rows[size_t(bl.il)] = t;
         }
-        if (!dspark_on()) return b;
-        if (r == dsv41_ep::kHeadOwnerRank) {
+        if (dspark_on() && r == dsv41_ep::kHeadOwnerRank) {
             for (float*& t : taps) {
                 float* p = F(size_t(kSwa) * kEmbd);
                 if (d) t = p;
@@ -1620,6 +1630,15 @@ class DeepSeek41Graph final : public ModelGraph {
     }
 
     bool dspark_on() const noexcept { return !dspark_path_.empty(); }
+
+    void init_prompt_lookup() {
+        copy_first_ = dspark_on() && env_flag("B70_DSV41_COPY_FIRST", false);
+        if (dspark_on() && !copy_first_) return;
+        lookup_hist_.reserve(size_t(max_ctx));
+        if (!dspark_on())
+            lookup_draft_k_ = std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, dsv41_graph_detail::kVerifyMax - 1);
+        lookup_.configure(copy_first_ ? dspark_verify_cap_ : lookup_draft_k_, 3, max_ctx);
+    }
 
     // Track A caches and the EP6 exchange region, estimated for the preflight (both are allocated outside alloc_dev).
     size_t cache_and_comm_estimate(int r) const {
@@ -1903,7 +1922,9 @@ class DeepSeek41Graph final : public ModelGraph {
             throw std::invalid_argument("DeepSeek41: unsupported initial quality mode");
         log_rank_vram("ready");
         ready_ = true;
-        const std::string spec = dspark ? "dspark(k=" + std::to_string(dspark_k_) + ")" : "none";
+        std::string spec = spec_kind();
+        if (mtp_draft_count()) spec += "(k=" + std::to_string(mtp_draft_count()) + ")";
+        if (copy_first_) spec += "+copy_first";
         std::fprintf(stderr, "[DeepSeek41] ready in %.1f s: 6 cards, max_chunk=%d prefill_chunk=%d ctx=%d kv=f16 "
                      "row_invariant=%d parallel_load=%d ep_overlap=%d ep_pre_hf=%d ep_p2p=%s p2p_edges=%d/30 packed_router=%d spec=%s | "
                      "VRAM %.2f GiB fused_hits=%d group_hits=%d uniform_cnt=%d fuse_k23=%d ep_direct=%d "
@@ -2003,6 +2024,7 @@ public:
             // A verify pass is one chunk of up to 6 rows. forward_chunk still bounds every chunk by the context.
             max_chunk = std::max(max_chunk, kVerifyMax);
         }
+        init_prompt_lookup();
         try {
             construct(gguf, cards, initial_mode);
         } catch (...) {
@@ -3766,7 +3788,9 @@ private:
         verify_rows_ = 0;
     }
 
-    void count_forward(int M, double t0) {
+    void commit_inputs(const int32_t* tokens, int M, double t0) {
+        if (!dspark || copy_first_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + M);
+        hc.on_tokens(1, tokens, M);
         cur_pos += M;
         ++n_chunks;
         if (block_profile_) ++bp_.chunks;
@@ -3775,7 +3799,7 @@ private:
     }
 
     // Keep verify rows [0, n_keep): roll back what rows n_keep .. M - 1 wrote, inject the kept taps into the drafter.
-    void commit_verified(int pos0, size_t hist0, int M, int n_keep, double t0) {
+    void commit_verified(const int32_t* tokens, int pos0, size_t hist0, int M, int n_keep, double t0) {
         using namespace dsv41_graph_detail;
         try {
             if (n_keep < 1 || n_keep > M) throw std::logic_error("DeepSeek41: invalid verify commit");
@@ -3794,14 +3818,15 @@ private:
                     }
                 engram_hist->rewind_to(hist0 + size_t(n_keep));
             }
-            dspark->inject_taps(taps[0], taps[1], taps[2], pos0, n_keep);
+            // inject_taps is DSpark's accepted-prefix update, including when draft_block was bypassed.
+            if (dspark) dspark->inject_taps(taps[0], taps[1], taps[2], pos0, n_keep);
             for (auto& d : devs) d.q.wait_and_throw();
         } catch (...) {
             fail_closed(hist0);
             throw;
         }
         cur_pos = pos0;
-        count_forward(n_keep, t0);
+        commit_inputs(tokens, n_keep, t0);
     }
 
     static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
@@ -3815,8 +3840,7 @@ public:
         const double t0 = now_s();
         const int pos0 = cur_pos;
         run_forward(tokens, M, compute_logits ? 1 : 0, false);
-        count_forward(M, t0);
-        hc.on_tokens(1, tokens, M);
+        commit_inputs(tokens, M, t0);
         if (trace)
             std::fprintf(stderr, "[DeepSeek41] chunk pos=%d M=%d %.1f ms | Engram wait %.3f / %.3f ms total\n", pos0, M,
                          (now_s() - t0) * 1e3, double(engram_wait_ns[0]) * 1e-6, double(engram_wait_ns[1]) * 1e-6);
@@ -3824,8 +3848,7 @@ public:
         return compute_logits ? select_token(cur_pos - 1) : -1;
     }
 
-    // DSpark step: draft up to k tokens after cur_tok, verify [cur_tok, drafts] in one exact pass, keep the agreeing
-    // prefix plus the target's own next token. Without DSpark (or with no room) this is one plain decode step.
+    // Verify [cur_tok, drafts] in one exact target pass. Only the anchor and agreeing inputs enter history.
     void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted,
                          int* out_accepted, const std::vector<int32_t>* stop_ids) override {
         using namespace dsv41_graph_detail;
@@ -3833,10 +3856,9 @@ public:
         out_tokens.clear();
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
-        if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
-        const int cap = dspark ? std::min({dspark_k_, max_new - 1, std::max(0, max_ctx - cur_pos - 1), max_chunk - 1,
-                                           kVerifyMax - 1})
-                               : 0;
+        if (max_new <= 0 || cur_pos >= max_ctx || (json_engine_ && json_engine_->stopped())) return;
+        const int cap = std::min({mtp_draft_count(), max_new - 1, max_ctx - cur_pos - 1, max_chunk - 1,
+                                  kVerifyMax - 1});
         if (cap <= 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
@@ -3844,9 +3866,14 @@ public:
         check_chunk(&cur_tok, 1);
         std::array<int32_t, kVerifyMax> batch{};
         batch[0] = cur_tok;
-        int nd = 0;
+        int nd = (copy_first_ || lookup_draft_k_ > 0)
+            ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()), cur_tok, cap, batch.data() + 1) : 0;
+        const bool from_dspark = dspark && nd == 0;
         try {
-            nd = dspark->draft_block(cur_tok, cap, cur_pos, batch.data() + 1);
+            if (from_dspark) {
+                nd = dspark->draft_block(cur_tok, cap, cur_pos, batch.data() + 1);
+                nd = dsv41_verify_width::limit_proposals(nd, dspark_verify_cap_);
+            }
         } catch (...) {
             // The drafter writes no ring and the target state is untouched: drain queues and clear any
             // failed GPU-route state so subsequent calls or reset() remain unblocked.
@@ -3858,11 +3885,8 @@ public:
             }
             throw;
         }
-        // Run the same drafter and discard only the unverified tail. The
-        // JSON plan, row verification, and rollback all use the kept prefix.
-        nd = dsv41_verify_width::limit_proposals(nd, dspark_verify_cap_);
         if (nd <= 0) {
-            ++spec_empty;
+            if (from_dspark) ++spec_empty;
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
         }
@@ -3906,8 +3930,7 @@ public:
             // Rows 0 .. row are genuine (each matched the previous row's pick): keep them, as forward_chunk keeps a
             // chunk whose selection dead-ends, then report.
             const int kept = std::min(row, M - 1) + 1;
-            commit_verified(pos0, hist0, M, kept, t0);
-            hc.on_tokens(1, batch.data(), kept);
+            commit_verified(batch.data(), pos0, hist0, M, kept, t0);
             throw;
         } catch (...) {
             fail_closed(hist0);
@@ -3917,15 +3940,17 @@ public:
         while (accepted < nd && !is_stop(sampled[size_t(accepted)], stop_ids) &&
                sampled[size_t(accepted)] == batch[size_t(accepted) + 1])
             ++accepted;
-        commit_verified(pos0, hist0, M, accepted + 1, t0);
-        hc.on_tokens(1, batch.data(), accepted + 1);   // positions pos0 .. pos0 + accepted hold batch[0 .. accepted]
+        commit_verified(batch.data(), pos0, hist0, M, accepted + 1, t0);
         out_tokens.assign(sampled.begin(), sampled.begin() + accepted + 1);
-        ++spec_steps;
-        spec_drafted += uint64_t(nd);
-        spec_accepted += uint64_t(accepted);
-        dspark->observe_accepted(nd, accepted);
-        spec_tokens += uint64_t(accepted + 1);
-        spec_verify_s += now_s() - t0;
+        // DSpark confidence and verifier-cap statistics describe only its own proposals.
+        if (from_dspark) {
+            ++spec_steps;
+            spec_drafted += uint64_t(nd);
+            spec_accepted += uint64_t(accepted);
+            dspark->observe_accepted(nd, accepted);
+            spec_tokens += uint64_t(accepted + 1);
+            spec_verify_s += now_s() - t0;
+        }
         if (trace)
             std::fprintf(stderr, "[DeepSeek41] verify pos=%d M=%d accepted=%d %.1f ms\n", pos0, M, accepted,
                          (now_s() - t0) * 1e3);
@@ -3949,6 +3974,8 @@ private:
         for (auto& d : devs) d.q.wait_and_throw();
         engram_reader->invalidate_pending();
         engram_hist->reset();
+        lookup_.clear();
+        lookup_hist_.clear();
         engram_gen = {};
     }
 
@@ -4012,8 +4039,19 @@ public:
     }
 
     void set_prefill_future_tokens(int n_future_tokens) override { prefill_future_tokens_ = std::max(0, n_future_tokens); }
-    int mtp_draft_count() const override { return dspark ? dspark_k_ : 0; }
-    const char* spec_kind() const override { return dspark ? "dspark" : "none"; }
+    int mtp_draft_count() const override { return dspark ? dspark_k_ : lookup_draft_k_; }
+    const char* spec_kind() const override { return dspark ? "dspark" : (lookup_draft_k_ ? "lookup" : "none"); }
+    bool supports_prompt_lookup() const override { return !dspark; }
+    bool set_runtime_option(const std::string& key, int val) override {
+        if ((key != "lookup" && key != "prompt_lookup") || val < 0 || val >= dsv41_graph_detail::kVerifyMax)
+            return false;
+        if (dspark) return val == 0;  // the independent copy-first policy stays attached to DSpark
+        if (val != lookup_draft_k_) {
+            lookup_.configure(val, 3, max_ctx);  // rebuild lazily from the committed prefix
+            lookup_draft_k_ = val;
+        }
+        return true;
+    }
     bool supports_sampling() const override { return true; }
     bool supports_json_schema() const override { return true; }
     int current_pos() const override { return cur_pos; }
@@ -4393,8 +4431,9 @@ public:
         const double after = hc_profile_ ? now_s() : 0.0;
         if (pos <= 0 || pos > max_ctx || !restore_tokens_ptr_ || size_t(pos) > restore_tokens_n_)
             throw std::runtime_error("DeepSeek41: host-cache restore without the matching prompt tokens");
-        // The host cache restored the KV rows; only mapped token history is needed for the next Engram hashes.
+        // The cache restored the KV rows. Rebuild mapped Engram history and raw lookup inputs from the same prefix.
         engram_hist->restore_text_prefix(restore_tokens_ptr_, size_t(pos));
+        if (!dspark || copy_first_) lookup_hist_.assign(restore_tokens_ptr_, restore_tokens_ptr_ + pos);
         cur_pos = pos;
         state_valid = true;
         hc.on_reset();

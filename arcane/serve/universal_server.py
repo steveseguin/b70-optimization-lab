@@ -73,10 +73,19 @@ _TOOL_FRAMES = {
 }
 _DEEPSEEK_FRAME = ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>")
 _DEEPSEEK_GROUP = ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>")
+# DeepSeek-V4.1 DSML grammar, verbatim from its chat_template.jinja: fullwidth U+FF5C bars, then one ASCII space
+# before the tag word. ｜DSML｜ is a single vocabulary token.
+_DSML = "｜DSML｜"
+_DSML_CALLS = ("<｜DSML｜ calls>", "</｜DSML｜ calls>")
+_DSML_INVOKE = ('<｜DSML｜ invoke name="', "</｜DSML｜ invoke>")
+_DSML_PARAMETER = ('<｜DSML｜ parameter name="', "</｜DSML｜ parameter>")
+_TOOL_FRAMES["deepseek_dsml"] = _DSML_CALLS
 
 
 def detect_tool_dialect(template: str) -> str:
     """Use the actual template grammar, independently of model name and path."""
+    if _DSML in template:
+        return "deepseek_dsml"
     if "<|content_invoke_tool_json|>" in template or "<|message_system|>tool_declare" in template:
         return "inkling2"
     if "<|tool_call_start|>" in template:
@@ -614,6 +623,71 @@ def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -
             items.extend(value if isinstance(value, list) else [value])
 
 
+_DSML_INVOKE_HEAD = re.compile(re.escape(_DSML_INVOKE[0]) + r'([^"<>\s]+)">')
+_DSML_PARAMETER_HEAD = re.compile(re.escape(_DSML_PARAMETER[0]) + r'([^"]+)"(?: string="(true|false)")?>')
+
+
+def _dsml_parameter_value(raw: str, string: str | None, schema: Any = None) -> Any:
+    """Decode one DSML parameter body as chat_template.jinja wrote it.
+
+    string="true": the literal text, byte for byte. string="false": one complete, finite JSON value (numbers,
+    booleans, null, arrays, objects); text that is not one stays a string rather than failing the call. A parameter
+    without the attribute follows the declared schema like a <parameter=...> body.
+    """
+    if string == "true":
+        return raw
+    if string is None:
+        return _xml_parameter_value(raw, schema)
+    try:
+        value = json.loads(raw, parse_constant=_reject_json_constant)
+        json.dumps(value, allow_nan=False)  # 1e999 decodes to inf
+    except (ValueError, RecursionError):
+        return raw
+    return value
+
+
+def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
+    """Decode the inside of one <｜DSML｜ calls> frame.
+
+    The frame holds whitespace-separated <｜DSML｜ invoke name="..."> blocks, each holding whitespace-separated
+    <｜DSML｜ parameter name="..." string="true|false">value</｜DSML｜ parameter> blocks. Every invoke and parameter
+    must be closed, a parameter name may appear once per call, and nothing but whitespace may sit between blocks;
+    anything else rejects the whole frame (it is then returned as text).
+    """
+    calls: list[dict] = []
+    pos = 0
+    while True:
+        pos = _skip_space(body, pos)
+        if pos == len(body):
+            if not calls:
+                raise ValueError("empty DSML calls block")
+            return calls
+        head = _DSML_INVOKE_HEAD.match(body, pos)
+        if not head:
+            raise ValueError("invalid DSML invoke tag")
+        name, pos = head[1], head.end()
+        params = (schemas or {}).get(name) or {}
+        args: dict[str, Any] = {}
+        while True:
+            pos = _skip_space(body, pos)
+            if body.startswith(_DSML_INVOKE[1], pos):
+                pos += len(_DSML_INVOKE[1])
+                break
+            param = _DSML_PARAMETER_HEAD.match(body, pos)
+            if not param:
+                raise ValueError("invalid or unterminated DSML invoke block")
+            key = param[1]
+            if key in args:
+                raise ValueError("duplicate parameter " + key)
+            close = body.find(_DSML_PARAMETER[1], param.end())
+            if close < 0:
+                raise ValueError("unterminated DSML parameter")
+            args[key] = _dsml_parameter_value(body[param.end():close], param[2],
+                                              params.get(key) if isinstance(params, dict) else None)
+            pos = close + len(_DSML_PARAMETER[1])
+        calls.append({"name": name, "arguments": args})
+
+
 def _gemma_function_call(body: str) -> dict:
     match = re.fullmatch(r"call:\s*([\w.-]+)\s*(\{.*\})", body, re.S)
     if not match:
@@ -655,6 +729,8 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
         # Unstripped: _chatml_calls skips the whitespace between items itself, and the
         # trailing whitespace of a last, implicitly closed parameter is part of its value.
         payload = _chatml_calls(raw, schemas, closed)
+    elif dialect == "deepseek_dsml":
+        payload = _dsml_calls(body, schemas)
     elif dialect == "gemma4" and body.startswith("call:"):
         payload = _gemma_function_call(body)
     elif dialect == "mistral_deepseek" and body.startswith(_DEEPSEEK_FRAME[0]):
@@ -1161,13 +1237,20 @@ class ToolCallParser:
     def finish(self, finish_reason: str | None = None) -> list[dict]:
         """Flush at end of generation.
 
-        A chatml_qwen <tool_call> left open when the model stopped on its own
-        (not on the length limit) is decoded if its body is complete: every
-        function and parameter block explicitly closed. An ambiguous </tool_call>
+        A chatml_qwen <tool_call> or deepseek_dsml <｜DSML｜ calls> left open when
+        the model stopped on its own (not on the length limit) is decoded if its
+        body is complete: every function/invoke and parameter block explicitly
+        closed. An ambiguous </tool_call>
         still awaiting an inner closer ends the frame, and the following text is
         parsed again. Anything else is returned as text.
         """
         events = []
+        if self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0] and finish_reason != "length":
+            # A natural stop right after the last </｜DSML｜ invoke>: decode only when every block closed.
+            self.parts.append(self.pending)
+            self.pending = ""
+            events.extend(self._complete("", closed=False))
+            return events
         close = _TOOL_FRAMES["chatml_qwen"][1]
         while (self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0]
                and finish_reason != "length"):
@@ -1897,7 +1980,68 @@ def _check_request_error(reply: bytes) -> None:
 
 
 TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
-                        "mistral_deepseek", "generic_json", "off")
+                        "mistral_deepseek", "deepseek_dsml", "generic_json", "off")
+
+# DeepSeek-V4.1 chat_template.jinja render_tools text, verbatim. It is template text, so it is encoded with special
+# tokens (｜DSML｜, <think>, </think>) recognized; the request's own schema JSON between them never is.
+_DSML_TOOLS_HEADER = (
+    "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by "
+    'writing a "<｜DSML｜ calls>" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="$TOOL_NAME">\n'
+    '<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n'
+    '</｜DSML｜ invoke>\n<｜DSML｜ invoke name="$TOOL_NAME2">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\n'
+    'String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, '
+    'arrays, objects), pass the value in JSON format and set `string="false"`.\n\n'
+    "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside "
+    "<think>...</think> BEFORE any tool calls or final response.\n\n"
+    "Otherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n")
+_DSML_TOOLS_FOOTER = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
+
+
+def _template_tojson(value: Any) -> str:
+    """The chat-template tojson filter (transformers / llama.cpp): ", " and ": " separators, no ASCII escaping."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _dsml_tools_segments(tools: list) -> list[tuple[str, bool]]:
+    """render_tools as it follows the system text: "\\n\\n" + header, schemas joined by "\\n", footer.
+
+    Each schema is the function object as given (key order kept) without "namespace"; namespaced tool names
+    ("ns::name") are not supported by this server and are rejected rather than renamed.
+    """
+    segs: list[tuple[str, bool]] = [("\n\n" + _DSML_TOOLS_HEADER, True)]
+    for index, tool in enumerate(tools):
+        fn = tool.get("function") if isinstance(tool, dict) and "function" in tool else tool
+        if not isinstance(fn, dict):
+            raise ChatRequestError("A function tool needs a function object")
+        if (isinstance(tool, dict) and tool.get("namespace") is not None) or fn.get("namespace") is not None:
+            raise ChatRequestError("Tool namespaces are not supported with the deepseek_dsml tool dialect")
+        if index:
+            segs.append(("\n", True))
+        segs.append((_template_tojson({key: value for key, value in fn.items() if key != "namespace"}), False))
+    segs.append((_DSML_TOOLS_FOOTER, True))
+    return segs
+
+
+def _dsml_calls_segments(calls: list[tuple[str, dict]]) -> list[tuple[str, bool]]:
+    """An assistant turn's tool calls as chat_template.jinja appends them after its content:
+    \\n\\n<｜DSML｜ calls>\\n<invoke>...</invoke>\\n...\\n</｜DSML｜ calls>. Strings are written as is with
+    string="true"; every other value as template JSON with string="false". Names and values are never special."""
+    segs: list[tuple[str, bool]] = [("\n\n" + _DSML_CALLS[0] + "\n", True)]
+    for index, (name, args) in enumerate(calls):
+        if index:
+            segs.append(("\n", True))
+        # The name passed _tool_function ([\w.-]+), so it cannot spell a control token.
+        segs.append((_DSML_INVOKE[0] + name + '">\n', True))
+        for position, (key, value) in enumerate(args.items()):
+            literal = isinstance(value, str)
+            if position:
+                segs.append(("\n", True))
+            segs += [(_DSML_PARAMETER[0], True), (str(key), False),
+                     ('" string="' + ("true" if literal else "false") + '">', True),
+                     (value if literal else _template_tojson(value), False), (_DSML_PARAMETER[1], True)]
+        segs.append(("\n" + _DSML_INVOKE[1], True))
+    segs.append(("\n" + _DSML_CALLS[1], True))
+    return segs
 
 
 def _tool_json(value: Any) -> str:
@@ -1934,6 +2078,8 @@ class ToolPrompt:
         self.markers: dict[str, str] = {}
         self.call_tools: list[dict] = []
         self.inkling_tools = []
+        # deepseek_dsml on a deepseek41 worker: the declared tools that _format_deepseek41_segments renders itself.
+        self.dsml_tools: list[dict] = []
 
     def marker(self, text: str) -> str:
         if not text:
@@ -1941,6 +2087,10 @@ class ToolPrompt:
         key = "\x00ARCANEMARK" + uuid.uuid4().hex + "\x00"
         self.markers[key] = text
         return key
+
+    def marked(self, segments: list[tuple[str, bool]]) -> str:
+        """Flatten (text, allow_special) pairs into message text, keeping the special parts as protocol markers."""
+        return "".join(self.marker(text) if special else text for text, special in segments)
 
     def segments(self, segments: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
         if not self.markers:
@@ -2029,6 +2179,11 @@ class ToolPrompt:
             raise ChatRequestError("tool_choice must select an available function, auto, required or none")
         self.call_tools = tools if choice != "none" else []
         inkling_native = self.dialect == "inkling2" and arch in INKLING2_ARCHS
+        # DeepSeek-V4.1 renders tool calls, tool results and the tool list itself, exactly as chat_template.jinja
+        # (merging and reordering tool results, see _format_deepseek41_segments). Other architectures driven with
+        # --tool-dialect deepseek_dsml get the same DSML text inside their own turns.
+        dsml = self.dialect == "deepseek_dsml"
+        dsml_native = dsml and arch == "deepseek41"
         out = []
         id_names = {}
         for msg in messages:
@@ -2037,6 +2192,7 @@ class ToolPrompt:
             if calls is not None:
                 rendered = []
                 mistral_calls = []
+                dsml_calls = []
                 for call in calls:
                     fn = _tool_function(call)
                     args = _history_arguments(fn)
@@ -2050,12 +2206,16 @@ class ToolPrompt:
                         if cid is not None:
                             entry["id"] = cid
                         mistral_calls.append(entry)
+                    elif dsml:
+                        dsml_calls.append((fn["name"], args))
                     elif not inkling_native:
                         rendered.append(self.call(fn["name"], args))
-                if not inkling_native:
+                if not inkling_native and not dsml_native:
                     m.pop("tool_calls")
                     if mistral_calls:
                         rendered = [self.marker("[TOOL_CALLS]"), _tool_json(mistral_calls)]
+                    elif dsml_calls:
+                        rendered = [self.marked(_dsml_calls_segments(dsml_calls))]
                     elif rendered and self.dialect == "mistral_deepseek":
                         rendered = [self.marker(_DEEPSEEK_GROUP[0]), *rendered, self.marker(_DEEPSEEK_GROUP[1])]
                     content = m.get("content") or ""
@@ -2077,6 +2237,17 @@ class ToolPrompt:
                 name = name or id_names.get(cid)
                 if inkling_native:
                     m["name"] = name
+                elif dsml_native:
+                    pass  # a <tool_result> block of the merged user turn
+                elif dsml:
+                    # The template's bare <tool_result>...</tool_result>, with no JSON envelope.
+                    content = m.get("content")
+                    left, right = self.marker("<tool_result>"), self.marker("</tool_result>")
+                    if isinstance(content, list):
+                        content = [{"type": "text", "text": left}, *content, {"type": "text", "text": right}]
+                    else:
+                        content = left + (content if isinstance(content, str) else _template_tojson(content)) + right
+                    m = {"role": "user", "content": content}
                 elif self.dialect == "gemma4" and arch == "gemma4" and not isinstance(m.get("content"), list):
                     content = m.get("content")
                     if isinstance(content, str):
@@ -2108,6 +2279,27 @@ class ToolPrompt:
                         content = self.marker(left) + _tool_json({**result, "content": content}) + self.marker(right)
                     m = {"role": role, "content": content}
             out.append(m)
+        if names and dsml:
+            # The template has no tool_choice; the default (auto) renders the tool list alone.
+            note = "" if choice == "auto" else instruction
+            head = out[0] if out and out[0].get("role") in ("system", "developer") else None
+            if dsml_native:
+                self.dsml_tools = list(tools or [])
+                text, extra = note, ("\n\n" + note if note else "")
+            else:
+                text = self.marked(_dsml_tools_segments(tools or [])) + ("\n\n" + note if note else "")
+                extra = text
+            if not text:
+                return out
+            if head is None:
+                out.insert(0, {"role": "system", "content": text})
+            elif isinstance(head.get("content"), list):
+                out[0] = {**head, "content": [*head["content"], {"type": "text", "text": text}]}
+            elif dsml_native and not head.get("content"):
+                out[0] = {**head, "content": text}
+            else:
+                out[0] = {**head, "content": (head.get("content") or "") + extra}
+            return out
         if names:
             if inkling_native:
                 self.inkling_tools = tools
@@ -2517,6 +2709,243 @@ def _format_inkling2_segments(
     return segs, ["<|content_model_end_sampling|>"], False
 
 
+# DeepSeek-V4.1 chat_template.jinja effort_map: the named OpenAI levels map like DeepSeek's Chat Completions adapter;
+# an integer 1..100 is used as is; unset is "high". "none" also turns thinking off unless thinking is set explicitly.
+DEEPSEEK41_EFFORT_MAP = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
+_DEEPSEEK41_EFFORT_ALIASES = {"off": "none", "disabled": "none"}
+_DS41_BOS, _DS41_EOS = "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"
+_DS41_IMAGE_TYPES = ("image", "image_url", "input_image")
+
+
+def _deepseek41_effort(raw: Any) -> tuple[str | None, int]:
+    """(named level or None, budget 1..100) for one reasoning_effort value; None or blank is high (75)."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "high", DEEPSEEK41_EFFORT_MAP["high"]
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        key = _DEEPSEEK41_EFFORT_ALIASES.get(key, key)
+        if key in DEEPSEEK41_EFFORT_MAP:
+            return key, DEEPSEEK41_EFFORT_MAP[key]
+        if key.isascii() and key.isdecimal() and len(key) <= 3 and 1 <= int(key) <= 100:
+            return None, int(key)
+    elif type(raw) is int and 1 <= raw <= 100:
+        return None, raw
+    raise ChatRequestError(
+        f"Unsupported reasoning_effort {raw!r} for DeepSeek-V4.1; expected none, minimal, low, medium, high, "
+        "xhigh, max or an integer 1..100")
+
+
+def _resolve_deepseek41_thinking(req: dict[str, Any]) -> tuple[bool, int, bool]:
+    """(thinking, budget, drop_thinking) for one DeepSeek-V4.1 chat request, as its chat_template.jinja decides.
+
+    Thinking: chat_template_kwargs thinking_mode ("thinking" | "chat"), else its thinking, else its enable_thinking;
+    then the request's thinking (a boolean, or DeepSeek/Anthropic {"type": "enabled" | "disabled"}) and
+    enable_thinking (also set by the Ollama think and Anthropic thinking adapters). Unset: on, unless the effort is
+    "none". Effort: chat_template_kwargs reasoning_effort, else the request's reasoning_effort, else OpenAI
+    reasoning.effort (see DEEPSEEK41_EFFORT_MAP). drop_thinking (chat_template_kwargs, default true) drops the
+    reasoning of turns before the last user turn when no tools are declared.
+    """
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    raw: Any = None
+    for src in (ctk.get("reasoning_effort"), req.get("reasoning_effort")):
+        if src is not None and not (isinstance(src, str) and not src.strip()):
+            raw = src
+            break
+    reasoning = req.get("reasoning")
+    if raw is None and isinstance(reasoning, dict):
+        raw = reasoning.get("effort")
+    effort, budget = _deepseek41_effort(raw)
+    thinking: bool | None = None
+    mode = ctk.get("thinking_mode")
+    if mode is not None:
+        if mode not in ("thinking", "chat"):
+            raise ChatRequestError(f'Invalid thinking_mode {mode!r}; expected "thinking" or "chat"')
+        thinking = mode == "thinking"
+    else:
+        for source, key in ((ctk, "thinking"), (ctk, "enable_thinking"), (req, "thinking"), (req, "enable_thinking")):
+            value = source.get(key)
+            if value is None:
+                continue
+            if isinstance(value, dict):
+                kind = value.get("type")
+                if kind not in ("enabled", "disabled", "adaptive"):
+                    raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
+                thinking = kind != "disabled"
+            else:
+                thinking = _parse_strict_bool(value, key)
+            break
+    if thinking is None:
+        thinking = effort != "none"
+    drop = ctk.get("drop_thinking")
+    return thinking, budget, (True if drop is None else _parse_strict_bool(drop, "drop_thinking"))
+
+
+def _deepseek41_blocks(content: Any) -> list[tuple[str, str]]:
+    """Message content as the template's content blocks: [(kind, text)] with kind text or other.
+
+    A string (or null) is one text block. Image parts must already be placeholders from the vision path;
+    other part types render as the template's "[Unsupported <type>]".
+    """
+    if content is None or isinstance(content, str):
+        return [("text", content or "")]
+    if not isinstance(content, list):
+        raise ChatRequestError("message content must be a string or a list of parts")
+    blocks = []
+    for part in content:
+        if isinstance(part, str):
+            blocks.append(("text", part))
+            continue
+        kind = part.get("type", "text") if isinstance(part, dict) else type(part).__name__
+        if kind in ("text", "input_text"):
+            blocks.append(("text", str(part.get("text") or "")))
+        elif kind in _DS41_IMAGE_TYPES:
+            raise ChatRequestError("Image parts must be prepared by a vision-enabled worker")
+        else:
+            blocks.append(("other", f"[Unsupported {kind}]"))
+    return blocks
+
+
+def _deepseek41_joined_text(content: Any) -> str:
+    """joined_text: the text blocks of a system/assistant message joined by blank lines (others dropped)."""
+    return "\n\n".join(text for kind, text in _deepseek41_blocks(content) if kind == "text")
+
+
+def _deepseek41_tool_result(content: Any) -> str:
+    """A tool result body: a string as is, parts joined by blank lines, any other JSON value as template JSON."""
+    if content is None or isinstance(content, (str, list)):
+        return "\n\n".join(text for _, text in _deepseek41_blocks(content))
+    return _template_tojson(content)
+
+
+def _format_deepseek41_segments(
+    messages: list[dict[str, Any]], *, thinking: bool = True, budget: int = DEEPSEEK41_EFFORT_MAP["high"],
+    drop_thinking: bool = True, tools: list | None = None, has_tools: bool | None = None,
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """DeepSeek-V4.1 chat_template.jinja with add_generation_prompt, as (segment_text, allow_special) pairs.
+
+    1. Tool results become <tool_result> blocks of a user turn; consecutive user turns and tool results merge into
+       one user turn whose blocks are joined by blank lines. Declared tools attach to a leading system message (an
+       empty one is created when absent) and render after its text. A developer message counts as system.
+    2. Tool results in one merged turn follow the tool_calls order of the latest assistant message.
+    3. <｜begin▁of▁sentence｜>; before the first message <｜System｜> (thinking or a system first message) and, when
+       thinking, "Reasoning Effort: <budget> (...)\\n\\n"; user turns <｜User｜>; assistant turns
+       [reasoning</think>]content[DSML calls]<｜end▁of▁sentence｜>. Assistant reasoning (reasoning_content, else
+       thinking) is kept only when thinking and either drop_thinking is off, tools are declared, or the turn follows
+       the last user turn. A user (or later system) turn followed by an assistant turn or the end gets
+       <｜Assistant｜> then <think> (thinking) or </think> (chat).
+    Template text (including the tool list and DSML framing) is special; message text, names of parameters, values
+    and schema JSON never are. Returns (segments, stop strings, started_in_think).
+    """
+    if type(budget) is not int or not 1 <= budget <= 100:
+        raise ChatRequestError("DeepSeek-V4.1 reasoning effort must be an integer 1..100")
+    msgs: list[dict[str, Any]] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            raise ChatRequestError("Each message must be a JSON object")
+        role = m.get("role")
+        if role == "developer":
+            role = "system"
+        if role in ("tool", "user"):
+            if role == "tool":
+                blocks = [{"kind": "tool_result", "id": m.get("tool_call_id") or "",
+                           "text": _deepseek41_tool_result(m.get("content"))}]
+            else:
+                blocks = [{"kind": kind, "text": text} for kind, text in _deepseek41_blocks(m.get("content"))]
+            if msgs and msgs[-1]["role"] == "user":
+                msgs[-1]["blocks"].extend(blocks)
+            else:
+                msgs.append({"role": "user", "blocks": blocks})
+        elif role in ("system", "assistant", "latest_reminder"):
+            msgs.append({**m, "role": role})
+        else:
+            raise ChatRequestError(f"Unexpected message role {role!r}; supported roles are system, developer, "
+                                   "user, assistant and tool")
+    if tools:
+        if msgs and msgs[0]["role"] == "system":
+            msgs[0] = {**msgs[0], "_tools": tools}
+        else:
+            msgs.insert(0, {"role": "system", "content": "", "_tools": tools})
+    ids: list[Any] = []
+    for m in msgs:
+        if m["role"] == "assistant" and m.get("tool_calls"):
+            ids = []
+            for call in m["tool_calls"] if isinstance(m["tool_calls"], list) else []:
+                call = call if isinstance(call, dict) else {}
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                ids.append(call.get("id") or fn.get("id", ""))
+        elif m["role"] == "user" and sum(b["kind"] == "tool_result" for b in m["blocks"]) > 1:
+            def order(block: dict, ids: list = ids) -> int:
+                index = 0
+                for i, call_id in enumerate(ids):
+                    if call_id and call_id == block["id"]:
+                        index = i
+                return index
+            ordered = iter(sorted((b for b in m["blocks"] if b["kind"] == "tool_result"), key=order))
+            m["blocks"] = [next(ordered) if b["kind"] == "tool_result" else b for b in m["blocks"]]
+    last_user = -1
+    for i, m in enumerate(msgs):
+        starts = m["role"] == "system" and i > 0
+        if m["role"] == "user":
+            starts = not m["blocks"] or any(b["kind"] == "text" for b in m["blocks"])
+        if starts:
+            last_user = i
+    effective_drop = drop_thinking and not (bool(tools) if has_tools is None else has_tools)
+
+    segs: list[tuple[str, bool]] = [(_DS41_BOS, True)]
+    started_in_think = False
+    for idx, m in enumerate(msgs):
+        role = m["role"]
+        if idx == 0:
+            if thinking or role == "system":
+                segs.append(("<｜System｜>", True))
+            if thinking:
+                segs.append((f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough "
+                             "the reasoning)\n\n", True))
+        if role == "system":
+            if idx > 0:
+                segs.append(("<｜System｜>", True))
+            segs.append((_deepseek41_joined_text(m.get("content")), False))
+            if m.get("_tools"):
+                segs += _dsml_tools_segments(m["_tools"])
+        elif role == "user":
+            segs.append(("<｜User｜>", True))
+            for i, block in enumerate(m["blocks"]):
+                if i:
+                    segs.append(("\n\n", False))
+                if block["kind"] == "tool_result":
+                    segs += [("<tool_result>", True), (block["text"], False), ("</tool_result>", True)]
+                else:
+                    segs.append((block["text"], False))
+        elif role == "latest_reminder":
+            segs.append(("<｜latest_reminder｜>", True))
+            segs.append((_deepseek41_joined_text(m.get("content")), False))
+        else:
+            if thinking and (not effective_drop or idx > last_user):
+                rc = m.get("reasoning_content")
+                segs.append((_render_reasoning(rc if rc is not None else m.get("thinking")), False))
+                segs.append(("</think>", True))
+            segs.append((_deepseek41_joined_text(m.get("content")), False))
+            calls = m.get("tool_calls")
+            if calls:
+                if not isinstance(calls, list):
+                    raise ChatRequestError("tool_calls must be a list on an assistant message")
+                pairs = []
+                for call in calls:
+                    fn = _tool_function(call)
+                    pairs.append((fn["name"], _history_arguments(fn)))
+                segs += _dsml_calls_segments(pairs)
+            if not m.get("wo_eos", False):
+                segs.append((_DS41_EOS, True))
+        last = idx == len(msgs) - 1
+        if (last or msgs[idx + 1]["role"] in ("assistant", "latest_reminder")) and (
+                role == "user" or (role == "system" and idx > 0)):
+            think = thinking and (not effective_drop or idx >= last_user)
+            segs.append(("<｜Assistant｜>" + ("<think>" if think else "</think>"), True))
+            started_in_think = think and last
+    return [s for s in segs if s[0]], [_DS41_EOS], started_in_think
+
+
 def format_chat_segments(
     arch: str,
     messages: list[dict[str, Any]],
@@ -2559,6 +2988,13 @@ def format_chat_segments(
         else:
             num = _resolve_inkling_effort({"reasoning_effort": reasoning_effort})
         return _format_inkling2_segments(messages, num)
+
+    if arch == "deepseek41":
+        # reasoning_effort wins over enable_thinking, as for qwen4exp; drop_thinking keeps the template default.
+        thinking, budget, _ = _resolve_deepseek41_thinking(
+            {"reasoning_effort": reasoning_effort} if reasoning_effort is not None
+            else {"enable_thinking": bool(enable_thinking)})
+        return _format_deepseek41_segments(messages, thinking=thinking, budget=budget)
 
     if arch == "phi3":
         for m in messages:
@@ -2747,6 +3183,8 @@ FP16_KV_ONLY_ARCHS = ("deepseek41",)
 DEEPSEEK41_EP_CARDS = 6
 DEEPSEEK41_MODES = ("lossless", "balanced", "speed")
 DSPARK_SPEC_MAX = 5
+# Wave-21X: prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target) instead of a DSpark --draft.
+DEEPSEEK41_LOOKUP_MAX = 5
 
 
 def gguf_architecture(model_path: str | Path) -> str:
@@ -2783,7 +3221,10 @@ def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[s
 
 def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mtp: int, lookup: int | None,
                              draft: str, spec: int | None) -> None:
-    """b70_engine's deepseek41 launch rules, checked before any worker starts loading 154 GiB of weights."""
+    """b70_engine's deepseek41 launch rules, checked before any worker starts loading 154 GiB of weights.
+
+    Drafting is a DSpark --draft <dspark.gguf> [--spec 1..5], or prompt lookup --lookup 1..5 without --draft
+    (--lookup 0 or omitted leaves it off); never both."""
     for group in card_groups:
         count = len([c for c in group.split(",") if c.strip()])
         if count != DEEPSEEK41_EP_CARDS:
@@ -2793,9 +3234,14 @@ def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mt
         raise ValueError(f"deepseek41 runs one sequence (--slots 1, got {slots})")
     if dflash or mtp > 0:
         raise ValueError(f"deepseek41 has no --dflash or --mtp drafter; use --draft <dspark.gguf> "
-                         f"[--spec 1..{DSPARK_SPEC_MAX}]")
+                         f"[--spec 1..{DSPARK_SPEC_MAX}] or --lookup 1..{DEEPSEEK41_LOOKUP_MAX}")
     if lookup:
-        raise ValueError("deepseek41 has no prompt-lookup drafting (--lookup); use --draft <dspark.gguf>")
+        if isinstance(lookup, bool) or not isinstance(lookup, int) or not 1 <= lookup <= DEEPSEEK41_LOOKUP_MAX:
+            raise ValueError(f"deepseek41 prompt lookup is --lookup 1..{DEEPSEEK41_LOOKUP_MAX} (0 turns it off); "
+                             f"got {lookup!r}")
+        if draft:
+            raise ValueError(f"deepseek41 drafts with either --draft <dspark.gguf> or --lookup 1..{DEEPSEEK41_LOOKUP_MAX},"
+                             " not both")
     if spec is not None:
         if not draft:
             raise ValueError("--spec needs --draft <dspark.gguf> with deepseek41")
@@ -7084,7 +7530,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="MTP speculative draft depth 0..7 (-1 = auto); Qwen4 wide MTP uses depths 1..3 with 2..8 slots")
     ap.add_argument("--lookup", "--prompt-lookup", dest="lookup", type=int, default=None,
                     help="Prompt-lookup n-gram draft depth 0..7 verified by the target model (--slots 1; no --mtp, "
-                         "--dflash or --draft). Omitted defers to B70_PROMPT_LOOKUP; 0 disables explicitly")
+                         "--dflash or --draft; DeepSeek-V4.1 takes 1..5 instead of a DSpark --draft). "
+                         "Omitted defers to B70_PROMPT_LOOKUP; 0 disables explicitly")
     ap.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A)")
     ap.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau")
     ap.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum")
@@ -7603,6 +8050,8 @@ def _check_json_thinking(body: dict) -> None:
                 label = str(switch).strip().lower()
                 if label and _QWEN4_EFFORT_ALIASES.get(label) != "off":
                     raise ChatRequestError(f"Explicit thinking ({key}) is incompatible with structured JSON output")
+        if source.get("thinking_mode") == "thinking":
+            raise ChatRequestError("Explicit thinking (thinking_mode) is incompatible with structured JSON output")
 
 
 class _GenerationClock:
@@ -7888,7 +8337,7 @@ def make_http_handler(
             thinking = (native in NATIVE_THINKING_FAMILIES and
                         not (native == "lfm2" and lfm2_template_opens_think(chat_template or "")))
         else:
-            thinking = arch in INKLING2_ARCHS or (
+            thinking = arch in INKLING2_ARCHS or arch == "deepseek41" or (
                 arch in ("qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in model_name.lower())
         # Images are either converted to text on the primary's helper path
         # or registered on the destination engine. A mixed pool must be safe
@@ -8518,6 +8967,14 @@ def make_http_handler(
                             tools=tool_prompt.inkling_tools,
                             tool_dialect=active_dialect,
                         )
+                    elif eng.arch == "deepseek41":
+                        # Constrained output starts the answer at once: the template's chat mode (</think>).
+                        thinking, budget, drop = ((False, DEEPSEEK41_EFFORT_MAP["high"], True) if json_cmd is not None
+                                                  else _resolve_deepseek41_thinking(req))
+                        segs, stop_strs, started_in_think = _format_deepseek41_segments(
+                            messages, thinking=thinking, budget=budget, drop_thinking=drop,
+                            tools=tool_prompt.dsml_tools, has_tools=bool(req.get("tools")),
+                        )
                     elif eng.arch == "qwen4exp":
                         effort = "off" if json_cmd is not None else _resolve_reasoning_effort(req)
                         segs, stop_strs, started_in_think = format_chat_segments(
@@ -8605,6 +9062,8 @@ def make_http_handler(
                         markers += ['<|"|>', "<|tool_call>", "<tool_call|>", "<|call>", "<call|>"]
                     elif active_dialect == "mistral_deepseek":
                         markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
+                    elif active_dialect == "deepseek_dsml":
+                        markers.append(_DSML)  # each DSML tag is "<" / "</", this token, then plain text
                     for marker in filter(None, markers):
                         ids = encode_chat_segments(tok, [(marker, True)], worker=eng)
                         if len(ids) == 1 and not tok.piece_bytes(ids[0]):

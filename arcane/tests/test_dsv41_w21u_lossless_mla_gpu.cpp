@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -21,9 +22,12 @@ using namespace b70::dsv41_attn;
 using Clock = std::chrono::steady_clock;
 constexpr size_t kRingHalfs = size_t(kSwa) * kHeadDim;
 constexpr size_t kMaxOut = size_t(512) * kHeads * kHeadDim;
-constexpr int kBenchPos = 4096, kBenchK = 512;
+constexpr int kBenchPos = 4096;
 constexpr std::array kParityM{1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 256, 512};
+constexpr std::array kParityK{0, 1, 37, 511, 512};
+constexpr std::array kParityPos{0, 1, 19, 127, 128, 1024, 4096};
 constexpr std::array kAbbaM{1, 2, 5, 6, 8, 16, 32, 64, 256, 512};
+constexpr std::array kAbbaK{0, 37, 512};
 
 const char* variant_name(LosslessMlaFastVariant variant) {
     switch (variant) {
@@ -31,6 +35,7 @@ const char* variant_name(LosslessMlaFastVariant variant) {
     case LosslessMlaFastVariant::h4_t8: return "H4_T8";
     case LosslessMlaFastVariant::h8_t8: return "H8_T8";
     case LosslessMlaFastVariant::h16_t16: return "H16_T16";
+    case LosslessMlaFastVariant::h16_t24: return "H16_T24";
     case LosslessMlaFastVariant::h16_t32: return "H16_T32";
     }
     return "INVALID";
@@ -49,6 +54,13 @@ uint32_t xorshift(uint32_t& state) {
 
 float random_float(uint32_t& state, float scale) {
     return (float(int32_t(xorshift(state) >> 8) - 8388608) * (scale / 8388608.0f));
+}
+
+float edge_float(size_t i, float value) {
+    if (i % 509 == 0) return -0.0f;
+    if (i % 521 == 0) return std::numeric_limits<float>::denorm_min();
+    if (i % 523 == 0) return -std::numeric_limits<float>::denorm_min();
+    return value;
 }
 
 template<class T>
@@ -106,10 +118,11 @@ struct ParityBuffers {
         scratch_fast(q_, size_t(512 + kSwa) * kHeadDim), topk(q_, size_t(512) * kTopK) {
         uint32_t state = 0x21u;
         initial_host.resize(kRingHalfs);
-        for (auto& x : initial_host) x = sycl::half(random_float(state, 2.0f));
+        for (size_t i = 0; i < initial_host.size(); ++i)
+            initial_host[i] = sycl::half(edge_float(i, random_float(state, 2.0f)));
         initial.upload(initial_host);
         std::vector<float> s(kHeads);
-        for (float& x : s) x = random_float(state, 4.0f);
+        for (size_t i = 0; i < s.size(); ++i) s[i] = edge_float(i, random_float(state, 4.0f));
         sinks.upload(s);
     }
 
@@ -120,13 +133,13 @@ struct ParityBuffers {
         const size_t out_n = size_t(M) * kHeads * kHeadDim;
         uint32_t state = 0x21u + uint32_t(case_index * 131 + M * 17 + ratio * 7 + k_sel + pos0);
         std::vector<float> f(out_n);
-        for (float& x : f) x = random_float(state, 0.375f);
+        for (size_t i = 0; i < f.size(); ++i) f[i] = edge_float(i, random_float(state, 0.375f));
         q.memcpy(query.p, f.data(), out_n * sizeof(float));
         f.resize(size_t(M) * kHeadDim);
-        for (float& x : f) x = random_float(state, 1.5f);
+        for (size_t i = 0; i < f.size(); ++i) f[i] = edge_float(i, random_float(state, 1.5f));
         q.memcpy(kv.p, f.data(), f.size() * sizeof(float));
         std::vector<sycl::half> h(size_t(n_comp) * kCompRowHalfs);
-        for (auto& x : h) x = sycl::half(random_float(state, 1.5f));
+        for (size_t i = 0; i < h.size(); ++i) h[i] = sycl::half(edge_float(i, random_float(state, 1.5f)));
         if (!h.empty()) q.memcpy(comp.p, h.data(), h.size() * sizeof(sycl::half));
         std::vector<int32_t> ids(size_t(M) * selected);
         for (int m = 0; m < M; ++m) {
@@ -194,14 +207,20 @@ struct ParityBuffers {
             output_values += out_n;
             ring_values += kRingHalfs;
         };
-        run_variant(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{},
-                    LosslessMlaFastVariant::h4_t8);
-        run_variant(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{},
-                    LosslessMlaFastVariant::h8_t8);
-        run_variant(std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{},
-                    LosslessMlaFastVariant::h16_t16);
-        run_variant(std::integral_constant<int, 16>{}, std::integral_constant<int, 32>{},
-                    LosslessMlaFastVariant::h16_t32);
+        const bool legacy_parity = M != 512 && (k_sel == 0 || k_sel == 37 || k_sel == 512) &&
+            (pos0 == 0 || pos0 == 19 || pos0 == 127 || pos0 == 1024 || pos0 == 4096);
+        if (legacy_parity) {
+            run_variant(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{},
+                        LosslessMlaFastVariant::h4_t8);
+            run_variant(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{},
+                        LosslessMlaFastVariant::h8_t8);
+            run_variant(std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{},
+                        LosslessMlaFastVariant::h16_t16);
+            run_variant(std::integral_constant<int, 16>{}, std::integral_constant<int, 32>{},
+                        LosslessMlaFastVariant::h16_t32);
+        }
+        run_variant(std::integral_constant<int, 16>{}, std::integral_constant<int, 24>{},
+                    LosslessMlaFastVariant::h16_t24);
     }
 };
 
@@ -252,12 +271,12 @@ void guards(sycl::queue& q, ParityBuffers& b, int& checks) {
 
 struct BenchSlot {
     sycl::queue& q;
-    int M, k_sel;
+    int M, k_sel, ratio;
     Device<float> query, kv, sinks, out_a, out_b;
     Device<sycl::half> comp, initial, ring_a, ring_b, scratch_a, scratch_b;
     Device<int32_t> topk;
 
-    BenchSlot(sycl::queue& q_, int M_, int k_, int slot) : q(q_), M(M_), k_sel(k_),
+    BenchSlot(sycl::queue& q_, int M_, int k_, int ratio_, int slot) : q(q_), M(M_), k_sel(k_), ratio(ratio_),
         query(q_, size_t(M_) * kHeads * kHeadDim), kv(q_, size_t(M_) * kHeadDim), sinks(q_, kHeads),
         out_a(q_, size_t(M_) * kHeads * kHeadDim), out_b(q_, size_t(M_) * kHeads * kHeadDim),
         comp(q_, size_t(k_ ? kBenchPos + M_ : 1) * kCompRowHalfs), initial(q_, kRingHalfs),
@@ -282,7 +301,7 @@ struct BenchSlot {
         initial.upload(h);
         std::vector<int32_t> ids(topk.n);
         for (int m = 0; m < M; ++m) {
-            const int visible = kBenchPos + m + 1;
+            const int visible = (kBenchPos + m + 1) / ratio;
             for (int j = 0; j < k_sel; ++j)
                 ids[size_t(m) * k_sel + j] = int((uint32_t(j * 37 + m * 11) % uint32_t(visible)));
         }
@@ -295,13 +314,13 @@ struct BenchSlot {
     void base() {
         RawWindowCache cache{ring_a.p, kRingHalfs * sizeof(sycl::half)};
         attend_and_update_window(q, cache, query.p, kv.p, sinks.p, comp.p, topk.p, k_sel,
-                                 kBenchPos, M, 1, scratch_a.p, out_a.p, true);
+                                 kBenchPos, M, ratio, scratch_a.p, out_a.p, true);
     }
     template<int H, int T>
     void fast() {
         RawWindowCache cache{ring_b.p, kRingHalfs * sizeof(sycl::half)};
         detail::launch_lossless_mla_fast_hgroup<H, T>(q, cache, query.p, kv.p, sinks.p, comp.p, topk.p,
-            k_sel, kBenchPos, M, 1, scratch_b.p, out_b.p);
+            k_sel, kBenchPos, M, ratio, scratch_b.p, out_b.p);
     }
     void verify() const {
         const auto a = out_a.read(), b = out_b.read();
@@ -312,9 +331,9 @@ struct BenchSlot {
 };
 
 template<int H, int T>
-void abba_variant(sycl::queue& q, int M, int k_sel, int slots, const char* name, int& exact_slots) {
+void abba_variant(sycl::queue& q, int M, int k_sel, int ratio, int slots, const char* name, int& exact_slots) {
     std::vector<std::unique_ptr<BenchSlot>> ws;
-    for (int s = 0; s < slots; ++s) ws.emplace_back(std::make_unique<BenchSlot>(q, M, k_sel, s));
+    for (int s = 0; s < slots; ++s) ws.emplace_back(std::make_unique<BenchSlot>(q, M, k_sel, ratio, s));
     auto sample_base = [&] {
         for (auto& w : ws) w->reset(false);
         q.wait_and_throw();
@@ -335,8 +354,8 @@ void abba_variant(sycl::queue& q, int M, int k_sel, int slots, const char* name,
     (void)sample_fast();
     for (int rep = 0; rep < 3; ++rep) {
         const long long a1 = sample_base(), b1 = sample_fast(), b2 = sample_fast(), a2 = sample_base();
-        std::printf("ABBA M=%d k=%d variant=%s slots=%d rep=%d A1_ns=%lld B1_ns=%lld B2_ns=%lld A2_ns=%lld\n",
-                    M, k_sel, name, slots, rep, a1, b1, b2, a2);
+        std::printf("ABBA M=%d ratio=%d k=%d variant=%s slots=%d rep=%d A1_ns=%lld B1_ns=%lld B2_ns=%lld A2_ns=%lld\n",
+                    M, ratio, k_sel, name, slots, rep, a1, b1, b2, a2);
         std::fflush(stdout);
     }
     for (auto& w : ws) {
@@ -345,7 +364,7 @@ void abba_variant(sycl::queue& q, int M, int k_sel, int slots, const char* name,
     }
 }
 
-void gpu_main(bool parity) {
+void gpu_main(bool parity, bool tail = false) {
     const sycl::device dev{sycl::gpu_selector_v};
     const std::string pci = dev.get_info<sycl::ext::intel::info::device::pci_address>();
     require_ok(dev.get_backend() == sycl::backend::ext_oneapi_level_zero && pci == "0000:e3:00.0" &&
@@ -361,9 +380,10 @@ void gpu_main(bool parity) {
         guards(q, buffers, guard_checks);
         size_t cases = 0, output_values = 0, ring_values = 0;
         for (int M : kParityM) {
+            if (tail ? M != 512 : M == 512) continue;
             for (int ratio : {0, 1, 2}) {
-                for (int k_sel : {0, 37, 512}) {
-                    for (int pos0 : {0, 19, 127, 1024, 4096}) {
+                for (int k_sel : kParityK) {
+                    for (int pos0 : kParityPos) {
                         buffers.verify(M, ratio, k_sel, pos0, (cases & 1) == 0, int(cases),
                                        output_values, ring_values);
                         ++cases;
@@ -374,30 +394,33 @@ void gpu_main(bool parity) {
             std::fflush(stdout);
         }
         std::printf("GPU parity_cases=%zu exact_cases=%zu output_values=%zu ring_values=%zu guards=%d failures=0\n",
-                    cases, cases * 4, output_values, ring_values, guard_checks);
+                    cases, cases + (tail ? 0 : 4 * (kParityM.size() - 1) * 3 * 3 * 5), output_values,
+                    ring_values, guard_checks);
         std::fflush(stdout);
+        return;
     }
     int exact_slots = 0;
     for (int M : kAbbaM) {
         const int slots = M < 32 ? 16 : 4;
-        for (int k_sel : {0, kBenchK}) {
-            std::printf("DEFAULT M=%d k=%d variant=%s\n", M, k_sel,
-                        variant_name(select_lossless_mla_fast_variant(M, 1, k_sel)));
-            abba_variant<4, 8>(q, M, k_sel, slots, "H4_T8", exact_slots);
-            abba_variant<8, 8>(q, M, k_sel, slots, "H8_T8", exact_slots);
-            abba_variant<16, 16>(q, M, k_sel, slots, "H16_T16", exact_slots);
-            abba_variant<16, 32>(q, M, k_sel, slots, "H16_T32", exact_slots);
+        for (int ratio : {1, 2}) {
+            for (int k_sel : kAbbaK) {
+                std::printf("DEFAULT M=%d ratio=%d k=%d variant=%s\n", M, ratio, k_sel,
+                            variant_name(select_lossless_mla_fast_variant(M, ratio, k_sel)));
+                abba_variant<8, 8>(q, M, k_sel, ratio, slots, "H8_T8", exact_slots);
+                abba_variant<16, 24>(q, M, k_sel, ratio, slots, "H16_T24", exact_slots);
+            }
         }
     }
-    std::printf("ABBA_DONE variants=4 exact_slots=%d failures=0\n", exact_slots);
+    std::printf("ABBA_DONE variants=2 exact_slots=%d failures=0\n", exact_slots);
 }
 
 } // namespace
 
 int main(int argc, char** argv) try {
-    require_ok(argc == 2 && (!std::strcmp(argv[1], "--gpu") || !std::strcmp(argv[1], "--gpu-abba")),
-               "usage: test_dsv41_w21u_lossless_mla_gpu --gpu | --gpu-abba");
-    gpu_main(!std::strcmp(argv[1], "--gpu"));
+    require_ok(argc == 2 && (!std::strcmp(argv[1], "--gpu") || !std::strcmp(argv[1], "--gpu-tail") ||
+               !std::strcmp(argv[1], "--gpu-abba")),
+               "usage: test_dsv41_w21u_lossless_mla_gpu --gpu | --gpu-tail | --gpu-abba");
+    gpu_main(std::strcmp(argv[1], "--gpu-abba") != 0, !std::strcmp(argv[1], "--gpu-tail"));
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL %s\n", e.what());

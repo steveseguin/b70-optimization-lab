@@ -28,7 +28,7 @@ class TestLocalEngineStage(unittest.TestCase):
         stack.enter_context(mock.patch.object(downloader, "download_file", side_effect=AssertionError("unexpected download")))
         pkg = downloader.INKLING2_RELEASE["asset_name"].removesuffix(".tar.gz")
         self.old = self.home / "engines" / pkg
-        self.build(self.old, b"legacy", native=False)
+        self.build(self.old, b"pinned", native=True)
 
     def build(self, dest, binary, *, native):
         (dest / "bin").mkdir(parents=True)
@@ -63,7 +63,7 @@ class TestLocalEngineStage(unittest.TestCase):
             self.assertEqual(downloader.find_installed_inkling2_engine(), staged)
             self.assertTrue(downloader.inkling_native_serve_supported(staged))
         self.assertEqual(downloader.install_inkling2_release(), self.old)
-        self.assertEqual((self.old / "bin" / "b70_engine").read_bytes(), b"legacy")
+        self.assertEqual((self.old / "bin" / "b70_engine").read_bytes(), b"pinned")
 
     def test_missing_and_invalid_archives_fail_even_with_warm_pinned_release(self):
         missing, invalid = self.root / "missing.tar.gz", self.root / "invalid.tar.gz"
@@ -91,4 +91,4 @@ class TestLocalEngineStage(unittest.TestCase):
         self.assertEqual(downloader.install_inkling2_release(local_tarball=a), path_a)
         self.assertEqual((path_a / "bin/b70_engine").read_bytes(), b"native a")
         self.assertEqual((path_b / "bin/b70_engine").read_bytes(), b"native b")
-        self.assertEqual((self.old / "bin/b70_engine").read_bytes(), b"legacy")
+        self.assertEqual((self.old / "bin/b70_engine").read_bytes(), b"pinned")

@@ -1447,11 +1447,11 @@ int main(int argc, char** argv) {
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--draft <dspark-DeepSeek-V4.1-*.gguf> [--spec 1..5]]   (deepseek41 DSpark; default k=5;\n"
                 "                    lossless: the target verifies every draft; B70_DSV41_DSPARK_PMIN=0..1 confidence cut)\n"
-                "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1)\n"
-                "                    Supported GGUF architectures: deepseek2, glm4moelite, llama, qwen2, qwen3, qwen3moe,\n"
-                "                    phi3, minicpm5, lfm3, lfm2 and lfm2moe.\n"
+                "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1; 0..5 on deepseek41)\n"
+                "                    Supported GGUF architectures: deepseek2, deepseek41, glm4moelite, llama, qwen2, qwen3,\n"
+                "                    qwen3moe, phi3, minicpm5, lfm3, lfm2 and lfm2moe.\n"
                 "                    B70_PROMPT_LOOKUP sets the default depth (0 disables). With --serve, use\n"
-                "                    O prompt_lookup <0..7> or O lookup <0..7> on an empty sequence.\n"
+                "                    O prompt_lookup <k> or O lookup <k> on an empty sequence (0..5 on deepseek41).\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
                 "                    Qwen4 --slots 2..8: --mtp 1..3 enables batched MTP (default off).\n"
                 "                    With --serve: WM B slot:pos:tok:max_new ... returns @@WMTOK <csv per slot> <ms>.\n"
@@ -1876,9 +1876,10 @@ int main(int argc, char** argv) {
     };
 
     const bool lfm = detected_arch == "lfm3" || detected_arch == "lfm2" || detected_arch == "lfm2moe";
-    const bool arch_supports_prompt_lookup = lfm || detected_arch == "deepseek2" || detected_arch == "glm4moelite" ||
-        detected_arch == "llama" || detected_arch == "qwen2" || detected_arch == "qwen3" ||
-        detected_arch == "qwen3moe" || detected_arch == "phi3" || detected_arch == "minicpm5";
+    const bool arch_supports_prompt_lookup = lfm || detected_arch == "deepseek2" || detected_arch == "deepseek41" ||
+        detected_arch == "glm4moelite" || detected_arch == "llama" || detected_arch == "qwen2" ||
+        detected_arch == "qwen3" || detected_arch == "qwen3moe" || detected_arch == "phi3" || detected_arch == "minicpm5";
+    const int max_lookup_k = detected_arch == "deepseek41" ? 5 : 7;
     if (lookup_explicit && lookup_k > 0 && arch_supports_prompt_lookup && slots > 1) {
         std::fprintf(stderr, "ERROR: --lookup requires --slots 1 for architecture '%s'\n", detected_arch.c_str());
         return 2;
@@ -1887,10 +1888,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: --lookup is unsupported for architecture '%s'\n", detected_arch.c_str());
         return 2;
     }
+    if (lookup_explicit && lookup_k > max_lookup_k && arch_supports_prompt_lookup) {
+        std::fprintf(stderr, "ERROR: --lookup must be 0..%d for architecture '%s' (got %d)\n",
+                     max_lookup_k, detected_arch.c_str(), lookup_k);
+        return 2;
+    }
 
     // Inherited lookup is a default, not a new request to enable it for every model.
     // Dense wide serving already leaves lookup off; MLA/LFM enforce their own topology.
-    const int effective_lookup_k = arch_supports_prompt_lookup && slots == 1 ? lookup_k : 0;
+    const int effective_lookup_k = arch_supports_prompt_lookup && slots == 1 ? std::min(lookup_k, max_lookup_k) : 0;
     if (!lookup_explicit && effective_lookup_k > 0 &&
         (mtp_draft > 0 || !dflash_dir.empty() || !draft_path.empty())) {
         std::fprintf(stderr, "ERROR: --lookup cannot be combined with --mtp > 0, --dflash, or --draft\n");
@@ -2153,7 +2159,7 @@ int main(int argc, char** argv) {
         speed_delta_cfg = std::isfinite(speed_delta_cli) ? speed_delta_cli : 0.0f;
         if (!dflash_dir.empty() || (mtp_explicit && mtp_draft != 0)) {
             std::fprintf(stderr, "ERROR: deepseek41 has no --dflash or --mtp drafter; use --draft <dspark.gguf> "
-                                 "[--spec 1..5]\n");
+                                 "[--spec 1..5] or --lookup 1..5\n");
             return 2;
         }
         // Wave-17J: DSpark block drafter (deepseek41_dspark.hpp). Default depth k = 5 (the file's block size).

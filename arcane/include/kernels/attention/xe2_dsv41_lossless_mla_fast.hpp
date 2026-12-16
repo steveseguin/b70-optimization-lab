@@ -81,15 +81,17 @@ struct Dsv41LosslessMlaUpdateRingKernel {
 template<int H_PER_WG, int TILE_J = 8>
 struct Dsv41LosslessMlaHGroupKernel {
     static_assert((H_PER_WG == 4 && TILE_J == 8) || (H_PER_WG == 8 && TILE_J == 8) ||
-                  (H_PER_WG == 16 && (TILE_J == 16 || TILE_J == 32)), "unsupported head/tile group");
-    static constexpr int LOGITS_PER_HEAD = kSwa + kTopK;
+                  (H_PER_WG == 16 && (TILE_J == 16 || TILE_J == 24 || TILE_J == 32)),
+                  "unsupported head/tile group");
+    static constexpr bool REGISTER_LOGITS = H_PER_WG == 16 && TILE_J == 24;
+    static constexpr int LOGITS_PER_HEAD = REGISTER_LOGITS ? TILE_J : kSwa + kTopK;
     static constexpr int SG_PER_HEAD = 16 / H_PER_WG;
     static constexpr size_t SLM_BYTES = size_t(H_PER_WG) * LOGITS_PER_HEAD * sizeof(float) +
                                         size_t(TILE_J) * kHeadDim * sizeof(sycl::half) +
                                         size_t(kTopK) * sizeof(int32_t) +
                                         size_t(H_PER_WG) * (16 + 2) * sizeof(float);
-    static_assert(SLM_BYTES <= 98304, "lossless MLA SLM budget");
-    static_assert(H_PER_WG == 16 || SLM_BYTES <= 32768, "H4/H8 retain the original SLM budget");
+    static_assert(SLM_BYTES <= (H_PER_WG == 16 && !REGISTER_LOGITS ? 98304 : 32768),
+                  "lossless MLA SLM budget");
 
     const float* q_rot;
     const sycl::half* scratch;
@@ -144,17 +146,36 @@ struct Dsv41LosslessMlaHGroupKernel {
             const int id = rows[j - len];
             return id < 0 ? nullptr : comp_rows + size_t(id) * kCompRowHalfs;
         };
+        auto* kv_tile = reinterpret_cast<sycl::half*>(
+            kv_tile_u4.template get_multi_ptr<sycl::access::decorated::no>().get());
         const auto load_tile = [&](int j0, int tile_count) {
+            if constexpr (REGISTER_LOGITS) {
+                static_assert((kHeadDim % 8) == 0 && (kCompRowHalfs % 8) == 0, "uint4 alignment");
+                // Scratch rows (1024 B) and comp_rows (1280 B) are 16-byte aligned; uint4 moves eight FP16 values.
+#pragma unroll
+                for (int i = lane; i < TILE_J * (kHeadDim / 8); i += 256) {
+                    const int jj = i / (kHeadDim / 8), d = (i % (kHeadDim / 8)) * 8;
+                    if (jj < tile_count) {
+                        const auto* v = global_value(j0 + jj);
+                        if (v) {
+                            const auto packed = *reinterpret_cast<const sycl::uint4*>(v + d);
+                            kv_tile_u4[jj * (kHeadDim / 8) + d / 8] = packed;
+                        }
+                    }
+                }
+            } else {
 #pragma unroll 4
-            for (int i = lane; i < TILE_J * kHeadDim; i += 256) {
-                const int jj = i / kHeadDim, d = i % kHeadDim;
-                if (jj < tile_count) {
-                    const auto* v = global_value(j0 + jj);
-                    if (v) kv_tile[jj * kHeadDim + d] = v[d];
+                for (int i = lane; i < TILE_J * kHeadDim; i += 256) {
+                    const int jj = i / kHeadDim, d = i % kHeadDim;
+                    if (jj < tile_count) {
+                        const auto* v = global_value(j0 + jj);
+                        if (v) kv_tile[jj * kHeadDim + d] = v[d];
+                    }
                 }
             }
         };
 
+        float w_reg[REGISTER_LOGITS ? H_PER_WG : 1][3];
         for (int j0 = 0; j0 < count; j0 += TILE_J) {
             const int tile_count = sycl::min(TILE_J, count - j0);
             load_tile(j0, tile_count);
@@ -164,13 +185,28 @@ struct Dsv41LosslessMlaHGroupKernel {
                 float score = detail::neg_inf;
                 if (j < len || rows[j - len] >= 0) {
                     float dot = 0.0f;
-#pragma unroll 4
+#pragma unroll
                     for (int t = 0; t < 32; ++t)
                         dot += q_reg[t] * float(kv_tile[jj * kHeadDim + sg_lane + 16 * t]);
                     score = detail::sum16(sg, dot) * scale;
                 }
-                if (sg_lane == 0) logits[hh * LOGITS_PER_HEAD + j] = score;
+                if (sg_lane == 0) {
+                    const int index = REGISTER_LOGITS ? hh * TILE_J + jj : hh * LOGITS_PER_HEAD + j;
+                    logits[index] = score;
+                }
                 mx = sycl::fmax(mx, score);
+            }
+            if constexpr (REGISTER_LOGITS) {
+                it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                for (int h = 0; h < H_PER_WG; ++h) {
+#pragma unroll
+                    for (int r = 0; r < 3; ++r) {
+                        const int j = lane + r * 256;
+                        if (j >= j0 && j < j0 + tile_count)
+                            w_reg[h][r] = logits[h * TILE_J + j - j0];
+                    }
+                }
             }
             it.barrier(sycl::access::fence_space::local_space);
         }
@@ -187,18 +223,32 @@ struct Dsv41LosslessMlaHGroupKernel {
 
         // Give each head its own partial[16]. This is exactly sum256's two
         // sum16 trees, but all heads share the two required barriers.
+#pragma unroll
         for (int h = 0; h < H_PER_WG; ++h) {
             const float head_max = head_mx[h];
             float sum = 0.0f;
-            for (int j = lane; j < count; j += 256) {
-                const float weight = sycl::exp(logits[h * LOGITS_PER_HEAD + j] - head_max);
-                logits[h * LOGITS_PER_HEAD + j] = weight;
-                sum += weight;
+            if constexpr (REGISTER_LOGITS) {
+#pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    const int j = lane + r * 256;
+                    if (j < count) {
+                        const float weight = sycl::exp(w_reg[h][r] - head_max);
+                        w_reg[h][r] = weight;
+                        sum += weight;
+                    }
+                }
+            } else {
+                for (int j = lane; j < count; j += 256) {
+                    const float weight = sycl::exp(logits[h * LOGITS_PER_HEAD + j] - head_max);
+                    logits[h * LOGITS_PER_HEAD + j] = weight;
+                    sum += weight;
+                }
             }
             const float subtotal = detail::sum16(sg, sum);
             if (sg_lane == 0) max_parts[h * 16 + sg_id] = subtotal;
         }
         it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
         for (int h = 0; h < H_PER_WG; ++h) {
             const float inv = 1.0f / (detail::sum16(sg, max_parts[h * 16 + sg_lane]) +
                                       sycl::exp(sinks[h0 + h] - head_mx[h]));
@@ -211,15 +261,28 @@ struct Dsv41LosslessMlaHGroupKernel {
             const int tile_count = sycl::min(TILE_J, count - j0);
             load_tile(j0, tile_count);
             it.barrier(sycl::access::fence_space::local_space);
+            if constexpr (REGISTER_LOGITS) {
+#pragma unroll
+                for (int h = 0; h < H_PER_WG; ++h) {
+#pragma unroll
+                    for (int r = 0; r < 3; ++r) {
+                        const int j = lane + r * 256;
+                        if (j >= j0 && j < j0 + tile_count)
+                            logits[h * TILE_J + j - j0] = w_reg[h][r];
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
 #pragma unroll
             for (int h = 0; h < H_PER_WG; ++h) {
 #pragma unroll 4
                 for (int jj = 0; jj < tile_count; ++jj) {
                     const int j = j0 + jj;
                     if (j < len || rows[j - len] >= 0) {
-                        lo[h] += logits[h * LOGITS_PER_HEAD + j] * float(kv_tile[jj * kHeadDim + lane]);
-                        hi[h] += logits[h * LOGITS_PER_HEAD + j] *
-                                 float(kv_tile[jj * kHeadDim + lane + 256]);
+                        const float weight = REGISTER_LOGITS ? logits[h * TILE_J + jj]
+                                                             : logits[h * LOGITS_PER_HEAD + j];
+                        lo[h] += weight * float(kv_tile[jj * kHeadDim + lane]);
+                        hi[h] += weight * float(kv_tile[jj * kHeadDim + lane + 256]);
                     }
                 }
             }
@@ -256,7 +319,7 @@ struct Dsv41LosslessMlaHGroupKernel {
     detail::LocalFloats head_mx;
     detail::LocalFloats inv_slm;
     sycl::local_accessor<int32_t, 1> rows;
-    sycl::local_accessor<sycl::half, 1> kv_tile;
+    sycl::local_accessor<sycl::uint4, 1> kv_tile_u4;
 };
 
 template<int H_PER_WG, int TILE_J = 8>
@@ -280,7 +343,7 @@ inline void launch_lossless_mla_fast_hgroup(
                       detail::LocalFloats(H_PER_WG * 16, h), detail::LocalFloats(H_PER_WG, h),
                       detail::LocalFloats(H_PER_WG, h),
                       sycl::local_accessor<int32_t, 1>(kTopK, h),
-                      sycl::local_accessor<sycl::half, 1>(TILE_J * kHeadDim, h)};
+                      sycl::local_accessor<sycl::uint4, 1>(size_t(TILE_J) * (kHeadDim / 8), h)};
         h.parallel_for(sycl::nd_range<1>{size_t(M) * (kHeads / H_PER_WG) * 256, 256}, kernel);
     });
     const int retained = std::min(M, kSwa);
@@ -292,14 +355,15 @@ inline void launch_lossless_mla_fast_hgroup(
 
 } // namespace detail
 
-enum class LosslessMlaFastVariant { none, h4_t8, h8_t8, h16_t16, h16_t32 };
+enum class LosslessMlaFastVariant { none, h4_t8, h8_t8, h16_t16, h16_t24, h16_t32 };
 
-// Card-5 Wave-21V cold-slot ABBA: only H8 at k=512, M=16..512 clears 1.05x.
-// H16_TILE16/32 remain available for exactness/benchmark inspection, not production dispatch.
+// Card-5 Wave-21X two-process cold-slot ABBA: for saturated k_sel == kTopK across ratio in {1, 2},
+// H8_T8 wins M=16 (1.057x-1.102x) and register-logit H16_T24 wins M=32..512 (1.316x-1.410x).
 constexpr LosslessMlaFastVariant select_lossless_mla_fast_variant(int M, int ratio, int k_sel) {
-    if (M < 16 || M > 512 || ratio != 1 || k_sel != kTopK || kHeads % 8 != 0)
+    if (M < 16 || M > 512 || ratio < 1 || ratio > 2 || kHeads % 16 != 0 || k_sel != kTopK)
         return LosslessMlaFastVariant::none;
-    return LosslessMlaFastVariant::h8_t8;
+    if (M == 16) return LosslessMlaFastVariant::h8_t8;
+    return M >= 32 ? LosslessMlaFastVariant::h16_t24 : LosslessMlaFastVariant::none;
 }
 
 inline bool try_launch_attend_and_update_window_lossless_fast(
@@ -322,7 +386,8 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
 #ifdef B70_DSV41_LOSSLESS_MLA_ALL_VARIANTS
     if (variant == LosslessMlaFastVariant::none) return false;
 #else
-    if (variant != LosslessMlaFastVariant::h8_t8) return false;
+    if (variant != LosslessMlaFastVariant::h8_t8 && variant != LosslessMlaFastVariant::h16_t24)
+        return false;
 #endif
     const int selected = ratio ? k_sel : 0;
     const int n_comp = selected ? (pos0 + M) / ratio : 0;
@@ -332,6 +397,10 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
                           {{q_rot_dev, n}, {kv_rot_dev, size_t(M) * kHeadDim}, {attn_sinks_dev, kHeads},
                            {comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
                            {topk_sorted_dev, size_t(M) * selected}});
+    if (variant == LosslessMlaFastVariant::h16_t24 &&
+        (((reinterpret_cast<uintptr_t>(scratch_win_f16) & 15u) != 0) ||
+         (comp_rows_f16 && (reinterpret_cast<uintptr_t>(comp_rows_f16) & 15u) != 0)))
+        return false;
 #ifdef B70_DSV41_LOSSLESS_MLA_ALL_VARIANTS
     switch (variant) {
     case LosslessMlaFastVariant::h4_t8:
@@ -346,6 +415,10 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
         detail::launch_lossless_mla_fast_hgroup<16, 16>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
             comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
         break;
+    case LosslessMlaFastVariant::h16_t24:
+        detail::launch_lossless_mla_fast_hgroup<16, 24>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+            comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+        break;
     case LosslessMlaFastVariant::h16_t32:
         detail::launch_lossless_mla_fast_hgroup<16, 32>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
             comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
@@ -354,8 +427,13 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
         return false;
     }
 #else
-    detail::launch_lossless_mla_fast_hgroup<8, 8>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
-        comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+    if (variant == LosslessMlaFastVariant::h16_t24) {
+        detail::launch_lossless_mla_fast_hgroup<16, 24>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+            comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+    } else {
+        detail::launch_lossless_mla_fast_hgroup<8, 8>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+            comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+    }
 #endif
     return true;
 #endif

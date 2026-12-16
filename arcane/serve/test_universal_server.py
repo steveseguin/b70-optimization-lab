@@ -2830,13 +2830,15 @@ class BuiltinChatTemplateFallbackTest(unittest.TestCase):
         self.assertIn("<tool_call>\n<function={function-name}>", with_tools)
 
 
-def _write_arch_gguf(path: Path, arch: str) -> Path:
+def _write_arch_gguf(path: Path, arch: str, chat_template: str | None = None) -> Path:
     """A metadata-only GGUF v3 header carrying general.architecture (no tensors, no weights)."""
     def pack_str(text: str) -> bytes:
         raw = text.encode("utf-8")
         return len(raw).to_bytes(8, "little") + raw
 
     kvs = [("general.architecture", pack_str(arch)), ("general.name", pack_str(f"Synthetic {arch}"))]
+    if chat_template is not None:
+        kvs.append(("tokenizer.chat_template", pack_str(chat_template)))
     body = b"GGUF" + (3).to_bytes(4, "little") + (0).to_bytes(8, "little") + len(kvs).to_bytes(8, "little")
     for key, value in kvs:
         body += pack_str(key) + (8).to_bytes(4, "little") + value
@@ -2935,7 +2937,10 @@ class DeepSeek41ServingTest(unittest.TestCase):
             (["--replica-cards", "0,1,2;3,4,5"], "exactly 6 cards"),
             ([*self.SIX, "--slots", "2"], "one sequence"),
             ([*self.SIX, "--mtp", "2"], "no --dflash or --mtp"),
-            ([*self.SIX, "--lookup", "2"], "prompt-lookup"),
+            ([*self.SIX, "--lookup", "6"], "--lookup 1..5"),
+            ([*self.SIX, "--lookup", "7"], "--lookup 1..5"),
+            ([*self.SIX, "--lookup", "2", "--draft", draft], "mutually exclusive"),
+            ([*self.SIX, "--lookup", "2", "--spec", "3"], "--spec needs --draft"),
             ([*self.SIX, "--spec", "3"], "--spec needs --draft"),
             ([*self.SIX, "--draft", draft, "--spec", "6"], "--spec must be 1..5"),
         ):
@@ -2991,6 +2996,544 @@ class DeepSeek41ServingTest(unittest.TestCase):
                          ("deepseek41", "balanced", "f16", "dspark", 6, "0,1,2,3,4,5"))
         self.assertEqual(health["draft"], self.draft.name)
         self.assertEqual((health["observed_spec_kind"], health["observed_spec_depth"]), ("dspark", 5))
+
+    def test_lookup_one_to_five_without_draft(self):
+        # Wave-21X: prompt lookup is the alternative to a DSpark --draft; 0 or omitted leaves it off.
+        six = ["0,1,2,3,4,5"]
+        for lookup in (None, 0, 1, 2, 3, 4, 5):
+            with self.subTest(lookup=lookup):
+                server.validate_deepseek41_args(six, 1, "", 0, lookup, "", None)
+                server.validate_deepseek41_args(six, 1, "", -1, lookup, "", None)
+        for lookup in (6, 7, -1, True, "3"):
+            with self.subTest(lookup=lookup), self.assertRaisesRegex(ValueError, r"--lookup 1\.\.5"):
+                server.validate_deepseek41_args(six, 1, "", 0, lookup, "", None)
+        for args, message in (((six, 1, "", 0, 3, str(self.draft), None), "not both"),
+                              ((six, 1, "", 0, 3, "", 3), "--spec needs --draft"),
+                              ((six, 1, "", 2, 3, "", None), "no --dflash or --mtp"),
+                              ((["0,1,2"], 1, "", 0, 3, "", None), "EP=6"),
+                              ((six, 2, "", 0, 3, "", None), "one sequence")):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
+                server.validate_deepseek41_args(*args)
+        for lookup in ("1", "5"):
+            with self.subTest(main_lookup=lookup):
+                kwargs, _ = self._spawn_kwargs(*self.SIX, "--lookup", lookup)
+                self.assertEqual((kwargs["lookup"], kwargs["draft"], kwargs["dflash_spec"], kwargs["kv"]),
+                                 (int(lookup), "", None, "f16"))
+        kwargs, _ = self._spawn_kwargs(*self.SIX, "--mode", "balanced", "--prompt-lookup", "3")
+        self.assertEqual((kwargs["mode"], kwargs["lookup"], kwargs["draft"]), ("balanced", 3, ""))
+
+    def test_lookup_reaches_engine_and_must_be_confirmed(self):
+        ready = (b"@@READY arch=deepseek41 ctx=8192 kv=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=4 mtp_adaptive=0 "
+                 b"tok=1 spec=lookup wide_mtp=0 mode=lossless\n")
+        with (patch.object(server.subprocess, "Popen") as popen,
+              patch.object(server.EngineWorker, "_readline_bytes", side_effect=[b"@@CAP g2=1 lookup=1\n", ready])):
+            worker = server.EngineWorker("/bin/b70_engine", None, 0, "0,1,2,3,4,5", str(self.model), 8192, "f16",
+                                         lookup=4)
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--lookup") + 1], "4")
+        self.assertEqual(cmd[cmd.index("--cards") + 1], "0,1,2,3,4,5")
+        for absent in ("--draft", "--spec", "--mtp", "--dflash"):
+            self.assertNotIn(absent, cmd)
+        self.assertEqual((worker.arch, worker.spec_kind, worker.observed_spec_depth, worker.lookup),
+                         ("deepseek41", "lookup", 4, 4))
+        self.assertEqual(server.spec_label(worker.spec_kind, worker.mtp), "lookup(k=4)")
+        older = b"@@READY arch=deepseek41 ctx=8192 kv=f16 tp=6 slots=1 mtp=0 spec=none mode=lossless\n"
+        with (patch.object(server.subprocess, "Popen"), patch.object(server.EngineWorker, "close") as close,
+              patch.object(server.EngineWorker, "_readline_bytes", side_effect=[older]),
+              self.assertRaisesRegex(RuntimeError, "did not confirm --lookup 4")):
+            server.EngineWorker("/bin/b70_engine", None, 0, "0,1,2,3,4,5", str(self.model), 8192, "f16", lookup=4)
+        close.assert_called_once()
+
+
+# Wave-21X Track C: DeepSeek-V4.1 DSML tool calling and reasoning effort, checked against its chat_template.jinja.
+# The golden strings below were rendered by that template (jinja2, transformers filters, add_generation_prompt=True).
+_DSML_TEMPLATE = ('{%- set DSML = "｜DSML｜" -%}{{- "<" ~ DSML ~ " calls>" -}}'
+                  '{{- "<tool_result>" ~ tc ~ "</tool_result>" -}}{%- set effort_map = {"max": 100} -%}')
+_DS_TOOLS_HEADER = (
+    "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by "
+    'writing a "<｜DSML｜ calls>" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="$TOOL_NAME">\n'
+    '<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n'
+    '</｜DSML｜ invoke>\n<｜DSML｜ invoke name="$TOOL_NAME2">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\n'
+    'String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, '
+    'arrays, objects), pass the value in JSON format and set `string="false"`.\n\nIf thinking_mode is enabled '
+    "(triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls "
+    "or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n"
+    "### Available Tool Schemas\n\n")
+_DS_TOOLS_FOOTER = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
+_DS_EFFORT = "Reasoning Effort: {} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+_DS_WEATHER = {"type": "function", "function": {
+    "name": "get_weather", "description": "Weather by city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}
+_DS_WEATHER_JSON = ('{"name": "get_weather", "description": "Weather by city", "parameters": {"type": "object", '
+                    '"properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}')
+_DS_HISTORY = [
+    {"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather in Paris?"},
+    {"role": "assistant", "content": "", "reasoning_content": "Use the tool.", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "get_weather",
+                                                      "arguments": '{"city": "Paris", "days": 2}'}},
+        {"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Nice"}}}]},
+    {"role": "tool", "tool_call_id": "c2", "content": "rain"},
+    {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
+]
+_DS_HISTORY_PROMPT = (
+    "<｜begin▁of▁sentence｜><｜System｜>" + _DS_EFFORT.format(100) + "Be brief.\n\n" + _DS_TOOLS_HEADER
+    + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER
+    + "<｜User｜>Weather in Paris?<｜Assistant｜><think>Use the tool.</think>\n\n<｜DSML｜ calls>\n"
+    '<｜DSML｜ invoke name="get_weather">\n<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>\n'
+    '<｜DSML｜ parameter name="days" string="false">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+    '<｜DSML｜ invoke name="get_weather">\n<｜DSML｜ parameter name="city" string="true">Nice</｜DSML｜ parameter>\n'
+    "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
+    "<｜User｜><tool_result>sunny</tool_result>\n\n<tool_result>rain</tool_result><｜Assistant｜><think>")
+_DS_CALL_TEXT = (
+    "<｜DSML｜ calls>\n"
+    '<｜DSML｜ invoke name="get_weather">\n'
+    '<｜DSML｜ parameter name="city" string="true">Zürich</｜DSML｜ parameter>\n'
+    '<｜DSML｜ parameter name="days" string="false">2</｜DSML｜ parameter>\n'
+    "</｜DSML｜ invoke>\n"
+    "</｜DSML｜ calls>")
+
+
+def _ds41_prompt(messages, req, dialect="deepseek_dsml", arch="deepseek41"):
+    """The serving path for one chat request: ToolPrompt, then the DeepSeek-V4.1 formatter, then marker splicing."""
+    tool_prompt = server.ToolPrompt(dialect, _DSML_TEMPLATE)
+    prepared = tool_prompt.prepare(req, messages, native=False, arch=arch)
+    thinking, budget, drop = server._resolve_deepseek41_thinking(req)
+    segs, stops, started = server._format_deepseek41_segments(
+        prepared, thinking=thinking, budget=budget, drop_thinking=drop, tools=tool_prompt.dsml_tools,
+        has_tools=bool(req.get("tools")))
+    return tool_prompt.segments(segs), stops, started, tool_prompt
+
+
+def _dsml_run(chunks, finish_reason="stop", tools=(_DS_WEATHER,)):
+    """Feed text chunks through one ToolCallParser; return (content deltas, decoded calls, warning)."""
+    parser = server.ToolCallParser("deepseek_dsml", _DSML_TEMPLATE, list(tools) if tools is not None else None)
+    deltas = [d for chunk in chunks for d in parser.feed(chunk)] + parser.finish(finish_reason)
+    content = [d["content"] for d in deltas if "content" in d]
+    calls = [c for d in deltas for c in d.get("tool_calls", [])]
+    return content, calls, parser.warning()
+
+
+class DeepSeekDsmlDialectTest(unittest.TestCase):
+    def test_auto_detects_dsml_from_template_gguf_and_cli(self):
+        self.assertEqual(server._DSML, "｜DSML｜")  # fullwidth vertical bars, not ASCII |
+        self.assertEqual(server.detect_tool_dialect(_DSML_TEMPLATE), "deepseek_dsml")
+        # DSML wins over any other grammar the same template happens to mention.
+        for extra in ("<tool_call>", "[TOOL_CALLS]", "<｜tool▁call▁begin｜>", "<|im_start|> tools"):
+            with self.subTest(extra=extra):
+                self.assertEqual(server.detect_tool_dialect(_DSML_TEMPLATE + extra), "deepseek_dsml")
+        for template, dialect in (("<｜tool▁call▁begin｜>function<｜tool▁sep｜>", "mistral_deepseek"),
+                                  ("<tool_call>", "chatml_qwen"), ("|DSML|", "none"), ("", "none")):
+            with self.subTest(template=template):
+                self.assertEqual(server.detect_tool_dialect(template), dialect)
+        self.assertEqual(server.tool_markers("deepseek_dsml", _DSML_TEMPLATE),
+                         ("<｜DSML｜ calls>", "</｜DSML｜ calls>"))
+        self.assertIn("deepseek_dsml", server.TOOL_DIALECT_CHOICES)
+        args = server.build_arg_parser().parse_args(
+            ["--engine-bin", "fake", "--model", "m.gguf", "--tool-dialect", "deepseek_dsml"])
+        self.assertEqual(args.tool_dialect, "deepseek_dsml")
+        with tempfile.TemporaryDirectory() as tmp:
+            gguf = _write_arch_gguf(Path(tmp) / "DeepSeek-V4.1-Flash.gguf", "deepseek41", _DSML_TEMPLATE)
+            template = server.read_model_chat_template(gguf)
+            self.assertEqual(template, _DSML_TEMPLATE)
+            self.assertEqual(server.detect_tool_dialect(template), "deepseek_dsml")
+
+    def test_tool_schema_history_and_tool_results_render_exactly(self):
+        req = {"messages": _DS_HISTORY, "tools": [_DS_WEATHER], "reasoning_effort": "max"}
+        segs, stops, started, tool_prompt = _ds41_prompt(_DS_HISTORY, req)
+        self.assertEqual("".join(text for text, _ in segs), _DS_HISTORY_PROMPT)
+        self.assertEqual((stops, started), (["<｜end▁of▁sentence｜>"], True))
+        self.assertEqual(tool_prompt.dsml_tools, [_DS_WEATHER])
+        self.assertEqual([t["function"]["name"] for t in tool_prompt.call_tools], ["get_weather"])
+        # Request text (messages, schema JSON, parameter names and values) is never encoded with special tokens;
+        # the template's own text (DSML framing, tool instructions, role tokens) always is.
+        self.assertEqual([text for text, special in segs if not special],
+                         ["Be brief.", _DS_WEATHER_JSON, "Weather in Paris?", "Use the tool.", "city", "Paris",
+                          "days", "2", "city", "Nice", "sunny", "\n\n", "rain"])
+        self.assertIn(("\n\n" + _DS_TOOLS_HEADER, True), segs)
+        self.assertIn(('<｜DSML｜ invoke name="get_weather">\n', True), segs)
+        # Every value type of the template's tojson, and an assistant answer with no tool list declared.
+        args = {"s": "x y", "n": -3, "f": 1.5, "b": False, "z": None, "l": [1, "é"], "o": {"k": [True]}}
+        history = [{"role": "user", "content": "Go"},
+                   {"role": "assistant", "content": "Done.", "tool_calls": [
+                       {"type": "function", "function": {"name": "act", "arguments": json.dumps(args)}}]},
+                   {"role": "tool", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]
+        segs, _, started, _ = _ds41_prompt(history, {"chat_template_kwargs": {"thinking_mode": "chat"}})
+        self.assertEqual("".join(t for t, _ in segs), (
+            "<｜begin▁of▁sentence｜><｜User｜>Go<｜Assistant｜></think>Done.\n\n<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="act">\n'
+            '<｜DSML｜ parameter name="s" string="true">x y</｜DSML｜ parameter>\n'
+            '<｜DSML｜ parameter name="n" string="false">-3</｜DSML｜ parameter>\n'
+            '<｜DSML｜ parameter name="f" string="false">1.5</｜DSML｜ parameter>\n'
+            '<｜DSML｜ parameter name="b" string="false">false</｜DSML｜ parameter>\n'
+            '<｜DSML｜ parameter name="z" string="false">null</｜DSML｜ parameter>\n'
+            '<｜DSML｜ parameter name="l" string="false">[1, "é"]</｜DSML｜ parameter>\n'
+            '<｜DSML｜ parameter name="o" string="false">{"k": [true]}</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>a\n\nb</tool_result>"
+            "<｜Assistant｜></think>"))
+        self.assertFalse(started)
+
+    def test_tools_without_system_message_and_tool_choice(self):
+        user = [{"role": "user", "content": "Hi"}]
+        segs, _, _, tool_prompt = _ds41_prompt(user, {"tools": [_DS_WEATHER]})
+        self.assertEqual("".join(t for t, _ in segs), (
+            "<｜begin▁of▁sentence｜><｜System｜>" + _DS_EFFORT.format(75) + "\n\n" + _DS_TOOLS_HEADER
+            + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER + "<｜User｜>Hi<｜Assistant｜><think>"))
+        # The template has no tool_choice. auto (the default) adds nothing; other choices add one sentence.
+        for choice, sentence, callable_names in (
+                ("required", "Call at least one of the listed functions.", ["get_weather"]),
+                (_DS_WEATHER, "Call the function get_weather.", ["get_weather"]),
+                ("none", "Answer directly without calling a function.", [])):
+            for system in ([], [{"role": "system", "content": "Be brief."}]):
+                with self.subTest(choice=choice, system=system):
+                    req = {"tools": [_DS_WEATHER], "tool_choice": choice, "reasoning_effort": "none"}
+                    segs, _, started, tool_prompt = _ds41_prompt(system + user, req)
+                    lead = "Be brief.\n\n" if system else ""
+                    self.assertEqual("".join(t for t, _ in segs), (
+                        "<｜begin▁of▁sentence｜><｜System｜>" + lead + sentence + "\n\n" + _DS_TOOLS_HEADER
+                        + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER + "<｜User｜>Hi<｜Assistant｜></think>"))
+                    self.assertFalse(started)
+                    self.assertEqual([t["function"]["name"] for t in tool_prompt.call_tools], callable_names)
+        with self.assertRaisesRegex(server.ChatRequestError, "namespaces"):
+            _ds41_prompt(user, {"tools": [{**_DS_WEATHER, "namespace": "weather"}]})
+
+    def test_other_architectures_get_dsml_text_as_markers(self):
+        req = {"messages": _DS_HISTORY, "tools": [_DS_WEATHER]}
+        tool_prompt = server.ToolPrompt("deepseek_dsml", _DSML_TEMPLATE)
+        prepared = tool_prompt.prepare(req, _DS_HISTORY, native=False, arch="qwen35")
+        self.assertEqual([m["role"] for m in prepared], ["system", "user", "assistant", "user", "user"])
+        self.assertFalse(tool_prompt.dsml_tools)
+        segs, _, _ = server.format_chat_segments("qwen35", prepared)
+        segs = tool_prompt.segments(segs)
+        text = "".join(t for t, _ in segs)
+        self.assertIn("Be brief.\n\n" + _DS_TOOLS_HEADER + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER, text)
+        self.assertIn('\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n'
+                      '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>', text)
+        self.assertIn("<tool_result>rain</tool_result>", text)
+        self.assertIn("<tool_result>sunny</tool_result>", text)
+        self.assertNotIn('"tool_call_id"', text)  # the template's bare tool_result, no JSON envelope
+        self.assertIn(("<tool_result>", True), segs)
+        self.assertIn(("\n\n" + _DS_TOOLS_HEADER, True), segs)
+        self.assertFalse(any("Paris" in t for t, special in segs if special))
+
+    def test_parser_decodes_string_true_raw_and_string_false_json(self):
+        def param(name, value, string="true"):
+            attr = "" if string is None else f' string="{string}"'
+            return f'<｜DSML｜ parameter name="{name}"{attr}>{value}</｜DSML｜ parameter>'
+
+        params = [param("s1", "  007 "), param("s2", "true"), param("s3", "line1\n<b>x</b>\n"), param("s4", ""),
+                  param("n", "3", "false"), param("f", " 2.5 ", "false"), param("b", "false", "false"),
+                  param("z", "null", "false"), param("l", '[1, "a"]', "false"), param("o", '{"k": {"v": 1}}', "false"),
+                  param("bad", "{oops", "false"), param("nan", "NaN", "false"), param("inf", "1e999", "false"),
+                  param("days", "7", None), param("city", "7", None)]
+        body = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n' + "\n".join(params) + \
+               "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        content, calls, warning = _dsml_run([body])
+        self.assertEqual((content, warning), ([], None))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {
+            "s1": "  007 ", "s2": "true", "s3": "line1\n<b>x</b>\n", "s4": "", "n": 3, "f": 2.5, "b": False,
+            "z": None, "l": [1, "a"], "o": {"k": {"v": 1}}, "bad": "{oops", "nan": "NaN", "inf": "1e999",
+            "days": 7, "city": "7"})  # no attribute: the declared schema (integer / string) decides
+        # Several invokes in one frame, an empty argument list, and unicode names of parameters.
+        two = ('<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n\n</｜DSML｜ invoke>\n'
+               '<｜DSML｜ invoke name="get_weather">\n' + param("città", "Zürich") + "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>")
+        _, calls, _ = _dsml_run([two])
+        self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls], [{}, {"città": "Zürich"}])
+        self.assertEqual([c["index"] for c in calls], [0, 1])
+        self.assertEqual(len({c["id"] for c in calls}), 2)
+
+    def test_malformed_frames_return_as_text_with_warning(self):
+        head, tail = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n', "\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        ok = '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>'
+        body_ascii = (head + ok + tail).replace("｜", "|")
+        for name, body in (
+                ("duplicate", head + ok + "\n" + ok + tail),
+                ("unclosed parameter", head + '<｜DSML｜ parameter name="city" string="true">Paris' + tail),
+                ("text between", head + ok + "\nstray" + tail),
+                ("unknown string flag", head + ok.replace('"true"', '"maybe"') + tail),
+                ("unclosed invoke", head + ok + "\n</｜DSML｜ calls>"),
+                ("empty frame", "<｜DSML｜ calls>\n</｜DSML｜ calls>"),
+                ("bad invoke", '<｜DSML｜ calls>\n<｜DSML｜ invoke nam="x">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'),
+                ("ascii bars", body_ascii)):
+            with self.subTest(name=name):
+                content, calls, warning = _dsml_run([body])
+                self.assertEqual(calls, [])
+                self.assertEqual("".join(content), body)
+                if name != "ascii bars":  # not a DSML frame at all: plain text, nothing to warn about
+                    self.assertIn("could not be decoded", warning)
+        self.assertNotIn("｜", body_ascii)
+        # An undeclared function is filtered, a declared one in the same frame survives.
+        other = head.replace("get_weather", "rm_rf") + ok + tail
+        content, calls, warning = _dsml_run([other])
+        self.assertEqual((calls, "".join(content)), ([], other))
+        self.assertIn("excluded", warning)
+
+    def test_streaming_splits_leave_no_partial_tag_residue(self):
+        text = "Sure.\n\n" + _DS_CALL_TEXT
+        expected = {"city": "Zürich", "days": 2}
+        splits = [[text[:i], text[i:]] for i in range(1, len(text))]
+        splits += [list(text), [text[i:i + 3] for i in range(0, len(text), 3)], [text]]
+        for chunks in splits:
+            content, calls, warning = _dsml_run(chunks)
+            self.assertEqual("".join(content), "Sure.\n\n", chunks)
+            self.assertFalse(any("<" in piece or "｜" in piece for piece in content), chunks)
+            self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls], [expected], chunks)
+            self.assertIsNone(warning)
+        # A lookalike prefix that never becomes a frame is released verbatim at the end.
+        for chunks in (["x <｜DSML｜ call"], list("x <｜DSML｜ call"), ["a < b </｜DSML｜ calls> c"]):
+            content, calls, _ = _dsml_run(chunks)
+            self.assertEqual(("".join(content), calls), ("".join(chunks), []))
+
+    def test_unclosed_frame_decodes_only_on_a_natural_stop(self):
+        open_frame = _DS_CALL_TEXT[:-len("</｜DSML｜ calls>")]
+        for finish in ("stop", None):
+            content, calls, warning = _dsml_run(list(open_frame), finish)
+            self.assertEqual((content, warning), ([], None))
+            self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls], [{"city": "Zürich", "days": 2}])
+        content, calls, _ = _dsml_run(list(open_frame), "length")
+        self.assertEqual((calls, "".join(content)), ([], open_frame))
+        cut = open_frame[:-len("</｜DSML｜ invoke>\n")]
+        content, calls, warning = _dsml_run([cut], "stop")
+        self.assertEqual((calls, "".join(content)), ([], cut))
+        self.assertIn("could not be decoded", warning)
+
+    def test_think_split_then_dsml_parse_in_every_chunking(self):
+        # The streaming handler's order: ThinkStreamSplitter first, then the tool parser on the answer part.
+        text = "Weather needs a lookup.</think>\n\n" + _DS_CALL_TEXT
+        for size in (1, 2, 3, 5, 8, len(text)):
+            splitter = server.ThinkStreamSplitter(True)
+            parser = server.ToolCallParser("deepseek_dsml", _DSML_TEMPLATE, [_DS_WEATHER])
+            reasoning, deltas = [], []
+            for i in range(0, len(text), size):
+                rc, answer = splitter.push(text[i:i + size])
+                reasoning.append(rc)
+                deltas += parser.feed(answer)
+            rc, answer = splitter.flush()
+            reasoning.append(rc)
+            deltas += parser.feed(answer) + parser.finish("stop")
+            with self.subTest(size=size):
+                self.assertEqual("".join(reasoning), "Weather needs a lookup.")
+                self.assertEqual("".join(d.get("content", "") for d in deltas), "")
+                calls = [c for d in deltas for c in d.get("tool_calls", [])]
+                self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls],
+                                 [{"city": "Zürich", "days": 2}])
+
+
+class DeepSeek41ReasoningEffortTest(unittest.TestCase):
+    """chat_template.jinja: effort_map none/minimal/low/medium/high/xhigh/max -> 75/50/50/75/75/75/100, or 1..100."""
+
+    def test_named_levels_and_integers_follow_the_template_map(self):
+        expected = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
+        self.assertEqual(server.DEEPSEEK41_EFFORT_MAP, expected)
+        for name, budget in expected.items():
+            for raw in (name, name.upper(), f" {name} "):
+                with self.subTest(raw=raw):
+                    self.assertEqual(server._deepseek41_effort(raw), (name, budget))
+        for n in range(1, 101):
+            self.assertEqual(server._deepseek41_effort(n), (None, n))
+            self.assertEqual(server._deepseek41_effort(str(n)), (None, n))
+        for raw in (None, "", "  "):
+            self.assertEqual(server._deepseek41_effort(raw), ("high", 75))
+        for raw in ("off", "disabled"):
+            self.assertEqual(server._deepseek41_effort(raw), ("none", 75))
+        for raw in (0, 101, -5, 50.5, 75.0, True, False, "ultra", "0", "101", "1e2", "0x10", "٣", "1" * 5000, [], {}):
+            with self.subTest(raw=raw if not isinstance(raw, str) or len(raw) < 10 else "long"), \
+                    self.assertRaisesRegex(server.ChatRequestError, "integer 1..100"):
+                server._deepseek41_effort(raw)
+
+    def test_thinking_switch_precedence(self):
+        ctk = lambda **kw: {"chat_template_kwargs": kw}  # noqa: E731
+        for req, expected in (
+                ({}, (True, 75, True)),
+                ({"reasoning_effort": "none"}, (False, 75, True)),
+                ({"reasoning_effort": "minimal"}, (True, 50, True)),
+                ({"reasoning_effort": "max"}, (True, 100, True)),
+                ({"reasoning_effort": 7}, (True, 7, True)),
+                ({"reasoning": {"effort": "low"}}, (True, 50, True)),
+                ({"reasoning_effort": "max", "reasoning": {"effort": "low"}}, (True, 100, True)),
+                ({**ctk(reasoning_effort=20), "reasoning_effort": "max"}, (True, 20, True)),
+                (ctk(thinking_mode="chat"), (False, 75, True)),
+                ({**ctk(thinking_mode="thinking", thinking=False), "reasoning_effort": "none"}, (True, 75, True)),
+                ({**ctk(thinking=True), "reasoning_effort": "none"}, (True, 75, True)),
+                ({**ctk(thinking=False, enable_thinking=True)}, (False, 75, True)),
+                ({**ctk(enable_thinking="false"), "enable_thinking": True}, (False, 75, True)),
+                ({"thinking": {"type": "disabled"}}, (False, 75, True)),
+                ({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}, (True, 75, True)),
+                ({"thinking": False, "enable_thinking": True}, (False, 75, True)),
+                ({"enable_thinking": False, "reasoning_effort": "max"}, (False, 100, True)),
+                ({"enable_thinking": True, "reasoning_effort": "none"}, (True, 75, True)),
+                (ctk(drop_thinking=False), (True, 75, False)),
+                (ctk(drop_thinking="true", reasoning_effort="xhigh"), (True, 75, True)),
+        ):
+            with self.subTest(req=req):
+                self.assertEqual(server._resolve_deepseek41_thinking(req), expected)
+        for req, message in ((ctk(thinking_mode="fast"), "thinking_mode"), (ctk(thinking="maybe"), "boolean"),
+                             ({"thinking": {"type": "on"}}, "thinking.type"), (ctk(drop_thinking=2), "boolean"),
+                             ({"reasoning_effort": 0}, "integer 1..100"), ({"reasoning": {"effort": 101}}, "1..100")):
+            with self.subTest(req=req), self.assertRaisesRegex(server.ChatRequestError, message):
+                server._resolve_deepseek41_thinking(req)
+
+    def test_prompts_for_effort_thinking_and_dropped_reasoning(self):
+        user = [{"role": "user", "content": "Hi"}]
+        bos = "<｜begin▁of▁sentence｜>"
+        for req, prompt in (
+                ({"reasoning_effort": 42}, bos + "<｜System｜>" + _DS_EFFORT.format(42) + "<｜User｜>Hi<｜Assistant｜><think>"),
+                ({"reasoning_effort": "none"}, bos + "<｜User｜>Hi<｜Assistant｜></think>"),
+                ({}, bos + "<｜System｜>" + _DS_EFFORT.format(75) + "<｜User｜>Hi<｜Assistant｜><think>")):
+            segs, _, started, _ = _ds41_prompt(user, req, dialect="off")
+            self.assertEqual(("".join(t for t, _ in segs), started), (prompt, prompt.endswith("<think>")))
+        turns = [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1", "reasoning_content": "r1"},
+                 {"role": "user", "content": "q2"}]
+        head = bos + "<｜System｜>" + _DS_EFFORT.format(75)
+        for req, prompt in (
+                ({}, head + "<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>"),
+                ({"chat_template_kwargs": {"drop_thinking": False}},
+                 head + "<｜User｜>q1<｜Assistant｜><think>r1</think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>"),
+                ({"enable_thinking": False},
+                 bos + "<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜></think>")):
+            with self.subTest(req=req):
+                segs, _, _, _ = _ds41_prompt(turns, req, dialect="off")
+                self.assertEqual("".join(t for t, _ in segs), prompt)
+        # format_chat_segments: reasoning_effort wins over enable_thinking, as for qwen4exp.
+        for kwargs, prompt in (({}, bos + "<｜User｜>Hi<｜Assistant｜></think>"),
+                               ({"enable_thinking": True}, head + "<｜User｜>Hi<｜Assistant｜><think>"),
+                               ({"reasoning_effort": "max"},
+                                bos + "<｜System｜>" + _DS_EFFORT.format(100) + "<｜User｜>Hi<｜Assistant｜><think>"),
+                               ({"enable_thinking": True, "reasoning_effort": "none"},
+                                bos + "<｜User｜>Hi<｜Assistant｜></think>")):
+            with self.subTest(kwargs=kwargs):
+                segs, stops, _ = server.format_chat_segments("deepseek41", user, "DeepSeek-V4.1-Flash", **kwargs)
+                self.assertEqual(("".join(t for t, _ in segs), stops), (prompt, ["<｜end▁of▁sentence｜>"]))
+
+    def test_other_templates_keep_their_effort_rules(self):
+        user = [{"role": "user", "content": "Hi"}]
+        segs, _, started = server.format_chat_segments("qwen4exp", user, reasoning_effort="max")
+        self.assertIn("system\nReasoning effort is set to xhigh.", "".join(t for t, _ in segs))
+        self.assertTrue(started)
+        self.assertEqual(server._resolve_reasoning_effort({"reasoning_effort": "medium"}), "high")
+        self.assertEqual(server._resolve_reasoning_effort({}), "off")
+        self.assertEqual(server._resolve_inkling_effort({"reasoning_effort": "max"}), 0.99)
+        self.assertEqual(server._resolve_inkling_effort({"reasoning_effort": 0.5}), 0.5)
+        self.assertFalse(server._resolve_thinking("deepseek41", {"reasoning_effort": "high"}, "m"))
+        segs, _, _ = server.format_chat_segments("qwen35", user, enable_thinking=False)
+        self.assertEqual(segs[-2:], [("</think>", True), ("\n\n", False)])
+        segs, stops, _ = server.format_chat_segments("qwen2", user, "DeepSeek-R1-Distill-Qwen-7B")
+        self.assertEqual((segs[0], stops), (("<｜User｜>", True), ["<｜end▁of▁sentence｜>"]))
+        self.assertEqual(server.format_chat_segments("gemma4", user)[0][0], ("<bos>", True))
+
+
+class DeepSeek41HttpTest(unittest.TestCase):
+    """deepseek41 over real HTTP with a byte vocabulary: every UTF-8 byte (｜ is three) is its own token."""
+
+    setUp_base = SingleSlotServerTest.setUp
+    _reply = SingleSlotServerTest._reply
+    _start_http = SingleSlotServerTest._start_http
+    _request = SingleSlotServerTest._request
+    _generate_text = SingleSlotServerTest._generate_text
+
+    def setUp(self):
+        self.setUp_base()
+        self.engine.arch, self.engine.ctx = "deepseek41", 8192  # byte tokens: the tool list alone is ~1.3K
+        for key, value in (("mode", "lossless"), ("kv", "f16"), ("tp", 6), ("mtp", 0), ("mtp_adaptive", False),
+                           ("mtp_tau", None), ("mtp_tau_cum", None), ("spec_kind", "none"), ("dflash_spec", None),
+                           ("observed_spec_kind", "none"), ("observed_spec_depth", 0)):
+            setattr(self.engine, key, value)
+        self._start_http(chat_template=_DSML_TEMPLATE)
+
+    def _chat(self, body, stream):
+        self.prompt = None
+        status, raw, _ = self._request("/v1/chat/completions", {**body, "stream": stream})
+        self.assertEqual(status, 200, raw)
+        prompt = bytes(int(i) for i in self.prompt).decode("utf-8")
+        if not stream:
+            choice = json.loads(raw)["choices"][0]
+            return prompt, [choice["message"]], choice["finish_reason"]
+        choices = [json.loads(line[6:])["choices"][0] for line in raw.splitlines() if line.startswith(b"data: {")]
+        self.assertTrue(raw.endswith(b"data: [DONE]\n\n"))
+        return prompt, [c["delta"] for c in choices], choices[-1]["finish_reason"]
+
+    def test_think_and_dsml_tool_call_stream_and_nonstream(self):
+        self._generate_text("Weather needs a lookup.</think>\n\n" + _DS_CALL_TEXT)
+        body = {"messages": [{"role": "user", "content": "Weather in Zürich?"}], "tools": [_DS_WEATHER],
+                "reasoning_effort": "low"}
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                prompt, parts, finish = self._chat(body, stream)
+                self.assertEqual(prompt, "<｜begin▁of▁sentence｜><｜System｜>" + _DS_EFFORT.format(50) + "\n\n"
+                                 + _DS_TOOLS_HEADER + _DS_WEATHER_JSON + _DS_TOOLS_FOOTER
+                                 + "<｜User｜>Weather in Zürich?<｜Assistant｜><think>")
+                self.assertEqual(finish, "tool_calls")
+                self.assertEqual("".join(p.get("reasoning_content") or "" for p in parts), "Weather needs a lookup.")
+                self.assertEqual("".join(p.get("content") or "" for p in parts), "")
+                for part in parts:
+                    for key in ("reasoning_content", "content"):
+                        self.assertFalse(any(mark in (part.get(key) or "") for mark in ("<", "｜", "think>")), part)
+                calls = [c for p in parts for c in p.get("tool_calls", [])]
+                self.assertEqual([(c["type"], c["function"]["name"]) for c in calls], [("function", "get_weather")])
+                self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Zürich", "days": 2})
+                if stream:
+                    self.assertEqual(calls[0]["index"], 0)
+                else:
+                    self.assertIsNone(parts[0]["content"])
+
+    def test_tool_history_round_trip_and_plain_answer(self):
+        self._generate_text("It is sunny.")
+        body = {"messages": _DS_HISTORY, "tools": [_DS_WEATHER], "reasoning_effort": "max",
+                "chat_template_kwargs": {"thinking_mode": "chat"}}
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                prompt, parts, finish = self._chat(body, stream)
+                expected = _DS_HISTORY_PROMPT.replace(_DS_EFFORT.format(100), "").replace(
+                    "<think>Use the tool.</think>", "</think>")
+                self.assertEqual(prompt, expected[:-len("<think>")] + "</think>")
+                self.assertEqual(finish, "stop")
+                self.assertEqual("".join(p.get("content") or "" for p in parts), "It is sunny.")
+                self.assertFalse(any(p.get("reasoning_content") for p in parts))
+                self.assertFalse(any(p.get("tool_calls") for p in parts))
+
+    def test_reasoning_effort_levels_reach_the_prompt(self):
+        self._generate_text("ok</think>Hello")
+        bos, think = "<｜begin▁of▁sentence｜>", "<｜User｜>Hi<｜Assistant｜><think>"
+        cases = [({"reasoning_effort": level}, budget) for level, budget in server.DEEPSEEK41_EFFORT_MAP.items()
+                 if level != "none"]
+        cases += [({"reasoning_effort": n}, n) for n in (1, 37, 100)]
+        cases += [({}, 75), ({"reasoning": {"effort": "max"}}, 100),
+                  ({"reasoning_effort": "none", "chat_template_kwargs": {"thinking": True}}, 75)]
+        for fields, budget in cases:
+            with self.subTest(fields=fields):
+                prompt, parts, _ = self._chat({"messages": [{"role": "user", "content": "Hi"}], **fields}, False)
+                self.assertEqual(prompt, bos + "<｜System｜>" + _DS_EFFORT.format(budget) + think)
+                self.assertEqual((parts[0]["reasoning_content"], parts[0]["content"]), ("ok", "Hello"))
+        self._generate_text("Hello")
+        for fields in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"thinking_mode": "chat"}},
+                       {"enable_thinking": False, "reasoning_effort": "high"}, {"thinking": {"type": "disabled"}}):
+            for stream in (False, True):
+                with self.subTest(fields=fields, stream=stream):
+                    prompt, parts, _ = self._chat({"messages": [{"role": "user", "content": "Hi"}], **fields}, stream)
+                    self.assertEqual(prompt, bos + "<｜User｜>Hi<｜Assistant｜></think>")
+                    self.assertEqual("".join(p.get("content") or "" for p in parts), "Hello")
+                    self.assertFalse(any(p.get("reasoning_content") for p in parts))
+        before = len(self.commands)
+        for bad in (0, 101, 50.5, True, "ultra"):
+            with self.subTest(bad=bad):
+                status, raw, _ = self._request("/v1/chat/completions", {
+                    "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": bad})
+                self.assertEqual(status, 400, raw)
+                self.assertEqual(json.loads(raw)["error"]["type"], "invalid_request_error")
+        status, hraw, _ = self._request("/health", b"", method="GET")
+        self.assertEqual(status, 200, hraw)
+        health = json.loads(hraw)
+        self.assertTrue(health["client_capabilities"]["thinking_control"], health["client_capabilities"])
+        self.assertEqual(health["tool_dialect"], "deepseek_dsml")
+        status, jraw, _ = self._request("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"thinking_mode": "thinking"},
+        })
+        self.assertEqual(status, 400, jraw)
+        self.assertEqual(json.loads(jraw)["error"]["type"], "invalid_request_error")
+        self.assertFalse(any(c.startswith((b"F", b"G")) for c in self.commands[before:]))
 
 
 if __name__ == "__main__":

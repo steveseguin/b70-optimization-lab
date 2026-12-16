@@ -1,0 +1,369 @@
+// Host fixture for the graph methods extracted by test_dsv41_w21x_prompt_lookup_cpu.py.
+// Replace device work with a deterministic target, one window, one ratio-2 source and three tap rings.
+#include "deepseek41_engram.hpp"
+#include "deepseek41_verify_width.hpp"
+#include "prompt_lookup.hpp"
+#include "xe2_sampler.hpp"
+#include <cassert>
+#include <cstdio>
+
+namespace sycl { using half = uint16_t; }
+namespace b70 {
+namespace dsv41_graph_detail {
+constexpr int kHeadDim = 1, kSwa = 128, kVerifyMax = 6, kVocab = 32;
+}
+namespace dsv41_ep { constexpr int kHeadOwnerRank = 0; }
+using namespace dsv41_graph_detail;
+using Tokens = std::vector<int32_t>;
+
+static dsv41_engram::EngramMetadata metadata() {
+    using namespace dsv41_engram;
+    EngramMetadata m;
+    m.layers = {1, 14};
+    m.pad_token_id = 2;
+    for (uint32_t i = 0; i < kRaw; ++i) m.token_map.push_back(i % kCompressed);
+    std::swap(m.token_map[3], m.token_map[7]); // lookup must use raw IDs
+    m.mult.fill(17);
+    auto is_prime = [](uint64_t n) {
+        for (uint64_t d = 3; d * d <= n; d += 2)
+            if (n % d == 0) return false;
+        return true;
+    };
+    uint64_t prime = dsv41_engram::kVocab + 1, offset = 0;
+    for (size_t i = 0; i < m.primes.size(); ++i) {
+        while (!is_prime(prime)) prime += 2;
+        m.primes[i] = prime;
+        m.offsets[i] = offset;
+        offset += prime;
+        prime += 2;
+    }
+    return m;
+}
+
+struct Drafter {
+    std::array<std::array<float, kSwa>, 3> ring{};
+    int position = 0, calls = 0, observations = 0;
+    void inject_taps(const float* a, const float* b, const float* c, int pos, int n) {
+        assert(position == pos && n > 0);
+        const float* tap[] = {a, b, c};
+        for (int stage = 0; stage < 3; ++stage)
+            for (int i = 0; i < n; ++i) ring[stage][(pos + i) % kSwa] = tap[stage][i];
+        position += n;
+    }
+    int draft_block(int32_t anchor, int cap, int pos, int32_t* out) {
+        assert(pos == position && cap > 0 && cap < kVerifyMax);
+        ++calls;
+        for (int i = 0; i < cap; ++i) out[i] = (anchor + i + 1) % kVocab;
+        return cap;
+    }
+    void observe_accepted(int, int) { ++observations; assert(observations == calls); }
+};
+
+struct Graph {
+    std::string dspark_path_;
+    int dspark_k_ = 5, dspark_verify_cap_ = 5, lookup_draft_k_ = 0;
+    bool copy_first_ = false;
+    std::unique_ptr<Drafter> dspark;
+    RuntimePromptLookup lookup_;
+    Tokens lookup_hist_, sampling_history;
+    sampler::SamplingParams sampling_;
+    int max_ctx = 384, max_chunk = 6, cur_pos = 0, mismatch = -1, dead_end = -1;
+    bool dense_layout_valid_ = true, moe_layout_valid_ = true, state_valid = true;
+    bool trace = false, block_profile_ = false, hc_profile_ = false;
+    int n_chunks = 0, n_tokens = 0, spec_empty = 0, spec_steps = 0, spec_drafted = 0;
+    int spec_accepted = 0, spec_tokens = 0, engram_gen = 0, engram_wait_ns[2]{};
+    double forward_s = 0, spec_verify_s = 0;
+    struct { int chunks; } bp_{};
+    void print_block_profile() {}
+    struct Queue {
+        void memcpy(void* dst, const void* src, size_t n) { std::memcpy(dst, src, n); }
+        void wait() {}
+        void wait_and_throw() {}
+    };
+    struct { Queue q; } devs[1];
+    struct { int32_t argmax[kVerifyMax]; } ranks[1]{};
+    struct Comm { void reset_gpu_route_state() {} } *ep_comm = nullptr;
+    struct Block { int il = 0, owner = 0, ratio = 2; bool kv_source = true; } blocks[1];
+    struct { sycl::half ring_f16[kSwa]; } windows[1]{};
+    sycl::half saved[kVerifyMax - 1]{};
+    sycl::half* win_save[1] = {saved};
+    struct { mutable float pending_kv[1], pending_gate[1]; } sources[1]{};
+    float comp_save_kv[1][kVerifyMax]{}, comp_save_gate[1][kVerifyMax]{}, taps[3][kVerifyMax]{};
+    struct Reader { void invalidate_pending() {} } reader, *engram_reader = &reader;
+    std::unique_ptr<dsv41_engram::EngramHistoryState> engram_hist =
+        std::make_unique<dsv41_engram::EngramHistoryState>(metadata());
+    struct {
+        Tokens hist;
+        void on_tokens(int, const int32_t* p, int n) { hist.insert(hist.end(), p, p+n); }
+        void on_reset() { hist.clear(); }
+        void invalidate() { hist.clear(); }
+    } hc;
+    const int32_t* restore_tokens_ptr_ = nullptr;
+    size_t restore_tokens_n_ = 0;
+    size_t hc_prof_copied_bytes_ = 0, hc_prof_cleared_bytes_ = 0;
+    double hc_prof_reset_ms_ = 0, hc_prof_copy_end_ = 0, hc_prof_copy_t0_ = 0;
+    int hc_restore_conc_ = 0, hc_prof_restore_timings_ = 0;
+    bool fast_restore_reset_ = true;
+    struct Totals { size_t bytes; double enq_ms, wait_ms; };
+    Totals hc_totals(int) { return {}; }
+    void hc_log_batches(int, int) {}
+    struct Json { bool stopped() { return false; } } *json_engine_ = nullptr;
+    struct JsonVerifyPlan { int n = 0; int rows() const { return n; } };
+    bool json_active() const { return dead_end >= 0; }
+    JsonVerifyPlan json_verify_plan(const int32_t*, int n) { return {n}; }
+    bool logits_selection_active() const { return json_active() || !sampling_.is_greedy(); }
+    void fail_closed(size_t) { assert(false); }
+
+    Graph(bool attached, int verify_cap = 5) : dspark_verify_cap_(verify_cap) {
+        if (attached) {
+            dspark_path_ = "fixture";
+            dspark = std::make_unique<Drafter>();
+        }
+        init_prompt_lookup();
+    }
+
+    void clear_all_caches() {
+        begin_reset();
+        windows[0] = {};
+        sources[0] = {};
+        if (dspark) *dspark = {};
+    }
+
+    // Stand in for the device kernels. Save before overwriting, including across the slot-127 boundary.
+    void run_forward(const int32_t* ids, int n, int heads, bool verify) {
+        assert((verify ? heads == n : heads <= 1) && n <= kVerifyMax);
+        Tokens hashes;
+        engram_hist->push_batch(ids, nullptr, n, hashes);
+        if (verify && n > 1) copy_window_rows(blocks[0], cur_pos, 1, n, true);
+        for (int i = 0; i < n; ++i) {
+            const int pos = cur_pos + i;
+            const int value = 1 + pos * kVocab + ids[i];
+            windows[0].ring_f16[pos % kSwa] = sycl::half(value);
+            for (int j = 0; j < 3; ++j) taps[j][i] = float(3 * value + j);
+            sources[0].pending_kv[0] = comp_save_kv[0][i] = float(value);
+            sources[0].pending_gate[0] = comp_save_gate[0][i] = float(-value);
+            ranks[0].argmax[i] = (ids[i] + (pos == mismatch ? 9 : 1)) % kVocab;
+        }
+        if (!verify && dspark) dspark->inject_taps(taps[0], taps[1], taps[2], cur_pos, n);
+    }
+
+    int32_t sample_row(int row, int pos, const JsonVerifyPlan*) {
+        if (pos == dead_end) throw sampler::JsonDeadEnd();
+        if (sampling_.has_rep()) assert(int(sampling_history.size()) == pos + 1);
+        float logits[kVocab]{};
+        logits[ranks[0].argmax[row]] = 4.0f;
+        sampler::apply_rep_penalty_and_ban_cpu(logits, kVocab, 0, sampling_history.data(), int(sampling_history.size()),
+            sampling_.repetition_last_n, nullptr, 0, nullptr, 0, sampling_.repetition_penalty);
+        return int32_t(sampler::sample_cpu_reference(logits, kVocab, sampling_, pos));
+    }
+    int32_t select_token(int pos) {
+        return logits_selection_active() ? sample_row(0, pos, nullptr) : ranks[0].argmax[0];
+    }
+
+#include "graph_methods.inc"
+
+    void ingest(const Tokens& prompt, bool restore) {
+        reset();
+        sampling_history = prompt;
+        for (size_t i = 0; i < prompt.size(); i += max_chunk)
+            forward_chunk(prompt.data() + i, std::min(max_chunk, int(prompt.size() - i)), false);
+        if (restore) {
+            // As in fast HostCache restore, retain the device rings and replay the raw prefix.
+            begin_reset();
+            restore_tokens_ptr_ = prompt.data();
+            restore_tokens_n_ = prompt.size();
+            hc_after_restore(int(prompt.size()));
+            hc.hist = prompt;
+            restore_tokens_ptr_ = nullptr;
+        }
+    }
+};
+
+static void same_state(const Graph& g, const Graph& ref) {
+    assert(g.cur_pos == ref.cur_pos && g.hc.hist == ref.hc.hist && g.sampling_history == ref.sampling_history);
+    if (!g.dspark || g.copy_first_) assert(g.lookup_hist_ == ref.hc.hist);
+    assert(g.engram_hist->commit_pos() == size_t(ref.cur_pos));
+    Tokens actual, expected;
+    int32_t probe = 17;
+    g.engram_hist->peek_batch(&probe, nullptr, 1, actual);
+    ref.engram_hist->peek_batch(&probe, nullptr, 1, expected);
+    assert(actual == expected);
+    assert(std::memcmp(g.windows, ref.windows, sizeof(g.windows)) == 0);
+    if (g.cur_pos % 2) assert(std::memcmp(g.sources, ref.sources, sizeof(g.sources)) == 0);
+    if (g.dspark) {
+        assert(g.dspark->position == ref.cur_pos);
+        assert(g.dspark->ring == ref.dspark->ring);
+    }
+}
+
+static int steps = 0;
+static int step(Graph& g, Graph& ref, int32_t& anchor, int limit, int expected = -1, int stop = -1) {
+    Tokens out{99}, stops{stop};
+    int drafted = -1, accepted = -1;
+    const int room = std::min(g.max_ctx - g.cur_pos, limit);
+    if (room > 0) g.sampling_history.push_back(anchor);
+    g.decode_step_mtp(anchor, limit, out, &drafted, &accepted, &stops);
+    if (room <= 0) {
+        assert(out.empty() && !drafted && !accepted);
+    } else {
+        assert(drafted >= accepted && accepted >= 0 && drafted <= g.mtp_draft_count());
+        assert(drafted < std::min(room, g.max_chunk) && int(out.size()) == accepted + 1);
+        if (expected >= 0) assert(accepted == expected);
+        g.sampling_history.insert(g.sampling_history.end(), out.begin(), out.end() - 1);
+        for (int32_t token : out) {
+            assert(anchor != stop);
+            ref.sampling_history.push_back(anchor);
+            anchor = ref.forward_chunk(&anchor, 1, true);
+            assert(token == anchor);
+        }
+    }
+    same_state(g, ref);
+    ++steps;
+    return drafted;
+}
+
+static Tokens prompt(int n) {
+    Tokens p(n, 25);
+    for (int i = 0; i < 8; ++i) p[i] = i + 1;
+    p[n-2] = 1;
+    p[n-1] = 2;
+    return p;
+}
+
+static void exercise(bool hybrid) {
+    unsetenv("B70_PROMPT_LOOKUP");
+    unsetenv("B70_DSV41_COPY_FIRST");
+    Graph ref(hybrid);
+    assert(!ref.copy_first_ && ref.mtp_draft_count() == (hybrid ? 5 : 0));
+    setenv("B70_DSV41_COPY_FIRST", "1", 1);
+    Graph g(hybrid);
+    assert(g.copy_first_ == hybrid && g.supports_prompt_lookup() == !hybrid);
+    assert(!g.set_runtime_option("lookup", -1) && !g.set_runtime_option("prompt_lookup", 6));
+    assert(!g.set_runtime_option("other", 3));
+    assert(g.set_runtime_option("lookup", 5) == !hybrid);
+    assert(std::string(g.spec_kind()) == (hybrid ? "dspark" : "lookup"));
+
+    // Equal-length sessions with different n-grams must replace the index, including after a prefix hit.
+    for (int shift : {0, 10, 0}) {
+        auto fresh = prompt(30);
+        for (auto& id : fresh) if (id != 25) id += shift;
+        ref.ingest(fresh, false);
+        g.ingest(fresh, shift != 0);
+        int32_t anchor = 3 + shift;
+        assert(step(g, ref, anchor, 6, 5) == 5);
+        if (hybrid) assert(g.dspark->calls == 0);
+    }
+
+    for (int n : {12, 125, 126, 127, 128, 129, 254}) {
+        for (int agree = 0; agree <= 5; ++agree) {
+            auto p = prompt(n);
+            ref.ingest(p, false);
+            g.ingest(p, agree % 2);
+            ref.mismatch = g.mismatch = n + agree;
+            int32_t cur = 3;
+            assert(step(g, ref, cur, 6, agree) == 5);
+            if (hybrid) assert(!g.dspark->calls && !g.dspark->observations);
+            // A forced mismatch or the bonus after a full copy has no history match.
+            assert(step(g, ref, cur, 6) == (hybrid ? 5 : 0));
+            if (hybrid) assert(g.dspark->calls == 1 && g.dspark->observations == 1);
+        }
+    }
+    ref.mismatch = g.mismatch = -1;
+    auto p = prompt(126);
+    ref.ingest(p, false);
+    g.ingest(p, true);
+    int32_t cur = 3;
+    assert(step(g, ref, cur, 6, 2, 6) == 5 && cur == 6);
+
+    for (int room = 0; room <= 7; ++room) {
+        for (int limit = 0; limit <= 7; ++limit) {
+            ref.max_ctx = g.max_ctx = int(p.size()) + room;
+            ref.ingest(p, false);
+            g.ingest(p, false);
+            cur = 3;
+            int cap = std::clamp(std::min(room, limit) - 1, 0, 5);
+            assert(step(g, ref, cur, limit, cap) == cap);
+        }
+    }
+    ref.max_ctx = g.max_ctx = 384;
+    for (int seed = 0; seed < 4; ++seed) {
+        g.sampling_.temperature = 0.8f;
+        g.sampling_.seed = seed;
+        g.sampling_.repetition_penalty = 1.3f;
+        g.sampling_.repetition_last_n = 7;
+        ref.sampling_ = g.sampling_;
+        g.ingest(p, true);
+        ref.ingest(p, false);
+        cur = 3;
+        for (int i = 0; g.cur_pos < g.max_ctx; ++i) {
+            if (!hybrid) {
+                int k = (5 + i) % 6;
+                assert(g.set_runtime_option(i % 2 ? "prompt_lookup" : "lookup", k));
+                assert(g.mtp_draft_count() == k);
+            }
+            step(g, ref, cur, 6);
+        }
+    }
+
+    // A masked dead end commits the already evaluated row, but no rejected suffix.
+    g.ingest(p, true);
+    g.sampling_ = {};
+    assert(g.set_runtime_option("lookup", hybrid ? 0 : 5));
+    g.dead_end = g.cur_pos + 2;
+    g.sampling_history.push_back(3);
+    Tokens out;
+    try {
+        g.decode_step_mtp(3, 6, out, nullptr, nullptr, nullptr);
+        assert(false);
+    } catch (const sampler::JsonDeadEnd&) {
+        p.insert(p.end(), {3, 4, 5});
+        assert(g.hc.hist == p && g.lookup_hist_ == p && g.engram_hist->commit_pos() == p.size());
+        if (hybrid) assert(g.dspark->position == int(p.size()));
+    }
+}
+
+static void generated_history() {
+    setenv("B70_PROMPT_LOOKUP", "5", 1);
+    Graph g(false), ref(false);
+    assert(g.mtp_draft_count() == 5 && !g.copy_first_);
+    assert(ref.set_runtime_option("lookup", 0));
+    assert(g.set_runtime_option("prompt_lookup", 0));
+    assert(std::string(g.spec_kind()) == "none");
+    int32_t cur = 1;
+    for (int i = 0; i < kVocab + 2; ++i) assert(step(g, ref, cur, 6) == 0);
+    assert(g.set_runtime_option("lookup", 5));
+    assert(!g.set_runtime_option("lookup", 6) && g.mtp_draft_count() == 5);
+    assert(step(g, ref, cur, 6, 5) == 5);
+    g.max_chunk = 3;
+    assert(step(g, ref, cur, 6, 2) == 2);
+}
+
+static void compare_hybrid() {
+    setenv("B70_DSV41_COPY_FIRST", "0", 1);
+    Graph baseline(true, 2);
+    setenv("B70_DSV41_COPY_FIRST", "1", 1);
+    Graph hybrid(true, 2);
+    for (Graph* g : {&baseline, &hybrid}) {
+        g->ingest(prompt(127), true);
+        g->mismatch = 128;
+        int32_t cur = 3;
+        while (g->cur_pos < g->max_ctx) {
+            Tokens out;
+            int nd;
+            g->decode_step_mtp(cur, 6, out, &nd, nullptr, nullptr);
+            assert(!out.empty() && nd <= 2);
+            cur = out.back();
+        }
+    }
+    same_state(hybrid, baseline);
+    assert(hybrid.dspark->calls > 0 && hybrid.dspark->calls < baseline.dspark->calls);
+}
+} // namespace b70
+
+int main() {
+    b70::exercise(false);
+    b70::exercise(true);
+    b70::generated_history();
+    b70::compare_hybrid();
+    std::printf("DSV41_PROMPT_LOOKUP_CPU_OK steps=%d (greedy, Gumbel, rollback, toggles, copy-first)\n", b70::steps);
+}

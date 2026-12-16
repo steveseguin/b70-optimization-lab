@@ -1,0 +1,123 @@
+{
+  "wave": "Wave-21X (Z172) — DeepSeek-V4.1-Flash-1214 Lossless H16_T24 Register-Logit MLA + RuntimePromptLookup / Copy-First + Native DSML Tool Dialect & PR #474",
+  "version": "v2.1x",
+  "label": "arcane-v2.1x",
+  "timestamp_utc": "2026-12-16T23:40:29Z",
+  "status": "ok",
+  "summary": "Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (v3.1) + --ple lossless MXFP8 NVMe Engram + dspark-Q8_0 (6x B70 EP=6, ctx=32768 kv=f16): GRF-scalarized register-logit H16_T24 Lossless MLA (private_size=2048 -> 0 B spills/private/scratch; Card-5 1.606x peak @ M=256..512, k=512, ratio=1..2) cut live Lossless P4096 mla_attn_s by 34.8% (10.688s -> 6.972s), lifting uncached P4096 prefill +17.58% (131.28 -> 154.36 tok/s, 100% 0-ULP); added 0-ULP RuntimePromptLookup (--lookup 0..5 / O lookup 0..5: 28.76 -> 73.20 tok/s [2.546x] on copy-heavy prompt, 100% 0-ULP 0->5->5->0 ABBA) + opt-in B70_DSV41_COPY_FIRST=1; added native deepseek_dsml tool calling, reasoning_effort (none..max & 1..100), and --lookup 1..5 in universal_server.py (520/520 serve tests OK); and landed PR #474 pinned Universal repair (353 CLI tests OK); 7,028 .ze_info kernels 0 spills; TOTAL_NEW_GPU_FAULTS=0.",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "dd8b24bcf4bd8b8027cd91267548f26ee1dcb9a2",
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 179572880,
+    "sha256": "f778f1d41b29d09b61b3a63cf3bee014240b20a09f6eb67802671fc51125f937",
+    "ze_info_zebins": 52,
+    "ze_info_matched_kernels": 7028,
+    "ze_info_total_mem_spills": 0,
+    "tu_coupling_violations": 0
+  },
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+    "ple": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+    "draft_q8_0": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "cards": "0,1,2,3,4,5",
+    "ep": 6,
+    "ctx": 32768,
+    "kv": "f16"
+  },
+  "tracks": {
+    "track_a_lossless_mla_h16_t24": {
+      "status": "pass",
+      "author": "Kimi k3.1-pro-highspeed + GRF-scalarization & Carbon Pro P1 alignment/dispatch fixes",
+      "files": [
+        "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp",
+        "arcane/tests/test_dsv41_w21u_lossless_mla_gpu.cpp",
+        "arcane/tests/test_dsv41_w21u_lossless_mla_gpu.py"
+      ],
+      "card5_gate": "PASS (7/7 .ze_info kernels grf=128 simd=16 spill=0 priv=0 scratch=0, 1,155+105 H16_T24 + 3,135 exact parity cases memcmp==0, H16_T24 1.5939x-1.6065x @ M=256..512 k=512 ratio=1..2, H8_T8 1.057x-1.102x @ M=16, selected_min_speedup=1.1432x across 2 runs, NEW_GPU_FAULTS=0, BMG/Xe-LPG/host syntax OK)"
+    },
+    "track_b_prompt_lookup_and_copy_first": {
+      "status": "pass",
+      "author": "Codex Astra 6.3 (high) + CLI --lookup 0..5 dispatch wiring",
+      "files": [
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w21x_prompt_lookup_cpu.py",
+        "arcane/tests/test_dsv41_w21x_prompt_lookup_cpu.cpp",
+        "arcane/tools/b70_engine.cpp",
+        "arcane/tests/test_b70_engine_cli_flags.py"
+      ],
+      "cpu_gate": "PASS (1,299 ASan/UBSan parity/rollback/toggling/copy-first steps, 7/7 CLI flags, BMG & Xe-LPG syntax OK, 0 TU coupling violations)"
+    },
+    "track_c_native_dsml_reasoning_effort": {
+      "status": "pass",
+      "author": "Claude Opus 5.5 (xhigh) + Carbon Pro P1 /health thinking_control & JSON guard fixes",
+      "files": [
+        "arcane/serve/universal_server.py",
+        "arcane/serve/test_universal_server.py"
+      ],
+      "serve_gate": "PASS (520/520 tests in arcane/serve via unittest discover, 0 failures/skips)"
+    },
+    "pr_474_pinned_universal_repair": {
+      "status": "pass",
+      "files": [
+        "cli/b70_cli/downloader.py",
+        "cli/test_b70.py",
+        "cli/test_b70_local_engine.py"
+      ],
+      "cli_gate": "PASS (353 CLI tests, 1 skipped)"
+    }
+  },
+  "live_6xb70_ep6": {
+    "status": "pass",
+    "cards": "6x",
+    "total_new_gpu_faults": 0,
+    "prompt_encoding": "Unsloth chat_template.jinja thinking=False",
+    "dspark_lossless": {
+      "status": "pass",
+      "mode": "lossless",
+      "exact_0ulp": true,
+      "code_tok_s": 64.33,
+      "math_tok_s": 58.89,
+      "prose_tok_s": 35.73,
+      "canon_mean_tok_s": 52.98,
+      "paris64_tok_s": 61.80,
+      "copy_heavy_tok_s": 71.03,
+      "p4096_prefill_ms": 26534.90,
+      "p4096_prefill_tok_s": 154.36,
+      "p4096_wave21w_tok_s": 131.28,
+      "p4096_prefill_speedup_pct": 17.58,
+      "p4096_mla_attn_s": 6.972488,
+      "p4096_mla_attn_wave21w_s": 10.688068,
+      "p4096_mla_attn_delta_pct": -34.76,
+      "p4096_ep_moe_s": 6.649788,
+      "p4096_wo_ab_s": 5.836416,
+      "p4096_qkv_proj_s": 3.285737,
+      "p4096_shexp_s": 2.641264,
+      "sha16": {
+        "code": "ea20eccf3947c71a",
+        "math": "3e163cef7c0f5088",
+        "prose": "43fdcbfc7649b8cb",
+        "paris64": "70a012834451e580",
+        "p4096": "06e275dfb05594d7",
+        "copy_heavy": "a4379f6ca6c06475"
+      }
+    },
+    "dspark_copy_first_1": {
+      "status": "pass",
+      "exact_0ulp": true,
+      "code_tok_s": 60.93,
+      "copy_heavy_tok_s": 71.55
+    },
+    "lookup_nodraft_abba_0550": {
+      "status": "pass",
+      "exact_0ulp_all_arms": true,
+      "copy_off_tok_s": 28.76,
+      "copy_on_tok_s": 73.20,
+      "copy_speedup": 2.5458,
+      "code_off_tok_s": 29.92,
+      "code_on_tok_s": 28.56,
+      "paris64_off_tok_s": 32.45,
+      "paris64_on_tok_s": 33.37
+    }
+  }
+}

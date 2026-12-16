@@ -32,6 +32,8 @@ def host_source():
     speed_start = src.index("int speed_topk_cfg =")
     speed_end = src.index(";", src.index("float speed_delta_cfg =", speed_start)) + 1
     speed_defaults = src[speed_start:speed_end]
+    lookup_check = src[src.index("const bool lfm ="):src.index("\n#ifndef B70_XE_LPG\n    if (is_inkling2_arch")]
+    dsv41_check = src[src.index("int dsv41_spec_k = 0;"):src.index("#if defined(__linux__)\n        // Live free VRAM")] + "    }\n"
     dispatch_check = src[src.index("int gemma_mtp_k = 0;"):src.index("#if defined(__linux__)\n    if (p2p_explicit)")]
     start = src.index("auto t0 =", src.index("auto run_loaded ="))
     generation = src[start:src.index('std::printf("TOKENS ', start)]
@@ -40,8 +42,7 @@ def host_source():
     if (const char* ta = std::getenv("TEST_DETECTED_ARCH"); ta && *ta) {
         const std::string detected_arch(ta);
         const std::string cards_joined = "0";
-        const int dsv41_spec_k = 0, effective_lookup_k = 0;
-        """ + speed_defaults + dispatch_check + r"""
+        """ + speed_defaults + "\n" + lookup_check + "\n" + dsv41_check + "\n" + dispatch_check + r"""
     }
     if (cli_tokens.empty()) return 0;
     const auto& prompt = cli_tokens;
@@ -92,6 +93,13 @@ class EngineCliTest(unittest.TestCase):
         self.cli("--draft", "d.gguf", "--spec", "5", "--print-dispatch", code=2, env={"TEST_DETECTED_ARCH": "gemma4"})
         pq = self.cli("--draft", "d.gguf", "--print-dispatch", env={"TEST_DETECTED_ARCH": "qwen35"})
         self.assertIn(" spec=3 ", pq.stdout)
+
+    def test_deepseek41_lookup_dispatch(self):
+        env = {"TEST_DETECTED_ARCH": "deepseek41"}
+        ok = self.cli("--cards", "0,1,2,3,4,5", "--lookup", "5", "--print-dispatch", env=env)
+        self.assertIn(" lookup=5", ok.stdout)
+        self.cli("--cards", "0,1,2,3,4,5", "--lookup", "6", "--print-dispatch", code=2, env=env)
+        self.cli("--cards", "0,1,2,3,4,5", "--lookup", "3", "--draft", "/etc/hosts", "--print-dispatch", code=2, env=env)
 
     def test_caller_flags(self):
         planner = ast.parse((ARCANE.parent / "cli/b70_cli/planner.py").read_text())
