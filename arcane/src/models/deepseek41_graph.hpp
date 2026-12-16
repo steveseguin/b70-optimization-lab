@@ -67,6 +67,7 @@
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_dsv41_hc.hpp"
 #include "xe2_dsv41_moe.hpp"
+#include "xe2_dsv41_lossless_shexp.hpp"
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 #include "deepseek41_moe_hits.hpp"
 #include "deepseek41_prefill_fast.hpp"
@@ -476,6 +477,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q5k_prefill_v5_ = env_flag("B70_DSV41_Q5K_PREFILL_V5", true);
     bool lossless_strided_woa_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA", true);
     bool lossless_strided_woa_1l_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA_1L", true);
+    bool lossless_dual_shexp_ = true;
     bool hc_dpas_mix_ = env_flag("B70_DSV41_HC_DPAS_MIX", true);
     bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool q5k_decode_exact_order_ = env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
@@ -1799,7 +1801,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "q5k_pf_v2=%d fast_q5k_dec=%d(exact=%d,dual_sh=%d,dual_qkv=%d,hf=%d) dspark_q8p=%d dspark_fast_mk=%d ep_fp16_comb=%d fast_hc=%d fast_f32_gemm=%d "
                      "moe_ksplit=%d moe_wgn16=%d moe_m16_all=%d moe_dec_ksplit=%d q5k_pf_v3=%d q5k_pf_v4=%d ll_strided_woa=%d dual_sh_pf=%d moe_w20w_pf=%d fuse_derope=%d topk_dpas=%d hc_fuse=%d "
                      "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d "
-                     "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d q5k_v5=%d ep_pf_peer_first=%d ep_vec4_comb=%d hc_dpas_mix=%d ll_woa_1l=%d\n",
+                     "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d q5k_v5=%d ep_pf_peer_first=%d ep_vec4_comb=%d "
+                     "hc_dpas_mix=%d ll_woa_1l=%d lossless_dual_shexp=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1825,7 +1828,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(ep_comm->prepack_meta_enabled()), int(ep_comm->early_slotmap_enabled()),
                      int(q5k_dual_sh_v4_), int(rms_pack_fuse_), int(f32_dpas_), int(f32_dpas_slm_),
                      int(q5k_prefill_v5_), int(ep_comm->prefill_peer_first_enabled()),
-                     int(ep_comm->vec4_combine_enabled()), int(hc_dpas_mix_), int(lossless_strided_woa_1l_));
+                     int(ep_comm->vec4_combine_enabled()), int(hc_dpas_mix_), int(lossless_strided_woa_1l_),
+                     int(lossless_dual_shexp_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -1846,6 +1850,7 @@ public:
         max_chunk = std::clamp(env_int("B70_DSV41_MAX_CHUNK", kDefaultChunk), 1, kMaxChunk);
         max_chunk = std::min({max_chunk, max_ctx, int(dsv41_engram::DeepSeek41EngramReader::kMaxPositions)});
         row_invariant = env_flag("B70_DSV41_ROW_INVARIANT", true);
+        lossless_dual_shexp_ = env_flag("B70_DSV41_LOSSLESS_DUAL_SHEXP", true);
         balanced_fused_hits = env_flag("B70_DSV41_BALANCED_FUSED_HITS", true);
         balanced_moe_dpas_ = env_flag("B70_DSV41_BALANCED_MOE_DPAS", true);
         fused_routed_hits = env_flag("B70_DSV41_FUSED_HITS", true);
@@ -2666,6 +2671,19 @@ private:
         profile_end(q, bp_.router_top6_s);
         const auto shared = [&] {
             profile_end(q, bp_.ep_moe_s);
+            // Match project_rows' raw Q5_K chunk. The launcher declines Xe-LPG and the M=8 XMX path.
+            if (!balanced_mode_ && lossless_dual_shexp_ && M >= 1 && M <= 8 &&
+                !dense_xmx_packed_ && verify_chunk_cap(M, kVerifyChunkMax) == M &&
+                b.sh_gate.type == GGML_Q5_K && b.sh_up.type == GGML_Q5_K &&
+                b.sh_gate.K == kEmbd && b.sh_gate.N == kFf && b.sh_up.K == kEmbd && b.sh_up.N == kFf &&
+                b.sh_gate.row_bytes == ggml_row_bytes(GGML_Q5_K, kEmbd) &&
+                b.sh_up.row_bytes == ggml_row_bytes(GGML_Q5_K, kEmbd) &&
+                dsv41_lossless_shexp::try_launch_dsv41_lossless_dual_shexp(
+                    q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, b.clamp_shexp, M, kFf, kEmbd)) {
+                project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
             if (q5k_dual_shexp_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
                 fast_q5k_decode_ && M >= 1 && M <= 8 &&
                 b.sh_gate.type == GGML_Q5_K && b.sh_up.type == GGML_Q5_K &&
