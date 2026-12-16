@@ -579,12 +579,12 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
             <td>—</td>
           </tr>
           <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214 (Unsloth v3.1, Wave-21T)<br><small>UD-IQ2_XXS (shards 1..5) · --ple lossless MXFP8 Engram · Q8_0 0-ULP + Ramp256 + --mode speed top-5/6 (dspark-Q8_0 k=5)</small></th>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 (Unsloth v3.1, Wave-21U)<br><small>UD-IQ2_XXS (shards 1..5) · --ple lossless MXFP8 Engram · Q8_0_P qtile (40/40) + Q6_K dec + DSpark fast dense + sliced 0-ULP pf (dspark-Q8_0 k=5)</small></th>
             <td>32,768</td>
-            <td><strong>56.0 tok/s</strong><br><small>+8.5%: 59.0 / 72.9 / 36.1 (0-ULP)</small></td>
-            <td><strong>91.5–91.9</strong> Bal / <strong>94.5</strong> Spd<br><small>Speed: 106.2 / 127.6 / 50.0 (94.9 w/ δ=0.15)</small></td>
-            <td><strong>1,541.1</strong> (8K) / <strong>1,736.9</strong> (16K)<br><small>Speed 8K: 1,628.7 (+8.2%/+6.4% Ramp256)</small></td>
-            <td><strong>2.5 ms</strong> Spd / <strong>6.1 ms</strong> Bal<br><small>HostCache P8192 (mode-isolated)</small></td>
+            <td><strong>56.6 tok/s</strong><br><small>58.7 / 74.3 / 36.6 · P4096 pf <strong>136.4</strong> (+22.1%, 0-ULP)</small></td>
+            <td><strong>93.9</strong> Bal / <strong>96.7</strong> Spd<br><small>Speed: 108.5 / 130.5 (0-ULP) / 51.2</small></td>
+            <td><strong>1,637.2</strong> (8K) / <strong>1,852.2</strong> (16K)<br><small>Speed 8K: 1,724.7 (134.5 dec; Bal +5.9%/+6.5%)</small></td>
+            <td><strong>2.5 ms</strong> Spd / <strong>6.2 ms</strong> Bal<br><small>HostCache P8192 (mode-isolated)</small></td>
           </tr>
         </tbody>
       </table>
@@ -728,8 +728,8 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
       <div id="lab-update">
         <!-- ARCANE_LIVE_DATA:headline -->
         <p class="lab-check">
-          <strong>Source build · Wave 21T</strong>
-          <a href="docs/release-notes/arcane-v2.1t-deepseek41-1214-unsloth-q8p-q6k-decode-q8-lossless-speed-ramp256-receipts.json">Lab measurements</a>
+          <strong>Source build · Wave 21U</strong>
+          <a href="docs/release-notes/arcane-v2.1u-deepseek41-1214-unsloth-q6k-q8p-qtile-dspark-lossless-slice-receipts.json">Lab measurements</a>
         </p>
         <!-- /ARCANE_LIVE_DATA:headline -->
       </div>
@@ -911,7 +911,7 @@ b70 ui</pre>
 
 <footer class="site-footer"><div class="wrap">
   <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
-  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1t · Wave-21T · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1u · Wave-21U · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 
 <script>

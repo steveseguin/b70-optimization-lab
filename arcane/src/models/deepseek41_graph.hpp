@@ -82,8 +82,11 @@
 #include "deepseek41_q6k_qkv_v6.hpp"
 #include "deepseek41_q6k_decode_fast.hpp"
 #include "deepseek41_unsloth_bal_decode.hpp"
+#include "deepseek41_q8p_prefill_fast.hpp"
+#include "deepseek41_lossless_prefill_slice.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
+#include "xe2_dsv41_lossless_mla_fast.hpp"
 #include "xe2_dsv41_qkv_norm_rope_fuse.hpp"
 #include "xe2_dsv41_mla_dpas.hpp"
 #include "xe2_dsv41_mla_qtile.hpp"
@@ -547,6 +550,12 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_q8_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", false);
     bool lossless_hits_mr_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR", true);
     bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
+    bool unsloth_bal_dec_v2_ = env_flag("B70_DSV41_UNSLOTH_BAL_DEC_V2", true);
+    bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);
+    bool q8p_pf_fast_ = env_flag("B70_DSV41_Q8P_PF_FAST", true);
+    bool q8p_mla_pack_ = env_flag("B70_DSV41_Q8P_MLA_PACK", true);
+    bool lossless_mla_hgroup_ = env_flag("B70_DSV41_LOSSLESS_MLA_HGROUP", true);
+    bool lossless_pf_slice_ = env_flag("B70_DSV41_LOSSLESS_PF_SLICE", true);
     bool speed_mode_ = false;
     int speed_topk_ = dsv41_speed_cone::speed_topk(-1, dsv41_graph_detail::kTopK);
     float speed_delta_ = 0.0f;
@@ -1907,7 +1916,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d q5k_dual_sh_v6=%d lossless_hits_mr=%d "
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
                      "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
-                     "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d\n",
+                     "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d "
+                     "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d ll_mla_hg=%d ll_pf_slice=%d dspark_fast_dense=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1939,7 +1949,10 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_dual_qkv_v6_), int(q5k_wqb_rope_v6_), int(qkv_norm_rope_fuse_),
                      int(q6k_prefill_v6_), int(q6k_dual_qkv_v6_), int(q6k_wqb_rope_v6_), int(lossless_q6k_mr_),
                      int(unsloth_bal_decode_), int(lossless_q8_mr_),
-                     int(causal_cone_ramp256_), int(causal_cone_prefill_));
+                     int(causal_cone_ramp256_), int(causal_cone_prefill_),
+                     int(unsloth_bal_dec_v2_), int(q8p_pf_fast_), int(q8p_mla_pack_),
+                     int(lossless_mla_hgroup_), int(lossless_pf_slice_),
+                     dspark ? int(dspark->fast_dense_enabled()) : 0);
         hc.init("DeepSeek41", 1);
     }
 
@@ -2108,6 +2121,12 @@ private:
             return;
         }
         const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
+        if (l_m32 && !dense_xmx_packed_ && lossless_pf_slice_ && M > 8 &&
+            (w.type == GGML_Q5_K || w.type == GGML_Q6_K || w.type == GGML_Q8_0) &&
+            dsv41_lossless_pf_slice::try_launch_sliced_multirow_lossless(
+                q, w.type, w.ptr, w.row_bytes, x, y, M, w.N, w.K, lossless_q8_mr_)) {
+            return;
+        }
         dsv41_graph_detail::project_dense(q, w, x, y, M, dense_xmx_packed_, balanced_q8p_fp16_prefill_,
                                           reuse_p, l_m32, fast_kquant_prefill_);
     }
@@ -2214,6 +2233,19 @@ private:
 #endif
     }
 
+    bool can_woa_q8p_pf(const DevWeight& wo_a, const DevWeight& wo_b, const Rank& rk, bool mla_packed,
+                        int M) const noexcept {
+        using namespace dsv41_graph_detail;
+        const auto* attn_hf = mla_packed ? reinterpret_cast<const sycl::half*>(rk.attn)
+                                         : reinterpret_cast<const sycl::half*>(rk.q);
+        auto* cat_hf = reinterpret_cast<sycl::half*>(rk.cat);
+        return q8p_mla_pack_ && fast_q8p(M) && wo_a.type == GGML_Q8_0_P &&
+               wo_a.K == kOGroupIn && wo_a.N == kOCat && wo_a.row_bytes == kOGroupIn / 32 * 34 &&
+               (size_t(kOLora) * wo_a.row_bytes) % 64 == 0 && wo_b.K == kOCat && wo_b.N == kEmbd &&
+               can_project_half(wo_b, cat_hf, rk.attn_out, M) &&
+               dsv41_fast::valid_q8p_gemm(wo_a.ptr, attn_hf, cat_hf, kOLora, kOGroupIn, M, kQDim, kOCat, true, kOGroups);
+    }
+
     bool can_woa_q5k_dec_hf(const DevWeight& wo_a, int M) const noexcept {
         namespace pf = dsv41_prefill_fast;
         return q5k_dec_hf_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_decode_ &&
@@ -2313,22 +2345,22 @@ private:
             }
             return;
         }
-        if (mla_packed) throw std::logic_error("DeepSeek41: Q5_K wo_a prefill rejected after fused MLA pack");
-        if (dense_xmx_packed_ && fast_kquant_prefill_ && M >= 16 && !verify_mode_on() &&
-            (wo_a.type == GGML_Q5_K || wo_a.type == GGML_Q6_K) &&
-            wo_a.K == kOGroupIn && wo_a.N == kOCat && wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
-            dsv41_fast::launch_dsv41_kquant_grouped_wo_a(q, wo_a.type, wo_a.ptr, attn, cat, M)) {
-            project(q, wo_b, cat, out, M);
-            return;
-        }
         auto* cat_hf = reinterpret_cast<sycl::half*>(cat);
         if (fast_q8p(M) && wo_a.type == GGML_Q8_0_P && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == kOGroupIn / 32 * 34 && (size_t(kOLora) * wo_a.row_bytes) % 64 == 0 &&
             wo_b.K == kOCat && wo_b.N == kEmbd && can_project_half(wo_b, cat_hf, out, M) &&
             dsv41_fast::valid_q8p_gemm(wo_a.ptr, attn_hf, cat_hf, kOLora, kOGroupIn, M, kQDim, kOCat, true, kOGroups)) {
-            dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, attn, attn_hf, size_t(M) * kQDim);
+            if (!mla_packed) dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, attn, attn_hf, size_t(M) * kQDim);
             dsv41_fast::launch_dsv41_q8p_fp16_grouped_wo_a(q, wo_a.ptr, attn_hf, cat_hf, M);
             project_half(q, wo_b, cat_hf, out, M);
+            return;
+        }
+        if (mla_packed) throw std::logic_error("DeepSeek41: wo_a prefill rejected after fused MLA pack");
+        if (dense_xmx_packed_ && fast_kquant_prefill_ && M >= 16 && !verify_mode_on() &&
+            (wo_a.type == GGML_Q5_K || wo_a.type == GGML_Q6_K) &&
+            wo_a.K == kOGroupIn && wo_a.N == kOCat && wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
+            dsv41_fast::launch_dsv41_kquant_grouped_wo_a(q, wo_a.type, wo_a.ptr, attn, cat, M)) {
+            project(q, wo_b, cat, out, M);
             return;
         }
         if (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8) {
@@ -2406,6 +2438,12 @@ private:
             return;
         }
         const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
+        if (l_m32 && !dense_xmx_packed_ && lossless_pf_slice_ && M > 8 &&
+            dsv41_lossless_pf_slice::try_launch_sliced_strided_woa_lossless(
+                q, wo_a.type, wo_a.ptr, wo_a.row_bytes, wo_a.K, wo_a.N, attn, cat, M, lossless_q8_mr_)) {
+            project(q, wo_b, cat, out, M);
+            return;
+        }
         dsv41_graph_detail::project_attn_out_dense(q, wo_a, wo_b, attn, rk.grp_in, rk.grp_out, cat, out, M,
                                                    dense_xmx_packed_, balanced_q8p_fp16_prefill_, l_m32,
                                                    fast_wo_a_ ? rk.q : nullptr,
@@ -2588,7 +2626,15 @@ private:
                                       dsv41_unsloth_bal::try_launch_q8p_dual_qkv(
                                           q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
                                           rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
-        const bool raw_dual_qkv_q6k = !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 && !bal_dual_qkv_q8p &&
+        const bool bal_dual_qkv_q6k_xmx = !bal_dual_qkv_q8p && unsloth_bal_dec_v2_ && balanced_mode_ &&
+                                          balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ &&
+                                          M >= 1 && M <= 8 &&
+                                          b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
+                                          dsv41_unsloth_bal::try_launch_q6k_xmx_dual_qkv(
+                                              q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
+                                              rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
+        const bool raw_dual_qkv_q6k = !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
+                                      !bal_dual_qkv_q8p && !bal_dual_qkv_q6k_xmx &&
                                       can_raw_q6k_decode(M) && rk.q5k_hf &&
                                       b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
                                       b.wq_a.K == kEmbd && b.wq_a.N == kQLora &&
@@ -2610,7 +2656,7 @@ private:
         }
         // The dual kernel has its own speed gate. Standalone wkv loses at M=256.
         const bool dual_qkv_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
-            !bal_dual_qkv_q8p && !raw_dual_qkv_q6k &&
+            !bal_dual_qkv_q8p && !bal_dual_qkv_q6k_xmx && !raw_dual_qkv_q6k &&
             q5k_prefill_v6_ && q5k_dual_qkv_v6_ &&
             fast_q5k(M) && !verify_mode_on() && dsv41_qkv_v6::cfg_dual_qkv(M) != 0 &&
             dsv41_prefill_fast::q5k_shape_ok(b.wq_a.type, b.wq_a.ptr, M, b.wq_a.N, b.wq_a.K) &&
@@ -2626,7 +2672,7 @@ private:
                 throw std::logic_error("DSV41 Q5_K dual QKV V6 rejected validated inputs");
         }
         const bool dual_qkv_q6k_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
-            !bal_dual_qkv_q8p && !raw_dual_qkv_q6k && !dual_qkv_v6 &&
+            !bal_dual_qkv_q8p && !bal_dual_qkv_q6k_xmx && !raw_dual_qkv_q6k && !dual_qkv_v6 &&
             q6k_prefill_v6_ && q6k_dual_qkv_v6_ && q6k_v6_scales_ok_.load(std::memory_order_relaxed) && fast_q5k(M) && !verify_mode_on() &&
             dsv41_q6k_qkv_v6::cfg_dual_qkv(M) != 0 &&
             b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
@@ -2640,8 +2686,29 @@ private:
                     q, b.wq_a.ptr, b.wkv.ptr, rk.q5k_hf, rk.qa, rk.kv_raw, M, b.wq_a.N, b.wkv.N, b.wq_a.K))
                 throw std::logic_error("DSV41 Q6_K dual QKV V6 rejected validated inputs");
         }
+        auto* p_cur_hf = reinterpret_cast<sycl::half*>(rk.attn);
+        const bool bal_q8p_pf_dual_qkv = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
+            !bal_dual_qkv_q8p && !bal_dual_qkv_q6k_xmx && !raw_dual_qkv_q6k && !dual_qkv_v6 && !dual_qkv_q6k_v6 &&
+            q8p_pf_fast_ && fast_q8p(M) && balanced_moe_dpas_ &&
+            b.wq_a.type == GGML_Q8_0_P && b.wkv.type == GGML_Q8_0_P &&
+            dsv41_q8p_pf::can_launch_q8p_fp16_dual_qkv(
+                q, b.wq_a.ptr, b.wkv.ptr, p_cur_hf, rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
+        if (bal_q8p_pf_dual_qkv) {
+            dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, p_cur_hf, size_t(M) * kEmbd);
+            if (!dsv41_q8p_pf::try_launch_q8p_fp16_dual_qkv(
+                    q, b.wq_a.ptr, b.wkv.ptr, p_cur_hf, rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd))
+                throw std::logic_error("DeepSeek41: Q8_0_P dual QKV prefill rejected after validation");
+        }
+        const bool ll_sliced_dual_qkv = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
+            !bal_dual_qkv_q8p && !bal_dual_qkv_q6k_xmx && !raw_dual_qkv_q6k && !dual_qkv_v6 && !dual_qkv_q6k_v6 &&
+            !bal_q8p_pf_dual_qkv && !balanced_mode_ && !dense_xmx_packed_ && lossless_dual_qkv_ &&
+            lossless_pf_slice_ && row_invariant && (verify_rows_ == 0) && M > 8 &&
+            dsv41_lossless_pf_slice::try_launch_sliced_dual_qkv_lossless(
+                q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, b.wq_a.row_bytes, b.wkv.row_bytes,
+                rk.cur, rk.qa, rk.kv_raw, M, kQLora, kHeadDim, kEmbd, lossless_q8_dual_qkv_);
         const bool any_dual_qkv = dual_qkv || ll_dual_qkv || ll_dual_qkv_q6k || ll_dual_qkv_q8 || bal_dual_qkv_q8p ||
-                                  raw_dual_qkv_q6k || dual_qkv_v6 || dual_qkv_q6k_v6;
+                                  bal_dual_qkv_q6k_xmx || raw_dual_qkv_q6k || dual_qkv_v6 || dual_qkv_q6k_v6 ||
+                                  bal_q8p_pf_dual_qkv || ll_sliced_dual_qkv;
         const bool qa_q5k = !any_dual_qkv && can_project_q5k(b.wq_a, M);
         const bool kv_q5k = !any_dual_qkv && can_project_q5k(b.wkv, M);
         const bool pack_q5k = qa_q5k || kv_q5k;
@@ -2694,7 +2761,13 @@ private:
         constexpr bool wqb_rope_q6k_eligible = false;
         constexpr bool qb_v6_only = false;
 #endif
-        auto* qr_hf_out = (qb_q5k || qb_q6k) ? rk.q5k_hf : nullptr;
+        auto* qr_p = (fast_q8p(M) && balanced_moe_dpas_ && !pack_q5k && !pack_q6k) ? p_cur_hf : p;
+        const bool wqb_q8p_pf_rope = q8p_pf_fast_ && qr_p && b.wq_b.type == GGML_Q8_0_P &&
+            dsv41_q8p_pf::can_launch_q8p_fp16_wqb_rope(
+                q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
+        const bool wqb_q8p_half = !wqb_q8p_pf_rope && qr_p && can_project_half(b.wq_b, qr_p, rk.q, M);
+        auto* qr_hf_out = (qb_q5k || qb_q6k) ? rk.q5k_hf
+                          : ((q8p_pf_fast_ && (wqb_q8p_pf_rope || wqb_q8p_half)) ? qr_p : nullptr);
         auto* qr_sx_out = (qb_q5k && !qb_v6_only) ? rk.q5k_sx : nullptr;
         const bool qkv_fused = qkv_norm_rope_fuse_ && kv_done &&
             dsv41_attn::detail::valid_qkv_norm_rope_io(
@@ -2716,6 +2789,15 @@ private:
             else if (qb_q6k)
                 dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, rk.q5k_hf, size_t(M) * kQLora);
         }
+        const bool bal_wqb_q6k_xmx_rope = unsloth_bal_dec_v2_ && balanced_mode_ && balanced_dense_dpas_ &&
+            dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8 && b.wq_b.type == GGML_Q6_K &&
+            dsv41_unsloth_bal::try_launch_q6k_xmx_wqb_rope(
+                q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
+        const bool bal_wqb_q8p_dec_rope = !bal_wqb_q6k_xmx_rope && q8p_wqb_rope_dec_ && balanced_mode_ &&
+            balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8 &&
+            b.wq_b.type == GGML_Q8_0_P &&
+            dsv41_unsloth_bal::try_launch_q8p_wqb_rope(
+                q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
         if (wqb_rope_eligible) {
             // rk.cat is idle until project_attn_out and holds the [M, 64] RoPE table.
             if (!dsv41_qkv_v6::try_launch_dsv41_q5k_wqb_rope_prefill_v6(
@@ -2726,14 +2808,23 @@ private:
             if (!dsv41_q6k_qkv_v6::try_launch_dsv41_q6k_wqb_rope_prefill_v6(
                     q, b.wq_b.ptr, rk.q5k_hf, rk.q, rk.cat, pos0, M, b.ratio, b.wq_b.N, b.wq_b.K))
                 throw std::logic_error("DSV41 Q6_K wq_b RoPE V6 rejected validated inputs");
+        } else if (bal_wqb_q6k_xmx_rope || bal_wqb_q8p_dec_rope) {
+            // Fused wq_b + RoPE already wrote rotated rk.q.
+        } else if (wqb_q8p_pf_rope) {
+            if (!qkv_fused || !qr_hf_out)
+                dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
+            if (!dsv41_q8p_pf::try_launch_q8p_fp16_wqb_rope(
+                    q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K))
+                throw std::logic_error("DeepSeek41: Q8_0_P wq_b+RoPE prefill rejected after validation");
         } else {
             if (qb_q5k) {
                 if (!try_project_q5k(q, rk, b.wq_b, rk.q, M)) project(q, b.wq_b, rk.qr, rk.q, M);
             } else if (qb_q6k) {
                 if (!try_project_q6k_v6_buf(q, b.wq_b, rk.q5k_hf, rk.q, M)) project(q, b.wq_b, rk.qr, rk.q, M);
-            } else if (p && can_project_half(b.wq_b, p, rk.q, M)) {
-                dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, p, size_t(M) * kQLora);
-                project_half(q, b.wq_b, p, rk.q, M);
+            } else if (wqb_q8p_half) {
+                if (!qkv_fused || !qr_hf_out)
+                    dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, qr_p, size_t(M) * kQLora);
+                project_half(q, b.wq_b, qr_p, rk.q, M);
             } else if (can_raw_q6k_decode(M) && rk.q5k_hf && b.wq_b.type == GGML_Q6_K &&
                        b.wq_b.K == kQLora && b.wq_b.N == kQDim &&
                        b.wq_b.row_bytes == ggml_row_bytes(GGML_Q6_K, kQLora) &&
@@ -2777,7 +2868,8 @@ private:
                          dsv41_attn::dpas_detail::supports_fused_pack(
                              dsv41_attn::dpas_detail::resolve_variant(variant, M)) &&
                          (can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
-                          can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M));
+                          can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M) ||
+                          can_woa_q8p_pf(b.wo_a, b.wo_b, rk, true, M));
             auto* packed_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr;
             float* packed_sx = mla_packed ? (rk.attn + size_t(M) * (kQDim / 2)) : nullptr;
             const bool qtile_done = mla_packed && mla_qtile_ && !mla_h64_split_ &&
@@ -2793,9 +2885,14 @@ private:
                     &rk.mla_splitk_ws, use_splitk);
             }
         } else {
-            dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks,
-                                                 pos0, M, b.ratio, rk.win_scratch, rk.attn, fast_rope_,
-                                                 lossless_fuse_derope_);
+            if (!(lossless_mla_hgroup_ && !dense_xmx_packed_ && row_invariant && verify_rows_ == 0 &&
+                  dsv41_attn::try_launch_attend_and_update_window_lossless_fast(
+                      q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
+                      rk.win_scratch, rk.attn, fast_rope_))) {
+                dsv41_attn::attend_and_update_window(q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk,
+                                                     ks, pos0, M, b.ratio, rk.win_scratch, rk.attn, fast_rope_,
+                                                     lossless_fuse_derope_);
+            }
         }
         profile_end(q, bp_.mla_attn_s);
         project_attn_out(q, b.wo_a, b.wo_b, rk, M, mla_packed);
@@ -3134,6 +3231,16 @@ private:
         profile_end(q, bp_.router_top6_s);
         const auto shared = [&] {
             profile_end(q, bp_.ep_moe_s);
+            if (!balanced_mode_ && !dense_xmx_packed_ && lossless_dual_shexp_ && lossless_pf_slice_ &&
+                row_invariant && (verify_rows_ == 0) && M > 8 &&
+                dsv41_lossless_pf_slice::try_launch_sliced_dual_shexp_lossless(
+                    q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr, b.sh_up.ptr,
+                    b.sh_gate.row_bytes, b.sh_up.row_bytes, rk.cur, rk.sh_a, b.clamp_shexp,
+                    M, kFf, kEmbd, lossless_q8_mr_)) {
+                project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
             // Match project_rows' raw Q5_K chunk. The launcher declines Xe-LPG and the M=8 XMX path.
             if (!balanced_mode_ && lossless_dual_shexp_ && M >= 1 && M <= 8 &&
                 !dense_xmx_packed_ && verify_chunk_cap(M, kVerifyChunkMax) == M &&
@@ -4065,7 +4172,8 @@ public:
         const int hc_dpas_mix_bit = (balanced_mode_ && fast_hc_ && hc_dpas_mix_) ? (1 << 23) : 0;
         const int mla_qtile_bit = (balanced_mode_ && balanced_mla_dpas_ && mla_fused_q5k_pack_ &&
                                    !mla_h64_split_ && mla_qtile_) ? (1 << 24) : 0;
-        k.moe_top_k = (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
+        k.moe_top_k = static_cast<int>(uint32_t(
+                      (moe_xmx_packed_ ? 1 : 0) | (dense_xmx_packed_ ? 2 : 0) | mla_bits | dspark_bit |
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
                       moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit |
                       topk_dpas_bit | mla_splitk_bit | mla_h64_bit | moe_gu_nt2_bit | f32_dpas_bit |
@@ -4078,10 +4186,12 @@ public:
                       ((balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_wg1_ &&
                         q6k_v6_scales_ok_.load(std::memory_order_relaxed) && q6k_prefill_v6_ && q6k_dual_qkv_v6_) ? (1u << 29) : 0u) |
                       ((balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_wg1_ &&
-                        q6k_v6_scales_ok_.load(std::memory_order_relaxed) && q6k_prefill_v6_ && q6k_wqb_rope_v6_) ? (1u << 30) : 0u);
+                        q6k_v6_scales_ok_.load(std::memory_order_relaxed) && q6k_prefill_v6_ && q6k_wqb_rope_v6_) ? (1u << 30) : 0u) |
+                      ((balanced_mode_ && q8p_mla_pack_ && mla_fused_q5k_pack_) ? (1u << 31) : 0u)));
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.
+        if (balanced_mode_ && dense_xmx_packed_ && q8p_pf_fast_ && qkv_norm_rope_fuse_) k.decode_wire_req |= 1 << 3;
         if (fast_q5k(effective_prefill_chunk())) k.decode_wire_req |= 1 << 4;  // WG_K changes reduction order
         if (balanced_mode_ && fast_kquant_prefill_) k.decode_wire_req |= 1 << 5;
         if (balanced_mode_ && !fast_q8p_prefill_) k.decode_wire_req |= 1 << 6;
@@ -4092,6 +4202,8 @@ public:
             k.decode_wire_req |= 1 << 18;
         if (balanced_mode_ && dense_xmx_packed_ && unsloth_bal_decode_)
             k.decode_wire_req |= 1u << 19;
+        if (dspark_on() && dspark->fast_dense_enabled())
+            k.decode_wire_req |= 1 << 20;
         if (speed_mode_) {
             k.decode_wire_req |= uint32_t(speed_topk_ & 7) << 21;
             if (speed_delta_ > 0.0f) {

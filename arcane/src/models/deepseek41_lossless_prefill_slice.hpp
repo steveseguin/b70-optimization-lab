@@ -66,8 +66,9 @@ struct Buffer {
 // pitch is a multiple of 64 bytes, so alignment holds at every row boundary.
 inline bool valid_buffers(bool in_order, int M, std::initializer_list<Buffer> buffers) noexcept {
 #ifdef B70_XE_LPG
+    (void)in_order; (void)M; (void)buffers;
     return false;
-#endif
+#else
     if (!in_order || M <= 8 || !verify_mode_on()) return false;
     for (auto a = buffers.begin(); a != buffers.end(); ++a) {
         const uintptr_t start = uintptr_t(a->ptr);
@@ -80,6 +81,7 @@ inline bool valid_buffers(bool in_order, int M, std::initializer_list<Buffer> bu
         }
     }
     return true;
+#endif
 }
 
 inline Buffer weight(uint32_t type, const void* ptr, int N, size_t rb) noexcept {

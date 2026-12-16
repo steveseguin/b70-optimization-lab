@@ -844,8 +844,8 @@ b70 run inkling-2-mini</pre></div>
     <div id="lab-update">
       <!-- ARCANE_LIVE_DATA:headline -->
       <p class="lab-check">
-        <strong>Source build · Wave 21T</strong>
-        <a href="docs/release-notes/arcane-v2.1t-deepseek41-1214-unsloth-q8p-q6k-decode-q8-lossless-speed-ramp256-receipts.json">Lab measurements</a>
+        <strong>Source build · Wave 21U</strong>
+        <a href="docs/release-notes/arcane-v2.1u-deepseek41-1214-unsloth-q6k-q8p-qtile-dspark-lossless-slice-receipts.json">Lab measurements</a>
       </p>
       <!-- /ARCANE_LIVE_DATA:headline -->
     </div>
@@ -884,7 +884,7 @@ b70 run inkling-2-mini</pre></div>
         <h3>Room for more context</h3>
         <ul>
           <li><strong>Qwen4</strong> uses hardware-MMU paged KV in 2 MiB pages. The lab checked 128K on four cards and 262,144 tokens (about 262K) on one. These are configured limits.</li>
-          <li><strong>DeepSeek-V4.1-Flash-1214 (748B, 6&times; B70 EP=6, <a href="docs/release-notes/arcane-v2.1-universal.md">v2.1-universal</a>)</strong> reaches <strong>57.2 tok/s Lossless</strong> and <strong>99.9 tok/s Balanced</strong> (127.6 math / 110.4 code, FP16 KV) on GSQ-RCO-IQ2_XXS with <strong>1,448.1</strong> warm P2048 / <strong>1,402.8</strong> P8192 prefill and 2.3 ms HostCache (797&times;, <a href="docs/release-notes/arcane-v2.1p-deepseek41-1214-q5k-dual-qkv-wqb-rope-v6-norm-rope-fuse-460-receipts.json">Wave-21P</a>), and on <strong>Unsloth UD-IQ2_XXS (v3.1)</strong> + standalone lossless <code>MXFP8</code> NVMe Engram (<code>--ple</code>, <a href="docs/release-notes/arcane-v2.1t-deepseek41-1214-unsloth-q8p-q6k-decode-q8-lossless-speed-ramp256-receipts.json">Wave-21T</a>) reaches <strong>56.0 tok/s Lossless 0-ULP</strong> (+8.5%, 72.9 math), <strong>91.5&ndash;91.9 Balanced</strong>, and <strong>94.5 Speed</strong> (<code>top-5/6</code>, 106.2 code / 127.6 0-ULP math; 113.5 code w/ <code>--speed-delta 0.15</code>) on catalog <code>dspark-Q8_0</code> (51.4 / 87.7 on 4.14 GB <code>DSpark-MRE-IQ2_XXS</code> saving 3.7 GiB VRAM), <strong>1,541.1</strong> P8192 / <strong>1,736.9</strong> P16384 Balanced &amp; <strong>1,628.7</strong> Speed P8192 prefill (<code>Ramp256</code> Causal-Cone, 100% 0-ULP), and 2.5 ms Speed / 6.1 ms Balanced P8192 HostCache. Supports Unsloth UD-IQ2_XXS, GSQ-RCO-IQ2_XXS, AD-IQ1_M, 7 Engram formats, DSpark (BF16/Q8_0/MRE-IQ2_XXS) and <code>mmproj-BF16</code> vision.</li>
+          <li><strong>DeepSeek-V4.1-Flash-1214 (748B, 6&times; B70 EP=6, <a href="docs/release-notes/arcane-v2.1-universal.md">v2.1-universal</a>)</strong> reaches <strong>57.2 tok/s Lossless</strong> and <strong>99.9 tok/s Balanced</strong> (127.6 math / 110.4 code, FP16 KV) on GSQ-RCO-IQ2_XXS with <strong>1,448.1</strong> warm P2048 / <strong>1,402.8</strong> P8192 prefill and 2.3 ms HostCache (797&times;, <a href="docs/release-notes/arcane-v2.1p-deepseek41-1214-q5k-dual-qkv-wqb-rope-v6-norm-rope-fuse-460-receipts.json">Wave-21P</a>), and on <strong>Unsloth UD-IQ2_XXS (v3.1)</strong> + standalone lossless <code>MXFP8</code> NVMe Engram (<code>--ple</code>, <a href="docs/release-notes/arcane-v2.1u-deepseek41-1214-unsloth-q6k-q8p-qtile-dspark-lossless-slice-receipts.json">Wave-21U</a>) reaches <strong>56.6 tok/s Lossless 0-ULP</strong> (74.3 math, P4096 prefill +22.1% to 136.4), <strong>93.9 Balanced</strong> (peak 94.3), and <strong>96.7 Speed</strong> (<code>top-5/6</code>, 108.5 code / 130.5 0-ULP math) on catalog <code>dspark-Q8_0</code> (51.4 / 87.7 on 4.14 GB <code>DSpark-MRE-IQ2_XXS</code> saving 3.7 GiB VRAM), <strong>1,637.2</strong> P8192 (131.6 peak dec) / <strong>1,852.2</strong> P16384 Balanced &amp; <strong>1,724.7</strong> Speed P8192 prefill (134.5 dec, 100% 0-ULP), and 2.5 ms Speed / 6.2 ms Balanced P8192 HostCache. Supports Unsloth UD-IQ2_XXS, GSQ-RCO-IQ2_XXS, AD-IQ1_M, 7 Engram formats, DSpark (BF16/Q8_0/MRE-IQ2_XXS) and <code>mmproj-BF16</code> vision.</li>
           <li><strong>DeepSeek-Coder-V2-Lite</strong> (<code>deepseek2</code>) is also supported on 1&times; B70 via FlashMLA.</li>
           <li><a href="#long-tasks"><strong>ctxkeeper</strong></a> keeps older turns searchable outside the live window.</li>
         </ul>
@@ -1938,7 +1938,7 @@ b70 run inkling-2-mini</pre></div>
       <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a>
       <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a> <small class="mut">(same author)</small>
     </span>
-    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1t · Wave-21T · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1u · Wave-21U · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
   </div>
 </footer>
 
