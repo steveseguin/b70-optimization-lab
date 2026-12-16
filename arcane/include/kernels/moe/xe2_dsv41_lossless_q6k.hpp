@@ -32,6 +32,7 @@ inline void with_rows(int M, F&& f) {
 inline constexpr int nq = 1280, nkv = 512, kqkv = 5120;
 inline constexpr int nq_b = 32768, kq_b = 1280;
 inline constexpr int no_b = 5120, ko_b = 8192;
+inline constexpr int no_head = 129280, ko_head = 5120;
 inline constexpr int groups = 8, woa_n = 1024, woa_k = 4096;
 inline constexpr int woa_x_pitch = groups * woa_k, woa_y_pitch = groups * woa_n;
 inline constexpr int wg_sg = 8;
@@ -39,7 +40,8 @@ inline constexpr int wg_sg = 8;
 inline constexpr size_t row_bytes(int K) noexcept { return size_t(K / 256) * 210; }
 inline constexpr size_t weight_bytes(int N, int K) noexcept { return size_t(N) * row_bytes(K); }
 inline constexpr bool supported_shape(int N, int K) noexcept {
-    return (N == nq_b && K == kq_b) || (N == no_b && K == ko_b);
+    return (N == nq_b && K == kq_b) || (N == no_b && K == ko_b) ||
+           (N == no_head && K == ko_head);
 }
 inline bool disjoint(uintptr_t p, size_t pn, uintptr_t q, size_t qn) noexcept {
     return p + pn <= q || q + qn <= p;
@@ -50,7 +52,9 @@ inline bool disjoint(uintptr_t p, size_t pn, uintptr_t q, size_t qn) noexcept {
 inline constexpr int q6k_mr_cfg(int N, int K, int M) noexcept {
     if (M < 1 || M > 8 || !supported_shape(N, K)) return 0;
     if (N == nq_b && K == kq_b) return (M >= 5 && M <= 8) ? 2 : 0;
-    return (M >= 1 && M <= 4) ? 4 : 0;
+    if (N == no_b && K == ko_b) return (M >= 1 && M <= 4) ? 4 : 0;
+    if (N == no_head && K == ko_head) return (M >= 5 && M <= 7) ? 2 : 0;
+    return 0;
 }
 inline constexpr int q6k_dual_cfg(int M) noexcept { return M >= 1 && M <= 8 ? 1 : 0; }
 
