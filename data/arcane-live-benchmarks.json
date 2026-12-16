@@ -796,7 +796,7 @@
     },
     {
       "path": "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json",
-      "sha256": "8d4ac1ee97687dcf6b6fdef537dac4e7c4613127033a4c0111721933c657c33a",
+      "sha256": "0b78fd12d32e7e4d258a792329956e4775de9633737826f8fddc3367fd60661d",
       "version": "v2.1o",
       "wave": "Wave-21O",
       "timestamp_utc": "2026-12-16T06:45:00+00:00",
@@ -9769,7 +9769,10 @@
       "cards": "6x",
       "mode": null,
       "metrics": {
-        "engram_wait_total_ms_by_module": [210.723, 0.231]
+        "engram_wait_total_by_module_ms": {
+          "0": 210.723,
+          "1": 0.231
+        }
       },
       "checks": {}
     },
