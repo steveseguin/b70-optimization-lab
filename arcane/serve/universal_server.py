@@ -3252,9 +3252,10 @@ def _extract_video_frames(url: str, limit: int,
         frames = []
         for at in labels:
             try:
-                out = subprocess.run([ffmpeg, "-v", "error", *inputs, "-ss", f"{at:.3f}",
+                out = subprocess.run([ffmpeg, "-nostdin", "-v", "error", *inputs, "-ss", f"{at:.3f}",
                                       "-i", clip_path, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
-                                     capture_output=True, timeout=30, check=True).stdout
+                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=_VIDEO_TIMEOUT,
+                                     check=True).stdout
             except (subprocess.SubprocessError, OSError) as exc:
                 raise ChatRequestError("Could not extract frames from the video") from exc
             if out:
@@ -3295,7 +3296,7 @@ def _extract_video_audio(data: bytes, suffix: str) -> bytes | None:
                                   "-format_whitelist", _FFMPEG_VIDEO_FORMAT_WHITELIST,
                                   "-i", clip_path, "-vn", "-ar", str(_WAV_RATE),
                                   "-ac", "1", "-f", "wav", "pipe:1"],
-                                 capture_output=True, timeout=120, check=True).stdout
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=True).stdout
         except (subprocess.SubprocessError, OSError):
             return None  # ffmpeg exits nonzero when the clip has no audio stream to map
     wav = _fix_wav_sizes(out)

@@ -24,7 +24,7 @@ def digest(data):
 
 def ff(*args):
     return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *map(str, args)],
-                          check=True, stdout=subprocess.PIPE, timeout=45).stdout
+                          stdin=subprocess.DEVNULL, check=True, stdout=subprocess.PIPE, timeout=45).stdout
 
 
 def seek_oracle(path, limit):
@@ -92,7 +92,8 @@ class SingleDecode(unittest.TestCase):
         ff("-i", root/"vfr.mp4", "-c", "copy", "-output_ts_offset", "2", root/"offset.mp4")
         ff("-display_rotation:v:0", "90", "-i", root/"vfr.mp4", "-c", "copy", root/"rotated.mp4")
         rotation = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "stream_side_data=rotation",
-                                            "-of", "csv=p=0", str(root/"rotated.mp4")])
+                                            "-of", "csv=p=0", str(root/"rotated.mp4")],
+                                           stdin=subprocess.DEVNULL, timeout=45)
         assert b"90" in rotation, rotation
         ff("-i", root/"vfr.mp4", "-i", root/"cfr.mp4", "-map", "0:v", "-map", "1:v",
            "-c", "copy", root/"multi.mp4")
@@ -142,7 +143,8 @@ class SingleDecode(unittest.TestCase):
             with self.subTest(name=name):
                 pkt = json.loads(subprocess.check_output([
                     "ffprobe", "-v", "error", "-show_entries", "packet=pts,flags",
-                    "-of", "json", str(self.root/(name + ".mp4"))]))["packets"]
+                    "-of", "json", str(self.root/(name + ".mp4"))],
+                    stdin=subprocess.DEVNULL, timeout=45))["packets"]
                 self.assertEqual(sum("K" in p["flags"] for p in pkt), 1)
                 pts = sorted(int(p["pts"]) for p in pkt)
                 self.assertGreater(len(pts), 50)
@@ -170,6 +172,28 @@ class SingleDecode(unittest.TestCase):
     def test_all_64_thresholds_at_fractional_rate(self):
         got = self.compare("ntsc", 64)
         self.assertEqual(len(got), 63)
+
+    def test_seek_is_noninteractive_and_cleans_up_staged_clip(self):
+        clip = ((self.root / "ntsc.mp4").read_bytes(), ".mp4")
+        for error in (None, subprocess.CalledProcessError(1, "ffmpeg"),
+                      subprocess.TimeoutExpired("ffmpeg", server._VIDEO_TIMEOUT)):
+            with self.subTest(error=error), patch.dict(os.environ, ARCANE_VIDEO_SINGLE_DECODE="0"), \
+                    patch.object(subprocess, "run", wraps=subprocess.run, side_effect=error) as seek:
+                if error is None:
+                    self.assertEqual(len(server._extract_video_frames("", 2, clip)), 2)
+                else:
+                    with self.assertRaises(server.ChatRequestError) as raised:
+                        server._extract_video_frames("", 2, clip)
+                    self.assertIs(raised.exception.__cause__, error)
+                self.assertEqual(seek.call_count, 2 if error is None else 1)
+                for call in seek.call_args_list:
+                    cmd = call.args[0]
+                    self.assertIn("-ss", cmd)
+                    self.assertIn("-nostdin", cmd)
+                    self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
+                    self.assertEqual(call.kwargs["timeout"], server._VIDEO_TIMEOUT)
+                    directory = Path(cmd[cmd.index("-i") + 1]).parent
+                    self.assertFalse(directory.exists(), directory)
 
     def test_untuned_streams_use_legacy_rgb(self):
         for name in ("tenbit", "offset", "rotated", "multi", "audio"):
