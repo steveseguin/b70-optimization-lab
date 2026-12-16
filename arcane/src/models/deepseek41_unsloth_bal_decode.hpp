@@ -26,6 +26,25 @@
 // Every kernel: grf_size<128> + sub_group_size<16> in one property list, in-order queue, no spills (.ze_info audited by
 // tests/test_dsv41_w21t_unsloth_bal_decode_gpu.py). ESIMD kernels report simd=1 in .ze_info, as every ESIMD kernel does.
 
+//
+// Wave-21U Track A additions (M = 1..8, same building blocks, same guarantees):
+//   5. try_launch_q6k_xmx_dual_qkv       attn_q_a + attn_kv on the XMX-Q6_K tiles (blocks 27..39) in one launch.
+//   6. try_launch_q8p_wqb_rope           wq_b (Q8_0_P, [1280 -> 64 x 512]) + forward RoPE on the last 64 dims of
+//   7. try_launch_q6k_xmx_wqb_rope       every head (tiles 28..31 of each 32-tile head), XMX-Q6_K variant.
+// The RoPE launchers first fill a [M, 64] cos | sin table with an SPMD kernel that has the properties and the
+// expressions of dsv41_attn::rope_last64_inplace_f32 (ESIMD has no bit-exact sycl::cos / sycl::sin), then rotate the
+// reduced 16-wide tile in registers with every product rounded on its own (the ESIMD backend contracts x * c - y * s
+// into mad even under -ffp-contract=off; an XOR with a run-time zero keeps the products separate). Both are therefore
+// bit-identical to the shipped projection followed by rope_last64_inplace_f32(q, Y, pos0, nullptr, M, 64, 512, ratio,
+// true). Gate: tests/test_dsv41_w21u_unsloth_bal_gpu.{cpp,py} (Card 4).
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+#include "xe2_dsv41_attn.hpp"
+
+#ifndef B70_SHARED_HOST_ONLY
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 
@@ -35,11 +54,38 @@
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
-
-#include <cstddef>
-#include <cstdint>
+#endif
 
 namespace b70::dsv41_unsloth_bal {
+
+inline constexpr int kHeadDim = 512, kRopeDim = 64, kRopePairs = kRopeDim / 2, kCsPitch = 2 * kRopePairs;
+
+// pos0 .. pos0 + M - 1 must be valid int32 positions; ratio selects the DSV41 RoPE (dsv41_attn::detail::resolve_rope).
+inline constexpr bool valid_rope_args(int pos0, int M, int ratio) noexcept {
+    return M >= 1 && pos0 >= 0 && pos0 <= std::numeric_limits<int32_t>::max() - M && ratio >= 0 && ratio <= 2;
+}
+// rope_cs [M, 64]: row m = cos(theta_m,p) * magnitude for p = 0..31, then sin(theta_m,p) * magnitude.
+inline constexpr size_t rope_cs_floats(int M) noexcept { return M < 1 ? 0 : size_t(M) * size_t(kCsPitch); }
+
+#ifdef B70_SHARED_HOST_ONLY
+// Host-only builds have no queue type: every launcher declines.
+template <class Queue, class... A> inline bool can_launch_q8p_strided_wo_a(const Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool try_launch_q8p_strided_wo_a(Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool can_launch_q6k_xmx_strided_wo_a(const Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool try_launch_q6k_xmx_strided_wo_a(Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool can_launch_q8p_dual_qkv(const Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool try_launch_q8p_dual_qkv(Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool can_launch_q8p_dual_shexp_swiglu(const Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool try_launch_q8p_dual_shexp_swiglu(Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool can_launch_q6k_xmx_dual_qkv(const Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool try_launch_q6k_xmx_dual_qkv(Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool try_launch_rope_cs_table(Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool can_launch_q8p_wqb_rope(const Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool try_launch_q8p_wqb_rope(Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool can_launch_q6k_xmx_wqb_rope(const Queue&, A...) { return false; }
+template <class Queue, class... A> inline bool try_launch_q6k_xmx_wqb_rope(Queue&, A...) { return false; }
+} // namespace b70::dsv41_unsloth_bal
+#else
 
 namespace es  = sycl::ext::intel::esimd;
 namespace esx = sycl::ext::intel::experimental::esimd;
@@ -417,6 +463,157 @@ inline sycl::nd_range<2> tile_range(size_t tiles) {
     return sycl::nd_range<2>(sycl::range<2>(tiles, size_t(WG_K)), sycl::range<2>(1u, size_t(WG_K)));
 }
 
+
+#if !defined(B70_XE_LPG)
+// 5. attn_q_a + attn_kv on XMX-Q6_K tiles: tiles [0, N0 / 16) read band W0 and write Y0 [M, N0], the rest W1 -> Y1.
+// Each projection keeps its own shipped K split (WK0 / WK1, select_cfg); the work-group has max(WK0, WK1) threads,
+// workers tid >= WK of the tile's projection only take part in the barrier, and its rows sum workers 0..WK - 1.
+template <int RC, int WK0, int WK1>
+struct EsimdQ6KXmxDualQkvKernel : Props {
+    static_assert(RC == 4 || RC == 8);
+    static constexpr int WK = WK0 > WK1 ? WK0 : WK1;
+    const uint8_t* W0;
+    const uint8_t* W1;
+    const float* X;
+    float* Y0;
+    float* Y1;
+    int N0, N1, K, M;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<static_cast<uint32_t>(WK * RC * 16 * 4)>();
+        const int tid = int(it.get_local_id(1));
+        const int tile = int(it.get_group(0)), t0 = N0 / 16, nb = K / 256;
+        const bool first = tile < t0;
+        const int tn = first ? tile : tile - t0, wk = first ? WK0 : WK1;
+        const uint8_t* band = (first ? W0 : W1) + size_t(tn) * size_t(nb) * kQ6KTileBytes;
+        const unsigned xw = unsigned(K) * 4u - 1u, xh = unsigned(M) - 1u;
+
+        es::simd<float, RC * 16> acc = 0.0f;
+        if (tid < wk) {
+            #pragma nounroll
+            for (int b = tid; b < nb; b += wk) q6k_block<RC>(band + size_t(b) * kQ6KTileBytes, X, xw, xh, xw, b, acc);
+        }
+        slm_park<RC>(tid, acc, 0u);
+        es::barrier();
+        float* y = (first ? Y0 : Y1) + size_t(tn) * 16u;
+        const int pitch = first ? N0 : N1;
+        for (int m = tid; m < M; m += WK) {
+            const es::simd<float, 16> v = first ? slm_sum<RC, WK0>(m, 0u) : slm_sum<RC, WK1>(m, 0u);
+            es::block_store<float, 16>(y + size_t(m) * size_t(pitch), v);
+        }
+    }
+};
+
+// Forward RoPE of one reduced 16-wide row of a rope tile (tile % 32 = 28 + r): lanes (2j, 2j + 1) are the pair
+// p = 8 r + j. detail::rotate with separately rounded products (see the header comment for the XOR).
+ESIMD_INLINE es::simd<float, 16> rope16(es::simd<float, 16> v, const float* cs_row, int r,
+                                        uint32_t zero) SYCL_ESIMD_FUNCTION {
+    auto rounded = [zero](es::simd<float, 8> p) SYCL_ESIMD_FUNCTION {
+        es::simd<uint32_t, 8> b = p.template bit_cast_view<uint32_t>();
+        b ^= zero;
+        return es::simd<float, 8>(b.template bit_cast_view<float>());
+    };
+    const es::simd<float, 8> c = es::block_load<float, 8>(cs_row + r * 8);
+    const es::simd<float, 8> s = es::block_load<float, 8>(cs_row + kRopePairs + r * 8);
+    const es::simd<float, 8> x = v.template select<8, 2>(0);
+    const es::simd<float, 8> y = v.template select<8, 2>(1);
+    const es::simd<float, 8> xc = rounded(x * c), ys = rounded(y * s);
+    const es::simd<float, 8> xs = rounded(x * s), yc = rounded(y * c);
+    v.template select<8, 2>(0) = xc - ys;
+    v.template select<8, 2>(1) = xs + yc;
+    return v;
+}
+
+template <int RC, int WG_K>
+ESIMD_INLINE void reduce_store_rope(int tid, int M, int tile, es::simd<float, RC * 16>& acc, float* y, int y_pitch,
+                                    const float* cs) SYCL_ESIMD_FUNCTION {
+    slm_park<RC>(tid, acc, 0u);
+    es::barrier();
+    const int r = tile % (kHeadDim / 16) - (kHeadDim - kRopeDim) / 16;
+    const uint32_t zero = uint32_t(M) >> 31;   // M >= 1 is validated on the host
+    for (int m = tid; m < M; m += WG_K) {
+        es::simd<float, 16> v = slm_sum<RC, WG_K>(m, 0u);
+        if (r >= 0) v = rope16(v, cs + size_t(m) * kCsPitch, r, zero);
+        es::block_store<float, 16>(y + size_t(m) * size_t(y_pitch), v);
+    }
+}
+
+// 6. wq_b on Q8_0_P + RoPE: EsimdQ8PDpasKernel<RC, 1, WG_K> per 16-row tile, rotated before the store.
+template <int RC, int WG_K>
+struct EsimdQ8PWqbRopeKernel : Props {
+    static_assert(RC == 4 || RC == 8);
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    const float* cs;
+    int N, K, M;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<static_cast<uint32_t>(WG_K * RC * 16 * 4)>();
+        const int tid = int(it.get_local_id(1));
+        const int tile = int(it.get_group(0)), n0 = tile * 16;
+        const Q8Plane pl = q8_plane(W, N, K);
+        const unsigned xw = unsigned(K) * 4u - 1u, xh = unsigned(M) - 1u;
+        es::simd<float, RC * 16> acc = 0.0f;
+        #pragma nounroll
+        for (int p = tid; p < K / 64; p += WG_K) {
+            const int k0 = p * 64;
+            const es::simd<hf, RC * 16> a0 = load_x_hf<RC>(X, xw, xh, xw, k0 + 0);
+            const es::simd<hf, RC * 16> a1 = load_x_hf<RC>(X, xw, xh, xw, k0 + 16);
+            const es::simd<hf, RC * 16> a2 = load_x_hf<RC>(X, xw, xh, xw, k0 + 32);
+            const es::simd<hf, RC * 16> a3 = load_x_hf<RC>(X, xw, xh, xw, k0 + 48);
+            q8p_pair<RC>(pl, p, n0, a0, a1, a2, a3, acc);
+        }
+        reduce_store_rope<RC, WG_K>(tid, M, tile, acc, Y + n0, N, cs);
+    }
+};
+
+// 7. wq_b on XMX-Q6_K + RoPE: EsimdDenseQ6KDpasKernel's K split per 16-row tile, rotated before the store.
+template <int RC, int WG_K>
+struct EsimdQ6KXmxWqbRopeKernel : Props {
+    static_assert(RC == 4 || RC == 8);
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    const float* cs;
+    int N, K, M;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<static_cast<uint32_t>(WG_K * RC * 16 * 4)>();
+        const int tid = int(it.get_local_id(1));
+        const int tile = int(it.get_group(0)), nb = K / 256;
+        const uint8_t* band = W + size_t(tile) * size_t(nb) * kQ6KTileBytes;
+        const unsigned xw = unsigned(K) * 4u - 1u, xh = unsigned(M) - 1u;
+        es::simd<float, RC * 16> acc = 0.0f;
+        #pragma nounroll
+        for (int base = 0; base < nb; base += WG_K) {
+            const int b = base + tid;
+            if (b < nb) q6k_block<RC>(band + size_t(b) * kQ6KTileBytes, X, xw, xh, xw, b, acc);
+        }
+        reduce_store_rope<RC, WG_K>(tid, M, tile, acc, Y + size_t(tile) * 16u, N, cs);
+    }
+};
+#endif // !B70_XE_LPG
+
+// SPMD cos / sin table with the properties and expressions of dsv41_attn::rope_last64_inplace_f32 (both of its
+// paths): cs[m * 64 + p] = cos(angle) * magnitude, cs[m * 64 + 32 + p] = sin(angle) * magnitude.
+struct RopeCsTableKernel : Props {
+    float* cs;
+    int pos0;
+    ::b70::dsv41_attn::detail::Rope rope;
+    int M;
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = static_cast<int>(it.get_group(0));
+        if (m >= M) return;
+        const int pair = static_cast<int>(it.get_local_linear_id());
+        const float theta = rope.angle(pos0 + m, pair);
+        const float c = sycl::cos(theta) * rope.magnitude;
+        const float s = sycl::sin(theta) * rope.magnitude;
+        cs[size_t(m) * kCsPitch + pair] = c;
+        cs[size_t(m) * kCsPitch + kRopePairs + pair] = s;
+    }
+};
+
 } // namespace detail
 
 // =====================================================================================================================
@@ -602,4 +799,147 @@ inline bool can_launch_q8p_dual_shexp_swiglu(const sycl::queue& q, uint32_t wtyp
 #endif
 }
 
+
+// =====================================================================================================================
+// Wave-21U Track A
+// =====================================================================================================================
+// 5. XMX-Q6_K attn_q_a ([K -> N0]) + attn_kv ([K -> N1]) on X [M, K]: Y0 [M, N0], Y1 [M, N1], each 0-ULP equal to
+// launch_dense_dpas_m8 on its weight (same per-projection K split; instantiated for the splits 5120 -> 1280 / 512 use).
+inline bool can_launch_q6k_xmx_dual_qkv(const sycl::queue& q, uint32_t t0, uint32_t t1, const void* W0, const void* W1,
+                                        const float* X, const float* Y0, const float* Y1, int M, int N0 = kQLora,
+                                        int N1 = kKvDim, int K = kEmbd) {
+#if defined(B70_XE_LPG)
+    (void)q; (void)t0; (void)t1; (void)W0; (void)W1; (void)X; (void)Y0; (void)Y1; (void)M; (void)N0; (void)N1; (void)K;
+    return false;
+#else
+    using namespace detail;
+    namespace dk = b70::dense_kquant_iq4xs_dpas;
+    if (!q.is_in_order() || t0 != GGML_Q6_K || t1 != GGML_Q6_K || !rows_ok(M) || !dense_ok(N0, K) ||
+        !dense_ok(N1, K) || q6k_wg_k(N0, K, M) != 4 || q6k_wg_k(N1, K, M) != 4 ||
+        !dk::is_dense_dpas_eligible(GGML_Q6_K, W0, N0, K) || !dk::is_dense_dpas_eligible(GGML_Q6_K, W1, N1, K))
+        return false;
+    const size_t w0 = q6k_plane_bytes(N0, K), w1 = q6k_plane_bytes(N1, K);
+    const size_t y0 = rows_span(M, N0), y1 = rows_span(M, N1), x = rows_span(M, K);
+    return x_ok(X, K, K) && y_ok(Y0, N0, N0) && y_ok(Y1, N1, N1) && disjoint(Y0, y0, Y1, y1) &&
+           disjoint(Y0, y0, X, x) && disjoint(Y1, y1, X, x) && disjoint(Y0, y0, W0, w0) && disjoint(Y0, y0, W1, w1) &&
+           disjoint(Y1, y1, W0, w0) && disjoint(Y1, y1, W1, w1);
+#endif
+}
+
+[[nodiscard]] inline bool try_launch_q6k_xmx_dual_qkv(sycl::queue& q, uint32_t t0, uint32_t t1, const void* W0,
+                                                      const void* W1, const float* X, float* Y0, float* Y1, int M,
+                                                      int N0 = kQLora, int N1 = kKvDim, int K = kEmbd) {
+    if (!can_launch_q6k_xmx_dual_qkv(q, t0, t1, W0, W1, X, Y0, Y1, M, N0, N1, K)) return false;
+#if defined(B70_XE_LPG)
+    return false;
+#else
+    using namespace detail;
+    const auto* w0 = static_cast<const uint8_t*>(W0);
+    const auto* w1 = static_cast<const uint8_t*>(W1);
+    const size_t tiles = size_t(N0 / 16 + N1 / 16);
+    // q6k_wg_k(N0) == q6k_wg_k(N1) == 4 is checked above: the only split pair 5120 -> 1280 / 512 selects.
+    auto launch = [&]<int RC>() {
+        return q.parallel_for(tile_range<4>(tiles),
+                              EsimdQ6KXmxDualQkvKernel<RC, 4, 4>{{}, w0, w1, X, Y0, Y1, N0, N1, K, M});
+    };
+    const sycl::event ev = M <= 4 ? launch.template operator()<4>() : launch.template operator()<8>();
+    ::b70::prof_emit(ev);
+    return true;
+#endif
+}
+
+// Fills rope_cs [M, 64] (64-byte aligned) for positions pos0 .. pos0 + M - 1 and RoPE ratio 0..2.
+[[nodiscard]] inline bool try_launch_rope_cs_table(sycl::queue& q, float* rope_cs, int pos0, int M, int ratio) {
+    if (!q.is_in_order() || !detail::aligned(rope_cs, 64) || !valid_rope_args(pos0, M, ratio)) return false;
+    const auto rope = ::b70::dsv41_attn::detail::resolve_rope(ratio);
+    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>{size_t(M) * size_t(kRopePairs), size_t(kRopePairs)},
+                                    detail::RopeCsTableKernel{{}, rope_cs, pos0, rope, M}));
+    return true;
+}
+
+namespace detail {
+// wq_b + RoPE I/O: X [M, K], Y [M, N] (N = heads x 512), rope_cs [M, 64] scratch; Y and rope_cs overlap nothing.
+inline bool wqb_rope_io_ok(const void* W, size_t wb, const float* X, const float* Y, const float* cs, int M, int N,
+                           int K, int pos0, int ratio) noexcept {
+    if (!rows_ok(M) || !valid_rope_args(pos0, M, ratio) || N % kHeadDim || !dense_ok(N, K) || !aligned(cs, 64))
+        return false;
+    const size_t y = rows_span(M, N), x = rows_span(M, K), c = rope_cs_floats(M) * sizeof(float);
+    return x_ok(X, K, K) && y_ok(Y, N, N) && disjoint(Y, y, X, x) && disjoint(Y, y, W, wb) && disjoint(Y, y, cs, c) &&
+           disjoint(cs, c, X, x) && disjoint(cs, c, W, wb);
+}
+} // namespace detail
+
+// 6. Q8_0_P wq_b ([K -> N]) on X [M, K] + forward RoPE of the last 64 dims of each 512-dim head, into Y [M, N]:
+// bit-identical to launch_q8p_dpas_m8 followed by rope_last64_inplace_f32(q, Y, pos0, nullptr, M, N / 512, 512,
+// ratio, true). rope_cs [M, 64] is scratch (filled here).
+inline bool can_launch_q8p_wqb_rope(const sycl::queue& q, uint32_t wtype, const void* W, const float* X,
+                                    const float* Y, const float* rope_cs, int M, int pos0, int ratio, int N = kQDim,
+                                    int K = kQLora) {
+#if defined(B70_XE_LPG)
+    (void)q; (void)wtype; (void)W; (void)X; (void)Y; (void)rope_cs; (void)M; (void)pos0; (void)ratio; (void)N; (void)K;
+    return false;
+#else
+    using namespace detail;
+    return q.is_in_order() && wtype == GGML_Q8_0_P && dense_ok(N, K) && q8p_wg_k(N, K) == 20 && aligned(W, 64) &&
+           q8p_plane_bytes(N, K) % 64 == 0 &&
+           wqb_rope_io_ok(W, q8p_plane_bytes(N, K), X, Y, rope_cs, M, N, K, pos0, ratio);
+#endif
+}
+
+[[nodiscard]] inline bool try_launch_q8p_wqb_rope(sycl::queue& q, uint32_t wtype, const void* W, const float* X,
+                                                  float* Y, float* rope_cs, int M, int pos0, int ratio,
+                                                  int N = kQDim, int K = kQLora) {
+    if (!can_launch_q8p_wqb_rope(q, wtype, W, X, Y, rope_cs, M, pos0, ratio, N, K)) return false;
+#if defined(B70_XE_LPG)
+    return false;
+#else
+    using namespace detail;
+    if (!try_launch_rope_cs_table(q, rope_cs, pos0, M, ratio)) return false;
+    const auto* w = static_cast<const uint8_t*>(W);
+    auto launch = [&]<int RC>() {
+        return q.parallel_for(tile_range<20>(size_t(N / 16)),
+                              EsimdQ8PWqbRopeKernel<RC, 20>{{}, w, X, Y, rope_cs, N, K, M});
+    };
+    const sycl::event ev = M <= 4 ? launch.template operator()<4>() : launch.template operator()<8>();
+    ::b70::prof_emit(ev);
+    return true;
+#endif
+}
+
+// 7. XMX-Q6_K wq_b + RoPE: bit-identical to launch_dense_dpas_m8 followed by the same rope_last64_inplace_f32.
+inline bool can_launch_q6k_xmx_wqb_rope(const sycl::queue& q, uint32_t wtype, const void* W, const float* X,
+                                        const float* Y, const float* rope_cs, int M, int pos0, int ratio,
+                                        int N = kQDim, int K = kQLora) {
+#if defined(B70_XE_LPG)
+    (void)q; (void)wtype; (void)W; (void)X; (void)Y; (void)rope_cs; (void)M; (void)pos0; (void)ratio; (void)N; (void)K;
+    return false;
+#else
+    using namespace detail;
+    return q.is_in_order() && wtype == GGML_Q6_K && dense_ok(N, K) && q6k_wg_k(N, K, M) == 2 &&
+           b70::dense_kquant_iq4xs_dpas::is_dense_dpas_eligible(GGML_Q6_K, W, N, K) &&
+           wqb_rope_io_ok(W, q6k_plane_bytes(N, K), X, Y, rope_cs, M, N, K, pos0, ratio);
+#endif
+}
+
+[[nodiscard]] inline bool try_launch_q6k_xmx_wqb_rope(sycl::queue& q, uint32_t wtype, const void* W, const float* X,
+                                                      float* Y, float* rope_cs, int M, int pos0, int ratio,
+                                                      int N = kQDim, int K = kQLora) {
+    if (!can_launch_q6k_xmx_wqb_rope(q, wtype, W, X, Y, rope_cs, M, pos0, ratio, N, K)) return false;
+#if defined(B70_XE_LPG)
+    return false;
+#else
+    using namespace detail;
+    if (!try_launch_rope_cs_table(q, rope_cs, pos0, M, ratio)) return false;
+    const auto* w = static_cast<const uint8_t*>(W);
+    auto launch = [&]<int RC>() {
+        return q.parallel_for(tile_range<2>(size_t(N / 16)),
+                              EsimdQ6KXmxWqbRopeKernel<RC, 2>{{}, w, X, Y, rope_cs, N, K, M});
+    };
+    const sycl::event ev = M <= 4 ? launch.template operator()<4>() : launch.template operator()<8>();
+    ::b70::prof_emit(ev);
+    return true;
+#endif
+}
+
 } // namespace b70::dsv41_unsloth_bal
+#endif // B70_SHARED_HOST_ONLY
