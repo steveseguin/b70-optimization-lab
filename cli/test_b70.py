@@ -3683,9 +3683,9 @@ class TestLfm2VlVision(unittest.TestCase):
 
 
 class TestArcaneV21Catalog(unittest.TestCase):
-    """Wave-21O: v2.1 runtime release pin and DeepSeek-V4.1-Flash-1214 GSQ-RCO entry."""
+    """Wave-21O/21Q: v2.1 runtime release pin and DeepSeek-V4.1-Flash-1214 entries."""
 
-    def test_v21_release_and_dsv41_1214_gsq_entry(self):
+    def test_v21_release_and_dsv41_1214_entries(self):
         self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.1-universal")
         self.assertEqual(
             catalog.B70_RUNTIME_RELEASE["asset_sha256"],
@@ -3693,19 +3693,186 @@ class TestArcaneV21Catalog(unittest.TestCase):
         )
         self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 64014236)
         by_id = {e.id: e for e in catalog.built_in_catalog()}
-        entry = by_id["deepseek-v4.1-flash-1214-gsq"]
-        self.assertEqual((entry.architecture, entry.engine, entry.tier, entry.min_b70_cards),
+
+        unsloth = by_id["deepseek-v4.1-flash-1214"]
+        self.assertEqual((unsloth.architecture, unsloth.engine, unsloth.tier, unsloth.min_b70_cards),
                          ("deepseek41", "b70-universal", 1, 6))
-        self.assertEqual(entry.hf_repo, "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
-        self.assertNotIn("vision", {f.role for f in entry.files})
-        self.assertEqual(sum(1 for f in entry.files if f.role in ("main", "shard", "engram")), 7)
-        self.assertEqual([f.filename for f in entry.files if f.role == "engram"],
+        self.assertEqual(unsloth.hf_repo, "unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
+        self.assertEqual(unsloth.size_bytes, 368061486509)
+        self.assertNotIn("vision", {f.role for f in unsloth.files})
+        self.assertEqual(sum(1 for f in unsloth.files if f.role in ("main", "shard")), 5)
+        self.assertEqual([f.filename for f in unsloth.files if f.role == "engram"],
+                         ["DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"])
+        self.assertEqual([f.filename for f in unsloth.files if f.role == "drafter"],
+                         ["dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"])
+
+        gsq = by_id["deepseek-v4.1-flash-1214-gsq"]
+        self.assertEqual((gsq.architecture, gsq.engine, gsq.tier, gsq.min_b70_cards),
+                         ("deepseek41", "b70-universal", 1, 6))
+        self.assertEqual(gsq.hf_repo, "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
+        self.assertNotIn("vision", {f.role for f in gsq.files})
+        self.assertEqual(sum(1 for f in gsq.files if f.role in ("main", "shard", "engram")), 7)
+        self.assertEqual([f.filename for f in gsq.files if f.role == "engram"],
                          ["DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf"])
-        self.assertEqual([f.filename for f in entry.files if f.role == "drafter"],
+        self.assertEqual([f.filename for f in gsq.files if f.role == "drafter"],
                          ["DeepSeek-V4.1-Flash-1214-DSpark.gguf"])
+
         with mock.patch.object(catalog, "get_model_search_dirs", return_value=[]):
-            for query in ("deepseek-v4.1-flash-1214", "deepseek41-1214", "dsv41-1214"):
+            for query in ("deepseek-v4.1-flash-1214", "deepseek41-1214", "dsv41-1214",
+                          "deepseek-v4.1-flash-1214-unsloth", "dsv41-1214-ud-iq2xxs"):
+                self.assertEqual(catalog.resolve_model(query).id, "deepseek-v4.1-flash-1214")
+            for query in ("deepseek-v4.1-flash-1214-gsq", "deepseek41-1214-gsq", "dsv41-1214-gsq"):
                 self.assertEqual(catalog.resolve_model(query).id, "deepseek-v4.1-flash-1214-gsq")
+
+
+class TestWave21QUnslothDsv41(unittest.TestCase):
+    """Wave-21Q: Unsloth UD-IQ2_XXS (shards 1..5 + engram-MXFP8.gguf_file sidecar) discovery, info, and --ple plan."""
+
+    SIX = [0, 1, 2, 3, 4, 5]
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.eng = self.root / "arcane"
+        for sub in ("bin", "serve", "scripts"):
+            (self.eng / sub).mkdir(parents=True)
+        (self.eng / "bin" / "b70_engine").write_bytes(b"")
+        (self.eng / "bin" / "tokhelper").write_bytes(b"")
+        (self.eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
+        (self.eng / "serve" / "universal_server.py").write_text(
+            _DSV41_STUB_SERVER + "ap.add_argument('--ple')\n", encoding="utf-8"
+        )
+        p = mock.patch.object(planner, "find_installed_universal_engine", return_value=self.eng)
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def _make_unsloth_1214(base: Path, *, nested: bool = True, with_ple: bool = True, match_manifest_sizes: bool = False) -> dict[str, Path]:
+        repo = base / ("unsloth-DeepSeek-V4.1-Flash-1214-GGUF" if nested else "unsloth--DeepSeek-V4.1-Flash-1214-GGUF")
+        quant = (repo / "UD-IQ2_XXS") if nested else repo
+        engram_dir = (repo / "engram") if nested else repo
+        quant.mkdir(parents=True, exist_ok=True)
+        engram_dir.mkdir(parents=True, exist_ok=True)
+        shards = []
+        main = _make_synthetic_gguf(quant / "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+                                    "deepseek41", "DeepSeek-V4.1-Flash-1214", ctx_len=1048576, file_type=7, expert_count=384)
+        shards.append(main)
+        for i in range(2, 6):
+            sp = _make_tensor_gguf(quant / f"DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-{i:05d}-of-00006.gguf",
+                                   [f"blk.{i}.ffn_down_exps.weight"])
+            shards.append(sp)
+        ple = None
+        if with_ple:
+            ple = _make_tensor_gguf(engram_dir / "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+                                    ["per_layer_token_embd.weight"])
+        dspark = _make_synthetic_gguf(repo / "DeepSeek-V4.1-Flash-1214-DSpark.gguf", "dflash",
+                                      "DeepSeek V4.1 Flash 1214", expert_count=128)
+        if match_manifest_sizes:
+            by_id = {e.id: e for e in catalog.built_in_catalog()}["deepseek-v4.1-flash-1214"]
+            size_map = {s.filename: s.bytes_size for s in by_id.files}
+            for sp in shards:
+                sz = size_map[sp.name]
+                if sp.stat().st_size < sz:
+                    os.truncate(sp, sz)
+            if ple is not None:
+                os.truncate(ple, size_map[ple.name])
+        return {"repo": repo, "main": main, "shards": shards, "ple": ple, "dspark": dspark}
+
+    def test_auxiliary_gguf_recognizes_engram_sidecars(self):
+        self.assertTrue(gguf.is_auxiliary_gguf("DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"))
+        self.assertTrue(gguf.is_auxiliary_gguf("DeepSeek-V4.1-Flash-1214-engram.gguf"))
+        self.assertFalse(gguf.is_auxiliary_gguf("DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf"))
+
+    def test_nested_and_flat_discovery_with_engram_sidecar(self):
+        for nested in (True, False):
+            tree = self._make_unsloth_1214(self.root / f"m_{nested}", nested=nested, with_ple=True)
+            entry = catalog.resolve_model(str(tree["main"]))
+            self.assertEqual(entry.ple_path, str(tree["ple"]))
+            self.assertEqual(entry.drafter_path, str(tree["dspark"]))
+            self.assertGreater(entry.size_bytes, tree["ple"].stat().st_size)
+            self.assertEqual(catalog.entry_to_dict(entry)["ple_path"], str(tree["ple"]))
+
+    def test_complete_shard_set_nested_and_flat(self):
+        by_id = {e.id: e for e in catalog.built_in_catalog()}["deepseek-v4.1-flash-1214"]
+        shards = [s for s in by_id.files if s.role in ("main", "shard", "engram")]
+        t_nested = self._make_unsloth_1214(self.root / "cs_nested", nested=True, with_ple=True, match_manifest_sizes=True)
+        self.assertTrue(catalog._complete_shard_set(t_nested["main"], shards))
+        t_nested["ple"].unlink()
+        self.assertFalse(catalog._complete_shard_set(t_nested["main"], shards))
+        t_flat = self._make_unsloth_1214(self.root / "cs_flat", nested=False, with_ple=True, match_manifest_sizes=True)
+        self.assertTrue(catalog._complete_shard_set(t_flat["main"], shards))
+
+    def test_plan_forwards_discovered_and_explicit_ple(self):
+        tree = self._make_unsloth_1214(self.root / "plan_ok", nested=True, with_ple=True)
+        entry = catalog.resolve_model(str(tree["main"]))
+        plan = planner.build_launch_plan(entry, planner.LaunchOptions(quality="balanced"), free_cards=self.SIX)
+        idx = plan.command.index("--ple")
+        self.assertEqual(plan.command[idx + 1], str(tree["ple"]))
+        self.assertIn(tree["ple"].name, plan.topology_label)
+
+        notes: list[str] = []
+        w = planner._weight_bytes(entry, notes)
+        self.assertGreater(w, 0)
+        self.assertTrue(any("Excluded NVMe Engram sidecar" in n for n in notes))
+
+        alt_ple = self.root / "custom-engram.gguf_file"
+        _make_tensor_gguf(alt_ple, ["per_layer_token_embd.weight"])
+        plan2 = planner.build_launch_plan(entry, planner.LaunchOptions(ple=str(alt_ple)), free_cards=self.SIX)
+        self.assertEqual(plan2.command[plan2.command.index("--ple") + 1], str(alt_ple))
+
+    def test_missing_shard6_without_ple_fails_closed(self):
+        tree = self._make_unsloth_1214(self.root / "no_ple", nested=True, with_ple=False)
+        entry = catalog.resolve_model(str(tree["main"]))
+        self.assertIsNone(entry.ple_path)
+        with self.assertRaisesRegex(FileNotFoundError, "missing DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf"):
+            planner.build_launch_plan(entry, planner.LaunchOptions(), free_cards=self.SIX)
+
+    def test_missing_backbone_shard_with_ple_fails_closed(self):
+        tree = self._make_unsloth_1214(self.root / "no_shard2", nested=True, with_ple=True)
+        entry = catalog.resolve_model(str(tree["main"]))
+        tree["shards"][1].unlink()  # Delete shard 00002 backbone even though ple sidecar exists
+        with self.assertRaisesRegex(FileNotFoundError, "missing DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf"):
+            planner.build_launch_plan(entry, planner.LaunchOptions(), free_cards=self.SIX)
+
+    def test_gsq_complete_shard_set_requires_shard3_not_shard7(self):
+        by_id = {e.id: e for e in catalog.built_in_catalog()}["deepseek-v4.1-flash-1214-gsq"]
+        shards = [s for s in by_id.files if s.role in ("main", "shard", "engram")]
+        gsq_dir = self.root / "gsq"
+        gsq_dir.mkdir()
+        main = _make_synthetic_gguf(gsq_dir / shards[0].filename, "deepseek41", "GSQ")
+        for s in shards[1:]:
+            if s.role == "engram":
+                continue  # omit shard 3
+            p = _make_tensor_gguf(gsq_dir / s.filename, ["blk.1.ffn_down_exps.weight"])
+            if s.bytes_size and s.bytes_size < 1024 * 1024 * 1024:
+                os.truncate(p, s.bytes_size)
+        # Even with matching-size dummy specs (role shard present, role engram shard 3 absent), must return False
+        toy_specs = [catalog.ModelFileSpec(filename=s.filename, hf_repo=s.hf_repo, bytes_size=(gsq_dir / s.filename).stat().st_size if (gsq_dir / s.filename).is_file() else 123, role=s.role) for s in shards]
+        self.assertFalse(catalog._complete_shard_set(main, toy_specs))
+
+    def test_ple_validation_and_cli_info_serve_wiring(self):
+        tree = self._make_unsloth_1214(self.root / "cli_wire", nested=True, with_ple=True)
+        entry = catalog.resolve_model(str(tree["main"]))
+        bad_llama = _make_synthetic_gguf(self.root / "llama.gguf", "llama", "Llama")
+        bad_entry = catalog.resolve_model(str(bad_llama))
+        with self.assertRaisesRegex(ValueError, "--ple requires qwen4exp or deepseek41"):
+            planner.validate_ple(bad_entry, str(tree["ple"]))
+        from b70_cli import main as b70_main
+        with mock.patch("sys.stderr", new_callable=lambda: __import__("io").StringIO()) as err:
+            self.assertEqual(b70_main.main(["serve", "--ple", str(tree["ple"])]), 1)
+            self.assertIn("--ple requires an initial model for serve", err.getvalue())
+        with mock.patch("b70_cli.main.resolve_model", return_value=entry), \
+             mock.patch("b70_cli.main.estimate_model_info", return_value={
+                 "cards": self.SIX, "rank_count": 6, "ctx": 32768,
+                 "drafter": {"kind": "DSpark", "path": str(tree["dspark"])},
+                 "warnings": [],
+             }), \
+             mock.patch("sys.stdout", new_callable=lambda: __import__("io").StringIO()) as buf:
+            rc = b70_main.main(["info", "deepseek-v4.1-flash-1214", "--ple", str(tree["ple"]), "--json"])
+            self.assertEqual(rc, 0)
+            payload = __import__("json").loads(buf.getvalue())
+            self.assertIn("--ple", payload["launch_command"])
 
 
 if __name__ == "__main__":

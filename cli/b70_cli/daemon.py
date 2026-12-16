@@ -37,6 +37,7 @@ from .planner import (
     start_worker,
     stop_worker,
     validate_mtp_weights,
+    validate_ple,
 )
 
 MAX_BODY_BYTES = 64 << 20
@@ -589,6 +590,7 @@ class DaemonController:
             mtp=int(mtp_raw) if mtp_raw is not None else None,
             # Validate before a switch or same-name load stops the existing worker.
             mtp_weights=validate_mtp_weights(entry, payload.get("mtp_weights")),
+            ple=validate_ple(entry, payload.get("ple")),
             draft=raw_draft,
             dflash=None if dashboard_dflash else raw_dflash,
             dflash_spec=None if dashboard_dflash else depth,

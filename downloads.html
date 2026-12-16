@@ -578,6 +578,14 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
             <td><strong>1,322.5</strong> / <strong>1,396.2 tok/s</strong><br><small>1,548.6 / 5,867.4 ms</small></td>
             <td>—</td>
           </tr>
+          <tr>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 (Unsloth v3.1)<br><small>UD-IQ2_XXS (shards 1..5) · --ple lossless MXFP8 Engram · DSpark (k=5)</small></th>
+            <td>32,768</td>
+            <td><strong>50.2 tok/s</strong><br><small>52.9 / 65.6 / 32.1</small></td>
+            <td><strong>89.4 tok/s</strong><br><small>97.5 / 117.0 / 53.7</small></td>
+            <td><strong>992.6</strong> / <strong>963.2 tok/s</strong><br><small>2,063.3 / 8,505.0 ms</small></td>
+            <td><strong>2.8 ms</strong><br><small>890× (2,048 tok; 64K smoke)</small></td>
+          </tr>
         </tbody>
       </table>
     </div>
@@ -720,8 +728,8 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
       <div id="lab-update">
         <!-- ARCANE_LIVE_DATA:headline -->
         <p class="lab-check">
-          <strong>Source build · Wave 21P</strong>
-          <a href="docs/release-notes/arcane-v2.1p-deepseek41-1214-q5k-dual-qkv-wqb-rope-v6-norm-rope-fuse-460-receipts.json">Lab measurements</a>
+          <strong>Source build · Wave 21Q</strong>
+          <a href="docs/release-notes/arcane-v2.1q-deepseek41-1214-unsloth-ud-iq2xxs-mxfp8-cutover-receipts.json">Lab measurements</a>
         </p>
         <!-- /ARCANE_LIVE_DATA:headline -->
       </div>
@@ -903,7 +911,7 @@ b70 ui</pre>
 
 <footer class="site-footer"><div class="wrap">
   <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
-  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1p · Wave-21P · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1q · Wave-21Q · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 
 <script>

@@ -41,6 +41,7 @@ from .catalog import (
     _model_tokens,
     embedded_mtp_layers,
     find_dspark_drafter,
+    find_dsv41_engram_ple,
     gguf_prism_quants,
     qwen4_dflash_config_error,
 )
@@ -152,6 +153,7 @@ class LaunchOptions:
     replica_cards: str | None = None # Explicit disjoint card groups e.g. '0;1;2;3' or '0,1;2,3'
     p2p: str | None = None           # TP>1 direct GPU P2P: None (default/env), "auto", or "off"
     mtp_weights: str | None = None   # Optional blk.40 MTP weights override path (GGUF / safetensors / HF dir)
+    ple: str | None = None           # Optional standalone Engram / PLE sidecar GGUF path (--ple)
     draft: str | None = None         # Explicit external drafter GGUF (Inkling-2 DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP)
     lookup: int | None = None        # b70_engine prompt-lookup draft depth 0..7 (None = engine/env default, 0 = off)
     tool_dialect: str = "auto"
@@ -248,6 +250,31 @@ def validate_mtp_weights(entry: ModelEntry, raw: str | None, *, backend: str | N
     if backend != "b70-universal" or (entry.architecture or "").lower() != "qwen4exp":
         raise ValueError(f"--mtp-weights requires qwen4exp on b70-universal (got {entry.architecture!r} on {backend})")
     return normalize_mtp_weights(raw)
+
+
+def normalize_ple(raw: str | None) -> str | None:
+    """Return the resolved path of an explicit --ple Engram/PLE sidecar (.gguf or .gguf_file), or None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--ple must be a non-empty path to an Engram/PLE GGUF sidecar")
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"--ple sidecar file not found: {path}")
+    if path.suffix.lower() not in (".gguf", ".gguf_file"):
+        raise ValueError(f"--ple expects a .gguf or .gguf_file sidecar: {path}")
+    return str(path.parent.resolve() / path.name)
+
+
+def validate_ple(entry: ModelEntry, raw: str | None, *, backend: str | None = None) -> str | None:
+    if raw is None:
+        return None
+    if backend is None:
+        backend = _select_adapter(entry).name
+    arch = (entry.architecture or "").lower()
+    if backend != "b70-universal" or arch not in ("qwen4exp", DEEPSEEK41_ARCH):
+        raise ValueError(f"--ple requires qwen4exp or {DEEPSEEK41_ARCH} on b70-universal (got {entry.architecture!r} on {backend})")
+    return normalize_ple(raw)
 
 
 def _validate_p2p_opt(p2p: str | None) -> str | None:
@@ -782,6 +809,7 @@ class Inkling2Adapter:
         if opts.dflash is not None or opts.dflash_spec is not None:
             raise ValueError("Inkling-2 uses --draft <dflash2.gguf> instead of --dflash or --dflash-spec")
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
+        validate_ple(entry, opts.ple, backend=self.name)
         if opts.mtp not in (None, 0):
             raise ValueError("Inkling-2 does not support --mtp; use --draft for its DFlash-2 drafter")
         if opts.lookup not in (None, 0):
@@ -1307,6 +1335,7 @@ class B70UniversalAdapter:
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
         mtp_weights_path = validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
+        ple_path = validate_ple(entry, opts.ple, backend=self.name)
         if opts.quality not in VALID_QUALITIES:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
@@ -1317,7 +1346,7 @@ class B70UniversalAdapter:
         draft_path = _checked_draft(opts)
         arch_low = (entry.architecture or "").lower()
         if arch_low == DEEPSEEK41_ARCH:
-            return self._plan_deepseek41(entry, opts, free_cards, draft_path)
+            return self._plan_deepseek41(entry, opts, free_cards, draft_path, ple_override=ple_path)
         if opts.spec is not None:
             raise ValueError(
                 f"--spec sets the DeepSeek-V4.1 DSpark depth; arch='{arch_low}' uses --mtp (MTP drafters) or "
@@ -1580,6 +1609,10 @@ class B70UniversalAdapter:
         if mtp_weights_path is not None:
             preflight_mtp_weights_bundle(entry, engine_dir=engine_dir)
             cmd.extend(["--mtp-weights", mtp_weights_path])
+        if ple_path is not None:
+            if not _server_supports_flag(server_py, "--ple"):
+                raise ValueError("Installed Arcane bundle does not support --ple; update the B70 runtime release.")
+            cmd.extend(["--ple", ple_path])
         if opts.lookup is not None:
             cmd.extend(["--lookup", str(opts.lookup)])
         if opts.mtp_adaptive:
@@ -1648,6 +1681,8 @@ class B70UniversalAdapter:
             extra_lbl.append(f"slots={eff_slots}")
         if draft_path is not None:
             extra_lbl.append(f"draft={Path(draft_path).name}")
+        if ple_path is not None:
+            extra_lbl.append(f"ple={Path(ple_path).name}")
         if opts.lookup is not None and opts.lookup > 0:
             extra_lbl.append(f"lookup={opts.lookup}")
         extra_s = (", " + ", ".join(extra_lbl)) if extra_lbl else ""
@@ -1707,11 +1742,14 @@ class B70UniversalAdapter:
 
     def _plan_deepseek41(
         self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int], draft_override: str | None,
+        *, ple_override: str | None = None,
     ) -> LaunchPlan:
         """Wave-18H: DeepSeek-V4.1-Flash on b70_engine. One engine over exactly six cards (EP=6), one sequence, a 16-bit
         KV cache in both engine modes (lossless; balanced = XMX dense prefill, can change tokens) and the DSpark block
         drafter (--draft dspark-*.gguf --spec 1..5, default 5). Mirrors the deepseek41 guard in tools/b70_engine.cpp."""
         name = "DeepSeek-V4.1-Flash (deepseek41)"
+        if ple_override is None and opts.ple is not None:
+            ple_override = validate_ple(entry, opts.ple, backend=self.name)
         if opts.dflash is not None or opts.dflash_spec is not None:
             raise ValueError(f"{name} has no DFlash-2 drafter; use --draft <dspark.gguf> and --spec 1..{DSPARK_SPEC_MAX}")
         if opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None or opts.mtp_tau_cum is not None:
@@ -1734,6 +1772,14 @@ class B70UniversalAdapter:
         if not entry.local_path:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         model_path = str(Path(entry.local_path).resolve())
+        ple_path: str | None = ple_override
+        if ple_path is None:
+            if entry.ple_path and Path(entry.ple_path).is_file():
+                cand_ple = Path(entry.ple_path)
+                ple_path = str(cand_ple.parent.resolve() / cand_ple.name)
+            else:
+                ple_path = find_dsv41_engram_ple(model_path)
+        _weight_bytes(entry, [], ple_path=ple_path)
 
         engine_dir = find_installed_universal_engine() or install_universal_release(entry.release)
         server_py = engine_dir / "serve" / "universal_server.py"
@@ -1815,6 +1861,10 @@ class B70UniversalAdapter:
         ]
         if _server_supports_flag(server_py, "--mode") or effective_quality != "lossless":
             cmd.extend(["--mode", effective_quality])
+        if ple_path is not None:
+            if not _server_supports_flag(server_py, "--ple"):
+                raise ValueError("Installed Arcane bundle does not support --ple; update the B70 runtime release.")
+            cmd.extend(["--ple", ple_path])
         if draft_path is not None:
             cmd.extend(["--draft", draft_path, "--spec", str(eff_spec)])
         _preflight_universal_bundle(entry, engine_bin, server_py, vision=False, video_audio=opts.video_audio,
@@ -1840,6 +1890,8 @@ class B70UniversalAdapter:
             fidelity_badge = (f"BALANCED | FP16 KV | XMX dense prefill (can change tokens) | {drafter_label} | "
                               f"{n}xB70 EP={n}")
         extra = f", draft={Path(draft_path).name}, spec={eff_spec}" if draft_path else ""
+        if ple_path is not None:
+            extra += f", ple={Path(ple_path).name}"
         topology = (f"{n}xB70 Xe2 native (cards {','.join(map(str, cards))}, EP={n}, {entry.architecture}, kv=f16"
                     f"{extra})")
         if warnings:
@@ -1882,6 +1934,7 @@ class LlamaServerAdapter:
         if opts.dflash is not None or opts.dflash_spec is not None:
             raise ValueError("--dflash and --dflash-spec require Qwen4 on b70-universal, unavailable on llama-server")
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
+        validate_ple(entry, opts.ple, backend=self.name)
         if opts.lookup not in (None, 0):
             raise ValueError(f"--lookup (prompt lookup) needs the b70-universal engine; '{self.name}' does not support it")
         if opts.quality not in VALID_QUALITIES:
@@ -2090,12 +2143,28 @@ def _split_shards(path: Path) -> list[Path]:
     return [path.with_name(f"{path.name[:split.start()]}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1)]
 
 
-def _weight_bytes(entry: ModelEntry, notes: list[str], *, shards_out: list[Path] | None = None) -> int | None:
+def _ple_has_engram_table(ple: Path) -> bool:
+    if not ple.is_file() or ple.stat().st_size <= 0:
+        return False
+    if ple.suffix.lower() not in (".gguf", ".gguf_file"):
+        return True
+    try:
+        with closing(_gguf_tensor_info(ple)) as tensors:
+            return any(name == b"per_layer_token_embd.weight" for name, _ in tensors)
+    except (OSError, ValueError, struct.error):
+        return False
+
+
+def _weight_bytes(
+    entry: ModelEntry, notes: list[str], *, shards_out: list[Path] | None = None, ple_path: str | None = None,
+) -> int | None:
     if not entry.local_path:
         files = [s for s in entry.files if s.role in ("main", "shard")]
         if files and all(s.bytes_size for s in files):
             return sum(s.bytes_size for s in files)
         return entry.size_bytes or None
+    if ple_path is None:
+        ple_path = entry.ple_path
     path = Path(entry.local_path)
     if path.is_dir():
         return entry.size_bytes or None  # catalog validated the index and summed the shards
@@ -2104,8 +2173,34 @@ def _weight_bytes(entry: ModelEntry, notes: list[str], *, shards_out: list[Path]
             shards_out.append(path)
         return entry.size_bytes or path.stat().st_size
     total = 0
-    for i, shard in enumerate(_split_shards(path), start=1):
+    shards = _split_shards(path)
+    count = len(shards)
+    backbone_names = {s.filename for s in entry.files if s.role in ("main", "shard")}
+    valid_ple = bool(ple_path and _ple_has_engram_table(Path(ple_path)))
+    replaced_by_ple = False
+    for i, shard in enumerate(shards, start=1):
         if not shard.is_file():
+            is_expected_engram_slot = (
+                i > 1
+                and shard.name not in backbone_names
+                and (entry.architecture == "qwen4exp" or i == count or (count == 7 and i == 3))
+            )
+            if (
+                entry.architecture in ("qwen4exp", DEEPSEEK41_ARCH)
+                and is_expected_engram_slot
+                and valid_ple
+                and not replaced_by_ple
+            ):
+                replaced_by_ple = True
+                what = "NVMe Engram sidecar" if entry.architecture == DEEPSEEK41_ARCH else "streamed embedding sidecar"
+                notes.append(
+                    f"Excluded {what} {Path(ple_path).name} (replaces {shard.name}) from weight VRAM."
+                )
+                continue
+            if entry.architecture == DEEPSEEK41_ARCH and is_expected_engram_slot and not valid_ple:
+                raise FileNotFoundError(
+                    f"Incomplete GGUF checkpoint, missing {shard.name} (and no --ple Engram sidecar found)"
+                )
             raise FileNotFoundError(f"Incomplete GGUF checkpoint, missing {shard.name}")
         # Qwen4 can keep the entire n-gram embedding in its own streamed shard; DeepSeek-V4.1 keeps its Engram
         # table (the same tensor name) in shard 6, memory-mapped from NVMe.
@@ -2463,8 +2558,13 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
 
     model = Path(entry.local_path) if entry.local_path else None
     dims = _info_metadata(model) if model else _catalog_dimensions(entry.id)
+    eff_ple = (
+        validate_ple(entry, opts.ple, backend=backend)
+        if opts.ple is not None
+        else (entry.ple_path or (find_dsv41_engram_ple(entry.local_path) if dsv41 and entry.local_path else None))
+    )
     weight_shards: list[Path] = []
-    weights = _weight_bytes(entry, notes, shards_out=weight_shards if dsv41 else None)
+    weights = _weight_bytes(entry, notes, shards_out=weight_shards if dsv41 else None, ple_path=eff_ple)
     target_ranks: list[int] | None = None
     if dsv41:
         if weight_shards:

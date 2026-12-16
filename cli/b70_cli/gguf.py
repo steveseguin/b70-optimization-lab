@@ -279,9 +279,11 @@ def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dic
 
 
 def is_auxiliary_gguf(path: str | Path) -> bool:
-    """Return True for drafters (dflash2/dspark/mtp/eagle3/assistant), vision projectors (mmproj), or secondary split shards."""
+    """Return True for drafters (dflash2/dspark/mtp/eagle3/assistant), vision projectors (mmproj), Engram sidecars, or secondary split shards."""
     name = Path(path).name.lower()
     if any(tok in name for tok in ("mmproj", "dflash", "dspark", "draft", "eagle3", "speculator", "assistant")):
+        return True
+    if "engram-" in name or "-engram." in name or "_engram." in name or name == "engram.gguf" or name.endswith(".gguf_file"):
         return True
     if name.startswith("mtp-") or "-mtp." in name or name.endswith("-mtp.gguf"):
         return True

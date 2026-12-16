@@ -45,6 +45,7 @@ from .planner import (
     normalize_dflash_dir,
     normalize_draft,
     normalize_mtp_weights,
+    normalize_ple,
     parse_ctx_size,
     pick_free_port,
     start_worker,
@@ -147,6 +148,7 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         "sequence per replica, no --mtp/--draft). 0 disables; omitted uses the engine default.",
     )
     p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
+    p.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (.gguf or .gguf_file) for DeepSeek-V4.1 or Qwen4.")
     p.add_argument("--dflash", metavar="DIR",
                    help="Qwen4 DFlash-2 safetensors drafter directory (1..8 slots). Overrides local discovery.")
     p.add_argument("--dflash-spec", type=int, choices=range(1, 8),
@@ -289,6 +291,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         ctxkeeper_recipe=args.ctxkeeper_recipe,
         mtp=getattr(args, "mtp", None),
         mtp_weights=getattr(args, "mtp_weights", None),
+        ple=normalize_ple(getattr(args, "ple", None)),
         draft=normalize_draft(getattr(args, "draft", None)),
         dflash=normalize_dflash_dir(getattr(args, "dflash", None)),
         dflash_spec=getattr(args, "dflash_spec", None),
@@ -641,6 +644,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     mtp_weights = normalize_mtp_weights(getattr(args, "mtp_weights", None))
     if mtp_weights is not None and not args.model:
         raise ValueError("--mtp-weights requires an initial model for serve")
+    ple = normalize_ple(getattr(args, "ple", None))
+    if ple is not None and not args.model:
+        raise ValueError("--ple requires an initial model for serve")
     draft = normalize_draft(getattr(args, "draft", None))
     if draft is not None and not args.model:
         raise ValueError("--draft requires an initial model for serve")
@@ -690,6 +696,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "ctxkeeper_recipe": args.ctxkeeper_recipe,
             "mtp": args.mtp,
             "mtp_weights": mtp_weights,
+            "ple": ple,
             "draft": draft,
             "dflash": opts.dflash,
             "dflash_spec": opts.dflash_spec,
@@ -739,6 +746,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--mtp", str(args.mtp)])
         if mtp_weights is not None:
             cmd.extend(["--mtp-weights", mtp_weights])
+        if ple is not None:
+            cmd.extend(["--ple", ple])
         if draft is not None:
             cmd.extend(["--draft", draft])
         if initial_load and initial_load["dflash"] is not None:
@@ -869,6 +878,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "ctxkeeper_recipe": args.ctxkeeper_recipe,
         "mtp": args.mtp,
         "mtp_weights": normalize_mtp_weights(getattr(args, "mtp_weights", None)),
+        "ple": normalize_ple(getattr(args, "ple", None)),
         "draft": normalize_draft(getattr(args, "draft", None)),
         "dflash": normalize_dflash_dir(getattr(args, "dflash", None)),
         "dflash_spec": getattr(args, "dflash_spec", None),
@@ -1225,7 +1235,8 @@ def cmd_info(args: argparse.Namespace) -> int:
             raise ValueError
     except (ValueError, OverflowError):
         raise ValueError("--ctx expects a positive token count, e.g. 8192 or 64k") from None
-    opts = LaunchOptions(cards=_parse_cards(args.cards), ctx=ctx, quality=args.mode, use_vision="auto")
+    ple = normalize_ple(getattr(args, "ple", None))
+    opts = LaunchOptions(cards=_parse_cards(args.cards), ctx=ctx, quality=args.mode, use_vision="auto", ple=ple)
     entry = resolve_model(args.model)
     info = estimate_model_info(entry, opts)
     info["model"] = entry_to_dict(entry)
@@ -1233,6 +1244,8 @@ def cmd_info(args: argparse.Namespace) -> int:
     target = str(Path(args.model).expanduser().absolute()) if _is_local_model_path(args.model) else args.model
     cmd = ["b70", "run", target, "--quality", args.mode, "--ctx", str(info["ctx"])]
     cmd.extend(["--cards", cards] if cards else ["--gpus", str(info["rank_count"])])
+    if ple is not None:
+        cmd.extend(["--ple", ple])
     draft = info["drafter"]
     if draft["path"]:
         cmd.extend(["--dflash" if entry.architecture.lower() == "qwen4exp" else "--draft", draft["path"]])
@@ -1359,6 +1372,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_info.add_argument("--cards", help="Comma-separated card indices (e.g. 0,1). Defaults to the recommended count.")
     p_info.add_argument("--ctx", help="Context tokens (e.g. 8192, 64k, 1m). Defaults to the single-sequence preset.")
     p_info.add_argument("--mode", choices=VALID_QUALITIES, default="lossless", help="Requested quality (default lossless).")
+    p_info.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF.")
     p_info.add_argument("--json", action="store_true", help="Output JSON.")
     p_info.set_defaults(func=cmd_info)
 

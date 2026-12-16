@@ -174,6 +174,7 @@ These are alternative launches. Stop the previous server before trying another.
 | --- | --- |
 | Estimate a split across two cards | `b70 info qwen3.5-4b --cards 0,1 --ctx 8k` |
 | Split one compatible model with tensor parallelism | `b70 serve qwen3.5-4b --cards 0,1` |
+| Pass a standalone Engram / PLE table (`deepseek41`, `qwen4exp`) | `b70 run deepseek-v4.1-flash-1214 --cards 0,1,2,3,4,5 --ple /path/to/engram-MXFP8.gguf_file` |
 | Stage transfers through host RAM (`--p2p off`) | `b70 serve qwen3.5-4b --cards 0,1 --no-p2p` |
 | Serve independent copies for different requests | `b70 serve qwen3.5-4b --replicas 2 --replica-cards '0;1'` |
 

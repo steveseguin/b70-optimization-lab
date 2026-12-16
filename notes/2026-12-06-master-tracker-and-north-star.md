@@ -1210,12 +1210,18 @@ This is the single authoritative living checklist tracking our **North Star goal
   - **Track C (`#460`, `test_dsv41_w21n_q5k_dual_shexp_v6_gpu.py`):** Enforced fail-closed `W21N_A_RUNS>=2` + cross-process config agreement (`7/7 OK in 60.411s` Card 4 + CPU unit tests).
   - **Wiring & Live `6× B70 EP=6` Gates (`deepseek41_graph.hpp`, `172,364,000 B`, `6,666` `.ze_info` kernels `0` spills):** Carbon Pro audit (`a4f45ddd`) **`VERDICT: CLEAN` (`0 P0 / 0 P1`)**. Live (`ctx=32768`, `--ple engram-MXFP8`): Balanced ABBA (`P256 1,350.21->1,355.14`, warm `P2048 1,446.63->1,448.07`, `P8192 1,402.40->1,402.76`; isolated `BLOCK_PROFILE` `norm_rope` `qkv_proj_s` **`-1.13%` `P2048` / `-1.01%` `P8192`**), Lossless ABBA (`100% 0-ULP` all 4 arms, `53.29->53.33`), `O mode 0->1->0`, `--spec 0`, `--no-p2p` (`0/30`), `HostCache P2048 796.87×` (`1,864.67->2.34 ms`), `TOTAL_NEW_GPU_FAULTS=0`. Receipt: [arcane-v2.1p-deepseek41-1214-q5k-dual-qkv-wqb-rope-v6-norm-rope-fuse-460-receipts.json](../docs/release-notes/arcane-v2.1p-deepseek41-1214-q5k-dual-qkv-wqb-rope-v6-norm-rope-fuse-460-receipts.json).
 
-- **ACTIVE — Stage-4 `Unsloth UD-IQ2_XXS (v3.1)` + Lossless `MXFP8` Engram Cutover (`Wave-21Q`, `Z165` -> `Wave-21R`, `NEVER STOP`):**
-  - **4-Stage `DeepSeek-V4.1-Flash-1214` Upgrade + Release Plan (Stages 1–3 DONE; `STAGE2_DONE` Ready on `/mnt/fast-ai`):**
-    1. **Stage 1 Download (`engram-MXFP8.gguf_file`, `188.83 GiB`):** **DONE** (`202,758,032,592` B verified).
+- **DONE — Wave-21Q (`Z165`, `arcane-v2.1q`, `TOTAL_NEW_GPU_FAULTS=0`):**
+  - **4-Stage `DeepSeek-V4.1-Flash-1214` Upgrade Plan — ALL 4 STAGES DONE:**
+    1. **Stage 1 Download (`engram-MXFP8.gguf_file`, `188.83 GiB`):** **DONE** (`Wave-21O`).
     2. **`MXFP8` (`--ple`) Engram Reader (`Wave-20S`):** **DONE**.
     3. **Swap in `engram-MXFP8` -> Tagged `arcane-v2.1-universal` Release + `#436` Close + Stage-2 (`UD-IQ2_XXS 00001..00005`):** **DONE** (`Wave-21O` / `Wave-21P`).
-    4. **Cut Over to `Unsloth UD-IQ2_XXS (v3.1)` + Lossless `MXFP8` Engram (`32K+` Context):** Executing `Wave-21Q` now!
+    4. **Cut Over to `Unsloth UD-IQ2_XXS (v3.1)` + Lossless `MXFP8` Engram (`32K`/`64K`):** **DONE**! Verified all 5 SHA-256 digests (`00001..00005`), live `6× B70 EP=6` Lossless (`50.21` mean: `52.88/65.63/32.13`, `100% 0-ULP` across `--spec 0` `25.16`, `O mode 0->1->0`, and `--no-p2p` `0/30`), Balanced (`89.40` mean: `97.49/117.00/53.71`, `986.36` P256 / `992.60` P2048 / `963.20` P8192), `HostCache P2048 890.22×` (`2,510.43 -> 2.82 ms`), `--ctx 65536` Balanced smoke, `TOTAL_NEW_GPU_FAULTS=0`. Retired `GSQ-RCO-IQ2_XXS` (`162G` free on `/mnt/fast-ai`).
+  - **CLI + Carbon Pro Audit:** Promoted `deepseek-v4.1-flash-1214` to Unsloth `UD-IQ2_XXS` + `--ple` (`find_dsv41_engram_ple`, `cli/b70_cli/{catalog,gguf,planner,main,daemon}.py`), fixed Carbon Pro P0/P1 findings (`_weight_bytes` `entry.ple_path` fallback, `_complete_shard_set`, backbone shard guard + `_ple_has_engram_table`, `b70 info --ple`), `110/110` `test_b70.py` + `discover -s cli` PASS. Receipt: [arcane-v2.1q-deepseek41-1214-unsloth-ud-iq2xxs-mxfp8-cutover-receipts.json](../docs/release-notes/arcane-v2.1q-deepseek41-1214-unsloth-ud-iq2xxs-mxfp8-cutover-receipts.json).
+
+- **NEXT — Wave-21R (`Z166`) Parallel `Q6_K` Attention Tracks (from `Wave-21Q BLOCK_PROFILE`):**
+  - **Diagnosis:** Unsloth `UD-IQ2_XXS` uses `GGML_Q6_K` (`14`) on 13 attention blocks (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`), 2 `engram_kv`, and `output.weight` (`P8192` `wo_ab=1.62s`, `qkv=1.22s`; Balanced decode `wo_ab=1.00s`, `qkv=0.76s`).
+  - **Track A (Claude Opus 5.5 `xhigh`, Card 4):** `deepseek41_q6k_prefill_v6.hpp` — Balanced ESIMD XMX DPAS V6 `Q6_K` prefill (`strided 8-group wo_a`, general `Q6_K` GEMM `wo_b`/`wq_b`/`engram_kv`, dual `wq_a+wkv`).
+  - **Track B (Kimi `highspeed --thinking high`, Card 5):** `deepseek41_q6k_decode_fast.hpp` — `100% 0-ULP` `M=1..8` single-launch grouped `Q6_K wo_a` + multi-row `Q6_K` GEMV (`wo_b`, dual `wq_a+wkv`, `wq_b`).
   - **Prioritized Backlog from `gh14rekt/deepseek-v41-b70-epyc` Audit (`2026-12-15`, added to `suggestions/findings/sources.md`):**
     - **Completed in Wave-21H–21N (`Z156–Z162`):**
       - **Mode-Specific DSpark Cutoffs & `#459` Per-Mode Telemetry (`adc4fa4968` + Wave-21J):** Balanced default `0.30`, Lossless default `0.50`, per-mode `conf_stats_mode` strictly reconciling `lossless + balanced == lifetime`, plus PRs `#456`–`#458`.
