@@ -31,9 +31,10 @@ struct VerifyWidthPolicy {
     int tail_from = 3;         // First zero-based proposal index subject to the tail cutoff (0..draft_depth-1).
     float tail_p_min = 0.0f;   // Zero disables the extra cutoff.
     int verify_cap = 5;
+    float cum_p_min = 0.0f;    // Zero disables the cumulative survival cutoff.
 
     bool needs_confidence(bool conf_stats = false) const noexcept {
-        return p_min > 0.0f || tail_p_min > 0.0f || conf_stats;
+        return p_min > 0.0f || tail_p_min > 0.0f || cum_p_min > 0.0f || conf_stats;
     }
 };
 
@@ -67,6 +68,10 @@ inline float parse_tail_p_min(const char* value) {
     return parse_confidence_cutoff(value, 0.0f, "DeepSeek41: B70_DSV41_DSPARK_TAIL_PMIN must be in [0, 1]");
 }
 
+inline float parse_cum_p_min(const char* value) {
+    return parse_confidence_cutoff(value, 0.0f, "DeepSeek41: B70_DSV41_DSPARK_CUM_PMIN must be in [0, 1]");
+}
+
 inline float parse_lossless_p_min(const char* value, float fallback = kDefaultLosslessPMin) {
     return parse_confidence_cutoff(value, fallback, "DeepSeek41: B70_DSV41_DSPARK_LOSSLESS_PMIN must be in [0, 1]");
 }
@@ -83,18 +88,22 @@ inline float resolve_p_min_for_mode(bool balanced, const char* p_min, const char
     return p;
 }
 
-// Keep a contiguous prefix. Neither confidence cutoff can shorten the guaranteed
-// prefix, and a tail cutoff below the base cutoff cannot widen the draft.
+// Keep a contiguous prefix. Guaranteed proposals count toward cumulative
+// survival even though no confidence cutoff can prune them.
 inline int select_verify_proposals(const float* conf, int produced, const VerifyWidthPolicy& policy) noexcept {
     if (produced <= 0) return 0;
     const int cap = std::max(0, std::min(produced, policy.verify_cap));
     if (!conf || !policy.needs_confidence()) return cap;
+    double cum = 1.0;
     for (int n = 0; n < cap; ++n) {
+        if (policy.cum_p_min > 0.0f)
+            cum = (std::isfinite(conf[n]) && conf[n] >= 0.0f) ? cum * double(std::min(conf[n], 1.0f)) : 0.0;
         if (n < policy.min_nd) continue;
         float threshold = std::max(0.0f, policy.p_min);
         if (policy.tail_p_min > 0.0f && n >= policy.tail_from)
             threshold = std::max(threshold, policy.tail_p_min);
         if (threshold > 0.0f && !(conf[n] >= threshold)) return n;
+        if (policy.cum_p_min > 0.0f && !(cum >= double(policy.cum_p_min))) return n;
     }
     return cap;
 }

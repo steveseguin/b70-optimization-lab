@@ -28,6 +28,10 @@ def host_source():
     # Omit the serve/benchmark functions and stop before model or device setup.
     end = src.index("#if defined(__linux__)", src.index("std::vector<int32_t> cli_tokens"))
     parser = src[:src.index("static bool serve_host_cache_active")] + src[src.index("static std::string path_basename"):end]
+    # Keep the real Speed defaults that the dispatch report references, without loading a model.
+    speed_start = src.index("int speed_topk_cfg =")
+    speed_end = src.index(";", src.index("float speed_delta_cfg =", speed_start)) + 1
+    speed_defaults = src[speed_start:speed_end]
     dispatch_check = src[src.index("int gemma_mtp_k = 0;"):src.index("#if defined(__linux__)\n    if (p2p_explicit)")]
     start = src.index("auto t0 =", src.index("auto run_loaded ="))
     generation = src[start:src.index('std::printf("TOKENS ', start)]
@@ -37,7 +41,7 @@ def host_source():
         const std::string detected_arch(ta);
         const std::string cards_joined = "0";
         const int dsv41_spec_k = 0, effective_lookup_k = 0;
-        """ + dispatch_check + r"""
+        """ + speed_defaults + dispatch_check + r"""
     }
     if (cli_tokens.empty()) return 0;
     const auto& prompt = cli_tokens;

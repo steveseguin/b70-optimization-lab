@@ -37,7 +37,7 @@ This release focuses on **DeepSeek-V4.1-Flash-1214** (`GSQ-RCO-IQ2_XXS` + `DSpar
 | `GSQ-RCO-IQ2_XXS` + `--ple` **lossless `MXFP8` NVMe Engram** (`188.8 GiB`, GGML `type=43`) + `DSpark` (`k=5`) | `32,768` | **55.0 tok/s** (`57.6` / `67.8` / `39.6`; `paris` `74.9`) | **96.4 tok/s** (`103.8` / `124.0` / `61.4`; `paris` `121.3`) | **1,322.5** / **1,396.2 tok/s** (`1,548.6` / `5,867.4 ms`) | — |
 
 - **Additional `v2.1n` parity/sanity checks (`TOTAL_NEW_GPU_FAULTS=0`):** `--spec 0` plain Lossless `35.24 tok/s` (`sha16=656d6261e889d554`), `--no-p2p` Lossless `53.90 tok/s` (`p2p_edges=0/30`, `656d6261e889d554`), and `O mode 0->1->0` round-trip (`62.78 -> 110.36 -> 61.67 tok/s`, per-mode `#459` `conf_stats_mode` reconciled strictly with `0` allocation warnings).
-- **Standalone lossless `MXFP8` Engram sidecar (`--ple`):** verified at `--ctx 32768` both before and after deleting legacy `IQ4_NL` shard `00003-of-00007.gguf` (`+103 GiB` freed; `210.7 ms` / `0.231 ms` wait across `593` chunks = `14,266` tokens).
+- **Standalone lossless `MXFP8` Engram sidecar (`--ple`):** verified at `--ctx 32768` both before and after deleting legacy `IQ4_NL` shard `00003-of-00007.gguf` (`+103 GiB` freed; Engram wait totaled `210.723 ms` for module 0 and `0.231 ms` for module 1 across `593` chunks (`14,266` tokens); neither is a per-chunk mean).
 
 ## Highlights since `arcane-v2.0-universal` (Waves 19F–21O)
 

@@ -211,14 +211,20 @@ class DeepSeek41Wave21NTrackATests(unittest.TestCase):
         self.assertRegex(out, r"CPU checks=[1-9]\d* failures=0")
         print("HOST_ONLY_GXX_OK", flush=True)
 
+    @staticmethod
+    def result(cfg=(21, 22), speeds=(1.12, 1.25)):
+        return dict(zip((256, 512), cfg)), dict(zip((256, 512), speeds)), {}
+
     def test_gate_rejects_fewer_than_two_runs_before_aot_or_gpu(self):
         for bad in ("0", "1", "-1", "abc"):
             with self.assertRaises(AssertionError):
                 validate_run_count(bad, smoke=False)
         with self.assertRaises(AssertionError):
             validate_run_count(2, smoke=True)
-        with self.assertRaises(AssertionError):
-            evaluate_gate_results([({256: 21, 512: 22}, {256: 1.70, 512: 1.30}, {256: 1.65, 512: 1.28})])
+        for results in ([], [self.result()]):
+            with self.subTest(count=len(results)):
+                with self.assertRaisesRegex(AssertionError, "at least 2 independent runs"):
+                    evaluate_gate_results(results)
 
         # Verify test_gpu fails closed on 0 or 1 runs before invoking AOT compile or Card-4 subprocesses.
         from unittest import mock
@@ -227,18 +233,15 @@ class DeepSeek41Wave21NTrackATests(unittest.TestCase):
                  mock.patch.object(sys.modules[__name__], "SMOKE", False), \
                  mock.patch.object(sys.modules[__name__], "AUDIT", self.root / "missing_audit.py"), \
                  mock.patch("subprocess.run") as sp_run:
-                with self.assertRaises(AssertionError):
+                with self.assertRaisesRegex(AssertionError, "W21N_A_RUNS>=2"):
                     self._run_gpu_gate()
                 sp_run.assert_not_called()
 
     def test_gate_rejects_second_process_config_mismatch_even_above_threshold(self):
-        results = [
-            ({256: 21, 512: 22}, {256: 1.72, 512: 1.31}, {256: 1.68, 512: 1.29}),
-            ({256: 21, 512: 0}, {256: 1.71, 512: 1.25}, {256: 1.67, 512: 1.22}),
-        ]
-        with self.assertRaises(AssertionError) as ctx:
-            evaluate_gate_results(results)
-        self.assertIn("mismatch", str(ctx.exception))
+        for cfg in ((0, 22), (21, 0), (21, 23)):
+            with self.subTest(config=cfg):
+                with self.assertRaisesRegex(AssertionError, "selected config mismatch in run 2"):
+                    evaluate_gate_results([self.result(), self.result(cfg=cfg)])
 
     def test_gate_exact_threshold_and_valid_repeated_configs(self):
         exact = [
@@ -247,12 +250,21 @@ class DeepSeek41Wave21NTrackATests(unittest.TestCase):
         ]
         summary = evaluate_gate_results(exact)
         self.assertTrue(summary[256]["both"] and summary[512]["both"])
-        below = [
-            ({256: 21, 512: 22}, {256: 1.1199, 512: 1.31}, {}),
-            ({256: 21, 512: 22}, {256: 1.70, 512: 1.30}, {}),
-        ]
-        with self.assertRaises(AssertionError):
-            evaluate_gate_results(below)
+
+    def test_rejects_enabled_shape_just_below_gate_in_either_process(self):
+        valid = self.result()
+        for speeds in ((1.1199, 1.25), (1.25, 1.1199)):
+            slower = self.result(speeds=speeds)
+            for results in ([valid, slower], [slower, valid]):
+                with self.subTest(results=results):
+                    with self.assertRaisesRegex(AssertionError, r"miss 1\.12x"):
+                        evaluate_gate_results(results)
+
+    def test_accepts_exact_gate_and_leaves_disabled_shape_unaffected(self):
+        exact = self.result(cfg=(21, 0), speeds=(1.12, 1.0))
+        summary = evaluate_gate_results([exact, exact])
+        self.assertTrue(summary[256]["both"])
+        self.assertFalse(summary[512]["both"])
 
     @unittest.skipUnless(GPU, "SKIPPED GPU stage (use --gpu; physical Card 4 only)")
     def test_gpu(self):

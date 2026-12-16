@@ -76,6 +76,11 @@ static unsigned test_parsers() {
     assert(parse_tail_p_min(".625") == 0.625f);
     assert(parse_tail_p_min("3e-1") == 0.30f);
     cases += 5;
+    assert(parse_cum_p_min(nullptr) == 0.0f);
+    assert(parse_cum_p_min("0") == 0.0f);
+    assert(parse_cum_p_min("1") == 1.0f);
+    assert(parse_cum_p_min("0.15") == 0.15f);
+    cases += 4;
     assert(parse_lossless_p_min(nullptr) == 0.50f);
     assert(parse_lossless_p_min(nullptr, 0.55f) == 0.55f);
     assert(parse_lossless_p_min(nullptr, 0.0f) == 0.0f);
@@ -85,12 +90,13 @@ static unsigned test_parsers() {
     assert(parse_lossless_p_min("3e-1") == 0.30f);
     cases += 7;
     for (const char* bad : {"", " ", " 0.5", "0.5 ", "\t0", "\n1", "\v.4", "\f.4", "\r.4", "1\n",
-                            "0. 5", "0.5x", ".", "nan", "NaN", "inf", "-Inf", "-0.01", "1.001", "1e99", "1e-50",
+                            "0. 5", "0.5x", ".", "nan", "NaN", "inf", "-Inf", "-0.01", "1.01", "1.001", "1e99", "1e-50",
                             "-1e-50"}) {
         assert(rejects([&] { parse_tail_p_min(bad); }));
+        assert(rejects([&] { parse_cum_p_min(bad); }));
         assert(rejects([&] { parse_lossless_p_min(bad, 0.55f); }));
         assert(rejects([&] { resolve_p_min_for_mode(false, "0.55", bad); }));
-        cases += 3;
+        cases += 4;
     }
     return cases;
 }
@@ -380,6 +386,42 @@ static unsigned test_selection() {
     check(4, missing, 5, {.p_min = 0.0f, .tail_p_min = 0.8f});
     check(5, missing, 5, {.p_min = 0.0f});
     check(3, missing, 5, {.p_min = 0.0f, .verify_cap = 3});
+
+    VerifyWidthPolicy cumulative{.p_min = 0.0f};
+    assert(cumulative.cum_p_min == 0.0f);
+    assert(!cumulative.needs_confidence() && cumulative.needs_confidence(true));
+    cumulative.cum_p_min = parse_cum_p_min("0.10");
+    assert(cumulative.needs_confidence());
+    ++cases;
+
+    // Every score clears 0.50, but survival falls from ~0.146 to ~0.074 at index 3.
+    const float moderate[] = {0.55f, 0.52f, 0.51f, 0.51f, 0.51f};
+    check(5, moderate, 5, {.p_min = 0.50f, .cum_p_min = 0.0f});
+    check(3, moderate, 5, {.p_min = 0.50f, .cum_p_min = 0.10f});
+    check(3, moderate, 5, cumulative);
+    check(4, moderate, 5, {.min_nd = 4, .cum_p_min = 0.10f});
+    check(2, moderate, 5, {.verify_cap = 2, .cum_p_min = 0.10f});
+    check(2, moderate, 2, cumulative);
+    check(2, nullptr, 5, {.verify_cap = 2, .cum_p_min = 0.10f});
+    check(1, moderate, 5, {.p_min = 0.53f, .cum_p_min = 0.10f});
+    check(2, moderate, 5, {.tail_from = 2, .tail_p_min = 0.52f, .cum_p_min = 0.10f});
+
+    const float halves[] = {0.5f, 0.5f, 0.5f};
+    check(2, halves, 3, {.cum_p_min = 0.25f});  // Equality passes.
+    check(0, halves, 3, {.min_nd = 0, .cum_p_min = 1.0f});
+    const float above_one[] = {2.0f, 1.0f, 0.5f};
+    check(2, above_one, 3, {.cum_p_min = 1.0f});  // Clamp finite scores to one.
+    const float tenths[] = {0.1f, 0.1f};
+    // The float product rounds up to the cutoff. The double product is just below it.
+    check(1, tenths, 2, {.p_min = 0.0f, .cum_p_min = 0.1f * 0.1f});
+
+    for (float bad : {nan, -0.1f, 0.0f, std::numeric_limits<float>::infinity()}) {
+        const float prefix[] = {1.0f, bad, 1.0f, 1.0f, 1.0f};
+        check(1, prefix, 5, cumulative);
+        check(3, prefix, 5, {.p_min = 0.0f, .min_nd = 3, .cum_p_min = 0.10f});
+        check(2, prefix, 5, {.min_nd = 3, .verify_cap = 2, .cum_p_min = 0.10f});
+        check(5, prefix, 5, {.min_nd = 3, .tail_p_min = 1.0f, .cum_p_min = 0.0f});
+    }
     return cases;
 }
 

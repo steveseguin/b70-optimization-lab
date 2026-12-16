@@ -1,0 +1,192 @@
+{
+  "wave": "Wave-21W (Z171) — DeepSeek-V4.1-Flash-1214 Opt-In Cumulative DSpark Survival Gate (B70_DSV41_DSPARK_CUM_PMIN) + Isolated Unsloth UD-IQ2_XXS Block Profile + PRs #473/#463/#461",
+  "version": "v2.1w",
+  "label": "arcane-v2.1w",
+  "timestamp_utc": "2026-12-16T22:25:00Z",
+  "status": "ok",
+  "summary": "Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (v3.1) + --ple lossless MXFP8 NVMe Engram + dspark-Q8_0 (k=5, 6x B70 EP=6, ctx=32768 kv=f16): Added opt-in cumulative survival probability gating B70_DSV41_DSPARK_CUM_PMIN (cum_p_min=0.0f default preserved; Lossless 0/1/1/0 ABBA 0->0.15->0.15->0: 57.66->57.75 tok/s [+0.16%] with 100% 0-ULP across all 4 arms + O mode 2->0->1->2->0 restored; Balanced 0/1/1/0 ABBA 0->0.12->0.12->0: 96.97->95.81 tok/s [-1.20%]), captured isolated Unsloth BLOCK_PROFILE + CONF_STATS hotspots (identifying Lossless P4096 mla_attn_s=10.688s [34.1%] and Balanced P8192 ep_moe_s=2.394s [42.2%] for Wave-21X), landed draft PRs #473/#463/#461, and documented clean Card-4/5 NO_KEEP negative receipts for N_TILES=1 Q8_0_P FP16 chains and 32 KiB-SLM MR32 dense kernels; 7,026 .ze_info kernels 0 spills; TOTAL_NEW_GPU_FAULTS=0.",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "3ed499bf136fdedc18b8ef45a3a1f3181ba8d310",
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 179420168,
+    "sha256": "e4b33751a2209a6956c25a33d3ede782f8181ba7f3ce0da2509eb86280a097f9",
+    "ze_info_zebins": 52,
+    "ze_info_matched_kernels": 7026,
+    "ze_info_total_mem_spills": 0,
+    "tu_coupling_violations": 0
+  },
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+    "ple": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+    "draft_q8_0": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "cards": "0,1,2,3,4,5",
+    "ep": 6,
+    "ctx": 32768,
+    "kv": "f16",
+    "spec": 5
+  },
+  "tracks": {
+    "track_c_cum_pmin_and_prs_473_463_461": {
+      "status": "pass",
+      "author": "Codex Astra 6.3 (high) + Gemini 4 Carbon Pro diff audit (1589a38b CLEAN code, site sync in Wave-21W Step 4)",
+      "files": [
+        "arcane/src/models/deepseek41_verify_width.hpp",
+        "arcane/src/models/deepseek41_dspark.hpp",
+        "arcane/tests/test_deepseek41_dspark_verify_cap_cpu.cpp",
+        "arcane/tests/test_b70_engine_cli_flags.py",
+        "arcane/tests/test_dsv41_w21n_q5k_dual_shexp_v6_gpu.py",
+        "CURRENT.md",
+        "docs/release-notes/arcane-v2.1-universal.md",
+        "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json"
+      ],
+      "env_flags": {
+        "B70_DSV41_DSPARK_CUM_PMIN": 0.0
+      },
+      "cpu_gate": "PASS (2,520 verify_cap CPU cases under g++ -O2, ASan/UBSan, icpx -Wshadow -Wconversion; 6/6 CLI flags; 8/8 Wave-21N offline tests; BMG & Xe-LPG syntax OK; 0 TU coupling violations)"
+    },
+    "track_a_no_keep_q8p_nt1_hf_chains": {
+      "status": "pass",
+      "verdict": "no_keep",
+      "author": "Claude Opus 5.5 (xhigh)",
+      "card4_gate": "PASS parity/spills (32/32 memcmp==0, cos=1.0, 6 kernels grf=128 bad_spills=0, 49 guards, NEW_GPU_FAULTS=0), FAILED >=1.05x keep gate in 2 fresh cold-DRAM Card-4 runs: Chain 1 wo_a_hf->wo_b N_TILES=1 1.008x / 1.008x (~80 MB weight reads dominate <1% FP32/FP16 conversion savings), Chain 2 dual_shexp_hf->sh_down N_TILES=1 0.989x / 0.988x. Cleanly discarded without wiring."
+    },
+    "track_b_no_keep_lossless_mr32_slm": {
+      "status": "pass",
+      "verdict": "no_keep",
+      "author": "Kimi k3.1-pro-highspeed",
+      "card5_gate": "PASS parity/spills (36/36 memcmp==0 at M=16/32/53/512 incl. -0.0f, 6/6 MR32 kernels grf=128 simd=16 spill=0, 22 guards, NEW_GPU_FAULTS=0), FAILED >=1.15x keep gate in 2 fresh Card-5 ABBA runs: 0.2937x-0.3482x across all 6 Q8_0/Q6_K shapes vs zero-SLM M=8 slicing (32 KiB SLM occupancy cap + barriers). Cleanly discarded without wiring."
+    }
+  },
+  "live_6xb70_ep6": {
+    "status": "pass",
+    "cards": "6x",
+    "total_new_gpu_faults": 0,
+    "prompt_encoding": "Unsloth chat_template.jinja thinking=False (code=54, math=70, prose=43, paris64=11)",
+    "lossless_cum_pmin_abba_0110": {
+      "status": "pass",
+      "mode": "lossless",
+      "exact_0ulp_all_arms": true,
+      "arm0_cum0_mean_tok_s": 57.67,
+      "arm1_cum015_mean_tok_s": 57.70,
+      "arm2_cum015_mean_tok_s": 57.79,
+      "arm3_cum0_mean_tok_s": 57.65,
+      "off_mean_tok_s": 57.66,
+      "on_mean_tok_s": 57.75,
+      "delta_pct": 0.16,
+      "arm0_code_tok_s": 69.86,
+      "arm0_math_tok_s": 63.94,
+      "arm0_prose_tok_s": 39.20,
+      "arm0_paris64_tok_s": 72.41,
+      "sha16": {
+        "code": "ea20eccf3947c71a",
+        "math": "3e163cef7c0f5088",
+        "prose": "43fdcbfc7649b8cb",
+        "paris64": "70a012834451e580"
+      },
+      "o_mode_20120": {
+        "speed0_tok_s": 114.09,
+        "lossless0_tok_s": 69.10,
+        "balanced_tok_s": 122.20,
+        "speed1_tok_s": 114.99,
+        "lossless_rt_tok_s": 69.81,
+        "exact_0ulp_restored": true
+      }
+    },
+    "balanced_cum_pmin_abba_0110": {
+      "status": "pass",
+      "mode": "balanced",
+      "exact_greedy_match_all_arms": true,
+      "arm0_cum0_mean_tok_s": 96.94,
+      "arm1_cum012_mean_tok_s": 95.26,
+      "arm2_cum012_mean_tok_s": 96.36,
+      "arm3_cum0_mean_tok_s": 97.00,
+      "off_mean_tok_s": 96.97,
+      "on_mean_tok_s": 95.81,
+      "delta_pct": -1.20,
+      "decision": "Keep B70_DSV41_DSPARK_CUM_PMIN=0.0f opt-in disabled by default",
+      "sha16": {
+        "code": "ea20eccf3947c71a",
+        "math": "3e163cef7c0f5088",
+        "prose": "d3964858ae180730"
+      }
+    },
+    "isolated_block_profile": {
+      "lossless_decode": {
+        "code_tok_s": 62.64,
+        "prose_tok_s": 35.70,
+        "forward_s": 11.287,
+        "draft_s": 1.144,
+        "verify_s": 10.113,
+        "accept_pct": 69.2,
+        "tok_per_step": 2.65,
+        "ep_moe_s": 4.114030,
+        "wo_ab_s": 1.994976,
+        "qkv_proj_s": 1.395519,
+        "mla_attn_s": 1.020338,
+        "shexp_s": 0.847309,
+        "hc_norm_s": 0.582234
+      },
+      "lossless_p4096_uncached": {
+        "eval_tokens": 4096,
+        "prefill_ms": 31200.64,
+        "prefill_tok_s": 131.28,
+        "forward_s": 31.302,
+        "mla_attn_s": 10.688068,
+        "ep_moe_s": 7.298803,
+        "wo_ab_s": 5.812254,
+        "qkv_proj_s": 3.521746,
+        "shexp_s": 2.639092,
+        "handoff_engram_s": 0.671712,
+        "hc_norm_s": 0.215132,
+        "select_topk_s": 0.210619,
+        "router_top6_s": 0.143083,
+        "head_s": 0.056513,
+        "commit_src_s": 0.036003,
+        "ep_exchange_s": 8.288
+      },
+      "balanced_decode": {
+        "code_tok_s": 111.33,
+        "prose_tok_s": 52.20,
+        "forward_s": 7.066,
+        "draft_s": 0.884,
+        "verify_s": 6.319,
+        "accept_pct": 60.1,
+        "tok_per_step": 2.80,
+        "ep_moe_s": 2.408682,
+        "wo_ab_s": 1.217105,
+        "qkv_proj_s": 0.919674,
+        "shexp_s": 0.562598,
+        "hc_norm_s": 0.557739,
+        "mla_attn_s": 0.384074
+      },
+      "balanced_p8192_uncached": {
+        "eval_tokens": 8192,
+        "prefill_ms": 5594.04,
+        "prefill_tok_s": 1464.42,
+        "forward_s": 5.670,
+        "ep_moe_s": 2.393717,
+        "mla_attn_s": 0.797959,
+        "wo_ab_s": 0.712225,
+        "qkv_proj_s": 0.495830,
+        "shexp_s": 0.345466,
+        "hc_norm_s": 0.309298,
+        "handoff_engram_s": 0.255942,
+        "select_topk_s": 0.193717,
+        "router_top6_s": 0.119257,
+        "head_s": 0.018163,
+        "commit_src_s": 0.024992,
+        "ep_exchange_s": 2.207
+      },
+      "speed_decode": {
+        "code_tok_s": 101.29,
+        "prose_tok_s": 52.01,
+        "forward_s": 7.268,
+        "draft_s": 0.923,
+        "verify_s": 6.526,
+        "accept_pct": 58.3,
+        "tok_per_step": 2.68
+      }
+    }
+  }
+}
