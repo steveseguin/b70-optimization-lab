@@ -134,6 +134,68 @@ def check_run(tc, out, index):
     return cfg, speed, stage
 
 
+def check_process_results(tc, results):
+    tc.assertGreaterEqual(len(results), 2, "GPU gate requires at least two independent processes")
+    cfg = results[0][0]
+    for index, (run_cfg, _, _) in enumerate(results[1:], start=2):
+        tc.assertEqual(run_cfg, cfg, f"RUN{index} selected a different config than RUN1")
+    for m in (256, 512):
+        speeds = [r[1][m] for r in results]
+        stages = [r[2].get(m) for r in results]
+        both = all(s >= GATE for s in speeds)
+        if cfg[m]:
+            tc.assertTrue(both, f"cfg enables M={m} but kernel-only speedups {speeds} miss {GATE}x")
+        print(f"GATE M={m} cfg={cfg[m]} kernel_only={','.join(f'{s:.4f}' for s in speeds)} "
+              f"stage={','.join('n/a' if s is None else f'{s:.4f}' for s in stages)} "
+              f"both>={GATE}={'yes' if both else 'no'} enabled={'yes' if cfg[m] else 'no'}", flush=True)
+
+
+class Wave21NProcessGateTests(unittest.TestCase):
+    @staticmethod
+    def result(cfg=(21, 22), speeds=(1.12, 1.25)):
+        return dict(zip((256, 512), cfg)), dict(zip((256, 512), speeds)), {}
+
+    def test_requires_two_process_results(self):
+        for results in ([], [self.result()]):
+            with self.subTest(count=len(results)):
+                with self.assertRaisesRegex(AssertionError, "at least two independent processes"):
+                    check_process_results(self, results)
+
+    def test_rejects_disagreement_even_when_speed_passes(self):
+        for cfg in ((0, 22), (21, 23)):
+            with self.subTest(config=cfg):
+                with self.assertRaisesRegex(AssertionError, "RUN2 selected a different config"):
+                    check_process_results(self, [self.result(), self.result(cfg=cfg)])
+
+    def test_rejects_enabled_shape_just_below_gate_in_either_process(self):
+        valid = self.result()
+        cases = [
+            self.result(speeds=(1.1199, 1.25)),
+            self.result(speeds=(1.25, 1.1199)),
+        ]
+        for slower in cases:
+            for results in ([valid, slower], [slower, valid]):
+                with self.subTest(results=results):
+                    with self.assertRaisesRegex(AssertionError, "miss 1.12x"):
+                        check_process_results(self, results)
+
+    def test_accepts_exact_gate_and_leaves_disabled_shape_unaffected(self):
+        exact = self.result(cfg=(21, 0), speeds=(1.12, 1.0))
+        check_process_results(self, [exact, exact])
+
+    def test_invalid_run_count_stops_before_aot(self):
+        from inspect import unwrap
+        from unittest.mock import patch
+
+        test = DeepSeek41Wave21NTrackATests("test_gpu")
+        gpu_entry = unwrap(test.test_gpu.__func__)
+        for count in (0, 1):
+            with self.subTest(count=count):
+                with patch.object(sys.modules[__name__], "RUNS", count):
+                    with self.assertRaisesRegex(AssertionError, "W21N_A_RUNS must be at least 2"):
+                        gpu_entry(test)
+
+
 class DeepSeek41Wave21NTrackATests(unittest.TestCase):
     def setUp(self):
         SCRATCH.mkdir(parents=True, exist_ok=True)
@@ -161,6 +223,7 @@ class DeepSeek41Wave21NTrackATests(unittest.TestCase):
 
     @unittest.skipUnless(GPU, "SKIPPED GPU stage (use --gpu; physical Card 4 only)")
     def test_gpu(self):
+        self.assertGreaterEqual(RUNS, 2, "W21N_A_RUNS must be at least 2 for the GPU gate")
         self.assertTrue(AUDIT.is_file(), f"missing audit_zeinfo.py at {AUDIT}")
         exe = self.root / "dual_v6"
         env = card4_env(self.root)
@@ -182,16 +245,7 @@ class DeepSeek41Wave21NTrackATests(unittest.TestCase):
             self.assertEqual(faults, [], "new GPU fault lines in the kernel journal")
             out.check_returncode()
             results.append(check_run(self, out.stdout, index))
-        cfg = results[0][0]
-        for m in (256, 512):
-            speeds = [r[1][m] for r in results]
-            stages = [r[2].get(m) for r in results]
-            both = all(s >= GATE for s in speeds)
-            if cfg[m]:
-                self.assertTrue(both, f"cfg enables M={m} but kernel-only speedups {speeds} miss {GATE}x")
-            print(f"GATE M={m} cfg={cfg[m]} kernel_only={','.join(f'{s:.4f}' for s in speeds)} "
-                  f"stage={','.join('n/a' if s is None else f'{s:.4f}' for s in stages)} "
-                  f"both>={GATE}={'yes' if both else 'no'} enabled={'yes' if cfg[m] else 'no'}", flush=True)
+        check_process_results(self, results)
         print("NEW_GPU_FAULTS=0", flush=True)
 
 
