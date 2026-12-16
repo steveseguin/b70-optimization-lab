@@ -75,8 +75,10 @@
 #include "deepseek41_prefill_fast.hpp"
 #include "xe2_dsv41_q5k_prefill_v6.hpp"
 #include "deepseek41_q5k_dual_shexp_v6.hpp"
+#include "deepseek41_q5k_qkv_v6.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
+#include "xe2_dsv41_qkv_norm_rope_fuse.hpp"
 #include "xe2_dsv41_mla_dpas.hpp"
 #include "xe2_dsv41_mla_qtile.hpp"
 #include "dsv41_ep.hpp"
@@ -495,6 +497,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q5k_prefill_v5_ = env_flag("B70_DSV41_Q5K_PREFILL_V5", true);
     bool q5k_prefill_v6_ = env_flag("B70_DSV41_Q5K_PREFILL_V6", true);
     bool q5k_dual_sh_v6_ = env_flag("B70_DSV41_Q5K_DUAL_SH_V6", true);
+    bool q5k_dual_qkv_v6_ = env_flag("B70_DSV41_Q5K_DUAL_QKV_V6", true);
+    bool q5k_wqb_rope_v6_ = env_flag("B70_DSV41_Q5K_WQB_ROPE_V6", true);
+    bool qkv_norm_rope_fuse_ = env_flag("B70_DSV41_QKV_NORM_ROPE_FUSE", true);
     bool lossless_strided_woa_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA", true);
     bool lossless_strided_woa_1l_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA_1L", true);
     bool lossless_dual_shexp_ = true;
@@ -1827,7 +1832,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d "
                      "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d q5k_v5=%d ep_pf_peer_first=%d ep_vec4_comb=%d "
                      "hc_dpas_mix=%d ll_woa_1l=%d lossless_dual_shexp=%d "
-                     "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d q5k_dual_sh_v6=%d lossless_hits_mr=%d\n",
+                     "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d q5k_dual_sh_v6=%d lossless_hits_mr=%d "
+                     "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1855,7 +1861,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_prefill_v5_), int(ep_comm->prefill_peer_first_enabled()),
                      int(ep_comm->vec4_combine_enabled()), int(hc_dpas_mix_), int(lossless_strided_woa_1l_),
                      int(lossless_dual_shexp_), int(mla_qtile_), int(lossless_dual_qkv_), int(lossless_q5k_mr_),
-                     int(q5k_prefill_v6_), int(q5k_dual_sh_v6_), int(lossless_hits_mr_));
+                     int(q5k_prefill_v6_), int(q5k_dual_sh_v6_), int(lossless_hits_mr_),
+                     int(q5k_dual_qkv_v6_), int(q5k_wqb_rope_v6_), int(qkv_norm_rope_fuse_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -2336,7 +2343,22 @@ private:
                                  b.wkv.row_bytes == ggml_row_bytes(GGML_Q5_K, kEmbd) &&
                                  dsv41_lossless_q5k::try_launch_dsv41_lossless_dual_qkv(
                                      q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M);
-        const bool any_dual_qkv = dual_qkv || ll_dual_qkv;
+        // The dual kernel has its own speed gate. Standalone wkv loses at M=256.
+        const bool dual_qkv_v6 = !dual_qkv && !ll_dual_qkv && q5k_prefill_v6_ && q5k_dual_qkv_v6_ &&
+            fast_q5k(M) && !verify_mode_on() && dsv41_qkv_v6::cfg_dual_qkv(M) != 0 &&
+            dsv41_prefill_fast::q5k_shape_ok(b.wq_a.type, b.wq_a.ptr, M, b.wq_a.N, b.wq_a.K) &&
+            dsv41_prefill_fast::q5k_shape_ok(b.wkv.type, b.wkv.ptr, M, b.wkv.N, b.wkv.K) &&
+            b.wq_a.K == kEmbd && b.wq_a.N == kQLora && b.wkv.K == kEmbd && b.wkv.N == kHeadDim &&
+            b.wq_a.row_bytes == ggml_row_bytes(GGML_Q5_K, kEmbd) &&
+            b.wkv.row_bytes == ggml_row_bytes(GGML_Q5_K, kEmbd) && q.is_in_order() &&
+            dsv41_qkv_v6::valid_dual_qkv_io(b.wq_a.ptr, b.wkv.ptr, rk.q5k_hf, rk.qa, rk.kv_raw, M);
+        if (dual_qkv_v6) {
+            dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.cur, rk.q5k_hf, size_t(M) * kEmbd);
+            if (!dsv41_qkv_v6::try_launch_dsv41_q5k_dual_qkv_prefill_v6(
+                    q, b.wq_a.ptr, b.wkv.ptr, rk.q5k_hf, rk.qa, rk.kv_raw, M, b.wq_a.N, b.wkv.N, b.wq_a.K))
+                throw std::logic_error("DSV41 Q5_K dual QKV V6 rejected validated inputs");
+        }
+        const bool any_dual_qkv = dual_qkv || ll_dual_qkv || dual_qkv_v6;
         const bool qa_q5k = !any_dual_qkv && can_project_q5k(b.wq_a, M);
         const bool kv_q5k = !any_dual_qkv && can_project_q5k(b.wkv, M);
         const bool pack_q5k = qa_q5k || kv_q5k;
@@ -2358,6 +2380,31 @@ private:
         }
         const bool kv_done = any_dual_qkv || kv_half || (kv_q5k && try_project_q5k(q, rk, b.wkv, rk.kv_raw, M));
         const bool qb_q5k = can_project_q5k(b.wq_b, M);
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        const bool wqb_rope_eligible = balanced_mode_ && q5k_prefill_v6_ && q5k_wqb_rope_v6_ &&
+            qb_q5k && !verify_mode_on() && b.wq_b.K == kQLora && b.wq_b.N == kQDim &&
+            b.wq_b.row_bytes == ggml_row_bytes(GGML_Q5_K, kQLora) && dsv41_qkv_v6::cfg_wqb_rope(M) != 0 &&
+            dsv41_qkv_v6::valid_rope_args(pos0, M, b.ratio) && q.is_in_order() &&
+            dsv41_qkv_v6::valid_wqb_rope_io(b.wq_b.ptr, rk.q5k_hf, rk.q, rk.cat, M);
+        // Match try_project_q5k_buf so every non-V6 projection still gets its input sums.
+        const bool qb_v6_only = wqb_rope_eligible ||
+            (q5k_prefill_v6_ && qb_q5k && q.is_in_order() &&
+             dsv41_q5k_v6::q5k_v6_cfg(b.wq_b.N, b.wq_b.K, 1, M) != 0 &&
+             dsv41_q5k_v6::valid_v6_io(b.wq_b.ptr, rk.q5k_hf, rk.q, nullptr, nullptr,
+                                        M, b.wq_b.N, b.wq_b.K, 1, b.wq_b.K, b.wq_b.N));
+#else
+        constexpr bool wqb_rope_eligible = false;
+        constexpr bool qb_v6_only = false;
+#endif
+        auto* qr_hf_out = qb_q5k ? rk.q5k_hf : nullptr;
+        auto* qr_sx_out = (qb_q5k && !qb_v6_only) ? rk.q5k_sx : nullptr;
+        const bool qkv_fused = qkv_norm_rope_fuse_ && kv_done &&
+            dsv41_attn::detail::valid_qkv_norm_rope_io(
+                rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out);
+        if (qkv_fused) {
+            dsv41_attn::launch_dsv41_qa_kv_norm_rope(
+                q, rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out);
+        } else
 #ifndef B70_XE_LPG
         if (balanced_mode_ && rms_pack_fuse_ && qb_q5k && M >= 16) {
             dsv41_prefill_fast::launch_rms_norm_pack_f16_sum(
@@ -2369,16 +2416,25 @@ private:
             if (qb_q5k)
                 dsv41_prefill_fast::launch_pack_f32_to_fp16_sum(q, rk.qr, rk.q5k_hf, rk.q5k_sx, M, kQLora);
         }
-        if (qb_q5k) {
-            if (!try_project_q5k(q, rk, b.wq_b, rk.q, M)) project(q, b.wq_b, rk.qr, rk.q, M);
-        } else if (p && can_project_half(b.wq_b, p, rk.q, M)) {
-            dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, p, size_t(M) * kQLora);
-            project_half(q, b.wq_b, p, rk.q, M);
-        } else project(q, b.wq_b, rk.qr, rk.q, M);
-        dsv41_attn::rope_last64_inplace_f32(q, rk.q, pos0, nullptr, M, kHeads, kHeadDim, b.ratio, true, fast_rope_);
-        if (!kv_done) project(q, b.wkv, rk.cur, rk.kv_raw, M);
-        dsv41_attn::rms_norm_f32(q, rk.kv_raw, b.kv_norm, rk.kv, M, kHeadDim, rms_eps);
-        dsv41_attn::rope_last64_inplace_f32(q, rk.kv, pos0, nullptr, M, 1, kHeadDim, b.ratio, true, fast_rope_);
+        if (wqb_rope_eligible) {
+            // rk.cat is idle until project_attn_out and holds the [M, 64] RoPE table.
+            if (!dsv41_qkv_v6::try_launch_dsv41_q5k_wqb_rope_prefill_v6(
+                    q, b.wq_b.ptr, rk.q5k_hf, rk.q, rk.cat, pos0, M, b.ratio, b.wq_b.N, b.wq_b.K))
+                throw std::logic_error("DSV41 Q5_K wq_b RoPE V6 rejected validated inputs");
+        } else {
+            if (qb_q5k) {
+                if (!try_project_q5k(q, rk, b.wq_b, rk.q, M)) project(q, b.wq_b, rk.qr, rk.q, M);
+            } else if (p && can_project_half(b.wq_b, p, rk.q, M)) {
+                dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, p, size_t(M) * kQLora);
+                project_half(q, b.wq_b, p, rk.q, M);
+            } else project(q, b.wq_b, rk.qr, rk.q, M);
+            dsv41_attn::rope_last64_inplace_f32(q, rk.q, pos0, nullptr, M, kHeads, kHeadDim, b.ratio, true, fast_rope_);
+        }
+        if (!qkv_fused) {
+            if (!kv_done) project(q, b.wkv, rk.cur, rk.kv_raw, M);
+            dsv41_attn::rms_norm_f32(q, rk.kv_raw, b.kv_norm, rk.kv, M, kHeadDim, rms_eps);
+            dsv41_attn::rope_last64_inplace_f32(q, rk.kv, pos0, nullptr, M, 1, kHeadDim, b.ratio, true, fast_rope_);
+        }
         profile_end(q, bp_.qkv_proj_s);
         if (b.kv_source) {
             commit_source(b, M, pos0);
@@ -3599,7 +3655,9 @@ public:
                       moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit |
                       topk_dpas_bit | mla_splitk_bit | mla_h64_bit | moe_gu_nt2_bit | f32_dpas_bit |
                       f32_dpas_slm_bit | hc_dpas_mix_bit | mla_qtile_bit | (uint32_t(q5k_prefill_v6_ ? 1u : 0u) << 25) |
-                      ((balanced_mode_ && q5k_dual_shexp_pf_ && q5k_prefill_v6_ && q5k_dual_sh_v6_) ? (1u << 26) : 0u);
+                      ((balanced_mode_ && q5k_dual_shexp_pf_ && q5k_prefill_v6_ && q5k_dual_sh_v6_) ? (1u << 26) : 0u) |
+                      ((balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_wg1_ &&
+                        q5k_prefill_v6_ && q5k_dual_qkv_v6_) ? (1u << 27) : 0u);
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.

@@ -165,14 +165,15 @@ Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed o
 
 </details>
 
-**Arcane v2.1-universal DeepSeek-V4.1-Flash-1214 benchmarks (6× B70 `EP=6`, Wave-21O)**
+**Arcane v2.1-universal DeepSeek-V4.1-Flash-1214 benchmarks (6× B70 `EP=6`, Wave-21O/P)**
 
 | Model release | Weights &amp; Engram | Context | Lossless (tok/s) | Balanced FP16 KV (tok/s) | Prefill &amp; HostCache |
 | --- | --- | ---: | --- | --- | --- |
 | [DeepSeek-V4.1-Flash-1214 (Wave-21N)](docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | `16K` | **57.2** mean (`62.8` code / `68.2` math / `40.6` prose) | **99.9** mean (`110.4` code / `127.6` math / `61.5` prose) | Balanced uncached `1,375.1` (`P2048`) / `1,397.1` (`P8192`); `HostCache` `2.2 ms` (`711×`) |
 | [DeepSeek-V4.1-Flash-1214 (Wave-21O)](docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json) | `GSQ-RCO-IQ2_XXS` + `--ple` **lossless `MXFP8`** NVMe Engram (`188.8 GiB`, type `43`) + `DSpark-BF16` (`k=5`) | `32K` | **55.0** mean (`57.6` code / `67.8` math / `39.6` prose) | **96.4** mean (`103.8` code / `124.0` math / `61.4` prose) | Balanced uncached `1,322.5` (`P2048`) / `1,396.2` (`P8192`) |
+| [DeepSeek-V4.1-Flash-1214 (Wave-21P)](docs/release-notes/arcane-v2.1p-deepseek41-1214-q5k-dual-qkv-wqb-rope-v6-norm-rope-fuse-460-receipts.json) | `GSQ-RCO-IQ2_XXS` + `--ple` **lossless `MXFP8`** + `QKV` Norm+RoPE &amp; `Q5_K` V6 (`DSpark k=5`) | `32K` | **53.3** mean (`0-ULP`, `O mode`, `--spec 0`, `--no-p2p` exact) | **97.6** mean (`113.9` code / `116.4` math / `62.7` prose) | Balanced warm `1,448.1` (`P2048`) / `1,402.8` (`P8192`); `HostCache` `2.3 ms` (`797×`) |
 
-> See [`arcane-v2.1-universal.md`](docs/release-notes/arcane-v2.1-universal.md) for tarball digests and clean `b70 pull` `#436` verification receipts. Stage-2 `Unsloth UD-IQ2_XXS (v3.1)` shards (`00001..00005`, `153.95 GiB`) are actively downloading for `--ple` `MXFP8` live cutover; `AD-IQ1_M` (`Q4_K` Engram, [#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)) is also supported.
+> See [`arcane-v2.1-universal.md`](docs/release-notes/arcane-v2.1-universal.md) for tarball digests and clean `b70 pull` `#436` verification receipts. Stage-2 `Unsloth UD-IQ2_XXS (v3.1)` shards (`00001..00005`, `153.95 GiB`) are downloaded on `/mnt/fast-ai` and queued next for `--ple` `MXFP8` live cutover; `AD-IQ1_M` (`Q4_K` Engram, [#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)) is also supported.
 
 <details>
 <summary>Explore filled context and image inputs in separate development tests</summary>

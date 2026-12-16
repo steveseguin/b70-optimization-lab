@@ -37,12 +37,64 @@ AOT = ["-fsycl-targets=spir64_gen", "-Wno-unused-command-line-argument", "-Xs", 
 KERNEL = "EsimdDsv41Q5KDualShexpV6Kernel"
 WNS = (2, 4, 8)
 GATE = 1.12
-RUNS = int(os.environ.get("W21N_A_RUNS", "2"))  # independent Card-4 processes (gate: 2)
+MIN_RUNS = 2
+RAW_RUNS = os.environ.get("W21N_A_RUNS", str(MIN_RUNS))
+SMOKE = os.environ.get("W21N_A_SMOKE") == "1"
 FAULTS = re.compile(r"Fault response|CAT error|engine reset|exec queue reset|GPU HANG|devcoredump|coredump|"
                     r"job timed out|timed out job|job timeout", re.I)
 GPU = "--gpu" in sys.argv
 if GPU:
     sys.argv.remove("--gpu")
+
+
+def parse_run_count(raw):
+    """Parse W21N_A_RUNS strictly as an integer."""
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise AssertionError(f"invalid W21N_A_RUNS={raw!r}") from exc
+
+
+def validate_run_count(runs, *, smoke=False):
+    """Reject fewer than two runs for the release gate before any AOT or GPU work."""
+    runs = parse_run_count(runs)
+    if smoke:
+        if runs != 1:
+            raise AssertionError(f"W21N_A_SMOKE=1 requires W21N_A_RUNS=1 (got {runs}); release gate requires >={MIN_RUNS}")
+        return runs
+    if runs < MIN_RUNS:
+        raise AssertionError(
+            f"Wave-21N release gate requires W21N_A_RUNS>={MIN_RUNS} independent processes (got {runs}; "
+            "set W21N_A_SMOKE=1 with W21N_A_RUNS=1 for a non-gate smoke run)"
+        )
+    return runs
+
+
+def evaluate_gate_results(results, required_runs=MIN_RUNS, gate=GATE):
+    """Verify multi-process config agreement before checking kernel-only gate thresholds."""
+    if len(results) < max(MIN_RUNS, required_runs):
+        raise AssertionError(
+            f"expected at least {max(MIN_RUNS, required_runs)} independent runs, got {len(results)}"
+        )
+    expected_cfg = results[0][0]
+    if sorted(expected_cfg) != [256, 512]:
+        raise AssertionError(f"run 1 missing M=256/512 configs: {expected_cfg!r}")
+    for index, (cfg, speed, _) in enumerate(results, 1):
+        if sorted(cfg) != [256, 512] or sorted(speed) != [256, 512]:
+            raise AssertionError(f"run {index} missing M=256/512 metrics: cfg={cfg!r} speed={speed!r}")
+        if cfg != expected_cfg:
+            raise AssertionError(
+                f"selected config mismatch in run {index}: {cfg!r} != run 1 {expected_cfg!r}"
+            )
+    summary = {}
+    for m in (256, 512):
+        speeds = [r[1][m] for r in results]
+        stages = [r[2].get(m) for r in results]
+        both = all(s >= gate for s in speeds)
+        if expected_cfg[m] and not both:
+            raise AssertionError(f"cfg enables M={m} but kernel-only speedups {speeds} miss {gate}x")
+        summary[m] = {"cfg": expected_cfg[m], "speeds": speeds, "stages": stages, "both": both}
+    return summary
 
 
 def journal(*args):
@@ -159,15 +211,62 @@ class DeepSeek41Wave21NTrackATests(unittest.TestCase):
         self.assertRegex(out, r"CPU checks=[1-9]\d* failures=0")
         print("HOST_ONLY_GXX_OK", flush=True)
 
+    def test_gate_rejects_fewer_than_two_runs_before_aot_or_gpu(self):
+        for bad in ("0", "1", "-1", "abc"):
+            with self.assertRaises(AssertionError):
+                validate_run_count(bad, smoke=False)
+        with self.assertRaises(AssertionError):
+            validate_run_count(2, smoke=True)
+        with self.assertRaises(AssertionError):
+            evaluate_gate_results([({256: 21, 512: 22}, {256: 1.70, 512: 1.30}, {256: 1.65, 512: 1.28})])
+
+        # Verify test_gpu fails closed on 0 or 1 runs before invoking AOT compile or Card-4 subprocesses.
+        from unittest import mock
+        for bad in ("0", "1"):
+            with mock.patch.object(sys.modules[__name__], "RAW_RUNS", bad), \
+                 mock.patch.object(sys.modules[__name__], "SMOKE", False), \
+                 mock.patch.object(sys.modules[__name__], "AUDIT", self.root / "missing_audit.py"), \
+                 mock.patch("subprocess.run") as sp_run:
+                with self.assertRaises(AssertionError):
+                    self._run_gpu_gate()
+                sp_run.assert_not_called()
+
+    def test_gate_rejects_second_process_config_mismatch_even_above_threshold(self):
+        results = [
+            ({256: 21, 512: 22}, {256: 1.72, 512: 1.31}, {256: 1.68, 512: 1.29}),
+            ({256: 21, 512: 0}, {256: 1.71, 512: 1.25}, {256: 1.67, 512: 1.22}),
+        ]
+        with self.assertRaises(AssertionError) as ctx:
+            evaluate_gate_results(results)
+        self.assertIn("mismatch", str(ctx.exception))
+
+    def test_gate_exact_threshold_and_valid_repeated_configs(self):
+        exact = [
+            ({256: 21, 512: 22}, {256: GATE, 512: GATE}, {256: 1.10, 512: 1.10}),
+            ({256: 21, 512: 22}, {256: 1.7251, 512: 1.3178}, {256: 1.6774, 512: 1.2836}),
+        ]
+        summary = evaluate_gate_results(exact)
+        self.assertTrue(summary[256]["both"] and summary[512]["both"])
+        below = [
+            ({256: 21, 512: 22}, {256: 1.1199, 512: 1.31}, {}),
+            ({256: 21, 512: 22}, {256: 1.70, 512: 1.30}, {}),
+        ]
+        with self.assertRaises(AssertionError):
+            evaluate_gate_results(below)
+
     @unittest.skipUnless(GPU, "SKIPPED GPU stage (use --gpu; physical Card 4 only)")
     def test_gpu(self):
+        self._run_gpu_gate()
+
+    def _run_gpu_gate(self):
+        runs = validate_run_count(RAW_RUNS, smoke=SMOKE)
         self.assertTrue(AUDIT.is_file(), f"missing audit_zeinfo.py at {AUDIT}")
         exe = self.root / "dual_v6"
         env = card4_env(self.root)
         run([ICPX, *FLAGS, *SYCL, *AOT, "-DTEST_GPU_MODE", SOURCE, "-o", exe], env=env, cwd=self.root, timeout=1800)
         audit_aot(exe, self.root)
         results = []
-        for index in range(1, RUNS + 1):
+        for index in range(1, runs + 1):
             cursor = kernel_journal_cursor()
             print(f"RUN{index} KERNEL_JOURNAL_CURSOR={cursor}", flush=True)
             try:
@@ -182,16 +281,22 @@ class DeepSeek41Wave21NTrackATests(unittest.TestCase):
             self.assertEqual(faults, [], "new GPU fault lines in the kernel journal")
             out.check_returncode()
             results.append(check_run(self, out.stdout, index))
-        cfg = results[0][0]
+        if SMOKE:
+            cfg, speed, stage = results[0]
+            for m in (256, 512):
+                print(f"SMOKE_ONLY M={m} cfg={cfg[m]} kernel_only={speed[m]:.4f} "
+                      f"stage={'n/a' if stage.get(m) is None else f'{stage[m]:.4f}'} "
+                      "(release gate NOT evaluated)", flush=True)
+            print("NEW_GPU_FAULTS=0", flush=True)
+            self.skipTest(f"SMOKE_ONLY: 1-run smoke completed; release gate requires W21N_A_RUNS>={MIN_RUNS}")
+        summary = evaluate_gate_results(results, required_runs=runs, gate=GATE)
         for m in (256, 512):
-            speeds = [r[1][m] for r in results]
-            stages = [r[2].get(m) for r in results]
-            both = all(s >= GATE for s in speeds)
-            if cfg[m]:
-                self.assertTrue(both, f"cfg enables M={m} but kernel-only speedups {speeds} miss {GATE}x")
-            print(f"GATE M={m} cfg={cfg[m]} kernel_only={','.join(f'{s:.4f}' for s in speeds)} "
+            row = summary[m]
+            speeds = row["speeds"]
+            stages = row["stages"]
+            print(f"GATE M={m} cfg={row['cfg']} kernel_only={','.join(f'{s:.4f}' for s in speeds)} "
                   f"stage={','.join('n/a' if s is None else f'{s:.4f}' for s in stages)} "
-                  f"both>={GATE}={'yes' if both else 'no'} enabled={'yes' if cfg[m] else 'no'}", flush=True)
+                  f"both>={GATE}={'yes' if row['both'] else 'no'} enabled={'yes' if row['cfg'] else 'no'}", flush=True)
         print("NEW_GPU_FAULTS=0", flush=True)
 
 
