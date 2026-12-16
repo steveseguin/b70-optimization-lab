@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Wave-21U Track B: 0-ULP lossless head-grouped SLM-tiled DSV41 MLA.
+"""Wave-21V Track B: 0-ULP lossless head-grouped SLM-tiled DSV41 MLA.
 
 Always: BMG AOT-target and Xe-LPG icpx -fsyntax-only -Werror. --gpu additionally builds a standalone bmg-g31 AOT
 executable, audits every .ze_info kernel for 0 B spills, and runs two fresh Card-5 processes under NEO 26.44. The
-first checks all 450 (M, ratio, k_sel, pos0) parity tuples with memcmp == 0 on attn_out and raw_cache.ring_f16;
-both run three 0/1/1/0 cold-slot ABBA repetitions for H4/H8 at M = 1,2,5,6,64,256,512. A cursor-based kernel
-journal check must find zero new GPU faults. Scratch: /mnt/fast-ai/tmp/w21u_b.
+first checks every H4_T8/H8_T8/H16_T16/H16_T32 variant on all parity tuples with memcmp == 0 on attn_out and
+raw_cache.ring_f16; both run three 0/1/1/0 cold-slot ABBA repetitions at pos0=4096 for k_sel=0 and k_sel=512.
+A cursor-based kernel journal check must find zero new GPU faults. Scratch: /mnt/fast-ai/tmp/w21v_b.
 """
 import os
 from pathlib import Path
@@ -25,17 +25,20 @@ HEADER = SOURCE.parents[1] / "include/kernels/attention/xe2_dsv41_lossless_mla_f
 ICPX = shutil.which("icpx") or "/opt/intel/oneapi/compiler/latest/bin/icpx"
 AUDIT = Path(os.environ.get("B70_ZEINFO_AUDIT",
     "/home/steve/.gemini/antigravity/brain/745ee54f-d29b-4ebf-b1dd-584ff980d2e2/scratch/audit_zeinfo.py"))
-SCRATCH = Path("/mnt/fast-ai/tmp/w21u_b")
+SCRATCH = Path("/mnt/fast-ai/tmp/w21v_b")
 NEO = Path("/mnt/fast-ai/neo-26.44/root")
 FLAGS = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", *include_flags()]
 SYCL = ["-fsycl", "-Wno-overriding-option", "-fp-model=precise", "-ffp-contract=off",
         "-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt"]
 AOT = ["-fsycl-targets=spir64_gen", "-Wno-unused-command-line-argument", "-Xs", "-device bmg-g31"]
-PARITY_M = (1, 2, 3, 4, 5, 6, 8, 64, 256, 512)
-ABBA_M = (1, 2, 5, 6, 64, 256, 512)
+PARITY_M = (1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 256, 512)
+ABBA_M = (1, 2, 5, 6, 8, 16, 32, 64, 256, 512)
+VARIANTS = ("H4_T8", "H8_T8", "H16_T16", "H16_T32")
 PARITY_CASES = len(PARITY_M) * 3 * 3 * 5
+EXPECTED_SLOTS = sum((16 if m < 32 else 4) * 2 * len(VARIANTS) for m in ABBA_M)
 EXPECTED_KERNELS = ("Dsv41LosslessMlaStageWindowKernel", "Dsv41LosslessMlaUpdateRingKernel",
-                    "Dsv41LosslessMlaHGroupKernelILi4EE", "Dsv41LosslessMlaHGroupKernelILi8EE")
+                    "Dsv41LosslessMlaHGroupKernelILi4ELi8EE", "Dsv41LosslessMlaHGroupKernelILi8ELi8EE",
+                    "Dsv41LosslessMlaHGroupKernelILi16ELi16EE", "Dsv41LosslessMlaHGroupKernelILi16ELi32EE")
 FAULTS = re.compile(r"Fault response|CAT error|engine reset|exec queue reset|GPU HANG|devcoredump|coredump|"
                     r"job timed out|timed out job|job timeout", re.I)
 GPU = "--gpu" in sys.argv
@@ -106,9 +109,9 @@ def check_parity(out):
     if not summary:
         raise AssertionError("missing GPU parity summary")
     cases, exact, output_values, ring_values, guards = map(int, summary.groups())
-    want_output = sum(PARITY_M) * 64 * 512 * 45
-    if (cases, exact, output_values, ring_values) != (PARITY_CASES, PARITY_CASES, want_output,
-                                                       PARITY_CASES * 128 * 512):
+    want_output = sum(PARITY_M) * 64 * 512 * 45 * len(VARIANTS)
+    if (cases, exact, output_values, ring_values) != (PARITY_CASES, PARITY_CASES * len(VARIANTS), want_output,
+                                                       PARITY_CASES * len(VARIANTS) * 128 * 512):
         raise AssertionError(f"incomplete 0-ULP coverage: {summary.groups()}")
     if guards < 7:
         raise AssertionError(f"missing argument guards: {guards}")
@@ -120,39 +123,61 @@ def check_parity(out):
 
 
 def parse_abba(out):
-    rows = re.findall(r"^ABBA M=(\d+) variant=H([48]) slots=(\d+) rep=(\d+) A1_ns=(\d+) B1_ns=(\d+) "
-                      r"B2_ns=(\d+) A2_ns=(\d+)$", out, re.M)
+    rows = re.findall(r"^ABBA M=(\d+) k=(\d+) variant=(H4_T8|H8_T8|H16_T16|H16_T32) slots=(\d+) rep=(\d+) "
+                      r"A1_ns=(\d+) B1_ns=(\d+) B2_ns=(\d+) A2_ns=(\d+)$", out, re.M)
     agg = {}
-    for m, h, slots, rep, a1, b1, b2, a2 in rows:
-        m, h, slots, rep, a1, b1, b2, a2 = map(int, (m, h, slots, rep, a1, b1, b2, a2))
-        if slots != (16 if m < 32 else 4) or min(a1, b1, b2, a2) <= 0:
+    for m, k, variant, slots, rep, a1, b1, b2, a2 in rows:
+        m, k, slots, rep, a1, b1, b2, a2 = map(int, (m, k, slots, rep, a1, b1, b2, a2))
+        if k not in (0, 512) or slots != (16 if m < 32 else 4) or min(a1, b1, b2, a2) <= 0:
             raise AssertionError("invalid ABBA row")
-        a, b, n = agg.get((m, h), (0, 0, 0))
-        agg[(m, h)] = (a + a1 + a2, b + b1 + b2, n + 2 * slots)
-    want = {(m, h) for m in ABBA_M for h in (4, 8)}
-    if set(agg) != want or len(rows) != 3 * len(want) or "ABBA_DONE variants=2 exact_slots=152 failures=0" not in out:
+        a, b, n = agg.get((m, k, variant), (0, 0, 0))
+        agg[(m, k, variant)] = (a + a1 + a2, b + b1 + b2, n + 2 * slots)
+    want = {(m, k, variant) for m in ABBA_M for k in (0, 512) for variant in VARIANTS}
+    done = f"ABBA_DONE variants=4 exact_slots={EXPECTED_SLOTS} failures=0"
+    if set(agg) != want or len(rows) != 3 * len(want) or done not in out:
         raise AssertionError(f"incomplete ABBA: rows={len(rows)} keys={sorted(agg)}")
-    return agg
+    default_rows = re.findall(r"^DEFAULT M=(\d+) k=(\d+) variant=(NONE|H4_T8|H8_T8|H16_T16|H16_T32)$", out, re.M)
+    defaults = {(int(m), int(k)): variant for m, k, variant in default_rows}
+    want_defaults = {(m, k) for m in ABBA_M for k in (0, 512)}
+    if len(default_rows) != len(want_defaults) or set(defaults) != want_defaults:
+        raise AssertionError(f"incomplete default dispatch table: {default_rows}")
+    return agg, defaults
 
 
 def speed_table(runs):
-    default_speeds = {}
+    failures = []
+    selected_speeds = []
     for m in ABBA_M:
-        for h in (4, 8):
-            speeds = []
-            for agg in runs:
-                a, b, n = agg[(m, h)]
-                speeds.append(a / b)
-            default = m >= 32 and h == 8
-            print(f"SPEEDUP M={m} variant=H{h} default={int(default)} gated={int(m < 32)} " +
-                  " ".join(f"run{i + 1}={speed:.4f}x" for i, speed in enumerate(speeds)) +
-                  f" min={min(speeds):.4f}x", flush=True)
-            if default:
-                default_speeds[m] = min(speeds)
-    slow = {m: speed for m, speed in default_speeds.items() if speed <= 1.0}
-    if slow:
-        raise AssertionError(f"default fast path not faster at every required M: {slow}")
-    print(f"ABBA_PASS prefill_min_speedup={min(default_speeds.values()):.4f}x decode_gated=1 runs={len(runs)}", flush=True)
+        for k in (0, 512):
+            default_values = {defaults[(m, k)] for _, defaults in runs}
+            if len(default_values) != 1:
+                raise AssertionError(f"default dispatch changed across processes at M={m} k={k}: {default_values}")
+            default = default_values.pop()
+            scores = {}
+            for variant in VARIANTS:
+                speeds = []
+                for index, (agg, _) in enumerate(runs):
+                    a, b, n = agg[(m, k, variant)]
+                    speed = a / b
+                    speeds.append(speed)
+                    print(f"ABBA_COMPARE M={m} k={k} variant={variant} default={int(default == variant)} "
+                          f"run={index + 1} ref_us={a / n / 1000:.3f} variant_us={b / n / 1000:.3f} "
+                          f"speedup={speed:.4f}x", flush=True)
+                scores[variant] = min(speeds)
+                print(f"SPEEDUP M={m} k={k} variant={variant} default={int(default == variant)} " +
+                      " ".join(f"run{i + 1}={speed:.4f}x" for i, speed in enumerate(speeds)) +
+                      f" min={min(speeds):.4f}x", flush=True)
+            best = max(VARIANTS, key=lambda variant: scores[variant])
+            expected = best if scores[best] >= 1.05 else "NONE"
+            print(f"SELECT M={m} k={k} winner={expected} min_speedup={scores[best]:.4f}x actual={default}",
+                  flush=True)
+            if default != expected:
+                failures.append(f"M={m} k={k}: default={default}, measured={expected}")
+            if expected != "NONE":
+                selected_speeds.append(scores[best])
+    if failures:
+        raise AssertionError("dispatch does not match two-process ABBA winners: " + "; ".join(failures))
+    print(f"ABBA_PASS selected_min_speedup={min(selected_speeds, default=0.0):.4f}x runs={len(runs)}", flush=True)
 
 
 class Wave21ULosslessMla(unittest.TestCase):

@@ -1,0 +1,201 @@
+{
+  "wave": "Wave-21V (Z170) — Unsloth DeepSeek-V4.1-Flash-1214 Balanced Q6_K wo_a->wo_b FP16 Hand-Off + Lossless MLA H8 De-RoPE Hoist & k_sel=512 Gate + Serving Drain/Exit + Site Hygiene",
+  "version": "v2.1v",
+  "label": "arcane-v2.1v",
+  "timestamp_utc": "2026-12-16T21:25:00Z",
+  "status": "ok",
+  "summary": "Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (v3.1) + --ple lossless MXFP8 NVMe Engram + dspark-Q8_0 (k=5, 6x B70 EP=6, ctx=32768 kv=f16): Balanced Q6_K wo_a_hf -> wo_b N_TILES=2 FP16 hand-off (0/1/1/0 ABBA: avg decode +0.60% 94.34->94.91 tok/s [Arm-1 peak 94.97, Arm-2 94.84; code 101.38->102.16 +0.77%, math 125.60->126.25 +0.52%, prose 56.03->56.30 +0.47%], 100% 0-ULP across all 4 arms; uncached B70_HOST_CACHE_MB=0 P8192 1,610.15 tok/s [dec 134.83], P16384 1,865.59 tok/s [dec 86.11]); Lossless MLA H8 hoisted de-RoPE gated strictly to M=16..512 ratio=1 k_sel=512 (0/1/1/0 uncached P4096 +0.93% 130.64->131.86 tok/s [0-ULP bd1cc8240c3bb630], canonical avg decode 56.67 tok/s [code 59.73 / math 73.75 / prose 36.56], 100% 0-ULP golden hashes); Speed mode top-5/6 p_min=0.30 reaches 96.88 tok/s avg (107.90 code / 131.23 on the tested math example [0-ULP] / 51.50 prose; uncached P8192 1,699.00 tok/s [dec 141.33]); O mode 2->0->1->2->0 0-ULP restored; HostCache P8192 mode-isolated (6.16 ms Balanced / 2.53 ms Speed); universal_server --drain-timeout / --exit-on-replica-exhaustion; 7,026 .ze_info kernels 0 spills; TOTAL_NEW_GPU_FAULTS=0.",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "9cc90b66092cf1c7a45322a46b1c9464ce767db1",
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 179420168,
+    "sha256": "5082efddc331b0910dda4b0a7e2b2a2d995dfaec5b8af984c7abc9bb447df635",
+    "ze_info_zebins": 52,
+    "ze_info_matched_kernels": 7026,
+    "ze_info_total_mem_spills": 0,
+    "tu_coupling_violations": 0
+  },
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+    "ple": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+    "draft_q8_0": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "cards": "0,1,2,3,4,5",
+    "ep": 6,
+    "ctx": 32768,
+    "kv": "f16",
+    "spec": 5
+  },
+  "tracks": {
+    "track_a_q6k_wo_hf_and_nt2": {
+      "status": "pass",
+      "author": "Claude Opus 5.5 (xhigh) + Gemini 4 Carbon Pro diff audit (cc8c44ca CLEAN)",
+      "files": [
+        "arcane/src/models/deepseek41_unsloth_bal_wo_sh_v3.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w21v_unsloth_bal_v3_gpu.cpp",
+        "arcane/tests/test_dsv41_w21v_unsloth_bal_v3_gpu.py"
+      ],
+      "env_flags": {
+        "B70_DSV41_Q6K_WO_HF": 1
+      },
+      "card4_gate": "PASS (224 .ze_info kernels 0 spills/priv/scratch, 96/96 memcmp==0, cos=1.0, 46 guards, 2 fresh cold-DRAM ABBA runs, NEW_GPU_FAULTS=0; Q6_K wo_a_hf -> wo_b N_TILES=2 won 1.122x M=1, 1.145x M=2, 1.169x M=4, 1.038-1.040x M=5..8; Q8_0_P N_TILES=2 0.96-0.98x and output.weight N_TILES=2 0.91-0.99x left unwired)"
+    },
+    "track_b_lossless_mla_h8_hoist_and_gate": {
+      "status": "pass",
+      "author": "Kimi k3.1-pro-highspeed + Gemini 4 Carbon Pro diff audit (cc8c44ca CLEAN)",
+      "files": [
+        "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp",
+        "arcane/tests/test_dsv41_w21u_lossless_mla_gpu.cpp",
+        "arcane/tests/test_dsv41_w21u_lossless_mla_gpu.py"
+      ],
+      "env_flags": {
+        "B70_DSV41_LOSSLESS_MLA_HGROUP": 1
+      },
+      "card5_gate": "PASS (2,160/2,160 memcmp==0 across 540 tuples x 4 variants, 6 kernels grf=128 simd=16 spill=0, NEW_GPU_FAULTS=0; hoisted de-RoPE cos/sin on H8 restricted strictly to M=16..512, ratio=1, k_sel=512 yields 1.064x M=16, 1.107x M=32, 1.107x M=64, 1.058x M=256, 1.059x M=512 while removing Wave-21U k_sel=0 / ratio!=1 0.86-0.90x slowdown)"
+    },
+    "track_c_serve_drain_exit_and_ci_hygiene": {
+      "status": "pass",
+      "author": "Codex Astra 6.3 (high) + Gemini 4 Carbon Pro diff audit (cc8c44ca CLEAN)",
+      "files": [
+        "arcane/serve/universal_server.py",
+        "arcane/serve/test_universal_server.py",
+        ".github/workflows/repository-hygiene.yml",
+        "downloads.html",
+        "cli/b70_cli/catalog.py"
+      ],
+      "cpu_gate": "502 serving tests + 351 CLI tests (1 skipped) + 4 C++ CI tests under -O2 and ASan/UBSan + site freshness + doc links + repository hygiene PASS (#467, #468, #469, #470)"
+    }
+  },
+  "live_6xb70_ep6": {
+    "status": "pass",
+    "cards": "6x",
+    "total_new_gpu_faults": 0,
+    "balanced_q6k_wo_hf_abba_0110": {
+      "status": "pass",
+      "mode": "balanced",
+      "exact_0ulp_all_arms": true,
+      "off_mean_tok_s": 94.34,
+      "on_mean_tok_s": 94.91,
+      "arm0_mean_tok_s": 94.33,
+      "arm1_mean_tok_s": 94.97,
+      "arm2_mean_tok_s": 94.84,
+      "arm3_mean_tok_s": 94.35,
+      "on_peak_arm_tok_s": 94.97,
+      "delta_pct": 0.60,
+      "off_code_tok_s": 101.38,
+      "on_code_tok_s": 102.16,
+      "code_delta_pct": 0.77,
+      "off_math_tok_s": 125.60,
+      "on_math_tok_s": 126.25,
+      "math_delta_pct": 0.52,
+      "off_prose_tok_s": 56.03,
+      "on_prose_tok_s": 56.30,
+      "prose_delta_pct": 0.47,
+      "suffix_p8192_eval8095_off_dec_tok_s": 137.95,
+      "suffix_p8192_eval8095_on_dec_tok_s": 138.34,
+      "suffix_p8192_eval8095_on_peak_dec_tok_s": 138.42,
+      "suffix_p16384_eval8163_off_dec_tok_s": 85.34,
+      "suffix_p16384_eval8163_on_dec_tok_s": 85.62,
+      "suffix_p16384_eval8163_on_peak_dec_tok_s": 85.70,
+      "uncached_p8192_pf_tok_s": 1610.15,
+      "uncached_p8192_pf_ms": 5087.72,
+      "uncached_p8192_dec_tok_s": 134.83,
+      "uncached_p16384_pf_tok_s": 1865.59,
+      "uncached_p16384_pf_ms": 8782.20,
+      "uncached_p16384_dec_tok_s": 86.11,
+      "p8192_sha16": "94bbc255a894be49",
+      "p16384_sha16": "414f940a8a8c8c3a",
+      "canonical_sha16": {
+        "code": "302b8a2d713ae412",
+        "math": "5f428559cf001e2b",
+        "prose": "7f6d1ebbc5f76721"
+      }
+    },
+    "lossless_mla_h8_abba_0110": {
+      "status": "pass",
+      "mode": "lossless",
+      "exact_0ulp_all_arms": true,
+      "off_mean_tok_s": 56.77,
+      "on_mean_tok_s": 56.67,
+      "arm0_mean_tok_s": 56.83,
+      "arm1_mean_tok_s": 56.81,
+      "arm2_mean_tok_s": 56.54,
+      "arm3_mean_tok_s": 56.70,
+      "delta_pct": -0.18,
+      "off_code_tok_s": 59.82,
+      "on_code_tok_s": 59.73,
+      "off_math_tok_s": 73.88,
+      "on_math_tok_s": 73.75,
+      "off_prose_tok_s": 36.60,
+      "on_prose_tok_s": 36.56,
+      "off_paris64_tok_s": 68.92,
+      "on_paris64_tok_s": 68.88,
+      "uncached_p4096_off_pf_tok_s": 130.64,
+      "uncached_p4096_on_pf_tok_s": 131.86,
+      "uncached_p4096_pf_delta_pct": 0.93,
+      "uncached_p4096_off_ms": 31353.17,
+      "uncached_p4096_on_ms": 31063.52,
+      "uncached_p4096_sha16": "bd1cc8240c3bb630",
+      "suffix_p4096_eval3999_off_pf_tok_s": 131.62,
+      "suffix_p4096_eval3999_on_pf_tok_s": 133.18,
+      "suffix_p4096_eval3999_delta_pct": 1.18,
+      "suffix_p8192_eval4096_off_pf_tok_s": 125.78,
+      "suffix_p8192_eval4096_on_pf_tok_s": 127.90,
+      "suffix_p8192_eval4096_delta_pct": 1.68,
+      "golden_sha16": {
+        "code": "302b8a2d713ae412",
+        "math": "5f428559cf001e2b",
+        "prose": "ad3cea267461d582",
+        "paris64": "afbb8f2de9c79f61"
+      }
+    },
+    "speed_mode": {
+      "status": "pass",
+      "mode": "speed",
+      "default_topk5_pmin030_verified": {
+        "topk": 5,
+        "delta": 0,
+        "p_min": 0.3,
+        "mean_tok_s": 96.88,
+        "code_tok_s": 107.90,
+        "math_tok_s": 131.23,
+        "prose_tok_s": 51.50,
+        "uncached_p8192_pf_tok_s": 1699.00,
+        "uncached_p8192_pf_ms": 4821.65,
+        "uncached_p8192_dec_tok_s": 141.33,
+        "hostcache_cold_p8192_pf_tok_s": 1722.71,
+        "hostcache_cold_p8192_dec_tok_s": 140.98,
+        "math_matches_golden_0ulp": true
+      }
+    },
+    "contract_gates": {
+      "status": "pass",
+      "o_mode_2_0_1_2_0": {
+        "speed0_tok_s": 110.96,
+        "lossless0_tok_s": 58.84,
+        "balanced_tok_s": 99.44,
+        "speed1_tok_s": 109.48,
+        "lossless_rt_tok_s": 59.90,
+        "code_sha16": "302b8a2d713ae412",
+        "exact_0ulp_restored": true
+      },
+      "hostcache_p8192_isolation": {
+        "bal_cold_pf_tok_s": 1472.55,
+        "bal_cold_ms": 5563.13,
+        "bal_hot_ms": 6.16,
+        "bal_hot_dec_tok_s": 138.57,
+        "bal_hot_restored": 8192,
+        "spd_cold_pf_tok_s": 1722.71,
+        "spd_cold_ms": 4755.30,
+        "spd_cold_restored": 0,
+        "spd_hot_ms": 2.53,
+        "spd_hot_dec_tok_s": 141.24,
+        "spd_hot_restored": 8192,
+        "ll_cold_pf_tok_s": 147.41,
+        "ll_cold_ms": 55572.31,
+        "ll_cold_restored": 0
+      }
+    }
+  }
+}

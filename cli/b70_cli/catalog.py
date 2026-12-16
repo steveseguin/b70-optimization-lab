@@ -374,12 +374,15 @@ def built_in_catalog() -> list[ModelEntry]:
             aliases=["deepseek41-1214", "dsv41-1214", "deepseek-v4.1-flash-1214-unsloth", "dsv41-1214-ud-iq2xxs"],
             summary="DeepSeek-V4.1-Flash-1214 Unsloth UD-IQ2_XXS (v3.1) on native Xe2 Arcane (6x B70 EP=6, one sequence, FP16 KV "
                     "in every mode). 153.95 GiB GPU backbone (shards 00001..00005) + 188.83 GiB lossless --ple MXFP8 Engram "
-                    "memory-mapped from NVMe, paired with DSpark (default dspark-Q8_0, or MicaQuant/DSpark-MRE-IQ2_XXS saving "
-                    "3.7 GiB cluster VRAM, --spec 1..5, default 5).",
-            verified_tps="v2.1u / Wave-21U (6x B70 EP=6, catalog dspark-Q8_0.gguf --spec 5): 56.55 lossless 0-ULP (74.3 math, P4096 pf +22.1% 136.4) / "
-                         "93.91 balanced (peak 94.25) / 96.74 speed (top-5/6, 108.5 code / 130.5 math) tok/s "
-                         "(Q8_0_P qtile 40/40 + Ramp256: 1,637.2 P8192 [131.6 dec] / 1,852.2 P16384 Balanced, 1,724.7 Speed P8192; "
-                         "HostCache P8192 2.50 ms Speed / 6.22 ms Bal; DSpark-MRE-IQ2_XXS: 51.43 lossless 0-ULP / 87.73 balanced @ 1.144 GiB rank-5 VRAM)",
+                    "memory-mapped from NVMe. The tagged arcane-v2.1-universal binary supports dspark-Q8_0 (managed default) "
+                    "and BF16 DSpark (--spec 1..5, default 5). Until the next tagged tarball ships, the Wave-21S through Wave-21V "
+                    "speedups and MicaQuant/DSpark-MRE-IQ2_XXS (Q6_K dense weights, IQ2_XXS experts, 3.7 GiB less cluster VRAM) "
+                    "require a Wave-21S+ source build.",
+            verified_tps="Source builds only. v2.1v / Wave-21V (6x B70 EP=6, catalog dspark-Q8_0.gguf --spec 5): 56.67 avg lossless 0-ULP (73.75 math, uncached P4096 +0.93% to 131.86) / "
+                         "94.91 avg balanced (94.97 arm peak) / 96.88 avg speed (top-5/6, 107.90 code / 131.23 math example [0-ULP]) tok/s "
+                         "(qtile 40/40 blocks overall, incl. 27 Q8_0_P + Q6_K wo_a->wo_b FP16 + Ramp256: 1,610.2 uncached P8192 [134.8 avg dec] / "
+                         "1,865.6 uncached P16384 Balanced, 1,699.0 uncached Speed P8192; HostCache P8192 2.53 ms Speed / 6.16 ms Bal). "
+                         "Wave-21U P4096 pf +22.05% (136.4); Wave-21S DSpark-MRE-IQ2_XXS: 51.43 lossless 0-ULP / 87.73 balanced @ 1.144 GiB rank-5 VRAM",
             min_b70_cards=DEEPSEEK41_EP_CARDS,
             hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
             files=[

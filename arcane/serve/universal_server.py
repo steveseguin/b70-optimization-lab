@@ -4233,6 +4233,9 @@ def _check_startup(cancel: threading.Event | None) -> None:
         raise _StartupCancelled()
 
 
+_DEFAULT_DRAIN_TIMEOUT = 30.0
+
+
 class EngineWorker:
     recovery_resets = 0
     has_g2 = False
@@ -4244,7 +4247,7 @@ class EngineWorker:
     _json_command: bytes | None = None
     broken = False
     _drain_deadline: float | None = None
-    _drain_timeout = 30.0
+    _drain_timeout = _DEFAULT_DRAIN_TIMEOUT
     _startup_cancel: threading.Event | None = None
     _pipe_readers: _PipeReaders | None = None
     _pipe_tail: bytes | None = b""
@@ -4278,7 +4281,11 @@ class EngineWorker:
         startup_cancel: threading.Event | None = None,
         prefix_cache_dir: str | None = None,
         prefix_cache_max_bytes: int | None = None,
+        drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
     ):
+        if not math.isfinite(drain_timeout) or drain_timeout <= 0:
+            raise ValueError("--drain-timeout must be finite and greater than zero")
+        self._drain_timeout = drain_timeout
         if mtp < -1 or mtp > 7:
             raise ValueError(f"Invalid --mtp {mtp}; expected -1 (auto) or 0..7")
         if slots < 1 or slots > 64:
@@ -4847,8 +4854,14 @@ class EngineWorker:
             self.ready, self.broken = False, True
             print(f"[universal_server] ERROR engine drain failed ({type(exc).__name__}), worker needs restart",
                   file=sys.stderr, flush=True)
-            if isinstance(exc, TimeoutError) and self._pipe_readers is not None and hasattr(self, "proc"):
-                self._close_locked(abort=True)
+            # A pool reservation may already be waiting for this lock. Reap
+            # both direct and threaded pipe workers before releasing it.
+            if getattr(self, "proc", None) is not None:
+                try:
+                    self._close_locked(abort=True)
+                except Exception as cleanup:
+                    print(f"[universal_server] ERROR failed to close retired worker ({type(cleanup).__name__})",
+                          file=sys.stderr, flush=True)
         finally:
             self._drain_deadline = None
 
@@ -5060,9 +5073,7 @@ class EngineWorker:
                         self._reset_locked()
             except BaseException:
                 if not self.broken:
-                    # Preserve the callback error even if the worker had to be retired.
-                    with suppress(TimeoutError):
-                        self._recover_request(g_pending=True, batch=lines)
+                    self._recover_request(g_pending=True, batch=lines)
                 raise
             if session_id and cancel_event is not None and cancel_event.is_set():
                 raise concurrent.futures.CancelledError()
@@ -5083,8 +5094,10 @@ class EngineWorker:
         # The pipe is untagged. Let the current transaction consume DONE before
         # sending Q, and prevent queued callers from using recycled descriptors.
         with self.lock:
+            # A failed drain may have closed the pipes even if wait timed out.
+            abort = self.broken
             self.ready, self.broken = False, True
-            self._close_locked()
+            self._close_locked(abort=abort)
 
     def _close_locked(self, *, abort: bool = False) -> None:
         try:
@@ -5106,7 +5119,12 @@ class EngineWorker:
                     self.proc.wait(timeout=3)
         finally:
             if self._pipe_readers is not None:
-                self._pipe_readers.close()
+                # A failed terminate/wait can leave a reader blocked in os.read.
+                # Only join after reaping, or we'd hold the transaction lock forever.
+                if self.proc.returncode is None:
+                    self._pipe_readers.stopping.set()
+                else:
+                    self._pipe_readers.close()
             for pipe in (self.proc.stdin, self.proc.stdout):
                 if pipe is not None:
                     try:
@@ -5713,15 +5731,26 @@ class ReplicaPool:
         return self.replicas[0]
 
     @staticmethod
-    def _usable(replica: ReplicaWorker) -> bool:
-        """Poll under the pool lock. Keep retired workers for diagnostics and shutdown."""
+    def _retired(replica: ReplicaWorker) -> bool:
         engine = replica.engine
         proc = getattr(engine, "proc", None)
         # Popen returns an integer for every exit, including success and signals.
-        if getattr(engine, "broken", False) is True or (proc is not None and isinstance(proc.poll(), int)):
-            engine.ready, engine.broken = False, True
+        return getattr(engine, "broken", False) is True or (
+            proc is not None and isinstance(proc.poll(), int)
+        )
+
+    @staticmethod
+    def _usable(replica: ReplicaWorker) -> bool:
+        """Poll under the pool lock. Keep retired workers for diagnostics and shutdown."""
+        if ReplicaPool._retired(replica):
+            replica.engine.ready, replica.engine.broken = False, True
             return False
-        return bool(getattr(engine, "ready", True))
+        return bool(getattr(replica.engine, "ready", True))
+
+    def all_retired(self) -> bool:
+        """Not-ready alone is not terminal; an idle or recovering child may still become ready."""
+        with self.lock:
+            return all(self._retired(replica) for replica in self.replicas)
 
     @staticmethod
     def _prefix_keys(ids: list[int], ends: set[int]) -> list[tuple[int, bytes]]:
@@ -5874,6 +5903,7 @@ def _spawn_replicas(
     startup_cancel: threading.Event | None = None,
     prefix_cache_dir: str | None = None,
     prefix_cache_max_bytes: int | None = None,
+    drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -5905,6 +5935,7 @@ def _spawn_replicas(
             startup_cancel=startup_cancel,
             prefix_cache_dir=prefix_cache_dir,
             prefix_cache_max_bytes=prefix_cache_max_bytes,
+            drain_timeout=drain_timeout,
         )
         try:
             sched = ContinuousBatchScheduler(eng) if eng.slots > 1 else None
@@ -6997,6 +7028,16 @@ def _nonnegative_int(value: str) -> int:
     return n
 
 
+def _drain_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a number of seconds") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("must be finite and greater than zero")
+    return seconds
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
@@ -7011,6 +7052,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--card", type=int, default=0)
     ap.add_argument("--cards", default="", help="Comma-separated card indices for Tensor Parallelism (e.g. 4,5)")
     ap.add_argument("--replicas", type=int, default=1, help="Number of independent data-parallel b70_engine replicas")
+    ap.add_argument("--exit-on-replica-exhaustion", action="store_true",
+                    default=os.environ.get("B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION") == "1",
+                    help="Exit 1 when all workers retire for an external supervisor "
+                         "(B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION=1, default off)")
+    ap.add_argument("--drain-timeout", type=_drain_seconds, metavar="SECONDS",
+                    default=os.environ.get("B70_SERVER_DRAIN_TIMEOUT", _DEFAULT_DRAIN_TIMEOUT),
+                    help="Time allowed to drain and reset a failed request "
+                         "(B70_SERVER_DRAIN_TIMEOUT, default %(default)s seconds)")
     ap.add_argument(
         "--replica-cards",
         default="",
@@ -7714,15 +7763,25 @@ class AdmissionLimiter:
         }
 
 
+class _ReplicaPoolExhausted(Exception):
+    """Unwind the standalone serve loop so its registered cleanup can run."""
+
+
 class ThreadingHTTPServer(_ThreadingHTTPServer):
     # ThreadingMixIn tracks non-daemon threads and joins them in server_close.
     daemon_threads = False
     block_on_close = True
 
     def __init__(self, *args, **kwargs):
+        self.replica_exhausted: Callable[[], bool] | None = None
         self._clients: set[socket.socket] = set()
         self._clients_lock = threading.Lock()
         super().__init__(*args, **kwargs)
+
+    def service_actions(self) -> None:
+        super().service_actions()
+        if self.replica_exhausted is not None and self.replica_exhausted():
+            raise _ReplicaPoolExhausted
 
     def process_request(self, request, client_address):
         with self._clients_lock:
@@ -9072,6 +9131,7 @@ def main(argv: list[str] | None = None) -> int:
             startup_cancel=stop,
             prefix_cache_dir=args.prefix_cache_dir,
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
+            drain_timeout=args.drain_timeout,
         )
         _register_close(resources, "replica pool", pool.close)
         _check_startup(stop)
@@ -9169,6 +9229,8 @@ def main(argv: list[str] | None = None) -> int:
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
         )
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
+        if args.exit_on_replica_exhaustion:
+            listener.replica_exhausted = lambda: not stop.is_set() and pool.all_retired()
         _register_close(resources, "HTTP listener", listener.server_close)
         # A command can hold a handler in communicate() until its timeout.
         # Reap it before server_close joins handlers. Other resources follow.
@@ -9191,7 +9253,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         srv = listener
         if not stop.is_set():
-            srv.serve_forever(poll_interval=0.5)
+            try:
+                srv.serve_forever(poll_interval=0.5)
+            except _ReplicaPoolExhausted:
+                if not stop.is_set():
+                    print("[universal_server] ERROR all replicas retired; exiting for supervisor restart",
+                          file=sys.stderr, flush=True)
+                    return 1
     return 0
 
 
