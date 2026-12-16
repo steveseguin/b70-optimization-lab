@@ -5713,15 +5713,26 @@ class ReplicaPool:
         return self.replicas[0]
 
     @staticmethod
-    def _usable(replica: ReplicaWorker) -> bool:
-        """Poll under the pool lock. Keep retired workers for diagnostics and shutdown."""
+    def _retired(replica: ReplicaWorker) -> bool:
         engine = replica.engine
         proc = getattr(engine, "proc", None)
         # Popen returns an integer for every exit, including success and signals.
-        if getattr(engine, "broken", False) is True or (proc is not None and isinstance(proc.poll(), int)):
-            engine.ready, engine.broken = False, True
+        return getattr(engine, "broken", False) is True or (
+            proc is not None and isinstance(proc.poll(), int)
+        )
+
+    @staticmethod
+    def _usable(replica: ReplicaWorker) -> bool:
+        """Poll under the pool lock. Keep retired workers for diagnostics and shutdown."""
+        if ReplicaPool._retired(replica):
+            replica.engine.ready, replica.engine.broken = False, True
             return False
-        return bool(getattr(engine, "ready", True))
+        return bool(getattr(replica.engine, "ready", True))
+
+    def all_retired(self) -> bool:
+        """Not-ready alone is not terminal; an idle or recovering child may still become ready."""
+        with self.lock:
+            return all(self._retired(replica) for replica in self.replicas)
 
     @staticmethod
     def _prefix_keys(ids: list[int], ends: set[int]) -> list[tuple[int, bytes]]:
@@ -7011,6 +7022,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--card", type=int, default=0)
     ap.add_argument("--cards", default="", help="Comma-separated card indices for Tensor Parallelism (e.g. 4,5)")
     ap.add_argument("--replicas", type=int, default=1, help="Number of independent data-parallel b70_engine replicas")
+    ap.add_argument("--exit-on-replica-exhaustion", action="store_true",
+                    help="Exit nonzero after all workers retire; use under an external restart supervisor")
     ap.add_argument(
         "--replica-cards",
         default="",
@@ -7714,15 +7727,25 @@ class AdmissionLimiter:
         }
 
 
+class _ReplicaPoolExhausted(Exception):
+    """Unwind the standalone serve loop so its registered cleanup can run."""
+
+
 class ThreadingHTTPServer(_ThreadingHTTPServer):
     # ThreadingMixIn tracks non-daemon threads and joins them in server_close.
     daemon_threads = False
     block_on_close = True
 
     def __init__(self, *args, **kwargs):
+        self.replica_exhausted: Callable[[], bool] | None = None
         self._clients: set[socket.socket] = set()
         self._clients_lock = threading.Lock()
         super().__init__(*args, **kwargs)
+
+    def service_actions(self) -> None:
+        super().service_actions()
+        if self.replica_exhausted is not None and self.replica_exhausted():
+            raise _ReplicaPoolExhausted
 
     def process_request(self, request, client_address):
         with self._clients_lock:
@@ -9169,6 +9192,8 @@ def main(argv: list[str] | None = None) -> int:
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
         )
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
+        if args.exit_on_replica_exhaustion:
+            listener.replica_exhausted = lambda: not stop.is_set() and pool.all_retired()
         _register_close(resources, "HTTP listener", listener.server_close)
         # A command can hold a handler in communicate() until its timeout.
         # Reap it before server_close joins handlers. Other resources follow.
@@ -9191,7 +9216,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         srv = listener
         if not stop.is_set():
-            srv.serve_forever(poll_interval=0.5)
+            try:
+                srv.serve_forever(poll_interval=0.5)
+            except _ReplicaPoolExhausted:
+                if not stop.is_set():
+                    print("[universal_server] ERROR all replicas retired; exiting for supervisor restart",
+                          file=sys.stderr, flush=True)
+                    return 1
     return 0
 
 

@@ -47,6 +47,57 @@ class FakeEngine:
             raise RuntimeError("synthetic shutdown error")
 
 
+class ReplicaSupervisorExitTest(unittest.TestCase):
+    @staticmethod
+    def engine(*, broken=False, ready=True, exit_code=None):
+        return SimpleNamespace(arch="qwen4", has_native_tok=True, slots=1, mode="lossless",
+                               kv="f16", wire="auto", spec_kind="", mtp=0, mtp_adaptive=False,
+                               dflash_spec=0, broken=broken, ready=ready, close=Mock(),
+                               proc=SimpleNamespace(poll=Mock(return_value=exit_code)))
+
+    def test_standalone_supervisor_recovery(self):
+        listener_class = server.ThreadingHTTPServer
+        for name, opt_in, second, expected in (
+            ("terminal exit", True, self.engine(exit_code=0), 1),
+            ("one usable", True, self.engine(), 0),
+            ("temporarily not ready", True, self.engine(ready=False), 0),
+            ("default behavior", False, self.engine(exit_code=2), 0),
+        ):
+            with self.subTest(name=name):
+                first = self.engine(broken=True)
+                pool = server.ReplicaPool([server.ReplicaWorker(0, "0", first, None),
+                                           server.ReplicaWorker(1, "1", second, None)])
+                listeners = []
+
+                class Listener(listener_class):
+                    def service_actions(self):
+                        super().service_actions()
+                        # Run a normal SIGTERM stop only if the real poll did not exit.
+                        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+                def bind(address, handler):
+                    listener = Listener(address, handler)
+                    listeners.append(listener)
+                    return listener
+
+                args = ["--engine-bin", "fake", "--model", "fake.gguf", "--host", "127.0.0.1",
+                        "--port", "0", "--replica-cards", "0;1"]
+                if opt_in:
+                    args += ["--exit-on-replica-exhaustion"]
+                with (patch.object(server, "_spawn_replicas", return_value=pool),
+                      patch.object(server, "NativeEngineTokenizer") as tok,
+                      patch.object(server, "make_http_handler", return_value=server.BaseHTTPRequestHandler),
+                      patch.object(server, "ThreadingHTTPServer", side_effect=bind),
+                      contextlib.redirect_stderr(io.StringIO()) as err):
+                    self.assertEqual(server.main(args), expected)
+                self.assertEqual("all replicas retired; exiting" in err.getvalue(), expected == 1)
+                tok.return_value.close.assert_called_once_with()
+                first.close.assert_called_once_with()
+                second.close.assert_called_once_with()
+                self.assertEqual(len(listeners), 1)
+                self.assertEqual(listeners[0].socket.fileno(), -1)
+
+
 class ReplicaStartupTest(unittest.TestCase):
     def test_interrupt_during_parallel_startup_closes_successful_peers(self):
         good = FakeEngine()
