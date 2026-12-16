@@ -78,17 +78,18 @@ struct Dsv41LosslessMlaUpdateRingKernel {
 
 // One work-group owns H_PER_WG heads of one token. Each whole SG16 computes a
 // dot, and every head's softmax still uses the reference's full 256-thread sum256.
-template<int H_PER_WG>
+template<int H_PER_WG, int TILE_J = 8>
 struct Dsv41LosslessMlaHGroupKernel {
-    static_assert(H_PER_WG == 4 || H_PER_WG == 8, "unsupported head group");
-    static constexpr int TILE_J = 8;
+    static_assert((H_PER_WG == 4 && TILE_J == 8) || (H_PER_WG == 8 && TILE_J == 8) ||
+                  (H_PER_WG == 16 && (TILE_J == 16 || TILE_J == 32)), "unsupported head/tile group");
     static constexpr int LOGITS_PER_HEAD = kSwa + kTopK;
     static constexpr int SG_PER_HEAD = 16 / H_PER_WG;
     static constexpr size_t SLM_BYTES = size_t(H_PER_WG) * LOGITS_PER_HEAD * sizeof(float) +
                                         size_t(TILE_J) * kHeadDim * sizeof(sycl::half) +
                                         size_t(kTopK) * sizeof(int32_t) +
                                         size_t(H_PER_WG) * (16 + 2) * sizeof(float);
-    static_assert(SLM_BYTES <= 32768, "lossless MLA SLM budget");
+    static_assert(SLM_BYTES <= 98304, "lossless MLA SLM budget");
+    static_assert(H_PER_WG == 16 || SLM_BYTES <= 32768, "H4/H8 retain the original SLM budget");
 
     const float* q_rot;
     const sycl::half* scratch;
@@ -212,7 +213,7 @@ struct Dsv41LosslessMlaHGroupKernel {
             it.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
             for (int h = 0; h < H_PER_WG; ++h) {
-#pragma unroll
+#pragma unroll 4
                 for (int jj = 0; jj < tile_count; ++jj) {
                     const int j = j0 + jj;
                     if (j < len || rows[j - len] >= 0) {
@@ -225,6 +226,13 @@ struct Dsv41LosslessMlaHGroupKernel {
             it.barrier(sycl::access::fence_space::local_space);
         }
 
+        float rope_c = 0.0f, rope_s = 0.0f;
+        if (lane >= 192) {
+            const int pair = (lane - 192) / 2;
+            const float theta = rope.angle(pos, pair);
+            rope_c = sycl::cos(theta) * rope.magnitude;
+            rope_s = -sycl::sin(theta) * rope.magnitude;
+        }
 #pragma unroll
         for (int h = 0; h < H_PER_WG; ++h) {
             const int head = h0 + h;
@@ -236,12 +244,8 @@ struct Dsv41LosslessMlaHGroupKernel {
             // Converged for every lane, exactly as the fused reference path.
             const float mate_hi_norm = sycl::permute_group_by_xor(sg, hi_norm, 1u);
             if (lane >= 192) {
-                const int pair = (lane - 192) / 2;
-                const float theta = rope.angle(pos, pair);
-                const float c = sycl::cos(theta) * rope.magnitude;
-                const float s = -sycl::sin(theta) * rope.magnitude;
-                high = (lane & 1) ? mate_hi_norm * s + hi_norm * c
-                                  : hi_norm * c - mate_hi_norm * s;
+                high = (lane & 1) ? mate_hi_norm * rope_s + hi_norm * rope_c
+                                  : hi_norm * rope_c - mate_hi_norm * rope_s;
             }
             dst[lane + 256] = high;
         }
@@ -255,7 +259,7 @@ struct Dsv41LosslessMlaHGroupKernel {
     sycl::local_accessor<sycl::half, 1> kv_tile;
 };
 
-template<int H_PER_WG>
+template<int H_PER_WG, int TILE_J = 8>
 inline void launch_lossless_mla_fast_hgroup(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
     const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
@@ -269,14 +273,14 @@ inline void launch_lossless_mla_fast_hgroup(
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
     const auto rope = detail::resolve_rope(ratio);
     q.submit([&](sycl::handler& h) {
-        using Kernel = Dsv41LosslessMlaHGroupKernel<H_PER_WG>;
+        using Kernel = Dsv41LosslessMlaHGroupKernel<H_PER_WG, TILE_J>;
         Kernel kernel{q_rot_dev, scratch_win_f16, attn_sinks_dev, comp_rows_f16, topk_sorted_dev,
                       attn_derope_out_dev, selected, pos0, M, ratio, prev, rope, scale,
                       detail::LocalFloats(size_t(H_PER_WG) * Kernel::LOGITS_PER_HEAD, h),
                       detail::LocalFloats(H_PER_WG * 16, h), detail::LocalFloats(H_PER_WG, h),
                       detail::LocalFloats(H_PER_WG, h),
                       sycl::local_accessor<int32_t, 1>(kTopK, h),
-                      sycl::local_accessor<sycl::half, 1>(Kernel::TILE_J * kHeadDim, h)};
+                      sycl::local_accessor<sycl::half, 1>(TILE_J * kHeadDim, h)};
         h.parallel_for(sycl::nd_range<1>{size_t(M) * (kHeads / H_PER_WG) * 256, 256}, kernel);
     });
     const int retained = std::min(M, kSwa);
@@ -287,6 +291,16 @@ inline void launch_lossless_mla_fast_hgroup(
 }
 
 } // namespace detail
+
+enum class LosslessMlaFastVariant { none, h4_t8, h8_t8, h16_t16, h16_t32 };
+
+// Card-5 Wave-21V cold-slot ABBA: only H8 at k=512, M=16..512 clears 1.05x.
+// H16_TILE16/32 remain available for exactness/benchmark inspection, not production dispatch.
+constexpr LosslessMlaFastVariant select_lossless_mla_fast_variant(int M, int ratio, int k_sel) {
+    if (M < 16 || M > 512 || ratio != 1 || k_sel != kTopK || kHeads % 8 != 0)
+        return LosslessMlaFastVariant::none;
+    return LosslessMlaFastVariant::h8_t8;
+}
 
 inline bool try_launch_attend_and_update_window_lossless_fast(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
@@ -304,7 +318,12 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
     detail::end_pos(pos0, M);
     detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK,
                     "DSV41 invalid attention arguments");
-    if (M < 32 || M > 512 || kHeads % 8 != 0) return false;
+    const auto variant = select_lossless_mla_fast_variant(M, ratio, k_sel);
+#ifdef B70_DSV41_LOSSLESS_MLA_ALL_VARIANTS
+    if (variant == LosslessMlaFastVariant::none) return false;
+#else
+    if (variant != LosslessMlaFastVariant::h8_t8) return false;
+#endif
     const int selected = ratio ? k_sel : 0;
     const int n_comp = selected ? (pos0 + M) / ratio : 0;
     const size_t n = size_t(M) * kHeads * kHeadDim;
@@ -313,8 +332,31 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
                           {{q_rot_dev, n}, {kv_rot_dev, size_t(M) * kHeadDim}, {attn_sinks_dev, kHeads},
                            {comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
                            {topk_sorted_dev, size_t(M) * selected}});
-    detail::launch_lossless_mla_fast_hgroup<8>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+#ifdef B70_DSV41_LOSSLESS_MLA_ALL_VARIANTS
+    switch (variant) {
+    case LosslessMlaFastVariant::h4_t8:
+        detail::launch_lossless_mla_fast_hgroup<4, 8>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+            comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+        break;
+    case LosslessMlaFastVariant::h8_t8:
+        detail::launch_lossless_mla_fast_hgroup<8, 8>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+            comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+        break;
+    case LosslessMlaFastVariant::h16_t16:
+        detail::launch_lossless_mla_fast_hgroup<16, 16>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+            comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+        break;
+    case LosslessMlaFastVariant::h16_t32:
+        detail::launch_lossless_mla_fast_hgroup<16, 32>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+            comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+        break;
+    case LosslessMlaFastVariant::none:
+        return false;
+    }
+#else
+    detail::launch_lossless_mla_fast_hgroup<8, 8>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
         comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+#endif
     return true;
 #endif
 }

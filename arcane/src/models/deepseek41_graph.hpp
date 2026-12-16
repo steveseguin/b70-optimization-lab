@@ -82,6 +82,7 @@
 #include "deepseek41_q6k_qkv_v6.hpp"
 #include "deepseek41_q6k_decode_fast.hpp"
 #include "deepseek41_unsloth_bal_decode.hpp"
+#include "deepseek41_unsloth_bal_wo_sh_v3.hpp"
 #include "deepseek41_q8p_prefill_fast.hpp"
 #include "deepseek41_lossless_prefill_slice.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
@@ -554,6 +555,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);
     bool q8p_pf_fast_ = env_flag("B70_DSV41_Q8P_PF_FAST", true);
     bool q8p_mla_pack_ = env_flag("B70_DSV41_Q8P_MLA_PACK", true);
+    bool q6k_wo_hf_ = env_flag("B70_DSV41_Q6K_WO_HF", true);
     bool lossless_mla_hgroup_ = env_flag("B70_DSV41_LOSSLESS_MLA_HGROUP", true);
     bool lossless_pf_slice_ = env_flag("B70_DSV41_LOSSLESS_PF_SLICE", true);
     bool speed_mode_ = false;
@@ -1917,7 +1919,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
                      "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d "
-                     "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d ll_mla_hg=%d ll_pf_slice=%d dspark_fast_dense=%d\n",
+                     "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d dspark_fast_dense=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1950,7 +1952,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q6k_prefill_v6_), int(q6k_dual_qkv_v6_), int(q6k_wqb_rope_v6_), int(lossless_q6k_mr_),
                      int(unsloth_bal_decode_), int(lossless_q8_mr_),
                      int(causal_cone_ramp256_), int(causal_cone_prefill_),
-                     int(unsloth_bal_dec_v2_), int(q8p_pf_fast_), int(q8p_mla_pack_),
+                     int(unsloth_bal_dec_v2_), int(q8p_pf_fast_), int(q8p_mla_pack_), int(q6k_wo_hf_),
                      int(lossless_mla_hgroup_), int(lossless_pf_slice_),
                      dspark ? int(dspark->fast_dense_enabled()) : 0);
         hc.init("DeepSeek41", 1);
@@ -2255,6 +2257,23 @@ private:
                pf::can_dsv41_q5k_grouped_woa_decode_hf(wo_a.type, wo_a.ptr, M);
     }
 
+    bool can_woa_q6k_bal_dec_hf(const sycl::queue& q, const DevWeight& wo_a, const DevWeight& wo_b,
+                                const Rank& rk, int M) const noexcept {
+        using namespace dsv41_graph_detail;
+        auto* attn_hf = reinterpret_cast<const sycl::half*>(rk.attn);
+        auto* cat_hf = reinterpret_cast<const sycl::half*>(rk.cat);
+        return q6k_wo_hf_ && !mla_h64_split_ && balanced_mode_ && balanced_dense_dpas_ &&
+               dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8 &&
+               wo_a.type == GGML_Q6_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
+               wo_a.row_bytes == ggml_row_bytes(GGML_Q6_K, kOGroupIn) &&
+               wo_b.type == GGML_Q6_K && wo_b.K == kOCat && wo_b.N == kEmbd &&
+               wo_b.row_bytes == ggml_row_bytes(GGML_Q6_K, kOCat) &&
+               dsv41_unsloth_bal_v3::can_launch_q6k_xmx_strided_wo_a_hf(
+                   q, wo_a.type, wo_a.ptr, attn_hf, nullptr, cat_hf, M, kOLora, kOGroupIn, kOGroups) &&
+               dsv41_unsloth_bal_v3::can_launch_q6k_xmx_gemm_m8_nt2(
+                   q, wo_b.type, wo_b.ptr, nullptr, cat_hf, rk.attn_out, M, kEmbd, kOCat);
+    }
+
     bool try_project_q5k_decode_hf(sycl::queue& q, const Rank& rk, const DevWeight& w, const float* x, float* y,
                                    int M) const {
         namespace pf = dsv41_prefill_fast;
@@ -2282,6 +2301,16 @@ private:
                     q, wo_a.ptr, attn_hf, rk.attn + size_t(M) * (kQDim / 2), cat, M, q5k_decode_exact_order_))
                 throw std::logic_error("DeepSeek41: Q5_K wo_a decode rejected after fused MLA pack");
             if (!try_project_q5k_decode_hf(q, rk, wo_b, cat, out, M)) project(q, wo_b, cat, out, M);
+            return;
+        }
+        if (mla_packed && can_woa_q6k_bal_dec_hf(q, wo_a, wo_b, rk, M)) {
+            auto* cat_hf = reinterpret_cast<sycl::half*>(rk.cat);
+            if (!dsv41_unsloth_bal_v3::try_launch_q6k_xmx_strided_wo_a_hf(
+                    q, wo_a.type, wo_a.ptr, attn_hf, nullptr, cat_hf, M, kOLora, kOGroupIn, kOGroups))
+                throw std::logic_error("DeepSeek41: Q6_K wo_a decode rejected after fused MLA pack");
+            if (!dsv41_unsloth_bal_v3::try_launch_q6k_xmx_gemm_m8_nt2(
+                    q, wo_b.type, wo_b.ptr, nullptr, cat_hf, out, M, kEmbd, kOCat))
+                throw std::logic_error("DeepSeek41: Q6_K wo_b decode rejected after FP16 hand-off");
             return;
         }
         if (!mla_packed && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && fast_q5k_decode_ &&
@@ -2869,6 +2898,7 @@ private:
                              dsv41_attn::dpas_detail::resolve_variant(variant, M)) &&
                          (can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
                           can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M) ||
+                          can_woa_q6k_bal_dec_hf(q, b.wo_a, b.wo_b, rk, M) ||
                           can_woa_q8p_pf(b.wo_a, b.wo_b, rk, true, M));
             auto* packed_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr;
             float* packed_sx = mla_packed ? (rk.attn + size_t(M) * (kQDim / 2)) : nullptr;
@@ -4147,6 +4177,8 @@ public:
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k = hc_glue::make_key(false);
         k.quality_mode = speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0);
+        k.bf16_wire = balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ &&
+                      !mla_h64_split_ && q6k_wo_hf_ && mla_fused_q5k_pack_;
         const int mla_bits = (balanced_mode_ && balanced_mla_dpas_) ? ((balanced_mla_variant_ & 15) << 2) : 0;
         const int dspark_bit = (dspark_on() && dspark_xmx_packed_) ? (1 << 6) : 0;
         const int q5k_dec_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&

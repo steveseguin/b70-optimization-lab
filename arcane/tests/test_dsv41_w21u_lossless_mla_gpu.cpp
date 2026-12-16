@@ -1,4 +1,4 @@
-// Wave-21U Track B: standalone Card-5 lossless head-grouped MLA gate.
+// Wave-21V Track B: standalone Card-5 lossless head-grouped MLA gate.
 // --gpu       argument guards, full 0-ULP Cartesian parity, cold-slot ABBA
 // --gpu-abba  cold-slot ABBA only (second fresh process)
 #include "xe2_dsv41_attn.hpp"
@@ -13,6 +13,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -20,9 +21,20 @@ using namespace b70::dsv41_attn;
 using Clock = std::chrono::steady_clock;
 constexpr size_t kRingHalfs = size_t(kSwa) * kHeadDim;
 constexpr size_t kMaxOut = size_t(512) * kHeads * kHeadDim;
-constexpr int kBenchPos = 2048, kBenchK = 512;
-constexpr std::array kParityM{1, 2, 3, 4, 5, 6, 8, 64, 256, 512};
-constexpr std::array kAbbaM{1, 2, 5, 6, 64, 256, 512};
+constexpr int kBenchPos = 4096, kBenchK = 512;
+constexpr std::array kParityM{1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 256, 512};
+constexpr std::array kAbbaM{1, 2, 5, 6, 8, 16, 32, 64, 256, 512};
+
+const char* variant_name(LosslessMlaFastVariant variant) {
+    switch (variant) {
+    case LosslessMlaFastVariant::none: return "NONE";
+    case LosslessMlaFastVariant::h4_t8: return "H4_T8";
+    case LosslessMlaFastVariant::h8_t8: return "H8_T8";
+    case LosslessMlaFastVariant::h16_t16: return "H16_T16";
+    case LosslessMlaFastVariant::h16_t32: return "H16_T32";
+    }
+    return "INVALID";
+}
 
 void require_ok(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -59,9 +71,11 @@ struct Device {
         require_ok(src.size() >= n, "short host upload");
         if (n) q.memcpy(p, src.data(), bytes()).wait_and_throw();
     }
-    std::vector<T> read() const {
-        std::vector<T> dst(n);
-        if (n) q.memcpy(dst.data(), p, bytes()).wait_and_throw();
+    std::vector<T> read() const { return read(n); }
+    std::vector<T> read(size_t count) const {
+        require_ok(count <= n, "device read past allocation");
+        std::vector<T> dst(count);
+        if (count) q.memcpy(dst.data(), p, count * sizeof(T)).wait_and_throw();
         return dst;
     }
 };
@@ -134,36 +148,60 @@ struct ParityBuffers {
         }
         if (!ids.empty()) q.memcpy(topk.p, ids.data(), ids.size() * sizeof(int32_t));
         q.memcpy(ring_ref.p, initial.p, kRingHalfs * sizeof(sycl::half));
-        q.memcpy(ring_fast.p, initial.p, kRingHalfs * sizeof(sycl::half));
         q.memset(out_ref.p, 0xa5, out_n * sizeof(float));
-        q.memset(out_fast.p, 0x5a, out_n * sizeof(float));
         RawWindowCache ref_cache{ring_ref.p, kRingHalfs * sizeof(sycl::half)};
-        RawWindowCache fast_cache{ring_fast.p, kRingHalfs * sizeof(sycl::half)};
         attend_and_update_window(q, ref_cache, query.p, kv.p, sinks.p, comp.p, topk.p,
                                  k_sel, pos0, M, ratio, scratch_ref.p, out_ref.p, fast_rope);
-        const bool launched = try_launch_attend_and_update_window_lossless_fast(
-            q, fast_cache, query.p, kv.p, sinks.p, comp.p, topk.p, k_sel, pos0, M, ratio,
-            scratch_fast.p, out_fast.p, fast_rope);
-        if (M < 32) {
-            require_ok(!launched, "decode fast path was not gated off");
-            detail::launch_lossless_mla_fast_hgroup<4>(q, fast_cache, query.p, kv.p, sinks.p, comp.p, topk.p,
-                k_sel, pos0, M, ratio, scratch_fast.p, out_fast.p);
-        } else {
-            require_ok(launched, "valid prefill fast launch declined");
-        }
-        std::vector<float> a(out_n), b(out_n);
-        q.memcpy(a.data(), out_ref.p, a.size() * sizeof(float));
-        q.memcpy(b.data(), out_fast.p, b.size() * sizeof(float)).wait_and_throw();
         const std::string label = "M=" + std::to_string(M) + " ratio=" + std::to_string(ratio) +
                                   " k=" + std::to_string(k_sel) + " pos=" + std::to_string(pos0) +
                                   " fast_rope=" + std::to_string(fast_rope);
-        exact(a, b, label + " attn_out");
-        std::vector<sycl::half> ra(kRingHalfs), rb(kRingHalfs);
-        q.memcpy(ra.data(), ring_ref.p, ra.size() * sizeof(sycl::half));
-        q.memcpy(rb.data(), ring_fast.p, rb.size() * sizeof(sycl::half)).wait_and_throw();
-        exact(ra, rb, label + " raw_cache.ring_f16");
-        output_values += out_n;
-        ring_values += kRingHalfs;
+        const auto default_variant = select_lossless_mla_fast_variant(M, ratio, k_sel);
+        if (default_variant == LosslessMlaFastVariant::none) {
+            q.memcpy(ring_fast.p, initial.p, kRingHalfs * sizeof(sycl::half));
+            q.memset(out_fast.p, 0x5a, out_n * sizeof(float));
+            RawWindowCache fast_cache{ring_fast.p, kRingHalfs * sizeof(sycl::half)};
+            const bool launched = try_launch_attend_and_update_window_lossless_fast(
+                q, fast_cache, query.p, kv.p, sinks.p, comp.p, topk.p, k_sel, pos0, M, ratio,
+                scratch_fast.p, out_fast.p, fast_rope);
+            require_ok(!launched, label + ": gated fast path launched");
+            const auto untouched = out_fast.read(out_n);
+            for (size_t i = 0; i < out_n; ++i) {
+                uint32_t bits;
+                std::memcpy(&bits, &untouched[i], sizeof(bits));
+                require_ok(bits == 0x5a5a5a5au, label + ": gated fast path wrote attn_out index=" +
+                           std::to_string(i) + " bits=" + std::to_string(bits));
+            }
+            exact(initial_host, ring_fast.read(), label + ": gated fast path wrote ring");
+        }
+        auto run_variant = [&](auto hc, auto tc, LosslessMlaFastVariant variant) {
+            constexpr int H = decltype(hc)::value, T = decltype(tc)::value;
+            q.memcpy(ring_fast.p, initial.p, kRingHalfs * sizeof(sycl::half));
+            q.memset(out_fast.p, 0x5a, out_n * sizeof(float));
+            RawWindowCache fast_cache{ring_fast.p, kRingHalfs * sizeof(sycl::half)};
+            if (default_variant == variant) {
+                const bool launched = try_launch_attend_and_update_window_lossless_fast(
+                    q, fast_cache, query.p, kv.p, sinks.p, comp.p, topk.p, k_sel, pos0, M, ratio,
+                    scratch_fast.p, out_fast.p, fast_rope);
+                require_ok(launched, label + ": selected fast launch declined");
+            } else {
+                detail::launch_lossless_mla_fast_hgroup<H, T>(
+                    q, fast_cache, query.p, kv.p, sinks.p, comp.p, topk.p, k_sel, pos0, M, ratio,
+                    scratch_fast.p, out_fast.p);
+            }
+            const std::string variant_label = label + " variant=" + variant_name(variant);
+            exact(out_ref.read(out_n), out_fast.read(out_n), variant_label + " attn_out");
+            exact(ring_ref.read(), ring_fast.read(), variant_label + " raw_cache.ring_f16");
+            output_values += out_n;
+            ring_values += kRingHalfs;
+        };
+        run_variant(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{},
+                    LosslessMlaFastVariant::h4_t8);
+        run_variant(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{},
+                    LosslessMlaFastVariant::h8_t8);
+        run_variant(std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{},
+                    LosslessMlaFastVariant::h16_t16);
+        run_variant(std::integral_constant<int, 16>{}, std::integral_constant<int, 32>{},
+                    LosslessMlaFastVariant::h16_t32);
     }
 };
 
@@ -182,7 +220,9 @@ void guards(sycl::queue& q, ParityBuffers& b, int& checks) {
     };
     require_ok(!call(513, 1, 0), "M=513 must return false");
     ++checks;
-    require_ok(!call(1, 1, 0), "decode M=1 must return false");
+    const bool decode_launched = call(1, 1, 0);
+    require_ok(decode_launched == (select_lossless_mla_fast_variant(1, 1, 0) != LosslessMlaFastVariant::none),
+               "decode M=1 dispatch mismatch");
     ++checks;
     expect_throw([&] { (void)call(0, 1, 0); }, "M=0 accepted");
     expect_throw([&] { (void)call(1, 3, 0); }, "ratio=3 accepted");
@@ -190,13 +230,13 @@ void guards(sycl::queue& q, ParityBuffers& b, int& checks) {
     expect_throw([&] {
         RawWindowCache cache{b.ring_fast.p, kRingHalfs * sizeof(sycl::half)};
         (void)try_launch_attend_and_update_window_lossless_fast(
-            q, cache, nullptr, b.kv.p, b.sinks.p, b.comp.p, b.topk.p, 0, 0, 64, 1,
+            q, cache, nullptr, b.kv.p, b.sinks.p, b.comp.p, b.topk.p, 512, 0, 64, 1,
             b.scratch_fast.p, b.out_fast.p);
     }, "null query buffer accepted");
     expect_throw([&] {
         RawWindowCache cache{b.ring_fast.p, kRingHalfs * sizeof(sycl::half)};
         (void)try_launch_attend_and_update_window_lossless_fast(
-            q, cache, b.query.p, b.kv.p, b.sinks.p, b.comp.p, b.topk.p, 0, 0, 64, 1,
+            q, cache, b.query.p, b.kv.p, b.sinks.p, b.comp.p, b.topk.p, 512, 0, 64, 1,
             b.scratch_fast.p, b.query.p);
     }, "overlapping output accepted");
     sycl::queue ooo(q.get_device());
@@ -212,18 +252,18 @@ void guards(sycl::queue& q, ParityBuffers& b, int& checks) {
 
 struct BenchSlot {
     sycl::queue& q;
-    int M;
+    int M, k_sel;
     Device<float> query, kv, sinks, out_a, out_b;
     Device<sycl::half> comp, initial, ring_a, ring_b, scratch_a, scratch_b;
     Device<int32_t> topk;
 
-    BenchSlot(sycl::queue& q_, int M_, int slot) : q(q_), M(M_),
+    BenchSlot(sycl::queue& q_, int M_, int k_, int slot) : q(q_), M(M_), k_sel(k_),
         query(q_, size_t(M_) * kHeads * kHeadDim), kv(q_, size_t(M_) * kHeadDim), sinks(q_, kHeads),
         out_a(q_, size_t(M_) * kHeads * kHeadDim), out_b(q_, size_t(M_) * kHeads * kHeadDim),
-        comp(q_, size_t(kBenchPos + M_) * kCompRowHalfs), initial(q_, kRingHalfs),
+        comp(q_, size_t(k_ ? kBenchPos + M_ : 1) * kCompRowHalfs), initial(q_, kRingHalfs),
         ring_a(q_, kRingHalfs), ring_b(q_, kRingHalfs),
         scratch_a(q_, size_t(M_ + kSwa) * kHeadDim), scratch_b(q_, size_t(M_ + kSwa) * kHeadDim),
-        topk(q_, size_t(M_) * kBenchK) {
+        topk(q_, size_t(M_) * k_) {
         uint32_t state = 0x21abu + uint32_t(M_ * 31 + slot * 1009);
         std::vector<float> f(query.n);
         for (float& x : f) x = random_float(state, 0.375f);
@@ -243,8 +283,8 @@ struct BenchSlot {
         std::vector<int32_t> ids(topk.n);
         for (int m = 0; m < M; ++m) {
             const int visible = kBenchPos + m + 1;
-            for (int j = 0; j < kBenchK; ++j)
-                ids[size_t(m) * kBenchK + j] = int((uint32_t(j * 37 + m * 11) % uint32_t(visible)));
+            for (int j = 0; j < k_sel; ++j)
+                ids[size_t(m) * k_sel + j] = int((uint32_t(j * 37 + m * 11) % uint32_t(visible)));
         }
         topk.upload(ids);
     }
@@ -254,14 +294,14 @@ struct BenchSlot {
     }
     void base() {
         RawWindowCache cache{ring_a.p, kRingHalfs * sizeof(sycl::half)};
-        attend_and_update_window(q, cache, query.p, kv.p, sinks.p, comp.p, topk.p, kBenchK,
+        attend_and_update_window(q, cache, query.p, kv.p, sinks.p, comp.p, topk.p, k_sel,
                                  kBenchPos, M, 1, scratch_a.p, out_a.p, true);
     }
-    template<int H>
+    template<int H, int T>
     void fast() {
         RawWindowCache cache{ring_b.p, kRingHalfs * sizeof(sycl::half)};
-        detail::launch_lossless_mla_fast_hgroup<H>(q, cache, query.p, kv.p, sinks.p, comp.p, topk.p,
-            kBenchK, kBenchPos, M, 1, scratch_b.p, out_b.p);
+        detail::launch_lossless_mla_fast_hgroup<H, T>(q, cache, query.p, kv.p, sinks.p, comp.p, topk.p,
+            k_sel, kBenchPos, M, 1, scratch_b.p, out_b.p);
     }
     void verify() const {
         const auto a = out_a.read(), b = out_b.read();
@@ -271,10 +311,10 @@ struct BenchSlot {
     }
 };
 
-template<int H>
-void abba_variant(sycl::queue& q, int M, int slots, int& exact_slots) {
+template<int H, int T>
+void abba_variant(sycl::queue& q, int M, int k_sel, int slots, const char* name, int& exact_slots) {
     std::vector<std::unique_ptr<BenchSlot>> ws;
-    for (int s = 0; s < slots; ++s) ws.emplace_back(std::make_unique<BenchSlot>(q, M, s));
+    for (int s = 0; s < slots; ++s) ws.emplace_back(std::make_unique<BenchSlot>(q, M, k_sel, s));
     auto sample_base = [&] {
         for (auto& w : ws) w->reset(false);
         q.wait_and_throw();
@@ -287,7 +327,7 @@ void abba_variant(sycl::queue& q, int M, int slots, int& exact_slots) {
         for (auto& w : ws) w->reset(true);
         q.wait_and_throw();
         const auto begin = Clock::now();
-        for (auto& w : ws) w->fast<H>();
+        for (auto& w : ws) w->fast<H, T>();
         q.wait_and_throw();
         return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
     };
@@ -295,8 +335,8 @@ void abba_variant(sycl::queue& q, int M, int slots, int& exact_slots) {
     (void)sample_fast();
     for (int rep = 0; rep < 3; ++rep) {
         const long long a1 = sample_base(), b1 = sample_fast(), b2 = sample_fast(), a2 = sample_base();
-        std::printf("ABBA M=%d variant=H%d slots=%d rep=%d A1_ns=%lld B1_ns=%lld B2_ns=%lld A2_ns=%lld\n",
-                    M, H, slots, rep, a1, b1, b2, a2);
+        std::printf("ABBA M=%d k=%d variant=%s slots=%d rep=%d A1_ns=%lld B1_ns=%lld B2_ns=%lld A2_ns=%lld\n",
+                    M, k_sel, name, slots, rep, a1, b1, b2, a2);
         std::fflush(stdout);
     }
     for (auto& w : ws) {
@@ -334,16 +374,22 @@ void gpu_main(bool parity) {
             std::fflush(stdout);
         }
         std::printf("GPU parity_cases=%zu exact_cases=%zu output_values=%zu ring_values=%zu guards=%d failures=0\n",
-                    cases, cases, output_values, ring_values, guard_checks);
+                    cases, cases * 4, output_values, ring_values, guard_checks);
         std::fflush(stdout);
     }
     int exact_slots = 0;
     for (int M : kAbbaM) {
         const int slots = M < 32 ? 16 : 4;
-        abba_variant<4>(q, M, slots, exact_slots);
-        abba_variant<8>(q, M, slots, exact_slots);
+        for (int k_sel : {0, kBenchK}) {
+            std::printf("DEFAULT M=%d k=%d variant=%s\n", M, k_sel,
+                        variant_name(select_lossless_mla_fast_variant(M, 1, k_sel)));
+            abba_variant<4, 8>(q, M, k_sel, slots, "H4_T8", exact_slots);
+            abba_variant<8, 8>(q, M, k_sel, slots, "H8_T8", exact_slots);
+            abba_variant<16, 16>(q, M, k_sel, slots, "H16_T16", exact_slots);
+            abba_variant<16, 32>(q, M, k_sel, slots, "H16_T32", exact_slots);
+        }
     }
-    std::printf("ABBA_DONE variants=2 exact_slots=%d failures=0\n", exact_slots);
+    std::printf("ABBA_DONE variants=4 exact_slots=%d failures=0\n", exact_slots);
 }
 
 } // namespace

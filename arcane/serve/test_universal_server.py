@@ -27,11 +27,11 @@ else:
     import universal_server as server
 
 
-def spawn(groups, slots=1, *, startup_cancel=None):
+def spawn(groups, slots=1, *, startup_cancel=None, **kwargs):
     return server._spawn_replicas(
         engine_bin="fake", on_card=None, card_groups=groups, gguf="fake.gguf",
         ctx=8192, kv="f16", mtp=0, slots=slots, ple="", mtp_adaptive=False,
-        mtp_tau=None, mtp_tau_cum=None, startup_cancel=startup_cancel,
+        mtp_tau=None, mtp_tau_cum=None, startup_cancel=startup_cancel, **kwargs,
     )
 
 
@@ -45,6 +45,214 @@ class FakeEngine:
         self.close_count += 1
         if self.fail_on_close:
             raise RuntimeError("synthetic shutdown error")
+
+
+class ReplicaSupervisorExitTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION", None)
+        os.environ.pop("B70_SERVER_DRAIN_TIMEOUT", None)
+
+    def test_drain_timeout_defaults_validation_and_precedence(self):
+        args = ["--engine-bin", "fake", "--model", "fake.gguf"]
+        defaults = server.build_arg_parser().parse_args(args)
+        self.assertEqual(defaults.drain_timeout, 30.0)
+        self.assertFalse(defaults.exit_on_replica_exhaustion)
+        os.environ["B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION"] = "1"
+        os.environ["B70_SERVER_DRAIN_TIMEOUT"] = "65.5"
+        valid_env = server.build_arg_parser()
+        configured = valid_env.parse_args(args)
+        self.assertEqual(configured.drain_timeout, 65.5)
+        self.assertTrue(configured.exit_on_replica_exhaustion)
+        for value in ("", "bad", "0", "-1", "nan", "inf", "-inf", "1e309"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    valid_env.parse_args([*args, "--drain-timeout=" + value])
+                self.assertEqual(error.exception.code, 2)
+                os.environ["B70_SERVER_DRAIN_TIMEOUT"] = value
+                parser = server.build_arg_parser()
+                with self.assertRaises(SystemExit) as error:
+                    parser.parse_args(args)
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(parser.parse_args([*args, "--drain-timeout", "75"]).drain_timeout, 75)
+
+    @staticmethod
+    def engine(*, broken=False, ready=True, exit_code=None):
+        return SimpleNamespace(arch="qwen4", has_native_tok=True, slots=1, mode="lossless",
+                               kv="f16", wire="auto", spec_kind="", mtp=0, mtp_adaptive=False,
+                               dflash_spec=0, broken=broken, ready=ready, close=Mock(),
+                               proc=SimpleNamespace(poll=Mock(return_value=exit_code)))
+
+    def test_standalone_supervisor_recovery(self):
+        listener_class = server.ThreadingHTTPServer
+        os.environ["B70_SERVER_DRAIN_TIMEOUT"] = "65.5"
+        for name, opt_in, second, expected in (
+            ("terminal exit", True, self.engine(exit_code=0), 1),
+            ("all broken", True, self.engine(broken=True), 1),
+            ("SIGTERM during retirement", True, self.engine(exit_code=-15), 0),
+            ("one usable", True, self.engine(), 0),
+            ("temporarily not ready", True, self.engine(ready=False), 0),
+            ("default behavior", False, self.engine(exit_code=2), 0),
+        ):
+            with self.subTest(name=name):
+                first = self.engine(broken=True)
+                pool = server.ReplicaPool([server.ReplicaWorker(0, "0", first, None),
+                                           server.ReplicaWorker(1, "1", second, None)])
+                listeners = []
+
+                class Listener(listener_class):
+                    def serve_forever(self, poll_interval):
+                        super().serve_forever(poll_interval=0.01)
+
+                    def service_actions(self):
+                        if name == "SIGTERM during retirement":
+                            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+                            return super().service_actions()
+                        super().service_actions()
+                        # Run a normal SIGTERM stop only if the real poll did not exit.
+                        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+                def bind(address, handler):
+                    listener = Listener(address, handler)
+                    listeners.append(listener)
+                    return listener
+
+                args = ["--engine-bin", "fake", "--model", "fake.gguf", "--host", "127.0.0.1",
+                        "--port", "0", "--replica-cards", "0;1"]
+                if opt_in:
+                    args += ["--exit-on-replica-exhaustion", "--drain-timeout", "75"]
+                with (patch.object(server, "_spawn_replicas", return_value=pool) as launch,
+                      patch.object(server, "NativeEngineTokenizer") as tok,
+                      patch.object(server, "make_http_handler", return_value=server.BaseHTTPRequestHandler),
+                      patch.object(server, "ThreadingHTTPServer", side_effect=bind),
+                      contextlib.redirect_stderr(io.StringIO()) as err):
+                    self.assertEqual(server.main(args), expected)
+                self.assertEqual(launch.call_args.kwargs["drain_timeout"], 75 if opt_in else 65.5)
+                self.assertEqual("all replicas retired; exiting" in err.getvalue(), expected == 1)
+                tok.return_value.close.assert_called_once_with()
+                first.close.assert_called_once_with()
+                second.close.assert_called_once_with()
+                self.assertEqual(len(listeners), 1)
+                self.assertEqual(listeners[0].socket.fileno(), -1)
+
+
+class ReplicaAbortTest(unittest.TestCase):
+    # Require the recovery reset before the queued request's native encode.
+    ENGINE = r"""
+import sys
+print("@@READY ctx=128 slots=1")
+for command, reply in (("R", "@@OK"), ("F 65", "@@FED 1"), ("G 2", "@@TOK 65"),
+                       ("R", "@@OK"), ("E 42", "@@IDS 66"), ("R", "@@OK"),
+                       ("F 66", "@@FED 1"), ("G 1", "@@TOK 66\n@@DONE 1 0")):
+    if sys.stdin.readline().strip() != command:
+        sys.exit(2)
+    print(reply)
+    if command == "G 2":
+        sys.stdout.write(sys.argv[1])
+        sys.stdout.flush()
+sys.exit(0 if sys.stdin.readline().strip() == "Q" else 3)
+"""
+
+    def test_failed_reap_does_not_join_blocked_reader_or_reuse_closed_pipe(self):
+        engine = server.EngineWorker.__new__(server.EngineWorker)
+        engine.lock = threading.Lock()
+        engine._pipe_readers = Mock()
+        engine.proc = Mock(poll=Mock(return_value=None), returncode=None)
+        engine.proc.wait.side_effect = subprocess.TimeoutExpired("fake", 3)
+        engine._read_lines_batch = Mock(side_effect=TimeoutError)
+        engine._write_all = Mock()
+        with engine.lock, contextlib.redirect_stderr(io.StringIO()) as log:
+            engine._recover_request(g_pending=True)
+        self.assertIn("failed to close retired worker", log.getvalue())
+        self.assertTrue(engine.broken)
+        engine._pipe_readers.stopping.set.assert_called_once_with()
+        engine._pipe_readers.close.assert_not_called()
+        engine.proc.wait.side_effect = None
+        engine.close()
+        engine._write_all.assert_not_called()
+
+    def test_queued_encode_waits_for_stream_recovery_or_retirement(self):
+        for abort, tail, failure in (
+            (BrokenPipeError, "@@DONE 1 0\n", None),
+            (ConnectionResetError, "@@ERR cancelled\n", None),
+            (ConnectionResetError, "@@DO", TimeoutError),
+            (BrokenPipeError, "", server.WorkerPipeError),
+        ):
+            with self.subTest(abort=abort, tail=tail):
+                self.check_handoff(abort, tail, failure)
+
+    def check_handoff(self, abort, tail, failure):
+        popen = subprocess.Popen
+
+        def launch(_cmd, **kwargs):
+            return popen([sys.executable, "-B", "-u", "-c", self.ENGINE, tail], **kwargs)
+
+        timeout = 0.1 if failure is TimeoutError else 2.0
+        with patch.object(server.subprocess, "Popen", side_effect=launch):
+            pool = spawn(["0"], drain_timeout=timeout)
+        self.addCleanup(pool.close)
+        engine = pool.primary.engine
+        self.assertEqual(engine._drain_timeout, timeout)
+        streaming, queued = threading.Event(), threading.Event()
+        read_batch = engine._read_lines_batch
+
+        def read():
+            # Split the first token from the terminal line even on pipe read-ahead.
+            if not streaming.is_set():
+                return [engine._readline_bytes().strip()]
+            if engine._drain_deadline is not None and failure is server.WorkerPipeError:
+                raise engine._pipe_error("synthetic read failure")
+            return read_batch()
+
+        def disconnect():
+            streaming.set()
+            self.assertTrue(queued.wait(2))
+            raise abort("client left")
+
+        def next_request():
+            self.assertTrue(streaming.wait(2))
+            replica = pool.acquire()
+            try:
+                self.assertEqual(replica.in_flight, 2)
+                self.assertTrue(engine.lock.locked())
+                queued.set()
+                try:
+                    ids = replica.engine.encode_text("B")
+                except server.WorkerPipeError:
+                    # Check before pool.close or poll can reap the child.
+                    self.assertIsNotNone(engine.proc.returncode)
+                    self.assertTrue(engine.proc.stdin.closed and engine.proc.stdout.closed)
+                    raise
+                tokens = []
+                replica.generate_with_reason(ids, 1, [], tokens.append)
+                return tokens
+            finally:
+                pool.release(replica)
+
+        with (patch.object(engine, "_read_lines_batch", side_effect=read),
+              contextlib.redirect_stderr(io.StringIO()) as log,
+              concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor):
+            first = pool.acquire()
+            peer = executor.submit(next_request)
+            try:
+                with self.assertRaisesRegex(abort, "client left"):
+                    first.generate_with_reason([65], 2, [], lambda tid: None, on_flush=disconnect)
+            finally:
+                pool.release(first)
+            if failure:
+                self.assertIn(f"engine drain failed ({failure.__name__})", log.getvalue())
+                with self.assertRaises(server.WorkerPipeError):
+                    peer.result(timeout=3)
+                with self.assertRaises(server.WorkerUnavailable):
+                    pool.acquire()
+            else:
+                self.assertEqual(peer.result(timeout=3), [66])
+                self.assertEqual(engine.recovery_resets, 1)
+                self.assertFalse(engine._rx_buf)
+        self.assertEqual(pool.all_retired(), failure is not None)
+        self.assertIsNone(engine._drain_deadline)
+        self.assertFalse(engine.lock.locked())
+        self.assertEqual(pool.primary.in_flight, 0)
 
 
 class ReplicaStartupTest(unittest.TestCase):
