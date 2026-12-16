@@ -375,8 +375,8 @@ def built_in_catalog() -> list[ModelEntry]:
             summary="DeepSeek-V4.1-Flash-1214 Unsloth UD-IQ2_XXS (v3.1) on native Xe2 Arcane (6x B70 EP=6, one sequence, FP16 KV "
                     "in every mode). 153.95 GiB GPU backbone (shards 00001..00005) + 188.83 GiB lossless --ple MXFP8 Engram "
                     "memory-mapped from NVMe, paired with DSpark (--spec 1..5, default 5).",
-            verified_tps="v2.1q / Wave-21Q (6x B70 EP=6, DSpark --spec 5): 50.21 lossless / 89.40 balanced tok/s mean decode "
-                         "(986.4 P256 / 992.6 P2048 / 963.2 P8192 Balanced prefill; 2.82 ms HostCache)",
+            verified_tps="v2.1q Wave-21Q lab (6x B70 EP=6, DeepSeek-V4.1-Flash-1214-DSpark.gguf, depth 5): "
+                         "50.21 lossless / 89.40 balanced tok/s mean decode. The catalog Q8_0 draft file was not used in this run.",
             min_b70_cards=DEEPSEEK41_EP_CARDS,
             hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
             files=[
