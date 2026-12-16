@@ -27,6 +27,12 @@ jobs:
         working-directory: cli
         timeout-minutes: 2
         run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H
+      - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
+        working-directory: cli
+        timeout-minutes: 2
+        env:
+          B70_HOME: ${{ runner.temp }}/b70-engram-cli-tests
+        run: python3 -B -m unittest -v test_b70.TestWave21QUnslothDsv41
       - name: Set up Arcane serving test dependencies
         timeout-minutes: 5
         run: |
