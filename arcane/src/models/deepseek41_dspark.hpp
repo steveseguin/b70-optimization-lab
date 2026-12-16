@@ -368,6 +368,7 @@ public:
     }
 
     bool dense_xmx() const noexcept { return dense_xmx_; }
+    bool fast_dense_enabled() const noexcept { return fast_dense_; }
     bool q8p_shadow_active() const noexcept { return q8p_shadow_buf_ != nullptr; }
     bool fast_markov_enabled() const noexcept { return fast_markov_; }
     void set_dense_xmx(bool packed, const DevWeight& head_w) noexcept {
@@ -440,7 +441,7 @@ public:
         project_dense(q, q8p_shadow_buf_ ? L_.q8p_fc : L_.fc, L_.taps_cat, L_.inp_g_raw, n, dense_xmx_);
         dsv41_attn::rms_norm_f32(q, L_.inp_g_raw, L_.enc_norm, L_.inp_g, n, kEmbd, rms_eps_);
         for (const Stage& st : active_stages()) {
-            project_dense(q, st.wkv, L_.inp_g, L_.inj_kv_raw, n, dense_xmx_);
+            project_dspark(q, st.wkv, L_.inp_g, L_.inj_kv_raw, n);
             dsv41_attn::rms_norm_f32(q, L_.inj_kv_raw, st.kv_norm, L_.inj_kv, n, kHeadDim, rms_eps_);
             dsv41_attn::rope_last64_inplace_f32(q, L_.inj_kv, pos0, nullptr, n, 1, kHeadDim, 0, true);
             dsv41_dspark::write_dspark_injected_kv(q, st.ring, L_.inj_kv, pos0, n);
@@ -988,24 +989,91 @@ private:
         dsv41_hc::launch_dsv41_hc_init_replicate(devs_[size_t(kOwner)].q, dst, L_.streams, L_.pre_prev, uint32_t(B_));
     }
 
+    // Both entry points hold VerifyScope(row_invariant_). Leave narrower
+    // verify chunks and unsupported shapes (including standalone KV) to project_dense.
+    bool can_fuse_dense(int M) const noexcept {
+        return fast_dense_ && M >= 1 && M <= 8 && verify_chunk_cap(M, kVerifyChunkMax) == M;
+    }
+
+    void project_dspark(sycl::queue& q, const DevWeight& w, const float* x, float* y, int M) {
+        if (!dense_xmx_ && can_fuse_dense(M)) {
+            if (lossless_q6k_mr_ && w.type == GGML_Q6_K && w.row_bytes == ggml_row_bytes(GGML_Q6_K, w.K) &&
+                dsv41_lossless_q6k::try_launch_dsv41_lossless_multirow_q6k(q, w.ptr, x, y, M, w.N, w.K))
+                return;
+            if (lossless_q8_mr_ && w.type == GGML_Q8_0 && w.row_bytes == ggml_row_bytes(GGML_Q8_0, w.K) &&
+                dsv41_lossless_q8_0::try_launch_dsv41_lossless_multirow_q8_0(q, w.ptr, x, y, M, w.N, w.K))
+                return;
+        }
+        dsv41_graph_detail::project_dense(q, w, x, y, M, dense_xmx_);
+    }
+
+    // plan_stage and load_dense pin all stage dimensions and GGUF row sizes.
+    bool try_dual_qkv(sycl::queue& q, const Stage& st) {
+        using namespace dsv41_graph_detail;
+        const auto& a = st.wq_a;
+        const auto& kv = st.wkv;
+        if (!can_fuse_dense(B_) || a.type != kv.type) return false;
+        if (dense_xmx_)
+            return a.type == GGML_Q8_0_P && dsv41_unsloth_bal::try_launch_q8p_dual_qkv(
+                q, a.type, kv.type, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_, kQLora, kHeadDim, kEmbd);
+        if (a.type == GGML_Q6_K)
+            return dsv41_lossless_q6k::try_launch_dsv41_lossless_dual_qkv_q6k(
+                q, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_);
+        // The raw Q8_0 KV projection normally uses K-parallel GEMV at N=512.
+        return lossless_q8_dual_qkv_ && a.type == GGML_Q8_0 &&
+               dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_qkv_q8_0(
+                   q, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_);
+    }
+
+    bool try_strided_woa(sycl::queue& q, const DevWeight& w) {
+        using namespace dsv41_graph_detail;
+        if (!can_fuse_dense(B_)) return false;
+        if (dense_xmx_) {
+            if (w.type == GGML_Q8_0_P)
+                return dsv41_unsloth_bal::try_launch_q8p_strided_wo_a(
+                    q, w.type, w.ptr, L_.attn, L_.cat, B_, kOLora, kOGroupIn, kOGroups);
+            return w.type == GGML_Q6_K && dsv41_unsloth_bal::try_launch_q6k_xmx_strided_wo_a(
+                q, w.type, w.ptr, L_.attn, L_.cat, B_, kOLora, kOGroupIn, kOGroups);
+        }
+        if (w.type == GGML_Q6_K)
+            return dsv41_lossless_q6k::launch_dsv41_lossless_strided_woa_1launch_q6k(
+                q, w.ptr, L_.attn, L_.cat, B_);
+        return lossless_q8_mr_ && w.type == GGML_Q8_0 &&
+               dsv41_lossless_q8_0::launch_dsv41_lossless_strided_woa_1launch_q8_0(
+                   q, w.ptr, L_.attn, L_.cat, B_);
+    }
+
     void attention(const Stage& st, int pos0) {
         using namespace dsv41_graph_detail;
         auto& q = devs_[size_t(kOwner)].q;
-        project_dense(q, st.wq_a, L_.cur, L_.qa, B_, dense_xmx_);
-        dsv41_attn::rms_norm_f32(q, L_.qa, st.q_a_norm, L_.qr, B_, kQLora, rms_eps_);
-        project_dense(q, st.wq_b, L_.qr, L_.q, B_, dense_xmx_);
+        const bool dual = try_dual_qkv(q, st);
+        const bool fused = fast_dense_ && dsv41_attn::detail::valid_qkv_norm_rope_io(
+            L_.qa, st.q_a_norm, L_.qr, L_.kv_raw, st.kv_norm, L_.kv, B_, pos0, 0, rms_eps_, nullptr, nullptr);
+        if (!dual) project_dspark(q, st.wq_a, L_.cur, L_.qa, B_);
+        if (fused) {
+            if (!dual) project_dspark(q, st.wkv, L_.cur, L_.kv_raw, B_);
+            dsv41_attn::launch_dsv41_qa_kv_norm_rope(
+                q, L_.qa, st.q_a_norm, L_.qr, L_.kv_raw, st.kv_norm, L_.kv, B_, pos0, 0, rms_eps_, nullptr, nullptr);
+        } else {
+            dsv41_attn::rms_norm_f32(q, L_.qa, st.q_a_norm, L_.qr, B_, kQLora, rms_eps_);
+        }
+        project_dspark(q, st.wq_b, L_.qr, L_.q, B_);
         dsv41_attn::rope_last64_inplace_f32(q, L_.q, pos0, nullptr, B_, kHeads, kHeadDim, 0, true);
-        project_dense(q, st.wkv, L_.cur, L_.kv_raw, B_, dense_xmx_);
-        dsv41_attn::rms_norm_f32(q, L_.kv_raw, st.kv_norm, L_.kv, B_, kHeadDim, rms_eps_);
-        dsv41_attn::rope_last64_inplace_f32(q, L_.kv, pos0, nullptr, B_, 1, kHeadDim, 0, true);
+        if (!fused) {
+            if (!dual) project_dspark(q, st.wkv, L_.cur, L_.kv_raw, B_);
+            dsv41_attn::rms_norm_f32(q, L_.kv_raw, st.kv_norm, L_.kv, B_, kHeadDim, rms_eps_);
+            dsv41_attn::rope_last64_inplace_f32(q, L_.kv, pos0, nullptr, B_, 1, kHeadDim, 0, true);
+        }
         dsv41_dspark::attend_dspark_block(q, st.ring, L_.q, L_.kv, st.attn_sinks, pos0, B_, L_.win_scratch, L_.attn);
+        bool woa_done = try_strided_woa(q, st.wo_a);
 #ifndef B70_XE_LPG
-        if (dense_xmx_ && st.wo_a.type == GGML_Q8_0_P &&
-            dsv41_prefill_fast::try_launch_q8p_grouped_wo_a(q, st.wo_a.ptr, L_.attn, L_.cat, B_)) {
-            project_dense(q, st.wo_b, L_.cat, L_.attn_out, B_, dense_xmx_);
+        if (!woa_done && dense_xmx_ && st.wo_a.type == GGML_Q8_0_P)
+            woa_done = dsv41_prefill_fast::try_launch_q8p_grouped_wo_a(q, st.wo_a.ptr, L_.attn, L_.cat, B_);
+#endif
+        if (woa_done) {
+            project_dspark(q, st.wo_b, L_.cat, L_.attn_out, B_);
             return;
         }
-#endif
         project_attn_out_dense(q, st.wo_a, st.wo_b, L_.attn, L_.grp_in, L_.grp_out, L_.cat, L_.attn_out,
                                B_, dense_xmx_);
     }
@@ -1051,6 +1119,19 @@ private:
         launch_dsv41_scale_rows_f32(q, out, n, small, nullptr);
     }
 
+    bool try_dual_shexp(sycl::queue& q, const Stage& st) {
+        using namespace dsv41_graph_detail;
+        const auto& gate = st.sh_gate;
+        const auto& up = st.sh_up;
+        if (!can_fuse_dense(B_) || gate.type != up.type) return false;
+        if (dense_xmx_)
+            return gate.type == GGML_Q8_0_P && dsv41_unsloth_bal::try_launch_q8p_dual_shexp_swiglu(
+                q, gate.type, up.type, gate.ptr, up.ptr, L_.cur, L_.sh_a, kSwigluClamp, B_, kFf, kEmbd);
+        return lossless_q8_mr_ && gate.type == GGML_Q8_0 &&
+               dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_shexp_q8_0(
+                   q, gate.ptr, up.ptr, L_.cur, L_.sh_a, kSwigluClamp, B_, kFf, kEmbd);
+    }
+
     void ffn(int s) {
         using namespace dsv41_graph_detail;
         const Stage& st = active_stages()[size_t(s)];
@@ -1064,10 +1145,12 @@ private:
         dsv41::launch_dsv41_route_topk(q, L_.router_logits, st.exp_probs_b, ids, w, B_, dsv41_dspark::kExperts,
                                        kTopK, w_scale_, 1e-20f);
         const auto shared = [&] {
-            project_dense(q, st.sh_gate, L_.cur, L_.sh_g, B_, dense_xmx_);
-            project_dense(q, st.sh_up, L_.cur, L_.sh_u, B_, dense_xmx_);
-            dsv41::launch_dsv41_swiglu_clamp(q, L_.sh_g, L_.sh_u, L_.sh_a, size_t(B_) * kFf, kSwigluClamp);
-            project_dense(q, st.sh_down, L_.sh_a, L_.sh_out, B_, dense_xmx_);
+            if (!try_dual_shexp(q, st)) {
+                project_dense(q, st.sh_gate, L_.cur, L_.sh_g, B_, dense_xmx_);
+                project_dense(q, st.sh_up, L_.cur, L_.sh_u, B_, dense_xmx_);
+                dsv41::launch_dsv41_swiglu_clamp(q, L_.sh_g, L_.sh_u, L_.sh_a, size_t(B_) * kFf, kSwigluClamp);
+            }
+            project_dspark(q, st.sh_down, L_.sh_a, L_.sh_out, B_);
         };
         const bool overlap = comm_.overlap_enabled();
         if (comm_.can_gpu_route_dspark_ep6(B_)) {
@@ -1118,23 +1201,32 @@ private:
         const Stage& st = active_stages()[size_t(s)];
         auto& q = devs_[size_t(kOwner)].q;
         const uint32_t m = uint32_t(B_);
+        const bool hc_single_pass = fast_dense_ && dense_xmx_ && fast_hc_ && hc_dpas_mix_;
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, L_.streams, st.hc_attn_fn, st.hc_attn_scale, st.hc_attn_base,
                                                L_.pre_a, L_.post_a, L_.comb_a, m, dsv41_hc::D, hc_eps_, hc_iters_,
-                                               fast_hc_);
+                                               fast_hc_, hc_single_pass);
         dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, L_.streams, L_.pre_prev, st.attn_norm, L_.cur, m, dsv41_hc::D,
                                                    rms_eps_, fast_hc_);
         attention(st, pos0);
-        dsv41_hc::launch_dsv41_hc_post_combine(q, L_.attn_out, L_.streams, L_.post_a, L_.comb_a, L_.streams, m,
-                                               dsv41_hc::D, fast_hc_);
+        if (fast_dense_) {
+            dsv41_hc::launch_dsv41_hc_post_combine_collapse_rmsnorm(
+                q, L_.attn_out, L_.streams, L_.post_a, L_.comb_a, L_.pre_a, st.ffn_norm,
+                L_.streams, L_.cur, m, dsv41_hc::D, rms_eps_, fast_hc_);
+        } else {
+            dsv41_hc::launch_dsv41_hc_post_combine(q, L_.attn_out, L_.streams, L_.post_a, L_.comb_a, L_.streams, m,
+                                                   dsv41_hc::D, fast_hc_);
+        }
+        // Attention consumed the lagged pre. Its storage is free for the next stage.
         dsv41_hc::launch_dsv41_hc_mix_sinkhorn(q, L_.streams, st.hc_ffn_fn, st.hc_ffn_scale, st.hc_ffn_base,
-                                               L_.pre_f, L_.post_f, L_.comb_f, m, dsv41_hc::D, hc_eps_, hc_iters_,
-                                               fast_hc_);
-        dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, L_.streams, L_.pre_a, st.ffn_norm, L_.cur, m, dsv41_hc::D,
-                                                   rms_eps_, fast_hc_);
+                                               fast_dense_ ? L_.pre_prev : L_.pre_f, L_.post_f, L_.comb_f, m,
+                                               dsv41_hc::D, hc_eps_, hc_iters_, fast_hc_, hc_single_pass);
+        if (!fast_dense_)
+            dsv41_hc::launch_dsv41_hc_collapse_rmsnorm(q, L_.streams, L_.pre_a, st.ffn_norm, L_.cur, m,
+                                                       dsv41_hc::D, rms_eps_, fast_hc_);
         ffn(s);
         dsv41_hc::launch_dsv41_hc_post_combine(q, L_.moe_out, L_.streams, L_.post_f, L_.comb_f, L_.streams, m,
                                                dsv41_hc::D, fast_hc_);
-        q.memcpy(L_.pre_prev, L_.pre_f, size_t(B_) * kHc * sizeof(float));
+        if (!fast_dense_) q.memcpy(L_.pre_prev, L_.pre_f, size_t(B_) * kHc * sizeof(float));
     }
 
     // ---- state -----------------------------------------------------------------------------------------------------
@@ -1147,6 +1239,10 @@ private:
     int hc_iters_ = 20;
     bool row_invariant_ = true;
     bool dense_xmx_ = false;
+    bool fast_dense_ = b70::env_flag("B70_DSV41_DSPARK_FAST_DENSE", true);
+    bool hc_dpas_mix_ = b70::env_flag("B70_DSV41_HC_DPAS_MIX", true);
+    bool lossless_q8_mr_ = b70::env_flag("B70_DSV41_LOSSLESS_Q8_MR", true);
+    bool lossless_q8_dual_qkv_ = b70::env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", false);
     bool fast_q5k_decode_ = b70::env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool lossless_q6k_mr_ = b70::env_flag("B70_DSV41_LOSSLESS_Q6K_MR", true);
     bool q5k_decode_exact_order_ = b70::env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
