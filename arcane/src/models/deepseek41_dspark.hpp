@@ -33,7 +33,7 @@
 // Host memory (15 GiB host): one 16 MiB pageable stage per loader thread, every copy waited before the stage is
 // reused, page cache dropped per chunk and once more per tensor after all six readers finish. No pinned memory.
 
-#include "../include/runtime/deepseek41_speed_cone.hpp"
+#include "../../include/runtime/deepseek41_speed_cone.hpp"
 #include "deepseek41_verify_width.hpp"
 
 #include <array>
