@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from .catalog import discover_models, entry_to_dict, resolve_model
+from .catalog import discover_models, entry_to_dict, resolve_model, resolve_model_with_ple
 from .dashboard import DASHBOARD_HTML
 from .downloader import pull_model
 from .hardware import WINDOWS, get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
@@ -33,6 +33,7 @@ from .planner import (
     parse_ctx_size,
     pick_free_port,
     preflight_mtp_weights_bundle,
+    preflight_ple_bundle,
     serving_flags,
     start_worker,
     stop_worker,
@@ -501,7 +502,12 @@ class DaemonController:
         if type(use_vision) is not bool and use_vision != "auto":
             raise ValueError("use_vision must be a boolean or 'auto'")
 
-        entry = resolve_model(model_query)
+        ple = payload.get("ple")
+        if ple is not None:
+            entry, ple = resolve_model_with_ple(model_query, ple)
+            preflight_ple_bundle(entry)
+        else:
+            entry = resolve_model(model_query)
         self._ensure_open()
         if not entry.local_path:
             raise FileNotFoundError(
@@ -589,6 +595,7 @@ class DaemonController:
             mtp=int(mtp_raw) if mtp_raw is not None else None,
             # Validate before a switch or same-name load stops the existing worker.
             mtp_weights=validate_mtp_weights(entry, payload.get("mtp_weights")),
+            ple=ple,
             draft=raw_draft,
             dflash=None if dashboard_dflash else raw_dflash,
             dflash_spec=None if dashboard_dflash else depth,

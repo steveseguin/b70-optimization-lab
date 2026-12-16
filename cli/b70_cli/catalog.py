@@ -49,6 +49,7 @@ B70_UNIVERSAL_MOE_ARCHS = frozenset({
 # model verifies every draft. Shards 1..5 hold the 153.9 GiB GPU backbone; shard 6 is the 125.9 GiB Q5_K Engram table
 # (per_layer_token_embd), memory-mapped from NVMe rather than loaded into VRAM.
 DEEPSEEK41_ARCH = "deepseek41"
+STANDALONE_PLE_MODEL = "deepseek-v4.1-flash-1214-gsq"
 DEEPSEEK41_EP_CARDS = 6
 DSPARK_SPEC_MAX = 5
 DSPARK_SPEC_DEFAULT = 5
@@ -365,7 +366,7 @@ def built_in_catalog() -> list[ModelEntry]:
             release=B70_RUNTIME_RELEASE,
         ),
         ModelEntry(
-            id="deepseek-v4.1-flash-1214-gsq",
+            id=STANDALONE_PLE_MODEL,
             name="DeepSeek-V4.1-Flash-1214 (GSQ-RCO-IQ2_XXS + DSpark)",
             tier=1,
             engine="b70-universal",
@@ -766,7 +767,7 @@ def _complete_shard_set(primary: Path, files: list[ModelFileSpec]) -> bool:
     return True
 
 
-def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEntry]:
+def discover_models(extra_dirs: list[str | Path] | None = None, *, _standalone_ple: Path | None = None) -> list[ModelEntry]:
     """Return all curated models (Tier 1 first) enriched with local install state + any extra local GGUFs."""
     entries = built_in_catalog()
     search_dirs = get_model_search_dirs(extra_dirs)
@@ -777,7 +778,8 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
 
     matched_paths: set[str] = set()
     for entry in entries:
-        shards = [f for f in entry.files if f.role in ("shard", "engram")]
+        use_ple = _standalone_ple is not None and entry.id == STANDALONE_PLE_MODEL
+        shards = [f for f in entry.files if f.role == "shard" or (f.role == "engram" and not use_ple)]
         for fspec in entry.files:
             if fspec.role != "main":
                 continue
@@ -796,7 +798,8 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
                     continue
             if not entry.local_path:
                 entry.local_path = str(hit)
-                entry.size_bytes = split_shard_total_bytes(hit)
+                entry.size_bytes = (sum(f.bytes_size for f in (fspec, *shards)) + _standalone_ple.stat().st_size
+                                    if use_ple else split_shard_total_bytes(hit))
                 matched_paths.add(str(hit.resolve()))
                 entry.drafter_path, entry.vision_path = _gguf_sidecars(hit, entry.architecture, entry.files)
 
@@ -914,6 +917,16 @@ def _safetensors_dir_entry(p: Path) -> ModelEntry:
         size_bytes=sum(f.stat().st_size for f in shards),
         release=B70_UNIVERSAL_RELEASE,
     )
+
+
+def resolve_model_with_ple(query: str, raw: str) -> tuple[ModelEntry, str]:
+    """Allow a validated, explicit sidecar to satisfy only the catalogued 1214 Engram role."""
+    known = next(item for item in built_in_catalog() if item.id == STANDALONE_PLE_MODEL)
+    if query.strip().lower() not in (known.id, *known.aliases):
+        raise ValueError(f"--ple requires the managed {known.id} model ID or alias")
+    path = _gguf.validate_standalone_mxfp8_ple(raw)
+    entry = next(item for item in discover_models(_standalone_ple=path) if item.id == known.id)
+    return entry, str(path)
 
 
 def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> ModelEntry:

@@ -3708,5 +3708,183 @@ class TestArcaneV21Catalog(unittest.TestCase):
                 self.assertEqual(catalog.resolve_model(query).id, "deepseek-v4.1-flash-1214-gsq")
 
 
+class TestStandalonePle(unittest.TestCase):
+    MODEL = catalog.STANDALONE_PLE_MODEL
+    ALIAS = "dsv41-1214"
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.path = self.root / "local table.gguf_file"
+        self.models = self.root / "models"
+        self.models.mkdir()
+        self.entry = next(e for e in catalog.built_in_catalog() if e.id == self.MODEL)
+        self.entry.files = [dataclasses.replace(f, bytes_size=3) for f in self.entry.files]
+        self.eng = self.root / "arcane"
+        self.server = self.eng / "serve" / "universal_server.py"
+        self.server.parent.mkdir(parents=True)
+        self.server.write_text(_DSV41_STUB_SERVER + '\nap.add_argument("--ple")\n', encoding="utf-8")
+        (self.eng / "bin").mkdir()
+        (self.eng / "bin" / "b70_engine").touch()
+        for obj, name, value in (
+            (gguf, "_PLE_ROWS", 4),
+            (catalog, "built_in_catalog", [self.entry]),
+            (catalog, "get_model_search_dirs", [self.models]),
+            (planner, "find_installed_universal_engine", self.eng),
+        ):
+            patch = mock.patch.object(obj, name, value) if obj is gguf else mock.patch.object(obj, name)
+            mocked = patch.start()
+            self.addCleanup(patch.stop)
+            if obj is catalog and name == "built_in_catalog":
+                mocked.side_effect = lambda: [dataclasses.replace(self.entry)]
+            elif obj is not gguf:
+                mocked.return_value = value
+        self.write_sidecar()
+
+    def write_sidecar(self, *, width=256, rows=4, kind=43, truncated=False, split_total=1043, version=3,
+                      alignment=32, offset=0):
+        def string(value):
+            return struct.pack("<Q", len(value)) + value
+        data = {b"split.count": 1, b"split.no": 0, b"split.tensors.count": split_total,
+                b"general.alignment": alignment}
+        header = b"GGUF" + struct.pack("<IQQ", version, 1, len(data))
+        for key, value in data.items():
+            header += string(key) + struct.pack("<II", 4, value)
+        header += string(b"per_layer_token_embd.weight") + struct.pack("<IQQIQ", 2, width, rows, kind, offset)
+        self.path.write_bytes(header + bytes(-len(header) % 32 + offset + rows * 264 - int(truncated)))
+
+    def put_backbone(self, *, legacy=False, skip=None):
+        for f in self.entry.files:
+            if (f.role in ("main", "shard") or (legacy and f.role == "engram")) and f.filename != skip:
+                (self.models / f.filename).write_bytes(b"abc")
+
+    def test_header_rejects_wrong_descriptor_metadata_or_truncated_payload(self):
+        for case in ({"width": 512}, {"rows": 3}, {"kind": 20}, {"truncated": True},
+                     {"split_total": 1}, {"version": 2}, {"alignment": 7}, {"offset": 1}):
+            with self.subTest(case=case):
+                self.write_sidecar(**case)
+                with self.assertRaisesRegex(ValueError, "--ple incompatible"):
+                    gguf.validate_standalone_mxfp8_ple(str(self.path))
+        self.write_sidecar()
+        self.assertEqual(gguf.validate_standalone_mxfp8_ple(str(self.path)), self.path)
+
+    def test_discovery_requires_every_backbone_with_or_without_legacy(self):
+        for missing in (f.filename for f in self.entry.files if f.role in ("main", "shard")):
+            with self.subTest(missing=missing):
+                self.put_backbone()
+                (self.models / missing).unlink()
+                self.assertIsNone(catalog.resolve_model_with_ple(self.ALIAS, str(self.path))[0].local_path)
+        self.put_backbone()
+        installed, absolute = catalog.resolve_model_with_ple(self.ALIAS, str(self.path))
+        self.assertEqual(absolute, str(self.path))
+        self.assertTrue(installed.local_path)
+        self.assertEqual(installed.size_bytes, 18 + self.path.stat().st_size)
+        self.assertIsNone(catalog.resolve_model(self.ALIAS).local_path)
+        self.put_backbone(legacy=True)
+        self.assertTrue(catalog.resolve_model(self.ALIAS).local_path)
+        self.assertEqual(catalog.resolve_model_with_ple(self.ALIAS, str(self.path))[0].size_bytes, installed.size_bytes)
+
+    def test_pull_omits_only_legacy_engram_and_default_still_pulls_it(self):
+        wanted = {f.filename for f in self.entry.files if f.role in ("main", "shard")}
+        for explicit in (True, False):
+            seen = set()
+            def download(_url, dest, **_kwargs):
+                seen.add(dest.name)
+                dest.write_bytes(b"abc")
+            args = ["pull", self.ALIAS, "--no-engine", "--no-drafter", "--models-dir", str(self.models)]
+            if explicit:
+                args.extend(["--ple", str(self.path)])
+            with (mock.patch.object(downloader, "download_file", side_effect=download),
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+                self.assertEqual(main.main(args), 0)
+            legacy = {f.filename for f in self.entry.files if f.role == "engram"}
+            self.assertEqual(seen, wanted if explicit else wanted | legacy)
+
+    def test_run_fails_before_auto_pull_for_invalid_selection_or_old_bundle(self):
+        for model, path, message in (
+            (self.ALIAS, self.root / "missing", "table not found"),
+            ("qwen4", self.path, "requires the managed"),
+            (self.ALIAS, self.path, "with standalone --ple support"),
+        ):
+            with self.subTest(message=message):
+                self.server.write_text(_DSV41_STUB_SERVER, encoding="utf-8")
+                stderr = io.StringIO()
+                with (contextlib.redirect_stderr(stderr), mock.patch.object(main, "pull_model") as pull,
+                      mock.patch.object(main, "start_worker") as start):
+                    self.assertEqual(main.main(["run", model, "--yes", "--ple", str(path)]), 1)
+                self.assertIn(message, stderr.getvalue())
+                pull.assert_not_called()
+                start.assert_not_called()
+
+    def test_plan_keeps_path_with_spaces_in_one_worker_argument(self):
+        self.put_backbone()
+        out = io.StringIO()
+        with (contextlib.redirect_stdout(out), mock.patch.object(planner, "detect_intel_gpus", return_value=[]),
+              mock.patch.object(planner, "build_sycl_env", return_value={})):
+            self.assertEqual(main.main(["plan", self.ALIAS, "--ple", str(self.path), "--no-drafter",
+                                        "--cards", "0,1,2,3,4,5"]), 0)
+        import shlex
+        cmd = shlex.split(out.getvalue().splitlines()[-1], posix=not main.WINDOWS)
+        if main.WINDOWS:
+            cmd = [arg.strip('"') for arg in cmd]
+        self.assertEqual(cmd[cmd.index("--ple") + 1], str(self.path))
+
+    def test_serve_forwards_selected_path_to_daemon_without_fetching_legacy(self):
+        self.put_backbone()
+        with (mock.patch.object(main, "run_daemon", return_value=0) as daemon_start,
+              mock.patch.object(main, "pull_model") as pull):
+            self.assertEqual(main.main(["serve", self.ALIAS, "--port", "8001", "--ple", str(self.path)]), 0)
+        payload = daemon_start.call_args.kwargs["initial_load"]
+        self.assertEqual((payload["model"], payload["ple"]), (self.MODEL, str(self.path)))
+        pull.assert_not_called()
+
+
+    def test_detached_serve_and_daemon_load_keep_selected_path(self):
+        self.put_backbone()
+        status = {"active": dict(model=self.MODEL, backend="b70-universal", topology="6", fidelity_badge="lossless")}
+        with (mock.patch.object(main, "get_b70_home", return_value=self.root),
+              mock.patch.object(main, "_http_json", return_value=status) as post,
+              mock.patch.object(main.subprocess, "Popen") as spawn, contextlib.redirect_stdout(io.StringIO())):
+            spawn.return_value.poll.return_value = None
+            args = [self.ALIAS, "--port", "8001", "--ple", os.path.relpath(self.path)]
+            self.assertEqual(main.main(["serve", *args, "--daemon"]), 0)
+            cmd = spawn.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--ple") + 1], str(self.path))
+            self.assertEqual(main.main(["load", *args]), 0)
+            self.assertEqual(post.call_args.kwargs["payload"]["ple"], str(self.path))
+
+    def test_daemon_checks_sidecar_and_passes_path_to_worker_plan(self):
+        self.put_backbone()
+        ctrl = daemon.DaemonController(host="127.0.0.1", port=8001)
+        with (mock.patch.object(daemon, "build_launch_plan", side_effect=RuntimeError("test marker")) as plan,
+              mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=list(range(6)))),
+              mock.patch.object(daemon, "stop_worker") as stop):
+            with self.assertRaisesRegex(ValueError, "--ple incompatible"):
+                self.write_sidecar(truncated=True)
+                ctrl.load_model({"model": self.ALIAS, "ple": str(self.path)})
+            plan.assert_not_called()
+            stop.assert_not_called()
+            self.write_sidecar()
+            with self.assertRaisesRegex(RuntimeError, "test marker"):
+                ctrl.load_model({"model": self.ALIAS, "ple": str(self.path)})
+            self.assertEqual(plan.call_args.args[1].ple, str(self.path))
+
+    def test_yes_download_uses_validated_path_without_legacy(self):
+        seen = set()
+        def download(_url, dest, **_kwargs):
+            seen.add(dest.name)
+            dest.write_bytes(b"abc")
+        opts = planner.LaunchOptions(use_drafter=False, ple=str(self.path))
+        with (mock.patch.object(downloader, "get_b70_home", return_value=self.root),
+              mock.patch.object(downloader, "find_installed_universal_engine", return_value=self.eng),
+              mock.patch.object(downloader, "download_file", side_effect=download),
+              contextlib.redirect_stderr(io.StringIO())):
+            entry = main._ensure_model_present(self.ALIAS, yes=True, opts=opts)
+        self.assertTrue(entry.local_path)
+        self.assertEqual(seen, {f.filename for f in self.entry.files if f.role in ("main", "shard")})
+        self.assertEqual(entry.size_bytes, 18 + self.path.stat().st_size)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

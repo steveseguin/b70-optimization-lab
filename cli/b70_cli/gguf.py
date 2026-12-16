@@ -131,6 +131,64 @@ def _read_value(fh, vtype: int) -> Any:
     return struct.unpack(fmt, _read_exact(fh, sz))[0]
 
 
+# Matches the standalone DeepSeek 1214 table accepted by the native Engram reader.
+_PLE_ROWS = 768022850
+
+
+def validate_standalone_mxfp8_ple(raw: str) -> Path:
+    """Check the validated sidecar layout, without reading or hashing the table payload."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--ple requires a non-empty standalone MXFP8 table path")
+    path = Path(raw).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"--ple table not found: {path}")
+    if _SPLIT_SHARD_RE.search(path.name):
+        raise ValueError("--ple requires a standalone MXFP8 table, not a numbered model shard")
+    try:
+        with path.open("rb") as fh:
+            if _read_exact(fh, 4) != GGUF_MAGIC:
+                raise ValueError("not a GGUF")
+            version, tensors, count = struct.unpack("<IQQ", _read_exact(fh, 20))
+            if version != 3 or tensors != 1 or count > 100000:
+                raise ValueError("expected one tensor in a GGUF v3 sidecar")
+            numbers = {"split.count", "split.no", "split.tensors.count", "general.alignment"}
+            meta: dict[str, Any] = {}
+            seen = set()
+            for _ in range(count):
+                key = _read_str(fh).decode("utf-8")
+                if key in seen:
+                    raise ValueError(f"duplicate GGUF key {key}")
+                seen.add(key)
+                kind, = struct.unpack("<I", _read_exact(fh, 4))
+                if key in numbers:
+                    if kind not in (0, 1, 2, 3, 4, 5, 10, 11):
+                        raise ValueError(f"expected integer {key}")
+                    meta[key] = _read_value(fh, kind)
+                elif key == "general.architecture":
+                    if kind != 8 or _read_value(fh, kind) != "deepseek41":
+                        raise ValueError("expected deepseek41 architecture")
+                else:
+                    _skip_value(fh, kind)
+            if (meta.get("split.count"), meta.get("split.no"), meta.get("split.tensors.count")) != (1, 0, 1043):
+                raise ValueError("expected standalone DeepSeek 1214 split metadata")
+            name = _read_str(fh)
+            dims, = struct.unpack("<I", _read_exact(fh, 4))
+            if name != b"per_layer_token_embd.weight" or dims != 2:
+                raise ValueError("missing standalone Engram tensor")
+            width, rows, kind, offset = struct.unpack("<QQIQ", _read_exact(fh, 28))
+            if (width, rows, kind) != (256, _PLE_ROWS, 43):
+                raise ValueError("wrong Engram tensor shape or type (expected MXFP8)")
+            align = meta.get("general.alignment", 32)
+            if align <= 0 or align & (align - 1) or offset % align:
+                raise ValueError("invalid GGUF alignment")
+            start = -(-fh.tell() // align) * align + offset
+            if start + rows * (width // 32) * 33 > path.stat().st_size:
+                raise ValueError("truncated MXFP8 Engram table")
+    except (ValueError, KeyError) as exc:
+        raise ValueError(f"--ple incompatible standalone table {path}: {exc}") from exc
+    return path
+
+
 def read_gguf_meta(path: str | Path, include_chat_template: bool = False) -> dict[str, Any]:
     """Read key metadata fields from a GGUF file header."""
     p = Path(path)

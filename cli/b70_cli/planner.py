@@ -33,6 +33,7 @@ from .catalog import (
     DEEPSEEK41_EP_CARDS,
     DSPARK_SPEC_DEFAULT,
     DSPARK_SPEC_MAX,
+    STANDALONE_PLE_MODEL,
     QWEN35_EMBEDDED_MTP_ARCHS,
     QWEN35_EMBEDDED_MTP_DEFAULT,
     ModelEntry,
@@ -169,6 +170,7 @@ class LaunchOptions:
     cors_origins: str | None = None
     prefix_cache_dir: str | None = None
     prefix_cache_max_bytes: int | None = None
+    ple: str | None = None           # Explicit standalone 1214 MXFP8 table; not GPU-resident.
 
 
 def normalize_dflash_dir(raw: str | None) -> str | None:
@@ -530,6 +532,15 @@ def _negotiate_inkling_native_quality(
             raise ValueError(f"Engine 'inkling2' cannot run --quality {quality} ({reason}) nor its lossless "
                              f"fallback on TP={n_cards}: {refusal}.")
     return "lossless", f"inkling2: {reason}; falling back honestly to 'lossless' (FP16 KV)."
+
+
+def preflight_ple_bundle(entry: ModelEntry) -> Path:
+    if entry.id != STANDALONE_PLE_MODEL or entry.engine != "b70-universal":
+        raise ValueError(f"--ple requires {STANDALONE_PLE_MODEL} on Arcane")
+    installed = find_installed_universal_engine()
+    if installed is None or not _server_supports_flag(installed / "serve" / "universal_server.py", "--ple"):
+        raise ValueError("Install an Arcane bundle with standalone --ple support using 'b70 pull --engine-only' first.")
+    return installed
 
 
 def preflight_mtp_weights_bundle(entry: ModelEntry, engine_dir: Path | None = None) -> None:
@@ -1735,7 +1746,10 @@ class B70UniversalAdapter:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         model_path = str(Path(entry.local_path).resolve())
 
-        engine_dir = find_installed_universal_engine() or install_universal_release(entry.release)
+        if opts.ple is not None:
+            engine_dir = preflight_ple_bundle(entry)
+        else:
+            engine_dir = find_installed_universal_engine() or install_universal_release(entry.release)
         server_py = engine_dir / "serve" / "universal_server.py"
         engine_bin = executable(engine_dir / "bin" / "b70_engine")
         on_card = engine_dir / "scripts" / "on-card.sh"
@@ -1813,6 +1827,8 @@ class B70UniversalAdapter:
             "--host", opts.host,
             "--port", str(opts.port),
         ]
+        if opts.ple is not None:
+            cmd.extend(["--ple", opts.ple])
         if _server_supports_flag(server_py, "--mode") or effective_quality != "lossless":
             cmd.extend(["--mode", effective_quality])
         if draft_path is not None:
@@ -2698,6 +2714,8 @@ def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[i
     if free_cards is None:
         gpus = detect_intel_gpus()
         free_cards = [g.index for g in gpus if g.is_b70 and not g.busy]
+    if opts.ple is not None and (entry.id != STANDALONE_PLE_MODEL or entry.architecture != DEEPSEEK41_ARCH):
+        raise ValueError(f"--ple requires {STANDALONE_PLE_MODEL}")
     flags = serving_flags(entry, opts)
     plan = _select_adapter(entry).plan(entry, opts, free_cards)
     try:

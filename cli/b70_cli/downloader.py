@@ -14,8 +14,8 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from .catalog import B70_UNIVERSAL_RELEASE, INKLING2_RELEASE, ModelEntry, ModelFileSpec
-from .gguf import split_shard_total_bytes
+from .catalog import B70_UNIVERSAL_RELEASE, INKLING2_RELEASE, STANDALONE_PLE_MODEL, ModelEntry, ModelFileSpec
+from .gguf import split_shard_total_bytes, validate_standalone_mxfp8_ple
 from .hardware import UNIFIED_ENGINE_DIR_PATTERNS, WINDOWS, exclusive_lock, executable, get_b70_home
 
 
@@ -338,8 +338,19 @@ def pull_model(
     include_drafter: bool = True,
     include_vision: bool = False,
     include_engine: bool = True,
+    ple: str | None = None,
 ) -> ModelEntry:
     """Download model GGUF(s) from HuggingFace + matching Tier-1 engine release if needed."""
+    base_dir = models_dir or (get_b70_home() / "models")
+    repo_slug = (entry.hf_repo or entry.id).replace("/", "--")
+    dest_dir = base_dir / repo_slug
+    sidecar = None
+    if ple is not None:
+        if entry.id != STANDALONE_PLE_MODEL:
+            raise ValueError(f"--ple requires {STANDALONE_PLE_MODEL}")
+        sidecar = validate_standalone_mxfp8_ple(ple)
+        if any((dest_dir / spec.filename).resolve() == sidecar for spec in entry.files if spec.role != "engram"):
+            raise ValueError("--ple cannot overlap a backbone or companion download path")
     if include_engine and entry.engine == "inkling2":
         if not find_installed_inkling2_engine():
             install_inkling2_release(entry.release)
@@ -350,9 +361,6 @@ def pull_model(
     if not entry.files:
         raise ValueError(f"Model '{entry.id}' has no downloadable HuggingFace file manifest.")
 
-    base_dir = models_dir or (get_b70_home() / "models")
-    repo_slug = (entry.hf_repo or entry.id).replace("/", "--")
-    dest_dir = base_dir / repo_slug
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     headers: dict[str, str] = {}
@@ -361,6 +369,8 @@ def pull_model(
         headers["Authorization"] = f"Bearer {hf_token}"
 
     for spec in entry.files:
+        if sidecar is not None and spec.role == "engram":
+            continue
         if not spec.hf_repo:
             continue
         if spec.role == "vision" and not include_vision:
@@ -397,5 +407,10 @@ def pull_model(
                 raise
 
     if entry.local_path:
-        entry.size_bytes = split_shard_total_bytes(entry.local_path)
+        if sidecar is None:
+            entry.size_bytes = split_shard_total_bytes(entry.local_path)
+        else:
+            entry.size_bytes = sidecar.stat().st_size + sum(
+                (dest_dir / spec.filename).stat().st_size for spec in entry.files if spec.role in ("main", "shard")
+            )
     return entry

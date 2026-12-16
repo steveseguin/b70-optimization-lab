@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .catalog import discover_models, entry_to_dict, resolve_model
+from .catalog import discover_models, entry_to_dict, resolve_model, resolve_model_with_ple
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
 from .daemon import (
     daemon_api_key, daemon_bind_allowed, daemon_state_path, process_start_ticks, remove_daemon_state, run_daemon,
@@ -47,6 +47,7 @@ from .planner import (
     normalize_mtp_weights,
     parse_ctx_size,
     pick_free_port,
+    preflight_ple_bundle,
     start_worker,
     stop_worker,
 )
@@ -105,7 +106,7 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
         raise RuntimeError(f"HTTP {exc.code}: {detail}") from None
 
 
-def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001) -> None:
+def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001, *, allow_ple: bool = True) -> None:
     p.add_argument(
         "--quality",
         choices=VALID_QUALITIES,
@@ -147,6 +148,9 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
         "sequence per replica, no --mtp/--draft). 0 disables; omitted uses the engine default.",
     )
     p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
+    if allow_ple:
+        p.add_argument("--ple", metavar="PATH",
+                       help="Use an existing standalone 1214 MXFP8 Engram table (managed GSQ model only).")
     p.add_argument("--dflash", metavar="DIR",
                    help="Qwen4 DFlash-2 safetensors drafter directory (1..8 slots). Overrides local discovery.")
     p.add_argument("--dflash-spec", type=int, choices=range(1, 8),
@@ -306,6 +310,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         vision_helper_mode=getattr(args, "vision_helper_mode", "auto") or "auto",
         audio_helper=getattr(args, "audio_helper", None),
         video_audio=bool(getattr(args, "video_audio", False)),
+        ple=getattr(args, "ple", None),
         **_http_options(args),
     )
 
@@ -326,22 +331,33 @@ def _is_local_model_path(query: str) -> bool:
 
 
 def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOptions | None = None):
-    entry = resolve_model(model_query)
+    if opts is not None and opts.ple is not None:
+        entry, opts.ple = resolve_model_with_ple(model_query, opts.ple)
+        preflight_ple_bundle(entry)
+    else:
+        entry = resolve_model(model_query)
     if entry.local_path:
         return entry
-    size_str = _fmt_gb(entry.size_bytes) if entry.size_bytes else "unknown size"
+    size = entry.size_bytes if opts is None or opts.ple is None else sum(
+        f.bytes_size for f in entry.files if f.role in ("main", "shard")
+    )
+    size_str = _fmt_gb(size) if size else "unknown size"
     if not yes:
         if not sys.stdin.isatty():
+            pull_hint = f"b70 pull {entry.id}"
+            if opts is not None and opts.ple is not None:
+                pull_hint += " --ple " + (subprocess.list2cmdline([opts.ple]) if WINDOWS else shlex.quote(opts.ple))
             raise FileNotFoundError(
                 f"Model '{entry.id}' is not installed locally ({size_str}). "
-                f"Run 'b70 pull {entry.id}' or pass --yes to download automatically."
+                f"Run '{pull_hint}' or pass --yes to download automatically."
             )
         ans = input(f"Model '{entry.id}' not found locally ({size_str}). Download now? [Y/n] ").strip().lower()
         if ans and ans not in ("y", "yes"):
             raise SystemExit(1)
     if opts is None:
         return pull_model(entry)
-    return pull_model(entry, include_drafter=opts.use_drafter, include_vision=bool(opts.use_vision is True))
+    return pull_model(entry, include_drafter=opts.use_drafter, include_vision=bool(opts.use_vision is True),
+                      **({"ple": opts.ple} if opts.ple is not None else {}))
 
 
 def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_tokens: int = 512) -> tuple[str, dict[str, Any]]:
@@ -515,6 +531,9 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_pull(args: argparse.Namespace) -> int:
+    ple = getattr(args, "ple", None)
+    if args.engine_only and ple is not None:
+        raise ValueError("--ple requires a model pull; it does not apply to --engine-only")
     if not args.engine_only:
         if args.tarball is not None:
             raise ValueError("Use --engine-only with --tarball; no files were downloaded.")
@@ -537,13 +556,19 @@ def cmd_pull(args: argparse.Namespace) -> int:
         return 0
     if not args.model:
         raise SystemExit("Specify a model id (e.g. 'b70 pull inkling-2-mini') or pass --engine-only")
-    entry = resolve_model(args.model)
+    if ple is not None:
+        entry, ple = resolve_model_with_ple(args.model, ple)
+        if not args.no_engine:
+            preflight_ple_bundle(entry)
+    else:
+        entry = resolve_model(args.model)
     pull_model(
         entry,
         models_dir=Path(args.models_dir) if args.models_dir else None,
         include_drafter=not args.no_drafter,
         include_vision=args.vision,
         include_engine=not args.no_engine,
+        **({"ple": ple} if ple is not None else {}),
     )
     print(f"Ready: {entry.id} -> {entry.local_path}")
     return 0
@@ -552,7 +577,11 @@ def cmd_pull(args: argparse.Namespace) -> int:
 def cmd_plan(args: argparse.Namespace) -> int:
     """Preview the worker command without starting a model or exposing its environment."""
     opts = _opts_from_args(args)
-    entry = resolve_model(args.model)
+    if opts.ple is not None:
+        entry, opts.ple = resolve_model_with_ple(args.model, opts.ple)
+        preflight_ple_bundle(entry)
+    else:
+        entry = resolve_model(args.model)
     plan = build_launch_plan(entry, opts)
     try:
         if plan.quality_warning:
@@ -638,6 +667,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         args.port = port
 
     _refuse_daemon_spec(args)
+    if getattr(args, "ple", None) is not None and not args.model:
+        raise ValueError("--ple requires an initial model for serve")
     mtp_weights = normalize_mtp_weights(getattr(args, "mtp_weights", None))
     if mtp_weights is not None and not args.model:
         raise ValueError("--mtp-weights requires an initial model for serve")
@@ -707,6 +738,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "audio_helper": getattr(args, "audio_helper", None),
             "video_audio": bool(getattr(args, "video_audio", False)),
             **http_options,
+            **({"ple": opts.ple} if opts.ple is not None else {}),
         }
 
     if args.daemon:
@@ -741,6 +773,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--mtp-weights", mtp_weights])
         if draft is not None:
             cmd.extend(["--draft", draft])
+        if initial_load and "ple" in initial_load:
+            cmd.extend(["--ple", initial_load["ple"]])
         if initial_load and initial_load["dflash"] is not None:
             cmd.extend(["--dflash", initial_load["dflash"]])
         if initial_load and initial_load["dflash_spec"] is not None:
@@ -887,6 +921,8 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "video_audio": bool(getattr(args, "video_audio", False)),
         **_http_options(args),
     }
+    if getattr(args, "ple", None) is not None:
+        payload["ple"] = str(Path(args.ple).expanduser().resolve())
     if args.max_in_flight is not None:
         payload["max_in_flight"] = args.max_in_flight
     res = _http_json(f"{url}/admin/models/load", payload=payload, timeout=320.0)
@@ -1373,6 +1409,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull = sub.add_parser("pull", help="Download a model (GGUF + drafter) and its matching engine binary release.")
     p_pull.add_argument("model", nargs="?", help="Model ID (e.g. inkling-2-mini) or hf:org/repo:file.gguf.")
     p_pull.add_argument("--models-dir", default=None, help="Destination directory for GGUFs.")
+    p_pull.add_argument("--ple", metavar="PATH", help="Use an existing standalone 1214 MXFP8 table; skip the legacy Engram shard.")
     p_pull.add_argument("--no-drafter", action="store_true", help="Skip speculative drafter download.")
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
     p_pull.add_argument("--no-engine", action="store_true", help="Skip engine plugin release download.")
@@ -1471,7 +1508,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bench = sub.add_parser("bench", help="Run a lossless throughput sanity benchmark (or LocalMaxxing custom run).")
     p_bench.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
-    _add_launch_args(p_bench)
+    _add_launch_args(p_bench, allow_ple=False)
     p_bench.add_argument("--tokens", type=int, default=128, help="Max output tokens per prompt (default: 128).")
     p_bench.add_argument("--prompts", type=int, default=3, help="Number of prompts (1-3, default: 3).")
     p_bench.add_argument("--allow-lossy-bench", action="store_true", help="Allow benchmarking balanced/speed presets.")
