@@ -15,7 +15,7 @@ one port. This lab also keeps the source code, test inputs and results behind ea
 ## 60-second quickstart
 
 Start with one B70, Ubuntu 24.04 x86-64, an Intel GPU driver with Level Zero,
-Python 3 and curl. The [prebuilt v2.0 bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.0-universal)
+Python 3 and curl. The [prebuilt v2.1 bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.1-universal)
 includes the Intel runtime libraries. Allow extra time for the first download.
 
 **1. Install the CLI and check the machine.** If you already have a checkout, use
@@ -143,7 +143,7 @@ for the exact drafts and flags.
 
 ![Qwen4-35B-A3B with DFlash-2. Blue shows Lossless decode, orange and green show the two lossy modes.](docs/assets/arcane-v2.0-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png)
 
-[Per-prompt measurements](docs/release-notes/arcane-v2.0-sweep-receipts.json) · [Release notes and checksums](docs/release-notes/arcane-v2.0-universal.md) · [Lab scoreboard](results/scoreboard.md)
+[Per-prompt measurements](docs/release-notes/arcane-v2.0-sweep-receipts.json) · [v2.0 sweep notes](docs/release-notes/arcane-v2.0-universal.md) · [v2.1 release notes](docs/release-notes/arcane-v2.1-universal.md) · [Lab scoreboard](results/scoreboard.md)
 
 <details>
 <summary>Compare the two lossy modes on the same prompts</summary>
@@ -165,13 +165,14 @@ Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed o
 
 </details>
 
-**DeepSeek-V4.1-Flash source benchmarks (6× B70 `EP=6`, through Wave-21N)**
+**Arcane v2.1-universal DeepSeek-V4.1-Flash-1214 benchmarks (6× B70 `EP=6`, Wave-21O)**
 
-| Model release | Weights &amp; Engram | Lossless (tok/s) | Balanced FP16 KV (tok/s) | Prefill &amp; HostCache |
-| --- | --- | --- | --- | --- |
-| [DeepSeek-V4.1-Flash-1214](docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | **57.2** mean (`62.8` code / `68.2` math / `40.6` prose) | **99.9** mean (`110.4` code / `127.6` math / `61.5` prose) | Balanced uncached `1,375.1` (`P2048`) / `1,397.1` (`P8192`); `HostCache` `2.2 ms` (`711×` Balanced) |
+| Model release | Weights &amp; Engram | Context | Lossless (tok/s) | Balanced FP16 KV (tok/s) | Prefill &amp; HostCache |
+| --- | --- | ---: | --- | --- | --- |
+| [DeepSeek-V4.1-Flash-1214 (Wave-21N)](docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json) | `GSQ-RCO-IQ2_XXS` (`IQ4_NL` NVMe Engram) + `DSpark-BF16` (`k=5`) | `16K` | **57.2** mean (`62.8` code / `68.2` math / `40.6` prose) | **99.9** mean (`110.4` code / `127.6` math / `61.5` prose) | Balanced uncached `1,375.1` (`P2048`) / `1,397.1` (`P8192`); `HostCache` `2.2 ms` (`711×`) |
+| [DeepSeek-V4.1-Flash-1214 (Wave-21O)](docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json) | `GSQ-RCO-IQ2_XXS` + `--ple` **lossless `MXFP8`** NVMe Engram (`188.8 GiB`, type `43`) + `DSpark-BF16` (`k=5`) | `32K` | **55.0** mean (`57.6` code / `67.8` math / `39.6` prose) | **96.4** mean (`103.8` code / `124.0` math / `61.4` prose) | Balanced uncached `1,322.5` (`P2048`) / `1,396.2` (`P8192`) |
 
-> Source builds also support **Unsloth `UD-IQ2_XXS` (v3.1)** + standalone lossless `MXFP8` NVMe Engram (`--ple`, GGML type `43`, verified CPU `0-ULP` in [Wave-20S](docs/release-notes/arcane-v2.0s-deepseek41-1214-mxfp8-engram-moe-m16-all-q5k-dec-hf-receipts.json) and [Wave-20X](docs/release-notes/arcane-v2.0x-deepseek41-1214-engram-fast-live-audio437-receipts.json)) — currently downloading `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` for live cutover — plus `AD-IQ1_M` (`Q4_K` Engram, [#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)).
+> See [`arcane-v2.1-universal.md`](docs/release-notes/arcane-v2.1-universal.md) for tarball digests and clean `b70 pull` `#436` verification receipts. Stage-2 `Unsloth UD-IQ2_XXS (v3.1)` shards (`00001..00005`, `153.95 GiB`) are actively downloading for `--ple` `MXFP8` live cutover; `AD-IQ1_M` (`Q4_K` Engram, [#429](https://github.com/steveseguin/b70-optimization-lab/issues/429)) is also supported.
 
 <details>
 <summary>Explore filled context and image inputs in separate development tests</summary>

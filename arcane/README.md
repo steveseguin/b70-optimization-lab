@@ -17,7 +17,7 @@ launches and the browser dashboard.
 
 Use Ubuntu 24.04 x86-64, one B70, an Intel GPU driver with Level Zero, Python 3
 and `curl`. The [installer](../scripts/install-b70.sh) puts `b70` in `~/.local/bin`.
-The [v2.0 runtime](../docs/release-notes/arcane-v2.0-universal.md) includes its Intel
+The [v2.1 runtime](../docs/release-notes/arcane-v2.1-universal.md) includes its Intel
 libraries. No oneAPI install is needed. Budget extra time for the initial download.
 
 ```bash

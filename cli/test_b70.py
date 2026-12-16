@@ -3682,5 +3682,31 @@ class TestLfm2VlVision(unittest.TestCase):
         self.assertEqual(files["vision"], "mmproj-LFM2-VL-1.6B-F16.gguf")
 
 
+class TestArcaneV21Catalog(unittest.TestCase):
+    """Wave-21O: v2.1 runtime release pin and DeepSeek-V4.1-Flash-1214 GSQ-RCO entry."""
+
+    def test_v21_release_and_dsv41_1214_gsq_entry(self):
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.1-universal")
+        self.assertEqual(
+            catalog.B70_RUNTIME_RELEASE["asset_sha256"],
+            "3bf4c07baf10b30ed0c90b2454516db57a15fda74c5c7e892721da2660b38e0e",
+        )
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 64014236)
+        by_id = {e.id: e for e in catalog.built_in_catalog()}
+        entry = by_id["deepseek-v4.1-flash-1214-gsq"]
+        self.assertEqual((entry.architecture, entry.engine, entry.tier, entry.min_b70_cards),
+                         ("deepseek41", "b70-universal", 1, 6))
+        self.assertEqual(entry.hf_repo, "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
+        self.assertNotIn("vision", {f.role for f in entry.files})
+        self.assertEqual(sum(1 for f in entry.files if f.role in ("main", "shard", "engram")), 7)
+        self.assertEqual([f.filename for f in entry.files if f.role == "engram"],
+                         ["DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf"])
+        self.assertEqual([f.filename for f in entry.files if f.role == "drafter"],
+                         ["DeepSeek-V4.1-Flash-1214-DSpark.gguf"])
+        with mock.patch.object(catalog, "get_model_search_dirs", return_value=[]):
+            for query in ("deepseek-v4.1-flash-1214", "deepseek41-1214", "dsv41-1214"):
+                self.assertEqual(catalog.resolve_model(query).id, "deepseek-v4.1-flash-1214-gsq")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

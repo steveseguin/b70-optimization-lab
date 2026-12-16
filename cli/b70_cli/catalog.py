@@ -19,22 +19,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.0-universal",
-    "version": "v2.0-universal",
-    "asset_name": "arcane-v2.0-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.1-universal",
+    "version": "v2.1-universal",
+    "asset_name": "arcane-v2.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.0-universal/arcane-v2.0-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.1-universal/arcane-v2.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "83f0a8dbdea486e6cac3c42dfe2a4bed864082d41bf82f59f3e9d76056584a6d",
-    "asset_bytes": 58677314,
+    "asset_sha256": "3bf4c07baf10b30ed0c90b2454516db57a15fda74c5c7e892721da2660b38e0e",
+    "asset_bytes": 64014236,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.0-universal/manifest.json"
+        "arcane-v2.1-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.0-universal/SHA256SUMS.txt"
+        "arcane-v2.1-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -362,6 +362,59 @@ def built_in_catalog() -> list[ModelEntry]:
                 ),
             ],
             size_bytes=5780923 + 49955895008 + 49950675200 + 48971469632 + 16419622240 + 135172021792,
+            release=B70_RUNTIME_RELEASE,
+        ),
+        ModelEntry(
+            id="deepseek-v4.1-flash-1214-gsq",
+            name="DeepSeek-V4.1-Flash-1214 (GSQ-RCO-IQ2_XXS + DSpark)",
+            tier=1,
+            engine="b70-universal",
+            architecture=DEEPSEEK41_ARCH,
+            aliases=["deepseek-v4.1-flash-1214", "deepseek41-1214", "dsv41-1214"],
+            summary="DeepSeek-V4.1-Flash-1214 GSQ-RCO-IQ2_XXS on native Xe2 Arcane (6x B70 EP=6, one sequence, FP16 KV "
+                    "in every mode). 128.8 GiB GPU backbone (shards 1-2 & 4-7) + 103.0 GiB IQ4_NL Engram table (shard 3, "
+                    "or standalone --ple lossless MXFP8 Engram) memory-mapped from NVMe, paired with DSpark-BF16 (--spec 1..5, default 5).",
+            verified_tps="v2.1 / Wave-21N (6x B70 EP=6, DSpark --spec 5): 57.2 lossless / 99.9 balanced tok/s mean decode "
+                         "(1,375.1 P2048 / 1,397.1 P8192 Balanced prefill; 2.19 ms HostCache)",
+            min_b70_cards=DEEPSEEK41_EP_CARDS,
+            hf_repo="AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+            files=[
+                ModelFileSpec(
+                    filename="DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+                    hf_repo="AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+                    bytes_size=5779232,
+                    sha256="6dc8ea53ac8d2a3db43aee954b80b13f6e43c3cc2ed6f33d0bdf8fad1c7f8fff",
+                    role="main",
+                    hf_subdir="IQ2_XXS",
+                ),
+                *[
+                    ModelFileSpec(
+                        filename=f"DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-{index:05d}-of-00007.gguf",
+                        hf_repo="AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+                        bytes_size=size,
+                        sha256=sha,
+                        role=role,
+                        hf_subdir="IQ2_XXS",
+                    )
+                    for index, size, sha, role in (
+                        (2, 455086304, "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84", "shard"),
+                        # Shard 3 holds per_layer_token_embd (IQ4_NL Engram table), memory-mapped from NVMe (or replaced via --ple).
+                        (3, 110595290592, "b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93", "engram"),
+                        (4, 37857465952, "fe767d9528510fe33c1b41b0580cfbb66cfdbb8c1cae5c203542ca7bcc02fc09", "shard"),
+                        (5, 37282531776, "fedaafc99b59a9366ea97a25bc9bc00e5c8e117fa1f6ce939f4921e0781f9417", "shard"),
+                        (6, 36755743168, "94fe94bf30a2060355cec24645aa635e69752cea93a301b1b2160b635233a0e3", "shard"),
+                        (7, 26039645760, "5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e", "shard"),
+                    )
+                ],
+                ModelFileSpec(
+                    filename="DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+                    hf_repo="AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+                    bytes_size=8506279680,
+                    sha256="d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c",
+                    role="drafter",
+                ),
+            ],
+            size_bytes=5779232 + 455086304 + 110595290592 + 37857465952 + 37282531776 + 36755743168 + 26039645760,
             release=B70_RUNTIME_RELEASE,
         ),
         ModelEntry(

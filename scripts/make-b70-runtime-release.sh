@@ -13,17 +13,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v2.0-universal"
-TAG="arcane-v2.0-universal"
-INK_VER="native-v2.0"
+VERSION="v2.1-universal"
+TAG="arcane-v2.1-universal"
+INK_VER="native-v2.1"
 INK_COMMIT="native-unified"
-UNIV_VER="v2.0"
+UNIV_VER="v2.1"
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 INK_SRC_DIR=""
 UNIV_BIN="$REPO_ROOT/arcane/build/b70_engine"
-OUT_DIR="/tmp/arcane-v2.0-dist"
+OUT_DIR="/tmp/arcane-v2.1-dist"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

@@ -1,10 +1,10 @@
 {
-  "version": "v2.1n",
-  "wave": "Wave-21N",
-  "timestamp_utc": "2026-12-16T06:10:00+00:00",
+  "version": "v2.1o",
+  "wave": "Wave-21O",
+  "timestamp_utc": "2026-12-16T06:45:00+00:00",
   "commit": null,
   "date": "2026-12-16",
-  "latest_receipt": "docs/release-notes/arcane-v2.1n-deepseek41-1214-q5k-dual-shexp-v6-video-nostdin-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -792,6 +792,14 @@
       "version": "v2.1n",
       "wave": "Wave-21N",
       "timestamp_utc": "2026-12-16T06:10:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json",
+      "sha256": "8d4ac1ee97687dcf6b6fdef537dac4e7c4613127033a4c0111721933c657c33a",
+      "version": "v2.1o",
+      "wave": "Wave-21O",
+      "timestamp_utc": "2026-12-16T06:45:00+00:00",
       "commit": null
     }
   ],
@@ -9754,6 +9762,108 @@
         "canon_on_tok_s": 98.37
       },
       "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_stage1_mxfp8_ple_ctx32k",
+      "model": "DeepSeek-V4.1-Flash",
+      "cards": "6x",
+      "mode": null,
+      "metrics": {
+        "engram_wait_total_ms": 210.723,
+        "engram_wait_per_chunk_ms": 0.231
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_stage1_mxfp8_ple_ctx32k/pre_delete_lossless",
+      "model": "DeepSeek-V4.1-Flash",
+      "cards": "6x",
+      "mode": "lossless",
+      "metrics": {
+        "paris_tok_s": 74.92,
+        "p2048_prefill_ms": 19248.28,
+        "p2048_tok_s": 106.4,
+        "code_tok_s": 57.56,
+        "code_decode_ms": 4447.25,
+        "code_prefill_ms": 359.03,
+        "math_tok_s": 67.81,
+        "math_decode_ms": 3775.26,
+        "math_prefill_ms": 494.41,
+        "prose_tok_s": 39.55,
+        "prose_decode_ms": 6472.71,
+        "prose_prefill_ms": 295.85,
+        "canon_mean_tok_s": 54.97
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_stage1_mxfp8_ple_ctx32k/pre_delete_balanced",
+      "model": "DeepSeek-V4.1-Flash",
+      "cards": "6x",
+      "mode": "balanced",
+      "metrics": {
+        "paris_tok_s": 121.3,
+        "p2048_prefill_ms": 1548.6,
+        "p2048_tok_s": 1322.48,
+        "p8192_prefill_ms": 5867.38,
+        "p8192_tok_s": 1396.19,
+        "code_tok_s": 103.84,
+        "code_decode_ms": 2465.41,
+        "code_prefill_ms": 125.7,
+        "math_tok_s": 123.98,
+        "math_decode_ms": 2064.83,
+        "math_prefill_ms": 116.9,
+        "prose_tok_s": 61.37,
+        "prose_decode_ms": 4171.5,
+        "prose_prefill_ms": 119.3,
+        "canon_mean_tok_s": 96.4
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_stage1_mxfp8_ple_ctx32k/post_shard3_delete_smoke",
+      "model": "DeepSeek-V4.1-Flash",
+      "cards": "6x",
+      "mode": "balanced",
+      "metrics": {
+        "paris_tok_s": 121.08,
+        "p2048_prefill_ms": 1570.85,
+        "p2048_tok_s": 1303.75
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_issue_436_clean_b70_pull/single_slot",
+      "model": "qwen3.5-4b",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "prefill_abort_followup_ms": 1514.77,
+        "visible_sse_single_slot_drain_followup_ms": 1569.86,
+        "pcm_speech_abort_followup_ms": 11.68
+      },
+      "checks": {
+        "b70_pull_clean_home": true,
+        "source_overrides": false,
+        "plain_health_tts_cap": true,
+        "plain_health_tts_streaming": true,
+        "visible_sse_abort_seen_delta": true,
+        "pcm_speech_abort_upstream_closed": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_issue_436_clean_b70_pull/multi_slot",
+      "model": "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "scheduled_cancel_followup_ms": 49.87
+      },
+      "checks": {
+        "b70_pull_clean_home": true,
+        "source_overrides": false,
+        "aborted_slot_seen_visible": true
+      }
     }
   ],
   "multimodal": {
@@ -10297,7 +10407,11 @@
         "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a1_deepseek41_ep_parallel_pull_direct256_373/canon256_balanced_default",
         "docs/release-notes/arcane-v1.8m-deepseek41-ep-direct256-prefill415-hc413-receipts.json#/track_a1_deepseek41_ep_parallel_pull_direct256_373/lossless_control",
         "docs/release-notes/arcane-v1.8n-deepseek41-lightning-q8p-dense-ckpt416-receipts.json#/track_a_deepseek41_lightning_q8p_balanced",
-        "docs/release-notes/arcane-v1.8n-deepseek41-lightning-q8p-dense-ckpt416-receipts.json#/track_a_deepseek41_lossless_control"
+        "docs/release-notes/arcane-v1.8n-deepseek41-lightning-q8p-dense-ckpt416-receipts.json#/track_a_deepseek41_lossless_control",
+        "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_stage1_mxfp8_ple_ctx32k",
+        "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_stage1_mxfp8_ple_ctx32k/pre_delete_lossless",
+        "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_stage1_mxfp8_ple_ctx32k/pre_delete_balanced",
+        "docs/release-notes/arcane-v2.1o-deepseek41-1214-mxfp8-ple-ctx32k-release-436-receipts.json#/track_stage1_mxfp8_ple_ctx32k/post_shard3_delete_smoke"
       ]
     },
     "128k": {
