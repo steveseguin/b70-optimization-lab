@@ -21,8 +21,6 @@
 //   B70_DSV41_EP_PREPACK_META=0 prepares peer metadata after the phase and activation waits.
 //   B70_DSV41_EP_EARLY_SLOTMAP=0 uploads large direct slot maps after the experts.
 //   B70_DSV41_EP_PARALLEL_PULL=0 pairs each pull with its local expert submission.
-//   B70_DSV41_EP_BCS=1 opts into copy-only engines on all 30 verified IPC edges.
-//   Suffixes _HANDOFF, _PULL and _MIRROR independently disable paths with 0.
 //   B70_DSV41_EP_PREFILL_PEER_FIRST=0 disables peer-first prepared dispatch at M >= 128
 //   unless B70_DSV41_EP_PEER_FIRST=1 explicitly requests it at every M.
 //   B70_DSV41_EP_VEC4_COMBINE=0 forces scalar loads in the device slot-table combine.
@@ -80,15 +78,12 @@
   #endif
 #endif
 
-#include "dsv41_ep_bcs_pipe.hpp"
-
 namespace b70::dsv41_ep {
 
 // =====================================================================================================
 // Part A — host-only core
 // =====================================================================================================
 inline constexpr int kEpRanks = 6;
-static_assert(kEpRanks == bcs::pipe_ranks);
 inline constexpr int kNumBlocks = 40;
 inline constexpr int kTotalExperts = 384;
 inline constexpr int kExpertsPerRank = 64;
@@ -1698,11 +1693,6 @@ public:
         layout();
         try {
             allocate_and_connect();
-#if defined(B70_DSV41_EP_BCS_L0)
-            if (bcs_config_.enabled() &&
-                !bcs_pipe_.init(true, same_device_, p2p_edge_count(), ze_loader_, q_) && verbose_)
-                std::fprintf(stderr, "[dsv41_ep] BCS unavailable, using SYCL transport\n");
-#endif
         } catch (...) {
             release();
             throw;
@@ -1715,10 +1705,6 @@ public:
 
     sycl::queue& queue(int r) const { return q(r); }
     bool overlap_enabled() const noexcept { return overlap_; }
-    bool bcs_pipe_active() const noexcept { return bcs_pipe_.ready(); }
-    bool bcs_handoff_active() const noexcept { return bcs_pipe_active() && bcs_config_.handoff; }
-    bool bcs_pull_active() const noexcept { return bcs_pipe_active() && bcs_config_.pull; }
-    bool bcs_mirror_active() const noexcept { return bcs_pipe_active() && bcs_config_.mirror; }
     bool prepack_meta_enabled() const noexcept { return prepack_meta_; }
     bool early_slotmap_enabled() const noexcept { return early_slotmap_; }
     // Borrowed only while on_owner_ready submits work on the in-order owner queue.
@@ -1792,7 +1778,6 @@ public:
     // 2. Owner change: four FP32 HC streams [M, 20480] plus lagged pre-mix weights [M, 4] (pre is optional).
     void handoff_owner_state(int src_rank, int dst_rank, const float* src_streams_dev, const float* src_pre_dev,
                              float* dst_streams_dev, float* dst_pre_dev, int M) {
-        bcs_pipe_.check_idle();
         check_rank(src_rank, "handoff_owner_state");
         check_rank(dst_rank, "handoff_owner_state");
         check_M(M, "handoff_owner_state");
@@ -1814,14 +1799,6 @@ public:
                         "handoff_owner_state: destination streams and pre overlap");
         const double t0 = now_s();
         const int ph = flip();
-        // Push to the destination export, never to a foreign private graph pointer.
-        if (!same_dev && bcs_handoff_active() && sb <= cap_streams_ && (!with_pre || pb <= cap_pre_) &&
-            bcs_pipe_.push(src_rank, {src_streams_dev, sb, off_streams_[ph]},
-                           receiver(src_rank, dst_rank, dst_streams_dev), {},
-                           {src_pre_dev, with_pre ? pb : 0, off_pre_[ph]}, dst_pre_dev)) {
-            account(kOwnerState, t0, sb + (with_pre ? pb : 0));
-            return;
-        }
         if (src_rank != dst_rank && peer_ok_[dst_rank][src_rank] && with_pre &&
             sb <= cap_streams_ && pb <= cap_pre_) {
             q(src_rank).memcpy(own(src_rank) + off_streams_[ph], src_streams_dev, sb);
@@ -1842,7 +1819,6 @@ public:
     void mirror_source20_rows(const sycl::half* src3_rows_dev, sycl::half* dst4_rows_dev, sycl::half* dst5_rows_dev,
                               int row_offset, int n_new_rows, const int32_t* src3_cand_dev, int32_t* dst4_cand_dev,
                               int32_t* dst5_cand_dev, int cand_elems) {
-        bcs_pipe_.check_idle();
         detail::require(src3_rows_dev && dst4_rows_dev && dst5_rows_dev, "mirror_source20_rows: null row pointer");
         detail::require(row_offset >= 0 && n_new_rows >= 0, "mirror_source20_rows: negative row range");
         detail::require(cand_elems >= 0 && cand_elems <= max_cand_, "mirror_source20_rows: cand_elems > max_cand");
@@ -1884,11 +1860,6 @@ public:
             const auto [a, b] = kSource20MirrorRanks;
             const bool direct = peer_ok_[a][s] && peer_ok_[b][s] && cb <= cap_cand_;
             const bool staged = !peer_ok_[a][s] && !peer_ok_[b][s] && cb <= stage_bytes_;
-            if (direct && bcs_mirror_active() &&
-                push_mirrors(src3_cand_dev, dst4_cand_dev, dst5_cand_dev, cb, off_cand_[ph])) {
-                account(kMirror, t0, 2 * (nbytes + cb));
-                return;
-            }
             if (share_cand_ && (direct || staged)) {
                 // #355: one immutable producer buffer until both readers have finished.
                 q(s).memcpy(direct ? own(s) + off_cand_[ph] : stage(s), src3_cand_dev, cb);
@@ -1909,7 +1880,6 @@ public:
     // 3b. After a snapshot restore on rank 3, rewrite rows [0, total_rows) of both mirrors.
     void refill_source20_mirrors(const sycl::half* src3_rows_dev, sycl::half* dst4_rows_dev, sycl::half* dst5_rows_dev,
                                  int total_rows) {
-        bcs_pipe_.check_idle();
         detail::require(src3_rows_dev && dst4_rows_dev && dst5_rows_dev && total_rows >= 0,
                         "refill_source20_mirrors: null pointer or negative rows");
         const size_t bytes = static_cast<size_t>(total_rows) * kCompRowHalfs * sizeof(sycl::half);
@@ -1943,7 +1913,6 @@ public:
     }
 
     void reset_gpu_route_state() {
-        if (!bcs_pipe_.drain()) throw std::runtime_error("EP BCS drain failed before route reset");
         drain_pending_combines();
         reset_preexport_state();
         for (int r = 0; r < kEpRanks; ++r) q(r).wait_and_throw();
@@ -2055,7 +2024,6 @@ public:
     // Pre-enqueue the owner's normalized input export before the router D2H wait completes
     // so exchange_*_ep6 skips the prepare wait/copy when overlap_ and all peer->owner edges are P2P.
     bool try_enqueue_preexport_x(int owner_rank, const float* owner_norm_x_dev, int M) {
-        bcs_pipe_.check_idle();
         reset_preexport_state();
         if (!preexport_x_ || !overlap_ || !owner_norm_x_dev) return false;
         if (owner_rank < 0 || owner_rank >= kEpRanks || M < 1 || M > max_M_) return false;
@@ -2082,7 +2050,6 @@ public:
     // before returning. A mismatched exchange (FP32 wire, other owner/src/M or phase)
     // ignores the buffer and repacks or recopies on the same in-order queue.
     bool try_enqueue_preexport_x_half(int owner_rank, const float* owner_norm_x_dev, int M) {
-        bcs_pipe_.check_idle();
         reset_preexport_state();
         if (!preexport_x_ || !preexport_half_ || !overlap_ || !owner_norm_x_dev) return false;
         if (owner_rank < 0 || owner_rank >= kEpRanks || M < 1 || M > max_M_) return false;
@@ -2190,7 +2157,6 @@ private:
     }
 
     void check_not_failed(const char* who) const {
-        bcs_pipe_.check_idle();
         if (gpu_route_failed_) {
             throw std::runtime_error(std::string(who) + ": GPU route is in failed state; call reset_gpu_route_state()");
         }
@@ -2455,15 +2421,6 @@ private:
         };
         const auto active = [&](int r) { return !plan.rank_hits[r].empty(); };
         const auto remote_x = [&](int r) { return own(r) + x_off; };
-        const bool bcs_pull = bcs_pull_active();
-        const bool early_bcs = bcs_pull && overlap_ && parallel_pull_;
-        const auto pack_half = [&] {
-            const size_t n_elems = static_cast<size_t>(M) * static_cast<size_t>(kEmbd);
-            auto* dst_hf = reinterpret_cast<sycl::half*>(own(owner_rank) + x_off);
-            detail::require(pack_x_half_aligned(owner_norm_x_dev, dst_hf, n_elems),
-                            "EP6 fp16_x_pull: unaligned activation buffer");
-            enqueue_pack_x_half(qo, owner_norm_x_dev, dst_hf, n_elems);
-        };
         const auto prepare = [&](int r) {
             if (peer_ok_[r][owner_rank]) {
                 detail::ensure_ep6_export(qo, exported, fp16_x_pull, own(owner_rank) + x_off, owner_norm_x_dev, nb);
@@ -2489,20 +2446,8 @@ private:
                 else
                     span = ep6_activation_span(plan.rank_hits[r], M, target_activation_span_);
                 const size_t offset = static_cast<size_t>(span.first) * row_x;
-                const size_t bytes = static_cast<size_t>(span.count) * row_x;
-                const auto* src = peer(r, owner_rank) + x_off + offset;
-                if (bcs_pull) {
-                    if (!early_bcs) {
-                        // Serial ablations may have pageable metadata pending.
-                        // Never inherit those H2D dependencies on an immediate list.
-                        qo.wait_and_throw();
-                        q(r).wait_and_throw();
-                    }
-                    bcs_pipe_.pull(owner_rank, r, remote_x(r) + offset, src, bytes);
-                    if (!overlap_) bcs_pipe_.join_pull(r);
-                } else {
-                    q(r).memcpy(remote_x(r) + offset, src, bytes);
-                }
+                q(r).memcpy(remote_x(r) + offset, peer(r, owner_rank) + x_off + offset,
+                            static_cast<size_t>(span.count) * row_x);
                 if (!overlap_) q(r).wait_and_throw();
             } else if (nb_x <= stage_bytes_) {
                 q(r).wait_and_throw();  // Never chain host_x pageable H2D behind async d_meta H2D on NEO 26.44.
@@ -2511,7 +2456,6 @@ private:
             }
         };
         const auto run = [&](int r) {
-            if (bcs_pull && overlap_ && r != owner_rank) bcs_pipe_.join_pull(r);
             const auto& hits = plan.rank_hits[r];
             const float* x = fp16_x_pull
                 ? (r == owner_rank ? owner_norm_x_dev : nullptr)
@@ -2554,30 +2498,11 @@ private:
         };
         try {
             const double tp_pre0 = profile_ep_ ? now_s() : 0.0;
-            double early_dispatch_s = 0.0;
-            if (early_bcs) {
-                // All edges are IPC. The export (not on_owner_ready's shared
-                // expert) publishes x. Capture each queue BEFORE uploading
-                // pageable metadata so DMA and preparation can run together.
-                wait_phase_combine(ph);
-                const double begin = profile_ep_ ? now_s() : 0.0;
-                if (!exported && fp16_x_pull) pack_half();
-                bool need_copy = !exported && !fp16_x_pull;
-                for (int r = 0; r < kEpRanks; ++r) {
-                    if (r == owner_rank || !active(r)) continue;
-                    if (need_copy) {
-                        qo.memcpy(own(owner_rank) + x_off, owner_norm_x_dev, nb);
-                        need_copy = false;
-                    }
-                    pull(r);
-                }
-                if (profile_ep_) early_dispatch_s = now_s() - begin;
-            }
             // Previous experts have drained (including any GPU route). Pending
             // combines read device hits and maps, never peer metadata or the host map.
             if (prepack_meta_) prepare_peers();
             if (early_map) pack_host_map();
-            if (!early_bcs) wait_phase_combine(ph);
+            wait_phase_combine(ph);
             // The phase fence releases off_gather_[ph]. For an early upload,
             // drain even work submitted after the pre-export on the in-order qo.
             if (exported && !early_map) pre_ev.wait_and_throw();
@@ -2585,8 +2510,12 @@ private:
             if (early_map) upload_map();
             if (fp16_x_pull && was_preexported_half) {
                 ++preexport_half_consumed_;  // pre_ev (the same pack) already completed above
-            } else if (fp16_x_pull && !early_bcs) {
-                pack_half();
+            } else if (fp16_x_pull) {
+                const size_t n_elems = static_cast<size_t>(M) * static_cast<size_t>(kEmbd);
+                auto* dst_hf = reinterpret_cast<sycl::half*>(own(owner_rank) + x_off);
+                detail::require(pack_x_half_aligned(owner_norm_x_dev, dst_hf, n_elems),
+                                "EP6 fp16_x_pull: unaligned activation buffer");
+                enqueue_pack_x_half(qo, owner_norm_x_dev, dst_hf, n_elems);
             }
             if (!overlap_) owner_ready();
             if (!prepack_meta_) prepare_peers();
@@ -2594,7 +2523,7 @@ private:
             const double tp_disp0 = profile_ep_ ? now_s() : 0.0;
             for (int r = 0; r < kEpRanks; ++r) {
                 if (r == owner_rank || !active(r)) continue;
-                if (!early_bcs) prepare(r);
+                prepare(r);
                 if (!overlap_) pull(r);
             }
             if (active(owner_rank)) {
@@ -2608,7 +2537,7 @@ private:
                 if (!peers_first) owner_ready();
                 // A local expert can wait for pageable metadata on its in-order
                 // queue. Start every direct DMA before the first such wait.
-                if (parallel_pull_ && !early_bcs) {
+                if (parallel_pull_) {
                     for (int r = 0; r < kEpRanks; ++r)
                         if (r != owner_rank && active(r) && peer_ok_[r][owner_rank]) pull(r);
                 }
@@ -2634,7 +2563,6 @@ private:
             if (needs_map && !early_map) upload_map();
             for (int r = 0; r < kEpRanks; ++r)
                 if (r != owner_rank && active(r)) q(r).wait_and_throw();
-            if (bcs_pull) bcs_pipe_.finish_pulls();
             const double tp_comb0 = profile_ep_ ? now_s() : 0.0;
 
             if (can_direct) {
@@ -2708,14 +2636,13 @@ private:
             if (profile_ep_) {
                 const double tp_end = now_s();
                 ++sub_prof_.calls;
-                sub_prof_.pre_wait_s += tp_disp0 - tp_pre0 - early_dispatch_s;
-                sub_prof_.dispatch_enq_s += tp_wait0 - tp_disp0 + early_dispatch_s;
+                sub_prof_.pre_wait_s += tp_disp0 - tp_pre0;
+                sub_prof_.dispatch_enq_s += tp_wait0 - tp_disp0;
                 sub_prof_.experts_wait_s += tp_comb0 - tp_wait0;
                 sub_prof_.combine_s += tp_end - tp_comb0;
             }
         } catch (...) {
             // Also drain a hitless owner and any outstanding IPC readers / async combines.
-            if (bcs_pull && !bcs_pipe_.drain()) throw;
             drain_pending_combines();
             for (int r = 0; r < kEpRanks; ++r) {
                 if (r != owner_rank && !active(r)) continue;
@@ -2777,8 +2704,6 @@ private:
     std::array<ze_context_handle_t, kEpRanks> zctx_{};
     std::array<ze_device_handle_t, kEpRanks> zdev_{};
 #endif
-    const bcs::PipeConfig bcs_config_ = bcs::PipeConfig::from_env();
-    Dsv41EpBcsPipe bcs_pipe_;  // dies before ze_loader_ and before any IPC imports close
     std::array<RankBuf, kEpRanks> buf_{};
     // import_[dst][src]: src's exchange region mapped in dst's context (or src's own pointer on a shared context).
     std::array<std::array<uint8_t*, kEpRanks>, kEpRanks> import_{};
@@ -2827,14 +2752,6 @@ private:
     sycl::queue& q(int r) const { return *q_[static_cast<size_t>(r)]; }
     uint8_t* own(int r) const { return buf_[static_cast<size_t>(r)].base; }
     const uint8_t* peer(int dst, int src) const { return import_[static_cast<size_t>(dst)][static_cast<size_t>(src)]; }
-    bcs::Receiver receiver(int src, int dst, void* output) const {
-        return {dst, import_[static_cast<size_t>(src)][static_cast<size_t>(dst)], own(dst), output};
-    }
-    bool push_mirrors(const void* src, void* dst4, void* dst5, size_t bytes, size_t off) {
-        constexpr int s = kSource20OwnerRank;
-        const auto [a, b] = kSource20MirrorRanks;
-        return bcs_pipe_.push(s, {src, bytes, off}, receiver(s, a, dst4), receiver(s, b, dst5));
-    }
     uint8_t* stage(int r) { return host_stage_[static_cast<size_t>(r)].data(); }
     int flip() noexcept { return phase_ ^= 1; }
     int flip_exchange() noexcept {
@@ -3081,10 +2998,6 @@ private:
     void release() noexcept {
         gpu_route_pending_ = false;
         gpu_mailbox_supported_ = false;
-        if (!bcs_pipe_.release()) {
-            std::fprintf(stderr, "[dsv41_ep] BCS drain failed, retaining live IPC mappings\n");
-            return;
-        }
         drain_pending_combines();
         for (int r = 0; r < kEpRanks; ++r) {
             if (q_[static_cast<size_t>(r)]) {
@@ -3193,8 +3106,6 @@ private:
         for (size_t off = 0; off < bytes; off += chunk) {
             const size_t n = std::min(chunk, bytes - off);
             const int ph = flip();
-            if (bcs_mirror_active() &&
-                push_mirrors(sp + off, dp[0] + off, dp[1] + off, n, off_rows_[ph])) continue;
             bool exported = false, staged = false;
             for (int i = 0; i < 2; ++i) {
                 const int d = kSource20MirrorRanks[static_cast<size_t>(i)];
@@ -3223,7 +3134,3 @@ private:
 #endif  // B70_SHARED_HOST_ONLY
 
 }  // namespace b70::dsv41_ep
-
-// The standalone #453 probe also includes this header. Its group selector
-// is used only by the instantiated BCS pipe, after both headers are complete.
-#include "dsv41_ep_bcs.hpp"

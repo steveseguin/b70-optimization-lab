@@ -1,10 +1,10 @@
 {
-  "version": "v2.1k",
-  "wave": "Wave-21K",
-  "timestamp_utc": "2026-12-16T00:46:49+00:00",
+  "version": "v2.1l",
+  "wave": "Wave-21L",
+  "timestamp_utc": "2026-12-16T02:45:00+00:00",
   "commit": null,
   "date": "2026-12-16",
-  "latest_receipt": "docs/release-notes/arcane-v2.1k-deepseek41-1214-lossless-dual-q5k-shexp-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -768,6 +768,14 @@
       "version": "v2.1k",
       "wave": "Wave-21K",
       "timestamp_utc": "2026-12-16T00:46:49+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json",
+      "sha256": "e9c2938e05b0e341ffaed8c6dca8f73ae9f9da5524e0940ea72a61287e3ffbc5",
+      "version": "v2.1l",
+      "wave": "Wave-21L",
+      "timestamp_utc": "2026-12-16T02:45:00+00:00",
       "commit": null
     }
   ],
@@ -9314,6 +9322,422 @@
       "checks": {
         "golden_spec0_0ulp_parity": true
       }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/balanced",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "canon_mean_tok_s": 98.22
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/balanced/canon/code",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 108.55,
+        "decode_ms": 2358.42,
+        "prefill_ms": 131.25
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/balanced/canon/math",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 125.48,
+        "decode_ms": 2040.2,
+        "prefill_ms": 116.17
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/balanced/canon/prose",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 60.63,
+        "decode_ms": 4222.19,
+        "prefill_ms": 120.69
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/balanced/paris",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 119.19,
+        "prefill_ms": 56.85
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/balanced/prefill",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "p8192_ms": 6380.31,
+        "p8192_tok_s": 1283.95
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/lossless",
+      "model": null,
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "canon_mean_tok_s": 54.87
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/lossless/canon/code",
+      "model": null,
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "decode_tok_s": 60.14,
+        "decode_ms": 4256.65,
+        "prefill_ms": 378.82
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/lossless/canon/math",
+      "model": null,
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "decode_tok_s": 66.01,
+        "decode_ms": 3878.1,
+        "prefill_ms": 504.14
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/lossless/canon/prose",
+      "model": null,
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "decode_tok_s": 38.45,
+        "decode_ms": 6657.79,
+        "prefill_ms": 306.27
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_smoke/lossless/paris",
+      "model": null,
+      "cards": null,
+      "mode": "lossless",
+      "metrics": {
+        "decode_tok_s": 66.32,
+        "prefill_ms": 96.86
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/0",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "canon_mean_tok_s": 99.95
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/0/canon/code",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 110.36,
+        "decode_ms": 2319.75,
+        "prefill_ms": 129.08
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/0/canon/math",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 127.87,
+        "decode_ms": 2002.02,
+        "prefill_ms": 115.91
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/0/canon/prose",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 61.62,
+        "decode_ms": 4154.28,
+        "prefill_ms": 119.5
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/0/paris",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 115.56,
+        "prefill_ms": 59.32
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/0/prefill",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "p8192_ms": 6355.75,
+        "p8192_tok_s": 1288.91
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/1",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "canon_mean_tok_s": 98.38
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/1/canon/code",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 108.64,
+        "decode_ms": 2356.47,
+        "prefill_ms": 125.5
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/1/canon/math",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 126.01,
+        "decode_ms": 2031.52,
+        "prefill_ms": 115.58
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/1/canon/prose",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 60.49,
+        "decode_ms": 4232.26,
+        "prefill_ms": 120.56
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/1/paris",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 119.03,
+        "prefill_ms": 56.82
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/1/prefill",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "p8192_ms": 6333.83,
+        "p8192_tok_s": 1293.37
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/2",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "canon_mean_tok_s": 98.36
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/2/canon/code",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 108.67,
+        "decode_ms": 2355.83,
+        "prefill_ms": 125.8
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/2/canon/math",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 125.97,
+        "decode_ms": 2032.16,
+        "prefill_ms": 116.26
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/2/canon/prose",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 60.44,
+        "decode_ms": 4235.33,
+        "prefill_ms": 120.34
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/2/paris",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 118.94,
+        "prefill_ms": 56.88
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/2/prefill",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "p8192_ms": 6341.51,
+        "p8192_tok_s": 1291.81
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/3",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "canon_mean_tok_s": 100.04
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/3/canon/code",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 110.48,
+        "decode_ms": 2317.24,
+        "prefill_ms": 130.2
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/3/canon/math",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 128.0,
+        "decode_ms": 2000.07,
+        "prefill_ms": 116.25
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/3/canon/prose",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 61.65,
+        "decode_ms": 4152.38,
+        "prefill_ms": 119.78
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/3/paris",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "decode_tok_s": 121.54,
+        "prefill_ms": 56.02
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/arms/3/prefill",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "p8192_ms": 6360.79,
+        "p8192_tok_s": 1287.89
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json#/track_c_ep_bcs_measured_nogo/pull_only_balanced_abba_4arm/summary",
+      "model": null,
+      "cards": null,
+      "mode": "balanced",
+      "metrics": {
+        "p2048_off_ms": 1621.24,
+        "p2048_on_ms": 1604.74,
+        "p2048_off_tok_s": 1263.23,
+        "p2048_on_tok_s": 1276.22,
+        "p8192_off_ms": 6358.27,
+        "p8192_on_ms": 6337.67,
+        "p8192_off_tok_s": 1288.4,
+        "p8192_on_tok_s": 1292.59,
+        "canon_off_tok_s": 100.0,
+        "canon_on_tok_s": 98.37
+      },
+      "checks": {}
     }
   ],
   "multimodal": {
