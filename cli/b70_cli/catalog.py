@@ -375,8 +375,8 @@ def built_in_catalog() -> list[ModelEntry]:
             summary="DeepSeek-V4.1-Flash-1214 Unsloth UD-IQ2_XXS (v3.1) on native Xe2 Arcane (6x B70 EP=6, one sequence, FP16 KV "
                     "in every mode). 153.95 GiB GPU backbone (shards 00001..00005) + 188.83 GiB lossless --ple MXFP8 Engram "
                     "memory-mapped from NVMe, paired with DSpark (--spec 1..5, default 5).",
-            verified_tps="v2.1q / Wave-21Q (6x B70 EP=6, DSpark --spec 5): 50.21 lossless / 89.40 balanced tok/s mean decode "
-                         "(986.4 P256 / 992.6 P2048 / 963.2 P8192 Balanced prefill; 2.82 ms HostCache)",
+            verified_tps="v2.1r / Wave-21R (6x B70 EP=6, catalog dspark-Q8_0.gguf --spec 5): 51.37 lossless / 90.02 balanced tok/s mean decode "
+                         "(1,212.2 P256 / 1,277.9 P2048 / 1,233.3 P8192 Balanced prefill; 2.87 ms HostCache; lab BF16 DSpark.gguf: 51.30 / 89.48)",
             min_b70_cards=DEEPSEEK41_EP_CARDS,
             hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
             files=[
@@ -825,7 +825,7 @@ def _dsv41_total_size(primary: Path, ple_path: str | None) -> int:
     if not ple_path:
         return total
     try:
-        ple = Path(ple_path)
+        ple = Path(ple_path).expanduser()
         if not ple.is_file():
             return total
         if _SPLIT_SHARD_RE.search(ple.name) and ple.parent.resolve() == primary.parent.resolve():
@@ -895,9 +895,17 @@ def _complete_shard_set(primary: Path, files: list[ModelFileSpec]) -> bool:
     return True
 
 
-def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEntry]:
+def discover_models(
+    extra_dirs: list[str | Path] | None = None,
+    *,
+    allow_standalone_ple: str | None = None,
+) -> list[ModelEntry]:
     """Return all curated models (Tier 1 first) enriched with local install state + any extra local GGUFs."""
     entries = built_in_catalog()
+    standalone_ok = bool(
+        allow_standalone_ple and isinstance(allow_standalone_ple, str)
+        and Path(allow_standalone_ple).expanduser().is_file()
+    )
     search_dirs = get_model_search_dirs(extra_dirs)
     local_ggufs = _scan_local_ggufs(search_dirs)
     by_name: dict[str, list[Path]] = {}
@@ -906,7 +914,8 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
 
     matched_paths: set[str] = set()
     for entry in entries:
-        shards = [f for f in entry.files if f.role in ("shard", "engram")]
+        omit_engram = standalone_ok and entry.architecture in ("qwen4exp", DEEPSEEK41_ARCH)
+        shards = [f for f in entry.files if f.role == "shard" or (f.role == "engram" and not omit_engram)]
         for fspec in entry.files:
             if fspec.role != "main":
                 continue
@@ -927,8 +936,15 @@ def discover_models(extra_dirs: list[str | Path] | None = None) -> list[ModelEnt
                 entry.local_path = str(hit)
                 matched_paths.add(str(hit.resolve()))
                 entry.drafter_path, entry.vision_path = _gguf_sidecars(hit, entry.architecture, entry.files)
-                entry.ple_path = find_dsv41_engram_ple(hit) if entry.architecture == DEEPSEEK41_ARCH else None
-                entry.size_bytes = _dsv41_total_size(hit, entry.ple_path) if entry.architecture == DEEPSEEK41_ARCH else split_shard_total_bytes(hit)
+                entry.ple_path = (
+                    str(Path(allow_standalone_ple).expanduser()) if omit_engram
+                    else (find_dsv41_engram_ple(hit) if entry.architecture == DEEPSEEK41_ARCH else None)
+                )
+                entry.size_bytes = (
+                    _dsv41_total_size(hit, entry.ple_path)
+                    if entry.architecture == DEEPSEEK41_ARCH
+                    else split_shard_total_bytes(hit)
+                )
 
     # Add any other discovered local main GGUFs automatically as Tier 1 (if arch matches) or Tier 2
     for p in local_ggufs:
@@ -1048,7 +1064,12 @@ def _safetensors_dir_entry(p: Path) -> ModelEntry:
     )
 
 
-def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> ModelEntry:
+def resolve_model(
+    query: str,
+    extra_dirs: list[str | Path] | None = None,
+    *,
+    allow_standalone_ple: str | None = None,
+) -> ModelEntry:
     """Resolve a catalog ID, alias, local GGUF path, local safetensors checkpoint directory, or hf:org/repo:file."""
     p = Path(query).expanduser()
     if p.is_dir() and (p / "config.json").is_file() and any(
@@ -1064,7 +1085,16 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
         else:
             tier, engine, rel = 2, "llama-server", None
         drafter, vision = _gguf_sidecars(p, arch)
-        ple = find_dsv41_engram_ple(p) if arch == DEEPSEEK41_ARCH else None
+        standalone_ok = bool(
+            allow_standalone_ple and isinstance(allow_standalone_ple, str)
+            and arch in ("qwen4exp", DEEPSEEK41_ARCH)
+            and Path(allow_standalone_ple).expanduser().is_file()
+        )
+        ple = (
+            str(Path(allow_standalone_ple).expanduser())
+            if standalone_ok
+            else (find_dsv41_engram_ple(p) if arch == DEEPSEEK41_ARCH else None)
+        )
         return ModelEntry(
             id=p.stem.lower().replace("_", "-"),
             name=meta.get("name") or p.stem,
@@ -1081,7 +1111,11 @@ def resolve_model(query: str, extra_dirs: list[str | Path] | None = None) -> Mod
             release=rel,
         )
 
-    entries = discover_models(extra_dirs)
+    entries = (
+        discover_models(extra_dirs, allow_standalone_ple=allow_standalone_ple)
+        if allow_standalone_ple is not None
+        else discover_models(extra_dirs)
+    )
     q_low = query.strip().lower()
     for e in entries:
         if e.id.lower() == q_low or q_low in [a.lower() for a in e.aliases]:

@@ -252,6 +252,33 @@ def validate_mtp_weights(entry: ModelEntry, raw: str | None, *, backend: str | N
     return normalize_mtp_weights(raw)
 
 
+def _ple_has_engram_table(ple: Path, *, arch: str | None = None, strict: bool = False) -> bool:
+    if not ple.is_file() or ple.stat().st_size <= 0:
+        if strict:
+            raise FileNotFoundError(f"--ple sidecar file not found or empty: {ple}")
+        return False
+    if ple.suffix.lower() not in (".gguf", ".gguf_file"):
+        if strict:
+            raise ValueError(f"--ple expects a .gguf or .gguf_file sidecar: {ple}")
+        return False
+    try:
+        _, tensors = _gguf_tables([ple], frozenset())
+        shape, _, _ = _mapped_tensor(tensors, "per_layer_token_embd.weight")
+        if len(shape) != 2 or any(d <= 0 for d in shape):
+            raise ValueError(
+                f"--ple sidecar per_layer_token_embd.weight has shape {list(shape)}; expected 2D positive [cols, rows]"
+            )
+        if (arch or "").lower() == DEEPSEEK41_ARCH and shape[0] != 256:
+            raise ValueError(
+                f"--ple sidecar per_layer_token_embd.weight has shape {list(shape)}; expected [256, N]"
+            )
+        return True
+    except (OSError, ValueError, KeyError, struct.error) as exc:
+        if strict:
+            raise ValueError(f"Invalid --ple sidecar {ple.name}: {exc}") from None
+        return False
+
+
 def normalize_ple(raw: str | None) -> str | None:
     """Return the resolved path of an explicit --ple Engram/PLE sidecar (.gguf or .gguf_file), or None."""
     if raw is None:
@@ -274,7 +301,9 @@ def validate_ple(entry: ModelEntry, raw: str | None, *, backend: str | None = No
     arch = (entry.architecture or "").lower()
     if backend != "b70-universal" or arch not in ("qwen4exp", DEEPSEEK41_ARCH):
         raise ValueError(f"--ple requires qwen4exp or {DEEPSEEK41_ARCH} on b70-universal (got {entry.architecture!r} on {backend})")
-    return normalize_ple(raw)
+    norm = normalize_ple(raw)
+    _ple_has_engram_table(Path(norm), arch=arch, strict=True)
+    return norm
 
 
 def _validate_p2p_opt(p2p: str | None) -> str | None:
@@ -2143,18 +2172,6 @@ def _split_shards(path: Path) -> list[Path]:
     return [path.with_name(f"{path.name[:split.start()]}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1)]
 
 
-def _ple_has_engram_table(ple: Path) -> bool:
-    if not ple.is_file() or ple.stat().st_size <= 0:
-        return False
-    if ple.suffix.lower() not in (".gguf", ".gguf_file"):
-        return True
-    try:
-        with closing(_gguf_tensor_info(ple)) as tensors:
-            return any(name == b"per_layer_token_embd.weight" for name, _ in tensors)
-    except (OSError, ValueError, struct.error):
-        return False
-
-
 def _weight_bytes(
     entry: ModelEntry, notes: list[str], *, shards_out: list[Path] | None = None, ple_path: str | None = None,
 ) -> int | None:
@@ -2176,7 +2193,7 @@ def _weight_bytes(
     shards = _split_shards(path)
     count = len(shards)
     backbone_names = {s.filename for s in entry.files if s.role in ("main", "shard")}
-    valid_ple = bool(ple_path and _ple_has_engram_table(Path(ple_path)))
+    valid_ple = bool(ple_path and _ple_has_engram_table(Path(ple_path), arch=entry.architecture))
     replaced_by_ple = False
     for i, shard in enumerate(shards, start=1):
         if not shard.is_file():
@@ -2230,8 +2247,12 @@ def _weight_bytes(
 # Neither covers the target's runtime buffers, compressed KV cache or exchange region.
 _GGML_F32, _GGML_Q8_0, _GGML_BF16, _GGML_MXFP4 = 0, 8, 30, 39
 _GGML_BLOCKS = {  # type: (elements, bytes) per block, arcane/include/loaders/gguf.hpp
-    0: (1, 4), 1: (1, 2), 8: (32, 34), 10: (256, 84), 11: (256, 110), 13: (256, 176), 14: (256, 210),
-    16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 22: (256, 82), 30: (1, 2), 39: (32, 17),
+    0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24),
+    8: (32, 34), 9: (32, 36), 10: (256, 84), 11: (256, 110), 12: (256, 144),
+    13: (256, 176), 14: (256, 210), 15: (256, 292), 16: (256, 66), 17: (256, 74),
+    18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82),
+    23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8),
+    29: (256, 56), 30: (1, 2), 39: (32, 17), 40: (64, 36), 42: (64, 18), 43: (32, 33),
 }
 _DSV41_DENSE_TYPES = frozenset({8, 13, 14})                    # dense_type_ok: Q8_0, Q5_K, Q6_K
 _DSV41_EXPERT_TYPES = frozenset({10, 11, 16, 17, 18, 19, 22})  # dsv41_hits_iquant_supported

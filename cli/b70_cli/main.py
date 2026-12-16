@@ -49,6 +49,7 @@ from .planner import (
     parse_ctx_size,
     pick_free_port,
     start_worker,
+    validate_ple,
     stop_worker,
 )
 
@@ -329,7 +330,10 @@ def _is_local_model_path(query: str) -> bool:
 
 
 def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOptions | None = None):
-    entry = resolve_model(model_query)
+    ple = opts.ple if opts is not None else None
+    entry = resolve_model(model_query, allow_standalone_ple=ple) if ple is not None else resolve_model(model_query)
+    if ple is not None:
+        validate_ple(entry, ple)
     if entry.local_path:
         return entry
     size_str = _fmt_gb(entry.size_bytes) if entry.size_bytes else "unknown size"
@@ -344,7 +348,13 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
             raise SystemExit(1)
     if opts is None:
         return pull_model(entry)
-    return pull_model(entry, include_drafter=opts.use_drafter, include_vision=bool(opts.use_vision is True))
+    extra = {"ple_override": ple} if ple is not None else {}
+    return pull_model(
+        entry,
+        include_drafter=opts.use_drafter,
+        include_vision=bool(opts.use_vision is True),
+        **extra,
+    )
 
 
 def _stream_chat(base_url: str, model: str, messages: list[dict[str, str]], max_tokens: int = 512) -> tuple[str, dict[str, Any]]:
@@ -541,12 +551,15 @@ def cmd_pull(args: argparse.Namespace) -> int:
     if not args.model:
         raise SystemExit("Specify a model id (e.g. 'b70 pull inkling-2-mini') or pass --engine-only")
     entry = resolve_model(args.model)
+    ple = validate_ple(entry, getattr(args, "ple", None)) if getattr(args, "ple", None) is not None else None
+    extra = {"ple_override": ple} if ple is not None else {}
     pull_model(
         entry,
         models_dir=Path(args.models_dir) if args.models_dir else None,
         include_drafter=not args.no_drafter,
         include_vision=args.vision,
         include_engine=not args.no_engine,
+        **extra,
     )
     print(f"Ready: {entry.id} -> {entry.local_path}")
     return 0
@@ -555,7 +568,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
 def cmd_plan(args: argparse.Namespace) -> int:
     """Preview the worker command without starting a model or exposing its environment."""
     opts = _opts_from_args(args)
-    entry = resolve_model(args.model)
+    entry = resolve_model(args.model, allow_standalone_ple=opts.ple) if opts.ple is not None else resolve_model(args.model)
     plan = build_launch_plan(entry, opts)
     try:
         if plan.quality_warning:
@@ -1237,7 +1250,9 @@ def cmd_info(args: argparse.Namespace) -> int:
         raise ValueError("--ctx expects a positive token count, e.g. 8192 or 64k") from None
     ple = normalize_ple(getattr(args, "ple", None))
     opts = LaunchOptions(cards=_parse_cards(args.cards), ctx=ctx, quality=args.mode, use_vision="auto", ple=ple)
-    entry = resolve_model(args.model)
+    entry = resolve_model(args.model, allow_standalone_ple=ple) if ple is not None else resolve_model(args.model)
+    if ple is not None:
+        validate_ple(entry, ple)
     info = estimate_model_info(entry, opts)
     info["model"] = entry_to_dict(entry)
     cards = ",".join(map(str, info["cards"]))
@@ -1389,6 +1404,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--models-dir", default=None, help="Destination directory for GGUFs.")
     p_pull.add_argument("--no-drafter", action="store_true", help="Skip speculative drafter download.")
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
+    p_pull.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (skips downloading default Engram shard).")
     p_pull.add_argument("--no-engine", action="store_true", help="Skip engine plugin release download.")
     p_pull.add_argument("--engine-only", action="store_true", help="Install/update the Arcane engine bundle without downloading models.")
     p_pull.add_argument("--tarball", default=None, help="Stage a local release separately (requires --engine-only; select with B70_ENGINE_DIR).")

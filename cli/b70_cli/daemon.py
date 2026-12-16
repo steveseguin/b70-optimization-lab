@@ -30,6 +30,7 @@ from .planner import (
     _server_supports_flag,
     build_launch_plan,
     normalize_draft,
+    normalize_ple,
     parse_ctx_size,
     pick_free_port,
     preflight_mtp_weights_bundle,
@@ -502,7 +503,13 @@ class DaemonController:
         if type(use_vision) is not bool and use_vision != "auto":
             raise ValueError("use_vision must be a boolean or 'auto'")
 
-        entry = resolve_model(model_query)
+        raw_ple = payload.get("ple")
+        norm_ple = normalize_ple(raw_ple) if raw_ple is not None else None
+        entry = (
+            resolve_model(model_query, allow_standalone_ple=norm_ple)
+            if norm_ple is not None
+            else resolve_model(model_query)
+        )
         self._ensure_open()
         if not entry.local_path:
             raise FileNotFoundError(
@@ -1246,10 +1253,14 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     entry = resolve_model(str(payload.get("model") or ""))
+                    raw_ple = payload.get("ple")
+                    ple = validate_ple(entry, raw_ple) if raw_ple is not None else None
+                    extra = {"ple_override": ple} if ple is not None else {}
                     pull_model(
                         entry,
                         include_drafter=bool(payload.get("include_drafter", True)),
                         include_vision=bool(payload.get("include_vision", False)),
+                        **extra,
                     )
                     self._send_json(200, {"status": "pulled", "model": entry_to_dict(entry)})
                 except Exception as exc:

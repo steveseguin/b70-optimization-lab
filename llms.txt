@@ -46,7 +46,7 @@ Arcane v2.0 · Intel Arc Pro B70 · Lossless · mean prompt rates in tok/s
 ## Source builds and lab checks
 
 <!-- ARCANE_LIVE_DATA:START -->
-Arcane v2.1q · Wave-21Q · 2026-12-16 UTC
+Arcane v2.1r · Wave-21R · 2026-12-16 UTC
 <!-- ARCANE_LIVE_DATA:END -->
 
 The 7-TU source build links six model translation units with one host entry point. These checks cover individual changes. Keep them separate from the single-user sweep, and exclude prompt reuse and wide batches from cold single-user rates.
