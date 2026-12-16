@@ -734,14 +734,9 @@ Style genome (duotone-hixffp):
               <td><strong>293.8 Lossless</strong><br><small>347.5 Balanced · lossy</small></td>
             </tr>
             <tr>
-              <th scope="row"><a href="docs/release-notes/arcane-v2.0y-deepseek41-1214-topk-dpas-hc-fuse-receipts.json">DeepSeek-V4.1-Flash-1214</a><br><small>GSQ-RCO-IQ2_XXS + DSpark-BF16 · 6× EP=6 · Wave-20Y</small></th>
-              <td><strong>1,090.8</strong> Balanced<br><small>2,048 tok · 1,056.8 @ 8K<br>9.6 ms HostCache · 95.2 Lossless</small></td>
-              <td><strong>49.1 Lossless</strong><br><small>Lossy · <strong>98.2 Balanced</strong> (FP16 KV)<br>129.7 math · 98.3 code</small></td>
-            </tr>
-            <tr>
-              <th scope="row"><a href="docs/release-notes/arcane-v2.0k-deepseek41-kquant-prefill-1214-embd-receipts.json">DeepSeek-V4.1-Flash-1017</a><br><small>UD-IQ2_XXS + DSpark · 6× EP=6 · Wave-20K</small></th>
-              <td>667.9 Balanced<br><small>2,048 tok · 634.2 @ 8K<br>117.2 Lossless (256 tok)</small></td>
-              <td><strong>53.4 Lossless</strong> (code)<br><small>Lossy · 75.1 Balanced (FP16 KV)<br>v2.0 sweep: 42.5 / 69.5</small></td>
+              <th scope="row"><a href="docs/release-notes/arcane-v2.1m-deepseek41-1214-q5k-pf-v6-lossless-hits-mr-ux441-receipts.json">DeepSeek-V4.1-Flash-1214</a><br><small>GSQ-RCO-IQ2_XXS + DSpark-BF16 · 6× EP=6 · Wave-21M</small></th>
+              <td><strong>1,362.3</strong> Balanced<br><small>2,048 tok · <strong>1,383.3</strong> @ 8K<br>2.2 ms HostCache (717&times;)</small></td>
+              <td><strong>56.7 Lossless</strong><br><small>Lossy &middot; <strong>99.8 Balanced</strong> (FP16 KV)<br>127.7 math &middot; 110.2 code</small></td>
             </tr>
             <tr>
               <th scope="row"><a href="docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json">Ornith-1.5-35B-A3B</a><br><small>Q4_K_M + MTP=2 · lab</small></th>
@@ -849,8 +844,8 @@ b70 run inkling-2-mini</pre></div>
     <div id="lab-update">
       <!-- ARCANE_LIVE_DATA:headline -->
       <p class="lab-check">
-        <strong>Source build · Wave 21L</strong>
-        <a href="docs/release-notes/arcane-v2.1l-deepseek41-1214-mla-qtile-lossless-q5k-ep-bcs-receipts.json">Lab measurements</a>
+        <strong>Source build · Wave 21M</strong>
+        <a href="docs/release-notes/arcane-v2.1m-deepseek41-1214-q5k-pf-v6-lossless-hits-mr-ux441-receipts.json">Lab measurements</a>
       </p>
       <!-- /ARCANE_LIVE_DATA:headline -->
     </div>
@@ -889,8 +884,8 @@ b70 run inkling-2-mini</pre></div>
         <h3>Room for more context</h3>
         <ul>
           <li><strong>Qwen4</strong> uses hardware-MMU paged KV in 2 MiB pages. The lab checked 128K on four cards and 262,144 tokens (about 262K) on one. These are configured limits.</li>
-          <li><strong>DeepSeek-V4.1-Flash-1214 (748B, 6&times; B70 EP=6)</strong> reaches <strong>49.1 tok/s Lossless</strong> and <strong>98.2 tok/s Balanced</strong> (129.7 math / 98.3 code, FP16 KV) with <strong>1,090.8 tok/s</strong> P2048 / <strong>1,056.8 tok/s</strong> P8192 uncached prefill and 9.6 ms HostCache warm hits (<a href="docs/release-notes/arcane-v2.0y-deepseek41-1214-topk-dpas-hc-fuse-receipts.json">Wave-20Y</a>). Supports GSQ-RCO-IQ2_XXS, Unsloth UD-IQ2_XXS + lossless MXFP8 NVMe Engram (<code>--ple</code>), 7 Engram formats, DSpark-BF16 and <code>mmproj-BF16</code> vision.</li>
-          <li><strong>DeepSeek-V4.1-Flash-1017 (UD-IQ2_XXS)</strong> ran 42.5 Lossless / 69.5 Balanced in the v2.0 release sweep and reached <strong>75.1 Balanced</strong> (667.9 P2048, 53.4 Lossless code) in <a href="docs/release-notes/arcane-v2.0k-deepseek41-kquant-prefill-1214-embd-receipts.json">Wave-20K</a>, plus read 194,000 tokens in 302s in the earlier long-prompt run. <strong>DeepSeek-Coder-V2-Lite</strong> (<code>deepseek2</code>) is also supported on 1&times; B70 via FlashMLA.</li>
+          <li><strong>DeepSeek-V4.1-Flash-1214 (748B, 6&times; B70 EP=6)</strong> reaches <strong>56.7 tok/s Lossless</strong> and <strong>99.8 tok/s Balanced</strong> (127.7 math / 110.2 code, FP16 KV) with <strong>1,362.3 tok/s</strong> P2048 / <strong>1,383.3 tok/s</strong> P8192 uncached prefill and 2.2 ms HostCache warm hits (<a href="docs/release-notes/arcane-v2.1m-deepseek41-1214-q5k-pf-v6-lossless-hits-mr-ux441-receipts.json">Wave-21M</a>). Supports GSQ-RCO-IQ2_XXS, Unsloth UD-IQ2_XXS + lossless MXFP8 NVMe Engram (<code>--ple</code>), 7 Engram formats, DSpark-BF16 and <code>mmproj-BF16</code> vision.</li>
+          <li><strong>DeepSeek-Coder-V2-Lite</strong> (<code>deepseek2</code>) is also supported on 1&times; B70 via FlashMLA.</li>
           <li><a href="#long-tasks"><strong>ctxkeeper</strong></a> keeps older turns searchable outside the live window.</li>
         </ul>
         <div class="tier-link"><a href="downloads.html#context">Context tests &rarr;</a> &middot; <a href="own-runtime.html#deepseek-v41">Six-card run &rarr;</a></div>
@@ -1943,7 +1938,7 @@ b70 run inkling-2-mini</pre></div>
       <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a>
       <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a> <small class="mut">(same author)</small>
     </span>
-    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1l · Wave-21L · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+    <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.1m · Wave-21M · 2026-12-16 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
   </div>
 </footer>
 

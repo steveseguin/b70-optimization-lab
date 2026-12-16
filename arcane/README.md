@@ -163,6 +163,20 @@ If the loader reports a missing `.q_pack`, check that you have all shards of
 a compatible XeBit4 export. Renaming a `.weight` tensor cannot convert it.
 You can also use a compatible BF16 export or a supported Qwen4 GGUF checkpoint.
 
+**Qwen4 XeBit4 checkpoint directories.** The engine requires the matching
+n-gram PLE table at load time, even with drafting off. Put
+`ngram_int8_row128.bin` (about 20 GB) or `ngram_bf16.gguf` (about 41 GB)
+beside `config.json`, or pass `--ple <path>` to select the table explicitly.
+If both files are present, the loader prefers BF16. A mismatched table can
+silently degrade output quality and slow decoding by about 13%. The startup
+warning for an explicit `--ple` can only catch conflicts visible in the headers
+or model names. Check that the table belongs to your checkpoint.
+
+For native Qwen4 tokenization with `b70_engine` or `arcane_tokenizer` (without
+`--tokhelper`), keep `tiktoken.model` or a compatible `tokenizer.json` in the
+model directory. Arcane tries the JSON first and falls back to
+`tiktoken.model` if loading fails. `tokenizer_config.json` alone is insufficient.
+
 **Qwen4 wide context.** With multiple slots, Qwen4 uses dense attention.
 By default, the model's indexer top-k (usually 2,048 tokens) caps each slot.
 To try 8K per slot on builds with the
@@ -193,8 +207,8 @@ see the [CLI guide](../cli/README.md) and [argument parser](../cli/b70_cli/main.
 On eligible single-slot Qwen4 text requests with DC-GDN enabled, DFlash-2 uses
 [DDTree](src/models/qwen4_dflash2_host.hpp) by default to check branching draft
 paths. `B70_DDTREE=0` selects a single chain. Picture prompts use the chain.
-A separate Qwen4 `--ple FILE.gguf` supplies the n-gram embedding table independently
-of the drafter.
+Qwen4's `--ple <path>` selects the n-gram embedding table independently
+of the drafter. HF-directory XeBit4 checkpoints require this table at load time.
 
 ### Quality modes
 

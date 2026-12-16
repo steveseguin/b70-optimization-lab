@@ -378,21 +378,43 @@ public:
     std::vector<float> scores;
 
     static GGUFTokenizer from_gguf(const std::string& path) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (fs::is_directory(path, ec)) {
+            const fs::path root(path);
+            // Follow HF cache symlinks, but distinguish dangling links and stat failures from absence.
+            auto probe = [&](const fs::path& file, std::string& issue) {
+                ec.clear();
+                if (fs::is_regular_file(file, ec)) return true;
+                if (!ec) issue = "is not a regular file";
+                else if (ec != std::errc::no_such_file_or_directory) issue = "cannot be checked: " + ec.message();
+                else if (fs::is_symlink(fs::symlink_status(file, ec))) issue = "is a dangling symlink";
+                return false;
+            };
+            std::string json_issue, model_issue;
+            const bool has_tokenizer_json = probe(root / "tokenizer.json", json_issue);
+            const bool has_tiktoken_model = probe(root / "tiktoken.model", model_issue);
+            if (!has_tokenizer_json && !has_tiktoken_model && json_issue.empty() && model_issue.empty())
+                throw std::runtime_error("GGUFTokenizer: directory missing tokenizer.json and tiktoken.model: " + path);
+            if (!has_tiktoken_model && model_issue.empty()) model_issue = "is missing";
+            if (has_tokenizer_json) {
+                try {
+                    return from_hf_dir(path);
+                } catch (const std::exception& e) {
+                    if (!has_tiktoken_model)
+                        throw std::runtime_error("GGUFTokenizer: tokenizer.json is present but failed to load (" +
+                                                 std::string(e.what()) + "), tiktoken.model " + model_issue + ": " + path);
+                }
+            }
+            // A failed JSON load may already have populated IDs and token tables. Start fresh.
+            if (has_tiktoken_model) return from_tiktoken_dir(path);
+            if (json_issue.empty()) json_issue = "is missing";
+            throw std::runtime_error("GGUFTokenizer: tokenizer.json " + json_issue +
+                                     ", tiktoken.model " + model_issue + ": " + path);
+        }
+        if (ec) throw std::runtime_error("GGUFTokenizer: cannot inspect " + path + ": " + ec.message());
         GGUFTokenizer tok;
         tok.init_gpt2_tables();
-        std::error_code ec;
-        if (std::filesystem::is_directory(path, ec)) {
-            const std::filesystem::path root(path);
-            if (std::filesystem::is_regular_file(root / "tokenizer.json", ec)) {
-                tok.load_from_hf_dir(path);
-                return tok;
-            }
-            if (std::filesystem::is_regular_file(root / "tiktoken.model", ec)) {
-                tok.load_tiktoken_model(path);
-                return tok;
-            }
-            throw std::runtime_error("GGUFTokenizer: directory missing tokenizer.json and tiktoken.model: " + path);
-        }
         tok.load_from_gguf(path);
         return tok;
     }
@@ -1983,10 +2005,12 @@ private:
 
         // Read optional chat_template.jinja & config.json / generation_config.json
         std::error_code ec;
+        ec.clear();
         if (fs::is_regular_file(root / "chat_template.jinja", ec)) {
             std::ifstream tf((root / "chat_template.jinja").string(), std::ios::binary);
             chat_template.assign((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
         }
+        ec.clear();
         if (fs::is_regular_file(root / "config.json", ec)) {
             const JsonVal cfg_j = parse_json_file((root / "config.json").string());
             const JsonVal& tc = cfg_j.find("text_config") ? *cfg_j.find("text_config") : cfg_j;
@@ -1994,6 +2018,7 @@ private:
             if (const JsonVal* v = tc.find("eos_token_id"); v && v->is_int()) eos_id = static_cast<int32_t>(v->as_int());
             if (const JsonVal* v = tc.find("pad_token_id"); v && v->is_int()) pad_id = static_cast<int32_t>(v->as_int());
         }
+        ec.clear();
         if (fs::is_regular_file(root / "generation_config.json", ec)) {
             const JsonVal gc = parse_json_file((root / "generation_config.json").string());
             if (const JsonVal* ev = gc.find("eos_token_id")) {
@@ -2046,10 +2071,12 @@ private:
                     ++cur.p;
                 }
             } else {
+                const char* start = cur.p;
                 while (cur.p < cur.end && *cur.p != ',' && *cur.p != '}' && *cur.p != ']' &&
                        *cur.p != ' ' && *cur.p != '\t' && *cur.p != '\r' && *cur.p != '\n') {
                     ++cur.p;
                 }
+                if (cur.p == start) throw std::runtime_error("tokenizer.json expected a value");
             }
         };
 
@@ -2191,6 +2218,12 @@ private:
             cur.skip_ws();
             if (cur.p < cur.end && *cur.p == ',') { ++cur.p; cur.skip_ws(); }
         }
+
+        if (cur.p == cur.end) throw std::runtime_error("tokenizer.json unterminated root object");
+        ++cur.p;
+        cur.skip_ws();
+        if (cur.p != cur.end) throw std::runtime_error("tokenizer.json trailing data");
+        if (vocab_entries.empty()) throw std::runtime_error("tokenizer.json empty vocab in " + tj_path.string());
 
         int32_t max_id = -1;
         if (qwen35_unicode_ && !(has_nfc && has_qwen35_split && has_bpe)) {
@@ -2360,6 +2393,7 @@ private:
         tiktoken_mode_ = true;
 
         std::error_code ec;
+        ec.clear();
         if (fs::is_regular_file(root / "chat_template.jinja", ec)) {
             std::ifstream tf((root / "chat_template.jinja").string(), std::ios::binary);
             chat_template.assign((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
@@ -2382,6 +2416,7 @@ private:
             }
             return checked_id(id);
         };
+        ec.clear();
         if (fs::is_regular_file(root / "config.json", ec)) {
             const JsonVal cfg_j = parse_json_file((root / "config.json").string());
             const JsonVal& tc = cfg_j.find("text_config") ? *cfg_j.find("text_config") : cfg_j;
@@ -2395,6 +2430,7 @@ private:
             if (const JsonVal* v = tc.find("eos_token_id"); v && v->is_int()) eos_id = (v->as_int() == -1) ? -1 : checked_id(v->as_int());
             if (const JsonVal* v = tc.find("pad_token_id"); v && v->is_int()) pad_id = (v->as_int() == -1) ? -1 : checked_id(v->as_int());
         }
+        ec.clear();
         if (fs::is_regular_file(root / "generation_config.json", ec)) {
             const JsonVal gc = parse_json_file((root / "generation_config.json").string());
             if (const JsonVal* ev = gc.find("eos_token_id")) {
@@ -2443,6 +2479,7 @@ private:
 
         // Parse special tokens from tokenizer_config.json added_tokens_decoder
         std::unordered_map<int32_t, std::string> added_specials;
+        ec.clear();
         if (fs::is_regular_file(root / "tokenizer_config.json", ec)) {
             const JsonVal tcj = parse_json_file((root / "tokenizer_config.json").string());
             if (const JsonVal* atd = tcj.find("added_tokens_decoder"); atd && atd->is_obj()) {

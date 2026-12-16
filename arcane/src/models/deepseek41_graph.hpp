@@ -67,11 +67,13 @@
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_dsv41_hc.hpp"
 #include "xe2_dsv41_moe.hpp"
+#include "deepseek41_moe_hits.hpp"
 #include "xe2_dsv41_lossless_shexp.hpp"
+#include "deepseek41_lossless_hits_mr.hpp"
 #include "xe2_dsv41_lossless_q5k.hpp"
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
-#include "deepseek41_moe_hits.hpp"
 #include "deepseek41_prefill_fast.hpp"
+#include "xe2_dsv41_q5k_prefill_v6.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_dsv41_mla_dpas.hpp"
@@ -116,6 +118,19 @@ inline constexpr int kEngramCols = 24, kEngramWidth = 256, kEngramIn = kEngramCo
 inline constexpr int kEngramOut = (kHc + 1) * kEmbd;
 inline constexpr int kSwa = 128, kTopKRows = 512, kCandBlock = 8, kCandTopKBlocks = 2048, kCandSource = 20;
 inline constexpr int kDefaultChunk = 512, kMaxChunk = 512;
+
+// Wave-21M Card-5 cold-DRAM ABBA ratios, summed over 1..6 hits for each pass.
+inline constexpr double lossless_hits_mr_speedup(uint32_t wtype, dsv41_lossless_hits_mr::Pass pass) noexcept {
+    const bool gate_up = pass == dsv41_lossless_hits_mr::Pass::gate_up;
+    switch (wtype) {
+        case GGML_IQ1_M:   return gate_up ? 1.7411 : 1.6529;
+        case GGML_IQ1_S:   return gate_up ? 1.8871 : 1.6701;
+        case GGML_IQ2_XS:  return gate_up ? 1.0701 : 1.2072;
+        case GGML_IQ2_XXS: return gate_up ? 0.9557 : 1.0327;
+        default:           return 0.0;
+    }
+}
+
 constexpr int prefill_width(int requested, int capacity) noexcept {
     return requested > 0 ? std::clamp(requested, 1, capacity) : capacity;
 }
@@ -477,11 +492,13 @@ class DeepSeek41Graph final : public ModelGraph {
     bool q5k_prefill_v3_ = env_flag("B70_DSV41_Q5K_PREFILL_V3", true);
     bool q5k_prefill_v4_ = env_flag("B70_DSV41_Q5K_PREFILL_V4", true);
     bool q5k_prefill_v5_ = env_flag("B70_DSV41_Q5K_PREFILL_V5", true);
+    bool q5k_prefill_v6_ = env_flag("B70_DSV41_Q5K_PREFILL_V6", true);
     bool lossless_strided_woa_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA", true);
     bool lossless_strided_woa_1l_ = env_flag("B70_DSV41_LOSSLESS_STRIDED_WOA_1L", true);
     bool lossless_dual_shexp_ = true;
     bool lossless_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_DUAL_QKV", true);
     bool lossless_q5k_mr_ = env_flag("B70_DSV41_LOSSLESS_Q5K_MR", true);
+    bool lossless_hits_mr_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR", true);
     bool hc_dpas_mix_ = env_flag("B70_DSV41_HC_DPAS_MIX", true);
     bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool q5k_decode_exact_order_ = env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);
@@ -1808,7 +1825,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "mla_splitk=%d mla_h64=%d w21a_gu_nt2=%d ep_prepack=%d ep_early_sm=%d "
                      "q5k_dual_sh_v4=%d rms_pack_fuse=%d f32_dpas=%d f32_dpas_slm=%d q5k_v5=%d ep_pf_peer_first=%d ep_vec4_comb=%d "
                      "hc_dpas_mix=%d ll_woa_1l=%d lossless_dual_shexp=%d "
-                     "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d\n",
+                     "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d lossless_hits_mr=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1835,7 +1852,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_dual_sh_v4_), int(rms_pack_fuse_), int(f32_dpas_), int(f32_dpas_slm_),
                      int(q5k_prefill_v5_), int(ep_comm->prefill_peer_first_enabled()),
                      int(ep_comm->vec4_combine_enabled()), int(hc_dpas_mix_), int(lossless_strided_woa_1l_),
-                     int(lossless_dual_shexp_), int(mla_qtile_), int(lossless_dual_qkv_), int(lossless_q5k_mr_));
+                     int(lossless_dual_shexp_), int(mla_qtile_), int(lossless_dual_qkv_), int(lossless_q5k_mr_),
+                     int(q5k_prefill_v6_), int(lossless_hits_mr_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -2008,6 +2026,15 @@ private:
 
     bool try_project_q5k_buf(sycl::queue& q, const DevWeight& w, const sycl::half* x_hf, const float* sx,
                              float* y, int M) const {
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+        namespace v6 = dsv41_q5k_v6;
+        // Dense V6 reads only the packed halves. The input sums may still be needed by another projection.
+        if (q5k_prefill_v6_ && v6::q5k_v6_cfg(w.N, w.K, 1, M) != 0 && can_project_q5k(w, M) &&
+            q.is_in_order() && v6::valid_v6_io(w.ptr, x_hf, y, nullptr, nullptr, M, w.N, w.K, 1, w.K, w.N)) {
+            v6::launch_dsv41_q5k_v6_c2(q, w.ptr, x_hf, y, nullptr, nullptr, M, w.N, w.K, 1, w.K, w.N);
+            return true;
+        }
+#endif
         return dsv41_prefill_fast::try_launch_dsv41_q5k_prefill_fp16(
             q, w.ptr, x_hf, sx, y, M, w.N, w.K, q5k_prefill_v2_, q5k_prefill_v3_, q5k_prefill_v4_, q5k_prefill_v5_);
     }
@@ -2081,18 +2108,31 @@ private:
             return;
         }
         if (can_woa_q5k_pf(wo_a, M)) {
-            const bool can_wo_b = can_project_q5k(wo_b, M);
-            // Fused wo_a reads attention sums while writing cat sums. Keep the former
-            // in rk.attn (when mla_packed) or after the FP16 rows in rk.q so the two surfaces never overlap.
+            // Keep attention sums after the packed rows for the V2-V5 fallback.
             static_assert(sizeof(sycl::half) * 2 == sizeof(float) && kQDim / 2 + kQDim / 32 <= kQDim &&
                           ((kQDim / 2) * sizeof(float)) % 64 == 0);
-            float* attn_sx = mla_packed
-                ? (rk.attn + size_t(M) * (kQDim / 2))
-                : (can_wo_b ? rk.q + size_t(M) * (kQDim / 2) : rk.q5k_sx);
+            float* attn_sx = (mla_packed ? rk.attn : rk.q) + size_t(M) * (kQDim / 2);
             if (!mla_packed) pf::launch_pack_f32_to_fp16_sum(q, attn, attn_hf, attn_sx, M, kQDim);
+            // Require a valid packed handoff in both directions before omitting the FP32 cat.
+            const bool can_wo_b = wo_b.K == kOCat && wo_b.N == kEmbd && can_project_q5k(wo_b, M) &&
+                pf::valid_q5k_io(wo_b.ptr, wo_b.nbytes, rk.q5k_hf, rk.q5k_sx, out, M, kOCat, kEmbd) &&
+                pf::valid_q5k_io(wo_a.ptr, wo_a.nbytes, attn_hf, attn_sx, nullptr, M, kQDim, kOCat,
+                                 rk.q5k_hf, rk.q5k_sx);
+            bool woa_v6 = false;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+            namespace v6 = dsv41_q5k_v6;
+            if (q5k_prefill_v6_ && can_wo_b && q.is_in_order() &&
+                v6::q5k_v6_cfg(kOLora, kOGroupIn, kOGroups, M) != 0 &&
+                v6::valid_v6_io(wo_a.ptr, attn_hf, nullptr, rk.q5k_hf, rk.q5k_sx,
+                                M, kOLora, kOGroupIn, kOGroups, kQDim, kOCat)) {
+                v6::launch_dsv41_q5k_v6_c2(q, wo_a.ptr, attn_hf, nullptr, rk.q5k_hf, rk.q5k_sx,
+                                           M, kOLora, kOGroupIn, kOGroups, kQDim, kOCat);
+                woa_v6 = true;
+            }
+#endif
             const bool skip_cat_f32 = can_wo_b &&
-                (q5k_prefill_v2_ || q5k_prefill_v3_ || q5k_prefill_v4_ || q5k_prefill_v5_);
-            if (pf::try_launch_dsv41_q5k_grouped_woa_fp16(q, wo_a.ptr, attn_hf, attn_sx,
+                (woa_v6 || q5k_prefill_v2_ || q5k_prefill_v3_ || q5k_prefill_v4_ || q5k_prefill_v5_);
+            if (woa_v6 || pf::try_launch_dsv41_q5k_grouped_woa_fp16(q, wo_a.ptr, attn_hf, attn_sx,
                                                           skip_cat_f32 ? nullptr : cat,
                                                           can_wo_b ? rk.q5k_hf : nullptr,
                                                           can_wo_b ? rk.q5k_sx : nullptr, M, q5k_prefill_v2_,
@@ -2589,19 +2629,40 @@ private:
                     cur_rank_padded_[size_t(rank)] += pad;
                     ++hp.launches_gate_up;
                 };
+                namespace mr = dsv41_lossless_hits_mr;
+                const auto use_mr = [&](uint32_t wtype, mr::Pass pass) {
+                    return lossless_hits_mr_ && mr::supported_format(wtype) &&
+                           mr::eligible(wtype, pass, lossless_hits_mr_speedup(wtype, pass));
+                };
+                const bool mr_gate_up = use_mr(e.gate.type, mr::Pass::gate_up);
+                const bool mr_down = fuse_down && use_mr(e.down.type, mr::Pass::down);
+                const auto launch_gate_up = [&](const Dsv41HitPack36& pack, int slice) {
+                    record_slice_hist(pack, slice);
+                    if (mr_gate_up && mr::try_launch_dsv41_routed_hits_gate_up_clamp(
+                            q, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
+                            x, rk.ex_a_batch, pack, slice, M, kLocalExperts, kFf, kEmbd, b.clamp_exp,
+                            group_routed_hits, uniform_cnt_hits)) return;
+                    launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
+                        e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, slice, M, kLocalExperts, kFf, kEmbd,
+                        b.clamp_exp, group_routed_hits, uniform_cnt_hits);
+                };
+                const auto launch_down = [&](const Dsv41HitPack36& pack, int slice, float* dst,
+                                             const uint16_t* out_slots = nullptr, int out_rows = 0) {
+                    if (hits_hist) ++hist_for(M).launches_down_fused;
+                    if (mr_down && mr::try_launch_dsv41_routed_hits_down_scale(
+                            q, e.down.type, e.down.ptr, e.down.expert_bytes, rk.ex_a_batch, dst, pack, slice,
+                            kLocalExperts, kEmbd, kFf, group_routed_hits, uniform_cnt_hits, out_slots, out_rows)) return;
+                    launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
+                        rk.ex_a_batch, dst, pack, slice, kLocalExperts, kEmbd, kFf,
+                        group_routed_hits, uniform_cnt_hits, out_slots, out_rows);
+                };
                 if (global_group_hits_ && group_routed_hits && fuse_down && n_hits > kDsv41HitPackMax &&
                     dsv41_fast::build_global_grouped_moe_plan(hits, n_hits, M, kLocalExperts, global_moe_plan_)) {
                     for (int si = 0; si < global_moe_plan_.n_slices; ++si) {
                         const auto& sl = global_moe_plan_.slices[size_t(si)];
                         const Dsv41HitPack36 pack = sl.to_hit_pack();
-                        record_slice_hist(pack, sl.n_hits);
-                        launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
-                            e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, sl.n_hits, M, kLocalExperts,
-                            kFf, kEmbd, b.clamp_exp, group_routed_hits, uniform_cnt_hits);
-                        if (hits_hist) ++hist_for(M).launches_down_fused;
-                        launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
-                            rk.ex_a_batch, out, pack, sl.n_hits, kLocalExperts, kEmbd, kFf,
-                            group_routed_hits, uniform_cnt_hits, sl.out_slots, n_hits);
+                        launch_gate_up(pack, sl.n_hits);
+                        launch_down(pack, sl.n_hits, out, sl.out_slots, n_hits);
                     }
                     record_rank_time();
                     return;
@@ -2616,15 +2677,9 @@ private:
                         pack.local_expert[j] = uint16_t(h.local_expert);
                         pack.weight[j] = h.weight;
                     }
-                    record_slice_hist(pack, slice);
-                    launch_dsv41_routed_hits_gate_up_clamp(q, e.gate.type, e.gate.ptr, e.gate.expert_bytes,
-                        e.up.ptr, e.up.expert_bytes, x, rk.ex_a_batch, pack, slice, M, kLocalExperts, kFf, kEmbd,
-                        b.clamp_exp, group_routed_hits, uniform_cnt_hits);
+                    launch_gate_up(pack, slice);
                     if (fuse_down) {
-                        if (hits_hist) ++hist_for(M).launches_down_fused;
-                        launch_dsv41_routed_hits_down_scale(q, e.down.type, e.down.ptr, e.down.expert_bytes,
-                            rk.ex_a_batch, out + size_t(base) * kEmbd, pack, slice, kLocalExperts, kEmbd, kFf,
-                            group_routed_hits, uniform_cnt_hits);
+                        launch_down(pack, slice, out + size_t(base) * kEmbd);
                     } else {
                         // Block 0 uses Q2_K down. Scale all slices together below.
                         for (int j = 0; j < slice; ++j) {
@@ -3527,7 +3582,7 @@ public:
                       q5k_dec_bit | fp16_comb_bit | dual_sh_bit | dspark_q8p_bit | moe_ksplit_bit |
                       moe_m16_all_bit | moe_dec_ksplit_bit | dual_qkv_bit | dual_sh_pf_bit | moe_w20w_pf_bit |
                       topk_dpas_bit | mla_splitk_bit | mla_h64_bit | moe_gu_nt2_bit | f32_dpas_bit |
-                      f32_dpas_slm_bit | hc_dpas_mix_bit | mla_qtile_bit;
+                      f32_dpas_slm_bit | hc_dpas_mix_bit | mla_qtile_bit | (uint32_t(q5k_prefill_v6_ ? 1u : 0u) << 25);
         k.has_df2 = dspark_on();                         // DSpark rings are part of the snapshot
         k.decode_wire_req = dspark_on() ? dspark_k_ : 0;
         // DSpark uses bits 0..2, Balanced prefill switches bits 4..7, width bits 8..17.

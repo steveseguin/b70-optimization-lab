@@ -22,6 +22,7 @@
 #include "tokenizer_pipe.hpp"
 #include "platform.hpp"
 #include "dense_prefix_ckpt.hpp"
+#include "ple_compat_check.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -2334,6 +2335,7 @@ int main(int argc, char** argv) {
             if (!handoff.key || std::strcmp(key, handoff.key) != 0) unset_env_var(key);
         if (handoff.key && !set_env_var(handoff.key, vision_path.c_str()))
             throw std::runtime_error("failed to pass --vision path to model factory");
+        if (!ple_path.empty()) b70::ple_compat_check(model_path, ple_path);
         b70::UniversalEngine eng(model_path, cards, max_ctx, q8_kv, slots, ple_path, mtp_draft, mtp_adaptive,
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,
