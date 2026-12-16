@@ -1,0 +1,209 @@
+{
+  "wave": "Wave-21T (Z168) — Unsloth DeepSeek-V4.1-Flash-1214 Balanced Q8_0_P/Q6_K Decode Fusion + 0-ULP Q8_0 Lossless Fusion + First-Class Speed Mode (top-5/6) & Ramp256 Causal-Cone",
+  "version": "v2.1t",
+  "label": "arcane-v2.1t",
+  "timestamp_utc": "2026-12-16T18:48:00Z",
+  "status": "ok",
+  "summary": "Unsloth DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (v3.1) + --ple lossless MXFP8 NVMe Engram + dspark-Q8_0 (k=5, 6x B70 EP=6, ctx=32768 kv=f16): 100% 0-ULP Lossless GGML_Q8_0 decode fusion + Ramp256 Causal-Cone (0/1/1/0 ABBA: +8.49% decode from 51.61->55.99 tok/s, 58.97 code / 72.91 math / 36.09 prose / 60.93 paris64; Lossless P4096 +10.58% 101.37->112.09 tok/s, all 0-ULP identical); Balanced UNSLOTH_BAL_DECODE + Ramp256 (0/1/1/0 ABBA: P8192 +8.20% 1,424.31->1,541.06 tok/s, P16384 +6.36% 1,633.05->1,736.89 tok/s, P8192 decode +3.19% 117.41->121.16, P16384 decode +2.94% 120.20->123.73, Arm-1/warm canonical mean 91.54-91.90 vs 89.68 tok/s); First-class --mode speed compiled default top-5/6 p_min=0.30 (94.47-94.59 tok/s mean, 105.82-106.18 code, 127.59 math exact golden, 1,628.14-1,628.70 P8192 prefill / 131.02-131.14 P8192 decode; optional --speed-topk 5 --speed-delta 0.15 hits 113.49 code / 94.94 mean / 1,672.77 P8192); O mode 2->0->1->2->0 round-trip 0-ULP restored; HostCache P8192 mode isolation verified (2.49 ms in Speed); 0 kernel spills across 4,136 .ze_info kernels; TOTAL_NEW_GPU_FAULTS=0.",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "9251874a0e0bb8fa4284bc839391bd588e7cc8af",
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "bytes": 177563192,
+    "sha256": "8d0f121af85354cf2c2e50854931585221e62ebe643805a02413be06ab816684",
+    "ze_info_zebins": 52,
+    "ze_info_total_kernels": 4136,
+    "ze_info_total_mem_spills": 0,
+    "tu_coupling_violations": 0
+  },
+  "model": {
+    "target": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+    "ple": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+    "draft_q8_0": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+    "cards": "0,1,2,3,4,5",
+    "ep": 6,
+    "ctx": 32768,
+    "kv": "f16",
+    "spec": 5
+  },
+  "tracks": {
+    "track_a_unsloth_bal_decode": {
+      "status": "pass",
+      "author": "Claude Opus 5.5 (xhigh) + Codex Astra 6.3 (xhigh) diff audit",
+      "files": [
+        "arcane/src/models/deepseek41_unsloth_bal_decode.hpp",
+        "arcane/tests/test_dsv41_w21t_unsloth_bal_decode_gpu.cpp",
+        "arcane/tests/test_dsv41_w21t_unsloth_bal_decode_gpu.py"
+      ],
+      "env_flags": {
+        "B70_DSV41_UNSLOTH_BAL_DECODE": 1
+      },
+      "card4_gate": "2/2 OK in 46.276s (96/96 parity: 81/80 exact_vs_base, deterministic=96, row0_invariant=96; wo_a_q8p 1.208-1.443x, wo_a_q6k_xmx 1.308-1.720x, dual_qkv_q8p 1.065-1.087x, dual_shexp_swiglu_q8p 1.051-1.067x; bad_spills=0, faults=0)"
+    },
+    "track_b_lossless_q8_decode": {
+      "status": "pass",
+      "author": "Kimi k3.1-pro-highspeed + Codex Astra 6.3 (xhigh) diff audit",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q8_0.hpp",
+        "arcane/src/models/deepseek41_lossless_hits_mr.hpp",
+        "arcane/tests/test_dsv41_w21t_lossless_unsloth_gpu.cpp",
+        "arcane/tests/test_dsv41_w21t_lossless_unsloth_gpu.py"
+      ],
+      "env_flags": {
+        "B70_DSV41_LOSSLESS_Q8_MR": 1,
+        "B70_DSV41_LOSSLESS_Q8_DUAL_QKV": 0
+      },
+      "card5_gate": "5/5 OK in 64.12s (600/600 GPU 0-ULP, 69,120 CPU/ASan/UBSan checks, 104 kernels grf=128 simd=16 spill=0; Q8_0 1.6549x agg: wo_a 1.89-5.10x, Dual-Shexp 1.42-2.69x, multi-row wq_b 1.34x / wo_b 1.16x / sh_down 1.08x; IQ2_S/IQ3_XXS/IQ2_XXS HitSlm held disabled below 1.05x gate)"
+    },
+    "track_c_speed_mode_and_ramp256": {
+      "status": "pass",
+      "author": "Codex Astra 6.3 (high) + Step-2/3 dsv41_ep skip_zero_weights & top-5/6 p_min=0.30 tuning",
+      "files": [
+        "arcane/include/runtime/deepseek41_speed_cone.hpp",
+        "arcane/include/runtime/dsv41_ep.hpp",
+        "arcane/src/models/deepseek41_dspark.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tools/b70_engine.cpp",
+        "arcane/serve/universal_server.py",
+        "cli/b70_cli/planner.py",
+        "arcane/tests/test_dsv41_w21t_speed_cone_cpu.cpp"
+      ],
+      "env_flags": {
+        "B70_DSV41_SPEED_TOPK_DEFAULT": 5,
+        "B70_DSV41_DSPARK_SPEED_PMIN_DEFAULT": 0.3,
+        "B70_DSV41_CONE_RAMP256": 1
+      },
+      "cpu_and_cli_gate": "4,349,844/4,349,844 C++ -O2 & ASan/UBSan checks PASS; 977,627/977,627 Causal-Cone oracle checks PASS; 2,460/2,460 dspark verify-cap checks PASS; 352 CLI tests OK; 135 universal_server tests OK"
+    }
+  },
+  "live_6xb70_ep6": {
+    "status": "pass",
+    "cards": "6x",
+    "total_new_gpu_faults": 0,
+    "lossless_q8_mr_ramp256_abba_0110": {
+      "status": "pass",
+      "mode": "lossless",
+      "exact_0ulp_all_arms": true,
+      "off_mean_tok_s": 51.61,
+      "on_mean_tok_s": 55.99,
+      "arm0_mean_tok_s": 51.74,
+      "arm1_mean_tok_s": 55.93,
+      "arm2_mean_tok_s": 56.04,
+      "arm3_mean_tok_s": 51.47,
+      "delta_pct": 8.49,
+      "off_code_tok_s": 54.38,
+      "on_code_tok_s": 58.97,
+      "off_math_tok_s": 67.38,
+      "on_math_tok_s": 72.91,
+      "off_prose_tok_s": 33.07,
+      "on_prose_tok_s": 36.09,
+      "off_paris64_tok_s": 56.1,
+      "on_paris64_tok_s": 60.93,
+      "p4096_off_tok_s": 101.37,
+      "p4096_on_tok_s": 112.09,
+      "p4096_delta_pct": 10.58,
+      "p4096_sha16": "ef5377f1a7d5ec89",
+      "golden_sha16": {
+        "code": "302b8a2d713ae412",
+        "math": "5f428559cf001e2b",
+        "prose": "ad3cea267461d582",
+        "paris64": "365a909b9d81f82b"
+      }
+    },
+    "balanced_unsloth_dec_ramp256_abba_0110": {
+      "status": "pass",
+      "mode": "balanced",
+      "exact_0ulp_prefill_sha16": true,
+      "off_mean_tok_s": 89.68,
+      "arm0_mean_tok_s": 89.8,
+      "arm1_mean_tok_s": 91.9,
+      "arm2_mean_tok_s": 87.96,
+      "arm3_mean_tok_s": 89.56,
+      "warm_mean_tok_s": 91.54,
+      "warm_code_tok_s": 96.91,
+      "warm_math_tok_s": 122.97,
+      "warm_prose_tok_s": 54.73,
+      "off_p8192_tok_s": 1424.31,
+      "on_p8192_tok_s": 1541.06,
+      "p8192_delta_pct": 8.2,
+      "off_p8192_dec_tok_s": 117.41,
+      "on_p8192_dec_tok_s": 121.16,
+      "p8192_sha16": "f7fefaf16e9c305b",
+      "off_p16384_tok_s": 1633.05,
+      "on_p16384_tok_s": 1736.89,
+      "p16384_delta_pct": 6.36,
+      "off_p16384_dec_tok_s": 120.2,
+      "on_p16384_dec_tok_s": 123.73,
+      "p16384_sha16": "46a893edb78c66c5",
+      "note": "Arm 2 code/math/prose experienced an NVMe Engram page-cache wait spike (494.5 ms vs 56.5 ms in Arm 1) immediately following P16384; P8192 decode (+3.19%) and P16384 decode (+2.94%) matched across Arm 1 & Arm 2, and warm post-O-mode Balanced reproduced 91.54 tok/s."
+    },
+    "speed_mode": {
+      "status": "pass",
+      "mode": "speed",
+      "default_topk5_pmin030_verified": {
+        "topk": 5,
+        "delta": 0,
+        "p_min": 0.3,
+        "mean_tok_s": 94.47,
+        "code_tok_s": 105.82,
+        "math_tok_s": 127.59,
+        "prose_tok_s": 50.01,
+        "paris64_tok_s": 85.68,
+        "p8192_pf_tok_s": 1628.14,
+        "p8192_dec_tok_s": 131.14,
+        "math_matches_golden_0ulp": true
+      },
+      "sweep_candidates": {
+        "s1_topk5_delta0_pmin030": {
+          "mean_tok_s": 94.59,
+          "code_tok_s": 106.18,
+          "math_tok_s": 127.59,
+          "prose_tok_s": 49.99,
+          "paris64_tok_s": 85.61,
+          "p8192_pf_tok_s": 1628.7,
+          "p8192_dec_tok_s": 131.02
+        },
+        "s2_topk5_delta015_pmin035": {
+          "mean_tok_s": 94.94,
+          "code_tok_s": 113.49,
+          "math_tok_s": 114.58,
+          "prose_tok_s": 56.74,
+          "paris64_tok_s": 86.86,
+          "p8192_pf_tok_s": 1672.77,
+          "p8192_dec_tok_s": 132.12
+        },
+        "s3_topk4_delta0_pmin040": {
+          "mean_tok_s": 79.63,
+          "code_tok_s": 99.65,
+          "math_tok_s": 84.03,
+          "prose_tok_s": 55.22,
+          "paris64_tok_s": 86.69,
+          "p8192_pf_tok_s": 1705.36,
+          "p8192_dec_tok_s": 133.95
+        }
+      }
+    },
+    "contract_gates": {
+      "status": "pass",
+      "o_mode_2_0_1_2_0": {
+        "lossless0_tok_s": 59.28,
+        "balanced_tok_s": 96.91,
+        "speed_tok_s": 104.99,
+        "lossless_rt_tok_s": 59.44,
+        "code_sha16": "302b8a2d713ae412",
+        "exact_0ulp_restored": true
+      },
+      "hostcache_p8192_isolation": {
+        "m1_cold_ms": 5795.75,
+        "m1_hot_ms": 6.09,
+        "m1_hot_restored": 8192,
+        "m2_cold_ms": 4801.55,
+        "m2_cold_restored": 0,
+        "m2_hot_ms": 2.49,
+        "m2_hot_restored": 8192,
+        "m0_cold_ms": 64949.99,
+        "m0_cold_restored": 0
+      }
+    }
+  }
+}

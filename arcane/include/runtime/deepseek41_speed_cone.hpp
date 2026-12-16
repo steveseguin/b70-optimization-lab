@@ -11,12 +11,14 @@
 
 namespace b70::dsv41_speed_cone {
 
-inline constexpr float kDsparkPMinSpeed = 0.20f;
+inline constexpr float kDsparkPMinSpeed = 0.30f;
 
-// Resolve once at startup, including for later O mode 2. The CLI uses 0 for all slots.
-inline int speed_topk(int requested = -1) noexcept {
+// Resolve once at startup, including for later O mode 2. Default to top-5 on 6-slot packets
+// (`deepseek41` kTopK=6) and top-6 on 8-slot packets; 0 keeps all `slots`.
+inline int speed_topk(int requested = -1, int slots = 6) noexcept {
+    const int cap = std::clamp(slots, 4, 8);
     if (requested < 0) {
-        requested = 6;
+        requested = (cap <= 6) ? 5 : 6;
         if (const char* s = std::getenv("B70_DSV41_SPEED_TOPK"); s && *s) {
             const char* end = s + std::char_traits<char>::length(s);
             int value;
@@ -24,11 +26,11 @@ inline int speed_topk(int requested = -1) noexcept {
             if (result.ec == std::errc{} && result.ptr == end && value >= 0) requested = value;
         }
     }
-    return requested == 0 ? 8 : std::clamp(requested, 4, 8);
+    return requested == 0 ? cap : std::clamp(requested, 4, cap);
 }
 
 // One router row, in selection order (bias affects ranking, so do not re-sort by weight).
-// Pass the actual stride: EP6 currently selects six, an eight-slot packet can keep up to eight.
+// Pass the actual stride: EP6 selects six (`deepseek41` kTopK=6), an eight-slot packet can keep up to eight.
 // The returned prefix is the live hit list. Leave valid IDs in the fixed-width packet and zero
 // the discarded weights. Invalid rows return 0 without modifying the packet.
 inline int prune_dsv41_speed_top6(const std::int32_t* ids, float* weights, int slots,
@@ -41,7 +43,7 @@ inline int prune_dsv41_speed_top6(const std::int32_t* ids, float* weights, int s
         total += weights[i];
     }
     const int floor = std::clamp(min_keep, 4, slots);
-    int keep = std::clamp(speed_topk(topk), floor, slots);
+    int keep = std::clamp(speed_topk(topk, slots), floor, slots);
     if (speed_delta > 0 && std::isfinite(speed_delta)) {
         const float cutoff = weights[0] - speed_delta;
         while (keep > floor && weights[keep - 1] < cutoff) --keep;

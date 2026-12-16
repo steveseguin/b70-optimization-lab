@@ -2687,12 +2687,13 @@ class DeepSeek41ServingTest(unittest.TestCase):
         self.assertIn("deepseek41", server.FP16_KV_ONLY_ARCHS)
         for mode, kv, expected in ((None, None, ("lossless", "f16")), ("lossless", None, ("lossless", "f16")),
                                    ("balanced", None, ("balanced", "f16")), ("balanced", "f16", ("balanced", "f16")),
+                                   ("speed", None, ("speed", "f16")), ("speed", "f16", ("speed", "f16")),
                                    (None, "f16", ("lossless", "f16"))):
             with self.subTest(mode=mode, kv=kv):
                 self.assertEqual(server.resolve_mode_kv(mode, kv, "deepseek41"), expected)
         for mode, kv, message in (("balanced", "q8_0", "refuses --kv q8_0"), ("lossless", "q8", "refuses --kv q8"),
-                                  (None, "q8_0", "16-bit KV"), ("speed", None, "--mode speed is not implemented"),
-                                  ("speed", "f16", "lossless or balanced")):
+                                  ("speed", "q8", "refuses --kv q8"), (None, "q8_0", "16-bit KV"),
+                                  ("ultra", None, "is not implemented")):
             with self.subTest(mode=mode, kv=kv), self.assertRaisesRegex(ValueError, message):
                 server.resolve_mode_kv(mode, kv, "deepseek41")
 
@@ -2701,6 +2702,9 @@ class DeepSeek41ServingTest(unittest.TestCase):
         self.assertEqual((kwargs["mode"], kwargs["kv"]), ("balanced", "f16"))
         self.assertEqual(kwargs["card_groups"], ["0,1,2,3,4,5"])
         self.assertIn("deepseek41: --mode balanced keeps FP16 KV", err)
+        kwargs, err = self._spawn_kwargs(*self.SIX, "--mode", "speed")
+        self.assertEqual((kwargs["mode"], kwargs["kv"]), ("speed", "f16"))
+        self.assertIn("deepseek41: --mode speed keeps FP16 KV", err)
         kwargs, _ = self._spawn_kwargs(*self.SIX, "--quality", "balanced", "--kv", "f16")
         self.assertEqual((kwargs["mode"], kwargs["kv"]), ("balanced", "f16"))
         kwargs, err = self._spawn_kwargs(*self.SIX)
@@ -2717,7 +2721,7 @@ class DeepSeek41ServingTest(unittest.TestCase):
         for bad, message in (
             ([*self.SIX, "--mode", "balanced", "--kv", "q8_0"], "refuses --kv q8_0"),
             ([*self.SIX, "--kv", "q8"], "refuses --kv q8"),
-            ([*self.SIX, "--mode", "speed"], "lossless or balanced"),
+            ([*self.SIX, "--mode", "speed", "--kv", "q8"], "refuses --kv q8"),
             (["--card", "0"], "exactly 6 cards"),
             (["--cards", "0,1,2,3"], "EP=6"),
             (["--replica-cards", "0,1,2;3,4,5"], "exactly 6 cards"),

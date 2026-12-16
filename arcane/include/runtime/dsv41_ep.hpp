@@ -338,7 +338,8 @@ struct Ep6RoutePlan {
 // expert_ids / weights are [M, kTopK] row-major. Hits keep (m, k) iteration order inside each rank, so
 // duplicate experts and several hits of one token on one rank are preserved as separate slots.
 inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float* weights, int M,
-                                         const Ep6BlockPlacement* place = nullptr) {
+                                         const Ep6BlockPlacement* place = nullptr,
+                                         bool skip_zero_weights = false) {
     if (M < 1) throw std::invalid_argument("build_ep6_route_plan: M must be >= 1");
     if (!expert_ids || !weights) throw std::invalid_argument("build_ep6_route_plan: null ids or weights");
     Ep6RoutePlan plan;
@@ -366,6 +367,7 @@ inline Ep6RoutePlan build_ep6_route_plan(const int32_t* expert_ids, const float*
             if (id < 0 || id >= kTotalExperts)
                 throw std::invalid_argument("build_ep6_route_plan: expert id " + std::to_string(id) +
                                             " outside [0, 384) at token " + std::to_string(m));
+            if (skip_zero_weights && weights[i] == 0.0f) continue;
             const int rank = place ? place->rank_of[id] : id / kExpertsPerRank;
             const int local = place ? place->local_of[id] : id % kExpertsPerRank;
             plan.rank_hits[static_cast<size_t>(rank)].push_back(EpRankHit{m, k, local, weights[i]});
@@ -542,6 +544,7 @@ inline const char* ep_p2p_mode_name(EpP2pMode m) noexcept {
 // (rank, hit_idx) entries encoded as (rank & 7u) | (hit_idx << 3).
 inline constexpr int kDirectCombineMaxSlots = 96;
 inline constexpr int kGpuRouteMaxSlots = 36;
+inline constexpr uint16_t kEmptyDirectSlot = 0xFFFFu;
 
 // The low three bits select a rank. The remaining 13 bits address hits 0..8191.
 inline bool ep6_direct_hits_readable(const Ep6RoutePlan& plan, int owner, const bool* peer_ok) noexcept {
@@ -575,6 +578,7 @@ inline Ep6RoutePlan ep6_gather_plan_from_slots(const uint16_t* map, int M, int t
     for (int m = 0; m < M; ++m) {
         for (int k = 0; k < top_k; ++k) {
             const uint16_t e = map[size_t(m) * top_k + k];
+            if (e == kEmptyDirectSlot) continue;
             auto& hits = plan.rank_hits.at(e & 7u);
             if (hits.size() != size_t(e >> 3)) throw std::logic_error("EP6 gather: inconsistent hit order");
             hits.push_back({m, k, 0, 0.f});
@@ -592,6 +596,7 @@ inline bool check_ep6_ptr_inputs(const Wire* const (&ptrs)[kEpRanks], const uint
     std::array<size_t, kEpRanks> rows{};
     for (size_t s = 0; s < slots; ++s) {
         const uint16_t e = map[s];
+        if (e == kEmptyDirectSlot) continue;
         const int r = int(e & 7u);
         const size_t h = size_t(e >> 3);
         if (r >= kEpRanks || h >= slots) throw std::invalid_argument("EP6 pointer combine: invalid rank or hit");
@@ -912,6 +917,7 @@ struct Dsv41EpDirectCombineKernel {
         const size_t base = m * TopK;
         const auto load = [&](size_t slot_idx) -> Value {
             const uint16_t e = slot_map.get(static_cast<int>(slot_idx));
+            if (e == kEmptyDirectSlot) return Value(0.0f);
             const int r = int(e & 7u);
             const Wire* pr = r == 0 ? p0 : r == 1 ? p1 : r == 2 ? p2 : r == 3 ? p3 : r == 4 ? p4 : p5;
             return detail::load_ep_hit<Vec4>(pr, size_t(e >> 3) * stride + d);
@@ -945,6 +951,7 @@ inline sycl::event launch_direct_combine(
     const int n_slots = M * TopK;
     for (int s = 0; s < n_slots; ++s) {
         const uint16_t e = slot_map.get(s);
+        if (e == kEmptyDirectSlot) continue;
         const int r = int(e & 7u);
         detail::require(r >= 0 && r < kEpRanks, "EP6 direct combine: rank outside [0, 6)");
         const auto* pr = rank_ptrs[r];
@@ -998,6 +1005,7 @@ struct Dsv41EpDirectCombinePtrKernel {
         const size_t base = m * TopK;
         const auto load = [&](size_t slot_idx) -> Value {
             const uint16_t e = slot_map[slot_idx];
+            if (e == kEmptyDirectSlot) return Value(0.0f);
             const int r = int(e & 7u);
             const Wire* pr = r == 0 ? p0 : r == 1 ? p1 : r == 2 ? p2 : r == 3 ? p3 : r == 4 ? p4 : p5;
             return detail::load_ep_hit<Vec4>(pr, size_t(e >> 3) * stride + d);
@@ -1983,10 +1991,11 @@ public:
                                            const float* host_weights, Fn&& run_local_experts, const float* owner_shexp_dev,
                                            float* owner_out_dev, OnOwnerReady&& on_owner_ready,
                                            PrepareRank&& prepare_local_experts, const Ep6BlockPlacement* place = nullptr,
-                                           bool fp16_x_pull = false, bool fp16_out_combine = false) {
+                                           bool fp16_x_pull = false, bool fp16_out_combine = false,
+                                           bool skip_zero_weights = false) {
         return exchange_impl<kTopK, true>(owner_rank, M, owner_norm_x_dev, host_ids, host_weights, run_local_experts,
                                     owner_shexp_dev, owner_out_dev, on_owner_ready, prepare_local_experts, place,
-                                    fp16_x_pull, fp16_out_combine);
+                                    fp16_x_pull, fp16_out_combine, skip_zero_weights);
     }
 
     // With B70_DSV41_DRAFT_ACTIVATION_SPAN=1 / B70_DSV41_EP_ACTIVATION_SPAN=1, a direct peer callback must not read x rows
@@ -2096,6 +2105,9 @@ public:
             }
             const size_t row = static_cast<size_t>(kEmbd) * sizeof(float);
             auto& qo = q(owner_rank);
+            const size_t expect_hits = static_cast<size_t>(last_exchange_M_) * static_cast<size_t>(last_exchange_topk_);
+            if (static_cast<size_t>(last_exchange_plan_.total_hits()) < expect_hits)
+                qo.memset(gather, 0, expect_hits * row);
             for (int r = 0; r < kEpRanks; ++r) {
                 const auto& hits = last_exchange_plan_.rank_hits[r];
                 if (hits.empty()) continue;
@@ -2365,7 +2377,8 @@ private:
                                float* owner_out_dev, OnOwnerReady& on_owner_ready,
                                PrepareRank& prepare_local_experts,
                                const Ep6BlockPlacement* place = nullptr,
-                               bool fp16_x_pull = false, bool fp16_out_combine = false) {
+                               bool fp16_x_pull = false, bool fp16_out_combine = false,
+                               bool skip_zero_weights = false) {
         static_assert(TopK == kTopK || TopK == kDsparkTopK);
         wait_gpu_route_pending();
         const bool pre_match = overlap_ && preexport_x_ && (preexported_phase_ == (ex_phase_ ^ 1)) &&
@@ -2389,7 +2402,8 @@ private:
                             !ranges_overlap_bytes(owner_out_dev, nb, owner_shexp_dev, owner_shexp_dev ? nb : 0),
                         "EP6 exchange: output overlaps norm_x or shexp");
         Ep6RoutePlan plan = TopK == kDsparkTopK ? build_dspark_ep6_route_plan(host_ids, host_weights, M)
-                                                : build_ep6_route_plan(host_ids, host_weights, M, place);
+                                                : build_ep6_route_plan(host_ids, host_weights, M, place,
+                                                                       skip_zero_weights);
         const size_t slots = static_cast<size_t>(M) * TopK;
         const bool large = slots > kDirectCombineMaxSlots;
         const bool can_direct = direct_combine_ && (!large || large_direct_combine_) &&
@@ -2488,6 +2502,8 @@ private:
         const bool early_map = early_slotmap_ && needs_map;
         auto* d_slot_map = reinterpret_cast<uint16_t*>(own(owner_rank) + off_gather_[ph]);
         const auto pack_host_map = [&] {
+            if (static_cast<size_t>(plan.total_hits()) < slots)
+                std::fill_n(host_slot_map_.data(), slots, kEmptyDirectSlot);
             pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) { host_slot_map_[size_t(slot)] = e; });
         };
         const auto upload_map = [&] {
@@ -2574,6 +2590,8 @@ private:
                     };
                     if (!large) {
                         EpDirectSlotMap96 slot_map{};
+                        if (static_cast<size_t>(plan.total_hits()) < slots)
+                            for (size_t s = 0; s < slots; ++s) slot_map.set(int(s), kEmptyDirectSlot);
                         pack_ep6_direct_slots<TopK>(plan, [&](int slot, uint16_t e) { slot_map.set(slot, e); });
                         return launch_direct_combine<TopK, HalfWire>(
                             qo, ptr_for(0), ptr_for(1), ptr_for(2), ptr_for(3), ptr_for(4), ptr_for(5),
@@ -2606,6 +2624,7 @@ private:
                 // Only the staged path reuses recv within this phase. Peer hit rows
                 // remain immutable through the final owner combine fence.
                 uint8_t* gather = own(owner_rank) + off_gather_[ph];
+                if (static_cast<size_t>(plan.total_hits()) < slots) qo.memset(gather, 0, slots * row);
                 for (int r = 0; r < kEpRanks; ++r) {
                     const auto& hits = plan.rank_hits[r];
                     if (hits.empty()) continue;

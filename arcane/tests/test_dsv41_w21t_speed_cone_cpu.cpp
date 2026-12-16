@@ -1,5 +1,5 @@
 // Wave-21T Track C. Standalone CPU tests, no model or SYCL headers.
-#include "../src/models/deepseek41_speed_cone.hpp"
+#include "../include/runtime/deepseek41_speed_cone.hpp"
 
 #include <array>
 #include <cstdio>
@@ -7,7 +7,7 @@
 
 namespace {
 using namespace b70::dsv41_speed_cone;
-static_assert(kDsparkPMinSpeed == 0.20f);
+static_assert(kDsparkPMinSpeed == 0.30f);
 int checks = 0, errors = 0;
 
 void check(bool ok, int line) {
@@ -26,6 +26,13 @@ void test_prune() {
     CHECK(w[6] == 0 && w[7] == 0 && w[0] > original[0]);
     CHECK(std::abs(std::accumulate(w.begin(), w.end(), 0.0) - 1.5) < 1e-6);
     CHECK(std::abs(w[0] / w[1] - 1.5f) < 1e-6f);
+
+    // 6-slot EP6 packets default to top-5 unless overridden.
+    w = original;
+    CHECK(prune_dsv41_speed_top6(ids, w.data(), 6) == 5);
+    CHECK(w[5] == 0 && w[6] == original[6]);
+    w = original;
+    CHECK(prune_dsv41_speed_top6(ids, w.data(), 6, 0) == 6 && w == original);
 
     // The threshold is inclusive. Keep selection order even if bias reorders raw weights.
     w = original;
@@ -46,20 +53,22 @@ void test_prune() {
     CHECK(prune_dsv41_speed_top6(ids, w.data(), 8, 4, .1f, 99) == 8 && w == original);
     for (float delta : {-1.0f, INFINITY, NAN})
         CHECK(prune_dsv41_speed_top6(ids, w.data(), 8, 8, delta) == 8 && w == original);
-    CHECK(prune_dsv41_speed_top6(ids, w.data(), 6) == 6 && w == original);
-    CHECK(prune_dsv41_speed_top6(ids, w.data(), 6, 5, 0, 4, false) == 5);
-    CHECK(w[5] == 0 && w[6] == original[6]);  // no writes into the next EP6 row
-    CHECK(speed_topk(0) == 8);
+    w = original;
+    CHECK(prune_dsv41_speed_top6(ids, w.data(), 6, 4, 0, 4, false) == 4);
+    CHECK(w[4] == 0 && w[6] == original[6]);  // no writes into the next EP6 row
+    CHECK(speed_topk() == 5 && speed_topk(0) == 6);
+    CHECK(speed_topk(-1, 8) == 6 && speed_topk(0, 8) == 8);
     for (const char* invalid : {"", "abc", "7x", "-1", "99999999999999"}) {
         setenv("B70_DSV41_SPEED_TOPK", invalid, 1);
-        CHECK(speed_topk() == 6);
+        CHECK(speed_topk() == 5 && speed_topk(-1, 8) == 6);
     }
     setenv("B70_DSV41_SPEED_TOPK", "2", 1);
-    CHECK(speed_topk() == 4 && speed_topk(7) == 7);
-    setenv("B70_DSV41_SPEED_TOPK", "5", 1);
+    CHECK(speed_topk() == 4 && speed_topk(7) == 6 && speed_topk(7, 8) == 7);
+    setenv("B70_DSV41_SPEED_TOPK", "4", 1);
     w = original;
-    CHECK(prune_dsv41_speed_top6(ids, w.data(), 8) == 5);
+    CHECK(prune_dsv41_speed_top6(ids, w.data(), 6) == 4);
     unsetenv("B70_DSV41_SPEED_TOPK");
+    CHECK(speed_topk() == 5);
 
     w = original;
     CHECK(prune_dsv41_speed_top6(nullptr, w.data(), 8) == 0);

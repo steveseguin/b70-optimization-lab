@@ -14,7 +14,7 @@
 #define B70_GGUF_METADATA_ONLY
 #include "../src/engine.hpp"
 #undef B70_GGUF_METADATA_ONLY
-#include "../src/models/deepseek41_speed_cone.hpp"
+#include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "../src/models/model_factories.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "tp_p2p_ink_host.hpp"
@@ -1470,8 +1470,8 @@ int main(int argc, char** argv) {
                 "                    speed   : balanced + MoE top-k pruning (--speed-topk; default 6, but every expert\n"
                 "                              while DFlash-2 drafts) + relaxed speculative acceptance within\n"
                 "                              --speed-delta nats of the target argmax (default 1.50); lossy\n"
-                "                    deepseek41 speed keeps FP16 KV, with DSpark p_min=0.20 and routed expert pruning\n"
-                "                              (top-k 4..8, capped by router width, default 6, 0 = all; delta is\n"
+                "                    deepseek41 speed keeps FP16 KV, with DSpark p_min=0.30 and routed expert pruning\n"
+                "                              (top-k 4..8, capped by router width, default 5 on deepseek41, 6 otherwise, 0 = all; delta is\n"
                 "                              a router weight gap, default 0 = off). Can change tokens.\n"
                 "                    an explicit --kv wins over the mode's KV; --kv q8_0 without --mode means balanced\n"
                 "                    Inkling-2 always uses FP16 KV. On one sequence, balanced/speed enable FP16 NVFP4\n"

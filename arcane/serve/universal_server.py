@@ -2742,10 +2742,10 @@ def validate_p2p_mode(p2p: str | None) -> None:
 # Wave-18H: architectures whose b70_engine keeps a 16-bit KV cache in every mode. A balanced launch without --kv must
 # not default them to Q8_0 (b70_engine refuses an explicit Q8_0 KV for them), and /health must report f16.
 FP16_KV_ONLY_ARCHS = ("deepseek41",)
-# DeepSeek-V4.1-Flash: one engine expert-parallel over exactly six cards (EP=6), one sequence, lossless or balanced
-# (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
+# DeepSeek-V4.1-Flash: one engine expert-parallel over exactly six cards (EP=6), one sequence, lossless, balanced,
+# or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
 DEEPSEEK41_EP_CARDS = 6
-DEEPSEEK41_MODES = ("lossless", "balanced")
+DEEPSEEK41_MODES = ("lossless", "balanced", "speed")
 DSPARK_SPEC_MAX = 5
 
 
@@ -2764,7 +2764,7 @@ def gguf_architecture(model_path: str | Path) -> str:
 def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[str, str]:
     """Effective (--mode, --kv) for b70_engine: f16 for lossless, q8 for balanced/speed, and --kv q8 alone means
     balanced. An FP16-KV-only architecture keeps f16 in every mode and refuses an explicit Q8_0 KV; DeepSeek-V4.1
-    runs lossless or balanced (it has no speed tier)."""
+    runs lossless, balanced, or speed."""
     eff_kv = "q8" if kv == "q8_0" else kv
     if arch in FP16_KV_ONLY_ARCHS:
         if eff_kv == "q8":
@@ -2772,7 +2772,7 @@ def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[s
                              "(drop --kv or pass --kv f16)")
         eff_mode = mode or "lossless"
         if arch == "deepseek41" and eff_mode not in DEEPSEEK41_MODES:
-            raise ValueError(f"deepseek41 (DeepSeek-V4.1-Flash) runs --mode lossless or balanced with FP16 KV; "
+            raise ValueError(f"deepseek41 (DeepSeek-V4.1-Flash) runs --mode lossless, balanced, or speed with FP16 KV; "
                              f"--mode {eff_mode} is not implemented")
         return eff_mode, "f16"
     eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")

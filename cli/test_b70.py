@@ -2290,13 +2290,13 @@ class TestWave8vServeRecoveryAndDispatch(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertIn(f" mode={mode} ", r.stdout)
                     self.assertIn(" kv=f16 ", r.stdout)
-                    self.assertEqual(" topk=6 delta=0" in r.stdout, mode == "speed")
+                    self.assertEqual(" topk=5 delta=0" in r.stdout, mode == "speed")
             r = self._dispatch(binary, gguf, *six, "--mode", "speed", "--draft", str(draft),
-                               "--speed-topk", "5", "--speed-delta", "0.125",
-                               extra_env={"B70_DSV41_SPEED_TOPK": "4"})
+                               "--speed-topk", "4", "--speed-delta", "0.125",
+                               extra_env={"B70_DSV41_SPEED_TOPK": "5"})
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn(" spec=5 mode=speed ", r.stdout)
-            self.assertIn(" topk=5 delta=0.125 dspark_p_min_default=0.20", r.stdout)
+            self.assertIn(" topk=4 delta=0.125 dspark_p_min_default=0.30", r.stdout)
             for args, spec in ((["--draft", str(draft)], 5), (["--draft", str(draft), "--spec", "1"], 1),
                                (["--draft", str(draft), "--spec", "5"], 5)):
                 with self.subTest("accepted", args=args):

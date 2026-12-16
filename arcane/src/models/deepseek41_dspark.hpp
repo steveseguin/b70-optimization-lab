@@ -33,6 +33,7 @@
 // Host memory (15 GiB host): one 16 MiB pageable stage per loader thread, every copy waited before the stage is
 // reused, page cache dropped per chunk and once more per tensor after all six readers finish. No pinned memory.
 
+#include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "deepseek41_verify_width.hpp"
 
 #include <array>
@@ -58,26 +59,39 @@ public:
 
     ConfidenceStats(int depth, bool enabled,
                     const char* p_min = std::getenv("B70_DSV41_DSPARK_PMIN"),
-                    const char* lossless_p_min = std::getenv("B70_DSV41_DSPARK_LOSSLESS_PMIN"))
+                    const char* lossless_p_min = std::getenv("B70_DSV41_DSPARK_LOSSLESS_PMIN"),
+                    const char* speed_p_min = std::getenv("B70_DSV41_DSPARK_SPEED_PMIN"))
         : depth_(depth), enabled_(enabled),
           balanced_cutoff_(dsv41_verify_width::resolve_p_min_for_mode(true, p_min, lossless_p_min)),
-          lossless_cutoff_(dsv41_verify_width::resolve_p_min_for_mode(false, p_min, lossless_p_min)) {
+          lossless_cutoff_(dsv41_verify_width::resolve_p_min_for_mode(false, p_min, lossless_p_min)),
+          speed_cutoff_(
+              (speed_p_min && *speed_p_min)
+                  ? dsv41_verify_width::parse_confidence_cutoff(
+                        speed_p_min, dsv41_speed_cone::kDsparkPMinSpeed,
+                        "DeepSeek41: B70_DSV41_DSPARK_SPEED_PMIN must be in [0, 1]")
+                  : ((p_min && *p_min) ? dsv41_verify_width::resolve_p_min_for_mode(true, p_min, lossless_p_min)
+                                       : dsv41_speed_cone::kDsparkPMinSpeed)) {
         if (depth < 1 || depth > MaxDepth) throw std::invalid_argument("DSpark: invalid confidence depth");
     }
 
     // The graph calls this only on attach or after a successful layout transition.
-    void set_balanced_mode(bool balanced) noexcept { balanced_ = balanced; }
+    void set_quality_mode(int mode) noexcept { mode_ = (mode == 2) ? 2 : (mode == 1 ? 1 : 0); }
+    void set_balanced_mode(bool balanced) noexcept { set_quality_mode(balanced ? 1 : 0); }
     bool enabled() const noexcept { return enabled_; }
-    float cutoff(bool balanced) const noexcept { return balanced ? balanced_cutoff_ : lossless_cutoff_; }
-    float effective_p_min() const noexcept { return cutoff(balanced_); }
+    float cutoff_for_mode(int mode) const noexcept {
+        return mode == 2 ? speed_cutoff_ : (mode == 1 ? balanced_cutoff_ : lossless_cutoff_);
+    }
+    float cutoff(bool balanced) const noexcept { return cutoff_for_mode(balanced ? 1 : 0); }
+    float effective_p_min() const noexcept { return cutoff_for_mode(mode_); }
     const Counts& lifetime() const noexcept { return lifetime_; }
-    const Counts& mode(bool balanced) const noexcept { return modes_[balanced]; }
+    const Counts& mode_counts(int m) const noexcept { return modes_[size_t(std::clamp(m, 0, 2))]; }
+    const Counts& mode(bool balanced) const noexcept { return modes_[balanced ? 1 : 0]; }
 
     // Sample the full pre-cutoff tail. Rejected blocks count as width zero with no samples.
     void observe_draft(int proposed, int sampled, const float* scores) noexcept {
         if (!enabled_ || proposed < 0 || proposed > sampled || sampled > depth_ || (sampled && !scores)) return;
         // Keep lifetime floating-point sums in their original order across mode changes.
-        for (Counts* c : {&lifetime_, &modes_[balanced_]}) {
+        for (Counts* c : {&lifetime_, &modes_[size_t(mode_)]}) {
             ++c->draft_calls;
             c->proposed += uint64_t(proposed);
             ++c->hist[size_t(proposed)];
@@ -91,7 +105,7 @@ public:
     // A skipped verify has no observation. A JSON cap can leave just the anchor (0, 0).
     void observe_accepted(int verified, int accepted) noexcept {
         if (!enabled_ || verified < 0 || verified > depth_ || accepted < 0 || accepted > verified) return;
-        for (Counts* c : {&lifetime_, &modes_[balanced_]}) {
+        for (Counts* c : {&lifetime_, &modes_[size_t(mode_)]}) {
             ++c->observations;
             c->verified += uint64_t(verified);
             c->accepted += uint64_t(accepted);
@@ -109,13 +123,14 @@ public:
         // Preserve the original record byte-for-byte for existing receipt parsers.
         std::fprintf(out, "[DeepSeek41] DSpark conf_stats: drafts=%llu", ull(lifetime_.draft_calls));
         print_details(out, lifetime_, false);
-        for (bool balanced : {false, true}) {
-            const Counts& c = mode(balanced);
+        static constexpr const char* kModeNames[3] = {"lossless", "balanced", "speed"};
+        for (int m : {0, 1, 2}) {
+            const Counts& c = mode_counts(m);
             if (!c.draft_calls && !c.observations) continue;
             char value[32]{};
-            std::to_chars(value, value + sizeof(value) - 1, cutoff(balanced));
+            std::to_chars(value, value + sizeof(value) - 1, cutoff_for_mode(m));
             std::fprintf(out, "[DeepSeek41] DSpark conf_stats_mode: mode=%s cutoff=%s draft_calls=%llu"
-                         " proposed=%llu verified=%llu accepted=%llu", balanced ? "balanced" : "lossless",
+                         " proposed=%llu verified=%llu accepted=%llu", kModeNames[m],
                          value, ull(c.draft_calls), ull(c.proposed), ull(c.verified), ull(c.accepted));
             print_details(out, c, true);
         }
@@ -148,10 +163,10 @@ private:
 
     const int depth_;
     const bool enabled_;
-    const float balanced_cutoff_, lossless_cutoff_;
-    bool balanced_ = false;
+    const float balanced_cutoff_, lossless_cutoff_, speed_cutoff_;
+    int mode_ = 0;
     Counts lifetime_{};
-    std::array<Counts, 2> modes_{};
+    std::array<Counts, 3> modes_{};
 };
 
 } // namespace b70::dsv41_dspark
@@ -295,10 +310,10 @@ public:
             std::snprintf(conf_options, sizeof(conf_options), " tail_from=%d tail_p_min=%.6g conf_stats=%d",
                           tail_from_, double(tail_p_min_), int(conf_stats_enabled()));
         // The engine can apply the requested mode after graph construction.
-        std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min_balanced=%.3f p_min_lossless=%.3f min_nd=%d%s | "
+        std::fprintf(stderr, "[DeepSeek41] DSpark %s: k=%d p_min_balanced=%.3f p_min_lossless=%.3f p_min_speed=%.3f min_nd=%d%s | "
                      "rank 5 %.3f GiB, other ranks <= %.3f GiB | %.1f s | MemAvailable %lld MiB\n",
                      header_.path.filename().string().c_str(), B_, double(confidence_.cutoff(true)),
-                     double(confidence_.cutoff(false)),
+                     double(confidence_.cutoff(false)), double(confidence_.cutoff_for_mode(2)),
                      min_nd_, conf_options, double(bytes_[size_t(kOwner)]) / double(1ull << 30),
                      double(peers) / double(1ull << 30), now_s() - t0, mem_available_mib());
     }
@@ -336,6 +351,7 @@ public:
         return b;
     }
     int block_rows() const noexcept { return B_; }
+    void set_quality_mode(int mode) noexcept { confidence_.set_quality_mode(mode); }
     void set_balanced_mode(bool balanced) noexcept { confidence_.set_balanced_mode(balanced); }
     float effective_p_min() const noexcept { return confidence_.effective_p_min(); }
     float p_min() const noexcept { return effective_p_min(); }

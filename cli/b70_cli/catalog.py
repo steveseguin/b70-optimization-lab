@@ -376,8 +376,9 @@ def built_in_catalog() -> list[ModelEntry]:
                     "in every mode). 153.95 GiB GPU backbone (shards 00001..00005) + 188.83 GiB lossless --ple MXFP8 Engram "
                     "memory-mapped from NVMe, paired with DSpark (default dspark-Q8_0, or MicaQuant/DSpark-MRE-IQ2_XXS saving "
                     "3.7 GiB cluster VRAM, --spec 1..5, default 5).",
-            verified_tps="v2.1s / Wave-21S (6x B70 EP=6, catalog dspark-Q8_0.gguf --spec 5): 51.69-51.70 lossless / 89.90-89.97 balanced tok/s "
-                         "(Causal-Cone +36.45% P16384 to 1,631.7 / 1,430.7 P8192 / 1,296.4 P2048; HostCache P8192 5.97 ms 1,036x; "
+            verified_tps="v2.1t / Wave-21T (6x B70 EP=6, catalog dspark-Q8_0.gguf --spec 5): 55.99 lossless 0-ULP (+8.5%, 72.9 math) / "
+                         "91.54-91.90 balanced / 94.47-94.59 speed (top-5/6, 106.2 code / 127.6 math) tok/s "
+                         "(Ramp256 Causal-Cone 1,541.1 P8192 / 1,736.9 P16384 Balanced, 1,628.7 Speed P8192; HostCache P8192 2.49 ms Speed / 6.09 ms Bal; "
                          "DSpark-MRE-IQ2_XXS: 51.43 lossless 0-ULP / 87.73 balanced @ 1.144 GiB rank-5 VRAM)",
             min_b70_cards=DEEPSEEK41_EP_CARDS,
             hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",

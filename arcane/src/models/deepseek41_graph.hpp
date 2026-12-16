@@ -72,6 +72,7 @@
 #include "deepseek41_lossless_hits_mr.hpp"
 #include "xe2_dsv41_lossless_q5k.hpp"
 #include "xe2_dsv41_lossless_q6k.hpp"
+#include "xe2_dsv41_lossless_q8_0.hpp"
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 #include "deepseek41_prefill_fast.hpp"
 #include "xe2_dsv41_q5k_prefill_v6.hpp"
@@ -80,6 +81,7 @@
 #include "deepseek41_q5k_qkv_v6.hpp"
 #include "deepseek41_q6k_qkv_v6.hpp"
 #include "deepseek41_q6k_decode_fast.hpp"
+#include "deepseek41_unsloth_bal_decode.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_dsv41_qkv_norm_rope_fuse.hpp"
@@ -88,6 +90,7 @@
 #include "dsv41_ep.hpp"
 #include "deepseek41_engram.hpp"
 #include "deepseek41_weight_upload.hpp"
+#include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "deepseek41_verify_width.hpp"
 
 #include <algorithm>
@@ -134,7 +137,9 @@ inline constexpr double lossless_hits_mr_speedup(uint32_t wtype, dsv41_lossless_
         case GGML_IQ1_M:   return gate_up ? 1.7411 : 1.6529;
         case GGML_IQ1_S:   return gate_up ? 1.8871 : 1.6701;
         case GGML_IQ2_XS:  return gate_up ? 1.0701 : 1.2072;
-        case GGML_IQ2_XXS: return gate_up ? 0.9557 : 1.0327;
+        case GGML_IQ2_XXS: return gate_up ? 0.9557 : 1.0384;
+        case GGML_IQ2_S:   return gate_up ? 0.9896 : 0.9983;
+        case GGML_IQ3_XXS: return gate_up ? 1.0181 : 1.0480;
         default:           return 0.0;
     }
 }
@@ -538,7 +543,16 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_DUAL_QKV", true);
     bool lossless_q5k_mr_ = env_flag("B70_DSV41_LOSSLESS_Q5K_MR", true);
     bool lossless_q6k_mr_ = env_flag("B70_DSV41_LOSSLESS_Q6K_MR", true);
+    bool lossless_q8_mr_ = env_flag("B70_DSV41_LOSSLESS_Q8_MR", true);
+    bool lossless_q8_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", false);
     bool lossless_hits_mr_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR", true);
+    bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
+    bool speed_mode_ = false;
+    int speed_topk_ = dsv41_speed_cone::speed_topk(-1, dsv41_graph_detail::kTopK);
+    float speed_delta_ = 0.0f;
+    std::optional<float> cached_speed_delta_;
+    bool causal_cone_ramp256_ = dsv41_speed_cone::cone_ramp256_enabled();
+    int cone_planned_blocks_ = 0;
     bool hc_dpas_mix_ = env_flag("B70_DSV41_HC_DPAS_MIX", true);
     bool fast_q5k_decode_ = env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool fast_q6k_raw_decode_ = env_flag("B70_DSV41_FAST_Q6K_RAW_DECODE", true);
@@ -1862,7 +1876,7 @@ class DeepSeek41Graph final : public ModelGraph {
         if (dspark_header_) {
             dspark = std::make_unique<DeepSeek41DsparkDrafter>(devs, *ep_comm, *dspark_header_, dspark_k_, tok_embd,
                                                                output_w, rms_eps, hc_eps, hc_iters, row_invariant);
-            dspark->set_balanced_mode(balanced_mode_);
+            dspark->set_quality_mode(speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0));
         }
         for (auto& d : devs) check_reserve(d, "after the runtime buffers");
 
@@ -1892,7 +1906,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      "hc_dpas_mix=%d ll_woa_1l=%d lossless_dual_shexp=%d "
                      "mla_qtile=%d lossless_dual_qkv=%d lossless_q5k_mr=%d q5k_v6=%d q5k_dual_sh_v6=%d lossless_hits_mr=%d "
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
-                     "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d causal_cone_pf=%d\n",
+                     "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
+                     "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1923,7 +1938,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_prefill_v6_), int(q5k_dual_sh_v6_), int(lossless_hits_mr_),
                      int(q5k_dual_qkv_v6_), int(q5k_wqb_rope_v6_), int(qkv_norm_rope_fuse_),
                      int(q6k_prefill_v6_), int(q6k_dual_qkv_v6_), int(q6k_wqb_rope_v6_), int(lossless_q6k_mr_),
-                     int(causal_cone_prefill_));
+                     int(unsloth_bal_decode_), int(lossless_q8_mr_),
+                     int(causal_cone_ramp256_), int(causal_cone_prefill_));
         hc.init("DeepSeek41", 1);
     }
 
@@ -2083,6 +2099,12 @@ private:
             verify_chunk_cap(M, kVerifyChunkMax) == M && w.type == GGML_Q6_K &&
             w.row_bytes == ggml_row_bytes(GGML_Q6_K, w.K) &&
             dsv41_lossless_q6k::try_launch_dsv41_lossless_multirow_q6k(q, w.ptr, x, y, M, w.N, w.K)) {
+            return;
+        }
+        if (!balanced_mode_ && !dense_xmx_packed_ && lossless_q8_mr_ && M >= 1 && M <= 8 &&
+            verify_chunk_cap(M, kVerifyChunkMax) == M && w.type == GGML_Q8_0 &&
+            w.row_bytes == ggml_row_bytes(GGML_Q8_0, w.K) &&
+            dsv41_lossless_q8_0::try_launch_dsv41_lossless_multirow_q8_0(q, w.ptr, x, y, M, w.N, w.K)) {
             return;
         }
         const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
@@ -2309,6 +2331,20 @@ private:
             project_half(q, wo_b, cat_hf, out, M);
             return;
         }
+        if (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8) {
+            if (wo_a.type == GGML_Q8_0_P &&
+                dsv41_unsloth_bal::try_launch_q8p_strided_wo_a(
+                    q, wo_a.type, wo_a.ptr, attn, cat, M, kOLora, kOGroupIn, kOGroups)) {
+                project(q, wo_b, cat, out, M);
+                return;
+            }
+            if (wo_a.type == GGML_Q6_K &&
+                dsv41_unsloth_bal::try_launch_q6k_xmx_strided_wo_a(
+                    q, wo_a.type, wo_a.ptr, attn, cat, M, kOLora, kOGroupIn, kOGroups)) {
+                project(q, wo_b, cat, out, M);
+                return;
+            }
+        }
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_1l_ && M >= 1 && M <= 8 &&
             wo_a.type == GGML_Q5_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
@@ -2321,6 +2357,14 @@ private:
             wo_a.type == GGML_Q6_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
             dsv41_lossless_q6k::launch_dsv41_lossless_strided_woa_1launch_q6k(q, wo_a.ptr, attn, cat, M)) {
+            project(q, wo_b, cat, out, M);
+            return;
+        }
+        if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_1l_ && lossless_q8_mr_ && M >= 1 && M <= 8 &&
+            verify_chunk_cap(M, kVerifyChunkMax) == M &&
+            wo_a.type == GGML_Q8_0 && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
+            wo_a.row_bytes == ggml_row_bytes(GGML_Q8_0, kOGroupIn) &&
+            dsv41_lossless_q8_0::launch_dsv41_lossless_strided_woa_1launch_q8_0(q, wo_a.ptr, attn, cat, M)) {
             project(q, wo_b, cat, out, M);
             return;
         }
@@ -2528,7 +2572,24 @@ private:
                                      b.wkv.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
                                      dsv41_lossless_q6k::try_launch_dsv41_lossless_dual_qkv_q6k(
                                          q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M);
-        const bool raw_dual_qkv_q6k = !ll_dual_qkv && !ll_dual_qkv_q6k && can_raw_q6k_decode(M) && rk.q5k_hf &&
+        const bool ll_dual_qkv_q8 = lossless_dual_qkv_ && !balanced_mode_ && !dense_xmx_packed_ &&
+                                    lossless_q8_dual_qkv_ &&
+                                    M >= 1 && M <= 8 && verify_chunk_cap(M, kVerifyChunkMax) == M &&
+                                    b.wq_a.type == GGML_Q8_0 && b.wkv.type == GGML_Q8_0 &&
+                                    b.wq_a.K == kEmbd && b.wq_a.N == kQLora &&
+                                    b.wkv.K == kEmbd && b.wkv.N == kHeadDim &&
+                                    b.wq_a.row_bytes == ggml_row_bytes(GGML_Q8_0, kEmbd) &&
+                                    b.wkv.row_bytes == ggml_row_bytes(GGML_Q8_0, kEmbd) &&
+                                    dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_qkv_q8_0(
+                                        q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M);
+        const bool bal_dual_qkv_q8p = balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
+                                      unsloth_bal_decode_ && M >= 1 && M <= 8 &&
+                                      b.wq_a.type == GGML_Q8_0_P && b.wkv.type == GGML_Q8_0_P &&
+                                      dsv41_unsloth_bal::try_launch_q8p_dual_qkv(
+                                          q, b.wq_a.type, b.wkv.type, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa,
+                                          rk.kv_raw, M, kQLora, kHeadDim, kEmbd);
+        const bool raw_dual_qkv_q6k = !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 && !bal_dual_qkv_q8p &&
+                                      can_raw_q6k_decode(M) && rk.q5k_hf &&
                                       b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
                                       b.wq_a.K == kEmbd && b.wq_a.N == kQLora &&
                                       b.wkv.K == kEmbd && b.wkv.N == kHeadDim &&
@@ -2548,7 +2609,8 @@ private:
                 throw std::logic_error("DeepSeek41: raw Q6_K dual QKV decode rejected after validation");
         }
         // The dual kernel has its own speed gate. Standalone wkv loses at M=256.
-        const bool dual_qkv_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !raw_dual_qkv_q6k &&
+        const bool dual_qkv_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
+            !bal_dual_qkv_q8p && !raw_dual_qkv_q6k &&
             q5k_prefill_v6_ && q5k_dual_qkv_v6_ &&
             fast_q5k(M) && !verify_mode_on() && dsv41_qkv_v6::cfg_dual_qkv(M) != 0 &&
             dsv41_prefill_fast::q5k_shape_ok(b.wq_a.type, b.wq_a.ptr, M, b.wq_a.N, b.wq_a.K) &&
@@ -2563,7 +2625,8 @@ private:
                     q, b.wq_a.ptr, b.wkv.ptr, rk.q5k_hf, rk.qa, rk.kv_raw, M, b.wq_a.N, b.wkv.N, b.wq_a.K))
                 throw std::logic_error("DSV41 Q5_K dual QKV V6 rejected validated inputs");
         }
-        const bool dual_qkv_q6k_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !raw_dual_qkv_q6k && !dual_qkv_v6 &&
+        const bool dual_qkv_q6k_v6 = !dual_qkv && !ll_dual_qkv && !ll_dual_qkv_q6k && !ll_dual_qkv_q8 &&
+            !bal_dual_qkv_q8p && !raw_dual_qkv_q6k && !dual_qkv_v6 &&
             q6k_prefill_v6_ && q6k_dual_qkv_v6_ && q6k_v6_scales_ok_.load(std::memory_order_relaxed) && fast_q5k(M) && !verify_mode_on() &&
             dsv41_q6k_qkv_v6::cfg_dual_qkv(M) != 0 &&
             b.wq_a.type == GGML_Q6_K && b.wkv.type == GGML_Q6_K &&
@@ -2577,8 +2640,8 @@ private:
                     q, b.wq_a.ptr, b.wkv.ptr, rk.q5k_hf, rk.qa, rk.kv_raw, M, b.wq_a.N, b.wkv.N, b.wq_a.K))
                 throw std::logic_error("DSV41 Q6_K dual QKV V6 rejected validated inputs");
         }
-        const bool any_dual_qkv = dual_qkv || ll_dual_qkv || ll_dual_qkv_q6k || raw_dual_qkv_q6k || dual_qkv_v6 ||
-                                  dual_qkv_q6k_v6;
+        const bool any_dual_qkv = dual_qkv || ll_dual_qkv || ll_dual_qkv_q6k || ll_dual_qkv_q8 || bal_dual_qkv_q8p ||
+                                  raw_dual_qkv_q6k || dual_qkv_v6 || dual_qkv_q6k_v6;
         const bool qa_q5k = !any_dual_qkv && can_project_q5k(b.wq_a, M);
         const bool kv_q5k = !any_dual_qkv && can_project_q5k(b.wkv, M);
         const bool pack_q5k = qa_q5k || kv_q5k;
@@ -3084,6 +3147,27 @@ private:
                 profile_end(q, bp_.shexp_s);
                 return;
             }
+            if (!balanced_mode_ && lossless_dual_shexp_ && lossless_q8_mr_ && M >= 1 && M <= 8 &&
+                !dense_xmx_packed_ && verify_chunk_cap(M, kVerifyChunkMax) == M &&
+                b.sh_gate.type == GGML_Q8_0 && b.sh_up.type == GGML_Q8_0 &&
+                b.sh_gate.K == kEmbd && b.sh_gate.N == kFf && b.sh_up.K == kEmbd && b.sh_up.N == kFf &&
+                b.sh_gate.row_bytes == ggml_row_bytes(GGML_Q8_0, kEmbd) &&
+                b.sh_up.row_bytes == ggml_row_bytes(GGML_Q8_0, kEmbd) &&
+                dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_shexp_q8_0(
+                    q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, b.clamp_shexp, M, kFf, kEmbd)) {
+                project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
+            if (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ &&
+                M >= 1 && M <= 8 && b.sh_gate.type == GGML_Q8_0_P && b.sh_up.type == GGML_Q8_0_P &&
+                dsv41_unsloth_bal::try_launch_q8p_dual_shexp_swiglu(
+                    q, b.sh_gate.type, b.sh_up.type, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a,
+                    b.clamp_shexp, M, kFf, kEmbd)) {
+                project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
+                profile_end(q, bp_.shexp_s);
+                return;
+            }
             if (q5k_dual_shexp_ && balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
                 fast_q5k_decode_ && M >= 1 && M <= 8 &&
                 b.sh_gate.type == GGML_Q5_K && b.sh_up.type == GGML_Q5_K &&
@@ -3186,8 +3270,8 @@ private:
         // and trace collection need host IDs. DSpark has its own route policy.
         // The GPU-plan kernels read the GGUF layout, never the XMX-repacked banks.
         const auto* place = placement_for(b.il);
-        bool all_ranks_fuse_down = !place && !route_trace_ && independent && fused_routed_hits && !hits_hist &&
-                                   !moe_xmx_packed_ && ep_comm->can_gpu_route_moe_ep6(M);
+        bool all_ranks_fuse_down = !speed_mode_ && !place && !route_trace_ && independent && fused_routed_hits &&
+                                   !hits_hist && !moe_xmx_packed_ && ep_comm->can_gpu_route_moe_ep6(M);
         for (int r = 0; all_ranks_fuse_down && r < kRanks; ++r) {
             const ExpertBank& er = experts[size_t(b.il)][size_t(r)];
             if (er.gate.type != er.up.type || !can_fuse_type(er.gate.type) || !can_fuse_type(er.down.type)) {
@@ -3251,6 +3335,13 @@ private:
             std::lock_guard lock(route_trace_mutex_);
             dsv41_ep::write_ep6_route_trace(route_trace_.get(), b.il, M, verify_rows_ > 0, host_ids.data());
         }
+        if (speed_mode_) {
+            for (int m = 0; m < M; ++m) {
+                (void)dsv41_speed_cone::prune_dsv41_speed_top6(
+                    host_ids.data() + size_t(m) * kTopK, host_w.data() + size_t(m) * kTopK, kTopK, speed_topk_,
+                    speed_delta_);
+            }
+        }
         if (hits_hist) {
             cur_rank_us_.fill(-1.0);
             cur_rank_hits_.fill(0);
@@ -3281,7 +3372,7 @@ private:
                 const sycl::half* x_hf, sycl::half* out_hf) {
                 run_local_experts(b, M, rank, hits, n, x, out, x_hf, out_hf);
             },
-            rk.sh_out, rk.moe_out, shared, prepare_rank, place, fp16_pull, fp16_combine);
+            rk.sh_out, rk.moe_out, shared, prepare_rank, place, fp16_pull, fp16_combine, speed_mode_);
         if (hits_hist) {
             HitsPhaseHist& hp = hist_for(M);
             ++hp.moe_layers;
@@ -3472,6 +3563,7 @@ private:
         using namespace dsv41_graph_detail;
         if (verify || head_rows || tap_rows_ || !causal_cone_prefill_ || cone_width_ <= 0 || M != cone_width_)
             return kLayers;
+        if (cone_planned_blocks_ > 0) return std::clamp(cone_planned_blocks_, kCandSource + 1, kLayers);
         return causal_cone_blocks(prefill_future_tokens_, cone_width_);
     }
 
@@ -3793,13 +3885,19 @@ public:
         return dsv41_graph_detail::prefill_width(prefill_chunk_env_, max_chunk);
     }
     int max_prefill_chunk() const override { return effective_prefill_chunk(); }
-    int active_moe_top_k() const override { return cfg.expert_used_count; }
+    int active_moe_top_k() const override { return speed_mode_ ? speed_topk_ : cfg.expert_used_count; }
+    float active_speed_delta() const override { return speed_mode_ ? speed_delta_ : 0.0f; }
     // UniversalEngine supplies the startup mode just after construction. Later changes require an empty sequence.
-    bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
+    bool set_quality_mode(int mode, int speed_topk, float speed_delta) override {
         if (cur_pos != 0 || !moe_layout_valid_ || !dense_layout_valid_) return false;
-        if (mode != static_cast<int>(QualityMode::Lossless) && mode != static_cast<int>(QualityMode::Balanced))
+        if (mode != static_cast<int>(QualityMode::Lossless) && mode != static_cast<int>(QualityMode::Balanced) &&
+            mode != static_cast<int>(QualityMode::Speed))
             return false;
-        const bool want_bal = mode == static_cast<int>(QualityMode::Balanced);
+        const bool want_speed = mode == static_cast<int>(QualityMode::Speed);
+        const bool want_bal = want_speed || (mode == static_cast<int>(QualityMode::Balanced));
+        const int next_topk = (speed_topk >= 0) ? dsv41_speed_cone::speed_topk(speed_topk, dsv41_graph_detail::kTopK)
+                                                : speed_topk_;
+        const float next_delta = (std::isfinite(speed_delta) && speed_delta >= 0.0f) ? speed_delta : speed_delta_;
         const bool want_dense = want_bal && balanced_dense_dpas_;
         const bool old_moe = moe_xmx_packed_;
         sync_moe_xmx_layout(want_bal && balanced_moe_dpas_);
@@ -3821,16 +3919,28 @@ public:
             }
             throw;
         }
-        const bool changed = balanced_mode_ != want_bal;
+        const int prev_mode = speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0);
+        const int next_mode = want_speed ? 2 : (want_bal ? 1 : 0);
+        const bool changed = (prev_mode != next_mode) ||
+                             (want_speed && (speed_topk_ != next_topk || speed_delta_ != next_delta));
         balanced_mode_ = want_bal;
+        speed_mode_ = want_speed;
+        speed_topk_ = next_topk;
+        speed_delta_ = next_delta;
         // Confidence follows the committed quality mode even when dense packing is disabled or skipped.
         if (dspark) {
-            dspark->set_balanced_mode(balanced_mode_);
-            if (changed)
-                std::fprintf(stderr, "[DeepSeek41] DSpark mode=%s p_min=%.3f\n",
-                             balanced_mode_ ? "balanced" : "lossless", double(dspark->effective_p_min()));
+            dspark->set_quality_mode(next_mode);
+            if (changed) {
+                const char* mname = want_speed ? "speed" : (want_bal ? "balanced" : "lossless");
+                if (want_speed)
+                    std::fprintf(stderr, "[DeepSeek41] DSpark mode=%s p_min=%.3f speed_topk=%d speed_delta=%g\n",
+                                 mname, double(dspark->effective_p_min()), speed_topk_, double(speed_delta_));
+                else
+                    std::fprintf(stderr, "[DeepSeek41] DSpark mode=%s p_min=%.3f\n",
+                                 mname, double(dspark->effective_p_min()));
+            }
         }
-        if (ready_ && changed) log_rank_vram(want_bal ? "mode_balanced" : "mode_lossless");
+        if (ready_ && changed) log_rank_vram(want_speed ? "mode_speed" : (want_bal ? "mode_balanced" : "mode_lossless"));
         return true;
     }
 
@@ -3870,6 +3980,10 @@ public:
         const size_t width = size_t(std::clamp(max_chunk_in, 1, chunk_cap));
         const bool sampling = sampling_active() || json_active();
         const size_t lookup_n = sampling ? n - 1 : n;  // recompute the last row with the current sampler/schema
+        if (speed_mode_) {
+            if (cached_speed_delta_ && *cached_speed_delta_ != speed_delta_) hc.invalidate();
+            cached_speed_delta_ = speed_delta_;
+        }
         size_t restored = 0;
         int32_t next_tok = -1;
         if (hc.active(1) && cur_pos == 0 && lookup_n) {
@@ -3892,20 +4006,26 @@ public:
                 ~FutureGuard() {
                     g.set_prefill_future_tokens(0);
                     g.cone_width_ = 0;
+                    g.cone_planned_blocks_ = 0;
                     g.next_prefill_tokens_ = nullptr;
                     g.next_prefill_M_ = 0;
                 }
             } guard{*this};
-            cone_width_ = int(width);  // every chunk below is `width` wide but the last (the cone's layout contract)
-            for (size_t off = restored; off < n; ) {
-                const size_t chunk = std::min(width, n - off);
-                const size_t rem = n - off - chunk;  // bounded by max_ctx
+            cone_width_ = int(width);  // Ramp256 steps 512 -> 256 per chunk while preserving contract
+            const auto chunks = dsv41_speed_cone::build_causal_cone_chunks(
+                int(n - restored), int(width), causal_cone_prefill_ && causal_cone_ramp256_);
+            for (size_t idx = 0; idx < chunks.size(); ++idx) {
+                const auto& c = chunks[idx];
+                const size_t off = restored + size_t(c.start);
+                const size_t chunk = size_t(c.end - c.start);
+                const size_t rem = n - (off + chunk);  // bounded by max_ctx
+                cone_width_ = c.end - c.start;
+                cone_planned_blocks_ = causal_cone_prefill_ ? c.blocks : dsv41_graph_detail::kLayers;
                 set_prefill_future_tokens(int(rem));
                 // Engram lookahead target: the chunk the next iteration will run (the caller owns tokens).
-                next_prefill_tokens_ = rem ? tokens + off + chunk : nullptr;
-                next_prefill_M_ = rem ? int(std::min(width, rem)) : 0;
+                next_prefill_tokens_ = (idx + 1 < chunks.size()) ? (tokens + restored + chunks[idx + 1].start) : nullptr;
+                next_prefill_M_ = (idx + 1 < chunks.size()) ? (chunks[idx + 1].end - chunks[idx + 1].start) : 0;
                 next_tok = forward_chunk(tokens + off, int(chunk), rem == 0);
-                off += chunk;
             }
             if (hc.active(1) && !sampling) {
                 const double t0 = now_s();
@@ -3919,7 +4039,7 @@ public:
 
     HostCacheKey hc_key() const noexcept {
         HostCacheKey k = hc_glue::make_key(false);
-        k.quality_mode = balanced_mode_ ? 1 : 0;
+        k.quality_mode = speed_mode_ ? 2 : (balanced_mode_ ? 1 : 0);
         const int mla_bits = (balanced_mode_ && balanced_mla_dpas_) ? ((balanced_mla_variant_ & 15) << 2) : 0;
         const int dspark_bit = (dspark_on() && dspark_xmx_packed_) ? (1 << 6) : 0;
         const int q5k_dec_bit = (balanced_mode_ && balanced_dense_dpas_ && dense_xmx_packed_ &&
@@ -3970,6 +4090,16 @@ public:
             k.decode_wire_req |= effective_prefill_chunk() << 8;
         if (can_raw_q6k_decode(1))
             k.decode_wire_req |= 1 << 18;
+        if (balanced_mode_ && dense_xmx_packed_ && unsloth_bal_decode_)
+            k.decode_wire_req |= 1u << 19;
+        if (speed_mode_) {
+            k.decode_wire_req |= uint32_t(speed_topk_ & 7) << 21;
+            if (speed_delta_ > 0.0f) {
+                uint32_t delta_bits = 0;
+                std::memcpy(&delta_bits, &speed_delta_, sizeof(delta_bits));
+                k.decode_wire_req |= (1u << 24) | (((delta_bits * 2654435761u) >> 25) << 25);
+            }
+        }
         return k;
     }
     int hc_ranks() const noexcept { return dsv41_graph_detail::kRanks; }

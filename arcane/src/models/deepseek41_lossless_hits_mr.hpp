@@ -13,7 +13,8 @@ namespace b70::dsv41_lossless_hits_mr {
 enum class Pass { gate_up, down };
 
 inline constexpr bool supported_format(uint32_t type) noexcept {
-    return type == GGML_IQ1_M || type == GGML_IQ1_S || type == GGML_IQ2_XXS || type == GGML_IQ2_XS;
+    return type == GGML_IQ1_M || type == GGML_IQ1_S || type == GGML_IQ2_XXS ||
+           type == GGML_IQ2_XS || type == GGML_IQ2_S || type == GGML_IQ3_XXS;
 }
 
 // A caller supplies its matched cold-DRAM ABBA ratio for this format+pass.
@@ -393,7 +394,9 @@ inline void dispatch_type(sycl::queue& q, uint32_t type, Fn fn) {
     if (type == GGML_IQ1_M) fn.template operator()<GGML_IQ1_M>(lut, packed);
     else if (type == GGML_IQ1_S) fn.template operator()<GGML_IQ1_S>(lut, packed);
     else if (type == GGML_IQ2_XXS) fn.template operator()<GGML_IQ2_XXS>(lut, packed);
-    else fn.template operator()<GGML_IQ2_XS>(lut, packed);
+    else if (type == GGML_IQ2_XS) fn.template operator()<GGML_IQ2_XS>(lut, packed);
+    else if (type == GGML_IQ2_S) fn.template operator()<GGML_IQ2_S>(lut, packed);
+    else fn.template operator()<GGML_IQ3_XXS>(lut, packed);
 }
 
 template<class Fn>
@@ -422,7 +425,8 @@ inline bool try_launch_dsv41_routed_hits_gate_up_clamp(
 #else
     if (!q.is_in_order() || FF != 2304 || K != 5120 || n_local_experts != 64 ||
         (wtype != GGML_IQ1_M && wtype != GGML_IQ1_S &&
-         wtype != GGML_IQ2_XXS && wtype != GGML_IQ2_XS)) return false;
+         wtype != GGML_IQ2_XXS && wtype != GGML_IQ2_XS &&
+         wtype != GGML_IQ2_S && wtype != GGML_IQ3_XXS)) return false;
     using namespace detail;
     const size_t rb = dsv41_hits_detail::validate(q, wtype, X, act_out, pack, n_hits, n_local_experts, FF, K, M, true);
     const auto gpack = make_grouped_hit_pack(pack, n_hits, group_hits);
@@ -451,7 +455,8 @@ inline bool try_launch_dsv41_routed_hits_down_scale(
 #else
     if (!q.is_in_order() || E != 5120 || FF != 2304 || n_local_experts != 64 ||
         (wtype != GGML_IQ1_M && wtype != GGML_IQ1_S &&
-         wtype != GGML_IQ2_XXS && wtype != GGML_IQ2_XS)) return false;
+         wtype != GGML_IQ2_XXS && wtype != GGML_IQ2_XS &&
+         wtype != GGML_IQ2_S && wtype != GGML_IQ3_XXS)) return false;
     using namespace detail;
     const size_t rb = dsv41_hits_detail::validate(q, wtype, act_in, out, pack, n_hits, n_local_experts, E, FF, n_hits, false);
     const int effective_out_rows = out_slots ? out_rows : n_hits;
