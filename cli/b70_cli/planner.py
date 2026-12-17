@@ -1873,7 +1873,7 @@ class B70UniversalAdapter:
         engine_bin = executable(engine_dir / "bin" / "b70_engine")
         on_card = engine_dir / "scripts" / "on-card.sh"
 
-        if opts.lookup is not None and not _server_supports_flag(server_py, "--lookup"):
+        if use_lookup and not _server_supports_flag(server_py, "--lookup"):
             raise ValueError("Installed Arcane bundle does not support --lookup; update the B70 runtime release.")
         if use_lookup:
             eng_ok = _deepseek41_engine_supports_lookup(engine_bin)
@@ -1973,7 +1973,7 @@ class B70UniversalAdapter:
             cmd.extend(["--ple", ple_path])
         if draft_path is not None:
             cmd.extend(["--draft", draft_path, "--spec", str(eff_spec)])
-        if opts.lookup is not None:
+        if opts.lookup is not None and _server_supports_flag(server_py, "--lookup"):
             cmd.extend(["--lookup", str(opts.lookup)])
         _preflight_universal_bundle(entry, engine_bin, server_py, vision=False, video_audio=opts.video_audio,
                                     draft=draft_path is not None)
@@ -2988,6 +2988,7 @@ def _confirm_worker_health(handle: WorkerHandle, data: dict[str, Any]) -> None:
     handle.observed_spec_kind = obs_kind
     handle.observed_spec_depth = obs_depth
     cmd = handle.plan.command
+    req_lookup = None
     if "--lookup" in cmd:
         idx = cmd.index("--lookup")
         if idx + 1 < len(cmd):
@@ -2998,11 +2999,14 @@ def _confirm_worker_health(handle: WorkerHandle, data: dict[str, Any]) -> None:
                     f"observed_spec_kind={obs_kind!r}, observed_spec_depth={obs_depth!r}); use a matching "
                     "Wave-21X+ b70_engine and universal_server.py pair or omit --lookup."
                 )
-            if req_lookup == 0 and obs_kind == "lookup":
-                raise RuntimeError(
-                    f"Worker on {handle.base_url()} activated prompt lookup (depth={obs_depth!r}) "
-                    "despite explicit --lookup 0."
-                )
+    elif handle.plan.env.get("B70_PROMPT_LOOKUP") == "0":
+        # Legacy servers receive lookup-off only through the child environment.
+        req_lookup = 0
+    if req_lookup == 0 and obs_kind == "lookup":
+        raise RuntimeError(
+            f"Worker on {handle.base_url()} activated prompt lookup (depth={obs_depth!r}) "
+            "despite explicit --lookup 0."
+        )
     if obs_kind is not None:
         confirmed_lbl: str | None = None
         if obs_kind == "lookup" and obs_depth:

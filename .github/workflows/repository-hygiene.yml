@@ -84,6 +84,23 @@ jobs:
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/moe -Iarcane/include/kernels/quant arcane/tests/test_dsv41_w21u_dspark_slice_cpu.cpp -o "$RUNNER_TEMP/test_dsv41_w21u_dspark_slice_cpu"
           "$RUNNER_TEMP/test_dsv41_w21u_dspark_slice_cpu"
+      - name: Test DeepSeek-V4.1-Flash prompt lookup on CPU
+        timeout-minutes: 2
+        run: |
+          echo "SKIPPED Wave-21X SYCL syntax checks (require oneAPI and can exceed two minutes)"
+          python3 arcane/tests/test_dsv41_w21x_prompt_lookup_cpu.py PromptLookup.test_cpu
+      - name: Test DeepSeek-V4.1-Flash lossless Q8_0 prefill on CPU
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 arcane/tests/test_dsv41_w21y_lossless_q8_prefill_gpu.py
+          else
+            echo "SKIPPED Wave-21Y syntax checks (oneAPI or lab scratch unavailable). Running the same host checks with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/src/models -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/moe \
+              arcane/tests/test_dsv41_w21y_lossless_q8_prefill_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_w21y_host"
+            "$RUNNER_TEMP/test_dsv41_w21y_host"
+          fi
       - name: Test DeepSeek-V4.1-Flash DSpark verifier cap on CPU
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_deepseek41_dspark_verify_cap_cpu.cpp -o "$RUNNER_TEMP/test_deepseek41_dspark_verify_cap_cpu"

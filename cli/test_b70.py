@@ -3147,16 +3147,18 @@ def _make_tensor_gguf(path: Path, tensor_names: list[str]) -> Path:
 
 
 _DSV41_SHARDS = [f"DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-{i:05d}-of-00006.gguf" for i in range(1, 7)]
-_DSV41_STUB_SERVER = (
+_DSV41_LEGACY_STUB_SERVER = (
     "import argparse\n"
-    "DEEPSEEK41_LOOKUP_MAX = 5\n"
     "ap = argparse.ArgumentParser()\n"
     "ap.add_argument('--kv')\n"
     "ap.add_argument('--mode', '--quality')\n"
     "ap.add_argument('--draft')\n"
     "ap.add_argument('--dflash-spec', '--spec')\n"
-    "ap.add_argument('--lookup', '--prompt-lookup')\n"
     "ap.add_argument('--p2p')\n"
+)
+_DSV41_STUB_SERVER = _DSV41_LEGACY_STUB_SERVER + (
+    "DEEPSEEK41_LOOKUP_MAX = 5\n"
+    "ap.add_argument('--lookup', '--prompt-lookup')\n"
 )
 
 
@@ -3448,19 +3450,53 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                 self.assertIn(f"Lookup k={k}", plan.fidelity_badge)
                 self.assertNotIn("DSpark", plan.fidelity_badge)
 
-    def test_lookup_zero_preserves_dspark_or_plain_target(self):
+    @mock.patch.dict(os.environ, {"B70_PROMPT_LOOKUP": "5"})
+    def test_lookup_zero_is_explicit_off_without_disabling_dspark(self):
         for spec in (None, 5):
             with self.subTest(spec=spec):
                 plan = self.plan(lookup=0, spec=spec)
                 self.assertEqual(self.flag(plan.command, "--lookup"), "0")
+                self.assertEqual(plan.env["B70_PROMPT_LOOKUP"], "0")
                 self.assertEqual(self.flag(plan.command, "--draft"), str(self.tree["dspark"].resolve()))
                 self.assertEqual(self.flag(plan.command, "--spec"), "5")
                 self.assertIn("DSpark k=5", plan.fidelity_badge)
-        plan = self.plan(lookup=0, spec=0)
-        self.assertEqual(self.flag(plan.command, "--lookup"), "0")
+        for kwargs in ({"spec": 0}, {"use_drafter": False}):
+            with self.subTest(kwargs=kwargs):
+                plan = self.plan(lookup=0, **kwargs)
+                self.assertEqual(self.flag(plan.command, "--lookup"), "0")
+                self.assertEqual(plan.env["B70_PROMPT_LOOKUP"], "0")
+                self.assertNotIn("--draft", plan.command)
+                self.assertNotIn("--spec", plan.command)
+                self.assertIn("plain", plan.fidelity_badge)
+
+        default = self.plan()
+        self.assertNotIn("--lookup", default.command)
+        self.assertEqual(default.env["B70_PROMPT_LOOKUP"], "5")
+        self.assertEqual(os.environ["B70_PROMPT_LOOKUP"], "5")
+
+    @mock.patch.dict(os.environ, {"B70_PROMPT_LOOKUP": "5"})
+    def test_lookup_zero_legacy_server_checks_child_env_and_health(self):
+        server = self.eng / "serve" / "universal_server.py"
+        server.write_text(_DSV41_LEGACY_STUB_SERVER, encoding="utf-8")
+        plan = self.plan(lookup=0, use_drafter=False)
+        self.assertNotIn("--lookup", plan.command)
         self.assertNotIn("--draft", plan.command)
-        self.assertNotIn("--spec", plan.command)
-        self.assertIn("plain", plan.fidelity_badge)
+        self.assertEqual(plan.env["B70_PROMPT_LOOKUP"], "0")
+        self.assertEqual(os.environ["B70_PROMPT_LOOKUP"], "5")
+
+        handle = planner.WorkerHandle(plan, mock.Mock(), self.root / "worker.log", 0)
+        lookup_health = {"observed_spec_kind": "lookup", "observed_spec_depth": 5}
+        with self.assertRaisesRegex(RuntimeError, "despite explicit --lookup 0"):
+            planner._confirm_worker_health(handle, lookup_health)
+        for kind, depth in (("none", 0), ("dspark", 5)):
+            with self.subTest(kind=kind):
+                planner._confirm_worker_health(handle, {"observed_spec_kind": kind, "observed_spec_depth": depth})
+
+        inherited = self.plan(use_drafter=False)
+        self.assertNotIn("--lookup", inherited.command)
+        self.assertEqual(inherited.env["B70_PROMPT_LOOKUP"], "5")
+        inherited_handle = planner.WorkerHandle(inherited, mock.Mock(), self.root / "worker.log", 0)
+        planner._confirm_worker_health(inherited_handle, lookup_health)
 
     def test_lookup_depth_and_dspark_conflicts(self):
         with self.assertRaisesRegex(ValueError, r"--lookup for DeepSeek.*must be 0\.\.5 \(got 6\)"):
@@ -3486,12 +3522,8 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "predates DeepSeek-V4.1 prompt lookup.*B70_ENGINE_DIR"):
             self.plan(lookup=5)
         # Missing --lookup completely
-        server.write_text(
-            _DSV41_STUB_SERVER.replace("DEEPSEEK41_LOOKUP_MAX = 5\n", "")
-                             .replace("ap.add_argument('--lookup', '--prompt-lookup')\n", ""),
-            encoding="utf-8",
-        )
-        for k in (0, 5):
+        server.write_text(_DSV41_LEGACY_STUB_SERVER, encoding="utf-8")
+        for k in (1, 5):
             with self.subTest(k=k), self.assertRaisesRegex(ValueError, "does not support --lookup"):
                 self.plan(lookup=k)
 
