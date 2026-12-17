@@ -460,7 +460,9 @@ public:
     // Up to nd (1..k) proposals for the tokens after `anchor`, the target's next input at position pos0. Waits for
     // its readback; never writes a ring. After min_nd_ proposals, stop at the first row that fails
     // the base, tail or cumulative confidence cutoff.
-    int draft_block(int32_t anchor, int nd, int pos0, int32_t* out) {
+    // want_alt (Wave-22D DDTree): also reduce the second-best token of Markov rows 0..1 on the card
+    // (ArgmaxExcluding*) into host_tc_.alt; the readback stays one small TokConf copy.
+    int draft_block(int32_t anchor, int nd, int pos0, int32_t* out, bool want_alt = false) {
         using namespace dsv41_graph_detail;
         if (!live_) throw std::logic_error("DSpark: drafter released");
         if (!out || nd < 1 || nd > B_ || anchor < 0 || anchor >= kVocab || pos0 < 0)
@@ -499,6 +501,8 @@ public:
         a.tok = tok_conf_tok();
         a.part_val = L_.part_val;
         a.part_idx = L_.part_idx;
+        a.alt_tok = want_alt ? tok_conf_alt() : nullptr;
+        last_has_conf_ = need_conf;
         dsv41_dspark::launch_markov_head(q, a, fast_markov_);
         q.memcpy(&host_tc_, L_.tok_conf, sizeof(host_tc_));
         q.wait_and_throw();
@@ -525,6 +529,30 @@ public:
         stats_.proposed += uint64_t(n);
         stats_.draft_s += now_s() - t0;
         return n;
+    }
+
+    // Wave-22D DDTree (opt-in): draft_block's spine plus up to kTreeBranchDepths second-best siblings, reduced on the
+    // card by ArgmaxExcluding* over the same Markov rows 0..1 (no column-logit readback). With the confidence head
+    // live, a sibling is added only where conf[i] < max_conf, so confident steps keep the full chain. tree_branch <= 1
+    // is exactly draft_block's chain. node_cap bounds the drafts the tree carries. Returns tree.M - 1.
+    int draft_tree(int32_t anchor, int nd, int pos0, int node_cap, int tree_branch,
+                   dsv41_dspark::DsparkTreeProposal& tree, int32_t* chain_out = nullptr, int* n_chain_out = nullptr,
+                   float max_conf = dsv41_dspark::kTreeMaxConfDefault) {
+        using namespace dsv41_graph_detail;
+        std::array<int32_t, kBlockMax> chain{};
+        if (nd < 1 || nd > B_ || nd > kBlockMax) throw std::invalid_argument("DSpark: invalid tree request");
+        const bool want_alt = tree_branch >= 2;
+        const int n_block = draft_block(anchor, nd, pos0, chain.data(), want_alt);
+        if (chain_out) std::copy_n(chain.data(), n_block, chain_out);
+        if (n_chain_out) *n_chain_out = n_block;
+        const int n = std::min(n_block, std::max(0, node_cap));
+        int32_t alt[dsv41_dspark::kTreeBranchDepths] = {dsv41_dspark::kInvalidProposal, dsv41_dspark::kInvalidProposal};
+        const int n_alt = want_alt && n > 0 ? std::min({n, nd, dsv41_dspark::kTreeBranchDepths}) : 0;
+        for (int i = 0; i < n_alt; ++i) alt[i] = host_tc_.alt[i];
+        tree = dsv41_dspark::build_dspark_tree(anchor, chain.data(), n, alt, n_alt, std::max(0, node_cap),
+                                               tree_branch, kVocab, last_has_conf_ ? host_tc_.conf : nullptr,
+                                               max_conf);
+        return tree.M - 1;
     }
 
 private:
@@ -688,14 +716,17 @@ private:
         }
     };
 
-    // Pageable readback of the Markov chain: one 44-byte copy.
+    // Pageable readback of the Markov chain: one small copy (tok, conf, and the Wave-22D DDTree siblings).
     struct TokConf {
         int32_t tok[kBlockMax + 1];
         float conf[kBlockMax];
+        int32_t alt[dsv41_dspark::kTreeBranchDepths];
     };
-    static_assert(sizeof(TokConf) == (kBlockMax + 1) * sizeof(int32_t) + kBlockMax * sizeof(float));
+    static_assert(sizeof(TokConf) == (kBlockMax + 1) * sizeof(int32_t) + kBlockMax * sizeof(float) +
+                                         dsv41_dspark::kTreeBranchDepths * sizeof(int32_t));
     int32_t* tok_conf_tok() const { return reinterpret_cast<int32_t*>(L_.tok_conf); }
     float* tok_conf_conf() const { return reinterpret_cast<float*>(L_.tok_conf + offsetof(TokConf, conf)); }
+    int32_t* tok_conf_alt() const { return reinterpret_cast<int32_t*>(L_.tok_conf + offsetof(TokConf, alt)); }
 
     // ---- planner (count, validate, allocate) -----------------------------------------------------------------------
     static const DTensor& need(const Header& h, Arena& a, const std::string& name, uint32_t type,
@@ -1241,6 +1272,7 @@ private:
     dsv41_ep::Dsv41Ep6Comm& comm_;
     Header header_;   // Upload::t points into header_.tensors
     int B_ = kBlockMax;
+    bool last_has_conf_ = false;   // Wave-22D: host_tc_.conf is valid for the last draft_block
     DevWeight tok_embd_, output_w_;   // the target's, on ranks 4 and 5
     float rms_eps_ = 1e-20f, hc_eps_ = 1e-6f;
     int hc_iters_ = 20;

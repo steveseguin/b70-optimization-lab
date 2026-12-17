@@ -38,6 +38,11 @@
 #else
 #include "../../include/kernels/attention/xe2_dsv41_attn.hpp"
 #endif
+#if __has_include("kernels/attention/xe2_dsv41_tree_attn.hpp")
+#include "kernels/attention/xe2_dsv41_tree_attn.hpp"
+#else
+#include "../../include/kernels/attention/xe2_dsv41_tree_attn.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -785,6 +790,118 @@ inline void attend_dspark_block_cpu(const uint16_t* ring_f16_bits, const float* 
     }
 }
 
+// Wave-22D DDTree (opt-in B70_DSV41_DDTREE, default 0): a compact draft tree over the Markov chain. Node 0 is the
+// anchor (the target's next input, parent -1). The top-1 Markov rollout is the spine; at draft depths 0 and 1 (tree
+// depths 1 and 2) the second-best token of that row's column logits is a sibling leaf of the spine node. Sibling
+// leaves take priority over the deepest spine extensions; M <= min(kMaxTreeM, cap + 1). tree_branch <= 1 (or no
+// usable alternative) gives exactly the linear chain: parent_idx[m] = m - 1, tok = [anchor, chain...].
+inline constexpr int kTreeBranchDepths = 2;
+
+struct DsparkTreeProposal {
+    int M = 0;
+    int n_spine = 0;
+    int32_t tok[dsv41_attn::kMaxTreeM] = {};
+    int8_t parent_idx[dsv41_attn::kMaxTreeM] = {};
+
+    bool is_chain() const noexcept {
+        for (int m = 0; m < M; ++m)
+            if (parent_idx[m] != m - 1) return false;
+        return true;
+    }
+    dsv41_attn::Dsv41TreeMask mask() const {
+        int p[dsv41_attn::kMaxTreeM];
+        for (int m = 0; m < M; ++m) p[m] = parent_idx[m];
+        return dsv41_attn::make_tree_mask(p, M);
+    }
+};
+
+// Best index of a Markov column row other than `exclude`, with ArgmaxFinal's rule (finite values only, ties go to the
+// higher index). kInvalidProposal when nothing qualifies.
+inline int32_t markov_best_excluding(const float* col, int V, int32_t exclude) {
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    float bv = -inf;
+    int32_t bi = kInvalidProposal;
+    for (int v = 0; v < V; ++v) {
+        const float x = col[v];
+        if (v == exclude || !(x > -inf) || !(x < inf)) continue;
+        if (bi < 0 || x >= bv) {
+            bv = x;
+            bi = v;
+        }
+    }
+    return bi;
+}
+
+// chain[0..n_chain): the spine drafts (draft_block's output). alt[i] (i < n_alt): the second-best token of Markov row
+// i, a sibling of chain[i]. cap: the most drafts the verify may carry.
+// conf[i] (optional, the Markov confidence of chain[i]): with conf, sibling alt[i] is used only when conf[i] < max_conf
+// (a NaN conf never qualifies), so confident steps keep the full chain (is_chain()).
+inline constexpr float kTreeMaxConfDefault = 0.85f;
+
+inline DsparkTreeProposal build_dspark_tree(int32_t anchor, const int32_t* chain, int n_chain, const int32_t* alt,
+                                            int n_alt, int cap, int tree_branch, int vocab = kVocab,
+                                            const float* conf = nullptr, float max_conf = kTreeMaxConfDefault) {
+    if (n_chain < 0 || n_alt < 0 || cap < 0 || (n_chain && !chain) || (n_alt && !alt) || anchor < 0 || anchor >= vocab)
+        throw std::invalid_argument("dspark tree: invalid proposal");
+    const int budget = std::min(dsv41_attn::kMaxTreeM, cap + 1);
+    int spine = std::min(n_chain, budget - 1), used = 0;
+    bool use[kTreeBranchDepths] = {};
+    for (int i = 0; tree_branch >= 2 && i < kTreeBranchDepths && i < n_alt; ++i) {
+        if (alt[i] < 0 || alt[i] >= vocab || i >= spine || alt[i] == chain[i]) continue;
+        if (conf && !(conf[i] < max_conf)) continue;
+        if (1 + spine + used + 1 > budget) {
+            if (spine - 1 < i + 1) continue;
+            --spine;
+        }
+        use[i] = true;
+        ++used;
+    }
+    DsparkTreeProposal t;
+    t.tok[0] = anchor;
+    t.parent_idx[0] = -1;
+    t.M = 1;
+    t.n_spine = spine;
+    int prev = 0;
+    for (int k = 0; k < spine; ++k) {
+        const int node = t.M++;
+        t.tok[node] = chain[k];
+        t.parent_idx[node] = int8_t(prev);
+        if (k < kTreeBranchDepths && use[k]) {
+            const int sib = t.M++;
+            t.tok[sib] = alt[k];
+            t.parent_idx[sib] = int8_t(prev);
+        }
+        prev = node;
+    }
+    return t;
+}
+
+// Verify walk from the root: pick(u) is the target's token after node u (argmax, or a sample drawn in walk order, so
+// a seeded sampler sees the same sequence as a linear rollout of the accepted path); advance to the child v of u
+// with tok[v] == pick(u) until a leaf, a miss or a stop token. nodes[0..n_acc) is the accepted root-anchored path,
+// out[0..n_acc) the target tokens (accepted drafts, then the bonus). Returns n_acc >= 1.
+template<class Pick, class Stop>
+inline int walk_dspark_tree(const DsparkTreeProposal& t, Pick&& pick, Stop&& stop, int* nodes, int32_t* out) {
+    if (t.M < 1 || t.M > dsv41_attn::kMaxTreeM || !nodes || !out) throw std::invalid_argument("dspark tree walk");
+    int u = 0, n = 0;
+    for (;;) {
+        const int32_t tok = pick(u);
+        nodes[n] = u;
+        out[n] = tok;
+        ++n;
+        if (stop(tok)) break;
+        int next = -1;
+        for (int v = u + 1; v < t.M; ++v)
+            if (t.parent_idx[v] == u && t.tok[v] == tok) {
+                next = v;
+                break;
+            }
+        if (next < 0) break;
+        u = next;
+    }
+    return n;
+}
+
 // ---------------------------------------------------------------------------
 #ifndef B70_SHARED_HOST_ONLY
 
@@ -1139,6 +1256,79 @@ struct ArgmaxFinal : Properties {
     }
 };
 
+// Wave-22D DDTree: the second-best token of Markov row `step`, i.e. ArgmaxPartial/ArgmaxFinal with exactly their
+// tie rules (a lane walks increasing k, ties to the later index; the final pass ties to the higher index) over every
+// k except tok[step + 1] (the top-1 ArgmaxFinal just wrote; the queue is in order). Poison covers all k, as the main
+// argmax does. Reuses the part buffers: the main ArgmaxFinal has consumed them, the next row's partial overwrites them.
+struct ArgmaxExcludingPartial : Properties {
+    const float* col;
+    const int32_t* tok;
+    float* pv;
+    int32_t* pi;
+    int V, step, chunks;
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int c = int(it.get_group(0)) * kRowsPerWg + int(sg.get_group_linear_id());
+        if (c >= chunks) return;
+        const float* row = col + size_t(step) * V;
+        const int32_t ex = tok[step + 1];
+        float bv = -std::numeric_limits<float>::infinity();
+        int32_t bi = kInvalidProposal;
+        bool poison = false;
+        for (int t = 0; t < kArgmaxChunk / kSubGroup; ++t) {
+            const int k = c * kArgmaxChunk + t * kSubGroup + lane;
+            if (k < V) {
+                const float x = row[k];
+                poison = poison || !(x < std::numeric_limits<float>::infinity());
+                if (k != ex && x > -std::numeric_limits<float>::infinity() && (bi < 0 || x >= bv)) {
+                    bv = x;
+                    bi = k;
+                }
+            }
+        }
+        if (poison) {
+            bv = std::numeric_limits<float>::quiet_NaN();
+            bi = kPoisonIdx;
+        }
+        sg_argmax(sg, bv, bi);
+        if (lane == 0) {
+            pv[c] = bv;
+            pi[c] = bi;
+        }
+    }
+};
+
+struct ArgmaxExcludingFinal : Properties {
+    const float* pv;
+    const int32_t* pi;
+    int32_t* alt;
+    int chunks, step;
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        float bv = -std::numeric_limits<float>::infinity();
+        int32_t bi = kInvalidProposal;
+        bool poison = false;
+        for (int c = lane; c < chunks; c += kSubGroup) {
+            const float x = pv[c];
+            const int32_t xi = pi[c];
+            poison = poison || (xi == kPoisonIdx) || !(x < std::numeric_limits<float>::infinity());
+            if (xi >= 0 && x > -std::numeric_limits<float>::infinity() &&
+                (bi < 0 || x > bv || (x == bv && xi > bi))) {
+                bv = x;
+                bi = xi;
+            }
+        }
+        if (poison) {
+            bv = std::numeric_limits<float>::quiet_NaN();
+            bi = kPoisonIdx;
+        }
+        sg_argmax(sg, bv, bi);
+        if (lane == 0) alt[step] = bi >= 0 ? bi : kInvalidProposal;
+    }
+};
+
 struct ConcatTaps : Properties {
     const float* t0;
     const float* t1;
@@ -1184,6 +1374,9 @@ struct MarkovDeviceArgs {
     int32_t* tok = nullptr;
     float* part_val = nullptr;
     int32_t* part_idx = nullptr;
+    // Wave-22D DDTree (optional): alt_tok[i] (i < min(M, kTreeBranchDepths)) = the best token of Markov row i other
+    // than tok[i + 1], on the card; nullptr (the default) launches nothing extra.
+    int32_t* alt_tok = nullptr;
 };
 
 inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
@@ -1208,13 +1401,14 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
     const size_t pv_bytes = size_t(chunks) * sizeof(float);
     const size_t pi_bytes = size_t(chunks) * sizeof(int32_t);
     struct BufSpan { const void* p; size_t n; };
-    const BufSpan outs[] = {
-        {a.col, mv_bytes}, {a.conf, conf_bytes}, {a.tok, tok_bytes}, {a.part_val, pv_bytes}, {a.part_idx, pi_bytes}};
+    const size_t alt_bytes = a.alt_tok ? size_t(std::min(a.M, kTreeBranchDepths)) * sizeof(int32_t) : 0;
+    const BufSpan outs[] = {{a.col, mv_bytes},       {a.conf, conf_bytes},     {a.tok, tok_bytes},
+                            {a.part_val, pv_bytes},  {a.part_idx, pi_bytes},   {a.alt_tok, alt_bytes}};
     const BufSpan ins[] = {
         {a.base, mv_bytes}, {a.hc_out, hc_bytes}, {a.w1, w_bytes}, {a.w2, w_bytes}, {a.conf_proj, cp_bytes}};
-    for (size_t i = 0; i < 5; ++i) {
+    for (size_t i = 0; i < std::size(outs); ++i) {
         if (!outs[i].n) continue;
-        for (size_t j = i + 1; j < 5; ++j) {
+        for (size_t j = i + 1; j < std::size(outs); ++j) {
             if (!outs[j].n) continue;
             if (!ranges_disjoint(outs[i].p, outs[i].n, outs[j].p, outs[j].n))
                 throw std::invalid_argument("dspark markov: output buffers alias");
@@ -1253,6 +1447,12 @@ inline sycl::event launch_markov_head(sycl::queue& q, const MarkovDeviceArgs& a,
                            ArgmaxPartial{{}, a.col, a.part_val, a.part_idx, a.V, i, chunks});
         ev = q.parallel_for(sycl::nd_range<1>{size_t(kSubGroup), size_t(kSubGroup)},
                             ArgmaxFinal{{}, a.part_val, a.part_idx, a.tok, chunks, i});
+        if (a.alt_tok && i < kTreeBranchDepths) {
+            q.parallel_for(sycl::nd_range<1>{arg_groups * kWg, size_t(kWg)},
+                           ArgmaxExcludingPartial{{}, a.col, a.tok, a.part_val, a.part_idx, a.V, i, chunks});
+            ev = q.parallel_for(sycl::nd_range<1>{size_t(kSubGroup), size_t(kSubGroup)},
+                                ArgmaxExcludingFinal{{}, a.part_val, a.part_idx, a.alt_tok, chunks, i});
+        }
     }
     return ev;
 }

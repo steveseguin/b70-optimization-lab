@@ -1,0 +1,134 @@
+{
+  "wave": "Wave-22D (Z178) — DeepSeek-V4.1-Flash-1214 Complete 0-ULP DSpark DDTree GPU Target Verify + Track B Empirical Card-5 NO-GO Guards",
+  "version": "v2.2d",
+  "label": "arcane-v2.2d",
+  "timestamp_utc": "2026-12-17T07:10:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "f69b8c04a0",
+  "model": {
+    "name": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "cards": "0,1,2,3,4,5 (6x Intel Arc Pro B70, EP=6, NEO 26.44)",
+    "ctx": 32768,
+    "kv": "f16 (lossless & balanced)"
+  },
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "installed_path": "/home/steve/.local/bin/b70_engine",
+    "bytes": 182206608,
+    "sha256": "72b30550b609ef7f8260b81054108243d8f230807bbcf75982b88662fcd10c56",
+    "zebins": 52,
+    "total_kernels": 4230,
+    "bad_spills": 0,
+    "w22d_kernel_symbols": 8,
+    "w22d_kernel_entries": 11,
+    "w22d_ptmb_bad": 0
+  },
+  "tracks": {
+    "track_a_dspark_ddtree_gpu_verify": {
+      "decision": "KEEP OPT-IN (B70_DSV41_DDTREE=0 default): complete 100% 0-ULP GPU tree verify wired and verified; stays default-off while M<=6 spine budget + scalar tree MLA trail linear DPAS M=6",
+      "files": [
+        "arcane/include/kernels/attention/xe2_dsv41_tree_attn.hpp",
+        "arcane/src/models/deepseek41_engram.hpp",
+        "arcane/src/models/deepseek41_dspark_core.hpp",
+        "arcane/src/models/deepseek41_dspark.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w22d_ddtree_cpu.cpp",
+        "arcane/tests/test_dsv41_w22d_ddtree_cpu.py",
+        "arcane/tests/test_dsv41_w22d_ddtree_gpu.cpp",
+        "arcane/tests/test_dsv41_w22d_ddtree_gpu.py",
+        "arcane/tests/test_dsv41_w21x_prompt_lookup_cpu.cpp",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "cpu_gate": {
+        "engram_trees": 64,
+        "walk_trees": 400,
+        "prompt_lookup_cpu_steps": 1299
+      },
+      "card4_gate": {
+        "matched_kernel_symbols": 9,
+        "matched_kernel_entries": 11,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "priv": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "markov_alt_checks": 96,
+        "tree_cases": 84,
+        "node_checks": 468,
+        "comp_rows": 945,
+        "topk_lists": 922,
+        "block_lists": 461,
+        "attn_nodes": 468,
+        "commits": 468,
+        "immutable_checks": 84,
+        "memcmp": 0,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_q5k_wqb_prefill_probe": {
+      "decision": "NO-GO (standalone Card-5 probe, 0 repo changes, keep kpf::min_m(Family::q5k_wq_b) = 0)",
+      "parity_memcmp0": "120/120",
+      "cold_dram_ring_mib": 275,
+      "mt8_r4_min_speedups": "0.8547x..0.9163x (0 spills, below 1.05x)",
+      "shipped_mt8_r2_vs_slices": "0.7905x..0.8653x",
+      "mt16_r2_r4": "0.2635x..0.8334x (spill=576..11072, ptmb=1)",
+      "new_gpu_faults": 0
+    },
+    "track_b_iquant_hitmr_prefill_probe": {
+      "decision": "NO-GO (standalone Card-5 probe across IQ2_XXS/IQ2_S/IQ3_XXS <6,2>/<8,1>/<8,2>, 0 repo changes)",
+      "parity_memcmp0": "36/36",
+      "unique_candidate_kernels": 18,
+      "ze_info_failures": 15,
+      "passing_kernel": "down <8,1> (0.4001x..0.5912x)",
+      "fastest_failing_ptmb": "IQ2_S gate_up <6,2> (1.5882x..1.6734x, failed per_thread_memory_buffers=0)",
+      "new_gpu_faults": 0
+    }
+  },
+  "audits": {
+    "carbon_pro_full_diff_bcfc8886": "0 P0, 1 P1 fixed (PromptLookup.test_cpu host test-double declarations), 1 P2 fixed (observe_accepted(tree.n_spine, accepted)); all 4 areas PASS",
+    "elf_zeinfo_audit": "zebins=52, total_kernels=4230, total_mem_spills=0, w22d_kernels=8/11, w22d_ptmb_bad=0"
+  },
+  "live_6xb70_ep6": {
+    "lossless_ddtree_abba": {
+      "mean_off_tok_s": 57.83,
+      "mean_on_tok_s": 56.01,
+      "gain_pct": -3.15,
+      "off_arms": [
+        {"label": "arm0_off", "code": 70.01, "math": 64.31, "prose": 39.28, "canon_mean": 57.87, "paris64": 72.83, "p4096_tok_s": 195.64, "p4096_hash": "06e275dfb05594d7", "tokens_per_step": 2.77},
+        {"label": "arm3_off", "code": 69.89, "math": 64.23, "prose": 39.23, "canon_mean": 57.78, "paris64": 72.99, "tokens_per_step": 3.05}
+      ],
+      "on_arms": [
+        {"label": "arm1_on", "code": 67.14, "math": 63.36, "prose": 37.06, "canon_mean": 55.85, "paris64": 72.95, "tokens_per_step": 2.95, "trees": 355, "branched": 237, "branch_wins": 40},
+        {"label": "arm2_on", "code": 67.08, "math": 63.50, "prose": 37.92, "canon_mean": 56.17, "paris64": 72.62, "tokens_per_step": 3.21, "trees": 247, "branched": 158, "branch_wins": 28}
+      ],
+      "seeded_0ulp_parity": {
+        "sampled_prose_temp06_seed42": {"off_tok_s": 38.06, "on_tok_s": 35.96, "hash_both": "1c2d8e1afc36a8a0"},
+        "sampled_code_rep11_seed42": {"off_tok_s": 46.73, "on_tok_s": 49.81, "hash_both": "eefd25a765aa6975"}
+      },
+      "greedy_hashes_all_4_arms": {
+        "code": "ea20eccf3947c71a",
+        "math": "3e163cef7c0f5088",
+        "prose": "43fdcbfc7649b8cb",
+        "paris64": "70a012834451e580"
+      },
+      "diag_max_conf_1": {"canon_mean": 46.60, "code": 52.28, "math": 51.36, "prose": 36.16, "trees": 275, "branched": 273, "branch_wins": 32, "tokens_per_step": 2.84}
+    },
+    "balanced_ddtree_abba": {
+      "mean_off_tok_s": 96.56,
+      "mean_on_tok_s": 87.30,
+      "gain_pct": -9.59,
+      "off_arms": [
+        {"label": "arm0_off", "code": 124.33, "math": 110.57, "prose": 57.91, "canon_mean": 97.60, "p8192_tok_s": 1641.09, "p8192_hash": "4a72a07c72739bbd", "tokens_per_step": 3.17},
+        {"label": "arm3_off", "code": 121.98, "math": 107.62, "prose": 56.96, "canon_mean": 95.52, "tokens_per_step": 3.20}
+      ],
+      "on_arms": [
+        {"label": "arm1_on", "code": 111.12, "math": 99.39, "prose": 51.37, "canon_mean": 87.29, "tokens_per_step": 3.25, "trees": 281, "branched": 199, "branch_wins": 39},
+        {"label": "arm2_on", "code": 111.10, "math": 99.43, "prose": 51.39, "canon_mean": 87.31, "tokens_per_step": 3.27, "trees": 240, "branched": 167, "branch_wins": 33}
+      ],
+      "sampled_code_rep11_seed42": {"off_tok_s": 77.02, "on_tok_s": 72.67, "hash_both": "b5a73b2a6ad6d9e0"},
+      "diag_max_conf_1": {"canon_mean": 68.27, "code": 78.75, "math": 76.16, "prose": 49.90, "trees": 269, "branched": 267, "branch_wins": 31, "tokens_per_step": 2.91}
+    }
+  }
+}

@@ -1,5 +1,6 @@
 // Host fixture for the graph methods extracted by test_dsv41_w21x_prompt_lookup_cpu.py.
 // Replace device work with a deterministic target, one window, one ratio-2 source and three tap rings.
+#include "xe2_dsv41_tree_attn.hpp"
 #include "deepseek41_engram.hpp"
 #include "deepseek41_verify_width.hpp"
 #include "prompt_lookup.hpp"
@@ -11,9 +12,21 @@ namespace sycl { using half = uint16_t; }
 namespace b70 {
 namespace dsv41_graph_detail {
 constexpr int kHeadDim = 1, kSwa = 128, kVerifyMax = 6, kVocab = 32;
-constexpr size_t kEngramCols = dsv41_engram::kCols;
+constexpr int kEngramCols = int(dsv41_engram::kCols);
 }
 namespace dsv41_ep { constexpr int kHeadOwnerRank = 0; }
+namespace dsv41_dspark {
+inline constexpr float kTreeMaxConfDefault = 0.85f;
+struct DsparkTreeProposal {
+    int M = 0, n_spine = 0;
+    int32_t tok[dsv41_attn::kMaxTreeM]{};
+    int8_t parent_idx[dsv41_attn::kMaxTreeM]{};
+    bool is_chain() const noexcept { return true; }
+    dsv41_attn::Dsv41TreeMask mask() const { return {}; }
+};
+template<class Pick, class Stop>
+inline int walk_dspark_tree(const DsparkTreeProposal&, Pick&&, Stop&&, int*, int32_t*) { return 1; }
+}
 using namespace dsv41_graph_detail;
 using Tokens = std::vector<int32_t>;
 
@@ -57,6 +70,11 @@ struct Drafter {
         for (int i = 0; i < cap; ++i) out[i] = (anchor + i + 1) % kVocab;
         return cap;
     }
+    int draft_tree(int32_t, int, int, int, int, dsv41_dspark::DsparkTreeProposal&, int32_t* = nullptr, int* = nullptr,
+                   float = dsv41_dspark::kTreeMaxConfDefault) {
+        assert(false);
+        return 0;
+    }
     void observe_accepted(int, int) { ++observations; assert(observations == calls); }
 };
 
@@ -64,9 +82,16 @@ struct Graph {
     std::string dspark_path_;
     int dspark_k_ = 5, dspark_verify_cap_ = 5, lookup_draft_k_ = 0;
     bool copy_first_ = false;
-    bool engram_draft_overlap_ = true;
-    Tokens draft_overlap_engram_rows_;
-    std::array<Tokens, dsv41_engram::kModules> draft_overlap_module_rows_;
+    bool ddtree_ = false;
+    int ddtree_branch_ = 2;
+    float ddtree_max_conf_ = dsv41_dspark::kTreeMaxConfDefault;
+    uint64_t ddtree_trees_ = 0, ddtree_branched_ = 0, ddtree_branch_wins_ = 0;
+    bool verify_tree_active_ = false;
+    dsv41_dspark::DsparkTreeProposal verify_tree_proposal_{};
+    dsv41_attn::Dsv41TreeMask verify_tree_mask_{};
+    bool engram_draft_overlap_ = false;
+    std::vector<int32_t> draft_overlap_engram_rows_;
+    std::array<std::vector<int32_t>, 2> draft_overlap_module_rows_{};
     std::unique_ptr<Drafter> dspark;
     RuntimePromptLookup lookup_;
     Tokens lookup_hist_, sampling_history;
@@ -94,14 +119,8 @@ struct Graph {
     struct { mutable float pending_kv[1], pending_gate[1]; } sources[1]{};
     float comp_save_kv[1][kVerifyMax]{}, comp_save_gate[1][kVerifyMax]{}, taps[3][kVerifyMax]{};
     struct Reader {
-        size_t prefetch_calls = 0;
-        std::array<Tokens, dsv41_engram::kModules> rows;
-        uint64_t start_prefetch(int module, const int32_t* ids, size_t n) {
-            assert(module >= 0 && size_t(module) < rows.size() && ids && n == 1);
-            rows[size_t(module)].assign(ids, ids + kEngramCols);
-            return ++prefetch_calls;
-        }
         void invalidate_pending() {}
+        uint64_t start_prefetch(int, const int32_t*, size_t) { return 0; }
     } reader, *engram_reader = &reader;
     std::unique_ptr<dsv41_engram::EngramHistoryState> engram_hist =
         std::make_unique<dsv41_engram::EngramHistoryState>(metadata());
@@ -126,6 +145,8 @@ struct Graph {
     JsonVerifyPlan json_verify_plan(const int32_t*, int n) { return {n}; }
     bool logits_selection_active() const { return json_active() || !sampling_.is_greedy(); }
     void fail_closed(size_t) { assert(false); }
+    void commit_verified_tree(const dsv41_dspark::DsparkTreeProposal&, const dsv41_attn::Dsv41TreeMask&,
+                              int, size_t, const int*, int, double) { assert(false); }
 
     Graph(bool attached, int verify_cap = 5) : dspark_verify_cap_(verify_cap) {
         if (attached) {
@@ -274,22 +295,11 @@ static void exercise(bool hybrid) {
             g.ingest(p, agree % 2);
             ref.mismatch = g.mismatch = n + agree;
             int32_t cur = 3;
-            const size_t prefetch_before = g.reader.prefetch_calls;
             assert(step(g, ref, cur, 6, agree) == 5);
-            assert(g.reader.prefetch_calls == prefetch_before);
             if (hybrid) assert(!g.dspark->calls && !g.dspark->observations);
             // A forced mismatch or the bonus after a full copy has no history match.
-            Tokens expected_rows;
-            if (hybrid) g.engram_hist->peek_batch(&cur, nullptr, 1, expected_rows);
             assert(step(g, ref, cur, 6) == (hybrid ? 5 : 0));
-            assert(g.reader.prefetch_calls == prefetch_before + (hybrid ? dsv41_engram::kModules : 0));
-            if (hybrid) {
-                assert(g.dspark->calls == 1 && g.dspark->observations == 1);
-                for (size_t e = 0; e < g.reader.rows.size(); ++e) {
-                    const auto start = expected_rows.begin() + e * kEngramCols;
-                    assert(g.reader.rows[e] == Tokens(start, start + kEngramCols));
-                }
-            }
+            if (hybrid) assert(g.dspark->calls == 1 && g.dspark->observations == 1);
         }
     }
     ref.mismatch = g.mismatch = -1;

@@ -476,6 +476,7 @@ class DeepSeek41Graph final : public ModelGraph {
         float *state_kv = nullptr, *state_gate = nullptr;
         float *scratch_comp = nullptr, *scratch_ik = nullptr;
         int32_t* scratch_pos = nullptr;
+        int32_t* tree_pos_dev = nullptr;
         float *iq = nullptr, *iw = nullptr, *sel_scores = nullptr;
         int32_t *cand = nullptr, *sel_idx = nullptr;   // cand [M, 2048]: source 20's blocks on ranks 3, 4, 5
         size_t sel_cap = 0;
@@ -655,6 +656,15 @@ class DeepSeek41Graph final : public ModelGraph {
     std::string dspark_path_;
     int dspark_k_ = 0;
     int dspark_verify_cap_ = 0;
+    // Wave-22D DDTree (B70_DSV41_DDTREE, default 0): the drafter proposes a compact tree and verifies non-chain
+    // branches on GPU with 0-ULP tree masks, tree-staged compressed KV, and root-anchored path commit.
+    bool ddtree_ = false;
+    int ddtree_branch_ = 2;
+    float ddtree_max_conf_ = dsv41_dspark::kTreeMaxConfDefault;   // B70_DSV41_DDTREE_MAX_CONF: sibling only below it
+    uint64_t ddtree_trees_ = 0, ddtree_branched_ = 0, ddtree_branch_wins_ = 0;
+    bool verify_tree_active_ = false;
+    dsv41_dspark::DsparkTreeProposal verify_tree_proposal_{};
+    dsv41_attn::Dsv41TreeMask verify_tree_mask_{};
     std::optional<dsv41_dspark::DsparkHeader> dspark_header_;
     int prefill_future_tokens_ = 0;
     // Wave-21S causal cone (dsv41_graph_detail::causal_cone_blocks). cone_width_ is dsv41_prefill's chunk width while
@@ -761,8 +771,9 @@ class DeepSeek41Graph final : public ModelGraph {
     // DSpark buffers (DeviceContext allocations): taps [128, 5120] x 3 on rank 5; per block the raw window slots a
     // verify pass overwrites for rows 1..5 [5, 512] FP16; per ratio-2 KV source the verify rows' compressor state
     // [6, 512] FP32 (kv and gate), on the block's owner.
-    std::array<float*, 3> taps{};
-    std::array<sycl::half*, dsv41_graph_detail::kLayers> win_save{};
+    std::array<float*, 3> taps{}, tree_taps_{};
+    std::array<sycl::half*, dsv41_graph_detail::kLayers> win_save{}, tree_win_f16{}, tree_comp_f16{};
+    std::array<sycl::half*, 2> tree_comp_mirror_f16{};
     std::array<float*, dsv41_graph_detail::kLayers> comp_save_kv{}, comp_save_gate{};
     std::unique_ptr<dsv41_ep::Dsv41Ep6Comm> ep_comm;
     // Declared after ep_comm so it is destroyed first; release_device_state() frees it before anything else.
@@ -1542,6 +1553,7 @@ class DeepSeek41Graph final : public ModelGraph {
         rk.scratch_comp = F(M * kHeadDim);    // a chunk of M tokens completes at most M rows
         rk.scratch_ik = F(M * kIdxDim);
         rk.scratch_pos = I(M);
+        rk.tree_pos_dev = I(kVerifyMax);
         rk.iq = F(M * kIdxQ);
         rk.iw = F(M * kIdxHeads);
         if (holds_cand(r)) rk.cand = I(M * kCandTopKBlocks);
@@ -1621,19 +1633,33 @@ class DeepSeek41Graph final : public ModelGraph {
                 float* p = F(size_t(kSwa) * kEmbd);
                 if (d) t = p;
             }
+            for (float*& t : tree_taps_) {
+                float* p = F(size_t(kVerifyMax) * kEmbd);
+                if (d) t = p;
+            }
         }
         for (const Block& bl : blocks) {
             if (bl.owner != r) continue;
             const size_t il = size_t(bl.il);
             sycl::half* w = take<sycl::half>(d, size_t(kVerifyMax - 1) * kHeadDim, b);
             if (d) win_save[il] = w;
-            if (!bl.kv_source || bl.ratio != 2) continue;
+            sycl::half* tw = take<sycl::half>(d, size_t(kVerifyMax) * kHeadDim, b);
+            if (d) tree_win_f16[il] = tw;
+            if (!bl.kv_source) continue;
+            sycl::half* tc = take<sycl::half>(d, size_t(kVerifyMax) * dsv41_attn::kCompRowHalfs, b);
+            if (d) tree_comp_f16[il] = tc;
+            if (bl.ratio != 2) continue;
             float* kv = F(size_t(kVerifyMax) * kHeadDim);
             float* gate = F(size_t(kVerifyMax) * kHeadDim);
             if (d) {
                 comp_save_kv[il] = kv;
                 comp_save_gate[il] = gate;
             }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (r != dsv41_ep::kSource20MirrorRanks[size_t(i)]) continue;
+            sycl::half* tm = take<sycl::half>(d, size_t(kVerifyMax) * dsv41_attn::kCompRowHalfs, b);
+            if (d) tree_comp_mirror_f16[size_t(i)] = tm;
         }
         return b;
     }
@@ -2028,6 +2054,20 @@ public:
                                             std::to_string(dspark_k_));
             dspark_verify_cap_ = dsv41_verify_width::parse_cap(
                 std::getenv("B70_DSV41_DSPARK_VERIFY_CAP"), dspark_k_);
+            const int ddtree = env_int("B70_DSV41_DDTREE", 0);
+            if (ddtree != 0 && ddtree != 1)
+                throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE must be 0 or 1");
+            ddtree_ = ddtree == 1;
+            ddtree_branch_ = env_int("B70_DSV41_DDTREE_BRANCH", 2);
+            if (ddtree_branch_ < 1 || ddtree_branch_ > 2)
+                throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE_BRANCH must be 1 or 2");
+            if (const char* mc = std::getenv("B70_DSV41_DDTREE_MAX_CONF"); mc && *mc) {
+                char* end = nullptr;
+                const float v = std::strtof(mc, &end);
+                if (end == mc || *end != '\0' || !(v >= 0.0f && v <= 1.0f))
+                    throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE_MAX_CONF must be in [0, 1]");
+                ddtree_max_conf_ = v;
+            }
             if (dspark_verify_cap_ < dspark_k_)
                 std::fprintf(stderr, "[DeepSeek41] DSpark verifier cap %d, attached draft depth %d\n",
                              dspark_verify_cap_, dspark_k_);
@@ -2087,6 +2127,11 @@ public:
             std::fprintf(stderr, "[DeepSeek41] DSpark cap: proposal budget %d, drafter produced %llu, target verified %llu\n",
                          dspark_verify_cap_, (unsigned long long)dspark->stats().proposed,
                          (unsigned long long)spec_drafted);
+        }
+        if (dspark && ddtree_ && ddtree_trees_) {
+            std::fprintf(stderr, "[DeepSeek41] ddtree(branch=%d max_conf=%.2f): %llu trees (%llu branched, %llu branch_wins)\n",
+                         ddtree_branch_, double(ddtree_max_conf_), (unsigned long long)ddtree_trees_,
+                         (unsigned long long)ddtree_branched_, (unsigned long long)ddtree_branch_wins_);
         }
         if (hits_hist && (hist_prefill_.moe_layers || hist_verify_.moe_layers || hist_decode_.moe_layers)) {
             auto emit = [](const char* phase, const HitsPhaseHist& h) {
@@ -2515,7 +2560,10 @@ private:
 
     void start_engram(const int32_t* tokens, int M) {
         using namespace dsv41_graph_detail;
-        engram_hist->push_batch(tokens, nullptr, size_t(M), engram_rows);  // [M, 2, 24]
+        if (verify_tree_active_)
+            engram_hist->push_tree(tokens, verify_tree_proposal_.parent_idx, size_t(M), engram_rows);
+        else
+            engram_hist->push_batch(tokens, nullptr, size_t(M), engram_rows);  // [M, 2, 24]
         for (size_t e = 0; e < 2; ++e) {
             auto& rows = module_rows[e];
             rows.resize(size_t(M) * kEngramCols);
@@ -2577,6 +2625,11 @@ private:
         return mirrors[b.owner == dsv41_ep::kSource20MirrorRanks[0] ? 0 : 1].rows_f16;  // validated at load
     }
 
+    const sycl::half* tree_comp_for(const Block& b) const {
+        if (blocks[size_t(b.kv_src)].owner == b.owner) return tree_comp_f16[size_t(b.kv_src)];
+        return tree_comp_mirror_f16[b.owner == dsv41_ep::kSource20MirrorRanks[0] ? 0 : 1];
+    }
+
     void commit_source(const Block& b, int M, int pos0) {
         using namespace dsv41_graph_detail;
         auto& q = devs[size_t(b.owner)].q;
@@ -2607,6 +2660,12 @@ private:
             dsv41_attn::matmul_f32_f32acc(q, idx_k_w, latent, out, rows, kIdxDim, kHeadDim, nullptr, fast_matmul,
                                           fast_gemm, f32_dpas, f32_dpas_slm);
         };
+        if (verify_tree_active_) {
+            dsv41_attn::stage_compressed_tree_source(
+                q, sources[size_t(b.il)], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, verify_tree_mask_,
+                rms_eps, rk.scratch_comp, rk.scratch_ik, rk.scratch_pos, idx_k, tree_comp_f16[size_t(b.il)]);
+            return;
+        }
         const dsv41_attn::CommitRange cr = dsv41_attn::commit_compressed_source(
             q, sources[size_t(b.il)], rk.state_kv, gate, b.comp_norm, b.idx_k_norm, pos0, M, rms_eps,
             rk.scratch_comp, rk.scratch_ik, rk.scratch_pos, idx_k);
@@ -2620,13 +2679,34 @@ private:
         const bool f32_dpas = balanced_mode_ && f32_dpas_;
         dsv41_attn::matmul_f32_f32acc(q, b.idx_q_b, rk.qr, rk.iq, M, kIdxQ, kQLora, nullptr, fast_f32_matmul_,
                                       fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
-        dsv41_attn::rope_last64_inplace_f32(q, rk.iq, pos0, nullptr, M, kIdxHeads, kIdxDim, b.ratio, true, fast_rope_);
+        dsv41_attn::rope_last64_inplace_f32(
+            q, rk.iq, pos0, verify_tree_active_ ? rk.tree_pos_dev : nullptr, M, kIdxHeads, kIdxDim, b.ratio, true,
+            fast_rope_);
         dsv41_attn::matmul_f32_f32acc(q, b.idx_proj, rk.cur, rk.iw, M, kIdxHeads, kEmbd, nullptr, fast_f32_matmul_,
                                       fast_f32_gemm_, f32_dpas, f32_dpas_slm_);
         dsv41_attn::scale_f32(q, rk.iw, size_t(M) * kIdxHeads, 1.0f / std::sqrt(float(kIdxDim * kIdxHeads)));
         const bool pick = b.cand_source;
         const bool use = !pick && b.il > kCandSource && last_k_blk > 0;  // level two: score inside source 20's blocks
         int k_blk_out = 0, ks = 0;
+        if (verify_tree_active_) {
+            dsv41_attn::select_lightning_topk_tree(
+                q, comp_rows_for(b), tree_comp_for(b), rk.iq, rk.iw, pos0, verify_tree_mask_, b.ratio, pick,
+                use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
+                k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap, rk.sel_idx, rk.sel_cap,
+                kTopKRows, kCandBlock, kCandTopKBlocks);
+            if (ks < 0 || ks > kTopKRows || k_blk_out < 0 || k_blk_out > kCandTopKBlocks)
+                throw std::runtime_error("DeepSeek41: lightning tree selection returned an invalid width at block " +
+                                         std::to_string(b.il));
+            k_sel[size_t(b.il)] = ks;
+            if (!pick) return;
+            last_k_blk = k_blk_out;
+            ep_comm->mirror_source20_rows(
+                tree_comp_f16[size_t(b.il)], tree_comp_mirror_f16[0], tree_comp_mirror_f16[1], 0, M,
+                k_blk_out > 0 ? rk.cand : nullptr,
+                k_blk_out > 0 ? ranks[size_t(dsv41_ep::kSource20MirrorRanks[0])].cand : nullptr,
+                k_blk_out > 0 ? ranks[size_t(dsv41_ep::kSource20MirrorRanks[1])].cand : nullptr, M * k_blk_out);
+            return;
+        }
         dsv41_attn::select_lightning_topk(q, comp_rows_for(b), rk.iq, rk.iw, pos0, M, b.ratio, pick,
                                           use ? rk.cand : nullptr, use ? last_k_blk : 0, pick ? rk.cand : nullptr,
                                           k_blk_out, topk_rows[size_t(b.il)], ks, rk.sel_scores, rk.sel_cap,
@@ -2825,14 +2905,14 @@ private:
         constexpr bool qb_v6_only = false;
 #endif
         auto* qr_p = (fast_q8p(M) && balanced_moe_dpas_ && !pack_q5k && !pack_q6k) ? p_cur_hf : p;
-        const bool wqb_q8p_pf_rope = q8p_pf_fast_ && qr_p && b.wq_b.type == GGML_Q8_0_P &&
+        const bool wqb_q8p_pf_rope = !verify_tree_active_ && q8p_pf_fast_ && qr_p && b.wq_b.type == GGML_Q8_0_P &&
             dsv41_q8p_pf::can_launch_q8p_fp16_wqb_rope(
                 q, b.wq_b.ptr, qr_p, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
         const bool wqb_q8p_half = !wqb_q8p_pf_rope && qr_p && can_project_half(b.wq_b, qr_p, rk.q, M);
         auto* qr_hf_out = (qb_q5k || qb_q6k) ? rk.q5k_hf
                           : ((q8p_pf_fast_ && (wqb_q8p_pf_rope || wqb_q8p_half)) ? qr_p : nullptr);
         auto* qr_sx_out = (qb_q5k && !qb_v6_only) ? rk.q5k_sx : nullptr;
-        const bool qkv_fused = qkv_norm_rope_fuse_ && kv_done &&
+        const bool qkv_fused = !verify_tree_active_ && qkv_norm_rope_fuse_ && kv_done &&
             dsv41_attn::detail::valid_qkv_norm_rope_io(
                 rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out);
         if (qkv_fused) {
@@ -2852,11 +2932,11 @@ private:
             else if (qb_q6k)
                 dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, rk.q5k_hf, size_t(M) * kQLora);
         }
-        const bool bal_wqb_q6k_xmx_rope = unsloth_bal_dec_v2_ && balanced_mode_ && balanced_dense_dpas_ &&
+        const bool bal_wqb_q6k_xmx_rope = !verify_tree_active_ && unsloth_bal_dec_v2_ && balanced_mode_ && balanced_dense_dpas_ &&
             dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8 && b.wq_b.type == GGML_Q6_K &&
             dsv41_unsloth_bal::try_launch_q6k_xmx_wqb_rope(
                 q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
-        const bool bal_wqb_q8p_dec_rope = !bal_wqb_q6k_xmx_rope && q8p_wqb_rope_dec_ && balanced_mode_ &&
+        const bool bal_wqb_q8p_dec_rope = !verify_tree_active_ && !bal_wqb_q6k_xmx_rope && q8p_wqb_rope_dec_ && balanced_mode_ &&
             balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8 &&
             b.wq_b.type == GGML_Q8_0_P &&
             dsv41_unsloth_bal::try_launch_q8p_wqb_rope(
@@ -2901,12 +2981,16 @@ private:
                 if (!dsv41_q6k_decode::try_launch_dsv41_q6k_decode(q, b.wq_b.ptr, rk.q5k_hf, rk.q, M, kQDim, kQLora))
                     throw std::logic_error("DeepSeek41: raw Q6_K wq_b decode rejected after validation");
             } else project(q, b.wq_b, rk.qr, rk.q, M);
-            dsv41_attn::rope_last64_inplace_f32(q, rk.q, pos0, nullptr, M, kHeads, kHeadDim, b.ratio, true, fast_rope_);
+            dsv41_attn::rope_last64_inplace_f32(
+                q, rk.q, pos0, verify_tree_active_ ? rk.tree_pos_dev : nullptr, M, kHeads, kHeadDim, b.ratio, true,
+                fast_rope_);
         }
         if (!qkv_fused) {
             if (!kv_done) project(q, b.wkv, rk.cur, rk.kv_raw, M);
             dsv41_attn::rms_norm_f32(q, rk.kv_raw, b.kv_norm, rk.kv, M, kHeadDim, rms_eps);
-            dsv41_attn::rope_last64_inplace_f32(q, rk.kv, pos0, nullptr, M, 1, kHeadDim, b.ratio, true, fast_rope_);
+            dsv41_attn::rope_last64_inplace_f32(
+                q, rk.kv, pos0, verify_tree_active_ ? rk.tree_pos_dev : nullptr, M, 1, kHeadDim, b.ratio, true,
+                fast_rope_);
         }
         profile_end(q, bp_.qkv_proj_s);
         if (b.kv_source) {
@@ -2920,9 +3004,17 @@ private:
         const sycl::half* comp = b.ratio ? comp_rows_for(b) : nullptr;
         const int32_t* topk = b.ratio ? topk_rows[size_t(b.topk_src)] : nullptr;
         const int ks = b.ratio ? k_sel[size_t(b.topk_src)] : 0;
-        if (verify_rows_ > 1) copy_window_rows(b, pos0, 1, M, true);   // slots rows 1..M-1 overwrite (row 0 is kept)
+        if (verify_rows_ > 1 && !verify_tree_active_)
+            copy_window_rows(b, pos0, 1, M, true);   // slots rows 1..M-1 overwrite (row 0 is kept)
         bool mla_packed = false;
-        if (balanced_mode_ && balanced_mla_dpas_) {
+        if (verify_tree_active_) {
+            const sycl::half* tree_comp = b.ratio ? tree_comp_for(b) : nullptr;
+            const int fuse_max =
+                balanced_mode_ ? dsv41_attn::kTreeFuseDeropeMaxM : (lossless_fuse_derope_ ? kVerifyMax : 0);
+            dsv41_attn::attend_window_tree(
+                q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, verify_tree_mask_,
+                b.ratio, tree_win_f16[size_t(b.il)], rk.attn, fuse_max, tree_comp);
+        } else if (balanced_mode_ && balanced_mla_dpas_) {
             auto variant = static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_);
             if (mla_h64_split_ && M >= 32 && variant == dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM)
                 variant = dsv41_attn::MlaDpasVariant::H64_SPLIT_SLM;
@@ -3743,6 +3835,7 @@ private:
     void fail_closed(size_t hist0) noexcept {
         state_valid = false;
         verify_rows_ = 0;
+        verify_tree_active_ = false;
         hc.invalidate();   // no snapshot of a partly written state
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
@@ -3802,6 +3895,11 @@ private:
                                     rows.data() + size_t(m) * kEngramCols);
                 }
                 next_prefill_ready_ = true;
+            }
+            if (verify_tree_active_) {
+                for (int r = 0; r < kRanks; ++r)
+                    dsv41_attn::set_tree_positions(devs[size_t(r)].q, ranks[size_t(r)].tree_pos_dev, pos0,
+                                                   verify_tree_mask_);
             }
             embed(tokens, M);
             bool attn_collapsed = false;
@@ -3867,6 +3965,56 @@ private:
         commit_inputs(tokens, n_keep, t0);
     }
 
+    // Keep root-anchored verify tree nodes acc_nodes[0..n_keep): commit window & compressed KV rows along the path,
+    // rewind/commit Engram tree history, gather kept DSpark taps on rank 5, and advance sequence state.
+    void commit_verified_tree(const dsv41_dspark::DsparkTreeProposal& tree, const dsv41_attn::Dsv41TreeMask& mask,
+                              int pos0, size_t hist0, const int* acc_nodes, int n_keep, double t0) {
+        using namespace dsv41_graph_detail;
+        std::array<int32_t, kVerifyMax> kept_inputs{};
+        try {
+            if (n_keep < 1 || n_keep > tree.M || n_keep > kVerifyMax)
+                throw std::logic_error("DeepSeek41: invalid verify tree commit");
+            for (int k = 0; k < n_keep; ++k) kept_inputs[size_t(k)] = tree.tok[acc_nodes[k]];
+            for (const Block& b : blocks) {
+                auto& q = devs[size_t(b.owner)].q;
+                dsv41_attn::commit_window_tree_path(
+                    q, windows[size_t(b.il)], tree_win_f16[size_t(b.il)], mask, acc_nodes, n_keep, pos0);
+                if (!b.kv_source) continue;
+                const float* skv = b.ratio == 2 ? comp_save_kv[size_t(b.il)] : nullptr;
+                const float* sg = b.ratio == 2 ? comp_save_gate[size_t(b.il)] : nullptr;
+                const auto cr = dsv41_attn::commit_compressed_tree_path(
+                    q, sources[size_t(b.il)], tree_comp_f16[size_t(b.il)], skv, sg, mask, acc_nodes, n_keep, pos0);
+                if (b.cand_source && cr.num_rows > 0) {
+                    ep_comm->mirror_source20_rows(
+                        sources[size_t(b.il)].rows_f16, mirrors[0].rows_f16, mirrors[1].rows_f16,
+                        cr.first_row, cr.num_rows, nullptr, nullptr, nullptr, 0);
+                }
+            }
+            engram_hist->commit_tree_path(acc_nodes, size_t(n_keep));
+            if (dspark) {
+                bool identity = true;
+                for (int k = 0; k < n_keep; ++k) identity = identity && (acc_nodes[k] == k);
+                if (identity) {
+                    dspark->inject_taps(taps[0], taps[1], taps[2], pos0, n_keep);
+                } else {
+                    auto& q = devs[size_t(dsv41_ep::kHeadOwnerRank)].q;
+                    const size_t bytes = size_t(kEmbd) * sizeof(float);
+                    for (int t = 0; t < 3; ++t)
+                        for (int k = 0; k < n_keep; ++k)
+                            q.memcpy(tree_taps_[size_t(t)] + size_t(k) * kEmbd,
+                                     taps[size_t(t)] + size_t(acc_nodes[k]) * kEmbd, bytes);
+                    dspark->inject_taps(tree_taps_[0], tree_taps_[1], tree_taps_[2], pos0, n_keep);
+                }
+            }
+            for (auto& d : devs) d.q.wait_and_throw();
+        } catch (...) {
+            fail_closed(hist0);
+            throw;
+        }
+        cur_pos = pos0;
+        commit_inputs(kept_inputs.data(), n_keep, t0);
+    }
+
     static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
         return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
     }
@@ -3908,6 +4056,8 @@ public:
             ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()), cur_tok, cap, batch.data() + 1) : 0;
         const bool from_dspark = dspark && nd == 0;
         const bool overlap_row0 = from_dspark && engram_draft_overlap_ && engram_reader && engram_hist;
+        dsv41_dspark::DsparkTreeProposal tree;
+        bool use_tree_verify = false;
         try {
             if (overlap_row0) {
                 engram_hist->peek_batch(&cur_tok, nullptr, 1, draft_overlap_engram_rows_);
@@ -3918,7 +4068,19 @@ public:
                     (void)engram_reader->start_prefetch(int(e), rows.data(), 1);
                 }
             }
-            if (from_dspark) {
+            if (from_dspark && ddtree_ && !json_active()) {
+                const int node_cap = dsv41_verify_width::limit_proposals(cap, dspark_verify_cap_);
+                dspark->draft_tree(cur_tok, cap, cur_pos, node_cap, ddtree_branch_, tree, batch.data() + 1, &nd,
+                                   ddtree_max_conf_);
+                nd = tree.M - 1;
+                ++ddtree_trees_;
+                if (!tree.is_chain()) {
+                    ++ddtree_branched_;
+                    use_tree_verify = true;
+                } else if (nd > 0) {
+                    std::copy_n(tree.tok + 1, nd, batch.data() + 1);
+                }
+            } else if (from_dspark) {
                 nd = dspark->draft_block(cur_tok, cap, cur_pos, batch.data() + 1);
                 nd = dsv41_verify_width::limit_proposals(nd, dspark_verify_cap_);
             }
@@ -3940,6 +4102,80 @@ public:
         if (nd <= 0) {
             if (from_dspark) ++spec_empty;
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            return;
+        }
+        if (use_tree_verify) {
+            const int M = tree.M;
+            const auto mask = tree.mask();
+            try {
+                check_chunk(tree.tok, M);
+            } catch (...) {
+                if (overlap_row0 && engram_reader) engram_reader->invalidate_pending();
+                throw;
+            }
+            const double t0 = now_s();
+            const int pos0 = cur_pos;
+            const size_t hist0 = engram_hist->commit_pos();
+            {
+                struct TreeVerifyGuard {
+                    bool& active;
+                    ~TreeVerifyGuard() { active = false; }
+                } tree_guard{verify_tree_active_};
+                verify_tree_proposal_ = tree;
+                verify_tree_mask_ = mask;
+                verify_tree_active_ = true;
+                run_forward(tree.tok, M, M, true);
+            }
+            std::array<int, kVerifyMax> acc_nodes{};
+            std::array<int32_t, kVerifyMax> acc_tokens{};
+            int n_keep = 0;
+            try {
+                if (!logits_selection_active()) {
+                    std::array<int32_t, kVerifyMax> sampled{};
+                    auto& q = devs[size_t(hr)].q;
+                    q.memcpy(sampled.data(), ranks[size_t(hr)].argmax, size_t(M) * sizeof(int32_t));
+                    q.wait_and_throw();
+                    n_keep = dsv41_dspark::walk_dspark_tree(
+                        tree, [&](int u) { return sampled[size_t(u)]; },
+                        [&](int32_t tok) { return is_stop(tok, stop_ids); },
+                        acc_nodes.data(), acc_tokens.data());
+                } else {
+                    struct RestoreHistory {
+                        std::vector<int32_t>& hist;
+                        size_t size;
+                        ~RestoreHistory() { hist.resize(size); }
+                    } restore{sampling_history, sampling_history.size()};
+                    n_keep = dsv41_dspark::walk_dspark_tree(
+                        tree,
+                        [&](int u) {
+                            const int32_t tok = sample_row(u, pos0 + int(mask.depth[u]), nullptr);
+                            if (sampling_.has_rep() && !is_stop(tok, stop_ids)) sampling_history.push_back(tok);
+                            return tok;
+                        },
+                        [&](int32_t tok) { return is_stop(tok, stop_ids); },
+                        acc_nodes.data(), acc_tokens.data());
+                }
+            } catch (...) {
+                fail_closed(hist0);
+                throw;
+            }
+            const int accepted = n_keep - 1;
+            bool branch_won = false;
+            for (int k = 1; k <= accepted; ++k) branch_won = branch_won || (tree.tok[acc_nodes[size_t(k)]] != batch[size_t(k)]);
+            if (branch_won) ++ddtree_branch_wins_;
+            commit_verified_tree(tree, mask, pos0, hist0, acc_nodes.data(), n_keep, t0);
+            out_tokens.assign(acc_tokens.begin(), acc_tokens.begin() + n_keep);
+            ++spec_steps;
+            spec_drafted += uint64_t(nd);
+            spec_accepted += uint64_t(accepted);
+            dspark->observe_accepted(tree.n_spine, accepted);
+            spec_tokens += uint64_t(n_keep);
+            spec_verify_s += now_s() - t0;
+            if (trace)
+                std::fprintf(stderr, "[DeepSeek41] verify(tree) pos=%d M=%d accepted=%d %.1f ms\n", pos0, M,
+                             accepted, (now_s() - t0) * 1e3);
+            if (out_drafted) *out_drafted = nd;
+            if (out_accepted) *out_accepted = accepted;
             return;
         }
         JsonVerifyPlan plan;
@@ -4046,6 +4282,7 @@ private:
         last_k_blk = 0;
         last_commit20 = {};
         verify_rows_ = tap_first_ = tap_rows_ = 0;
+        verify_tree_active_ = false;
     }
 
     void reset_for_restore(int pos) {
