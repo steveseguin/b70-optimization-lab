@@ -1,0 +1,150 @@
+{
+  "wave": "Wave-22I (Z183)",
+  "version": "arcane-v2.2i",
+  "title": "DeepSeek-V4.1-Flash-1214 0-ULP Lossless MLA-v3 Prefill Attention + WG_SG=16 Q6_K/Q5_K Prefill + Issue #487 Explicit Native Inkling --engine Cap Fix",
+  "timestamp_utc": "2026-12-17T13:09:00Z",
+  "status": "passed",
+  "git_base_commit": "266029069382d78941cad692d5188510dbe0c480",
+  "total_new_gpu_faults": 0,
+  "build": {
+    "command": "B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "rebuilt_tu": "mla_moe_tu.o",
+    "b70_engine_bytes": 187496168,
+    "b70_engine_sha256": "4a66fca21f7b0fadc284fa3e8dad55f6cdc12cbdd4557fdb69bee58b7fb5853b",
+    "arcane_tokenizer_bytes": 330416,
+    "arcane_tokenizer_sha256": "f2810eef67783111cc4e4275f44c5302c0bf8695902e91600109c761c78fcee5",
+    "elf_ze_info": {
+      "Dsv41LosslessMlaH16V3Kernel": 1,
+      "Dsv41LosslessQ5kPrefillKernel": 4,
+      "Dsv41LosslessQ6kPrefillKernel": 12,
+      "grf": 128,
+      "simd": 16,
+      "spill": 0,
+      "private": 0,
+      "scratch": 0,
+      "ptmb": 0
+    }
+  },
+  "tracks": {
+    "track_a_lossless_mla_v3": {
+      "summary": "Harvested cand2.hpp as Dsv41LosslessMlaH16V3Kernel (512 threads = 16 heads x 2 parities, register-resident w_own[20], __spirv_SubgroupBlockReadINTEL, double-buffered 4 KiB Pass-2 weight SLM <= 16384 B) eliminating V2<24> 3904 B spill + 4 KiB PTMB, with select_lossless_mla_w22i (B70_DSV41_LOSSLESS_MLA_W22I=1 default, M=16..512, ratio=0..2, k_sel=0..512, #ifndef B70_XE_LPG).",
+      "files": [
+        "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp",
+        "arcane/tests/test_dsv41_w22i_lossless_mla_v3_gpu.cpp",
+        "arcane/tests/test_dsv41_w22i_lossless_mla_v3_gpu.py"
+      ],
+      "card4_isolated_gate": {
+        "zeinfo": "ZEINFO_PASS v3_entries=1 grf=128 simd=16 spill=0 private=0 scratch=0 ptmb=0",
+        "parity": "PARITY cases=618 exact=618 out_vals=1822949376 memcmp=0 ALL_PASS",
+        "abba_speedup_range": "1.8971x..3.3589x (10/10 cold-DRAM points M=16..512, ratio=0..2)",
+        "new_gpu_faults": 0,
+        "offline_host_checks": "HOST checks=28 failures=0 (bmg-g31, xe-lpg, host-only, g++ -O2, ASan/UBSan SYNTAX_PASS)"
+      }
+    },
+    "track_b_lossless_kquant_wg16": {
+      "summary": "Parameterized Dsv41LosslessQ6kPrefillKernel (WG_SG=16, 256 threads, M=64..512 on wq_b/wo_b/engram_kv/woa/dual_qkv, keeping wq_a 1280x5120 off) and Dsv41LosslessQ5kPrefillKernel (WG_SG=16 on shexp M=128 only) with B70_DSV41_LOSSLESS_KQUANT_WG16=1 default.",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q5k.hpp",
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q6k.hpp",
+        "arcane/tests/test_dsv41_w22i_kquant_wg16_prefill_gpu.cpp",
+        "arcane/tests/test_dsv41_w22i_kquant_wg16_prefill_gpu.py",
+        "arcane/tests/test_dsv41_w22c_q6k_mt16_prefill_gpu.py",
+        "arcane/tests/test_dsv41_w21z_lossless_kquant_prefill_gpu.py"
+      ],
+      "card5_isolated_gate": {
+        "zeinfo": "ZEINFO_PASS prefill_kernels=16 grf=128 simd=16 spill=0 private=0 scratch=0 ptmb=0",
+        "parity": "W22I_PARITY_PASS memcmp_ok=256",
+        "q6k_abba_20_of_20": {
+          "wq_b": "1.1619x..1.1810x",
+          "wo_b": "1.1500x..1.1987x",
+          "engram_kv": "1.1553x..1.2029x",
+          "woa": "1.1189x..1.2654x",
+          "dual_qkv": "1.1366x..1.1760x"
+        },
+        "q5k_abba": "q5k_shexp M=128 min=1.1183x",
+        "new_gpu_faults": 0,
+        "offline_host_checks": "HOST checks=64 failures=0 SYNTAX_PASS",
+        "w22c_regression": "EXPECTED_KERNELS=12 PASS"
+      }
+    },
+    "track_c_issue487_cli_cap": {
+      "summary": "Fixed Issue #487: explicit_inkling2_worker(arch) checks --engine / B70_UNIVERSAL_ENGINE_BIN exec bit, serve/universal_server.py native Inkling launcher, and _advertises_arch(binary, arch.lower()) before any managed install, transfer, or spawn across pull/plan/run/serve; added bin before build + arcane POSIX fallbacks and normalized B70_UNIVERSAL_ENGINE_BIN.",
+      "files": [
+        "cli/b70_cli/downloader.py",
+        "cli/b70_cli/main.py",
+        "cli/b70_cli/planner.py",
+        "cli/test_issue301_runtime_caps.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "checks": {
+        "test_issue301_runtime_caps": "15/15 OK",
+        "cli_unittest": "375 tests OK, skipped=1",
+        "serve_unittest": "520 tests OK",
+        "tu_coupling": "Boundary violations (0)",
+        "live_b70_plan_check": "honored --engine-bin /home/steve/b70-optimization-lab/arcane/build/b70_engine"
+      }
+    }
+  },
+  "live_6x_b70_ep6": {
+    "model": "DeepSeek-V4.1-Flash-1214 (GSQ-RCO-IQ2_XXS + DSpark-1214)",
+    "total_new_gpu_faults": 0,
+    "lossless_p4096_profiled": {
+      "ms": 13883.31,
+      "tok_s": 295.03,
+      "baseline_w22h_ms": 14840.95,
+      "baseline_w22h_tok_s": 275.99,
+      "golden_sha256_prefix": "06e275dfb05594d7",
+      "buckets_s": {
+        "mla_attn_s": 1.550813,
+        "wo_ab_s": 2.81034,
+        "qkv_proj_s": 1.915996,
+        "handoff_engram_s": 0.437107,
+        "ep_moe_s": 5.214841,
+        "shexp_s": 1.419297
+      }
+    },
+    "lossless_p4096_unprofiled_abba": {
+      "arm0_on_ms": 13846.01,
+      "arm0_on_tok_s": 295.83,
+      "arm1_off_ms": 16554.53,
+      "arm1_off_tok_s": 247.42,
+      "arm2_off_ms": 16593.88,
+      "arm2_off_tok_s": 246.84,
+      "arm3_on_ms": 13863.24,
+      "arm3_on_tok_s": 295.46,
+      "on_mean_ms": 13854.62,
+      "on_mean_tok_s": 295.64,
+      "off_mean_ms": 16574.21,
+      "off_mean_tok_s": 247.13,
+      "abba_speedup": 1.1963,
+      "vs_w22h_unprofiled_pct": "+7.22% (-1000.7 ms vs 275.73 tok/s)",
+      "golden_sha256_prefix": "06e275dfb05594d7"
+    },
+    "lossless_decode": {
+      "canon_mean_tok_s": 60.72,
+      "code_tok_s": 73.33,
+      "math_tok_s": 67.64,
+      "prose_tok_s": 41.19,
+      "paris64_tok_s": 76.95,
+      "sampled_prose_tok_s": 40.07,
+      "sampled_code_rep_tok_s": 49.27,
+      "golden_0ulp_count": 7
+    },
+    "balanced_smoke": {
+      "canon_mean_tok_s": 97.61,
+      "code_tok_s": 124.31,
+      "math_tok_s": 110.62,
+      "prose_tok_s": 57.90,
+      "p8192_prefill_tok_s": 1659.37,
+      "p8192_prefill_ms": 4936.8,
+      "p8192_decode_tok_s": 71.00
+    }
+  },
+  "audit": {
+    "auditor": "Gemini 4 Carbon Pro",
+    "conversation_id": "2f55e4b8-1974-4aa9-89f7-1b7b8e444114",
+    "p0": 0,
+    "p1_fixed": 1,
+    "p2_fixed": 5
+  }
+}

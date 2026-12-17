@@ -48,6 +48,7 @@ from .catalog import (
 from .downloader import (
     BUNDLE_UPGRADE,
     ensure_universal_runtime,
+    explicit_inkling2_worker,
     find_installed_inkling2_engine,
     find_installed_universal_engine,
     inkling_native_serve_supported,
@@ -630,6 +631,18 @@ def _universal_bundle(entry: ModelEntry, opts: LaunchOptions) -> Path:
     )
 
 
+def _inkling_bundle(entry: ModelEntry) -> tuple[Path, Path | None, bool]:
+    """Resolve the bundle root, unified worker (if any), and native serving capability together."""
+    worker = explicit_inkling2_worker(entry.architecture)
+    if worker is not None:
+        return worker.parent.parent, worker, True
+    root = find_installed_inkling2_engine() or install_inkling2_release(entry.release)
+    unified = next(
+        (b for name in ("b70_engine", "arcane") if (b := executable(root / "bin" / name)).is_file()), None
+    )
+    return root, unified, unified is not None and inkling_native_serve_supported(root)
+
+
 def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     if opts.tool_dialect not in TOOL_DIALECTS or type(opts.strict_params) is not bool:
         raise ValueError("Invalid tool dialect or strict_params setting")
@@ -728,8 +741,8 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     if backend == "b70-universal":
         bundle = _universal_bundle(entry, opts)
     elif backend == "inkling2":
-        bundle = find_installed_inkling2_engine() or install_inkling2_release(entry.release)
-        if not inkling_native_serve_supported(bundle):
+        bundle, _, native_serve = _inkling_bundle(entry)
+        if not native_serve:
             raise ValueError("Tool, sampling, and multimodal helper flags require a native Arcane serving bundle")
     else:
         raise ValueError("Tool, sampling, and multimodal helper flags require an Arcane serving bundle")
@@ -884,13 +897,13 @@ class Inkling2Adapter:
             raise ValueError(f"Invalid --quality '{opts.quality}'. Choose from: {', '.join(VALID_QUALITIES)}")
         if opts.profile not in VALID_PROFILES:
             raise ValueError(f"Invalid --profile '{opts.profile}'. Choose from: {', '.join(VALID_PROFILES)}")
+        # Reject incompatible explicit --engine overrides before local model lookup or managed installs.
+        explicit_inkling2_worker(entry.architecture)
         if not entry.local_path or not Path(entry.local_path).is_file():
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         draft_override = _checked_draft(opts)
 
-        engine_dir = find_installed_inkling2_engine()
-        if not engine_dir:
-            engine_dir = install_inkling2_release(entry.release)
+        engine_dir, unified_bin, native_serve = _inkling_bundle(entry)
 
         # Read engine manifest capabilities if present
         manifest: dict[str, Any] = {}
@@ -910,10 +923,6 @@ class Inkling2Adapter:
         q_info = qualities_meta.get(opts.quality, {"supported": False, "fallback": "lossless"})
         quality_warning: str | None = None
         effective_quality = opts.quality
-        unified_bin = next(
-            (b for name in ("b70_engine", "arcane") if (b := executable(engine_dir / "bin" / name)).is_file()), None
-        )
-        native_serve = unified_bin is not None and inkling_native_serve_supported(engine_dir)
         if native_serve and opts.quality != "lossless":
             # Wave-15F/15L: the native engine's balanced/speed arithmetic depends on the topology (partial TP sums on
             # 2/4 cards, NVFP4 FP16 DPAS on one card, nothing on the wide worker). _plan_universal negotiates it.

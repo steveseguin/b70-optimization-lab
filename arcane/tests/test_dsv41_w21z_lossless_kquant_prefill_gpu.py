@@ -46,7 +46,7 @@ FAMILIES = ("q8_wq_a", "q6k_wq_b", "q6k_wo_b", "q6k_wq_a", "q6k_wo_a", "q6k_dual
 PARITY_M = (9, 16, 17, 32, 37, 64, 255, 256, 511, 512)
 ABBA_M = (9, 16, 32, 64, 128, 256, 512)
 PREFILL_KERNELS = ("Dsv41LosslessQ6kPrefillKernel", "Dsv41LosslessQ5kPrefillKernel", "Dsv41LosslessQ8PrefillKernel")
-EXPECTED_PREFILL = 12  # Q6_K (MT=8 + MT=16) multi / dual_qkv / woa, Q5_K multi / shexp + the 4 Q8_0
+EXPECTED_PREFILL = 20  # Wave-22I: Q6_K (6 WG8 + 6 WG16) + Q5_K (2 WG8 + 2 WG16) + Q8_0 (4 WG16)
 FAULTS = re.compile(r"Fault response|CAT error|engine reset|exec queue reset|GPU HANG|(?:dev)?coredump(?! has been deleted)|"
                     r"job timed out|timed out job|job timeout", re.I)
 GPU = "--gpu" in sys.argv

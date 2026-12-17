@@ -495,12 +495,30 @@ inline bool pf_mt16_env_enabled() noexcept {
 inline constexpr int pf_rows(int family, int N) noexcept {
     return family == pf::dual_qkv ? nq + nkv : family == pf::woa ? woa_y_pitch : N;
 }
-inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c) noexcept {
+inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c, int wgsg = wg_sg) noexcept {
     const int rows = pf_rows(family, N);
-    return c.mt > 0 && c.r > 0 && c.band > 0 && K > 0 && K % 256 == 0 && rows % (wg_sg * c.r) == 0 &&
-           (family != pf::dual_qkv || nq % (wg_sg * c.r) == 0) &&
-           (family != pf::woa || woa_n % (wg_sg * c.r) == 0) &&
-           (c.mt * pf::kc / 4) % (wg_sg * q6k_sg) == 0 && 2 * c.mt * pf::kc * sizeof(float) <= 16384;
+    return (wgsg == 8 || wgsg == 16) && c.mt > 0 && c.r > 0 && c.band > 0 && K > 0 && K % 256 == 0 &&
+           rows % (wgsg * c.r) == 0 && (family != pf::dual_qkv || nq % (wgsg * c.r) == 0) &&
+           (family != pf::woa || woa_n % (wgsg * c.r) == 0) &&
+           (c.mt * pf::kc / 4) % (wgsg * q6k_sg) == 0 && 2 * c.mt * pf::kc * sizeof(float) <= 16384;
+}
+// Wave-22I: WG_SG=16 (256 work-items) on verified Q6_K shapes (wq_a 1280x5120 stays WG_SG=8).
+inline constexpr bool pf_wg16_shape_ok(int family, int N, int K) noexcept {
+    return (family == pf::dual_qkv && K == kqkv) || (family == pf::woa && K == woa_k) ||
+           (family == pf::multi && ((N == nq_b && K == kq_b) || (N == no_b && K == ko_b) ||
+                                    (N == n_engram && K == k_engram)));
+}
+inline bool pf_wg16_env_enabled() noexcept {
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_LOSSLESS_KQUANT_WG16");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+}
+inline constexpr bool pf_use_wg16(int family, int N, int K, int M, int mt, int r) noexcept {
+    (void)mt;
+    (void)r;
+    return pf_wg16_shape_ok(family, N, K) && M >= 64 && M <= pf::max_m;
 }
 static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg(pf::multi)));
@@ -513,6 +531,11 @@ static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg_mt16(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, n_engram, k_engram, pf_cfg_mt16(pf::multi)));
 static_assert(pf_geometry_ok(pf::dual_qkv, 0, kqkv, pf_cfg_mt16(pf::dual_qkv)));
 static_assert(pf_geometry_ok(pf::woa, 0, woa_k, pf_cfg_mt16(pf::woa)));
+static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg_mt16(pf::multi), 16));
+static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg_mt16(pf::multi), 16));
+static_assert(pf_geometry_ok(pf::multi, n_engram, k_engram, pf_cfg_mt16(pf::multi), 16));
+static_assert(pf_geometry_ok(pf::dual_qkv, 0, kqkv, pf_cfg_mt16(pf::dual_qkv), 16));
+static_assert(pf_geometry_ok(pf::woa, 0, woa_k, pf_cfg_mt16(pf::woa), 16));
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 struct PfArgs {
@@ -524,15 +547,16 @@ struct PfArgs {
     int M, N, K;
 };
 
-template<int FAM, int MT, int R>
+template<int FAM, int MT, int R, int WG_SG = wg_sg>
 struct Dsv41LosslessQ6kPrefillKernel {
     static constexpr int KC = pf::kc;
-    static constexpr int WG = wg_sg * q6k_sg;
-    static constexpr int WG_ROWS = wg_sg * R;
+    static constexpr int WG = WG_SG * q6k_sg;
+    static constexpr int WG_ROWS = WG_SG * R;
     static constexpr int ROW_F4 = KC / 4;  // float4 per token row of a stage
     static constexpr int STAGE_F4 = MT * ROW_F4;
     static constexpr int PER = STAGE_F4 / WG;
-    static_assert(q6k_sg == 16 && ROW_F4 == 2 * q6k_sg && R >= 1 && R <= 4 && MT >= 1 && PER >= 1 &&
+    static_assert(q6k_sg == 16 && (WG_SG == 8 || WG_SG == 16) && ROW_F4 == 2 * q6k_sg &&
+                  R >= 1 && R <= 4 && MT >= 1 && PER >= 1 &&
                   PER * WG == STAGE_F4 && 2 * STAGE_F4 * sizeof(sycl::float4) <= 16384);
 
     PfArgs a;
@@ -546,6 +570,7 @@ struct Dsv41LosslessQ6kPrefillKernel {
 #pragma unroll
         for (int i = 0; i < PER; ++i) {
             const int e = lid + i * WG;
+            if (e >= STAGE_F4) break;
             const int t = e / ROW_F4, c4 = e % ROW_F4;
             v[i] = m0 + t < a.M
                 ? *reinterpret_cast<const sycl::float4*>(xb + size_t(m0 + t) * size_t(x_stride) + size_t(k0 + c4 * 4))
@@ -555,7 +580,11 @@ struct Dsv41LosslessQ6kPrefillKernel {
 
     void store_stage(int lid, int buf, const sycl::float4 (&v)[PER]) const {
 #pragma unroll
-        for (int i = 0; i < PER; ++i) slm[buf * STAGE_F4 + lid + i * WG] = v[i];
+        for (int i = 0; i < PER; ++i) {
+            const int e = lid + i * WG;
+            if (e >= STAGE_F4) break;
+            slm[buf * STAGE_F4 + e] = v[i];
+        }
     }
 
     void operator()(sycl::nd_item<1> it) const {
@@ -664,9 +693,9 @@ struct Dsv41LosslessQ6kPrefillKernel {
     }
 };
 
-template<int FAM, int MT, int R>
+template<int FAM, int MT, int R, int WG_SG = wg_sg>
 inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
-    using Kernel = Dsv41LosslessQ6kPrefillKernel<FAM, MT, R>;
+    using Kernel = Dsv41LosslessQ6kPrefillKernel<FAM, MT, R, WG_SG>;
     const int rows = pf_rows(FAM, a.N);
     const uint32_t rbs = uint32_t(rows / Kernel::WG_ROWS);
     const uint32_t mtiles = uint32_t((a.M + MT - 1) / MT);
@@ -680,14 +709,26 @@ inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
     });
 }
 
+template<int FAM, int MT, int R>
+inline void submit_prefill_cfg(sycl::queue& q, const PfArgs& a, int band) {
+    if constexpr (FAM == pf::multi || FAM == pf::woa || FAM == pf::dual_qkv) {
+        if (pf_wg16_env_enabled() && pf_use_wg16(FAM, a.N, a.K, a.M, MT, R) &&
+            pf_geometry_ok(FAM, a.N, a.K, PfCfg{MT, R, band}, 16)) {
+            submit_prefill<FAM, MT, R, 16>(q, a, band);
+            return;
+        }
+    }
+    submit_prefill<FAM, MT, R, wg_sg>(q, a, band);
+}
+
 template<int FAM>
 inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
     constexpr PfCfg c = pf_cfg(FAM);
     if (pf_mt16_env_enabled() && pf_use_mt16(FAM, a.N, a.K, a.M)) {
         constexpr PfCfg c16 = pf_cfg_mt16(FAM);
-        submit_prefill<FAM, c16.mt, c16.r>(q, a, c16.band);
+        submit_prefill_cfg<FAM, c16.mt, c16.r>(q, a, c16.band);
     } else {
-        submit_prefill<FAM, c.mt, c.r>(q, a, c.band);
+        submit_prefill_cfg<FAM, c.mt, c.r>(q, a, c.band);
     }
 }
 #endif

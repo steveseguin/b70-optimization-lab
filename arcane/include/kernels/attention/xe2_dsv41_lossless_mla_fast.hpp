@@ -52,6 +52,18 @@ inline bool lossless_mla_w22e_enabled() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// B70_DSV41_LOSSLESS_MLA_W22I (default 1). When W22E is active, upgrades qualifying cells to
+// Dsv41LosslessMlaH16V3Kernel (register-resident logits, zero spill/PTMB, 0-ULP bit-exact vs V2<24>).
+inline bool lossless_mla_w22i_enabled() {
+    const char* v = std::getenv("B70_DSV41_LOSSLESS_MLA_W22I");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+constexpr bool select_lossless_mla_w22i(int M, int ratio, int k_sel) noexcept {
+    constexpr int topk = 512;
+    return M >= 16 && M <= 512 && ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= topk;
+}
+
 // Effective dispatch: Wave-22B table when enabled, otherwise the Wave-21X default pair (H8_T8 / H16_T24).
 inline LosslessMlaW22BVariant select_lossless_mla_fast_dispatch(int M, int ratio, int k_sel, bool w22b) {
     if (w22b) return select_lossless_mla_fast_variant_w22b(M, ratio, k_sel);
@@ -881,6 +893,247 @@ inline void launch_lossless_mla_fast_h16_v2(
                                                     pos0, prev, M - retained});
 }
 
+#ifndef B70_XE_LPG
+// Wave-22I Track A: 512-thread (16 heads x 2 parities) register-resident logit kernel.
+// Eliminates Pass-1 KV SLM tile, V2 3904B spill/4KiB PTMB, and softmax tile barriers while keeping
+// bit-for-bit identical 0-ULP FP32 arithmetic ordering vs Dsv41LosslessMlaH16V2Kernel<24>.
+using MlaV3Us8 = unsigned short __attribute__((ext_vector_type(8)));
+using MlaV3Ui8 = unsigned int __attribute__((ext_vector_type(8)));
+
+template <class V, class E>
+inline V mla_v3_lblk(const E* p) {
+#ifdef __SYCL_DEVICE_ONLY__
+    const auto mp = sycl::address_space_cast<sycl::access::address_space::local_space,
+                                             sycl::access::decorated::yes>(p);
+    return __spirv_SubgroupBlockReadINTEL<V>(mp.get_decorated());
+#else
+    (void)p;
+    return V{};
+#endif
+}
+
+template <class V>
+inline V mla_v3_gblk_a(uint64_t a) {
+#ifdef __SYCL_DEVICE_ONLY__
+    return __spirv_SubgroupBlockReadINTEL<V>(
+        reinterpret_cast<const __attribute__((opencl_global)) unsigned short*>(a));
+#else
+    (void)a;
+    return V{};
+#endif
+}
+
+inline float mla_v3_h2f(unsigned short b) { return float(sycl::bit_cast<sycl::half>(b)); }
+
+struct Dsv41LosslessMlaH16V3Kernel {
+    static constexpr int H = 16, WG = 512, NB = 40, NB_SG = 20;
+    static_assert(kSwa + kTopK <= NB * 16, "w_own must cover every logit");
+    static_assert(kHeads % H == 0 && kHeadDim == 512 && kCompRowHalfs % 8 == 0, "geometry");
+    static constexpr size_t WX_FLOATS = 2 * 2 * H * 16;  // [buf][parity][head][row] = 4 KiB
+    static constexpr size_t SLM_BYTES = (WX_FLOATS + 32 + H * 16 + H) * sizeof(float);
+    static_assert(SLM_BYTES <= 16384, "SLM budget");
+
+    const float* q_rot;
+    const sycl::half* scratch;
+    const float* sinks;
+    const sycl::half* comp_rows;
+    const int32_t* topk;
+    float* out;
+    int selected, pos0, M, ratio, prev;
+    Rope rope;
+    float scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int group = int(it.get_group(0));
+        const int m = group / (kHeads / H);
+        const int h0 = (group % (kHeads / H)) * H;
+        const auto sg = it.get_sub_group();
+        const int sgi = int(sg.get_group_linear_id());
+        const int l = int(sg.get_local_linear_id());
+        const int hh = sgi & (H - 1), par = sgi >> 4;
+        const int pos = pos0 + m;
+        const int visible = ratio ? (pos + 1) / ratio : 0;
+        const int len = sycl::min(kSwa, pos + 1), count = len + selected;
+        const int nblk = (count + 15) >> 4;
+        const auto* raw = reinterpret_cast<const unsigned short*>(scratch) + size_t(prev + m + 1 - len) * kHeadDim;
+        const auto* comp = reinterpret_cast<const unsigned short*>(comp_rows);
+        const int32_t* ids = topk + size_t(m) * selected;
+        float* wx = wx_slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+
+        const uint64_t raw_a = reinterpret_cast<uint64_t>(raw), comp_a = reinterpret_cast<uint64_t>(comp);
+        const auto row_addr = [&](int k, uint64_t& addr, int& ok) {
+            const int j = 16 * k + l;
+            addr = raw_a;
+            ok = 0;
+            if (j < len) {
+                addr = raw_a + uint64_t(j) * (kHeadDim * 2);
+                ok = 1;
+            } else if (j < count) {
+                const int id = ids[j - len];
+                if (id >= 0 && id < visible) {
+                    addr = comp_a + uint64_t(id) * (kCompRowHalfs * 2);
+                    ok = 1;
+                }
+            }
+        };
+
+        // Pass 1: score 16-row blocks k == par (mod 2) into subgroup-resident w_own[20].
+        const float* query = q_rot + (size_t(m) * kHeads + h0 + hh) * kHeadDim;
+        float q_reg[32];
+#pragma unroll
+        for (int t = 0; t < 32; ++t) q_reg[t] = query[l + 16 * t];
+        const float sink = sinks[h0 + hh];
+
+        float w_own[NB_SG];
+#pragma unroll
+        for (int i = 0; i < NB_SG; ++i) w_own[i] = detail::neg_inf;
+        const int klast = nblk - 1 - ((nblk - 1 - par) & 1);
+        for (int k = klast; k >= 0; k -= 2) {
+            uint64_t addr;
+            int ok;
+            row_addr(k, addr, ok);
+            float w_cur = detail::neg_inf;
+#pragma unroll 4
+            for (int r = 0; r < 16; ++r) {
+                const uint64_t ra = sycl::select_from_group(sg, addr, r);
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const MlaV3Us8 v = mla_v3_gblk_a<MlaV3Us8>(ra + 256u * i);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) dot += q_reg[8 * i + e] * mla_v3_h2f(v[e]);
+                }
+                const float score = detail::sum16(sg, dot) * scale;
+                w_cur = (l == r) ? score : w_cur;
+            }
+            w_cur = ok ? w_cur : detail::neg_inf;
+#pragma unroll
+            for (int i = NB_SG - 1; i > 0; --i) w_own[i] = w_own[i - 1];
+            w_own[0] = w_cur;
+        }
+
+        // Softmax preserving V2 exact operand pairing.
+        float lm = detail::neg_inf;
+#pragma unroll
+        for (int i = 0; i < NB_SG; ++i) lm = sycl::fmax(lm, w_own[i]);
+        const float mxp = sycl::reduce_over_group(sg, lm, sycl::maximum<float>());
+        if (l == 0) mx_slm[sgi] = mxp;
+        it.barrier(sycl::access::fence_space::local_space);
+        const float head_max = sycl::fmax(sink, sycl::fmax(mx_slm[hh], mx_slm[hh + H]));
+#pragma unroll
+        for (int i = 0; i < NB_SG; ++i) w_own[i] = sycl::exp(w_own[i] - head_max);
+#pragma unroll
+        for (int gi = 0; gi < 8; ++gi) {
+            const int g = 2 * gi + par;
+            float s = w_own[gi] + w_own[gi + 8];
+            if (gi < 4) s = s + w_own[gi + 16];
+            const float sub = detail::sum16(sg, s);
+            if (l == 0) sub_slm[hh * 16 + g] = sub;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (par == 0) {
+            const float inv = 1.0f / (detail::sum16(sg, sub_slm[hh * 16 + l]) + sycl::exp(sink - head_max));
+            if (l == 0) inv_slm[hh] = inv;
+        }
+
+        // Pass 2: each SG owns 16 dimensions D = 16*sgi + l across all 16 heads, strictly increasing j.
+        const int D = 16 * sgi + l;
+        float acc[H];
+#pragma unroll
+        for (int h = 0; h < H; ++h) acc[h] = 0.0f;
+        const int nstep = (nblk + 1) >> 1;
+        for (int st = 0; st < nstep; ++st) {
+            float* wbuf = wx + (st & 1) * (2 * H * 16);
+            wbuf[(par * H + hh) * 16 + l] = w_own[0];
+#pragma unroll
+            for (int i = 0; i < NB_SG - 1; ++i) w_own[i] = w_own[i + 1];
+            it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const int k = 2 * st + b;
+                if (k >= nblk) break;
+                const MlaV3Ui8 wlo = mla_v3_lblk<MlaV3Ui8>(reinterpret_cast<const uint32_t*>(wbuf + b * H * 16));
+                const MlaV3Ui8 whi = mla_v3_lblk<MlaV3Ui8>(reinterpret_cast<const uint32_t*>(wbuf + b * H * 16 + 128));
+                float wb[H];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    wb[e] = sycl::bit_cast<float>(wlo[e]);
+                    wb[8 + e] = sycl::bit_cast<float>(whi[e]);
+                }
+                uint64_t addr;
+                int ok;
+                row_addr(k, addr, ok);
+                addr += uint64_t(32 * sgi);
+                const uint32_t keep = ok ? 0xffffffffu : 0u;
+#pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    const uint64_t ra = sycl::select_from_group(sg, addr, r);
+                    const uint32_t kr = sycl::select_from_group(sg, keep, r);
+                    const float kv = sycl::bit_cast<float>(
+                        sycl::bit_cast<uint32_t>(mla_v3_h2f(mla_v3_gblk_a<unsigned short>(ra))) & kr);
+#pragma unroll
+                    for (int h = 0; h < H; ++h) acc[h] += sycl::select_from_group(sg, wb[h], r) * kv;
+                }
+            }
+        }
+
+        float rope_c = 0.0f, rope_s = 0.0f;
+        if (D >= 448) {
+            const int pair = (D - 448) / 2;
+            const float theta = rope.angle(pos, pair);
+            rope_c = sycl::cos(theta) * rope.magnitude;
+            rope_s = -sycl::sin(theta) * rope.magnitude;
+        }
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float v = acc[h] * inv_slm[h];
+            const float mate = sycl::permute_group_by_xor(sg, v, 1u);
+            float o = v;
+            if (D >= 448) o = (l & 1) ? mate * rope_s + v * rope_c : v * rope_c - mate * rope_s;
+            out[(size_t(m) * kHeads + h0 + h) * kHeadDim + D] = o;
+        }
+    }
+
+    detail::LocalFloats wx_slm;
+    detail::LocalFloats mx_slm;
+    detail::LocalFloats sub_slm;
+    detail::LocalFloats inv_slm;
+};
+
+inline void launch_lossless_mla_fast_h16_v3(
+    sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
+    const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
+    int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev) {
+    using Kernel = Dsv41LosslessMlaH16V3Kernel;
+    const int selected = ratio ? k_sel : 0;
+    const int prev = std::min(pos0, kSwa - 1);
+    const size_t stage_n = (size_t(prev) + M) * kHeadDim;
+    q.parallel_for(sycl::nd_range<1>{((stage_n + 3) / 4 + 255) / 256 * 256, 256},
+                   Dsv41LosslessMlaStageWindowKernel{raw_cache.ring_f16, kv_rot_dev, scratch_win_f16,
+                                                     stage_n, pos0, prev});
+    const float scale = 1.0f / std::sqrt(float(kHeadDim));
+    const auto rope = detail::resolve_rope(ratio);
+    q.submit([&](sycl::handler& h) {
+        Kernel kernel{q_rot_dev, scratch_win_f16, attn_sinks_dev, comp_rows_f16, topk_sorted_dev,
+                      attn_derope_out_dev, selected, pos0, M, ratio, prev, rope, scale,
+                      detail::LocalFloats(Kernel::WX_FLOATS, h), detail::LocalFloats(32, h),
+                      detail::LocalFloats(Kernel::H * 16, h), detail::LocalFloats(Kernel::H, h)};
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * (kHeads / Kernel::H) * Kernel::WG, Kernel::WG}, kernel);
+    });
+    const int retained = std::min(M, kSwa);
+    const size_t ring_n = size_t(retained) * kHeadDim;
+    q.parallel_for(sycl::nd_range<1>{((ring_n + 3) / 4 + 255) / 256 * 256, 256},
+                   Dsv41LosslessMlaUpdateRingKernel{raw_cache.ring_f16, scratch_win_f16, ring_n,
+                                                    pos0, prev, M - retained});
+}
+#endif
+
 } // namespace detail
 
 inline bool try_launch_attend_and_update_window_lossless_fast(
@@ -913,6 +1166,7 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
 #endif
     }
     const bool w22e = w22b && lossless_mla_w22e_enabled();
+    const bool w22i = w22e && lossless_mla_w22i_enabled() && select_lossless_mla_w22i(M, ratio, k_sel);
     // ratio == 0 (selected == 0): comp_rows_f16 / topk_sorted_dev may be null; both spans are empty.
     const int selected = ratio ? k_sel : 0;
     const int n_comp = selected ? (pos0 + M) / ratio : 0;
@@ -927,6 +1181,11 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
     if (uint4_tile && (((reinterpret_cast<uintptr_t>(scratch_win_f16) & 15u) != 0) ||
                        (comp_rows_f16 && (reinterpret_cast<uintptr_t>(comp_rows_f16) & 15u) != 0)))
         return false;
+    if (w22i) {
+        detail::launch_lossless_mla_fast_h16_v3(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+            comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+        return true;
+    }
     if (w22e) {
         detail::launch_lossless_mla_fast_h16_v2<24>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
             comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);

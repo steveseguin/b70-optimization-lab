@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -417,16 +418,31 @@ inline constexpr PfCfg pf_cfg(int family) noexcept {
     // MT = 8 keeps both at zero spill under grf_size<128>.
     return family == pf::shexp ? PfCfg{8, 1, 16} : PfCfg{8, 2, 16};
 }
-inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c) noexcept {
+inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c, int wgsg = wg_sg) noexcept {
     const int rows = family == pf::shexp ? ff : N;
-    return c.mt > 0 && c.r > 0 && c.band > 0 && K > 0 && K % 256 == 0 && rows % (wg_sg * c.r) == 0 &&
-           (family != pf::shexp || K == kqkv) && (c.mt * pf::kc / 4) % (wg_sg * pf_sg) == 0 &&
+    return (wgsg == 8 || wgsg == 16) && c.mt > 0 && c.r > 0 && c.band > 0 && K > 0 && K % 256 == 0 &&
+           rows % (wgsg * c.r) == 0 &&
+           (family != pf::shexp || K == kqkv) && (c.mt * pf::kc / 4) % (wgsg * pf_sg) == 0 &&
            2 * c.mt * pf::kc * sizeof(float) <= 16384;
+}
+inline bool pf_wg16_env_enabled() noexcept {
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_LOSSLESS_KQUANT_WG16");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+}
+// Wave-22I: selective WG_SG=16 only on verified >=1.05x Q5_K cell (shexp M=128); multi/wo_b/sh_down stay WG_SG=8.
+inline constexpr bool pf_use_wg16(int family, int N, int K, int M, int mt, int r) noexcept {
+    (void)N;
+    return mt == 8 && M == 128 && family == pf::shexp && K == kqkv && r == 1;
 }
 static_assert(pf_geometry_ok(pf::multi, nsh, ksh, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::shexp, ff, kqkv, pf_cfg(pf::shexp)));
+static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg(pf::multi), 16));
+static_assert(pf_geometry_ok(pf::shexp, ff, kqkv, pf_cfg(pf::shexp), 16));
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 struct PfArgs {
@@ -438,17 +454,17 @@ struct PfArgs {
     float limit;
 };
 
-template<int FAM, int MT, int R>
+template<int FAM, int MT, int R, int WG_SG = wg_sg>
 struct Dsv41LosslessQ5kPrefillKernel {
     static constexpr int NA = FAM == pf::shexp ? 2 : 1;  // accumulators per (row, token)
     static constexpr int KC = pf::kc;
-    static constexpr int WG = wg_sg * pf_sg;
-    static constexpr int WG_ROWS = wg_sg * R;
+    static constexpr int WG = WG_SG * pf_sg;
+    static constexpr int WG_ROWS = WG_SG * R;
     static constexpr int ROW_F4 = KC / 4;  // float4 per token row of a stage
     static constexpr int STAGE_F4 = MT * ROW_F4;
     static constexpr int PER = STAGE_F4 / WG;
-    static_assert(pf_sg == 16 && R >= 1 && R <= 4 && MT >= 1 && PER >= 1 && PER * WG == STAGE_F4 &&
-                  2 * STAGE_F4 * sizeof(sycl::float4) <= 16384);
+    static_assert(pf_sg == 16 && (WG_SG == 8 || WG_SG == 16) && R >= 1 && R <= 4 && MT >= 1 &&
+                  PER >= 1 && PER * WG == STAGE_F4 && 2 * STAGE_F4 * sizeof(sycl::float4) <= 16384);
 
     PfArgs a;
     uint32_t mtiles, band, rbs;
@@ -460,6 +476,7 @@ struct Dsv41LosslessQ5kPrefillKernel {
 #pragma unroll
         for (int i = 0; i < PER; ++i) {
             const int e = lid + i * WG;
+            if (e >= STAGE_F4) break;
             const int t = e / ROW_F4, c4 = e % ROW_F4;
             v[i] = m0 + t < a.M
                 ? *reinterpret_cast<const sycl::float4*>(a.x + size_t(m0 + t) * size_t(a.K) + size_t(k0 + c4 * 4))
@@ -469,7 +486,11 @@ struct Dsv41LosslessQ5kPrefillKernel {
 
     void store_stage(int lid, int buf, const sycl::float4 (&v)[PER]) const {
 #pragma unroll
-        for (int i = 0; i < PER; ++i) slm[buf * STAGE_F4 + lid + i * WG] = v[i];
+        for (int i = 0; i < PER; ++i) {
+            const int e = lid + i * WG;
+            if (e >= STAGE_F4) break;
+            slm[buf * STAGE_F4 + e] = v[i];
+        }
     }
 
     void operator()(sycl::nd_item<1> it) const {
@@ -565,9 +586,9 @@ struct Dsv41LosslessQ5kPrefillKernel {
     }
 };
 
-template<int FAM, int MT, int R>
+template<int FAM, int MT, int R, int WG_SG = wg_sg>
 inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
-    using Kernel = Dsv41LosslessQ5kPrefillKernel<FAM, MT, R>;
+    using Kernel = Dsv41LosslessQ5kPrefillKernel<FAM, MT, R, WG_SG>;
     const uint32_t rbs = uint32_t(a.N / Kernel::WG_ROWS);
     const uint32_t mtiles = uint32_t((a.M + MT - 1) / MT);
     const uint32_t bnd = uint32_t(band < 1 ? 1 : band) > rbs ? rbs : uint32_t(band < 1 ? 1 : band);
@@ -581,7 +602,12 @@ inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
 template<int FAM>
 inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
     constexpr PfCfg c = pf_cfg(FAM);
-    submit_prefill<FAM, c.mt, c.r>(q, a, c.band);
+    if (pf_wg16_env_enabled() && pf_use_wg16(FAM, a.N, a.K, a.M, c.mt, c.r) &&
+        pf_geometry_ok(FAM, a.N, a.K, c, 16)) {
+        submit_prefill<FAM, c.mt, c.r, 16>(q, a, c.band);
+        return;
+    }
+    submit_prefill<FAM, c.mt, c.r, wg_sg>(q, a, c.band);
 }
 #endif
 } // namespace detail

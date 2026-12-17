@@ -174,8 +174,12 @@ def inkling_native_serve_supported(d: Path) -> bool:
     rejects ``--draft`` and never formats Inkling chats, so they must keep the legacy server.py path.
     """
     unified = executable(d / "bin" / "b70_engine").is_file() or executable(d / "bin" / "arcane").is_file()
+    return unified and _inkling_native_launcher_supported(d)
+
+
+def _inkling_native_launcher_supported(d: Path) -> bool:
     srv = d / "serve" / "universal_server.py"
-    if not (unified and srv.is_file()):
+    if not srv.is_file():
         return False
     mpath = d / "manifest.json"
     if mpath.is_file():
@@ -191,6 +195,37 @@ def inkling_native_serve_supported(d: Path) -> bool:
     except OSError:
         return False
     return ('"--draft"' in txt or "'--draft'" in txt) and "INKLING2_ARCHS" in txt
+
+
+def explicit_inkling2_worker(arch: str | None = None) -> Path | None:
+    """Require an explicit worker's own native launcher (and arch support) before any managed lookup or transfer."""
+    override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
+    if not override:
+        return None
+    binary = Path(os.path.abspath(os.path.expanduser(override)))
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"--engine requires an executable Arcane binary: {binary}")
+    # Both source builds (build/) and packaged workers (bin/) sit one level below the root.
+    root = binary.parent.parent
+    launcher = root / "serve" / "universal_server.py"
+    if not launcher.is_file():
+        raise FileNotFoundError(f"--engine {binary} is missing its Inkling-2 launcher: {launcher}")
+    if not _inkling_native_launcher_supported(root):
+        raise ValueError(
+            f"--engine {binary} lacks native Inkling-2 serving support in {launcher}. "
+            "Select a compatible Arcane build or bundle."
+        )
+    if arch:
+        target_arch = arch.lower()
+        try:
+            supported = _advertises_arch(binary, target_arch)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"Cannot verify native Inkling-2 support in --engine {binary}: {exc}") from exc
+        if not supported:
+            raise ValueError(
+                f"--engine {binary} lacks native Inkling-2 ({target_arch}) support in advertised architectures."
+            )
+    return binary
 
 
 def find_installed_inkling2_engine() -> Path | None:
@@ -229,10 +264,13 @@ def universal_engine_binary(root: Path) -> Path:
     """Use the same executable for preflight and the worker command."""
     override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
     if override:
-        return Path(override)
-    binary = executable(root / "bin" / "b70_engine")
-    source = executable(root / "build" / "b70_engine")
-    return source if not binary.is_file() and source.is_file() else binary
+        return Path(os.path.abspath(os.path.expanduser(override)))
+    for folder in ("bin", "build"):
+        for name in ("b70_engine", "arcane"):
+            binary = executable(root / folder / name)
+            if binary.is_file():
+                return binary
+    return executable(root / "bin" / "b70_engine")
 
 
 def _worker_help(binary: Path) -> bytes:
@@ -324,7 +362,7 @@ def find_installed_universal_engine() -> Path | None:
     """Find a native engine and serve/universal_server.py in a unified bundle."""
     override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
     if override:
-        binary = Path(override)
+        binary = Path(os.path.abspath(os.path.expanduser(override)))
         if not binary.is_file():
             raise FileNotFoundError(f"Arcane --engine binary not found: {binary}")
         # A source checkout uses build/ instead of bin/. A separately installed
@@ -490,7 +528,7 @@ def pull_model(
 ) -> ModelEntry:
     """Download model GGUF(s) from HuggingFace + matching Tier-1 engine release if needed."""
     if include_engine and entry.engine == "inkling2":
-        if not find_installed_inkling2_engine():
+        if not explicit_inkling2_worker(entry.architecture) and not find_installed_inkling2_engine():
             install_inkling2_release(entry.release)
     elif include_engine and entry.engine == "b70-universal":
         ensure_universal_runtime(entry, find_installed_universal_engine(), embedded_mtp=embedded_mtp)

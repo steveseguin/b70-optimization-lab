@@ -26,6 +26,7 @@ from .daemon import (
 from .gguf import read_gguf_meta, split_shard_total_bytes
 from .tokenizer import GGUFTokenizer
 from .downloader import (
+    explicit_inkling2_worker,
     find_installed_inkling2_engine,
     find_installed_universal_engine,
     install_inkling2_release,
@@ -336,6 +337,9 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     entry = resolve_model(model_query, allow_standalone_ple=ple) if ple is not None else resolve_model(model_query)
     if ple is not None:
         validate_ple(entry, ple)
+    if entry.engine == "inkling2":
+        # Reject an incompatible override before a download prompt or detached daemon spawn.
+        explicit_inkling2_worker(entry.architecture)
     if entry.local_path:
         # Surface errors here even for a detached serve, before spawning it.
         if opts is not None and entry.engine == "b70-universal":
@@ -1462,7 +1466,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     for command in (p_pull, p_plan, p_run, p_srv):
         command.add_argument("--engine", metavar="PATH", help="Select a local Arcane universal worker "
-                             "(e.g. arcane/build/b70_engine) instead of the managed bundle.")
+                             "(e.g. arcane/build/b70_engine) instead of the managed bundle. "
+                             "Inkling requires a matching native serve/universal_server.py.")
 
     p_sw = sub.add_parser("switch", help="Live-switch the running b70 daemon to another model or preset.")
     p_sw.add_argument("model", help="Model ID, alias, or path to any .gguf file.")

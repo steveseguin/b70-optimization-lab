@@ -39,7 +39,7 @@ SHAPES = ("wo_b", "wq_b", "engram_kv", "dual_qkv", "wo_a")
 PARITY_M = (9, 16, 17, 32, 37, 64, 128, 255, 256, 511, 512)
 ABBA_M = (16, 32, 64, 256, 512)
 PREFILL_KERNEL = "Dsv41LosslessQ6kPrefillKernel"
-EXPECTED_KERNELS = 6
+EXPECTED_KERNELS = 12  # Wave-22I: 6 WG_SG=8 + 6 WG_SG=16 Dsv41LosslessQ6kPrefillKernel entries
 FAULTS = re.compile(r"Fault response|CAT error|engine reset|exec queue reset|GPU HANG|(?:dev)?coredump(?! has been deleted)|"
                     r"job timed out|timed out job|job timeout", re.I)
 GPU = "--gpu" in sys.argv
