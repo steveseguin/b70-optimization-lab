@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from .downloader import (
     find_installed_universal_engine,
     install_inkling2_release,
     pull_model,
+    require_runtime,
 )
 from .hardware import (
     PATH_SEPARATOR, WINDOWS, check_asr_helper, check_tts_helper, get_b70_home, gpu_filter_warning, process_group_options,
@@ -335,6 +337,9 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     if ple is not None:
         validate_ple(entry, ple)
     if entry.local_path:
+        # Surface errors here even for a detached serve, before spawning it.
+        if opts is not None and entry.engine == "b70-universal":
+            require_runtime(entry, find_installed_universal_engine(), embedded_mtp=bool(opts.mtp and not opts.draft))
         return entry
     size_str = _fmt_gb(entry.size_bytes) if entry.size_bytes else "unknown size"
     if not yes:
@@ -349,6 +354,8 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     if opts is None:
         return pull_model(entry)
     extra = {"ple_override": ple} if ple is not None else {}
+    if opts.mtp and not opts.draft:
+        extra["embedded_mtp"] = True
     return pull_model(
         entry,
         include_drafter=opts.use_drafter,
@@ -1453,6 +1460,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
     p_srv.set_defaults(func=cmd_serve, port=None)
 
+    for command in (p_pull, p_plan, p_run, p_srv):
+        command.add_argument("--engine", metavar="PATH", help="Select a local Arcane universal worker "
+                             "(e.g. arcane/build/b70_engine) instead of the managed bundle.")
+
     p_sw = sub.add_parser("switch", help="Live-switch the running b70 daemon to another model or preset.")
     p_sw.add_argument("model", help="Model ID, alias, or path to any .gguf file.")
     p_sw.add_argument("--alias", default=None, help="Optional slot/alias name.")
@@ -1523,13 +1534,29 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    engine = getattr(args, "engine", None)
+    previous = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
     try:
+        if engine is not None:
+            if getattr(args, "engine_only", False) or getattr(args, "no_engine", False):
+                raise ValueError("--engine cannot be combined with --engine-only or --no-engine")
+            path = Path(shutil.which(engine) or engine).expanduser().absolute()
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise ValueError(f"--engine requires an executable Arcane binary: {path}")
+            # Scope the selection to this command and any detached daemon it starts.
+            os.environ["B70_UNIVERSAL_ENGINE_BIN"] = str(path)
         return int(args.func(args))
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
         print(f"b70 error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if engine is not None:
+            if previous is None:
+                os.environ.pop("B70_UNIVERSAL_ENGINE_BIN", None)
+            else:
+                os.environ["B70_UNIVERSAL_ENGINE_BIN"] = previous
 
 
 if __name__ == "__main__":

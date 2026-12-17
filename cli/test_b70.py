@@ -3008,10 +3008,12 @@ class TestPromptLookupRouting(unittest.TestCase):
         self.eng = self.root / "b70-universal"
         for sub in ("bin", "serve", "scripts"):
             (self.eng / sub).mkdir(parents=True)
-        (self.eng / "bin" / "b70_engine").write_text("", encoding="utf-8")
+        (self.eng / "bin" / "b70_engine").write_bytes(
+            b"\x7fELF Architectures: deepseek2, glm4moelite, minicpm5, lfm3\nUsage: --lookup")
         (self.eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
         self.server = self.eng / "serve" / "universal_server.py"
         self.server.write_text(
+            'FAMILIES = ("lfm3", "minicpm5")\n'
             'ap.add_argument("--lookup", "--prompt-lookup")\nap.add_argument("--draft")\nap.add_argument("--mode")\n',
             encoding="utf-8")
 
@@ -3147,7 +3149,9 @@ def _make_tensor_gguf(path: Path, tensor_names: list[str]) -> Path:
 
 
 _DSV41_SHARDS = [f"DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-{i:05d}-of-00006.gguf" for i in range(1, 7)]
+_DSV41_ENGINE = b"\x7fELF Architectures: deepseek41\nUsage: b70_engine --lookup (0..5 on deepseek41)\0"
 _DSV41_LEGACY_STUB_SERVER = (
+    "DRAFT_ARCHS = ('deepseek41',)\n"
     "import argparse\n"
     "ap = argparse.ArgumentParser()\n"
     "ap.add_argument('--kv')\n"
@@ -3197,7 +3201,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.eng = self.root / "arcane"
         for sub in ("bin", "serve", "scripts"):
             (self.eng / sub).mkdir(parents=True)
-        (self.eng / "bin" / "b70_engine").write_bytes(b"")
+        (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_ENGINE)
         (self.eng / "bin" / "tokhelper").write_bytes(b"")
         (self.eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
         (self.eng / "serve" / "universal_server.py").write_text(_DSV41_STUB_SERVER, encoding="utf-8")
@@ -3357,7 +3361,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
     def test_speed_keeps_fp16_kv_with_or_without_dspark(self):
         engine = self.eng / "bin" / "b70_engine"
         self.assertTrue(planner.deepseek41_engine_supports_speed(engine))
-        engine.write_bytes(b"\0deepseek41 requires FP16 KV (no --kv q8_0)\0")
+        engine.write_bytes(_DSV41_ENGINE + b"\0deepseek41 requires FP16 KV (no --kv q8_0)\0")
         self.assertTrue(planner.deepseek41_engine_supports_speed(engine))
         server = self.eng / "serve" / "universal_server.py"
         server.write_text(_DSV41_STUB_SERVER + 'DEEPSEEK41_MODES = ("lossless", "balanced", "speed")\n',
@@ -3510,12 +3514,12 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         engine = self.eng / "bin" / "b70_engine"
         server = self.eng / "serve" / "universal_server.py"
         # Old engine + new server
-        engine.write_bytes(b"\x7fELF deepseek41 --lookup --prompt-lookup")
+        engine.write_bytes(b"\x7fELF Architectures: deepseek41\nUsage: --lookup --prompt-lookup")
         with self.assertRaisesRegex(ValueError, "predates DeepSeek-V4.1 prompt lookup"):
             self.plan(lookup=5)
         self.assertEqual(self.flag(self.plan(lookup=0, spec=0).command, "--lookup"), "0")
         # New engine + new server
-        engine.write_bytes(b"\x7fELF --lookup (0..5 on deepseek41)")
+        engine.write_bytes(_DSV41_ENGINE)
         self.assertEqual(self.flag(self.plan(lookup=5).command, "--lookup"), "5")
         # New engine + old server lacking DEEPSEEK41_LOOKUP_MAX
         server.write_text(_DSV41_STUB_SERVER.replace("DEEPSEEK41_LOOKUP_MAX = 5\n", ""), encoding="utf-8")
@@ -3542,7 +3546,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
 
         engine = self.eng / "bin" / "b70_engine"
         server = self.eng / "serve" / "universal_server.py"
-        engine.write_bytes(b"\x7fELF --lookup (0..5 on deepseek41)")
+        engine.write_bytes(_DSV41_ENGINE)
 
         # Exact old Wave-21N server rejects --lookup 5 even with matching new engine.
         server.write_text(old_server_src, encoding="utf-8")
@@ -3734,7 +3738,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
 
     def test_older_bundle_falls_back_to_lossless_honestly(self):
         engine = self.eng / "bin" / "b70_engine"
-        engine.write_bytes(b"\0ERROR: deepseek41 requires lossless FP16 KV (--mode lossless, no --kv q8_0)\n\0")
+        engine.write_bytes(_DSV41_ENGINE + b"\0ERROR: deepseek41 requires lossless FP16 KV (--mode lossless, no --kv q8_0)\n\0")
         self.assertFalse(planner.deepseek41_engine_supports_balanced(engine))
         self.assertFalse(planner.deepseek41_engine_supports_speed(engine))
         for quality in ("balanced", "speed"):
@@ -3746,7 +3750,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                 self.assertTrue(plan.fidelity_badge.startswith("LOSSLESS"))
                 with self.assertRaisesRegex(ValueError, "--strict-quality"):
                     self.plan(quality=quality, strict_quality=True)
-        engine.write_bytes(b"\0ERROR: deepseek41 supports --mode lossless or --mode balanced only\n\0")
+        engine.write_bytes(_DSV41_ENGINE + b"\0ERROR: deepseek41 supports --mode lossless or --mode balanced only\n\0")
         self.assertTrue(planner.deepseek41_engine_supports_balanced(engine))
         self.assertFalse(planner.deepseek41_engine_supports_speed(engine))
         self.assertEqual(self.plan(quality="balanced").effective_quality, "balanced")
@@ -4109,7 +4113,7 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
         self.eng = self.root / "arcane"
         for sub in ("bin", "serve", "scripts"):
             (self.eng / sub).mkdir(parents=True)
-        (self.eng / "bin" / "b70_engine").write_bytes(b"")
+        (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_ENGINE)
         (self.eng / "bin" / "tokhelper").write_bytes(b"")
         (self.eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
         (self.eng / "serve" / "universal_server.py").write_text(
@@ -4325,6 +4329,7 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
         # With default search dirs containing shards 1..5 (no local engram file), passing --ple resolves local_path
         # cleanly without calling pull_model or downloading legacy shard 3 / engram, and plan/info succeed.
         with mock.patch.object(catalog, "get_model_search_dirs", return_value=[self.root / "space_462"]), \
+             mock.patch.object(b70_main, "find_installed_universal_engine", return_value=self.eng), \
              mock.patch.object(b70_main, "pull_model") as mock_pull:
             opts = planner.LaunchOptions(ple=str(spaced_ple))
             found = b70_main._ensure_model_present("deepseek-v4.1-flash-1214", yes=False, opts=opts)

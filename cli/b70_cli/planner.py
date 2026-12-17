@@ -46,11 +46,15 @@ from .catalog import (
     qwen4_dflash_config_error,
 )
 from .downloader import (
+    BUNDLE_UPGRADE,
+    ensure_universal_runtime,
     find_installed_inkling2_engine,
     find_installed_universal_engine,
     inkling_native_serve_supported,
     install_inkling2_release,
     install_universal_release,
+    supports_embedded_mtp,
+    universal_engine_binary,
 )
 from .gpu_profiles import GPU_PROFILES, UNKNOWN, recommend_models
 from .hardware import (
@@ -76,27 +80,6 @@ TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
 VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
 # Wave-16P: LFM2-VL (lfm2 text + clip.projector_type lfm2) attaches its mmproj to the native Lfm3Graph.
 NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({"qwen35", "qwen35moe", "qwen4exp", "gemma4", "lfm2", "lfm2moe", "lfm3"})
-BUNDLE_UPGRADE = "Run 'b70 update' with an updated CLI or rebuild Arcane and select it with B70_ENGINE_DIR."
-
-
-def _engine_supports_embedded_mtp(engine_bin: Path) -> bool:
-    """Keep the Wave-16D marker probe bounded, even for large AOT engines."""
-    marker = b"embedded-nextn"
-    overlap = len(marker) - 1
-    try:
-        # Missing, unreadable, and empty test-stub behavior is unchanged.
-        if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
-            return True
-        with engine_bin.open("rb") as fh:
-            tail = b""
-            while chunk := fh.read(1024 * 1024):
-                data = tail + chunk
-                if marker in data:
-                    return True
-                tail = data[-overlap:]
-            return False
-    except OSError:
-        return True
 
 
 def parse_ctx_size(raw: str | int | None) -> int | None:
@@ -332,7 +315,7 @@ def _validate_lookup_opt(lookup: Any) -> None:
 
 def _engine_supports_lookup(engine_bin: Path) -> bool:
     """A non-empty b70_engine that predates Wave-16F silently ignores --lookup; look for the flag in the image.
-    Missing or 0-byte stand-ins (unit tests) are treated as supporting it, like the embedded-nextn probe."""
+    Missing or 0-byte stand-ins (unit tests) are treated as supporting lookup."""
     try:
         if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
             return True
@@ -364,13 +347,10 @@ def _preflight_universal_bundle(
     arch = entry.architecture.lower()
     engine: dict[str, tuple[bytes, ...]] = {}
     server: dict[str, str] = {}
-    if arch in ("deepseek2", "glm4moelite"):
-        engine[f"MLA ({arch})"] = (b"MlaMoeGraph", b"MLA-MoE", arch.encode())
-    elif arch == DEEPSEEK41_ARCH:
-        engine["DeepSeek-V4.1 EP=6 (deepseek41)"] = (arch.encode(),)
-        if draft:
-            server["DeepSeek-V4.1 DSpark --draft"] = arch  # Wave-17J: universal_server.py DRAFT_ARCHS
-    elif arch in B70_UNIVERSAL_LFM_ARCHS or arch == "minicpm5":
+    # Base architecture checks are shared with pull in ensure_universal_runtime.
+    if arch == DEEPSEEK41_ARCH and draft:
+        server["DeepSeek-V4.1 DSpark --draft"] = arch  # Wave-17J: universal_server.py DRAFT_ARCHS
+    elif arch == "lfm3":
         engine[arch] = (arch.encode(),)
         server[arch] = arch  # Native text-chat dispatch in universal_server.py
     elif arch in QWEN35_EMBEDDED_MTP_ARCHS and entry.local_path:
@@ -387,7 +367,7 @@ def _preflight_universal_bundle(
         if video_audio and arch in ("qwen35", "qwen35moe", "qwen4exp"):
             engine["native video"] = (b"video=%d", b"video=1")
             server["native video"] = "_native_video_enabled"
-    if not engine:
+    if not engine and not server:
         return
 
     # Only a native ELF image can be probed this way. Avoid copying a large AOT
@@ -644,6 +624,12 @@ def preflight_mtp_weights_bundle(entry: ModelEntry, engine_dir: Path | None = No
         )
 
 
+def _universal_bundle(entry: ModelEntry, opts: LaunchOptions) -> Path:
+    return ensure_universal_runtime(
+        entry, find_installed_universal_engine(), embedded_mtp=bool(opts.mtp and not opts.draft),
+    )
+
+
 def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     if opts.tool_dialect not in TOOL_DIALECTS or type(opts.strict_params) is not bool:
         raise ValueError("Invalid tool dialect or strict_params setting")
@@ -740,7 +726,7 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
         return []
     backend = _select_adapter(entry).name
     if backend == "b70-universal":
-        bundle = find_installed_universal_engine() or install_universal_release(entry.release)
+        bundle = _universal_bundle(entry, opts)
     elif backend == "inkling2":
         bundle = find_installed_inkling2_engine() or install_inkling2_release(entry.release)
         if not inkling_native_serve_supported(bundle):
@@ -1472,9 +1458,19 @@ class B70UniversalAdapter:
             if opts.mtp is not None and opts.mtp > DRAFT_MTP_MAX:
                 raise ValueError(f"Invalid --mtp {opts.mtp} with --draft; the MTP drafter depth is 0..{DRAFT_MTP_MAX}")
 
-        engine_dir = find_installed_universal_engine()
-        if not engine_dir:
-            engine_dir = install_universal_release(entry.release)
+        if opts.mtp is not None and (opts.mtp < 0 or opts.mtp > 7):
+            raise ValueError(f"Invalid --mtp {opts.mtp}; expected 0..7")
+        eff_mtp = opts.mtp
+        if eff_mtp is None and not opts.use_drafter and arch_low == "qwen4exp":
+            eff_mtp = 0
+
+        if eff_mtp and draft_path is None and arch_low != "qwen4exp" and not opts.lookup:
+            if arch_low not in QWEN35_EMBEDDED_MTP_ARCHS or not embedded_mtp_layers(entry):
+                raise ValueError("MTP requires a qwen4exp model, embedded Qwen3.5 nextn layers or --draft")
+            if eff_mtp > DRAFT_MTP_MAX or eff_slots != 1:
+                raise ValueError(f"Embedded Qwen3.5 MTP requires --mtp 1..{DRAFT_MTP_MAX} and --slots 1")
+
+        engine_dir = _universal_bundle(entry, opts)
 
         server_py = engine_dir / "serve" / "universal_server.py"
         eff_dflash = explicit_dflash
@@ -1589,26 +1585,11 @@ class B70UniversalAdapter:
         default_ctx = {"single": 8192, "concurrent": opts.ctx_per_session, "long-ctx": 32768}[opts.profile]
         eff_ctx = opts.ctx or default_ctx
 
-        if opts.mtp is not None and (opts.mtp < 0 or opts.mtp > 7):
-            raise ValueError(f"Invalid --mtp {opts.mtp}; expected 0..7")
-        eff_mtp = opts.mtp
-        if eff_mtp is None and not opts.use_drafter and arch_low == "qwen4exp":
-            eff_mtp = 0
-
-        engine_bin = executable(engine_dir / "bin" / "b70_engine")
-        if eff_mtp and draft_path is None and arch_low != "qwen4exp" and not opts.lookup:
-            if arch_low not in QWEN35_EMBEDDED_MTP_ARCHS or not embedded_mtp_layers(entry):
-                raise ValueError("MTP requires a qwen4exp model, embedded Qwen3.5 nextn layers or --draft")
-            if eff_mtp > DRAFT_MTP_MAX or eff_slots != 1:
-                raise ValueError(f"Embedded Qwen3.5 MTP requires --mtp 1..{DRAFT_MTP_MAX} and --slots 1")
-            if not _engine_supports_embedded_mtp(engine_bin):
-                raise ValueError(f"Installed Arcane engine lacks embedded-nextn MTP support. {BUNDLE_UPGRADE}")
-        # Wave-16D: a Qwen3.5-family GGUF with its own nextn MTP block (Ornith-1.5 blk.40) self-speculates out of the
-        # box on one-sequence launches when the engine bundle supports embedded nextn MTP (Wave-16C+, identified by
-        # "embedded-nextn" in non-empty real binaries; 0-byte unit-test stubs default true).
+        engine_bin = universal_engine_binary(engine_dir)
+        # Auto-MTP is optional. Older bundles still serve the plain Qwen target.
         if (eff_mtp is None and draft_path is None and opts.use_drafter and eff_slots == 1
                 and arch_low in QWEN35_EMBEDDED_MTP_ARCHS and embedded_mtp_layers(entry) >= 1
-                and _engine_supports_embedded_mtp(engine_bin)):
+                and supports_embedded_mtp(engine_bin)):
             eff_mtp = QWEN35_EMBEDDED_MTP_DEFAULT
         tok_bin = executable(engine_dir / "bin" / "tokhelper")
         on_card = engine_dir / "scripts" / "on-card.sh"
@@ -1868,9 +1849,9 @@ class B70UniversalAdapter:
                 ple_path = find_dsv41_engram_ple(model_path)
         _weight_bytes(entry, [], ple_path=ple_path)
 
-        engine_dir = find_installed_universal_engine() or install_universal_release(entry.release)
+        engine_dir = _universal_bundle(entry, opts)
         server_py = engine_dir / "serve" / "universal_server.py"
-        engine_bin = executable(engine_dir / "bin" / "b70_engine")
+        engine_bin = universal_engine_binary(engine_dir)
         on_card = engine_dir / "scripts" / "on-card.sh"
 
         if use_lookup and not _server_supports_flag(server_py, "--lookup"):

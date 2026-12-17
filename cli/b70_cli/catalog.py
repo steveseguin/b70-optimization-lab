@@ -38,6 +38,16 @@ B70_RUNTIME_RELEASE = {
     ),
 }
 
+# Only gate additions to the v1.6 dispatch (ac6d3d9e0e). Base Qwen3.5 MoE and
+# external --draft already worked there. Never derive archive support from main.
+ARCANE_GATED_ARCHS = frozenset({"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41"})
+ARCANE_ARCHIVE_CAPS = {
+    # Wave-21N (79754d2fbb), arcane/src/engine.hpp and tools/b70_engine.cpp.
+    ("arcane-v2.1-universal", "3bf4c07baf10b30ed0c90b2454516db57a15fda74c5c7e892721da2660b38e0e"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "embedded-nextn"},
+}
+
+
 # All native B70 models share the single unified zero-oneAPI B70 runtime release
 INKLING2_RELEASE = B70_RUNTIME_RELEASE
 B70_UNIVERSAL_MOE_ARCHS = frozenset({
@@ -121,7 +131,7 @@ def embedded_mtp_layers(entry: "ModelEntry") -> int:
 
 
 def is_native_universal_meta(meta: dict[str, Any]) -> bool:
-    """Return True if a GGUF is supported natively by the unified Xe2 runtime."""
+    """Source routing only. The selected runtime is checked separately before pull/launch."""
     arch = (meta.get("architecture") or "").lower()
     if int(meta.get("expert_count") or 0) > 0:
         return arch in B70_UNIVERSAL_MOE_ARCHS

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import mmap
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -14,9 +16,14 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from .catalog import B70_UNIVERSAL_RELEASE, INKLING2_RELEASE, ModelEntry, ModelFileSpec
+from .catalog import (
+    ARCANE_ARCHIVE_CAPS, ARCANE_GATED_ARCHS, B70_UNIVERSAL_RELEASE, INKLING2_RELEASE,
+    QWEN35_EMBEDDED_MTP_ARCHS, ModelEntry, ModelFileSpec,
+)
 from .gguf import split_shard_total_bytes
-from .hardware import UNIFIED_ENGINE_DIR_PATTERNS, WINDOWS, exclusive_lock, executable, get_b70_home
+from .hardware import (
+    UNIFIED_ENGINE_DIR_PATTERNS, WINDOWS, add_runtime_path, build_sycl_env, exclusive_lock, executable, get_b70_home,
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -212,8 +219,120 @@ def find_installed_inkling2_engine() -> Path | None:
     return None
 
 
+BUNDLE_UPGRADE = (
+    "Run 'b70 update' with an updated CLI or rebuild Arcane from main and select "
+    "the matching bundle with B70_UNIVERSAL_ENGINE_DIR or --engine arcane/build/b70_engine."
+)
+
+
+def universal_engine_binary(root: Path) -> Path:
+    """Use the same executable for preflight and the worker command."""
+    override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
+    if override:
+        return Path(override)
+    binary = executable(root / "bin" / "b70_engine")
+    source = executable(root / "build" / "b70_engine")
+    return source if not binary.is_file() and source.is_file() else binary
+
+
+def _worker_help(binary: Path) -> bytes:
+    # Read the compiled --help text directly on native builds. No need to run
+    # a downloaded binary during pull or copy its large AOT image into memory.
+    with open(binary, "rb") as fh:
+        if fh.read(4).startswith((b"\x7fELF", b"MZ")):
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+                start = image.find(b"Architectures:")
+                return image[start:start + 8192].split(b"\0", 1)[0] if start >= 0 else b""
+    # A launcher script may select a different worker. Probe what it advertises.
+    env = build_sycl_env()
+    lib = binary.parent.parent / "lib"
+    if lib.is_dir():
+        add_runtime_path(env, lib)
+    result = subprocess.run([str(binary), "--help"], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5, check=True)
+    return result.stdout
+
+
+def _advertises_arch(binary: Path, arch: str) -> bool:
+    # --print-dispatch can echo an unknown GGUF architecture. Only trust the
+    # worker's lists, not unrelated text (v1.6 mentions minicpm5 in chat code).
+    help_text = _worker_help(binary)
+    heading = re.search(rb"(?im)^\s*Architectures:\s*", help_text)
+    if not heading:
+        return False
+    names = help_text[heading.end():].split(b"Usage:", 1)[0]
+    if arch == "minicpm5":
+        # BMG lists MiniCPM5 only in the prompt-lookup architecture list.
+        names += b" " + help_text.partition(b"Supported GGUF architectures:")[2].split(b".", 1)[0]
+    return arch.encode() in re.findall(rb"\w+", names)
+
+
+def supports_embedded_mtp(binary: Path) -> bool:
+    """Generic --mtp is insufficient. Look for the no-draft nextn path."""
+    marker = b"embedded-nextn"
+    try:
+        with binary.open("rb") as fh:
+            tail = b""
+            while chunk := fh.read(1024 * 1024):
+                if not tail and chunk.startswith(b"#!"):
+                    return marker in _worker_help(binary)
+                data = tail + chunk
+                if marker in data:
+                    return True
+                tail = data[1 - len(marker):]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def require_runtime(entry: ModelEntry, root: Path | None, *, embedded_mtp: bool = False) -> None:
+    """Check the pin before installation, or the actual selected files before use."""
+    arch = entry.architecture.lower()
+    if embedded_mtp and arch in QWEN35_EMBEDDED_MTP_ARCHS:
+        capability = "embedded-nextn"
+        name = f"{arch} embedded-nextn MTP (--mtp without --draft)"
+    elif arch in ARCANE_GATED_ARCHS:
+        capability = arch
+        name = f"MLA ({arch})" if arch in ("deepseek2", "glm4moelite") else arch
+    else:
+        return
+
+    if root is None:
+        release = entry.release or B70_UNIVERSAL_RELEASE
+        tag = release.get("tag", "unknown")
+        if capability not in ARCANE_ARCHIVE_CAPS.get((tag, release.get("asset_sha256")), ()):
+            raise ValueError(f"Pinned Arcane release {tag} has no verified {name} support for {entry.id}. {BUNDLE_UPGRADE}")
+        return
+
+    binary = universal_engine_binary(root)
+    try:
+        if capability == "embedded-nextn":
+            if not supports_embedded_mtp(binary):
+                raise ValueError(f"Installed Arcane engine {binary} lacks {name} support. "
+                                 f"Use --mtp 0 for plain inference. {BUNDLE_UPGRADE}")
+        elif not _advertises_arch(binary, arch):
+            raise ValueError(f"Installed Arcane engine {binary} does not advertise {name} support. {BUNDLE_UPGRADE}")
+        if arch in ("lfm2", "lfm2moe", "minicpm5"):
+            server = root / "serve" / "universal_server.py"
+            if not re.search(rf"\b{arch}\b", server.read_text(encoding="utf-8")):
+                raise ValueError(f"Installed Arcane server {server} lacks {name} support. {BUNDLE_UPGRADE}")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        raise ValueError(f"Cannot verify {name} support in installed Arcane bundle {root} ({exc}). {BUNDLE_UPGRADE}") from exc
+
+
 def find_installed_universal_engine() -> Path | None:
     """Find a native engine and serve/universal_server.py in a unified bundle."""
+    override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
+    if override:
+        binary = Path(override)
+        if not binary.is_file():
+            raise FileNotFoundError(f"Arcane --engine binary not found: {binary}")
+        # A source checkout uses build/ instead of bin/. A separately installed
+        # binary can also use the launcher shipped alongside this source CLI.
+        for root in (binary.parent.parent, Path(__file__).resolve().parents[2] / "arcane"):
+            if (root / "serve" / "universal_server.py").is_file():
+                return root
+        raise FileNotFoundError(f"No serve/universal_server.py for {binary}. Select a complete Arcane bundle.")
     cands: list[Path] = []
     if os.environ.get("B70_UNIVERSAL_ENGINE_DIR"):
         cands.append(Path(os.environ["B70_UNIVERSAL_ENGINE_DIR"]))
@@ -226,8 +345,13 @@ def find_installed_universal_engine() -> Path | None:
         for d in sorted(engines_root.glob("b70-universal-*"), reverse=True):
             cands.append(d)
     for d in cands:
-        if executable(d / "bin" / "b70_engine").is_file() and (d / "serve" / "universal_server.py").is_file():
+        if universal_engine_binary(d).is_file() and (d / "serve" / "universal_server.py").is_file():
             return d
+    # Only discover complete PATH bundles. A lone binary is not a server.
+    if binary := shutil.which("b70_engine"):
+        root = Path(binary).absolute().parent.parent
+        if (root / "serve" / "universal_server.py").is_file() and universal_engine_binary(root) == Path(binary).absolute():
+            return root
     return None
 
 
@@ -344,6 +468,17 @@ def install_universal_release(
     return _install_engine_release(release or B70_UNIVERSAL_RELEASE, "bin/b70_engine", force=force, local_tarball=local_tarball)
 
 
+def ensure_universal_runtime(
+    entry: ModelEntry, installed: Path | None, *, embedded_mtp: bool = False,
+) -> Path:
+    if installed is None:
+        require_runtime(entry, None, embedded_mtp=embedded_mtp)
+        installed = install_universal_release(entry.release)
+    # An installer can also return a warm cache slot. Inspect the actual worker.
+    require_runtime(entry, installed, embedded_mtp=embedded_mtp)
+    return installed
+
+
 def pull_model(
     entry: ModelEntry,
     models_dir: Path | None = None,
@@ -351,14 +486,14 @@ def pull_model(
     include_vision: bool = False,
     include_engine: bool = True,
     ple_override: str | None = None,
+    embedded_mtp: bool = False,
 ) -> ModelEntry:
     """Download model GGUF(s) from HuggingFace + matching Tier-1 engine release if needed."""
     if include_engine and entry.engine == "inkling2":
         if not find_installed_inkling2_engine():
             install_inkling2_release(entry.release)
     elif include_engine and entry.engine == "b70-universal":
-        if not find_installed_universal_engine():
-            install_universal_release(entry.release)
+        ensure_universal_runtime(entry, find_installed_universal_engine(), embedded_mtp=embedded_mtp)
 
     if not entry.files:
         raise ValueError(f"Model '{entry.id}' has no downloadable HuggingFace file manifest.")

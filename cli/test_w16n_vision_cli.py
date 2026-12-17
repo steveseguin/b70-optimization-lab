@@ -355,7 +355,7 @@ class Wave16NVisionCliTests(unittest.TestCase):
 
     def test_matching_engine_and_server_markers_allow_migrated_models(self):
         (self.bundle / "bin" / "b70_engine").write_bytes(
-            b"\x7fELF MlaMoeGraph lfm2 lfm2moe minicpm5 PQ2_0 PTQ1_0 B70_LFM_VISION_PATH"
+            b"\x7fELF Architectures: deepseek2 glm4moelite lfm2 lfm2moe minicpm5\0PQ2_0 PTQ1_0 B70_LFM_VISION_PATH"
         )
         entry = catalog.resolve_model(str(_write_gguf(self.models / "lfm2.gguf", "lfm2")))
         with self.assertRaisesRegex(ValueError, "server.*lfm2.*b70 update"):
@@ -653,6 +653,8 @@ class Wave16NVisionCliTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--slots 1"):
             planner.build_launch_plan(q4_entry, planner.LaunchOptions(use_vision=True, slots=4), free_cards=[0])
 
+        (self.bundle / "bin/b70_engine").write_bytes(b"\x7fELF Architectures: lfm2 lfm2moe lfm3\0B70_LFM_VISION_PATH")
+        self.server.write_text(FULL_W16N_SERVER + 'LFM_NATIVE_ARCHS = ("lfm2", "lfm2moe", "lfm3")\n')
         # Wave-16P Track B: LFM2-VL (lfm2 / lfm2moe / lfm3) forwards --vision to the native Lfm3Graph.
         for arch in ("lfm2", "lfm2moe", "lfm3"):
             self.assertIn(arch, planner.NATIVE_VISION_UNIVERSAL_ARCHS)

@@ -50,6 +50,8 @@ class MigratedModelTests(unittest.TestCase):
             root = Path(td)
             (root / "serve").mkdir()
             (root / "serve" / "universal_server.py").write_text('ap.add_argument("--draft")\n')
+            (root / "bin").mkdir()
+            (root / "bin/b70_engine").write_bytes(b"\x7fELF Architectures: deepseek2, glm4moelite")
             draft = root / "mtp-qwen.gguf"
             draft.touch()
             free_cards = [1, 2, 4, 5]
@@ -96,7 +98,9 @@ class Wave16cLfm2Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "serve").mkdir()
-            (root / "serve" / "universal_server.py").write_text("# fake\n")
+            (root / "bin").mkdir()
+            (root / "bin/b70_engine").write_bytes(b"\x7fELF Architectures: lfm2, lfm2moe")
+            (root / "serve" / "universal_server.py").write_text('LFM_NATIVE_ARCHS = ("lfm2", "lfm2moe")\n')
             free_cards = [1, 2, 4, 5]
             with mock.patch.object(planner, "find_installed_universal_engine", return_value=root):
                 for arch, experts in (("lfm2", 0), ("lfm2moe", 64)):
@@ -143,13 +147,14 @@ class Wave16cLfm2Tests(unittest.TestCase):
             root = Path(td)
             (root / "bin").mkdir()
             (root / "serve").mkdir()
-            (root / "bin" / "b70_engine").write_bytes(b"embedded-nextn")
+            (root / "bin" / "b70_engine").write_bytes(b"\x7fELF Architectures: lfm2")
             (root / "bin" / "b70_engine").chmod(0o755)
             sidecar = root / "bin" / "arcane_tokenizer"
             sidecar.write_bytes(b"#!/bin/sh\n")
             sidecar.chmod(0o755)
             (root / "serve" / "universal_server.py").write_text(
                 "import argparse\nap = argparse.ArgumentParser()\n"
+                "LFM_NATIVE_ARCHS = ('lfm2',)\n"
                 "ap.add_argument('--native-tokenizer-helper')\n"
                 "ap.add_argument('--mode')\n"
             )
@@ -205,6 +210,7 @@ class Wave16dOrnithEmbeddedMtpTests(unittest.TestCase):
         patcher = mock.patch.object(planner, "find_installed_universal_engine", return_value=self.root)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self._engine_binary(b"\x7fELF embedded-nextn")
         self.ornith = _write_qwen35_gguf(self.root / "Ornith-1.5-35B-Q4_K_M.gguf", "qwen35moe", nextn=1)
 
     @staticmethod
@@ -281,7 +287,8 @@ class Wave16dOrnithEmbeddedMtpTests(unittest.TestCase):
         return engine
 
     def test_ineligible_plans_never_read_engine_bytes(self):
-        engine = self._engine_binary(b"embedded-nextn")
+        engine = self._engine_binary(b"\x7fELF Architectures: lfm2\0embedded-nextn")
+        (self.root / "serve/universal_server.py").write_text('LFM_NATIVE_ARCHS = ("lfm2",)\nap.add_argument("--draft")\n')
         plain = _write_qwen35_gguf(self.root / "plain-read.gguf", "qwen35moe", nextn=0, blocks=40)
         lfm = self.root / "lfm-read.gguf"
         _make_synthetic_gguf(lfm, "lfm2", "lfm2")
