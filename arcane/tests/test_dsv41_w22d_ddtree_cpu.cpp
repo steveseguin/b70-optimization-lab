@@ -8,8 +8,10 @@
 #include "../src/models/deepseek41_engram.hpp"
 #include "../src/models/deepseek41_dspark_core.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -308,6 +310,39 @@ static int test_tree_walk() {
             for (int m = 0; m < 6; ++m) CHECK(c_mix.parent_idx[m] == wp[m] && c_mix.tok[m] == wt[m]);
         }
         CHECK(c_mix.M <= 6 && c_lo.M <= 6);   // kVerifyMax: MoE hit packs stay at 36
+
+        // Wave-22F: compare the entire proposal against the same tree with ineligible alternatives removed.
+        // At cap=4 every sibling costs one spine step, so a rejected sibling must also return its budget.
+        static_assert(ds::kTreeMinConfDefault == 0.0f);
+        constexpr float min_conf = 0.25f, max_conf = 0.85f;
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        auto check_band = [&](const float* conf, float lower, bool first, bool second) {
+            const int32_t eligible[2] = {first ? alt[0] : ds::kInvalidProposal, second ? alt[1] : ds::kInvalidProposal};
+            for (int cap : {4, 7}) {
+                const auto want = ds::build_dspark_tree(0, chain, 4, eligible, 2, cap, 2, V);
+                const auto got = ds::build_dspark_tree(0, chain, 4, alt, 2, cap, 2, V, conf, max_conf, lower);
+                CHECK(got.M == want.M && got.n_spine == want.n_spine);
+                CHECK(got.is_chain() == (!first && !second));
+                for (int m = 0; m < got.M; ++m)
+                    CHECK(got.tok[m] == want.tok[m] && got.parent_idx[m] == want.parent_idx[m]);
+            }
+        };
+        const float bounds[] = {min_conf, max_conf};
+        const float adjacent[] = {std::nextafter(min_conf, 0.0f), std::nextafter(max_conf, 0.0f)};
+        const float inside[] = {0.4f, 0.7f}, below[] = {0.0f, 0.1f}, invalid[] = {nan, -inf};
+        check_band(bounds, min_conf, true, false);
+        check_band(adjacent, min_conf, false, true);
+        check_band(inside, min_conf, true, true);
+        check_band(below, min_conf, false, false);
+        check_band(below, ds::kTreeMinConfDefault, true, true);
+        check_band(invalid, min_conf, false, false);
+        check_band(inside, max_conf, false, false);
+        check_band(inside, 0.9f, false, false);
+        check_band(nullptr, min_conf, true, true);
+        for (float lower : {-0.1f, -inf, inf, nan}) {
+            check_band(inside, lower, false, false);
+            check_band(nullptr, lower, false, false);
+        }
     }
     return trees;
 }

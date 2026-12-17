@@ -834,21 +834,24 @@ inline int32_t markov_best_excluding(const float* col, int V, int32_t exclude) {
 
 // chain[0..n_chain): the spine drafts (draft_block's output). alt[i] (i < n_alt): the second-best token of Markov row
 // i, a sibling of chain[i]. cap: the most drafts the verify may carry.
-// conf[i] (optional, the Markov confidence of chain[i]): with conf, sibling alt[i] is used only when conf[i] < max_conf
-// (a NaN conf never qualifies), so confident steps keep the full chain (is_chain()).
+// With Markov confidences, only steps in [min_conf, max_conf) spend a node on a sibling.
+// Without a confidence head the band is unused. An invalid minimum disables branching in either case.
+inline constexpr float kTreeMinConfDefault = 0.0f;
 inline constexpr float kTreeMaxConfDefault = 0.85f;
 
 inline DsparkTreeProposal build_dspark_tree(int32_t anchor, const int32_t* chain, int n_chain, const int32_t* alt,
                                             int n_alt, int cap, int tree_branch, int vocab = kVocab,
-                                            const float* conf = nullptr, float max_conf = kTreeMaxConfDefault) {
+                                            const float* conf = nullptr, float max_conf = kTreeMaxConfDefault,
+                                            float min_conf = kTreeMinConfDefault) {
     if (n_chain < 0 || n_alt < 0 || cap < 0 || (n_chain && !chain) || (n_alt && !alt) || anchor < 0 || anchor >= vocab)
         throw std::invalid_argument("dspark tree: invalid proposal");
     const int budget = std::min(dsv41_attn::kMaxTreeM, cap + 1);
     int spine = std::min(n_chain, budget - 1), used = 0;
     bool use[kTreeBranchDepths] = {};
-    for (int i = 0; tree_branch >= 2 && i < kTreeBranchDepths && i < n_alt; ++i) {
+    const bool branch = tree_branch >= 2 && std::isfinite(min_conf) && min_conf >= 0.0f;
+    for (int i = 0; branch && i < kTreeBranchDepths && i < n_alt; ++i) {
         if (alt[i] < 0 || alt[i] >= vocab || i >= spine || alt[i] == chain[i]) continue;
-        if (conf && !(conf[i] < max_conf)) continue;
+        if (conf && !(conf[i] >= min_conf && conf[i] < max_conf)) continue;
         if (1 + spine + used + 1 > budget) {
             if (spine - 1 < i + 1) continue;
             --spine;

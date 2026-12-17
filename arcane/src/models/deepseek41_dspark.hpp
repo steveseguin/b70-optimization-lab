@@ -533,11 +533,12 @@ public:
 
     // Wave-22D DDTree (opt-in): draft_block's spine plus up to kTreeBranchDepths second-best siblings, reduced on the
     // card by ArgmaxExcluding* over the same Markov rows 0..1 (no column-logit readback). With the confidence head
-    // live, a sibling is added only where conf[i] < max_conf, so confident steps keep the full chain. tree_branch <= 1
+    // live, a sibling is added only where min_conf <= conf[i] < max_conf. tree_branch <= 1
     // is exactly draft_block's chain. node_cap bounds the drafts the tree carries. Returns tree.M - 1.
     int draft_tree(int32_t anchor, int nd, int pos0, int node_cap, int tree_branch,
                    dsv41_dspark::DsparkTreeProposal& tree, int32_t* chain_out = nullptr, int* n_chain_out = nullptr,
-                   float max_conf = dsv41_dspark::kTreeMaxConfDefault) {
+                   float max_conf = dsv41_dspark::kTreeMaxConfDefault,
+                   float min_conf = dsv41_dspark::kTreeMinConfDefault) {
         using namespace dsv41_graph_detail;
         std::array<int32_t, kBlockMax> chain{};
         if (nd < 1 || nd > B_ || nd > kBlockMax) throw std::invalid_argument("DSpark: invalid tree request");
@@ -551,7 +552,7 @@ public:
         for (int i = 0; i < n_alt; ++i) alt[i] = host_tc_.alt[i];
         tree = dsv41_dspark::build_dspark_tree(anchor, chain.data(), n, alt, n_alt, std::max(0, node_cap),
                                                tree_branch, kVocab, last_has_conf_ ? host_tc_.conf : nullptr,
-                                               max_conf);
+                                               max_conf, min_conf);
         return tree.M - 1;
     }
 
