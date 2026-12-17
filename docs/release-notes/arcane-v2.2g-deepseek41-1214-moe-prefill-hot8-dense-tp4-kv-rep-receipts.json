@@ -1,0 +1,173 @@
+{
+  "wave": "Wave-22G (Z181) — DeepSeek-V4.1-Flash-1214 0-ULP Hot-8 Routed-MoE Prefill + Dense TP > n_kv_heads KV-Head Replication (#312 Closed)",
+  "version": "v2.2g",
+  "label": "arcane-v2.2g",
+  "timestamp_utc": "2026-12-17T10:51:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "54ad9414da",
+  "model": {
+    "name": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "cards": "0,1,2,3,4,5 (6x Intel Arc Pro B70, EP=6, NEO 26.44)",
+    "ctx": 32768,
+    "kv": "f16 (lossless & balanced)"
+  },
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "installed_path": "/home/steve/.local/bin/b70_engine",
+    "bytes": 184787072,
+    "sha256": "753a54ff3a301c34ef4a3fe29bf3a0b43e0596bb8afb730f1c670a07cddf94c9",
+    "tokenizer_sha256": "f2810eef67783111cc4e4275f44c5302c0bf8695902e91600109c761c78fcee5",
+    "total_kernels": 4240,
+    "dsv41_lossless_hits_mr_kernels": 84,
+    "hot8_kernels": 12,
+    "hot8_bad_zeinfo": 0
+  },
+  "tracks": {
+    "track_a_lossless_hot8_moe_prefill": {
+      "decision": "KEEP DEFAULT ON (B70_DSV41_LOSSLESS_HITS_PF_HOT8=1): zero-spill 0-ULP PrefillGateUpHot8Kernel (R=2) + PrefillDownHot8Kernel (R=4) for 5..8 hits/group",
+      "description": "Added 5..8 hits/group hot8 prefill bucket and kernels in deepseek41_lossless_hits_mr.hpp across all 6 I-quant MoE formats (IQ1_M, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS) with B70_DSV41_LOSSLESS_HITS_PF_HOT8=0 fallback to max=4.",
+      "files": [
+        "arcane/src/models/deepseek41_lossless_hits_mr.hpp",
+        "arcane/tests/test_dsv41_w22g_moe_prefill_hot8_gpu.cpp",
+        "arcane/tests/test_dsv41_w22g_moe_prefill_hot8_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "card4_w22g_gate": {
+        "kernels": 240,
+        "prefill_kernels": 36,
+        "hot8_kernels": 12,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "slm_range_bytes": "9216..16384",
+        "parity_cases_memcmp0": 444,
+        "promoted_format_passes": "12/12",
+        "m256_m512_speedups": {
+          "IQ1_M": {"gate_up_m256": 1.1055, "gate_up_m512": 1.1801, "down_m256": 1.1917, "down_m512": 1.3651},
+          "IQ1_S": {"gate_up_m256": 1.0730, "gate_up_m512": 1.1185, "down_m256": 1.2061, "down_m512": 1.3544},
+          "IQ2_XXS": {"gate_up_m256": 1.0378, "gate_up_m512": 1.0776, "down_m256": 1.0993, "down_m512": 1.2118},
+          "IQ2_XS": {"gate_up_m256": 1.2200, "gate_up_m512": 1.4852, "down_m256": 1.2404, "down_m512": 1.5274},
+          "IQ2_S": {"gate_up_m256": 1.1078, "gate_up_m512": 1.2221, "down_m256": 1.1760, "down_m512": 1.4100},
+          "IQ3_XXS": {"gate_up_m256": 1.1358, "gate_up_m512": 1.2609, "down_m256": 1.1544, "down_m512": 1.2826}
+        },
+        "host_policy_checks": 1812779,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_q5k_mt16_probe": {
+      "decision": "EMPIRICAL NO-KEEP (0 repo edits, 0 binary bloat): retain shipped MT=8",
+      "description": "Isolated Card-5 AOT probe (/tmp/w22g_b) tested MT=16 single-launch Q5_K prefill across wo_b, sh_down, wq_b, and shexp. 58/60 cells were NO-GO (wo_b/sh_down/wq_b 0.598x..0.905x, shexp M=512 1.0487x < 1.05x); only shexp M in {128, 256} cleared (1.0838x / 1.0515x), which only affects rare <=256 prompt tails.",
+      "card5_probe": {
+        "ze_info_pass": "6/6 (grf=128 simd=16 spill=0 priv=0 scratch=0 ptmb=0 slm<=16384)",
+        "parity_cells_memcmp0": 504,
+        "parity_floats_memcmp0": 1587883008,
+        "promote_cells": 2,
+        "nogo_cells": 58,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_c_dense_tp_kv_replication_issue_312": {
+      "decision": "KEEP (DenseTpLayout / compute_tp_layout KV-head replication when n_heads % tp == 0 && tp % n_kv_heads == 0)",
+      "description": "Generalized DenseGraph tensor-parallel sharding in dense_graph.hpp so TP > n_kv_heads replicates KV heads across contiguous GQA rank groups while keeping tp <= n_kv_heads bit-identical and rejecting invalid topologies.",
+      "files": [
+        "arcane/src/models/dense_graph.hpp",
+        "arcane/tests/test_dense_tp_kv_replicate_cpu.cpp",
+        "arcane/tests/test_dense_tp_kv_replicate_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "cpu_gates": {
+        "test_dense_tp_kv_replicate_cpu": "48 layouts, 960 query heads, 6 invalid cases PASS (O2 + ASan/UBSan) + BMG-G31/Xe-LPG syntax PASS"
+      }
+    }
+  },
+  "audits": {
+    "carbon_pro_full_diff_d513908f": "VERDICT: CLEAN (0 P0, 0 P1; 2 minor P2 observations)",
+    "w22a_hybrid_moe_offline_syntax": "SYNTAX_OK (bmg-g31 + xe-lpg + shared-host-only)",
+    "cli_unittest": "OK",
+    "serve_unittest": "520 tests OK",
+    "tu_coupling": "Boundary violations (0)",
+    "do_not_repeat_lint": "OK",
+    "elf_zeinfo_w22g": "total_kernels=4240 dsv41_lossless_hits_mr=84 hot8=12 bad=0"
+  },
+  "live_6xb70_ep6": {
+    "phase1a_lossless_p4096_prof_abba": {
+      "on_arms_ms": [15148.98, 15160.8],
+      "on_arms_tok_s": [270.38, 270.17],
+      "off_arms_ms": [16130.64, 16155.7],
+      "off_arms_tok_s": [253.93, 253.53],
+      "on_mean_ms": 15154.89,
+      "off_mean_ms": 16143.17,
+      "on_mean_tok_s": 270.28,
+      "off_mean_tok_s": 253.73,
+      "p4096_speedup": 1.0652,
+      "on_mean_ep_moe_s": 5.269,
+      "off_mean_ep_moe_s": 6.235,
+      "ep_moe_speedup": 1.1834,
+      "remaining_buckets_on_arm0": {
+        "ep_moe_s": 5.274,
+        "wo_ab_s": 3.013,
+        "mla_attn_s": 2.326,
+        "qkv_proj_s": 2.062,
+        "shexp_s": 1.456,
+        "handoff_engram_s": 0.479
+      },
+      "p4096_hash_all_4_arms": "06e275dfb05594d7"
+    },
+    "phase1b_lossless_unprofiled_defaults": {
+      "canon_mean_tok_s": 58.34,
+      "code": 70.55,
+      "code_hash": "ea20eccf3947c71a",
+      "math": 64.84,
+      "math_hash": "3e163cef7c0f5088",
+      "prose": 39.63,
+      "prose_hash": "43fdcbfc7649b8cb",
+      "paris64": 73.64,
+      "paris64_hash": "70a012834451e580",
+      "sampled_prose_temp06_seed42": 38.57,
+      "sampled_prose_hash": "1c2d8e1afc36a8a0",
+      "sampled_code_rep11_seed42": 47.35,
+      "sampled_code_rep_hash": "eefd25a765aa6975",
+      "p4096_ms": 15070.22,
+      "p4096_tok_s": 271.79,
+      "p4096_hash": "06e275dfb05594d7",
+      "dspark": {
+        "steps": 377,
+        "drafted": 997,
+        "accepted": 668,
+        "accept_pct": 67.0,
+        "tokens_per_step": 2.77,
+        "draft_s": 2.219,
+        "verify_s": 18.109
+      }
+    },
+    "phase2_balanced_smoke": {
+      "canon_mean_tok_s": 97.51,
+      "code": 124.3,
+      "math": 110.35,
+      "prose": 57.89,
+      "p8192_ms": 4985.94,
+      "p8192_prefill_tok_s": 1643.02,
+      "p8192_decode_tok_s": 71.03,
+      "dspark": {
+        "steps": 267,
+        "drafted": 930,
+        "accepted": 579,
+        "accept_pct": 62.3,
+        "tokens_per_step": 3.17,
+        "draft_s": 1.311,
+        "verify_s": 8.441
+      }
+    }
+  },
+  "live_issue_312_dense_tp_wide": {
+    "model": "MiniCPM5-2B-Q4_K_M.gguf (H=16/2, HD=128)",
+    "tp2_p2p_auto": {"cards": "0,1", "wire": "p2p-f32", "vram_gib": 1.72, "decode_batches": {"4": 16, "3": 16, "2": 16, "1": 16}, "exact": true, "hashes": {"code": "193924a8b2bf1d2e", "math": "fff3d61dbe61b13a"}, "status": "PASS"},
+    "tp2_p2p_off": {"cards": "0,1", "wire": "f32", "vram_gib": 1.72, "decode_batches": {"4": 16, "3": 16, "2": 16, "1": 16}, "exact": true, "hashes": {"code": "193924a8b2bf1d2e", "math": "fff3d61dbe61b13a"}, "status": "PASS"},
+    "tp4_kv_rep_2": {"cards": "0,1,2,3", "wire": "p2p-f32", "vram_gib": 2.12, "decode_batches": {"4": 16, "3": 16, "2": 16, "1": 16}, "exact": true, "hashes": {"code": "193924a8b2bf1d2e", "math": "fff3d61dbe61b13a"}, "status": "PASS"},
+    "status": "PASS (Issue #312 closed)"
+  }
+}

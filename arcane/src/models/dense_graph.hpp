@@ -6,6 +6,7 @@
 //   - Native Wide Batching (up to 32 concurrent sequences with independent slot KV caches)
 //   - Native Qwen3 MoE (qwen3moe) routed experts (fused or separate gate/up)
 
+#ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "prompt_lookup.hpp"
 #include "device.hpp"
@@ -14,6 +15,7 @@
 #include "xe2_ops.hpp"
 #include "hc_glue.hpp"
 #include "dense_prefix_ckpt.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -26,6 +28,38 @@
 #include <string>
 #include <vector>
 
+namespace b70 {
+
+struct DenseTpLayout {
+    int h_local, kv_local, kv_rep;
+    int q_dim_loc, kv_dim_loc;
+    int q_dim_full, kv_dim_full;
+
+    struct Rows { int q, k, v; };
+    constexpr Rows rows(int rank, bool fused) const {
+        // With replication, each GQA group spans kv_rep ranks of h_local consecutive Q heads.
+        // All those ranks read identical K/V rows. A fused [Q; K; V] uses the original GGUF widths.
+        const int kv_row_off = (rank / kv_rep) * kv_dim_loc;
+        const int k = (fused ? q_dim_full : 0) + kv_row_off;
+        return {rank * q_dim_loc, k, k + (fused ? kv_dim_full : 0)};
+    }
+};
+
+constexpr std::optional<DenseTpLayout> compute_tp_layout(int heads, int kv_heads, int head_dim, int tp) {
+    if (heads <= 0 || kv_heads <= 0 || head_dim <= 0 || tp <= 0 ||
+        heads % kv_heads || heads % tp || (kv_heads % tp && tp % kv_heads) ||
+        (heads + 2LL * kv_heads) > std::numeric_limits<int>::max() / head_dim)
+        return std::nullopt;
+    const int h_local = heads / tp;
+    const int kv_local = std::max(1, kv_heads / tp);
+    const int kv_rep = std::max(1, tp / kv_heads);
+    return DenseTpLayout{h_local, kv_local, kv_rep, h_local * head_dim, kv_local * head_dim,
+                         heads * head_dim, kv_heads * head_dim};
+}
+
+} // namespace b70
+
+#ifndef B70_SHARED_HOST_ONLY
 namespace b70 {
 
 class DenseGraph final : public ModelGraph {
@@ -148,8 +182,9 @@ public:
         if (q8_kv && (cfg.head_dim % 32 != 0)) {
             throw std::runtime_error("Q8 KV cache requires head_dim divisible by 32");
         }
-        if (cfg.n_heads % tp != 0 || cfg.n_kv_heads % tp != 0) {
-            throw std::runtime_error("Model head dimensions not divisible by TP=" + std::to_string(tp));
+        const auto layout = compute_tp_layout(cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, tp);
+        if (!layout) {
+            throw std::runtime_error("Model attention heads incompatible with TP=" + std::to_string(tp));
         }
         if (!has_moe && cfg.n_ff % tp != 0) {
             throw std::runtime_error("Model FFN dimension not divisible by TP=" + std::to_string(tp));
@@ -158,8 +193,8 @@ public:
             throw std::runtime_error("MoE expert_count not divisible by TP=" + std::to_string(tp));
         }
 
-        h_local  = cfg.n_heads / tp;
-        kv_local = cfg.n_kv_heads / tp;
+        h_local  = layout->h_local;
+        kv_local = layout->kv_local;
         ff_local = has_moe ? cfg.expert_ff_len : (cfg.n_ff / tp);
         exp_local = has_moe ? (cfg.expert_count / tp) : 0;
 
@@ -192,10 +227,8 @@ public:
             : gguf.find("rope_factors_short.weight");
         rope_factor_kind_ = rope_ti ? (slot_ctx > cfg.orig_ctx_len ? 2 : 1) : 0;
 
-        const int q_dim_full = cfg.n_heads * cfg.head_dim;
-        const int kv_dim_full = cfg.n_kv_heads * cfg.head_dim;
-        const int q_dim_loc = h_local * cfg.head_dim;
-        const int kv_dim_loc = kv_local * cfg.head_dim;
+        const int q_dim_loc = layout->q_dim_loc;
+        const int kv_dim_loc = layout->kv_dim_loc;
         const int kv_blks_loc = kv_dim_loc / 32;
         const size_t total_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
         bool any_fused_qkv = false;
@@ -336,14 +369,15 @@ public:
                 lw.ffn_norm  = devs[r].upload_f32(*t.fn);
                 uploaded(r, t.fn);
 
+                const auto rows = layout->rows(r, t.qkv != nullptr);
                 if (t.qkv) {
                     if (tp == 1) {
                         lw.fused_qkv = true; any_fused_qkv = true;
                         lw.wqkv = devs[r].upload_weight(*t.qkv, stage, mf_r);
                     } else {
-                        lw.wq = devs[r].upload_weight_row_slice(*t.qkv, r * q_dim_loc, q_dim_loc, stage, nullptr);
-                        lw.wk = devs[r].upload_weight_row_slice(*t.qkv, q_dim_full + r * kv_dim_loc, kv_dim_loc, stage, nullptr);
-                        lw.wv = devs[r].upload_weight_row_slice(*t.qkv, q_dim_full + kv_dim_full + r * kv_dim_loc, kv_dim_loc, stage, mf_r);
+                        lw.wq = devs[r].upload_weight_row_slice(*t.qkv, rows.q, q_dim_loc, stage, nullptr);
+                        lw.wk = devs[r].upload_weight_row_slice(*t.qkv, rows.k, kv_dim_loc, stage, nullptr);
+                        lw.wv = devs[r].upload_weight_row_slice(*t.qkv, rows.v, kv_dim_loc, stage, mf_r);
                     }
                     uploaded(r, t.qkv);
                 } else {
@@ -355,18 +389,18 @@ public:
                         if (t.bk) lw.bk = devs[r].upload_f32(*t.bk);
                         if (t.bv) lw.bv = devs[r].upload_f32(*t.bv);
                     } else {
-                        lw.wq = devs[r].upload_weight_row_slice(*t.wq, r * q_dim_loc, q_dim_loc, stage, mf_r);
-                        lw.wk = devs[r].upload_weight_row_slice(*t.wk, r * kv_dim_loc, kv_dim_loc, stage, mf_r);
-                        lw.wv = devs[r].upload_weight_row_slice(*t.wv, r * kv_dim_loc, kv_dim_loc, stage, mf_r);
-                        if (t.bq) lw.bq = devs[r].upload_f32(*t.bq, r * q_dim_loc, q_dim_loc);
-                        if (t.bk) lw.bk = devs[r].upload_f32(*t.bk, r * kv_dim_loc, kv_dim_loc);
-                        if (t.bv) lw.bv = devs[r].upload_f32(*t.bv, r * kv_dim_loc, kv_dim_loc);
+                        lw.wq = devs[r].upload_weight_row_slice(*t.wq, rows.q, q_dim_loc, stage, mf_r);
+                        lw.wk = devs[r].upload_weight_row_slice(*t.wk, rows.k, kv_dim_loc, stage, mf_r);
+                        lw.wv = devs[r].upload_weight_row_slice(*t.wv, rows.v, kv_dim_loc, stage, mf_r);
+                        if (t.bq) lw.bq = devs[r].upload_f32(*t.bq, rows.q, q_dim_loc);
+                        if (t.bk) lw.bk = devs[r].upload_f32(*t.bk, rows.k, kv_dim_loc);
+                        if (t.bv) lw.bv = devs[r].upload_f32(*t.bv, rows.v, kv_dim_loc);
                     }
                     for (const TensorInfo* ti : {t.wq, t.wk, t.wv, t.bq, t.bk, t.bv}) uploaded(r, ti);
                 }
 
                 if (tp == 1) lw.wo = devs[r].upload_weight(*t.wo, stage, mf_r);
-                else         lw.wo = devs[r].upload_weight_col_slice(*t.wo, r * q_dim_loc, q_dim_loc, stage, mf_r);
+                else         lw.wo = devs[r].upload_weight_col_slice(*t.wo, rows.q, q_dim_loc, stage, mf_r);
                 uploaded(r, t.wo);
                 if (t.qn) lw.q_norm = devs[r].upload_f32(*t.qn);
                 if (t.kn) lw.k_norm = devs[r].upload_f32(*t.kn);
@@ -1198,3 +1232,4 @@ private:
 };
 
 } // namespace b70
+#endif // B70_SHARED_HOST_ONLY
