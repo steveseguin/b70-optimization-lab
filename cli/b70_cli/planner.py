@@ -48,6 +48,7 @@ from .catalog import (
 from .downloader import (
     BUNDLE_UPGRADE,
     ensure_universal_runtime,
+    explicit_inkling2_runtime,
     find_installed_inkling2_engine,
     find_installed_universal_engine,
     inkling_native_serve_supported,
@@ -888,9 +889,14 @@ class Inkling2Adapter:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         draft_override = _checked_draft(opts)
 
-        engine_dir = find_installed_inkling2_engine()
-        if not engine_dir:
-            engine_dir = install_inkling2_release(entry.release)
+        explicit_runtime = explicit_inkling2_runtime(entry.architecture)
+        if explicit_runtime is not None:
+            engine_dir, explicit_binary = explicit_runtime
+        else:
+            explicit_binary = None
+            engine_dir = find_installed_inkling2_engine()
+            if not engine_dir:
+                engine_dir = install_inkling2_release(entry.release)
 
         # Read engine manifest capabilities if present
         manifest: dict[str, Any] = {}
@@ -910,10 +916,12 @@ class Inkling2Adapter:
         q_info = qualities_meta.get(opts.quality, {"supported": False, "fallback": "lossless"})
         quality_warning: str | None = None
         effective_quality = opts.quality
-        unified_bin = next(
+        unified_bin = explicit_binary or next(
             (b for name in ("b70_engine", "arcane") if (b := executable(engine_dir / "bin" / name)).is_file()), None
         )
-        native_serve = unified_bin is not None and inkling_native_serve_supported(engine_dir)
+        native_serve = explicit_binary is not None or (
+            unified_bin is not None and inkling_native_serve_supported(engine_dir)
+        )
         if native_serve and opts.quality != "lossless":
             # Wave-15F/15L: the native engine's balanced/speed arithmetic depends on the topology (partial TP sums on
             # 2/4 cards, NVFP4 FP16 DPAS on one card, nothing on the wide worker). _plan_universal negotiates it.
