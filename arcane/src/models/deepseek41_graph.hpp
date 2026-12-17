@@ -157,9 +157,13 @@ constexpr int prefill_width(int requested, int capacity) noexcept {
 static_assert(prefill_width(0, 128) == 128 && prefill_width(-1, 64) == 64 &&
               prefill_width(1, 256) == 1 && prefill_width(127, 256) == 127 && prefill_width(256, 64) == 64);
 inline constexpr int kExpertBatch = 64;
-inline constexpr int kVerifyMax = 6;      // cur_tok + at most 5 drafts from lookup or DSpark
+// Linear verify (prompt lookup, DSpark chain): cur_tok + at most 5 drafts. Wave-22E DDTree verify: up to 8 tree nodes
+// (anchor + 5 spine drafts + 2 siblings), so every verify buffer is sized kVerifyMax.
+inline constexpr int kLinearVerifyMax = 6;
+inline constexpr int kVerifyMax = 8;
 inline constexpr int kTapLayer0 = 37;     // DSpark taps: HC means at the input of blocks 37, 38, 39
 static_assert(kVerifyMax <= kVerifyChunkMax && kVerifyMax <= kDefaultChunk);
+static_assert(kVerifyMax == dsv41_attn::kMaxTreeM && kLinearVerifyMax <= kVerifyMax);
 
 // W21S-CONE-BEGIN (test_dsv41_w21s_causal_cone_cpu.py compiles this region verbatim)
 // Wave-21S causal-cone prefill (B70_DSV41_CAUSAL_CONE_PREFILL, default 1): a non-final dsv41_prefill chunk runs blocks
@@ -183,7 +187,7 @@ static_assert(causal_cone_blocks(0, 512) == 40 && causal_cone_blocks(1, 512) == 
               causal_cone_blocks(513, 512) == 39 && causal_cone_blocks(19 * 512, 512) == 22 &&
               causal_cone_blocks(20 * 512, 512) == 21 && causal_cone_blocks(1 << 30, 512) == 21 &&
               causal_cone_blocks(8 * 64, 64) == 37 && causal_cone_blocks(5, 0) == 40);
-static_assert(kDsv41HitPackMax == kVerifyMax * kTopK && kDsv41HitPackMax <= kExpertBatch);
+static_assert(kDsv41HitPackMax == kLinearVerifyMax * kTopK && kDsv41HitPackMax <= kExpertBatch);
 static_assert(kExpertBatch * (2 * kEmbd + 3 * kFf) * sizeof(float) <= (5u << 20));
 static_assert(kMaxChunk * kTopK <= 8192 /* 13-bit EP slot index */ && kLocalExperts <= kExpertBatch);
 
@@ -442,6 +446,12 @@ inline size_t clear_restore_tail(sycl::queue& q, const dsv41_attn::CompressedSou
 #undef B70_DSV41_DSPARK_FROM_GRAPH
 
 namespace b70 {
+// A DSpark chain (draft_block, or a DDTree spine) always fits a linear verify; only siblings widen a tree past it.
+static_assert(DeepSeek41DsparkDrafter::kBlockMax < dsv41_graph_detail::kLinearVerifyMax &&
+              DeepSeek41DsparkDrafter::kBlockMax + dsv41_dspark::kTreeBranchDepths < dsv41_graph_detail::kVerifyMax);
+} // namespace b70
+
+namespace b70 {
 
 class DeepSeek41Graph final : public ModelGraph {
     using Clock = std::chrono::steady_clock;
@@ -656,6 +666,9 @@ class DeepSeek41Graph final : public ModelGraph {
     std::string dspark_path_;
     int dspark_k_ = 0;
     int dspark_verify_cap_ = 0;
+    // Wave-22E: B70_DSV41_DSPARK_VERIFY_CAP set explicitly also caps the DDTree drafts (Wave-22D's 6-node trees at 5);
+    // unset, a tree carries up to kVerifyMax - 1 = 7 drafts (5 spine + 2 siblings, no spine amputation).
+    bool dspark_verify_cap_set_ = false;
     // Wave-22D DDTree (B70_DSV41_DDTREE, default 0): the drafter proposes a compact tree and verifies non-chain
     // branches on GPU with 0-ULP tree masks, tree-staged compressed KV, and root-anchored path commit.
     bool ddtree_ = false;
@@ -663,6 +676,9 @@ class DeepSeek41Graph final : public ModelGraph {
     float ddtree_max_conf_ = dsv41_dspark::kTreeMaxConfDefault;   // B70_DSV41_DDTREE_MAX_CONF: sibling only below it
     uint64_t ddtree_trees_ = 0, ddtree_branched_ = 0, ddtree_branch_wins_ = 0;
     bool verify_tree_active_ = false;
+    // Wave-22E (B70_DSV41_DDTREE_DPAS, default 1): Balanced tree verify runs the XMX MLA (attend_window_tree_dpas, fused
+    // pack) and the pos_dev-fused QKV / wq_b RoPE kernels. Lossless keeps attend_window_tree.
+    bool ddtree_dpas_ = env_flag("B70_DSV41_DDTREE_DPAS", true);
     dsv41_dspark::DsparkTreeProposal verify_tree_proposal_{};
     dsv41_attn::Dsv41TreeMask verify_tree_mask_{};
     std::optional<dsv41_dspark::DsparkHeader> dspark_header_;
@@ -1641,7 +1657,7 @@ class DeepSeek41Graph final : public ModelGraph {
         for (const Block& bl : blocks) {
             if (bl.owner != r) continue;
             const size_t il = size_t(bl.il);
-            sycl::half* w = take<sycl::half>(d, size_t(kVerifyMax - 1) * kHeadDim, b);
+            sycl::half* w = take<sycl::half>(d, size_t(kLinearVerifyMax - 1) * kHeadDim, b);   // linear verify only
             if (d) win_save[il] = w;
             sycl::half* tw = take<sycl::half>(d, size_t(kVerifyMax) * kHeadDim, b);
             if (d) tree_win_f16[il] = tw;
@@ -1671,7 +1687,7 @@ class DeepSeek41Graph final : public ModelGraph {
         if (dspark_on() && !copy_first_) return;
         lookup_hist_.reserve(size_t(max_ctx));
         if (!dspark_on())
-            lookup_draft_k_ = std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, dsv41_graph_detail::kVerifyMax - 1);
+            lookup_draft_k_ = std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, dsv41_graph_detail::kLinearVerifyMax - 1);
         lookup_.configure(copy_first_ ? dspark_verify_cap_ : lookup_draft_k_, 3, max_ctx);
     }
 
@@ -2054,6 +2070,7 @@ public:
                                             std::to_string(dspark_k_));
             dspark_verify_cap_ = dsv41_verify_width::parse_cap(
                 std::getenv("B70_DSV41_DSPARK_VERIFY_CAP"), dspark_k_);
+            dspark_verify_cap_set_ = std::getenv("B70_DSV41_DSPARK_VERIFY_CAP") != nullptr;
             const int ddtree = env_int("B70_DSV41_DDTREE", 0);
             if (ddtree != 0 && ddtree != 1)
                 throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE must be 0 or 1");
@@ -2073,7 +2090,8 @@ public:
                              dspark_verify_cap_, dspark_k_);
             dspark_header_ = DeepSeek41DsparkDrafter::validate_file(draft);
             dspark_path_ = draft;
-            // A verify pass is one chunk of up to 6 rows. forward_chunk still bounds every chunk by the context.
+            // A verify pass is one chunk of up to 6 rows (8 DDTree nodes). forward_chunk still bounds every chunk by the
+            // context.
             max_chunk = std::max(max_chunk, kVerifyMax);
         }
         init_prompt_lookup();
@@ -2129,8 +2147,11 @@ public:
                          (unsigned long long)spec_drafted);
         }
         if (dspark && ddtree_ && ddtree_trees_) {
-            std::fprintf(stderr, "[DeepSeek41] ddtree(branch=%d max_conf=%.2f): %llu trees (%llu branched, %llu branch_wins)\n",
-                         ddtree_branch_, double(ddtree_max_conf_), (unsigned long long)ddtree_trees_,
+            std::fprintf(stderr, "[DeepSeek41] ddtree(branch=%d max_conf=%.2f max_nodes=%d dpas=%d): %llu trees "
+                         "(%llu branched, %llu branch_wins)\n",
+                         ddtree_branch_, double(ddtree_max_conf_),
+                         dspark_verify_cap_set_ ? dspark_verify_cap_ + 1 : dsv41_graph_detail::kVerifyMax,
+                         int(balanced_mode_ && balanced_mla_dpas_ && ddtree_dpas_), (unsigned long long)ddtree_trees_,
                          (unsigned long long)ddtree_branched_, (unsigned long long)ddtree_branch_wins_);
         }
         if (hits_hist && (hist_prefill_.moe_layers || hist_verify_.moe_layers || hist_decode_.moe_layers)) {
@@ -2912,12 +2933,16 @@ private:
         auto* qr_hf_out = (qb_q5k || qb_q6k) ? rk.q5k_hf
                           : ((q8p_pf_fast_ && (wqb_q8p_pf_rope || wqb_q8p_half)) ? qr_p : nullptr);
         auto* qr_sx_out = (qb_q5k && !qb_v6_only) ? rk.q5k_sx : nullptr;
-        const bool qkv_fused = !verify_tree_active_ && qkv_norm_rope_fuse_ && kv_done &&
+        // Wave-22E: a DDTree verify passes the node positions (pos0 + depth[m]) to the fused RoPE kernels.
+        const int32_t* tree_pos = verify_tree_active_ ? rk.tree_pos_dev : nullptr;
+        const bool qkv_fused = qkv_norm_rope_fuse_ && kv_done &&
             dsv41_attn::detail::valid_qkv_norm_rope_io(
-                rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out);
+                rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out,
+                tree_pos);
         if (qkv_fused) {
             dsv41_attn::launch_dsv41_qa_kv_norm_rope(
-                q, rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out);
+                q, rk.qa, b.q_a_norm, rk.qr, rk.kv_raw, b.kv_norm, rk.kv, M, pos0, b.ratio, rms_eps, qr_hf_out, qr_sx_out,
+                tree_pos);
         } else
 #ifndef B70_XE_LPG
         if (balanced_mode_ && rms_pack_fuse_ && qb_q5k && M >= 16) {
@@ -2932,15 +2957,15 @@ private:
             else if (qb_q6k)
                 dsv41_fast::launch_dsv41_pack_f32_to_fp16(q, rk.qr, rk.q5k_hf, size_t(M) * kQLora);
         }
-        const bool bal_wqb_q6k_xmx_rope = !verify_tree_active_ && unsloth_bal_dec_v2_ && balanced_mode_ && balanced_dense_dpas_ &&
+        const bool bal_wqb_q6k_xmx_rope = unsloth_bal_dec_v2_ && balanced_mode_ && balanced_dense_dpas_ &&
             dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8 && b.wq_b.type == GGML_Q6_K &&
             dsv41_unsloth_bal::try_launch_q6k_xmx_wqb_rope(
-                q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
-        const bool bal_wqb_q8p_dec_rope = !verify_tree_active_ && !bal_wqb_q6k_xmx_rope && q8p_wqb_rope_dec_ && balanced_mode_ &&
+                q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos);
+        const bool bal_wqb_q8p_dec_rope = !bal_wqb_q6k_xmx_rope && q8p_wqb_rope_dec_ && balanced_mode_ &&
             balanced_dense_dpas_ && dense_xmx_packed_ && unsloth_bal_decode_ && M >= 1 && M <= 8 &&
             b.wq_b.type == GGML_Q8_0_P &&
             dsv41_unsloth_bal::try_launch_q8p_wqb_rope(
-                q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K);
+                q, b.wq_b.type, b.wq_b.ptr, rk.qr, rk.q, rk.cat, M, pos0, b.ratio, b.wq_b.N, b.wq_b.K, tree_pos);
         if (wqb_rope_eligible) {
             // rk.cat is idle until project_attn_out and holds the [M, 64] RoPE table.
             if (!dsv41_qkv_v6::try_launch_dsv41_q5k_wqb_rope_prefill_v6(
@@ -2981,16 +3006,12 @@ private:
                 if (!dsv41_q6k_decode::try_launch_dsv41_q6k_decode(q, b.wq_b.ptr, rk.q5k_hf, rk.q, M, kQDim, kQLora))
                     throw std::logic_error("DeepSeek41: raw Q6_K wq_b decode rejected after validation");
             } else project(q, b.wq_b, rk.qr, rk.q, M);
-            dsv41_attn::rope_last64_inplace_f32(
-                q, rk.q, pos0, verify_tree_active_ ? rk.tree_pos_dev : nullptr, M, kHeads, kHeadDim, b.ratio, true,
-                fast_rope_);
+            dsv41_attn::rope_last64_inplace_f32(q, rk.q, pos0, tree_pos, M, kHeads, kHeadDim, b.ratio, true, fast_rope_);
         }
         if (!qkv_fused) {
             if (!kv_done) project(q, b.wkv, rk.cur, rk.kv_raw, M);
             dsv41_attn::rms_norm_f32(q, rk.kv_raw, b.kv_norm, rk.kv, M, kHeadDim, rms_eps);
-            dsv41_attn::rope_last64_inplace_f32(
-                q, rk.kv, pos0, verify_tree_active_ ? rk.tree_pos_dev : nullptr, M, 1, kHeadDim, b.ratio, true,
-                fast_rope_);
+            dsv41_attn::rope_last64_inplace_f32(q, rk.kv, pos0, tree_pos, M, 1, kHeadDim, b.ratio, true, fast_rope_);
         }
         profile_end(q, bp_.qkv_proj_s);
         if (b.kv_source) {
@@ -3007,25 +3028,44 @@ private:
         if (verify_rows_ > 1 && !verify_tree_active_)
             copy_window_rows(b, pos0, 1, M, true);   // slots rows 1..M-1 overwrite (row 0 is kept)
         bool mla_packed = false;
-        if (verify_tree_active_) {
+        auto mla_variant = static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_);
+        if (mla_h64_split_ && M >= 32 && mla_variant == dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM)
+            mla_variant = dsv41_attn::MlaDpasVariant::H64_SPLIT_SLM;
+        const bool bal_mla_dpas = balanced_mode_ && balanced_mla_dpas_;
+        const auto pick_mla_packed = [&] {
+            return mla_fused_q5k_pack_ &&
+                   dsv41_attn::dpas_detail::supports_fused_pack(dsv41_attn::dpas_detail::resolve_variant(mla_variant, M)) &&
+                   (can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
+                    can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M) ||
+                    can_woa_q6k_bal_dec_hf(q, b.wo_a, b.wo_b, rk, M) ||
+                    can_woa_q8p_pf(b.wo_a, b.wo_b, rk, true, M));
+        };
+        // Wave-22E: Balanced DDTree verify on the XMX MLA, 0-ULP against linear DPAS verify of each branch. Lossless (and
+        // any variant without a tree instantiation) keeps the scalar attend_window_tree.
+        const bool tree_dpas = verify_tree_active_ && bal_mla_dpas && ddtree_dpas_ &&
+                               dsv41_attn::dpas_detail::tree_dpas_supported(
+                                   dsv41_attn::dpas_detail::resolve_variant(mla_variant, M));
+        if (tree_dpas) {
+            const sycl::half* tree_comp = b.ratio ? tree_comp_for(b) : nullptr;
+            mla_packed = pick_mla_packed();
+            auto* packed_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr;
+            float* packed_sx = mla_packed ? (rk.attn + size_t(M) * (kQDim / 2)) : nullptr;
+            // Split-K S = min(8, 64 / M, tiles / 4) is the linear verify's for every M <= 8.
+            dsv41_attn::attend_window_tree_dpas(
+                q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, verify_tree_mask_, b.ratio,
+                rk.win_scratch, tree_win_f16[size_t(b.il)], mla_packed ? nullptr : rk.attn, mla_variant, packed_hf,
+                packed_sx, &rk.mla_splitk_ws, mla_splitk_, tree_comp);
+        } else if (verify_tree_active_) {
             const sycl::half* tree_comp = b.ratio ? tree_comp_for(b) : nullptr;
             const int fuse_max =
                 balanced_mode_ ? dsv41_attn::kTreeFuseDeropeMaxM : (lossless_fuse_derope_ ? kVerifyMax : 0);
             dsv41_attn::attend_window_tree(
                 q, windows[size_t(b.il)], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, verify_tree_mask_,
                 b.ratio, tree_win_f16[size_t(b.il)], rk.attn, fuse_max, tree_comp);
-        } else if (balanced_mode_ && balanced_mla_dpas_) {
-            auto variant = static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_);
-            if (mla_h64_split_ && M >= 32 && variant == dsv41_attn::MlaDpasVariant::H32_SPLIT_SLM)
-                variant = dsv41_attn::MlaDpasVariant::H64_SPLIT_SLM;
+        } else if (bal_mla_dpas) {
+            const auto variant = mla_variant;
             const bool use_splitk = mla_splitk_ && (M <= 6);
-            mla_packed = mla_fused_q5k_pack_ &&
-                         dsv41_attn::dpas_detail::supports_fused_pack(
-                             dsv41_attn::dpas_detail::resolve_variant(variant, M)) &&
-                         (can_woa_q5k_pf(b.wo_a, M) || can_woa_q5k_dec_hf(b.wo_a, M) ||
-                          can_woa_q6k_v6_pf(q, b.wo_a, rk, true, M) ||
-                          can_woa_q6k_bal_dec_hf(q, b.wo_a, b.wo_b, rk, M) ||
-                          can_woa_q8p_pf(b.wo_a, b.wo_b, rk, true, M));
+            mla_packed = pick_mla_packed();
             auto* packed_hf = mla_packed ? reinterpret_cast<sycl::half*>(rk.attn) : nullptr;
             float* packed_sx = mla_packed ? (rk.attn + size_t(M) * (kQDim / 2)) : nullptr;
             const bool qtile_done = mla_packed && mla_qtile_ && !mla_h64_split_ &&
@@ -3057,7 +3097,7 @@ private:
     // Verify rows [m0, m1) (1 <= m0) <-> win_save rows m - 1 of block b: ring slots (pos0 + m) % 128, at most two runs.
     void copy_window_rows(const Block& b, int pos0, int m0, int m1, bool save) {
         using namespace dsv41_graph_detail;
-        if (m0 < 1 || m1 > kVerifyMax || !win_save[size_t(b.il)])
+        if (m0 < 1 || m1 > kLinearVerifyMax || !win_save[size_t(b.il)])
             throw std::logic_error("DeepSeek41: invalid verify window rollback range");
         auto& q = devs[size_t(b.owner)].q;
         sycl::half* ring = windows[size_t(b.il)].ring_f16;
@@ -4043,8 +4083,9 @@ public:
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
         if (max_new <= 0 || cur_pos >= max_ctx || (json_engine_ && json_engine_->stopped())) return;
+        // cap: drafts of a linear verify (and the DSpark spine). A DDTree verify may add siblings up to node_cap.
         const int cap = std::min({mtp_draft_count(), max_new - 1, max_ctx - cur_pos - 1, max_chunk - 1,
-                                  kVerifyMax - 1});
+                                  kLinearVerifyMax - 1});
         if (cap <= 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;
@@ -4069,7 +4110,11 @@ public:
                 }
             }
             if (from_dspark && ddtree_ && !json_active()) {
-                const int node_cap = dsv41_verify_width::limit_proposals(cap, dspark_verify_cap_);
+                // Wave-22E: the spine keeps up to cap drafts; siblings fill the tree up to kVerifyMax nodes (an
+                // explicit B70_DSV41_DSPARK_VERIFY_CAP keeps Wave-22D's cap). Accepted tokens stay <= cap + 1.
+                const int node_cap = dspark_verify_cap_set_
+                    ? dsv41_verify_width::limit_proposals(cap, dspark_verify_cap_)
+                    : std::min({kVerifyMax - 1, max_ctx - cur_pos - 1, max_chunk - 1});
                 dspark->draft_tree(cur_tok, cap, cur_pos, node_cap, ddtree_branch_, tree, batch.data() + 1, &nd,
                                    ddtree_max_conf_);
                 nd = tree.M - 1;
@@ -4340,7 +4385,7 @@ public:
     const char* spec_kind() const override { return dspark ? "dspark" : (lookup_draft_k_ ? "lookup" : "none"); }
     bool supports_prompt_lookup() const override { return !dspark; }
     bool set_runtime_option(const std::string& key, int val) override {
-        if ((key != "lookup" && key != "prompt_lookup") || val < 0 || val >= dsv41_graph_detail::kVerifyMax)
+        if ((key != "lookup" && key != "prompt_lookup") || val < 0 || val >= dsv41_graph_detail::kLinearVerifyMax)
             return false;
         if (dspark) return val == 0;  // the independent copy-first policy stays attached to DSpark
         if (val != lookup_draft_k_) {

@@ -11,7 +11,7 @@
 namespace sycl { using half = uint16_t; }
 namespace b70 {
 namespace dsv41_graph_detail {
-constexpr int kHeadDim = 1, kSwa = 128, kVerifyMax = 6, kVocab = 32;
+constexpr int kHeadDim = 1, kSwa = 128, kLinearVerifyMax = 6, kVerifyMax = 8, kVocab = 32;
 constexpr int kEngramCols = int(dsv41_engram::kCols);
 }
 namespace dsv41_ep { constexpr int kHeadOwnerRank = 0; }
@@ -65,7 +65,7 @@ struct Drafter {
         position += n;
     }
     int draft_block(int32_t anchor, int cap, int pos, int32_t* out) {
-        assert(pos == position && cap > 0 && cap < kVerifyMax);
+        assert(pos == position && cap > 0 && cap < kLinearVerifyMax);
         ++calls;
         for (int i = 0; i < cap; ++i) out[i] = (anchor + i + 1) % kVocab;
         return cap;
@@ -81,6 +81,7 @@ struct Drafter {
 struct Graph {
     std::string dspark_path_;
     int dspark_k_ = 5, dspark_verify_cap_ = 5, lookup_draft_k_ = 0;
+    bool dspark_verify_cap_set_ = false;
     bool copy_first_ = false;
     bool ddtree_ = false;
     int ddtree_branch_ = 2;
@@ -114,7 +115,7 @@ struct Graph {
     struct Comm { void reset_gpu_route_state() {} } *ep_comm = nullptr;
     struct Block { int il = 0, owner = 0, ratio = 2; bool kv_source = true; } blocks[1];
     struct { sycl::half ring_f16[kSwa]; } windows[1]{};
-    sycl::half saved[kVerifyMax - 1]{};
+    sycl::half saved[kLinearVerifyMax - 1]{};
     sycl::half* win_save[1] = {saved};
     struct { mutable float pending_kv[1], pending_gate[1]; } sources[1]{};
     float comp_save_kv[1][kVerifyMax]{}, comp_save_gate[1][kVerifyMax]{}, taps[3][kVerifyMax]{};

@@ -223,6 +223,33 @@ jobs:
               -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
               -include arcane/include/kernels/attention/xe2_dsv41_tree_attn.hpp /dev/null
           fi
+      - name: Test DeepSeek-V4.1-Flash lossless MLA V2 gates on CPU
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_dsv41_w22e_lossless_mla_v2_gpu.py
+          else
+            echo "SKIPPED Wave-22E MLA V2 sycl syntax checks (oneAPI unavailable). Running host policy check with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/include/kernels/attention \
+              arcane/tests/test_dsv41_w22e_lossless_mla_v2_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_w22e_mla_host"
+            "$RUNNER_TEMP/test_dsv41_w22e_mla_host"
+          fi
+      - name: Test DeepSeek-V4.1-Flash 8-node DDTree DPAS syntax gates on CPU
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_dsv41_w22e_ddtree_dpas_gpu.py
+          else
+            echo "SKIPPED Wave-22E DDTree DPAS sycl syntax checks (oneAPI unavailable). Running host policy check with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+              -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm \
+              -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
+              -Iarcane/src/models \
+              arcane/tests/test_dsv41_w22e_ddtree_dpas_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_w22e_ddtree_host"
+            "$RUNNER_TEMP/test_dsv41_w22e_ddtree_host"
+          fi
       - name: Test native vision and managed helper planning
         working-directory: cli
         timeout-minutes: 2

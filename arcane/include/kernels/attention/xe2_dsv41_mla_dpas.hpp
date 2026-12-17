@@ -1,7 +1,13 @@
 #pragma once
 // DeepSeek-V4.1 Balanced Flash-MLA. Each group shares the same 16 KV rows across
 // 16, 32 or 64 heads of one token, keeping the reduction order independent of batch size.
+//
+// Wave-22E: attend_window_tree_dpas runs the same kernels for a DSpark DDTree verify (M <= 8 nodes). Node m at depth
+// d sits at pos0 + d and sees, tile by tile, exactly the window, compressed rows, split-K ranges and de-RoPE position of
+// the last row of its branch's linear rollout, so every node is 0-ULP against attend_and_update_window_dpas run on
+// that branch. raw_cache.ring_f16 is read only; commit_window_tree_path writes the accepted branch from tree_win_f16.
 #include "xe2_dsv41_attn.hpp"
+#include "xe2_dsv41_tree_attn.hpp"
 
 namespace b70::dsv41_attn {
 
@@ -100,7 +106,19 @@ constexpr int q1_head_exponent(uint32_t max_abs_bits) {
     const int e = int((max_abs_bits >> 23) & 0xffu) - 127 - 14;
     return e < -114 ? -114 : (e > 126 ? 126 : e);
 }
+
+// Wave-22E tree verify: resolved variants with a GroupedMlaTreeDpasKernel instantiation. Every Balanced default and
+// AUTO_FAST_V2 width resolves to H32_SPLIT_SLM; other requests fall back to attend_window_tree in the graph.
+constexpr bool tree_dpas_supported(MlaDpasVariant resolved) { return resolved == MlaDpasVariant::H32_SPLIT_SLM; }
 } // namespace dpas_detail
+
+#ifdef B70_SHARED_HOST_ONLY
+// Host-only builds have no queue: the tree verify is device work only.
+template <class Queue, class... A>
+inline void attend_window_tree_dpas(Queue&, A&&...) {
+    throw std::logic_error("DSV41 tree MLA DPAS needs a SYCL build");
+}
+#endif
 } // namespace b70::dsv41_attn
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -200,6 +218,65 @@ struct UpdateRingEsimdKernel {
         es::block_store<uint32_t, 32>(
             reinterpret_cast<uint32_t*>(ring_f16 + static_cast<size_t>(slot) * kHeadDim + d), raw, a4);
     }
+};
+
+// Wave-22E tree stage: StageWindowEsimdKernel's rows (prev ring rows, then the M FP16 tree rows) plus a copy of the M
+// tree rows in tree_win_f16 for commit_window_tree_path. Same RTE conversion, so both copies are the linear stage's bits.
+struct StageTreeWindowEsimdKernel {
+    static constexpr int ELEMS_PER_THREAD = 64;
+    static constexpr int THREADS_PER_ROW = kHeadDim / ELEMS_PER_THREAD; // 8
+
+    const sycl::half* ring_f16;
+    const float* kv_rot_dev;
+    sycl::half* scratch_win_f16;
+    sycl::half* tree_win_f16;
+    int pos0;
+    int prev;
+    int total_rows;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t idx = it.get_global_linear_id();
+        const int row = idx / THREADS_PER_ROW;
+        if (row >= total_rows) return;
+        const int d = (idx % THREADS_PER_ROW) * ELEMS_PER_THREAD;
+        constexpr auto a4 = es::properties{es::alignment<4>};
+
+        es::simd<sycl::half, 64> out_h;
+        if (row < prev) {
+            const int slot = (pos0 - prev + row) % kSwa;
+            auto raw = es::block_load<uint32_t, 32>(
+                reinterpret_cast<const uint32_t*>(ring_f16 + static_cast<size_t>(slot) * kHeadDim + d), a4);
+            out_h = raw.template bit_cast_view<sycl::half>();
+        } else {
+            const float* src = kv_rot_dev + static_cast<size_t>(row - prev) * kHeadDim + d;
+            const es::simd<float, 32> f0 = es::block_load<float, 32>(src, a4);
+            const es::simd<float, 32> f1 = es::block_load<float, 32>(src + 32, a4);
+            out_h.template select<32, 1>(0) = es::simd<sycl::half, 32>(f0);
+            out_h.template select<32, 1>(32) = es::simd<sycl::half, 32>(f1);
+            es::block_store<sycl::half, 64>(
+                tree_win_f16 + static_cast<size_t>(row - prev) * kHeadDim + d, out_h, a4);
+        }
+        es::block_store<sycl::half, 64>(
+            scratch_win_f16 + static_cast<size_t>(row) * kHeadDim + d, out_h, a4);
+    }
+};
+
+// Wave-22E tree window for GroupedMlaDpasKernel::run<SPLITK, true>. Node m (one token slot of the launch) has depth
+// d = depths[4m..4m+3] and ancestor mask masks[8m..8m+7] (tree_pack_depths / tree_pack_masks). Its raw window is the
+// linear rollout's: rows j < len - (d + 1) are the staged ring rows ending at scratch row prev, then path[0..d] (the
+// ancestors in depth order) at scratch rows prev + path[k]. A selected compressed row id >= base_comp is the tree_comp
+// row of the ancestor at depth id * ratio + ratio - 1 - pos0 (Dsv41TreeCompAttnKernel's mapping) when tree_comp is set.
+struct DpasTreeWin {
+    const sycl::half* tree_comp = nullptr;
+    uint64_t masks = 0;
+    uint32_t depths = 0;
+    int base_comp = 0;
 };
 
 // Transpose 16 rows x W uint32_t (16 keys x 2W FP16 dims) into SLM_K VNNI layout:
@@ -376,8 +453,12 @@ struct GroupedMlaDpasKernel {
     // runs tiles [split * T / n_splits, (split + 1) * T / n_splits) and writes the
     // unnormalized accumulator plus (running max, running sum) to slot m * n_splits + split.
     // Only split 0 starts from the attention sink.
-    template <bool SPLITK>
-    ESIMD_INLINE void run(sycl::nd_item<2> it, int n_splits, float* part_o, float* part_ml) const {
+    // TREE (Wave-22E): token slot m is tree node m at depth d (DpasTreeWin); every per-token quantity (position,
+    // visibility, window length, tile count, split range, row addresses, de-RoPE angle) is the one of row d of the
+    // node's branch rollout. TREE = false is the linear kernel unchanged (d = m).
+    template <bool SPLITK, bool TREE = false>
+    ESIMD_INLINE void run(sycl::nd_item<2> it, int n_splits, float* part_o, float* part_ml,
+                          DpasTreeWin tw = {}) const {
         using hf = sycl::half;
         constexpr auto a4 = es::properties{es::alignment<4>};
 
@@ -392,11 +473,30 @@ struct GroupedMlaDpasKernel {
         const int ds = tid & 7;
         const int h0 = h_wg * H_PER_WG + qg * RC;
 
-        const int pos = pos0 + m;
+        // Depth of this token in its (linear or tree) rollout, and the tree path packed 3 bits per depth.
+        int d = m;
+        uint32_t path = 0u;
+        if constexpr (TREE) {
+            d = static_cast<int>((tw.depths >> (4 * m)) & 15u);
+            const uint32_t anc = static_cast<uint32_t>(tw.masks >> (8 * m)) & 0xffu;
+            int n_path = 0;
+            #pragma unroll
+            for (int b = 0; b < kMaxTreeM; ++b) {
+                if ((anc >> b) & 1u) {
+                    path |= static_cast<uint32_t>(b) << (3 * n_path);
+                    ++n_path;
+                }
+            }
+        }
+        (void)path;
+
+        const int pos = pos0 + d;
         const int visible = ratio ? (pos + 1) / ratio : 0;
         const int len = (pos + 1 < kSwa) ? (pos + 1) : kSwa;
+        const int hist = len - (d + 1);  // ring rows in the window (TREE only reads it)
+        (void)hist;
 
-        const sycl::half* raw_base = scratch_win_f16 + static_cast<size_t>(prev + m + 1 - len) * kHeadDim;
+        const sycl::half* raw_base = scratch_win_f16 + static_cast<size_t>(prev + d + 1 - len) * kHeadDim;
         const int32_t* topk_m = selected ? (topk_sorted_dev + static_cast<size_t>(m) * selected) : nullptr;
         const float* q_m = q_rot_dev + static_cast<size_t>(m) * kHeads * kHeadDim;
 
@@ -452,8 +552,16 @@ struct GroupedMlaDpasKernel {
                 for (int k = 0; k < 16; ++k) {
                     if (k < n_rem) {
                         valid_flag[k] = 1;
-                        row_ptrs[k] = reinterpret_cast<const uint32_t*>(
-                            raw_base + static_cast<size_t>(tile_base + k) * kHeadDim);
+                        if constexpr (TREE) {
+                            const int j = tile_base + k;
+                            const int srow = (j < hist) ? (prev - hist + j)
+                                                        : (prev + static_cast<int>((path >> (3 * (j - hist))) & 7u));
+                            row_ptrs[k] = reinterpret_cast<const uint32_t*>(
+                                scratch_win_f16 + static_cast<size_t>(srow) * kHeadDim);
+                        } else {
+                            row_ptrs[k] = reinterpret_cast<const uint32_t*>(
+                                raw_base + static_cast<size_t>(tile_base + k) * kHeadDim);
+                        }
                     } else {
                         valid_flag[k] = 0;
                         row_ptrs[k] = nullptr;
@@ -477,8 +585,17 @@ struct GroupedMlaDpasKernel {
                     const int32_t id = ids[k];
                     if (id >= 0 && id < visible) {
                         valid_flag[k] = 1;
-                        row_ptrs[k] = reinterpret_cast<const uint32_t*>(
-                            comp_rows_f16 + static_cast<size_t>(id) * kCompRowHalfs);
+                        if constexpr (TREE) {
+                            // id < visible keeps the ancestor depth id * ratio + ratio - 1 - pos0 <= d.
+                            const sycl::half* row = (tw.tree_comp && id >= tw.base_comp)
+                                ? tw.tree_comp + static_cast<size_t>(
+                                      (path >> (3 * (id * ratio + ratio - 1 - pos0))) & 7u) * kCompRowHalfs
+                                : comp_rows_f16 + static_cast<size_t>(id) * kCompRowHalfs;
+                            row_ptrs[k] = reinterpret_cast<const uint32_t*>(row);
+                        } else {
+                            row_ptrs[k] = reinterpret_cast<const uint32_t*>(
+                                comp_rows_f16 + static_cast<size_t>(id) * kCompRowHalfs);
+                        }
                     } else {
                         valid_flag[k] = 0;
                         row_ptrs[k] = nullptr;
@@ -855,13 +972,17 @@ struct MlaSplitKMergeKernel {
         };
     }
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL { run<false>(it, 0u); }
+
+    // TREE (Wave-22E): token m is tree node m at pos0 + depths[4m..4m+3]; TREE = false is the linear merge.
+    template <bool TREE>
+    ESIMD_INLINE void run(sycl::nd_item<1> it, uint32_t depths) const {
         constexpr auto a4 = es::properties{es::alignment<4>};
         const size_t gid = it.get_global_linear_id();
         const int ds = static_cast<int>(gid % D_SLICES);
         const int h = static_cast<int>((gid / D_SLICES) % kHeads);
         const int m = static_cast<int>(gid / (D_SLICES * kHeads));
-        const int pos = pos0 + m;
+        const int pos = TREE ? pos0 + static_cast<int>((depths >> (4 * m)) & 15u) : pos0 + m;
 
         float mg = -std::numeric_limits<float>::infinity();
         for (int s = 0; s < n_splits; ++s) {
@@ -924,6 +1045,54 @@ struct MlaSplitKMergeKernel {
                 es::block_store<float, 16>(attn_derope_out_dev + off + dt * 16, v.template select<16, 1>(dt * 16), a4);
         }
     }
+};
+
+// ---- Wave-22E tree verify kernels (DSpark DDTree, M <= 8) -----------------------------------------------------------
+inline auto tree_dpas_props() {
+    return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+}
+
+// Whole-node kernel: GroupedMlaDpasKernel's arithmetic over each node's branch window (DpasTreeWin).
+template <int H_GROUPS, bool SHARE_KV_SLM, bool Q_EXACT2, bool P_EXACT2, bool PACK_HF_SX = false>
+struct GroupedMlaTreeDpasKernel {
+    using Base = GroupedMlaDpasKernel<H_GROUPS, SHARE_KV_SLM, Q_EXACT2, P_EXACT2, PACK_HF_SX>;
+    Base base;
+    DpasTreeWin tw;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return tree_dpas_props(); }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<Base::SLM_TOTAL_BYTES>();
+        base.template run<false, true>(it, 1, nullptr, nullptr, tw);
+    }
+};
+
+// Split-K partial pass over each node's branch window (H32_SPLIT_SLM, exact Q2P2), slot m * n_splits + split.
+struct MlaSplitKTreePartialKernel {
+    using Base = GroupedMlaDpasKernel<4, false, true, true>;
+    Base base;
+    float* partial_o;
+    float* partial_ml;
+    int n_splits;
+    DpasTreeWin tw;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return tree_dpas_props(); }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<Base::SLM_TOTAL_BYTES>();
+        base.template run<true, true>(it, n_splits, partial_o, partial_ml, tw);
+    }
+};
+
+// Split-K merge with node m de-RoPEd at pos0 + depth[m].
+template <bool PACK_HF_SX>
+struct MlaSplitKTreeMergeKernel {
+    MlaSplitKMergeKernel<PACK_HF_SX> base;
+    uint32_t depths;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return tree_dpas_props(); }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL { base.template run<true>(it, depths); }
 };
 
 } // namespace dpas_detail
@@ -1100,6 +1269,126 @@ inline void attend_and_update_window_dpas(
             sycl::nd_range<1>{padded, kUpdWG},
             dpas_detail::UpdateRingEsimdKernel{scratch_win_f16, ring, pos0, prev, M, retained});
     }
+}
+
+// Wave-22E: Balanced DDTree verify on the XMX MLA (tree.M = 1..8 nodes, node m at pos0 + depth[m]).
+// Same inputs and outputs as attend_and_update_window_dpas with M = tree.M, plus the tree:
+//   q_rot_dev / attn_derope_out_dev [M, 64, 512] (or the fused [M, 32768] FP16 + [M, 1024] sums), kv_rot_dev [M, 512],
+//   topk_sorted_dev [M, k_sel] (ratio > 0), node m's row of each.
+//   scratch_win_f16: prev = min(pos0, 127) ring rows, then the M FP16 node rows ([prev + M, 512]).
+//   tree_win_f16: the M FP16 node rows again ([M, 512]); keep them for commit_window_tree_path.
+//   tree_comp_f16 (optional, stage_compressed_tree_source): compressed rows >= pos0 / ratio come from the node's own
+//   ancestor; comp_rows_f16 then only needs the committed rows [0, pos0 / ratio).
+// raw_cache.ring_f16 is never written. Split-K follows attend_and_update_window_dpas (same S for M <= 8), so node m is
+// 0-ULP against that function run on its branch (root -> m) with the same variant, k_sel, split-K setting and rows.
+inline void attend_window_tree_dpas(
+    sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
+    const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
+    int k_sel, int pos0, const Dsv41TreeMask& tree, int ratio, sycl::half* scratch_win_f16,
+    sycl::half* tree_win_f16, float* attn_derope_out_dev,
+    MlaDpasVariant variant = MlaDpasVariant::H32_SPLIT_SLM,
+    sycl::half* attn_out_hf_dev = nullptr, float* attn_out_sx_dev = nullptr,
+    MlaSplitKScratch* splitk_ws = nullptr, bool enable_splitk = false,
+    const sycl::half* tree_comp_f16 = nullptr) {
+    detail::ordered(q);
+    detail::require(tree_mask_valid(tree), "DSV41 invalid tree mask");
+    const int M = tree.M;
+    variant = dpas_detail::resolve_variant(variant, M);
+    detail::require(dpas_detail::tree_dpas_supported(variant), "DSV41 tree MLA DPAS supports H32_SPLIT_SLM only");
+    const int end = detail::end_pos(pos0, tree_max_depth(tree) + 1);
+    detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK, "DSV41 invalid attention arguments");
+    const bool pack = attn_out_hf_dev || attn_out_sx_dev;
+    detail::require(bool(attn_out_hf_dev) == bool(attn_out_sx_dev),
+                    "DSV41 MLA fused pack needs both FP16 output and sums");
+    detail::require(pack != bool(attn_derope_out_dev),
+                    "DSV41 MLA DPAS needs exactly one of FP32 output or fused FP16 output");
+    detail::require(!pack || dpas_detail::supports_fused_pack(variant), "DSV41 MLA fused FP16 pack variant");
+    const auto aligned64 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 64 == 0; };
+    detail::require(!pack || (aligned64(attn_out_hf_dev) && aligned64(attn_out_sx_dev)),
+                    "DSV41 MLA fused FP16 pack requires 64-byte aligned outputs");
+    const int selected = ratio ? k_sel : 0;
+    const bool tree_comp = selected && tree_comp_f16;
+    const int base_comp = selected ? pos0 / ratio : 0;
+    const int n_comp = selected ? (tree_comp ? base_comp : end / ratio) : 0;
+    const size_t n = size_t(M) * kHeads * kHeadDim;
+    detail::require(!enable_splitk || (splitk_ws && splitk_ws->d_partial_o && splitk_ws->d_partial_ml),
+                    "DSV41 MLA split-K needs an allocated MlaSplitKScratch");
+    const int n_splits = (enable_splitk && dpas_detail::is_exact_q2p2(variant))
+        ? dpas_detail::splitk_splits(M, dpas_detail::mla_total_tiles(pos0, selected)) : 0;
+    detail::require(M * n_splits <= MlaSplitKScratch::kMaxSplitSlots, "DSV41 MLA split-K slots exceeded");
+    const size_t split_o_n = n_splits ? size_t(M) * size_t(n_splits) * kHeads * kHeadDim : 0;
+    const size_t split_ml_n = n_splits ? size_t(M) * size_t(n_splits) * kHeads * 2 : 0;
+    const sycl::half* ring = raw_cache.ring_f16;
+    detail::require(ring && raw_cache.vram_bytes == size_t(kSwa) * kHeadDim * sizeof(sycl::half),
+                    "DSV41 uninitialized window");
+    const int prev = std::min(pos0, kSwa - 1);
+    const int total_stage_rows = prev + M;
+    detail::check_buffers({{scratch_win_f16, size_t(total_stage_rows) * kHeadDim},
+                           {tree_win_f16, size_t(M) * kHeadDim},
+                           {attn_derope_out_dev, pack ? 0 : n}, {attn_out_hf_dev, pack ? n : 0},
+                           {attn_out_sx_dev, pack ? n / 32 : 0},
+                           {splitk_ws ? splitk_ws->d_partial_o : nullptr, split_o_n},
+                           {splitk_ws ? splitk_ws->d_partial_ml : nullptr, split_ml_n}},
+                          {{ring, size_t(kSwa) * kHeadDim}, {q_rot_dev, n}, {kv_rot_dev, size_t(M) * kHeadDim},
+                           {attn_sinks_dev, kHeads}, {comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
+                           {topk_sorted_dev, size_t(M) * selected},
+                           {tree_comp_f16, tree_comp ? size_t(M) * kCompRowHalfs : 0}});
+    const auto aligned4 = [](const sycl::half* p) { return reinterpret_cast<uintptr_t>(p) % 4 == 0; };
+    detail::require(aligned4(ring) && aligned4(scratch_win_f16) && aligned4(tree_win_f16) &&
+                    (!n_comp || aligned4(comp_rows_f16)) && (!tree_comp || aligned4(tree_comp_f16)),
+                    "DSV41 MLA DPAS requires 4-byte aligned FP16 buffers");
+
+    {
+        using S = dpas_detail::StageTreeWindowEsimdKernel;
+        const size_t stage_threads = size_t(total_stage_rows) * S::THREADS_PER_ROW;
+        constexpr size_t kStageWG = 32;
+        const size_t padded = ((stage_threads + kStageWG - 1) / kStageWG) * kStageWG;
+        q.parallel_for(sycl::nd_range<1>{padded, kStageWG},
+                       S{ring, kv_rot_dev, scratch_win_f16, tree_win_f16, pos0, prev, total_stage_rows});
+    }
+
+    const float scale = 1.0f / std::sqrt(float(kHeadDim));
+    const detail::Rope rope = detail::resolve_rope(ratio);
+    const dpas_detail::DpasTreeWin tw{tree_comp ? tree_comp_f16 : nullptr, tree_pack_masks(tree),
+                                      tree_pack_depths(tree), base_comp};
+
+    if (n_splits) {
+        using P = dpas_detail::MlaSplitKTreePartialKernel;
+        using B = P::Base;
+        q.parallel_for(
+            sycl::nd_range<2>{sycl::range<2>{size_t(M) * n_splits * B::WGs_PER_TOKEN, B::WG_THREADS},
+                              sycl::range<2>{1, B::WG_THREADS}},
+            P{B{q_rot_dev, attn_sinks_dev, scratch_win_f16, comp_rows_f16, topk_sorted_dev, nullptr, pos0, prev,
+                ratio, selected, scale, rope, nullptr, nullptr},
+              splitk_ws->d_partial_o, splitk_ws->d_partial_ml, n_splits, tw});
+        constexpr int kMergeWG = dpas_detail::MlaSplitKMergeKernel<false>::WG_THREADS;
+        const sycl::nd_range<1> merge_range{size_t(M) * kHeads * (kHeadDim / 64), kMergeWG};
+        if (pack) {
+            q.parallel_for(merge_range, dpas_detail::MlaSplitKTreeMergeKernel<true>{
+                {splitk_ws->d_partial_o, splitk_ws->d_partial_ml, nullptr, attn_out_hf_dev, attn_out_sx_dev,
+                 pos0, n_splits, rope}, tw.depths});
+        } else {
+            q.parallel_for(merge_range, dpas_detail::MlaSplitKTreeMergeKernel<false>{
+                {splitk_ws->d_partial_o, splitk_ws->d_partial_ml, attn_derope_out_dev, nullptr, nullptr,
+                 pos0, n_splits, rope}, tw.depths});
+        }
+        return;
+    }
+
+    auto launch = [&]<int H_GROUPS, bool SHARE_KV_SLM, bool Q_EXACT2, bool P_EXACT2, bool PACK>() {
+        using K = dpas_detail::GroupedMlaTreeDpasKernel<H_GROUPS, SHARE_KV_SLM, Q_EXACT2, P_EXACT2, PACK>;
+        using B = typename K::Base;
+        const size_t n_wgs = static_cast<size_t>(M) * B::WGs_PER_TOKEN;
+        q.parallel_for(
+            sycl::nd_range<2>{sycl::range<2>{n_wgs, B::WG_THREADS}, sycl::range<2>{1, B::WG_THREADS}},
+            K{B{q_rot_dev, attn_sinks_dev, scratch_win_f16, comp_rows_f16, topk_sorted_dev,
+                PACK ? nullptr : attn_derope_out_dev, pos0, prev, ratio, selected, scale, rope,
+                PACK ? attn_out_hf_dev : nullptr, PACK ? attn_out_sx_dev : nullptr},
+              tw});
+    };
+    // tree_dpas_supported: H32_SPLIT_SLM only (exact Q2P2, split K / V SLM).
+    if (pack) launch.template operator()<4, false, true, true, true>();
+    else launch.template operator()<4, false, true, true, false>();
 }
 
 } // namespace b70::dsv41_attn

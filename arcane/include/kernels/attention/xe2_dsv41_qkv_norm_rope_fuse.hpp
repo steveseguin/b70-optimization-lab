@@ -1,6 +1,8 @@
 #pragma once
 // Exact fusion of DSV4.1 QA RMSNorm (+ optional FP16/per-32 sums), KV RMSNorm,
 // and the final 64-column forward RoPE. Compile with precise FP and no FMA.
+// Wave-22E: optional pos_dev [M] (DSpark DDTree verify, rope_last64_inplace_f32's pos_dev) gives KV row m the
+// position pos_dev[m] instead of pos0 + m; Q RoPE runs in wq_b (or its own pass) with the same pos_dev.
 #include "xe2_dsv41_attn.hpp"
 
 namespace b70::dsv41_attn {
@@ -9,16 +11,19 @@ namespace detail {
 inline bool valid_qkv_norm_rope_io(const void* qa, const void* q_a_norm, const void* qr,
                                    const void* kv_raw, const void* kv_norm, const void* kv,
                                    int M, int pos0, int ratio, float eps,
-                                   const void* qr_hf = nullptr, const void* qr_sx = nullptr) noexcept {
+                                   const void* qr_hf = nullptr, const void* qr_sx = nullptr,
+                                   const void* pos_dev = nullptr) noexcept {
     if (!qa || !q_a_norm || !qr || !kv_raw || !kv_norm || !kv || M <= 0 || pos0 < 0 ||
         pos0 > INT32_MAX - M || ratio < 0 || ratio > 2 || !valid_eps(eps)) return false;
     if ((uintptr_t(qa) | uintptr_t(q_a_norm) | uintptr_t(qr) | uintptr_t(kv_raw) |
          uintptr_t(kv_norm) | uintptr_t(kv) | uintptr_t(qr_hf) | uintptr_t(qr_sx)) & 63u) return false;
+    if (uintptr_t(pos_dev) & 3u) return false;
     if (size_t(M) > SIZE_MAX / size_t(kQLora) / sizeof(float)) return false;
     const size_t nq = size_t(M) * size_t(kQLora), nk = size_t(M) * size_t(kHeadDim);
     struct Range { const void* p; size_t bytes; };
     const Range reads[] = {{qa, nq * 4u}, {q_a_norm, size_t(kQLora) * 4u},
-                           {kv_raw, nk * 4u}, {kv_norm, size_t(kHeadDim) * 4u}};
+                           {kv_raw, nk * 4u}, {kv_norm, size_t(kHeadDim) * 4u},
+                           {pos_dev, pos_dev ? size_t(M) * 4u : 0u}};
     const Range writes[] = {{qr, nq * 4u}, {kv, nk * 4u}, {qr_hf, qr_hf ? nq * 2u : 0u},
                             {qr_sx, qr_sx ? nq / 32u * 4u : 0u}};
     for (const auto& r : reads)
@@ -38,7 +43,7 @@ inline bool valid_qkv_norm_rope_io(const void* qa, const void* q_a_norm, const v
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < i; ++j)
             if (overlap(writes[i], writes[j])) return false;
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < 5; ++j) {
             const bool exact_inplace = (i == 0 && j == 0 && qr == qa) ||
                                        (i == 1 && j == 2 && kv == kv_raw);
             if (!exact_inplace && overlap(writes[i], reads[j])) return false;
@@ -48,6 +53,8 @@ inline bool valid_qkv_norm_rope_io(const void* qa, const void* q_a_norm, const v
 }
 
 #ifndef B70_SHARED_HOST_ONLY
+// PosDev (Wave-22E): KV row m rotates at pos_dev[m]; the linear instantiation never reads pos_dev.
+template <bool PosDev = false>
 struct Dsv41QkvNormRopeFuseKernel {
     const float* qa;
     const float* q_a_norm;
@@ -61,6 +68,7 @@ struct Dsv41QkvNormRopeFuseKernel {
     sycl::half* qr_hf;
     float* qr_sx;
     LocalFloats partial;
+    const int32_t* pos_dev = nullptr;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -141,7 +149,8 @@ struct Dsv41QkvNormRopeFuseKernel {
         const float x = odd ? other : out1;
         const float y = odd ? out1 : other;
         const int pair = (local - 192) / 2;
-        const float theta = rope.angle(pos0 + m, pair);
+        const int pos = PosDev ? int(pos_dev[m]) : pos0 + m;
+        const float theta = rope.angle(pos, pair);
         const float c = sycl::cos(theta) * rope.magnitude;
         const float s = sycl::sin(theta) * rope.magnitude;
         kv[off + size_t(local + 256)] = odd ? x * s + y * c : x * c - y * s;
@@ -157,22 +166,30 @@ inline void launch_dsv41_qa_kv_norm_rope(
     const float* kv_raw, const float* kv_norm, float* kv,
     int M, int pos0, int ratio, float eps,
     sycl::half* qr_hf_out = nullptr,
-    float* qr_sx_out = nullptr) {
+    float* qr_sx_out = nullptr,
+    const int32_t* pos_dev = nullptr) {
     detail::ordered(q);
     detail::require(detail::valid_qkv_norm_rope_io(qa, q_a_norm, qr, kv_raw, kv_norm, kv,
-                                                   M, pos0, ratio, eps, qr_hf_out, qr_sx_out),
+                                                   M, pos0, ratio, eps, qr_hf_out, qr_sx_out, pos_dev),
                     "DSV41 invalid fused QA/KV norm+RoPE");
     const size_t nq = detail::product(M, kQLora), nk = detail::product(M, kHeadDim);
     detail::check_buffers({{qr, nq}, {kv, nk}, {qr_hf_out, qr_hf_out ? nq : 0},
                            {qr_sx_out, qr_sx_out ? nq / 32u : 0}},
                           {{qa, qa == qr ? 0 : nq}, {q_a_norm, size_t(kQLora)},
-                           {kv_raw, kv_raw == kv ? 0 : nk}, {kv_norm, size_t(kHeadDim)}});
+                           {kv_raw, kv_raw == kv ? 0 : nk}, {kv_norm, size_t(kHeadDim)},
+                           {pos_dev, pos_dev ? size_t(M) : 0}});
     const auto rope = detail::resolve_rope(ratio);
     q.submit([&](sycl::handler& h) {
         detail::LocalFloats partial(16, h);
-        h.parallel_for(sycl::nd_range<1>{size_t(M) * 512u, 256u},
-                       detail::Dsv41QkvNormRopeFuseKernel{qa, q_a_norm, qr, kv_raw, kv_norm, kv,
-                                                          M, pos0, rope, eps, qr_hf_out, qr_sx_out, partial});
+        const sycl::nd_range<1> range{size_t(M) * 512u, 256u};
+        if (pos_dev)
+            h.parallel_for(range, detail::Dsv41QkvNormRopeFuseKernel<true>{
+                                      qa, q_a_norm, qr, kv_raw, kv_norm, kv, M, pos0, rope, eps, qr_hf_out, qr_sx_out,
+                                      partial, pos_dev});
+        else
+            h.parallel_for(range, detail::Dsv41QkvNormRopeFuseKernel<false>{
+                                      qa, q_a_norm, qr, kv_raw, kv_norm, kv, M, pos0, rope, eps, qr_hf_out, qr_sx_out,
+                                      partial});
     });
 }
 #endif

@@ -1,0 +1,237 @@
+{
+  "wave": "Wave-22E (Z179) — DeepSeek-V4.1-Flash-1214 0-ULP Lossless MLA V2 (+27.8% P4096) + 8-Node Balanced XMX DPAS DDTree + Track B Live Overlap (#483)",
+  "version": "v2.2e",
+  "label": "arcane-v2.2e",
+  "timestamp_utc": "2026-12-17T08:34:24Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "e926ff6570",
+  "wave22d_base_rev": "d4329b0ab8",
+  "model": {
+    "name": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "cards": "0,1,2,3,4,5 (6x Intel Arc Pro B70, EP=6, NEO 26.44)",
+    "ctx": 32768,
+    "kv": "f16 (lossless & balanced)"
+  },
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "installed_path": "/home/steve/.local/bin/b70_engine",
+    "bytes": 182626880,
+    "sha256": "76980c077ff351a36420d30c1f231241d0d841de97d626b408278f00a4189651",
+    "zebins": 53,
+    "total_kernels": 4239,
+    "w22e_kernel_symbols": 7,
+    "w22e_kernel_entries": 9,
+    "w22e_ptmb_bad": 0
+  },
+  "tracks": {
+    "track_a_ddtree8_xmx_dpas": {
+      "decision": "KEEP WIRING & DPAS KERNELS ON (B70_DSV41_DDTREE_DPAS=1 default, B70_DSV41_DDTREE=0 opt-in default): eliminated the entire -9.59% Wave-22D Balanced penalty (+11.7%, math +1.76%, prose +1.10%, 97.53 vs 97.61 tok/s mean); keep B70_DSV41_DDTREE=0 until dynamic max_conf avoids over-branching high-accept code",
+      "files": [
+        "arcane/include/kernels/attention/xe2_dsv41_qkv_norm_rope_fuse.hpp",
+        "arcane/src/models/deepseek41_unsloth_bal_decode.hpp",
+        "arcane/include/kernels/attention/xe2_dsv41_mla_dpas.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w21x_prompt_lookup_cpu.cpp",
+        "arcane/tests/test_dsv41_w22e_ddtree_dpas_gpu.cpp",
+        "arcane/tests/test_dsv41_w22e_ddtree_dpas_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "card4_gate": {
+        "matched_kernel_symbols": 6,
+        "matched_kernel_entries": 8,
+        "grf": 128,
+        "spill": 0,
+        "priv": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "pos_dev_checks": 18,
+        "node_0ulp_checks": 3150,
+        "packed_0ulp_checks": 3150,
+        "min_cos": 1.0,
+        "max_diff": 1.56462e-07,
+        "card4_cold_dram_abba_m6_speedup": "4.802x..4.825x (0.201 -> 0.042 ms)",
+        "card4_cold_dram_abba_m8_speedup": "5.648x..5.669x (0.264 -> 0.047 ms)",
+        "host_only_cpu_checks": 14,
+        "prompt_lookup_cpu_steps": 1299,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_engram_anchor_carry_forward": {
+      "decision": "KEEP (committed e926ff6570, closed Issue #483 and draft PRs #480/#481/#482/#484)",
+      "commit": "e926ff6570a9a35a6d112b2f93b9a767b94d1e2e",
+      "files": [
+        "arcane/src/models/deepseek41_engram.hpp",
+        "arcane/tests/test_dsv41_w22c_engram_cache_cpu.cpp",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "cpu_gate": {
+        "asan_ubsan_rows_memcmp0": 933696,
+        "extra_preads_widths_1_2_4_6_8": [0, 24, 72, 120, 168]
+      }
+    },
+    "track_c_lossless_mla_h16_t24_v2": {
+      "decision": "KEEP DEFAULT ON (B70_DSV41_LOSSLESS_MLA_W22E=1)",
+      "description": "Pass-2 jj-outer / h-inner interchange in Dsv41LosslessMlaH16V2Kernel<24> reducing SLM KV reads and FP16->FP32 conversions 16x while preserving strictly ascending global-j FP32 accumulation order per head.",
+      "files": [
+        "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp",
+        "arcane/tests/test_dsv41_w22e_lossless_mla_v2_gpu.cpp",
+        "arcane/tests/test_dsv41_w22e_lossless_mla_v2_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "card5_gate": {
+        "matched_kernel_symbols": 3,
+        "matched_kernel_entries": 3,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "priv": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "test_gpu_cases": 45,
+        "test_gpu_exact": 45,
+        "test_gpu_out_vals_memcmp0": 247726080,
+        "host_only_cpu_checks": 4,
+        "w22b_host_checks_preserved": 300,
+        "isolated_probe_parity_cases": "60/60 (330,301,440 output + 3,932,160 ring values memcmp == 0)",
+        "card5_cold_dram_abba_ratios": {
+          "M16_k512_vs_H8_T8": "2.486x..2.623x (5.09 -> 1.94 ms)",
+          "M24_k512_r1_vs_H16_T24": "3.152x (6.80 -> 2.16 ms)",
+          "M32_k512_r1_vs_H16_T24": "2.985x (3.50 -> 1.17 ms)",
+          "M256_k512_r1_vs_H16_T24": "2.962x (28.18 -> 9.49 ms)",
+          "M256_k512_r2_vs_H16_T24": "2.946x (28.14 -> 9.49 ms)",
+          "M512_k512_r1_vs_H16_T24": "2.963x (56.95 -> 19.22 ms)",
+          "M512_k512_r2_vs_H16_T24": "2.958x (56.81 -> 19.18 ms)"
+        },
+        "new_gpu_faults": 0
+      }
+    }
+  },
+  "audits": {
+    "carbon_pro_full_diff_b5ca42fd": "VERDICT: CLEAN (0 P0, 0 P1; 6 non-blocking P2 notes)",
+    "cli_unittest": "Ran 360 tests in 15.560s OK (skipped=1)",
+    "serve_unittest": "Ran 520 tests in 35.208s OK",
+    "tu_coupling": "Boundary violations (0)",
+    "do_not_repeat_lint": "OK",
+    "elf_zeinfo_w22e": "zebins=53 total_kernels=4239 w22e_syms=7 w22e_entries=9 grf=128 spill=0 priv=0 scratch=0 ptmb=0"
+  },
+  "live_6xb70_ep6": {
+    "phase1_balanced_ddtree8_dpas_abba": {
+      "arm0_off_profiled_tok_s": 87.69,
+      "arm1_on_profiled_tok_s": 88.04,
+      "arm2_on_unprofiled_tok_s": 97.53,
+      "arm3_off_unprofiled_tok_s": 97.61,
+      "unprofiled_on_cases": {
+        "code": 121.59,
+        "math": 112.42,
+        "prose": 58.57,
+        "sampled_code_rep11_seed42": 77.63,
+        "p8192_tok_s": 1645.96
+      },
+      "unprofiled_off_cases": {
+        "code": 124.43,
+        "math": 110.48,
+        "prose": 57.93,
+        "sampled_code_rep11_seed42": 77.02,
+        "p8192_tok_s": 1646.39
+      },
+      "ddtree_stats": {
+        "trees": 274,
+        "branched": 194,
+        "branch_wins": 33,
+        "tokens_per_step_on": 3.32,
+        "tokens_per_step_off": 3.17
+      },
+      "hashes_match": {
+        "code": "ea20eccf3947c71a",
+        "math": "3e163cef7c0f5088",
+        "prose": "d3964858ae180730",
+        "sampled_code_rep": "b5a73b2a6ad6d9e0",
+        "p8192": "4a72a07c72739bbd"
+      }
+    },
+    "phase2_lossless_p4096_abba": {
+      "on_arms_ms": [16377.78, 16474.70],
+      "on_arms_tok_s": [250.09, 248.62],
+      "off_arms_ms": [20930.16, 21055.95],
+      "off_arms_tok_s": [195.70, 194.53],
+      "mean_on_ms": 16426.24,
+      "mean_on_tok_s": 249.36,
+      "mean_off_ms": 20993.06,
+      "mean_off_tok_s": 195.11,
+      "speedup": 1.2780,
+      "gain_pct": 27.80,
+      "on_mean_mla_attn_s": 2.3469,
+      "off_mean_mla_attn_s": 6.7683,
+      "mla_attn_speedup": 2.8839,
+      "p4096_hash_all_4_arms": "06e275dfb05594d7",
+      "arm0_on_block_profile_p4096": {
+        "handoff_engram_s": 0.476063,
+        "hc_norm_s": 0.202014,
+        "qkv_proj_s": 2.319248,
+        "commit_src_s": 0.032708,
+        "select_topk_s": 0.202657,
+        "mla_attn_s": 2.348064,
+        "wo_ab_s": 3.038034,
+        "router_top6_s": 0.144952,
+        "shexp_s": 1.465173,
+        "ep_moe_s": 6.190335,
+        "head_s": 0.002567
+      },
+      "lossless_canon_0ulp": {
+        "canon_mean_tok_s": 52.96,
+        "code": 64.32,
+        "code_hash": "ea20eccf3947c71a",
+        "math": 58.96,
+        "math_hash": "3e163cef7c0f5088",
+        "prose": 35.60,
+        "prose_hash": "43fdcbfc7649b8cb",
+        "paris64": 65.61,
+        "paris64_hash": "70a012834451e580",
+        "sampled_prose_temp06_seed42": 34.53,
+        "sampled_prose_hash": "1c2d8e1afc36a8a0",
+        "sampled_code_rep11_seed42": 42.77,
+        "sampled_code_rep_hash": "eefd25a765aa6975"
+      }
+    },
+    "phase2b_lossless_ddtree8_0ulp": {
+      "canon_mean_tok_s": 55.78,
+      "code": 67.03,
+      "math": 62.59,
+      "prose": 37.71,
+      "paris64": 72.81,
+      "sampled_prose_temp06_seed42": 36.93,
+      "sampled_code_rep11_seed42": 49.92,
+      "trees": 351,
+      "branched": 237,
+      "branch_wins": 44,
+      "tokens_per_step": 2.98,
+      "dpas": 0
+    },
+    "phase3_issue_483_overlap": {
+      "cache_mib_32_abba": {
+        "ov1_handoff_engram_s": [0.2293, 0.2271],
+        "ov0_handoff_engram_s": [0.2493, 0.2628],
+        "mean_ov1_s": 0.2282,
+        "mean_ov0_s": 0.2560,
+        "handoff_engram_speedup": 1.1220,
+        "handoff_engram_gain_pct": 12.20,
+        "mean_ov1_tok_s": 53.29,
+        "mean_ov0_tok_s": 53.28
+      },
+      "cache_mib_0": {
+        "ov1_handoff_engram_s": 0.2345,
+        "ov0_handoff_engram_s": 0.2521,
+        "handoff_engram_speedup": 1.0751,
+        "handoff_engram_gain_pct": 7.51,
+        "ov1_tok_s": 53.35,
+        "ov0_tok_s": 53.23
+      },
+      "all_0ulp_hashes": {
+        "code": "97ca6463f23ee426",
+        "math": "0da5930a4eec8318",
+        "prose": "789e50bdeb2126a7"
+      }
+    }
+  }
+}

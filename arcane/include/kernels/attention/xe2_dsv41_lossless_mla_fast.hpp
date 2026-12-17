@@ -45,6 +45,13 @@ inline bool lossless_mla_w22b_enabled() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// B70_DSV41_LOSSLESS_MLA_W22E (default 1). When W22B is active (M >= 16), dispatches
+// Dsv41LosslessMlaH16V2Kernel<24> (pass-2 jj-outer loop interchange, 0-ULP bit-exact, 2.5-3.15x).
+inline bool lossless_mla_w22e_enabled() {
+    const char* v = std::getenv("B70_DSV41_LOSSLESS_MLA_W22E");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 // Effective dispatch: Wave-22B table when enabled, otherwise the Wave-21X default pair (H8_T8 / H16_T24).
 inline LosslessMlaW22BVariant select_lossless_mla_fast_dispatch(int M, int ratio, int k_sel, bool w22b) {
     if (w22b) return select_lossless_mla_fast_variant_w22b(M, ratio, k_sel);
@@ -641,6 +648,239 @@ inline void launch_lossless_mla_fast_h32_wg512(
                                                     pos0, prev, M - retained});
 }
 
+// Wave-22E H16_T24_V2: H16 with pass-2 jj-outer / h-inner loop interchange so each KV
+// element is read from SLM and converted FP16->FP32 once per jj across all 16 heads while
+// keeping strictly increasing global-j FP32 reduction order per head (100% 0-ULP).
+template<int TILE_J = 24>
+struct Dsv41LosslessMlaH16V2Kernel {
+    static_assert(TILE_J == 16 || TILE_J == 24 || TILE_J == 32);
+    static constexpr int H = 16;
+    static constexpr size_t SLM_BYTES = size_t(H) * TILE_J * sizeof(float) +
+                                        size_t(TILE_J) * kHeadDim * sizeof(sycl::half) +
+                                        size_t(kTopK) * sizeof(int32_t) +
+                                        size_t(H) * 18 * sizeof(float);
+    static_assert(SLM_BYTES <= 32768 || TILE_J == 32);
+
+    const float* q_rot;
+    const sycl::half* scratch;
+    const float* sinks;
+    const sycl::half* comp_rows;
+    const int32_t* topk;
+    float* out;
+    int selected, pos0, M, ratio, prev;
+    detail::Rope rope;
+    float scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int group = int(it.get_group(0));
+        const int m = group / (kHeads / H);
+        const int h0 = (group % (kHeads / H)) * H;
+        const int lane = int(it.get_local_linear_id());
+        const auto sg = it.get_sub_group();
+        const int hh = int(sg.get_group_linear_id());
+        const int sg_lane = int(sg.get_local_linear_id());
+        const int pos = pos0 + m;
+        const int visible = ratio ? (pos + 1) / ratio : 0;
+        const int len = sycl::min(kSwa, pos + 1), count = len + selected;
+        const auto* raw = scratch + size_t(prev + m + 1 - len) * kHeadDim;
+
+        for (int j = lane; j < kTopK; j += 256) {
+            int id = -1;
+            if (j < selected) {
+                id = topk[size_t(m) * selected + j];
+                if (id < 0 || id >= visible) id = -1;
+            }
+            rows[j] = id;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        const float* query = q_rot + (size_t(m) * kHeads + h0 + hh) * kHeadDim;
+        float q_reg[32];
+#pragma unroll
+        for (int t = 0; t < 32; ++t) q_reg[t] = query[sg_lane + 16 * t];
+        float mx = sinks[h0 + hh];
+
+        const auto global_value = [&](int j) -> const sycl::half* {
+            if (j < len) return raw + size_t(j) * kHeadDim;
+            const int id = rows[j - len];
+            return id < 0 ? nullptr : comp_rows + size_t(id) * kCompRowHalfs;
+        };
+        auto* kv_tile = reinterpret_cast<sycl::half*>(
+            kv_tile_u4.template get_multi_ptr<sycl::access::decorated::no>().get());
+        const auto load_tile = [&](int j0, int tile_count) {
+            static_assert((kHeadDim % 8) == 0 && (kCompRowHalfs % 8) == 0, "uint4 alignment");
+#pragma unroll
+            for (int i = lane; i < TILE_J * (kHeadDim / 8); i += 256) {
+                const int jj = i / (kHeadDim / 8), d = (i % (kHeadDim / 8)) * 8;
+                if (jj < tile_count) {
+                    const auto* v = global_value(j0 + jj);
+                    if (v) {
+                        kv_tile_u4[jj * (kHeadDim / 8) + d / 8] =
+                            *reinterpret_cast<const sycl::uint4*>(v + d);
+                    }
+                }
+            }
+        };
+
+        float w_reg[H][3];
+        for (int j0 = 0; j0 < count; j0 += TILE_J) {
+            const int tile_count = sycl::min(TILE_J, count - j0);
+            load_tile(j0, tile_count);
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int jj = 0; jj < tile_count; ++jj) {
+                const int j = j0 + jj;
+                float score = detail::neg_inf;
+                if (j < len || rows[j - len] >= 0) {
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int t = 0; t < 32; ++t)
+                        dot += q_reg[t] * float(kv_tile[jj * kHeadDim + sg_lane + 16 * t]);
+                    score = detail::sum16(sg, dot) * scale;
+                }
+                if (sg_lane == 0) logits[hh * TILE_J + jj] = score;
+                mx = sycl::fmax(mx, score);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+            for (int h = 0; h < H; ++h) {
+#pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    const int j = lane + r * 256;
+                    if (j >= j0 && j < j0 + tile_count) w_reg[h][r] = logits[h * TILE_J + j - j0];
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+        mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+        if (sg_lane == 0) max_parts[hh * 16 + hh] = mx;
+        it.barrier(sycl::access::fence_space::local_space);
+        if (lane < H) head_mx[lane] = sycl::fmax(sinks[h0 + lane], max_parts[lane * 16 + lane]);
+        it.barrier(sycl::access::fence_space::local_space);
+
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float head_max = head_mx[h];
+            float sum = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 3; ++r) {
+                const int j = lane + r * 256;
+                if (j < count) {
+                    const float weight = sycl::exp(w_reg[h][r] - head_max);
+                    w_reg[h][r] = weight;
+                    sum += weight;
+                }
+            }
+            const float subtotal = detail::sum16(sg, sum);
+            if (sg_lane == 0) max_parts[h * 16 + hh] = subtotal;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float inv = 1.0f / (detail::sum16(sg, max_parts[h * 16 + sg_lane]) +
+                                      sycl::exp(sinks[h0 + h] - head_mx[h]));
+            if (lane == 0) inv_slm[h] = inv;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        float lo[H] = {}, hi[H] = {};
+        for (int j0 = 0; j0 < count; j0 += TILE_J) {
+            const int tile_count = sycl::min(TILE_J, count - j0);
+            load_tile(j0, tile_count);
+            it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+            for (int h = 0; h < H; ++h) {
+#pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    const int j = lane + r * 256;
+                    if (j >= j0 && j < j0 + tile_count) logits[h * TILE_J + j - j0] = w_reg[h][r];
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll 4
+            for (int jj = 0; jj < tile_count; ++jj) {
+                const int j = j0 + jj;
+                if (j < len || rows[j - len] >= 0) {
+                    const float kv_lo = float(kv_tile[jj * kHeadDim + lane]);
+                    const float kv_hi = float(kv_tile[jj * kHeadDim + lane + 256]);
+#pragma unroll
+                    for (int h = 0; h < H; ++h) {
+                        const float weight = logits[h * TILE_J + jj];
+                        lo[h] += weight * kv_lo;
+                        hi[h] += weight * kv_hi;
+                    }
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+
+        float rope_c = 0.0f, rope_s = 0.0f;
+        if (lane >= 192) {
+            const int pair = (lane - 192) / 2;
+            const float theta = rope.angle(pos, pair);
+            rope_c = sycl::cos(theta) * rope.magnitude;
+            rope_s = -sycl::sin(theta) * rope.magnitude;
+        }
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const int head = h0 + h;
+            const float lo_norm = lo[h] * inv_slm[h];
+            const float hi_norm = hi[h] * inv_slm[h];
+            float* dst = out + (size_t(m) * kHeads + head) * kHeadDim;
+            dst[lane] = lo_norm;
+            float high = hi_norm;
+            const float mate_hi_norm = sycl::permute_group_by_xor(sg, hi_norm, 1u);
+            if (lane >= 192)
+                high = (lane & 1) ? mate_hi_norm * rope_s + hi_norm * rope_c
+                                  : hi_norm * rope_c - mate_hi_norm * rope_s;
+            dst[lane + 256] = high;
+        }
+    }
+
+    detail::LocalFloats logits;
+    detail::LocalFloats max_parts;
+    detail::LocalFloats head_mx;
+    detail::LocalFloats inv_slm;
+    sycl::local_accessor<int32_t, 1> rows;
+    sycl::local_accessor<sycl::uint4, 1> kv_tile_u4;
+};
+
+template<int TILE_J = 24>
+inline void launch_lossless_mla_fast_h16_v2(
+    sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
+    const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
+    int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev) {
+    using Kernel = Dsv41LosslessMlaH16V2Kernel<TILE_J>;
+    const int selected = ratio ? k_sel : 0;
+    const int prev = std::min(pos0, kSwa - 1);
+    const size_t stage_n = (size_t(prev) + M) * kHeadDim;
+    q.parallel_for(sycl::nd_range<1>{((stage_n + 3) / 4 + 255) / 256 * 256, 256},
+                   Dsv41LosslessMlaStageWindowKernel{raw_cache.ring_f16, kv_rot_dev, scratch_win_f16,
+                                                     stage_n, pos0, prev});
+    const float scale = 1.0f / std::sqrt(float(kHeadDim));
+    const auto rope = detail::resolve_rope(ratio);
+    q.submit([&](sycl::handler& h) {
+        Kernel kernel{q_rot_dev, scratch_win_f16, attn_sinks_dev, comp_rows_f16, topk_sorted_dev,
+                      attn_derope_out_dev, selected, pos0, M, ratio, prev, rope, scale,
+                      detail::LocalFloats(size_t(Kernel::H) * TILE_J, h),
+                      detail::LocalFloats(Kernel::H * 16, h), detail::LocalFloats(Kernel::H, h),
+                      detail::LocalFloats(Kernel::H, h),
+                      sycl::local_accessor<int32_t, 1>(kTopK, h),
+                      sycl::local_accessor<sycl::uint4, 1>(size_t(TILE_J) * (kHeadDim / 8), h)};
+        h.parallel_for(sycl::nd_range<1>{size_t(M) * (kHeads / Kernel::H) * 256, 256}, kernel);
+    });
+    const int retained = std::min(M, kSwa);
+    const size_t ring_n = size_t(retained) * kHeadDim;
+    q.parallel_for(sycl::nd_range<1>{((ring_n + 3) / 4 + 255) / 256 * 256, 256},
+                   Dsv41LosslessMlaUpdateRingKernel{raw_cache.ring_f16, scratch_win_f16, ring_n,
+                                                    pos0, prev, M - retained});
+}
+
 } // namespace detail
 
 inline bool try_launch_attend_and_update_window_lossless_fast(
@@ -672,6 +912,7 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
             return false;
 #endif
     }
+    const bool w22e = w22b && lossless_mla_w22e_enabled();
     // ratio == 0 (selected == 0): comp_rows_f16 / topk_sorted_dev may be null; both spans are empty.
     const int selected = ratio ? k_sel : 0;
     const int n_comp = selected ? (pos0 + M) / ratio : 0;
@@ -681,11 +922,16 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
                           {{q_rot_dev, n}, {kv_rot_dev, size_t(M) * kHeadDim}, {attn_sinks_dev, kHeads},
                            {comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
                            {topk_sorted_dev, size_t(M) * selected}});
-    const bool uint4_tile = w22b ? w22b_variant != LosslessMlaW22BVariant::h8_t8
-                                 : variant == LosslessMlaFastVariant::h16_t24;
+    const bool uint4_tile = w22e || (w22b ? w22b_variant != LosslessMlaW22BVariant::h8_t8
+                                          : variant == LosslessMlaFastVariant::h16_t24);
     if (uint4_tile && (((reinterpret_cast<uintptr_t>(scratch_win_f16) & 15u) != 0) ||
                        (comp_rows_f16 && (reinterpret_cast<uintptr_t>(comp_rows_f16) & 15u) != 0)))
         return false;
+    if (w22e) {
+        detail::launch_lossless_mla_fast_h16_v2<24>(q, raw_cache, q_rot_dev, kv_rot_dev, attn_sinks_dev,
+            comp_rows_f16, topk_sorted_dev, k_sel, pos0, M, ratio, scratch_win_f16, attn_derope_out_dev);
+        return true;
+    }
     if (w22b) {
         switch (w22b_variant) {
         case LosslessMlaW22BVariant::h8_t8:

@@ -37,6 +37,11 @@
 // into mad even under -ffp-contract=off; an XOR with a run-time zero keeps the products separate). Both are therefore
 // bit-identical to the shipped projection followed by rope_last64_inplace_f32(q, Y, pos0, nullptr, M, 64, 512, ratio,
 // true). Gate: tests/test_dsv41_w21u_unsloth_bal_gpu.{cpp,py} (Card 4).
+//
+// Wave-22E Track A (DSpark DDTree verify): the RoPE launchers take an optional pos_dev [M] (device int32, as
+// rope_last64_inplace_f32's pos_dev): row m of the cos | sin table then uses position pos_dev[m] instead of pos0 + m.
+// The callers pass positions inside [pos0, pos0 + M), so valid_rope_args(pos0, M, ratio) still bounds them.
+// Gate: tests/test_dsv41_w22e_ddtree_dpas_gpu.{cpp,py} (Card 4).
 
 #include <cstddef>
 #include <cstdint>
@@ -597,16 +602,20 @@ struct EsimdQ6KXmxWqbRopeKernel : Props {
 
 // SPMD cos / sin table with the properties and expressions of dsv41_attn::rope_last64_inplace_f32 (both of its
 // paths): cs[m * 64 + p] = cos(angle) * magnitude, cs[m * 64 + 32 + p] = sin(angle) * magnitude.
+// PosDev (Wave-22E): row m's position is pos_dev[m]; the linear instantiation never reads pos_dev.
+template <bool PosDev = false>
 struct RopeCsTableKernel : Props {
     float* cs;
     int pos0;
     ::b70::dsv41_attn::detail::Rope rope;
     int M;
+    const int32_t* pos_dev = nullptr;
     void operator()(sycl::nd_item<1> it) const {
         const int m = static_cast<int>(it.get_group(0));
         if (m >= M) return;
         const int pair = static_cast<int>(it.get_local_linear_id());
-        const float theta = rope.angle(pos0 + m, pair);
+        const int pos = PosDev ? static_cast<int>(pos_dev[m]) : pos0 + m;
+        const float theta = rope.angle(pos, pair);
         const float c = sycl::cos(theta) * rope.magnitude;
         const float s = sycl::sin(theta) * rope.magnitude;
         cs[size_t(m) * kCsPitch + pair] = c;
@@ -848,53 +857,65 @@ inline bool can_launch_q6k_xmx_dual_qkv(const sycl::queue& q, uint32_t t0, uint3
 #endif
 }
 
-// Fills rope_cs [M, 64] (64-byte aligned) for positions pos0 .. pos0 + M - 1 and RoPE ratio 0..2.
-[[nodiscard]] inline bool try_launch_rope_cs_table(sycl::queue& q, float* rope_cs, int pos0, int M, int ratio) {
+// Fills rope_cs [M, 64] (64-byte aligned) for positions pos0 .. pos0 + M - 1 (or pos_dev[0 .. M), Wave-22E) and RoPE
+// ratio 0..2. pos_dev must be 4-byte aligned and must not overlap rope_cs.
+[[nodiscard]] inline bool try_launch_rope_cs_table(sycl::queue& q, float* rope_cs, int pos0, int M, int ratio,
+                                                   const int32_t* pos_dev = nullptr) {
     if (!q.is_in_order() || !detail::aligned(rope_cs, 64) || !valid_rope_args(pos0, M, ratio)) return false;
+    if (pos_dev && (!detail::aligned(pos_dev, 4) ||
+                    !detail::disjoint(rope_cs, rope_cs_floats(M) * sizeof(float), pos_dev, size_t(M) * sizeof(int32_t))))
+        return false;
     const auto rope = ::b70::dsv41_attn::detail::resolve_rope(ratio);
-    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>{size_t(M) * size_t(kRopePairs), size_t(kRopePairs)},
-                                    detail::RopeCsTableKernel{{}, rope_cs, pos0, rope, M}));
+    const sycl::nd_range<1> range{size_t(M) * size_t(kRopePairs), size_t(kRopePairs)};
+    ::b70::prof_emit(pos_dev
+        ? q.parallel_for(range, detail::RopeCsTableKernel<true>{{}, rope_cs, pos0, rope, M, pos_dev})
+        : q.parallel_for(range, detail::RopeCsTableKernel<false>{{}, rope_cs, pos0, rope, M}));
     return true;
 }
 
 namespace detail {
 // wq_b + RoPE I/O: X [M, K], Y [M, N] (N = heads x 512), rope_cs [M, 64] scratch; Y and rope_cs overlap nothing.
+// Optional pos_dev [M] int32 (Wave-22E): 4-byte aligned, read only, overlapping neither Y nor rope_cs.
 inline bool wqb_rope_io_ok(const void* W, size_t wb, const float* X, const float* Y, const float* cs, int M, int N,
-                           int K, int pos0, int ratio) noexcept {
+                           int K, int pos0, int ratio, const int32_t* pos_dev = nullptr) noexcept {
     if (!rows_ok(M) || !valid_rope_args(pos0, M, ratio) || N % kHeadDim || !dense_ok(N, K) || !aligned(cs, 64))
         return false;
     const size_t y = rows_span(M, N), x = rows_span(M, K), c = rope_cs_floats(M) * sizeof(float);
+    const size_t p = size_t(M) * sizeof(int32_t);
+    if (pos_dev && (!aligned(pos_dev, 4) || !disjoint(Y, y, pos_dev, p) || !disjoint(cs, c, pos_dev, p)))
+        return false;
     return x_ok(X, K, K) && y_ok(Y, N, N) && disjoint(Y, y, X, x) && disjoint(Y, y, W, wb) && disjoint(Y, y, cs, c) &&
            disjoint(cs, c, X, x) && disjoint(cs, c, W, wb);
 }
 } // namespace detail
 
 // 6. Q8_0_P wq_b ([K -> N]) on X [M, K] + forward RoPE of the last 64 dims of each 512-dim head, into Y [M, N]:
-// bit-identical to launch_q8p_dpas_m8 followed by rope_last64_inplace_f32(q, Y, pos0, nullptr, M, N / 512, 512,
-// ratio, true). rope_cs [M, 64] is scratch (filled here).
+// bit-identical to launch_q8p_dpas_m8 followed by rope_last64_inplace_f32(q, Y, pos0, pos_dev, M, N / 512, 512,
+// ratio, true). rope_cs [M, 64] is scratch (filled here). pos_dev: optional per-row positions (Wave-22E).
 inline bool can_launch_q8p_wqb_rope(const sycl::queue& q, uint32_t wtype, const void* W, const float* X,
                                     const float* Y, const float* rope_cs, int M, int pos0, int ratio, int N = kQDim,
-                                    int K = kQLora) {
+                                    int K = kQLora, const int32_t* pos_dev = nullptr) {
 #if defined(B70_XE_LPG)
     (void)q; (void)wtype; (void)W; (void)X; (void)Y; (void)rope_cs; (void)M; (void)pos0; (void)ratio; (void)N; (void)K;
+    (void)pos_dev;
     return false;
 #else
     using namespace detail;
     return q.is_in_order() && wtype == GGML_Q8_0_P && dense_ok(N, K) && q8p_wg_k(N, K) == 20 && aligned(W, 64) &&
            q8p_plane_bytes(N, K) % 64 == 0 &&
-           wqb_rope_io_ok(W, q8p_plane_bytes(N, K), X, Y, rope_cs, M, N, K, pos0, ratio);
+           wqb_rope_io_ok(W, q8p_plane_bytes(N, K), X, Y, rope_cs, M, N, K, pos0, ratio, pos_dev);
 #endif
 }
 
 [[nodiscard]] inline bool try_launch_q8p_wqb_rope(sycl::queue& q, uint32_t wtype, const void* W, const float* X,
                                                   float* Y, float* rope_cs, int M, int pos0, int ratio,
-                                                  int N = kQDim, int K = kQLora) {
-    if (!can_launch_q8p_wqb_rope(q, wtype, W, X, Y, rope_cs, M, pos0, ratio, N, K)) return false;
+                                                  int N = kQDim, int K = kQLora, const int32_t* pos_dev = nullptr) {
+    if (!can_launch_q8p_wqb_rope(q, wtype, W, X, Y, rope_cs, M, pos0, ratio, N, K, pos_dev)) return false;
 #if defined(B70_XE_LPG)
     return false;
 #else
     using namespace detail;
-    if (!try_launch_rope_cs_table(q, rope_cs, pos0, M, ratio)) return false;
+    if (!try_launch_rope_cs_table(q, rope_cs, pos0, M, ratio, pos_dev)) return false;
     const auto* w = static_cast<const uint8_t*>(W);
     auto launch = [&]<int RC>() {
         return q.parallel_for(tile_range<20>(size_t(N / 16)),
@@ -906,30 +927,33 @@ inline bool can_launch_q8p_wqb_rope(const sycl::queue& q, uint32_t wtype, const 
 #endif
 }
 
-// 7. XMX-Q6_K wq_b + RoPE: bit-identical to launch_dense_dpas_m8 followed by the same rope_last64_inplace_f32.
+// 7. XMX-Q6_K wq_b + RoPE: bit-identical to launch_dense_dpas_m8 followed by the same rope_last64_inplace_f32
+// (pos_dev as in 6).
 inline bool can_launch_q6k_xmx_wqb_rope(const sycl::queue& q, uint32_t wtype, const void* W, const float* X,
                                         const float* Y, const float* rope_cs, int M, int pos0, int ratio,
-                                        int N = kQDim, int K = kQLora) {
+                                        int N = kQDim, int K = kQLora, const int32_t* pos_dev = nullptr) {
 #if defined(B70_XE_LPG)
     (void)q; (void)wtype; (void)W; (void)X; (void)Y; (void)rope_cs; (void)M; (void)pos0; (void)ratio; (void)N; (void)K;
+    (void)pos_dev;
     return false;
 #else
     using namespace detail;
     return q.is_in_order() && wtype == GGML_Q6_K && dense_ok(N, K) && q6k_wg_k(N, K, M) == 2 &&
            b70::dense_kquant_iq4xs_dpas::is_dense_dpas_eligible(GGML_Q6_K, W, N, K) &&
-           wqb_rope_io_ok(W, q6k_plane_bytes(N, K), X, Y, rope_cs, M, N, K, pos0, ratio);
+           wqb_rope_io_ok(W, q6k_plane_bytes(N, K), X, Y, rope_cs, M, N, K, pos0, ratio, pos_dev);
 #endif
 }
 
 [[nodiscard]] inline bool try_launch_q6k_xmx_wqb_rope(sycl::queue& q, uint32_t wtype, const void* W, const float* X,
                                                       float* Y, float* rope_cs, int M, int pos0, int ratio,
-                                                      int N = kQDim, int K = kQLora) {
-    if (!can_launch_q6k_xmx_wqb_rope(q, wtype, W, X, Y, rope_cs, M, pos0, ratio, N, K)) return false;
+                                                      int N = kQDim, int K = kQLora,
+                                                      const int32_t* pos_dev = nullptr) {
+    if (!can_launch_q6k_xmx_wqb_rope(q, wtype, W, X, Y, rope_cs, M, pos0, ratio, N, K, pos_dev)) return false;
 #if defined(B70_XE_LPG)
     return false;
 #else
     using namespace detail;
-    if (!try_launch_rope_cs_table(q, rope_cs, pos0, M, ratio)) return false;
+    if (!try_launch_rope_cs_table(q, rope_cs, pos0, M, ratio, pos_dev)) return false;
     const auto* w = static_cast<const uint8_t*>(W);
     auto launch = [&]<int RC>() {
         return q.parallel_for(tile_range<2>(size_t(N / 16)),
