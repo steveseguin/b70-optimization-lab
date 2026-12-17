@@ -2,6 +2,7 @@
 """Issue #282. Offline host gates, plus an optional SHA-pinned Qwen3.5 oracle.
 
 Pass --download for the official tokenizer.json only, or --model DIR for a local copy.
+Add --require-official when the full reference comparison must run, not skip.
 """
 import argparse
 import base64
@@ -161,12 +162,18 @@ def synthetic(binary, root, digits):
     print(f"PASS synthetic E/E0, {len(digits)} numbers, legacy HF, GGUF and tiktoken", flush=True)
 
 
+def oracle_unavailable(args, reason):
+    if args.require_official:
+        raise SystemExit(f"ERROR: required official Qwen3.5 oracle unavailable: {reason}")
+    print(f"SKIPPED {reason}")
+
+
 def official(binary, root, digits, args):
     cache = Path(os.getenv("HF_HUB_CACHE", Path(os.getenv("HF_HOME", "~/.cache/huggingface")) / "hub"))
     model = args.model or cache.expanduser() / "models--Qwen--Qwen3.5-0.8B" / "snapshots" / REV
     if not args.model and not (model / "tokenizer.json").is_file():
         if not args.download:
-            print("SKIPPED official oracle (no pinned HF cache, use --download or --model)")
+            oracle_unavailable(args, "official oracle (no pinned HF cache, use --download or --model)")
             return
         model = root / "official"
         model.mkdir()
@@ -175,7 +182,7 @@ def official(binary, root, digits, args):
             with urllib.request.urlopen(url, timeout=30) as response:
                 data = response.read()
         except OSError as e:
-            print(f"SKIPPED official oracle (download unavailable: {e})")
+            oracle_unavailable(args, f"official oracle (download unavailable: {e})")
             return
         (model / "tokenizer.json").write_bytes(data)
     path = model / "tokenizer.json"
@@ -187,7 +194,7 @@ def official(binary, root, digits, args):
     try:
         import tokenizers
     except ImportError:
-        print("SKIPPED extended oracle (python tokenizers unavailable), pinned IDs passed")
+        oracle_unavailable(args, "extended oracle (python tokenizers unavailable), pinned IDs passed")
         return
     reference = tokenizers.Tokenizer.from_file(str(path))
     texts += PLAIN + [s for n in digits for s in (" " + n, "x" + n + n + "y", "!?" + n + "。")]
@@ -208,7 +215,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--download", action="store_true")
+    parser.add_argument("--require-official", action="store_true",
+                        help="fail if the full pinned tokenizer comparison cannot run")
     args = parser.parse_args()
+    if args.require_official and not __debug__:
+        parser.error("--require-official needs Python assertions enabled; remove -O or PYTHONOPTIMIZE")
     digits = numbers()
     with tempfile.TemporaryDirectory(prefix="qwen35-unicode-") as tmp:
         root = Path(tmp)
