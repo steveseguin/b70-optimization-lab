@@ -863,11 +863,17 @@ private:
             return size_t(std::clamp(mib, 0L, 256L)) << 20;
         }
 
+        static size_t compute_sets(size_t budget, size_t rb) noexcept {
+            if (!rb || rb > (SIZE_MAX - sizeof(Set)) / ways || budget <= sizeof(RowCache)) return 0;
+            const size_t per_set = sizeof(Set) + ways * rb;
+            return (budget - sizeof(RowCache)) / per_set;
+        }
+
         RowCache(size_t budget, size_t rb)
-            : count_((budget - sizeof(RowCache)) / (sizeof(Set) + ways * rb)),
-              sets_(std::make_unique<Set[]>(count_)),
-              data_(std::make_unique_for_overwrite<uint8_t[]>(count_ * ways * rb)),
-              bytes_(sizeof(RowCache) + count_ * (sizeof(Set) + ways * rb)) {}
+            : count_(compute_sets(budget, rb)),
+              sets_(count_ ? std::make_unique<Set[]>(count_) : nullptr),
+              data_(count_ ? std::make_unique_for_overwrite<uint8_t[]>(count_ * ways * rb) : nullptr),
+              bytes_(count_ ? sizeof(RowCache) + count_ * (sizeof(Set) + ways * rb) : 0) {}
 
         void begin_batch(size_t module, const MappedFile& file) {
 #ifdef _WIN32
@@ -892,9 +898,14 @@ private:
         void read(const EngramTable& table, size_t module, uint32_t row, uint8_t* dst) {
             // Version starts at one, leaving tag zero empty even for module 0, row 0.
             static_assert(kModules == 2 && kRows <= INT32_MAX);
+            const size_t rb = table.row_bytes;
+            if (!count_) {
+                table.file->read_at(dst, rb, table.table_base_off + uint64_t(row) * rb);
+                return;
+            }
             const uint32_t key = (uint32_t(module) << 31) | row;
             const uint64_t tag = (uint64_t(version_[module]) << 32) | key;
-            const size_t i = key % count_, rb = table.row_bytes;
+            const size_t i = key % count_;
             auto& set = sets_[i];
             auto& stripe = locks_[i % stripes];
             uint8_t* base = data_.get() + i * ways * rb;
@@ -1159,7 +1170,10 @@ public:
             table_.row_bytes != engram_row_bytes(table_.tensor_type) || table_.table_base_off > table_.file->size ||
             kRows * table_.row_bytes > table_.file->size - table_.table_base_off)
             throw std::invalid_argument("invalid Engram table extent");
-        if (const size_t budget = RowCache::budget()) cache_ = std::make_unique<RowCache>(budget, table_.row_bytes);
+        if (const size_t budget = RowCache::budget()) {
+            if (RowCache::compute_sets(budget, table_.row_bytes) > 0)
+                cache_ = std::make_unique<RowCache>(budget, table_.row_bytes);
+        }
         fast_ = fast < 0 ? env_flag("B70_DSV41_ENGRAM_FAST", true) : fast != 0;
         if (workers <= 0)
             workers = env_int("B70_DSV41_ENGRAM_WORKERS", int(fast_ ? kDefaultFastWorkers : kWorkers));

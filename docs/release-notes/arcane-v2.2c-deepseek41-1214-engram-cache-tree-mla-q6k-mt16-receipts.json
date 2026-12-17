@@ -1,0 +1,157 @@
+{
+  "wave": "Wave-22C (Z177) — DeepSeek-V4.1-Flash-1214 Bounded Host Engram Cache + Row-0 Overlap + 0-ULP DDTree MLA Verify Foundation + Selective Q6_K MT=16 Prefill",
+  "version": "v2.2c",
+  "label": "arcane-v2.2c",
+  "timestamp_utc": "2026-12-17T06:00:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "324d3ee883d68c67cfa226cfae827c7ac48a13e5",
+  "wave22b_base_rev": "42b6c09d76335aa09db63975a3250fe11e88fc41",
+  "model": {
+    "name": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "cards": "0,1,2,3,4,5 (6x Intel Arc Pro B70, EP=6, NEO 26.44)",
+    "ctx": 32768,
+    "kv": "f16 (lossless & balanced)"
+  },
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "installed_path": "/home/steve/.local/bin/b70_engine",
+    "bytes": 181844872,
+    "sha256": "601b7fa6a5cf234a4093840fe939bf189e3be2d1f41bfedaaf769510e0ebd9dc",
+    "zebins": 52,
+    "total_kernels": 4214,
+    "bad_spills": 0,
+    "w22c_q6k_elf_checked": 6,
+    "prefill_ptmb_bad": 0
+  },
+  "tracks": {
+    "track_a_engram_cache_and_overlap": {
+      "decision": "KEEP",
+      "description": "Bounded 4-way 128-stripe host RAM RowCache (B70_DSV41_ENGRAM_CACHE_MIB=32 default, 256 cap, fstat batch validation, compute_sets overflow/underflow guards) plus DSpark row-0 peek_batch/start_prefetch overlap (B70_DSV41_ENGRAM_DRAFT_OVERLAP=1) with catch/JSON cleanup.",
+      "files": [
+        "arcane/src/models/deepseek41_engram.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w22c_engram_cache_cpu.cpp",
+        "arcane/tests/test_dsv41_w22c_engram_cache_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "cpu_gate": {
+        "asan_ubsan_rows_memcmp0": 933072,
+        "engram_cpu_checks": 575502,
+        "real_1214_mxfp8_replay_hits": 384,
+        "replay_preads": 0
+      }
+    },
+    "track_b_tree_mla_verify_stage1": {
+      "decision": "KEEP (Stage-1 Foundation for DSpark 6-8 Node DDTree)",
+      "description": "0-ULP tree-masked MLA verify kernel (attend_window_tree, Dsv41TreeMask up to M=8) keeping raw_cache.ring_f16 immutable and strictly ascending KV order plus commit_window_tree_path accepted-chain ring commit.",
+      "files": [
+        "arcane/include/kernels/attention/xe2_dsv41_tree_attn.hpp",
+        "arcane/tests/test_dsv41_w22c_tree_mla_gpu.cpp",
+        "arcane/tests/test_dsv41_w22c_tree_mla_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "card4_gate": {
+        "kernels": 5,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "priv": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "tree_cases": 756,
+        "node_checks": 4266,
+        "path_row_checks": 8046,
+        "ring_checks": 4266,
+        "immutable_checks": 2268,
+        "stage_checks": 4266,
+        "memcmp": 0,
+        "guards": 16,
+        "host_only_cpu_checks": 84890,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_c_q6k_mt16_prefill": {
+      "decision": "KEEP selective (wo_b M>=64, engram_kv M>=32, dual_qkv M>=32, wo_a M in [16..32] or >=128; B70_DSV41_LOSSLESS_Q6K_MT16=1)",
+      "description": "0-ULP Q6_K MT=16, R=2 prefill (16 KiB double-buffered SLM, 2x weight reuse) enabled strictly where min(two fresh Card-5 cold-DRAM ABBA processes) >= 1.05x over shipped MT=8, R=2.",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q6k.hpp",
+        "arcane/tests/test_dsv41_w22c_q6k_mt16_prefill_gpu.cpp",
+        "arcane/tests/test_dsv41_w22c_q6k_mt16_prefill_gpu.py",
+        "arcane/tests/test_dsv41_w21z_lossless_kquant_prefill_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "card5_gate": {
+        "prefill_kernels": 6,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "priv": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "parity_cells": 44,
+        "memcmp": 0,
+        "abba_min_speedups": {
+          "wo_b": {"M16": 0.8376, "M32": 0.9752, "M64": 1.2199, "M256": 1.2238, "M512": 1.214},
+          "engram_kv": {"M16": 0.961, "M32": 1.1766, "M64": 1.2182, "M256": 1.2035, "M512": 1.23},
+          "dual_qkv": {"M16": 0.7041, "M32": 1.127, "M64": 1.1445, "M256": 1.2727, "M512": 1.2579},
+          "wo_a": {"M16": 1.1739, "M32": 1.2756, "M64": 1.0051, "M256": 1.1258, "M512": 1.1457}
+        },
+        "host_only_cpu_checks": "122 x 2 env runs",
+        "new_gpu_faults": 0
+      }
+    }
+  },
+  "audits": {
+    "carbon_pro_full_diff_78d0cc50": "VERDICT: GO (0 P0, 0 P1; 3 P2 fixes applied cleanly: overlap_row0 exception/JSON cleanup, RowCache::compute_sets multiplication overflow guard, parallel Popen syntax checks)",
+    "elf_zeinfo_audit": "zebins=52, total_kernels=4214, total_mem_spills=0, w22c_q6k_elf_checked=6, bad=0"
+  },
+  "live_6xb70_ep6": {
+    "phase1_p4096_abba_lossless": {
+      "on_arms_ms": [20870.47, 20894.15],
+      "on_arms_tok_s": [196.26, 196.04],
+      "off_arms_ms": [21207.9, 21172.93],
+      "off_arms_tok_s": [193.14, 193.45],
+      "mean_on_ms": 20882.31,
+      "mean_on_tok_s": 196.15,
+      "mean_off_ms": 21190.42,
+      "mean_off_tok_s": 193.29,
+      "speedup": 1.0148,
+      "gain_pct": 1.48,
+      "on_mean_wo_ab_s": 2.9899,
+      "off_mean_wo_ab_s": 3.1459,
+      "wo_ab_speedup": 1.0522,
+      "on_mean_qkv_proj_s": 2.3015,
+      "off_mean_qkv_proj_s": 2.3273,
+      "qkv_proj_speedup": 1.0112,
+      "on_mean_handoff_engram_s": 0.4752,
+      "off_mean_handoff_engram_s": 0.5612,
+      "handoff_engram_speedup": 1.1809,
+      "parity_hash_all_4_arms": "06e275dfb05594d7"
+    },
+    "lossless_canon_decode_0ulp": {
+      "code_tok_s": 64.32,
+      "warm_code_tok_s": 64.38,
+      "code_hash": "ea20eccf3947c71a",
+      "math_tok_s": 59.01,
+      "math_hash": "3e163cef7c0f5088",
+      "prose_tok_s": 35.68,
+      "prose_hash": "43fdcbfc7649b8cb",
+      "canon_mean_tok_s": 53.0,
+      "paris64_tok_s": 66.21,
+      "paris64_hash": "70a012834451e580"
+    },
+    "phase2_balanced_sanity_no_host_cache": {
+      "code_tok_s": 124.42,
+      "code_hash": "ea20eccf3947c71a",
+      "math_tok_s": 110.6,
+      "math_hash": "3e163cef7c0f5088",
+      "prose_tok_s": 57.94,
+      "prose_hash": "d3964858ae180730",
+      "canon_mean_tok_s": 97.65,
+      "p8192_ms": 4987.55,
+      "p8192_tok_s": 1642.49,
+      "p8192_hash": "4a72a07c72739bbd"
+    }
+  }
+}

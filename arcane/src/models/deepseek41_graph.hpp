@@ -636,6 +636,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool next_prefill_ready_ = false;                     // next_module_rows_ hold the next chunk's rows (this pass)
     std::vector<int32_t> next_engram_rows_;               // [M, 2, 24]
     std::array<std::vector<int32_t>, 2> next_module_rows_;
+    bool engram_draft_overlap_ = env_flag("B70_DSV41_ENGRAM_DRAFT_OVERLAP", true);
+    std::vector<int32_t> draft_overlap_engram_rows_;
+    std::array<std::vector<int32_t>, 2> draft_overlap_module_rows_;
     std::vector<int32_t> host_ids;                        // [M, 6]
     std::vector<float> host_w;                            // [M, 6]
     std::vector<std::byte> host_route_packet;             // pageable [M * 6 ids | M * 6 weights]
@@ -3904,7 +3907,17 @@ public:
         int nd = (copy_first_ || lookup_draft_k_ > 0)
             ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()), cur_tok, cap, batch.data() + 1) : 0;
         const bool from_dspark = dspark && nd == 0;
+        const bool overlap_row0 = from_dspark && engram_draft_overlap_ && engram_reader && engram_hist;
         try {
+            if (overlap_row0) {
+                engram_hist->peek_batch(&cur_tok, nullptr, 1, draft_overlap_engram_rows_);
+                for (size_t e = 0; e < 2; ++e) {
+                    auto& rows = draft_overlap_module_rows_[e];
+                    rows.resize(kEngramCols);
+                    std::copy_n(draft_overlap_engram_rows_.data() + e * kEngramCols, kEngramCols, rows.data());
+                    (void)engram_reader->start_prefetch(int(e), rows.data(), 1);
+                }
+            }
             if (from_dspark) {
                 nd = dspark->draft_block(cur_tok, cap, cur_pos, batch.data() + 1);
                 nd = dsv41_verify_width::limit_proposals(nd, dspark_verify_cap_);
@@ -3918,6 +3931,10 @@ public:
             if (ep_comm) {
                 try { ep_comm->reset_gpu_route_state(); } catch (...) {}
             }
+            if (engram_reader) {
+                try { engram_reader->invalidate_pending(); } catch (...) {}
+            }
+            engram_gen = {};
             throw;
         }
         if (nd <= 0) {
@@ -3928,11 +3945,19 @@ public:
         JsonVerifyPlan plan;
         if (json_active()) {
             plan = json_verify_plan(batch.data(), nd + 1);
-            if (!plan.rows()) return;
+            if (!plan.rows()) {
+                if (overlap_row0 && engram_reader) engram_reader->invalidate_pending();
+                return;
+            }
             nd = plan.rows() - 1;
         }
         const int M = nd + 1;
-        check_chunk(batch.data(), M);
+        try {
+            check_chunk(batch.data(), M);
+        } catch (...) {
+            if (overlap_row0 && engram_reader) engram_reader->invalidate_pending();
+            throw;
+        }
         const double t0 = now_s();
         const int pos0 = cur_pos;
         const size_t hist0 = engram_hist->commit_pos();

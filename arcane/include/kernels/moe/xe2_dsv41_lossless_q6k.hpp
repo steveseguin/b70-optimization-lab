@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace b70::dsv41_lossless_q6k {
@@ -469,6 +470,27 @@ inline constexpr PfCfg pf_cfg(int family) noexcept {
     (void)family;  // MT = 8, R = 2 keeps 0 GRF spill under IGC 2.43.9 while reusing SLM loads across R
     return PfCfg{8, 2, 16};
 }
+inline constexpr PfCfg pf_cfg_mt16(int family) noexcept {
+    (void)family;
+    return PfCfg{16, 2, 16};
+}
+inline constexpr bool pf_use_mt16(int family, int N, int K, int M) noexcept {
+    if (M <= 8 || M > pf::max_m) return false;
+    if (family == pf::dual_qkv) return M >= 32;
+    if (family == pf::woa) return (M >= 16 && M <= 32) || M >= 128;
+    if (family == pf::multi) {
+        if (N == no_b && K == ko_b) return M >= 64;
+        if (N == n_engram && K == k_engram) return M >= 32;
+    }
+    return false;
+}
+inline bool pf_mt16_env_enabled() noexcept {
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_LOSSLESS_Q6K_MT16");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+}
 inline constexpr int pf_rows(int family, int N) noexcept {
     return family == pf::dual_qkv ? nq + nkv : family == pf::woa ? woa_y_pitch : N;
 }
@@ -485,6 +507,10 @@ static_assert(pf_geometry_ok(pf::multi, nq, kqkv, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, n_engram, k_engram, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::dual_qkv, 0, kqkv, pf_cfg(pf::dual_qkv)));
 static_assert(pf_geometry_ok(pf::woa, 0, woa_k, pf_cfg(pf::woa)));
+static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg_mt16(pf::multi)));
+static_assert(pf_geometry_ok(pf::multi, n_engram, k_engram, pf_cfg_mt16(pf::multi)));
+static_assert(pf_geometry_ok(pf::dual_qkv, 0, kqkv, pf_cfg_mt16(pf::dual_qkv)));
+static_assert(pf_geometry_ok(pf::woa, 0, woa_k, pf_cfg_mt16(pf::woa)));
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 struct PfArgs {
@@ -655,7 +681,12 @@ inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
 template<int FAM>
 inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
     constexpr PfCfg c = pf_cfg(FAM);
-    submit_prefill<FAM, c.mt, c.r>(q, a, c.band);
+    if (pf_mt16_env_enabled() && pf_use_mt16(FAM, a.N, a.K, a.M)) {
+        constexpr PfCfg c16 = pf_cfg_mt16(FAM);
+        submit_prefill<FAM, c16.mt, c16.r>(q, a, c16.band);
+    } else {
+        submit_prefill<FAM, c.mt, c.r>(q, a, c.band);
+    }
 }
 #endif
 } // namespace detail

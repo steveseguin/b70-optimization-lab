@@ -170,6 +170,38 @@ jobs:
             B70_DSV41_LOSSLESS_ENGRAM_Q6K_PF=0 "$RUNNER_TEMP/test_dsv41_w22b_engram_host"
             B70_DSV41_LOSSLESS_KQUANT_PF=0 "$RUNNER_TEMP/test_dsv41_w22b_engram_host"
           fi
+      - name: Test DeepSeek-V4.1-Flash Engram host row cache on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w22c_engram_cache_cpu.py
+      - name: Test DeepSeek-V4.1-Flash tree-masked MLA verify on CPU
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_dsv41_w22c_tree_mla_gpu.py
+          else
+            echo "SKIPPED Wave-22C Track B syntax checks (oneAPI unavailable). Running host policy check with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+              -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm \
+              -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
+              arcane/tests/test_dsv41_w22c_tree_mla_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_w22c_tree_host"
+            "$RUNNER_TEMP/test_dsv41_w22c_tree_host"
+          fi
+      - name: Test DeepSeek-V4.1-Flash lossless Q6_K MT=16 prefill on CPU
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_dsv41_w22c_q6k_mt16_prefill_gpu.py
+          else
+            echo "SKIPPED Wave-22C Track C syntax checks (oneAPI unavailable). Running host policy check with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+              -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm \
+              -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
+              arcane/tests/test_dsv41_w22c_q6k_mt16_prefill_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_w22c_q6k_mt16_host"
+            "$RUNNER_TEMP/test_dsv41_w22c_q6k_mt16_host"
+            B70_DSV41_LOSSLESS_Q6K_MT16=0 "$RUNNER_TEMP/test_dsv41_w22c_q6k_mt16_host"
+          fi
       - name: Test DeepSeek-V4.1-Flash DSpark verifier cap on CPU
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_deepseek41_dspark_verify_cap_cpu.cpp -o "$RUNNER_TEMP/test_deepseek41_dspark_verify_cap_cpu"
