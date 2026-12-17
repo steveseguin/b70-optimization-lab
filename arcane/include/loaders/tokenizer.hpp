@@ -419,14 +419,14 @@ public:
         return tok;
     }
 
-    // Steve Seguin, PR #283 (a24d39a8ff). Only explicit HF callers opt into NFC and Unicode splits.
-    enum class HfProfile { legacy, qwen35_unicode_15_1 };
+    // Steve Seguin, PR #283 (a24d39a8ff). Retain both explicit profiles, including
+    // strict recipe validation. Only directory loads can select the profile from metadata.
+    enum class HfProfile { legacy, qwen35_unicode_15_1, automatic };
 
-    static GGUFTokenizer from_hf_dir(const std::string& dir_path, HfProfile profile = HfProfile::legacy) {
+    static GGUFTokenizer from_hf_dir(const std::string& dir_path, HfProfile profile = HfProfile::automatic) {
         GGUFTokenizer tok;
         tok.init_gpt2_tables();
-        tok.qwen35_unicode_ = profile == HfProfile::qwen35_unicode_15_1;
-        tok.load_from_hf_dir(dir_path);
+        tok.load_from_hf_dir(dir_path, profile);
         return tok;
     }
 
@@ -500,7 +500,7 @@ public:
                 int32_t matched_id = -1;
                 size_t matched_len = 0;
                 for (const SpecialTok& sp : bucket) {
-                    // The explicit HF profile follows the artifact: E0 makes special
+                    // The Unicode HF profile follows the artifact: E0 makes special
                     // markers literal but still recognizes ordinary added vocabulary.
                     if (!parse_special && token_type(sp.id) == TOK_TYPE_CONTROL) continue;
                     if (pos + sp.text.size() <= n &&
@@ -1975,6 +1975,42 @@ private:
         return v && v->is_bool() && !v->as_bool();
     }
 
+    static bool hf_has_nfc(const JsonVal& normalizer) {
+        if (hf_eq(normalizer, "type", "NFC")) return true;
+        const auto* seq = normalizer.find("normalizers");
+        return hf_eq(normalizer, "type", "Sequence") && seq && seq->is_arr() &&
+               !seq->arr.empty() && hf_has_nfc(seq->arr.back());
+    }
+
+    static bool hf_has_number_split(const JsonVal& pre) {
+        if (hf_eq(pre, "type", "Sequence")) {
+            const auto* seq = pre.find("pretokenizers");
+            return seq && seq->is_arr() && std::any_of(seq->arr.begin(), seq->arr.end(), hf_has_number_split);
+        }
+        const auto* pat = pre.find("pattern");
+        const auto* regex = pat ? pat->find("Regex") : nullptr;
+        if (!hf_eq(pre, "type", "Split") || !regex || !regex->is_str() ||
+            (pre.find("invert") && !hf_false(pre, "invert")) ||
+            (pre.find("behavior") && !hf_eq(pre, "behavior", "Isolated"))) return false;
+        // One number per piece. References inside a negated class, literal
+        // backslashes and quantified runs like \p{N}{1,3} do not declare this split.
+        const std::string_view re = regex->as_str();
+        size_t start = 0, depth = 0;
+        bool in_class = false;
+        for (size_t i = 0; i < re.size(); ++i) {
+            if (re[i] == '\\') { ++i; continue; }
+            if (in_class) { in_class = re[i] != ']'; continue; }
+            if (re[i] == '[') in_class = true;
+            else if (re[i] == '(') ++depth;
+            else if (re[i] == ')' && depth) --depth;
+            else if (re[i] == '|' && !depth) {
+                if (re.substr(start, i - start) == R"(\p{N})") return true;
+                start = i + 1;
+            }
+        }
+        return re.substr(start) == R"(\p{N})";
+    }
+
     static bool qwen35_pre_tokenizer(const JsonVal& pre) {
         const auto* seq = pre.find("pretokenizers");
         if (!hf_eq(pre, "type", "Sequence") || !seq || !seq->is_arr() || seq->arr.size() != 2) return false;
@@ -1991,7 +2027,7 @@ private:
 
     // Fast streaming JSON parser for HuggingFace tokenizer.json (ByteLevel BPE + added_tokens).
     // Avoids building a 250k-node generic DOM tree (~30 ms load time for 248K vocab).
-    void load_from_hf_dir(const std::string& dir_path) {
+    void load_from_hf_dir(const std::string& dir_path, HfProfile profile) {
         namespace fs = std::filesystem;
         const fs::path root(dir_path);
         const fs::path tj_path = root / "tokenizer.json";
@@ -2092,7 +2128,9 @@ private:
         std::vector<std::pair<int32_t, std::string>> vocab_entries;
         std::vector<std::pair<int32_t, std::pair<std::string, bool>>> added_entries;
         std::vector<std::string> raw_merges;
-        bool has_nfc = false, has_qwen35_split = false, has_bpe = false;
+        const bool strict = profile == HfProfile::qwen35_unicode_15_1;
+        const bool inspect = profile != HfProfile::legacy;
+        bool has_nfc = false, has_qwen35_split = false, has_bpe = false, hf_v1 = false;
         vocab_entries.reserve(250000);
         raw_merges.reserve(250000);
 
@@ -2106,19 +2144,22 @@ private:
             if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json expected ':'");
             ++cur.p;
             cur.skip_ws();
-            if (qwen35_unicode_ && key == "normalizer") {
+            if (profile == HfProfile::automatic && key == "version") {
+                hf_v1 = cur.parse_value().as_str() == "1.0";
+            } else if (inspect && key == "normalizer") {
                 const JsonVal val = cur.parse_value();
-                has_nfc = val.obj.size() == 1 && hf_eq(val, "type", "NFC");
-            } else if (qwen35_unicode_ && key == "pre_tokenizer") {
-                has_qwen35_split = qwen35_pre_tokenizer(cur.parse_value());
+                has_nfc = strict ? val.obj.size() == 1 && hf_eq(val, "type", "NFC") : hf_has_nfc(val);
+            } else if (inspect && key == "pre_tokenizer") {
+                const JsonVal val = cur.parse_value();
+                has_qwen35_split = strict ? qwen35_pre_tokenizer(val) : hf_has_number_split(val);
             } else if (key == "added_tokens") {
                 JsonVal arr = cur.parse_value();
-                if (qwen35_unicode_ && !arr.is_arr()) throw std::runtime_error("expected added_tokens array");
+                if (strict && !arr.is_arr()) throw std::runtime_error("expected added_tokens array");
 
                 if (arr.is_arr()) {
                     for (const auto& item : arr.arr) {
                         if (!item.is_obj()) {
-                            if (qwen35_unicode_) {
+                            if (strict) {
                                 throw std::runtime_error("Qwen3.5 Unicode profile expects objects in added_tokens");
                             }
                             continue;
@@ -2126,7 +2167,7 @@ private:
                         const JsonVal* idv = item.find("id");
                         const JsonVal* cv  = item.find("content");
                         const JsonVal* spv = item.find("special");
-                        if (qwen35_unicode_ &&
+                        if (strict &&
                             (!cv || !cv->is_str() || cv->as_str().empty() ||
                              !idv || !idv->is_int() || idv->as_int() < 0 || idv->as_int() > INT32_MAX ||
                              !spv || !spv->is_bool() ||
@@ -2152,10 +2193,10 @@ private:
                     if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json expected ':' in model");
                     ++cur.p;
                     cur.skip_ws();
-                    if (qwen35_unicode_ && mkey == "type") {
+                    if (inspect && mkey == "type") {
                         const auto model = cur.parse_value();
                         has_bpe = model.is_str() && model.as_str() == "BPE";
-                    } else if (qwen35_unicode_ && (mkey == "dropout" || mkey == "unk_token" ||
+                    } else if (strict && (mkey == "dropout" || mkey == "unk_token" ||
                                mkey == "continuing_subword_prefix" || mkey == "end_of_word_suffix" ||
                                mkey == "fuse_unk" || mkey == "byte_fallback" || mkey == "ignore_merges")) {
                         const auto opt = cur.parse_value();
@@ -2226,7 +2267,8 @@ private:
         if (vocab_entries.empty()) throw std::runtime_error("tokenizer.json empty vocab in " + tj_path.string());
 
         int32_t max_id = -1;
-        if (qwen35_unicode_ && !(has_nfc && has_qwen35_split && has_bpe)) {
+        const bool unicode_recipe = has_nfc && has_qwen35_split && has_bpe;
+        if (strict && !unicode_recipe) {
             throw std::runtime_error("unsupported tokenizer.json recipe for Qwen3.5 Unicode profile");
         }
         for (const auto& [id, _] : vocab_entries) if (id > max_id) max_id = id;
@@ -2242,9 +2284,13 @@ private:
                 token_types[static_cast<size_t>(id)] = TOK_TYPE_NORMAL;
             }
         }
+        bool has_im_end = false;
         for (auto& [id, info] : added_entries) {
             if (id >= 0) {
-                if (info.first == "<|im_end|>") eos_id = id;
+                if (info.first == "<|im_end|>") {
+                    eos_id = id;
+                    has_im_end = info.second;
+                }
                 if (info.first == "<|endoftext|>") {
                     if (eot_id < 0) eot_id = id;
                     if (bos_id < 0) bos_id = id;
@@ -2252,6 +2298,12 @@ private:
                 tokens[static_cast<size_t>(id)] = std::move(info.first);
                 token_types[static_cast<size_t>(id)] = info.second ? TOK_TYPE_CONTROL : TOK_TYPE_USER_DEFINED;
             }
+        }
+        // Keep unversioned legacy BPE fragments on their old path unless they
+        // identify Qwen chat. Qwen4 also has the Split, but no NFC normalizer.
+        if (unicode_recipe && (strict || hf_v1 || has_im_end)) {
+            qwen35_unicode_ = true;
+            pre_type = "qwen35_unicode_15_1";  // included in the prefix checkpoint tokenizer digest
         }
         if (eot_id < 0) eot_id = eos_id;
         finalize_tables(raw_merges);

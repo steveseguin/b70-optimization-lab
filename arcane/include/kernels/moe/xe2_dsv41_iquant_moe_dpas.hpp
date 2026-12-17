@@ -1,4 +1,19 @@
 #pragma once
+#ifdef B70_SHARED_HOST_ONLY
+#include "platform.hpp"
+namespace b70::dsv41_moe_dpas {
+inline bool moe_dpas_dec_ksplit_enabled() {
+    return env_flag("B70_DSV41_MOE_DEC_KSPLIT", false);
+}
+inline bool moe_dpas_w22m_enabled() {
+    return env_flag("B70_DSV41_MOE_DPAS_W22M", true);
+}
+struct Dsv41MoeDpasWorkspace {
+    bool dec_ksplit = moe_dpas_dec_ksplit_enabled();
+    bool w22m = moe_dpas_w22m_enabled();
+};
+} // namespace b70::dsv41_moe_dpas
+#else
 // DeepSeek-V4.1-Flash grouped routed-MoE XMX DPAS kernels for Xe2 (B70).
 // Supports IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S across M = 1..max_m
 // with exact 0-ULP M-invariance, asymmetric SwiGLU clamping, and FP32 activation
@@ -38,6 +53,13 @@ inline bool moe_dpas_ksplit_enabled() {
 // 0.85-0.92x at M=1, 0.89-0.99x at M=2, ~flat at M=4, 1.05-1.09x only for IQ1 at M=6.
 inline bool moe_dpas_dec_ksplit_enabled() {
     return env_flag("B70_DSV41_MOE_DEC_KSPLIT", false);
+}
+
+// Wave-22M. Default-on policy gate for selective Balanced decode scheduling.
+// No (format, pass, M) cell is promoted until it clears both the 1.05x ABBA
+// bar and the no-regression bar; the empty promotion set is an exact no-op.
+inline bool moe_dpas_w22m_enabled() {
+    return env_flag("B70_DSV41_MOE_DPAS_W22M", true);
 }
 
 inline bool moe_dpas_wgn16_enabled() {
@@ -1277,6 +1299,7 @@ struct Dsv41MoeDpasWorkspace {
     bool packed_lut = env_flag("B70_DSV41_IQ1_PACKED_LUT", true);
     bool ksplit = moe_dpas_ksplit_enabled();
     bool dec_ksplit = moe_dpas_dec_ksplit_enabled();
+    bool w22m = moe_dpas_w22m_enabled();
     bool wgn16 = moe_dpas_wgn16_enabled();
     bool m16 = env_flag("B70_DSV41_MOE_DPAS_M16", true);
     bool m16_all = moe_dpas_m16_all_enabled();
@@ -1910,3 +1933,4 @@ inline bool launch_dsv41_routed_moe_dpas(
 }
 
 } // namespace b70::dsv41_moe_dpas
+#endif // B70_SHARED_HOST_ONLY

@@ -8,6 +8,11 @@
 // DeviceLut uint64 table. Promoted per (wtype, pass, max_cnt) only where Card-4 two-process cold-DRAM
 // ABBA min clears >= 1.05x vs Wave-21M mr. B70_DSV41_LOSSLESS_HITS_DEC_W22L=0 sends IQ1_S/IQ1_M back to
 // Wave-21M mr; the Wave-22H table (supported_format/cell_promoted) is unchanged either way.
+// Wave-22M Track A: R=4 rows/SG screening of the four Wave-22H formats plus their unpromoted buckets.
+// w22m_cell_promoted/w22m_cell_rows_per_sg replace the Wave-22H table when B70_DSV41_LOSSLESS_HITS_DEC_W22M
+// is on (default): new cells clear Card-4 two-process cold-DRAM ABBA min >= 1.05x vs Wave-21M mr, R=2 -> R=4
+// upgrades clear min >= 1.05x vs the Wave-22H R=2 kernel (M=6) with no M=4 regression. W22M=0 restores the
+// exact Wave-22H cells and R values; the Wave-22L IQ1 table is untouched either way.
 #ifdef B70_SHARED_HOST_ONLY
 #include "gguf.hpp"
 #else
@@ -90,6 +95,54 @@ inline constexpr int any_cell_rows_per_sg(uint32_t wtype, Pass pass, int max_cnt
 
 inline constexpr bool launch_format(uint32_t wtype, bool w22l) noexcept {
     return supported_format(wtype) || (w22l && w22l_supported_format(wtype));
+}
+
+// ---- Wave-22M: R=4 upgrades + new buckets for IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS ----
+inline bool w22m_env_enabled() noexcept {
+    const char* v = std::getenv("B70_DSV41_LOSSLESS_HITS_DEC_W22M");
+    return !v || std::strcmp(v, "0") != 0;
+}
+
+// Card-4 two-process cold-DRAM ABBA (M=6, 36 hits, 1113-1653 MiB ring), min of 2 processes.
+// New cells (best R vs Wave-21M mr; >= 1.05x promoted):
+//   IQ2_XS  gate_up b1 R4 1.182 | b2 R4 1.203 | b3 R4 1.225     down b2 R4 1.146 | b3 R4 1.250
+//   IQ3_XXS gate_up b2 R4 1.094 (R2 1.070)                     down b3 R4 1.089 | b4 R4 1.133
+//   not promoted: IQ2_XS down b1 (R4 1.027, R2 0.917), IQ3_XXS down b2 (R4 1.043, R2 0.995),
+//                 IQ2_XXS gate_up b1 (R2 1.045, R4 1.014)
+// R=2 -> R=4 upgrades (R4 vs Wave-22H R2, M=6 / M=4; >= 1.05x and M=4 >= 1.00x):
+//   IQ2_S down b2 1.146/1.142 | b3 1.148/1.151 | b4 1.176/1.175
+//   IQ2_XXS down b2 1.078/1.075 | b3 1.092/1.094 | b4 1.159/1.157     IQ2_XS down b4 1.264/1.262
+//   kept R2 (R4/R2 at M=6): IQ2_S gate_up b1..4 0.984-1.021, IQ2_XXS gate_up b2..4 1.006-1.030,
+//   IQ3_XXS gate_up b1/b3/b4 1.021/0.997/0.991, IQ2_XS gate_up b4 1.039; IQ2_S/IQ3_XXS gate_up b4 R4 spill.
+inline constexpr bool w22m_cell_promoted(uint32_t wtype, Pass pass, int max_cnt) noexcept {
+    if (max_cnt < 1 || max_cnt > 4) return false;
+    const bool gu = (pass == Pass::gate_up);
+    switch (wtype) {
+        case GGML_IQ2_S:   return true;                              // gate_up 1..4, down 1..4 (8 cells)
+        case GGML_IQ2_XXS: return gu ? (max_cnt >= 2) : true;        // gate_up 2..4, down 1..4 (7 cells)
+        case GGML_IQ3_XXS: return gu ? true : (max_cnt != 2);        // gate_up 1..4, down {1,3,4} (7 cells)
+        case GGML_IQ2_XS:  return gu ? true : (max_cnt >= 2);        // gate_up 1..4, down 2..4 (7 cells)
+        default:           return false;
+    }
+}
+
+inline constexpr int w22m_cell_rows_per_sg(uint32_t wtype, Pass pass, int max_cnt) noexcept {
+    if (!w22m_cell_promoted(wtype, pass, max_cnt)) return 0;
+    if (pass == Pass::down) return 4;
+    if (wtype == GGML_IQ2_XS) return max_cnt <= 3 ? 4 : 2;
+    if (wtype == GGML_IQ3_XXS) return max_cnt == 2 ? 4 : 2;
+    return 2;
+}
+
+// Full policy with explicit Wave-22L / Wave-22M switches (the 4-argument forms above stay Wave-22H + 22L).
+inline constexpr bool any_cell_promoted(uint32_t wtype, Pass pass, int max_cnt, bool w22l, bool w22m) noexcept {
+    if (w22l_supported_format(wtype)) return w22l && w22l_cell_promoted(wtype, pass, max_cnt);
+    return w22m ? w22m_cell_promoted(wtype, pass, max_cnt) : cell_promoted(wtype, pass, max_cnt);
+}
+
+inline constexpr int any_cell_rows_per_sg(uint32_t wtype, Pass pass, int max_cnt, bool w22m) noexcept {
+    if (w22l_supported_format(wtype)) return w22l_cell_rows_per_sg(wtype, pass, max_cnt);
+    return w22m ? w22m_cell_rows_per_sg(wtype, pass, max_cnt) : cell_rows_per_sg(wtype, pass, max_cnt);
 }
 
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
@@ -500,42 +553,50 @@ inline void launch_down_kernel(
 }
 
 template<uint32_t T>
-inline constexpr bool type_cell_on(Pass pass, int max_cnt) noexcept {
-    return w22l_supported_format(T) ? w22l_cell_promoted(T, pass, max_cnt) : cell_promoted(T, pass, max_cnt);
+inline constexpr bool type_cell_on(Pass pass, int max_cnt, bool w22m) noexcept {
+    return any_cell_promoted(T, pass, max_cnt, true, w22m);
+}
+
+// Instantiates only the (pass P) kernel R of the Wave-22H/22L cell (W22M=0) and of the Wave-22M cell (W22M=1).
+template<uint32_t T, int MaxCnt, Pass P, class Launch>
+inline bool launch_cell(bool w22m, Launch&& launch) {
+    (void)launch;
+    if (w22m) {
+        if constexpr (type_cell_on<T>(P, MaxCnt, true)) {
+            launch.template operator()<any_cell_rows_per_sg(T, P, MaxCnt, true)>();
+            return true;
+        } else {
+            return false;
+        }
+    }
+    if constexpr (type_cell_on<T>(P, MaxCnt, false)) {
+        launch.template operator()<any_cell_rows_per_sg(T, P, MaxCnt, false)>();
+        return true;
+    } else {
+        return false;
+    }
 }
 
 template<uint32_t T, int MaxCnt>
 inline bool launch_gate_up_cell(
     sycl::queue& q, const uint8_t* W_gate, size_t exp_bytes_gate, const uint8_t* W_up, size_t exp_bytes_up,
     const float* X, float* act_out, const Dsv41GateUpScalarPack36& spack, int n_groups, size_t rb, int FF, int K,
-    float clamp_limit, const DeviceLut* lut, bool uniform_cnt) {
-    if constexpr (!type_cell_on<T>(Pass::gate_up, MaxCnt)) {
-        (void)q; (void)W_gate; (void)exp_bytes_gate; (void)W_up; (void)exp_bytes_up; (void)X; (void)act_out;
-        (void)spack; (void)n_groups; (void)rb; (void)FF; (void)K; (void)clamp_limit; (void)lut; (void)uniform_cnt;
-        return false;
-    } else {
-        constexpr int R = any_cell_rows_per_sg(T, Pass::gate_up, MaxCnt);
+    float clamp_limit, const DeviceLut* lut, bool uniform_cnt, bool w22m) {
+    return launch_cell<T, MaxCnt, Pass::gate_up>(w22m, [&]<int R>() {
         launch_gate_up_kernel<T, MaxCnt, R>(q, W_gate, exp_bytes_gate, W_up, exp_bytes_up, X, act_out, spack,
                                             n_groups, rb, FF, K, clamp_limit, lut, uniform_cnt);
-        return true;
-    }
+    });
 }
 
 template<uint32_t T, int MaxCnt>
 inline bool launch_down_cell(
     sycl::queue& q, const uint8_t* W_down, size_t exp_bytes_down, const float* act_in, float* out,
     const Dsv41DownScalarPack36& spack, int n_groups, size_t rb, int E, int FF, const DeviceLut* lut,
-    bool uniform_cnt) {
-    if constexpr (!type_cell_on<T>(Pass::down, MaxCnt)) {
-        (void)q; (void)W_down; (void)exp_bytes_down; (void)act_in; (void)out; (void)spack;
-        (void)n_groups; (void)rb; (void)E; (void)FF; (void)lut; (void)uniform_cnt;
-        return false;
-    } else {
-        constexpr int R = any_cell_rows_per_sg(T, Pass::down, MaxCnt);
+    bool uniform_cnt, bool w22m) {
+    return launch_cell<T, MaxCnt, Pass::down>(w22m, [&]<int R>() {
         launch_down_kernel<T, MaxCnt, R>(q, W_down, exp_bytes_down, act_in, out, spack, n_groups, rb, E, FF, lut,
                                          uniform_cnt);
-        return true;
-    }
+    });
 }
 
 template<class Fn>
@@ -562,20 +623,18 @@ inline bool dispatch_promoted_type(uint32_t wtype, Fn fn) {
 
 } // namespace detail
 
-inline bool try_launch_gate_up_clamp(
+inline bool try_launch_gate_up_clamp_policy(
     sycl::queue& q, uint32_t wtype, const uint8_t* W_gate, size_t exp_bytes_gate,
     const uint8_t* W_up, size_t exp_bytes_up, const float* X, float* act_out,
     const Dsv41HitPack36& pack, int n_hits, int M, int n_local_experts, int FF, int K, float clamp_limit,
-    bool group_hits = dsv41_group_expert_hits_enabled(),
-    bool uniform_cnt = dsv41_hits_uniform_cnt_enabled()) {
+    bool group_hits, bool uniform_cnt, bool w22l, bool w22m) {
     using namespace dsv41_hits_detail;
-    const bool w22l = w22l_env_enabled();
     if (!launch_format(wtype, w22l)) return false;
     if (!dsv41::moe_detail::positive(clamp_limit))
         throw std::invalid_argument("DSV41 invalid routed SwiGLU clamp");
     const size_t rb = validate(q, wtype, X, act_out, pack, n_hits, n_local_experts, FF, K, M, true);
     const auto gpack = make_grouped_hit_pack(pack, n_hits, group_hits);
-    if (!any_cell_promoted(wtype, Pass::gate_up, gpack.max_group_len, w22l)) return false;
+    if (!any_cell_promoted(wtype, Pass::gate_up, gpack.max_group_len, w22l, w22m)) return false;
     const auto spack = make_gate_up_scalar_pack(gpack, n_hits);
     check_bank(W_gate, exp_bytes_gate, n_local_experts, rb, act_out, n_hits, FF);
     check_bank(W_up, exp_bytes_up, n_local_experts, rb, act_out, n_hits, FF);
@@ -585,19 +644,27 @@ inline bool try_launch_gate_up_clamp(
         return detail::dispatch_promoted_max_cnt(gpack.max_group_len, [&]<int MaxCnt>() {
             return detail::launch_gate_up_cell<T, MaxCnt>(
                 q, W_gate, exp_bytes_gate, W_up, exp_bytes_up, X, act_out, spack, gpack.n_groups, rb, FF, K,
-                clamp_limit, lut, uniform_cnt);
+                clamp_limit, lut, uniform_cnt, w22m);
         });
     });
 }
 
-inline bool try_launch_down_scale(
+inline bool try_launch_gate_up_clamp(
+    sycl::queue& q, uint32_t wtype, const uint8_t* W_gate, size_t exp_bytes_gate,
+    const uint8_t* W_up, size_t exp_bytes_up, const float* X, float* act_out,
+    const Dsv41HitPack36& pack, int n_hits, int M, int n_local_experts, int FF, int K, float clamp_limit,
+    bool group_hits = dsv41_group_expert_hits_enabled(),
+    bool uniform_cnt = dsv41_hits_uniform_cnt_enabled()) {
+    return try_launch_gate_up_clamp_policy(q, wtype, W_gate, exp_bytes_gate, W_up, exp_bytes_up, X, act_out, pack,
+                                           n_hits, M, n_local_experts, FF, K, clamp_limit, group_hits, uniform_cnt,
+                                           w22l_env_enabled(), w22m_env_enabled());
+}
+
+inline bool try_launch_down_scale_policy(
     sycl::queue& q, uint32_t wtype, const uint8_t* W_down, size_t exp_bytes_down,
     const float* act_in, float* out, const Dsv41HitPack36& pack, int n_hits, int n_local_experts, int E, int FF,
-    bool group_hits = dsv41_group_expert_hits_enabled(),
-    bool uniform_cnt = dsv41_hits_uniform_cnt_enabled(),
-    const uint16_t* out_slots = nullptr, int out_rows = 0) {
+    bool group_hits, bool uniform_cnt, const uint16_t* out_slots, int out_rows, bool w22l, bool w22m) {
     using namespace dsv41_hits_detail;
-    const bool w22l = w22l_env_enabled();
     if (!launch_format(wtype, w22l)) return false;
     const size_t rb = validate(q, wtype, act_in, out, pack, n_hits, n_local_experts, E, FF, n_hits, false);
     const int effective_out_rows = out_slots ? out_rows : n_hits;
@@ -619,7 +686,7 @@ inline bool try_launch_down_scale(
         }
     }
     const auto gpack = make_grouped_hit_pack(pack, n_hits, group_hits);
-    if (!any_cell_promoted(wtype, Pass::down, gpack.max_group_len, w22l)) return false;
+    if (!any_cell_promoted(wtype, Pass::down, gpack.max_group_len, w22l, w22m)) return false;
     const auto spack = make_down_scalar_pack(gpack, n_hits, out_slots);
     check_bank(W_down, exp_bytes_down, n_local_experts, rb, out, effective_out_rows, E);
     const auto* lut = iquant_detail::device_lut(q);
@@ -627,9 +694,20 @@ inline bool try_launch_down_scale(
     return detail::dispatch_promoted_type(wtype, [&]<uint32_t T>() {
         return detail::dispatch_promoted_max_cnt(gpack.max_group_len, [&]<int MaxCnt>() {
             return detail::launch_down_cell<T, MaxCnt>(
-                q, W_down, exp_bytes_down, act_in, out, spack, gpack.n_groups, rb, E, FF, lut, uniform_cnt);
+                q, W_down, exp_bytes_down, act_in, out, spack, gpack.n_groups, rb, E, FF, lut, uniform_cnt, w22m);
         });
     });
+}
+
+inline bool try_launch_down_scale(
+    sycl::queue& q, uint32_t wtype, const uint8_t* W_down, size_t exp_bytes_down,
+    const float* act_in, float* out, const Dsv41HitPack36& pack, int n_hits, int n_local_experts, int E, int FF,
+    bool group_hits = dsv41_group_expert_hits_enabled(),
+    bool uniform_cnt = dsv41_hits_uniform_cnt_enabled(),
+    const uint16_t* out_slots = nullptr, int out_rows = 0) {
+    return try_launch_down_scale_policy(q, wtype, W_down, exp_bytes_down, act_in, out, pack, n_hits, n_local_experts,
+                                        E, FF, group_hits, uniform_cnt, out_slots, out_rows, w22l_env_enabled(),
+                                        w22m_env_enabled());
 }
 
 #elif !defined(B70_SHARED_HOST_ONLY)

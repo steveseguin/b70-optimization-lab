@@ -156,6 +156,13 @@ def audit_aot(exe):
     want = {(w, p, b, 4 if (p == "down" and b == 1 and w in ("IQ2_S", "IQ2_XXS", "IQ3_XXS")) else 2)
             for w, p, b in W22H}
     want |= {(w, p, b, r) for (w, p, b), r in W22L.items()}
+    want |= {
+        ("IQ2_XS", "gate_up", 1, 4), ("IQ2_XS", "gate_up", 2, 4), ("IQ2_XS", "gate_up", 3, 4),
+        ("IQ2_XS", "down", 2, 4), ("IQ2_XS", "down", 3, 4), ("IQ2_XS", "down", 4, 4),
+        ("IQ3_XXS", "gate_up", 2, 4), ("IQ3_XXS", "down", 3, 4), ("IQ3_XXS", "down", 4, 4),
+        ("IQ2_S", "down", 2, 4), ("IQ2_S", "down", 3, 4), ("IQ2_S", "down", 4, 4),
+        ("IQ2_XXS", "down", 2, 4), ("IQ2_XXS", "down", 3, 4), ("IQ2_XXS", "down", 4, 4),
+    }
     if lean != want:
         raise AssertionError(f"lean kernel set mismatch (dead or missing): missing={sorted(want - lean)} "
                              f"extra={sorted(lean - want)}")

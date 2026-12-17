@@ -1,0 +1,193 @@
+{
+  "wave": "Wave-22M (Z187) — DeepSeek-V4.1-Flash-1214 0-ULP R=4 Lean MoE Decode Fill-In & Upgrades (8 New + 7 Upgraded R=4 Cells 1.0760x..1.2721x; Canon Mean 62.88 tok/s, 62.88 vs 62.37 ABBA, P4096 320.53 tok/s) + Balanced I-Quant K-Split NO-GO (75 ABBA Cells) + Issue #282 Qwen3.5 Artifact-Gated NFC & Unicode \\p{N} Tokenizer Split (11,238/11,238)",
+  "version": "arcane-v2.2m",
+  "timestamp_utc": "2026-12-17T17:49:00Z",
+  "status": "passed",
+  "git_base_commit": "c6b9ad5a5d",
+  "total_new_gpu_faults": 0,
+  "checkpoint_provenance": {
+    "hf_repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+    "hf_commit": "d84dcdef7b153330554f89c54070152486b12b8f",
+    "launch_args": "--model /mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf --ple /mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file --draft /mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf --spec 5 --cards 0,1,2,3,4,5 --ctx 32768 --kv f16",
+    "target_shards": [
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+        "bytes": 5782365,
+        "sha256": "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0"
+      },
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+        "bytes": 49955898528,
+        "lfs_sha256": "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0"
+      },
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+        "bytes": 49950677152,
+        "lfs_sha256": "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993"
+      },
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+        "bytes": 48971472032,
+        "lfs_sha256": "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0"
+      },
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+        "bytes": 16419623840,
+        "lfs_sha256": "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773"
+      }
+    ],
+    "engram_sidecar": {
+      "path": "engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+      "bytes": 202758032592,
+      "lfs_sha256": "74c016d8a6e0a60c42691bf811750b8de39001e46262bd93334d692270ebbb80"
+    },
+    "drafter": {
+      "path": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+      "bytes": 7976914912,
+      "lfs_sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887"
+    }
+  },
+  "build": {
+    "command": "B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "rebuilt_tus": [
+      "qwen4_tu.o",
+      "mla_moe_tu.o",
+      "b70_engine_main.o"
+    ],
+    "b70_engine_bytes": 195253664,
+    "b70_engine_sha256": "ec9ede0d5639e864dc6891032e3caa5fa39e5c7bacbf12ec048c0d1fdc369d83",
+    "arcane_tokenizer_bytes": 334568,
+    "arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "elf_ze_info": {
+      "Dsv41Lean_total": 50,
+      "Dsv41Lean_w22h": 21,
+      "Dsv41Lean_w22l_iq1": 14,
+      "Dsv41Lean_w22m_extra_r4": 15,
+      "Dsv41Lean_slm_bytes_max": 8192,
+      "Dsv41LosslessQ5kSlmDecodeKernel": 1,
+      "w22m_dpas_new": 0,
+      "grf": 128,
+      "simd": 16,
+      "spill": 0,
+      "private": 0,
+      "scratch": 0,
+      "ptmb": 0
+    }
+  },
+  "tracks": {
+    "track_a_lossless_r4_lean_moe_decode": {
+      "decision": "KEEP DEFAULT ON (B70_DSV41_LOSSLESS_HITS_DEC_W22M=1): promoted 8 new R=4 cells (IQ2_XS gate_up b1..3, down b2..3; IQ3_XXS gate_up b2, down b3..4) and upgraded 7 down cells R=2->R=4 (IQ2_S b2..4, IQ2_XXS b2..4, IQ2_XS b4) for 29 promoted cells total (18 R=4, 11 R=2); excluded non-winning gate_up R=4 upgrades and sub-1.05x cells",
+      "files": [
+        "arcane/src/models/deepseek41_lossless_hits_decode.hpp",
+        "arcane/tests/test_dsv41_w22m_hits_decode_r4_gpu.cpp",
+        "arcane/tests/test_dsv41_w22m_hits_decode_r4_gpu.py",
+        "arcane/tests/test_dsv41_w22h_lossless_moe_decode_gpu.py",
+        "arcane/tests/test_dsv41_w22l_iq1_hits_decode_gpu.py"
+      ],
+      "card4_gate": {
+        "marker": "W22M_DEC_ALL_PASS",
+        "kernels": 313,
+        "lean": 50,
+        "w22m_new": 8,
+        "w22m_upgraded": 7,
+        "promoted_total": 29,
+        "dead_unpromoted": 0,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private": 0,
+        "scratch": 0,
+        "ptmb": 0,
+        "parity": "856/856 memcmp=0 (W22M=1) + 916/916 memcmp=0 (W22M=0 fallback), 499 host checks",
+        "abba_min_new_8": "IQ2_XS gate_up b1..3 1.1800x..1.2289x, down b2..3 1.1396x..1.2439x; IQ3_XXS gate_up b2 1.1024x, down b3..4 1.0864x..1.1317x",
+        "abba_min_upgraded_7": "IQ2_S down b2..4 1.1399x..1.1735x (M4 1.1381x..1.1728x); IQ2_XXS down b2..4 1.0767x..1.1598x (M4 1.0760x..1.1560x); IQ2_XS down b4 1.2704x (M4 1.2623x)",
+        "w22h_post_edit_gpu_gate": "W22H_DEC_ALL_PASS new_gpu_faults=0 (179.4s OK)",
+        "w22l_post_edit_gpu_gate": "W22L_DEC_ALL_PASS promoted=14 new_gpu_faults=0 (167.2s OK)",
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_balanced_iquant_ksplit_nogo": {
+      "decision": "EMPIRICAL NO-GO (B70_DSV41_MOE_DPAS_W22M kept as exact no-op default=1): WG_K=4 K-split wins mid-M (IQ1_S M=6 1.1018x, IQ2_S M=4 1.0640x, IQ3_XXS M=4 1.0782x, IQ2_XS M=4 1.0866x) but regresses M=1/2 (0.7902x..0.9416x) and M=8 (0.8097x..0.9542x), and selective high-M dispatch breaks 0-ULP M-invariance",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_iquant_moe_dpas.hpp",
+        "arcane/tests/test_dsv41_w22m_bal_iq1_ksplit_gpu.cpp",
+        "arcane/tests/test_dsv41_w22m_bal_iq1_ksplit_gpu.py"
+      ],
+      "card5_gate": {
+        "marker": "W22M_GPU_PASS",
+        "abba_cells": 75,
+        "promoted": 0,
+        "verdict": "NO-GO",
+        "parity": "10/10 M=1..8 memcmp=0 with kTail sentinels",
+        "new_w22m_kernels": 0,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_c_issue_282_qwen35_unicode_tokenizer": {
+      "decision": "Implemented Issue #282: artifact-gated NFC + Unicode \\p{N} / letter_or_mark pretokenizer split (profile qwen35_unicode_15_1) in tokenizer.hpp, strictly gated on NFC + \\p{N} + BPE + (strict || hf_v1 || <|im_end|>)",
+      "files": [
+        "arcane/include/loaders/tokenizer.hpp",
+        "arcane/tests/test_qwen35_tokenizer_nfc_numbers_cpu.cpp",
+        "arcane/tests/test_qwen35_tokenizer_nfc_numbers_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "checks": {
+        "official_qwen35_0_8b_oracle": "11,238/11,238 exact token IDs (E/E0 modes, 123 ms load, 12.7 ms pipe, 89.5 MiB peak RSS)",
+        "unicode_numbers": "1,831/1,831 synthetic + offline CPU/ASan/UBSan + bmg-g31 + Xe-LPG syntax",
+        "shared_cpu_and_memo": "test_shared_cpu ALL PASSED + test_tokenizer_qwen35_profile OK + test_tok_segment_memo_405 4/4 OK",
+        "tu_coupling": "Boundary violations (0)"
+      }
+    }
+  },
+  "live_6x_b70_ep6": {
+    "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "total_new_gpu_faults": 0,
+    "lossless_decode_abba_w22m": {
+      "arm0_on_canon_mean_tok_s": 62.88,
+      "arm0_on_verify_s": 11.758,
+      "arm1_off_canon_mean_tok_s": 62.38,
+      "arm1_off_verify_s": 11.837,
+      "arm2_off_canon_mean_tok_s": 62.36,
+      "arm2_off_verify_s": 11.859,
+      "arm3_on_canon_mean_tok_s": 62.87,
+      "arm3_on_verify_s": 11.743,
+      "on_canon_mean_tok_s": 62.88,
+      "off_canon_mean_tok_s": 62.37,
+      "canon_speedup": 1.0081,
+      "on_verify_s": 11.75,
+      "off_verify_s": 11.848,
+      "verify_speedup": 1.0083
+    },
+    "lossless_decode": {
+      "canon_mean_tok_s": 62.88,
+      "code_tok_s": 76.21,
+      "math_tok_s": 70.06,
+      "prose_tok_s": 42.36,
+      "paris64_tok_s": 78.99,
+      "sampled_prose_tok_s": 41.26,
+      "sampled_code_rep_tok_s": 50.59,
+      "p4096_ms": 12778.96,
+      "p4096_tok_s": 320.53,
+      "golden_0ulp_count": 7,
+      "dspark_accept_pct": 67.0,
+      "dspark_tokens_per_step": 2.77
+    },
+    "balanced_smoke": {
+      "canon_mean_tok_s": 97.58,
+      "code_tok_s": 124.38,
+      "math_tok_s": 110.42,
+      "prose_tok_s": 57.95,
+      "p8192_prefill_tok_s": 1658.91,
+      "p8192_prefill_ms": 4938.18,
+      "p8192_decode_tok_s": 71.06
+    }
+  },
+  "audit": {
+    "auditor": "Gemini 4 Carbon Pro",
+    "conversation_id": "12cca79a",
+    "p0": 0,
+    "p1_fixed": 3,
+    "p2_fixed": 2,
+    "summary": "0 P0 / 3 P1 / 6 P2 across Wave-22M full diff + 6 untracked tests; fixed all 3 P1s (tokenizer.hpp hf_has_nfc Sequence end check + negative case, /tmp/w22m_a fallback, w22m_b os.access + TemporaryDirectory + clean g++ flags) and safe P2s, then re-ran offline gates, Card-4 W22H/W22L/W22M --gpu gates, and unified 6x B70 verification."
+  }
+}

@@ -51,6 +51,13 @@ PROMOTED = {
 THRESHOLD_M6 = 1.05
 FLOOR_M4 = 1.00
 PREEXISTING = {"_ZTSN3b7026Dsv41GateUpClampHitsKernelILj11ELi3EEE"}
+W22M_EXTRA_R4 = {
+    ("IQ2_XS", "gate_up", 1, 4), ("IQ2_XS", "gate_up", 2, 4), ("IQ2_XS", "gate_up", 3, 4),
+    ("IQ2_XS", "down", 2, 4), ("IQ2_XS", "down", 3, 4), ("IQ2_XS", "down", 4, 4),
+    ("IQ3_XXS", "gate_up", 2, 4), ("IQ3_XXS", "down", 3, 4), ("IQ3_XXS", "down", 4, 4),
+    ("IQ2_S", "down", 2, 4), ("IQ2_S", "down", 3, 4), ("IQ2_S", "down", 4, 4),
+    ("IQ2_XXS", "down", 2, 4), ("IQ2_XXS", "down", 3, 4), ("IQ2_XXS", "down", 4, 4),
+}
 FAULTS = re.compile(r"Fault response|CAT error|engine reset|exec queue reset|GPU HANG|(?:dev)?coredump(?! has been deleted)|"
                     r"job timed out|timed out job|job timeout", re.I)
 GPU = "--gpu" in sys.argv
@@ -71,6 +78,7 @@ def scratch_env(directory):
     env.pop("ONEAPI_DEVICE_SELECTOR", None)
     env.pop(ENV_FLAG, None)
     env["B70_DSV41_LOSSLESS_HITS_DEC_W22L"] = "0"
+    env["B70_DSV41_LOSSLESS_HITS_DEC_W22M"] = "0"
     return env
 
 
@@ -134,8 +142,9 @@ def audit_aot(exe):
             wtype_id = int(m.group(2))
             wname = GGML_NAME.get(wtype_id, str(wtype_id))
             pname = "gate_up" if m.group(1) == "GateUp" else "down"
-            if wtype_id in GGML_NAME:
-                lean.add((wname, pname, int(m.group(3)), int(m.group(4))))
+            tup = (wname, pname, int(m.group(3)), int(m.group(4)))
+            if wtype_id in GGML_NAME and tup not in W22M_EXTRA_R4:
+                lean.add(tup)
         if name in seen:
             continue
         seen.add(name)
