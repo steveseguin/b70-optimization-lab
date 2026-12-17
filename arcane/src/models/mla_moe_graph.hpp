@@ -71,11 +71,11 @@ class MlaMoeGraph final : public ModelGraph {
     const bool head_gemm_xmx = env_flag("B70_MLA_HEAD_GEMM_XMX", true);
     const bool prefill_dpas = env_flag("B70_MLA_PREFILL_DPAS", true);
     const int prefill_dpas_min_wgs = env_int("B70_MLA_PREFILL_DPAS_MIN_WGS", 0);
+    bool in_prefill = false;
+    RuntimePromptLookup lookup_;
     QualityMode quality_mode_ = QualityMode::Lossless;
     DecodeWire decode_wire_ = DecodeWire::Auto;
-    bool in_prefill = false;
     bool verify_p2p_warmed_ = false;
-    RuntimePromptLookup lookup_;
     int lookup_draft_k_ = 0;
     std::vector<int32_t> lookup_hist_;
     std::vector<sampler::RankLogits> sample_shards_;
@@ -238,7 +238,7 @@ public:
                              tp, tp_comm.p2p_gpu_barrier_would_run(cfg.n_embd, devs[0].q) ? "GPU mailbox" : "host");
             } else {
                 for (int r = 0; r < tp; ++r)
-                    if (host_bf16_shape()) ranks[r].host_wire = devs[r].alloc_dev<uint16_t>(cfg.n_embd);
+                    if (host_bf16_shape()) ranks[r].host_wire = devs[r].alloc_dev<uint16_t>(host_wire_elems());
                 std::fprintf(stderr, "[MLA-MoE] TP=%d Direct GPU P2P AllReduce %s (%s), %s host staging\n", tp,
                              request_p2p ? "unavailable" : "disabled", request_p2p ? why.c_str() : "B70_TP_P2P=0",
                              raw_l0 ? "raw Level Zero" : "SYCL");
@@ -324,10 +324,18 @@ private:
         return count >= TP_BF16_WIRE_MIN_ELEMS && count % 16 == 0 && count <= tp_comm.bf16_cap;
     }
 
+    // Lookup can be enabled or widened after construction. Keep the one-row
+    // eligibility rule and reserve enough staging for every supported width.
+    size_t host_wire_elems() const {
+        return std::min(tp_comm.bf16_cap, size_t(kVerifyChunkMax) * cfg.n_embd);
+    }
+
     bool decode_uses_bf16() const {
         if (tp == 1 || !decode_wire_is_bf16(decode_wire_, quality_mode_)) return false;
-        return tp_comm.has_p2p() ? tp_comm.p2p_bf16_would_run(cfg.n_embd, devs[0].q)
-                                 : ranks[0].host_wire != nullptr;
+        // Choose one wire for the whole request, including misses and short drafts.
+        const size_t count = size_t(lookup_draft_k_ ? kVerifyChunkMax : 1) * cfg.n_embd;
+        return tp_comm.has_p2p() ? tp_comm.p2p_bf16_would_run(count, devs[0].q)
+                                 : ranks[0].host_wire && count <= host_wire_elems();
     }
 
     static void set_layout(sycl::queue& q, DenseWeight& w, bool pack) {
@@ -448,6 +456,8 @@ private:
             rk.p2p_partial.flip();
             rk.partial = rk.p2p_partial.cur();
         } else if (bf16) {
+            if (!rk.host_wire || count > host_wire_elems())
+                throw std::length_error("MLA: BF16 pack exceeds host wire staging");
             auto* wire = rk.host_wire;
             auto* x = rk.x;
             launch_tp_pack_bf16(q, rk.partial, wire, count);
@@ -491,10 +501,14 @@ private:
             for (int off = 0; off < M;) {
                 const int step = mla::mla_attn_chunk_rows(pos0 + off, M - off);
                 const size_t head_offset = size_t(off) * heads;
+                // Chunks split at 2048. Verify uses the serial position threshold.
+                // Lossless SIMT MR=2/4 groups independent queries with the same
+                // 16-slice reduction, per-row causal end and ordered live splits as MR=1.
+                const bool allow_dpas = !exact2 && ((!verify_mode_on() && step >= 2) || pos0 + off >= 2048);
                 require_launch(mla::launch_mla_absorbed_decode(q, rk.q_absorbed + head_offset * kv_width,
                                fmt, l.kv_f16, l.kv_q8, l.kv_sc, rk.o_lat + head_offset * latent,
                                step, pos0 + off, heads, latent, rope, cfg.mla_attn_scale, kv_width, scale_width,
-                               rk.attn_scratch, scratch_floats, !exact2 && (step >= 2 || pos0 + off >= 2048)),
+                               rk.attn_scratch, scratch_floats, allow_dpas),
                                "latent attention");
                 off += step;
             }
@@ -589,15 +603,16 @@ private:
         if (!layouts_valid) throw std::runtime_error("MLA: dense weight layout is invalid");
         for (int m = 0; m < M; ++m)
             if (tokens[m] < 0 || tokens[m] >= cfg.vocab_size) throw std::out_of_range("MLA token outside vocabulary");
-        const bool verify = (M == 1) || verify_mode_on() ||
-                            (quality_mode_ == QualityMode::Lossless && (!lossless_prefill_xmx || logits_rows > 1));
+        const bool verify = (M == 1) || (logits_rows > 1) || verify_mode_on() ||
+                            (quality_mode_ == QualityMode::Lossless && !lossless_prefill_xmx);
         const size_t count = size_t(M) * cfg.n_embd;
-        const bool bf16 = !in_prefill && M == 1 && logits_rows && cur_pos > 0 && decode_uses_bf16();
         // Gate the 3.3s GPU spin mailbox strictly to warmed verify passes (M <= 8 decode / lookup);
         // prefill chunks (M >= 9..32) and the cold first verify pass use host rendezvous + P2P read
         // so lazy module loads cannot trip poll_limit.
         const bool saved_gpu_bar = tp_comm.p2p_gpu_barrier_enabled;
         const bool use_gpu_mailbox = tp > 1 && saved_gpu_bar && verify && verify_p2p_warmed_;
+        const bool bf16 = !in_prefill && (M == 1 || logits_rows > 1) && logits_rows && cur_pos > 0 &&
+                          (!tp_comm.has_p2p() || use_gpu_mailbox) && decode_uses_bf16();
         if (tp > 1) tp_comm.p2p_gpu_barrier_enabled = use_gpu_mailbox;
         try {
             tp_comm.run_parallel([&](int r) {
@@ -636,7 +651,7 @@ private:
         }
         if (tp > 1) {
             tp_comm.p2p_gpu_barrier_enabled = saved_gpu_bar;
-            if (verify && saved_gpu_bar) verify_p2p_warmed_ = true;
+            if (verify) verify_p2p_warmed_ = true;
         }
     }
 
@@ -717,12 +732,16 @@ public:
         out_tokens.clear();
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
-        if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
+        if (max_new <= 0 || cur_pos >= max_ctx || (json_engine_ && json_engine_->stopped())) return;
         const int cap = std::min({lookup_draft_k_, max_new - 1, std::max(0, max_ctx - cur_pos - 1),
                                   kVerifyChunkMax - 1});
         int32_t batch[kVerifyChunkMax] = {cur_tok};
-        int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
-                                           cur_tok, cap, batch + 1) : 0;
+        // A cold P2P pass uses FP32 host rendezvous. Consume just the anchor
+        // so subsequent rows can use the warmed mailbox exactly as in serial decode.
+        const bool cold_p2p = !verify_p2p_warmed_ && tp_comm.has_p2p() &&
+                              decode_wire_is_bf16(decode_wire_, quality_mode_);
+        int nd = cap > 0 && !cold_p2p
+            ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()), cur_tok, cap, batch + 1) : 0;
         if (nd == 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
             return;

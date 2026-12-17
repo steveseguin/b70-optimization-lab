@@ -200,7 +200,7 @@ int main() {{
                     }}
                 }};
                 check(1, 1, true);
-                for (int M = 2; M <= 8; ++M) check(M, M, lossless);
+                for (int M = 2; M <= 8; ++M) check(M, M, true);
                 for (int M : {{8, 9, 15, 16, 17, 33, 64, 65, 128, 255, 256}})
                     for (int logits_rows : {{0, 1}}) check(M, logits_rows, lossless && !enabled);
                 VerifyScope outer;
