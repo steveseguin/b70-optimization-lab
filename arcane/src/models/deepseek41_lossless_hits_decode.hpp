@@ -3,6 +3,11 @@
 // XSlm=false (direct global activation loads, zero K-loop barriers, 0 B spill/ptmb) promoted strictly
 // per (wtype, pass, max_group_len) where Card-4 two-process cold-DRAM ABBA clears >= 1.05x vs Wave-22G.
 // -DB70_SHARED_HOST_ONLY exposes only the SYCL-free policy helpers.
+// Wave-22L Track A: the same lean XSlm=false kernels for GGML_IQ1_S (50 B) and GGML_IQ1_M (56 B), using a
+// 4 KiB packed 2-bit IQ1 grid in SLM (value+1 per weight; exact for the {-1,0,1} grid) staged from the
+// DeviceLut uint64 table. Promoted per (wtype, pass, max_cnt) only where Card-4 two-process cold-DRAM
+// ABBA min clears >= 1.05x vs Wave-21M mr. B70_DSV41_LOSSLESS_HITS_DEC_W22L=0 sends IQ1_S/IQ1_M back to
+// Wave-21M mr; the Wave-22H table (supported_format/cell_promoted) is unchanged either way.
 #ifdef B70_SHARED_HOST_ONLY
 #include "gguf.hpp"
 #else
@@ -48,6 +53,45 @@ inline constexpr int cell_rows_per_sg(uint32_t wtype, Pass pass, int max_cnt) no
     return 2;
 }
 
+// ---- Wave-22L: IQ1_S / IQ1_M ----
+inline bool w22l_env_enabled() noexcept {
+    const char* v = std::getenv("B70_DSV41_LOSSLESS_HITS_DEC_W22L");
+    return !v || std::strcmp(v, "0") != 0;
+}
+
+inline constexpr bool w22l_supported_format(uint32_t wtype) noexcept {
+    return wtype == GGML_IQ1_S || wtype == GGML_IQ1_M;
+}
+
+// Card-4 two-process cold-DRAM ABBA vs Wave-21M mr (M=6, 36 hits, 843/945 MiB ring), min of 2 processes, best R:
+//   IQ1_S gate_up b1 R2 1.0984 | b2 R4 1.3011 | b3 R4 1.3967 | b4 R4 1.7839
+//   IQ1_S down    b1 -- 0.9792 (R4; R2 0.8114) | b2 R4 1.4696 | b3 R4 1.7184 | b4 R4 2.1118
+//   IQ1_M gate_up b1 R4 1.2313 | b2 R4 1.3820 | b3 R4 1.4238 | b4 R4 2.0337
+//   IQ1_M down    b1 -- 1.0488 (R4; R2 0.8881) | b2 R4 1.3919 | b3 R4 1.6372 | b4 R4 2.1615
+// Down b=1 stays on Wave-21M mr for both formats (14 promoted cells).
+inline constexpr bool w22l_cell_promoted(uint32_t wtype, Pass pass, int max_cnt) noexcept {
+    if (max_cnt < 1 || max_cnt > 4 || !w22l_supported_format(wtype)) return false;
+    return pass == Pass::gate_up || max_cnt >= 2;
+}
+
+inline constexpr int w22l_cell_rows_per_sg(uint32_t wtype, Pass pass, int max_cnt) noexcept {
+    if (!w22l_cell_promoted(wtype, pass, max_cnt)) return 0;
+    return (wtype == GGML_IQ1_S && pass == Pass::gate_up && max_cnt == 1) ? 2 : 4;
+}
+
+inline constexpr bool any_cell_promoted(uint32_t wtype, Pass pass, int max_cnt, bool w22l) noexcept {
+    return cell_promoted(wtype, pass, max_cnt) || (w22l && w22l_cell_promoted(wtype, pass, max_cnt));
+}
+
+inline constexpr int any_cell_rows_per_sg(uint32_t wtype, Pass pass, int max_cnt) noexcept {
+    return w22l_supported_format(wtype) ? w22l_cell_rows_per_sg(wtype, pass, max_cnt)
+                                        : cell_rows_per_sg(wtype, pass, max_cnt);
+}
+
+inline constexpr bool launch_format(uint32_t wtype, bool w22l) noexcept {
+    return supported_format(wtype) || (w22l && w22l_supported_format(wtype));
+}
+
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 namespace detail {
 
@@ -82,6 +126,9 @@ template<> struct Grid<GGML_IQ2_XXS> { using W = uint32_t; static constexpr int 
 template<> struct Grid<GGML_IQ2_XS>  { using W = uint32_t; static constexpr int N = 1024; };
 template<> struct Grid<GGML_IQ2_S>   { using W = uint32_t; static constexpr int N = 2048; };
 template<> struct Grid<GGML_IQ3_XXS> { using W = uint32_t; static constexpr int N = 256; };
+// Packed IQ1 grid: 2 bits per weight holding (value + 1), value in {-1, 0, 1}.
+template<> struct Grid<GGML_IQ1_S>   { using W = uint16_t; static constexpr int N = 2048; };
+template<> struct Grid<GGML_IQ1_M>   { using W = uint16_t; static constexpr int N = 2048; };
 
 template<uint32_t T>
 inline const uint8_t* grid_src_bytes(const DeviceLut* lut) {
@@ -163,6 +210,43 @@ template<uint32_t T, class GW, class Visit>
                 vfn(kb + l * 8 + 4 + j, db * sgv(g2, j, s, j + 4));
             }
         }
+    } else if constexpr (T == GGML_IQ1_S) {
+        // iquant_detail::visit_block_g<IQ1_S>: dl * (float(int8 grid) + delta), dl = d * (2*s + 1).
+        const uint32_t qh = ld16(blk + 34 + 2 * ib);
+        const float dl = iquant_detail::half_float(uint16_t(ld16(blk))) *
+                         static_cast<float>(2 * int((qh >> 12) & 7u) + 1);
+        const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+        const uint32_t q2 = ld16(blk + 2 + 4 * ib + lbase);
+        #pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const int l = lbase + ll;
+            const uint32_t idx = ((q2 >> (8 * ll)) & 255u) | (((qh >> (3 * l)) & 7u) << 8);
+            const uint32_t packed = grid[idx];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                vfn(kb + l * 8 + j, dl * (static_cast<float>(int((packed >> (2 * j)) & 3u) - 1) + delta));
+        }
+    } else if constexpr (T == GGML_IQ1_M) {
+        // iquant_detail::visit_block_g<IQ1_M>: f16 super-scale from bytes 48..55 top nibbles, 3-bit sub-scales.
+        const uint32_t sc0 = ld16(blk + 48), sc1 = ld16(blk + 50), sc2 = ld16(blk + 52), sc3 = ld16(blk + 54);
+        const uint16_t dbits = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) |
+                                                     ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u));
+        const float d = iquant_detail::half_float(dbits);
+        const uint32_t sc = (ib < 2) ? sc0 : ((ib < 4) ? sc1 : ((ib < 6) ? sc2 : sc3));
+        const int shift = 6 * (ib & 1) + 3 * (lbase >> 1);
+        const float dl = d * static_cast<float>(2 * int((sc >> shift) & 7u) + 1);
+        const uint32_t qh = blk[32 + ib * 2 + (lbase >> 1)];
+        const uint32_t q2 = ld16(blk + ib * 4 + lbase);
+        #pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const int l = lbase + ll;
+            const uint32_t idx = ((q2 >> (8 * ll)) & 255u) | (ll ? ((qh << 4) & 0x700u) : ((qh << 8) & 0x700u));
+            const float delta = ((ll ? (qh & 0x80u) : (qh & 0x08u)) != 0) ? -0.125f : 0.125f;
+            const uint32_t packed = grid[idx];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                vfn(kb + l * 8 + j, dl * (static_cast<float>(int((packed >> (2 * j)) & 3u) - 1) + delta));
+        }
     }
 }
 
@@ -183,11 +267,22 @@ struct LayoutR {
 
 template<uint32_t T>
 [[gnu::always_inline]] inline void stage_grid(sycl::nd_item<1> it, Slm<T>& slm, const DeviceLut* lut) {
-    const uint8_t* src = grid_src_bytes<T>(lut);
-    for (int i = int(it.get_local_linear_id()); i < Grid<T>::N; i += int(iquant_detail::WG_SG * iquant_detail::SG)) {
-        uint32_t w;
-        std::memcpy(&w, src + size_t(i) * sizeof(uint32_t), sizeof(uint32_t));
-        slm.grid[i] = w;
+    if constexpr (T == GGML_IQ1_S || T == GGML_IQ1_M) {
+        for (int i = int(it.get_local_linear_id()); i < Grid<T>::N; i += int(iquant_detail::WG_SG * iquant_detail::SG)) {
+            const uint64_t g = lut->iq1s[i];
+            uint32_t packed = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                packed |= uint32_t(int(int8_t((g >> (8 * j)) & 255u)) + 1) << (2 * j);
+            slm.grid[i] = uint16_t(packed);
+        }
+    } else {
+        const uint8_t* src = grid_src_bytes<T>(lut);
+        for (int i = int(it.get_local_linear_id()); i < Grid<T>::N; i += int(iquant_detail::WG_SG * iquant_detail::SG)) {
+            uint32_t w;
+            std::memcpy(&w, src + size_t(i) * sizeof(uint32_t), sizeof(uint32_t));
+            slm.grid[i] = w;
+        }
     }
     sycl::group_barrier(it.get_group());
 }
@@ -383,21 +478,45 @@ struct Dsv41LeanDownHitsKernel : dsv41_graph_detail::HitKernelProperties {
 
 namespace detail {
 
+template<uint32_t T, int MaxCnt, int R>
+inline void launch_gate_up_kernel(
+    sycl::queue& q, const uint8_t* W_gate, size_t exp_bytes_gate, const uint8_t* W_up, size_t exp_bytes_up,
+    const float* X, float* act_out, const Dsv41GateUpScalarPack36& spack, int n_groups, size_t rb, int FF, int K,
+    float clamp_limit, const DeviceLut* lut, bool uniform_cnt) {
+    const LayoutR layout(rb, FF, n_groups, R);
+    iquant_detail::launch_nd(q, layout.jobs, Dsv41LeanGateUpHitsKernel<T, MaxCnt, R>{
+        {}, W_gate, W_up, exp_bytes_gate, exp_bytes_up, X, act_out, spack, FF, K, clamp_limit, layout, lut,
+        uniform_cnt});
+}
+
+template<uint32_t T, int MaxCnt, int R>
+inline void launch_down_kernel(
+    sycl::queue& q, const uint8_t* W_down, size_t exp_bytes_down, const float* act_in, float* out,
+    const Dsv41DownScalarPack36& spack, int n_groups, size_t rb, int E, int FF, const DeviceLut* lut,
+    bool uniform_cnt) {
+    const LayoutR layout(rb, E, n_groups, R);
+    iquant_detail::launch_nd(q, layout.jobs, Dsv41LeanDownHitsKernel<T, MaxCnt, R>{
+        {}, W_down, exp_bytes_down, act_in, out, spack, E, FF, layout, lut, uniform_cnt});
+}
+
+template<uint32_t T>
+inline constexpr bool type_cell_on(Pass pass, int max_cnt) noexcept {
+    return w22l_supported_format(T) ? w22l_cell_promoted(T, pass, max_cnt) : cell_promoted(T, pass, max_cnt);
+}
+
 template<uint32_t T, int MaxCnt>
 inline bool launch_gate_up_cell(
     sycl::queue& q, const uint8_t* W_gate, size_t exp_bytes_gate, const uint8_t* W_up, size_t exp_bytes_up,
     const float* X, float* act_out, const Dsv41GateUpScalarPack36& spack, int n_groups, size_t rb, int FF, int K,
     float clamp_limit, const DeviceLut* lut, bool uniform_cnt) {
-    if constexpr (!cell_promoted(T, Pass::gate_up, MaxCnt)) {
+    if constexpr (!type_cell_on<T>(Pass::gate_up, MaxCnt)) {
         (void)q; (void)W_gate; (void)exp_bytes_gate; (void)W_up; (void)exp_bytes_up; (void)X; (void)act_out;
         (void)spack; (void)n_groups; (void)rb; (void)FF; (void)K; (void)clamp_limit; (void)lut; (void)uniform_cnt;
         return false;
     } else {
-        constexpr int R = cell_rows_per_sg(T, Pass::gate_up, MaxCnt);
-        const LayoutR layout(rb, FF, n_groups, R);
-        iquant_detail::launch_nd(q, layout.jobs, Dsv41LeanGateUpHitsKernel<T, MaxCnt, R>{
-            {}, W_gate, W_up, exp_bytes_gate, exp_bytes_up, X, act_out, spack, FF, K, clamp_limit, layout, lut,
-            uniform_cnt});
+        constexpr int R = any_cell_rows_per_sg(T, Pass::gate_up, MaxCnt);
+        launch_gate_up_kernel<T, MaxCnt, R>(q, W_gate, exp_bytes_gate, W_up, exp_bytes_up, X, act_out, spack,
+                                            n_groups, rb, FF, K, clamp_limit, lut, uniform_cnt);
         return true;
     }
 }
@@ -407,15 +526,14 @@ inline bool launch_down_cell(
     sycl::queue& q, const uint8_t* W_down, size_t exp_bytes_down, const float* act_in, float* out,
     const Dsv41DownScalarPack36& spack, int n_groups, size_t rb, int E, int FF, const DeviceLut* lut,
     bool uniform_cnt) {
-    if constexpr (!cell_promoted(T, Pass::down, MaxCnt)) {
+    if constexpr (!type_cell_on<T>(Pass::down, MaxCnt)) {
         (void)q; (void)W_down; (void)exp_bytes_down; (void)act_in; (void)out; (void)spack;
         (void)n_groups; (void)rb; (void)E; (void)FF; (void)lut; (void)uniform_cnt;
         return false;
     } else {
-        constexpr int R = cell_rows_per_sg(T, Pass::down, MaxCnt);
-        const LayoutR layout(rb, E, n_groups, R);
-        iquant_detail::launch_nd(q, layout.jobs, Dsv41LeanDownHitsKernel<T, MaxCnt, R>{
-            {}, W_down, exp_bytes_down, act_in, out, spack, E, FF, layout, lut, uniform_cnt});
+        constexpr int R = any_cell_rows_per_sg(T, Pass::down, MaxCnt);
+        launch_down_kernel<T, MaxCnt, R>(q, W_down, exp_bytes_down, act_in, out, spack, n_groups, rb, E, FF, lut,
+                                         uniform_cnt);
         return true;
     }
 }
@@ -436,6 +554,8 @@ inline bool dispatch_promoted_type(uint32_t wtype, Fn fn) {
         case GGML_IQ2_XS:  return fn.template operator()<GGML_IQ2_XS>();
         case GGML_IQ2_S:   return fn.template operator()<GGML_IQ2_S>();
         case GGML_IQ3_XXS: return fn.template operator()<GGML_IQ3_XXS>();
+        case GGML_IQ1_S:   return fn.template operator()<GGML_IQ1_S>();
+        case GGML_IQ1_M:   return fn.template operator()<GGML_IQ1_M>();
         default:           return false;
     }
 }
@@ -449,12 +569,13 @@ inline bool try_launch_gate_up_clamp(
     bool group_hits = dsv41_group_expert_hits_enabled(),
     bool uniform_cnt = dsv41_hits_uniform_cnt_enabled()) {
     using namespace dsv41_hits_detail;
-    if (!supported_format(wtype)) return false;
+    const bool w22l = w22l_env_enabled();
+    if (!launch_format(wtype, w22l)) return false;
     if (!dsv41::moe_detail::positive(clamp_limit))
         throw std::invalid_argument("DSV41 invalid routed SwiGLU clamp");
     const size_t rb = validate(q, wtype, X, act_out, pack, n_hits, n_local_experts, FF, K, M, true);
     const auto gpack = make_grouped_hit_pack(pack, n_hits, group_hits);
-    if (!cell_promoted(wtype, Pass::gate_up, gpack.max_group_len)) return false;
+    if (!any_cell_promoted(wtype, Pass::gate_up, gpack.max_group_len, w22l)) return false;
     const auto spack = make_gate_up_scalar_pack(gpack, n_hits);
     check_bank(W_gate, exp_bytes_gate, n_local_experts, rb, act_out, n_hits, FF);
     check_bank(W_up, exp_bytes_up, n_local_experts, rb, act_out, n_hits, FF);
@@ -476,7 +597,8 @@ inline bool try_launch_down_scale(
     bool uniform_cnt = dsv41_hits_uniform_cnt_enabled(),
     const uint16_t* out_slots = nullptr, int out_rows = 0) {
     using namespace dsv41_hits_detail;
-    if (!supported_format(wtype)) return false;
+    const bool w22l = w22l_env_enabled();
+    if (!launch_format(wtype, w22l)) return false;
     const size_t rb = validate(q, wtype, act_in, out, pack, n_hits, n_local_experts, E, FF, n_hits, false);
     const int effective_out_rows = out_slots ? out_rows : n_hits;
     if (effective_out_rows < n_hits)
@@ -497,7 +619,7 @@ inline bool try_launch_down_scale(
         }
     }
     const auto gpack = make_grouped_hit_pack(pack, n_hits, group_hits);
-    if (!cell_promoted(wtype, Pass::down, gpack.max_group_len)) return false;
+    if (!any_cell_promoted(wtype, Pass::down, gpack.max_group_len, w22l)) return false;
     const auto spack = make_down_scalar_pack(gpack, n_hits, out_slots);
     check_bank(W_down, exp_bytes_down, n_local_experts, rb, out, effective_out_rows, E);
     const auto* lut = iquant_detail::device_lut(q);

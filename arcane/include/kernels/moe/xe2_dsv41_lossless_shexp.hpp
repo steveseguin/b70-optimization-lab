@@ -168,6 +168,98 @@ struct Dsv41LosslessDualShexpKernel {
         }
     }
 };
+
+template<int M, int R, int WG_SG>
+struct Dsv41LosslessShexpSlmDecodeKernel {
+    static_assert(shexp_sg == 16 && M >= 1 && M <= 8);
+    static_assert(R == 1 || R == 2 || R == 4);
+    static_assert(WG_SG == 16 || WG_SG == 32);
+    static_assert(ff % (WG_SG * R) == 0 && M * 256 * sizeof(float) <= 8192);
+    static constexpr int WG = WG_SG * shexp_sg;
+    static constexpr int STAGE_F4 = M * 64;
+    const uint8_t *gate, *up;
+    const float* x;
+    float* out;
+    float limit;
+    sycl::local_accessor<sycl::float4, 1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return RawGemv<M>{}.get(tag); }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int lid = it.get_local_linear_id();
+        const int row0 = (it.get_group(0) * WG_SG + sg.get_group_linear_id()) * R;
+        const uint8_t* rows[2][R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            rows[0][r] = gate + size_t(row0 + r) * row_bytes;
+            rows[1][r] = up + size_t(row0 + r) * row_bytes;
+        }
+        float acc[2][R][M]{};
+        const int lsel = (lane >> 3) * 16 + (lane & 7);
+#pragma nounroll
+        for (int b = 0; b < blocks; ++b) {
+#pragma unroll
+            for (int e = lid; e < STAGE_F4; e += WG) {
+                const int m = e >> 6, c = e & 63;
+                slm[e] = load<F4>(x + size_t(m) * k + size_t(b * 256 + c * 4));
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            LaneBlock lb[2][R];
+#pragma unroll
+            for (int n = 0; n < 2; ++n)
+#pragma unroll
+                for (int r = 0; r < R; ++r) lb[n][r] = LaneBlock::read(rows[n][r] + b * 176, lane);
+            auto step = [&]<int J>() {
+                Quartet qw[2][R];
+#pragma unroll
+                for (int n = 0; n < 2; ++n)
+#pragma unroll
+                    for (int r = 0; r < R; ++r) qw[n][r] = lb[n][r].template unpack<J>();
+                const int sbase = (J / 2) * 32 + (J % 2) * 8 + lsel;
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    const F4 v = load<F4>(&slm[m * 64 + sbase]);
+                    const float sum = v[0] + v[1] + v[2] + v[3];
+#pragma unroll
+                    for (int n = 0; n < 2; ++n)
+#pragma unroll
+                        for (int r = 0; r < R; ++r) acc[n][r][m] = qw[n][r].update(acc[n][r][m], v, sum);
+                }
+            };
+            step.template operator()<0>(); step.template operator()<1>();
+            step.template operator()<2>(); step.template operator()<3>();
+            if (b + 1 < blocks) it.barrier(sycl::access::fence_space::local_space);
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float gv = 0.0f, uv = 0.0f;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float g = sycl::reduce_over_group(sg, acc[0][r][m], sycl::plus<float>()) + 0.0f;
+                const float u = sycl::reduce_over_group(sg, acc[1][r][m], sycl::plus<float>()) + 0.0f;
+                gv = lane == r ? g : gv;
+                uv = lane == r ? u : uv;
+            }
+            if (lane < R) {
+                const float gg = sycl::fmin(gv, limit);
+                const float uu = sycl::fmax(-limit, sycl::fmin(uv, limit));
+                out[size_t(m) * ff + row0 + lane] = (gg / (1.0f + sycl::exp(-gg))) * uu;
+            }
+        }
+    }
+};
+
+template<int M, int R, int WG_SG>
+inline void submit_w22l_shexp(sycl::queue& q, const uint8_t* gate, const uint8_t* up,
+                              const float* x, float* out, float limit) {
+    using Kernel = Dsv41LosslessShexpSlmDecodeKernel<M, R, WG_SG>;
+    prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::float4, 1> slm(size_t(Kernel::STAGE_F4), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(ff / R) * shexp_sg, size_t(Kernel::WG)),
+                       Kernel{gate, up, x, out, limit, slm});
+    }));
+}
 #endif
 } // namespace detail
 

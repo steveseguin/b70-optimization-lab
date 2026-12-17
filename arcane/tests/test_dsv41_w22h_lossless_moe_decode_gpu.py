@@ -70,6 +70,7 @@ def scratch_env(directory):
     env = dict(os.environ, TMPDIR=str(directory))
     env.pop("ONEAPI_DEVICE_SELECTOR", None)
     env.pop(ENV_FLAG, None)
+    env["B70_DSV41_LOSSLESS_HITS_DEC_W22L"] = "0"
     return env
 
 
@@ -130,9 +131,11 @@ def audit_aot(exe):
         if m:
             if sizes.get("slm_size", 0) > 16384:
                 problems.append(f"slm_size={sizes['slm_size']}>16384")
-            wname = GGML_NAME.get(int(m.group(2)), m.group(2))
+            wtype_id = int(m.group(2))
+            wname = GGML_NAME.get(wtype_id, str(wtype_id))
             pname = "gate_up" if m.group(1) == "GateUp" else "down"
-            lean.add((wname, pname, int(m.group(3)), int(m.group(4))))
+            if wtype_id in GGML_NAME:
+                lean.add((wname, pname, int(m.group(3)), int(m.group(4))))
         if name in seen:
             continue
         seen.add(name)

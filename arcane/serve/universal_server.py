@@ -1722,7 +1722,7 @@ class NativeEngineTokenizer:
         self.worker = worker
         self.cpu_helper: NativeTokenizerSidecar | None = None
         self.pieces: list[bytes] = worker.load_vocab_pieces()
-        self._short_cache: dict[tuple[str, bool], tuple[int, ...]] = {}
+        self._short_cache: dict[tuple[str, bool, str | None], tuple[int, ...]] = {}
         self._short_cache_lock = threading.Lock()
         # Pre-encode standalone UTF-8 pieces as JSON strings once at startup (zero per-token json.dumps!).
         _enc_str = json.encoder.encode_basestring
@@ -1743,11 +1743,12 @@ class NativeEngineTokenizer:
         text: str,
         parse_special: bool = True,
         worker: "EngineWorker | None" = None,
+        *, framing: str | None = None,
     ) -> list[int]:
         if not text:
             return []
         if len(text) <= 64:
-            key = (text, parse_special)
+            key = (text, parse_special, framing)
             with self._short_cache_lock:
                 cached = self._short_cache.get(key)
             if cached is not None:
@@ -1775,6 +1776,7 @@ class NativeEngineTokenizer:
         self,
         items: list[tuple[str, bool]],
         worker: "EngineWorker | None" = None,
+        *, framing: str | None = None,
     ) -> list[list[int]]:
         """Encode several (text, parse_special) pieces with ONE hold of the engine pipe (#130).
 
@@ -1790,7 +1792,7 @@ class NativeEngineTokenizer:
             cached = None
             if len(text) <= 64:
                 with self._short_cache_lock:
-                    cached = self._short_cache.get((text, parse_special))
+                    cached = self._short_cache.get((text, parse_special, framing))
             if cached is not None:
                 out[i] = list(cached)
             else:
@@ -1807,7 +1809,7 @@ class NativeEngineTokenizer:
             for i, ids in zip(misses, encoded):
                 out[i] = ids
                 if len(items[i][0]) <= 64:
-                    new_short[items[i]] = tuple(ids)
+                    new_short[(*items[i], framing)] = tuple(ids)
             if new_short:
                 with self._short_cache_lock:
                     for key, ids in new_short.items():
@@ -2946,6 +2948,18 @@ def _format_deepseek41_segments(
     return [s for s in segs if s[0]], [_DS41_EOS], started_in_think
 
 
+QWEN35_ARCHS = ("qwen35", "qwen35moe")
+QWEN35_CHAT_FRAMINGS = ("preserve", "official_trim")
+
+
+def _qwen35_chat_framing(value: str) -> str:
+    # argparse checks choices on CLI options, but only applies type to string defaults from the environment.
+    if value not in QWEN35_CHAT_FRAMINGS:
+        raise argparse.ArgumentTypeError(
+            f"invalid framing {value!r}, expected preserve or official_trim (env B70_QWEN35_CHAT_FRAMING)")
+    return value
+
+
 def format_chat_segments(
     arch: str,
     messages: list[dict[str, Any]],
@@ -2953,13 +2967,14 @@ def format_chat_segments(
     enable_thinking: bool = False,
     reasoning_effort: str | None = None,
     preserve_thinking: bool = True,
+    qwen35_chat_framing: str = "preserve",
 ) -> tuple[list[tuple[str, bool]], list[str], bool]:
     """Build architecture-accurate (segment_text, allow_special) pairs + stop strings + started_in_think.
 
     Keeping structural markers (allow_special=True) separate from message bodies (allow_special=False)
     prevents prompt injection via control tokens inside user content.
     qwen4exp follows the official Qwen4 chat_template.jinja; reasoning_effort (off|low|high|xhigh) wins over
-    enable_thinking (True -> high, False -> off) there. The other architectures ignore both new arguments.
+    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing.
     """
     low = f"{arch} {model_name}".lower()
     segs: list[tuple[str, bool]] = []
@@ -3037,12 +3052,17 @@ def format_chat_segments(
         segs.append(("model\n", False))
         return segs, ["<turn|>", "<eos>"], False
 
-    if arch in ("qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe") and "deepseek" not in low:
+    if arch in ("qwen2", "qwen3", "qwen3moe", *QWEN35_ARCHS) and "deepseek" not in low:
+        trim = arch in QWEN35_ARCHS and _qwen35_chat_framing(qwen35_chat_framing) == "official_trim"
         for m in messages:
             role = str(m.get("role") or "user")
             if role == "developer":
                 role = "system"
             content = _msg_text(m)
+            # Trim the rendered body once, leaving internal image/tool placeholders and payloads intact.
+            # Keep the role and body as distinct E0 records: BPE can merge adjacent newlines (#284).
+            if trim and role in ("system", "user", "assistant"):
+                content = content.strip()
             segs.append(("<|im_start|>", True))
             segs.append((f"{role}\n", False))
             segs.append((content, False))
@@ -3051,7 +3071,7 @@ def format_chat_segments(
         segs.append(("<|im_start|>", True))
         segs.append(("assistant\n", False))
         started_in_think = False
-        if arch in ("qwen35", "qwen35moe"):
+        if arch in QWEN35_ARCHS:
             if enable_thinking:
                 segs.append(("<think>", True))
                 segs.append(("\n", False))
@@ -3122,25 +3142,29 @@ def format_chat_prompt(
     enable_thinking: bool = False,
     reasoning_effort: str | None = None,
     preserve_thinking: bool = True,
+    qwen35_chat_framing: str = "preserve",
 ) -> tuple[str, list[str]]:
     """Clean, architecture-accurate flat chat prompt formatter (zero jinja2 dependency)."""
     segs, stops, _ = format_chat_segments(arch, messages, model_name, enable_thinking=enable_thinking,
-                                          reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking)
+                                          reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+                                          qwen35_chat_framing=qwen35_chat_framing)
     return "".join(t for t, _ in segs), stops
 
 
-def encode_chat_segments(tok: Any, segs: list[tuple[str, bool]], worker: Any = None) -> list[int]:
+def encode_chat_segments(tok: Any, segs: list[tuple[str, bool]], worker: Any = None, *,
+                         framing: str | None = None) -> list[int]:
     ids: list[int] = []
     if (worker is not None and isinstance(tok, NativeEngineTokenizer)
             and callable(getattr(worker, "encode_texts", None))):
         # One engine-pipe transaction for the whole prompt (#130), in segment order.
-        for part in tok.encode_many([(text, allow_special) for text, allow_special in segs if text], worker=worker):
+        for part in tok.encode_many([(text, allow_special) for text, allow_special in segs if text],
+                                    worker=worker, framing=framing):
             ids.extend(part)
         return ids
     for text, allow_special in segs:
         if text:
-            if worker is not None and isinstance(tok, NativeEngineTokenizer):
-                ids.extend(tok.encode(text, parse_special=allow_special, worker=worker))
+            if isinstance(tok, NativeEngineTokenizer):
+                ids.extend(tok.encode(text, parse_special=allow_special, worker=worker, framing=framing))
             else:
                 ids.extend(tok.encode(text, parse_special=allow_special))
     return ids
@@ -4470,7 +4494,7 @@ def _picture_ids(engine: Any, reply: list[bytes], key: int, what: str) -> list[i
     return list(range(first, first + rows))
 
 
-def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int]) -> list[int]:
+def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int], *, framing: str | None = None) -> list[int]:
     arch = getattr(engine, "arch", "")
     if arch == "gemma4":
         begin, finish = "<|image>", "<image|>"
@@ -4481,8 +4505,8 @@ def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int]) -> list[int]:
         begin, finish = "<|image_start|>", "<|image_end|>"
     else:
         return pic_ids
-    start = encode_chat_segments(tok, [(begin, True)], worker=engine)
-    end = encode_chat_segments(tok, [(finish, True)], worker=engine)
+    start = encode_chat_segments(tok, [(begin, True)], worker=engine, framing=framing)
+    end = encode_chat_segments(tok, [(finish, True)], worker=engine, framing=framing)
     if len(start) != 1 or len(end) != 1:
         if arch in ("lfm2", "lfm2moe", "lfm3"):
             # A future LFM3 vocab without single-ID image delimiters takes the bare picture rows.
@@ -4495,17 +4519,17 @@ def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int]) -> list[int]:
     return start + pic_ids + end
 
 
-def _encode_image_segments(tok, segs, engine, images):
+def _encode_image_segments(tok, segs, engine, images, *, framing: str | None = None):
     marker_pattern = re.compile("(" + "|".join(map(re.escape, images)) + ")")
     ids = []
     seen = set()
     for text, special in segs:
         for fragment in marker_pattern.split(text):
             if fragment in images:
-                ids.extend(_wrap_vision_ids(tok, engine, _register_image(engine, images[fragment])))
+                ids.extend(_wrap_vision_ids(tok, engine, _register_image(engine, images[fragment]), framing=framing))
                 seen.add(fragment)
             elif fragment:
-                ids.extend(encode_chat_segments(tok, [(fragment, special)], worker=engine))
+                ids.extend(encode_chat_segments(tok, [(fragment, special)], worker=engine, framing=framing))
     if len(seen) != len(images):
         raise ChatRequestError("The chat template did not preserve every image position")
     return ids
@@ -6200,12 +6224,12 @@ class ReplicaPool:
             return all(self._retired(replica) for replica in self.replicas)
 
     @staticmethod
-    def _prefix_keys(ids: list[int], ends: set[int]) -> list[tuple[int, bytes]]:
+    def _prefix_keys(ids: list[int], ends: set[int], framing: str | None = None) -> list[tuple[int, bytes]]:
         """Hash cumulative token blocks in one pass, outside the pool lock."""
         if not ends:
             return []
         tokens = memoryview(array("i", ids))
-        digest = hashlib.blake2b(digest_size=16)
+        digest = hashlib.blake2b(digest_size=16, person=(framing or "").encode("ascii"))
         keys = []
         start = 0
         for end in sorted(ends):
@@ -6214,7 +6238,7 @@ class ReplicaPool:
             start = end
         return keys
 
-    def remember_prompt(self, replica: ReplicaWorker, prompt_ids: list[int]) -> None:
+    def remember_prompt(self, replica: ReplicaWorker, prompt_ids: list[int], *, framing: str | None = None) -> None:
         if not prompt_ids or len(self.replicas) == 1:
             return
         # Keep the exact end even for a partial block. Sample longer prompts at
@@ -6222,7 +6246,7 @@ class ReplicaPool:
         step = self._BLOCK_TOKENS
         while step * 64 < len(prompt_ids):
             step *= 2
-        keys = self._prefix_keys(prompt_ids, {*range(step, len(prompt_ids), step), len(prompt_ids)})
+        keys = self._prefix_keys(prompt_ids, {*range(step, len(prompt_ids), step), len(prompt_ids)}, framing)
         with self.lock:
             for key in keys:
                 replica.prefixes[key] = None
@@ -6231,14 +6255,14 @@ class ReplicaPool:
                     replica.prefixes.popitem(last=False)
 
     def acquire(self, prompt_ids: list[int] | None = None, *,
-                current: ReplicaWorker | None = None) -> ReplicaWorker:
+                current: ReplicaWorker | None = None, framing: str | None = None) -> ReplicaWorker:
         """Acquire or atomically transfer the reservation used for native tokenization."""
         keys = []
         if prompt_ids and len(self.replicas) > 1:
             # Include previous partial blocks so a growing turn can match them.
             with self.lock:
                 ends = {n for r in self.replicas for n, _ in r.prefixes if n <= len(prompt_ids)}
-            keys = self._prefix_keys(prompt_ids, ends)
+            keys = self._prefix_keys(prompt_ids, ends, framing)
 
         def rank(r: ReplicaWorker) -> tuple[int, int, int, int]:
             load = r.in_flight - int(r is current)
@@ -7496,6 +7520,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ple", default="", help="Optional secondary shard / PLE GGUF path")
     ap.add_argument("--mtp-weights", help="Qwen4 layer 40 drafter override (GGUF, safetensors file, or shard directory; defaults to B70_MTP_WEIGHTS)")
     ap.add_argument("--model-name", default="b70-model")
+    ap.add_argument("--qwen35-chat-framing", choices=QWEN35_CHAT_FRAMINGS, type=_qwen35_chat_framing,
+                    default=os.environ.get("B70_QWEN35_CHAT_FRAMING", "preserve"),
+                    help="Qwen3.5 Python fallback only: preserve whitespace or trim rendered message bodies "
+                         "(B70_QWEN35_CHAT_FRAMING, default preserve)")
     ap.add_argument("--card", type=int, default=0)
     ap.add_argument("--cards", default="", help="Comma-separated card indices for Tensor Parallelism (e.g. 4,5)")
     ap.add_argument("--replicas", type=int, default=1, help="Number of independent data-parallel b70_engine replicas")
@@ -8277,9 +8305,21 @@ def make_http_handler(
     prefix_cache_max_bytes: int | None = None,
     max_in_flight: int = 0,
     max_live_audio_sessions: int = 2,
+    qwen35_chat_framing: str = "preserve",
 ) -> type[BaseHTTPRequestHandler]:
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
     primary_eng = pool.primary.engine
+    active_framing = (_qwen35_chat_framing(qwen35_chat_framing)
+                      if primary_eng.arch in QWEN35_ARCHS and "deepseek" not in model_name.lower()
+                      and not getattr(primary_eng, "native_text_chat", "") else None)
+
+    def checkpoint_key(session_id: str) -> str:
+        # Keep existing filenames for preserve. The opt-in namespace must fit even a 64-byte session ID.
+        if not session_id or active_framing != "official_trim":
+            return session_id
+        return hashlib.blake2b(session_id.encode("ascii"), digest_size=32,
+                               person=active_framing.encode("ascii")).hexdigest()
+
     if isinstance(tts_helper, str):
         tts_helper = TtsHelper.from_spec(tts_helper) if tts_helper else None
     if cors_origins is None:
@@ -8487,6 +8527,7 @@ def make_http_handler(
                     "slots": primary_eng.slots,
                     "tokenizer": "native-cpu" if tok_mode == "native" and getattr(tok, "on_cpu_helper", False) is True else tok_mode,
                     "tool_dialect": active_dialect,
+                    "qwen35_chat_framing": active_framing,
                     "vision_helper": vision_helper is not None,
                     "audio_helper": bool(audio_helper),
                     "audio_transcription": bool(audio_helper),
@@ -8569,7 +8610,9 @@ def make_http_handler(
                 with primary_eng.lock:
                     if action == "load":
                         primary_eng._reset_locked()
-                    result = primary_eng.pc_command(action, key)
+                    result = primary_eng.pc_command(action, checkpoint_key(key))
+                    if key:
+                        result["id"] = key
             except WorkerError as exc:
                 self._json(503 if isinstance(exc, WorkerUnavailable) else 502,
                            {"error": {"message": str(exc), "type": "server_error"}})
@@ -8868,6 +8911,7 @@ def make_http_handler(
 
             try:
                 is_chat = ollama or anthropic or path == "/v1/chat/completions"
+                framing = active_framing if is_chat else None
                 images: dict[str, Any] = {}
                 if is_chat:
                     messages = req.get("messages", [])
@@ -8985,12 +9029,13 @@ def make_http_handler(
                     else:
                         enable_thinking = json_cmd is None and _resolve_thinking(eng.arch, req, model_name)
                         segs, stop_strs, started_in_think = format_chat_segments(
-                            eng.arch, messages, model_name, enable_thinking=enable_thinking
+                            eng.arch, messages, model_name, enable_thinking=enable_thinking,
+                            qwen35_chat_framing=qwen35_chat_framing,
                         )
                     if not native_chat:
                         segs = tool_prompt.segments(segs)
-                        prompt_ids = (_encode_image_segments(tok, segs, eng, images) if images
-                                      else encode_chat_segments(tok, segs, worker=eng))
+                        prompt_ids = (_encode_image_segments(tok, segs, eng, images, framing=framing) if images
+                                      else encode_chat_segments(tok, segs, worker=eng, framing=framing))
                 else:
                     prompt_str = str(req.get("prompt") or "")
                     if isinstance(tok, NativeEngineTokenizer):
@@ -9009,7 +9054,7 @@ def make_http_handler(
                 # text can move after encoding. Picture IDs belong to one worker.
                 affinity = len(card_groups) > 1 and not images and replica.scheduler is None
                 if affinity and prompt_ids:
-                    replica = pool.acquire(prompt_ids, current=replica)
+                    replica = pool.acquire(prompt_ids, current=replica, framing=framing)
                     eng = replica.engine
                 if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
                     raise UnsupportedInput("JSON constrained decoding is not supported by this replica (json_schema=0)")
@@ -9046,7 +9091,7 @@ def make_http_handler(
                     stop_ids = list(dict.fromkeys(stop_ids))
                 for ss in stop_strs:
                     if isinstance(tok, NativeEngineTokenizer):
-                        enc = tok.encode(ss, parse_special=True, worker=eng)
+                        enc = tok.encode(ss, parse_special=True, worker=eng, framing=framing)
                     else:
                         enc = tok.encode(ss, parse_special=True)
                     if len(enc) == 1 and enc[0] not in stop_ids:
@@ -9066,7 +9111,7 @@ def make_http_handler(
                     elif active_dialect == "deepseek_dsml":
                         markers.append(_DSML)  # each DSML tag is "<" / "</", this token, then plain text
                     for marker in filter(None, markers):
-                        ids = encode_chat_segments(tok, [(marker, True)], worker=eng)
+                        ids = encode_chat_segments(tok, [(marker, True)], worker=eng, framing=framing)
                         if len(ids) == 1 and not tok.piece_bytes(ids[0]):
                             marker_ids[ids[0]] = marker
                 cid = (f"msg_{uuid.uuid4().hex[:24]}" if anthropic
@@ -9123,7 +9168,7 @@ def make_http_handler(
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
                             cancel_event=cancel_ev if replica.scheduler is not None or checkpoint_session else None,
-                            **({"session_id": session_id} if checkpoint_session else {}),
+                            **({"session_id": checkpoint_key(session_id)} if checkpoint_session else {}),
                             on_flush=on_flush, on_prefill=observer if ollama else note_prefill,
                             sampling=sampling, requires_f=is_chat and bool(images), json_cmd=json_cmd,
                         )
@@ -9136,7 +9181,7 @@ def make_http_handler(
                     clock.finish()
                     phase = "respond"
                     if affinity and max_tokens > 0 and sampling is None:
-                        pool.remember_prompt(replica, prompt_ids)
+                        pool.remember_prompt(replica, prompt_ids, framing=framing)
                     if matcher.matched:
                         return consumed, "stop"
                     if matcher.pending:
@@ -9677,6 +9722,7 @@ def main(argv: list[str] | None = None) -> int:
             default_card=args.card,
             strict_params=args.strict_params,
             tool_dialect=args.tool_dialect,
+            qwen35_chat_framing=args.qwen35_chat_framing,
             chat_template=chat_template,
             vision_helper=vision_helper,
             audio_helper=audio_helper,

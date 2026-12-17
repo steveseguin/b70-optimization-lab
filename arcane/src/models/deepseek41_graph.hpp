@@ -2211,7 +2211,9 @@ private:
                 q, w.ptr, x, y, M, w.N, w.K, q5k_decode_exact_order_)) {
             return;
         }
-        if (!balanced_mode_ && !dense_xmx_packed_ && lossless_q5k_mr_ && M >= 1 && M <= 6 &&
+        if (!balanced_mode_ && !dense_xmx_packed_ && lossless_q5k_mr_ &&
+            (M >= 1 && (M <= 6 || dsv41_lossless_q5k::detail::q5k_w22l_multi_cfg(
+                                      w.N, w.K, M, dsv41_lossless_q5k::detail::w22l_env_enabled()).r != 0)) &&
             verify_chunk_cap(M, kVerifyChunkMax) == M && w.type == GGML_Q5_K &&
             w.row_bytes == ggml_row_bytes(GGML_Q5_K, w.K) &&
             dsv41_lossless_q5k::try_launch_dsv41_lossless_q5k_multi_row(q, w.ptr, x, y, M, w.N, w.K)) {
