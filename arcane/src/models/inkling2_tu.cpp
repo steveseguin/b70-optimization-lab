@@ -343,13 +343,14 @@ int32_t NativeInklingEngine::prefill(const std::vector<int32_t>& toks) {
         if (want <= cap && kept <= cap - want) {
             const auto t = clock::now();
             // The file save above captured the exact same committed prompt state.
-            if (saved) impl->snap.st = std::move(*saved);
-            else impl->snap.take(*g, toks);
+            const bool captured = impl->snap.try_take(*g, toks, saved ? &*saved : nullptr);
             const double take_ms = ms_since(t);
             last_prefill.keep_ms += take_ms;
+            if (!captured) return next_tok;
             std::fprintf(stderr, "[b70_engine] snapshot: %zu positions kept (%.1f MiB, %.3f s)\n", toks.size(),
                          double(impl->snap.st.bytes()) / double(1u << 20), take_ms / 1e3);
         } else {
+            ++impl->snap.skipped;
             std::fprintf(stderr, "[b70_engine] snapshot: %zu positions not kept (%.1f MiB%s exceeds INK_SNAP_MAX_MB)\n",
                          toks.size(), double(want) / double(1u << 20), kept ? " with the held cache file" : "");
         }

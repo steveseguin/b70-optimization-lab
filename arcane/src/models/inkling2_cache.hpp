@@ -48,6 +48,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -199,6 +200,27 @@ struct State {
     // among them are checked separately (Inkling2Graph::state_matches).
     bool fits(const std::vector<int32_t>& ids) const {
         return held() && ids.size() >= tokens.size() && std::equal(tokens.begin(), tokens.end(), ids.begin());
+    }
+};
+
+enum class CaptureMode { strict, automatic };
+
+// Keep the candidate private until every copy and the logits check have succeeded.
+// Only these host allocations may fail softly for an automatic snapshot.
+struct CaptureBuffers {
+    State st;
+    PageAlignedBuffer<float> local;
+    PageAlignedBuffer<uint16_t> part;
+
+    void reserve(const std::vector<int32_t>& tokens, const std::vector<PictureSlot>& pictures, size_t part_halfs) {
+        st.tokens = tokens;
+        st.pictures = pictures;
+        st.logits.resize(size_t(st.h.vocab));
+        st.conv.resize(size_t(st.h.applications * st.h.conv_stride));
+        local.resize(st.conv.count);
+        st.kv.resize(st.kv_halfs());
+        part.resize(part_halfs);
+        st.taps.resize(size_t(st.h.tap_count * st.h.fcat));
     }
 };
 
@@ -571,19 +593,34 @@ inline void value_scatter(sycl::queue& q, const uint16_t* rows, int kd, int vld,
 #endif // B70_SHARED_HOST_ONLY
 
 // ---- In-memory snapshot ----------------------------------------------------------------------------------------
-// take() after a prompt keeps the state in host memory; a later request that fits() (the same tokens, the same
+// try_take() after a prompt keeps the state in host memory; a later request that fits() (the same tokens, the same
 // picture rows) restores it and reads only its remaining tokens. INK_SNAP=0: never taken (an explicitly loaded cache
 // file is held apart from it and consulted either way).
 template <class Graph> struct Snapshot {
     State st;
+    size_t accepted = 0, skipped = 0;
     bool on = [] {
         const char* v = std::getenv("INK_SNAP");
         return !(v && *v && std::atoi(v) == 0);
     }();
-    void take(Graph& g, const std::vector<int32_t>& ids) {
-        st = State{};
-        if (!on || g.current_pos() <= 0 || size_t(g.current_pos()) > ids.size()) return;
-        st = g.capture_state(std::vector<int32_t>(ids.begin(), ids.begin() + g.current_pos()));
+    bool try_take(Graph& g, const std::vector<int32_t>& ids, State* saved = nullptr) {
+        if (!on) return false;
+        clear();  // release the previous prefix before reserving its replacement
+        if (saved) {
+            st = std::move(*saved);
+        } else if constexpr (requires { g.capture_state(ids, CaptureMode::automatic); }) {
+            st = g.capture_state(ids, CaptureMode::automatic);
+            if (!st.held()) {
+                ++skipped;
+                std::fprintf(stderr, "[b70_engine] snapshot: skipped (%zu positions, host reservation failed)\n",
+                             ids.size());
+                return false;
+            }
+        } else {
+            st = g.capture_state(ids);  // graphs without a separate reservation phase remain strict
+        }
+        ++accepted;
+        return true;
     }
     bool fits(const Graph& g, const std::vector<int32_t>& ids) const { return st.fits(ids) && g.state_matches(st, ids); }
     // The next token after the held prefix (the graph is then at st.h.n positions).

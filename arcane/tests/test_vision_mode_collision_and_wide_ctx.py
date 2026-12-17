@@ -252,7 +252,7 @@ struct Wide {
     bool json_active() const { return false; }
     int wide_slots = 4, max_ctx = 262144, top_k = 2048, kpool = 4, slot_ctx = 0;
     bool qsa_can_trigger = false;
-    static constexpr int MAX_WIDE_SLOTS = 32;
+    static constexpr int MAX_WIDE_SLOTS = 64;
     std::vector<int> slot_token_history[MAX_WIDE_SLOTS];
     void require_valid_weight_layout() {}
     bool wide_spec_layout() const { return false; }
@@ -296,11 +296,20 @@ void test_wide() {
     check("8192", 32768, 8192, 2);
     check("16384", 32768, 16384, 32);
     check("16384", 8192, 8192);
-    check("262144", 262144, 131072);
+    // Issue #499: no 131072 cap; honored up to max_ctx (262144 native, 1M YaRN), clamped above it.
+    check("262144", 262144, 262144);
+    check("262144", 262144, 262144, 8);
+    check("524288", 524288, 524288, 8);
+    check("1048576", 1048576, 1048576, 8);
+    check("1048576", 1048576, 1048576, 2);
+    check("1048576", 262144, 262144, 8);
+    check("524288", 262144, 262144, 64);
+    check("131073", 262144, 131073);
+    check(nullptr, 1048576, 2048, 8);
     check("8192", 32768, 32768, 1);
     check(nullptr, 2051, 2051, 1);
     check(nullptr, 2052, 2052, 1);
-    for (const char* bad : {"0", "-1", "abc", "", "8192x", "2147483648"}) {
+    for (const char* bad : {"0", "-1", "abc", "", "8192x", "2147483648", "+8192", " 8192", "8192 ", "1e6", "1048576.0", "99999999999"}) {
         setenv(name, bad, 1);
         try { Wide{}.configure_slot_context(); assert(false); }
         catch (const std::invalid_argument& e) { assert(std::string_view(e.what()).find(name) != std::string_view::npos); }
@@ -335,7 +344,7 @@ def test_vision_mode_collision_and_wide_ctx():
             (Path(tmp) / f"{n}.rgb.changed").write_bytes(raw[:-1] + b"\x01")
         exe = Path(tmp) / "test"
         subprocess.run(shlex.split(os.environ.get("CXX", "g++")) + [
-            "-std=c++20", "-Wall", "-Wextra", "-Werror", "-DB70_SHARED_HOST_ONLY",
+            "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-DB70_SHARED_HOST_ONLY",
             f"-I{MODELS}", f"-I{ARCANE / 'include/runtime'}", f"-I{ARCANE / 'include/loaders'}",
             "-x", "c++", "-", "-o", str(exe)], input=harness(), text=True, check=True)
         subprocess.run([str(exe)], cwd=tmp, env={**os.environ, "B70_VIT_FAST_FP16": "auto"}, check=True)

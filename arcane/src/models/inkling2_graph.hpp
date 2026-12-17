@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <sstream>
 #include <string>
@@ -968,7 +969,7 @@ class Inkling2Rank {
     }
 
     // Drain every rank queue that received a submission before freeing local host staging; rethrow first error.
-    static void wait_submitted(const std::vector<Inkling2Rank*>& rs, size_t n_submitted, std::exception_ptr first_err = {}) {
+    static void wait_submitted(std::span<Inkling2Rank* const> rs, size_t n_submitted, std::exception_ptr first_err = {}) {
         for (size_t r = 0; r < n_submitted; ++r) {
             try {
                 rs[r]->dc.q.wait_and_throw();
@@ -2030,16 +2031,20 @@ class Inkling2Rank {
     size_t state_scratch_halfs() const { return size_t(4) * size_t(batch) * block_width * 2; }
     // Positions per host transfer piece of kv_rows / kv_load: the host scratch `part` is at most this many rows.
     static constexpr int state_piece = 4096;
+    // Split heads reuse a single piece for K and V. Whole rows go directly to the state.
+    size_t kv_part_halfs(int il, int n) const {
+        if (!split_layer[size_t(physical_of(il))] || nkv == kv_heads) return 0;
+        return size_t(std::min(n, state_piece)) * size_t(nkv * head_width);
+    }
     // Positions [p0, p0 + n) of application il's caches as one-card rows [n][kv_width] (this rank's columns of them),
-    // in pieces of state_piece positions; part: host scratch the caller keeps alive (resized here).
+    // in pieces of state_piece positions. The caller reserves part before the first device copy.
     void kv_rows(int il, int p0, int n, uint16_t* krows, uint16_t* vrows, PageAlignedBuffer<uint16_t>& part) {
         const auto& h = history[size_t(il)];
         const bool split = split_layer[size_t(physical_of(il))];
         const int kd = (split ? nkv : kv_heads) * head_width, c0 = split ? kvh0 * head_width : 0;
         auto& q = dc.q;
         auto* scratch = reinterpret_cast<uint16_t*>(bs.loop_messages);
-        if (kd != kv_width && part.count < size_t(std::min(n, state_piece)) * size_t(kd))
-            part.resize(size_t(std::min(n, state_piece)) * size_t(kd));
+        if (part.count < kv_part_halfs(il, n)) throw std::logic_error("Inkling state: short KV transfer scratch");
         ink_state::DrainOnThrow drain(q);   // after part: an unwinding copy finishes before part can be freed
         for (int f0 = 0; f0 < n; f0 += state_piece) {
             const int pn = std::min(state_piece, n - f0);
@@ -2994,8 +2999,8 @@ class Inkling2Graph final : public ModelGraph {
     }
     // Row r of the last head, assembled from the ranks' vocabulary slices into caller-provided 4 KiB-aligned staging.
     void copy_logits_row(int r, float* dst) {
-        std::vector<Inkling2Rank*> submitted;
-        submitted.reserve(ranks.size());
+        std::array<Inkling2Rank*, ink2_tp::max_ranks> submitted{};
+        size_t count = 0;
         std::exception_ptr first_err;
         try {
             for (auto& rk : ranks) {
@@ -3003,12 +3008,12 @@ class Inkling2Graph final : public ModelGraph {
                 if (n <= 0) continue;
                 rk->dc.q.memcpy(dst + rk->head_first, rk->logits_buf + size_t(r) * rk->head_rows,
                                 size_t(n) * sizeof(float));
-                submitted.push_back(rk.get());
+                submitted[count++] = rk.get();
             }
         } catch (...) {
             first_err = std::current_exception();
         }
-        Inkling2Rank::wait_submitted(submitted, submitted.size(), first_err);
+        Inkling2Rank::wait_submitted(submitted, count, first_err);
     }
     std::vector<float> logits_row(int r) {
         PageAlignedBuffer<float> staged;
@@ -3517,7 +3522,8 @@ public:
     }
     // The state after the tokens read so far (tokens: exactly those, current_pos() of them) once the last step
     // computed its logits row (a prompt's last chunk, a one-row step, or accept()).
-    ink_state::State capture_state(const std::vector<int32_t>& tokens) {
+    ink_state::State capture_state(const std::vector<int32_t>& tokens,
+                                   ink_state::CaptureMode mode = ink_state::CaptureMode::strict) {
         using R = Inkling2Rank;
         if (!usable || checked_rows) throw std::logic_error("Inkling state: finish the step (accept the checked rows) first");
         if (logits_selection_active()) throw std::logic_error("Inkling prefix states require unconstrained greedy selection");
@@ -3528,48 +3534,46 @@ public:
         if (const std::string err = ink_state::tokens_error(tokens, fed_pictures, uint64_t(vocab)); !err.empty())
             throw std::invalid_argument("Inkling state: " + err + " (the tokens must be the positions read)");
         wait_all();
-        ink_state::State st;
+        ink_state::CaptureBuffers buffers;
+        auto& st = buffers.st;
         st.h = state_header();
         st.h.next = committed_next;
-        st.tokens = tokens;
-        st.pictures = fed_pictures;
-        ink_state::DrainOnThrow drain(all_queues());   // after st: an unwinding copy finishes before st is freed
+        size_t part_halfs = 0;
+        for (int il = 0; il < R::applications; ++il)
+            for (const auto& rk : ranks)
+                part_halfs = std::max(part_halfs, rk->kv_part_halfs(il, int(st.h.count[il])));
+        try {
+            buffers.reserve(tokens, fed_pictures, part_halfs);
+        } catch (const std::bad_alloc&) {
+            if (mode == ink_state::CaptureMode::automatic) return {};
+            throw;
+        }
+        // No heap allocation for queue bookkeeping. Drain before any host buffer is freed on error.
+        std::array<std::optional<ink_state::DrainOnThrow>, ink2_tp::max_ranks> drains;
+        for (size_t i = 0; i < devs.size(); ++i) drains[i].emplace(devs[i].q);
         // Copy directly into the aligned state buffer; no transient assembled row or host recopy.
-        st.logits.resize(size_t(vocab));
         copy_logits_row(last_row, st.logits.data());
         if (ink_state::argmax_row(st.logits.data(), st.logits.count) != committed_next)
             throw std::logic_error("Inkling state: the committed token is not the arg-max of the kept logits row");
-        st.conv.resize(conv_all);
-        {
-            PageAlignedBuffer<float> local;
-            local.resize(conv_all);
-            ink_state::DrainOnThrow drain_local(all_queues());
-            for (auto& rk : ranks) {
-                ink_state::copy_wait(rk->dc.q, local.data(), rk->bs.conv[rk->block_parity], conv_all * sizeof(float));
-                rk->conv_to_canonical(local.data(), st.conv.data(), rk->rank == 0);
-            }
+        for (auto& rk : ranks) {
+            ink_state::copy_wait(rk->dc.q, buffers.local.data(), rk->bs.conv[rk->block_parity], conv_all * sizeof(float));
+            rk->conv_to_canonical(buffers.local.data(), st.conv.data(), rk->rank == 0);
         }
-        st.kv.resize(st.kv_halfs());
-        {
-            PageAlignedBuffer<uint16_t> part;   // kv_rows sizes it (at most Inkling2Rank::state_piece positions)
-            ink_state::DrainOnThrow drain_part(all_queues());
-            for (int il = 0; il < R::applications; ++il) {
-                const int cnt = int(st.h.count[il]);
-                uint16_t* krows = st.kv.data() + st.kv_offset(il);
-                for (auto& rk : ranks)
-                    if (rk->rank == 0 || rk->split_layer[size_t(R::physical_of(il))])
-                        rk->kv_rows(il, position - cnt, cnt, krows, krows + size_t(cnt) * R::kv_width, part);
-            }
+        for (int il = 0; il < R::applications; ++il) {
+            const int cnt = int(st.h.count[il]);
+            uint16_t* krows = st.kv.data() + st.kv_offset(il);
+            for (auto& rk : ranks)
+                if (rk->rank == 0 || rk->split_layer[size_t(R::physical_of(il))])
+                    rk->kv_rows(il, position - cnt, cnt, krows, krows + size_t(cnt) * R::kv_width, buffers.part);
         }
         if (const int tc = int(st.h.tap_count)) {
             auto& d = r0();
-            st.taps.resize(size_t(tc) * ink_df2::FCAT);
             ink_state::slot_runs(position - tc, position, ink_df2::WIN - 1, [&](int64_t sl, int64_t first, int64_t cnt) {
                 ink_state::copy_wait(d.dc.q, st.taps.data() + size_t(first) * ink_df2::FCAT,
                                      d.tap_ring + size_t(sl) * ink_df2::FCAT, size_t(cnt) * ink_df2::FCAT * sizeof(float));
             });
         }
-        return st;
+        return std::move(st);
     }
     // Starts a request from a state (reset, then the state's positions and logits row as they were); returns the
     // token chosen after its last position (the next one to feed). Everything is checked before anything changes.

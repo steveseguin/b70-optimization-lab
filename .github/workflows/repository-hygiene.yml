@@ -571,6 +571,35 @@ jobs:
             B70_LFM3_SCALE_FOLD="" "$RUNNER_TEMP/test_lfm3_w22q_host"
             B70_LFM3_SCALE_FOLD=off "$RUNNER_TEMP/test_lfm3_w22q_host"
           fi
+      - name: Test Qwen4 Wave-22R wide slot context limit gates on CPU (#499)
+        timeout-minutes: 10
+        run: |
+          python3 -B arcane/tests/test_vision_mode_collision_and_wide_ctx.py
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_qwen4_w22r_wide_ctx_499_gpu.py
+          else
+            echo "SKIPPED Wave-22R Qwen4 wide ctx sycl syntax checks (oneAPI unavailable). Running ASan/UBSan host model and wiring gates."
+            python3 -B -m unittest -v arcane.tests.test_qwen4_w22r_wide_ctx_499_gpu.Check.test_host_model_asan_ubsan arcane.tests.test_qwen4_w22r_wide_ctx_499_gpu.Check.test_source_wiring
+          fi
+      - name: Test LFM3 Wave-22R VMM skip-clear rollback gates on CPU (#225)
+        timeout-minutes: 10
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_lfm3_w22r_vmm_zero_225_gpu.py --check
+          else
+            echo "SKIPPED Wave-22R LFM3 VMM skip-clear sycl syntax checks (oneAPI unavailable). Running ASan/UBSan host model with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+              -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+              -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm \
+              -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
+              -Iarcane/src/models \
+              arcane/tests/test_lfm3_w22r_vmm_zero_225_gpu.cpp -o "$RUNNER_TEMP/test_lfm3_w22r_host"
+            ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 "$RUNNER_TEMP/test_lfm3_w22r_host"
+          fi
+      - name: Test Inkling Wave-22R snapshot pre-reservation gates on CPU (#195)
+        timeout-minutes: 10
+        run: python3 -B arcane/tests/test_inkling2_snap_reserve_195_cpu.py
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

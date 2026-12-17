@@ -13,6 +13,7 @@
 
 #include "model_sampling.hpp"
 #include "qwen4_dflash2.hpp"
+#include "qwen4_wide_ctx.hpp"
 #include "qwen35_vision.hpp"
 #include "device.hpp"
 #include "dispatch_m.hpp"
@@ -2355,7 +2356,7 @@ public:
             vmm_row_bytes.push_back(row);
             max_row = std::max(max_row, row);
             const size_t scale_row = q8_kv ? dim / 32 * sizeof(sycl::half) : 0;
-            static_bytes += 2 * (row + scale_row) * slot_ctx * wide_slots;
+            static_bytes += 2 * qwen4_wide_ctx::extent(wide_slots, slot_ctx, row + scale_row);
         }
         if (layers.empty() || (!forced && static_bytes < (256ULL << 20))) return;
         for (const auto& d : devs) {
@@ -2366,7 +2367,7 @@ public:
         }
 
         const int buffers = 2 * static_cast<int>(layers.size());
-        const size_t stride = max_row * slot_ctx;
+        const size_t stride = qwen4_wide_ctx::extent(1, slot_ctx, max_row);
         const bool same_width = std::all_of(vmm_row_bytes.begin(), vmm_row_bytes.end(),
                                              [max_row](size_t row) { return row == max_row; });
         // Reserve every rank before publishing any pointers. Failure on one rank falls back on all.
@@ -2423,7 +2424,8 @@ public:
     }
 
     void alloc_layer_kv(int r, LayerShard& lw) {
-        const size_t elems = static_cast<size_t>(wide_slots) * slot_ctx * lw.kv_heads * cfg.head_dim;
+        const size_t elems = qwen4_wide_ctx::extent(wide_slots, slot_ctx,
+                                                    static_cast<size_t>(lw.kv_heads) * cfg.head_dim);
         if (q8_kv) {
             if (!lw.k_q8) lw.k_q8 = devs[r].alloc_dev<int8_t>(elems);
             lw.k_sc = devs[r].alloc_dev<sycl::half>(elems / 32);
@@ -3972,7 +3974,9 @@ private:
         const int wide_ctx_env = env_int("B70_WIDE_SLOT_CTX", 0);
         if (wide_slots > 1) {
             const int requested = max_ctx;
-            max_ctx = std::min(max_ctx, wide_ctx_env > 0 ? std::min(wide_ctx_env, 131072) : top_k);
+            // Issue #499: honor B70_WIDE_SLOT_CTX up to --ctx / the checkpoint limit (no fixed 128K cap).
+            // K/V extents are size_t (qwen4_wide_ctx::extent); VMM commits pages on demand.
+            max_ctx = std::min(max_ctx, wide_ctx_env > 0 ? wide_ctx_env : top_k);
             std::fprintf(stderr, "[Qwen4Graph] Wide-batch (slots=%d, dense): B70_WIDE_SLOT_CTX=%s, "
                          "context=%d, slot_ctx=%d (%s)\n", wide_slots, value ? value : "unset", requested, max_ctx,
                          max_ctx < requested || max_ctx < wide_ctx_env ? "clamped" : "honored");

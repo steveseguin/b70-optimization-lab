@@ -20,6 +20,7 @@
 #include "lfm3_swa_kv_ring.hpp"
 #include "lfm3_rope_reuse.hpp"
 #include "lfm3_scale_fold.hpp"
+#include "lfm3_vmm_zero_opt.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -1235,10 +1236,16 @@ private:
     void ensure_vmm_kv(int end_pos) {
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (!vmm_kv || end_pos <= vmm_committed_pos) return;
+#if defined(SYCL_LANGUAGE_VERSION) && !defined(B70_SHARED_HOST_ONLY)
+        const auto cfg = lfm3_vmm_zero::config_from_env();
+        lfm3_vmm_zero::grow(*vmm_kv, vmm_slots, vmm_row_bytes, max_ctx, end_pos, vmm_committed_pos, cfg,
+            [&](int slot, size_t before, size_t mapped, lfm3_vmm_zero::Poison mode) {
+                lfm3_vmm_zero::poison_new(dev->q, vmm_kv->slot_ptr(slot), before, mapped, mode);
+            });
+#else
+        // Non-SYCL host extraction harnesses use a minimal pool without queue
+        // or rollback APIs; retain their original default-clear state model.
         const size_t needed = static_cast<size_t>(end_pos) * vmm_row_bytes;
-        // Experiment: each attention layer overwrites its new K and V rows on
-        // the in-order queue before any causal attention read. Keep the pool's
-        // normal synchronous clear unless explicitly testing this LFM3 path.
         const char* skip_clear = std::getenv("B70_LFM3_SKIP_NEW_KV_CLEAR");
         const bool zero_new = !(skip_clear && skip_clear[0] == '1' && skip_clear[1] == '\0');
         size_t common_end = static_cast<size_t>(max_ctx);
@@ -1247,6 +1254,7 @@ private:
             common_end = std::min(common_end, mapped / vmm_row_bytes);
         }
         vmm_committed_pos = static_cast<int>(common_end);
+#endif
 #else
         (void)end_pos;
 #endif

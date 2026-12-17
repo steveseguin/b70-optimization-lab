@@ -1,0 +1,247 @@
+{
+  "wave": "Wave-22R (Z192) — Qwen4 Wide Slot Context Lift to 262K/1M (#499: Card-4 28/28 0-ULP at 7.78B Offsets, Live 1x B70 262K Wide --mtp 2 & 1M Load at 20.12 GiB) + LFM3 VMM Skip-Clear Opt-In & NaN/Finite Page-Poison Gate (#225: Card-5 8/8 Suites 2,377 Checks 0-ULP & 2.66x-4.02x VMM Grow, Live 1x P8K/P32K ABBA 0-ULP) + Inkling Automatic Snapshot Pre-Reservation (#195: Host/ASan-UBSan 8/8 Skip/Restore, Live 1x 256-Tok Restore 0-ULP)",
+  "version": "arcane-v2.2r",
+  "timestamp_utc": "2026-12-17T23:21:00Z",
+  "status": "passed",
+  "git_base_commit": "3bde26baec",
+  "total_new_gpu_faults": 0,
+  "build": {
+    "command": "B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "rebuilt_tus": [
+      "inkling2_tu.o",
+      "qwen4_tu.o",
+      "lfm3_tu.o"
+    ],
+    "b70_engine_bytes": 195745264,
+    "b70_engine_sha256": "19a237986f6de417f653bfd4e3ed4cd12c95470a947da6491fc79a8fe828724d",
+    "arcane_tokenizer_bytes": 334568,
+    "arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "elf_ze_info": {
+      "kernels": [
+        "_ZTSN3b7027GqaFlashDecode256WideKernelILb0ELi8EEE",
+        "_ZTSN3b7027GqaFlashDecode256WideKernelILb0ELi4EEE",
+        "_ZTSN3b7027GqaFlashDecode256WideKernelILb1ELi8EEE",
+        "_ZTSN3b7027GqaFlashDecode256WideKernelILb1ELi4EEE",
+        "_ZTSN3b7013lfm3_vmm_zero15PoisonNewKernelE",
+        "_ZTSN3b7010vmm_detail5ClearE"
+      ],
+      "wide_kernel_entries": 8,
+      "poison_new_entries": 2,
+      "vmm_clear_entries": 2,
+      "grf": 128,
+      "simd": 16,
+      "spill": 0,
+      "private_size": 0,
+      "scratch_size": 0,
+      "ptmb": 0
+    }
+  },
+  "tracks": {
+    "track_a_issue_499_qwen4_wide_slot_ctx": {
+      "decision": "GO (131072 clamp lifted in configure_slot_context; 64-bit size_t extent checked helper used for VMM static reservation and layer KV allocation; zero 32-bit overflow in wide kernels/VMM)",
+      "files": [
+        "arcane/src/models/qwen4_wide_ctx.hpp",
+        "arcane/src/models/qwen4_graph.hpp",
+        "arcane/tests/test_vision_mode_collision_and_wide_ctx.py",
+        "arcane/tests/test_qwen4_w22r_wide_ctx_499_gpu.cpp",
+        "arcane/tests/test_qwen4_w22r_wide_ctx_499_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "tu_syntax": [
+          "bmg-g31",
+          "xe-lpg"
+        ],
+        "host_asan_ubsan_checks": 1311,
+        "vision_wide_asan_ubsan_pass": true
+      },
+      "card4_gate": {
+        "pci_bdf": "0000:a3:00.0",
+        "ze_info_kernels": 109,
+        "wide_decode_entries": 4,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private_size": 0,
+        "scratch_size": 0,
+        "ptmb": 0,
+        "parity_0_ulp_checks": 28,
+        "failures": 0,
+        "max_element_offset_tested": 7784627200,
+        "total_new_gpu_faults": 0
+      },
+      "live_1x_b70": {
+        "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+        "slots": 2,
+        "kv": "q8_0",
+        "mode": "balanced",
+        "probe_262k_honored": {
+          "ctx": 262144,
+          "b70_wide_slot_ctx": 262144,
+          "mtp": 2,
+          "honored_logged": true,
+          "vram_gib": 20.01,
+          "load_s": 11.58,
+          "wc_slot0": "@@WCOK 156560 128.20",
+          "wc_slot1": "@@WCOK 151494 14.30",
+          "wm_step": "@@WMTOK 152154 152253 31.43"
+        },
+        "probe_268k_clamped_to_262k": {
+          "ctx": 268288,
+          "b70_wide_slot_ctx": 262144,
+          "slot_ctx_logged": "slot_ctx=262144 (clamped)",
+          "vram_gib": 20.01,
+          "load_s": 11.58
+        },
+        "probe_1m_honored": {
+          "ctx": 1048576,
+          "b70_wide_slot_ctx": 1048576,
+          "honored_logged": true,
+          "admitted": true,
+          "vram_gib": 20.12,
+          "load_s": 11.03
+        }
+      }
+    },
+    "track_b_issue_225_lfm3_vmm_skip_clear": {
+      "decision": "Opt-in GO (B70_LFM3_SKIP_NEW_KV_CLEAR=0 default preserved; =1 skips zero_new clear safely across VMM page boundaries with multi-plane rollback & test-only B70_LFM3_VMM_POISON_NEW=nan|finite)",
+      "files": [
+        "arcane/src/models/lfm3_vmm_zero_opt.hpp",
+        "arcane/src/models/lfm3_graph.hpp",
+        "arcane/tests/test_lfm3_w22r_vmm_zero_225_gpu.cpp",
+        "arcane/tests/test_lfm3_w22r_vmm_zero_225_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "compilers": [
+          "bmg-g31",
+          "xe-lpg",
+          "host-only",
+          "ASan-UBSan"
+        ],
+        "host_checks": 189,
+        "env_cases": 17,
+        "partial_plane_rollback": "PASS",
+        "wall_s": 77.9
+      },
+      "card5_gate": {
+        "pci_bdf": "0000:e3:00.0",
+        "ze_info_entries": 3,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private_size": 0,
+        "scratch_size": 0,
+        "ptmb": 0,
+        "parity_checks": 2377,
+        "parity_suites": 8,
+        "negative_controls": 8,
+        "max_ulp_diff": 0,
+        "vmm_grow_abba_timing": {
+          "fp16_rows1": { "baseline_p50": 0.607098, "skip_p50": 0.197381, "speedup": 3.0758 },
+          "fp16_rows8192": { "baseline_p50": 4.668055, "skip_p50": 1.568134, "speedup": 2.9768 },
+          "fp16_rows32768": { "baseline_p50": 19.044203, "skip_p50": 7.157224, "speedup": 2.6608 },
+          "q8_rows1": { "baseline_p50": 0.568753, "skip_p50": 0.198827, "speedup": 2.8606 },
+          "q8_rows8192": { "baseline_p50": 2.463659, "skip_p50": 0.612293, "speedup": 4.0237 },
+          "q8_rows32768": { "baseline_p50": 8.884078, "skip_p50": 3.270698, "speedup": 2.7163 }
+        },
+        "total_new_gpu_faults": 0
+      },
+      "live_1x_b70": {
+        "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+        "ctx": 32768,
+        "mode": "lossless",
+        "page_wrap_poison_parity": {
+          "fp16_2100_tok_0_ulp": true,
+          "fp16_default_prefill_tok_s": 5247.38,
+          "fp16_skip_prefill_tok_s": 5619.93,
+          "fp16_poison_nan_prefill_tok_s": 5579.47,
+          "q8_4200_tok_0_ulp": true,
+          "q8_default_prefill_tok_s": 5756.42,
+          "q8_skip_prefill_tok_s": 5920.08,
+          "q8_poison_nan_prefill_tok_s": 5882.35
+        },
+        "randomized_abba_p8k_p32k": {
+          "f16_p8192": {
+            "baseline_ms": 1486.69,
+            "skip_ms": 1461.12,
+            "baseline_tok_s": 5510.23,
+            "skip_tok_s": 5606.66,
+            "speedup": 1.0175,
+            "wall_saved_pct": 1.72,
+            "parity_0_ulp": true
+          },
+          "q8_0_p8192": {
+            "baseline_ms": 1448.79,
+            "skip_ms": 1424.84,
+            "baseline_tok_s": 5654.37,
+            "skip_tok_s": 5749.44,
+            "speedup": 1.0168,
+            "wall_saved_pct": 1.65,
+            "parity_0_ulp": true
+          },
+          "f16_p32700": {
+            "baseline_ms": 9498.88,
+            "skip_ms": 9454.85,
+            "baseline_tok_s": 3442.51,
+            "skip_tok_s": 3458.54,
+            "speedup": 1.0047,
+            "wall_saved_pct": 0.46,
+            "parity_0_ulp": true
+          },
+          "q8_0_p32700": {
+            "baseline_ms": 8876.49,
+            "skip_ms": 8847.16,
+            "baseline_tok_s": 3683.89,
+            "skip_tok_s": 3696.1,
+            "speedup": 1.0033,
+            "wall_saved_pct": 0.33,
+            "parity_0_ulp": true
+          }
+        }
+      }
+    },
+    "track_c_issue_195_inkling_snap_reserve": {
+      "decision": "GO (CaptureBuffers::reserve pre-allocates all host snapshot buffers before device transfers; Snapshot::try_take catches std::bad_alloc cleanly with skipped counter and queue-drain safety)",
+      "files": [
+        "arcane/src/models/inkling2_cache.hpp",
+        "arcane/src/models/inkling2_graph.hpp",
+        "arcane/src/models/inkling2_tu.cpp",
+        "arcane/tests/test_inkling2_snap_reserve_195_cpu.cpp",
+        "arcane/tests/test_inkling2_snap_reserve_195_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "configs": [
+          "g++-O2",
+          "ASan-UBSan",
+          "BMG-G31 -Werror syntax",
+          "Xe-LPG -Werror syntax"
+        ],
+        "host_failure_boundaries": 8,
+        "pre_capture_validation_errors": 7,
+        "skip_reset_restore_cycles": 8,
+        "strict_save_errors_propagated": true
+      },
+      "live_1x_b70": {
+        "model": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+        "ctx": 8192,
+        "mode": "lossless",
+        "turn2_fed": "@@FED 272 256 50.00 restored=256 eval=16 restore_ms=6.56",
+        "fresh_fed": "@@FED 272 256 246.19 restored=0 eval=272 restore_ms=0.00",
+        "restored_tokens": 256,
+        "parity_0_ulp_vs_fresh": true,
+        "gen_tokens": 16
+      }
+    }
+  },
+  "carbon_pro_audit": {
+    "production_code_p0_p1": 0,
+    "fixed": [
+      "P1 fixed in arcane/tests/test_vision_mode_collision_and_wide_ctx.py (MAX_WIDE_SLOTS 32->64 matching Qwen4Graph::MAX_WIDE_SLOTS=64 + -fsanitize=address,undefined)",
+      "P2 fixed in arcane/tests/test_qwen4_w22r_wide_ctx_499_gpu.py (removed 40-line .ze_info regex cap and added per_thread_memory_buffers check)",
+      "P2 fixed in .github/workflows/repository-hygiene.yml (bumped Wave-22R icpx-capable CI steps from 2 to 10 timeout-minutes and added test_vision_mode_collision_and_wide_ctx.py)",
+      "Fixed --bench env-clobbering in arcane/tests/test_lfm3_w22r_vmm_zero_225_gpu.cpp (host_checks saves/restores B70_LFM3_SKIP_NEW_KV_CLEAR and B70_LFM3_VMM_POISON_NEW)"
+    ]
+  }
+}

@@ -1,10 +1,10 @@
 {
-  "version": "v2.2q",
-  "wave": "Wave-22Q",
-  "timestamp_utc": "2026-12-17T22:25:00+00:00",
+  "version": "v2.2r",
+  "wave": "Wave-22R",
+  "timestamp_utc": "2026-12-17T23:21:00+00:00",
   "commit": null,
   "date": "2026-12-17",
-  "latest_receipt": "docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.2r-qwen4-wide-ctx-499-lfm3-vmm-clear-225-inkling-snap-reserve-195-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -1024,6 +1024,14 @@
       "version": "v2.2q",
       "wave": "Wave-22Q",
       "timestamp_utc": "2026-12-17T22:25:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.2r-qwen4-wide-ctx-499-lfm3-vmm-clear-225-inkling-snap-reserve-195-receipts.json",
+      "sha256": "fd2ce0fad83070f7ef13c9e680d786072b55a20d5c556a1a99313987079f6c28",
+      "version": "v2.2r",
+      "wave": "Wave-22R",
+      "timestamp_utc": "2026-12-17T23:21:00+00:00",
       "commit": null
     }
   ],
@@ -10289,6 +10297,84 @@
       },
       "checks": {
         "0_ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2r-qwen4-wide-ctx-499-lfm3-vmm-clear-225-inkling-snap-reserve-195-receipts.json#/tracks/track_b_issue_225_lfm3_vmm_skip_clear/live_1x_b70/page_wrap_poison_parity",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "fp16_default_prefill_tok_s": 5247.38,
+        "fp16_skip_prefill_tok_s": 5619.93,
+        "fp16_poison_nan_prefill_tok_s": 5579.47,
+        "q8_default_prefill_tok_s": 5756.42,
+        "q8_skip_prefill_tok_s": 5920.08,
+        "q8_poison_nan_prefill_tok_s": 5882.35
+      },
+      "checks": {
+        "fp16_2100_tok_0_ulp": true,
+        "q8_4200_tok_0_ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2r-qwen4-wide-ctx-499-lfm3-vmm-clear-225-inkling-snap-reserve-195-receipts.json#/tracks/track_b_issue_225_lfm3_vmm_skip_clear/live_1x_b70/randomized_abba_p8k_p32k/f16_p8192",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "baseline_ms": 1486.69,
+        "skip_ms": 1461.12,
+        "baseline_tok_s": 5510.23,
+        "skip_tok_s": 5606.66
+      },
+      "checks": {
+        "parity_0_ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2r-qwen4-wide-ctx-499-lfm3-vmm-clear-225-inkling-snap-reserve-195-receipts.json#/tracks/track_b_issue_225_lfm3_vmm_skip_clear/live_1x_b70/randomized_abba_p8k_p32k/q8_0_p8192",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "baseline_ms": 1448.79,
+        "skip_ms": 1424.84,
+        "baseline_tok_s": 5654.37,
+        "skip_tok_s": 5749.44
+      },
+      "checks": {
+        "parity_0_ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2r-qwen4-wide-ctx-499-lfm3-vmm-clear-225-inkling-snap-reserve-195-receipts.json#/tracks/track_b_issue_225_lfm3_vmm_skip_clear/live_1x_b70/randomized_abba_p8k_p32k/f16_p32700",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "baseline_ms": 9498.88,
+        "skip_ms": 9454.85,
+        "baseline_tok_s": 3442.51,
+        "skip_tok_s": 3458.54
+      },
+      "checks": {
+        "parity_0_ulp": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2r-qwen4-wide-ctx-499-lfm3-vmm-clear-225-inkling-snap-reserve-195-receipts.json#/tracks/track_b_issue_225_lfm3_vmm_skip_clear/live_1x_b70/randomized_abba_p8k_p32k/q8_0_p32700",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "baseline_ms": 8876.49,
+        "skip_ms": 8847.16,
+        "baseline_tok_s": 3683.89,
+        "skip_tok_s": 3696.1
+      },
+      "checks": {
+        "parity_0_ulp": true
       }
     }
   ],
