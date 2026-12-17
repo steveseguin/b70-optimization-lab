@@ -320,6 +320,7 @@ PROMPT_LOOKUP_ARCHS = B70_UNIVERSAL_LFM_ARCHS | frozenset({
     "deepseek2", "glm4moelite", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5",
 })
 PROMPT_LOOKUP_MAX = 7
+DEEPSEEK41_LOOKUP_MAX = 5
 
 
 def _validate_lookup_opt(lookup: Any) -> None:
@@ -464,13 +465,17 @@ _DSV41_LOSSLESS_ONLY_MARKER = b"deepseek41 requires lossless FP16 KV"
 _DSV41_NO_SPEED_MARKER = b"deepseek41 supports --mode lossless or --mode balanced only"
 
 
-def _deepseek41_engine_supports(engine_bin: Path, *refusals: bytes) -> bool:
+def _deepseek41_engine_supports(engine_bin: Path, *refusals: bytes, required: bytes | None = None) -> bool:
     """Missing or empty stand-ins count as capable, like the lookup probe. Unreadable images do not."""
     try:
-        if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
+        if engine_bin.stat().st_size == 0:
             return True
         with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            if required is not None and image.find(required) < 0:
+                return False
             return all(image.find(marker) < 0 for marker in refusals)
+    except FileNotFoundError:
+        return True
     except (OSError, ValueError):
         return False
 
@@ -481,6 +486,25 @@ def deepseek41_engine_supports_balanced(engine_bin: Path) -> bool:
 
 def deepseek41_engine_supports_speed(engine_bin: Path) -> bool:
     return _deepseek41_engine_supports(engine_bin, _DSV41_LOSSLESS_ONLY_MARKER, _DSV41_NO_SPEED_MARKER)
+
+
+def _deepseek41_engine_supports_lookup(engine_bin: Path) -> bool:
+    # Older engines accept --lookup on other architectures only.
+    return _deepseek41_engine_supports(engine_bin, required=b"0..5 on deepseek41")
+
+
+def _deepseek41_server_supports_lookup(server_py: Path) -> bool:
+    """Wave-21X+ universal_server.py defines DEEPSEEK41_LOOKUP_MAX >= 1; older bundles accept --lookup only on Dense/LFM/MLA."""
+    try:
+        tree = ast.parse(server_py.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DEEPSEEK41_LOOKUP_MAX"
+                                                    for t in node.targets):
+                val = ast.literal_eval(node.value)
+                return type(val) is int and val >= 1
+    except (OSError, SyntaxError, ValueError, TypeError):
+        return False
+    return False
 
 
 def _deepseek41_server_supports_speed(server_py: Path) -> bool:
@@ -780,6 +804,9 @@ class WorkerHandle:
     started_at: float
     ctxkeeper_process: subprocess.Popen | None = None
     ctxkeeper_log_path: Path | None = None
+    observed_spec_kind: str | None = None
+    observed_spec_depth: int | None = None
+    confirmed_fidelity_badge: str | None = None
 
     @property
     def alive(self) -> bool:
@@ -1316,6 +1343,8 @@ class Inkling2Adapter:
         env["INK_LOCKS"] = str(get_locks_dir())
         if p2p_opt is not None:
             env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
+        if opts.lookup is not None:
+            env["B70_PROMPT_LOOKUP"] = str(opts.lookup)
 
         drafter_label = Path(draft_path).name if draft_path else "plain"
         if effective_quality == "lossless":
@@ -1713,6 +1742,8 @@ class B70UniversalAdapter:
         env["INK_LOCKS"] = str(get_locks_dir())
         if p2p_opt is not None:
             env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
+        if opts.lookup is not None:
+            env["B70_PROMPT_LOOKUP"] = str(opts.lookup)
         if mtp_weights_path is not None:
             env["B70_MTP_WEIGHTS"] = mtp_weights_path
 
@@ -1795,7 +1826,7 @@ class B70UniversalAdapter:
         *, ple_override: str | None = None,
     ) -> LaunchPlan:
         """DeepSeek-V4.1-Flash uses six cards (EP=6), one sequence and FP16 KV in all modes.
-        The optional DSpark block drafter accepts --spec 1..5 (default 5)."""
+        Use either DSpark (--spec 1..5, default 5) or prompt lookup (--lookup 1..5)."""
         name = "DeepSeek-V4.1-Flash (deepseek41)"
         if ple_override is None and opts.ple is not None:
             ple_override = validate_ple(entry, opts.ple, backend=self.name)
@@ -1805,11 +1836,18 @@ class B70UniversalAdapter:
             raise ValueError(f"{name} has no MTP head; its DSpark drafter depth is --spec 1..{DSPARK_SPEC_MAX} "
                              "(--spec 0 or --no-drafter runs the plain target)")
         _validate_lookup_opt(opts.lookup)
-        if opts.lookup:
-            raise ValueError(f"--lookup (prompt lookup) is not supported for {name}; it drafts with DSpark (--spec)")
+        if opts.lookup is not None and opts.lookup > DEEPSEEK41_LOOKUP_MAX:
+            raise ValueError(f"--lookup for {name} must be 0..{DEEPSEEK41_LOOKUP_MAX} (got {opts.lookup})")
+        use_lookup = opts.lookup is not None and opts.lookup > 0
         spec = opts.spec
         if spec is not None and (isinstance(spec, bool) or not isinstance(spec, int) or spec < 0):
             raise ValueError(f"Invalid --spec {spec!r}; expected 0 (plain target) or 1..{DSPARK_SPEC_MAX}")
+        if use_lookup:
+            if draft_override is not None:
+                raise ValueError("--lookup and --draft are mutually exclusive (one drafter per sequence)")
+            if spec is not None and spec > 0:
+                raise ValueError("--lookup cannot be combined with --spec > 0 (DSpark depth); "
+                                 "omit --spec or pass --spec 0 / --no-drafter")
         if spec == 0 and draft_override is not None:
             raise ValueError("--spec 0 runs the plain target but --draft names a DSpark drafter; pass only one")
         if opts.profile == "concurrent" or opts.slots not in (None, 1) or opts.replicas != 1 or opts.replica_cards:
@@ -1834,6 +1872,23 @@ class B70UniversalAdapter:
         server_py = engine_dir / "serve" / "universal_server.py"
         engine_bin = executable(engine_dir / "bin" / "b70_engine")
         on_card = engine_dir / "scripts" / "on-card.sh"
+
+        if opts.lookup is not None and not _server_supports_flag(server_py, "--lookup"):
+            raise ValueError("Installed Arcane bundle does not support --lookup; update the B70 runtime release.")
+        if use_lookup:
+            eng_ok = _deepseek41_engine_supports_lookup(engine_bin)
+            srv_ok = _deepseek41_server_supports_lookup(server_py)
+            if not eng_ok or not srv_ok:
+                missing_parts = []
+                if not eng_ok:
+                    missing_parts.append(f"engine ({engine_bin})")
+                if not srv_ok:
+                    missing_parts.append(f"server ({server_py})")
+                raise ValueError(
+                    f"Selected Arcane bundle {' and '.join(missing_parts)} predates DeepSeek-V4.1 prompt lookup "
+                    f"(--lookup 1..{DEEPSEEK41_LOOKUP_MAX}); point B70_ENGINE_DIR at a matching Wave-21X+ source "
+                    "bundle or update the B70 runtime release."
+                )
 
         # DeepSeek keeps FP16 KV even in Speed. A bundle may predate either mode.
         quality_warning: str | None = None
@@ -1868,7 +1923,7 @@ class B70UniversalAdapter:
         draft_path: str | None = None
         if draft_override is not None:
             draft_path = draft_override
-        elif opts.use_drafter and spec != 0:
+        elif not use_lookup and opts.use_drafter and spec != 0:
             if entry.drafter_path and "dspark" in Path(entry.drafter_path).name.lower() \
                     and Path(entry.drafter_path).is_file():
                 draft_path = str(Path(entry.drafter_path).resolve())
@@ -1918,6 +1973,8 @@ class B70UniversalAdapter:
             cmd.extend(["--ple", ple_path])
         if draft_path is not None:
             cmd.extend(["--draft", draft_path, "--spec", str(eff_spec)])
+        if opts.lookup is not None:
+            cmd.extend(["--lookup", str(opts.lookup)])
         _preflight_universal_bundle(entry, engine_bin, server_py, vision=False, video_audio=opts.video_audio,
                                     draft=draft_path is not None)
         p2p_opt = _validate_p2p_opt(opts.p2p)
@@ -1931,9 +1988,14 @@ class B70UniversalAdapter:
         env["INK_LOCKS"] = str(get_locks_dir())
         if p2p_opt is not None:
             env["B70_TP_P2P"] = "0" if p2p_opt == "off" else "1"
+        if opts.lookup is not None:
+            env["B70_PROMPT_LOOKUP"] = str(opts.lookup)
 
         # The drafter file name (e.g. ...-Q8_0.gguf) stays in the topology label so the badge never suggests Q8_0 KV.
-        drafter_label = f"DSpark k={eff_spec}" if draft_path else "plain"
+        if use_lookup:
+            drafter_label = f"Lookup k={opts.lookup}"
+        else:
+            drafter_label = f"DSpark k={eff_spec}" if draft_path else "plain"
         n = len(cards)
         if effective_quality == "lossless":
             fidelity_badge = f"LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2) | {drafter_label} | {n}xB70 EP={n}"
@@ -1943,7 +2005,8 @@ class B70UniversalAdapter:
         else:
             fidelity_badge = (f"BALANCED | FP16 KV | XMX dense prefill (can change tokens) | {drafter_label} | "
                               f"{n}xB70 EP={n}")
-        extra = f", draft={Path(draft_path).name}, spec={eff_spec}" if draft_path else ""
+        extra = (f", lookup={opts.lookup}" if use_lookup
+                 else (f", draft={Path(draft_path).name}, spec={eff_spec}" if draft_path else ""))
         if ple_path is not None:
             extra += f", ple={Path(ple_path).name}"
         topology = (f"{n}xB70 Xe2 native (cards {','.join(map(str, cards))}, EP={n}, {entry.architecture}, kv=f16"
@@ -2919,6 +2982,44 @@ def start_worker(
         raise
 
 
+def _confirm_worker_health(handle: WorkerHandle, data: dict[str, Any]) -> None:
+    obs_kind = data.get("observed_spec_kind") if isinstance(data.get("observed_spec_kind"), str) else None
+    obs_depth = data.get("observed_spec_depth") if type(data.get("observed_spec_depth")) is int else None
+    handle.observed_spec_kind = obs_kind
+    handle.observed_spec_depth = obs_depth
+    cmd = handle.plan.command
+    if "--lookup" in cmd:
+        idx = cmd.index("--lookup")
+        if idx + 1 < len(cmd):
+            req_lookup = int(cmd[idx + 1])
+            if req_lookup > 0 and not (obs_kind == "lookup" and obs_depth == req_lookup):
+                raise RuntimeError(
+                    f"Worker on {handle.base_url()} did not confirm --lookup {req_lookup} (/health reported "
+                    f"observed_spec_kind={obs_kind!r}, observed_spec_depth={obs_depth!r}); use a matching "
+                    "Wave-21X+ b70_engine and universal_server.py pair or omit --lookup."
+                )
+            if req_lookup == 0 and obs_kind == "lookup":
+                raise RuntimeError(
+                    f"Worker on {handle.base_url()} activated prompt lookup (depth={obs_depth!r}) "
+                    "despite explicit --lookup 0."
+                )
+    if obs_kind is not None:
+        confirmed_lbl: str | None = None
+        if obs_kind == "lookup" and obs_depth:
+            confirmed_lbl = f"Lookup k={obs_depth}"
+        elif obs_kind == "none":
+            confirmed_lbl = "plain"
+        elif obs_kind in ("dspark", "dflash2") and "deepseek41" in handle.plan.topology_label.lower() and obs_depth:
+            confirmed_lbl = f"DSpark k={obs_depth}"
+        if confirmed_lbl is not None:
+            handle.confirmed_fidelity_badge = re.sub(
+                r"\|\s*(?:Lookup k=\d+|DSpark k=\d+|plain)\s*\|",
+                f"| {confirmed_lbl} |",
+                handle.plan.fidelity_badge,
+                count=1,
+            )
+
+
 def _wait_for_worker(handle: WorkerHandle, wait_ready_s: float, check_cancelled: Callable[[], None]) -> None:
     plan, proc, log_path = handle.plan, handle.process, handle.log_path
     deadline = time.monotonic() + wait_ready_s
@@ -2944,6 +3045,7 @@ def _wait_for_worker(handle: WorkerHandle, wait_ready_s: float, check_cancelled:
                             f"Engine '{plan.backend}' reported fault ({detail}). Log ({log_path}):\n{_tail_file(log_path)}"
                         )
                     if st in ("ready", "ok"):
+                        _confirm_worker_health(handle, data)
                         return
         except urllib.error.HTTPError as exc:
             # Only older servers without /health may fall back to /v1/models.
@@ -2986,22 +3088,47 @@ def _terminate_pg(proc: subprocess.Popen | None, timeout_s: float = 8.0) -> None
         except ProcessLookupError:
             pass
         return
+    pgid: int | None = None
     try:
         pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGTERM)
     except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            return
+        pass
+    try:
+        proc.terminate()
+    except OSError:
+        pass
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         if proc.poll() is not None:
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, 0)
+                except OSError:
+                    return
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    return
+                sweep_deadline = time.time() + 1.0
+                while time.time() < sweep_deadline:
+                    try:
+                        os.killpg(pgid, 0)
+                    except OSError:
+                        return
+                    time.sleep(0.05)
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
             return
-        time.sleep(0.2)
+        time.sleep(0.1)
     try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGKILL)
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGTERM)
+            time.sleep(0.5)
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
     except OSError:
         try:
             proc.kill()
@@ -3020,7 +3147,7 @@ def stop_worker(handle: WorkerHandle) -> None:
             _terminate_pg(handle.ctxkeeper_process, timeout_s=4.0)
     finally:
         try:
-            _terminate_pg(handle.process, timeout_s=10.0)
+            _terminate_pg(handle.process, timeout_s=25.0)
         finally:
             handle.plan.cleanup_temp_files()
 

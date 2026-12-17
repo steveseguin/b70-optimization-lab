@@ -197,7 +197,7 @@ see the [CLI guide](../cli/README.md) and [argument parser](../cli/b70_cli/main.
 
 | Method | Configuration and limits |
 | --- | --- |
-| [PromptLookup](include/runtime/prompt_lookup.hpp) | `--lookup 5` proposes up to five tokens from repeated n-grams with no draft weights. Use 1–7 or 0 to disable. One slot on DenseGraph, LFM or MLA. Omit `--draft`, `--dflash` and MTP. |
+| [PromptLookup](include/runtime/prompt_lookup.hpp) | `--lookup 5` proposes up to five tokens from repeated n-grams with no draft weights. Use 1–7 on supported DenseGraph, LFM or MLA models; [DeepSeek-V4.1-Flash uses 1–5](#deepseek-v41-flash-prompt-lookup). Use 0 to disable. One slot; omit `--draft`, `--dflash` and positive `--mtp`. |
 | Qwen4 multi-token prediction (MTP) | `--mtp 2` uses block 40. Use depth 1–7 on one slot with optional `--mtp-adaptive`, or 1–3 on 2–8 slots. For the **1207 MTP** head, `--mtp 2 --mtp-weights /path/to/1207` overrides only block 40. A compatible GGUF, safetensors file or drafter shard directory works with either target format. |
 | [Qwen3.5-family MTP](src/models/qwen35_mtp.hpp) | `--mtp 2` uses an embedded `nextn` block. For an external head use `--draft head.gguf --spec 2`. Depth 1–4, one slot. |
 | [Gemma-4 MTP](src/models/gemma4_mtp.hpp) | `--draft assistant.gguf --spec 2` requires a matching assistant. Depth 1–4, one slot. |
@@ -209,6 +209,42 @@ On eligible single-slot Qwen4 text requests with DC-GDN enabled, DFlash-2 uses
 paths. `B70_DDTREE=0` selects a single chain. Picture prompts use the chain.
 Qwen4's `--ple <path>` selects the n-gram embedding table independently
 of the drafter. HF-directory XeBit4 checkpoints require this table at load time.
+
+#### DeepSeek-V4.1-Flash prompt lookup
+
+Use a **Wave-21Y or newer source build** (or set `B70_ENGINE_DIR` to a matching
+Wave-21X+ bundle with both `b70_engine` and `universal_server.py`).
+The prebuilt [v2.1-universal bundle](../docs/release-notes/arcane-v2.1-universal.md)
+is Wave-21N and does not support DeepSeek-V4.1 prompt lookup; `b70` fails closed
+when pointed at an older or mismatched engine/server pair.
+
+On DeepSeek-V4.1, `--lookup 1` through `--lookup 5` is an **alternative to
+DSpark**, not an add-on. Use one slot on six B70s with FP16 KV, and omit
+`--draft`, `--spec`, `--dflash`, and positive `--mtp`. Pass `--lookup 0`
+as a definite off switch (even when `B70_PROMPT_LOOKUP` is set in the
+environment) while preserving default DSpark discovery when `--no-drafter` is
+not passed. Launch via `b70` or the direct HTTP server after building from
+source and setting `MODEL` and `PLE` to the local 1214 checkpoint and matching
+Engram file:
+
+```bash
+B70_ENGINE_DIR=/path/to/wave21y-bundle \
+b70 serve "$MODEL" --ple "$PLE" --cards 0,1,2,3,4,5 \
+  --quality lossless --ctx 32768 --lookup 5 --host 127.0.0.1 --port 8001
+
+# Direct universal_server.py invocation:
+python3 -B arcane/serve/universal_server.py \
+  --engine-bin arcane/build/b70_engine --model "$MODEL" --ple "$PLE" \
+  --cards 0,1,2,3,4,5 --slots 1 --mode lossless --kv f16 --ctx 32768 \
+  --lookup 5 --host 127.0.0.1 --port 8001
+```
+
+In the [six-B70 native-engine test](../docs/release-notes/arcane-v2.1x-deepseek41-1214-lossless-mla-lookup-dsml-474-receipts.json),
+depth 5 took a copy-heavy prompt from 28.76 to 73.20 generated tokens/s
+with identical output, while an ordinary code prompt slowed from 29.92 to
+28.56. This was a no-drafter comparison against lookup disabled, not a
+comparison against DSpark. Start with it off for mixed workloads, then compare
+depth 0 and 5 with your own repeated inputs.
 
 ### Quality modes
 

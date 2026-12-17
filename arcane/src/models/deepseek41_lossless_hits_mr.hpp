@@ -3,8 +3,11 @@
 // The per-row FP32 mac chain and subgroup butterfly reduction are unchanged.
 #include "deepseek41_moe_hits.hpp"
 
+#include <array>
 #include <bit>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -407,9 +410,9 @@ inline void dispatch_shape(int max_group_len, Fn fn) {
     else fn.template operator()<4, 2>();
 }
 
-inline void launch_nd(sycl::queue& q, size_t jobs, auto kernel) {
+inline sycl::event launch_nd(sycl::queue& q, size_t jobs, auto kernel) {
     const size_t groups = b70::iquant_detail::ceil_div_sz(jobs, size_t(b70::iquant_detail::WG_SG));
-    q.parallel_for(sycl::nd_range<1>(groups * 128, 128), kernel);
+    return q.parallel_for(sycl::nd_range<1>(groups * 128, 128), kernel);
 }
 } // namespace detail
 #endif
@@ -482,6 +485,475 @@ inline bool try_launch_dsv41_routed_hits_down_scale(
         });
     });
     return true;
+#endif
+}
+
+// Wave-21Y prefill: one launch over a fixed-capacity device metadata plan.
+// This path is deliberately separate from the 36-hit decode/verify kernels.
+inline constexpr int kMaxPrefillHits = 4096;
+inline constexpr double prefill_speedup(uint32_t wtype, Pass pass) noexcept {
+    const bool gate_up = pass == Pass::gate_up;
+    if (pass != Pass::gate_up && pass != Pass::down) return 0.0;
+    switch (wtype) {
+        case GGML_IQ1_M:   return gate_up ? 1.8873 : 2.0537;
+        case GGML_IQ1_S:   return gate_up ? 1.8103 : 1.8712;
+        case GGML_IQ2_XXS: return gate_up ? 2.2901 : 2.0474;
+        case GGML_IQ2_XS:  return gate_up ? 2.1648 : 1.9670;
+        case GGML_IQ2_S:   return gate_up ? 1.8779 : 1.5364;
+        case GGML_IQ3_XXS: return gate_up ? 2.5868 : 2.4295;
+        default:           return 0.0;
+    }
+}
+
+inline constexpr bool prefill_eligible(uint32_t wtype, Pass pass) noexcept {
+    return supported_format(wtype) && (pass == Pass::gate_up || pass == Pass::down) &&
+           prefill_speedup(wtype, pass) >= 1.05;
+}
+
+#ifndef B70_XE_LPG
+namespace prefill_detail {
+using b70::dsv41_lossless_hits_mr::detail::DeviceLut;
+using b70::dsv41_lossless_hits_mr::detail::Grid;
+using b70::dsv41_lossless_hits_mr::detail::Layout;
+using b70::dsv41_lossless_hits_mr::detail::SingleDot;
+using b70::dsv41_lossless_hits_mr::detail::Slm;
+using b70::dsv41_graph_detail::HitKernelProperties;
+
+struct Group {
+    uint16_t local_expert;
+    uint16_t first;
+    uint8_t count;
+    uint8_t reserved[3];
+};
+struct Hit {
+    uint16_t token_idx;
+    uint16_t hit_slot;
+    float weight;
+};
+static_assert(sizeof(Group) == 8 && sizeof(Hit) == 8);
+inline constexpr size_t kGroupCapacity = size_t(kMaxPrefillHits);
+inline constexpr size_t kHitOffset = kGroupCapacity * sizeof(Group);
+inline constexpr size_t kMetaBytes = kHitOffset + size_t(kMaxPrefillHits) * sizeof(Hit);
+static_assert(kMetaBytes == 65536);
+
+inline constexpr size_t kRingSlots = 8;
+
+struct CacheEntry {
+    sycl::context ctx;
+    sycl::device dev;
+    std::unique_ptr<std::mutex> mu;
+    uint8_t* meta_ring = nullptr;
+    std::array<std::vector<Group>, kRingSlots> groups_ring{};
+    std::array<std::vector<Hit>, kRingSlots> hits_ring{};
+    std::array<sycl::event, kRingSlots> ev_k{};
+    std::array<bool, kRingSlots> pending{};
+    size_t next_slot = 0;
+    std::vector<uint16_t> order;
+
+    CacheEntry(sycl::context c, sycl::device d, std::unique_ptr<std::mutex> m, uint8_t* mr)
+        : ctx(std::move(c)), dev(std::move(d)), mu(std::move(m)), meta_ring(mr) {}
+};
+
+inline std::mutex& cache_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+inline CacheEntry& cache(sycl::queue& q) {
+    std::lock_guard<std::mutex> lock(cache_mutex());
+    static std::deque<CacheEntry> entries;
+    for (auto& e : entries)
+        if (e.ctx == q.get_context() && e.dev == q.get_device()) return e;
+    auto* meta_ring = sycl::malloc_device<uint8_t>(kRingSlots * kMetaBytes, q.get_device(), q.get_context());
+    if (!meta_ring) throw std::runtime_error("DSV41 prefill metadata allocation failed");
+    try {
+        CacheEntry entry{q.get_context(), q.get_device(), std::make_unique<std::mutex>(), meta_ring};
+        for (size_t s = 0; s < kRingSlots; ++s) {
+            entry.groups_ring[s].reserve(kGroupCapacity);
+            entry.hits_ring[s].reserve(kMaxPrefillHits);
+        }
+        entry.order.reserve(kMaxPrefillHits);
+        entries.push_back(std::move(entry));
+        return entries.back();
+    } catch (...) {
+        sycl::free(meta_ring, q.get_context());
+        throw;
+    }
+}
+
+// Stable expert sort, then bounded chunks. Original hit indices survive in
+// Hit::hit_slot, so duplicate token/expert pairs remain independent rows.
+inline int make_plan(CacheEntry& c, size_t slot, const dsv41_ep::EpRankHit* src, int n_hits, int max_cnt) {
+    auto& groups = c.groups_ring[slot];
+    auto& hits = c.hits_ring[slot];
+    groups.clear();
+    hits.clear();
+    c.order.resize(size_t(n_hits));
+    for (int i = 0; i < n_hits; ++i) c.order[size_t(i)] = uint16_t(i);
+    std::stable_sort(c.order.begin(), c.order.end(), [&](uint16_t a, uint16_t b) {
+        return src[a].local_expert < src[b].local_expert;
+    });
+    for (int first = 0; first < n_hits;) {
+        const int expert = src[c.order[size_t(first)]].local_expert;
+        int end = first + 1;
+        while (end < n_hits && src[c.order[size_t(end)]].local_expert == expert) ++end;
+        for (int at = first; at < end; at += max_cnt) {
+            const int count = std::min(max_cnt, end - at);
+            Group g{uint16_t(expert), uint16_t(hits.size()), uint8_t(count), {0, 0, 0}};
+            groups.push_back(g);
+            for (int j = 0; j < count; ++j) {
+                const int original = c.order[size_t(at + j)];
+                const auto& h = src[original];
+                hits.push_back(Hit{uint16_t(h.token_idx), uint16_t(original), h.weight});
+            }
+        }
+        first = end;
+    }
+    return int(groups.size());
+}
+
+inline const Group* device_groups(const CacheEntry& c, size_t slot) {
+    return reinterpret_cast<const Group*>(c.meta_ring + slot * kMetaBytes);
+}
+inline const Hit* device_hits(const CacheEntry& c, size_t slot) {
+    return reinterpret_cast<const Hit*>(c.meta_ring + slot * kMetaBytes + kHitOffset);
+}
+
+inline size_t validate_common(sycl::queue& q, uint32_t wtype, const float* in, float* out,
+                              const dsv41_ep::EpRankHit* hits, int n_hits, int input_rows,
+                              int n_local_experts, int rows, int cols, bool by_token) {
+    using namespace dsv41::moe_detail;
+    if (!q.is_in_order() || !supported_format(wtype) || !hits || n_hits < 1 ||
+        n_hits > kMaxPrefillHits || input_rows < 1 || input_rows > (by_token ? 512 : kMaxPrefillHits) ||
+        n_local_experts != 64 || rows <= 0 || cols <= 0 || cols % 256 || !in || !out ||
+        !iquant_detail::aligned4(in) || !iquant_detail::aligned4(out))
+        throw std::invalid_argument("DSV41 invalid routed prefill projection");
+    for (int i = 0; i < n_hits; ++i) {
+        const auto& h = hits[i];
+        if ((by_token && (h.token_idx < 0 || h.token_idx >= input_rows)) ||
+            h.local_expert < 0 || h.local_expert >= n_local_experts || !std::isfinite(h.weight))
+            throw std::invalid_argument("DSV41 invalid routed prefill hit");
+    }
+    disjoint(out, product(n_hits, rows), in, product(input_rows, cols));
+    return dsv41_hits_detail::hits_row_bytes(wtype, cols);
+}
+
+template<uint32_t T, int MaxCnt>
+struct GroupDot {
+    const DeviceLut* lut;
+    const typename Grid<T>::Type* gridt;
+    int lane;
+    const float *sx0, *sx1, *sx2, *sx3, *sx4, *sx5, *sx6, *sx7;
+
+    [[gnu::always_inline]] void operator()(const uint8_t* blk, int k0, float& a0, float& a1,
+                                           float& a2, float& a3, float& a4, float& a5,
+                                           float& a6, float& a7) const {
+        const int k_lane = k0 + lane * 16;
+        auto visit = [&](int k, float w) {
+            const int idx = k - k_lane;
+            a0 = b70::mac(a0, w, sx0[idx]);
+            if constexpr (MaxCnt >= 2) a1 = b70::mac(a1, w, sx1[idx]);
+            if constexpr (MaxCnt >= 3) a2 = b70::mac(a2, w, sx2[idx]);
+            if constexpr (MaxCnt >= 4) a3 = b70::mac(a3, w, sx3[idx]);
+            if constexpr (MaxCnt >= 5) a4 = b70::mac(a4, w, sx4[idx]);
+            if constexpr (MaxCnt >= 6) a5 = b70::mac(a5, w, sx5[idx]);
+            if constexpr (MaxCnt >= 7) a6 = b70::mac(a6, w, sx6[idx]);
+            if constexpr (MaxCnt >= 8) a7 = b70::mac(a7, w, sx7[idx]);
+        };
+        b70::dsv41_lossless_hits_mr::detail::visit_block<T>(blk, lut, gridt, k0, lane, visit);
+    }
+};
+
+template<int MaxCnt>
+struct ActivationPtrs {
+    const float *x0, *x1, *x2, *x3, *x4, *x5, *x6, *x7;
+};
+
+template<int MaxCnt, class Token>
+[[gnu::always_inline]] inline ActivationPtrs<MaxCnt> activations(const Hit* hits, const Group& g, Token token) {
+    const Hit* h = hits + g.first;
+    const float* x0 = token(h[0]);
+    return {x0,
+        (MaxCnt >= 2 && g.count > 1) ? token(h[MaxCnt >= 2 ? 1 : 0]) : x0,
+        (MaxCnt >= 3 && g.count > 2) ? token(h[MaxCnt >= 3 ? 2 : 0]) : x0,
+        (MaxCnt >= 4 && g.count > 3) ? token(h[MaxCnt >= 4 ? 3 : 0]) : x0,
+        (MaxCnt >= 5 && g.count > 4) ? token(h[MaxCnt >= 5 ? 4 : 0]) : x0,
+        (MaxCnt >= 6 && g.count > 5) ? token(h[MaxCnt >= 6 ? 5 : 0]) : x0,
+        (MaxCnt >= 7 && g.count > 6) ? token(h[MaxCnt >= 7 ? 6 : 0]) : x0,
+        (MaxCnt >= 8 && g.count > 7) ? token(h[7]) : x0};
+}
+
+template<uint32_t T, int MaxCnt, int R>
+struct PrefillGateUpKernel : HitKernelProperties {
+    const uint8_t *W_gate, *W_up;
+    size_t exp_bytes_gate, exp_bytes_up;
+    const float* X;
+    float* act_out;
+    const Group* groups;
+    const Hit* hits;
+    float clamp_limit;
+    Layout layout;
+    const DeviceLut* lut;
+    const uint16_t* packed;
+
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int FF = 2304, K = 5120;
+        const auto sg = it.get_sub_group();
+        const size_t wg = it.get_group(0);
+        const int lane = int(sg.get_local_linear_id());
+        const int row0 = int((wg % layout.wgs_per_group) * b70::iquant_detail::WG_SG +
+                             sg.get_group_linear_id()) * R;
+        const bool active = row0 < FF;
+        const Group g = groups[wg / layout.wgs_per_group];
+        const size_t le = g.local_expert;
+        auto& slm = *sycl::ext::oneapi::group_local_memory_for_overwrite<Slm<T, MaxCnt>>(it.get_group());
+        const int tid = int(it.get_local_linear_id());
+        const auto* gsrc = Grid<T>::global(lut, packed);
+        for (int i = tid; i < Grid<T>::N; i += int(b70::iquant_detail::WG_SG * b70::iquant_detail::SG))
+            slm.grid[i] = gsrc[i];
+        const auto xp = activations<MaxCnt>(hits, g, [&](const Hit& h) { return X + size_t(h.token_idx) * K; });
+        const int lane_slm = lane * 17;
+        const GroupDot<T, MaxCnt> dot{lut, slm.grid, lane,
+            &slm.x[0][lane_slm], &slm.x[MaxCnt >= 2 ? 1 : 0][lane_slm],
+            &slm.x[MaxCnt >= 3 ? 2 : 0][lane_slm], &slm.x[MaxCnt >= 4 ? 3 : 0][lane_slm],
+            &slm.x[MaxCnt >= 5 ? 4 : 0][lane_slm], &slm.x[MaxCnt >= 6 ? 5 : 0][lane_slm],
+            &slm.x[MaxCnt >= 7 ? 6 : 0][lane_slm], &slm.x[MaxCnt >= 8 ? 7 : 0][lane_slm]};
+        float ag[MaxCnt][R] = {}, au[MaxCnt][R] = {};
+        const int row_safe = active ? row0 : 0;
+        const int i0 = tid, i1 = tid + 128;
+        const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
+        for (int b = 0; b < 20; ++b) {
+            if (b > 0) sycl::group_barrier(it.get_group());
+            const int k0 = b * 256;
+            slm.x[0][s0] = xp.x0[k0 + i0]; slm.x[0][s1] = xp.x0[k0 + i1];
+            if constexpr (MaxCnt >= 2) { slm.x[1][s0] = xp.x1[k0 + i0]; slm.x[1][s1] = xp.x1[k0 + i1]; }
+            if constexpr (MaxCnt >= 3) { slm.x[2][s0] = xp.x2[k0 + i0]; slm.x[2][s1] = xp.x2[k0 + i1]; }
+            if constexpr (MaxCnt >= 4) { slm.x[3][s0] = xp.x3[k0 + i0]; slm.x[3][s1] = xp.x3[k0 + i1]; }
+            if constexpr (MaxCnt >= 5) { slm.x[4][s0] = xp.x4[k0 + i0]; slm.x[4][s1] = xp.x4[k0 + i1]; }
+            if constexpr (MaxCnt >= 6) { slm.x[5][s0] = xp.x5[k0 + i0]; slm.x[5][s1] = xp.x5[k0 + i1]; }
+            if constexpr (MaxCnt >= 7) { slm.x[6][s0] = xp.x6[k0 + i0]; slm.x[6][s1] = xp.x6[k0 + i1]; }
+            if constexpr (MaxCnt >= 8) { slm.x[7][s0] = xp.x7[k0 + i0]; slm.x[7][s1] = xp.x7[k0 + i1]; }
+            sycl::group_barrier(it.get_group());
+            if (active) {
+                const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(T);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* gw = W_gate + le * exp_bytes_gate + size_t(row_safe + r) * layout.rb + off;
+                    const uint8_t* uw = W_up + le * exp_bytes_up + size_t(row_safe + r) * layout.rb + off;
+                    dot(gw, k0, ag[0][r], ag[MaxCnt >= 2 ? 1 : 0][r], ag[MaxCnt >= 3 ? 2 : 0][r],
+                        ag[MaxCnt >= 4 ? 3 : 0][r], ag[MaxCnt >= 5 ? 4 : 0][r],
+                        ag[MaxCnt >= 6 ? 5 : 0][r], ag[MaxCnt >= 7 ? 6 : 0][r], ag[MaxCnt >= 8 ? 7 : 0][r]);
+                    dot(uw, k0, au[0][r], au[MaxCnt >= 2 ? 1 : 0][r], au[MaxCnt >= 3 ? 2 : 0][r],
+                        au[MaxCnt >= 4 ? 3 : 0][r], au[MaxCnt >= 5 ? 4 : 0][r],
+                        au[MaxCnt >= 6 ? 5 : 0][r], au[MaxCnt >= 7 ? 6 : 0][r], au[MaxCnt >= 8 ? 7 : 0][r]);
+                }
+            }
+        }
+        if (!active) return;
+        #pragma unroll
+        for (int c = 0; c < MaxCnt; ++c) if (g.count > c) {
+            const Hit h = hits[g.first + c];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float gv = sycl::reduce_over_group(sg, ag[c][r], sycl::plus<float>());
+                const float uv = sycl::reduce_over_group(sg, au[c][r], sycl::plus<float>());
+                if (lane == 0 && row0 + r < FF) {
+                    const float gg = sycl::fmin(gv, clamp_limit);
+                    const float uu = sycl::fmax(-clamp_limit, sycl::fmin(uv, clamp_limit));
+                    act_out[size_t(h.hit_slot) * FF + row0 + r] = (gg / (1.0f + sycl::exp(-gg))) * uu;
+                }
+            }
+        }
+    }
+};
+
+template<uint32_t T, int MaxCnt, int R>
+struct PrefillDownKernel : HitKernelProperties {
+    const uint8_t* W_down;
+    size_t exp_bytes_down;
+    const float* act_in;
+    float* out;
+    const Group* groups;
+    const Hit* hits;
+    Layout layout;
+    const DeviceLut* lut;
+    const uint16_t* packed;
+
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int E = 5120, FF = 2304;
+        const auto sg = it.get_sub_group();
+        const size_t wg = it.get_group(0);
+        const int lane = int(sg.get_local_linear_id());
+        const int row0 = int((wg % layout.wgs_per_group) * b70::iquant_detail::WG_SG +
+                             sg.get_group_linear_id()) * R;
+        const bool active = row0 < E;
+        const Group g = groups[wg / layout.wgs_per_group];
+        const size_t le = g.local_expert;
+        auto& slm = *sycl::ext::oneapi::group_local_memory_for_overwrite<Slm<T, MaxCnt>>(it.get_group());
+        const int tid = int(it.get_local_linear_id());
+        const auto* gsrc = Grid<T>::global(lut, packed);
+        for (int i = tid; i < Grid<T>::N; i += int(b70::iquant_detail::WG_SG * b70::iquant_detail::SG))
+            slm.grid[i] = gsrc[i];
+        const auto xp = activations<MaxCnt>(hits, g, [&](const Hit& h) {
+            return act_in + size_t(h.hit_slot) * FF;
+        });
+        const int lane_slm = lane * 17;
+        const GroupDot<T, MaxCnt> dot{lut, slm.grid, lane,
+            &slm.x[0][lane_slm], &slm.x[MaxCnt >= 2 ? 1 : 0][lane_slm],
+            &slm.x[MaxCnt >= 3 ? 2 : 0][lane_slm], &slm.x[MaxCnt >= 4 ? 3 : 0][lane_slm],
+            &slm.x[MaxCnt >= 5 ? 4 : 0][lane_slm], &slm.x[MaxCnt >= 6 ? 5 : 0][lane_slm],
+            &slm.x[MaxCnt >= 7 ? 6 : 0][lane_slm], &slm.x[MaxCnt >= 8 ? 7 : 0][lane_slm]};
+        float acc[MaxCnt][R] = {};
+        const int row_safe = active ? row0 : 0;
+        const int i0 = tid, i1 = tid + 128;
+        const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
+        for (int b = 0; b < 9; ++b) {
+            if (b > 0) sycl::group_barrier(it.get_group());
+            const int k0 = b * 256;
+            slm.x[0][s0] = xp.x0[k0 + i0]; slm.x[0][s1] = xp.x0[k0 + i1];
+            if constexpr (MaxCnt >= 2) { slm.x[1][s0] = xp.x1[k0 + i0]; slm.x[1][s1] = xp.x1[k0 + i1]; }
+            if constexpr (MaxCnt >= 3) { slm.x[2][s0] = xp.x2[k0 + i0]; slm.x[2][s1] = xp.x2[k0 + i1]; }
+            if constexpr (MaxCnt >= 4) { slm.x[3][s0] = xp.x3[k0 + i0]; slm.x[3][s1] = xp.x3[k0 + i1]; }
+            if constexpr (MaxCnt >= 5) { slm.x[4][s0] = xp.x4[k0 + i0]; slm.x[4][s1] = xp.x4[k0 + i1]; }
+            if constexpr (MaxCnt >= 6) { slm.x[5][s0] = xp.x5[k0 + i0]; slm.x[5][s1] = xp.x5[k0 + i1]; }
+            if constexpr (MaxCnt >= 7) { slm.x[6][s0] = xp.x6[k0 + i0]; slm.x[6][s1] = xp.x6[k0 + i1]; }
+            if constexpr (MaxCnt >= 8) { slm.x[7][s0] = xp.x7[k0 + i0]; slm.x[7][s1] = xp.x7[k0 + i1]; }
+            sycl::group_barrier(it.get_group());
+            if (active) {
+                const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(T);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    dot(W_down + le * exp_bytes_down + size_t(row_safe + r) * layout.rb + off, k0,
+                        acc[0][r], acc[MaxCnt >= 2 ? 1 : 0][r], acc[MaxCnt >= 3 ? 2 : 0][r],
+                        acc[MaxCnt >= 4 ? 3 : 0][r], acc[MaxCnt >= 5 ? 4 : 0][r],
+                        acc[MaxCnt >= 6 ? 5 : 0][r], acc[MaxCnt >= 7 ? 6 : 0][r], acc[MaxCnt >= 8 ? 7 : 0][r]);
+                }
+            }
+        }
+        if (!active) return;
+        #pragma unroll
+        for (int c = 0; c < MaxCnt; ++c) if (g.count > c) {
+            const Hit h = hits[g.first + c];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float dv = sycl::reduce_over_group(sg, acc[c][r], sycl::plus<float>());
+                if (lane == 0 && row0 + r < E)
+                    out[size_t(h.hit_slot) * E + row0 + r] = dv * h.weight;
+            }
+        }
+    }
+};
+
+template<bool GateUp, class Fn>
+inline void dispatch_shape(int max_cnt, int r, Fn fn) {
+    if constexpr (!GateUp) {
+        if (max_cnt == 8 && r == 1) { fn.template operator()<8, 1>(); return; }
+    }
+    if (max_cnt == 4 && r == 2) fn.template operator()<4, 2>();
+    else if (max_cnt == 4 && r == 1) fn.template operator()<4, 1>();
+    else if constexpr (GateUp) throw std::invalid_argument("DSV41 GateUp requires zero-spill MaxCnt=4");
+    else throw std::invalid_argument("DSV41 invalid zero-spill prefill MaxCnt/R");
+}
+
+inline constexpr int default_max_cnt(uint32_t, Pass) noexcept { return 4; }
+inline constexpr int default_r(uint32_t, Pass) noexcept { return 2; }
+
+inline bool launch_gate_up(sycl::queue& q, uint32_t wtype, const uint8_t* W_gate, size_t exp_bytes_gate,
+    const uint8_t* W_up, size_t exp_bytes_up, const float* X, float* act_out,
+    const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts, int FF, int K,
+    float clamp_limit, int max_cnt, int r) {
+    if (!q.is_in_order() || FF != 2304 || K != 5120 || n_local_experts != 64 || !supported_format(wtype))
+        return false;
+    if (!(clamp_limit > 0.0f) || !std::isfinite(clamp_limit))
+        throw std::invalid_argument("DSV41 invalid routed prefill SwiGLU clamp");
+    if (max_cnt == 8)
+        throw std::invalid_argument("DSV41 prefill GateUp MaxCnt=8 spills on all I-quant formats");
+    const size_t rb = validate_common(q, wtype, X, act_out, hits, n_hits, M, n_local_experts, FF, K, true);
+    dsv41_hits_detail::check_bank(W_gate, exp_bytes_gate, n_local_experts, rb, act_out, n_hits, FF);
+    dsv41_hits_detail::check_bank(W_up, exp_bytes_up, n_local_experts, rb, act_out, n_hits, FF);
+    auto& c = cache(q);
+    std::lock_guard<std::mutex> lock(*c.mu);
+    const size_t slot = (c.next_slot++) % kRingSlots;
+    if (c.pending[slot]) {
+        c.ev_k[slot].wait();
+        c.pending[slot] = false;
+    }
+    const int n_groups = make_plan(c, slot, hits, n_hits, max_cnt);
+    uint8_t* d_slot = c.meta_ring + slot * kMetaBytes;
+    c.ev_k[slot] = q.memcpy(d_slot, c.groups_ring[slot].data(), c.groups_ring[slot].size() * sizeof(Group));
+    c.pending[slot] = true;
+    c.ev_k[slot] = q.memcpy(d_slot + kHitOffset, c.hits_ring[slot].data(), c.hits_ring[slot].size() * sizeof(Hit));
+    const Layout layout(rb, FF, n_groups, r);
+    b70::dsv41_lossless_hits_mr::detail::dispatch_type(q, wtype,
+        [&]<uint32_t T>(const DeviceLut* lut, const uint16_t* packed) {
+            dispatch_shape<true>(max_cnt, r, [&]<int MaxCnt, int R>() {
+                c.ev_k[slot] = b70::dsv41_lossless_hits_mr::detail::launch_nd(q, layout.jobs,
+                    PrefillGateUpKernel<T, MaxCnt, R>{{}, W_gate, W_up, exp_bytes_gate, exp_bytes_up,
+                        X, act_out, device_groups(c, slot), device_hits(c, slot), clamp_limit, layout, lut, packed});
+            });
+        });
+    return true;
+}
+
+inline bool launch_down(sycl::queue& q, uint32_t wtype, const uint8_t* W_down, size_t exp_bytes_down,
+    const float* act_in, float* out, const dsv41_ep::EpRankHit* hits, int n_hits,
+    int n_local_experts, int E, int FF, int max_cnt, int r) {
+    if (!q.is_in_order() || E != 5120 || FF != 2304 || n_local_experts != 64 || !supported_format(wtype))
+        return false;
+    if (max_cnt == 8 && r == 2)
+        throw std::invalid_argument("DSV41 prefill Down MaxCnt=8 R=2 spills on all I-quant formats");
+    const size_t rb = validate_common(q, wtype, act_in, out, hits, n_hits, n_hits, n_local_experts, E, FF, false);
+    dsv41_hits_detail::check_bank(W_down, exp_bytes_down, n_local_experts, rb, out, n_hits, E);
+    auto& c = cache(q);
+    std::lock_guard<std::mutex> lock(*c.mu);
+    const size_t slot = (c.next_slot++) % kRingSlots;
+    if (c.pending[slot]) {
+        c.ev_k[slot].wait();
+        c.pending[slot] = false;
+    }
+    const int n_groups = make_plan(c, slot, hits, n_hits, max_cnt);
+    uint8_t* d_slot = c.meta_ring + slot * kMetaBytes;
+    c.ev_k[slot] = q.memcpy(d_slot, c.groups_ring[slot].data(), c.groups_ring[slot].size() * sizeof(Group));
+    c.pending[slot] = true;
+    c.ev_k[slot] = q.memcpy(d_slot + kHitOffset, c.hits_ring[slot].data(), c.hits_ring[slot].size() * sizeof(Hit));
+    const Layout layout(rb, E, n_groups, r);
+    b70::dsv41_lossless_hits_mr::detail::dispatch_type(q, wtype,
+        [&]<uint32_t T>(const DeviceLut* lut, const uint16_t* packed) {
+            dispatch_shape<false>(max_cnt, r, [&]<int MaxCnt, int R>() {
+                c.ev_k[slot] = b70::dsv41_lossless_hits_mr::detail::launch_nd(q, layout.jobs,
+                    PrefillDownKernel<T, MaxCnt, R>{{}, W_down, exp_bytes_down, act_in, out,
+                        device_groups(c, slot), device_hits(c, slot), layout, lut, packed});
+            });
+        });
+    return true;
+}
+} // namespace prefill_detail
+#endif
+
+[[nodiscard]] inline bool try_launch_dsv41_routed_hits_prefill_gate_up_clamp(
+    sycl::queue& q, uint32_t wtype, const uint8_t* W_gate, size_t exp_bytes_gate,
+    const uint8_t* W_up, size_t exp_bytes_up, const float* X, float* act_out,
+    const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts, int FF, int K,
+    float clamp_limit) {
+#ifdef B70_XE_LPG
+    return false;
+#else
+    return prefill_detail::launch_gate_up(q, wtype, W_gate, exp_bytes_gate, W_up, exp_bytes_up,
+        X, act_out, hits, n_hits, M, n_local_experts, FF, K, clamp_limit,
+        prefill_detail::default_max_cnt(wtype, Pass::gate_up), prefill_detail::default_r(wtype, Pass::gate_up));
+#endif
+}
+
+[[nodiscard]] inline bool try_launch_dsv41_routed_hits_prefill_down_scale(
+    sycl::queue& q, uint32_t wtype, const uint8_t* W_down, size_t exp_bytes_down,
+    const float* act_in, float* out, const dsv41_ep::EpRankHit* hits, int n_hits,
+    int n_local_experts, int E, int FF) {
+#ifdef B70_XE_LPG
+    return false;
+#else
+    return prefill_detail::launch_down(q, wtype, W_down, exp_bytes_down, act_in, out, hits, n_hits,
+        n_local_experts, E, FF, prefill_detail::default_max_cnt(wtype, Pass::down),
+        prefill_detail::default_r(wtype, Pass::down));
 #endif
 }
 } // namespace b70::dsv41_lossless_hits_mr

@@ -5553,7 +5553,8 @@ class EngineWorker:
                 if not (abort or cancelled):
                     try:
                         self._write_all(b"Q\n")
-                        self.proc.wait(timeout=5)
+                        quit_timeout = max(5.0, float(os.environ.get("B70_WORKER_QUIT_TIMEOUT") or 20.0))
+                        self.proc.wait(timeout=quit_timeout)
                         return
                     except Exception:
                         pass

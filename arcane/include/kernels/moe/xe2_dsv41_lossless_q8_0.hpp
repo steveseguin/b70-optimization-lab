@@ -429,4 +429,331 @@ struct Dsv41LosslessQ8WoA1LaunchKernel {
 #endif
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Wave-21Y Track A. Single-launch M > 8 prefill for the four Q8_0 families.
+//
+// Every (row, token) output keeps the M = 1 arithmetic above exactly: lane l owns
+// k = 32 b + 2 l, 2 l + 1 of every block b, accumulates b = 0 .. K/32 - 1 in order
+// with acc = mac(acc, d, w0 * x0 + w1 * x1), then one sub-group reduce + 0.0f
+// (DualShexp keeps its clamp/SwiGLU expression). A work-group owns wg_sg * R rows
+// x MT tokens. Its X tile is staged through double-buffered SLM (MT * KC floats per
+// stage); the next stage is loaded into registers before the current one is used,
+// so there is one barrier per KC-float chunk. Work-groups are swizzled in bands of
+// `band` row blocks so every token tile of a row block runs close together and the
+// band's weights are re-read from L3, not DRAM. Tokens >= M are zero-staged and
+// never stored. The M <= 8 launchers above are unchanged.
+// ---------------------------------------------------------------------------
+namespace pf {
+inline constexpr int max_m = 1 << 16;
+inline constexpr int multi = 0, dual_qkv = 1, shexp = 2, woa = 3;
+} // namespace pf
+
+namespace detail {
+struct PfBuf {
+    const void* ptr;
+    size_t bytes;
+    unsigned align;
+};
+
+// Non-null, aligned, no address overflow, and every pair disjoint (read/read too).
+template<size_t Count>
+inline bool pf_valid_bufs(const PfBuf (&b)[Count]) noexcept {
+    for (size_t i = 0; i < Count; ++i) {
+        const uintptr_t p = uintptr_t(b[i].ptr);
+        if (!p || !b[i].bytes || (p % b[i].align) || b[i].bytes > UINTPTR_MAX - p) return false;
+        for (size_t j = 0; j < i; ++j)
+            if (!disjoint(p, b[i].bytes, uintptr_t(b[j].ptr), b[j].bytes)) return false;
+    }
+    return true;
+}
+
+inline bool pf_m_ok(bool in_order, int M) noexcept { return in_order && M > 8 && M <= pf::max_m; }
+inline size_t pf_rows_bytes(int M, int pitch) noexcept { return size_t(M) * size_t(pitch) * sizeof(float); }
+
+inline bool valid_pf_multi_io(bool in_order, const void* w, const void* x, const void* out,
+                              int M, int N, int K) noexcept {
+    if (!pf_m_ok(in_order, M) || !supported_shape(N, K)) return false;
+    const PfBuf b[] = {{w, weight_bytes(N, K), 2}, {x, pf_rows_bytes(M, K), 64}, {out, pf_rows_bytes(M, N), 64}};
+    return pf_valid_bufs(b);
+}
+
+inline bool valid_pf_dual_qkv_io(bool in_order, const void* wq, const void* wkv, const void* x,
+                                 const void* out_q, const void* out_kv, int M) noexcept {
+    if (!pf_m_ok(in_order, M)) return false;
+    const PfBuf b[] = {{wq, weight_bytes(nq, kqkv), 2}, {wkv, weight_bytes(nkv, kqkv), 2},
+                       {x, pf_rows_bytes(M, kqkv), 64}, {out_q, pf_rows_bytes(M, nq), 64},
+                       {out_kv, pf_rows_bytes(M, nkv), 64}};
+    return pf_valid_bufs(b);
+}
+
+inline bool valid_pf_shexp_io(bool in_order, const void* gate, const void* up, const void* x,
+                              const void* out, float limit, int M, int FF, int K) noexcept {
+    if (!pf_m_ok(in_order, M) || FF != ff || K != kqkv || !(limit > 0.0f) || !std::isfinite(limit))
+        return false;
+    const PfBuf b[] = {{gate, weight_bytes(ff, kqkv), 2}, {up, weight_bytes(ff, kqkv), 2},
+                       {x, pf_rows_bytes(M, kqkv), 64}, {out, pf_rows_bytes(M, ff), 64}};
+    return pf_valid_bufs(b);
+}
+
+inline bool valid_pf_woa_io(bool in_order, const void* weights, const void* attn, const void* cat,
+                            int M) noexcept {
+    if (!pf_m_ok(in_order, M)) return false;
+    const PfBuf b[] = {{weights, size_t(woa_y_pitch) * row_bytes(woa_k), 2},
+                       {attn, pf_rows_bytes(M, woa_x_pitch), 64}, {cat, pf_rows_bytes(M, woa_y_pitch), 64}};
+    return pf_valid_bufs(b);
+}
+
+// Launch geometry shared by the launchers and the host tests.
+struct PfCfg {
+    int mt, r, kc, band;
+};
+inline constexpr PfCfg pf_cfg(int family) noexcept {
+    return family == pf::shexp ? PfCfg{16, 2, 128, 16} : PfCfg{16, 4, 128, 16};
+}
+inline constexpr int pf_rows(int family, int N) noexcept {
+    return family == pf::dual_qkv ? nq + nkv : family == pf::shexp ? ff : family == pf::woa ? woa_y_pitch : N;
+}
+inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c) noexcept {
+    const int rows = pf_rows(family, N);
+    return c.mt > 0 && c.r > 0 && c.kc >= 32 && c.kc % 32 == 0 && c.band > 0 && K > 0 && K % c.kc == 0 &&
+           rows % (wg_sg * c.r) == 0 && (family != pf::dual_qkv || nq % (wg_sg * c.r) == 0) &&
+           (family != pf::woa || woa_n % (wg_sg * c.r) == 0) &&
+           (c.mt * c.kc / 4) % (wg_sg * q8_sg) == 0 && 2 * c.mt * c.kc * sizeof(float) <= 32768;
+}
+static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg(pf::multi)));
+static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg(pf::multi)));
+static_assert(pf_geometry_ok(pf::multi, nsh, ksh, pf_cfg(pf::multi)));
+static_assert(pf_geometry_ok(pf::dual_qkv, 0, kqkv, pf_cfg(pf::dual_qkv)));
+static_assert(pf_geometry_ok(pf::shexp, 0, kqkv, pf_cfg(pf::shexp)));
+static_assert(pf_geometry_ok(pf::woa, 0, woa_k, pf_cfg(pf::woa)));
+
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+struct PfArgs {
+    const uint8_t* w0;  // multi W, wq_a, gate or wo_a
+    const uint8_t* w1;  // wkv or up (else null)
+    const float* x;
+    float* y0;          // out, qa, sh_a or cat
+    float* y1;          // kv_raw (else null)
+    int M, N, K;
+    float limit;
+};
+
+template<int FAM, int MT, int R, int KC>
+struct Dsv41LosslessQ8PrefillKernel {
+    static constexpr int NA = FAM == pf::shexp ? 2 : 1;  // accumulators per (row, token)
+    static constexpr int WG = wg_sg * q8_sg;
+    static constexpr int WG_ROWS = wg_sg * R;
+    static constexpr int STAGE_F2 = MT * KC / 2;
+    static constexpr int PER = MT * KC / 4 / WG;
+    static_assert(q8_sg == 16 && R >= 1 && R <= 4 && MT >= 1 && KC % 32 == 0 && PER >= 1 &&
+                  PER * WG * 4 == MT * KC && 2 * MT * KC * sizeof(float) <= 32768);
+
+    PfArgs a;
+    int x_stride, y_pitch;
+    uint32_t mtiles, band, rbs;
+    sycl::local_accessor<sycl::float2, 1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return kernel_properties(tag); }
+
+    void load_stage(int lid, const float* xb, int m0, int k0, sycl::float4 (&v)[PER]) const {
+#pragma unroll
+        for (int i = 0; i < PER; ++i) {
+            const int e = lid + i * WG;
+            const int t = e / (KC / 4), c4 = e % (KC / 4);
+            v[i] = m0 + t < a.M
+                ? *reinterpret_cast<const sycl::float4*>(xb + size_t(m0 + t) * size_t(x_stride) + size_t(k0 + c4 * 4))
+                : sycl::float4(0.0f);
+        }
+    }
+
+    void store_stage(int lid, int buf, const sycl::float4 (&v)[PER]) const {
+#pragma unroll
+        for (int i = 0; i < PER; ++i) {
+            const int e = lid + i * WG;
+            const int o = buf * STAGE_F2 + (e / (KC / 4)) * (KC / 2) + (e % (KC / 4)) * 2;
+            slm[o] = sycl::float2(v[i].x(), v[i].y());
+            slm[o + 1] = sycl::float2(v[i].z(), v[i].w());
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int lid = it.get_local_linear_id();
+        const uint32_t g = it.get_group(0), span = band * mtiles, grp = g / span;
+        const uint32_t first = grp * band, width = sycl::min(band, rbs - first), within = g - grp * span;
+        const int wg_row0 = int(first + within % width) * WG_ROWS;
+        const int m0 = int(within / width) * MT;
+        const int row0 = wg_row0 + int(sg.get_group_linear_id()) * R;
+        const float* xb = a.x;
+        if constexpr (FAM == pf::woa) xb += size_t(wg_row0 / woa_n) * woa_k;
+        const size_t rb = row_bytes(a.K);
+        const uint8_t* rows[NA][R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if constexpr (FAM == pf::dual_qkv)
+                rows[0][r] = row < nq ? a.w0 + size_t(row) * rb : a.w1 + size_t(row - nq) * rb;
+            else
+                rows[0][r] = a.w0 + size_t(row) * rb;
+            if constexpr (NA == 2) rows[1][r] = a.w1 + size_t(row) * rb;
+        }
+        float acc[NA][R][MT];
+#pragma unroll
+        for (int n = 0; n < NA; ++n)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int m = 0; m < MT; ++m) acc[n][r][m] = 0.0f;
+
+        const int chunks = a.K / KC;
+        sycl::float4 pre[PER];
+        load_stage(lid, xb, m0, 0, pre);
+        store_stage(lid, 0, pre);
+        it.barrier(sycl::access::fence_space::local_space);
+        for (int c = 0; c < chunks; ++c) {
+            const bool more = c + 1 < chunks;
+            if (more) load_stage(lid, xb, m0, (c + 1) * KC, pre);
+            const int sbase = (c & 1) * STAGE_F2 + lane;
+            for (int bb = 0; bb < KC / 32; ++bb) {
+                const size_t boff = size_t(c * (KC / 32) + bb) * 34;
+                float d[NA][R], w0[NA][R], w1[NA][R];
+#pragma unroll
+                for (int n = 0; n < NA; ++n) {
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* blk = rows[n][r] + boff;
+                        d[n][r] = f16_bits_to_f32(rd_u16(blk));
+                        const uint16_t qpair = rd_u16(blk + 2 + lane * 2);
+                        w0[n][r] = static_cast<float>(static_cast<int8_t>(qpair & 0xffu));
+                        w1[n][r] = static_cast<float>(static_cast<int8_t>(qpair >> 8));
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const sycl::float2 xv = slm[sbase + m * (KC / 2) + bb * 16];
+#pragma unroll
+                    for (int n = 0; n < NA; ++n)
+#pragma unroll
+                        for (int r = 0; r < R; ++r)
+                            acc[n][r][m] = mac(acc[n][r][m], d[n][r], w0[n][r] * xv[0] + w1[n][r] * xv[1]);
+                }
+            }
+            if (more) store_stage(lid, (c + 1) & 1, pre);
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+
+        // Lane r stores row0 + r: R adjacent floats per token, one store per token.
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float mine[NA];
+#pragma unroll
+            for (int n = 0; n < NA; ++n) {
+                mine[n] = 0.0f;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float total = sycl::reduce_over_group(sg, acc[n][r][m], sycl::plus<float>()) + 0.0f;
+                    mine[n] = lane == r ? total : mine[n];
+                }
+            }
+            float v = mine[0];
+            if constexpr (FAM == pf::shexp) {
+                const float gg = sycl::fmin(mine[0], a.limit);
+                const float uu = sycl::fmax(-a.limit, sycl::fmin(mine[1], a.limit));
+                v = (gg / (1.0f + sycl::exp(-gg))) * uu;
+            }
+            const int tok = m0 + m;
+            if (lane < R && tok < a.M) {
+                const int row = row0 + lane;
+                if constexpr (FAM == pf::dual_qkv) {
+                    if (row0 < nq) a.y0[size_t(tok) * nq + row] = v;
+                    else a.y1[size_t(tok) * nkv + (row - nq)] = v;
+                } else {
+                    a.y0[size_t(tok) * size_t(y_pitch) + row] = v;
+                }
+            }
+        }
+    }
+};
+
+template<int FAM, int MT, int R, int KC>
+inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
+    using Kernel = Dsv41LosslessQ8PrefillKernel<FAM, MT, R, KC>;
+    const int rows = pf_rows(FAM, a.N);
+    const uint32_t rbs = uint32_t(rows / Kernel::WG_ROWS);
+    const uint32_t mtiles = uint32_t((a.M + MT - 1) / MT);
+    const uint32_t bnd = uint32_t(band < 1 ? 1 : band) > rbs ? rbs : uint32_t(band < 1 ? 1 : band);
+    const int x_stride = FAM == pf::woa ? woa_x_pitch : a.K;
+    const int y_pitch = FAM == pf::woa ? woa_y_pitch : FAM == pf::shexp ? ff : a.N;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::float2, 1> slm(size_t(2 * Kernel::STAGE_F2), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(rbs) * mtiles * Kernel::WG, Kernel::WG),
+                       Kernel{a, x_stride, y_pitch, mtiles, bnd, rbs, slm});
+    });
+}
+
+template<int FAM>
+inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
+    constexpr PfCfg c = pf_cfg(FAM);
+    submit_prefill<FAM, c.mt, c.r, c.kc>(q, a, c.band);
+}
+#endif
+} // namespace detail
+
+#ifndef B70_SHARED_HOST_ONLY
+// M > 8 only; a false return means nothing was submitted.
+[[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_multirow_q8_0(
+    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K) {
+    if (!detail::valid_pf_multi_io(q.is_in_order(), w, x, out, M, N, K) ||
+        !detail::pf_geometry_ok(pf::multi, N, K, detail::pf_cfg(pf::multi))) return false;
+#ifdef B70_XE_LPG
+    return false;
+#else
+    detail::submit_prefill_default<pf::multi>(
+        q, {static_cast<const uint8_t*>(w), nullptr, x, out, nullptr, M, N, K, 0.0f});
+    return true;
+#endif
+}
+
+[[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_strided_woa_q8_0(
+    sycl::queue& q, const void* weights, const float* attn, float* cat, int M) {
+    if (!detail::valid_pf_woa_io(q.is_in_order(), weights, attn, cat, M)) return false;
+#ifdef B70_XE_LPG
+    return false;
+#else
+    detail::submit_prefill_default<pf::woa>(
+        q, {static_cast<const uint8_t*>(weights), nullptr, attn, cat, nullptr, M, detail::woa_y_pitch,
+            detail::woa_k, 0.0f});
+    return true;
+#endif
+}
+
+[[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_dual_shexp_q8_0(
+    sycl::queue& q, const void* gate, const void* up, const float* x, float* out, float limit,
+    int M, int FF, int K) {
+    if (!detail::valid_pf_shexp_io(q.is_in_order(), gate, up, x, out, limit, M, FF, K)) return false;
+#ifdef B70_XE_LPG
+    return false;
+#else
+    detail::submit_prefill_default<pf::shexp>(
+        q, {static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up), x, out, nullptr, M,
+            detail::ff, detail::kqkv, limit});
+    return true;
+#endif
+}
+
+[[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_dual_qkv_q8_0(
+    sycl::queue& q, const void* wq_a, const void* wkv, const float* x, float* out_qa, float* out_kv, int M) {
+    if (!detail::valid_pf_dual_qkv_io(q.is_in_order(), wq_a, wkv, x, out_qa, out_kv, M)) return false;
+#ifdef B70_XE_LPG
+    return false;
+#else
+    detail::submit_prefill_default<pf::dual_qkv>(
+        q, {static_cast<const uint8_t*>(wq_a), static_cast<const uint8_t*>(wkv), x, out_qa, out_kv, M,
+            detail::nq + detail::nkv, detail::kqkv, 0.0f});
+    return true;
+#endif
+}
+#endif
 } // namespace b70::dsv41_lossless_q8_0

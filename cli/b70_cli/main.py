@@ -599,6 +599,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"  Fidelity : [{plan.fidelity_badge}]", file=sys.stderr)
 
         handle = start_worker(plan)
+        confirmed_badge = getattr(handle, "confirmed_fidelity_badge", None)
+        if isinstance(confirmed_badge, str) and confirmed_badge != plan.fidelity_badge:
+            print(f"  Confirmed: [{confirmed_badge}]", file=sys.stderr)
         target_url = handle.ctxkeeper_url() or handle.base_url()
         chat_model = f"{plan.model_id}-chat" if (plan.backend == "inkling2" and args.no_thinking) else plan.model_id
         if args.prompt:
@@ -1170,6 +1173,9 @@ def cmd_bench(args: argparse.Namespace) -> int:
         print(f"Benchmarking {plan.model_id} ({plan.backend}, {plan.topology_label}) [{plan.fidelity_badge}]...",
               file=progress)
         handle = start_worker(plan)
+        confirmed_badge = getattr(handle, "confirmed_fidelity_badge", None)
+        if isinstance(confirmed_badge, str) and confirmed_badge != plan.fidelity_badge:
+            print(f"  Confirmed: [{confirmed_badge}]", file=sys.stderr)
         if args.lmx:
             cmd = [
                 "lmx", "speed-test", "run", "custom",

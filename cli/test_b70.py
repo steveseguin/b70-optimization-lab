@@ -3149,11 +3149,13 @@ def _make_tensor_gguf(path: Path, tensor_names: list[str]) -> Path:
 _DSV41_SHARDS = [f"DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-{i:05d}-of-00006.gguf" for i in range(1, 7)]
 _DSV41_STUB_SERVER = (
     "import argparse\n"
+    "DEEPSEEK41_LOOKUP_MAX = 5\n"
     "ap = argparse.ArgumentParser()\n"
     "ap.add_argument('--kv')\n"
     "ap.add_argument('--mode', '--quality')\n"
     "ap.add_argument('--draft')\n"
     "ap.add_argument('--dflash-spec', '--spec')\n"
+    "ap.add_argument('--lookup', '--prompt-lookup')\n"
     "ap.add_argument('--p2p')\n"
 )
 
@@ -3435,18 +3437,255 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         with self.assertRaisesRegex(FileNotFoundError, "DSpark drafter"):
             self.plan(entry=bare, spec=3)
 
+    def test_lookup_replaces_auto_dspark(self):
+        self.assertTrue(self.tree["dspark"].is_file())
+        for k, kwargs in ((5, {}), (1, {"spec": 0}), (3, {"use_drafter": False})):
+            with self.subTest(k=k, kwargs=kwargs):
+                plan = self.plan(lookup=k, **kwargs)
+                self.assertEqual(self.flag(plan.command, "--lookup"), str(k))
+                self.assertNotIn("--draft", plan.command)
+                self.assertNotIn("--spec", plan.command)
+                self.assertIn(f"Lookup k={k}", plan.fidelity_badge)
+                self.assertNotIn("DSpark", plan.fidelity_badge)
+
+    def test_lookup_zero_preserves_dspark_or_plain_target(self):
+        for spec in (None, 5):
+            with self.subTest(spec=spec):
+                plan = self.plan(lookup=0, spec=spec)
+                self.assertEqual(self.flag(plan.command, "--lookup"), "0")
+                self.assertEqual(self.flag(plan.command, "--draft"), str(self.tree["dspark"].resolve()))
+                self.assertEqual(self.flag(plan.command, "--spec"), "5")
+                self.assertIn("DSpark k=5", plan.fidelity_badge)
+        plan = self.plan(lookup=0, spec=0)
+        self.assertEqual(self.flag(plan.command, "--lookup"), "0")
+        self.assertNotIn("--draft", plan.command)
+        self.assertNotIn("--spec", plan.command)
+        self.assertIn("plain", plan.fidelity_badge)
+
+    def test_lookup_depth_and_dspark_conflicts(self):
+        with self.assertRaisesRegex(ValueError, r"--lookup for DeepSeek.*must be 0\.\.5 \(got 6\)"):
+            self.plan(lookup=6)
+        with self.assertRaisesRegex(ValueError, "--lookup and --draft are mutually exclusive"):
+            self.plan(lookup=5, draft=str(self.tree["dspark"]))
+        with self.assertRaisesRegex(ValueError, "--lookup cannot be combined with --spec > 0"):
+            self.plan(lookup=5, spec=3)
+
+    def test_lookup_requires_deepseek41_engine_marker_and_server_flag(self):
+        engine = self.eng / "bin" / "b70_engine"
+        server = self.eng / "serve" / "universal_server.py"
+        # Old engine + new server
+        engine.write_bytes(b"\x7fELF deepseek41 --lookup --prompt-lookup")
+        with self.assertRaisesRegex(ValueError, "predates DeepSeek-V4.1 prompt lookup"):
+            self.plan(lookup=5)
+        self.assertEqual(self.flag(self.plan(lookup=0, spec=0).command, "--lookup"), "0")
+        # New engine + new server
+        engine.write_bytes(b"\x7fELF --lookup (0..5 on deepseek41)")
+        self.assertEqual(self.flag(self.plan(lookup=5).command, "--lookup"), "5")
+        # New engine + old server lacking DEEPSEEK41_LOOKUP_MAX
+        server.write_text(_DSV41_STUB_SERVER.replace("DEEPSEEK41_LOOKUP_MAX = 5\n", ""), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "predates DeepSeek-V4.1 prompt lookup.*B70_ENGINE_DIR"):
+            self.plan(lookup=5)
+        # Missing --lookup completely
+        server.write_text(
+            _DSV41_STUB_SERVER.replace("DEEPSEEK41_LOOKUP_MAX = 5\n", "")
+                             .replace("ap.add_argument('--lookup', '--prompt-lookup')\n", ""),
+            encoding="utf-8",
+        )
+        for k in (0, 5):
+            with self.subTest(k=k), self.assertRaisesRegex(ValueError, "does not support --lookup"):
+                self.plan(lookup=k)
+
+    def test_lookup_477_exact_sources_env_zero_and_health_confirmation(self):
+        from b70_cli import daemon as b70_daemon
+
+        repo_root = Path(__file__).resolve().parent.parent
+        new_server_src = (repo_root / "arcane" / "serve" / "universal_server.py").read_text(encoding="utf-8")
+        try:
+            old_server_src = subprocess.check_output(
+                ["git", "-C", str(repo_root), "show", "79754d2fbbd8d257bdb2f4c227a181a749a6b89d:arcane/serve/universal_server.py"],
+                text=True, stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            old_server_src = _DSV41_STUB_SERVER.replace("DEEPSEEK41_LOOKUP_MAX = 5\n", "")
+
+        engine = self.eng / "bin" / "b70_engine"
+        server = self.eng / "serve" / "universal_server.py"
+        engine.write_bytes(b"\x7fELF --lookup (0..5 on deepseek41)")
+
+        # Exact old Wave-21N server rejects --lookup 5 even with matching new engine.
+        server.write_text(old_server_src, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "server .*predates DeepSeek-V4.1 prompt lookup"):
+            self.plan(lookup=5)
+
+        # Matching Wave-21X+ server accepts --lookup 5, skips auto-DSpark, and overrides inherited B70_PROMPT_LOOKUP on --lookup 0.
+        server.write_text(new_server_src, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"B70_PROMPT_LOOKUP": "5"}):
+            p5 = self.plan(lookup=5)
+            self.assertEqual(self.flag(p5.command, "--lookup"), "5")
+            self.assertNotIn("--draft", p5.command)
+            self.assertEqual(p5.env["B70_PROMPT_LOOKUP"], "5")
+
+            p0 = self.plan(lookup=0)
+            self.assertEqual(self.flag(p0.command, "--lookup"), "0")
+            self.assertEqual(self.flag(p0.command, "--draft"), str(self.tree["dspark"].resolve()))
+            self.assertEqual(p0.env["B70_PROMPT_LOOKUP"], "0")
+
+            p0_plain = self.plan(lookup=0, use_drafter=False)
+            self.assertEqual(self.flag(p0_plain.command, "--lookup"), "0")
+            self.assertNotIn("--draft", p0_plain.command)
+            self.assertEqual(p0_plain.env["B70_PROMPT_LOOKUP"], "0")
+
+        # start_worker /health gate fails closed on mismatched worker readiness reply and updates confirmed badge on match.
+        plan5 = self.plan(lookup=5)
+        for bad_payload in (
+            {"status": "ready", "observed_spec_kind": "none", "observed_spec_depth": 0},
+            {"status": "ready", "observed_spec_kind": "lookup", "observed_spec_depth": 3},
+            {"status": "ready"},
+        ):
+            proc = mock.MagicMock()
+            proc.poll.return_value = None
+            proc.returncode = 0
+            resp = mock.MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps(bad_payload).encode("utf-8")
+            cm = mock.MagicMock()
+            cm.__enter__.return_value = resp
+            cm.__exit__.return_value = False
+            with mock.patch.object(planner.subprocess, "Popen", return_value=proc), \
+                 mock.patch.object(planner.urllib.request, "urlopen", return_value=cm), \
+                 mock.patch.object(planner, "_terminate_pg") as term:
+                with self.assertRaisesRegex(RuntimeError, "did not confirm --lookup 5"):
+                    planner.start_worker(plan5, wait_ready_s=2.0)
+                term.assert_called_once()
+
+        plan0 = self.plan(lookup=0, use_drafter=False)
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        resp_bad0 = mock.MagicMock()
+        resp_bad0.status = 200
+        resp_bad0.read.return_value = json.dumps(
+            {"status": "ready", "observed_spec_kind": "lookup", "observed_spec_depth": 5}
+        ).encode("utf-8")
+        cm0 = mock.MagicMock()
+        cm0.__enter__.return_value = resp_bad0
+        cm0.__exit__.return_value = False
+        with mock.patch.object(planner.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(planner.urllib.request, "urlopen", return_value=cm0), \
+             mock.patch.object(planner, "_terminate_pg") as term:
+            with self.assertRaisesRegex(RuntimeError, "despite explicit --lookup 0"):
+                planner.start_worker(plan0, wait_ready_s=2.0)
+            term.assert_called_once()
+
+        resp_ok = mock.MagicMock()
+        resp_ok.status = 200
+        resp_ok.read.return_value = json.dumps(
+            {"status": "ready", "observed_spec_kind": "lookup", "observed_spec_depth": 5}
+        ).encode("utf-8")
+        cm_ok = mock.MagicMock()
+        cm_ok.__enter__.return_value = resp_ok
+        cm_ok.__exit__.return_value = False
+        with mock.patch.object(planner.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(planner.urllib.request, "urlopen", return_value=cm_ok):
+            handle = planner.start_worker(plan5, wait_ready_s=2.0)
+        self.assertEqual(handle.observed_spec_kind, "lookup")
+        self.assertEqual(handle.observed_spec_depth, 5)
+        self.assertIn("Lookup k=5", handle.confirmed_fidelity_badge)
+
+        # Also confirm DSpark /health reporting ("dspark") sets confirmed_fidelity_badge properly.
+        plan_dspark = self.plan(lookup=0)
+        resp_dspark = mock.MagicMock()
+        resp_dspark.status = 200
+        resp_dspark.read.return_value = json.dumps(
+            {"status": "ready", "observed_spec_kind": "dspark", "observed_spec_depth": 5}
+        ).encode("utf-8")
+        cm_ds = mock.MagicMock()
+        cm_ds.__enter__.return_value = resp_dspark
+        cm_ds.__exit__.return_value = False
+        with mock.patch.object(planner.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(planner.urllib.request, "urlopen", return_value=cm_ds):
+            handle_ds = planner.start_worker(plan_dspark, wait_ready_s=2.0)
+        self.assertEqual(handle_ds.observed_spec_kind, "dspark")
+        self.assertEqual(handle_ds.observed_spec_depth, 5)
+        self.assertIn("DSpark k=5", handle_ds.confirmed_fidelity_badge)
+
+        # Daemon load_model path (b70 serve / switch) forwards lookup and reports confirmed badge.
+        fake_doc = mock.MagicMock(free_b70_cards=list(self.SIX))
+        with mock.patch.object(catalog, "get_model_search_dirs", return_value=[self.tree["repo"]]), \
+             mock.patch.object(planner, "find_installed_universal_engine", return_value=self.eng), \
+             mock.patch.object(b70_daemon, "pick_free_port", return_value=18125), \
+             mock.patch.object(b70_daemon, "run_doctor", return_value=fake_doc), \
+             mock.patch.object(b70_daemon, "start_worker") as mock_start:
+            def _fake_start(plan, **_kw):
+                h = mock.MagicMock()
+                h.plan = plan
+                h.base_url.return_value = "http://127.0.0.1:18125"
+                h.ctxkeeper_url.return_value = None
+                h.process.pid = 4242
+                h.log_path = self.root / "w.log"
+                h.started_at = 0.0
+                h.observed_spec_kind = "lookup"
+                h.observed_spec_depth = 5
+                h.confirmed_fidelity_badge = plan.fidelity_badge
+                return h
+            mock_start.side_effect = _fake_start
+            ctrl = b70_daemon.DaemonController("127.0.0.1", 8080)
+            res = ctrl.load_model({"model": str(self.tree["main"]), "lookup": 5, "ctx": 32768})
+            cmd = mock_start.call_args.args[0].command
+            self.assertEqual(self.flag(cmd, "--lookup"), "5")
+            self.assertNotIn("--draft", cmd)
+            self.assertEqual(res["active"]["observed_spec_kind"], "lookup")
+            self.assertEqual(res["active"]["observed_spec_depth"], 5)
+
+    def test_terminate_pg_signals_leader_before_group_sweep(self):
+        # Clean leader exit with empty process group never sends killpg(SIGTERM) to grandchildren.
+        proc = mock.MagicMock()
+        proc.pid = 9001
+        proc.poll.side_effect = [None, 0]
+        with mock.patch.object(planner, "WINDOWS", False), \
+             mock.patch.object(planner.os, "getpgid", return_value=9001), \
+             mock.patch.object(planner.os, "killpg", side_effect=ProcessLookupError) as mock_killpg:
+            planner._terminate_pg(proc, timeout_s=2.0)
+        proc.terminate.assert_called_once_with()
+        mock_killpg.assert_called_once_with(9001, 0)
+
+        # If stragglers remain after leader exit, sweep with SIGTERM then SIGKILL.
+        proc2 = mock.MagicMock()
+        proc2.pid = 9002
+        proc2.poll.side_effect = [None, 0]
+        with mock.patch.object(planner, "WINDOWS", False), \
+             mock.patch.object(planner.os, "getpgid", return_value=9002), \
+             mock.patch.object(planner.os, "killpg") as mock_killpg, \
+             mock.patch.object(planner.time, "sleep"):
+            planner._terminate_pg(proc2, timeout_s=1.0)
+        proc2.terminate.assert_called_once_with()
+        self.assertIn(mock.call(9002, planner.signal.SIGTERM), mock_killpg.mock_calls)
+        self.assertIn(mock.call(9002, planner.signal.SIGKILL), mock_killpg.mock_calls)
+
+        # Timeout waiting for leader escalates to killpg SIGTERM -> SIGKILL.
+        proc3 = mock.MagicMock()
+        proc3.pid = 9003
+        proc3.poll.return_value = None
+        with mock.patch.object(planner, "WINDOWS", False), \
+             mock.patch.object(planner.os, "getpgid", return_value=9003), \
+             mock.patch.object(planner.os, "killpg") as mock_killpg, \
+             mock.patch.object(planner.time, "sleep"):
+            planner._terminate_pg(proc3, timeout_s=0.05)
+        proc3.terminate.assert_called_once_with()
+        self.assertIn(mock.call(9003, planner.signal.SIGTERM), mock_killpg.mock_calls)
+        self.assertIn(mock.call(9003, planner.signal.SIGKILL), mock_killpg.mock_calls)
+
     def test_unsupported_options_are_refused_not_dropped(self):
         for kwargs, message in (
             ({"mtp": 2}, "no MTP head"), ({"mtp_adaptive": True}, "no MTP head"), ({"mtp_tau": 0.5}, "no MTP head"),
-            ({"dflash_spec": 3}, "no DFlash-2"), ({"lookup": 2}, "prompt lookup"), ({"lookup": 9}, "--lookup"),
+            ({"dflash_spec": 3}, "no DFlash-2"), ({"lookup": 9}, "--lookup"),
             ({"slots": 2}, "one sequence"), ({"profile": "concurrent"}, "one sequence"),
             ({"replicas": 2}, "one sequence"), ({"replica_cards": "0,1,2;3,4,5"}, "one sequence"),
             ({"use_vision": True}, "--vision"),
         ):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, message):
                 self.plan(**kwargs)
-        plan = self.plan(mtp=0, lookup=0, use_vision="auto", p2p="off")
-        for absent in ("--mtp", "--lookup", "--vision"):
+        plan = self.plan(mtp=0, use_vision="auto", p2p="off")
+        for absent in ("--mtp", "--vision"):
             self.assertNotIn(absent, plan.command)
         self.assertEqual(self.flag(plan.command, "--p2p"), "off")
         self.assertEqual(plan.env["B70_TP_P2P"], "0")

@@ -553,6 +553,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_q8_mr_ = env_flag("B70_DSV41_LOSSLESS_Q8_MR", true);
     bool lossless_q8_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", false);
     bool lossless_hits_mr_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR", true);
+    // Opt-in until CacheEntry stages via pinned USM host memory + MaxCnt=1..3 specialization (Wave-21Z):
+    // pageable std::vector q.memcpy on in-order L0 queues serializes EP=6 host dispatch across ranks.
+    bool lossless_hits_mr_pf_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR_PF", false);
     bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
     bool unsloth_bal_dec_v2_ = env_flag("B70_DSV41_UNSLOTH_BAL_DEC_V2", true);
     bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);
@@ -1562,7 +1565,8 @@ class DeepSeek41Graph final : public ModelGraph {
         if (M * kTopK > 32) rk.ex_weights_dev = F(M * kTopK);
         // Balanced XMX MoE: block 0 (I-quant gate / up, Q2_K down) gets every hit's clamped SwiGLU row from the DPAS
         // kernel in ex_a_batch, [M * 6, 2304] (27 MiB per card at the default 512-row chunk).
-        const size_t dpas_a_rows = balanced_moe_dpas_ ? M * size_t(kTopK) : 0;
+        const size_t dpas_a_rows =
+            (balanced_moe_dpas_ || (lossless_hits_mr_ && lossless_hits_mr_pf_)) ? M * size_t(kTopK) : 0;
         if ((!row_invariant || !balanced_fused_hits) && M > 1) {
             const size_t rows = std::min<size_t>(M * kTopK, kExpertBatch);
             rk.ex_x_batch = F(rows * kEmbd);
@@ -1940,7 +1944,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
                      "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d "
-                     "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d dspark_fast_dense=%d\n",
+                     "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d dspark_fast_dense=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1975,6 +1979,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(causal_cone_ramp256_), int(causal_cone_prefill_),
                      int(unsloth_bal_dec_v2_), int(q8p_pf_fast_), int(q8p_mla_pack_), int(q6k_wo_hf_),
                      int(lossless_mla_hgroup_), int(lossless_pf_slice_),
+                     int(dsv41_lossless_pf_slice::q8pf::detail::env_enabled()),
+                     int(lossless_hits_mr_ && lossless_hits_mr_pf_),
                      dspark ? int(dspark->fast_dense_enabled()) : 0);
         hc.init("DeepSeek41", 1);
     }
@@ -3183,6 +3189,32 @@ private:
                         rk.ex_a_batch, dst, pack, slice, kLocalExperts, kEmbd, kFf,
                         group_routed_hits, uniform_cnt_hits, out_slots, out_rows);
                 };
+                if (lossless_hits_mr_ && lossless_hits_mr_pf_ && group_routed_hits && fuse_down &&
+                    row_invariant && (verify_rows_ == 0) && n_hits > kDsv41HitPackMax &&
+                    n_hits <= mr::kMaxPrefillHits && rk.ex_a_batch &&
+                    rk.ex_a_batch_floats >= size_t(n_hits) * kFf &&
+                    mr::prefill_eligible(e.gate.type, mr::Pass::gate_up) &&
+                    mr::prefill_eligible(e.down.type, mr::Pass::down) &&
+                    e.gate.type == e.up.type &&
+                    mr::try_launch_dsv41_routed_hits_prefill_gate_up_clamp(
+                        q, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
+                        x, rk.ex_a_batch, hits, n_hits, M, kLocalExperts, kFf, kEmbd, b.clamp_exp)) {
+                    if (!mr::try_launch_dsv41_routed_hits_prefill_down_scale(
+                            q, e.down.type, e.down.ptr, e.down.expert_bytes, rk.ex_a_batch, out, hits,
+                            n_hits, kLocalExperts, kEmbd, kFf)) {
+                        throw std::logic_error("DeepSeek41: lossless USM prefill down rejected after gate_up acceptance");
+                    }
+                    if (hits_hist) {
+                        HitsPhaseHist& hp = hist_for(M);
+                        ++hp.slices;
+                        hp.total_hits += uint64_t(n_hits);
+                        ++hp.launches_gate_up;
+                        ++hp.launches_down_fused;
+                        cur_rank_hits_[size_t(rank)] += uint64_t(n_hits);
+                    }
+                    record_rank_time();
+                    return;
+                }
                 if (global_group_hits_ && group_routed_hits && fuse_down && n_hits > kDsv41HitPackMax &&
                     dsv41_fast::build_global_grouped_moe_plan(hits, n_hits, M, kLocalExperts, global_moe_plan_)) {
                     for (int si = 0; si < global_moe_plan_.n_slices; ++si) {

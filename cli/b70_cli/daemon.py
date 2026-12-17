@@ -277,7 +277,10 @@ class DaemonController:
 
     def _slot_dict(self, s: ManagedSlot) -> dict[str, Any]:
         w = s.handle
-        return {
+        confirmed_badge = getattr(w, "confirmed_fidelity_badge", None)
+        obs_kind = getattr(w, "observed_spec_kind", None)
+        obs_depth = getattr(w, "observed_spec_depth", None)
+        d = {
             "slot": s.name,
             "model": w.plan.model_id,
             "model_path": w.plan.model_path,
@@ -285,7 +288,7 @@ class DaemonController:
             "tier": w.plan.tier,
             "quality": w.plan.effective_quality,
             "requested_quality": w.plan.requested_quality,
-            "fidelity_badge": w.plan.fidelity_badge,
+            "fidelity_badge": confirmed_badge if isinstance(confirmed_badge, str) else w.plan.fidelity_badge,
             "quality_warning": w.plan.quality_warning,
             "profile": w.plan.profile,
             "cards": w.plan.cards,
@@ -300,6 +303,11 @@ class DaemonController:
             "log_path": str(w.log_path),
             "uptime_s": round(time.time() - w.started_at, 1),
         }
+        if isinstance(obs_kind, str):
+            d["observed_spec_kind"] = obs_kind
+        if type(obs_depth) is int:
+            d["observed_spec_depth"] = obs_depth
+        return d
 
     def begin_request(self, slot: ManagedSlot) -> bool:
         # Check object identity under the replacement lock: a switch might have

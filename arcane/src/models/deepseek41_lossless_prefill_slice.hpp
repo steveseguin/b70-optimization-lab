@@ -2,23 +2,96 @@
 // Raw, row-invariant DeepSeek 4.1 prefill. The graph owns the mode/layout
 // checks (!balanced_mode, !dense_xmx_packed, verify_rows == 0, row_invariant).
 // Its VerifyScope also keeps Q5_K at M=8 on the decode arithmetic.
+//
+// Wave-21Y: Q8_0 at M > 8 runs one single-launch tiled prefill kernel per call
+// (xe2_dsv41_lossless_q8_0.hpp, 0-ULP vs M = 1) where Card-4 cold-DRAM ABBA measured
+// >= 1.05x over the M = 8 slices (q8pf::min_m); otherwise, or with
+// B70_DSV41_LOSSLESS_Q8_PF=0 or B70_VERIFY_CHUNK < 8, it keeps the M = 8 slices.
+// B70_DSV41_PF_SLICE_Q8_ONLY (standalone Q8 tests only) drops the K-quant kernels
+// and their xe2_gemv.hpp include; every Q8_0 path is the same source either way.
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
+#include "xe2_dsv41_lossless_q8_0.hpp"
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
 #include "xe2_dsv41_lossless_q5k.hpp"
 #include "xe2_dsv41_lossless_q6k.hpp"
-#include "xe2_dsv41_lossless_q8_0.hpp"
 #include "xe2_dsv41_lossless_shexp.hpp"
 #include "xe2_dsv41_woa_strided.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <stdexcept>
 #include <type_traits>
 
 namespace b70::dsv41_lossless_pf_slice {
+
+// Single-launch Q8_0 prefill policy.
+namespace q8pf {
+enum class Family : int { wq_b = 0, wo_b, sh_down, wo_a, shexp, dual_qkv, none };
+enum class Mode : int { automatic = 0, legacy = 1, single = 2 };
+
+// Smallest M at which each family measured >= 1.05x (min over two fresh Card-4
+// processes, cold-DRAM ABBA vs the M = 8 slices; test_dsv41_w21y_lossless_q8_prefill_gpu).
+// 0 = never selected automatically.
+inline constexpr int min_m(Family f) noexcept {
+    switch (f) {
+        case Family::wq_b: return 16;
+        case Family::wo_b: return 9;
+        case Family::sh_down: return 16;
+        case Family::wo_a: return 9;
+        case Family::shexp: return 16;
+        case Family::dual_qkv: return 32;
+        default: return 0;
+    }
+}
+
+inline constexpr Family multi_family(int N, int K) noexcept {
+    namespace d = dsv41_lossless_q8_0::detail;
+    return N == d::nq_b && K == d::kq_b ? Family::wq_b
+         : N == d::no_b && K == d::ko_b ? Family::wo_b
+         : N == d::nsh && K == d::ksh ? Family::sh_down : Family::none;
+}
+
+namespace detail {
+inline Mode& mode_override() noexcept {
+    static thread_local Mode mode = Mode::automatic;
+    return mode;
+}
+inline bool env_enabled() noexcept {
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_LOSSLESS_Q8_PF");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+}
+} // namespace detail
+
+// Thread-local A/B override for tests and probes (nests; restores on exit).
+class ModeScope {
+public:
+    explicit ModeScope(Mode mode) noexcept : prev_(detail::mode_override()) { detail::mode_override() = mode; }
+    ~ModeScope() { detail::mode_override() = prev_; }
+    ModeScope(const ModeScope&) = delete;
+    ModeScope& operator=(const ModeScope&) = delete;
+
+private:
+    Mode prev_;
+};
+
+// B70_VERIFY_CHUNK < 8 is the one-row A/B control: keep the M <= 8 kernels.
+inline bool selected(Family f, int M) noexcept {
+    if (f == Family::none || M <= 8 || verify_chunk_width() < kVerifyChunkMax) return false;
+    const Mode mode = detail::mode_override();
+    if (mode != Mode::automatic) return mode == Mode::single;
+    const int m = min_m(f);
+    return m > 8 && M >= m && detail::env_enabled();
+}
+} // namespace q8pf
 
 template<class Fn>
 bool run_row_slices(int M, int cap, Fn&& fn) {
@@ -84,6 +157,15 @@ inline bool valid_buffers(bool in_order, int M, std::initializer_list<Buffer> bu
 #endif
 }
 
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
+static_assert(dsv41_prefill_fast::woa_1launch::k == dsv41_lossless_q8_0::detail::woa_k &&
+              dsv41_prefill_fast::woa_1launch::y_pitch == dsv41_lossless_q8_0::detail::woa_y_pitch &&
+              dsv41_prefill_fast::woa_1launch::x_pitch == dsv41_lossless_q8_0::detail::woa_x_pitch);
+#endif
+inline constexpr int woa_k = dsv41_lossless_q8_0::detail::woa_k;
+inline constexpr int woa_y_pitch = dsv41_lossless_q8_0::detail::woa_y_pitch;
+inline constexpr int woa_x_pitch = dsv41_lossless_q8_0::detail::woa_x_pitch;
+
 inline Buffer weight(uint32_t type, const void* ptr, int N, size_t rb) noexcept {
     return {ptr, size_t(N), rb, type == GGML_Q8_0 ? 2u : 16u};
 }
@@ -94,6 +176,7 @@ inline bool supported_type(uint32_t type, bool q8_enabled) noexcept {
     return type == GGML_Q5_K || type == GGML_Q6_K || (type == GGML_Q8_0 && q8_enabled);
 }
 
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
 // Decode's tuned Q6_K table returns 0 for some widths, including short
 // wq_b tails. R=2 is already instantiated for every M and keeps the same
 // per-output lane map and accumulation order. R=4 remains selected for wo_b.
@@ -101,16 +184,16 @@ inline int q6k_rows(int N, int K, int s) noexcept {
     const int r = dsv41_lossless_q6k::detail::q6k_mr_cfg(N, K, s);
     return r ? r : 2;
 }
+#endif
 } // namespace detail
 
 inline SlicePlan plan_strided_woa(bool in_order, uint32_t type, const void* w, size_t rb, int K, int N,
                                   const float* attn, float* cat, int M, bool lossless_q8_mr) {
-    namespace woa = dsv41_prefill_fast::woa_1launch;
-    if (!detail::supported_type(type, lossless_q8_mr) || K != woa::k || N != woa::y_pitch ||
+    if (!detail::supported_type(type, lossless_q8_mr) || K != detail::woa_k || N != detail::woa_y_pitch ||
         rb != ggml_row_bytes(type, K) ||
         !detail::valid_buffers(in_order, M, {detail::weight(type, w, N, rb),
-            detail::rows(attn, M, woa::x_pitch), detail::rows(cat, M, N)})) return {};
-    return {M, 8, attn, cat, woa::x_pitch, N};
+            detail::rows(attn, M, detail::woa_x_pitch), detail::rows(cat, M, N)})) return {};
+    return {M, 8, attn, cat, detail::woa_x_pitch, N};
 }
 
 inline SlicePlan plan_dual_shexp(bool in_order, uint32_t gate_type, uint32_t up_type,
@@ -140,8 +223,10 @@ inline SlicePlan plan_dual_qkv(bool in_order, uint32_t q_type, uint32_t kv_type,
 inline SlicePlan plan_multirow(bool in_order, uint32_t type, const void* w, size_t rb, const float* x,
                                float* y, int M, int N, int K, bool lossless_q8_mr) {
     const bool supported =
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
         (type == GGML_Q5_K && dsv41_lossless_q5k::detail::supported_shape(N, K)) ||
         (type == GGML_Q6_K && dsv41_lossless_q6k::detail::supported_shape(N, K)) ||
+#endif
         (type == GGML_Q8_0 && lossless_q8_mr && dsv41_lossless_q8_0::detail::supported_shape(N, K));
     if (!supported || rb != ggml_row_bytes(type, K) ||
         !detail::valid_buffers(in_order, M, {detail::weight(type, w, N, rb),
@@ -154,12 +239,20 @@ inline SlicePlan plan_multirow(bool in_order, uint32_t type, const void* w, size
     sycl::queue& q, uint32_t type, const void* w, size_t rb, int K, int N, const float* attn,
     float* cat, int M, bool lossless_q8_mr) {
     const auto plan = plan_strided_woa(q.is_in_order(), type, w, rb, K, N, attn, cat, M, lossless_q8_mr);
+    // Nothing is submitted before the single launch accepts, so declining falls back safely.
+    if (type == GGML_Q8_0 && plan.total_rows && q8pf::selected(q8pf::Family::wo_a, M) &&
+        dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_strided_woa_q8_0(q, w, attn, cat, M))
+        return true;
     return plan.run([&](const float* a, float* c, float*, int s) {
         if (type == GGML_Q8_0)
             return dsv41_lossless_q8_0::launch_dsv41_lossless_strided_woa_1launch_q8_0(q, w, a, c, s);
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
         if (type == GGML_Q6_K)
             return dsv41_lossless_q6k::launch_dsv41_lossless_strided_woa_1launch_q6k(q, w, a, c, s);
         return dsv41_prefill_fast::launch_dsv41_lossless_strided_woa_1launch_q5k(q, w, a, c, s);
+#else
+        return false;
+#endif
     });
 }
 
@@ -169,11 +262,18 @@ inline SlicePlan plan_multirow(bool in_order, uint32_t type, const void* w, size
     bool lossless_q8_mr) {
     const auto plan = plan_dual_shexp(q.is_in_order(), gate_type, up_type, gate, up, gate_rb, up_rb,
                                       x, sh_a, limit, M, FF, K, lossless_q8_mr);
+    if (gate_type == GGML_Q8_0 && plan.total_rows && q8pf::selected(q8pf::Family::shexp, M) &&
+        dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_dual_shexp_q8_0(q, gate, up, x, sh_a, limit, M, FF, K))
+        return true;
     return plan.run([&](const float* in, float* out, float*, int s) {
         if (gate_type == GGML_Q8_0)
             return dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_shexp_q8_0(
                 q, gate, up, in, out, limit, s, FF, K);
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
         return dsv41_lossless_shexp::try_launch_dsv41_lossless_dual_shexp(q, gate, up, in, out, limit, s, FF, K);
+#else
+        return false;
+#endif
     });
 }
 
@@ -183,12 +283,21 @@ inline SlicePlan plan_multirow(bool in_order, uint32_t type, const void* w, size
     bool lossless_q8_dual_qkv = false) {
     const auto plan = plan_dual_qkv(q.is_in_order(), q_type, kv_type, wq, wkv, q_rb, kv_rb,
                                     x, qa, kv_raw, M, Nq, Nkv, K, lossless_q8_dual_qkv);
+    // Q8_0 only reaches here with lossless_q8_dual_qkv (the graph's opt-in), which
+    // also moves M <= 8 to the fused lane-mapped kernel this one matches.
+    if (q_type == GGML_Q8_0 && plan.total_rows && q8pf::selected(q8pf::Family::dual_qkv, M) &&
+        dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_dual_qkv_q8_0(q, wq, wkv, x, qa, kv_raw, M))
+        return true;
     return plan.run([&](const float* in, float* a, float* kv, int s) {
         if (q_type == GGML_Q8_0)
             return dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_qkv_q8_0(q, wq, wkv, in, a, kv, s);
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
         if (q_type == GGML_Q6_K)
             return dsv41_lossless_q6k::try_launch_dsv41_lossless_dual_qkv_q6k(q, wq, wkv, in, a, kv, s);
         return dsv41_lossless_q5k::try_launch_dsv41_lossless_dual_qkv(q, wq, wkv, in, a, kv, s);
+#else
+        return false;
+#endif
     });
 }
 
@@ -196,13 +305,20 @@ inline SlicePlan plan_multirow(bool in_order, uint32_t type, const void* w, size
     sycl::queue& q, uint32_t type, const void* w, size_t rb, const float* x, float* y,
     int M, int N, int K, bool lossless_q8_mr) {
     const auto plan = plan_multirow(q.is_in_order(), type, w, rb, x, y, M, N, K, lossless_q8_mr);
+    if (type == GGML_Q8_0 && plan.total_rows && q8pf::selected(q8pf::multi_family(N, K), M) &&
+        dsv41_lossless_q8_0::try_launch_dsv41_lossless_prefill_multirow_q8_0(q, w, x, y, M, N, K))
+        return true;
     return plan.run([&](const float* in, float* out, float*, int s) {
         if (type == GGML_Q8_0)
             return dsv41_lossless_q8_0::try_launch_dsv41_lossless_multirow_q8_0(q, w, in, out, s, N, K);
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
         if (type == GGML_Q6_K)
             return dsv41_lossless_q6k::try_launch_dsv41_lossless_multirow_q6k(
                 q, w, in, out, s, N, K, detail::q6k_rows(N, K, s));
         return dsv41_lossless_q5k::try_launch_dsv41_lossless_q5k_multi_row(q, w, in, out, s, N, K);
+#else
+        return false;
+#endif
     });
 }
 #endif

@@ -35,7 +35,11 @@ fi
 export LD_LIBRARY_PATH="${LIB_GNU}:${LIB_LOCAL}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export ZE_ENABLE_ALT_DRIVERS="${ALT_DRV}"
 export SYCL_UR_USE_LEVEL_ZERO_V2="${SYCL_UR_USE_LEVEL_ZERO_V2:-1}"
-export UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD="${UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD:-0}"
+# Leave UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD unset unless caller overrides it so b70_engine.cpp
+# can enforce pure-CCS primary queues (=1) on multi-card TP>1 / EP=6 loads without BCS copy-offload hangs.
+if [[ -n "${UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD:-}" ]]; then
+    export UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD
+fi
 
 if [[ "${B70_NEO_USE_OCLOC:-0}" == "1" && -d "${NEO_ROOT}/bin" ]]; then
     export PATH="${NEO_ROOT}/bin:${PATH}"
