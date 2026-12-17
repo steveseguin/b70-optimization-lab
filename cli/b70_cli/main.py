@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .catalog import ModelEntry, discover_models, entry_to_dict, resolve_model
+from .catalog import DEEPSEEK41_ARCH, ModelEntry, discover_models, entry_to_dict, resolve_model
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
 from .daemon import (
     daemon_api_key, daemon_bind_allowed, daemon_state_path, process_start_ticks, remove_daemon_state, run_daemon,
@@ -356,15 +356,21 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         if opts is not None and entry.engine == "b70-universal":
             require_runtime(entry, find_installed_universal_engine(), embedded_mtp=bool(opts.mtp and not opts.draft))
         return entry
+    include_drafter = opts.use_drafter if opts is not None else True
+    if (opts is not None and opts.spec == 0 and entry.engine == "b70-universal"
+            and entry.architecture.lower() == DEEPSEEK41_ARCH):
+        # The DeepSeek launch planner won't use the catalog draft when speculation is off.
+        include_drafter = False
     if not yes:
         size_str = _model_download_size(
-            entry, include_drafter=opts.use_drafter if opts is not None else True,
+            entry, include_drafter=include_drafter,
             include_vision=bool(opts is not None and opts.use_vision is True), ple_override=ple,
         ) + " selected model files before cache reuse"
         if not sys.stdin.isatty():
             raise FileNotFoundError(
                 f"Model '{entry.id}' is not installed locally ({size_str}). "
-                f"Run 'b70 pull {entry.id}' or pass --yes to download automatically."
+                f"Run 'b70 pull {entry.id}{'' if include_drafter else ' --no-drafter'}' "
+                "or pass --yes to download automatically."
             )
         ans = input(f"Model '{entry.id}' not found locally ({size_str}). Download now? [Y/n] ").strip().lower()
         if ans and ans not in ("y", "yes"):
@@ -376,7 +382,7 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         extra["embedded_mtp"] = True
     return pull_model(
         entry,
-        include_drafter=opts.use_drafter,
+        include_drafter=include_drafter,
         include_vision=bool(opts.use_vision is True),
         **extra,
     )
