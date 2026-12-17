@@ -18,6 +18,7 @@
 #endif
 #include "lfm3_vision.hpp"
 #include "lfm3_swa_kv_ring.hpp"
+#include "lfm3_rope_reuse.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -1459,10 +1460,18 @@ private:
                 launch_head_rmsnorm(dev->q, d_k, lw.k_norm, M, kv_heads, cfg.head_dim, cfg.rms_eps);
                 // lfm2 / lfm2moe SWA layers keep the global RoPE base (llama.cpp lfm2 get_rope_params).
                 const float theta = (is_lfm3 && lw.is_swa) ? cfg.rope_theta_swa : cfg.rope_theta;
-                lfm3_detail::launch_rope(dev->q, d_q, M, cfg.n_heads, cfg.head_dim, cur_pos,
-                                         theta, lw.rope_freqs);
-                lfm3_detail::launch_rope(dev->q, d_k, M, kv_heads, cfg.head_dim, cur_pos,
-                                         theta, lw.rope_freqs);
+                // Issue #214 / Wave-22P: one fused Q+K launch reusing each (row, pair) angle across heads;
+                // 0-ULP vs the split launches. B70_LFM3_ROPE_REUSE=0 restores the two launches.
+                static const bool rope_reuse = lfm3_rope_reuse_env_enabled();
+                if (rope_reuse) {
+                    launch_lfm3_rope_qk(dev->q, d_q, d_k, M, cfg.n_heads, kv_heads, cfg.head_dim, cur_pos,
+                                        theta, lw.rope_freqs);
+                } else {
+                    lfm3_detail::launch_rope(dev->q, d_q, M, cfg.n_heads, cfg.head_dim, cur_pos,
+                                             theta, lw.rope_freqs);
+                    lfm3_detail::launch_rope(dev->q, d_k, M, kv_heads, cfg.head_dim, cur_pos,
+                                             theta, lw.rope_freqs);
+                }
                 const int swa = lw.is_swa ? cfg.swa_window : 0;
                 if (!q8_kv) {
                     if (lw.kv_ring && M >= 32)

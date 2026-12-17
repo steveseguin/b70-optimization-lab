@@ -15,6 +15,7 @@
 #include "platform.hpp"
 #include "pci_bdf.hpp"
 #include "safetensors.hpp"
+#include "qwen4_mtp_preflight.hpp"
 #include "adaptive_mtp_config.hpp"
 #include "dense_prefix_ckpt.hpp"
 #include "models/model_factories.hpp"
@@ -121,23 +122,6 @@ public:
     }
 };
 
-// The native HF reader implements Qwen4. Check the checkpoint's own identity before
-// accepting a Qwen4-only override, including on host-only dispatch probes.
-inline std::string safetensors_target_arch(const std::string& path) {
-    const auto config = parse_json_file((std::filesystem::path(path) / "config.json").string());
-    bool recognized = false;
-    for (const JsonVal* section : {&config, config.find("text_config")}) {
-        if (!section) continue;
-        const auto* model_type = section->find("model_type");
-        if (!model_type) continue;
-        const auto& type = model_type->as_str();
-        if (type != "qwen4exp" && type != "qwen4_exp" && type != "qwen4_moe" && type != "qwen4_moe_text")
-            return type.empty() ? "unknown" : type;
-        recognized = true;
-    }
-    return recognized ? "qwen4exp" : "unknown";
-}
-
 class UniversalEngine {
 public:
 #ifdef B70_XE_LPG
@@ -225,8 +209,9 @@ public:
                 throw std::invalid_argument("--mtp-weights supports only qwen4exp (got " + reader.cfg.arch + ")");
             size_t count;
             try {
+                check_qwen4_mtp_trunk(reader.cfg);
                 count = reader.load_mtp_override(mtp_weights);
-                validate_qwen4_mtp_layer(reader.mtp_override, reader.cfg);
+                validate_qwen4_mtp_layer_host(reader.mtp_override, reader.cfg);
             } catch (const std::runtime_error& err) {
                 throw std::invalid_argument("--mtp-weights " + mtp_weights + ": " + err.what());
             }

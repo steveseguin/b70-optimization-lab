@@ -1627,15 +1627,24 @@ int main(int argc, char** argv) {
     }
 
     std::string detected_arch;
+    const bool check_mtp_weights = !tokenize_only && !mtp_weights.empty();
     try {
-        if (!mtp_weights.empty() && !dflash_dir.empty())
+        if (check_mtp_weights && !dflash_dir.empty())
             throw std::invalid_argument("--mtp-weights and --dflash are mutually exclusive");
-        if (!mtp_weights.empty() && mtp_weights.front() == '-')
+        if (check_mtp_weights && mtp_weights.front() == '-')
             throw std::invalid_argument("--mtp-weights needs a path that does not start with '-'");
-        if (b70::is_safetensors_dir(model_path)) {
+        if (check_mtp_weights && print_dispatch) {
+            // This probe exits before UniversalEngine opens and validates the override.
+            try {
+                detected_arch = b70::preflight_qwen4_mtp_override(model_path, mtp_weights);
+            } catch (const std::exception& e) {
+                const bool has_pfx = std::string_view(e.what()).starts_with("--mtp-weights");
+                throw std::invalid_argument(has_pfx ? e.what() : ("--mtp-weights " + std::string(e.what())));
+            }
+        } else if (!tokenize_only && b70::is_safetensors_dir(model_path)) {
             if (!mtp_weights.empty() || !vision_path.empty() || print_dispatch || lookup_explicit)
                 detected_arch = b70::safetensors_target_arch(model_path);
-        } else if (!tokenize_only || !mtp_weights.empty()) {
+        } else if (!tokenize_only) {
             detected_arch = peek_gguf_architecture(model_path);
         }
 #ifdef B70_XE_LPG
@@ -1647,13 +1656,7 @@ int main(int argc, char** argv) {
                     "Xe-LPG worker does not support --draft, --dflash, --mtp, or --spec speculative drafters");
         }
 #endif
-        if (!mtp_weights.empty()) {
-            if (detected_arch != "qwen4exp")
-                throw std::invalid_argument("--mtp-weights requires qwen4exp (got " +
-                                            (detected_arch.empty() ? "unknown" : detected_arch) + ")");
-            // These host-only modes exit before the engine opens the override.
-            if (print_dispatch || tokenize_only) b70::validate_mtp_override(mtp_weights);
-        }
+        if (check_mtp_weights && !print_dispatch) b70::check_qwen4_mtp_arch(detected_arch);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());
         return 2;

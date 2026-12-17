@@ -1,0 +1,204 @@
+{
+  "wave": "Wave-22P (Z190) — LFM3 Register-Resident Fused Q+K RoPE (#214 GO: 1.73x-4.13x isolated Card-5, 0 B scratch, 1,080 GPU + 1,410,687 CPU 0-ULP checks, live 32K FP16/Q8_0 parity) + Qwen4 MTP Dispatch Preflight (#209 GO: 0.55-2.06 ms synthetic, 14.07-25.33 ms live 1207 across XeBit4/UD-Q4_K_XL/GSQ-IQ3_S, --tokenize-only isolated) + Qwen4 IQ3_S/IQ3_XXS SLM Decode Empirical NO-GO (#373: 60/60 0-ULP, 11 zero-spill kernels, 0.8585x/0.9184x)",
+  "version": "arcane-v2.2p",
+  "timestamp_utc": "2026-12-17T21:15:00Z",
+  "status": "passed",
+  "git_base_commit": "52de373d01",
+  "total_new_gpu_faults": 0,
+  "build": {
+    "command": "B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "rebuilt_tus": [
+      "lfm3_tu.o",
+      "b70_engine_main.o"
+    ],
+    "b70_engine_bytes": 195678072,
+    "b70_engine_sha256": "73b53d70f378d7d07e412ce39f85cc70bf0daefbe38033125696e418659c2d8d",
+    "arcane_tokenizer_bytes": 334568,
+    "arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "elf_ze_info": {
+      "lfm3_rope_unified_kernels": 5,
+      "grf": 128,
+      "simd": 16,
+      "spill": 0,
+      "private_size": 0,
+      "scratch_size": 0,
+      "ptmb": 0
+    }
+  },
+  "tracks": {
+    "track_a_issue_373_qwen4_iq3_lossless_decode": {
+      "decision": "NO-GO (B70_QWEN4_LOSSLESS_IQ3_HITS_DEC=0 default; standalone header + Card-4 gate kept, qwen4_graph.hpp untouched)",
+      "files": [
+        "arcane/src/models/qwen4_lossless_iq3_hits_dec.hpp",
+        "arcane/tests/test_qwen4_w22p_iq3s_hits_decode_gpu.cpp",
+        "arcane/tests/test_qwen4_w22p_iq3s_hits_decode_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "card4_gate": {
+        "pci_bdf": "0000:a3:00.0",
+        "ze_info_kernels": 11,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private_size": 0,
+        "scratch_size": 0,
+        "ptmb": 0,
+        "parity_exact_cases": 60,
+        "parity_checks": 97,
+        "max_ulp_diff": 0,
+        "all_oob_tested": true,
+        "cold_dram_ring_mib": {
+          "IQ3_S": 330,
+          "IQ3_XXS": 294
+        },
+        "m1_hybrid_abba": {
+          "IQ3_S_ref_us": 66.283,
+          "IQ3_S_new_us": 77.212,
+          "IQ3_S_speedup": 0.8585,
+          "IQ3_XXS_ref_us": 147.617,
+          "IQ3_XXS_new_us": 160.734,
+          "IQ3_XXS_speedup": 0.9184
+        },
+        "m2_to_m8_cold_range": "0.0950x..0.9101x",
+        "total_new_gpu_faults": 0
+      },
+      "do_not_repeat": "Do not replace xe2_iquant_gguf.hpp M=1 or xe2_iquant_moe_small_m.hpp M=2..8 with single-thread SLM O(N^2) dedup + 2 KiB per-WG LUT copies + global-X gate/up; even with 0-spill SYCL float4::load and 0-ULP parity, M=1 loses 0.86x/0.92x and M=4..8 loses 0.10x..0.58x cold DRAM."
+    },
+    "track_b_issue_214_lfm3_rope_reuse": {
+      "decision": "GO (B70_LFM3_ROPE_REUSE=1 default, Arm 1 register-resident fused Q+K RoPE with 0 B scratch)",
+      "files": [
+        "arcane/src/models/lfm3_rope_reuse.hpp",
+        "arcane/src/models/lfm3_graph.hpp",
+        "arcane/tests/test_lfm3_w22p_rope_reuse_gpu.cpp",
+        "arcane/tests/test_lfm3_w22p_rope_reuse_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "checks": 1410687,
+        "failures": 0,
+        "arithmetic_cases": 50,
+        "max_ulp_diff": 0,
+        "lfm3_groups": 2,
+        "override_groups": 3,
+        "table_bytes_m256": 262144,
+        "compilers": [
+          "bmg-g31",
+          "xe-lpg",
+          "lfm3_tu",
+          "host-only",
+          "ASan-UBSan"
+        ]
+      },
+      "card5_gate": {
+        "pci_bdf": "0000:e3:00.0",
+        "ze_info_kernels": 6,
+        "parity_cases": 1080,
+        "compared_bytes": 2437447680,
+        "max_ulp_diff": 0,
+        "inactive_1e30_bit_preservation": true,
+        "distinct_rope_freqs_separation": true,
+        "warm_step_us_11_layers": {
+          "M1": {
+            "arm0_current_us": 42.5,
+            "arm1_fused_reg_us": 24.2,
+            "arm2_tables_us": 40.5,
+            "speedup": 1.76
+          },
+          "M7": {
+            "arm0_current_us": 42.6,
+            "arm1_fused_reg_us": 24.4,
+            "arm2_tables_us": 42.1,
+            "speedup": 1.74
+          },
+          "M32": {
+            "arm0_current_us": 42.6,
+            "arm1_fused_reg_us": 24.6,
+            "arm2_tables_us": 43.0,
+            "speedup": 1.73
+          },
+          "M255": {
+            "arm0_current_us": 139.2,
+            "arm1_fused_reg_us": 33.7,
+            "arm2_tables_us": 44.8,
+            "speedup": 4.13
+          },
+          "M256": {
+            "arm0_current_us": 139.6,
+            "arm1_fused_reg_us": 33.8,
+            "arm2_tables_us": 45.0,
+            "speedup": 4.13
+          }
+        },
+        "total_new_gpu_faults": 0
+      },
+      "live_1x_b70": {
+        "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+        "ctx": 32768,
+        "fp16_lossless": {
+          "parity_cases": 9,
+          "events": 25,
+          "mismatches": 0,
+          "hc_restored_tokens": 640,
+          "rope0_prefill_tok_s": 6896.09,
+          "rope1_prefill_tok_s": 6911.45,
+          "prefill_ratio": 1.0022,
+          "rope0_decode_tok_s": 112.32,
+          "rope1_decode_tok_s": 112.42,
+          "decode_ratio": 1.0009
+        },
+        "q8_balanced": {
+          "parity_cases": 9,
+          "events": 25,
+          "mismatches": 0,
+          "hc_restored_tokens": 640,
+          "rope0_prefill_tok_s": 6929.48,
+          "rope1_prefill_tok_s": 6928.99,
+          "prefill_ratio": 0.9999,
+          "rope0_decode_tok_s": 110.53,
+          "rope1_decode_tok_s": 110.51,
+          "decode_ratio": 0.9998
+        }
+      }
+    },
+    "track_c_issue_209_qwen4_mtp_preflight": {
+      "decision": "GO",
+      "files": [
+        "arcane/include/loaders/qwen4_mtp_preflight.hpp",
+        "arcane/src/engine.hpp",
+        "arcane/tools/b70_engine.cpp",
+        "arcane/tests/test_qwen4_mtp_preflight_209_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "preflight_209_tests": 12,
+        "cli_flags_tests": 7,
+        "asan_ubsan": true,
+        "validator_lockstep": true,
+        "synthetic_ms": {
+          "hf_min": 0.583,
+          "hf_max": 2.061,
+          "gguf_min": 0.551,
+          "gguf_max": 1.954
+        }
+      },
+      "live_1207_smoke_gate": {
+        "override_path": "/media/steve/extended-ssd/llm-models/Qwen4-35B-A3B-MTP-1207",
+        "xebit4_hf_ms": 25.33,
+        "ud_q4_xl_gguf_ms": 15.88,
+        "gsq_iq3_s_gguf_ms": 14.07,
+        "negative_incomplete_exit": 2,
+        "negative_bad_shape_exit": 2,
+        "tokenize_only_with_missing_override_exit": 0
+      }
+    }
+  },
+  "carbon_pro_audit": {
+    "fixed": [
+      "P1 Bank::Bank synchronous H2D wait in test_qwen4_w22p_iq3s_hits_decode_gpu.cpp",
+      "P2 unused stage_grid/accumulate removal + size_t grid-bound + ehi=512 default in qwen4_lossless_iq3_hits_dec.hpp",
+      "P2 true all-OOB shard test in test_qwen4_w22p_iq3s_hits_decode_gpu.cpp",
+      "P2 scoped --mtp-weights exception prefix in b70_engine.cpp",
+      "P2 null/positive argument checks in lfm3_rope_reuse.hpp"
+    ]
+  }
+}

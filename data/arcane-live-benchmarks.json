@@ -1,10 +1,10 @@
 {
-  "version": "v2.2o",
-  "wave": "Wave-22O",
-  "timestamp_utc": "2026-12-17T20:15:00+00:00",
+  "version": "v2.2p",
+  "wave": "Wave-22P",
+  "timestamp_utc": "2026-12-17T21:15:00+00:00",
   "commit": null,
   "date": "2026-12-17",
-  "latest_receipt": "docs/release-notes/arcane-v2.2o-lfm3-swa-ring512-212-qwen35-replay1024-491-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -1008,6 +1008,14 @@
       "version": "v2.2o",
       "wave": "Wave-22O",
       "timestamp_utc": "2026-12-17T20:15:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json",
+      "sha256": "3c6e788c85edc404fe73f8ad104a2d5b5491743bc4b7c9611a70e65ecedfd2d0",
+      "version": "v2.2p",
+      "wave": "Wave-22P",
+      "timestamp_utc": "2026-12-17T21:15:00+00:00",
       "commit": null
     }
   ],
@@ -10144,6 +10152,62 @@
       "metrics": {
         "ring0_tok_s": 109.3,
         "ring1_tok_s": 110.5
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json#/tracks/track_b_issue_214_lfm3_rope_reuse/live_1x_b70/fp16_lossless",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "rope0_prefill_tok_s": 6896.09,
+        "rope1_prefill_tok_s": 6911.45,
+        "rope0_decode_tok_s": 112.32,
+        "rope1_decode_tok_s": 112.42
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json#/tracks/track_b_issue_214_lfm3_rope_reuse/live_1x_b70/q8_balanced",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "rope0_prefill_tok_s": 6929.48,
+        "rope1_prefill_tok_s": 6928.99,
+        "rope0_decode_tok_s": 110.53,
+        "rope1_decode_tok_s": 110.51
+      },
+      "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json#/tracks/track_c_issue_209_qwen4_mtp_preflight/offline_cpu_gate",
+      "model": "Qwen4",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "synthetic_ms": {
+          "hf_min": 0.583,
+          "hf_max": 2.061,
+          "gguf_min": 0.551,
+          "gguf_max": 1.954
+        }
+      },
+      "checks": {
+        "asan_ubsan": true,
+        "validator_lockstep": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json#/tracks/track_c_issue_209_qwen4_mtp_preflight/live_1207_smoke_gate",
+      "model": "Qwen4",
+      "cards": null,
+      "mode": null,
+      "metrics": {
+        "xebit4_hf_ms": 25.33,
+        "ud_q4_xl_gguf_ms": 15.88,
+        "gsq_iq3_s_gguf_ms": 14.07
       },
       "checks": {}
     }

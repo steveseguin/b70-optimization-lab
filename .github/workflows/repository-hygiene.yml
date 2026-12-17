@@ -508,6 +508,37 @@ jobs:
             B70_LFM3_SWA_KV_RING="" "$RUNNER_TEMP/test_lfm3_w22o_host"
             B70_LFM3_SWA_KV_RING=off "$RUNNER_TEMP/test_lfm3_w22o_host"
           fi
+      - name: Test Qwen4 MTP dispatch preflight on CPU (#209)
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_qwen4_mtp_preflight_209_cpu.py
+      - name: Test LFM3 Wave-22P exact RoPE Q/K reuse gates on CPU (#214)
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_lfm3_w22p_rope_reuse_gpu.py
+          else
+            echo "SKIPPED Wave-22P LFM3 RoPE reuse sycl syntax checks (oneAPI unavailable). Running host policy + 0-ULP screen with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+              -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm \
+              -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
+              -Iarcane/src/models \
+              arcane/tests/test_lfm3_w22p_rope_reuse_gpu.cpp -o "$RUNNER_TEMP/test_lfm3_w22p_host"
+            env -u B70_LFM3_ROPE_REUSE "$RUNNER_TEMP/test_lfm3_w22p_host"
+            B70_LFM3_ROPE_REUSE=0 "$RUNNER_TEMP/test_lfm3_w22p_host"
+            B70_LFM3_ROPE_REUSE=1 "$RUNNER_TEMP/test_lfm3_w22p_host"
+            B70_LFM3_ROPE_REUSE="" "$RUNNER_TEMP/test_lfm3_w22p_host"
+            B70_LFM3_ROPE_REUSE=off "$RUNNER_TEMP/test_lfm3_w22p_host"
+          fi
+      - name: Test Qwen4 Wave-22P IQ3 decode standalone NO-GO gate (#373)
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_qwen4_w22p_iq3s_hits_decode_gpu.py
+          else
+            echo "SKIPPED Wave-22P Qwen4 IQ3 sycl syntax check (oneAPI unavailable). Checking standalone NO-GO contract."
+            python3 -c 'from pathlib import Path; h=Path("arcane/src/models/qwen4_lossless_iq3_hits_dec.hpp").read_text(); c=Path("arcane/tests/test_qwen4_w22p_iq3s_hits_decode_gpu.cpp").read_text(); assert "#include \"xe2_gemv.hpp\"" not in c and "std::memcpy(&x" not in h and "load_f4_global" in h and "B70_QWEN4_LOSSLESS_IQ3_HITS_DEC" in h and "return v && std::strcmp(v, \"0\") != 0;" in h; print("WAVE22P_IQ3_NOGO_CONTRACT_OK")'
+          fi
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py
