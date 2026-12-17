@@ -95,13 +95,19 @@ class Handler(BaseHTTPRequestHandler):
         if data["stream"]:
             choice = {"delta": {"content": "bench"}} if chat else {"text": "bench"}
             events = [{"choices": [choice], "usage": None}]
+            for reason in server.finish_reasons:
+                terminal = {"finish_reason": reason}
+                events.append({"choices": [terminal], "usage": None})
             if data.get("stream_options", {}).get("include_usage"):
                 events.append({"choices": None, "usage": usage})
             body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
-            self.reply(body + "data: [DONE]\n\n", "text/event-stream")
+            if server.stream_error:
+                body += 'data: {"error":{"message":"offline fixture"}}\n\n'
+            self.reply(body + server.done, "text/event-stream")
         else:
             choice = {"message": {"content": "bench"}} if chat else {"text": "bench"}
-            self.reply(json.dumps({"choices": [choice], "usage": usage}))
+            choices = [dict(choice, finish_reason=reason) for reason in server.finish_reasons]
+            self.reply(json.dumps({"choices": choices or [choice], "usage": usage}))
 
 
 class FreshConcurrency(unittest.TestCase):
@@ -112,7 +118,10 @@ class FreshConcurrency(unittest.TestCase):
             "d590c63c87b1e664417b4198dbbb873cbe4f252509fa8f9fc50830efca2b4cf4",
         )
 
-    def sweep(self, *options, overrides=None, expected_status=0):
+    def sweep(
+        self, *options, overrides=None, expected_status=0, finish_reasons=("length",),
+        done="data: [DONE]\n\n", stream_error=False,
+    ):
         with (
             ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
             tempfile.TemporaryDirectory() as tmp,
@@ -122,6 +131,9 @@ class FreshConcurrency(unittest.TestCase):
             server.prefixes = set()
             server.requests = []
             server.overrides = overrides or {}
+            server.finish_reasons = finish_reasons
+            server.done = done
+            server.stream_error = stream_error
             thread = threading.Thread(target=server.serve_forever, args=(0.01,))
             thread.start()
             path = Path(tmp) / "receipt.json"
@@ -340,6 +352,45 @@ class FreshConcurrency(unittest.TestCase):
                 )
                 self.assertIsNone(result)
                 self.assertIn("inconsistent token usage", self.stderr)
+
+    def test_successful_terminal_marker_with_exact_usage(self):
+        for mode in ("chat", "completions"):
+            for stream in ("--stream", "--no-stream"):
+                for reason in ("stop", "length"):
+                    with self.subTest(mode=mode, stream=stream, reason=reason):
+                        result = self.sweep(
+                            "--concurrency", "1", "--warmups", "0", "--api-mode", mode,
+                            stream, "--require-zero-cached-nonshared",
+                            finish_reasons=(reason,), done="data: [DONE]\r\n\r\n",
+                        )
+                        self.assertEqual(result["cache_check_failures"], [])
+                        self.assertTrue(result["scenarios"]["c1"]["cache_evidence"]["cached_tokens_all_zero"])
+
+    def test_missing_or_unexpected_finish_never_writes_receipt(self):
+        for stream in ("--stream", "--no-stream"):
+            for reasons in ((), (None,), ("content_filter",), ("length", "stop"), ("length", "length")):
+                with self.subTest(stream=stream, reasons=reasons):
+                    result = self.sweep(
+                        "--concurrency", "1", "--warmups", "0", stream,
+                        "--require-zero-cached-nonshared", finish_reasons=reasons, expected_status=1,
+                    )
+                    self.assertIsNone(result)
+                    self.assertIn("missing or unexpected finish reason", self.stderr)
+
+    def test_incomplete_or_failed_stream_never_writes_receipt(self):
+        for done, stream_error, error in (
+            ("data: [DONE]", False, "unterminated [DONE]"),
+            ("", False, "missing [DONE]"),
+            ("data: [DONE]\n\n", True, "completion error"),
+        ):
+            with self.subTest(done=done, stream_error=stream_error):
+                result = self.sweep(
+                    "--concurrency", "1", "--warmups", "0", "--api-mode", "completions",
+                    "--require-zero-cached-nonshared", done=done, stream_error=stream_error,
+                    expected_status=1,
+                )
+                self.assertIsNone(result)
+                self.assertIn(error, self.stderr)
 
     def test_truncated_labels_rejected_before_sending(self):
         result = self.sweep("--concurrency", "2", "--shared-prefix-tokens", "63", expected_status=1)
