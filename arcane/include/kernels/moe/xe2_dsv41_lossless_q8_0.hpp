@@ -1,6 +1,10 @@
 #pragma once
 // Wave-21T. Exact-order raw GGUF Q8_0 fused decode for DeepSeek V4.1.
-// Every row retains GemvMRKernel<GGML_Q8_0>'s block/lane FP32 operation order.
+// Every row retains GemvMRKernel<GGML_Q8_0>'s block/lane FP32 operation order, except
+// the dual QKV wkv rows (Wave-22F): M = 1 runs wkv (N = 512 <= 512) on
+// launch_gemv_kpar_typed<GGML_Q8_0, 8, M>, so those rows keep its order instead
+// (lane l owns k = 32 b + l, + 16; eight chains b = s, s + 8, ...; each chain
+// sub-group reduced, the eight partials plus eight +0.0f lanes reduced, + 0.0f).
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
 #ifndef B70_SHARED_HOST_ONLY
@@ -40,6 +44,8 @@ inline constexpr int ff = 2304;
 inline constexpr int groups = 8, woa_n = 1024, woa_k = 4096;
 inline constexpr int woa_x_pitch = groups * woa_k, woa_y_pitch = groups * woa_n;
 inline constexpr int wg_sg = 8;
+inline constexpr int kpar_sg = 8;  // launch_gemv_kpar_typed WG_SG for N = 512 (> 128)
+static_assert((kqkv / 32) % kpar_sg == 0);
 
 inline constexpr size_t row_bytes(int K) noexcept { return size_t(K / 32) * 34; }
 inline constexpr size_t weight_bytes(int N, int K) noexcept { return size_t(N) * row_bytes(K); }
@@ -73,7 +79,7 @@ inline bool valid_multi_io(bool in_order, const void* w, const void* x, const vo
 inline bool valid_dual_io(bool in_order, const void* wq, const void* wkv, const void* x,
                           const void* out_q, const void* out_kv, int M, int R) noexcept {
     if (!in_order || M < 1 || M > 8 || (R != 1 && R != 2) ||
-        (nq + nkv) % (wg_sg * R) != 0) return false;
+        nq % (wg_sg * R) != 0 || nkv % wg_sg != 0) return false;
     const uintptr_t p[] = {uintptr_t(wq), uintptr_t(wkv), uintptr_t(x),
                            uintptr_t(out_q), uintptr_t(out_kv)};
     const size_t n[] = {weight_bytes(nq, kqkv), weight_bytes(nkv, kqkv),
@@ -147,11 +153,11 @@ inline void accumulate_rows(const uint8_t* const (&w)[R], const float* x, int K,
         const int k0 = b * 32 + lane * 2;
         const size_t boff = size_t(b) * 34;
         F2 xv[M];
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
         for (int m = 0; m < M; ++m) xv[m] = load<F2>(x + size_t(m) * stride + k0);
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
         for (int r = 0; r < R; ++r) {
@@ -160,11 +166,38 @@ inline void accumulate_rows(const uint8_t* const (&w)[R], const float* x, int K,
             const uint16_t qpair = rd_u16(blk + 2 + lane * 2);
             const float w0 = static_cast<float>(static_cast<int8_t>(qpair & 0xffu));
             const float w1 = static_cast<float>(static_cast<int8_t>(qpair >> 8));
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
             for (int m = 0; m < M; ++m)
                 acc[r][m] = mac(acc[r][m], d, w0 * xv[m][0] + w1 * xv[m][1]);
+        }
+    }
+}
+
+// launch_gemv_kpar_typed<GGML_Q8_0, 8, M> (gemv_kpar_accum_row_q8_0) for one row, all eight
+// sub-group chains at once: acc[s] is sub-group s's accumulator (blocks b = s, s + 8, ...).
+template<int M>
+inline void accumulate_kpar_chains(const uint8_t* w, const float* x, int K, int lane,
+                                   float (&acc)[kpar_sg][M]) {
+    for (int b0 = 0; b0 < K / 32; b0 += kpar_sg) {
+#ifdef __SYCL_DEVICE_ONLY__
+#pragma unroll
+#endif
+        for (int s = 0; s < kpar_sg; ++s) {
+            const int b = b0 + s;
+            const uint8_t* blk = w + size_t(b) * 34;
+            const float d = f16_bits_to_f32(rd_u16(blk));
+            const float w0 = static_cast<float>(static_cast<int8_t>(blk[2 + lane]));
+            const float w1 = static_cast<float>(static_cast<int8_t>(blk[2 + lane + 16]));
+            const int k0 = b * 32 + lane;
+#ifdef __SYCL_DEVICE_ONLY__
+#pragma unroll
+#endif
+            for (int m = 0; m < M; ++m) {
+                const float* xm = x + size_t(m) * K + k0;
+                acc[s][m] = mac(acc[s][m], d, w0 * xm[0] + w1 * xm[16]);
+            }
         }
     }
 }
@@ -185,7 +218,7 @@ inline void accumulate_pair(const uint8_t* gate, const uint8_t* up, const float*
         const float gw1 = static_cast<float>(static_cast<int8_t>(gq >> 8));
         const float uw0 = static_cast<float>(static_cast<int8_t>(uq & 0xffu));
         const float uw1 = static_cast<float>(static_cast<int8_t>(uq >> 8));
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
         for (int m = 0; m < M; ++m) {
@@ -217,17 +250,17 @@ struct Dsv41LosslessQ8MultiRowKernel {
         const int row0 = (it.get_group(0) * wg_sg + sg.get_group_linear_id()) * R;
         const size_t rb = row_bytes(K);
         const uint8_t* rows[R];
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
         for (int r = 0; r < R; ++r) rows[r] = w + size_t(row0 + r) * rb;
         float acc[R][M]{};
         accumulate_rows(rows, x, K, lane, acc);
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
         for (int r = 0; r < R; ++r) {
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
             for (int m = 0; m < M; ++m) {
@@ -238,9 +271,21 @@ struct Dsv41LosslessQ8MultiRowKernel {
     }
 };
 
+// The eight kpar partials of one (row, token): lane s < 8 holds chain s, lanes 8..15 +0.0f,
+// exactly the vector gemv_kpar's sub-group 0 reduces; Y = tot + bias with bias == nullptr.
+template<class SG>
+inline float kpar_finish(const SG& sg, float v) {
+    return sycl::reduce_over_group(sg, v, sycl::plus<float>()) + 0.0f;
+}
+
+// Work-groups [0, q_groups) run wq_a on GemvMRKernel<GGML_Q8_0, M, 1>'s chain (R rows per
+// sub-group); the next nkv / wg_sg run wkv on launch_gemv_kpar_typed<GGML_Q8_0, 8, M>'s
+// chain, one row per sub-group with the eight chains in registers (no SLM, no barrier).
 template<int M, int R>
 struct Dsv41LosslessQ8DualQkvKernel {
-    static_assert(q8_sg == 16 && (R == 1 || R == 2));
+    static_assert(q8_sg == 16 && (R == 1 || R == 2) && nq % (wg_sg * R) == 0 && nkv % wg_sg == 0);
+    static constexpr int q_groups = nq / (wg_sg * R);
+    static constexpr int groups = q_groups + nkv / wg_sg;
     const uint8_t *wq, *wkv;
     const float* x;
     float *out_q, *out_kv;
@@ -249,32 +294,47 @@ struct Dsv41LosslessQ8DualQkvKernel {
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
         const int lane = sg.get_local_linear_id();
-        const int row0 = (it.get_group(0) * wg_sg + sg.get_group_linear_id()) * R;
+        const int g = int(it.get_group(0));
         constexpr size_t rb = row_bytes(kqkv);
-        const uint8_t* rows[R];
-#ifdef __SYCL_DEVICE_ONLY
+        if (g >= q_groups) {
+            const int row = (g - q_groups) * wg_sg + int(sg.get_group_linear_id());
+            float acc[kpar_sg][M]{};
+            accumulate_kpar_chains(wkv + size_t(row) * rb, x, kqkv, lane, acc);
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
-        for (int r = 0; r < R; ++r) {
-            const int row = row0 + r;
-            rows[r] = row < nq ? wq + size_t(row) * rb : wkv + size_t(row - nq) * rb;
+            for (int m = 0; m < M; ++m) {
+                float v = 0.0f;
+#ifdef __SYCL_DEVICE_ONLY__
+#pragma unroll
+#endif
+                for (int s = 0; s < kpar_sg; ++s) {
+                    const float p = sycl::reduce_over_group(sg, acc[s][m], sycl::plus<float>());
+                    v = lane == s ? p : v;
+                }
+                const float total = kpar_finish(sg, v);
+                if (lane == 0) out_kv[size_t(m) * nkv + row] = total;
+            }
+            return;
         }
+        const int row0 = (g * wg_sg + int(sg.get_group_linear_id())) * R;
+        const uint8_t* rows[R];
+#ifdef __SYCL_DEVICE_ONLY__
+#pragma unroll
+#endif
+        for (int r = 0; r < R; ++r) rows[r] = wq + size_t(row0 + r) * rb;
         float acc[R][M]{};
         accumulate_rows(rows, x, kqkv, lane, acc);
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
         for (int r = 0; r < R; ++r) {
-            const int row = row0 + r;
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
             for (int m = 0; m < M; ++m) {
                 const float total = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>()) + 0.0f;
-                if (lane == 0) {
-                    if (row < nq) out_q[size_t(m) * nq + row] = total;
-                    else out_kv[size_t(m) * nkv + row - nq] = total;
-                }
+                if (lane == 0) out_q[size_t(m) * nq + row0 + r] = total;
             }
         }
     }
@@ -296,7 +356,7 @@ struct Dsv41LosslessQ8DualShexpKernel {
         constexpr size_t rb = row_bytes(kqkv);
         float g[M]{}, u[M]{};
         accumulate_pair(gate + size_t(row) * rb, up + size_t(row) * rb, x, kqkv, lane, g, u);
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
         for (int m = 0; m < M; ++m) {
@@ -326,17 +386,17 @@ struct Dsv41LosslessQ8WoA1LaunchKernel {
         const int row0 = (it.get_group(0) * wg_sg + sg.get_group_linear_id()) * R;
         const int group = row0 / woa_n;
         const uint8_t* rows[R];
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
         for (int r = 0; r < R; ++r) rows[r] = weights + size_t(row0 + r) * row_bytes(woa_k);
         float acc[R][M]{};
         accumulate_rows(rows, attn + size_t(group) * woa_k, woa_k, lane, acc, woa_x_pitch);
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
         for (int r = 0; r < R; ++r) {
-#ifdef __SYCL_DEVICE_ONLY
+#ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
             for (int m = 0; m < M; ++m) {
@@ -384,7 +444,7 @@ struct Dsv41LosslessQ8WoA1LaunchKernel {
         constexpr int m = decltype(rows)::value;
         auto launch = [&]<int r>() {
             using Kernel = detail::Dsv41LosslessQ8DualQkvKernel<m, r>;
-            q.parallel_for(sycl::nd_range<1>(size_t((detail::nq + detail::nkv) / r) * q8_sg,
+            q.parallel_for(sycl::nd_range<1>(size_t(Kernel::groups) * detail::wg_sg * q8_sg,
                                                detail::wg_sg * q8_sg),
                 Kernel{static_cast<const uint8_t*>(wq_a), static_cast<const uint8_t*>(wkv), x, out_qa, out_kv});
         };
@@ -525,11 +585,18 @@ inline constexpr PfCfg pf_cfg(int family) noexcept {
 inline constexpr int pf_rows(int family, int N) noexcept {
     return family == pf::dual_qkv ? nq + nkv : family == pf::shexp ? ff : family == pf::woa ? woa_y_pitch : N;
 }
+// Wave-22F: dual QKV wkv work-groups hold pf_kv_r rows per sub-group (wg_sg * pf_kv_r rows).
+inline constexpr int pf_kv_r = 2;
+inline constexpr int pf_row_blocks(int family, int N, PfCfg c) noexcept {
+    return family == pf::dual_qkv ? nq / (wg_sg * c.r) + nkv / (wg_sg * pf_kv_r) : pf_rows(family, N) / (wg_sg * c.r);
+}
 inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c) noexcept {
     const int rows = pf_rows(family, N);
     return c.mt > 0 && c.r > 0 && c.kc >= 32 && c.kc % 32 == 0 && c.band > 0 && K > 0 && K % c.kc == 0 &&
            rows % (wg_sg * c.r) == 0 && (family != pf::dual_qkv || nq % (wg_sg * c.r) == 0) &&
            (family != pf::woa || woa_n % (wg_sg * c.r) == 0) &&
+           (family != pf::dual_qkv || (nkv % (wg_sg * pf_kv_r) == 0 && (K / 32) % kpar_sg == 0 &&
+                                       (K / 32 / kpar_sg) % (c.kc / 32) == 0 && (c.mt * c.kc / 8) % (wg_sg * q8_sg) == 0)) &&
            (c.mt * c.kc / 4) % (wg_sg * q8_sg) == 0 && 2 * c.mt * c.kc * sizeof(float) <= 32768;
 }
 static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg(pf::multi)));
@@ -589,14 +656,128 @@ struct Dsv41LosslessQ8PrefillKernel {
         }
     }
 
+    // ---- Wave-22F dual QKV wkv rows: launch_gemv_kpar_typed<GGML_Q8_0, 8, M>'s arithmetic. ----
+    // K runs chain-major: chain s = 0..7 covers blocks s, s + 8, ..., in increasing order, CPC
+    // chunks of KC / 32 blocks each, so one accumulator per (row, token) is live; at the end of
+    // a chain its sub-group sum goes to lane s of part[][], which (lanes 8..15 = +0.0f) is
+    // gemv_kpar's final vector. The stage keeps float2(x[32 b + l], x[32 b + l + 16]) at lane l.
+    static constexpr int RK = pf_kv_r;
+    static constexpr int Q_BLOCKS = nq / WG_ROWS;
+    static constexpr int CPC = (kqkv / 32 / kpar_sg) / (KC / 32);
+    static constexpr int PER2 = MT * KC / 8 / WG;
+    static_assert(FAM != pf::dual_qkv ||
+                  (nq % WG_ROWS == 0 && CPC * (KC / 32) * kpar_sg == kqkv / 32 && PER2 >= 1 &&
+                   PER2 * WG * 8 == MT * KC));
+
+    static constexpr int kv_block(int s, int j, int ib) { return s + kpar_sg * (j * (KC / 32) + ib); }
+
+    void load_stage_kv(int lid, int m0, int s, int j, sycl::float4 (&lo)[PER2], sycl::float4 (&hi)[PER2]) const {
+#pragma unroll
+        for (int i = 0; i < PER2; ++i) {
+            const int e = lid + i * WG;
+            const int t = e / (KC / 8), ib = (e % (KC / 8)) / 4, q4 = e % 4;
+            const float* p = a.x + size_t(m0 + t) * size_t(x_stride) + size_t(kv_block(s, j, ib)) * 32 + q4 * 4;
+            const bool live = m0 + t < a.M;
+            lo[i] = live ? *reinterpret_cast<const sycl::float4*>(p) : sycl::float4(0.0f);
+            hi[i] = live ? *reinterpret_cast<const sycl::float4*>(p + 16) : sycl::float4(0.0f);
+        }
+    }
+
+    void store_stage_kv(int lid, int buf, const sycl::float4 (&lo)[PER2], const sycl::float4 (&hi)[PER2]) const {
+#pragma unroll
+        for (int i = 0; i < PER2; ++i) {
+            const int e = lid + i * WG;
+            const int o = buf * STAGE_F2 + (e / (KC / 8)) * (KC / 2) + ((e % (KC / 8)) / 4) * 16 + (e % 4) * 4;
+            slm[o] = sycl::float2(lo[i].x(), hi[i].x());
+            slm[o + 1] = sycl::float2(lo[i].y(), hi[i].y());
+            slm[o + 2] = sycl::float2(lo[i].z(), hi[i].z());
+            slm[o + 3] = sycl::float2(lo[i].w(), hi[i].w());
+        }
+    }
+
+    void run_kv(sycl::nd_item<1> it, int kv_wg_block, int m0) const {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int lid = it.get_local_linear_id();
+        const int row0 = kv_wg_block * (wg_sg * RK) + int(sg.get_group_linear_id()) * RK;
+        constexpr size_t rb = row_bytes(kqkv);
+        const uint8_t* rows[RK];
+#pragma unroll
+        for (int r = 0; r < RK; ++r) rows[r] = a.w1 + size_t(row0 + r) * rb;
+        float acc[RK][MT], part[RK][MT];
+#pragma unroll
+        for (int r = 0; r < RK; ++r)
+#pragma unroll
+            for (int m = 0; m < MT; ++m) acc[r][m] = part[r][m] = 0.0f;
+
+        sycl::float4 lo[PER2], hi[PER2];
+        load_stage_kv(lid, m0, 0, 0, lo, hi);
+        store_stage_kv(lid, 0, lo, hi);
+        it.barrier(sycl::access::fence_space::local_space);
+        int c = 0;
+        for (int s = 0; s < kpar_sg; ++s) {
+            for (int j = 0; j < CPC; ++j, ++c) {
+                const bool more = c + 1 < kpar_sg * CPC;
+                if (more) load_stage_kv(lid, m0, j + 1 < CPC ? s : s + 1, j + 1 < CPC ? j + 1 : 0, lo, hi);
+                const int sbase = (c & 1) * STAGE_F2 + lane;
+                for (int ib = 0; ib < KC / 32; ++ib) {
+                    const size_t boff = size_t(kv_block(s, j, ib)) * 34;
+                    float d[RK], w0[RK], w1[RK];
+#pragma unroll
+                    for (int r = 0; r < RK; ++r) {
+                        const uint8_t* blk = rows[r] + boff;
+                        d[r] = f16_bits_to_f32(rd_u16(blk));
+                        w0[r] = static_cast<float>(static_cast<int8_t>(blk[2 + lane]));
+                        w1[r] = static_cast<float>(static_cast<int8_t>(blk[2 + lane + 16]));
+                    }
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        const sycl::float2 xv = slm[sbase + m * (KC / 2) + ib * 16];
+#pragma unroll
+                        for (int r = 0; r < RK; ++r)
+                            acc[r][m] = mac(acc[r][m], d[r], w0[r] * xv[0] + w1[r] * xv[1]);
+                    }
+                }
+                if (more) store_stage_kv(lid, (c + 1) & 1, lo, hi);
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+#pragma unroll
+            for (int r = 0; r < RK; ++r)
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const float p = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>());
+                    part[r][m] = lane == s ? p : part[r][m];
+                    acc[r][m] = 0.0f;
+                }
+        }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float mine = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RK; ++r) {
+                const float total = kpar_finish(sg, part[r][m]);
+                mine = lane == r ? total : mine;
+            }
+            const int tok = m0 + m;
+            if (lane < RK && tok < a.M) a.y1[size_t(tok) * nkv + (row0 + lane)] = mine;
+        }
+    }
+
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
         const int lane = sg.get_local_linear_id();
         const int lid = it.get_local_linear_id();
         const uint32_t g = it.get_group(0), span = band * mtiles, grp = g / span;
         const uint32_t first = grp * band, width = sycl::min(band, rbs - first), within = g - grp * span;
-        const int wg_row0 = int(first + within % width) * WG_ROWS;
         const int m0 = int(within / width) * MT;
+        if constexpr (FAM == pf::dual_qkv) {
+            const int blk = int(first + within % width);
+            if (blk >= Q_BLOCKS) {  // work-group uniform
+                run_kv(it, blk - Q_BLOCKS, m0);
+                return;
+            }
+        }
+        const int wg_row0 = int(first + within % width) * WG_ROWS;
         const int row0 = wg_row0 + int(sg.get_group_linear_id()) * R;
         const float* xb = a.x;
         if constexpr (FAM == pf::woa) xb += size_t(wg_row0 / woa_n) * woa_k;
@@ -692,8 +873,7 @@ struct Dsv41LosslessQ8PrefillKernel {
 template<int FAM, int MT, int R, int KC>
 inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
     using Kernel = Dsv41LosslessQ8PrefillKernel<FAM, MT, R, KC>;
-    const int rows = pf_rows(FAM, a.N);
-    const uint32_t rbs = uint32_t(rows / Kernel::WG_ROWS);
+    const uint32_t rbs = uint32_t(pf_row_blocks(FAM, a.N, PfCfg{MT, R, KC, band}));
     const uint32_t mtiles = uint32_t((a.M + MT - 1) / MT);
     const uint32_t bnd = uint32_t(band < 1 ? 1 : band) > rbs ? rbs : uint32_t(band < 1 ? 1 : band);
     const int x_stride = FAM == pf::woa ? woa_x_pitch : a.K;
