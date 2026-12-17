@@ -4122,6 +4122,52 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
                 main._ensure_model_present(entry.id, opts=planner.LaunchOptions(ple=str(ple)))
             pull.assert_not_called()
 
+    def test_run_spec_zero_skips_only_the_unused_1214_drafter(self):
+        model = "deepseek-v4.1-flash-1214"
+        entry = next(e for e in catalog.built_in_catalog() if e.id == model)
+        for name, flags, should_pull_drafter in (
+            ("run-zero", ["run", model, "--port", "18123", "--yes", "--spec", "0"], False),
+            ("run-default", ["run", model, "--port", "18123", "--yes"], True),
+            ("run-positive", ["run", model, "--port", "18123", "--yes", "--spec", "3"], True),
+            ("pull", ["pull", model, "--no-engine"], True),
+        ):
+            with self.subTest(name=name):
+                destination = self.root / name
+                destination.mkdir()
+                observed = []
+
+                def record(url, dest, *, expected_sha256, headers):
+                    observed.append(dest.name)
+                    dest.write_bytes(b"x")
+
+                def offline_pull(entry, **kwargs):
+                    kwargs.update(models_dir=destination, include_engine=False)
+                    return downloader.pull_model(entry, **kwargs)
+
+                with mock.patch.object(catalog, "get_model_search_dirs", return_value=[]), \
+                     mock.patch.object(main, "pull_model", side_effect=offline_pull), \
+                     mock.patch.object(downloader, "download_file", side_effect=record), \
+                     mock.patch.object(main, "build_launch_plan", side_effect=RuntimeError("test stop before worker")) as plan, \
+                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                    is_run = flags[0] == "run"
+                    self.assertEqual(main.main(flags), 1 if is_run else 0, err.getvalue())
+                    if is_run:
+                        plan.assert_called_once()
+                        self.assertIn("test stop before worker", err.getvalue())
+                    else:
+                        plan.assert_not_called()
+                self.assertEqual(observed, [f.filename for f in entry.files
+                                            if should_pull_drafter or f.role != "drafter"])
+
+        with mock.patch.object(catalog, "get_model_search_dirs", return_value=[]), \
+             mock.patch.object(main, "pull_model") as pull, \
+             mock.patch.object(sys.stdin, "isatty", return_value=False), \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main.main(["run", model, "--spec", "0"]), 1)
+            self.assertIn("342.8 GiB selected model files", err.getvalue())
+            self.assertIn(f"b70 pull {model} --no-drafter", err.getvalue())
+            pull.assert_not_called()
+
     def test_managed_1214_pull_pins_seven_exact_objects(self):
         entry = next(e for e in catalog.built_in_catalog() if e.id == "deepseek-v4.1-flash-1214")
         rev = "d84dcdef7b153330554f89c54070152486b12b8f"
