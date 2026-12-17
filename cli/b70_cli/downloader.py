@@ -14,7 +14,7 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from .catalog import (
     ARCANE_ARCHIVE_CAPS, ARCANE_GATED_ARCHS, B70_UNIVERSAL_RELEASE, INKLING2_RELEASE,
@@ -517,6 +517,23 @@ def ensure_universal_runtime(
     return installed
 
 
+def selected_model_files(
+    entry: ModelEntry, *, include_drafter: bool = True, include_vision: bool = False,
+    ple_override: str | None = None,
+) -> Iterator[ModelFileSpec]:
+    """Select files for a normal pull; a fallback drafter is only tried after an HTTP error."""
+    for spec in entry.files:
+        if not spec.hf_repo or spec.role == "drafter_alt":
+            continue
+        if spec.role == "vision" and not include_vision:
+            continue
+        if spec.role == "drafter" and not include_drafter:
+            continue
+        if spec.role == "engram" and ple_override is not None:
+            continue
+        yield spec
+
+
 def pull_model(
     entry: ModelEntry,
     models_dir: Path | None = None,
@@ -546,19 +563,8 @@ def pull_model(
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
 
-    for spec in entry.files:
-        if not spec.hf_repo:
-            continue
-        if spec.role == "vision" and not include_vision:
-            continue
-        if spec.role == "drafter_alt":
-            # Only download fallback drafter if primary drafter failed
-            continue
-        if spec.role == "drafter" and not include_drafter:
-            continue
-        if spec.role == "engram" and ple_override is not None:
-            continue
-
+    for spec in selected_model_files(entry, include_drafter=include_drafter,
+                                     include_vision=include_vision, ple_override=ple_override):
         dest = dest_dir / spec.filename
         url = hf_download_url(spec)
         print(f"Pulling {spec.filename} ({spec.role}) from {spec.hf_repo}...", file=sys.stderr)

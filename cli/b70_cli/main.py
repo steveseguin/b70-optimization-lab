@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .catalog import discover_models, entry_to_dict, resolve_model
+from .catalog import ModelEntry, discover_models, entry_to_dict, resolve_model
 from .config import add_model_dir, config_path, load_config, remove_model_dir, save_config
 from .daemon import (
     daemon_api_key, daemon_bind_allowed, daemon_state_path, process_start_ticks, remove_daemon_state, run_daemon,
@@ -32,6 +32,7 @@ from .downloader import (
     install_inkling2_release,
     pull_model,
     require_runtime,
+    selected_model_files,
 )
 from .hardware import (
     PATH_SEPARATOR, WINDOWS, check_asr_helper, check_tts_helper, get_b70_home, gpu_filter_warning, process_group_options,
@@ -332,6 +333,16 @@ def _is_local_model_path(query: str) -> bool:
     return p.is_file() or is_safetensors_model_dir(p)
 
 
+def _model_download_size(entry: ModelEntry, *, include_drafter: bool = True,
+                         include_vision: bool = False, ple_override: str | None = None) -> str:
+    # Cold selection only, not remaining bytes: engine archives, cache reuse and staging are separate.
+    files = list(selected_model_files(entry, include_drafter=include_drafter,
+                                      include_vision=include_vision, ple_override=ple_override))
+    if not files or any(spec.bytes_size <= 0 for spec in files):
+        return "unknown size"
+    return f"{sum(spec.bytes_size for spec in files) / 1024**3:.1f} GiB"
+
+
 def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOptions | None = None):
     ple = opts.ple if opts is not None else None
     entry = resolve_model(model_query, allow_standalone_ple=ple) if ple is not None else resolve_model(model_query)
@@ -345,8 +356,11 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         if opts is not None and entry.engine == "b70-universal":
             require_runtime(entry, find_installed_universal_engine(), embedded_mtp=bool(opts.mtp and not opts.draft))
         return entry
-    size_str = _fmt_gb(entry.size_bytes) if entry.size_bytes else "unknown size"
     if not yes:
+        size_str = _model_download_size(
+            entry, include_drafter=opts.use_drafter if opts is not None else True,
+            include_vision=bool(opts is not None and opts.use_vision is True), ple_override=ple,
+        ) + " selected model files before cache reuse"
         if not sys.stdin.isatty():
             raise FileNotFoundError(
                 f"Model '{entry.id}' is not installed locally ({size_str}). "
@@ -518,7 +532,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     print("Tier 1 — B70-Optimized Custom Engines (Featured)")
     print("-" * 78)
     for e in t1:
-        status = f"[installed {_fmt_gb(e.size_bytes)}]" if e.local_path else f"[download {_fmt_gb(e.size_bytes)}]"
+        status = (f"[installed {_fmt_gb(e.size_bytes)}]" if e.local_path
+                  else f"[default model files: {_model_download_size(e)}]")
         extras = []
         if e.drafter_path:
             extras.append("drafter:" + Path(e.drafter_path).name.split("-")[0])

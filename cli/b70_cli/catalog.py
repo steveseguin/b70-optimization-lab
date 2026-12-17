@@ -399,6 +399,7 @@ def built_in_catalog() -> list[ModelEntry]:
                 ModelFileSpec(
                     filename="DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
                     hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+                    revision="d84dcdef7b153330554f89c54070152486b12b8f",
                     bytes_size=5782365,
                     sha256="a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0",
                     role="main",
@@ -408,6 +409,7 @@ def built_in_catalog() -> list[ModelEntry]:
                     ModelFileSpec(
                         filename=f"DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-{index:05d}-of-00006.gguf",
                         hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+                        revision="d84dcdef7b153330554f89c54070152486b12b8f",
                         bytes_size=size,
                         sha256=sha,
                         role="shard",
@@ -423,6 +425,7 @@ def built_in_catalog() -> list[ModelEntry]:
                 ModelFileSpec(
                     filename="DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
                     hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+                    revision="d84dcdef7b153330554f89c54070152486b12b8f",
                     bytes_size=202758032592,
                     sha256="74c016d8a6e0a60c42691bf811750b8de39001e46262bd93334d692270ebbb80",
                     role="engram",
@@ -431,6 +434,7 @@ def built_in_catalog() -> list[ModelEntry]:
                 ModelFileSpec(
                     filename="dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
                     hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+                    revision="d84dcdef7b153330554f89c54070152486b12b8f",
                     bytes_size=7976914912,
                     sha256="adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887",
                     role="drafter",

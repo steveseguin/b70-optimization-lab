@@ -4104,6 +4104,55 @@ class TestArcaneV21Catalog(unittest.TestCase):
 class TestWave21QUnslothDsv41(unittest.TestCase):
     """Wave-21Q: Unsloth UD-IQ2_XXS (shards 1..5 + engram-MXFP8.gguf_file sidecar) discovery, info, and --ple plan."""
 
+
+    def test_selected_download_size_and_list_for_uninstalled_1214(self):
+        entry = next(e for e in catalog.built_in_catalog() if e.id == "deepseek-v4.1-flash-1214")
+        with mock.patch.object(main, "discover_models", return_value=[entry]), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main.main(["list"]), 0)
+        self.assertIn("[default model files: 350.2 GiB]", out.getvalue())
+        with mock.patch.object(catalog, "get_model_search_dirs", return_value=[]), \
+             mock.patch.object(main, "pull_model") as pull, \
+             mock.patch.object(sys.stdin, "isatty", return_value=False):
+            with self.assertRaisesRegex(FileNotFoundError, r"350\.2 GiB selected model files"):
+                main._ensure_model_present(entry.id)
+            with self.assertRaisesRegex(FileNotFoundError, r"342\.8 GiB selected model files"):
+                main._ensure_model_present(entry.id, opts=planner.LaunchOptions(use_drafter=False))
+            ple = self._make_valid_ple_gguf(self.root / "existing-ple.gguf_file")
+            with self.assertRaisesRegex(FileNotFoundError, r"161\.4 GiB selected model files"):
+                main._ensure_model_present(entry.id, opts=planner.LaunchOptions(ple=str(ple)))
+            pull.assert_not_called()
+
+    def test_managed_1214_pull_pins_seven_exact_objects(self):
+        entry = next(e for e in catalog.built_in_catalog() if e.id == "deepseek-v4.1-flash-1214")
+        rev = "d84dcdef7b153330554f89c54070152486b12b8f"
+        self.assertEqual(len(entry.files), 7)
+        self.assertEqual(sum(f.bytes_size for f in entry.files), 376038401421)
+        self.assertEqual({f.revision for f in entry.files}, {rev})
+        observed = []
+
+        def record(url, dest, *, expected_sha256, headers):
+            observed.append((url, dest.name, expected_sha256))
+            dest.write_bytes(b"x")
+
+        with mock.patch.object(downloader, "download_file", side_effect=record), contextlib.redirect_stderr(io.StringIO()):
+            downloader.pull_model(entry, models_dir=self.root, include_engine=False)
+        self.assertEqual(observed, [(downloader.hf_download_url(f), f.filename, f.sha256) for f in entry.files])
+        self.assertTrue(all(f"/resolve/{rev}/" in url and len(digest) == 64 for url, _, digest in observed))
+
+    def test_unknown_or_optional_file_sizes_are_not_assumed_downloaded(self):
+        unit = 1024**3
+        spec = catalog.ModelFileSpec
+        entry = catalog.ModelEntry("fixture", "fixture", 1, "b70-universal", "deepseek41", files=[
+            spec("model", "fixture/model", bytes_size=unit),
+            spec("draft", "fixture/model", role="drafter", bytes_size=unit),
+            spec("fallback", "fixture/model", role="drafter_alt", bytes_size=10 * unit),
+            spec("local-only", "", bytes_size=10 * unit),
+            spec("vision", "fixture/model", role="vision"),
+        ])
+        self.assertEqual(main._model_download_size(entry), "2.0 GiB")
+        self.assertEqual(main._model_download_size(entry, include_drafter=False), "1.0 GiB")
+        self.assertEqual(main._model_download_size(entry, include_vision=True), "unknown size")
+
     SIX = [0, 1, 2, 3, 4, 5]
 
     def setUp(self):
