@@ -181,7 +181,12 @@ struct Dsv41TreeAttnKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const { return tree_props(); }
 
-    void operator()(sycl::nd_item<1> it) const {
+    void operator()(sycl::nd_item<1> it) const { run<false>(it, nullptr, 0); }
+
+    // TreeComp (Wave-22D): compressed row id >= base_comp is the tree-staged row of the ancestor at step
+    // id * ratio + ratio - 1 - pos0 (<= depth, since id < visible), read from tree_comp.
+    template<bool TreeComp>
+    void run(sycl::nd_item<1> it, const sycl::half* tree_comp, int base_comp) const {
         const size_t head = it.get_group(0);
         const int m = head / kHeads, lane = it.get_local_linear_id();
         const auto sg = it.get_sub_group();
@@ -203,7 +208,12 @@ struct Dsv41TreeAttnKernel {
             if (j < ctx) return ring + size_t((first + j) & (kSwa - 1)) * kHeadDim;
             if (j < len) return tree_rows + size_t(path[j - ctx]) * kHeadDim;
             const int id = rows[j - len];
-            return id < 0 ? nullptr : comp + size_t(id) * kCompRowHalfs;
+            if (id < 0) return nullptr;
+            if constexpr (TreeComp) {
+                if (id >= base_comp)
+                    return tree_comp + size_t(path[id * ratio + ratio - 1 - pos0]) * kCompRowHalfs;
+            }
+            return comp + size_t(id) * kCompRowHalfs;
         };
         float mx = sink;
         for (int j = sg.get_group_linear_id(); j < count; j += 16) {
@@ -254,6 +264,79 @@ struct Dsv41TreeAttnKernel {
     }
 };
 
+// Wave-22D: the same kernel reading tree-staged compressed rows (stage_compressed_tree_source) past base_comp.
+template<bool Fused>
+struct Dsv41TreeCompAttnKernel : Dsv41TreeAttnKernel<Fused> {
+    const sycl::half* tree_comp;
+    int base_comp;
+    void operator()(sycl::nd_item<1> it) const { this->template run<true>(it, tree_comp, base_comp); }
+};
+
+// Node u's compressed row id (meaningful when it completes one): ratio 1 -> pos0 + d, ratio 2 -> (pos0 + d) / 2.
+// The RoPE position is id * ratio, as commit_compressed_source uses.
+struct Dsv41TreeCompPoolKernel {
+    const float* state_kv;
+    const float* state_gate;
+    const float* pending_kv;
+    const float* pending_gate;
+    float* comp;
+    int32_t* pos_out;
+    uint64_t parents;   // int8 parent per node
+    uint32_t depths;
+    int pos0, ratio;
+    size_t n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return tree_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i >= n) return;
+        const int u = int(i / kHeadDim), d = int(i % kHeadDim);
+        const int depth = int((depths >> (4 * u)) & 15u);
+        const int pos = pos0 + depth;
+        if (!d) pos_out[u] = pos / ratio * ratio;
+        if (ratio == 1) {
+            comp[i] = state_kv[i];
+        } else {
+            const int parent = int(int8_t(uint8_t((parents >> (8 * u)) & 0xffu)));
+            const bool first = depth == 0;
+            const float a = first ? pending_kv[d] : state_kv[size_t(parent) * kHeadDim + d];
+            const float ga = first ? pending_gate[d] : state_gate[size_t(parent) * kHeadDim + d];
+            comp[i] = detail::pool_pair(a, state_kv[i], ga, state_gate[i]);
+        }
+    }
+};
+
+struct Dsv41TreeCompPackKernel {
+    const float* comp;
+    const float* ik;
+    sycl::half* dst;
+    size_t n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return tree_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i >= n) return;
+        const size_t row = i / kCompRowHalfs, d = i % kCompRowHalfs;
+        const float v = d < kHeadDim ? comp[row * kHeadDim + d] : ik[row * kIdxDim + (d - kHeadDim)];
+        dst[i] = sycl::half(v);
+    }
+};
+
+// Copy the accepted path's completed rows: row b of the commit range comes from node nodes[3b..3b+2] (the accepted
+// node at step (first_row + b) * ratio + ratio - 1 - pos0, resolved on the host).
+struct Dsv41TreeCompCommitKernel {
+    const sycl::half* src;
+    sycl::half* dst;
+    uint32_t nodes;
+    size_t n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return tree_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i >= n) return;
+        const int row = int(i / kCompRowHalfs);
+        const int node = int((nodes >> (3 * row)) & 7u);
+        dst[i] = src[size_t(node) * kCompRowHalfs + i % kCompRowHalfs];
+    }
+};
+
 // Unfused inverse RoPE: the reference rope_last64_inplace_f32 element kernel at pos0 + depth[m].
 struct Dsv41TreeDeropeKernel {
     float* out;
@@ -293,7 +376,30 @@ inline sycl::nd_range<1> flat_range(size_t n) {
     return sycl::nd_range<1>{((n - 1) / detail::kWG + 1) * detail::kWG, detail::kWG};
 }
 
+// Fill M device positions (pos0 + depth[m]) without a host pointer wait on the caller.
+struct Dsv41TreeSetPosKernel {
+    int32_t* dst;
+    uint32_t depths;
+    int pos0;
+    size_t n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return tree_props(); }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i < n) dst[i] = pos0 + int((depths >> (4 * int(i))) & 15u);
+    }
+};
+
 } // namespace tree_detail
+
+inline void set_tree_positions(sycl::queue& q, int32_t* pos_dev, int pos0, const Dsv41TreeMask& tree) {
+    detail::ordered(q);
+    detail::require(tree_mask_valid(tree), "DSV41 invalid tree mask");
+    detail::end_pos(pos0, tree_max_depth(tree) + 1);
+    detail::check_buffers({{pos_dev, size_t(tree.M)}}, {});
+    const size_t n = size_t(tree.M);
+    q.parallel_for(tree_detail::flat_range(n),
+                   tree_detail::Dsv41TreeSetPosKernel{pos_dev, tree_pack_depths(tree), pos0, n});
+}
 
 // Tree verify. raw_cache.ring_f16 is read only. scratch_win_f16 receives tree.M FP16 rows
 // (row m = sycl::half(kv_rot_dev[m])) and must be kept until commit_window_tree_path.
@@ -304,14 +410,18 @@ inline void attend_window_tree(
     sycl::queue& q, const RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
     const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev, int k_sel,
     int pos0, const Dsv41TreeMask& tree, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev,
-    int fuse_derope_max_m = kTreeFuseDeropeMaxM) {
+    int fuse_derope_max_m = kTreeFuseDeropeMaxM, const sycl::half* tree_comp_f16 = nullptr) {
     detail::ordered(q);
     detail::require(tree_mask_valid(tree), "DSV41 invalid tree mask");
     const int M = tree.M;
     const int end = detail::end_pos(pos0, tree_max_depth(tree) + 1);
     detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK, "DSV41 invalid attention arguments");
     const int selected = ratio ? k_sel : 0;
-    const int n_comp = selected ? end / ratio : 0;
+    // tree_comp_f16 (Wave-22D, M x kCompRowHalfs from stage_compressed_tree_source): rows >= pos0 / ratio come from
+    // the node's own ancestor path; comp_rows_f16 then only needs the committed history rows.
+    const bool tree_comp = selected && tree_comp_f16;
+    const int base_comp = selected ? pos0 / ratio : 0;
+    const int n_comp = selected ? (tree_comp ? base_comp : end / ratio) : 0;
     const size_t n = size_t(M) * kHeads * kHeadDim;
     const sycl::half* ring = raw_cache.ring_f16;
     detail::require(ring && raw_cache.vram_bytes == size_t(kSwa) * kHeadDim * sizeof(sycl::half),
@@ -319,7 +429,8 @@ inline void attend_window_tree(
     detail::check_buffers({{scratch_win_f16, size_t(M) * kHeadDim}, {attn_derope_out_dev, n}},
                           {{ring, size_t(kSwa) * kHeadDim}, {q_rot_dev, n}, {kv_rot_dev, size_t(M) * kHeadDim},
                            {attn_sinks_dev, kHeads}, {comp_rows_f16, size_t(n_comp) * kCompRowHalfs},
-                           {topk_sorted_dev, size_t(M) * selected}});
+                           {topk_sorted_dev, size_t(M) * selected},
+                           {tree_comp_f16, tree_comp ? size_t(M) * kCompRowHalfs : 0}});
     const size_t staged = size_t(M) * kHeadDim;
     q.parallel_for(tree_detail::flat_range(staged), tree_detail::Dsv41TreeStageKernel{kv_rot_dev, scratch_win_f16, staged});
     const float scale = 1.0f / std::sqrt(float(kHeadDim));
@@ -331,11 +442,14 @@ inline void attend_window_tree(
         q.submit([&](sycl::handler& h) {
             detail::LocalFloats logits(kSwa + selected, h), partial(16, h);
             sycl::local_accessor<int32_t, 1> rows(std::max(1, selected), h), path(kMaxTreeM, h);
-            h.parallel_for(sycl::nd_range<1>{size_t(M) * kHeads * 256, 256},
-                           tree_detail::Dsv41TreeAttnKernel<Fused>{
-                               ring, scratch_win_f16, q_rot_dev, attn_sinks_dev, comp_rows_f16, topk_sorted_dev,
-                               attn_derope_out_dev, masks, depths, pos0, ratio, selected, scale, rope, logits,
-                               partial, rows, path});
+            const tree_detail::Dsv41TreeAttnKernel<Fused> k{
+                ring, scratch_win_f16, q_rot_dev, attn_sinks_dev, comp_rows_f16, topk_sorted_dev,
+                attn_derope_out_dev, masks, depths, pos0, ratio, selected, scale, rope, logits, partial, rows, path};
+            const sycl::nd_range<1> range{size_t(M) * kHeads * 256, 256};
+            if (tree_comp)
+                h.parallel_for(range, tree_detail::Dsv41TreeCompAttnKernel<Fused>{k, tree_comp_f16, base_comp});
+            else
+                h.parallel_for(range, k);
         });
     };
     if (fused) submit.template operator()<true>();
@@ -362,6 +476,210 @@ inline void commit_window_tree_path(sycl::queue& q, RawWindowCache& raw_cache, c
     q.parallel_for(tree_detail::flat_range(n),
                    tree_detail::Dsv41TreeCommitKernel{scratch_win_f16, ring, tree_pack_path(accepted_nodes, n_acc),
                                                       pos0, n});
+}
+
+// ---- Wave-22D: exact tree compressed KV + Lightning top-k --------------------------------------------------------
+// Pack int8 parents (8 bits per node) for the pool kernel.
+inline uint64_t tree_pack_parents(const Dsv41TreeMask& t) {
+    uint64_t p = 0;
+    for (int m = 0; m < t.M; ++m) p |= uint64_t(uint8_t(t.parent_idx[m])) << (8 * m);
+    return p;
+}
+
+// Stage one compressed row per tree node into tree_comp_f16 [M x kCompRowHalfs] without touching cache.rows_f16 or
+// the pending pair. ratio 1: node u is row pos0 + depth[u] from state_kv[u]. ratio 2: node u completes row
+// (pos0 + depth[u]) / 2 when pos0 + depth[u] is odd, pooling (depth 0 ? pending : its parent's state) with its own;
+// rows of nodes that complete nothing are staged but never referenced. Same arithmetic as commit_compressed_source
+// (pool, RMSNorm, idx-K projection, RMSNorm, RoPE at id * ratio, RTE to FP16), so every referenced row is 0-ULP
+// against the linear rollout of its branch provided launch_idx_k is row-invariant. Scratch: M x (512, 128, 1).
+// state_kv/state_gate rows stay live until commit_compressed_tree_path (its pending-pair source).
+template<class LaunchIdxKFn>
+inline void stage_compressed_tree_source(
+    sycl::queue& q, const CompressedSourceCache& cache, const float* state_kv_dev, const float* state_gate_dev,
+    const float* comp_norm_w, const float* idx_k_norm_w, int pos0, const Dsv41TreeMask& tree, float rms_eps,
+    float* scratch_comp_dev, float* scratch_ik_dev, int32_t* scratch_pos_dev, LaunchIdxKFn&& launch_idx_k,
+    sycl::half* tree_comp_f16) {
+    detail::ordered(q);
+    detail::require(tree_mask_valid(tree), "DSV41 invalid tree mask");
+    const int ratio = cache.ratio, M = tree.M;
+    detail::require((ratio == 1 || ratio == 2) && detail::valid_eps(rms_eps) &&
+                    detail::ceil_div(detail::end_pos(pos0, tree_max_depth(tree) + 1), ratio) <= cache.max_rows,
+                    "DSV41 invalid tree compressed stage");
+    const size_t n = size_t(M) * kHeadDim, pending = ratio == 2 ? kHeadDim : 0;
+    detail::check_buffers({{tree_comp_f16, size_t(M) * kCompRowHalfs}, {scratch_comp_dev, n},
+                           {scratch_ik_dev, size_t(M) * kIdxDim}, {scratch_pos_dev, size_t(M)}},
+                          {{state_kv_dev, n}, {state_gate_dev, ratio == 2 ? n : 0},
+                           {cache.pending_kv, pending}, {cache.pending_gate, pending},
+                           {cache.rows_f16, size_t(cache.max_rows) * kCompRowHalfs},
+                           {comp_norm_w, kHeadDim}, {idx_k_norm_w, kIdxDim}});
+    q.parallel_for(tree_detail::flat_range(n),
+                   tree_detail::Dsv41TreeCompPoolKernel{state_kv_dev, state_gate_dev, cache.pending_kv,
+                                                       cache.pending_gate, scratch_comp_dev, scratch_pos_dev,
+                                                       tree_pack_parents(tree), tree_pack_depths(tree), pos0, ratio,
+                                                       n});
+    rms_norm_f32(q, scratch_comp_dev, comp_norm_w, scratch_comp_dev, M, kHeadDim, rms_eps);
+    launch_idx_k(static_cast<const float*>(scratch_comp_dev), scratch_ik_dev, M);
+    rms_norm_f32(q, scratch_ik_dev, idx_k_norm_w, scratch_ik_dev, M, kIdxDim, rms_eps);
+    rope_last64_inplace_f32(q, scratch_comp_dev, 0, scratch_pos_dev, M, 1, kHeadDim, ratio, true);
+    rope_last64_inplace_f32(q, scratch_ik_dev, 0, scratch_pos_dev, M, 1, kIdxDim, ratio, true);
+    const size_t halfs = size_t(M) * kCompRowHalfs;
+    q.parallel_for(tree_detail::flat_range(halfs),
+                   tree_detail::Dsv41TreeCompPackKernel{scratch_comp_dev, scratch_ik_dev, tree_comp_f16, halfs});
+}
+
+// After acceptance of accepted_nodes[0..n_keep) (a root-anchored path): copy only that path's completed rows from
+// tree_comp_f16 into cache.rows_f16 and, for ratio 2 with an odd end, set the pending pair from the last accepted
+// node's state rows. Returns the committed row range (mirror it, e.g. source 20 on ranks 4 and 5).
+inline CommitRange commit_compressed_tree_path(sycl::queue& q, CompressedSourceCache& cache,
+                                               const sycl::half* tree_comp_f16, const float* state_kv_dev,
+                                               const float* state_gate_dev, const Dsv41TreeMask& tree,
+                                               const int* accepted_nodes, int n_keep, int pos0) {
+    detail::ordered(q);
+    detail::require(tree_path_valid(tree, accepted_nodes, n_keep), "DSV41 accepted nodes are not a tree path");
+    const int ratio = cache.ratio;
+    const auto range = detail::completed(pos0, n_keep, ratio);
+    detail::require(detail::ceil_div(pos0 + n_keep, ratio) <= cache.max_rows, "DSV41 invalid tree commit range");
+    const size_t pending = ratio == 2 ? kHeadDim : 0, n = size_t(tree.M) * kHeadDim;
+    detail::check_buffers({{cache.rows_f16, size_t(cache.max_rows) * kCompRowHalfs},
+                           {cache.pending_kv, pending}, {cache.pending_gate, pending}},
+                          {{tree_comp_f16, size_t(tree.M) * kCompRowHalfs}, {state_kv_dev, pending ? n : 0},
+                           {state_gate_dev, pending ? n : 0}});
+    uint32_t nodes = 0;
+    for (int b = 0; b < range.num_rows; ++b) {
+        const int step = (range.first_row + b) * ratio + ratio - 1 - pos0;
+        detail::require(step >= 0 && step < n_keep, "DSV41 tree commit step");
+        nodes |= uint32_t(accepted_nodes[step]) << (3 * b);
+    }
+    if (range.num_rows) {
+        const size_t halfs = size_t(range.num_rows) * kCompRowHalfs;
+        q.parallel_for(tree_detail::flat_range(halfs),
+                       tree_detail::Dsv41TreeCompCommitKernel{
+                           tree_comp_f16, cache.rows_f16 + size_t(range.first_row) * kCompRowHalfs, nodes, halfs});
+    }
+    if (ratio == 2 && (pos0 + n_keep) % 2) {
+        const size_t last = size_t(accepted_nodes[n_keep - 1]) * kHeadDim;
+        q.memcpy(cache.pending_kv, state_kv_dev + last, kHeadDim * sizeof(float));
+        q.memcpy(cache.pending_gate, state_gate_dev + last, kHeadDim * sizeof(float));
+    }
+    return range;
+}
+
+// Lightning top-k for the tree's M queries (query m = node m at pos0 + depth[m]). Row id < pos0 / ratio is scored
+// from comp_rows_f16, id >= pos0 / ratio from the node's ancestor in tree_comp_f16; visibility and the block bonus
+// use vis_m = (pos0 + depth[m] + 1) / ratio. Scalar SG16 scorer and merge of select_lightning_topk (no XMX scorer),
+// so each node's visible selection is identical to the last query of its branch's linear rollout. List extents
+// (n_comp, kr, kb) follow the deepest node; entries at or past vis_m are masked as in the linear path.
+inline void select_lightning_topk_tree(
+    sycl::queue& q, const sycl::half* comp_rows_f16, const sycl::half* tree_comp_f16, const float* iq_rot_dev,
+    const float* iw_scaled_dev, int pos0, const Dsv41TreeMask& tree, int ratio, bool pick_cand_blocks,
+    const int32_t* cand_blocks_in, int k_blk_in, int32_t* cand_blocks_out, int& k_blk_out,
+    int32_t* topk_sorted_out, int& k_sel_out, float* scratch_scores_dev, size_t scratch_floats_cap,
+    int32_t* scratch_idx_dev, size_t scratch_idx_cap, int top_k_rows = kTopK,
+    int cand_block_size = kCandBlockSize, int cand_topk_blocks = kCandTopKBlocks) {
+    detail::ordered(q);
+    detail::require(tree_mask_valid(tree) && (ratio == 1 || ratio == 2), "DSV41 invalid tree Lightning arguments");
+    const int M = tree.M;
+    const int end = detail::end_pos(pos0, tree_max_depth(tree) + 1), bs = cand_block_size;
+    const auto layout = detail::layout(top_k_rows, cand_topk_blocks);
+    const size_t need = select_scratch_floats(M, end, ratio, top_k_rows, cand_topk_blocks);
+    const int n_comp = end / ratio, base_comp = pos0 / ratio;
+    detail::require(&k_blk_out != &k_sel_out && bs > 0 && bs <= detail::kTile,
+                    "DSV41 invalid Lightning block size or output lengths");
+    k_blk_out = k_sel_out = 0;
+    if (!n_comp) return;
+    const int blocks = detail::ceil_div(n_comp, bs);
+    const int kb = pick_cand_blocks ? std::min(blocks, cand_topk_blocks) : 0;
+    const int kr = std::min(n_comp, top_k_rows);
+    const bool restricted = cand_blocks_in != nullptr;
+    detail::require((restricted ? !pick_cand_blocks && k_blk_in > 0 && k_blk_in <= cand_topk_blocks
+                                : k_blk_in == 0) &&
+                    scratch_floats_cap >= need && scratch_idx_cap >= need,
+                    "DSV41 invalid candidate list or insufficient selection scratch");
+    detail::check_buffers({{scratch_scores_dev, need}, {scratch_idx_dev, need},
+                           {cand_blocks_out, size_t(M) * kb}, {topk_sorted_out, size_t(M) * kr}},
+                          {{comp_rows_f16, size_t(base_comp) * kCompRowHalfs},
+                           {tree_comp_f16, size_t(M) * kCompRowHalfs},
+                           {iq_rot_dev, size_t(M) * kIdxHeads * kIdxDim},
+                           {iw_scaled_dev, size_t(M) * kIdxHeads}, {cand_blocks_in, size_t(M) * k_blk_in}});
+    k_blk_out = kb;
+    k_sel_out = kr;
+    const uint64_t masks = tree_pack_masks(tree);
+    const uint32_t depths = tree_pack_depths(tree);
+    const int tile = detail::kTile / bs * bs;
+    const int total = restricted ? k_blk_in * bs : n_comp;
+    const int stride = layout.stride();
+    // M <= 8 < kQueries: one batch.
+    if (restricted) {
+        const int cap = detail::sort_size(k_blk_in);
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> ids(cap, h);
+            h.parallel_for(sycl::nd_range<1>{size_t(M) * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
+                const int t = it.get_group(0), lane = it.get_local_linear_id();
+                const auto* src = cand_blocks_in + size_t(t) * k_blk_in;
+                auto* dst = scratch_idx_dev + t * stride + layout.block_offset();
+                detail::unique_blocks(src, dst, k_blk_in, blocks, ids, lane, 256,
+                                      [&]() { it.barrier(sycl::access::fence_space::local_space); });
+            }});
+        });
+    }
+    for (int base = 0; base < total;) {
+        const int count = std::min(total - base, tile);
+        const bool last = base + count == total;
+        const int tile_blocks = detail::ceil_div(count, bs);
+        q.parallel_for(sycl::nd_range<1>{size_t(M) * count * 16, 16}, detail::Kernel{[=](sycl::nd_item<1> it) {
+            const int m = it.get_group(0) / count, i = it.get_group(0) % count;
+            const int lane = it.get_local_linear_id();
+            const int off = m * stride;
+            const int d = int((depths >> (4 * m)) & 15u);
+            const uint32_t mask = uint32_t(masks >> (8 * m)) & 0xffu;
+            const auto* list = restricted ? scratch_idx_dev + off + layout.block_offset() : nullptr;
+            const int row = detail::candidate_row(list, base + i, bs, n_comp);
+            float score = detail::neg_inf;
+            if (row < (pos0 + d + 1) / ratio) {
+                const sycl::half* k =
+                    (row < base_comp ? comp_rows_f16 + size_t(row) * kCompRowHalfs
+                                     : tree_comp_f16 + size_t(tree_nth_set_bit(mask, row * ratio + ratio - 1 - pos0)) *
+                                                           kCompRowHalfs) + kHeadDim;
+                const auto* iq = iq_rot_dev + size_t(m) * kIdxHeads * kIdxDim;
+                score = 0;
+#pragma unroll 1
+                for (int h = 0; h < kIdxHeads; ++h) {
+                    float dot = 0;
+#pragma unroll
+                    for (int e = 0; e < kIdxDim; e += 16)
+                        dot += iq[h * kIdxDim + e + lane] * float(k[e + lane]);
+                    dot = detail::sum16(it.get_sub_group(), dot);
+                    score += sycl::fmax(dot, 0.0f) * iw_scaled_dev[size_t(m) * kIdxHeads + h];
+                }
+            }
+            if (!lane) {
+                scratch_scores_dev[off + i] = score;
+                scratch_idx_dev[off + i] = row;
+            }
+        }});
+        const int cap = detail::sort_size(std::max(count + kr, kb ? tile_blocks + kb : 0));
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint64_t, 1> keys(cap, h);
+            const size_t groups = size_t(M) * (kb ? 2 : 1);
+            h.parallel_for(sycl::nd_range<1>{groups * 256, 256}, detail::Kernel{[=](sycl::nd_item<1> it) {
+                const int group = it.get_group(0), m = group % M;
+                const bool pool = group >= M;
+                const int d = int((depths >> (4 * m)) & 15u);
+                const detail::Merge op{pool ? layout.block_offset() : detail::kTile,
+                                       pool ? tile_blocks : count, pool ? kb : kr,
+                                       pool ? blocks : n_comp, base, bs, (pos0 + d + 1) / ratio, pool, count};
+                int32_t* dst = nullptr;
+                if (last) dst = pool ? cand_blocks_out + size_t(m) * kb : topk_sorted_out + size_t(m) * kr;
+                op.run(scratch_scores_dev + m * stride, scratch_idx_dev + m * stride, dst,
+                       keys, it.get_local_linear_id(), 256,
+                       [&](bool global = false) {
+                           it.barrier(global ? sycl::access::fence_space::global_and_local
+                                             : sycl::access::fence_space::local_space);
+                       });
+            }});
+        });
+        base += count;
+    }
 }
 
 } // namespace b70::dsv41_attn

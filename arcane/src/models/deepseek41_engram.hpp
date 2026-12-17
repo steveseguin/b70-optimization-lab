@@ -522,14 +522,19 @@ public:
     void rewind_to(size_t pos) {
         if (pos > commit_pos()) throw std::out_of_range("Engram rewind past prefix");
         history_.resize(pos);
+        tree_pending_ = false;
     }
-    void reset() noexcept { history_.clear(); }
+    void reset() noexcept {
+        history_.clear();
+        tree_pending_ = false;
+    }
     bool valid(size_t pos) const { return history_.at(pos) >= 0; }
 
     // Restore a matched text prefix without hashing Engram rows that will not
     // be gathered. Keep the full mapped history for the existing rewind API.
     void restore_text_prefix(const int32_t* token_ids, size_t n) {
         if (n && !token_ids) throw std::invalid_argument("null Engram tokens");
+        tree_pending_ = false;
         history_.resize(n);
         for (size_t i = 0; i < n; ++i) history_[i] = mapped_token(token_ids[i], true);
     }
@@ -578,7 +583,72 @@ public:
         }
     }
 
+    // Wave-22D DDTree: rows [M,2,24] for a draft tree (all text). parent_idx[0] = -1, 0 <= parent_idx[m] < m. Row m
+    // is the exact row push_batch would return as the last row of the root -> m path pushed after the committed
+    // history. The history is not touched: the tree stays pending until commit_tree_path keeps one root-anchored
+    // path (then the state is bit-identical to push_batch of only that path) or discard_tree / rewind_to drops it.
+    void push_tree(const int32_t* tokens, const int8_t* parent_idx, size_t M, std::vector<int32_t>& out_rows) {
+        if (M && (!tokens || !parent_idx)) throw std::invalid_argument("null Engram tree");
+        if (M > kMaxTree) throw std::length_error("Engram tree too large");
+        for (size_t m = 0; m < M; ++m) {
+            const int p = parent_idx[m];
+            if (m ? (p < 0 || size_t(p) >= m) : p != -1) throw std::invalid_argument("Engram tree parent_idx");
+        }
+        if (M > history_.max_size() - history_.size()) throw std::length_error("Engram tree past history");
+        out_rows.resize(M * kModules * kCols);
+        tree_base_ = history_.size();
+        tree_M_ = M;
+        for (size_t m = 0; m < M; ++m) {
+            tree_tok_[m] = mapped_token(tokens[m], true);
+            tree_parent_[m] = parent_idx[m];
+        }
+        for (size_t m = 0; m < M; ++m) {
+            uint64_t t[4];
+            std::fill_n(t, 4, p_.token_map[p_.pad_token_id]);
+            // Walk s = 0, 1, ... back through the tree ancestors, then into the committed history.
+            int node = int(m);
+            size_t depth = 0;
+            for (int a = int(m); a > 0; a = tree_parent_[size_t(a)]) ++depth;
+            const size_t pos = tree_base_ + depth;
+            for (size_t s = 0; s < 4 && s <= pos; ++s) {
+                int32_t v;
+                if (node >= 0) {
+                    v = tree_tok_[size_t(node)];
+                    node = tree_parent_[size_t(node)];
+                } else {
+                    v = history_[pos - s];
+                }
+                if (v < 0) break;
+                t[s] = uint64_t(v);
+            }
+            hash_rows(t, out_rows.data() + m * kModules * kCols);
+        }
+        tree_pending_ = true;
+    }
+
+    // Keep tree nodes[0..n_acc) (root-anchored: nodes[0] = 0, parent(nodes[k]) = nodes[k - 1]) of the pending tree.
+    void commit_tree_path(const int* nodes, size_t n_acc) {
+        if (!tree_pending_ || tree_base_ != history_.size()) throw std::logic_error("no pending Engram tree");
+        if (n_acc < 1 || n_acc > tree_M_ || !nodes || nodes[0] != 0)
+            throw std::invalid_argument("Engram tree path must start at the root");
+        for (size_t k = 1; k < n_acc; ++k)
+            if (nodes[k] <= 0 || size_t(nodes[k]) >= tree_M_ || tree_parent_[size_t(nodes[k])] != nodes[k - 1])
+                throw std::invalid_argument("Engram accepted nodes are not a tree path");
+        history_.reserve(history_.size() + n_acc);
+        for (size_t k = 0; k < n_acc; ++k) history_.push_back(tree_tok_[size_t(nodes[k])]);
+        tree_pending_ = false;
+    }
+    void discard_tree() noexcept { tree_pending_ = false; }
+    bool tree_pending() const noexcept { return tree_pending_; }
+
+    static constexpr size_t kMaxTree = 8;
+
 private:
+    size_t tree_base_ = 0, tree_M_ = 0;
+    bool tree_pending_ = false;
+    std::array<int32_t, kMaxTree> tree_tok_{};
+    std::array<int, kMaxTree> tree_parent_{};
+
     void hash_rows(const uint64_t (&t)[4], int32_t* out) const noexcept {
         for (size_t e = 0; e < kModules; ++e) {
             uint64_t rolling = t[0] * p_.mult[4 * e];
