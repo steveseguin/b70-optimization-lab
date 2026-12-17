@@ -1,0 +1,212 @@
+{
+  "wave": "Wave-22K (Z185) — DeepSeek-V4.1-Flash-1214 0-ULP Lossless Q8_0 Cooperative-SLM Decode (+2.44% ABBA Canon Mean 61.88 vs 60.41 tok/s, Unprofiled Default 61.91 tok/s, 7/7 0-ULP) + IQ2_S hot12 Routed MoE Prefill (ep_moe_s 4.045s) + Issue #316 Pages Receipts",
+  "version": "arcane-v2.2k",
+  "timestamp_utc": "2026-12-17T15:41:00Z",
+  "status": "passed",
+  "git_base_commit": "0c410e3d02",
+  "total_new_gpu_faults": 0,
+  "checkpoint_provenance": {
+    "hf_repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+    "hf_commit": "d84dcdef7b153330554f89c54070152486b12b8f",
+    "launch_args": "--model /mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf --ple /mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file --draft /mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf --spec 5 --cards 0,1,2,3,4,5 --ctx 32768 --kv f16",
+    "target_shards": [
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+        "bytes": 5782365,
+        "sha256": "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0"
+      },
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+        "bytes": 49955898528,
+        "lfs_sha256": "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0"
+      },
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+        "bytes": 49950677152,
+        "lfs_sha256": "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993"
+      },
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+        "bytes": 48971472032,
+        "lfs_sha256": "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0"
+      },
+      {
+        "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+        "bytes": 16419623840,
+        "lfs_sha256": "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773"
+      }
+    ],
+    "engram_sidecar": {
+      "path": "engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+      "bytes": 202758032592,
+      "lfs_sha256": "74c016d8a6e0a60c42691bf811750b8de39001e46262bd93334d692270ebbb80"
+    },
+    "drafter": {
+      "path": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+      "bytes": 7976914912,
+      "lfs_sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887"
+    }
+  },
+  "build": {
+    "command": "B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "rebuilt_tu": "mla_moe_tu.o",
+    "b70_engine_bytes": 191642032,
+    "b70_engine_sha256": "67a93972ed95e60797772271e2559ff414dcc8c509fc93d450afc2f1397f6fbb",
+    "arcane_tokenizer_bytes": 330416,
+    "arcane_tokenizer_sha256": "f2810eef67783111cc4e4275f44c5302c0bf8695902e91600109c761c78fcee5",
+    "elf_ze_info": {
+      "RoutedHotW22KKernel": 1,
+      "RoutedHotW22KKernel_slm_bytes": 20480,
+      "Dsv41LosslessQ8SlmDecodeKernel": 6,
+      "Dsv41LosslessQ8PrefillKernel": 4,
+      "PrefillHotW22JKernel": 22,
+      "Dsv41LosslessQ6kSlmDecodeKernel": 5,
+      "Dsv41LosslessQ6kMultiRowKernel": 16,
+      "grf": 128,
+      "simd": 16,
+      "spill": 0,
+      "private": 0,
+      "scratch": 0,
+      "ptmb": 0
+    }
+  },
+  "tracks": {
+    "track_a_lossless_iq2s_hot12_moe_prefill": {
+      "decision": "KEEP DEFAULT ON (B70_DSV41_LOSSLESS_HITS_W22K=1): promoted GGML_IQ2_S gate_up hot12 (9..12 hits, slm=20480 B, thread-capped 22576/4 = 0 occupancy loss) with hybrid 8<->12 SlotPlan single-upload reuse; pruned IQ2_S down hot12 (1.0264x) and all hot16 (0.6483x..0.8107x) so only 1 RoutedHotW22KKernel emits",
+      "files": [
+        "arcane/src/models/deepseek41_lossless_hits_mr.hpp",
+        "arcane/tests/test_dsv41_w22k_moe_prefill_hot16_iq2s_gpu.cpp",
+        "arcane/tests/test_dsv41_w22k_moe_prefill_hot16_iq2s_gpu.py",
+        "arcane/tests/test_dsv41_w22j_moe_prefill_gpu.py"
+      ],
+      "card4_gate": {
+        "marker": "W22K_MOE_GPU_ALL_PASS",
+        "kernels": 275,
+        "w22k_kernels": 14,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private": 0,
+        "scratch": 0,
+        "ptmb": 0,
+        "slm_max_bytes": 24576,
+        "parity": "18185/18183 host/tail checks memcmp=0 (tail sentinels + n=3072/4096 clamp + IQ1_M scale nibbles)",
+        "abba_42_cells": "GGML_IQ2_S gate_up hot12 1.0681x min cold-DRAM ABBA (>= 1.05x)",
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_lossless_q8_slm_decode": {
+      "decision": "KEEP DEFAULT ON (B70_DSV41_LOSSLESS_Q8_W22K=1): promoted 6 0-ULP Dsv41LosslessQ8SlmDecodeKernel cells (wo_b M=2,4,6; dual_qkv M=8; woa M=6,8); pruned non-winners and KC=128 prefill variants cleanly (submit_prefill_default restored to compile-time constexpr PfCfg)",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q8_0.hpp",
+        "arcane/tests/test_dsv41_w22k_q8_decode_pf_gpu.cpp",
+        "arcane/tests/test_dsv41_w22k_q8_decode_pf_gpu.py"
+      ],
+      "card5_gate": {
+        "marker": "W22K_Q8_GPU_ALL_PASS",
+        "q8_kernels": 78,
+        "slm_decode": 16,
+        "prefill": 6,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private": 0,
+        "scratch": 0,
+        "ptmb": 0,
+        "parity": "144 even-M + 24 odd-M + 60 prefill + W22K=0 fallback memcmp=0",
+        "abba_34_cells": "wo_b M=2 1.4835x, M=4 1.2446x, M=6 1.1203x; dual_qkv M=8 1.2260x; woa M=6 1.0670x, M=8 1.1942x (all 6 >= 1.05x)",
+        "new_gpu_faults": 0
+      }
+    },
+    "track_c_issue_316_pages_receipts": {
+      "decision": "Closed Issue #316 in commit 0c410e3d02: added Pages stage-vs-deploy summary and deterministic SHA-256 build-receipt.json manifest",
+      "commit": "0c410e3d02",
+      "files": [
+        ".github/workflows/pages.yml",
+        "tools/stage-pages.py",
+        "tools/test_stage_pages.py"
+      ],
+      "checks": {
+        "test_stage_pages": "22/22 OK (0.027s)",
+        "check_repository_hygiene": "OK (0 warnings, 0 errors)"
+      }
+    }
+  },
+  "live_6x_b70_ep6": {
+    "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "total_new_gpu_faults": 0,
+    "lossless_p4096_profiled": {
+      "ms": 12766.5,
+      "tok_s": 320.84,
+      "baseline_w22j_ms": 12787.1,
+      "baseline_w22j_tok_s": 320.32,
+      "golden_sha256_prefix": "06e275dfb05594d7",
+      "buckets_s": {
+        "ep_moe_s": 4.044965,
+        "wo_ab_s": 2.818162,
+        "qkv_proj_s": 1.927399,
+        "mla_attn_s": 1.559625,
+        "shexp_s": 1.426001,
+        "handoff_engram_s": 0.454182
+      }
+    },
+    "lossless_p4096_unprofiled_abba": {
+      "arm0_on_ms": 12788.19,
+      "arm0_on_tok_s": 320.3,
+      "arm1_off_ms": 12736.2,
+      "arm1_off_tok_s": 321.6,
+      "arm2_off_ms": 12795.37,
+      "arm2_off_tok_s": 320.12,
+      "arm3_on_ms": 12736.4,
+      "arm3_on_tok_s": 321.6,
+      "on_mean_ms": 12762.3,
+      "on_mean_tok_s": 320.95,
+      "off_mean_ms": 12765.78,
+      "off_mean_tok_s": 320.86,
+      "abba_speedup": 1.0003,
+      "golden_sha256_prefix": "06e275dfb05594d7"
+    },
+    "lossless_decode_abba_q8_w22k": {
+      "arm0_on_canon_mean_tok_s": 61.86,
+      "arm0_on_verify_s": 11.929,
+      "arm1_off_canon_mean_tok_s": 59.95,
+      "arm1_off_verify_s": 12.308,
+      "arm2_off_canon_mean_tok_s": 60.87,
+      "arm2_off_verify_s": 12.164,
+      "arm3_on_canon_mean_tok_s": 61.91,
+      "arm3_on_verify_s": 11.917,
+      "on_canon_mean_tok_s": 61.88,
+      "off_canon_mean_tok_s": 60.41,
+      "canon_speedup": 1.0244,
+      "on_verify_s": 11.923,
+      "off_verify_s": 12.236,
+      "verify_speedup": 1.0263
+    },
+    "lossless_decode": {
+      "canon_mean_tok_s": 61.91,
+      "code_tok_s": 74.82,
+      "math_tok_s": 68.8,
+      "prose_tok_s": 42.12,
+      "paris64_tok_s": 78.02,
+      "sampled_prose_tok_s": 41.02,
+      "sampled_code_rep_tok_s": 50.04,
+      "golden_0ulp_count": 7,
+      "dspark_accept_pct": 67.0,
+      "dspark_tokens_per_step": 2.77
+    },
+    "balanced_smoke": {
+      "canon_mean_tok_s": 97.3,
+      "code_tok_s": 123.65,
+      "math_tok_s": 110.41,
+      "prose_tok_s": 57.84,
+      "p8192_prefill_tok_s": 1659.45,
+      "p8192_prefill_ms": 4936.57,
+      "p8192_decode_tok_s": 70.94
+    }
+  },
+  "audit": {
+    "auditor": "Gemini 4 Carbon Pro",
+    "conversation_id": "440828f6",
+    "summary": "Fixed Track A env leakage in test_dsv41_w22j_moe_prefill_gpu.py, IQ1_M scale nibble indexing, kTail=128 sentinels, n=3072/4096 clamp checks, B70_PROF=0; fixed Track B P0 submit_prefill_default constexpr PfCfg, strict fallthrough guards, >=1.05x assertions on all 6 promoted cells, odd-M/W22K=0/negative checks; re-passed Card-4, Card-5, and offline ASan/UBSan gates."
+  }
+}

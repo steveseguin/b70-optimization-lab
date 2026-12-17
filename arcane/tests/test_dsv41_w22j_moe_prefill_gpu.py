@@ -45,6 +45,7 @@ def scratch_env(directory):
     env.pop("ONEAPI_DEVICE_SELECTOR", None)
     env.pop(ENV_FLAG, None)
     env.pop("B70_DSV41_LOSSLESS_HITS_PF_HOT8", None)
+    env["B70_DSV41_LOSSLESS_HITS_W22K"] = "0"
     return env
 
 

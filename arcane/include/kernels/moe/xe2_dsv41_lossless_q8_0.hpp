@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -61,6 +62,39 @@ inline constexpr int q8_mr_cfg(int N, int K, int M) noexcept {
     return N == nq_b && M <= 4 ? 4 : 2;
 }
 inline constexpr int q8_dual_cfg(int M) noexcept { return M >= 1 && M <= 8 ? 1 : 0; }
+
+// Wave-22K: only cells that pass two independent Card-5 cold-DRAM ABBA runs at
+// min(run1, run2) >= 1.05x are promoted here. Zero retains the Wave-22H kernel.
+struct W22kDecCfg {
+    int wg_sg;
+    int r;
+};
+inline constexpr W22kDecCfg q8_w22k_multi_cfg(int N, int K, int M, bool enabled = true) noexcept {
+    if (enabled && N == no_b && K == ko_b && (M == 2 || M == 4 || M == 6))
+        return {16, 2};  // Card 5: 1.4870x/1.4931x, 1.2468x/1.2425x, 1.1215x/1.1196x.
+    return {0, 0};
+}
+inline constexpr W22kDecCfg q8_w22k_dual_cfg(int M, bool enabled = true) noexcept {
+    if (enabled && M == 8) return {32, 1};  // Card 5: 1.2214x/1.2242x.
+    return {0, 0};
+}
+inline constexpr W22kDecCfg q8_w22k_shexp_cfg(int M, bool enabled = true) noexcept {
+    (void)M; (void)enabled;
+    return {0, 0};  // 0.7880x..0.8837x / 0.7898x..0.8804x; retain Wave-22H.
+}
+inline constexpr W22kDecCfg q8_w22k_woa_cfg(int M, bool enabled = true) noexcept {
+    if (!enabled) return {0, 0};
+    if (M == 6) return {32, 4};  // Card 5: 1.0713x/1.0744x.
+    if (M == 8) return {32, 2};  // Card 5: 1.2031x/1.1976x.
+    return {0, 0};
+}
+inline bool w22k_env_enabled() noexcept {
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_LOSSLESS_Q8_W22K");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+}
 
 inline bool valid_multi_io(bool in_order, const void* w, const void* x, const void* out,
                            int M, int N, int K, int R) noexcept {
@@ -406,13 +440,240 @@ struct Dsv41LosslessQ8WoA1LaunchKernel {
         }
     }
 };
+
+struct W22kSlmArgs {
+    const uint8_t* w0;
+    const uint8_t* w1;
+    const float* x;
+    float* y0;
+    float* y1;
+    int N, K, x_stride, y_pitch;
+    float limit;
+};
+
+// FAM: 0 = multi, 1 = dual_qkv, 2 = dual_shexp, 3 = strided woa.
+// A 256-float/token SLM stage shares eight ordinary Q8_0 blocks across all
+// rows in the work-group. No arithmetic is reordered: ordinary rows walk
+// b = 0..K/32-1, while dual_qkv wkv rows walk chain s then b = s, s+8, ...
+// (the final four-block chain stage is zero-padded without being accumulated).
+template<int FAM, int M, int R, int WG_SG>
+struct Dsv41LosslessQ8SlmDecodeKernel {
+    static_assert(q8_sg == 16 && M >= 1 && M <= 8);
+    static_assert(R == 1 || R == 2 || R == 4);
+    static_assert(WG_SG == 8 || WG_SG == 16 || WG_SG == 32);
+    static_assert(FAM >= 0 && FAM <= 3);
+    static_assert(FAM != 1 || (nq % (WG_SG * R) == 0 && nkv % (WG_SG * R) == 0));
+    static_assert(FAM != 3 || woa_n % (WG_SG * R) == 0);
+    static_assert(M * 256 * sizeof(float) <= 16384);
+    static constexpr int WG = WG_SG * q8_sg;
+    static constexpr int CHUNK_BLOCKS = 8;
+    static constexpr int CHUNK_F2 = CHUNK_BLOCKS * q8_sg;
+    static constexpr int STAGE_F2 = M * CHUNK_F2;
+    static constexpr int NA = FAM == 2 ? 2 : 1;
+    static constexpr int Q_BLOCKS = nq / (WG_SG * R);
+
+    W22kSlmArgs a;
+    sycl::local_accessor<sycl::float2, 1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return kernel_properties(tag); }
+
+    template<bool KPAR>
+    void stage(sycl::nd_item<1> it, const float* xb, int b0) const {
+        const int lid = it.get_local_linear_id();
+#pragma unroll
+        for (int e = lid; e < STAGE_F2; e += WG) {
+            const int m = e / CHUNK_F2, ce = e % CHUNK_F2;
+            const int cb = ce / q8_sg, lane = ce % q8_sg;
+            const bool live = !KPAR || b0 / kpar_sg + cb < (kqkv / 32 / kpar_sg);
+            if constexpr (KPAR) {
+                if (!live) {
+                    slm[e] = sycl::float2(0.0f);
+                } else {
+                    const int b = b0 + cb * kpar_sg;
+                    const float* p = xb + size_t(m) * size_t(a.x_stride) + size_t(b * 32);
+                    slm[e] = sycl::float2(p[lane], p[lane + 16]);
+                }
+            } else {
+                const float* p = xb + size_t(m) * size_t(a.x_stride) + size_t((b0 + cb) * 32);
+                slm[e] = load<F2>(p + lane * 2);
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+    }
+
+    void run_kpar(sycl::nd_item<1> it, int block) const {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int row0 = (block * WG_SG + int(sg.get_group_linear_id())) * R;
+        constexpr size_t rb = row_bytes(kqkv);
+        const uint8_t* rows[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) rows[r] = a.w1 + size_t(row0 + r) * rb;
+        float acc[R][M], part[R][M];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int m = 0; m < M; ++m) acc[r][m] = part[r][m] = 0.0f;
+        constexpr int blocks = kqkv / 32;
+        constexpr int chain_blocks = blocks / kpar_sg;
+        for (int s = 0; s < kpar_sg; ++s) {
+            for (int j0 = 0; j0 < chain_blocks; j0 += CHUNK_BLOCKS) {
+                stage<true>(it, a.x, s + j0 * kpar_sg);
+                for (int cb = 0; cb < CHUNK_BLOCKS && j0 + cb < chain_blocks; ++cb) {
+                    const int b = s + (j0 + cb) * kpar_sg;
+                    float d[R], w0[R], w1[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* blk = rows[r] + size_t(b) * 34;
+                        d[r] = f16_bits_to_f32(rd_u16(blk));
+                        w0[r] = static_cast<float>(static_cast<int8_t>(blk[2 + lane]));
+                        w1[r] = static_cast<float>(static_cast<int8_t>(blk[2 + lane + 16]));
+                    }
+#pragma unroll
+                    for (int m = 0; m < M; ++m) {
+                        const sycl::float2 xv = slm[m * CHUNK_F2 + cb * q8_sg + lane];
+#pragma unroll
+                        for (int r = 0; r < R; ++r)
+                            acc[r][m] = mac(acc[r][m], d[r], w0[r] * xv[0] + w1[r] * xv[1]);
+                    }
+                }
+                if (s + 1 < kpar_sg || j0 + CHUNK_BLOCKS < chain_blocks)
+                    it.barrier(sycl::access::fence_space::local_space);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    const float p = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>());
+                    part[r][m] = lane == s ? p : part[r][m];
+                    acc[r][m] = 0.0f;
+                }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float total = kpar_finish(sg, part[r][m]);
+                if (lane == 0) a.y1[size_t(m) * nkv + row0 + r] = total;
+            }
+    }
+
+    void run_normal(sycl::nd_item<1> it, int block) const {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int wg_row0 = block * (WG_SG * R);
+        const int row0 = wg_row0 + int(sg.get_group_linear_id()) * R;
+        const size_t rb = row_bytes(a.K);
+        const uint8_t* rows[NA][R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            rows[0][r] = a.w0 + size_t(row0 + r) * rb;
+            if constexpr (NA == 2) rows[1][r] = a.w1 + size_t(row0 + r) * rb;
+        }
+        const float* xb = a.x;
+        if constexpr (FAM == 3) xb += size_t(wg_row0 / woa_n) * woa_k;
+        float acc[NA][R][M]{};
+        const int blocks = a.K / 32;
+        for (int b0 = 0; b0 < blocks; b0 += CHUNK_BLOCKS) {
+            stage<false>(it, xb, b0);
+            for (int cb = 0; cb < CHUNK_BLOCKS; ++cb) {
+                const int b = b0 + cb;
+                const size_t boff = size_t(b) * 34;
+                float d[NA][R], w0[NA][R], w1[NA][R];
+#pragma unroll
+                for (int n = 0; n < NA; ++n)
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* blk = rows[n][r] + boff;
+                        d[n][r] = f16_bits_to_f32(rd_u16(blk));
+                        const uint16_t qpair = rd_u16(blk + 2 + lane * 2);
+                        w0[n][r] = static_cast<float>(static_cast<int8_t>(qpair & 0xffu));
+                        w1[n][r] = static_cast<float>(static_cast<int8_t>(qpair >> 8));
+                    }
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    const sycl::float2 xv = slm[m * CHUNK_F2 + cb * q8_sg + lane];
+#pragma unroll
+                    for (int n = 0; n < NA; ++n)
+#pragma unroll
+                        for (int r = 0; r < R; ++r)
+                            acc[n][r][m] = mac(acc[n][r][m], d[n][r], w0[n][r] * xv[0] + w1[n][r] * xv[1]);
+                }
+            }
+            if (b0 + CHUNK_BLOCKS < blocks) it.barrier(sycl::access::fence_space::local_space);
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float mine[NA];
+#pragma unroll
+            for (int n = 0; n < NA; ++n) {
+                mine[n] = 0.0f;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float total = sycl::reduce_over_group(sg, acc[n][r][m], sycl::plus<float>()) + 0.0f;
+                    mine[n] = lane == r ? total : mine[n];
+                }
+            }
+            if (lane < R) {
+                float v = mine[0];
+                if constexpr (FAM == 2) {
+                    const float gg = sycl::fmin(mine[0], a.limit);
+                    const float uu = sycl::fmax(-a.limit, sycl::fmin(mine[1], a.limit));
+                    v = (gg / (1.0f + sycl::exp(-gg))) * uu;
+                }
+                a.y0[size_t(m) * size_t(a.y_pitch) + row0 + lane] = v;
+            }
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int block = int(it.get_group(0));
+        if constexpr (FAM == 1) {
+            if (block >= Q_BLOCKS) {
+                run_kpar(it, block - Q_BLOCKS);
+                return;
+            }
+        }
+        run_normal(it, block);
+    }
+};
+
+template<int FAM, int M, int R, int WG_SG>
+inline void submit_w22k_slm(sycl::queue& q, const W22kSlmArgs& a) {
+    using Kernel = Dsv41LosslessQ8SlmDecodeKernel<FAM, M, R, WG_SG>;
+    const int rows = FAM == 1 ? nq + nkv : FAM == 3 ? woa_y_pitch : a.N;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::float2, 1> slm(size_t(Kernel::STAGE_F2), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(rows / R) * q8_sg, size_t(Kernel::WG)), Kernel{a, slm});
+    });
+}
 #endif
 } // namespace detail
 
 #ifndef B70_SHARED_HOST_ONLY
 [[nodiscard]] inline bool try_launch_dsv41_lossless_multirow_q8_0(
     sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K, int R = 0) {
-    if (R == 0) R = detail::q8_mr_cfg(N, K, M);
+    if (R == 0) {
+        const auto c = detail::q8_w22k_multi_cfg(N, K, M, detail::w22k_env_enabled());
+        if (c.r != 0 && N % (c.wg_sg * c.r) == 0 &&
+            detail::valid_multi_io(q.is_in_order(), w, x, out, M, N, K, c.r)) {
+#ifdef B70_XE_LPG
+            return false;
+#else
+            bool dispatched = false;
+            detail::with_rows(M, [&](auto rows) {
+                constexpr int m = decltype(rows)::value;
+                if constexpr (m == 2 || m == 4 || m == 6) {
+                    detail::submit_w22k_slm<0, m, 2, 16>(q, {static_cast<const uint8_t*>(w), nullptr, x, out,
+                                                             nullptr, N, K, K, N, 0.0f});
+                    dispatched = true;
+                }
+            });
+            if (dispatched) return true;
+#endif
+        }
+        R = detail::q8_mr_cfg(N, K, M);
+    }
     if (R == 0 || !detail::valid_multi_io(q.is_in_order(), w, x, out, M, N, K, R)) return false;
 #ifdef B70_XE_LPG
     return false;
@@ -435,7 +696,23 @@ struct Dsv41LosslessQ8WoA1LaunchKernel {
 [[nodiscard]] inline bool try_launch_dsv41_lossless_dual_qkv_q8_0(
     sycl::queue& q, const void* wq_a, const void* wkv, const float* x,
     float* out_qa, float* out_kv, int M, int R = 0) {
-    if (R == 0) R = detail::q8_dual_cfg(M);
+    if (R == 0) {
+        const auto c = detail::q8_w22k_dual_cfg(M, detail::w22k_env_enabled());
+        if (c.r != 0 && detail::nq % (c.wg_sg * c.r) == 0 && detail::nkv % (c.wg_sg * c.r) == 0 &&
+            detail::valid_dual_io(q.is_in_order(), wq_a, wkv, x, out_qa, out_kv, M, c.r)) {
+#ifdef B70_XE_LPG
+            return false;
+#else
+            if (M == 8) {
+                detail::submit_w22k_slm<1, 8, 1, 32>(q, {static_cast<const uint8_t*>(wq_a),
+                    static_cast<const uint8_t*>(wkv), x, out_qa, out_kv, detail::nq, detail::kqkv,
+                    detail::kqkv, detail::nq, 0.0f});
+                return true;
+            }
+#endif
+        }
+        R = detail::q8_dual_cfg(M);
+    }
     if (!detail::valid_dual_io(q.is_in_order(), wq_a, wkv, x, out_qa, out_kv, M, R)) return false;
 #ifdef B70_XE_LPG
     return false;
@@ -474,7 +751,27 @@ struct Dsv41LosslessQ8WoA1LaunchKernel {
 
 [[nodiscard]] inline bool launch_dsv41_lossless_strided_woa_1launch_q8_0(
     sycl::queue& q, const void* weights, const float* attn, float* cat, int M) {
-    if (!detail::valid_woa_io(q.is_in_order(), weights, attn, cat, M)) return false;
+    if (detail::valid_woa_io(q.is_in_order(), weights, attn, cat, M)) {
+        const auto c = detail::q8_w22k_woa_cfg(M, detail::w22k_env_enabled());
+        if (c.r != 0 && detail::woa_n % (c.wg_sg * c.r) == 0) {
+#ifdef B70_XE_LPG
+            return false;
+#else
+            if (M == 6) {
+                detail::submit_w22k_slm<3, 6, 4, 32>(q, {static_cast<const uint8_t*>(weights), nullptr, attn, cat,
+                    nullptr, detail::woa_y_pitch, detail::woa_k, detail::woa_x_pitch, detail::woa_y_pitch, 0.0f});
+                return true;
+            }
+            if (M == 8) {
+                detail::submit_w22k_slm<3, 8, 2, 32>(q, {static_cast<const uint8_t*>(weights), nullptr, attn, cat,
+                    nullptr, detail::woa_y_pitch, detail::woa_k, detail::woa_x_pitch, detail::woa_y_pitch, 0.0f});
+                return true;
+            }
+#endif
+        }
+    } else {
+        return false;
+    }
 #ifdef B70_XE_LPG
     return false;
 #else
@@ -585,6 +882,12 @@ inline constexpr PfCfg pf_cfg(int family) noexcept {
     return family == pf::shexp ? PfCfg{16, 2, 64, 16, 16}
          : family == pf::woa   ? PfCfg{16, 4, 64, 16, 16}
                                : PfCfg{16, 4, 128, 16, 16};
+}
+// Per-M Wave-22K prefill policy. KC=128 measured 0.9383x..1.0171x (run 1)
+// and 0.9377x..1.0037x (run 2), so every size retains pf_cfg exactly.
+inline constexpr PfCfg pf_w22k_cfg(int family, int M, bool enabled = true) noexcept {
+    (void)M; (void)enabled;
+    return pf_cfg(family);
 }
 inline constexpr int pf_rows(int family, int N) noexcept {
     return family == pf::dual_qkv ? nq + nkv : family == pf::shexp ? ff : family == pf::woa ? woa_y_pitch : N;
