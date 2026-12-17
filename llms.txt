@@ -8,8 +8,8 @@
 
 ## Arcane for Intel Xe2
 
-- [Download Arcane v2.0 universal](https://neural.download/downloads.html#universal-release) — the prebuilt `arcane-v2.0-universal` bundle for Ubuntu 24.04 x86-64 includes SYCL and Level Zero. It requires a GPU driver and separately supplied model weights.
-- [Release notes and checksums](https://neural.download/docs/release-notes/arcane-v2.0-universal.md) — 56.0 MiB archive from `c238febd80`. The notes identify the exact executable tested.
+- [Download the current Arcane universal bundle](https://neural.download/downloads.html#universal-release) — the prebuilt bundle for Ubuntu 24.04 x86-64 includes SYCL, Level Zero, and UMF. It requires a GPU driver and separately supplied model weights.
+- [Release notes and checksums](https://neural.download/downloads.html#universal-release) — the download page links to the release notes and lists the archive size, source commit, and SHA-256 checksum.
 - [Live benchmark JSON](https://neural.download/data/arcane-live-benchmarks.json) — read `release.profiles` for the binary, `lab` for individual development tests, `multimodal` for media and `sources` for receipt paths and SHA-256 hashes.
 - [Engine overview](https://neural.download/own-runtime.html#b70-universal) · [Build from source](https://neural.download/learn/runtimes.html#current-build) · [Recipes](https://neural.download/guides.html) · [Model library](https://neural.download/models/)
 - [Optimization timeline](https://neural.download/optimization-timeline.html) — dated Arcane changes, exactness checks and archived Qwen and MiniMax results.
