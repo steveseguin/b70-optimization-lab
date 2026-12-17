@@ -428,9 +428,11 @@ jobs:
             "$RUNNER_TEMP/test_dsv41_w22l_q5k_host"
             B70_DSV41_LOSSLESS_Q5K_W22L=0 "$RUNNER_TEMP/test_dsv41_w22l_q5k_host"
           fi
-      - name: Test Qwen3.5 chat framing profile (#284)
+      - name: Test Qwen3.5 chat framing profile (#284, #491)
         timeout-minutes: 2
-        run: python3 -B arcane/serve/test_qwen35_framing_profile.py
+        run: |
+          python3 -B arcane/serve/test_qwen35_framing_profile.py
+          python3 -B arcane/serve/test_qwen35_framing_profile.py --replay-1024
       - name: Test DeepSeek-V4.1-Flash 0-ULP Wave-22M R=4 MoE decode gates on CPU
         timeout-minutes: 2
         run: |
@@ -487,6 +489,25 @@ jobs:
       - name: Test Qwen4 agent prompt and token-ID parity gate (#329)
         timeout-minutes: 2
         run: python3 -B arcane/serve/test_qwen4_agent_prompt_parity.py
+      - name: Test LFM3 Wave-22O 512-row SWA KV ring gates on CPU (#212)
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_lfm3_w22o_swa_ring512_gpu.py
+          else
+            echo "SKIPPED Wave-22O LFM3 SWA ring sycl syntax checks (oneAPI unavailable). Running host policy check with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+              -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm \
+              -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
+              -Iarcane/src/models \
+              arcane/tests/test_lfm3_w22o_swa_ring512_gpu.cpp -o "$RUNNER_TEMP/test_lfm3_w22o_host"
+            env -u B70_LFM3_SWA_KV_RING "$RUNNER_TEMP/test_lfm3_w22o_host"
+            B70_LFM3_SWA_KV_RING=0 "$RUNNER_TEMP/test_lfm3_w22o_host"
+            B70_LFM3_SWA_KV_RING=1 "$RUNNER_TEMP/test_lfm3_w22o_host"
+            B70_LFM3_SWA_KV_RING="" "$RUNNER_TEMP/test_lfm3_w22o_host"
+            B70_LFM3_SWA_KV_RING=off "$RUNNER_TEMP/test_lfm3_w22o_host"
+          fi
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

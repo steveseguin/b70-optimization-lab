@@ -79,6 +79,7 @@ CPP = r"""
 #include <utility>
 #include <vector>
 #include "dispatch_m.hpp"
+#include "lfm3_swa_kv_ring.hpp"
 #include "prompt_lookup.hpp"
 #include "xe2_sampler.hpp"
 
@@ -133,6 +134,7 @@ template<class F> void no_alloc(F f) {
 }
 
 namespace sycl {
+using half = uint16_t;
 namespace ext::oneapi::experimental { struct properties_tag {}; }
 template<int D> struct nd_item {
     size_t index[D];
@@ -290,12 +292,13 @@ static std::unique_ptr<json_schema::Engine> json_object() {
 
 struct Lfm : ModelGraph {
     struct Layer {
-        bool is_conv = false;
+        bool is_conv = false, kv_ring = false;
         float *conv_state = nullptr, *verify_window = nullptr;
         float key = 0, *k_f16 = nullptr, *v_f16 = nullptr;
-        int k_q8=0,k_sc=0,v_q8=0,v_sc=0;
+        int8_t *k_q8 = nullptr, *v_q8 = nullptr;
+        sycl::half *k_sc = nullptr, *v_sc = nullptr;
     };
-    struct Config { int n_embd, vocab_size = vocab; std::vector<int> layer_kv_heads; } cfg;
+    struct Config { int n_embd, swa_window = 256, vocab_size = vocab; std::vector<int> layer_kv_heads; } cfg;
     std::vector<Layer> layers;
     size_t conv_layers_=0;
     float *conv_states_=nullptr, *verify_windows_=nullptr;

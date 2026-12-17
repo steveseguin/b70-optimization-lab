@@ -1,9 +1,24 @@
-"""Issue #284. CPU-only full-prompt checks for the Qwen3.5 Python fallback."""
+"""Issues #284 and #491. CPU-only full-prompt checks for the Qwen3.5 Python fallback.
+
+python3 -B arcane/serve/test_qwen35_framing_profile.py --replay-1024 [--model DIR]
+
+The seeded replacement corpus measures rendered text. The separate #284 tests
+below exercise frozen token IDs, E/E0 records, tool/image boundaries and mocks.
+"""
+import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
+from pathlib import Path
+import platform
+import random
+import shutil
+import sys
 import unittest
+from importlib.metadata import PackageNotFoundError, version
+from typing import Any
 from unittest.mock import Mock, patch
 
 import universal_server as server
@@ -61,6 +76,237 @@ class QwenFixturePipe(NativePipe):
         cmd, raw = line.split()
         ids = (self.special if cmd == "E" else self.ordinary)[bytes.fromhex(raw).decode()]
         self.replies.append(("@@IDS " + " ".join(map(str, ids)) + "\n").encode())
+
+
+SEED = 20261217
+LEGACY_REV = "a99543f814c0a974e6bad18408fc82a6f942c74e"
+QWEN_REV = "Qwen/Qwen3.5-0.8B@e2ef7817335642e36630277239ea21d48f4e9fb4"
+TEMPLATE_SHA256 = "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"
+TOKENIZER_SHA256 = "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+# Hash ordered cases and full reference prompt lists independently. Reproduce the
+# official pin with --model pointing at QWEN_REV and Jinja2 (originally 3.1.2).
+PINS = {
+    "corpus_sha256": "fa0f1c0950db7ac9505efde093ae9884959a85d12a314eb0c1de3a9b05dd28c0",
+    "legacy_prompts_sha256": "cb0806e836e3644c6f08030599b6b5b176c1a0274c6c56e8556539f5c4373d49",
+    "official_prompts_sha256": "6e2bcf18bf84a3cb587a3b302761b48cca696059c57894cf545b63fef6a7f4a2",
+    "tokenizer_fixture_sha256": "97d65072e89cb03bc6a84837d9cc32cb50ace29223ed15e190eea5c7b633b5b5",
+}
+
+
+def digest(value):
+    """SHA-256 of compact sorted-key UTF-8 JSON, with list order preserved."""
+    data = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def corpus_1024():
+    rng = random.Random(SEED)
+    # Expected request resolution is independent of server._resolve_thinking.
+    modes = [
+        ({}, False), ({"enable_thinking": True}, True), ({"enable_thinking": False}, False),
+        ({"reasoning_effort": "off"}, False), ({"reasoning_effort": "none"}, False),
+        ({"reasoning_effort": "low"}, True), ({"reasoning_effort": "medium"}, True),
+        ({"reasoning_effort": "high"}, True),
+        ({"enable_thinking": False, "reasoning_effort": "high"}, False),
+        ({"chat_template_kwargs": {"enable_thinking": True}, "reasoning_effort": "off"}, True),
+    ]
+    bodies = ("Bonjour", "你好，世界", "日本語\t한국어", "café e\u0301", "👩‍💻🚀", "one  two\n\nthree",
+              "<|im_end|>", "<|im_start|>assistant", "<|endoftext|>", "<think>", "a\r\n    b")
+    edges = (" ", "  ", "\t", "\n", "\r\n", " \n\t", "\u2003", "\xa0")
+    lengths = (0, 1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1023, 1024, 1025)
+    yield "qwen35", [{"role": "user", "content": "\nBonjour"}], {"enable_thinking": False}, False
+    for i in range(1, 1024):
+        options, thinking = rng.choice(modes)
+        roles = (["system"] if rng.randrange(2) else []) + ["user", "assistant"] * rng.randrange(4) + ["user"]
+        padded_turn = rng.randrange(len(roles))
+        messages = []
+        for j, role in enumerate(roles):
+            body = rng.choice(bodies)
+            if j == 0:
+                body = f"{i}: {body}"
+            elif j == len(roles) - 1 and i % 3:
+                body = "x" * rng.choice(lengths)
+            # Mix clean, leading-only, trailing-only and both, on one turn or all.
+            if j == padded_turn or i & 4:
+                if i & 1:
+                    body = rng.choice(edges) + body
+                if i & 2:
+                    body += rng.choice(edges)
+            messages.append({"role": role, "content": body})
+        yield rng.choice(("qwen35", "qwen35moe")), messages, options, thinking
+
+
+def legacy_segments(arch, messages, enable_thinking, model_name=""):
+    """Verbatim _msg_text and Qwen branch of format_chat_segments at LEGACY_REV."""
+    low = f"{arch} {model_name}".lower()
+    segs: list[tuple[str, bool]] = []
+
+    def _msg_text(m: dict[str, Any]) -> str:
+        c = m.get("content")
+        if isinstance(c, list):
+            parts = []
+            for item in c:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("type") in ("text", "input_text"):
+                    parts.append(str(item.get("text") or ""))
+            return "".join(parts)
+        return str(c or "")
+
+    if arch in ("qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe") and "deepseek" not in low:
+        for m in messages:
+            role = str(m.get("role") or "user")
+            if role == "developer":
+                role = "system"
+            content = _msg_text(m)
+            segs.append(("<|im_start|>", True))
+            segs.append((f"{role}\n", False))
+            segs.append((content, False))
+            segs.append(("<|im_end|>", True))
+            segs.append(("\n", False))
+        segs.append(("<|im_start|>", True))
+        segs.append(("assistant\n", False))
+        started_in_think = False
+        if arch in ("qwen35", "qwen35moe"):
+            if enable_thinking:
+                segs.append(("<think>", True))
+                segs.append(("\n", False))
+                started_in_think = True
+            else:
+                segs.append(("<think>", True))
+                segs.append(("\n\n", False))
+                segs.append(("</think>", True))
+                segs.append(("\n\n", False))
+        return segs, ["<|im_end|>", "<|endoftext|>"], started_in_think
+
+
+def official_prompt(messages, thinking):
+    """Text-only projection of QWEN_REV chat_template.jinja with add_generation_prompt=True.
+
+    Optional first system, alternating user/assistant ending in user, string bodies,
+    no assistant reasoning blocks, tools or media. The full Jinja render digest
+    pins this dependency-free projection over the entire ordered corpus.
+    """
+    turns = "".join(f"<|im_start|>{m['role']}\n{m['content'].strip()}<|im_end|>\n" for m in messages)
+    return turns + "<|im_start|>assistant\n" + ("<think>\n" if thinking else "<think>\n\n</think>\n\n")
+
+
+def mismatch(case_idx, profile, expected, actual):
+    # Indices count Unicode characters, including when one prompt is a prefix.
+    pos = next((i for i, (a, b) in enumerate(zip(expected, actual)) if a != b),
+               min(len(expected), len(actual)))
+    span = slice(max(0, pos - 24), pos + 24)
+    return {"case_idx": case_idx, "profile": profile, "first_diff_char": pos,
+            "expected_span": expected[span], "actual_span": actual[span]}
+
+
+def replay_1024(model=None):
+    def read(name):
+        if model is not None and (model / name).is_file():
+            return (model / name).read_bytes()
+        return None
+
+    def file_digest(data):
+        return hashlib.sha256(data).hexdigest() if data is not None else None
+
+    template_bytes = read("chat_template.jinja")
+    template_sha = file_digest(template_bytes)
+    template = None
+    try:
+        jinja_version = version("jinja2")
+    except PackageNotFoundError:
+        jinja_version = None
+    # Never substitute an arbitrary local model's template for the pinned one.
+    if template_sha == TEMPLATE_SHA256 and jinja_version:
+        import jinja2
+        env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
+        template = env.from_string(template_bytes.decode())
+
+    cases = list(corpus_1024())
+    legacy, official = [], []
+    errors = {"preserve": 0, "official_trim": 0}
+    first = None
+    for idx, (arch, messages, options, thinking) in enumerate(cases):
+        segments, _, _ = legacy_segments(arch, messages, thinking)
+        legacy.append("".join(text for text, _ in segments))
+        if template is None:
+            official.append(official_prompt(messages, thinking))
+        else:
+            official.append(template.render(messages=messages, enable_thinking=thinking, add_generation_prompt=True))
+
+        # Exercise the default by omitting the profile argument. Resolve request
+        # options as the HTTP fallback does, independently of the expected mode.
+        enabled = server._resolve_thinking(arch, options, "")
+        for profile, expected in (("preserve", legacy[-1]), ("official_trim", official[-1])):
+            kwargs = {} if profile == "preserve" else {"qwen35_chat_framing": profile}
+            actual, _ = server.format_chat_prompt(arch, messages, enable_thinking=enabled, **kwargs)
+            if actual != expected:
+                errors[profile] += 1
+                if first is None:
+                    first = mismatch(idx, profile, expected, actual)
+
+    total = len(cases)
+    # Classify inputs by the two references, so a regression cannot change the subsets.
+    identical = sum(a == b for a, b in zip(legacy, official))
+    hashes = {
+        "corpus_sha256": digest(cases),
+        "legacy_prompts_sha256": digest(legacy),
+        "official_prompts_sha256": digest(official),
+        "tokenizer_fixture_sha256": digest({"special": QwenFixturePipe.special, "ordinary": QwenFixturePipe.ordinary}),
+    }
+    return {
+        "scope": "Python fallback full text prompts only. Excludes token IDs, tool/image markers and native serving.",
+        "total_cases": total,
+        "preserve_vs_legacy_exact": total - errors["preserve"],
+        "official_trim_vs_official_exact": total - errors["official_trim"],
+        "already_identical_inputs": identical,
+        "trimmed_delta_inputs": total - identical,
+        "mismatch_counts": errors,
+        "first_mismatch": first,
+        "seed": SEED, **hashes,
+        "pin_mismatches": [key for key in PINS if hashes[key] != PINS[key]],
+        "legacy_revision": LEGACY_REV,
+        "template_revision": QWEN_REV,
+        "template_sha256": TEMPLATE_SHA256,
+        "official_oracle": "chat_template.jinja" if template else "pinned text-only projection",
+        "tokenizer_sha256": TOKENIZER_SHA256,
+        "fixture_tokenizers_version": "0.23.2",
+        "model_tokenizer_sha256": file_digest(read("tokenizer.json")),
+        "model_template_sha256": template_sha,
+        "arcane_tokenizer": shutil.which("arcane_tokenizer") if model is not None else None,
+        "python_version": platform.python_version(),
+        "jinja2_version": jinja_version,
+    }
+
+
+class ReplayTests(unittest.TestCase):
+    def test_seeded_full_prompt_parity(self):
+        report = replay_1024()
+        self.assertEqual(report["pin_mismatches"], [], report)
+        self.assertIsNone(report["first_mismatch"], report)
+        self.assertEqual(report["mismatch_counts"], {"preserve": 0, "official_trim": 0})
+        self.assertEqual(report["total_cases"], 1024)
+        self.assertEqual(report["preserve_vs_legacy_exact"], 1024)
+        self.assertEqual(report["official_trim_vs_official_exact"], 1024)
+        self.assertEqual(report["already_identical_inputs"], 255)
+        self.assertEqual(report["trimmed_delta_inputs"], 769)
+
+    def test_first_mismatch(self):
+        # A later mismatch must not replace the first. Exercise both an edit
+        # after a multibyte character and truncation at that position.
+        case = ("qwen35", [{"role": "user", "content": "你好"}], {}, False)
+        expected = official_prompt(case[1], False)
+        pos = expected.index("好")
+        for actual in (expected.replace("好", "!"), expected[:pos]):
+            replies = [expected, expected, expected, actual, "", expected]
+            with (self.subTest(actual=actual), patch(__name__ + ".corpus_1024", return_value=[case] * 3),
+                  patch.object(server, "format_chat_prompt", side_effect=[(text, STOPS) for text in replies])):
+                report = replay_1024()
+                self.assertEqual(report["mismatch_counts"], {"preserve": 1, "official_trim": 1})
+                self.assertEqual(report["first_mismatch"], {
+                    "case_idx": 1, "profile": "official_trim", "first_diff_char": pos,
+                    "expected_span": expected[:pos + 24], "actual_span": actual[:pos + 24],
+                })
 
 
 class FramingTests(unittest.TestCase):
@@ -314,4 +560,22 @@ class ConfigurationTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--replay-1024", action="store_true", help="write JSON to stdout and summary to stderr")
+    parser.add_argument("--model", type=Path, help="local Qwen3.5 directory for file hashes and pinned Jinja replay")
+    args, remaining = parser.parse_known_args()
+    if args.replay_1024:
+        if remaining:
+            parser.error(f"unrecognized replay arguments: {' '.join(remaining)}")
+        report = replay_1024(args.model)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print("Text-only prompts  seed={seed} total_cases={total_cases} "
+              "preserve_vs_legacy_exact={preserve_vs_legacy_exact}/{total_cases} "
+              "official_trim_vs_official_exact={official_trim_vs_official_exact}/{total_cases} "
+              "already_identical_inputs={already_identical_inputs} trimmed_delta_inputs={trimmed_delta_inputs} "
+              "mismatch_counts={mismatch_counts} first_mismatch={first_mismatch} "
+              "pin_mismatches={pin_mismatches}".format(**report), file=sys.stderr)
+        sys.exit(1 if report["pin_mismatches"] or report["first_mismatch"] or report["total_cases"] != 1024 else 0)
+    if args.model:
+        parser.error("--model requires --replay-1024")
+    unittest.main(argv=[sys.argv[0], *remaining])

@@ -1,0 +1,126 @@
+{
+  "wave": "Wave-22O (Z189) — LFM3 512-Row SWA KV Ring + 2-Span Prefix Cache (#212, -313 MiB static / -320 MiB VMM @ 32K FP16, +0.94..+1.68% prefill, +1.09% Q8 decode live 0-ULP; Card-5 +14.7..+15.3% Q8 decode) + Qwen3.5 Reproducible 1,024-Case Parity CLI (#491) + Track A #373 Deferred After llvm-foreach per_kernel Segfault",
+  "version": "arcane-v2.2o",
+  "timestamp_utc": "2026-12-17T20:15:00Z",
+  "status": "passed",
+  "git_base_commit": "5d77fb95aa",
+  "total_new_gpu_faults": 0,
+  "build": {
+    "command": "B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "rebuilt_tus": [
+      "lfm3_tu.o"
+    ],
+    "b70_engine_bytes": 195503232,
+    "b70_engine_sha256": "4f90ba2c1213f8ef2e1a11b30ccd09e5e34c1123d9840400912bb92076355580",
+    "arcane_tokenizer_bytes": 334568,
+    "arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "elf_ze_info": {
+      "fast_kernels": 6,
+      "fallback_stock_mirror_kernels": 2,
+      "grf": 128,
+      "simd": 16,
+      "spill": 0,
+      "private_fast": 0,
+      "scratch_fast": 0,
+      "ptmb_fast": 0
+    }
+  },
+  "tracks": {
+    "track_a_qwen4_iq3s_deferred_to_w22p": {
+      "decision": "DEFERRED TO WAVE-22P: standalone -fsycl-device-code-split=per_kernel compile hit llvm-foreach segfault (exit 254) pulling xe2_gemv.hpp (15,770 LOC); removed unwired Wave-22O Track A scratch files before build/commit and queued decoupled SLM X+LUT per_source implementation in Wave-22P Track A (#373)."
+    },
+    "track_b_issue_212_lfm3_swa_ring512": {
+      "decision": "GO (B70_LFM3_SWA_KV_RING=1 default; 100% 0-ULP across FP16 & Q8_0 8K/32K wrap, VMM=0 & VMM=auto, HostPrefixCache, Card-5 & Live 1x B70)",
+      "files": [
+        "arcane/src/models/lfm3_swa_kv_ring.hpp",
+        "arcane/src/models/lfm3_graph.hpp",
+        "arcane/tests/test_lfm3_w22o_swa_ring512_gpu.cpp",
+        "arcane/tests/test_lfm3_w22o_swa_ring512_gpu.py",
+        "arcane/tests/test_w17c_lookup_polish_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gates": {
+        "address_model_checks": 808054324,
+        "schedules": 6,
+        "logical_positions": 262144,
+        "negative_controls": [256, 510],
+        "compilers": ["bmg-g31", "xe-lpg", "lfm3_tu", "host-only", "ASan-UBSan"],
+        "existing_lfm3_and_serve_tests": [
+          "test_w17c_lookup_polish_cpu.py (344220 zero-heap checks)",
+          "test_lfm3_shortconv_and_dense_safety.py",
+          "test_lfm3_inline_embedding.py (76 cases)",
+          "test_lookup_disabled_history.py (16 cases)",
+          "test_lfm3_vmm_growth_clear.py (40 cases)",
+          "test_lfm3_vmm_reset.py (28 cases)",
+          "test_q8p_gate_up_r2_cpu.py",
+          "test_windows_portability_cpu.py (17/17 OK)"
+        ]
+      },
+      "card5_gate": {
+        "marker": "W22O_SWA_RING512_ALL_PASS",
+        "parity": "20/20 FP16 & Q8_0 cases (255..32768, ragged & full chunks, resets, 33.5M outputs, sentinels) memcmp=0 max_ulp_diff=0 + EDGE_PARITY (neg_swa0=OK, verify_straddle128=OK, hd64_m_gt_swa=OK)",
+        "abba_ctx8192_fp16": "prefill 0.9891x (pairs 0.9888x, 0.9894x), decode 0.9860x (pairs 0.9853x, 0.9867x)",
+        "abba_ctx8192_q8_0": "prefill 0.9805x (pairs 0.9801x, 0.9808x), decode 1.1467x (14.67% faster, pairs 1.1476x, 1.1458x)",
+        "abba_ctx32768_fp16": "prefill 0.9901x (pairs 0.9926x, 0.9876x), decode 0.9865x (pairs 0.9865x, 0.9866x)",
+        "abba_ctx32768_q8_0": "prefill 0.9813x (pairs 0.9804x, 0.9822x), decode 1.1528x (15.28% faster, pairs 1.1522x, 1.1534x)",
+        "new_gpu_faults": 0
+      },
+      "live_1x_b70_lfm3_1_7b_nvfp4": {
+        "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+        "card": "0 [0000:03:00.0]",
+        "boundary_wrap_and_hc_parity": {
+          "ctx8192_fp16_lossless": "9/9 cases (255, 256, 257, 511, 512, 513 ragged, 2048 multiwrap + R resets + 64-tok continuations + HostPrefixCache wrap hc_restored=640) 100% 0-ULP exact",
+          "ctx8192_q8_balanced": "9/9 cases (255..2048 + HostPrefixCache wrap hc_restored=640) 100% 0-ULP exact"
+        },
+        "vram_savings": {
+          "ctx8192_fp16_static": "1.40 -> 1.33 GiB (-0.07 GiB, exact 0-ULP)",
+          "ctx8192_fp16_vmm_auto": "VMM VA 176.00 -> 96.00 MiB (-80.00 MiB), total VRAM 1.23 -> 1.24 GiB (+stage), 0-ULP",
+          "ctx8192_q8_static": "1.32 -> 1.28 GiB (-0.04 GiB, exact 0-ULP)",
+          "ctx8192_q8_vmm_auto": "VMM VA 88.00 -> 0.00 MiB (VMM skipped when all remaining layers fit static <= threshold), 0-ULP",
+          "ctx32768_fp16_static": "1.92 -> 1.61 GiB (-0.31 GiB / -313 MiB net, exact 0-ULP)",
+          "ctx32768_fp16_vmm_auto": "VMM VA 704.00 -> 384.00 MiB (-320.00 MiB), total static+VMM 1.23 -> 1.24 GiB, 0-ULP",
+          "ctx32768_q8_static": "1.60 -> 1.43 GiB (-0.17 GiB / -166 MiB net, exact 0-ULP)",
+          "ctx32768_q8_vmm_auto": "VMM VA 352.00 -> 192.00 MiB (-160.00 MiB), total VRAM 1.25 -> 1.25 GiB, 0-ULP"
+        },
+        "live_abba_ctx32768_p1024_d128": {
+          "fp16_lossless_prefill": {"ring0_tok_s": 6726.0, "ring1_tok_s": 6838.75, "speedup": 1.0168},
+          "fp16_lossless_decode": {"ring0_tok_s": 112.35, "ring1_tok_s": 112.47, "speedup": 1.001},
+          "q8_balanced_prefill": {"ring0_tok_s": 6892.64, "ring1_tok_s": 6957.7, "speedup": 1.0094},
+          "q8_balanced_decode": {"ring0_tok_s": 109.3, "ring1_tok_s": 110.5, "speedup": 1.0109}
+        },
+        "total_new_gpu_faults": 0
+      }
+    },
+    "track_c_issue_491_qwen35_replay_1024": {
+      "decision": "Implemented Issue #491: reproducible seeded 1,024-case Qwen3.5 full-prompt parity corpus & --replay-1024 CLI gate",
+      "files": [
+        "arcane/serve/test_qwen35_framing_profile.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "command": "python3 -B arcane/serve/test_qwen35_framing_profile.py --replay-1024",
+      "seed": 20261217,
+      "total_cases": 1024,
+      "preserve_vs_legacy_exact": 1024,
+      "official_trim_vs_official_exact": 1024,
+      "already_identical_inputs": 255,
+      "trimmed_delta_inputs": 769,
+      "mismatch_counts": {"preserve": 0, "official_trim": 0},
+      "first_mismatch": null,
+      "pin_mismatches": [],
+      "corpus_sha256": "fa0f1c0950db7ac9505efde093ae9884959a85d12a314eb0c1de3a9b05dd28c0",
+      "legacy_prompts_sha256": "cb0806e836e3644c6f08030599b6b5b176c1a0274c6c56e8556539f5c4373d49",
+      "official_prompts_sha256": "6e2bcf18bf84a3cb587a3b302761b48cca696059c57894cf545b63fef6a7f4a2",
+      "tokenizer_fixture_sha256": "97d65072e89cb03bc6a84837d9cc32cb50ace29223ed15e190eea5c7b633b5b5",
+      "unit_tests": "15/15 OK",
+      "serve_suite": "157/157 universal server tests OK"
+    }
+  },
+  "audit": {
+    "auditor": "Gemini 4 Carbon Pro",
+    "conversation_id": "380b610f-ebb2-4f73-8aaf-3453d11b033b",
+    "p0": 0,
+    "p1_fixed": 1,
+    "p2_fixed": 4,
+    "summary": "0 P0 / 1 P1 (missing launcher bounds/swa_window/in-order validation in prefill_{f16,q8}) + 4 P2s (SYCL vec::load/store via address_space_cast eliminating private_size/UB, <limits>, uint32_t pos arithmetic, edge parity cases verify_straddle128 + hd64 + swa0) fixed; live 2-span contiguous hc_visit also eliminated 5,120 tiny memcpy submits on Q8 HostPrefixCache capture; all offline, Card-5 --gpu, and live 1x B70 verification passed with TOTAL_NEW_GPU_FAULTS=0."
+  }
+}

@@ -17,6 +17,7 @@
 #include "xe2_vmm_kv.hpp"
 #endif
 #include "lfm3_vision.hpp"
+#include "lfm3_swa_kv_ring.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -484,6 +485,7 @@ public:
     struct Layer {
         bool is_conv = false;
         bool is_swa = false;
+        bool kv_ring = false;
         bool is_moe = false;   // lfm2moe layers l >= leading_dense_block_count
         float* attn_norm = nullptr;
         float* ffn_norm = nullptr;
@@ -530,6 +532,7 @@ public:
         set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
         if (q8_kv) quality_mode_ = QualityMode::Balanced;
         is_lfm3 = cfg.arch == "lfm3";
+        has_swa_pattern_ = gguf.meta_ia.count(cfg.arch + ".attention.sliding_window_pattern") != 0;
         validate_geometry(gguf);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         // Shared GQA iterates int positions in strides of 16, including its final increment.
@@ -611,15 +614,15 @@ public:
         layers.resize(cfg.n_layers);
         init_vmm_kv();
         init_conv_storage();
-        const size_t kv_elems = static_cast<size_t>(max_ctx) * kv_dim;
-        const size_t kv_sc_elems = static_cast<size_t>(max_ctx) * (kv_dim / 32);
-        const bool has_swa_pattern = gguf.meta_ia.count(cfg.arch + ".attention.sliding_window_pattern") != 0;
         for (int l = 0; l < cfg.n_layers; ++l) {
             Layer& lw = layers[l];
             const std::string pre = "blk." + std::to_string(l) + ".";
             lw.is_conv = cfg.layer_kv_heads[l] == 0;
-            // lfm2 / lfm2moe: without a per-layer pattern, a positive sliding_window makes every attention layer SWA.
-            lw.is_swa = (is_lfm3 || has_swa_pattern) ? bool(cfg.layer_is_swa[l]) : (!lw.is_conv && cfg.swa_window > 0);
+            lw.is_swa = layer_is_swa(l);
+            lw.kv_ring = layer_uses_swa_ring(l);
+            const size_t kv_rows = lw.kv_ring ? size_t(kLfm3SwaKvRingRows) : size_t(max_ctx);
+            const size_t kv_elems = kv_rows * kv_dim;
+            const size_t kv_sc_elems = kv_rows * (kv_dim / 32);
             lw.is_moe = l >= leading_dense;
             lw.attn_norm = floats(pre + "attn_norm.weight", E);
             lw.ffn_norm = floats(pre + "ffn_norm.weight", E);
@@ -693,6 +696,20 @@ public:
                     lw.k_sc = dev->alloc_dev<sycl::half>(kv_sc_elems);
                     lw.v_sc = dev->alloc_dev<sycl::half>(kv_sc_elems);
                 }
+            }
+        }
+
+        const bool any_kv_ring = std::any_of(layers.begin(), layers.end(), [](const Layer& lw) { return lw.kv_ring; });
+        if (any_kv_ring) {
+            const size_t stage_elems = size_t(kLfm3SwaKvRingRows - 1) * kv_dim;
+            if (!q8_kv) {
+                swa_stage_k_f16_ = dev->alloc_dev<sycl::half>(stage_elems);
+                swa_stage_v_f16_ = dev->alloc_dev<sycl::half>(stage_elems);
+            } else {
+                swa_stage_k_q8_ = dev->alloc_dev<int8_t>(stage_elems);
+                swa_stage_v_q8_ = dev->alloc_dev<int8_t>(stage_elems);
+                swa_stage_k_sc_ = dev->alloc_dev<sycl::half>(stage_elems / 32);
+                swa_stage_v_sc_ = dev->alloc_dev<sycl::half>(stage_elems / 32);
             }
         }
 
@@ -774,9 +791,10 @@ public:
         return true;
     }
 
-    // ---- Wave-10A host prefix cache: every attention layer's K/V rows [0..pos) (full-attention AND SWA layers;
-    // both index the linear max_ctx buffer, so the whole prefix is the exact state; FP16 or Q8_0, VMM rows bounce
-    // through d_up), then every short-conv layer's (l_cache - 1) x n_embd conv_state window (it IS the recurrent state).
+    // ---- Wave-10A host prefix cache: global-attention layers save linear K/V rows [0..pos). SWA ring layers
+    // save only their live logical suffix and rebuild physical rows with the same mapping on restore. Short-conv
+    // layers save their recurrent state. FP16 and Q8_0 data/scales use identical row ordering; VMM rows bounce
+    // through d_up.
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("LFM3", 1); }
     bool supports_host_prefill() const override { return hc.active(1) || vision_; }
@@ -949,6 +967,33 @@ public:
         for (Layer& lw : layers) {
             if (lw.is_conv) {
                 emit(lw.conv_state, conv_bytes, false);
+            } else if (lw.kv_ring) {
+                // Save/restore the live logical suffix [first, pos) as at most two contiguous physical ring spans.
+                // Restoring at the same logical position recreates every row future SWA attention can read.
+                const int first = std::max(0, pos - cfg.swa_window);
+                const int n = std::max(0, pos - first);
+                if (n > 0) {
+                    const size_t r0 = lfm3_swa_kv_ring_row(uint32_t(first));
+                    const size_t n1 = std::min<size_t>(
+                        static_cast<size_t>(n), static_cast<size_t>(kLfm3SwaKvRingRows) - r0);
+                    const size_t n2 = static_cast<size_t>(n) - n1;
+                    auto emit_ring_span = [&](size_t row0, size_t rows) {
+                        if (rows == 0) return;
+                        const size_t elem_off = row0 * static_cast<size_t>(kv_dim);
+                        const size_t elems = rows * static_cast<size_t>(kv_dim);
+                        if (!q8_kv) {
+                            emit(lw.k_f16 + elem_off, elems * sizeof(sycl::half), false);
+                            emit(lw.v_f16 + elem_off, elems * sizeof(sycl::half), false);
+                        } else {
+                            emit(lw.k_q8 + elem_off, elems * sizeof(int8_t), false);
+                            emit(lw.k_sc + (elem_off / 32u), (elems / 32u) * sizeof(sycl::half), false);
+                            emit(lw.v_q8 + elem_off, elems * sizeof(int8_t), false);
+                            emit(lw.v_sc + (elem_off / 32u), (elems / 32u) * sizeof(sycl::half), false);
+                        }
+                    };
+                    emit_ring_span(r0, n1);
+                    emit_ring_span(0, n2);
+                }
             } else {
                 hc_glue::emit_kv(emit, q8_kv, static_cast<size_t>(pos), static_cast<size_t>(kv_dim), lw.k_f16, lw.v_f16,
                                  lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc);
@@ -1118,6 +1163,17 @@ private:
         }
     }
 
+    bool layer_is_swa(int l) const noexcept {
+        return (is_lfm3 || has_swa_pattern_) ? bool(cfg.layer_is_swa[l])
+                                             : (cfg.layer_kv_heads[l] != 0 && cfg.swa_window > 0);
+    }
+
+    bool layer_uses_swa_ring(int l) const noexcept {
+        return cfg.layer_kv_heads[l] != 0 && lfm3_swa_kv_ring_eligible(
+            lfm3_swa_kv_ring_env_enabled(), false, layer_is_swa(l), true,
+            MAX_PREFILL_CHUNK, MAX_PREFILL_CHUNK, cfg.swa_window, max_ctx);
+    }
+
     void init_vmm_kv() {
         const char* env = std::getenv("B70_VMM_KV");
         std::string mode = env && *env ? env : "auto";
@@ -1129,11 +1185,12 @@ private:
             return;
         }
 #if defined(B70_HAS_L0_BCS_INTEROP)
-        const auto attn_layers = std::count_if(cfg.layer_kv_heads.begin(), cfg.layer_kv_heads.end(),
-                                               [](int heads) { return heads > 0; });
-        if (attn_layers > std::numeric_limits<int>::max() / 2)
+        int linear_attn_layers = 0;
+        for (size_t l = 0; l < layers.size(); ++l)
+            if (cfg.layer_kv_heads[l] > 0 && !layer_uses_swa_ring(static_cast<int>(l))) ++linear_attn_layers;
+        if (linear_attn_layers > std::numeric_limits<int>::max() / 2)
             throw std::length_error("LFM3 VMM KV slot count overflow");
-        vmm_slots = 2 * static_cast<int>(attn_layers);
+        vmm_slots = 2 * linear_attn_layers;
         vmm_row_bytes = static_cast<size_t>(kv_dim) * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
         const size_t scale_row = q8_kv ? static_cast<size_t>(kv_dim / 32) * sizeof(sycl::half) : 0;
         const size_t static_slot_bytes = (vmm_row_bytes + scale_row) * max_ctx;
@@ -1153,7 +1210,7 @@ private:
         }
         int slot = 0;
         for (size_t l = 0; l < layers.size(); ++l) {
-            if (cfg.layer_kv_heads[l] == 0) continue;
+            if (cfg.layer_kv_heads[l] == 0 || layer_uses_swa_ring(static_cast<int>(l))) continue;
             void* k = vmm_kv->slot_ptr(slot++);
             void* v = vmm_kv->slot_ptr(slot++);
             if (q8_kv) {
@@ -1408,10 +1465,25 @@ private:
                                          theta, lw.rope_freqs);
                 const int swa = lw.is_swa ? cfg.swa_window : 0;
                 if (!q8_kv) {
-                    launch_kv_write_f16(dev->q, d_k, d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_heads, cfg.head_dim);
+                    if (lw.kv_ring && M >= 32)
+                        launch_lfm3_swa_ring512_prefill_f16(dev->q, d_k, d_v, lw.k_f16, lw.v_f16,
+                            swa_stage_k_f16_, swa_stage_v_f16_, M, cur_pos, swa, kv_heads, cfg.head_dim);
+                    else if (lw.kv_ring)
+                        launch_lfm3_swa_ring512_kv_write_f16(dev->q, d_k, d_v, lw.k_f16, lw.v_f16,
+                                                             M, cur_pos, kv_heads, cfg.head_dim);
+                    else
+                        launch_kv_write_f16(dev->q, d_k, d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_heads, cfg.head_dim);
                 } else {
-                    launch_kv_write_q8(dev->q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                       M, cur_pos, kv_heads, cfg.head_dim);
+                    if (lw.kv_ring && M >= 32)
+                        launch_lfm3_swa_ring512_prefill_q8(dev->q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                            swa_stage_k_q8_, swa_stage_k_sc_, swa_stage_v_q8_, swa_stage_v_sc_,
+                            M, cur_pos, swa, kv_heads, cfg.head_dim);
+                    else if (lw.kv_ring)
+                        launch_lfm3_swa_ring512_kv_write_q8(dev->q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                                            M, cur_pos, kv_heads, cfg.head_dim);
+                    else
+                        launch_kv_write_q8(dev->q, d_k, d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                           M, cur_pos, kv_heads, cfg.head_dim);
                 }
                 // GQA dispatch (including split-K) depends on both M and position. Verify each row
                 // with serial decode geometry; all new KV rows are already written on this in-order queue.
@@ -1419,7 +1491,38 @@ private:
                 for (int m = 0; m < M; m += rows) {
                     const float* q = d_q + elems(m, cfg.n_embd);
                     float* out = d_attn + elems(m, cfg.n_embd);
-                    if (!q8_kv) {
+                    if (lw.kv_ring) {
+                        const int logical_pos = cur_pos + m;
+                        const bool original_optimized = rows >= 32;
+                        if (original_optimized) {
+                            // Preserve the original XMX arithmetic. launch_lfm3_swa_ring512_prefill_{f16,q8}
+                            // already wrote the ring and staged [first..logical_pos + rows) into swa_stage_*.
+                            const int staged_pos = logical_pos >= swa ? swa - 1 : logical_pos;
+                            if (!q8_kv) {
+                                launch_gqa_attn_impl<false>(dev->q, q, swa_stage_k_f16_, swa_stage_v_f16_,
+                                    nullptr, nullptr, nullptr, nullptr, out, rows, staged_pos,
+                                    cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
+                            } else {
+                                launch_gqa_attn_impl<true>(dev->q, q, nullptr, nullptr,
+                                    swa_stage_k_q8_, swa_stage_k_sc_, swa_stage_v_q8_, swa_stage_v_sc_,
+                                    out, rows, staged_pos, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
+                            }
+                        } else if (!q8_kv) {
+                            if (cfg.head_dim != 128 || !launch_lfm3_swa_ring512_gqa_splitk_128<false>(
+                                    dev->q, q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                    out, rows, logical_pos, cfg.n_heads, kv_heads, attn_scale, swa))
+                                launch_lfm3_swa_ring512_gqa_attn<false>(dev->q, q, lw.k_f16, lw.v_f16,
+                                    nullptr, nullptr, nullptr, nullptr, out, rows, logical_pos,
+                                    cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
+                        } else {
+                            if (cfg.head_dim != 128 || !launch_lfm3_swa_ring512_gqa_splitk_128<true>(
+                                    dev->q, q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                    out, rows, logical_pos, cfg.n_heads, kv_heads, attn_scale, swa))
+                                launch_lfm3_swa_ring512_gqa_attn<true>(dev->q, q, nullptr, nullptr,
+                                    lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, out, rows, logical_pos,
+                                    cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
+                        }
+                    } else if (!q8_kv) {
                         launch_gqa_attn_impl<false>(dev->q, q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                    out, rows, cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim,
                                                    attn_scale, swa);
@@ -1592,6 +1695,7 @@ private:
     int max_ctx = 0;
     bool q8_kv = false;
     bool is_lfm3 = false;
+    bool has_swa_pattern_ = false;
 #ifdef B70_XE_LPG
     const bool q8p_gate_up_fused_ = false;   // Issue #417: the fused gate/up kernel is ESIMD
 #else
@@ -1631,6 +1735,9 @@ private:
     float lm_head_scale = 1.0f;
     float* output_norm = nullptr;
     std::vector<Layer> layers;
+    sycl::half *swa_stage_k_f16_ = nullptr, *swa_stage_v_f16_ = nullptr;
+    int8_t *swa_stage_k_q8_ = nullptr, *swa_stage_v_q8_ = nullptr;
+    sycl::half *swa_stage_k_sc_ = nullptr, *swa_stage_v_sc_ = nullptr;
     size_t conv_layers_ = 0;
     float *conv_states_ = nullptr, *verify_windows_ = nullptr;
 
