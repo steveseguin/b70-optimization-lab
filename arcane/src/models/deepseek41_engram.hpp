@@ -869,9 +869,9 @@ inline void expand_duplicate_iq4_nl_rows(const uint8_t* slab, const size_t* indi
 }
 } // namespace detail
 
-// One reusable buffer per module. The input is one module's compact [n_text,24] slice of global row numbers.
-// Generation zero requests a synchronous read. A miss always reads the caller's rows again, never the contents of a
-// superseded request.
+// One reusable slot per module. The input is one module's compact [n_text,24] slice of global row numbers.
+// Generation zero requests a synchronous read. A new fast batch can reuse matching decoded rows from
+// the same module's pending batch. Consumption, failure and rollback end that eligibility.
 //
 // Wave-20X: B70_DSV41_ENGRAM_FAST (default 1) switches to a shared pool of B70_DSV41_ENGRAM_WORKERS readers
 // (default 32, clamped 1..32) that serves both modules in launch order, a module with a waiting consumer first. launch()
@@ -899,6 +899,35 @@ public:
     };
 
 private:
+    // Both raw and decoded rows depend on the same file version, even with the raw cache off.
+    // Only updated between batches, once every worker for this module has drained.
+    struct TableVersion {
+        uint32_t version = 0;
+#ifndef _WIN32
+        struct stat stamp{};
+#endif
+        bool begin_batch(const MappedFile& file) {
+            const auto previous = version;
+#ifdef _WIN32
+            // MappedFile opens the table with FILE_SHARE_READ only.
+            (void)file;
+            version = 1;
+#else
+            // One metadata check per launch. An edited or truncated table must
+            // not return old bytes or hide a short read after a rollback.
+            struct stat now{};
+            if (::fstat(file.fd, &now)) throw std::runtime_error("cannot stat Engram table");
+            if (!version || now.st_size != stamp.st_size ||
+                now.st_mtim.tv_sec != stamp.st_mtim.tv_sec || now.st_mtim.tv_nsec != stamp.st_mtim.tv_nsec ||
+                now.st_ctim.tv_sec != stamp.st_ctim.tv_sec || now.st_ctim.tv_nsec != stamp.st_ctim.tv_nsec) {
+                stamp = now;
+                ++version;
+            }
+#endif
+            return previous == version;
+        }
+    };
+
     // B70_DSV41_ENGRAM_CACHE_MIB is a per-reader budget including tags and stripes.
     // Store only the on-disk bytes, so both worker modes keep their original decoder.
     class RowCache {
@@ -916,13 +945,6 @@ private:
         std::unique_ptr<Set[]> sets_;
         std::unique_ptr<uint8_t[]> data_;
         size_t bytes_;
-
-        // Each module has only one active batch. Update its version after its
-        // previous workers drain, before publishing the new batch under mu_.
-        uint32_t version_[kModules]{};
-#ifndef _WIN32
-        struct stat stamps_[kModules]{};
-#endif
 
     public:
         static size_t budget() {
@@ -945,27 +967,7 @@ private:
               data_(count_ ? std::make_unique_for_overwrite<uint8_t[]>(count_ * ways * rb) : nullptr),
               bytes_(count_ ? sizeof(RowCache) + count_ * (sizeof(Set) + ways * rb) : 0) {}
 
-        void begin_batch(size_t module, const MappedFile& file) {
-#ifdef _WIN32
-            // MappedFile opens the table with FILE_SHARE_READ only.
-            (void)file;
-            version_[module] = 1;
-#else
-            // One metadata check per launch. An edited or truncated table must
-            // not return old bytes or hide a short read after a rollback.
-            struct stat now{};
-            if (::fstat(file.fd, &now)) throw std::runtime_error("cannot stat Engram table");
-            auto& prev = stamps_[module];
-            if (!version_[module] || now.st_size != prev.st_size ||
-                now.st_mtim.tv_sec != prev.st_mtim.tv_sec || now.st_mtim.tv_nsec != prev.st_mtim.tv_nsec ||
-                now.st_ctim.tv_sec != prev.st_ctim.tv_sec || now.st_ctim.tv_nsec != prev.st_ctim.tv_nsec) {
-                prev = now;
-                ++version_[module];
-            }
-#endif
-        }
-
-        void read(const EngramTable& table, size_t module, uint32_t row, uint8_t* dst) {
+        void read(const EngramTable& table, size_t module, uint32_t version, uint32_t row, uint8_t* dst) {
             // Version starts at one, leaving tag zero empty even for module 0, row 0.
             static_assert(kModules == 2 && kRows <= INT32_MAX);
             const size_t rb = table.row_bytes;
@@ -974,7 +976,7 @@ private:
                 return;
             }
             const uint32_t key = (uint32_t(module) << 31) | row;
-            const uint64_t tag = (uint64_t(version_[module]) << 32) | key;
+            const uint64_t tag = (uint64_t(version) << 32) | key;
             const size_t i = key % count_;
             auto& set = sets_[i];
             auto& stripe = locks_[i % stripes];
@@ -1018,11 +1020,16 @@ private:
     struct Slot {
         std::mutex api;  // serialize producers and consumers of this buffer only
         std::condition_variable work, idle;  // `work` wakes this module's legacy readers
+        TableVersion table;
         std::vector<int32_t> rows, unique;
         std::vector<size_t> indices;
         std::vector<uint64_t> order;         // fast: (row << 32 | position) sort scratch, reused across launches
         PageAlignedBuffer<uint8_t> slab;     // legacy: raw rows in first-appearance order
         PageAlignedBuffer<float> dequant;    // fast: FP32 rows in ascending row order, [unique, 256]
+        // Fast workers own disjoint slices. Keep the previous buffers for the sorted merge.
+        std::vector<uint8_t> done, carry_done;
+        std::vector<int32_t> carry_unique;
+        PageAlignedBuffer<float> carry_dequant;
         uint64_t epoch = 0;  // worker launch serial, distinct from the valid generation
         uint64_t gen = 0;
         uint64_t queued = 0;  // reader-wide launch order, for the fast pool's priority
@@ -1040,7 +1047,7 @@ private:
     std::condition_variable work_;  // fast: wakes the shared pool
     uint64_t serial_ = 0;
     uint64_t cancel_epoch_ = 0;
-    uint64_t prefetch_hits_ = 0, launches_ = 0;
+    uint64_t prefetch_hits_ = 0, launches_ = 0, prefix_waits_ = 0;
     bool stopping_ = false;
     std::vector<std::thread> threads_;
 
@@ -1066,7 +1073,7 @@ private:
         int best = -1;
         for (size_t e = 0; e < kModules; ++e) {
             const Slot& s = slots_[e];
-            if (s.epoch == seen[e]) continue;
+            if (!s.active || s.epoch == seen[e]) continue;  // skip epochs served entirely by carry-forward
             if (best < 0) {
                 best = int(e);
                 continue;
@@ -1081,7 +1088,7 @@ private:
 
     void read_row(const Slot& s, size_t j, uint8_t* dst) {
         const auto row = uint32_t(s.unique[j]);
-        if (cache_) cache_->read(table_, size_t(&s - slots_), row, dst);
+        if (cache_) cache_->read(table_, size_t(&s - slots_), s.table.version, row, dst);
         else table_.file->read_at(dst, table_.row_bytes, table_.table_base_off + uint64_t(row) * table_.row_bytes);
     }
 
@@ -1093,8 +1100,12 @@ private:
         const size_t j1 = (id + 1) * n / n_workers_;
         alignas(64) uint8_t raw[kMaxRowBytes];
         for (size_t j = id * n / n_workers_; j < j1 && !s.cancel.load(); ++j) {
-            read_row(s, j, raw);
-            decode(raw, s.dequant.data() + j * kWidth);
+            if (!s.done[j]) {
+                read_row(s, j, raw);
+                decode(raw, s.dequant.data() + j * kWidth);
+                // The worker publishes both writes by taking mu_ before decrementing active.
+                s.done[j] = 1;
+            }
             ++done;
         }
     }
@@ -1139,6 +1150,7 @@ private:
             for (auto& s : slots_) {
                 s.cancel = true;
                 s.work.notify_all();
+                s.idle.notify_all();
             }
             work_.notify_all();
         }
@@ -1166,22 +1178,59 @@ private:
         }
     }
 
+    // Both sets are sorted by file row, independent of the gather order and duplicates.
+    static size_t carry_rows(Slot& s) {
+        size_t copied = 0, old = 0;
+        for (size_t j = 0; j < s.unique.size(); ++j) {
+            while (old < s.carry_unique.size() && s.carry_unique[old] < s.unique[j]) ++old;
+            if (old == s.carry_unique.size()) break;
+            if (s.carry_unique[old] != s.unique[j] || !s.carry_done[old]) continue;
+            std::memcpy(s.dequant.data() + j * kWidth, s.carry_dequant.data() + old * kWidth,
+                        kWidth * sizeof(float));
+            s.done[j] = 1;
+            ++copied;
+        }
+        return copied;
+    }
+
     // Requires s.api and mu_. No vector or buffer may move until every reader
     // from the previous epoch has acknowledged completion (even on failure).
     uint64_t launch(Slot& s, const int32_t* rows, size_t count, std::unique_lock<std::mutex>& lock) {
-        s.gen = 0;
-        s.cancel = true;
-        s.idle.wait(lock, [&] { return !s.active; });
         const uint64_t epoch0 = cancel_epoch_;
+        const auto interrupted = [&] { return stopping_ || cancel_epoch_ != epoch0; };
+        const auto pending = [&] { return fast_ && s.gen && !s.failure && !s.cancel.load(); };
+        if (s.active) {
+            // Let the draft anchor finish. A mismatched batch still cancels outstanding work.
+            if (pending() && s.unique.size() <= kCols && s.rows.size() < count &&
+                std::equal(s.rows.begin(), s.rows.end(), rows))
+                ++prefix_waits_;
+            else
+                s.cancel = true;
+            s.idle.wait(lock, [&] { return !s.active || interrupted(); });
+        }
+        if (interrupted()) return 0;
+        // s.api excludes other launches and consumes. Retire the old ticket before
+        // rebuilding outside mu_, then check the rollback epoch again before publication.
+        const bool eligible = pending();
+        s.gen = 0;
         lock.unlock();
-        if (cache_) cache_->begin_batch(size_t(&s - slots_), *table_.file);
+        const bool unchanged = (fast_ || cache_) && s.table.begin_batch(*table_.file);
+        const bool carry = eligible && unchanged && std::find(s.done.begin(), s.done.end(), 1) != s.done.end();
+        if (carry) {
+            s.unique.swap(s.carry_unique);
+            s.done.swap(s.carry_done);
+            std::swap(s.dequant, s.carry_dequant);
+        }
         s.rows.assign(rows, rows + count);
         s.indices.resize(count);
         s.unique.clear();
+        bool all_done = false;
         if (fast_) {
             dedup_sorted(s, count);
             const size_t floats = s.unique.size() * kWidth;
             if (floats > s.dequant.count) s.dequant.resize(floats);
+            s.done.assign(s.unique.size(), 0);
+            all_done = carry && carry_rows(s) == s.unique.size();
         } else {
             std::unordered_map<int32_t, size_t> lookup;
             lookup.reserve(count);
@@ -1194,7 +1243,7 @@ private:
             if (bytes > s.slab.count) s.slab.resize(bytes);
         }
         lock.lock();
-        if (stopping_ || cancel_epoch_ != epoch0) {
+        if (interrupted()) {
             s.gen = 0;
             s.cancel = true;
             return 0;
@@ -1204,6 +1253,13 @@ private:
         s.gen = ++serial_;
         ++s.epoch;
         s.queued = ++launches_;
+        if (all_done) {
+            // No worker will see this epoch. Report the same logical slices as fast_rows().
+            const size_t n = s.unique.size();
+            for (size_t i = 0; i < n_workers_; ++i)
+                s.reads[i] = (i + 1) * n / n_workers_ - i * n / n_workers_;
+            return s.gen;
+        }
         s.active = n_workers_;
         (fast_ ? work_ : s.work).notify_all();
         return s.gen;
@@ -1280,6 +1336,10 @@ public:
         std::lock_guard lock(mu_);
         return launches_;
     }
+    uint64_t prefix_waits() {
+        std::lock_guard lock(mu_);
+        return prefix_waits_;
+    }
 
     // Fast mode: a request for exactly the rows still pending in this module (reading or read, not yet consumed,
     // invalidated or failed) keeps its generation instead of cancelling and reading them again.
@@ -1303,6 +1363,7 @@ public:
         for (auto& s : slots_) {
             s.gen = 0;
             s.cancel = true;
+            s.idle.notify_all();
         }
     }
 
@@ -1342,7 +1403,7 @@ public:
         }
     }
 
-    // Per-worker unique rows served (including cache hits) in the most recently completed batch.
+    // Logical rows served per worker slice, including cache hits and carried rows.
     std::vector<size_t> read_counts(int module_idx) {
         if (unsigned(module_idx) >= kModules) throw std::invalid_argument("invalid Engram module");
         std::lock_guard lock(mu_);

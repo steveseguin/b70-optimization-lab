@@ -2,6 +2,7 @@
 #include "../src/models/deepseek41_engram.hpp"
 
 #include <cstdio>
+#include <future>
 #include <numeric>
 #include <random>
 #include <set>
@@ -9,16 +10,26 @@
 
 // Count the actual system calls independently of reader diagnostics.
 static std::atomic<uint64_t> preads{0};
+static std::atomic<int> gated_fd{-1};
+static std::atomic<size_t> blocked{0};
+static void before_pread(int fd) {
+    preads.fetch_add(1, std::memory_order_relaxed);
+    if (gated_fd == fd) {
+        ++blocked;
+        gated_fd.wait(fd);
+        --blocked;
+    }
+}
 extern "C" ssize_t __real_pread(int, void*, size_t, off_t);
 extern "C" ssize_t __wrap_pread(int fd, void* buf, size_t n, off_t off) {
-    preads.fetch_add(1, std::memory_order_relaxed);
+    before_pread(fd);
     return __real_pread(fd, buf, n, off);
 }
 #ifdef __GLIBC__
 // Fortified builds can route reads into the fixed-size fast buffer here.
 extern "C" ssize_t __real___pread_chk(int, void*, size_t, off_t, size_t);
 extern "C" ssize_t __wrap___pread_chk(int fd, void* buf, size_t n, off_t off, size_t cap) {
-    preads.fetch_add(1, std::memory_order_relaxed);
+    before_pread(fd);
     return __real___pread_chk(fd, buf, n, off, cap);
 }
 #endif
@@ -63,9 +74,9 @@ struct Fixture {
     ~Fixture() { ::close(fd); }
 };
 
-Reader reader(const eg::EngramTable& table, int fast, const char* budget) {
+Reader reader(const eg::EngramTable& table, int fast, const char* budget, int workers = 4) {
     CHECK((budget ? ::setenv(env, budget, 1) : ::unsetenv(env)) == 0);
-    return Reader(table, fast, 4);
+    return Reader(table, fast, workers);
 }
 
 std::vector<float> consume(Reader& rd, int module, const Rows& rows, uint64_t ticket = 0) {
@@ -286,6 +297,152 @@ void concurrent() {
     std::puts("PASS four concurrent callers, both modules and worker modes");
 }
 
+template<class F> void wait_until(F ready) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!ready()) {
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+// Drain without consuming the pending ticket. Logical slice counts include cache hits and carries.
+void drain_anchor(Reader& rd, int module) {
+    wait_until([&] {
+        try {
+            const auto reads = rd.read_counts(module);
+            CHECK(std::accumulate(reads.begin(), reads.end(), size_t{}) == eg::kCols);
+            return true;
+        } catch (const std::logic_error&) {
+            return false;
+        }
+    });
+}
+
+void check_anchor_io(Reader& rd, size_t width, bool cached, uint64_t warm, const char* phase) {
+    const size_t extra = preads.load() - warm;
+    CHECK(extra == eg::kCols * (width - 1));
+    const auto stats = rd.cache_stats();
+    CHECK(stats.hits == 0);
+    CHECK(stats.misses == (cached ? eg::kCols * width : 0));
+    std::printf("PASS %s anchor width=%zu cache_mib=%d extra_preads=%zu hits=%zu misses=%zu\n",
+                phase, width, cached ? 32 : 0, extra, size_t(stats.hits), size_t(stats.misses));
+}
+
+void completed_anchor() {
+    Fixture f(eg::kTypeMxfp8);
+    constexpr int module = 0;
+    auto plain = reader(f.table, 1, "0");
+    for (bool cached : {false, true}) {
+        for (size_t width : {1, 2, 4, 6, 8}) {
+            auto rd = reader(f.table, 1, cached ? "32" : "0");
+            Rows full(width * eg::kCols);
+            std::iota(full.begin(), full.end(), 1);
+            const auto ref = consume(plain, module, full);
+            const auto before = preads.load();
+            const auto anchor = rd.start_prefetch(module, full.data(), 1);
+            CHECK(anchor);
+            drain_anchor(rd, module);
+            CHECK(preads == before + eg::kCols);
+            const auto warm = preads.load();
+            const auto launches = rd.launches(), hits = rd.prefetch_hits();
+            const auto full_ticket = rd.start_prefetch(module, full.data(), width);
+            CHECK(full_ticket);
+            CHECK((full_ticket == anchor) == (width == 1));
+            CHECK(rd.launches() == launches + (width != 1));
+            CHECK(rd.prefetch_hits() == hits + (width == 1));
+            exact(ref, consume(rd, module, full, full_ticket));
+            check_anchor_io(rd, width, cached, warm, "completed");
+        }
+    }
+}
+
+void inflight_anchor_superset(size_t width, bool cached, bool rollback = false) {
+    Fixture f(eg::kTypeMxfp8);
+    constexpr int module = 1;
+    auto plain = reader(f.table, 1, "0");
+    Rows full(width * eg::kCols);
+    std::iota(full.rbegin(), full.rend(), 1);  // the prefix moves to the end of the sorted batch
+    const auto ref = consume(plain, module, full);
+    auto rd = reader(f.table, 1, cached ? "32" : "0", eg::kCols);  // hold all 24 reads concurrently
+    const auto before = preads.load();
+    gated_fd = f.table.file->fd;
+    const auto anchor = rd.start_prefetch(module, full.data(), 1);
+    CHECK(anchor);
+    wait_until([] { return blocked == eg::kCols; });
+    const auto warm = preads.load();
+    CHECK(warm == before + eg::kCols);
+    auto verify = std::async(std::launch::async, [&] { return rd.start_prefetch(module, full.data(), width); });
+    // Synchronize on the actual decision to drain, independent of thread scheduling.
+    wait_until([&] { return rd.prefix_waits() == 1; });
+    CHECK(rd.launches() == 1 && preads == warm && blocked == eg::kCols);
+    if (rollback) {
+        rd.invalidate_pending();
+        CHECK(verify.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        CHECK(verify.get() == 0 && rd.launches() == 1);
+    }
+    gated_fd = -1;
+    gated_fd.notify_all();
+    const auto ticket = rollback ? rd.start_prefetch(module, full.data(), width) : verify.get();
+    CHECK(ticket && ticket != anchor && rd.launches() == 2 && !rd.prefetch_hits());
+    exact(ref, consume(rd, module, full, ticket));
+    CHECK(!blocked);
+    if (rollback) {
+        CHECK(!cached && preads == warm + full.size());
+        std::printf("PASS rollback during prefix wait, fresh preads=%zu\n", full.size());
+    } else {
+        check_anchor_io(rd, width, cached, warm, "inflight");
+    }
+}
+
+void carry_boundaries() {
+    Fixture f(eg::kTypeMxfp8);
+    auto plain = reader(f.table, 1, "0");
+    auto rd = reader(f.table, 1, "0");
+    Rows full(6 * eg::kCols);
+    std::iota(full.begin(), full.end(), 1);
+    const auto ref = consume(plain, 0, full);
+    CHECK(rd.start_prefetch(0, full.data(), 1));
+    drain_anchor(rd, 0);
+    rd.invalidate_pending();
+    auto before = preads.load();
+    const auto fresh = rd.start_prefetch(0, full.data(), 6);
+    CHECK(fresh);
+    exact(ref, consume(rd, 0, full, fresh));
+    CHECK(preads == before + full.size());
+
+    Rows permuted(2 * eg::kCols);
+    for (size_t i = 0; i < permuted.size(); ++i) permuted[i] = full[eg::kCols - 1 - i % eg::kCols];
+    const auto want = consume(plain, 0, permuted);
+    const auto anchor = rd.start_prefetch(0, full.data(), 1);
+    drain_anchor(rd, 0);
+    before = preads.load();
+    const auto launches = rd.launches();
+    const auto ticket = rd.start_prefetch(0, permuted.data(), 2);
+    CHECK(ticket && ticket != anchor && rd.launches() == launches + 1 && !rd.prefetch_hits());
+    drain_anchor(rd, 0);
+    // Wake the pool on the other module. No worker may pick the fully carried epoch.
+    exact(ref, consume(rd, 1, full));
+    exact(want, consume(rd, 0, permuted, ticket));
+    CHECK(preads == before + full.size());
+    std::puts("PASS completed rollback, permutations, duplicate rows and cross-module wakeup");
+
+    // A changed table must invalidate both representations, even without an explicit rollback.
+    full.front() = last;
+    const auto size = off_t(f.table.file->size);
+    for (auto budget : {"0", "32"}) {
+        auto changing = reader(f.table, 1, budget);
+        CHECK(changing.start_prefetch(0, full.data(), 1));
+        drain_anchor(changing, 0);
+        CHECK(::ftruncate(f.fd, size - 1) == 0);
+        const auto wide = changing.start_prefetch(0, full.data(), 6);
+        CHECK(wide);
+        rejects<std::runtime_error>([&] { consume(changing, 0, full, wide); });
+        CHECK(::ftruncate(f.fd, size) == 0);
+        exact(consume(plain, 0, full), consume(changing, 0, full));
+    }
+    std::puts("PASS truncated anchor detected with cache off and on, recovery exact");
+}
+
 void real_mxfp8() {
     const auto* first = std::getenv("W22C_SHARD1");
     const auto* ple = std::getenv("W22C_ENGRAM_TABLE");
@@ -322,6 +479,11 @@ int main() {
     eviction();
     bounds_and_budgets();
     concurrent();
+    completed_anchor();
+    for (bool cached : {false, true})
+        for (size_t width : {2, 6}) inflight_anchor_superset(width, cached);
+    inflight_anchor_superset(6, false, true);
+    carry_boundaries();
     real_mxfp8();
     std::printf("ALL PASS: %zu FP32 rows memcmp == 0\n", compared.load());
 }
