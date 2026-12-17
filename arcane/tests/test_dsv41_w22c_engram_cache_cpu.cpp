@@ -286,6 +286,52 @@ void concurrent() {
     std::puts("PASS four concurrent callers, both modules and worker modes");
 }
 
+void completed_anchor() {
+    Fixture f(eg::kTypeMxfp8);
+    constexpr int module = 0;
+    auto plain = reader(f.table, 1, "0");
+    for (bool cached : {false, true}) {
+        for (size_t width : {1, 2, 4, 6}) {
+            auto rd = reader(f.table, 1, cached ? "32" : "0");
+            Rows full(width * eg::kCols);
+            std::iota(full.begin(), full.end(), 1);
+            const auto ref = consume(plain, module, full);
+            const auto before = preads.load();
+            const auto anchor = rd.start_prefetch(module, full.data(), 1);
+            CHECK(anchor);
+            // read_counts throws while workers are active. Drain without consuming
+            // the ticket, so equality and replacement both use real pending state.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            for (;;) {
+                try {
+                    const auto reads = rd.read_counts(module);
+                    CHECK(std::accumulate(reads.begin(), reads.end(), size_t{}) == eg::kCols);
+                    break;
+                } catch (const std::logic_error&) {
+                    CHECK(std::chrono::steady_clock::now() < deadline);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            CHECK(preads == before + eg::kCols);
+            const auto warm = preads.load();
+            const auto launches = rd.launches(), hits = rd.prefetch_hits();
+            const auto full_ticket = rd.start_prefetch(module, full.data(), width);
+            CHECK(full_ticket);
+            CHECK((full_ticket == anchor) == (width == 1));
+            CHECK(rd.launches() == launches + (width != 1));
+            CHECK(rd.prefetch_hits() == hits + (width == 1));
+            exact(ref, consume(rd, module, full, full_ticket));
+            const size_t expected = width == 1 ? 0 : eg::kCols * (width - cached);
+            CHECK(preads == warm + expected);
+            const auto stats = rd.cache_stats();
+            CHECK(stats.hits == (cached && width > 1 ? eg::kCols : 0));
+            CHECK(stats.misses == (cached ? eg::kCols + expected : 0));
+            std::printf("PASS completed anchor width=%zu cache=%d: same_ticket=%d extra_preads=%zu\n",
+                        width, int(cached), int(full_ticket == anchor), expected);
+        }
+    }
+}
+
 void real_mxfp8() {
     const auto* first = std::getenv("W22C_SHARD1");
     const auto* ple = std::getenv("W22C_ENGRAM_TABLE");
@@ -322,6 +368,7 @@ int main() {
     eviction();
     bounds_and_budgets();
     concurrent();
+    completed_anchor();
     real_mxfp8();
     std::printf("ALL PASS: %zu FP32 rows memcmp == 0\n", compared.load());
 }
