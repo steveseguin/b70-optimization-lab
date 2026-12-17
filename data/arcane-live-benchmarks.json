@@ -1,10 +1,10 @@
 {
-  "version": "v2.2p",
-  "wave": "Wave-22P",
-  "timestamp_utc": "2026-12-17T21:15:00+00:00",
+  "version": "v2.2q",
+  "wave": "Wave-22Q",
+  "timestamp_utc": "2026-12-17T22:25:00+00:00",
   "commit": null,
   "date": "2026-12-17",
-  "latest_receipt": "docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -1016,6 +1016,14 @@
       "version": "v2.2p",
       "wave": "Wave-22P",
       "timestamp_utc": "2026-12-17T21:15:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json",
+      "sha256": "6f2e6e377ba8794e7cdcac0b9f2b25d3b47450df636f1161840011859c0d27e6",
+      "version": "v2.2q",
+      "wave": "Wave-22Q",
+      "timestamp_utc": "2026-12-17T22:25:00+00:00",
       "commit": null
     }
   ],
@@ -10210,6 +10218,78 @@
         "gsq_iq3_s_gguf_ms": 14.07
       },
       "checks": {}
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json#/tracks/track_a_issue_242_gemma4_swa_kv_ring/live_1x_b70/fp16_lossless",
+      "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "ring0_p4608_prefill_tok_s": 1545.37,
+        "ring1_p4608_prefill_tok_s": 1574.03,
+        "ring0_decode128_tok_s": 72.42,
+        "ring1_decode128_tok_s": 72.47,
+        "ring0_p512_prefill_tok_s": 2283.57,
+        "ring1_p512_prefill_tok_s": 2294.42,
+        "ring0_decode64_tok_s": 77.96,
+        "ring1_decode64_tok_s": 77.82
+      },
+      "checks": {
+        "explicit_host_cache_refusal_ok": true,
+        "serve_auto_host_cache_disabled": true,
+        "0_ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json#/tracks/track_a_issue_242_gemma4_swa_kv_ring/live_1x_b70/q8_balanced",
+      "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "ring0_p4608_prefill_tok_s": 1635.27,
+        "ring1_p4608_prefill_tok_s": 1651.19,
+        "ring0_decode128_tok_s": 63.95,
+        "ring1_decode128_tok_s": 64.46,
+        "ring0_p512_prefill_tok_s": 2342.61,
+        "ring1_p512_prefill_tok_s": 2361.08,
+        "ring0_decode64_tok_s": 71.16,
+        "ring1_decode64_tok_s": 70.7
+      },
+      "checks": {
+        "explicit_host_cache_refusal_ok": true,
+        "serve_auto_host_cache_disabled": true,
+        "0_ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json#/tracks/track_b_issue_216_lfm3_scale_fold/live_1x_b70/fp16_lossless",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+      "cards": "1x",
+      "mode": "lossless",
+      "metrics": {
+        "fold0_p512_prefill_tok_s": 6965.04,
+        "fold1_p512_prefill_tok_s": 6981.18,
+        "fold0_decode128_tok_s": 112.47,
+        "fold1_decode128_tok_s": 112.38
+      },
+      "checks": {
+        "0_ulp_exact": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json#/tracks/track_b_issue_216_lfm3_scale_fold/live_1x_b70/q8_balanced",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+      "cards": "1x",
+      "mode": "balanced",
+      "metrics": {
+        "fold0_p512_prefill_tok_s": 6998.36,
+        "fold1_p512_prefill_tok_s": 7023.32,
+        "fold0_decode128_tok_s": 110.98,
+        "fold1_decode128_tok_s": 111.02
+      },
+      "checks": {
+        "0_ulp_exact": true
+      }
     }
   ],
   "multimodal": {

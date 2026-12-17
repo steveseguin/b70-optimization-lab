@@ -19,6 +19,7 @@
 #include "lfm3_vision.hpp"
 #include "lfm3_swa_kv_ring.hpp"
 #include "lfm3_rope_reuse.hpp"
+#include "lfm3_scale_fold.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -1438,6 +1439,7 @@ private:
     void run_layers(const int32_t* tokens, int M, bool inline_tokens, bool verifying) {
         submit_embedding(tokens, M, inline_tokens);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+        static const bool scale_fold = lfm3_scale_fold_env_enabled();
 
         for (int l = 0; l < cfg.n_layers; ++l) {
             Layer& lw = layers[l];
@@ -1448,7 +1450,8 @@ private:
                 lfm3_detail::launch_shortconv(dev->q, d_bcx, lw.conv_w, lw.conv_state, d_y, M, cfg.n_embd, l_cache,
                                               verifying ? lw.verify_window : nullptr);
                 launch_gemm(dev->q, lw.wconv_out.type, lw.wconv_out.ptr, d_y, d_op, cfg.n_embd, cfg.n_embd, M);
-                lfm3_detail::launch_scale(dev->q, d_op, elems(M, cfg.n_embd), lw.sconv_out);
+                if (!scale_fold)
+                    lfm3_detail::launch_scale(dev->q, d_op, elems(M, cfg.n_embd), lw.sconv_out);
             } else {
                 launch_gemm(dev->q, lw.wq.type, lw.wq.ptr, d_norm, d_q, cfg.n_embd, cfg.n_embd, M);
                 launch_gemm(dev->q, lw.wk.type, lw.wk.ptr, d_norm, d_k, kv_dim, cfg.n_embd, M);
@@ -1544,14 +1547,25 @@ private:
                 if (lw.w_head_gate.ptr) {
                     launch_gemm(dev->q, lw.w_head_gate.type, lw.w_head_gate.ptr, d_norm, d_head_gate,
                                 cfg.n_heads, cfg.n_embd, M);
-                    lfm3_detail::launch_scale(dev->q, d_head_gate, elems(M, cfg.n_heads), lw.s_head_gate);
-                    lfm3_detail::launch_attention_gate(dev->q, d_attn, d_head_gate, M, cfg.n_heads, cfg.head_dim);
+                    if (scale_fold) {
+                        launch_lfm3_attention_gate_fold(dev->q, d_attn, d_head_gate, M, cfg.n_heads,
+                                                       cfg.head_dim, lw.s_head_gate);
+                    } else {
+                        lfm3_detail::launch_scale(dev->q, d_head_gate, elems(M, cfg.n_heads), lw.s_head_gate);
+                        lfm3_detail::launch_attention_gate(dev->q, d_attn, d_head_gate, M, cfg.n_heads, cfg.head_dim);
+                    }
                 }
                 launch_gemm(dev->q, lw.wo.type, lw.wo.ptr, d_attn, d_op, cfg.n_embd, cfg.n_embd, M);
-                lfm3_detail::launch_scale(dev->q, d_op, elems(M, cfg.n_embd), lw.swo);
+                if (!scale_fold)
+                    lfm3_detail::launch_scale(dev->q, d_op, elems(M, cfg.n_embd), lw.swo);
             }
-            lfm3_detail::launch_post_norm_residual(dev->q, d_op, 1.0f, lw.post_attn_norm,
-                                                   d_x, M, cfg.n_embd, cfg.rms_eps);
+            if (scale_fold) {
+                launch_lfm3_post_norm_residual_fold(dev->q, d_op, lw.is_conv ? lw.sconv_out : lw.swo,
+                                                    lw.post_attn_norm, d_x, M, cfg.n_embd, cfg.rms_eps);
+            } else {
+                lfm3_detail::launch_post_norm_residual(dev->q, d_op, 1.0f, lw.post_attn_norm,
+                                                       d_x, M, cfg.n_embd, cfg.rms_eps);
+            }
 
             launch_rmsnorm(dev->q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
 #ifndef B70_XE_LPG

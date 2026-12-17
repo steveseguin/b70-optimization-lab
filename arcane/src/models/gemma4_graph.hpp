@@ -31,6 +31,7 @@
 #endif
 #include "xe2_ops.hpp"
 #include "gemma4_swa_rope_table.hpp"
+#include "gemma4_swa_kv_ring.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
 #endif
@@ -387,6 +388,8 @@ public:
     ModelConfig cfg;
     int max_ctx = 8192;
     int wide_slots = 1;
+    // Issue #242: opt-in mirrored SWA K/V ring (B70_GEMMA4_SWA_KV_RING=1, gemma4_swa_kv_ring.hpp).
+    b70::gemma4_ring::Config swa_ring_;
     int slot_ctx = 8192;
     bool q8_kv = false;
     QualityMode quality_mode = QualityMode::Lossless;
@@ -713,6 +716,14 @@ public:
                 if (!whole) lw.n_kv_heads = lw.attn_skip ? 0 : std::max(1, lw.n_kv_heads / tp);
             }
         }
+        bool swa_kv_aligned32 = true;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (layers[l].is_swa && ((layers[l].n_kv_heads * layers[l].head_dim) % 32 != 0)) {
+                swa_kv_aligned32 = false;
+                break;
+            }
+        }
+        swa_ring_ = b70::gemma4_ring::decide(cfg.swa_window, wide_slots, tp, slot_ctx, swa_kv_aligned32);
         init_vmm_kv();
 
         int max_q_dim = 0, max_kv_dim = 0, max_ff = tp == 1 ? cfg.n_ff : 0;
@@ -867,14 +878,16 @@ public:
             max_kv_dim = std::max(max_kv_dim, kv_dim);
 
             if (lw.has_kv && !lw.attn_skip) {
-                size_t kv_elems = total_kv_pos * kv_dim;
+                // Issue #242: an SWA owner under the ring keeps 2*cap rows (never VMM-mapped, see init_vmm_kv).
+                const size_t kv_pos = (swa_ring_.active && lw.is_swa) ? static_cast<size_t>(swa_ring_.rows()) : total_kv_pos;
+                size_t kv_elems = kv_pos * kv_dim;
                 if (!q8_kv) {
                     if (!lw.k_f16) {
                         lw.k_f16 = d.alloc_dev<sycl::half>(kv_elems);
                         lw.v_f16 = d.alloc_dev<sycl::half>(kv_elems);
                     }
                 } else {
-                    size_t sc_elems = total_kv_pos * (kv_dim / 32);
+                    size_t sc_elems = kv_pos * (kv_dim / 32);
                     if (!lw.k_q8) lw.k_q8 = d.alloc_dev<int8_t>(kv_elems);
                     lw.k_sc = d.alloc_dev<sycl::half>(sc_elems);
                     if (!lw.v_q8) lw.v_q8 = d.alloc_dev<int8_t>(kv_elems);
@@ -1147,6 +1160,20 @@ public:
     }
     hc_glue::GraphHostCache hc;
     void set_serve_mode(bool serve) override {
+        if (swa_ring_.active && serve) {
+            const HostCacheEnvConfig hcfg = parse_host_cache_env(wide_slots, true);
+            if (hcfg.raw_flag == "1" || hcfg.raw_flag == "true" || hcfg.raw_flag == "on") {
+                throw std::runtime_error(
+                    "Gemma4 host KV cache (B70_HOST_CACHE=1) is not supported with B70_GEMMA4_SWA_KV_RING=1");
+            }
+            hc.serve_mode = false;
+            if (!hc_swa_logged) {
+                hc_swa_logged = true;
+                std::fprintf(stderr,
+                             "[Gemma4] Host prefix cache disabled while B70_GEMMA4_SWA_KV_RING=1 is active\n");
+            }
+            return;
+        }
         hc.serve_mode = serve;
         hc.init("Gemma4", wide_slots);
         if (hc.active(wide_slots) && !hc_swa_logged) {
@@ -1237,6 +1264,8 @@ public:
         };
         for (Layer& lw : rank_layers(r)) {
             if (!lw.has_kv || lw.attn_skip) continue;
+            if (swa_ring_.active && lw.is_swa)   // [row0, pos) is linear; ring rows are not (Issue #242)
+                throw std::runtime_error("Gemma4 host KV cache is not supported with B70_GEMMA4_SWA_KV_RING=1");
             const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * static_cast<size_t>(lw.head_dim);
             const int row0 = swa_snapshot_row0(hc_swa_tail, lw.is_swa, cfg.swa_window, q8_kv, pos, kv_dim);
             const size_t rows = static_cast<size_t>(pos - row0);
@@ -1308,6 +1337,7 @@ public:
                 for (Layer& lw : rank_layers(r)) {
                     if (!lw.has_kv || lw.attn_skip) continue;
                     const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * static_cast<size_t>(lw.head_dim);
+                    if (swa_ring_.active && lw.is_swa) continue;   // ring rows are not linear; never poison them
                     const int row0 = swa_snapshot_row0(hc_swa_tail, lw.is_swa, cfg.swa_window, q8_kv, pos, kv_dim);
                     if (row0 <= 0) continue;
                     const size_t elems = static_cast<size_t>(row0) * kv_dim;
@@ -1494,6 +1524,8 @@ public:
     void attach_vision(const std::string& mmproj) {
         if (vision_) throw std::logic_error("Gemma4: an image encoder is already attached");
         if (wide_slots != 1) throw std::invalid_argument("gemma4uv image prefill requires --slots 1");
+        if (swa_ring_.active)   // picture_swa reads SWA K/V linearly over the whole image
+            throw std::invalid_argument("gemma4uv image prefill is not supported with B70_GEMMA4_SWA_KV_RING=1");
         if (has_ple) throw std::invalid_argument("gemma4uv requires a Gemma4 target without per-layer embeddings");
         if (cfg.head_dim_swa != 256 || cfg.swa_window <= 0 || cfg.vocab_size > picture_id0)
             throw std::invalid_argument("Unsupported gemma4uv target attention or vocabulary");
@@ -1598,6 +1630,8 @@ public:
     // ---- Wave-12A: official gemma4-assistant MTP drafter (gemma4_mtp.hpp). One sequence; the drafter reads the
     // target's last SWA and last full-attention K/V, so rollback of rejected drafts is just cur_pos (pure KV).
     void attach_mtp(const std::string& path, int k) {
+        if (swa_ring_.active)   // the drafter view reads raw SWA k/v pointers linearly
+            throw std::invalid_argument("Gemma-4 MTP drafting is not supported with B70_GEMMA4_SWA_KV_RING=1");
         if (k < 0 || k > kMaxMtpDraft)
             throw std::invalid_argument("Gemma-4 MTP: draft depth must be 0..4 (got " + std::to_string(k) + ")");
         if (wide_slots != 1)
@@ -2205,6 +2239,7 @@ private:
         size_t static_bytes = 0;
         for (int l = 0; l < n_layer_kv_from_start; ++l) {
             const Layer& lw = layers[l];
+            if (swa_ring_.active && lw.is_swa) continue;   // Issue #242: ring owners stay static 2*cap rows
             const size_t dim = static_cast<size_t>(lw.n_kv_heads) * lw.head_dim;
             const size_t row = dim * (q8_kv ? sizeof(int8_t) : sizeof(sycl::half));
             const size_t scales = q8_kv ? (dim / 32) * sizeof(sycl::half) : 0;
@@ -2535,6 +2570,11 @@ private:
                 const int kv_dim = lw.n_kv_heads * lw.head_dim;
                 const float* rf = lw.is_swa ? nullptr : rk.rope_freqs;
                 const int swa_win = lw.is_swa ? cfg.swa_window : 0;
+                // Issue #242: the ring translates the K/V position by a whole multiple of cap (RoPE keeps pos0).
+                if (swa_ring_.active && lw.is_swa && wide)
+                    throw std::runtime_error("Gemma4 wide K/V path is not supported with B70_GEMMA4_SWA_KV_RING=1");
+                const bool swa_ring = swa_ring_.active && lw.is_swa;
+                const int kv_pos0 = swa_ring ? b70::gemma4_ring::translate(swa_ring_, pos0, M) : pos0;
 
                 float* attn_out = tp1 ? rk.d_tmp : rk.d_partial;
                 if (lw.attn_skip) {
@@ -2624,8 +2664,14 @@ private:
                                     q, rk.d_k, rk.d_swa_rope_table, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim));
                             else
                                 launch_rope(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, pos0, lw.rope_theta, true, rf);
-                            if (!q8_kv) launch_kv_write_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, pos0, lw.n_kv_heads, lw.head_dim);
-                            else        launch_kv_write_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, pos0, lw.n_kv_heads, lw.head_dim);
+                            if (!q8_kv) launch_kv_write_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, kv_pos0, lw.n_kv_heads, lw.head_dim);
+                            else        launch_kv_write_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, kv_pos0, lw.n_kv_heads, lw.head_dim);
+                            if (swa_ring) {
+                                if (!q8_kv) b70::gemma4_ring::launch_mirror(q, false, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr,
+                                                                            kv_pos0, M, swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
+                                else        b70::gemma4_ring::launch_mirror(q, true, kv_src.k_q8, kv_src.v_q8, kv_src.k_sc, kv_src.v_sc,
+                                                                            kv_pos0, M, swa_ring_.cap, lw.n_kv_heads * lw.head_dim);
+                            }
                             // No remaining reader needs this layer's query or residual;
                             // the in-order queue still owns completion of the KV write (TP = 1 only).
                             if (last_write_only) return;
@@ -2640,10 +2686,10 @@ private:
 #endif
                         if (!q8_kv) {
                             launch_gqa_attn_impl<false>(q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                        rk.d_attn, M, pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                                                        rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                         } else {
                             launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
-                                                       rk.d_attn, M, pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                                                       rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                         }
                     }
 

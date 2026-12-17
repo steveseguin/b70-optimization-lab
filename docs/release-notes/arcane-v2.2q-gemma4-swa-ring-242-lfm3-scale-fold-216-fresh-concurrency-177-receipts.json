@@ -1,0 +1,213 @@
+{
+  "wave": "Wave-22Q (Z191) — Gemma-4 Bounded Mirrored SWA KV Ring (#242 Stage-1 Opt-In: B70_GEMMA4_SWA_KV_RING=1, Card-4 29/29 FP16 & Q8_0 0-ULP + Live 1x 26B-A4B 16K 4,608-Wrap 0-ULP & 3,520->320 MiB FP16 / 1,760->160 MiB Q8 VA) + LFM3 NVFP4 Scale Folding (#216 GO: B70_LFM3_SCALE_FOLD=1 Default, 36/36 0-ULP, Card-5 1.1648x-1.5404x Output & 1.0562x-1.8883x Gate, Live 1x 0-ULP) + Fresh Concurrency Harness (#177 GO: bench_openai_concurrency_fresh.py, 9/9 Offline Gates)",
+  "version": "arcane-v2.2q",
+  "timestamp_utc": "2026-12-17T22:25:00Z",
+  "status": "passed",
+  "git_base_commit": "449d88cc2f",
+  "total_new_gpu_faults": 0,
+  "build": {
+    "command": "B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "rebuilt_tus": [
+      "other_models_tu.o",
+      "lfm3_tu.o"
+    ],
+    "b70_engine_bytes": 195730352,
+    "b70_engine_sha256": "75fb252ad68360fb61a952976df9b3801aa9a0a6515bb8eafdc1ff7ae4b3b1f1",
+    "arcane_tokenizer_bytes": 334568,
+    "arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "elf_ze_info": {
+      "wave22q_unified_kernels": 3,
+      "kernels": [
+        "_ZTSN3b7011gemma4_ring21Gemma4SwaMirrorKernelE",
+        "_ZTSN3b7022lfm3_scale_fold_detail22PostNormResidualKernelE",
+        "_ZTSN3b7022lfm3_scale_fold_detail19AttentionGateKernelE"
+      ],
+      "grf": 128,
+      "simd": 16,
+      "spill": 0,
+      "private_size": 0,
+      "scratch_size": 0,
+      "ptmb": 0
+    }
+  },
+  "tracks": {
+    "track_a_issue_242_gemma4_swa_kv_ring": {
+      "decision": "Stage-1 Single-Slot Monotonic Opt-In (B70_GEMMA4_SWA_KV_RING=0 default; B70_GEMMA4_SWA_KV_RING=1 bounds SWA K/V to 2*cap rows via unmodified allocation base pointer + shift translation + mirror kernel)",
+      "files": [
+        "arcane/src/models/gemma4_swa_kv_ring.hpp",
+        "arcane/src/models/gemma4_graph.hpp",
+        "arcane/tests/test_gemma4_w22q_swa_ring_gpu.cpp",
+        "arcane/tests/test_gemma4_w22q_swa_ring_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "tu_syntax": [
+          "bmg-g31",
+          "xe-lpg"
+        ],
+        "asan_ubsan_schedules": [
+          "W=512 ctx=9000 cap=1024 calls=70",
+          "W=1024 ctx=12000 cap=2048 calls=71",
+          "W=512 ctx=600 cap=1024 calls=4"
+        ],
+        "deep_rewind_refused": true,
+        "oversize_m_refused": true,
+        "env_and_alignment_checks": true
+      },
+      "card4_gate": {
+        "pci_bdf": "0000:a3:00.0",
+        "ze_info_mirror_entries": 2,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private_size": 0,
+        "scratch_size": 0,
+        "ptmb": 0,
+        "parity_calls_per_dtype": 29,
+        "final_pos": 4608,
+        "mismatches_fp16": 0,
+        "mismatches_q8": 0,
+        "negative_control_no_mirror_mismatches": 6,
+        "abba_step_us": {
+          "fp16_linear_run1": 33.68,
+          "fp16_ring_run1": 34.825,
+          "fp16_ratio_run1": 1.034,
+          "fp16_linear_run2": 33.665,
+          "fp16_ring_run2": 34.83,
+          "fp16_ratio_run2": 1.035,
+          "q8_linear_run1": 54.375,
+          "q8_ring_run1": 55.435,
+          "q8_ratio_run1": 1.019,
+          "q8_linear_run2": 54.365,
+          "q8_ring_run2": 55.475,
+          "q8_ratio_run2": 1.020
+        },
+        "total_new_gpu_faults": 0
+      },
+      "live_1x_b70": {
+        "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+        "ctx": 16384,
+        "swa_window": 1024,
+        "ring_cap": 2048,
+        "ring_rows": 4096,
+        "wrap_prompt_tokens": 4608,
+        "explicit_host_cache_refusal_ok": true,
+        "serve_auto_host_cache_disabled": true,
+        "fp16_lossless": {
+          "0_ulp_exact": true,
+          "vmm_va_mib_ring0": 3520.0,
+          "vmm_va_mib_ring1": 320.0,
+          "ring0_p4608_prefill_tok_s": 1545.37,
+          "ring1_p4608_prefill_tok_s": 1574.03,
+          "ring0_decode128_tok_s": 72.42,
+          "ring1_decode128_tok_s": 72.47,
+          "ring0_p512_prefill_tok_s": 2283.57,
+          "ring1_p512_prefill_tok_s": 2294.42,
+          "ring0_decode64_tok_s": 77.96,
+          "ring1_decode64_tok_s": 77.82
+        },
+        "q8_balanced": {
+          "0_ulp_exact": true,
+          "vmm_va_mib_ring0": 1760.0,
+          "vmm_va_mib_ring1": 160.0,
+          "ring0_p4608_prefill_tok_s": 1635.27,
+          "ring1_p4608_prefill_tok_s": 1651.19,
+          "ring0_decode128_tok_s": 63.95,
+          "ring1_decode128_tok_s": 64.46,
+          "ring0_p512_prefill_tok_s": 2342.61,
+          "ring1_p512_prefill_tok_s": 2361.08,
+          "ring0_decode64_tok_s": 71.16,
+          "ring1_decode64_tok_s": 70.7
+        }
+      }
+    },
+    "track_b_issue_216_lfm3_scale_fold": {
+      "decision": "GO (B70_LFM3_SCALE_FOLD=1 default; separate rounding preserved with unit-scale bypass and clang fp contract off)",
+      "files": [
+        "arcane/src/models/lfm3_scale_fold.hpp",
+        "arcane/src/models/lfm3_graph.hpp",
+        "arcane/tests/test_lfm3_w22q_scale_fold_gpu.cpp",
+        "arcane/tests/test_lfm3_w22q_scale_fold_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "gguf_scale_inventory": {
+        "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+        "conv_non_unit_scales": "0/13",
+        "attn_non_unit_scales": "0/11",
+        "ffn_non_unit_scales": "72/72"
+      },
+      "offline_cpu_gate": {
+        "host_checks": 44,
+        "memcmp": 0,
+        "compilers": [
+          "bmg-g31",
+          "xe-lpg",
+          "lfm3_tu",
+          "host-only",
+          "ASan-UBSan"
+        ],
+        "wall_s": 83.1
+      },
+      "card5_gate": {
+        "pci_bdf": "0000:e3:00.0",
+        "ze_info_kernels": 5,
+        "parity_cases": 36,
+        "compared_values": 7686144,
+        "max_ulp_diff": 0,
+        "synthetic_scale": 0.25,
+        "output_abba_us": {
+          "M1": { "baseline_p50": 108.56, "fused_p50": 92.905, "speedup": 1.1685, "min_pair": 1.1648, "launches": "48->24" },
+          "M32": { "baseline_p50": 120.591, "fused_p50": 97.566, "speedup": 1.236, "min_pair": 1.231, "launches": "48->24" },
+          "M128": { "baseline_p50": 155.671, "fused_p50": 101.755, "speedup": 1.5299, "min_pair": 1.5186, "launches": "48->24" },
+          "M256": { "baseline_p50": 269.39, "fused_p50": 174.901, "speedup": 1.5402, "min_pair": 1.5401, "launches": "48->24" }
+        },
+        "gate_abba_us": {
+          "M1": { "baseline_p50": 45.415, "fused_p50": 24.145, "speedup": 1.8809, "min_pair": 1.8736, "launches": "22->11" },
+          "M32": { "baseline_p50": 46.21, "fused_p50": 25.285, "speedup": 1.8276, "min_pair": 1.8202, "launches": "22->11" },
+          "M128": { "baseline_p50": 58.78, "fused_p50": 52.156, "speedup": 1.127, "min_pair": 1.1231, "launches": "22->11" },
+          "M256": { "baseline_p50": 97.305, "fused_p50": 92.12, "speedup": 1.0563, "min_pair": 1.0562, "launches": "22->11" }
+        },
+        "total_new_gpu_faults": 0
+      },
+      "live_1x_b70": {
+        "model": "/media/steve/extended-ssd/llm-models/canary-bench-p2/LFM3-1.7B-NVFP4.gguf",
+        "ctx": 8192,
+        "fp16_lossless": {
+          "0_ulp_exact": true,
+          "fold0_p512_prefill_tok_s": 6965.04,
+          "fold1_p512_prefill_tok_s": 6981.18,
+          "fold0_decode128_tok_s": 112.47,
+          "fold1_decode128_tok_s": 112.38
+        },
+        "q8_balanced": {
+          "0_ulp_exact": true,
+          "fold0_p512_prefill_tok_s": 6998.36,
+          "fold1_p512_prefill_tok_s": 7023.32,
+          "fold0_decode128_tok_s": 110.98,
+          "fold1_decode128_tok_s": 111.02
+        }
+      }
+    },
+    "track_c_issue_177_fresh_concurrency": {
+      "decision": "GO (legacy scripts/bench-openai-concurrency.py left pinned at d590c63c87b1e664417b4198dbbb873cbe4f252509fa8f9fc50830efca2b4cf4)",
+      "files": [
+        "arcane/scripts/bench_openai_concurrency_fresh.py",
+        "arcane/tests/test_bench_openai_concurrency_fresh_177_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "offline_cpu_gate": {
+        "tests_passed": 9,
+        "legacy_sha256": "d590c63c87b1e664417b4198dbbb873cbe4f252509fa8f9fc50830efca2b4cf4",
+        "null_choices_sse_chunk_tested": true
+      }
+    }
+  },
+  "carbon_pro_audit": {
+    "fixed": [
+      "P1 set_serve_mode(true) auto host-cache disablement (explicit B70_HOST_CACHE=1 fails fast) when B70_GEMMA4_SWA_KV_RING=1 in gemma4_graph.hpp",
+      "P2 clamped rewind check + overflow-safe kMaxRingWindow / int64_t span bounds + env false/off parsing + kv_dim alignment guard + in-order/pointer validation in gemma4_swa_kv_ring.hpp",
+      "P2 #pragma clang fp contract(off) inside scale_preserving_unit & PostNormResidualKernel + null/positive argument checks in lfm3_scale_fold.hpp + B70_LFM3_SCALE_FOLD env/contract CI coverage",
+      "P2 SSE null-choices handling + trust_remote_code=True + http.client.HTTPException catch in bench_openai_concurrency_fresh.py"
+    ]
+  }
+}

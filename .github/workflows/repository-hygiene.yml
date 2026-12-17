@@ -17,6 +17,9 @@ jobs:
           fetch-depth: 0
       - name: Test staged artifacts, closeouts and Pages
         run: python3 -B -m unittest tools/test_repository_hygiene.py tools/test_stage_pages.py
+      - name: Test fresh OpenAI concurrency warmups and cache evidence on CPU (issue 177)
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_bench_openai_concurrency_fresh_177_cpu.py
       - name: Smoke-test the b70 CLI quick-start installer
         run: python3 -B -m unittest -v cli/test_b70_installer.py
       - name: Test isolated local Arcane archive staging
@@ -538,6 +541,35 @@ jobs:
           else
             echo "SKIPPED Wave-22P Qwen4 IQ3 sycl syntax check (oneAPI unavailable). Checking standalone NO-GO contract."
             python3 -c 'from pathlib import Path; h=Path("arcane/src/models/qwen4_lossless_iq3_hits_dec.hpp").read_text(); c=Path("arcane/tests/test_qwen4_w22p_iq3s_hits_decode_gpu.cpp").read_text(); assert "#include \"xe2_gemv.hpp\"" not in c and "std::memcpy(&x" not in h and "load_f4_global" in h and "B70_QWEN4_LOSSLESS_IQ3_HITS_DEC" in h and "return v && std::strcmp(v, \"0\") != 0;" in h; print("WAVE22P_IQ3_NOGO_CONTRACT_OK")'
+          fi
+      - name: Test Gemma-4 Wave-22Q bounded SWA KV ring gates on CPU (#242)
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_gemma4_w22q_swa_ring_gpu.py
+          else
+            echo "SKIPPED Wave-22Q Gemma-4 SWA ring sycl syntax checks (oneAPI unavailable). Running ASan/UBSan host address-model and wiring gates."
+            python3 -B -m unittest -v arcane.tests.test_gemma4_w22q_swa_ring_gpu.Check.test_host_address_model_asan_ubsan arcane.tests.test_gemma4_w22q_swa_ring_gpu.Check.test_graph_wiring
+          fi
+      - name: Test LFM3 Wave-22Q projection scale fold gates on CPU (#216)
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_lfm3_w22q_scale_fold_gpu.py
+          else
+            echo "SKIPPED Wave-22Q LFM3 scale fold sycl syntax checks (oneAPI unavailable). Running source contract + host policy check with g++."
+            python3 -B -m unittest -v arcane.tests.test_lfm3_w22q_scale_fold_gpu.Wave22QScaleFold.test_source_contract
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+              -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm \
+              -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
+              -Iarcane/src/models \
+              arcane/tests/test_lfm3_w22q_scale_fold_gpu.cpp -o "$RUNNER_TEMP/test_lfm3_w22q_host"
+            env -u B70_LFM3_SCALE_FOLD "$RUNNER_TEMP/test_lfm3_w22q_host"
+            B70_LFM3_SCALE_FOLD=0 "$RUNNER_TEMP/test_lfm3_w22q_host"
+            B70_LFM3_SCALE_FOLD=1 "$RUNNER_TEMP/test_lfm3_w22q_host"
+            B70_LFM3_SCALE_FOLD="" "$RUNNER_TEMP/test_lfm3_w22q_host"
+            B70_LFM3_SCALE_FOLD=off "$RUNNER_TEMP/test_lfm3_w22q_host"
           fi
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
