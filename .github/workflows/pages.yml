@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: pages
@@ -15,18 +16,50 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      stage: ${{ steps.staging.outputs.stage }}
+      receipt: ${{ steps.staging.outputs.receipt }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: python3 -m unittest tools/test_stage_pages.py
+      - name: Fetch the last successful deploy receipt for comparison only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh run download --name pages-successful-deploy --dir "$RUNNER_TEMP/baseline"; then
+            echo "BASELINE=$RUNNER_TEMP/baseline/build-receipt.json" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No successful Pages receipt available for comparison"
+          fi
       - name: Stage the site and linked evidence
+        id: stage
         run: >-
           python3 tools/stage-pages.py
+          --source-sha "${{ github.sha }}"
           --output "$RUNNER_TEMP/neural-download"
           --report "$RUNNER_TEMP/pages-report.json"
+          --summary-out "$RUNNER_TEMP/pages-summary.json"
+          ${BASELINE:+--last-successful-receipt "$BASELINE"}
           --max-bytes 900000000
+      - name: Record staging outcome
+        id: staging
+        if: always()
+        env:
+          STAGE: ${{ steps.stage.outcome }}
+        run: |
+          echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
+          echo "stage: $STAGE" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$STAGE" == success ]]; then
+            echo "receipt=$(cat "$RUNNER_TEMP/neural-download/build-receipt.json")" >> "$GITHUB_OUTPUT"
+            jq -r 'to_entries[] | "\(.key)=\(.value)"' "$RUNNER_TEMP/pages-summary.json" >> "$GITHUB_OUTPUT"
+            echo '### Staged build-receipt.json' >> "$GITHUB_STEP_SUMMARY"
+            jq -r 'to_entries[] | "- \(.key): \(.value)"' "$RUNNER_TEMP/pages-summary.json" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "deploy: skipped" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Retain the file inventory and historical-link warnings
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -50,3 +83,40 @@ jobs:
     steps:
       - uses: actions/deploy-pages@v4
         id: deployment
+      - name: Record deploy outcome and check the served receipt
+        id: publication
+        if: always()
+        env:
+          STAGE: ${{ needs.build.outputs.stage }}
+          RECEIPT: ${{ needs.build.outputs.receipt }}
+          DEPLOY: ${{ steps.deployment.outcome }}
+        run: |
+          echo "deploy=$DEPLOY" >> "$GITHUB_OUTPUT"
+          {
+            echo "- stage: $STAGE"
+            echo "- deploy: $DEPLOY"
+            echo '### Staged build-receipt.json'
+            jq -r 'to_entries[] | "- \(.key): \(.value)"' <<< "$RECEIPT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # A timeout may leave the previous site live. Check the exact public
+          # receipt independently, even on failure, without changing the verdict.
+          printf '%s\n' "$RECEIPT" > "$RUNNER_TEMP/build-receipt.json"
+          served=unverified
+          if curl -fsS --max-time 20 "https://neural.download/build-receipt.json?sha=$GITHUB_SHA" \
+              -o "$RUNNER_TEMP/served.json"; then
+            if cmp -s "$RUNNER_TEMP/build-receipt.json" "$RUNNER_TEMP/served.json"; then
+              served=verified
+            else
+              served=mismatch
+            fi
+          fi
+          echo "served=$served" >> "$GITHUB_OUTPUT"
+          echo "- served: $served" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain baseline only after a successful deploy
+        if: ${{ steps.deployment.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-successful-deploy
+          path: ${{ runner.temp }}/build-receipt.json
+          if-no-files-found: error

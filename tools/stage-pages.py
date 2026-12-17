@@ -7,9 +7,12 @@ broken historical Markdown links and directories without an index are reported
 as warnings. No Markdown is rendered or source file rewritten.
 Only tracked regular files are eligible. Symlinks, including parent-directory
 symlinks, are never followed. Output must be empty and outside the checkout.
+The plan counts source files. The public build-receipt.json also counts the
+generated .nojekyll but excludes itself. Comparisons never skip publication.
 """
 import argparse
 from collections import deque
+import hashlib
 from html import unescape
 from html.parser import HTMLParser
 import json
@@ -28,6 +31,7 @@ from urllib.parse import unquote, urlsplit
 ROOT_FILES = ("CNAME", "robots.txt", "sitemap.xml", "llms.txt", "favicon.ico",
               "favicon.svg", "apple-touch-icon.png", "og-image.png", "site.webmanifest")
 SITE_HOSTS = {"neural.download", "www.neural.download"}
+RECEIPT = "build-receipt.json"
 FETCH = re.compile(r"\bfetch\(\s*(['\"])(.*?)\1", re.S)
 # Inline JavaScript also contains createObjectURL(blob) and revokeObjectURL(url).
 CSS_URL = re.compile(r"(?<![\w-])url\(\s*(?:'([^']*)'|\"([^\"]*)\"|([^\s)]+))\s*\)", re.I)
@@ -279,16 +283,67 @@ def copy_plan(planner, destination):
     (destination / ".nojekyll").write_text("")
 
 
+def build_receipt(destination, source_sha):
+    """Hash the copied tree, including .nojekyll, before adding its receipt.
+
+    The manifest is UTF-8 JSON Lines of [relative POSIX path, size, SHA-256],
+    sorted by path. Neither checkout identity nor filesystem metadata is hashed.
+    """
+    digest = hashlib.sha256()
+    count = total = 0
+    for rel in sorted(p.relative_to(destination).as_posix() for p in destination.rglob("*")):
+        path = destination / rel
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            continue
+        if not stat.S_ISREG(mode) or rel == RECEIPT:
+            raise ValueError(f"unexpected staged path: {rel}")
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        row = json.dumps([rel, size, checksum], ensure_ascii=False, separators=(",", ":"))
+        digest.update((row + "\n").encode("utf-8"))
+        count += 1
+        total += size
+    return {"schema": "pages-build-receipt-v1", "source_sha": source_sha,
+            "staged_files": count, "staged_raw_bytes": total,
+            "digest_algorithm": "sha256", "staged_digest": digest.hexdigest()}
+
+
+def compare_last_successful_deploy(staged, baseline):
+    """Read only the receipt retained after deploy success. Never update it here."""
+    if baseline is None or not baseline.is_file():
+        return "unavailable"
+    try:
+        deployed = json.loads(baseline.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unavailable"
+    if not isinstance(deployed, dict) or not staged.keys() <= deployed.keys():
+        return "unavailable"
+    if any(deployed[k] != staged[k] for k in ("schema", "digest_algorithm")):
+        return "unavailable"
+    if not re.fullmatch("[0-9a-f]{64}", str(deployed["staged_digest"])):
+        return "unavailable"
+    fields = ("staged_digest", "staged_files", "staged_raw_bytes")
+    return "identical" if all(staged[k] == deployed[k] for k in fields) else "changed"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--output", type=Path, help="empty destination outside the repository")
     parser.add_argument("--report", type=Path, help="write full JSON plan outside the repository")
+    parser.add_argument("--source-sha", default=os.environ.get("GITHUB_SHA"))
+    parser.add_argument("--summary-out", type=Path, help="write receipt and comparison outside the site")
+    parser.add_argument("--last-successful-receipt", type=Path, help="read-only baseline from a successful deploy")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-bytes", type=int, default=500_000_000)
     args = parser.parse_args()
     try:
         source = args.source.resolve()
+        paths = [p.resolve() for p in (args.report, args.summary_out, args.last_successful_receipt) if p]
+        if len(set(paths)) != len(paths):
+            raise ValueError("report, summary and last successful receipt must be distinct paths")
         planner = Planner(source, tracked_paths(source))
         report = planner.plan()
         if report["bytes"] > args.max_bytes:
@@ -310,9 +365,25 @@ def main():
         if not args.dry_run:
             if not args.output:
                 raise ValueError("provide --output or use --dry-run")
+            if args.summary_out:
+                summary = args.summary_out.resolve()
+                if any(root == summary or root in summary.parents for root in (source, args.output.resolve())):
+                    raise ValueError("summary must be outside the repository and staged site")
+            source_sha = args.source_sha or subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
             copy_plan(planner, args.output)
+            receipt = build_receipt(args.output, source_sha)
+            with (args.output / RECEIPT).open("x", encoding="utf-8") as stream:
+                json.dump(receipt, stream, ensure_ascii=False, separators=(",", ":"))
+                stream.write("\n")
+            comparison = compare_last_successful_deploy(receipt, args.last_successful_receipt)
+            result = json.dumps({**receipt, "vs_last_successful_deploy": comparison}, ensure_ascii=False)
+            if args.summary_out:
+                summary.parent.mkdir(parents=True, exist_ok=True)
+                summary.write_text(result + "\n", encoding="utf-8")
+            print(result)
         return 0
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         print(f"Pages staging failed: {exc}", file=sys.stderr)
         return 2
 

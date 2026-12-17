@@ -1,7 +1,9 @@
 """Static Pages staging preserves public bytes and refuses unsafe inputs."""
+import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -30,17 +32,102 @@ class PagesStaging(unittest.TestCase):
         planner = stage.Planner(self.root, self.tracked)
         return planner, planner.plan()
 
-    def run_cli(self, max_bytes):
-        output = self.root.parent / "output"
+    def run_cli(self, max_bytes=100000, *, name="output", sha="a" * 40, extra=()):
+        output = self.root.parent / name
         report = self.root.parent / "pages-report.json"
         argv = ["stage-pages.py", "--source", str(self.root), "--output", str(output),
-                "--report", str(report), "--max-bytes", str(max_bytes)]
+                "--report", str(report), "--max-bytes", str(max_bytes), *extra]
+        if sha:
+            argv.extend(["--source-sha", sha])
         with mock.patch.object(stage, "tracked_paths", return_value=self.tracked), \
                 mock.patch.object(stage.sys, "argv", argv), \
                 mock.patch.object(stage.sys, "stdout", io.StringIO()), \
                 mock.patch.object(stage.sys, "stderr", io.StringIO()):
             result = stage.main()
         return result, json.loads(report.read_text()), output
+
+    def test_recursive_receipt_is_reproducible_across_directories_and_mtimes(self):
+        self.put("index.html", '<a href="guide.md">Guide</a>')
+        self.put("guide.md", "[Evidence](data/nested/proof.json)")
+        self.put("data/nested/proof.json", "π")
+        self.put("unlinked.txt", "private")
+        rc, plan, first = self.run_cli()
+        self.assertEqual((rc, plan["warnings"]), (0, []))
+        raw = (first / "build-receipt.json").read_bytes()
+        receipt = json.loads(raw)
+        manifest = hashlib.sha256()
+        for rel in sorted([*plan["files"], ".nojekyll"]):
+            data = (first / rel).read_bytes()
+            row = [rel, len(data), hashlib.sha256(data).hexdigest()]
+            manifest.update((json.dumps(row, separators=(",", ":")) + "\n").encode())
+        self.assertEqual(receipt, {
+            "schema": "pages-build-receipt-v1", "source_sha": "a" * 40,
+            "staged_files": 4, "staged_raw_bytes": plan["bytes"],
+            "digest_algorithm": "sha256", "staged_digest": manifest.hexdigest(),
+        })
+        for rel in self.tracked:
+            os.utime(self.root / rel, (1000, 1000))
+        with mock.patch.dict(os.environ, GITHUB_SHA="a" * 40):
+            rc, _, second = self.run_cli(name="second", sha=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(raw, (second / "build-receipt.json").read_bytes())
+
+    def test_evidence_changes_digest_without_changing_urls_or_failed_deploy_baseline(self):
+        self.put("index.html", '<a href="/experiments/demo/proof.json?v=1#test">Proof</a>')
+        self.put("packages/demo/package.json", json.dumps({
+            "commands": {"health": "scripts/health.py"}, "evidence": ["experiments/demo/proof.json"]
+        }))
+        self.put("scripts/health.py", "print('healthy')")
+        self.put("experiments/demo/proof.json", '{"value":1}')
+        rc, _, first = self.run_cli()
+        self.assertEqual(rc, 0)
+        baseline = first / "build-receipt.json"
+        original = baseline.read_bytes()
+        summary = self.root.parent / "summary.json"
+        extra = ("--last-successful-receipt", str(baseline), "--summary-out", str(summary))
+        rc, _, _ = self.run_cli(name="unchanged", sha="b" * 40, extra=extra)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(summary.read_text())["vs_last_successful_deploy"], "identical")
+
+        self.put("experiments/demo/proof.json", '{"value":2}')
+        # A failed publish leaves the last successful receipt in place for the retry.
+        for name in ("timeout", "retry"):
+            rc, report, output = self.run_cli(name=name, sha="c" * 40, extra=extra)
+            self.assertEqual((rc, report["warnings"]), (0, []))
+            result = json.loads(summary.read_text())
+            self.assertEqual(result.pop("vs_last_successful_deploy"), "changed")
+            self.assertEqual(result, json.loads((output / "build-receipt.json").read_bytes()))
+            self.assertNotEqual(result["staged_digest"], json.loads(original)["staged_digest"])
+            self.assertEqual(baseline.read_bytes(), original)
+            for rel in self.tracked:
+                self.assertEqual((output / rel).read_bytes(), (self.root / rel).read_bytes())
+
+    def test_git_sha_fallback_and_unavailable_baseline(self):
+        self.put("index.html", "Index")
+        invalid = self.root.parent / "invalid.json"
+        invalid.write_text("broken")
+        with mock.patch.dict(os.environ, GITHUB_SHA=""), \
+                mock.patch.object(stage.subprocess, "check_output", return_value="f" * 40 + "\n") as git:
+            rc, _, output = self.run_cli(sha=None)
+        self.assertEqual(rc, 0)
+        git.assert_called_once_with(["git", "rev-parse", "HEAD"], cwd=self.root, text=True)
+        receipt = json.loads((output / "build-receipt.json").read_text())
+        self.assertEqual(receipt["source_sha"], "f" * 40)
+        for path in (None, invalid, self.root.parent / "absent.json"):
+            self.assertEqual(stage.compare_last_successful_deploy(receipt, path), "unavailable")
+
+    def test_summary_cannot_overwrite_successful_receipt_or_enter_the_site(self):
+        self.put("index.html", "Index")
+        rc, _, site = self.run_cli()
+        self.assertEqual(rc, 0)
+        baseline = site / "build-receipt.json"
+        original = baseline.read_bytes()
+        for path in (baseline, self.root.parent / "next" / "summary.json"):
+            rc, _, output = self.run_cli(name="next", extra=(
+                "--last-successful-receipt", str(baseline), "--summary-out", str(path)))
+            self.assertEqual(rc, 2)
+            self.assertFalse(output.exists())
+            self.assertEqual(baseline.read_bytes(), original)
 
     def test_cli_retains_full_inventory_when_payload_exceeds_limit(self):
         self.put("index.html", '<a href="proof.md">Proof</a>')
@@ -231,6 +318,39 @@ class PagesStaging(unittest.TestCase):
 
 
 class PagesWorkflow(unittest.TestCase):
+    def test_stage_deploy_and_served_are_reported_independently(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pages.yml").read_text()
+        build, deploy = workflow.split("\n  deploy:\n")
+        self.assertIn('--source-sha "${{ github.sha }}"', build)
+        self.assertIn("id: stage\n", build)
+        self.assertIn("steps.stage.outcome", build)
+        self.assertIn("steps.staging.outputs.receipt", build)
+        self.assertIn("pages-summary.json", build)
+        self.assertIn("needs.build.outputs.receipt", deploy)
+        self.assertIn("needs.build.outputs.stage", deploy)
+        self.assertIn("steps.deployment.outcome", deploy)
+        for job in (build, deploy):
+            summary = job.split("if: always()", 1)[1].split("      - name:", 1)[0]
+            self.assertIn("stage: $STAGE", summary)
+            self.assertIn("build-receipt.json", summary)
+            self.assertIn("GITHUB_STEP_SUMMARY", summary)
+            self.assertIn("GITHUB_OUTPUT", summary)
+        self.assertIn("deploy: $DEPLOY", deploy)
+        self.assertIn("served: $served", deploy)
+        self.assertIn("cmp -s", deploy)
+
+    def test_baseline_artifact_is_only_saved_on_deployment_success(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pages.yml").read_text()
+        build, deploy = workflow.split("\n  deploy:\n")
+        self.assertIn("gh run download --name pages-successful-deploy", build)
+        self.assertIn("--last-successful-receipt", build)
+        self.assertEqual(workflow.count("name: pages-successful-deploy"), 1)
+        save = deploy.split("id: deployment", 1)[1].split("      - name:")[-1]
+        self.assertIn("if: ${{ steps.deployment.outcome == 'success' }}", save)
+        self.assertIn("uses: actions/upload-artifact@", save)
+        self.assertIn("name: pages-successful-deploy", save)
+        self.assertIn("path: ${{ runner.temp }}/build-receipt.json", save)
+
     def test_failure_retention_does_not_bypass_publication_gates(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pages.yml").read_text()
         inventory = workflow.split("      - name: Retain the file inventory and historical-link warnings\n", 1)[1]
