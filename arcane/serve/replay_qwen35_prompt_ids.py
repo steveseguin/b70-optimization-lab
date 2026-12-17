@@ -52,6 +52,15 @@ def native_ids(helper, directory, records):
     return out
 
 
+def locate_token(records, length, pos):
+    for index, record in enumerate(records):
+        size = length(record)
+        if pos < size:
+            return {"record": index, "mode": "E" if record[1] else "E0", "record_token_index": pos}
+        pos -= size
+    return None
+
+
 def replay(helper, directory, reference, template, markers, cases):
     staged = []
     for index, (arch, messages, options, thinking) in enumerate(cases):
@@ -89,7 +98,9 @@ def replay(helper, directory, reference, template, markers, cases):
             if first is None:
                 pos = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
                 first = {"case": index, "profile": profile, "token_index": pos,
-                         "arcane_ids": got[pos:pos + 8], "reference_ids": want[pos:pos + 8]}
+                         "arcane_ids": got[pos:pos + 8], "reference_ids": want[pos:pos + 8],
+                         "arcane_record": locate_token(actual, lambda record: len(encoded[record]), pos),
+                         "reference_record": locate_token(expected, lambda record: len(hf(*record)), pos)}
         if profile == "official_trim":
             bucket = flat_counts["literal_special_marker" if literal else "plain"]
             bucket["total"] += 1
