@@ -152,6 +152,10 @@ jobs:
         working-directory: arcane
         timeout-minutes: 2
         run: python3 -B tests/test_mla_moe_prefill_scope.py
+      - name: Test MLA prompt lookup parity with CPU sanitizers
+        working-directory: arcane
+        timeout-minutes: 3
+        run: python3 -B tests/test_mla_w22a_issue307_lookup_parity_cpu.py
       - name: Test PTQ1 fast kernels with CPU collectives
         working-directory: arcane
         timeout-minutes: 2
