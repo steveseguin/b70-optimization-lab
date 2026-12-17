@@ -86,7 +86,50 @@
     }
   },
   "live_6x_b70_ep6": {
-    "model": "DeepSeek-V4.1-Flash-1214 (GSQ-RCO-IQ2_XXS + DSpark-1214)",
+    "model": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "checkpoint_provenance": {
+      "hf_repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "hf_commit": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "matched_against_w22h": true,
+      "launch_args": "--model /mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf --ple /mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file --draft /mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf --spec 5 --cards 0,1,2,3,4,5 --ctx 32768 --kv f16",
+      "target_shards": [
+        {
+          "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+          "bytes": 5782365,
+          "sha256": "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0"
+        },
+        {
+          "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+          "bytes": 49955898528,
+          "lfs_sha256": "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0"
+        },
+        {
+          "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+          "bytes": 49950677152,
+          "lfs_sha256": "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993"
+        },
+        {
+          "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+          "bytes": 48971472032,
+          "lfs_sha256": "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0"
+        },
+        {
+          "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+          "bytes": 16419623840,
+          "lfs_sha256": "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773"
+        }
+      ],
+      "engram_sidecar": {
+        "path": "engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+        "bytes": 202758032592,
+        "lfs_sha256": "74c016d8a6e0a60c42691bf811750b8de39001e46262bd93334d692270ebbb80"
+      },
+      "drafter": {
+        "path": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+        "bytes": 7976914912,
+        "lfs_sha256": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887"
+      }
+    },
     "total_new_gpu_faults": 0,
     "lossless_p4096_profiled": {
       "ms": 13883.31,

@@ -171,6 +171,9 @@ class FixtureTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.notes = self.root / NOTES
         self.notes.mkdir(parents=True)
+        self.catalog = self.root / "cli/b70_cli/catalog.py"
+        self.catalog.parent.mkdir(parents=True)
+        self.catalog.write_text('B70_RUNTIME_RELEASE = {"version": "v1.6-universal"}\n')
         for version in ("v1.6-sweep", "v1.7a-7tu"):
             source = next((ROOT / NOTES).glob(f"arcane-{version}*-receipts.json"))
             shutil.copyfile(source, self.notes / source.name)
@@ -336,6 +339,40 @@ class FixtureTests(unittest.TestCase):
         self.assertIn("Wave-16Z", result.stderr)
         self.assertIn("9999", result.stderr)
         self.run_cli(GATE, "--strict", code=1)
+
+    def test_managed_bundle_version_is_independent_of_release_sweep(self):
+        self.catalog.write_text(
+            'B70_RUNTIME_RELEASE = {"version": "v1.8-universal", "asset_url": f"{undefined}"}\n'
+        )
+        self.page.write_text(
+            "Download Arcane v1.8-universal\n"
+            "Arcane v1.8 via b70 pull --engine-only\n"
+            "Arcane v1.6-universal single-user benchmark\n"
+            "Release · Arcane v1.6\n"
+            "<title>Arcane v1.6 for Intel Arc Pro B70 — neural.download</title>\n"
+            "Earlier Arcane v1.4-universal bundle\n"
+            "Latest Arcane v1.7a · Wave-17A\n",
+            encoding="utf-8",
+        )
+        self.run_cli(SYNC, "--write")
+        self.run_cli(GATE, "--strict")
+        text = self.page.read_text(encoding="utf-8")
+        self.page.write_text(text + "Download Arcane v1.6-universal\n", encoding="utf-8")
+        result = self.run_cli(GATE, "--strict", code=1)
+        self.assertIn("check Arcane v1.6, expected v1.8", result.stderr)
+        self.catalog.write_text('B70_RUNTIME_RELEASE = {"version": "v1.6-universal"}\n')
+        self.page.write_text("Download Arcane v1.6-universal\n")
+        self.run_cli(GATE, "--strict")
+
+    def test_invalid_runtime_catalog_does_not_fall_back_to_sweep(self):
+        self.run_cli(SYNC, "--write")
+        for source in ('B70_RUNTIME_RELEASE = {"version": host_version}',
+                       'B70_RUNTIME_RELEASE = {"version": "unversioned"}',
+                       'B70_RUNTIME_RELEASE = {"version": "v1.8", "version": "v3.0"}'):
+            with self.subTest(source=source):
+                self.catalog.write_text(source)
+                self.assertIn("expected one literal B70_RUNTIME_RELEASE version",
+                              self.run_cli(GATE, code=1).stderr)
 
     def test_static_release_metrics(self):
         row = ('<tr data-release="xebit4-4"><td>4×</td><td>1,285.5</td>'

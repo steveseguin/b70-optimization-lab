@@ -332,6 +332,37 @@ jobs:
             "$RUNNER_TEMP/test_dsv41_w22i_mla_host"
             B70_DSV41_LOSSLESS_MLA_W22I=0 "$RUNNER_TEMP/test_dsv41_w22i_mla_host"
           fi
+      - name: Test DeepSeek-V4.1-Flash 0-ULP Wave-22J MoE prefill gates on CPU
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_dsv41_w22j_moe_prefill_gpu.py
+          else
+            echo "SKIPPED Wave-22J MoE prefill sycl syntax checks (oneAPI unavailable). Running host policy check with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+              -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm \
+              -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
+              -Iarcane/src/models \
+              arcane/tests/test_dsv41_w22j_moe_prefill_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_w22j_moe_host"
+            "$RUNNER_TEMP/test_dsv41_w22j_moe_host"
+            B70_DSV41_LOSSLESS_HITS_W22J=0 "$RUNNER_TEMP/test_dsv41_w22j_moe_host"
+          fi
+      - name: Test DeepSeek-V4.1-Flash 0-ULP Wave-22J Q6_K decode gates on CPU
+        timeout-minutes: 2
+        run: |
+          if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx && -w /mnt/fast-ai/tmp ]]; then
+            python3 -B arcane/tests/test_dsv41_w22j_q6k_decode_gpu.py
+          else
+            echo "SKIPPED Wave-22J Q6K decode sycl syntax checks (oneAPI unavailable). Running host policy check with g++."
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY=1 \
+              -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+              -Iarcane/include/kernels/moe -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm \
+              -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/quant -Iarcane/include/kernels/sampling \
+              arcane/tests/test_dsv41_w22j_q6k_decode_gpu.cpp -o "$RUNNER_TEMP/test_dsv41_w22j_q6k_host"
+            "$RUNNER_TEMP/test_dsv41_w22j_q6k_host"
+            B70_DSV41_LOSSLESS_Q6K_DEC_W22J=0 "$RUNNER_TEMP/test_dsv41_w22j_q6k_host"
+          fi
       - name: Test Dense TP > n_kv_heads KV-head replication on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dense_tp_kv_replicate_cpu.py

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI — neural.download</title>
-<meta name="description" content="Download Arcane v2.0 and the b70 CLI for Intel Arc Pro B70 on Linux. Compare release benchmarks with newer lab results and set up image, video and speech input.">
+<meta name="description" content="Download the current Arcane bundle and the b70 CLI for Intel Arc Pro B70 on Linux. Compare release benchmarks with newer lab results and set up image, video and speech input.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -16,7 +16,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/downloads.html">
 <meta property="og:title" content="Download &amp; Run — Prebuilt Intel Arc Pro B70 Engines &amp; b70 CLI">
-<meta property="og:description" content="Download Arcane v2.0 and the b70 CLI for Intel Arc Pro B70 on Linux. Compare release benchmarks with newer lab results and set up image, video and speech input.">
+<meta property="og:description" content="Download the current Arcane bundle and the b70 CLI for Intel Arc Pro B70 on Linux. Compare release benchmarks with newer lab results and set up image, video and speech input.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@xyster">
@@ -461,8 +461,8 @@
       <span class="s">Pages allocated as the prompt grows · <a href="#context">Context checks</a></span>
     </div>
     <div class="dl-stat">
-      <span class="k">Arcane v2.0 · BMG-G31</span>
-      <span class="v">56.0 MiB</span>
+      <span class="k">Arcane v2.1 · BMG-G31</span>
+      <span class="v">61.0 MiB</span>
       <span class="s">Engine and runtime libraries · <a href="#universal-release">Download &amp; verify</a></span>
     </div>
   </div>
@@ -728,8 +728,8 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
       <div id="lab-update">
         <!-- ARCANE_LIVE_DATA:headline -->
         <p class="lab-check">
-          <strong>Source build · Wave 22I</strong>
-          <a href="docs/release-notes/arcane-v2.2i-deepseek41-1214-mla-v3-q6k-wg16-487-receipts.json">Lab measurements</a>
+          <strong>Source build · Wave 22J</strong>
+          <a href="docs/release-notes/arcane-v2.2j-deepseek41-1214-hot12-wg16-q6k-dec-485-receipts.json">Lab measurements</a>
         </p>
         <!-- /ARCANE_LIVE_DATA:headline -->
       </div>
@@ -849,7 +849,7 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
 
   <section id="multimodal">
     <h2>4. Images, video &amp; audio</h2>
-    <p><strong>Arcane v2.0 includes the full multimodal runtime, ViT, ASR, and GPU TTS helpers</strong> out of the box via <code>b70 pull --engine-only</code>. To test a custom source build instead, stage its <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/scripts/make-release.sh">tarball</a> with <code>b70 pull --engine-only --tarball /path/to/arcane.tar.gz</code> and set <code>B70_ENGINE_DIR</code> before starting the server.</p>
+    <p><strong>The current universal bundle includes the multimodal runtime, ViT, ASR, and GPU TTS helpers</strong> out of the box via <code>b70 pull --engine-only</code>. To test a custom source build instead, stage its <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/scripts/make-release.sh">tarball</a> with <code>b70 pull --engine-only --tarball /path/to/arcane.tar.gz</code> and set <code>B70_ENGINE_DIR</code> before starting the server.</p>
     <div class="axis-grid">
       <div class="axis-card">
         <h3>Images</h3>
@@ -911,7 +911,7 @@ b70 ui</pre>
 
 <footer class="site-footer"><div class="wrap">
   <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
-  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.2i · Wave-22I · 2026-12-17 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.2j · Wave-22J · 2026-12-17 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 
 <script>

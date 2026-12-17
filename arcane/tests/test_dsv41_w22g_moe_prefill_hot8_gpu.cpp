@@ -417,7 +417,8 @@ struct Bufs {
 uint32_t last_hot_groups(sycl::queue& q, bool down8) {
     const auto& c = pd::cache(q);
     const auto& plan = c.plans[c.last_slot];
-    return (down8 ? plan.down8 : plan.gate_up).buckets[uint8_t(pd::Bucket::hot)].count;
+    const auto& view = (down8 && plan.has_down8) ? plan.down8 : plan.gate_up;
+    return view.buckets[uint8_t(pd::Bucket::hot)].count;
 }
 
 int parity_case(sycl::queue& q, uint32_t type, const Banks& b, const Bufs& u, const std::vector<Hit>& hits, int M,
@@ -444,7 +445,8 @@ int parity_case(sycl::queue& q, uint32_t type, const Banks& b, const Bufs& u, co
     auto& c = pd::cache(q);
     q.memset(u.got_act, 0xff, na * sizeof(float));
     gate_arm(q, type, b, u.x, u.got_act, hits, M, 0);
-    require(c.plans[c.last_slot].gate_hot == fast::prefill_hot_max(type, fast::Pass::gate_up), "public gate hot max");
+    require(c.plans[c.last_slot].gate_hot == fast::prefill_effective_hot_max(type, fast::Pass::gate_up),
+            "public gate hot max");
     const uint64_t uploads = c.upload_count, reuses = c.down_reuse_count;
     q.memset(u.got_out, 0xff, no * sizeof(float));
     down_arm(q, type, b, u.got_act, u.got_out, hits, 0);

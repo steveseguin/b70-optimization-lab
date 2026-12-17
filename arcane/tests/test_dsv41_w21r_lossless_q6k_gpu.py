@@ -45,7 +45,7 @@ class Wave21RLosslessQ6K(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.exe = self.root / "q6k"
-        self.env = dict(os.environ, TMPDIR=tmp.name)
+        self.env = dict(os.environ, TMPDIR=tmp.name, B70_DSV41_LOSSLESS_Q6K_DEC_W22J="0")
 
     def run_out(self, *cmd, timeout=300):
         run = subprocess.run(cmd, cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE,

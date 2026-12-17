@@ -9,6 +9,7 @@ refer to a release older than the newest development receipt.
 from __future__ import annotations
 
 import argparse
+import ast
 import html
 from pathlib import Path
 import re
@@ -116,6 +117,35 @@ LATEST = re.compile(r"\b(?:latest|current|newest)\b", re.I)
 HISTORY = re.compile(r"\b(?:earlier|previous|historical|archive[ds]?|legacy|before)\b", re.I)
 
 
+RUNTIME_CATALOG = Path("cli/b70_cli/catalog.py")
+BUNDLE = re.compile(r"(?<![\w.])(?:bundle|download|shipped|tarball)\b|\bb70\s+pull\b.*--engine-only", re.I)
+BENCHMARK = re.compile(r"\b(?:benchmarks?|single-user|sweep)\b", re.I)
+UNIVERSAL = re.compile(r"\buniversal\b", re.I)
+RELEASE = re.compile(r"\brelease\b", re.I)
+
+
+def managed_bundle_version(root):
+    # Read the one literal the installer uses without importing the CLI or
+    # evaluating the expression-valued URLs beside it.
+    path = root / RUNTIME_CATALOG
+    try:
+        catalog = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError as exc:
+        raise ValueError(f"{RUNTIME_CATALOG}: invalid catalog syntax") from exc
+    entries = [node.value for node in catalog.body if isinstance(node, ast.Assign)
+               and any(isinstance(target, ast.Name) and target.id == "B70_RUNTIME_RELEASE"
+                       for target in node.targets)]
+    if len(entries) == 1 and isinstance(entries[0], ast.Dict):
+        entry = entries[0]
+        versions = [value for key, value in zip(entry.keys, entry.values)
+                    if isinstance(key, ast.Constant) and key.value == "version"]
+        if len(versions) == 1 and isinstance(versions[0], ast.Constant):
+            version = versions[0].value
+            if isinstance(version, str) and (match := re.fullmatch(r"(v\d+\.\d+[a-z]*)(?:-universal)?", version, re.I)):
+                return match[1].lower()
+    raise ValueError(f"{RUNTIME_CATALOG}: expected one literal B70_RUNTIME_RELEASE version")
+
+
 def headline_blocks(text, rates):
     # The index and downloads hero have multi-line, script-free summaries.
     for block in re.findall(r'<tr\b[^>]*>.*?</tr>|<div class="dl-stat[^"]*">.*?</div>', text, re.S):
@@ -139,7 +169,7 @@ def headline_blocks(text, rates):
                 yield f"{key} decode headline {match[1]} disagrees with receipt ({expected})"
 
 
-def prose(text, rates, manifest):
+def prose(text, rates, manifest, bundle):
     release = manifest["release"]["version"]
     latest = manifest["version"]
     # Ignore URLs, old release links, arbitrary scripts and receipt filenames.
@@ -149,12 +179,19 @@ def prose(text, rates, manifest):
         if HISTORY.search(line):
             continue
         if "download" in line.lower() and (old := re.search(r"b70-runtime-v[\w.]+-universal", line)):
-            yield f"line {number}: download refers to {old[0]}, current release sweep is Arcane {release}"
+            yield f"line {number}: download refers to {old[0]}, current managed bundle is Arcane {bundle}"
         current = LATEST.search(line)
+        if BUNDLE.search(line):
+            valid = {bundle}
+        elif UNIVERSAL.search(line):
+            # A universal-labelled benchmark can describe an older sweep.
+            valid = {release, bundle} if BENCHMARK.search(line) else {bundle}
+        elif RELEASE.search(line):
+            valid = {release}
+        else:
+            valid = {latest} if current else {latest, release, bundle}
         for match in VERSION.finditer(line):
             version = match[1].lower()
-            is_bundle = re.search(r"\b(?:bundle|download|release|universal)\b", line, re.I)
-            valid = {release} if is_bundle else ({latest} if current else {latest, release})
             if version not in valid:
                 yield f"line {number}: check Arcane {version}, expected {' or '.join(sorted(valid))}"
         if current and (tag := WAVE.search(line)):
@@ -182,6 +219,7 @@ def check(root):
         errors.append(f"{sync.MANIFEST} missing or stale. Expected {manifest['version']} "
                       f"{manifest['wave']} from {manifest['latest_receipt']}")
     rates = release_rates(manifest)
+    bundle = managed_bundle_version(root)
     for name in sync.PAGES:
         path = root / name
         if not path.exists():
@@ -192,7 +230,7 @@ def check(root):
         errors.extend(f"{name}: {issue}" for issue in labelled_rows(text, rates, manifest))
         warnings.extend(f"{name}: {issue}" for issue in headline_blocks(text, rates))
         warnings.extend(f"{name}: {issue}" for issue in markdown_table(text, rates))
-        warnings.extend(f"{name}: {issue}" for issue in prose(text, rates, manifest))
+        warnings.extend(f"{name}: {issue}" for issue in prose(text, rates, manifest, bundle))
     if changes:
         errors.append("Regenerate with python3 -B tools/sync_arcane_site_data.py --write")
     return manifest, errors, warnings

@@ -599,6 +599,47 @@ inline constexpr int prefill_hot_max(uint32_t wtype, Pass pass, bool hot8_env) n
 inline int prefill_hot_max(uint32_t wtype, Pass pass) noexcept {
     return prefill_hot_max(wtype, pass, prefill_hot8_env_enabled());
 }
+
+// Wave-22J: WG_SG=16 (256 work-items) hot8 (5..8) and hot12 (9..12 where SlmHot12 <= 16 KiB).
+inline constexpr int kPrefillHot12Max = 12;
+inline constexpr size_t prefill_w22j_grid_bytes(uint32_t wtype) noexcept {
+    switch (wtype) {
+        case GGML_IQ1_M:
+        case GGML_IQ1_S:   return 2048u * sizeof(uint16_t);  // 4096 B
+        case GGML_IQ2_XXS: return 256u * sizeof(uint64_t);   // 2048 B
+        case GGML_IQ2_XS:  return 512u * sizeof(uint64_t);   // 4096 B
+        case GGML_IQ2_S:   return 1024u * sizeof(uint64_t);  // 8192 B
+        case GGML_IQ3_XXS: return 256u * sizeof(uint32_t);   // 1024 B
+        default:           return 65536u;
+    }
+}
+inline constexpr bool prefill_w22j_hot12_fits(uint32_t wtype) noexcept {
+    return size_t(kPrefillHot12Max) * 256u * sizeof(float) + prefill_w22j_grid_bytes(wtype) <= 16384u;
+}
+inline bool prefill_w22j_env_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("B70_DSV41_LOSSLESS_HITS_W22J");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+inline constexpr bool prefill_w22j_wg16_eligible(uint32_t wtype, Pass pass) noexcept {
+    if (!prefill_hot8_eligible(wtype, pass)) return false;
+    return supported_format(wtype);
+}
+inline constexpr bool prefill_w22j_hot12_eligible(uint32_t wtype, Pass pass) noexcept {
+    return prefill_w22j_wg16_eligible(wtype, pass) && prefill_w22j_hot12_fits(wtype);
+}
+inline constexpr int prefill_w22j_hot_max(uint32_t wtype, Pass pass, bool hot8_env, bool w22j_env) noexcept {
+    if (!hot8_env) return kPrefillHot4Max;
+    if (!w22j_env || !prefill_w22j_wg16_eligible(wtype, pass)) return prefill_hot_max(wtype, pass, true);
+    return prefill_w22j_hot12_eligible(wtype, pass) ? kPrefillHot12Max : kPrefillHot8Max;
+}
+inline int prefill_effective_hot_max(uint32_t wtype, Pass pass) noexcept {
+    return prefill_w22j_hot_max(wtype, pass, prefill_hot8_env_enabled(), prefill_w22j_env_enabled());
+}
+static_assert(!prefill_w22j_hot12_fits(GGML_IQ2_S) && prefill_w22j_hot12_fits(GGML_IQ2_XXS) &&
+              prefill_w22j_hot12_fits(GGML_IQ3_XXS));
 static_assert(!prefill_hot8_eligible(GGML_Q2_K, Pass::gate_up) && !prefill_hot8_eligible(GGML_Q2_K, Pass::down));
 static_assert(prefill_hot_max(GGML_IQ2_XXS, Pass::gate_up, false) == kPrefillHot4Max &&
               prefill_hot_max(GGML_IQ2_XXS, Pass::down, false) == kPrefillHot4Max);
@@ -627,15 +668,17 @@ struct BucketRange {
 struct PassPlan {
     size_t group_offset = 0;
     std::array<BucketRange, 3> buckets{};
+    BucketRange hot12{};
     uint32_t n_groups = 0;
 };
 struct SlotPlan {
     PassPlan gate_up;
     PassPlan down;          // shipped max=4 down view
-    PassPlan down8;         // Wave-22G max=8 down view, valid only when has_down8
+    PassPlan down8;         // 4th view: hot_max = down_extra_hot (8 or 12), valid when has_down8
     size_t hit_offset = 0;
     size_t bytes = 0;
     int gate_hot = 4;       // hot max the gate_up view was built with
+    int down_extra_hot = 0; // hot max stored in down8 (0 if !has_down8)
     bool has_down8 = false;
 };
 
@@ -655,8 +698,12 @@ inline constexpr Bucket bucket_of(int count) noexcept {
     return count >= 5 ? Bucket::hot : (count >= 2 ? Bucket::medium : Bucket::single);
 }
 
+inline constexpr uint8_t bucket_code(int count) noexcept {
+    return count >= 9 ? 3u : uint8_t(bucket_of(count));
+}
+
 // Consecutive group sizes carved from one expert's run of n hits. hot_max=4 is the shipped
-// split; with hot_max=8 a tail shorter than 5 is balanced against the previous group.
+// split; with hot_max=8/12 a tail shorter than 5 is balanced against the previous group.
 template<class Emit>
 inline void split_run(int n, int hot_max, Emit&& emit) {
     for (int at = 0; at < n;) {
@@ -673,7 +720,7 @@ inline void split_run(int n, int hot_max, Emit&& emit) {
 // slot of kMetaBytes. Hit::hit_slot preserves the original row, including exact duplicate hits.
 inline void build_plan(SlotPlan& plan, uint8_t* h_slot, const dsv41_ep::EpRankHit* src, int n_hits,
                        int gate_hot, bool want_down8, std::vector<uint16_t>& order,
-                       std::vector<Group>& scratch) {
+                       std::vector<Group>& scratch, int down_extra_hot = 0) {
     std::array<int, 64> counts{};
     for (int i = 0; i < n_hits; ++i) ++counts[size_t(src[i].local_expert)];
     std::array<int, 64> cursor{};
@@ -686,10 +733,12 @@ inline void build_plan(SlotPlan& plan, uint8_t* h_slot, const dsv41_ep::EpRankHi
     for (int i = 0; i < n_hits; ++i)
         order[size_t(cursor[size_t(src[i].local_expert)]++)] = uint16_t(i);
 
+    const int extra = down_extra_hot > 0 ? down_extra_hot : (want_down8 ? kPrefillHot8Max : 0);
     plan.hit_offset = 2 * size_t(n_hits) * sizeof(Group);
     plan.bytes = plan.hit_offset + size_t(n_hits) * sizeof(Hit);
     plan.gate_hot = gate_hot;
-    plan.has_down8 = want_down8 && n_hits <= kMaxDown8Hits;
+    plan.has_down8 = extra > kDownHotMax && n_hits <= kMaxDown8Hits;
+    plan.down_extra_hot = plan.has_down8 ? extra : 0;
     auto* sorted_hits = reinterpret_cast<Hit*>(h_slot + plan.hit_offset);
     for (int i = 0; i < n_hits; ++i) {
         const int original = order[size_t(i)];
@@ -707,7 +756,7 @@ inline void build_plan(SlotPlan& plan, uint8_t* h_slot, const dsv41_ep::EpRankHi
             while (end < n_hits && src[order[size_t(end)]].local_expert == expert) ++end;
             split_run(end - first, hot_max, [&](int at, int count) {
                 scratch.push_back(Group{uint16_t(expert), uint16_t(first + at), uint8_t(count),
-                                        {uint8_t(bucket_of(count)), 0, 0}});
+                                        {bucket_code(count), 0, 0}});
             });
             first = end;
         }
@@ -721,12 +770,18 @@ inline void build_plan(SlotPlan& plan, uint8_t* h_slot, const dsv41_ep::EpRankHi
                 ++range.count;
             }
         }
+        pass.hot12.first = pass.n_groups;
+        for (const Group& g : scratch) {
+            if (g.reserved[0] != 3u) continue;
+            dst[pass.n_groups++] = g;
+            ++pass.hot12.count;
+        }
     };
     build_pass(plan.gate_up, gate_hot, 0);
     build_pass(plan.down, kDownHotMax, size_t(n_hits) * sizeof(Group));
     plan.down8 = PassPlan{};
     if (plan.has_down8) {
-        build_pass(plan.down8, kPrefillHot8Max, plan.bytes);
+        build_pass(plan.down8, plan.down_extra_hot, plan.bytes);
         plan.bytes += size_t(n_hits) * sizeof(Group);
     }
 }
@@ -810,9 +865,10 @@ inline uint64_t hits_digest(const dsv41_ep::EpRankHit* hits, int n_hits) noexcep
 }
 
 inline SlotPlan& make_plan(CacheEntry& c, size_t slot, const dsv41_ep::EpRankHit* src, int n_hits,
-                           int gate_hot = kGateHotMax, bool want_down8 = false) {
+                           int gate_hot = kGateHotMax, bool want_down8 = false, int down_extra_hot = 0) {
     SlotPlan& plan = c.plans[slot];
-    build_plan(plan, c.host_ring + slot * kMetaBytes, src, n_hits, gate_hot, want_down8, c.order, c.group_scratch);
+    build_plan(plan, c.host_ring + slot * kMetaBytes, src, n_hits, gate_hot, want_down8, c.order, c.group_scratch,
+               down_extra_hot);
     return plan;
 }
 
@@ -1331,12 +1387,12 @@ struct PrefillDownHot8Kernel : HitKernelProperties {
 
 inline SlotPlan& upload_plan(CacheEntry& c, sycl::queue& q, size_t slot,
                              const dsv41_ep::EpRankHit* hits, int n_hits, uint64_t digest,
-                             int gate_hot = kGateHotMax, bool want_down8 = false) {
+                             int gate_hot = kGateHotMax, bool want_down8 = false, int down_extra_hot = 0) {
     if (c.pending[slot]) {
         c.ev_k[slot].wait_and_throw();
         c.pending[slot] = false;
     }
-    SlotPlan& plan = make_plan(c, slot, hits, n_hits, gate_hot, want_down8);
+    SlotPlan& plan = make_plan(c, slot, hits, n_hits, gate_hot, want_down8, down_extra_hot);
     const size_t offset = slot * kMetaBytes;
     c.ev_k[slot] = q.memcpy(c.meta_ring + offset, c.host_ring + offset, plan.bytes);
     c.pending[slot] = true;
@@ -1350,6 +1406,126 @@ inline SlotPlan& upload_plan(CacheEntry& c, sycl::queue& q, size_t slot,
     c.last_valid = true;
     return plan;
 }
+
+// Wave-22J: WG_SG=16 (256 work-items) hot8 (5..8) and hot12 (9..12) kernels sharing
+// visit_slot / decode_part / hot8_block for bit-exact 0-ULP output.
+template<uint32_t T, int CMAX>
+struct SlmHotW22J {
+    alignas(64) float x[CMAX][256];
+    typename Grid<T>::Type grid[Grid<T>::N];
+};
+
+static_assert(sizeof(typename Grid<GGML_IQ1_M>::Type) * Grid<GGML_IQ1_M>::N == prefill_w22j_grid_bytes(GGML_IQ1_M) &&
+              sizeof(typename Grid<GGML_IQ1_S>::Type) * Grid<GGML_IQ1_S>::N == prefill_w22j_grid_bytes(GGML_IQ1_S) &&
+              sizeof(typename Grid<GGML_IQ2_XXS>::Type) * Grid<GGML_IQ2_XXS>::N == prefill_w22j_grid_bytes(GGML_IQ2_XXS) &&
+              sizeof(typename Grid<GGML_IQ2_XS>::Type) * Grid<GGML_IQ2_XS>::N == prefill_w22j_grid_bytes(GGML_IQ2_XS) &&
+              sizeof(typename Grid<GGML_IQ2_S>::Type) * Grid<GGML_IQ2_S>::N == prefill_w22j_grid_bytes(GGML_IQ2_S) &&
+              sizeof(typename Grid<GGML_IQ3_XXS>::Type) * Grid<GGML_IQ3_XXS>::N == prefill_w22j_grid_bytes(GGML_IQ3_XXS));
+
+template<uint32_t T, bool GATE, int R, int WGSG, int CMIN, int CMAX>
+struct PrefillHotW22JKernel : HitKernelProperties {
+    static constexpr int ROWS = GATE ? 2304 : 5120;
+    static constexpr int KD = GATE ? 5120 : 2304;
+    static constexpr int NB = KD / 256;
+    static constexpr int NM = GATE ? 2 * R : R;
+    static constexpr int NT = WGSG * 16;
+    using S = SlmHotW22J<T, CMAX>;
+    static_assert(NT == 256 && R >= 1 && NM >= 1 && CMIN >= 5 && CMAX >= CMIN && sizeof(S) <= 16384);
+
+    const uint8_t* W0;
+    const uint8_t* W1;
+    size_t eb0, eb1;
+    const float* src;
+    float* out;
+    const Group* groups;
+    const Hit* hits;
+    float clamp_limit;
+    size_t rb, wgs_per_group;
+    const DeviceLut* lut;
+    const uint16_t* packed;
+
+    template<int Cnt>
+    [[gnu::always_inline]] void run(sycl::nd_item<1> it, const Group& g, S& slm, int row0, bool active) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int tid = int(it.get_local_linear_id());
+        const size_t le = g.local_expert;
+        int off[Cnt];
+        #pragma unroll
+        for (int c = 0; c < Cnt; ++c) {
+            const Hit h = hits[g.first + c];
+            off[c] = (GATE ? int(h.token_idx) : int(h.hit_slot)) * KD;
+        }
+        const int row_safe = active ? row0 : 0;
+        const float* sxl = &slm.x[0][lane];
+        const int s0 = (tid & 15) * 16 + (tid >> 4);
+        float acc[Cnt][NM] = {};
+        for (int b = 0; b < NB; ++b) {
+            const int k0 = b * 256;
+            if (b > 0) sycl::group_barrier(it.get_group());
+            #pragma unroll
+            for (int c = 0; c < Cnt; ++c) slm.x[c][s0] = src[off[c] + k0 + tid];
+            sycl::group_barrier(it.get_group());
+            if (active) {
+                const size_t off_b = size_t(b) * dsv41_hits_detail::hits_block_bytes(T);
+                const uint8_t* rows[NM];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if constexpr (GATE) {
+                        rows[2 * r] = W0 + le * eb0 + size_t(row_safe + r) * rb + off_b;
+                        rows[2 * r + 1] = W1 + le * eb1 + size_t(row_safe + r) * rb + off_b;
+                    } else {
+                        rows[r] = W0 + le * eb0 + size_t(row_safe + r) * rb + off_b;
+                    }
+                }
+                hot8_block<T, Cnt, NM>(lut, slm.grid, lane, rows, sxl, acc);
+            }
+        }
+        if (!active) return;
+        #pragma unroll
+        for (int c = 0; c < Cnt; ++c) {
+            const Hit h = hits[g.first + c];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if constexpr (GATE) {
+                    const float gv = sycl::reduce_over_group(sg, acc[c][2 * r], sycl::plus<float>());
+                    const float uv = sycl::reduce_over_group(sg, acc[c][2 * r + 1], sycl::plus<float>());
+                    if (lane == 0 && row0 + r < ROWS) {
+                        const float gg = sycl::fmin(gv, clamp_limit);
+                        const float uu = sycl::fmax(-clamp_limit, sycl::fmin(uv, clamp_limit));
+                        out[size_t(h.hit_slot) * ROWS + row0 + r] = (gg / (1.0f + sycl::exp(-gg))) * uu;
+                    }
+                } else {
+                    const float dv = sycl::reduce_over_group(sg, acc[c][r], sycl::plus<float>());
+                    if (lane == 0 && row0 + r < ROWS) out[size_t(h.hit_slot) * ROWS + row0 + r] = dv * h.weight;
+                }
+            }
+        }
+    }
+
+    template<int C>
+    [[gnu::always_inline]] void dispatch(sycl::nd_item<1> it, const Group& g, S& slm, int row0, bool active) const {
+        if constexpr (C < CMAX) {
+            if (g.count == C) { run<C>(it, g, slm, row0, active); return; }
+            dispatch<C + 1>(it, g, slm, row0, active);
+        } else {
+            run<CMAX>(it, g, slm, row0, active);
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t wg = it.get_group(0);
+        const int row0 = int((wg % wgs_per_group) * WGSG + sg.get_group_linear_id()) * R;
+        const bool active = row0 < ROWS;
+        const Group g = groups[wg / wgs_per_group];
+        auto& slm = *sycl::ext::oneapi::group_local_memory_for_overwrite<S>(it.get_group());
+        const int tid = int(it.get_local_linear_id());
+        const auto* gsrc = Grid<T>::global(lut, packed);
+        for (int i = tid; i < Grid<T>::N; i += NT) slm.grid[i] = gsrc[i];
+        dispatch<CMIN>(it, g, slm, row0, active);
+    }
+};
 
 // Wave-22G hot8 rows per subgroup: gate_up decodes gate+up of R rows (2R weight rows per x read),
 // down decodes R rows. The pass is bound by SLM x reads, so each read must feed 4 weight rows like
@@ -1366,7 +1542,7 @@ template<uint32_t T, bool AllHot8 = false, int HotR = 0>
 inline void launch_gate_buckets(sycl::queue& q, const uint8_t* W_gate, size_t exp_bytes_gate,
     const uint8_t* W_up, size_t exp_bytes_up, const float* X, float* act_out, const CacheEntry& c,
     size_t slot, const SlotPlan& plan, size_t rb, float clamp_limit, const DeviceLut* lut,
-    const uint16_t* packed, sycl::event& last) {
+    const uint16_t* packed, sycl::event& last, bool w22j = false) {
     const Hit* d_hits = device_hits(c, slot, plan);
     const Group* d_groups = device_groups(c, slot, plan.gate_up);
     auto launch = [&]<int MaxCnt, int R>(Bucket bucket) {
@@ -1377,9 +1553,28 @@ inline void launch_gate_buckets(sycl::queue& q, const uint8_t* W_gate, size_t ex
             PrefillGateUpKernel<T, MaxCnt, R>{{}, W_gate, W_up, exp_bytes_gate, exp_bytes_up,
                 X, act_out, d_groups + range.first, d_hits, clamp_limit, layout, lut, packed});
     };
+    const BucketRange hot12 = plan.gate_up.hot12;
+    if (hot12.count) {
+        if constexpr (prefill_w22j_hot12_eligible(T, Pass::gate_up)) {
+            if (!w22j) throw std::logic_error("DSV41 prefill gate_up hot12 requested with w22j disabled");
+            constexpr size_t wpg = 2304 / (16 * 2);
+            last = q.parallel_for(sycl::nd_range<1>(wpg * size_t(hot12.count) * 256, 256),
+                PrefillHotW22JKernel<T, true, 2, 16, 9, kPrefillHot12Max>{{}, W_gate, W_up, exp_bytes_gate,
+                    exp_bytes_up, X, act_out, d_groups + hot12.first, d_hits, clamp_limit, rb, wpg, lut, packed});
+        } else {
+            throw std::logic_error("DSV41 prefill gate_up hot12 without kernel");
+        }
+    }
     const BucketRange hot = plan.gate_up.buckets[uint8_t(Bucket::hot)];
     if (hot.count) {
-        if constexpr (AllHot8 || prefill_hot8_eligible(T, Pass::gate_up)) {
+        if (w22j && prefill_w22j_wg16_eligible(T, Pass::gate_up)) {
+            if constexpr (prefill_w22j_wg16_eligible(T, Pass::gate_up)) {
+                constexpr size_t wpg = 2304 / (16 * 2);
+                last = q.parallel_for(sycl::nd_range<1>(wpg * size_t(hot.count) * 256, 256),
+                    PrefillHotW22JKernel<T, true, 2, 16, 5, kPrefillHot8Max>{{}, W_gate, W_up, exp_bytes_gate,
+                        exp_bytes_up, X, act_out, d_groups + hot.first, d_hits, clamp_limit, rb, wpg, lut, packed});
+            }
+        } else if constexpr (AllHot8 || prefill_hot8_eligible(T, Pass::gate_up)) {
             constexpr int R = HotR ? HotR : hot8_rows(T, Pass::gate_up);
             const Layout layout(rb, 2304, int(hot.count), R);
             last = b70::dsv41_lossless_hits_mr::detail::launch_nd(q, layout.jobs,
@@ -1397,7 +1592,8 @@ inline void launch_gate_buckets(sycl::queue& q, const uint8_t* W_gate, size_t ex
 template<uint32_t T, bool AllHot8 = false, int HotR = 0>
 inline void launch_down_buckets(sycl::queue& q, const uint8_t* W_down, size_t exp_bytes_down,
     const float* act_in, float* out, const CacheEntry& c, size_t slot, const SlotPlan& plan,
-    const PassPlan& view, size_t rb, const DeviceLut* lut, const uint16_t* packed, sycl::event& last) {
+    const PassPlan& view, size_t rb, const DeviceLut* lut, const uint16_t* packed, sycl::event& last,
+    bool w22j = false) {
     const Hit* d_hits = device_hits(c, slot, plan);
     const Group* d_groups = device_groups(c, slot, view);
     auto launch = [&]<int MaxCnt, int R>(Bucket bucket) {
@@ -1408,9 +1604,28 @@ inline void launch_down_buckets(sycl::queue& q, const uint8_t* W_down, size_t ex
             PrefillDownKernel<T, MaxCnt, R>{{}, W_down, exp_bytes_down, act_in, out,
                 d_groups + range.first, d_hits, layout, lut, packed});
     };
+    const BucketRange hot12 = view.hot12;
+    if (hot12.count) {
+        if constexpr (prefill_w22j_hot12_eligible(T, Pass::down)) {
+            if (!w22j) throw std::logic_error("DSV41 prefill down hot12 requested with w22j disabled");
+            constexpr size_t wpg = 5120 / (16 * 4);
+            last = q.parallel_for(sycl::nd_range<1>(wpg * size_t(hot12.count) * 256, 256),
+                PrefillHotW22JKernel<T, false, 4, 16, 9, kPrefillHot12Max>{{}, W_down, nullptr, exp_bytes_down,
+                    0, act_in, out, d_groups + hot12.first, d_hits, 0.0f, rb, wpg, lut, packed});
+        } else {
+            throw std::logic_error("DSV41 prefill down hot12 without kernel");
+        }
+    }
     const BucketRange hot = view.buckets[uint8_t(Bucket::hot)];
     if (hot.count) {
-        if constexpr (AllHot8 || prefill_hot8_eligible(T, Pass::down)) {
+        if (w22j && prefill_w22j_wg16_eligible(T, Pass::down)) {
+            if constexpr (prefill_w22j_wg16_eligible(T, Pass::down)) {
+                constexpr size_t wpg = 5120 / (16 * 4);
+                last = q.parallel_for(sycl::nd_range<1>(wpg * size_t(hot.count) * 256, 256),
+                    PrefillHotW22JKernel<T, false, 4, 16, 5, kPrefillHot8Max>{{}, W_down, nullptr, exp_bytes_down,
+                        0, act_in, out, d_groups + hot.first, d_hits, 0.0f, rb, wpg, lut, packed});
+            }
+        } else if constexpr (AllHot8 || prefill_hot8_eligible(T, Pass::down)) {
             constexpr int R = HotR ? HotR : hot8_rows(T, Pass::down);
             const Layout layout(rb, 5120, int(hot.count), R);
             last = b70::dsv41_lossless_hits_mr::detail::launch_nd(q, layout.jobs,
@@ -1425,19 +1640,21 @@ inline void launch_down_buckets(sycl::queue& q, const uint8_t* W_down, size_t ex
     else launch.template operator()<1, 8>(Bucket::single);
 }
 
-// gate_hot: 4 (shipped) or 8 (Wave-22G hot8) for this gate_up launch; want_down8 also stages the
-// max=8 down view so a paired down of a hot8 format reuses this one upload.
+// gate_hot: 4 (shipped), 8 (Wave-22G hot8), or 12 (Wave-22J hot12) for this gate_up launch.
 template<bool AllHot8 = false, int HotR = 0>
 inline bool launch_gate_up_hot(sycl::queue& q, uint32_t wtype, const uint8_t* W_gate, size_t exp_bytes_gate,
     const uint8_t* W_up, size_t exp_bytes_up, const float* X, float* act_out,
     const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts, int FF, int K,
-    float clamp_limit, int gate_hot, bool want_down8) {
+    float clamp_limit, int gate_hot, bool want_down8, bool w22j = false, int down_extra_hot = 0) {
     if (!q.is_in_order() || FF != 2304 || K != 5120 || n_local_experts != 64 || !supported_format(wtype))
         return false;
     if (!(clamp_limit > 0.0f) || !std::isfinite(clamp_limit))
         throw std::invalid_argument("DSV41 invalid routed prefill SwiGLU clamp");
-    if (gate_hot != kPrefillHot4Max && gate_hot != kPrefillHot8Max)
+    if (gate_hot != kPrefillHot4Max && gate_hot != kPrefillHot8Max && gate_hot != kPrefillHot12Max)
         throw std::invalid_argument("DSV41 invalid routed prefill hot group size");
+    if (!w22j && gate_hot == kPrefillHot12Max) gate_hot = kPrefillHot8Max;
+    if (w22j && gate_hot == kPrefillHot12Max && !prefill_w22j_hot12_eligible(wtype, Pass::gate_up))
+        gate_hot = kPrefillHot8Max;
     if (!AllHot8 && !prefill_hot8_eligible(wtype, Pass::gate_up)) gate_hot = kPrefillHot4Max;
     const size_t rb = validate_common(q, wtype, X, act_out, hits, n_hits, M, n_local_experts, FF, K, true);
     dsv41_hits_detail::check_bank(W_gate, exp_bytes_gate, n_local_experts, rb, act_out, n_hits, FF);
@@ -1446,11 +1663,11 @@ inline bool launch_gate_up_hot(sycl::queue& q, uint32_t wtype, const uint8_t* W_
     std::lock_guard<std::mutex> lock(*c.mu);
     const uint64_t digest = hits_digest(hits, n_hits);
     const size_t slot = (c.next_slot++) % kRingSlots;
-    SlotPlan& plan = upload_plan(c, q, slot, hits, n_hits, digest, gate_hot, want_down8);
+    SlotPlan& plan = upload_plan(c, q, slot, hits, n_hits, digest, gate_hot, want_down8, down_extra_hot);
     b70::dsv41_lossless_hits_mr::detail::dispatch_type(q, wtype,
         [&]<uint32_t T>(const DeviceLut* lut, const uint16_t* packed) {
             launch_gate_buckets<T, AllHot8, HotR>(q, W_gate, exp_bytes_gate, W_up, exp_bytes_up, X, act_out,
-                                                  c, slot, plan, rb, clamp_limit, lut, packed, c.ev_k[slot]);
+                                                  c, slot, plan, rb, clamp_limit, lut, packed, c.ev_k[slot], w22j);
         });
     return true;
 }
@@ -1460,24 +1677,31 @@ inline bool launch_gate_up(sycl::queue& q, uint32_t wtype, const uint8_t* W_gate
     const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts, int FF, int K,
     float clamp_limit) {
     const bool hot8 = prefill_hot8_env_enabled();
+    const bool w22j = hot8 && prefill_w22j_env_enabled();
+    const int gate_hot = prefill_w22j_hot_max(wtype, Pass::gate_up, hot8, w22j);
+    // Stage the complementary hot view in down8 when hybrid blocks (e.g., IQ2_S gate + IQ3_XXS down) pair 8 <-> 12.
+    const int extra_hot = !hot8 ? 0
+        : (w22j && gate_hot == kPrefillHot8Max ? kPrefillHot12Max
+           : (prefill_any_hot8(Pass::down) && gate_hot != kPrefillHot8Max ? kPrefillHot8Max : 0));
     return launch_gate_up_hot(q, wtype, W_gate, exp_bytes_gate, W_up, exp_bytes_up, X, act_out, hits, n_hits,
-        M, n_local_experts, FF, K, clamp_limit, prefill_hot_max(wtype, Pass::gate_up, hot8),
-        hot8 && prefill_any_hot8(Pass::down));
+        M, n_local_experts, FF, K, clamp_limit, gate_hot, extra_hot == kPrefillHot8Max, w22j, extra_hot);
 }
 
-// down_hot: 4 (shipped) or 8 (Wave-22G hot8). A plan uploaded by the paired gate_up is reused
-// when it carries the requested view; a max=8 request on > kMaxDown8Hits hits runs max=4.
+// down_hot: 4 (shipped), 8 (Wave-22G hot8), or 12 (Wave-22J hot12). Reuses gate_up view when
+// gate_hot == down_hot > 4, down8 when down_hot == down_extra_hot, or down when down_hot == 4.
 template<bool AllHot8 = false, int HotR = 0>
 inline bool launch_down_hot(sycl::queue& q, uint32_t wtype, const uint8_t* W_down, size_t exp_bytes_down,
     const float* act_in, float* out, const dsv41_ep::EpRankHit* hits, int n_hits,
-    int n_local_experts, int E, int FF, int down_hot) {
+    int n_local_experts, int E, int FF, int down_hot, bool w22j = false) {
     if (!q.is_in_order() || E != 5120 || FF != 2304 || n_local_experts != 64 || !supported_format(wtype))
         return false;
-    if (down_hot != kPrefillHot4Max && down_hot != kPrefillHot8Max)
+    if (down_hot != kPrefillHot4Max && down_hot != kPrefillHot8Max && down_hot != kPrefillHot12Max)
         throw std::invalid_argument("DSV41 invalid routed prefill hot group size");
+    if (!w22j && down_hot == kPrefillHot12Max) down_hot = kPrefillHot8Max;
+    if (w22j && down_hot == kPrefillHot12Max && !prefill_w22j_hot12_eligible(wtype, Pass::down))
+        down_hot = kPrefillHot8Max;
     if (!AllHot8 && !prefill_hot8_eligible(wtype, Pass::down)) down_hot = kPrefillHot4Max;
     if (n_hits > kMaxDown8Hits) down_hot = kPrefillHot4Max;
-    const bool want8 = down_hot == kPrefillHot8Max;
     const size_t rb = validate_common(q, wtype, act_in, out, hits, n_hits, n_hits, n_local_experts, E, FF, false);
     dsv41_hits_detail::check_bank(W_down, exp_bytes_down, n_local_experts, rb, out, n_hits, E);
     auto& c = cache(q);
@@ -1486,20 +1710,30 @@ inline bool launch_down_hot(sycl::queue& q, uint32_t wtype, const uint8_t* W_dow
     const size_t q_hash = std::hash<sycl::queue>{}(q);
     size_t slot;
     SlotPlan* plan;
+    const PassPlan* view_ptr = nullptr;
     if (c.last_valid && c.last_q_hash == q_hash && c.last_hits == hits &&
-        c.last_n_hits == n_hits && c.last_digest == digest && (!want8 || c.plans[c.last_slot].has_down8)) {
+        c.last_n_hits == n_hits && c.last_digest == digest) {
+        SlotPlan& prev = c.plans[c.last_slot];
+        if (down_hot == kPrefillHot4Max) view_ptr = &prev.down;
+        else if (down_hot == prev.gate_hot) view_ptr = &prev.gate_up;
+        else if (prev.has_down8 && down_hot == prev.down_extra_hot) view_ptr = &prev.down8;
+    }
+    if (view_ptr) {
         slot = c.last_slot;
         plan = &c.plans[slot];
         ++c.down_reuse_count;
     } else {
+        const bool want8 = down_hot == kPrefillHot8Max;
+        const int g_hot = down_hot == kPrefillHot12Max ? kPrefillHot12Max : kGateHotMax;
         slot = (c.next_slot++) % kRingSlots;
-        plan = &upload_plan(c, q, slot, hits, n_hits, digest, kGateHotMax, want8);
+        plan = &upload_plan(c, q, slot, hits, n_hits, digest, g_hot, want8);
+        view_ptr = down_hot == kPrefillHot12Max ? &plan->gate_up : (want8 ? &plan->down8 : &plan->down);
     }
-    const PassPlan& view = want8 ? plan->down8 : plan->down;
+    const PassPlan& view = *view_ptr;
     b70::dsv41_lossless_hits_mr::detail::dispatch_type(q, wtype,
         [&]<uint32_t T>(const DeviceLut* lut, const uint16_t* packed) {
             launch_down_buckets<T, AllHot8, HotR>(q, W_down, exp_bytes_down, act_in, out, c, slot, *plan, view,
-                                                  rb, lut, packed, c.ev_k[slot]);
+                                                  rb, lut, packed, c.ev_k[slot], w22j);
         });
     return true;
 }
@@ -1507,8 +1741,10 @@ inline bool launch_down_hot(sycl::queue& q, uint32_t wtype, const uint8_t* W_dow
 inline bool launch_down(sycl::queue& q, uint32_t wtype, const uint8_t* W_down, size_t exp_bytes_down,
     const float* act_in, float* out, const dsv41_ep::EpRankHit* hits, int n_hits,
     int n_local_experts, int E, int FF) {
+    const bool hot8 = prefill_hot8_env_enabled();
+    const bool w22j = hot8 && prefill_w22j_env_enabled();
     return launch_down_hot(q, wtype, W_down, exp_bytes_down, act_in, out, hits, n_hits, n_local_experts, E, FF,
-        prefill_hot_max(wtype, Pass::down));
+        prefill_w22j_hot_max(wtype, Pass::down, hot8, w22j), w22j);
 }
 } // namespace prefill_detail
 #endif

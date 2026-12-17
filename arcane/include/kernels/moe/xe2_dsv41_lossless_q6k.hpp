@@ -60,6 +60,39 @@ inline constexpr int q6k_mr_cfg(int N, int K, int M) noexcept {
 }
 inline constexpr int q6k_dual_cfg(int M) noexcept { return M >= 1 && M <= 8 ? 1 : 0; }
 
+// Wave-22J: SLM-staged superblock Q6_K decode configurations that cleared >=1.05x
+// in both independent Card-5 cold-DRAM ABBA processes (zero spill, zero PTMB).
+struct W22jDecCfg {
+    int wg_sg;
+    int r;
+};
+inline constexpr W22jDecCfg q6k_w22j_multi_cfg(int N, int K, int M, bool enabled = true) noexcept {
+    (void)N; (void)K; (void)M; (void)enabled;
+    return {0, 0};  // wq_b M=8 measured 1.0129x/1.0255x on Card 5 (< 1.05x gate); keep MultiRow<8,2>.
+}
+inline constexpr W22jDecCfg q6k_w22j_dual_cfg(int M, bool enabled = true) noexcept {
+    if (!enabled) return {0, 0};
+    if (M == 8) return {32, 1};
+    return {0, 0};
+}
+inline constexpr W22jDecCfg q6k_w22j_woa_cfg(int M, bool enabled = true) noexcept {
+    if (!enabled) return {0, 0};
+    switch (M) {
+        case 2: return {8, 4};
+        case 4: return {16, 4};
+        case 6: return {32, 4};
+        case 8: return {32, 2};
+        default: return {0, 0};
+    }
+}
+inline bool dec_w22j_env_enabled() noexcept {
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_LOSSLESS_Q6K_DEC_W22J");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+}
+
 inline bool valid_multi_io(bool in_order, const void* w, const void* x, const void* out,
                            int M, int N, int K, int R) noexcept {
     if (!in_order || M < 1 || M > 8 || !supported_shape(N, K) ||
@@ -210,6 +243,73 @@ inline auto kernel_properties(sycl::ext::oneapi::experimental::properties_tag) {
     return oneapi::properties{sycl::ext::intel::experimental::grf_size<128>, oneapi::sub_group_size<16>};
 }
 
+template<int M, int R, int WG_SG, class SlmBuf>
+[[gnu::always_inline]] inline void slm_accumulate_rows(const sycl::nd_item<1>& it, int lane,
+                                                       const uint8_t* const (&rows)[R], const float* xb,
+                                                       int K, int x_stride, SlmBuf& slm, float (&acc)[R][M]) {
+    constexpr int WG = WG_SG * q6k_sg;
+    constexpr int STAGE_F4 = M * 64;
+    const int lid = it.get_local_linear_id();
+    const int q_sel = lane >> 3;
+    const int l4 = (lane & 7) * 4;
+    const int is = (lane >> 2) & 1;
+    const int qh_sh_lo = q_sel * 2;
+    const int qh_sh_hi = 4 + q_sel * 2;
+    const int sc_idx_lo = q_sel * 2 + is;
+    const int sc_idx_hi = 4 + q_sel * 2 + is;
+    const int blocks = K / 256;
+
+#pragma nounroll
+    for (int b = 0; b < blocks; ++b) {
+        for (int e = lid; e < STAGE_F4; e += WG) {
+            const int m = e >> 6, c = e & 63;
+            slm[e] = *reinterpret_cast<const sycl::float4*>(
+                xb + size_t(m) * size_t(x_stride) + size_t(b * 256 + c * 4));
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+
+        const size_t boff = size_t(b) * 210u;
+        float d_r[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) d_r[r] = f16_bits_to_f32(rd_u16_a2(rows[r] + boff + 208));
+
+#pragma unroll
+        for (int half_i = 0; half_i < 2; ++half_i) {
+            float sc_lo[R], sc_hi[R], wl[R][4], wh[R][4];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* blk = rows[r] + boff;
+                const int8_t* sc_h = reinterpret_cast<const int8_t*>(blk + 192 + half_i * 8);
+                sc_lo[r] = d_r[r] * static_cast<float>(sc_h[sc_idx_lo]);
+                sc_hi[r] = d_r[r] * static_cast<float>(sc_h[sc_idx_hi]);
+                const uint32_t qlv = rd_u32_a2(blk + half_i * 64 + lane * 4);
+                const uint32_t qhv = rd_u32_a2(blk + 128 + half_i * 32 + l4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wl[r][j] = static_cast<float>(static_cast<int>(((qlv >> (8 * j)) & 0xFu) |
+                        (((qhv >> (8 * j + qh_sh_lo)) & 3u) << 4)) - 32);
+                    wh[r][j] = static_cast<float>(static_cast<int>(((qlv >> (8 * j + 4)) & 0xFu) |
+                        (((qhv >> (8 * j + qh_sh_hi)) & 3u) << 4)) - 32);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const sycl::float4 xl = slm[m * 64 + half_i * 32 + lane];
+                const sycl::float4 xh = slm[m * 64 + half_i * 32 + lane + 16];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float dl = mac(mac(mac(wl[r][0] * xl.x(), wl[r][1], xl.y()), wl[r][2], xl.z()),
+                                         wl[r][3], xl.w());
+                    const float dh = mac(mac(mac(wh[r][0] * xh.x(), wh[r][1], xh.y()), wh[r][2], xh.z()),
+                                         wh[r][3], xh.w());
+                    acc[r][m] = mac(mac(acc[r][m], sc_lo[r], dl), sc_hi[r], dh);
+                }
+            }
+        }
+        if (b + 1 < blocks) it.barrier(sycl::access::fence_space::local_space);
+    }
+}
+
 template<int M, int R>
 struct Dsv41LosslessQ6kMultiRowKernel {
     static_assert(q6k_sg == 16 && (R == 2 || R == 4));
@@ -230,7 +330,13 @@ struct Dsv41LosslessQ6kMultiRowKernel {
 #endif
         for (int r = 0; r < R; ++r) rows[r] = w + size_t(row0 + r) * rb;
         float acc[R][M]{};
-        accumulate_rows(rows, x, K, lane, acc);
+        if constexpr (M == 8 && R == 4) {
+            // Avoid ~25-reg AOT spill on <8, 4> by staging one 256-float superblock/token in 8 KiB SLM.
+            auto& slm = *sycl::ext::oneapi::group_local_memory_for_overwrite<sycl::float4[M * 64]>(it.get_group());
+            slm_accumulate_rows<M, R, wg_sg>(it, lane, rows, x, K, K, slm, acc);
+        } else {
+            accumulate_rows(rows, x, K, lane, acc);
+        }
 #ifdef __SYCL_DEVICE_ONLY__
 #pragma unroll
 #endif
@@ -323,6 +429,77 @@ struct Dsv41LosslessQ6kWoA1LaunchKernel {
         }
     }
 };
+struct W22jSlmArgs {
+    const uint8_t* w0;
+    const uint8_t* w1;
+    const float* x;
+    float* y0;
+    float* y1;
+    int N, K, x_stride, y_pitch;
+};
+
+template<int FAM, int M, int R, int WG_SG>
+struct Dsv41LosslessQ6kSlmDecodeKernel {
+    static_assert(q6k_sg == 16 && M >= 1 && M <= 8);
+    static_assert(R == 1 || R == 2 || R == 4);
+    static_assert(WG_SG == 8 || WG_SG == 16 || WG_SG == 32);
+    static_assert(FAM == 0 || FAM == 1 || FAM == 3);
+    static_assert(FAM != 1 || ((nq + nkv) % (WG_SG * R) == 0 && nq % (WG_SG * R) == 0));
+    static_assert(FAM != 3 || woa_n % (WG_SG * R) == 0);
+    static_assert(M * 256 * sizeof(float) <= 16384);
+    static constexpr int WG = WG_SG * q6k_sg;
+    static constexpr int STAGE_F4 = M * 64;
+
+    W22jSlmArgs a;
+    sycl::local_accessor<sycl::float4, 1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return kernel_properties(tag); }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int row0 = (it.get_group(0) * WG_SG + sg.get_group_linear_id()) * R;
+        const size_t rb = row_bytes(a.K);
+        const uint8_t* rows[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if constexpr (FAM == 1)
+                rows[r] = row < nq ? a.w0 + size_t(row) * rb : a.w1 + size_t(row - nq) * rb;
+            else
+                rows[r] = a.w0 + size_t(row) * rb;
+        }
+        const float* xb = a.x;
+        if constexpr (FAM == 3) xb += size_t(row0 / woa_n) * woa_k;
+        float acc[R][M]{};
+        slm_accumulate_rows<M, R, WG_SG>(it, lane, rows, xb, a.K, a.x_stride, slm, acc);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float total = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>()) + 0.0f;
+                if (lane == 0) {
+                    if constexpr (FAM == 1) {
+                        if (row < nq) a.y0[size_t(m) * nq + row] = total;
+                        else a.y1[size_t(m) * nkv + row - nq] = total;
+                    } else {
+                        a.y0[size_t(m) * size_t(a.y_pitch) + row] = total;
+                    }
+                }
+            }
+        }
+    }
+};
+
+template<int FAM, int M, int R, int WG_SG>
+inline void submit_w22j_slm(sycl::queue& q, const W22jSlmArgs& a) {
+    using Kernel = Dsv41LosslessQ6kSlmDecodeKernel<FAM, M, R, WG_SG>;
+    const int rows = FAM == 1 ? (nq + nkv) : (FAM == 3 ? woa_y_pitch : a.N);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::float4, 1> slm(size_t(Kernel::STAGE_F4), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(rows / R) * q6k_sg, size_t(Kernel::WG)), Kernel{a, slm});
+    });
+}
 #endif
 } // namespace detail
 
@@ -351,7 +528,21 @@ struct Dsv41LosslessQ6kWoA1LaunchKernel {
 [[nodiscard]] inline bool try_launch_dsv41_lossless_dual_qkv_q6k(
     sycl::queue& q, const void* wq_a, const void* wkv, const float* x,
     float* out_qa, float* out_kv, int M, int R = 0) {
-    if (R == 0) R = detail::q6k_dual_cfg(M);
+    if (R == 0) {
+        const auto w22j = detail::q6k_w22j_dual_cfg(M, detail::dec_w22j_env_enabled());
+        if (w22j.r != 0 && detail::valid_dual_io(q.is_in_order(), wq_a, wkv, x, out_qa, out_kv, M, w22j.r)) {
+#ifdef B70_XE_LPG
+            return false;
+#else
+            // Verified Card-5 KEEP: dual_qkv M=8 WG_SG=32 R=1 (1.1746x / 1.1745x).
+            detail::submit_w22j_slm<1, 8, 1, 32>(
+                q, {static_cast<const uint8_t*>(wq_a), static_cast<const uint8_t*>(wkv), x, out_qa, out_kv,
+                    detail::nq + detail::nkv, detail::kqkv, detail::kqkv, detail::nq});
+            return true;
+#endif
+        }
+        R = detail::q6k_dual_cfg(M);
+    }
     if (!detail::valid_dual_io(q.is_in_order(), wq_a, wkv, x, out_qa, out_kv, M, R)) return false;
 #ifdef B70_XE_LPG
     return false;
@@ -378,6 +569,18 @@ struct Dsv41LosslessQ6kWoA1LaunchKernel {
 #ifdef B70_XE_LPG
     return false;
 #else
+    if (detail::dec_w22j_env_enabled()) {
+        const detail::W22jSlmArgs args{static_cast<const uint8_t*>(weights), nullptr, attn, cat, nullptr,
+                                     detail::woa_y_pitch, detail::woa_k, detail::woa_x_pitch, detail::woa_y_pitch};
+        // Verified Card-5 KEEP: woa M=2/4/6/8 (1.073x..1.539x).
+        switch (M) {
+            case 2: detail::submit_w22j_slm<3, 2, 4, 8>(q, args); return true;
+            case 4: detail::submit_w22j_slm<3, 4, 4, 16>(q, args); return true;
+            case 6: detail::submit_w22j_slm<3, 6, 4, 32>(q, args); return true;
+            case 8: detail::submit_w22j_slm<3, 8, 2, 32>(q, args); return true;
+            default: break;
+        }
+    }
     detail::with_rows(M, [&](auto rows) {
         using Kernel = detail::Dsv41LosslessQ6kWoA1LaunchKernel<decltype(rows)::value>;
         q.parallel_for(sycl::nd_range<1>(size_t(detail::woa_y_pitch / Kernel::R) * q6k_sg,

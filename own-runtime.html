@@ -206,7 +206,7 @@
 
   <section id="inkling">
     <h2>Lossless performance on B70</h2>
-    <p>The <a href="downloads.html#universal-release">Arcane v2.0 download</a> defaults to <strong>Lossless</strong>. It keeps full FP16 KV and targets bit-exact agreement (0-ULP) with plain decoding at the chosen weight precision. In the <a href="docs/release-notes/arcane-v2.0-sweep-receipts.json">release tests</a>, one user ran code, math and prose prompts, each in a fresh process. These are mean rates for reading the prompt and writing the answer in tokens per second, with 48–113 input tokens, an 8,192-token window, temperature zero and 256 output tokens.</p>
+    <p>The <a href="downloads.html#universal-release">current Arcane download</a> defaults to <strong>Lossless</strong>. It keeps full FP16 KV and targets bit-exact agreement (0-ULP) with plain decoding at the chosen weight precision. In the <a href="docs/release-notes/arcane-v2.0-sweep-receipts.json">release tests</a>, one user ran code, math and prose prompts, each in a fresh process. These are mean rates for reading the prompt and writing the answer in tokens per second, with 48–113 input tokens, an 8,192-token window, temperature zero and 256 output tokens.</p>
     <ul>
       <li><strong>Qwen4-35B-A3B XeBit4</strong> with DFlash-2 read at 1,199.9 tok/s and wrote at <strong>313.1 tok/s</strong> on one B70. On four cards it read at 1,633.9 tok/s and wrote at <strong>473.1 tok/s</strong>.</li>
       <li><strong>Inkling-2-Mini UD-IQ4_XS</strong> with DFlash-2 read at 542.0 tok/s and wrote at <strong>162.8 tok/s</strong> on one B70, read at 624.6 tok/s and wrote at <strong>213.4 tok/s</strong> on two, and read at 562.9 tok/s and wrote at <strong>252.7 tok/s</strong> on four.</li>
@@ -256,8 +256,8 @@
     <div id="lab-update">
       <!-- ARCANE_LIVE_DATA:headline -->
       <p class="lab-check">
-        <strong>Source build · Wave 22I</strong>
-        <a href="docs/release-notes/arcane-v2.2i-deepseek41-1214-mla-v3-q6k-wg16-487-receipts.json">Lab measurements</a>
+        <strong>Source build · Wave 22J</strong>
+        <a href="docs/release-notes/arcane-v2.2j-deepseek41-1214-hot12-wg16-q6k-dec-485-receipts.json">Lab measurements</a>
       </p>
       <!-- /ARCANE_LIVE_DATA:headline -->
     </div>
@@ -276,7 +276,7 @@
       <li><strong>Repeatable sampling.</strong> With <a href="learn/speculative-methods.html">seeded Philox Gumbel-max sampling</a>, each random draw depends on the seed, token position and vocabulary ID. Rejecting a draft leaves later draws unchanged.</li>
       <li><strong>Unified Paged KV.</strong> The GPU’s hardware MMU maps the cache in 2 MiB pages as it grows. The lab checked Qwen4 windows of 128K on four cards and 262,144 tokens (about 262K) on one. Inkling went further with 512K configured. A <a href="downloads.html#context">separate four-card Qwen4 run</a> read a full 128,000-token prompt.</li>
       <li><strong>Direct Level Zero P2P.</strong> On compatible systems each GPU can read its peers’ memory. Qwen4’s <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/runtime/tp_p2p_hc_fused.hpp">fused HC combine</a> sums those results and updates four Hyper-Connection streams in one kernel. <a href="docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Later tests</a> also checked direct transfers on Qwen4 and Inkling.</li>
-      <li><strong>Native images.</strong> For the full <a href="downloads.html#multimodal">multimodal setup</a>, use the Arcane v2.0 release (or a matching source build). With the model’s vision projector, the <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Xe2 XMX DPAS vision transformer (ViT)</a> encodes images on the GPU.</li>
+      <li><strong>Native images.</strong> For the full <a href="downloads.html#multimodal">multimodal setup</a>, use the current universal bundle (or a matching source build). With the model’s vision projector, the <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Xe2 XMX DPAS vision transformer (ViT)</a> encodes images on the GPU.</li>
       <li><strong>Video.</strong> Supported Qwen4, Qwen3.5, Qwen3.8 and Ornith models process <a href="docs/release-notes/arcane-v1.6q-video-receipts.json">multiple frames together</a>. 3D M-RoPE tracks where each patch appears in the frame and when it appears in the clip.</li>
       <li><strong>Speech.</strong> With <code>--audio-helper asr</code> enabled, the current server accepts <code>POST /v1/audio/transcriptions</code> on the main API port. A speech helper transcribes the audio and the model reads the text. See the <a href="docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">Whisper and Qwen4 test</a>.</li>
       <li><strong>Chat.</strong> Connect Open WebUI or use <code>b70 ui</code> to find the built-in dashboard at <code>GET /ui</code>. Check the loaded model’s capabilities before sending media.</li>
@@ -510,7 +510,7 @@
     <li><strong>Users.</strong> The packet165 controller served one request at a time. Its rates describe a single user.</li>
     <li><strong>Context.</strong> The full512 tests used one 4,096-token window. There is no context curve for that setup.</li>
     <li><strong>Checkpoints.</strong> Append and re-save passed on one card. The separate two-card work remained experimental.</li>
-    <li><strong>Installation.</strong> These archives reproduce research builds. For the unified runtime, use the <a href="downloads.html#universal-release">Arcane v2.0 bundle</a>.</li>
+    <li><strong>Installation.</strong> These archives reproduce research builds. For the unified runtime, use the <a href="downloads.html#universal-release">current universal bundle</a>.</li>
   </ul>
 
   <div class="related">
@@ -530,7 +530,7 @@
 <footer><div class="wrap">
   <span>Independent community lab. Intel has no affiliation with this site.</span>
   <span><a href="learn.html">Learn</a> · <a href="guides.html">Recipes</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
-  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.2i · Wave-22I · 2026-12-17 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Latest lab test · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.2j · Wave-22J · 2026-12-17 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 </body>
 </html>
