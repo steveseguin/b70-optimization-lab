@@ -33,6 +33,7 @@ inline constexpr int nq = 1280, nkv = 512, kqkv = 5120;
 inline constexpr int nq_b = 32768, kq_b = 1280;
 inline constexpr int no_b = 5120, ko_b = 8192;
 inline constexpr int no_head = 129280, ko_head = 5120;
+inline constexpr int n_engram = 25600, k_engram = 6144;
 inline constexpr int groups = 8, woa_n = 1024, woa_k = 4096;
 inline constexpr int woa_x_pitch = groups * woa_k, woa_y_pitch = groups * woa_n;
 inline constexpr int wg_sg = 8;
@@ -41,7 +42,7 @@ inline constexpr size_t row_bytes(int K) noexcept { return size_t(K / 256) * 210
 inline constexpr size_t weight_bytes(int N, int K) noexcept { return size_t(N) * row_bytes(K); }
 inline constexpr bool supported_shape(int N, int K) noexcept {
     return (N == nq_b && K == kq_b) || (N == no_b && K == ko_b) ||
-           (N == no_head && K == ko_head);
+           (N == no_head && K == ko_head) || (N == n_engram && K == k_engram);
 }
 inline bool disjoint(uintptr_t p, size_t pn, uintptr_t q, size_t qn) noexcept {
     return p + pn <= q || q + qn <= p;
@@ -410,7 +411,8 @@ inline constexpr int multi = 0, dual_qkv = 1, woa = 3;
 namespace detail {
 // Prefill-only shapes: wq_a (1280 x 5120) runs standalone only when wkv has another type.
 inline constexpr bool supported_pf_shape(int N, int K) noexcept {
-    return (N == nq_b && K == kq_b) || (N == no_b && K == ko_b) || (N == nq && K == kqkv);
+    return (N == nq_b && K == kq_b) || (N == no_b && K == ko_b) || (N == nq && K == kqkv) ||
+           (N == n_engram && K == k_engram);
 }
 
 struct PfBuf {
@@ -480,6 +482,7 @@ inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c) noexcept
 static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, nq, kqkv, pf_cfg(pf::multi)));
+static_assert(pf_geometry_ok(pf::multi, n_engram, k_engram, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::dual_qkv, 0, kqkv, pf_cfg(pf::dual_qkv)));
 static_assert(pf_geometry_ok(pf::woa, 0, woa_k, pf_cfg(pf::woa)));
 

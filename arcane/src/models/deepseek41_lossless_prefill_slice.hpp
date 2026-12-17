@@ -114,7 +114,7 @@ inline bool selected(Family f, int M) noexcept {
 namespace kpf {
 enum class Family : int {
     q6k_wq_b = 0, q6k_wo_b, q6k_wq_a, q6k_wo_a, q6k_dual_qkv,
-    q5k_sh_down, q5k_wo_b, q5k_wq_b, q5k_shexp, none
+    q5k_sh_down, q5k_wo_b, q5k_wq_b, q5k_shexp, q6k_engram, none
 };
 enum class Mode : int { automatic = 0, legacy = 1, single = 2 };
 
@@ -132,6 +132,7 @@ inline constexpr int min_m(Family f) noexcept {
         case Family::q5k_wo_b: return 16;
         case Family::q5k_wq_b: return 0;
         case Family::q5k_shexp: return 32;
+        case Family::q6k_engram: return 256;
         default: return 0;
     }
 }
@@ -139,6 +140,7 @@ inline constexpr int min_m(Family f) noexcept {
 inline constexpr Family multi_family(uint32_t type, int N, int K) noexcept {
     if (type == GGML_Q6_K)
         return N == 32768 && K == 1280 ? Family::q6k_wq_b
+             : N == 25600 && K == 6144 ? Family::q6k_engram
              : N == 5120 && K == 8192 ? Family::q6k_wo_b
              : N == 1280 && K == 5120 ? Family::q6k_wq_a : Family::none;
     if (type == GGML_Q5_K)
@@ -156,6 +158,13 @@ inline Mode& mode_override() noexcept {
 inline bool env_enabled() noexcept {
     static const bool on = [] {
         const char* s = std::getenv("B70_DSV41_LOSSLESS_KQUANT_PF");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+}
+inline bool engram_env_enabled() noexcept {
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_LOSSLESS_ENGRAM_Q6K_PF");
         return !(s && s[0] == '0' && s[1] == '\0');
     }();
     return on;
@@ -179,6 +188,7 @@ inline bool selected(Family f, int M) noexcept {
     if (f == Family::none || M <= 8 || verify_chunk_width() < kVerifyChunkMax) return false;
     const Mode mode = detail::mode_override();
     if (mode != Mode::automatic) return mode == Mode::single;
+    if (f == Family::q6k_engram && !detail::engram_env_enabled()) return false;
     const int m = min_m(f);
     return m > 8 && M >= m && detail::env_enabled();
 }
@@ -316,6 +326,12 @@ inline SlicePlan plan_dual_qkv(bool in_order, uint32_t q_type, uint32_t kv_type,
 
 inline SlicePlan plan_multirow(bool in_order, uint32_t type, const void* w, size_t rb, const float* x,
                                float* y, int M, int N, int K, bool lossless_q8_mr) {
+#ifndef B70_DSV41_PF_SLICE_Q8_ONLY
+    if (type == GGML_Q6_K && N == 25600 && K == 6144 &&
+        kpf::detail::mode_override() == kpf::Mode::automatic &&
+        !kpf::selected(kpf::Family::q6k_engram, M))
+        return {};
+#endif
     const bool supported =
 #ifndef B70_DSV41_PF_SLICE_Q8_ONLY
         (type == GGML_Q5_K && dsv41_lossless_q5k::detail::supported_shape(N, K)) ||

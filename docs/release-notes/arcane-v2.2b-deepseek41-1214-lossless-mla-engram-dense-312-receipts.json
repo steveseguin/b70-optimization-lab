@@ -1,0 +1,166 @@
+{
+  "wave": "Wave-22B (Z176) — DeepSeek-V4.1-Flash-1214 Unlocked Lossless MLA (ratio=0, k_sel<512, M=16..31) + Q6_K Engram Prefill (M>=256) + DenseGraph Issue #312 Wide TP Wire Parity",
+  "version": "v2.2b",
+  "label": "arcane-v2.2b",
+  "timestamp_utc": "2026-12-17T05:15:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "ebfe80109996a0bbdad79543fdd0a225d284ab56",
+  "model": {
+    "name": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "cards": "0,1,2,3,4,5 (6x Intel Arc Pro B70, EP=6, NEO 26.44)",
+    "ctx": 32768,
+    "kv": "f16 (lossless & balanced)"
+  },
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "installed_path": "/home/steve/.local/bin/b70_engine",
+    "bytes": 181709552,
+    "sha256": "ab30a52e8c1fa46528c8ffb171022be467bfa9a789184dd621048f324eb84e83",
+    "zebins": 52,
+    "total_kernels": 4211,
+    "bad_spills": 0,
+    "w22b_elf_ptmb_checked": 8,
+    "prefill_ptmb_bad": 0
+  },
+  "tracks": {
+    "track_a_unlocked_lossless_mla": {
+      "decision": "KEEP (unlocked cells); H32_T24_WG512 empirical NO-GO",
+      "discovery": "Card-4 two-process cold-DRAM ABBA (256 MiB flush) proved H32_T24_WG512 loses to H16_T24 everywhere (0.72x-0.78x, fails 1.03x gate), while unlocking ratio=0 (blocks 0,1,39), k_sel<512 (P128-P1024 and P4096 chunk 0), and M=16..31 achieves 1.0546x-2.0582x 0-ULP speedup (M<16 ref, M=16..23 H8_T8, M=24..512 H16_T24).",
+      "files": [
+        "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp",
+        "arcane/tests/test_dsv41_w22b_lossless_mla_h32_gpu.cpp",
+        "arcane/tests/test_dsv41_w22b_lossless_mla_h32_gpu.py"
+      ],
+      "card4_gate": {
+        "kernels": 5,
+        "grf": 128,
+        "simd": 16,
+        "spill_mem_size": 0,
+        "private_mem_size": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "h32_slm_bytes": 32000,
+        "parity_cases": 648,
+        "exact_cases": 2408,
+        "memcmp": 0,
+        "abba_cells": 72,
+        "h32_vs_h16_range": "0.72x-0.78x (NO-GO)",
+        "unlocked_vs_ref_min": {
+          "M16_h8_t8": "1.0546x-1.29x",
+          "M24_h16_t24": "1.243x-1.67x",
+          "M32_to_512_h16_t24": "1.517x-2.06x"
+        },
+        "host_only_cpu_checks": 300,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_engram_q6k_prefill": {
+      "decision": "KEEP selective (M >= 256 for Q6_K engram_kv 25600x6144); Q8_0 MT=32 empirical NO-GO",
+      "discovery": "Dsv41LosslessQ6kPrefillKernel<0,8,2> on engram_kv (25600x6144) cleared the >=1.05x two-process Card-5 cold-DRAM ABBA bar at M=256 (1.0689x min) and M=512 (1.0838x min), failing at M=16/32/64 (0.9787x/1.0197x/1.0345x); min_m=256 keeps M<256 on Wave-22A fallback. Q8_0 MT=32 R=2/R=4 (Card 5 /tmp/w22b_track_b) measured 0.4129x-0.6473x with spill=320 and ptmb=1 and was discarded with zero tracked changes.",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q6k.hpp",
+        "arcane/src/models/deepseek41_lossless_prefill_slice.hpp",
+        "arcane/tests/test_dsv41_w22b_engram_q6k_prefill_gpu.cpp",
+        "arcane/tests/test_dsv41_w22b_engram_q6k_prefill_gpu.py"
+      ],
+      "card5_gate": {
+        "prefill_kernels": 3,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "priv": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "slm_bytes": 0,
+        "parity_cases": 44,
+        "oracle_checks": 4,
+        "floats_checked": 203161600,
+        "guards_rejected": 25,
+        "memcmp": 0,
+        "abba_min_speedups": {
+          "M16": 0.9787,
+          "M32": 1.0197,
+          "M64": 1.0345,
+          "M256": 1.0689,
+          "M512": 1.0838
+        },
+        "host_only_cpu_checks": "72 x 3 env combinations",
+        "new_gpu_faults": 0
+      }
+    },
+    "track_c_issue_312_dense_wide_tp_wire": {
+      "decision": "KEEP",
+      "issue": 312,
+      "files": [
+        "arcane/src/models/dense_graph.hpp",
+        "arcane/tests/test_dense_w22b_issue312_wide_tp_wire_cpu.cpp",
+        "arcane/tests/test_dense_w22b_issue312_wide_tp_wire_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "cpu_gate": {
+        "asan_ubsan_wide_steps": 3504,
+        "asan_ubsan_serial_lookup_steps": 1104,
+        "rank_reductions": 29688,
+        "tu_coupling_violations": 0
+      }
+    }
+  },
+  "audits": {
+    "carbon_pro_full_diff_2d1c6333": "VERDICT: GO (0 P0, 0 P1; 4 minor P2 hygiene/test nits resolved before build)",
+    "elf_zeinfo_audit": "zebins=52, total_kernels=4211, total_mem_spills=0, w22b_elf_ptmb_checked=8, bad=0"
+  },
+  "live_6xb70_ep6": {
+    "phase1_p4096_abba_lossless": {
+      "on_arms_ms": [21227.4, 21176.14],
+      "on_arms_tok_s": [192.96, 193.43],
+      "off_arms_ms": [21433.05, 21436.12],
+      "off_arms_tok_s": [191.11, 191.08],
+      "mean_on_ms": 21201.77,
+      "mean_on_tok_s": 193.19,
+      "mean_off_ms": 21434.58,
+      "mean_off_tok_s": 191.1,
+      "speedup": 1.011,
+      "gain_pct": 1.1,
+      "on_mean_mla_attn_s": 6.7614,
+      "off_mean_mla_attn_s": 6.8907,
+      "mla_attn_speedup": 1.0191,
+      "on_mean_handoff_engram_s": 0.5616,
+      "off_mean_handoff_engram_s": 0.6206,
+      "handoff_engram_speedup": 1.1052,
+      "parity_hash_all_4_arms": "06e275dfb05594d7"
+    },
+    "phase1_p1024_ab_lossless": {
+      "on_ms": 5795.41,
+      "on_tok_s": 176.69,
+      "off_ms": 5940.43,
+      "off_tok_s": 172.38,
+      "speedup": 1.025,
+      "gain_pct": 2.5,
+      "parity_hash": "df172c2dde6c8ce6"
+    },
+    "lossless_canon_decode_0ulp": {
+      "code_tok_s": 64.25,
+      "code_hash": "ea20eccf3947c71a",
+      "math_tok_s": 58.97,
+      "math_hash": "3e163cef7c0f5088",
+      "prose_tok_s": 35.67,
+      "prose_hash": "43fdcbfc7649b8cb",
+      "canon_mean_tok_s": 52.96,
+      "paris64_tok_s": 66.2,
+      "paris64_hash": "70a012834451e580"
+    },
+    "phase2_balanced_sanity_no_host_cache": {
+      "code_tok_s": 123.62,
+      "code_hash": "ea20eccf3947c71a",
+      "math_tok_s": 110.05,
+      "math_hash": "3e163cef7c0f5088",
+      "prose_tok_s": 57.86,
+      "prose_hash": "d3964858ae180730",
+      "canon_mean_tok_s": 97.18,
+      "p8192_ms": 4979.74,
+      "p8192_tok_s": 1645.07,
+      "p8192_hash": "4a72a07c72739bbd"
+    }
+  }
+}

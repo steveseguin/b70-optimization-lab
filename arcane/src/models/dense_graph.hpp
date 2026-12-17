@@ -500,13 +500,14 @@ public:
             std::string why;
             std::array<float*, TP_MAX_RANKS> bufs{};
             for (int r = 0; r < tp; ++r) bufs[r] = ranks[r].d_partial;
-            if (request_p2p && allreduce.init_p2p(devs, bufs, partial_elems, &why, /*enable_bf16_storage=*/true)) {
+            if (request_p2p && allreduce.init_p2p(devs, bufs, partial_elems, &why, /*enable_bf16_storage=*/wide_slots == 1)) {
                 std::fprintf(stderr, "[Dense] TP=%d Direct GPU P2P AllReduce enabled (%s barrier at decode)\n", tp,
                              allreduce.p2p_gpu_barrier_would_run(cfg.n_embd, devs[0].q) ? "GPU mailbox" : "host");
             } else {
                 const size_t count = static_cast<size_t>(cfg.n_embd);
-                if (count >= TP_BF16_WIRE_MIN_ELEMS && count % 16 == 0 && count <= allreduce.bf16_cap) {
-                    for (int r = 0; r < tp; ++r) ranks[r].d_host_wire = devs[r].alloc_dev<uint16_t>(count);
+                if (wide_slots == 1 && count >= TP_BF16_WIRE_MIN_ELEMS && count % 16 == 0 && count <= allreduce.bf16_cap) {
+                    // Lookup can be enabled or widened after construction.
+                    for (int r = 0; r < tp; ++r) ranks[r].d_host_wire = devs[r].alloc_dev<uint16_t>(host_wire_elems());
                 }
                 std::fprintf(stderr, "[Dense] TP=%d Direct GPU P2P AllReduce %s (%s), %s host staging\n", tp,
                              request_p2p ? "unavailable" : "disabled", request_p2p ? why.c_str() : "B70_TP_P2P=0",
@@ -542,11 +543,11 @@ public:
         if (key == "decode_wire") {
             if (has_live_slots() || val < 0 || val > 2) return false;
             const auto wire = static_cast<DecodeWire>(val);
-            if (!decode_wire_allowed(wire, quality_mode_)) return false;
+            if (!decode_wire_allowed(wire, quality_mode_) || (wide_slots > 1 && wire == DecodeWire::BF16)) return false;
             decode_wire_ = wire;
             return true;
         }
-        if (key != "prompt_lookup" || wide_slots != 1 || cur_pos != 0 || val < 0 || val >= kVerifyChunkMax)
+        if (key != "prompt_lookup" || wide_slots != 1 || has_live_slots() || val < 0 || val >= kVerifyChunkMax)
             return false;
         lookup_draft_k_ = val;
         lookup_.configure(val);
@@ -871,8 +872,8 @@ private:
         if (cur_pos == 0) wide_slot_len[0] = 0;  // A new serial sequence overwrites any wide prefix.
         // Single-sequence verify uses decode-family arithmetic through the final projection.
         // Regular multi-row prefill retains its existing dispatch.
-        VerifyScope scope(verify_mode_on() || (logits_rows > 1 && quality_mode_ == QualityMode::Lossless) || M == 1);
-        run_layers(tokens, nullptr, nullptr, M, false);
+        VerifyScope scope(logits_rows > 1 || M == 1);
+        run_layers(tokens, nullptr, nullptr, M, /*decode=*/logits_rows == M);
         if (!logits_rows) {
             devs[0].q.wait_and_throw();  // The caller can now release its token buffer.
             return;
@@ -1002,7 +1003,7 @@ public:
         if (next_len[0]) clear_serial_state();
         for (int s = 0; s < wide_slots; ++s)
             if (next_len[s] == 1) wide_slot_len[s] = 0;
-        run_layers(tokens, slots, pos_arr, B, true);
+        run_layers(tokens, slots, pos_arr, B, /*decode=*/true);
 
         auto& q0 = devs[0].q;
         auto& r0 = ranks[0];
@@ -1015,10 +1016,17 @@ public:
     }
 
 private:
+    size_t host_wire_elems() const {
+        return std::min(allreduce.bf16_cap, size_t(kVerifyChunkMax) * cfg.n_embd);
+    }
+
     bool decode_uses_bf16() const {
-        if (tp == 1 || !decode_wire_is_bf16(decode_wire_, quality_mode_)) return false;
-        return allreduce.has_p2p() ? allreduce.p2p_bf16_would_run(cfg.n_embd, devs[0].q)
-                                   : ranks[0].d_host_wire != nullptr;
+        // #312: pin the entire multi-slot worker to FP32, even when only one slot remains.
+        if (tp == 1 || wide_slots > 1 || !decode_wire_is_bf16(decode_wire_, quality_mode_)) return false;
+        // A lookup miss, a short draft and a full verify must all fit the same wire.
+        const size_t count = size_t(lookup_draft_k_ + 1) * cfg.n_embd;
+        return allreduce.has_p2p() ? allreduce.p2p_bf16_would_run(count, devs[0].q)
+                                   : ranks[0].d_host_wire && count <= host_wire_elems();
     }
 
     // Reuse the shared reducer's register/subgroup properties and rank-pair sum.
@@ -1072,7 +1080,8 @@ private:
         }
     }
 
-    void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool wide) {
+    void run_layers(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int M, bool decode) {
+        const bool wide = slots != nullptr;
         const int q_dim_loc = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
@@ -1080,7 +1089,8 @@ private:
 
         const bool verify = verify_mode_on();
         const bool drafter = drafter_mode_on();
-        const bool bf16 = !in_prefill_ && M == 1 && (wide ? pos_arr[0] : cur_pos) > 0 && decode_uses_bf16();
+        const bool bf16 = decode && !in_prefill_ && M <= lookup_draft_k_ + 1 && decode_uses_bf16() &&
+                          (wide ? pos_arr[0] : cur_pos) > 0;
         auto submit_rank = [&](int r) {
             VerifyScope vs(verify);
             DrafterScope ds(drafter);
