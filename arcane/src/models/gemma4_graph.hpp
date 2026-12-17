@@ -30,6 +30,7 @@
 #include "xe2_gemma4_moe_esimd.hpp"
 #endif
 #include "xe2_ops.hpp"
+#include "gemma4_swa_rope_table.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
 #endif
@@ -409,6 +410,8 @@ public:
     // Wave-20G (#250, B70_GEMMA4_QKV_REUSE_Q4K_SPLIT, default 1): on M == 256, reuse wq's exact XMX
     // split activation P + SX across same-type GGML_Q4_K / GGML_Q4_K_P wk and wv projections.
     const bool qkv_reuse_q4k_split = env_flag("B70_GEMMA4_QKV_REUSE_Q4K_SPLIT", true);
+    // Wave-22N (#247): per-layer, per-chunk exact SWA angle table; opt-in until Card-5 ABBA clears 1.05x.
+    const bool swa_rope_table_on = gemma4_swa_rope_table_env_enabled();
     int q4k_qkv_reuse_layers_ = 0;
     // Wave-15I (default on; B70_GEMMA4_PLE_FUSE=0 restores the unfused launches for A/B): on PLE models (E4B / E2B,
     // TP = 1) the dense FFN tail rmsnorm(post_ffw_norm) + add_inplace runs as one launch, and the PLE tail
@@ -456,6 +459,7 @@ public:
         float* d_q = nullptr;
         float* d_k = nullptr;
         float* d_v = nullptr;
+        sycl::float2* d_swa_rope_table = nullptr;
         float* d_attn = nullptr;
         float* d_gate = nullptr;
         float* d_up = nullptr;
@@ -528,6 +532,7 @@ public:
     float* d_q = nullptr;
     float* d_k = nullptr;
     float* d_v = nullptr;
+    sycl::float2* d_swa_rope_table = nullptr;
     float* d_attn = nullptr;
     float* d_gate = nullptr;
     float* d_up = nullptr;
@@ -973,6 +978,9 @@ public:
         partial_elems = allreduce_elems;
 #endif
         if (tp > 1) allreduce.init(tp, allreduce_elems);
+        const int swa_table_rope_dim = swa_rope_table_on && cfg.rope_dim_swa > 0 &&
+                                       (cfg.rope_dim_swa & 1) == 0 && cfg.head_dim_swa >= cfg.rope_dim_swa
+                                           ? cfg.rope_dim_swa : 0;
         auto alloc_rank = [&](auto& rk, DeviceContext& d) {
             const size_t chunk = MAX_PREFILL_CHUNK;
             if (!rk.d_tokens) rk.d_tokens = d.alloc_dev<int32_t>(chunk);
@@ -982,6 +990,8 @@ public:
             rk.d_q    = d.alloc_dev<float>(chunk * max_q_dim);
             rk.d_k    = d.alloc_dev<float>(chunk * std::max(max_kv_dim, 1));
             rk.d_v    = d.alloc_dev<float>(chunk * std::max(max_kv_dim, 1));
+            if (swa_table_rope_dim)
+                rk.d_swa_rope_table = d.alloc_dev<sycl::float2>(chunk * (swa_table_rope_dim / 2));
             rk.d_attn = d.alloc_dev<float>(chunk * max_q_dim);
             rk.d_gate = d.alloc_dev<float>(chunk * max_gate_ff);
             rk.d_up   = d.alloc_dev<float>(chunk * max_ff);
@@ -2594,10 +2604,26 @@ private:
                                                             rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
                         }
                     } else {
-                        if (!last_write_only)
-                            launch_rope(q, rk.d_q, M, n_heads, lw.head_dim, lw.rope_dim, pos0, lw.rope_theta, true, rf);
+                        const bool use_swa_rope_table = gemma4_swa_rope_table_eligible(
+                            swa_rope_table_on, wide, lw.is_swa, rf != nullptr, q.is_in_order(),
+                            M, MAX_PREFILL_CHUNK, lw.head_dim, lw.rope_dim, lw.rope_theta, rk.d_swa_rope_table) &&
+                            (!last_write_only || write_kv);
+                        if (use_swa_rope_table)
+                            prof_emit(launch_gemma4_swa_rope_table_build(
+                                q, rk.d_swa_rope_table, M, lw.rope_dim, pos0, lw.rope_theta));
+                        if (!last_write_only) {
+                            if (use_swa_rope_table)
+                                prof_emit(launch_gemma4_swa_rope_table_apply(
+                                    q, rk.d_q, rk.d_swa_rope_table, M, n_heads, lw.head_dim, lw.rope_dim));
+                            else
+                                launch_rope(q, rk.d_q, M, n_heads, lw.head_dim, lw.rope_dim, pos0, lw.rope_theta, true, rf);
+                        }
                         if (write_kv) {
-                            launch_rope(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, pos0, lw.rope_theta, true, rf);
+                            if (use_swa_rope_table)
+                                prof_emit(launch_gemma4_swa_rope_table_apply(
+                                    q, rk.d_k, rk.d_swa_rope_table, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim));
+                            else
+                                launch_rope(q, rk.d_k, M, lw.n_kv_heads, lw.head_dim, lw.rope_dim, pos0, lw.rope_theta, true, rf);
                             if (!q8_kv) launch_kv_write_f16(q, rk.d_k, rk.d_v, kv_src.k_f16, kv_src.v_f16, M, pos0, lw.n_kv_heads, lw.head_dim);
                             else        launch_kv_write_q8(q, rk.d_k, rk.d_v, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc, M, pos0, lw.n_kv_heads, lw.head_dim);
                             // No remaining reader needs this layer's query or residual;

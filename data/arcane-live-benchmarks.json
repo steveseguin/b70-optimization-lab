@@ -1,10 +1,10 @@
 {
-  "version": "v2.2m",
-  "wave": "Wave-22M",
-  "timestamp_utc": "2026-12-17T17:49:00+00:00",
+  "version": "v2.2n",
+  "wave": "Wave-22N",
+  "timestamp_utc": "2026-12-17T18:36:00+00:00",
   "commit": null,
   "date": "2026-12-17",
-  "latest_receipt": "docs/release-notes/arcane-v2.2m-deepseek41-1214-r4-lean-dec-bal-nogo-282-receipts.json",
+  "latest_receipt": "docs/release-notes/arcane-v2.2n-gemma4-swa-rope-247-nogo-qwen4-329-iq3s-prof-receipts.json",
   "latest_recorded_commit": {
     "path": "docs/release-notes/arcane-v2.0c-gemma4-mtp-p2p-pick-receipts.json",
     "commit": "9709eea4b3"
@@ -992,6 +992,14 @@
       "version": "v2.2m",
       "wave": "Wave-22M",
       "timestamp_utc": "2026-12-17T17:49:00+00:00",
+      "commit": null
+    },
+    {
+      "path": "docs/release-notes/arcane-v2.2n-gemma4-swa-rope-247-nogo-qwen4-329-iq3s-prof-receipts.json",
+      "sha256": "6be83f4d94554e846acad69143c3586c79ff2fc32fb0a4feae3c2476a4dbb090",
+      "version": "v2.2n",
+      "wave": "Wave-22N",
+      "timestamp_utc": "2026-12-17T18:36:00+00:00",
       "commit": null
     }
   ],
@@ -10057,6 +10065,34 @@
         "b70_pull_clean_home": true,
         "source_overrides": false,
         "aborted_slot_seen_visible": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2n-gemma4-swa-rope-247-nogo-qwen4-329-iq3s-prof-receipts.json#/tracks/track_b_issue_247_gemma4_swa_rope_nogo/live_1x_b70_26b_p512/default_off",
+      "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "p512_ms": 239.86,
+        "p512_tok_s": 2134.58,
+        "decode_tok_s": 75.96
+      },
+      "checks": {
+        "exact_0ulp_parity": true
+      }
+    },
+    {
+      "source": "docs/release-notes/arcane-v2.2n-gemma4-swa-rope-247-nogo-qwen4-329-iq3s-prof-receipts.json#/tracks/track_b_issue_247_gemma4_swa_rope_nogo/live_1x_b70_26b_p512/table_on",
+      "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+      "cards": "1x",
+      "mode": null,
+      "metrics": {
+        "p512_ms": 242.8,
+        "p512_tok_s": 2108.73,
+        "decode_tok_s": 75.88
+      },
+      "checks": {
+        "exact_0ulp_parity": true
       }
     }
   ],

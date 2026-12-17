@@ -197,7 +197,7 @@ class LocalTokenizer:
         binary = next((p for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
         if not binary:
             raise FileNotFoundError(f"--local-models requires arcane_tokenizer in {candidates}")
-        keys = sorted(set(segments) | {(s, True) for s in SPECIAL})
+        keys = sorted({k for k in (set(segments) | {(s, True) for s in SPECIAL}) if k[0]})
         wire = "".join(("E " if special else "E0 ") + text.encode().hex() + "\n" for text, special in keys)
         output = subprocess.check_output([binary, model], input=wire + "Q\n", text=True, timeout=30)
         rows = output.splitlines()
@@ -205,12 +205,12 @@ class LocalTokenizer:
             raise ValueError(f"{model}: unexpected arcane_tokenizer response")
         self.ids = {}
         for key, row in zip(keys, rows[1:-1]):
-            if not row.startswith("@@IDS "):
+            if row != "@@IDS" and not row.startswith("@@IDS "):
                 raise ValueError(f"{model}: invalid encoding for {key!r}: {row!r}")
             self.ids[key] = list(map(int, row.split()[1:]))
 
     def encode(self, text, parse_special=True):
-        return self.ids[text, parse_special]
+        return self.ids.get((text, parse_special), []) if text == "" else self.ids[text, parse_special]
 
     def piece_bytes(self, tid):
         return b""
@@ -456,6 +456,7 @@ class Qwen4Parity(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-models", action="store_true", help="use both on-disk tokenizers (CPU only)")
-    Qwen4Parity.local_models = parser.parse_args().local_models
+    args, rest = parser.parse_known_args()
+    Qwen4Parity.local_models = args.local_models
     Qwen4Parity.verbose = True
-    unittest.main(argv=[__file__])
+    unittest.main(argv=[__file__, *rest])

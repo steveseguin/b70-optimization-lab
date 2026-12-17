@@ -1,0 +1,156 @@
+{
+  "wave": "Wave-22N (Z188) — Gemma-4 SWA RoPE Chunk Angle Table Empirical NO-GO (#247, Card 5 0.9242x/0.5607x + 26B P512 0.9879x 0-ULP) + Qwen4 Agent Prompt Parity CI Gate (#329, 26 Cases Offline + Pinned Local Models) + Live 1x Qwen4 GSQ-RCO IQ3_S B70_PROF=1 Profile (#373)",
+  "version": "arcane-v2.2n",
+  "timestamp_utc": "2026-12-17T18:36:00Z",
+  "status": "passed",
+  "git_base_commit": "17e00db887",
+  "total_new_gpu_faults": 0,
+  "build": {
+    "command": "B70_REUSE_OBJ=1 bash arcane/scripts/build.sh",
+    "rebuilt_tus": [
+      "qwen4_tu.o",
+      "other_models_tu.o"
+    ],
+    "b70_engine_bytes": 195304032,
+    "b70_engine_sha256": "51b30b83a18f92c2ee88ad1b5ead07cc767642ea395f28309c0a43c282979480",
+    "arcane_tokenizer_bytes": 334568,
+    "arcane_tokenizer_sha256": "f2c3900293bb70d9f64fdbf1ff4a4b95fa84b122cf30394c3c7e3cf4caf7185c",
+    "elf_ze_info": {
+      "Gemma4SwaRopeTable_kernels": 2,
+      "kernel_names": [
+        "Gemma4SwaRopeTableBuildKernel",
+        "Gemma4SwaRopeTableApplyKernel"
+      ],
+      "grf": 128,
+      "simd": 16,
+      "spill": 0,
+      "private": 0,
+      "scratch": 0,
+      "ptmb": 0
+    }
+  },
+  "tracks": {
+    "track_a_qwen4_iq3s_deferred_after_fault": {
+      "decision": "DEFERRED TO WAVE-22O: reverted unfinished Track A placeholder header/hooks after its standalone Card-4 W22nRoofKernel headroom harness crashed/faulted Card 4 prior to building lean kernels; replaced with live 1x B70 B70_PROF=1 profile exposing exact decode bottlenecks (moe_gate_up 6.715 ms/step + moe_down 3.159 ms/step = 48.86% wall)"
+    },
+    "track_b_issue_247_gemma4_swa_rope_nogo": {
+      "decision": "EMPIRICAL NO-GO (B70_GEMMA4_SWA_ROPE_TABLE defaults to 0; 0 B extra VRAM when off)",
+      "files": [
+        "arcane/src/models/gemma4_swa_rope_table.hpp",
+        "arcane/src/models/gemma4_graph.hpp",
+        "arcane/tests/test_gemma4_w22n_swa_rope_table_gpu.cpp",
+        "arcane/tests/test_gemma4_w22n_swa_rope_table_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "card5_gate": {
+        "marker": "W22N_SWA_ROPE_TABLE_ALL_PASS",
+        "kernels": 2,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private": 0,
+        "scratch": 0,
+        "ptmb": 0,
+        "parity": "96/96 cases (47,462,400 float values across M=1,3,255,256, pos0=0..32760, signed +/-0.0, head_dim=256/512, rope_dim=128/256) memcmp=0 max_ulp_diff=0; wrong-row negative control=27,536 diffs",
+        "abba_full_35q_35k": "stock=306.311 us vs table_build=67.342 us + table_apply=264.105 us (total=331.447 us, 0.9242x; pairs 0.9226x, 0.9257x)",
+        "abba_writer_20k": "stock=42.197 us vs table_build=36.433 us + table_apply=38.823 us (total=75.255 us, 0.5607x; pairs 0.5614x, 0.5600x)",
+        "new_gpu_faults": 0
+      },
+      "live_1x_b70_26b_p512": {
+        "model": "/mnt/fast-ai/llm-models/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+        "default_off": {
+          "p512_ms": 239.86,
+          "p512_tok_s": 2134.58,
+          "decode_tok_s": 75.96,
+          "next_tok": 6373,
+          "hash": "e45295328b6bd50b"
+        },
+        "table_on": {
+          "p512_ms": 242.8,
+          "p512_tok_s": 2108.73,
+          "decode_tok_s": 75.88,
+          "next_tok": 6373,
+          "hash": "e45295328b6bd50b"
+        },
+        "exact_0ulp_parity": true,
+        "speedup_table_vs_off": 0.9879
+      }
+    },
+    "track_c_issue_329_qwen4_agent_prompt_parity": {
+      "decision": "Implemented Issue #329: offline CI + pinned local-model prompt & token-ID parity gate for Qwen4-35B-A3B XeBit4 vs GGUF vs official compatibility template (419177e); universal_server.py untouched",
+      "files": [
+        "arcane/serve/test_qwen4_agent_prompt_parity.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "commit": "9aa8a97f8d",
+      "hosted_ci_offline_mode": {
+        "command": "python3 -B arcane/serve/test_qwen4_agent_prompt_parity.py -v",
+        "result": "PASS Qwen4 agent prompt parity gate: cases=26, plain_chat_identical=4, missing_meta_refusal=HTTP400, agent_battery=22",
+        "frozen_digest_sha256": "ef0d30f7c180dde8d6d20ac55c780c23cbe25b32b68bb9ed5f0beabc22d0e16a"
+      },
+      "local_models_pinned_mode": {
+        "command": "python3 -B arcane/serve/test_qwen4_agent_prompt_parity.py --local-models -v",
+        "result": "PASS Qwen4 agent prompt parity gate: cases=26, plain_chat_identical=4, missing_meta_refusal=HTTP400, agent_battery=22",
+        "frozen_digest_sha256": "ce3781ca6b0a601c0218222c00a0276ad3fc3ce2efcbdec3fddf19ae3223ecc9",
+        "eos_id": 248046,
+        "stop_ids": [248046, 248044],
+        "pinned_artifacts": {
+          "xebit4_tokenizer_json_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+          "xebit4_tokenizer_config_json_sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+          "gguf_shard1_bytes": 24719106144,
+          "gguf_shard1_header_512k_sha256": "799afeffc1c4b1f24ee414c0a29f1f8fcf7c6cc87b4b220c9129412583e7d405"
+        }
+      },
+      "serve_suite": "534/534 OK",
+      "tu_coupling": "Boundary violations (0)"
+    }
+  },
+  "qwen4_iq3s_live_profile_373": {
+    "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+    "dflash": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-Dflash2",
+    "flags": "--spec 7 --cards 0 --ctx 8192 --kv f16 --mode lossless",
+    "unprofiled_code_serve": {
+      "decode_tok_s": 188.1,
+      "decode_ms": 1361.0,
+      "steps": 54,
+      "accept_pct": 62.2,
+      "tokens_per_step": 4.741
+    },
+    "b70_prof_cli": {
+      "steps": 58,
+      "tokens": 255,
+      "tokens_per_step": 4.4,
+      "wall_ms_per_step": 20.209,
+      "ms_per_tok": 4.597,
+      "gpu_span_ms_per_step": 20.133,
+      "gpu_busy_ms_per_step": 19.615,
+      "gpu_busy_pct": 97.4,
+      "launches_per_step": 910.7,
+      "top_buckets": {
+        "moe_gate_up": {"ms_per_step": 6.715, "pct_wall": 33.23, "gb_s": 290.6},
+        "moe_down": {"ms_per_step": 3.159, "pct_wall": 15.63, "gb_s": 328.9},
+        "gdn_qkv_gate": {"ms_per_step": 1.939, "pct_wall": 9.6, "gb_s": 254.2},
+        "lm_head": {"ms_per_step": 1.018, "pct_wall": 5.04, "gb_s": 409.8},
+        "gdn_out": {"ms_per_step": 0.714, "pct_wall": 3.54, "gb_s": 258.6},
+        "hc_up": {"ms_per_step": 0.662, "pct_wall": 3.27, "gb_s": 275.7},
+        "hc_down_inject": {"ms_per_step": 0.634, "pct_wall": 3.14, "gb_s": 292.0},
+        "qsa_qkv": {"ms_per_step": 0.631, "pct_wall": 3.12, "gb_s": 237.8},
+        "gdn_fused": {"ms_per_step": 0.566, "pct_wall": 2.8, "gb_s": 270.7},
+        "df2_trunk": {"ms_per_step": 0.55, "pct_wall": 2.72},
+        "shexp_gate_up": {"ms_per_step": 0.4, "pct_wall": 1.98, "gb_s": 222.8},
+        "moe_router": {"ms_per_step": 0.383, "pct_wall": 1.9, "gb_s": 110.2},
+        "df2_lm_head": {"ms_per_step": 0.319, "pct_wall": 1.58, "gb_s": 423.4},
+        "shexp_down": {"ms_per_step": 0.276, "pct_wall": 1.37, "gb_s": 161.5}
+      }
+    },
+    "total_new_gpu_faults": 0
+  },
+  "audit": {
+    "auditor": "Gemini 4 Carbon Pro",
+    "conversation_id": "7473730b",
+    "p0": 0,
+    "p1_fixed": 1,
+    "p2_fixed": 6,
+    "summary": "0 P0 / 1 P1 (double prof_emit in gemma4_swa_rope_table.hpp) + 6 actionable P2s fixed across Gemma-4 #247, Qwen4 #329, and repository-hygiene.yml; post-audit offline, --local-models, Card-5 --gpu, and live 1x B70 verification all passed with TOTAL_NEW_GPU_FAULTS=0."
+  }
+}
