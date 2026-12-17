@@ -11,6 +11,7 @@ namespace sycl { using half = uint16_t; }
 namespace b70 {
 namespace dsv41_graph_detail {
 constexpr int kHeadDim = 1, kSwa = 128, kVerifyMax = 6, kVocab = 32;
+constexpr size_t kEngramCols = dsv41_engram::kCols;
 }
 namespace dsv41_ep { constexpr int kHeadOwnerRank = 0; }
 using namespace dsv41_graph_detail;
@@ -63,6 +64,9 @@ struct Graph {
     std::string dspark_path_;
     int dspark_k_ = 5, dspark_verify_cap_ = 5, lookup_draft_k_ = 0;
     bool copy_first_ = false;
+    bool engram_draft_overlap_ = true;
+    Tokens draft_overlap_engram_rows_;
+    std::array<Tokens, dsv41_engram::kModules> draft_overlap_module_rows_;
     std::unique_ptr<Drafter> dspark;
     RuntimePromptLookup lookup_;
     Tokens lookup_hist_, sampling_history;
@@ -89,7 +93,16 @@ struct Graph {
     sycl::half* win_save[1] = {saved};
     struct { mutable float pending_kv[1], pending_gate[1]; } sources[1]{};
     float comp_save_kv[1][kVerifyMax]{}, comp_save_gate[1][kVerifyMax]{}, taps[3][kVerifyMax]{};
-    struct Reader { void invalidate_pending() {} } reader, *engram_reader = &reader;
+    struct Reader {
+        size_t prefetch_calls = 0;
+        std::array<Tokens, dsv41_engram::kModules> rows;
+        uint64_t start_prefetch(int module, const int32_t* ids, size_t n) {
+            assert(module >= 0 && size_t(module) < rows.size() && ids && n == 1);
+            rows[size_t(module)].assign(ids, ids + kEngramCols);
+            return ++prefetch_calls;
+        }
+        void invalidate_pending() {}
+    } reader, *engram_reader = &reader;
     std::unique_ptr<dsv41_engram::EngramHistoryState> engram_hist =
         std::make_unique<dsv41_engram::EngramHistoryState>(metadata());
     struct {
@@ -261,11 +274,22 @@ static void exercise(bool hybrid) {
             g.ingest(p, agree % 2);
             ref.mismatch = g.mismatch = n + agree;
             int32_t cur = 3;
+            const size_t prefetch_before = g.reader.prefetch_calls;
             assert(step(g, ref, cur, 6, agree) == 5);
+            assert(g.reader.prefetch_calls == prefetch_before);
             if (hybrid) assert(!g.dspark->calls && !g.dspark->observations);
             // A forced mismatch or the bonus after a full copy has no history match.
+            Tokens expected_rows;
+            if (hybrid) g.engram_hist->peek_batch(&cur, nullptr, 1, expected_rows);
             assert(step(g, ref, cur, 6) == (hybrid ? 5 : 0));
-            if (hybrid) assert(g.dspark->calls == 1 && g.dspark->observations == 1);
+            assert(g.reader.prefetch_calls == prefetch_before + (hybrid ? dsv41_engram::kModules : 0));
+            if (hybrid) {
+                assert(g.dspark->calls == 1 && g.dspark->observations == 1);
+                for (size_t e = 0; e < g.reader.rows.size(); ++e) {
+                    const auto start = expected_rows.begin() + e * kEngramCols;
+                    assert(g.reader.rows[e] == Tokens(start, start + kEngramCols));
+                }
+            }
         }
     }
     ref.mismatch = g.mismatch = -1;
