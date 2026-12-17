@@ -555,6 +555,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_hits_mr_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR", true);
     // Wave-21Z pinned sycl::malloc_host ring + MaxCnt bucketed prefill (IQ2_S gate_up/down eligible).
     bool lossless_hits_mr_pf_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR_PF", true);
+    // Wave-22A: also run the pinned pair on blocks where only one pass (or neither) is prefill-eligible,
+    // per the measured block table (dsv41_lossless_hits_mr::prefill_pair_eligible). 0 = Wave-21Z rule.
+    bool lossless_hits_mr_pf_hybrid_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR_PF_HYBRID", true);
     bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
     bool unsloth_bal_dec_v2_ = env_flag("B70_DSV41_UNSLOTH_BAL_DEC_V2", true);
     bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);
@@ -1943,7 +1946,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      "q5k_dual_qkv_v6=%d q5k_wqb_rope_v6=%d qkv_norm_rope_fuse=%d "
                      "q6k_v6=%d q6k_dual_qkv_v6=%d q6k_wqb_rope_v6=%d lossless_q6k_mr=%d "
                      "unsloth_bal_dec=%d lossless_q8_mr=%d cone_ramp256=%d causal_cone_pf=%d "
-                     "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d dspark_fast_dense=%d\n",
+                     "unsloth_bal_dec_v2=%d q8p_pf_fast=%d q8p_mla_pack=%d q6k_wo_hf=%d ll_mla_hg=%d ll_pf_slice=%d ll_q8_pf=%d ll_hits_mr_pf=%d ll_hits_mr_pf_hyb=%d dspark_fast_dense=%d\n",
                      now_s() - t_load, max_chunk, effective_prefill_chunk(), max_ctx, int(row_invariant), int(parallel_load),
                      int(ep_comm->overlap_enabled()), int(ep_comm->preexport_half_enabled()),
                      dsv41_ep::ep_p2p_mode_name(mode), ep_comm->p2p_edge_count(),
@@ -1980,6 +1983,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(lossless_mla_hgroup_), int(lossless_pf_slice_),
                      int(dsv41_lossless_pf_slice::q8pf::detail::env_enabled()),
                      int(lossless_hits_mr_ && lossless_hits_mr_pf_),
+                     int(lossless_hits_mr_ && lossless_hits_mr_pf_ && lossless_hits_mr_pf_hybrid_),
                      dspark ? int(dspark->fast_dense_enabled()) : 0);
         hc.init("DeepSeek41", 1);
     }
@@ -3192,8 +3196,8 @@ private:
                     row_invariant && (verify_rows_ == 0) && n_hits > kDsv41HitPackMax &&
                     n_hits <= mr::kMaxPrefillHits && rk.ex_a_batch &&
                     rk.ex_a_batch_floats >= size_t(n_hits) * kFf &&
-                    mr::prefill_eligible(e.gate.type, mr::Pass::gate_up) &&
-                    mr::prefill_eligible(e.down.type, mr::Pass::down) &&
+                    // Wave-21Z: both passes eligible. Wave-22A hybrid: or the measured block pair clears 1.03x.
+                    mr::prefill_pair_eligible(e.gate.type, e.down.type, lossless_hits_mr_pf_hybrid_) &&
                     e.gate.type == e.up.type &&
                     mr::try_launch_dsv41_routed_hits_prefill_gate_up_clamp(
                         q, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,

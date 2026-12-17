@@ -510,6 +510,36 @@ inline constexpr bool prefill_eligible(uint32_t wtype, Pass pass) noexcept {
            prefill_speedup(wtype, pass) >= 1.05;
 }
 
+// Wave-22A hybrid per-pass policy. A block whose gate/up and down formats do not BOTH clear
+// prefill_eligible still runs the pinned pair (prefill gate_up + prefill down, one plan upload)
+// when the whole block's matched Card-4 cold-DRAM ABBA against the production global grouped
+// 36-hit fallback (Zipf, 512 hits, minimum of two processes) is >= 1.03. Per-hit FP32 chains
+// are unchanged, so the pair is 0-ULP against that fallback. The single-pass hybrids (prefill
+// gate_up + grouped sliced down, sliced gate_up + prefill down) were measured and lose to the
+// pair on every mix: test_dsv41_w22a_hybrid_moe_prefill_gpu.cpp.
+inline constexpr double kPrefillPairThreshold = 1.03;
+inline constexpr double prefill_pair_speedup(uint32_t gate, uint32_t down) noexcept {
+    // Card 4, 2026-12-16: run 1 / run 2 PAIR block ratios, recorded value = floor(min).
+    if (gate == GGML_IQ2_S && down == GGML_IQ3_XXS) return 1.105131;    // 1.1282 / 1.1051, gate_up-only
+    if (gate == GGML_IQ1_S && down == GGML_IQ2_XXS) return 1.086524;    // 1.0919 / 1.0865, gate_up-only
+    if (gate == GGML_IQ2_XXS && down == GGML_IQ2_S) return 1.056692;    // 1.0579 / 1.0567, down-only
+    if (gate == GGML_IQ2_XXS && down == GGML_IQ3_XXS) return 1.045900;  // 1.0543 / 1.0459, neither pass
+    return 0.0;
+}
+
+// Wave-21Z both-pass rule, widened by the measured block table when hybrid is on.
+inline constexpr bool prefill_pair_eligible(uint32_t gate, uint32_t down, bool hybrid) noexcept {
+    if (!supported_format(gate) || !supported_format(down)) return false;
+    if (prefill_eligible(gate, Pass::gate_up) && prefill_eligible(down, Pass::down)) return true;
+    return hybrid && prefill_pair_speedup(gate, down) >= kPrefillPairThreshold;
+}
+static_assert(!prefill_pair_eligible(GGML_Q2_K, GGML_IQ2_S, true) &&
+              !prefill_pair_eligible(GGML_IQ2_S, GGML_Q2_K, true));
+static_assert(prefill_pair_eligible(GGML_IQ2_S, GGML_IQ2_S, false) &&
+              prefill_pair_eligible(GGML_IQ1_S, GGML_IQ2_XS, false));
+static_assert(prefill_pair_eligible(GGML_IQ2_S, GGML_IQ3_XXS, true) &&
+              !prefill_pair_eligible(GGML_IQ2_S, GGML_IQ3_XXS, false));
+
 #ifndef B70_XE_LPG
 namespace prefill_detail {
 using b70::dsv41_lossless_hits_mr::detail::DeviceLut;

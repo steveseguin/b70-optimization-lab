@@ -1,0 +1,128 @@
+{
+  "wave": "Wave-22A (Z175) \u2014 DeepSeek-V4.1-Flash-1214 Hybrid-Pair Lossless MoE Prefill (39/39 Blocks) + MlaMoeGraph Issue #307 Parity Gate",
+  "version": "v2.2a",
+  "label": "arcane-v2.2a",
+  "timestamp_utc": "2026-12-17T04:16:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "c7236319efefc67e0b88cbf743fdd94f693b6ebc",
+  "model": {
+    "name": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "cards": "0,1,2,3,4,5 (6x Intel Arc Pro B70, EP=6, NEO 26.44)",
+    "ctx": 32768,
+    "kv": "f16 (lossless & balanced)"
+  },
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "installed_path": "/home/steve/.local/bin/b70_engine",
+    "bytes": 181581416,
+    "sha256": "4f9b8bd85bc5dd3098269b97d5293779fd1fe352dde009aa97960657286c2b15",
+    "zebins": 52,
+    "matched_kernels": 7094,
+    "bad_spills": 0,
+    "prefill_ptmb_bad": 0
+  },
+  "tracks": {
+    "track_a_hybrid_pair_lossless_moe_prefill": {
+      "decision": "KEEP",
+      "discovery": "Card-4 two-process cold-DRAM ABBA vs global_group_hits_ baseline showed single-launch pinned PAIR (PrefillGateUpKernel + PrefillDownKernel) beats both single-pass hybrids (HYB_A, HYB_B) and sliced fallback across all 4 remaining UD-IQ2_XXS mixes (28/39 blocks -> 39/39 fuse_down blocks = 100%).",
+      "files": [
+        "arcane/src/models/deepseek41_lossless_hits_mr.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w22a_hybrid_moe_prefill_gpu.cpp",
+        "arcane/tests/test_dsv41_w22a_hybrid_moe_prefill_gpu.py"
+      ],
+      "card4_gate": {
+        "kernels": 40,
+        "prefill_pair_kernels": 12,
+        "grf": 128,
+        "simd": 16,
+        "spill_mem_size": 0,
+        "private_mem_size": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "parity_run1": "144/144",
+        "parity_run2": "16/16",
+        "memcmp": 0,
+        "pair_min_abba_speedups": {
+          "IQ2_S_IQ3_XXS": 1.105221,
+          "IQ1_S_IQ2_XXS": 1.088299,
+          "IQ2_XXS_IQ2_S": 1.057083,
+          "IQ2_XXS_IQ3_XXS": 1.047332
+        },
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_routed_decode_exploration": {
+      "decision": "NO-GO (whole-format replacement); zero dead code added",
+      "location": "/tmp/w22a_track_b (Card 5 standalone, 0 tracked files modified)",
+      "summary": "Tested 3 AOT candidates (48 kernels each, grf=128 simd=16 spill=0 scratch=0, 1152/1152 memcmp=0, 0 faults) across IQ2_XXS/IQ2_S/IQ3_XXS hits=6,12,18 MaxCnt=1..4; whole-format medians 0.83x-1.01x vs Dsv41GateUpClampHitsKernel/Dsv41DownScaleHitsKernel baseline. Recorded 3 shape-selective leads (IQ2_XXS down hits=6 MaxCnt=1 1.1257x, IQ2_S gate_up hits=6 MaxCnt=3 1.2981x, IQ3_XXS down hits=18 MaxCnt=1 1.1515x) for future tuning."
+    },
+    "track_c_issue_307_mla_lookup_parity": {
+      "decision": "KEEP",
+      "commit": "c7236319efefc67e0b88cbf743fdd94f693b6ebc",
+      "issue": 307,
+      "files": [
+        "arcane/src/models/mla_moe_graph.hpp",
+        "arcane/tests/test_mla_moe_prefill_scope.py",
+        "arcane/tests/test_mla_w22a_issue307_lookup_parity_cpu.cpp",
+        "arcane/tests/test_mla_w22a_issue307_lookup_parity_cpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "cpu_gate": {
+        "issue307_steps": 7090,
+        "allow_dpas_mismatches_m2_to_m8": "0/143360 (modes 0,1,2)",
+        "tp_transport_checks": "2880+",
+        "w17c_lookup_polish_alloc_checks": 344220,
+        "mla_moe_tu_syntax": "bmg-g31 + xe-lpg PASS",
+        "tu_coupling_violations": 0
+      }
+    }
+  },
+  "audits": {
+    "carbon_pro_full_diff_df7de09f": "VERDICT: GO (0 P0, 0 P1; 2 minor P2 comment/CI guard polishes folded)",
+    "elf_zeinfo_audit": "zebins=52, matched_kernels=7094, bad_spills=0, prefill_ptmb_bad=0"
+  },
+  "live_6xb70_ep6": {
+    "phase1_p4096_abba_lossless": {
+      "on_arms_ms": [21331.29, 21451.44],
+      "on_arms_tok_s": [192.02, 190.94],
+      "off_arms_ms": [21786.21, 21766.39],
+      "off_arms_tok_s": [188.01, 188.18],
+      "mean_on_ms": 21391.36,
+      "mean_on_tok_s": 191.48,
+      "mean_off_ms": 21776.3,
+      "mean_off_tok_s": 188.09,
+      "speedup": 1.018,
+      "gain_pct": 1.8,
+      "on_mean_ep_moe_s": 6.4516,
+      "off_mean_ep_moe_s": 6.8305,
+      "ep_moe_speedup": 1.0587,
+      "ep_moe_delta_pct": -5.55,
+      "parity_hash_all_4_arms": "06e275dfb05594d7"
+    },
+    "lossless_canon_decode_0ulp": {
+      "code_tok_s": 64.37,
+      "code_hash": "ea20eccf3947c71a",
+      "math_tok_s": 59.01,
+      "math_hash": "3e163cef7c0f5088",
+      "prose_tok_s": 35.69,
+      "prose_hash": "43fdcbfc7649b8cb",
+      "canon_mean_tok_s": 53.02,
+      "paris64_tok_s": 66.19,
+      "paris64_hash": "70a012834451e580"
+    },
+    "phase2_balanced_sanity_no_host_cache": {
+      "code_tok_s": 121.07,
+      "code_hash": "ea20eccf3947c71a",
+      "math_tok_s": 110.21,
+      "math_hash": "3e163cef7c0f5088",
+      "prose_tok_s": 57.93,
+      "prose_hash": "d3964858ae180730",
+      "canon_mean_tok_s": 96.4,
+      "p8192_ms": 4980.88,
+      "p8192_tok_s": 1644.69,
+      "p8192_hash": "4a72a07c72739bbd"
+    }
+  }
+}
