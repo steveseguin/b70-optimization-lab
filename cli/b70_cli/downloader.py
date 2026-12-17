@@ -165,7 +165,7 @@ def hf_download_url(spec: ModelFileSpec) -> str:
     return f"https://huggingface.co/{spec.hf_repo}/resolve/{spec.revision}/{path}?download=true"
 
 
-def inkling_native_serve_supported(d: Path) -> bool:
+def inkling_native_serve_supported(d: Path, *, binary: Path | None = None) -> bool:
     """True when the bundle's serve/universal_server.py + unified binary serve Inkling-2-Mini natively (post-M9).
 
     A manifest ``"inkling_native_serve"`` flag is authoritative either way. Without it, the bundled
@@ -173,7 +173,9 @@ def inkling_native_serve_supported(d: Path) -> bool:
     pinned pre-M9 bundles such as arcane-v1.1-universal ship bin/b70_engine and a universal_server.py that
     rejects ``--draft`` and never formats Inkling chats, so they must keep the legacy server.py path.
     """
-    unified = executable(d / "bin" / "b70_engine").is_file() or executable(d / "bin" / "arcane").is_file()
+    unified = binary.is_file() if binary is not None else (
+        executable(d / "bin" / "b70_engine").is_file() or executable(d / "bin" / "arcane").is_file()
+    )
     srv = d / "serve" / "universal_server.py"
     if not (unified and srv.is_file()):
         return False
@@ -318,6 +320,27 @@ def require_runtime(entry: ModelEntry, root: Path | None, *, embedded_mtp: bool 
                 raise ValueError(f"Installed Arcane server {server} lacks {name} support. {BUNDLE_UPGRADE}")
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise ValueError(f"Cannot verify {name} support in installed Arcane bundle {root} ({exc}). {BUNDLE_UPGRADE}") from exc
+
+
+def explicit_inkling2_runtime(arch: str) -> tuple[Path, Path] | None:
+    """Use an explicit Inkling worker only with its own native launcher."""
+    override = os.environ.get("B70_UNIVERSAL_ENGINE_BIN")
+    if not override:
+        return None
+    binary = Path(override)
+    root = binary.parent.parent  # packaged bin/ or source build/
+    if not inkling_native_serve_supported(root, binary=binary):
+        raise ValueError(
+            f"Arcane --engine {binary} requires a matching native Inkling-2 serve/universal_server.py; "
+            "select a complete Arcane bundle or omit --engine for the managed worker."
+        )
+    try:
+        supported = _advertises_arch(binary, arch)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"Cannot verify native Inkling-2 support in Arcane --engine {binary}: {exc}") from exc
+    if not supported:
+        raise ValueError(f"Arcane --engine {binary} does not advertise native Inkling-2 ({arch}) support.")
+    return root, binary
 
 
 def find_installed_universal_engine() -> Path | None:
@@ -490,7 +513,7 @@ def pull_model(
 ) -> ModelEntry:
     """Download model GGUF(s) from HuggingFace + matching Tier-1 engine release if needed."""
     if include_engine and entry.engine == "inkling2":
-        if not find_installed_inkling2_engine():
+        if explicit_inkling2_runtime(entry.architecture) is None and not find_installed_inkling2_engine():
             install_inkling2_release(entry.release)
     elif include_engine and entry.engine == "b70-universal":
         ensure_universal_runtime(entry, find_installed_universal_engine(), embedded_mtp=embedded_mtp)
