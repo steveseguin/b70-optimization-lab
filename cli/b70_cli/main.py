@@ -26,6 +26,7 @@ from .daemon import (
 from .gguf import read_gguf_meta, split_shard_total_bytes
 from .tokenizer import GGUFTokenizer
 from .downloader import (
+    explicit_inkling2_runtime,
     find_installed_inkling2_engine,
     find_installed_universal_engine,
     install_inkling2_release,
@@ -340,6 +341,8 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         # Surface errors here even for a detached serve, before spawning it.
         if opts is not None and entry.engine == "b70-universal":
             require_runtime(entry, find_installed_universal_engine(), embedded_mtp=bool(opts.mtp and not opts.draft))
+        elif opts is not None and entry.engine == "inkling2":
+            explicit_inkling2_runtime(entry.architecture)
         return entry
     size_str = _fmt_gb(entry.size_bytes) if entry.size_bytes else "unknown size"
     if not yes:
