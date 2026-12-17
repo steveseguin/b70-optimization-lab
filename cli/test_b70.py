@@ -3435,6 +3435,28 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         with self.assertRaisesRegex(FileNotFoundError, "DSpark drafter"):
             self.plan(entry=bare, spec=3)
 
+    def test_lookup_zero_is_explicit_off_without_disabling_dspark(self):
+        server = self.eng / "serve" / "universal_server.py"
+        with mock.patch.dict(os.environ, {"B70_PROMPT_LOOKUP": "5"}):
+            # A server without the flag still gets a child-only override.
+            old = self.plan(lookup=0, use_drafter=False)
+            self.assertNotIn("--lookup", old.command)
+            self.assertNotIn("--draft", old.command)
+            self.assertEqual(old.env["B70_PROMPT_LOOKUP"], "0")
+            server.write_text(_DSV41_STUB_SERVER + "ap.add_argument('--lookup')\n", encoding="utf-8")
+            # Explicit lookup-off does not turn off ordinary DSpark.
+            off = self.plan(lookup=0)
+            self.assertEqual(self.flag(off.command, "--lookup"), "0")
+            self.assertEqual(self.flag(off.command, "--draft"), str(self.tree["dspark"].resolve()))
+            self.assertEqual(off.env["B70_PROMPT_LOOKUP"], "0")
+            plain = self.plan(lookup=0, use_drafter=False)
+            self.assertEqual(self.flag(plain.command, "--lookup"), "0")
+            self.assertNotIn("--draft", plain.command)
+            default = self.plan()
+            self.assertNotIn("--lookup", default.command)
+            self.assertEqual(default.env["B70_PROMPT_LOOKUP"], "5")
+            self.assertEqual(os.environ["B70_PROMPT_LOOKUP"], "5")
+
     def test_unsupported_options_are_refused_not_dropped(self):
         for kwargs, message in (
             ({"mtp": 2}, "no MTP head"), ({"mtp_adaptive": True}, "no MTP head"), ({"mtp_tau": 0.5}, "no MTP head"),

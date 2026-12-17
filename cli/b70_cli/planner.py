@@ -1918,6 +1918,8 @@ class B70UniversalAdapter:
             cmd.extend(["--ple", ple_path])
         if draft_path is not None:
             cmd.extend(["--draft", draft_path, "--spec", str(eff_spec)])
+        if opts.lookup == 0 and _server_supports_flag(server_py, "--lookup"):
+            cmd.extend(["--lookup", "0"])
         _preflight_universal_bundle(entry, engine_bin, server_py, vision=False, video_audio=opts.video_audio,
                                     draft=draft_path is not None)
         p2p_opt = _validate_p2p_opt(opts.p2p)
@@ -1925,6 +1927,9 @@ class B70UniversalAdapter:
             cmd.extend(["--p2p", p2p_opt])
 
         env = build_sycl_env()
+        if opts.lookup == 0:
+            # An explicit off switch must also work with servers that lack --lookup.
+            env["B70_PROMPT_LOOKUP"] = "0"
         bundled_lib = engine_dir / "lib"
         if bundled_lib.is_dir():
             add_runtime_path(env, bundled_lib)
