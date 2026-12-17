@@ -55,7 +55,7 @@ inline constexpr int min_m(Family f) noexcept {
         case Family::wo_b: return 9;
         case Family::sh_down: return 16;
         case Family::wo_a: return 9;
-        case Family::shexp: return 16;
+        case Family::shexp: return 64;  // Wave-22F: unrolled M<=8 DualShExp ties at M=16..32, >=1.28x at M>=64
         case Family::dual_qkv: return 32;
         case Family::wq_a: return 32;  // Wave-21Z test_dsv41_w21z_lossless_kquant_prefill_gpu
         default: return 0;
@@ -123,7 +123,7 @@ enum class Mode : int { automatic = 0, legacy = 1, single = 2 };
 // 0 = never selected automatically.
 inline constexpr int min_m(Family f) noexcept {
     switch (f) {
-        case Family::q6k_wq_b: return 0;
+        case Family::q6k_wq_b: return 16;
         case Family::q6k_wo_b: return 16;
         case Family::q6k_wq_a: return 9;
         case Family::q6k_wo_a: return 16;

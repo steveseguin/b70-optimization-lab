@@ -562,7 +562,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_q5k_mr_ = env_flag("B70_DSV41_LOSSLESS_Q5K_MR", true);
     bool lossless_q6k_mr_ = env_flag("B70_DSV41_LOSSLESS_Q6K_MR", true);
     bool lossless_q8_mr_ = env_flag("B70_DSV41_LOSSLESS_Q8_MR", true);
-    bool lossless_q8_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", false);
+    bool lossless_q8_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", true);
     bool lossless_hits_mr_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR", true);
     // Wave-21Z pinned sycl::malloc_host ring + MaxCnt bucketed prefill (IQ2_S gate_up/down eligible).
     bool lossless_hits_mr_pf_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR_PF", true);
@@ -674,6 +674,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool ddtree_ = false;
     int ddtree_branch_ = 2;
     float ddtree_max_conf_ = dsv41_dspark::kTreeMaxConfDefault;   // B70_DSV41_DDTREE_MAX_CONF: sibling only below it
+    float ddtree_min_conf_ = dsv41_dspark::kTreeMinConfDefault;   // B70_DSV41_DDTREE_MIN_CONF: sibling only at/above it
     uint64_t ddtree_trees_ = 0, ddtree_branched_ = 0, ddtree_branch_wins_ = 0;
     bool verify_tree_active_ = false;
     // Wave-22E (B70_DSV41_DDTREE_DPAS, default 1): Balanced tree verify runs the XMX MLA (attend_window_tree_dpas, fused
@@ -2078,13 +2079,17 @@ public:
             ddtree_branch_ = env_int("B70_DSV41_DDTREE_BRANCH", 2);
             if (ddtree_branch_ < 1 || ddtree_branch_ > 2)
                 throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE_BRANCH must be 1 or 2");
-            if (const char* mc = std::getenv("B70_DSV41_DDTREE_MAX_CONF"); mc && *mc) {
-                char* end = nullptr;
-                const float v = std::strtof(mc, &end);
-                if (end == mc || *end != '\0' || !(v >= 0.0f && v <= 1.0f))
-                    throw std::invalid_argument("DeepSeek41: B70_DSV41_DDTREE_MAX_CONF must be in [0, 1]");
-                ddtree_max_conf_ = v;
-            }
+            const auto parse_conf_env = [](const char* env_name, float& dst) {
+                if (const char* raw = std::getenv(env_name); raw && *raw) {
+                    char* end = nullptr;
+                    const float v = std::strtof(raw, &end);
+                    if (end == raw || *end != '\0' || !(v >= 0.0f && v <= 1.0f))
+                        throw std::invalid_argument(std::string("DeepSeek41: ") + env_name + " must be in [0, 1]");
+                    dst = v;
+                }
+            };
+            parse_conf_env("B70_DSV41_DDTREE_MAX_CONF", ddtree_max_conf_);
+            parse_conf_env("B70_DSV41_DDTREE_MIN_CONF", ddtree_min_conf_);
             if (dspark_verify_cap_ < dspark_k_)
                 std::fprintf(stderr, "[DeepSeek41] DSpark verifier cap %d, attached draft depth %d\n",
                              dspark_verify_cap_, dspark_k_);
@@ -2147,9 +2152,9 @@ public:
                          (unsigned long long)spec_drafted);
         }
         if (dspark && ddtree_ && ddtree_trees_) {
-            std::fprintf(stderr, "[DeepSeek41] ddtree(branch=%d max_conf=%.2f max_nodes=%d dpas=%d): %llu trees "
+            std::fprintf(stderr, "[DeepSeek41] ddtree(branch=%d min_conf=%.2f max_conf=%.2f max_nodes=%d dpas=%d): %llu trees "
                          "(%llu branched, %llu branch_wins)\n",
-                         ddtree_branch_, double(ddtree_max_conf_),
+                         ddtree_branch_, double(ddtree_min_conf_), double(ddtree_max_conf_),
                          dspark_verify_cap_set_ ? dspark_verify_cap_ + 1 : dsv41_graph_detail::kVerifyMax,
                          int(balanced_mode_ && balanced_mla_dpas_ && ddtree_dpas_), (unsigned long long)ddtree_trees_,
                          (unsigned long long)ddtree_branched_, (unsigned long long)ddtree_branch_wins_);
@@ -4116,7 +4121,7 @@ public:
                     ? dsv41_verify_width::limit_proposals(cap, dspark_verify_cap_)
                     : std::min({kVerifyMax - 1, max_ctx - cur_pos - 1, max_chunk - 1});
                 dspark->draft_tree(cur_tok, cap, cur_pos, node_cap, ddtree_branch_, tree, batch.data() + 1, &nd,
-                                   ddtree_max_conf_);
+                                   ddtree_max_conf_, ddtree_min_conf_);
                 nd = tree.M - 1;
                 ++ddtree_trees_;
                 if (!tree.is_chain()) {

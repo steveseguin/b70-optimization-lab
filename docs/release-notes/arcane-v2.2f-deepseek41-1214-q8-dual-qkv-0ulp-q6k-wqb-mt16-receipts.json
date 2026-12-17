@@ -1,0 +1,210 @@
+{
+  "wave": "Wave-22F (Z180) — DeepSeek-V4.1-Flash-1214 0-ULP Q8_0 Dual QKV + Q6_K wq_b MT=16 + DDTree Band Gating + #307/#312 Live Parity",
+  "version": "v2.2f",
+  "label": "arcane-v2.2f",
+  "timestamp_utc": "2026-12-17T09:50:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "75caea7b32",
+  "model": {
+    "name": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "cards": "0,1,2,3,4,5 (6x Intel Arc Pro B70, EP=6, NEO 26.44)",
+    "ctx": 32768,
+    "kv": "f16 (lossless & balanced)"
+  },
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "installed_path": "/home/steve/.local/bin/b70_engine",
+    "bytes": 182950464,
+    "sha256": "7b4d1a2f4ef0458db56fd7f8c00484e414fbab2ef4ba1c84b8a6086e74d6f216",
+    "total_kernels": 4239,
+    "w22f_kernel_symbols": 82,
+    "w22f_kernel_entries": 82,
+    "w22f_bad_zeinfo": 0
+  },
+  "tracks": {
+    "track_a_lossless_q8_dual_qkv": {
+      "decision": "KEEP DEFAULT ON (B70_DSV41_LOSSLESS_Q8_DUAL_QKV=1 on both DeepSeek41Graph and DeepSeek41DsparkDrafter, q8pf::min_m(Family::shexp)=64)",
+      "description": "Fixed 14 __SYCL_DEVICE_ONLY__ typos and preserved exact GemvMR (wq_a) and GemvKPar<GGML_Q8_0, 8> (wkv) FP32 reduction order in Dsv41LosslessQ8DualQkvKernel (M=1..8) and Dsv41LosslessQ8PrefillKernel<pf::dual_qkv> (M>=32), unlocking 27/40 Q8_0 blocks and enabling qkv_fused.",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q8_0.hpp",
+        "arcane/src/models/deepseek41_lossless_prefill_slice.hpp",
+        "arcane/src/models/deepseek41_dspark.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w22f_q8_dual_qkv_0ulp_gpu.cpp",
+        "arcane/tests/test_dsv41_w22f_q8_dual_qkv_0ulp_gpu.py",
+        "arcane/tests/test_dsv41_w21y_lossless_q8_prefill_gpu.cpp",
+        "arcane/tests/test_dsv41_w21t_lossless_unsloth_gpu.cpp",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "card4_w22f_gate": {
+        "kernels": 17,
+        "grf": 128,
+        "spill": 0,
+        "priv": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "parity_cases_memcmp0": 108,
+        "parity_floats_memcmp0": 8494080,
+        "decode_m1_m8_speedups": "1.3240x..1.8276x",
+        "prefill_m32_m512_speedups": "1.0792x..1.3750x",
+        "new_gpu_faults": 0
+      },
+      "card4_w21y_gate": {
+        "parity_cases_memcmp0": 288,
+        "oracle_checks": 24,
+        "guards": 37,
+        "selected_cells": 35,
+        "selected_min_speedup": "1.0646x",
+        "dual_qkv_m32_m512_speedups": "1.249x..2.089x",
+        "new_gpu_faults": 0
+      },
+      "card5_w21t_gate": {
+        "max_ulp_diff": 0,
+        "q8_aggregate_speedup": "1.6509x",
+        "kernels_zeinfo_pass": 132,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_q6k_wqb_mt16_and_probe": {
+      "decision": "PROMOTE q6k_wq_b MT=16, R=2 (M>=16) via pf_use_mt16 and kpf::min_m(Family::q6k_wq_b)=16; reject Q8_0 MT=32 and remaining Q6_K candidates as empirical NO-GO",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q6k.hpp",
+        "arcane/src/models/deepseek41_lossless_prefill_slice.hpp",
+        "arcane/tests/test_dsv41_w22c_q6k_mt16_prefill_gpu.cpp",
+        "arcane/tests/test_dsv41_w22c_q6k_mt16_prefill_gpu.py"
+      ],
+      "card5_probe": {
+        "q6k_wqb_mt16_r2_speedups": "1.0599x..1.1458x (isolated /tmp/w22f_b)",
+        "total_parity_floats_memcmp0": 762052608,
+        "rejected_q8_mt32_kc64": "0.706x..0.829x (NO-GO)",
+        "rejected_q8_mt32_kc128": "0.333x..0.551x / spill=320 ptmb=1 (NO-GO)",
+        "new_gpu_faults": 0
+      },
+      "card5_w22c_gate": {
+        "shapes": 5,
+        "parity_cells_memcmp0": 55,
+        "wqb_mt16_cold_dram_abba": "1.1345x..1.1980x (M=16..512)",
+        "new_gpu_faults": 0
+      }
+    },
+    "track_c_ddtree_min_conf_and_307_312": {
+      "decision": "KEEP B70_DSV41_DDTREE_MIN_CONF band gating wired cleanly while keeping B70_DSV41_DDTREE=0 opt-in default after unprofiled 6x B70 checks showed DDTREE=0 leads both Lossless (58.38 vs 57.66 tok/s) and Balanced (97.56 vs 97.58 tok/s, code 124.18 vs 123.34)",
+      "files": [
+        "arcane/src/models/deepseek41_dspark_core.hpp",
+        "arcane/src/models/deepseek41_dspark.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w22d_ddtree_cpu.cpp",
+        "arcane/tests/test_dsv41_w21x_prompt_lookup_cpu.cpp"
+      ],
+      "cpu_gates": {
+        "w22d_ddtree_cpu": "engram trees 64, walk trees 400: PASS",
+        "w21x_prompt_lookup_cpu": "DSV41_PROMPT_LOOKUP_CPU_OK steps=1299 + BMG/Xe-LPG syntax OK",
+        "w21u_dspark_slice_cpu": "PASS 72501 checks"
+      }
+    }
+  },
+  "audits": {
+    "carbon_pro_full_diff_0b1c3566": "caught P1 deepseek41_dspark.hpp:1285 lossless_q8_dual_qkv_ default false->true (fixed & re-verified) and P2 docstring nit; 0 P0",
+    "cli_unittest": "OK",
+    "serve_unittest": "OK",
+    "tu_coupling": "Boundary violations (0)",
+    "do_not_repeat_lint": "OK",
+    "elf_zeinfo_w22f": "total_kernels=4239 w22f_syms=82 w22f_entries=82 bad=0"
+  },
+  "live_6xb70_ep6": {
+    "phase1a_lossless_p4096_prof_abba": {
+      "on_arms_ms": [16125.1, 16144.11],
+      "on_arms_tok_s": [254.01, 253.71],
+      "off_arms_ms": [16374.75, 16287.84],
+      "off_arms_tok_s": [250.14, 251.48],
+      "mean_on_tok_s": 253.86,
+      "mean_off_q8_dual_qkv_tok_s": 250.81,
+      "on_mean_qkv_proj_s": 2.0754,
+      "off_mean_qkv_proj_s": 2.246,
+      "qkv_proj_gain_pct": 7.6,
+      "p4096_hash_all_4_arms": "06e275dfb05594d7"
+    },
+    "phase1b_lossless_unprofiled_defaults": {
+      "canon_mean_tok_s": 58.38,
+      "code": 70.61,
+      "code_hash": "ea20eccf3947c71a",
+      "math": 64.86,
+      "math_hash": "3e163cef7c0f5088",
+      "prose": 39.68,
+      "prose_hash": "43fdcbfc7649b8cb",
+      "paris64": 73.64,
+      "paris64_hash": "70a012834451e580",
+      "sampled_prose_temp06_seed42": 38.56,
+      "sampled_prose_hash": "1c2d8e1afc36a8a0",
+      "sampled_code_rep11_seed42": 47.35,
+      "sampled_code_rep_hash": "eefd25a765aa6975",
+      "p4096_ms": 16099.67,
+      "p4096_tok_s": 254.42,
+      "p4096_hash": "06e275dfb05594d7",
+      "dspark": {
+        "steps": 377,
+        "accept_pct": 67.0,
+        "tokens_per_step": 2.77
+      }
+    },
+    "phase2a_balanced_ddtree_band_abba": {
+      "min_conf": 0.15,
+      "max_conf": 0.6,
+      "off_mean_tok_s": 97.56,
+      "on_mean_tok_s": 97.58,
+      "off_cases": {"code": 124.18, "math": 110.6, "prose": 57.91, "sampled_code_rep": 77.77},
+      "on_cases": {"code": 123.34, "math": 110.84, "prose": 58.57, "sampled_code_rep": 77.67},
+      "ddtree": {"trees": 280, "branched": 128, "branch_wins": 17},
+      "exact_parity": true
+    },
+    "phase2b_lossless_ddtree_band": {
+      "min_conf": 0.15,
+      "max_conf": 0.6,
+      "canon_mean_tok_s": 57.66,
+      "code": 69.93,
+      "math": 64.35,
+      "prose": 38.7,
+      "paris64": 73.73,
+      "sampled_prose_temp06_seed42": 38.22,
+      "sampled_code_rep11_seed42": 48.11,
+      "ddtree": {"trees": 360, "branched": 146, "branch_wins": 31},
+      "dspark": {"steps": 360, "accept_pct": 60.3, "tokens_per_step": 2.91},
+      "all_0ulp_pass": true
+    }
+  },
+  "live_issues_307_312": {
+    "issue_307_mla_lookup": {
+      "model": "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+      "cards_1x": {
+        "cards": "0",
+        "exact": true,
+        "same_wire": true,
+        "code_off_tok_s": 146.52,
+        "code_on_tok_s": 135.83,
+        "copy_off_tok_s": 148.64,
+        "copy_on_tok_s": 234.24,
+        "copy_speedup": 1.576,
+        "hashes": {"code": "e6c3c3ad8b57e597", "copy_heavy": "11b6bdfdce93ad64"}
+      },
+      "cards_2x": {
+        "cards": "0,1",
+        "exact": true,
+        "same_wire": true,
+        "code_off_tok_s": 166.89,
+        "code_on_tok_s": 166.12,
+        "copy_off_tok_s": 170.4,
+        "copy_on_tok_s": 337.34,
+        "copy_speedup": 1.98,
+        "hashes": {"code": "e6c3c3ad8b57e597", "copy_heavy": "11b6bdfdce93ad64"}
+      },
+      "status": "PASS (Issue #307 closed)"
+    },
+    "issue_312_dense_tp_wide": {
+      "model": "MiniCPM5-2B-Q4_K_M.gguf",
+      "tp2_p2p_auto": {"cards": "0,1", "wire": "p2p-f32", "decode_batches": {"4": 16, "3": 16, "2": 16, "1": 16}, "exact": true, "status": "PASS"},
+      "tp2_p2p_off": {"cards": "0,1", "wire": "f32", "decode_batches": {"4": 16, "3": 16, "2": 16, "1": 16}, "exact": true, "status": "PASS"},
+      "tp4": {"cards": "0,1,2,3", "status": "SKIPPED", "reason": "16 attention and 2 KV heads cannot split evenly across TP=4"}
+    }
+  }
+}

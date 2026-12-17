@@ -479,6 +479,7 @@ inline constexpr bool pf_use_mt16(int family, int N, int K, int M) noexcept {
     if (family == pf::dual_qkv) return M >= 32;
     if (family == pf::woa) return (M >= 16 && M <= 32) || M >= 128;
     if (family == pf::multi) {
+        if (N == nq_b && K == kq_b) return M >= 16;
         if (N == no_b && K == ko_b) return M >= 64;
         if (N == n_engram && K == k_engram) return M >= 32;
     }
@@ -508,6 +509,7 @@ static_assert(pf_geometry_ok(pf::multi, n_engram, k_engram, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::dual_qkv, 0, kqkv, pf_cfg(pf::dual_qkv)));
 static_assert(pf_geometry_ok(pf::woa, 0, woa_k, pf_cfg(pf::woa)));
 static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg_mt16(pf::multi)));
+static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg_mt16(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, n_engram, k_engram, pf_cfg_mt16(pf::multi)));
 static_assert(pf_geometry_ok(pf::dual_qkv, 0, kqkv, pf_cfg_mt16(pf::dual_qkv)));
 static_assert(pf_geometry_ok(pf::woa, 0, woa_k, pf_cfg_mt16(pf::woa)));

@@ -1058,7 +1058,7 @@ private:
         if (a.type == GGML_Q6_K)
             return dsv41_lossless_q6k::try_launch_dsv41_lossless_dual_qkv_q6k(
                 q, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_);
-        // The raw Q8_0 KV projection normally uses K-parallel GEMV at N=512.
+        // Wave-22F: fused dual QKV preserves GemvMR (wq_a) and GemvKPar WG_SG=8 (wkv) FP32 order 0-ULP.
         return lossless_q8_dual_qkv_ && a.type == GGML_Q8_0 &&
                dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_qkv_q8_0(
                    q, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_);
@@ -1282,7 +1282,7 @@ private:
     bool fast_dense_ = b70::env_flag("B70_DSV41_DSPARK_FAST_DENSE", true);
     bool hc_dpas_mix_ = b70::env_flag("B70_DSV41_HC_DPAS_MIX", true);
     bool lossless_q8_mr_ = b70::env_flag("B70_DSV41_LOSSLESS_Q8_MR", true);
-    bool lossless_q8_dual_qkv_ = b70::env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", false);
+    bool lossless_q8_dual_qkv_ = b70::env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", true);
     bool fast_q5k_decode_ = b70::env_flag("B70_DSV41_FAST_Q5K_DECODE", true);
     bool lossless_q6k_mr_ = b70::env_flag("B70_DSV41_LOSSLESS_Q6K_MR", true);
     bool q5k_decode_exact_order_ = b70::env_flag("B70_DSV41_Q5K_DECODE_EXACT_ORDER", false);

@@ -282,6 +282,21 @@ struct Oracle {
         }
         return acc;
     }
+    static float dot_kpar8(const sycl::sub_group& sg, const uint8_t* w, const float* x, int K, int lane) {
+        float s_acc[8];
+        for (int s = 0; s < 8; ++s) {
+            float acc = 0.0f;
+            for (int b = s; b < K / 32; b += 8) {
+                const uint8_t* blk = w + size_t(b) * 34;
+                const float d = f16_bits_to_f32(uint16_t(blk[0] | (uint16_t(blk[1]) << 8)));
+                const float w0 = float(int8_t(blk[2 + lane])), w1 = float(int8_t(blk[2 + lane + 16]));
+                acc = mac(acc, d, w0 * x[b * 32 + lane] + w1 * x[b * 32 + lane + 16]);
+            }
+            s_acc[s] = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        }
+        const float v = (lane < 8) ? s_acc[lane] : 0.0f;
+        return sycl::reduce_over_group(sg, v, sycl::plus<float>()) + 0.0f;
+    }
     void operator()(sycl::nd_item<1> it) const {
         const auto sg = it.get_sub_group();
         const int lane = sg.get_local_linear_id();
@@ -291,7 +306,9 @@ struct Oracle {
         const size_t rb = size_t(K / 32) * 34;
         const float* xr = x + size_t(tok) * x_pitch + (fam == WO_A ? size_t(row / 1024) * 4096 : 0);
         const uint8_t* wr = fam == DUAL_QKV && row >= 1280 ? w1 + size_t(row - 1280) * rb : w0 + size_t(row) * rb;
-        float v = sycl::reduce_over_group(sg, dot(wr, xr, K, lane), sycl::plus<float>()) + 0.0f;
+        float v = (fam == DUAL_QKV && row >= 1280)
+                      ? dot_kpar8(sg, wr, xr, K, lane)
+                      : (sycl::reduce_over_group(sg, dot(wr, xr, K, lane), sycl::plus<float>()) + 0.0f);
         if (fam == SHEXP) {
             const float u = sycl::reduce_over_group(sg, dot(w1 + size_t(row) * rb, xr, K, lane),
                                                     sycl::plus<float>()) + 0.0f;

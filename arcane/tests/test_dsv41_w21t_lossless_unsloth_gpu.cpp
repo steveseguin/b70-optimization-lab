@@ -189,6 +189,58 @@ void raw(sycl::queue& q, const uint8_t* w, const float* x, float* y, int N, int 
     });
 }
 
+template<int MB>
+void raw_kpar_m(sycl::queue& q, const uint8_t* W, const float* X, float* Y, int N, int K) {
+    constexpr int WG_SG = 8;
+    const size_t rb = size_t(K / 32) * 34;
+    const int n_blocks = K / 32;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_acc(MB * WG_SG, h);
+        h.parallel_for(sycl::nd_range<1>(size_t(N) * WG_SG * 16, WG_SG * 16),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group();
+            const int row = static_cast<int>(it.get_group(0));
+            const int sg_id = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const uint8_t* wrow = W + size_t(row) * rb;
+            float acc[MB];
+#pragma unroll
+            for (int m = 0; m < MB; ++m) acc[m] = 0.0f;
+            for (int b = sg_id; b < n_blocks; b += WG_SG) {
+                const uint8_t* blk = wrow + size_t(b) * 34;
+                const float d = f16_bits_to_f32(q8::detail::rd_u16(blk));
+                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                const float w0 = static_cast<float>(qs[lane]);
+                const float w1 = static_cast<float>(qs[lane + 16]);
+                const int k0 = b * 32 + lane;
+#pragma unroll
+                for (int m = 0; m < MB; ++m) {
+                    const float* xm = X + size_t(m) * K + k0;
+                    acc[m] = mac(acc[m], d, w0 * xm[0] + w1 * xm[16]);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MB; ++m) {
+                const float sg_sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                if (lane == 0) s_acc[m * WG_SG + sg_id] = sg_sum;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (sg_id == 0) {
+#pragma unroll
+                for (int m = 0; m < MB; ++m) {
+                    const float v = (lane < WG_SG) ? s_acc[m * WG_SG + lane] : 0.0f;
+                    const float tot = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                    if (lane == 0) Y[size_t(m) * N + row] = tot + 0.0f;
+                }
+            }
+        });
+    });
+}
+
+void raw_kpar(sycl::queue& q, const uint8_t* w, const float* x, float* y, int N, int K, int M) {
+    q8::detail::with_rows(M, [&](auto rows) { raw_kpar_m<decltype(rows)::value>(q, w, x, y, N, K); });
+}
+
 struct RawSwiglu {
     const float *g, *u;
     float* out;
@@ -327,7 +379,7 @@ struct DualFamily {
                                       "Q8 dual launch declined");
                     else {
                         raw(q, wq, x, oq, q8::detail::nq, q8::detail::kqkv, M);
-                        raw(q, wkv, x, ok, q8::detail::nkv, q8::detail::kqkv, M);
+                        raw_kpar(q, wkv, x, ok, q8::detail::nkv, q8::detail::kqkv, M);
                     }
                     q.memcpy(a.data(), oq, a.size() * sizeof(float));
                     q.memcpy(b.data(), ok, b.size() * sizeof(float)).wait_and_throw();
@@ -362,7 +414,7 @@ struct DualFamily {
             float *ak = alloc<float>(q, layers * kn), *bk = alloc<float>(q, layers * kn);
             auto original = [&](int i) {
                 raw(q, qs[i].w, qs[i].x, aq + i * qn, q8::detail::nq, q8::detail::kqkv, M);
-                raw(q, ks[i].w, ks[i].x, ak + i * kn, q8::detail::nkv, q8::detail::kqkv, M);
+                raw_kpar(q, ks[i].w, ks[i].x, ak + i * kn, q8::detail::nkv, q8::detail::kqkv, M);
             };
             auto candidate = [&](int i) {
                 require(q8::try_launch_dsv41_lossless_dual_qkv_q8_0(q, qs[i].w, ks[i].w, qs[i].x,

@@ -40,6 +40,8 @@ void host_checks() {
     }
     require(q6d::pf_geometry_ok(q6::pf::multi, q6d::no_b, q6d::ko_b, q6d::pf_cfg_mt16(q6::pf::multi)),
             "wo_b mt16 geometry");
+    require(q6d::pf_geometry_ok(q6::pf::multi, q6d::nq_b, q6d::kq_b, q6d::pf_cfg_mt16(q6::pf::multi)),
+            "wq_b mt16 geometry");
     require(q6d::pf_geometry_ok(q6::pf::multi, q6d::n_engram, q6d::k_engram, q6d::pf_cfg_mt16(q6::pf::multi)),
             "engram_kv mt16 geometry");
     require(q6d::pf_geometry_ok(q6::pf::dual_qkv, 0, q6d::kqkv, q6d::pf_cfg_mt16(q6::pf::dual_qkv)),
@@ -56,7 +58,7 @@ void host_checks() {
         require(q6d::pf_use_mt16(q6::pf::dual_qkv, 0, q6d::kqkv, m) == (ok_m && m >= 32), "dual_qkv policy");
         require(q6d::pf_use_mt16(q6::pf::woa, 0, q6d::woa_k, m) == (ok_m && ((m >= 16 && m <= 32) || m >= 128)),
                 "wo_a policy");
-        require(!q6d::pf_use_mt16(q6::pf::multi, q6d::nq_b, q6d::kq_b, m), "wq_b unchanged");
+        require(q6d::pf_use_mt16(q6::pf::multi, q6d::nq_b, q6d::kq_b, m) == (ok_m && m >= 16), "wq_b policy");
         require(!q6d::pf_use_mt16(q6::pf::multi, q6d::nq, q6d::kqkv, m), "wq_a unchanged");
     }
     require(q6d::pf_mt16_env_enabled() == env_on("B70_DSV41_LOSSLESS_Q6K_MT16"), "env override matches");
@@ -70,6 +72,7 @@ struct Shape {
 
 constexpr std::array kShapes{
     Shape{"wo_b", q6::pf::multi, q6d::no_b, 0, q6d::ko_b, q6d::ko_b, q6d::no_b, 0},
+    Shape{"wq_b", q6::pf::multi, q6d::nq_b, 0, q6d::kq_b, q6d::kq_b, q6d::nq_b, 0},
     Shape{"engram_kv", q6::pf::multi, q6d::n_engram, 0, q6d::k_engram, q6d::k_engram, q6d::n_engram, 0},
     Shape{"dual_qkv", q6::pf::dual_qkv, q6d::nq, q6d::nkv, q6d::kqkv, q6d::kqkv, q6d::nq, q6d::nkv},
     Shape{"wo_a", q6::pf::woa, q6d::woa_y_pitch, 0, q6d::woa_k, q6d::woa_x_pitch, q6d::woa_y_pitch, 0},
@@ -222,7 +225,7 @@ void parity(sycl::queue& q) {
         }
         free_slot(q, p);
     }
-    std::printf("PARITY_DONE shapes=4 cells=%zu failures=0\n", kShapes.size() * kParityM.size());
+    std::printf("PARITY_DONE shapes=%zu cells=%zu failures=0\n", kShapes.size(), kShapes.size() * kParityM.size());
     std::puts("W22C_Q6K_MT16_GPU_PASS");
 }
 
@@ -277,7 +280,7 @@ void abba(sycl::queue& q) {
         for (Slot& p : ring) free_slot(q, p);
     }
     sycl::free(count, q);
-    std::printf("ABBA_DONE shapes=4 failures=0\n");
+    std::printf("ABBA_DONE shapes=%zu failures=0\n", kShapes.size());
     std::puts("W22C_Q6K_MT16_ABBA_PASS");
 }
 #endif

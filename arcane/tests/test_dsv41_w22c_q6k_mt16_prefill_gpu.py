@@ -7,7 +7,7 @@ B70_DSV41_LOSSLESS_Q6K_MT16=0).
 
 --gpu (Card 5 only): refuses while b70_engine runs; AOT bmg-g31 build, .ze_info audit of all
 6 Q6_K prefill kernels (grf=128, simd=16, 0 spill/private/scratch/per_thread_memory_buffers,
-slm<=16384), 0-ULP parity across M in {9,16,17,32,37,64,128,255,256,511,512} on all 4 shapes,
+slm<=16384), 0-ULP parity across M in {9,16,17,32,37,64,128,255,256,511,512} on all 5 shapes,
 and two fresh --gpu-abba Card-5 processes enforcing pf_use_mt16 <=> min_two_runs >= 1.05x
 with zero new GPU faults. Scratch: /mnt/fast-ai/tmp/w22c_c.
 """
@@ -35,7 +35,7 @@ FLAGS = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", *include_flags()]
 SYCL = ["-fsycl", "-Wno-overriding-option", "-fp-model=precise", "-ffp-contract=off",
         "-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt"]
 AOT = ["-fsycl-targets=spir64_gen", "-Wno-unused-command-line-argument", "-Xs", "-device bmg-g31"]
-SHAPES = ("wo_b", "engram_kv", "dual_qkv", "wo_a")
+SHAPES = ("wo_b", "wq_b", "engram_kv", "dual_qkv", "wo_a")
 PARITY_M = (9, 16, 17, 32, 37, 64, 128, 255, 256, 511, 512)
 ABBA_M = (16, 32, 64, 256, 512)
 PREFILL_KERNEL = "Dsv41LosslessQ6kPrefillKernel"
@@ -128,7 +128,7 @@ def check_parity(out):
 
 
 def parse_abba(out):
-    if "ABBA_DONE shapes=4 failures=0" not in out or "W22C_Q6K_MT16_ABBA_PASS" not in out:
+    if "ABBA_DONE shapes=5 failures=0" not in out or "W22C_Q6K_MT16_ABBA_PASS" not in out:
         raise AssertionError("ABBA process did not finish")
     speed = {(s, int(m)): (float(a), float(b), float(sp)) for s, m, a, b, sp in
              re.findall(r"^SPEEDUP shape=(\w+) M=(\d+) slots=\d+ A_us=([\d.]+) B_us=([\d.]+) "
