@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -822,7 +823,117 @@ public:
                   kRowBytesQ2K <= kMaxRowBytes);
     static_assert(kMaxPositions * kCols <= UINT32_MAX);
 
+    struct CacheStats {
+        uint64_t hits = 0, misses = 0, evictions = 0;
+        size_t bytes_used = 0, capacity_rows = 0;
+    };
+
 private:
+    // B70_DSV41_ENGRAM_CACHE_MIB is a per-reader budget including tags and stripes.
+    // Store only the on-disk bytes, so both worker modes keep their original decoder.
+    class RowCache {
+        static constexpr size_t ways = 4, stripes = 128;
+        struct Set {
+            uint64_t tags[ways]{};
+            unsigned next = 0;  // FIFO within this set
+        };
+        struct alignas(64) Stripe {
+            std::mutex mu;
+            uint64_t hits = 0, misses = 0, evictions = 0;
+        };
+        Stripe locks_[stripes];
+        size_t count_;
+        std::unique_ptr<Set[]> sets_;
+        std::unique_ptr<uint8_t[]> data_;
+        size_t bytes_;
+
+        // Each module has only one active batch. Update its version after its
+        // previous workers drain, before publishing the new batch under mu_.
+        uint32_t version_[kModules]{};
+#ifndef _WIN32
+        struct stat stamps_[kModules]{};
+#endif
+
+    public:
+        static size_t budget() {
+            const char* value = std::getenv("B70_DSV41_ENGRAM_CACHE_MIB");
+            char* end = nullptr;
+            const long mib = value && *value ? std::strtol(value, &end, 10) : 32;
+            if (end && *end) return 0;
+            return size_t(std::clamp(mib, 0L, 256L)) << 20;
+        }
+
+        RowCache(size_t budget, size_t rb)
+            : count_((budget - sizeof(RowCache)) / (sizeof(Set) + ways * rb)),
+              sets_(std::make_unique<Set[]>(count_)),
+              data_(std::make_unique_for_overwrite<uint8_t[]>(count_ * ways * rb)),
+              bytes_(sizeof(RowCache) + count_ * (sizeof(Set) + ways * rb)) {}
+
+        void begin_batch(size_t module, const MappedFile& file) {
+#ifdef _WIN32
+            // MappedFile opens the table with FILE_SHARE_READ only.
+            (void)file;
+            version_[module] = 1;
+#else
+            // One metadata check per launch. An edited or truncated table must
+            // not return old bytes or hide a short read after a rollback.
+            struct stat now{};
+            if (::fstat(file.fd, &now)) throw std::runtime_error("cannot stat Engram table");
+            auto& prev = stamps_[module];
+            if (!version_[module] || now.st_size != prev.st_size ||
+                now.st_mtim.tv_sec != prev.st_mtim.tv_sec || now.st_mtim.tv_nsec != prev.st_mtim.tv_nsec ||
+                now.st_ctim.tv_sec != prev.st_ctim.tv_sec || now.st_ctim.tv_nsec != prev.st_ctim.tv_nsec) {
+                prev = now;
+                ++version_[module];
+            }
+#endif
+        }
+
+        void read(const EngramTable& table, size_t module, uint32_t row, uint8_t* dst) {
+            // Version starts at one, leaving tag zero empty even for module 0, row 0.
+            static_assert(kModules == 2 && kRows <= INT32_MAX);
+            const uint32_t key = (uint32_t(module) << 31) | row;
+            const uint64_t tag = (uint64_t(version_[module]) << 32) | key;
+            const size_t i = key % count_, rb = table.row_bytes;
+            auto& set = sets_[i];
+            auto& stripe = locks_[i % stripes];
+            uint8_t* base = data_.get() + i * ways * rb;
+            {
+                std::lock_guard lock(stripe.mu);
+                for (size_t w = 0; w < ways; ++w) {
+                    if (set.tags[w] == tag) {
+                        std::memcpy(dst, base + w * rb, rb);
+                        ++stripe.hits;
+                        return;
+                    }
+                }
+                ++stripe.misses;
+            }
+            // No lock across I/O. launch() deduplicates keys within the only
+            // active batch for this module. Publish only a complete read.
+            table.file->read_at(dst, rb, table.table_base_off + uint64_t(row) * rb);
+            std::lock_guard lock(stripe.mu);
+            const size_t w = set.next;
+            if (set.tags[w]) ++stripe.evictions;
+            std::memcpy(base + w * rb, dst, rb);
+            set.tags[w] = tag;
+            set.next = (w + 1) % ways;
+        }
+
+        CacheStats stats() {
+            CacheStats result{};
+            result.bytes_used = bytes_;
+            result.capacity_rows = count_ * ways;
+            for (auto& stripe : locks_) {
+                std::lock_guard lock(stripe.mu);
+                result.hits += stripe.hits;
+                result.misses += stripe.misses;
+                result.evictions += stripe.evictions;
+            }
+            return result;
+        }
+    };
+
     struct Slot {
         std::mutex api;  // serialize producers and consumers of this buffer only
         std::condition_variable work, idle;  // `work` wakes this module's legacy readers
@@ -840,6 +951,7 @@ private:
         std::vector<size_t> reads;
     };
     EngramTable table_;
+    std::unique_ptr<RowCache> cache_;
     bool fast_ = true;
     size_t n_workers_ = kDefaultFastWorkers;
     Slot slots_[kModules];
@@ -886,15 +998,21 @@ private:
         return best;
     }
 
+    void read_row(const Slot& s, size_t j, uint8_t* dst) {
+        const auto row = uint32_t(s.unique[j]);
+        if (cache_) cache_->read(table_, size_t(&s - slots_), row, dst);
+        else table_.file->read_at(dst, table_.row_bytes, table_.table_base_off + uint64_t(row) * table_.row_bytes);
+    }
+
     // Worker `id` of n_workers_ reads rows [id * U / n, (id + 1) * U / n): ascending offsets, and at least one row
     // each whenever U >= n.
     template<class Decode>
     void fast_rows(Slot& s, size_t id, size_t& done, Decode decode) {
-        const size_t n = s.unique.size(), rb = table_.row_bytes;
+        const size_t n = s.unique.size();
         const size_t j1 = (id + 1) * n / n_workers_;
         alignas(64) uint8_t raw[kMaxRowBytes];
         for (size_t j = id * n / n_workers_; j < j1 && !s.cancel.load(); ++j) {
-            table_.file->read_at(raw, rb, table_.table_base_off + uint64_t(s.unique[j]) * rb);
+            read_row(s, j, raw);
             decode(raw, s.dequant.data() + j * kWidth);
             ++done;
         }
@@ -918,9 +1036,7 @@ private:
                     with_decoder([&](auto decode) { fast_rows(s, id, done, decode); });
                 } else {
                     for (size_t j = id; j < s.unique.size() && !s.cancel.load(); j += n_workers_) {
-                        const size_t rb = table_.row_bytes;
-                        const uint64_t off = table_.table_base_off + uint64_t(s.unique[j]) * rb;
-                        table_.file->read_at(s.slab.data() + j * rb, rb, off);
+                        read_row(s, j, s.slab.data() + j * table_.row_bytes);
                         ++done;
                     }
                 }
@@ -977,6 +1093,7 @@ private:
         s.idle.wait(lock, [&] { return !s.active; });
         const uint64_t epoch0 = cancel_epoch_;
         lock.unlock();
+        if (cache_) cache_->begin_batch(size_t(&s - slots_), *table_.file);
         s.rows.assign(rows, rows + count);
         s.indices.resize(count);
         s.unique.clear();
@@ -1042,6 +1159,7 @@ public:
             table_.row_bytes != engram_row_bytes(table_.tensor_type) || table_.table_base_off > table_.file->size ||
             kRows * table_.row_bytes > table_.file->size - table_.table_base_off)
             throw std::invalid_argument("invalid Engram table extent");
+        if (const size_t budget = RowCache::budget()) cache_ = std::make_unique<RowCache>(budget, table_.row_bytes);
         fast_ = fast < 0 ? env_flag("B70_DSV41_ENGRAM_FAST", true) : fast != 0;
         if (workers <= 0)
             workers = env_int("B70_DSV41_ENGRAM_WORKERS", int(fast_ ? kDefaultFastWorkers : kWorkers));
@@ -1067,6 +1185,9 @@ public:
     bool fast_mode() const noexcept { return fast_; }
     size_t workers() const noexcept { return n_workers_; }
     size_t thread_count() const noexcept { return threads_.size(); }
+    // Per unique worker lookup, including prefetches. bytes_used is allocated
+    // cache storage. All fields are zero when disabled.
+    CacheStats cache_stats() const { return cache_ ? cache_->stats() : CacheStats{}; }
     uint64_t prefetch_hits() {
         std::lock_guard lock(mu_);
         return prefetch_hits_;
@@ -1137,7 +1258,7 @@ public:
         }
     }
 
-    // Per-worker successful preads in the most recently completed batch (n_workers_ entries).
+    // Per-worker unique rows served (including cache hits) in the most recently completed batch.
     std::vector<size_t> read_counts(int module_idx) {
         if (unsigned(module_idx) >= kModules) throw std::invalid_argument("invalid Engram module");
         std::lock_guard lock(mu_);
