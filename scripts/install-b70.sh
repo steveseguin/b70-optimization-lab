@@ -7,10 +7,27 @@ set -euo pipefail
 B70_HOME="${B70_HOME:-$HOME/.local/share/b70}"
 BIN_DIR="${B70_BIN_DIR:-$HOME/.local/bin}"
 RAW_BASE="${B70_RAW_BASE:-https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main}"
-CLI_DIR="$B70_HOME/cli"
-PKG_DIR="$CLI_DIR/b70_cli"
+# Keep the legacy cli/ and all previously activated generations in place.
+# A process that already resolved a launcher can still import its own files.
+mkdir -p -- "$B70_HOME/cli-generations" "$BIN_DIR"
+GEN_ROOT="$(cd -- "$B70_HOME/cli-generations" && pwd -P)"
+BIN_DIR="$(cd -- "$BIN_DIR" && pwd -P)"
+GEN_DIR="$(mktemp -d "$GEN_ROOT/gen.XXXXXX")"
+LINK_DIR=""
+keep_generation=false
+cleanup() {
+  if [[ -n "$LINK_DIR" ]]; then
+    rm -rf -- "$LINK_DIR"
+  fi
+  if [[ "$keep_generation" == false ]]; then
+    rm -rf -- "$GEN_DIR"
+  fi
+}
+trap cleanup EXIT
 
-mkdir -p "$PKG_DIR" "$BIN_DIR"
+PKG_DIR="$GEN_DIR/b70_cli"
+mkdir -- "$PKG_DIR"
+modules=(__init__.py config.py dashboard.py gguf.py gpu_profiles.py hardware.py catalog.py downloader.py planner.py daemon.py tokenizer.py main.py)
 
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
@@ -23,18 +40,51 @@ fi
 
 if [[ -n "$LOCAL_CLI" ]]; then
   echo "Installing b70 CLI from local checkout ($LOCAL_CLI)..."
-  cp -f "$LOCAL_CLI/b70" "$CLI_DIR/b70"
+  cp -f "$LOCAL_CLI/b70" "$GEN_DIR/b70"
   cp -f "$LOCAL_CLI/b70_cli/"*.py "$PKG_DIR/"
 else
   echo "Downloading b70 CLI from $RAW_BASE..."
-  curl -fsSL "$RAW_BASE/cli/b70" -o "$CLI_DIR/b70"
-  for mod in __init__.py config.py dashboard.py gguf.py gpu_profiles.py hardware.py catalog.py downloader.py planner.py daemon.py tokenizer.py main.py; do
+  curl -fsSL "$RAW_BASE/cli/b70" -o "$GEN_DIR/b70"
+  for mod in "${modules[@]}"; do
     curl -fsSL "$RAW_BASE/cli/b70_cli/$mod" -o "$PKG_DIR/$mod"
   done
 fi
 
-chmod 0755 "$CLI_DIR/b70"
-ln -sf "$CLI_DIR/b70" "$BIN_DIR/b70"
+# A partial or malformed package never reaches the active launcher.
+for mod in "${modules[@]}"; do
+  if [[ ! -f "$PKG_DIR/$mod" ]]; then
+    echo "Incomplete b70 CLI: missing $mod" >&2
+    exit 1
+  fi
+done
+chmod 0755 "$GEN_DIR/b70"
+python3 -I -B - "$GEN_DIR" <<'PY'
+from pathlib import Path
+import sys
+
+pkg = Path(sys.argv[1])
+for source in [pkg / "b70", *(pkg / "b70_cli").glob("*.py")]:
+    compile(source.read_bytes(), str(source), "exec")
+PY
+validation_home="$GEN_DIR/.validation-home"
+if ! version="$(HOME="$validation_home" B70_HOME="$validation_home" B70_MODELS_DIR= \
+  python3 -I -B "$GEN_DIR/b70" --version)" || ! [[ "$version" =~ ^b70[[:space:]][0-9]+\.[0-9]+\.[0-9]+ ]]; then
+  echo "Staged b70 CLI failed validation; no launcher was changed." >&2
+  exit 1
+fi
+rm -rf -- "$validation_home"
+
+# Create the new link on the destination filesystem. Keep the generation
+# before the swap: an interruption just after publication must not delete it.
+LINK_DIR="$(mktemp -d "$BIN_DIR/.b70-link.XXXXXX")"
+ln -s -- "$GEN_DIR/b70" "$LINK_DIR/b70"
+keep_generation=true
+python3 -I -B - "$LINK_DIR/b70" "$BIN_DIR/b70" <<'PY'
+import os
+import sys
+
+os.replace(sys.argv[1], sys.argv[2])
+PY
 
 echo "Installed b70 to $BIN_DIR/b70"
 case ":$PATH:" in
