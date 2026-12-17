@@ -1,10 +1,18 @@
 #pragma once
 // Wave-21K Z159. Raw GGUF Q5_K sh_gate + sh_up + clamped SwiGLU.
 // Match GemvMRKernel's explicit mac calls with -fp-model=precise -ffp-contract=off.
+//
+// Wave-21Z: the M > 8 single-launch prefill (try_launch_dsv41_lossless_prefill_dual_shexp_q5k)
+// shares the Q5_K prefill kernel of xe2_dsv41_lossless_q5k.hpp. With
+// -DB70_DSV41_KQUANT_PF_STANDALONE (fast standalone kernel tests only) xe2_gemv.hpp is
+// dropped and the decode kernel takes the same shape and properties from local stand-ins.
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
+#include "xe2_dsv41_lossless_q5k.hpp"
 #ifndef B70_SHARED_HOST_ONLY
+#ifndef B70_DSV41_KQUANT_PF_STANDALONE
 #include "xe2_gemv.hpp"
+#endif
 #endif
 
 #include <array>
@@ -123,10 +131,13 @@ inline void accumulate_lane(const uint8_t* gate, const uint8_t* up, const float*
 }
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+inline constexpr int shexp_sg = dsv41_lossless_q5k::detail::q5k_sg;
+template<int M> using RawGemv = dsv41_lossless_q5k::detail::RawGemv<M>;  // GemvMRKernel<GGML_Q5_K, M, 1>
+
 template<int M>
 struct Dsv41LosslessDualShexpKernel {
-    using Raw = GemvMRKernel<GGML_Q5_K, M, 1>;
-    static_assert(B70_SG == 16 && Raw::WG_SG == 8 && Raw::WG_ROWS == 8 && Raw::GRF == 128);
+    using Raw = RawGemv<M>;
+    static_assert(shexp_sg == 16 && Raw::WG_SG == 8 && Raw::WG_ROWS == 8 && Raw::GRF == 128);
     static_assert(ff % Raw::WG_ROWS == 0);
     const uint8_t* gate;
     const uint8_t* up;
@@ -175,13 +186,53 @@ struct Dsv41LosslessDualShexpKernel {
         static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
         if (use_xmx) return false;
     }
-    with_rows_1to8(M, [&](auto rows) {
+    dsv41_lossless_q5k::detail::with_m_1to8(M, [&](auto rows) {
         using Kernel = detail::Dsv41LosslessDualShexpKernel<decltype(rows)::value>;
-        constexpr size_t local = Kernel::Raw::WG_SG * B70_SG;
-        prof_emit(q.parallel_for(sycl::nd_range<1>(detail::ff * B70_SG, local),
+        constexpr size_t local = Kernel::Raw::WG_SG * detail::shexp_sg;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(detail::ff * detail::shexp_sg, local),
                                  Kernel{static_cast<const uint8_t*>(w_gate_q5k),
                                         static_cast<const uint8_t*>(w_up_q5k), x, act_out, clamp_limit}));
     });
+    return true;
+#endif
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Wave-21Z Track A. Single-launch M > 8 prefill of sh_gate + sh_up + clamped SwiGLU.
+// Each (row, token) keeps the M = 1 chain above for both projections (see the Q5_K
+// prefill notes in xe2_dsv41_lossless_q5k.hpp), then reduce + 0.0f and the same
+// fmin / fmax / exp epilogue.
+// ---------------------------------------------------------------------------
+namespace detail {
+namespace q5pf = dsv41_lossless_q5k::pf;
+namespace q5d = dsv41_lossless_q5k::detail;
+static_assert(q5d::ff == ff && q5d::kqkv == k && q5d::row_bytes(k) == row_bytes);
+
+inline bool valid_pf_io(bool in_order, const void* gate, const void* up, const void* x, const void* out,
+                        float limit, int M, int FF, int K) noexcept {
+    if (!q5d::pf_m_ok(in_order, M) || FF != ff || K != k || !(limit > 0.0f) || !std::isfinite(limit))
+        return false;
+    const q5d::PfBuf b[] = {{gate, weight_bytes, 16}, {up, weight_bytes, 16},
+                            {x, q5d::pf_rows_bytes(M, k), 64}, {out, q5d::pf_rows_bytes(M, ff), 64}};
+    return q5d::pf_valid_bufs(b);
+}
+} // namespace detail
+
+#ifndef B70_SHARED_HOST_ONLY
+// M = 9 .. 512 only; a false return means nothing was submitted.
+[[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_dual_shexp_q5k(
+    sycl::queue& q, const void* gate, const void* up, const float* x, float* out, float limit,
+    int M, int FF, int K) {
+    if (!detail::valid_pf_io(q.is_in_order(), gate, up, x, out, limit, M, FF, K) ||
+        !detail::q5d::pf_geometry_ok(detail::q5pf::shexp, FF, K, detail::q5d::pf_cfg(detail::q5pf::shexp)))
+        return false;
+#ifdef B70_XE_LPG
+    return false;
+#else
+    detail::q5d::submit_prefill_default<detail::q5pf::shexp>(
+        q, {static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up), x, out, M, detail::ff, detail::k,
+            limit});
     return true;
 #endif
 }

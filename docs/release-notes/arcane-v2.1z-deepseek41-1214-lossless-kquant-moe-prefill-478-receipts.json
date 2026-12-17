@@ -1,0 +1,174 @@
+{
+  "wave": "Wave-21Z (Z174) \u2014 DeepSeek-V4.1-Flash-1214 Lossless 2D K-Quant/Q8_0 wq_a & Pinned-USM MoE Prefill + PR #478 Closeout",
+  "version": "v2.1z",
+  "label": "arcane-v2.1z",
+  "timestamp_utc": "2026-12-17T03:22:30Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "a2a880f8c306402a5b2d1c7d4b360a713e7c48a4",
+  "model": {
+    "name": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "cards": "0,1,2,3,4,5 (6x Intel Arc Pro B70, EP=6, NEO 26.44)",
+    "ctx": 32768,
+    "kv": "f16 (lossless) / q8_0 (balanced)"
+  },
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "installed_path": "/home/steve/.local/bin/b70_engine",
+    "bytes": 181581512,
+    "sha256": "6f99f66436536900bc38f18f31c77abd08cd3b5f067715a38feb47efa561d96e",
+    "zebins": 52,
+    "matched_kernels": 7094,
+    "bad_spills": 0,
+    "prefill_ptmb_bad": 0
+  },
+  "tracks": {
+    "track_a_lossless_kquant_prefill": {
+      "decision": "KEEP",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q5k.hpp",
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q6k.hpp",
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q8_0.hpp",
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_shexp.hpp",
+        "arcane/src/models/deepseek41_lossless_prefill_slice.hpp",
+        "arcane/tests/test_dsv41_w21z_lossless_kquant_prefill_gpu.cpp",
+        "arcane/tests/test_dsv41_w21z_lossless_kquant_prefill_gpu.py"
+      ],
+      "card4_gate": {
+        "prefill_kernels": 9,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "priv": 0,
+        "scratch": 0,
+        "parity_cases": 480,
+        "oracle_checks": 40,
+        "memcmp": 0,
+        "abba_runs": 2,
+        "selected_cells": 47,
+        "selected_min_speedup": 1.0613,
+        "q8_wq_a_max_speedup": 3.25,
+        "q6k_wq_a_max_speedup": 2.8834,
+        "q6k_dual_qkv_max_speedup": 1.6475,
+        "q5k_wo_b_max_speedup": 1.6499,
+        "q6k_wo_b_max_speedup": 1.4581,
+        "q5k_shexp_max_speedup": 1.4295,
+        "q5k_sh_down_max_speedup": 1.4133,
+        "q6k_wo_a_max_speedup": 1.2903,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_lossless_moe_prefill_v2": {
+      "decision": "KEEP",
+      "root_cause": "Eliminated PrefillGateUpKernel<T,6,1> scratch per_thread_memory_buffers (512..2048 B) by switching Bucket::hot gate_up (kGateHotMax=4) to <4,2>; 11/39 UD-IQ2_XXS MoE blocks (5 IQ2_S/IQ2_S + 6 IQ1_S/IQ2_XS) qualify on both passes with 0 spills and slm <= 12544 B.",
+      "files": [
+        "arcane/src/models/deepseek41_lossless_hits_mr.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w21z_lossless_moe_prefill_v2_gpu.cpp",
+        "arcane/tests/test_dsv41_w21z_lossless_moe_prefill_v2_gpu.py"
+      ],
+      "card5_gate": {
+        "kernels": 60,
+        "signatures": 60,
+        "grf": 128,
+        "simd": 16,
+        "spill_mem_size": 0,
+        "private_mem_size": 0,
+        "scratch": 0,
+        "ptmb_scratch": 0,
+        "slm_max_bytes": 12544,
+        "parity_checks": 182,
+        "memcmp": 0,
+        "async_pairs": 6,
+        "cpu_enqueue_us": 113.351,
+        "abba_process_parity": "12/12",
+        "zipf_hits_512_speedups": {
+          "IQ1_S_gate_up": 1.148495,
+          "IQ1_S_down": 1.115135,
+          "IQ1_M_gate_up": 1.153588,
+          "IQ1_M_down": 1.210967,
+          "IQ2_XS_gate_up": 1.11304,
+          "IQ2_XS_down": 1.104184,
+          "IQ2_S_gate_up": 1.214044,
+          "IQ2_S_down": 1.102835,
+          "IQ2_XXS_gate_up": 1.046541,
+          "IQ2_XXS_down": 1.02742,
+          "IQ3_XXS_gate_up": 1.037226,
+          "IQ3_XXS_down": 1.045136
+        },
+        "new_gpu_faults": 0
+      }
+    },
+    "track_c_pr478_ci_and_routing": {
+      "decision": "KEEP",
+      "base_commit": "a2a880f8c306402a5b2d1c7d4b360a713e7c48a4",
+      "pr_closed": 478,
+      "ci_workflows_updated": [
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "notes_updated": [
+        "notes/2026-12-06-master-tracker-and-north-star.md"
+      ]
+    }
+  },
+  "audits": {
+    "carbon_pro_full_diff_ce8994c5": "VERDICT: CLEAN FOR PRODUCTION (0 P0, 0 P1; all P2s folded or verified)",
+    "host_syntax_mla_moe_tu": "MLA_MOE_TU_SYNTAX_PASS (bmg-g31 + B70_XE_LPG=1)",
+    "elf_zeinfo_audit": "zebins=52, matched_kernels=7094, bad_spills=0, prefill_ptmb_bad=0"
+  },
+  "live_6xb70_ep6": {
+    "phase0_track_b_gate_p4096": {
+      "decision": "KEEP",
+      "hashes_match": "06e275dfb05594d7 (0-ULP)",
+      "on_ms": 21670.28,
+      "on_tok_s": 189.01,
+      "on_ep_moe_s": 6.737745,
+      "off_ms": 21819.85,
+      "off_tok_s": 187.72,
+      "off_ep_moe_s": 6.884938,
+      "ep_moe_delta_pct": -2.14
+    },
+    "phase1_p4096_abba_lossless": {
+      "on_arms_ms": [21722.74, 21724.88],
+      "on_arms_tok_s": [188.56, 188.54],
+      "off_arms_ms": [22803.62, 22753.87],
+      "off_arms_tok_s": [179.62, 180.01],
+      "mean_on_ms": 21723.81,
+      "mean_on_tok_s": 188.55,
+      "mean_off_ms": 22778.74,
+      "mean_off_tok_s": 179.81,
+      "speedup": 1.0486,
+      "gain_pct": 4.86,
+      "parity_hash_all_4_arms": "06e275dfb05594d7",
+      "block_profile_deltas_pct": {
+        "qkv_proj_s": -18.0,
+        "wo_ab_s": -8.9,
+        "shexp_s": -7.5,
+        "ep_moe_s": -1.83
+      }
+    },
+    "lossless_canon_decode_0ulp": {
+      "code_tok_s": 64.27,
+      "code_hash": "ea20eccf3947c71a",
+      "math_tok_s": 59.04,
+      "math_hash": "3e163cef7c0f5088",
+      "prose_tok_s": 35.72,
+      "prose_hash": "43fdcbfc7649b8cb",
+      "canon_mean_tok_s": 53.01,
+      "paris64_tok_s": 66.08,
+      "paris64_hash": "70a012834451e580"
+    },
+    "phase2_balanced_sanity_no_host_cache": {
+      "code_tok_s": 124.13,
+      "code_hash": "ea20eccf3947c71a",
+      "math_tok_s": 110.12,
+      "math_hash": "3e163cef7c0f5088",
+      "prose_tok_s": 57.88,
+      "prose_hash": "d3964858ae180730",
+      "canon_mean_tok_s": 97.38,
+      "p8192_ms": 4984.88,
+      "p8192_tok_s": 1643.37,
+      "p8192_hash": "4a72a07c72739bbd"
+    }
+  }
+}

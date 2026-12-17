@@ -553,9 +553,8 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_q8_mr_ = env_flag("B70_DSV41_LOSSLESS_Q8_MR", true);
     bool lossless_q8_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", false);
     bool lossless_hits_mr_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR", true);
-    // Opt-in until CacheEntry stages via pinned USM host memory + MaxCnt=1..3 specialization (Wave-21Z):
-    // pageable std::vector q.memcpy on in-order L0 queues serializes EP=6 host dispatch across ranks.
-    bool lossless_hits_mr_pf_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR_PF", false);
+    // Wave-21Z pinned sycl::malloc_host ring + MaxCnt bucketed prefill (IQ2_S gate_up/down eligible).
+    bool lossless_hits_mr_pf_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR_PF", true);
     bool unsloth_bal_decode_ = env_flag("B70_DSV41_UNSLOTH_BAL_DECODE", true);
     bool unsloth_bal_dec_v2_ = env_flag("B70_DSV41_UNSLOTH_BAL_DEC_V2", true);
     bool q8p_wqb_rope_dec_ = env_flag("B70_DSV41_Q8P_WQB_ROPE_DEC", false);

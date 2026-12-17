@@ -495,12 +495,12 @@ inline constexpr double prefill_speedup(uint32_t wtype, Pass pass) noexcept {
     const bool gate_up = pass == Pass::gate_up;
     if (pass != Pass::gate_up && pass != Pass::down) return 0.0;
     switch (wtype) {
-        case GGML_IQ1_M:   return gate_up ? 1.8873 : 2.0537;
-        case GGML_IQ1_S:   return gate_up ? 1.8103 : 1.8712;
-        case GGML_IQ2_XXS: return gate_up ? 2.2901 : 2.0474;
-        case GGML_IQ2_XS:  return gate_up ? 2.1648 : 1.9670;
-        case GGML_IQ2_S:   return gate_up ? 1.8779 : 1.5364;
-        case GGML_IQ3_XXS: return gate_up ? 2.5868 : 2.4295;
+        case GGML_IQ1_M:   return gate_up ? 1.153588 : 1.210967;
+        case GGML_IQ1_S:   return gate_up ? 1.148495 : 1.115135;
+        case GGML_IQ2_XXS: return gate_up ? 1.046541 : 1.027420;
+        case GGML_IQ2_XS:  return gate_up ? 1.113040 : 1.104184;
+        case GGML_IQ2_S:   return gate_up ? 1.214044 : 1.102835;
+        case GGML_IQ3_XXS: return gate_up ? 1.037226 : 1.045136;
         default:           return 0.0;
     }
 }
@@ -531,27 +531,61 @@ struct Hit {
     float weight;
 };
 static_assert(sizeof(Group) == 8 && sizeof(Hit) == 8);
-inline constexpr size_t kGroupCapacity = size_t(kMaxPrefillHits);
-inline constexpr size_t kHitOffset = kGroupCapacity * sizeof(Group);
-inline constexpr size_t kMetaBytes = kHitOffset + size_t(kMaxPrefillHits) * sizeof(Hit);
-static_assert(kMetaBytes == 65536);
 
+enum class Bucket : uint8_t { hot = 0, medium = 1, single = 2 };
+struct BucketRange {
+    uint32_t first = 0;
+    uint32_t count = 0;
+};
+struct PassPlan {
+    size_t group_offset = 0;
+    std::array<BucketRange, 3> buckets{};
+    uint32_t n_groups = 0;
+};
+struct SlotPlan {
+    PassPlan gate_up;
+    PassPlan down;
+    size_t hit_offset = 0;
+    size_t bytes = 0;
+};
+
+// Two pass-specific Group views share one sorted Hit array. At most three
+// eight-byte records per hit are uploaded in one contiguous pinned-USM copy.
+inline constexpr size_t kMetaBytes = 3 * size_t(kMaxPrefillHits) * sizeof(Group);
+static_assert(kMetaBytes == 98304);
 inline constexpr size_t kRingSlots = 8;
+inline constexpr int kGateHotMax = 4;
+inline constexpr int kDownHotMax = 4;
 
 struct CacheEntry {
     sycl::context ctx;
     sycl::device dev;
     std::unique_ptr<std::mutex> mu;
     uint8_t* meta_ring = nullptr;
-    std::array<std::vector<Group>, kRingSlots> groups_ring{};
-    std::array<std::vector<Hit>, kRingSlots> hits_ring{};
+    uint8_t* host_ring = nullptr;
+    std::array<SlotPlan, kRingSlots> plans{};
     std::array<sycl::event, kRingSlots> ev_k{};
     std::array<bool, kRingSlots> pending{};
     size_t next_slot = 0;
+    const dsv41_ep::EpRankHit* last_hits = nullptr;
+    int last_n_hits = 0;
+    uint64_t last_digest = 0;
+    size_t last_q_hash = 0;
+    size_t last_slot = 0;
+    bool last_valid = false;
+    uint64_t plan_count = 0;
+    uint64_t upload_count = 0;
+    uint64_t down_reuse_count = 0;
     std::vector<uint16_t> order;
+    std::vector<Group> group_scratch;
 
-    CacheEntry(sycl::context c, sycl::device d, std::unique_ptr<std::mutex> m, uint8_t* mr)
-        : ctx(std::move(c)), dev(std::move(d)), mu(std::move(m)), meta_ring(mr) {}
+    CacheEntry(sycl::context c, sycl::device d, std::unique_ptr<std::mutex> m, uint8_t* mr, uint8_t* hr)
+        : ctx(std::move(c)), dev(std::move(d)), mu(std::move(m)), meta_ring(mr), host_ring(hr) {
+        order.reserve(kMaxPrefillHits);
+        group_scratch.reserve(kMaxPrefillHits);
+    }
+    CacheEntry(const CacheEntry&) = delete;
+    CacheEntry& operator=(const CacheEntry&) = delete;
 };
 
 inline std::mutex& cache_mutex() {
@@ -565,58 +599,100 @@ inline CacheEntry& cache(sycl::queue& q) {
     for (auto& e : entries)
         if (e.ctx == q.get_context() && e.dev == q.get_device()) return e;
     auto* meta_ring = sycl::malloc_device<uint8_t>(kRingSlots * kMetaBytes, q.get_device(), q.get_context());
-    if (!meta_ring) throw std::runtime_error("DSV41 prefill metadata allocation failed");
+    if (!meta_ring) throw std::runtime_error("DSV41 prefill device metadata allocation failed");
+    auto* host_ring = sycl::malloc_host<uint8_t>(kRingSlots * kMetaBytes, q.get_context());
+    if (!host_ring) {
+        sycl::free(meta_ring, q.get_context());
+        throw std::runtime_error("DSV41 prefill pinned metadata allocation failed");
+    }
     try {
-        CacheEntry entry{q.get_context(), q.get_device(), std::make_unique<std::mutex>(), meta_ring};
-        for (size_t s = 0; s < kRingSlots; ++s) {
-            entry.groups_ring[s].reserve(kGroupCapacity);
-            entry.hits_ring[s].reserve(kMaxPrefillHits);
-        }
-        entry.order.reserve(kMaxPrefillHits);
-        entries.push_back(std::move(entry));
+        entries.emplace_back(q.get_context(), q.get_device(), std::make_unique<std::mutex>(), meta_ring, host_ring);
         return entries.back();
     } catch (...) {
+        sycl::free(host_ring, q.get_context());
         sycl::free(meta_ring, q.get_context());
         throw;
     }
 }
 
-// Stable expert sort, then bounded chunks. Original hit indices survive in
-// Hit::hit_slot, so duplicate token/expert pairs remain independent rows.
-inline int make_plan(CacheEntry& c, size_t slot, const dsv41_ep::EpRankHit* src, int n_hits, int max_cnt) {
-    auto& groups = c.groups_ring[slot];
-    auto& hits = c.hits_ring[slot];
-    groups.clear();
-    hits.clear();
-    c.order.resize(size_t(n_hits));
-    for (int i = 0; i < n_hits; ++i) c.order[size_t(i)] = uint16_t(i);
-    std::stable_sort(c.order.begin(), c.order.end(), [&](uint16_t a, uint16_t b) {
-        return src[a].local_expert < src[b].local_expert;
-    });
-    for (int first = 0; first < n_hits;) {
-        const int expert = src[c.order[size_t(first)]].local_expert;
-        int end = first + 1;
-        while (end < n_hits && src[c.order[size_t(end)]].local_expert == expert) ++end;
-        for (int at = first; at < end; at += max_cnt) {
-            const int count = std::min(max_cnt, end - at);
-            Group g{uint16_t(expert), uint16_t(hits.size()), uint8_t(count), {0, 0, 0}};
-            groups.push_back(g);
-            for (int j = 0; j < count; ++j) {
-                const int original = c.order[size_t(at + j)];
-                const auto& h = src[original];
-                hits.push_back(Hit{uint16_t(h.token_idx), uint16_t(original), h.weight});
-            }
-        }
-        first = end;
+inline uint64_t hits_digest(const dsv41_ep::EpRankHit* hits, int n_hits) noexcept {
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < n_hits; ++i) {
+        const auto& v = hits[i];
+        h = (h ^ (uint64_t(uint32_t(v.token_idx)) << 32 | uint32_t(v.local_expert))) * 1099511628211ULL;
+        h = (h ^ std::bit_cast<uint32_t>(v.weight)) * 1099511628211ULL;
     }
-    return int(groups.size());
+    return h ^ (h >> 32);
 }
 
-inline const Group* device_groups(const CacheEntry& c, size_t slot) {
-    return reinterpret_cast<const Group*>(c.meta_ring + slot * kMetaBytes);
+// Stable counting sort by expert, then independent GateUp/Down chunk views.
+// Hit::hit_slot preserves the original row, including exact duplicate hits.
+inline SlotPlan& make_plan(CacheEntry& c, size_t slot, const dsv41_ep::EpRankHit* src, int n_hits) {
+    std::array<int, 64> counts{};
+    for (int i = 0; i < n_hits; ++i) ++counts[size_t(src[i].local_expert)];
+    std::array<int, 64> cursor{};
+    int total = 0;
+    for (int e = 0; e < 64; ++e) {
+        cursor[size_t(e)] = total;
+        total += counts[size_t(e)];
+    }
+    c.order.resize(size_t(n_hits));
+    for (int i = 0; i < n_hits; ++i)
+        c.order[size_t(cursor[size_t(src[i].local_expert)]++)] = uint16_t(i);
+
+    SlotPlan& plan = c.plans[slot];
+    plan.hit_offset = 2 * size_t(n_hits) * sizeof(Group);
+    plan.bytes = plan.hit_offset + size_t(n_hits) * sizeof(Hit);
+    uint8_t* h_slot = c.host_ring + slot * kMetaBytes;
+    auto* sorted_hits = reinterpret_cast<Hit*>(h_slot + plan.hit_offset);
+    for (int i = 0; i < n_hits; ++i) {
+        const int original = c.order[size_t(i)];
+        const auto& h = src[original];
+        sorted_hits[i] = Hit{uint16_t(h.token_idx), uint16_t(original), h.weight};
+    }
+
+    auto build_pass = [&](PassPlan& pass, int hot_max, size_t group_offset) {
+        pass = PassPlan{};
+        pass.group_offset = group_offset;
+        c.group_scratch.clear();
+        for (int first = 0; first < n_hits;) {
+            const int expert = src[c.order[size_t(first)]].local_expert;
+            int end = first + 1;
+            while (end < n_hits && src[c.order[size_t(end)]].local_expert == expert) ++end;
+            int at = first;
+            while (at < end) {
+                const int remaining = end - at;
+                int count = std::min(hot_max, remaining);
+                if (remaining > hot_max && remaining - count < 5)
+                    count = std::min(hot_max, (remaining + 1) / 2);
+                const auto bucket = count >= 5 ? Bucket::hot : (count >= 2 ? Bucket::medium : Bucket::single);
+                c.group_scratch.push_back(Group{uint16_t(expert), uint16_t(at), uint8_t(count),
+                                               {uint8_t(bucket), 0, 0}});
+                at += count;
+            }
+            first = end;
+        }
+        auto* dst = reinterpret_cast<Group*>(h_slot + group_offset);
+        for (auto bucket : {Bucket::hot, Bucket::medium, Bucket::single}) {
+            auto& range = pass.buckets[uint8_t(bucket)];
+            range.first = pass.n_groups;
+            for (const Group& g : c.group_scratch) {
+                if (g.reserved[0] != uint8_t(bucket)) continue;
+                dst[pass.n_groups++] = g;
+                ++range.count;
+            }
+        }
+    };
+    build_pass(plan.gate_up, kGateHotMax, 0);
+    build_pass(plan.down, kDownHotMax, size_t(n_hits) * sizeof(Group));
+    return plan;
 }
-inline const Hit* device_hits(const CacheEntry& c, size_t slot) {
-    return reinterpret_cast<const Hit*>(c.meta_ring + slot * kMetaBytes + kHitOffset);
+
+inline const Group* device_groups(const CacheEntry& c, size_t slot, const PassPlan& plan) {
+    return reinterpret_cast<const Group*>(c.meta_ring + slot * kMetaBytes + plan.group_offset);
+}
+inline const Hit* device_hits(const CacheEntry& c, size_t slot, const SlotPlan& plan) {
+    return reinterpret_cast<const Hit*>(c.meta_ring + slot * kMetaBytes + plan.hit_offset);
 }
 
 inline size_t validate_common(sycl::queue& q, uint32_t wtype, const float* in, float* out,
@@ -711,59 +787,92 @@ struct PrefillGateUpKernel : HitKernelProperties {
         const auto* gsrc = Grid<T>::global(lut, packed);
         for (int i = tid; i < Grid<T>::N; i += int(b70::iquant_detail::WG_SG * b70::iquant_detail::SG))
             slm.grid[i] = gsrc[i];
-        const auto xp = activations<MaxCnt>(hits, g, [&](const Hit& h) { return X + size_t(h.token_idx) * K; });
-        const int lane_slm = lane * 17;
-        const GroupDot<T, MaxCnt> dot{lut, slm.grid, lane,
-            &slm.x[0][lane_slm], &slm.x[MaxCnt >= 2 ? 1 : 0][lane_slm],
-            &slm.x[MaxCnt >= 3 ? 2 : 0][lane_slm], &slm.x[MaxCnt >= 4 ? 3 : 0][lane_slm],
-            &slm.x[MaxCnt >= 5 ? 4 : 0][lane_slm], &slm.x[MaxCnt >= 6 ? 5 : 0][lane_slm],
-            &slm.x[MaxCnt >= 7 ? 6 : 0][lane_slm], &slm.x[MaxCnt >= 8 ? 7 : 0][lane_slm]};
-        float ag[MaxCnt][R] = {}, au[MaxCnt][R] = {};
-        const int row_safe = active ? row0 : 0;
-        const int i0 = tid, i1 = tid + 128;
-        const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
-        for (int b = 0; b < 20; ++b) {
-            if (b > 0) sycl::group_barrier(it.get_group());
-            const int k0 = b * 256;
-            slm.x[0][s0] = xp.x0[k0 + i0]; slm.x[0][s1] = xp.x0[k0 + i1];
-            if constexpr (MaxCnt >= 2) { slm.x[1][s0] = xp.x1[k0 + i0]; slm.x[1][s1] = xp.x1[k0 + i1]; }
-            if constexpr (MaxCnt >= 3) { slm.x[2][s0] = xp.x2[k0 + i0]; slm.x[2][s1] = xp.x2[k0 + i1]; }
-            if constexpr (MaxCnt >= 4) { slm.x[3][s0] = xp.x3[k0 + i0]; slm.x[3][s1] = xp.x3[k0 + i1]; }
-            if constexpr (MaxCnt >= 5) { slm.x[4][s0] = xp.x4[k0 + i0]; slm.x[4][s1] = xp.x4[k0 + i1]; }
-            if constexpr (MaxCnt >= 6) { slm.x[5][s0] = xp.x5[k0 + i0]; slm.x[5][s1] = xp.x5[k0 + i1]; }
-            if constexpr (MaxCnt >= 7) { slm.x[6][s0] = xp.x6[k0 + i0]; slm.x[6][s1] = xp.x6[k0 + i1]; }
-            if constexpr (MaxCnt >= 8) { slm.x[7][s0] = xp.x7[k0 + i0]; slm.x[7][s1] = xp.x7[k0 + i1]; }
+        if constexpr (MaxCnt == 1) {
             sycl::group_barrier(it.get_group());
-            if (active) {
+            if (!active) return;
+            const Hit h = hits[g.first];
+            const float* x = X + size_t(h.token_idx) * K;
+            const SingleDot<T> dot{lut, slm.grid, lane, x};
+            float ag[R] = {}, au[R] = {};
+            for (int b = 0; b < 20; ++b) {
                 const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(T);
                 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    const uint8_t* gw = W_gate + le * exp_bytes_gate + size_t(row_safe + r) * layout.rb + off;
-                    const uint8_t* uw = W_up + le * exp_bytes_up + size_t(row_safe + r) * layout.rb + off;
-                    dot(gw, k0, ag[0][r], ag[MaxCnt >= 2 ? 1 : 0][r], ag[MaxCnt >= 3 ? 2 : 0][r],
-                        ag[MaxCnt >= 4 ? 3 : 0][r], ag[MaxCnt >= 5 ? 4 : 0][r],
-                        ag[MaxCnt >= 6 ? 5 : 0][r], ag[MaxCnt >= 7 ? 6 : 0][r], ag[MaxCnt >= 8 ? 7 : 0][r]);
-                    dot(uw, k0, au[0][r], au[MaxCnt >= 2 ? 1 : 0][r], au[MaxCnt >= 3 ? 2 : 0][r],
-                        au[MaxCnt >= 4 ? 3 : 0][r], au[MaxCnt >= 5 ? 4 : 0][r],
-                        au[MaxCnt >= 6 ? 5 : 0][r], au[MaxCnt >= 7 ? 6 : 0][r], au[MaxCnt >= 8 ? 7 : 0][r]);
+                    const int row = row0 + r < FF ? row0 + r : row0;
+                    dot(W_gate + le * exp_bytes_gate + size_t(row) * layout.rb + off, b * 256, ag[r]);
+                    dot(W_up + le * exp_bytes_up + size_t(row) * layout.rb + off, b * 256, au[r]);
                 }
             }
-        }
-        if (!active) return;
-        #pragma unroll
-        for (int c = 0; c < MaxCnt; ++c) if (g.count > c) {
-            const Hit h = hits[g.first + c];
             #pragma unroll
             for (int r = 0; r < R; ++r) {
-                const float gv = sycl::reduce_over_group(sg, ag[c][r], sycl::plus<float>());
-                const float uv = sycl::reduce_over_group(sg, au[c][r], sycl::plus<float>());
+                const float gv = sycl::reduce_over_group(sg, ag[r], sycl::plus<float>());
+                const float uv = sycl::reduce_over_group(sg, au[r], sycl::plus<float>());
                 if (lane == 0 && row0 + r < FF) {
                     const float gg = sycl::fmin(gv, clamp_limit);
                     const float uu = sycl::fmax(-clamp_limit, sycl::fmin(uv, clamp_limit));
                     act_out[size_t(h.hit_slot) * FF + row0 + r] = (gg / (1.0f + sycl::exp(-gg))) * uu;
                 }
             }
+            return;
         }
+        auto run_grouped = [&]<int CurCnt>() {
+            const auto xp = activations<CurCnt>(hits, g, [&](const Hit& h) { return X + size_t(h.token_idx) * K; });
+            const int lane_slm = lane * 17;
+            const GroupDot<T, CurCnt> dot{lut, slm.grid, lane,
+                &slm.x[0][lane_slm], &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm],
+                &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm], &slm.x[CurCnt >= 4 ? 3 : 0][lane_slm],
+                &slm.x[CurCnt >= 5 ? 4 : 0][lane_slm], &slm.x[CurCnt >= 6 ? 5 : 0][lane_slm],
+                &slm.x[CurCnt >= 7 ? 6 : 0][lane_slm], &slm.x[CurCnt >= 8 ? 7 : 0][lane_slm]};
+            float ag[CurCnt][R] = {}, au[CurCnt][R] = {};
+            const int row_safe = active ? row0 : 0;
+            const int i0 = tid, i1 = tid + 128;
+            const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
+            for (int b = 0; b < 20; ++b) {
+                if (b > 0) sycl::group_barrier(it.get_group());
+                const int k0 = b * 256;
+                slm.x[0][s0] = xp.x0[k0 + i0]; slm.x[0][s1] = xp.x0[k0 + i1];
+                if constexpr (CurCnt >= 2) { slm.x[1][s0] = xp.x1[k0 + i0]; slm.x[1][s1] = xp.x1[k0 + i1]; }
+                if constexpr (CurCnt >= 3) { slm.x[2][s0] = xp.x2[k0 + i0]; slm.x[2][s1] = xp.x2[k0 + i1]; }
+                if constexpr (CurCnt >= 4) { slm.x[3][s0] = xp.x3[k0 + i0]; slm.x[3][s1] = xp.x3[k0 + i1]; }
+                if constexpr (CurCnt >= 5) { slm.x[4][s0] = xp.x4[k0 + i0]; slm.x[4][s1] = xp.x4[k0 + i1]; }
+                if constexpr (CurCnt >= 6) { slm.x[5][s0] = xp.x5[k0 + i0]; slm.x[5][s1] = xp.x5[k0 + i1]; }
+                if constexpr (CurCnt >= 7) { slm.x[6][s0] = xp.x6[k0 + i0]; slm.x[6][s1] = xp.x6[k0 + i1]; }
+                if constexpr (CurCnt >= 8) { slm.x[7][s0] = xp.x7[k0 + i0]; slm.x[7][s1] = xp.x7[k0 + i1]; }
+                sycl::group_barrier(it.get_group());
+                if (active) {
+                    const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(T);
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint8_t* gw = W_gate + le * exp_bytes_gate + size_t(row_safe + r) * layout.rb + off;
+                        const uint8_t* uw = W_up + le * exp_bytes_up + size_t(row_safe + r) * layout.rb + off;
+                        dot(gw, k0, ag[0][r], ag[CurCnt >= 2 ? 1 : 0][r], ag[CurCnt >= 3 ? 2 : 0][r],
+                            ag[CurCnt >= 4 ? 3 : 0][r], ag[CurCnt >= 5 ? 4 : 0][r],
+                            ag[CurCnt >= 6 ? 5 : 0][r], ag[CurCnt >= 7 ? 6 : 0][r], ag[CurCnt >= 8 ? 7 : 0][r]);
+                        dot(uw, k0, au[0][r], au[CurCnt >= 2 ? 1 : 0][r], au[CurCnt >= 3 ? 2 : 0][r],
+                            au[CurCnt >= 4 ? 3 : 0][r], au[CurCnt >= 5 ? 4 : 0][r],
+                            au[CurCnt >= 6 ? 5 : 0][r], au[CurCnt >= 7 ? 6 : 0][r], au[CurCnt >= 8 ? 7 : 0][r]);
+                    }
+                }
+            }
+            if (!active) return;
+            #pragma unroll
+            for (int c = 0; c < CurCnt; ++c) if (g.count > c) {
+                const Hit h = hits[g.first + c];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float gv = sycl::reduce_over_group(sg, ag[c][r], sycl::plus<float>());
+                    const float uv = sycl::reduce_over_group(sg, au[c][r], sycl::plus<float>());
+                    if (lane == 0 && row0 + r < FF) {
+                        const float gg = sycl::fmin(gv, clamp_limit);
+                        const float uu = sycl::fmax(-clamp_limit, sycl::fmin(uv, clamp_limit));
+                        act_out[size_t(h.hit_slot) * FF + row0 + r] = (gg / (1.0f + sycl::exp(-gg))) * uu;
+                    }
+                }
+            }
+        };
+        if constexpr (MaxCnt >= 3) if (g.count == 2) { run_grouped.template operator()<2>(); return; }
+        if constexpr (MaxCnt == 4) if (g.count == 3) { run_grouped.template operator()<3>(); return; }
+        run_grouped.template operator()<MaxCnt>();
     }
 };
 
@@ -794,136 +903,196 @@ struct PrefillDownKernel : HitKernelProperties {
         const auto* gsrc = Grid<T>::global(lut, packed);
         for (int i = tid; i < Grid<T>::N; i += int(b70::iquant_detail::WG_SG * b70::iquant_detail::SG))
             slm.grid[i] = gsrc[i];
-        const auto xp = activations<MaxCnt>(hits, g, [&](const Hit& h) {
-            return act_in + size_t(h.hit_slot) * FF;
-        });
-        const int lane_slm = lane * 17;
-        const GroupDot<T, MaxCnt> dot{lut, slm.grid, lane,
-            &slm.x[0][lane_slm], &slm.x[MaxCnt >= 2 ? 1 : 0][lane_slm],
-            &slm.x[MaxCnt >= 3 ? 2 : 0][lane_slm], &slm.x[MaxCnt >= 4 ? 3 : 0][lane_slm],
-            &slm.x[MaxCnt >= 5 ? 4 : 0][lane_slm], &slm.x[MaxCnt >= 6 ? 5 : 0][lane_slm],
-            &slm.x[MaxCnt >= 7 ? 6 : 0][lane_slm], &slm.x[MaxCnt >= 8 ? 7 : 0][lane_slm]};
-        float acc[MaxCnt][R] = {};
-        const int row_safe = active ? row0 : 0;
-        const int i0 = tid, i1 = tid + 128;
-        const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
-        for (int b = 0; b < 9; ++b) {
-            if (b > 0) sycl::group_barrier(it.get_group());
-            const int k0 = b * 256;
-            slm.x[0][s0] = xp.x0[k0 + i0]; slm.x[0][s1] = xp.x0[k0 + i1];
-            if constexpr (MaxCnt >= 2) { slm.x[1][s0] = xp.x1[k0 + i0]; slm.x[1][s1] = xp.x1[k0 + i1]; }
-            if constexpr (MaxCnt >= 3) { slm.x[2][s0] = xp.x2[k0 + i0]; slm.x[2][s1] = xp.x2[k0 + i1]; }
-            if constexpr (MaxCnt >= 4) { slm.x[3][s0] = xp.x3[k0 + i0]; slm.x[3][s1] = xp.x3[k0 + i1]; }
-            if constexpr (MaxCnt >= 5) { slm.x[4][s0] = xp.x4[k0 + i0]; slm.x[4][s1] = xp.x4[k0 + i1]; }
-            if constexpr (MaxCnt >= 6) { slm.x[5][s0] = xp.x5[k0 + i0]; slm.x[5][s1] = xp.x5[k0 + i1]; }
-            if constexpr (MaxCnt >= 7) { slm.x[6][s0] = xp.x6[k0 + i0]; slm.x[6][s1] = xp.x6[k0 + i1]; }
-            if constexpr (MaxCnt >= 8) { slm.x[7][s0] = xp.x7[k0 + i0]; slm.x[7][s1] = xp.x7[k0 + i1]; }
+        if constexpr (MaxCnt == 1) {
             sycl::group_barrier(it.get_group());
-            if (active) {
+            if (!active) return;
+            const Hit h = hits[g.first];
+            const float* x = act_in + size_t(h.hit_slot) * FF;
+            const SingleDot<T> dot{lut, slm.grid, lane, x};
+            float acc[R] = {};
+            for (int b = 0; b < 9; ++b) {
                 const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(T);
                 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    dot(W_down + le * exp_bytes_down + size_t(row_safe + r) * layout.rb + off, k0,
-                        acc[0][r], acc[MaxCnt >= 2 ? 1 : 0][r], acc[MaxCnt >= 3 ? 2 : 0][r],
-                        acc[MaxCnt >= 4 ? 3 : 0][r], acc[MaxCnt >= 5 ? 4 : 0][r],
-                        acc[MaxCnt >= 6 ? 5 : 0][r], acc[MaxCnt >= 7 ? 6 : 0][r], acc[MaxCnt >= 8 ? 7 : 0][r]);
+                    const int row = row0 + r < E ? row0 + r : row0;
+                    dot(W_down + le * exp_bytes_down + size_t(row) * layout.rb + off, b * 256, acc[r]);
                 }
             }
-        }
-        if (!active) return;
-        #pragma unroll
-        for (int c = 0; c < MaxCnt; ++c) if (g.count > c) {
-            const Hit h = hits[g.first + c];
             #pragma unroll
             for (int r = 0; r < R; ++r) {
-                const float dv = sycl::reduce_over_group(sg, acc[c][r], sycl::plus<float>());
+                const float dv = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
                 if (lane == 0 && row0 + r < E)
                     out[size_t(h.hit_slot) * E + row0 + r] = dv * h.weight;
             }
+            return;
         }
+        auto run_grouped = [&]<int CurCnt>() {
+            const auto xp = activations<CurCnt>(hits, g, [&](const Hit& h) {
+                return act_in + size_t(h.hit_slot) * FF;
+            });
+            const int lane_slm = lane * 17;
+            const GroupDot<T, CurCnt> dot{lut, slm.grid, lane,
+                &slm.x[0][lane_slm], &slm.x[CurCnt >= 2 ? 1 : 0][lane_slm],
+                &slm.x[CurCnt >= 3 ? 2 : 0][lane_slm], &slm.x[CurCnt >= 4 ? 3 : 0][lane_slm],
+                &slm.x[CurCnt >= 5 ? 4 : 0][lane_slm], &slm.x[CurCnt >= 6 ? 5 : 0][lane_slm],
+                &slm.x[CurCnt >= 7 ? 6 : 0][lane_slm], &slm.x[CurCnt >= 8 ? 7 : 0][lane_slm]};
+            float acc[CurCnt][R] = {};
+            const int row_safe = active ? row0 : 0;
+            const int i0 = tid, i1 = tid + 128;
+            const int s0 = (i0 >> 4) * 17 + (i0 & 15), s1 = (i1 >> 4) * 17 + (i1 & 15);
+            for (int b = 0; b < 9; ++b) {
+                if (b > 0) sycl::group_barrier(it.get_group());
+                const int k0 = b * 256;
+                slm.x[0][s0] = xp.x0[k0 + i0]; slm.x[0][s1] = xp.x0[k0 + i1];
+                if constexpr (CurCnt >= 2) { slm.x[1][s0] = xp.x1[k0 + i0]; slm.x[1][s1] = xp.x1[k0 + i1]; }
+                if constexpr (CurCnt >= 3) { slm.x[2][s0] = xp.x2[k0 + i0]; slm.x[2][s1] = xp.x2[k0 + i1]; }
+                if constexpr (CurCnt >= 4) { slm.x[3][s0] = xp.x3[k0 + i0]; slm.x[3][s1] = xp.x3[k0 + i1]; }
+                if constexpr (CurCnt >= 5) { slm.x[4][s0] = xp.x4[k0 + i0]; slm.x[4][s1] = xp.x4[k0 + i1]; }
+                if constexpr (CurCnt >= 6) { slm.x[5][s0] = xp.x5[k0 + i0]; slm.x[5][s1] = xp.x5[k0 + i1]; }
+                if constexpr (CurCnt >= 7) { slm.x[6][s0] = xp.x6[k0 + i0]; slm.x[6][s1] = xp.x6[k0 + i1]; }
+                if constexpr (CurCnt >= 8) { slm.x[7][s0] = xp.x7[k0 + i0]; slm.x[7][s1] = xp.x7[k0 + i1]; }
+                sycl::group_barrier(it.get_group());
+                if (active) {
+                    const size_t off = size_t(b) * dsv41_hits_detail::hits_block_bytes(T);
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        dot(W_down + le * exp_bytes_down + size_t(row_safe + r) * layout.rb + off, k0,
+                            acc[0][r], acc[CurCnt >= 2 ? 1 : 0][r], acc[CurCnt >= 3 ? 2 : 0][r],
+                            acc[CurCnt >= 4 ? 3 : 0][r], acc[CurCnt >= 5 ? 4 : 0][r],
+                            acc[CurCnt >= 6 ? 5 : 0][r], acc[CurCnt >= 7 ? 6 : 0][r], acc[CurCnt >= 8 ? 7 : 0][r]);
+                    }
+                }
+            }
+            if (!active) return;
+            #pragma unroll
+            for (int c = 0; c < CurCnt; ++c) if (g.count > c) {
+                const Hit h = hits[g.first + c];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float dv = sycl::reduce_over_group(sg, acc[c][r], sycl::plus<float>());
+                    if (lane == 0 && row0 + r < E)
+                        out[size_t(h.hit_slot) * E + row0 + r] = dv * h.weight;
+                }
+            }
+        };
+        if constexpr (MaxCnt >= 3) if (g.count == 2) { run_grouped.template operator()<2>(); return; }
+        if constexpr (MaxCnt == 4) if (g.count == 3) { run_grouped.template operator()<3>(); return; }
+        run_grouped.template operator()<MaxCnt>();
     }
 };
 
-template<bool GateUp, class Fn>
-inline void dispatch_shape(int max_cnt, int r, Fn fn) {
-    if constexpr (!GateUp) {
-        if (max_cnt == 8 && r == 1) { fn.template operator()<8, 1>(); return; }
+inline SlotPlan& upload_plan(CacheEntry& c, sycl::queue& q, size_t slot,
+                             const dsv41_ep::EpRankHit* hits, int n_hits, uint64_t digest) {
+    if (c.pending[slot]) {
+        c.ev_k[slot].wait_and_throw();
+        c.pending[slot] = false;
     }
-    if (max_cnt == 4 && r == 2) fn.template operator()<4, 2>();
-    else if (max_cnt == 4 && r == 1) fn.template operator()<4, 1>();
-    else if constexpr (GateUp) throw std::invalid_argument("DSV41 GateUp requires zero-spill MaxCnt=4");
-    else throw std::invalid_argument("DSV41 invalid zero-spill prefill MaxCnt/R");
+    SlotPlan& plan = make_plan(c, slot, hits, n_hits);
+    const size_t offset = slot * kMetaBytes;
+    c.ev_k[slot] = q.memcpy(c.meta_ring + offset, c.host_ring + offset, plan.bytes);
+    c.pending[slot] = true;
+    ++c.plan_count;
+    ++c.upload_count;
+    c.last_hits = hits;
+    c.last_n_hits = n_hits;
+    c.last_digest = digest;
+    c.last_q_hash = std::hash<sycl::queue>{}(q);
+    c.last_slot = slot;
+    c.last_valid = true;
+    return plan;
 }
 
-inline constexpr int default_max_cnt(uint32_t, Pass) noexcept { return 4; }
-inline constexpr int default_r(uint32_t, Pass) noexcept { return 2; }
+template<uint32_t T>
+inline void launch_gate_buckets(sycl::queue& q, const uint8_t* W_gate, size_t exp_bytes_gate,
+    const uint8_t* W_up, size_t exp_bytes_up, const float* X, float* act_out, const CacheEntry& c,
+    size_t slot, const SlotPlan& plan, size_t rb, float clamp_limit, const DeviceLut* lut,
+    const uint16_t* packed, sycl::event& last) {
+    const Hit* d_hits = device_hits(c, slot, plan);
+    const Group* d_groups = device_groups(c, slot, plan.gate_up);
+    auto launch = [&]<int MaxCnt, int R>(Bucket bucket) {
+        const BucketRange range = plan.gate_up.buckets[uint8_t(bucket)];
+        if (!range.count) return;
+        const Layout layout(rb, 2304, int(range.count), R);
+        last = b70::dsv41_lossless_hits_mr::detail::launch_nd(q, layout.jobs,
+            PrefillGateUpKernel<T, MaxCnt, R>{{}, W_gate, W_up, exp_bytes_gate, exp_bytes_up,
+                X, act_out, d_groups + range.first, d_hits, clamp_limit, layout, lut, packed});
+    };
+    launch.template operator()<4, 2>(Bucket::hot);
+    launch.template operator()<4, 2>(Bucket::medium);
+    if constexpr (T == GGML_IQ1_S) launch.template operator()<1, 4>(Bucket::single);
+    else launch.template operator()<1, 8>(Bucket::single);
+}
+
+template<uint32_t T>
+inline void launch_down_buckets(sycl::queue& q, const uint8_t* W_down, size_t exp_bytes_down,
+    const float* act_in, float* out, const CacheEntry& c, size_t slot, const SlotPlan& plan,
+    size_t rb, const DeviceLut* lut, const uint16_t* packed, sycl::event& last) {
+    const Hit* d_hits = device_hits(c, slot, plan);
+    const Group* d_groups = device_groups(c, slot, plan.down);
+    auto launch = [&]<int MaxCnt, int R>(Bucket bucket) {
+        const BucketRange range = plan.down.buckets[uint8_t(bucket)];
+        if (!range.count) return;
+        const Layout layout(rb, 5120, int(range.count), R);
+        last = b70::dsv41_lossless_hits_mr::detail::launch_nd(q, layout.jobs,
+            PrefillDownKernel<T, MaxCnt, R>{{}, W_down, exp_bytes_down, act_in, out,
+                d_groups + range.first, d_hits, layout, lut, packed});
+    };
+    launch.template operator()<4, 2>(Bucket::hot);
+    launch.template operator()<4, 2>(Bucket::medium);
+    if constexpr (T == GGML_IQ1_S || T == GGML_IQ1_M) launch.template operator()<1, 4>(Bucket::single);
+    else launch.template operator()<1, 8>(Bucket::single);
+}
 
 inline bool launch_gate_up(sycl::queue& q, uint32_t wtype, const uint8_t* W_gate, size_t exp_bytes_gate,
     const uint8_t* W_up, size_t exp_bytes_up, const float* X, float* act_out,
     const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts, int FF, int K,
-    float clamp_limit, int max_cnt, int r) {
+    float clamp_limit) {
     if (!q.is_in_order() || FF != 2304 || K != 5120 || n_local_experts != 64 || !supported_format(wtype))
         return false;
     if (!(clamp_limit > 0.0f) || !std::isfinite(clamp_limit))
         throw std::invalid_argument("DSV41 invalid routed prefill SwiGLU clamp");
-    if (max_cnt == 8)
-        throw std::invalid_argument("DSV41 prefill GateUp MaxCnt=8 spills on all I-quant formats");
     const size_t rb = validate_common(q, wtype, X, act_out, hits, n_hits, M, n_local_experts, FF, K, true);
     dsv41_hits_detail::check_bank(W_gate, exp_bytes_gate, n_local_experts, rb, act_out, n_hits, FF);
     dsv41_hits_detail::check_bank(W_up, exp_bytes_up, n_local_experts, rb, act_out, n_hits, FF);
     auto& c = cache(q);
     std::lock_guard<std::mutex> lock(*c.mu);
+    const uint64_t digest = hits_digest(hits, n_hits);
     const size_t slot = (c.next_slot++) % kRingSlots;
-    if (c.pending[slot]) {
-        c.ev_k[slot].wait();
-        c.pending[slot] = false;
-    }
-    const int n_groups = make_plan(c, slot, hits, n_hits, max_cnt);
-    uint8_t* d_slot = c.meta_ring + slot * kMetaBytes;
-    c.ev_k[slot] = q.memcpy(d_slot, c.groups_ring[slot].data(), c.groups_ring[slot].size() * sizeof(Group));
-    c.pending[slot] = true;
-    c.ev_k[slot] = q.memcpy(d_slot + kHitOffset, c.hits_ring[slot].data(), c.hits_ring[slot].size() * sizeof(Hit));
-    const Layout layout(rb, FF, n_groups, r);
+    SlotPlan& plan = upload_plan(c, q, slot, hits, n_hits, digest);
     b70::dsv41_lossless_hits_mr::detail::dispatch_type(q, wtype,
         [&]<uint32_t T>(const DeviceLut* lut, const uint16_t* packed) {
-            dispatch_shape<true>(max_cnt, r, [&]<int MaxCnt, int R>() {
-                c.ev_k[slot] = b70::dsv41_lossless_hits_mr::detail::launch_nd(q, layout.jobs,
-                    PrefillGateUpKernel<T, MaxCnt, R>{{}, W_gate, W_up, exp_bytes_gate, exp_bytes_up,
-                        X, act_out, device_groups(c, slot), device_hits(c, slot), clamp_limit, layout, lut, packed});
-            });
+            launch_gate_buckets<T>(q, W_gate, exp_bytes_gate, W_up, exp_bytes_up, X, act_out,
+                                   c, slot, plan, rb, clamp_limit, lut, packed, c.ev_k[slot]);
         });
     return true;
 }
 
 inline bool launch_down(sycl::queue& q, uint32_t wtype, const uint8_t* W_down, size_t exp_bytes_down,
     const float* act_in, float* out, const dsv41_ep::EpRankHit* hits, int n_hits,
-    int n_local_experts, int E, int FF, int max_cnt, int r) {
+    int n_local_experts, int E, int FF) {
     if (!q.is_in_order() || E != 5120 || FF != 2304 || n_local_experts != 64 || !supported_format(wtype))
         return false;
-    if (max_cnt == 8 && r == 2)
-        throw std::invalid_argument("DSV41 prefill Down MaxCnt=8 R=2 spills on all I-quant formats");
     const size_t rb = validate_common(q, wtype, act_in, out, hits, n_hits, n_hits, n_local_experts, E, FF, false);
     dsv41_hits_detail::check_bank(W_down, exp_bytes_down, n_local_experts, rb, out, n_hits, E);
     auto& c = cache(q);
     std::lock_guard<std::mutex> lock(*c.mu);
-    const size_t slot = (c.next_slot++) % kRingSlots;
-    if (c.pending[slot]) {
-        c.ev_k[slot].wait();
-        c.pending[slot] = false;
+    const uint64_t digest = hits_digest(hits, n_hits);
+    const size_t q_hash = std::hash<sycl::queue>{}(q);
+    size_t slot;
+    SlotPlan* plan;
+    if (c.last_valid && c.last_q_hash == q_hash && c.last_hits == hits &&
+        c.last_n_hits == n_hits && c.last_digest == digest) {
+        slot = c.last_slot;
+        plan = &c.plans[slot];
+        ++c.down_reuse_count;
+    } else {
+        slot = (c.next_slot++) % kRingSlots;
+        plan = &upload_plan(c, q, slot, hits, n_hits, digest);
     }
-    const int n_groups = make_plan(c, slot, hits, n_hits, max_cnt);
-    uint8_t* d_slot = c.meta_ring + slot * kMetaBytes;
-    c.ev_k[slot] = q.memcpy(d_slot, c.groups_ring[slot].data(), c.groups_ring[slot].size() * sizeof(Group));
-    c.pending[slot] = true;
-    c.ev_k[slot] = q.memcpy(d_slot + kHitOffset, c.hits_ring[slot].data(), c.hits_ring[slot].size() * sizeof(Hit));
-    const Layout layout(rb, E, n_groups, r);
     b70::dsv41_lossless_hits_mr::detail::dispatch_type(q, wtype,
         [&]<uint32_t T>(const DeviceLut* lut, const uint16_t* packed) {
-            dispatch_shape<false>(max_cnt, r, [&]<int MaxCnt, int R>() {
-                c.ev_k[slot] = b70::dsv41_lossless_hits_mr::detail::launch_nd(q, layout.jobs,
-                    PrefillDownKernel<T, MaxCnt, R>{{}, W_down, exp_bytes_down, act_in, out,
-                        device_groups(c, slot), device_hits(c, slot), layout, lut, packed});
-            });
+            launch_down_buckets<T>(q, W_down, exp_bytes_down, act_in, out, c, slot, *plan,
+                                   rb, lut, packed, c.ev_k[slot]);
         });
     return true;
 }
@@ -936,11 +1105,13 @@ inline bool launch_down(sycl::queue& q, uint32_t wtype, const uint8_t* W_down, s
     const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts, int FF, int K,
     float clamp_limit) {
 #ifdef B70_XE_LPG
+    (void)q; (void)wtype; (void)W_gate; (void)exp_bytes_gate; (void)W_up; (void)exp_bytes_up;
+    (void)X; (void)act_out; (void)hits; (void)n_hits; (void)M; (void)n_local_experts;
+    (void)FF; (void)K; (void)clamp_limit;
     return false;
 #else
     return prefill_detail::launch_gate_up(q, wtype, W_gate, exp_bytes_gate, W_up, exp_bytes_up,
-        X, act_out, hits, n_hits, M, n_local_experts, FF, K, clamp_limit,
-        prefill_detail::default_max_cnt(wtype, Pass::gate_up), prefill_detail::default_r(wtype, Pass::gate_up));
+        X, act_out, hits, n_hits, M, n_local_experts, FF, K, clamp_limit);
 #endif
 }
 
@@ -949,11 +1120,12 @@ inline bool launch_down(sycl::queue& q, uint32_t wtype, const uint8_t* W_down, s
     const float* act_in, float* out, const dsv41_ep::EpRankHit* hits, int n_hits,
     int n_local_experts, int E, int FF) {
 #ifdef B70_XE_LPG
+    (void)q; (void)wtype; (void)W_down; (void)exp_bytes_down; (void)act_in; (void)out;
+    (void)hits; (void)n_hits; (void)n_local_experts; (void)E; (void)FF;
     return false;
 #else
     return prefill_detail::launch_down(q, wtype, W_down, exp_bytes_down, act_in, out, hits, n_hits,
-        n_local_experts, E, FF, prefill_detail::default_max_cnt(wtype, Pass::down),
-        prefill_detail::default_r(wtype, Pass::down));
+        n_local_experts, E, FF);
 #endif
 }
 } // namespace b70::dsv41_lossless_hits_mr

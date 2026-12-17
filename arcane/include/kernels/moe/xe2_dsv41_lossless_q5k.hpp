@@ -1,16 +1,26 @@
 #pragma once
 // Wave-21L Z160. Exact-order raw GGUF Q5_K dual-QKV and multi-row decode.
 // Every output row keeps GemvMRKernel<GGML_Q5_K, M, 1>'s accumulation order.
+//
+// Wave-21Z: -DB70_DSV41_KQUANT_PF_STANDALONE (fast standalone kernel tests only) drops
+// xe2_gemv.hpp; the decode kernels then take the same work-group shape and kernel
+// properties from the local stand-ins below. Engine TUs are unchanged.
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
 #ifndef B70_SHARED_HOST_ONLY
+#ifdef B70_DSV41_KQUANT_PF_STANDALONE
+#include "device.hpp"  // prof_emit
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#else
 #include "xe2_gemv.hpp"
+#endif
 #endif
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace b70::dsv41_lossless_q5k {
 namespace detail {
@@ -100,6 +110,17 @@ struct LaneBlock {
                 load<uint32_t>(p + 48 + 4 * lane), load<uint32_t>(p + 112 + 4 * lane)};
     }
 
+    // read() with only superblock half H's low nibbles loaded (prefill stages).
+    template<int H>
+    static inline LaneBlock read_half(const uint8_t* p, int lane) {
+        const U4 h = load<U4>(p);
+        const int group = lane >> 3, shift = 16 * group;
+        const uint32_t q = load<uint32_t>(p + (H ? 112 : 48) + 4 * lane);
+        return {f16_bits_to_f32(uint16_t(h[0])), f16_bits_to_f32(uint16_t(h[0] >> 16)),
+                h[1] >> shift, h[2] >> shift, h[3] >> shift,
+                load<uint32_t>(p + 16 + 4 * (lane & 7)) >> (2 * group), H ? 0u : q, H ? q : 0u};
+    }
+
     template<int J>
     inline Quartet unpack() const {
         constexpr int half = J / 2, side = J % 2, shift = 8 * side;
@@ -156,10 +177,44 @@ inline void accumulate_rows(const uint8_t* const (&w)[R], const float* x, int K,
 }
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+inline auto kernel_properties(sycl::ext::oneapi::experimental::properties_tag) {
+    namespace oneapi = sycl::ext::oneapi::experimental;
+    return oneapi::properties{sycl::ext::intel::experimental::grf_size<128>, oneapi::sub_group_size<16>};
+}
+
+#ifdef B70_DSV41_KQUANT_PF_STANDALONE
+inline constexpr int q5k_sg = 16;
+// GemvMRKernel<GGML_Q5_K, M, 1>'s work-group shape and properties (grf 128, sub-group 16).
+template<int M>
+struct RawShape {
+    static constexpr int WG_SG = 8, WG_ROWS = 8, GRF = 128;
+    auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return kernel_properties(tag); }
+};
+template<int M> using RawGemv = RawShape<M>;
+template<class F>
+inline void with_m_1to8(int rows, F&& f) {
+    switch (rows) {
+        case 1: f(std::integral_constant<int, 1>{}); break;
+        case 2: f(std::integral_constant<int, 2>{}); break;
+        case 3: f(std::integral_constant<int, 3>{}); break;
+        case 4: f(std::integral_constant<int, 4>{}); break;
+        case 5: f(std::integral_constant<int, 5>{}); break;
+        case 6: f(std::integral_constant<int, 6>{}); break;
+        case 7: f(std::integral_constant<int, 7>{}); break;
+        default: f(std::integral_constant<int, 8>{}); break;
+    }
+}
+#else
+inline constexpr int q5k_sg = B70_SG;
+template<int M> using RawGemv = GemvMRKernel<GGML_Q5_K, M, 1>;
+template<class F>
+inline void with_m_1to8(int rows, F&& f) { with_rows_1to8(rows, static_cast<F&&>(f)); }
+#endif
+
 template<int M, int R>
 struct Dsv41LosslessQ5KMultiRowKernel {
-    using Raw = GemvMRKernel<GGML_Q5_K, M, 1>;
-    static_assert(B70_SG == 16 && Raw::WG_SG == 8 && Raw::GRF == 128);
+    using Raw = RawGemv<M>;
+    static_assert(q5k_sg == 16 && Raw::WG_SG == 8 && Raw::GRF == 128);
     static_assert(R == 2 || R == 4);
     const uint8_t* w;
     const float* x;
@@ -198,8 +253,8 @@ struct Dsv41LosslessQ5KMultiRowKernel {
 
 template<int M, int R = 1>
 struct Dsv41LosslessDualQkvKernel {
-    using Raw = GemvMRKernel<GGML_Q5_K, M, 1>;
-    static_assert(B70_SG == 16 && Raw::WG_SG == 8 && Raw::GRF == 128);
+    using Raw = RawGemv<M>;
+    static_assert(q5k_sg == 16 && Raw::WG_SG == 8 && Raw::GRF == 128);
     static_assert(R == 1 || R == 2);
     const uint8_t* wq;
     const uint8_t* wkv;
@@ -254,12 +309,12 @@ struct Dsv41LosslessDualQkvKernel {
 #ifdef B70_XE_LPG
     return false;
 #else
-    with_rows_1to8(M, [&](auto rows) {
+    detail::with_m_1to8(M, [&](auto rows) {
         constexpr int m = decltype(rows)::value;
         auto launch = [&]<int r>() {
             using Kernel = detail::Dsv41LosslessQ5KMultiRowKernel<m, r>;
-            prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(N / r) * B70_SG,
-                                                       Kernel::Raw::WG_SG * B70_SG),
+            prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(N / r) * detail::q5k_sg,
+                                                       Kernel::Raw::WG_SG * detail::q5k_sg),
                 Kernel{static_cast<const uint8_t*>(w), x, out, N, K}));
         };
         if constexpr (m <= 6) {
@@ -281,18 +336,266 @@ struct Dsv41LosslessDualQkvKernel {
 #ifdef B70_XE_LPG
     return false;
 #else
-    with_rows_1to8(M, [&](auto rows) {
+    detail::with_m_1to8(M, [&](auto rows) {
         constexpr int m = decltype(rows)::value;
         auto launch = [&]<int r>() {
             using Kernel = detail::Dsv41LosslessDualQkvKernel<m, r>;
             constexpr int total = detail::nq + detail::nkv;
-            prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(total / r) * B70_SG,
-                                                       Kernel::Raw::WG_SG * B70_SG),
+            prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(total / r) * detail::q5k_sg,
+                                                       Kernel::Raw::WG_SG * detail::q5k_sg),
                 Kernel{static_cast<const uint8_t*>(wq), static_cast<const uint8_t*>(wkv), x, out_q, out_kv}));
         };
         if (R == 1) launch.template operator()<1>();
         else launch.template operator()<2>();
     });
+    return true;
+#endif
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Wave-21Z Track A. Single-launch M > 8 prefill for the Q5_K families: multi-row
+// (sh_down 5120 x 2304, wo_b 5120 x 8192, wq_b 32768 x 1280) and, through
+// xe2_dsv41_lossless_shexp.hpp, the dual gate/up shared expert with its clamped SwiGLU.
+//
+// Every (row, token) output keeps the M = 1 arithmetic above exactly: for every
+// superblock b and quartet J = 0 .. 3 (in that order) lane l reads the float4 at
+// 256 b + 128 (J / 2) + 64 (l >> 3) + 32 (J % 2) + 4 (l & 7), sums it left to right and
+// does acc = Quartet::update(acc, v, sum); then one sub-group reduce + 0.0f. Quartets
+// J = 2 h, 2 h + 1 read only superblock half h, so each 128-float half is one
+// double-buffered SLM stage of MT token rows (16 KiB at MT = 16). A work-group owns
+// wg_sg * R rows x MT tokens; the next stage is loaded into registers before the
+// current one is used (one barrier per half). Work-groups are swizzled in bands of
+// `band` row blocks so a band's weights are re-read from L3, not DRAM. Tokens >= M
+// are zero-staged and never stored.
+// ---------------------------------------------------------------------------
+namespace pf {
+inline constexpr int max_m = 512;  // DeepSeek41Graph kMaxChunk
+inline constexpr int kc = 128;     // floats per stage = one Q5_K superblock half
+inline constexpr int multi = 0, shexp = 2;
+} // namespace pf
+
+namespace detail {
+inline constexpr int wg_sg = 8, pf_sg = 16;
+inline constexpr int ff = 2304;  // shared-expert width of the shexp family (K = kqkv)
+
+struct PfBuf {
+    const void* ptr;
+    size_t bytes;
+    unsigned align;
+};
+
+// Non-null, aligned, no address overflow, and every pair disjoint (read/read too).
+template<size_t Count>
+inline bool pf_valid_bufs(const PfBuf (&b)[Count]) noexcept {
+    for (size_t i = 0; i < Count; ++i) {
+        const uintptr_t p = uintptr_t(b[i].ptr);
+        if (!p || !b[i].bytes || (p % b[i].align) || b[i].bytes > UINTPTR_MAX - p) return false;
+        for (size_t j = 0; j < i; ++j)
+            if (!disjoint(p, b[i].bytes, uintptr_t(b[j].ptr), b[j].bytes)) return false;
+    }
+    return true;
+}
+
+inline bool pf_m_ok(bool in_order, int M) noexcept { return in_order && M > 8 && M <= pf::max_m; }
+inline size_t pf_rows_bytes(int M, int pitch) noexcept { return size_t(M) * size_t(pitch) * sizeof(float); }
+
+inline bool valid_pf_multi_io(bool in_order, const void* w, const void* x, const void* out,
+                              int M, int N, int K) noexcept {
+    if (!pf_m_ok(in_order, M) || !supported_shape(N, K)) return false;
+    const PfBuf b[] = {{w, weight_bytes(N, K), 16}, {x, pf_rows_bytes(M, K), 64}, {out, pf_rows_bytes(M, N), 64}};
+    return pf_valid_bufs(b);
+}
+
+// Launch geometry shared by the launchers and the host tests (measured on Card 4,
+// test_dsv41_w21z_lossless_kquant_prefill_gpu).
+struct PfCfg {
+    int mt, r, band;
+};
+inline constexpr PfCfg pf_cfg(int family) noexcept {
+    // MT = 16, R = 2 spills for multi and MT = 16, R = 1 spills for shexp (IGC 2.43.9);
+    // MT = 8 keeps both at zero spill under grf_size<128>.
+    return family == pf::shexp ? PfCfg{8, 1, 16} : PfCfg{8, 2, 16};
+}
+inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c) noexcept {
+    const int rows = family == pf::shexp ? ff : N;
+    return c.mt > 0 && c.r > 0 && c.band > 0 && K > 0 && K % 256 == 0 && rows % (wg_sg * c.r) == 0 &&
+           (family != pf::shexp || K == kqkv) && (c.mt * pf::kc / 4) % (wg_sg * pf_sg) == 0 &&
+           2 * c.mt * pf::kc * sizeof(float) <= 16384;
+}
+static_assert(pf_geometry_ok(pf::multi, nsh, ksh, pf_cfg(pf::multi)));
+static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg(pf::multi)));
+static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg(pf::multi)));
+static_assert(pf_geometry_ok(pf::shexp, ff, kqkv, pf_cfg(pf::shexp)));
+
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+struct PfArgs {
+    const uint8_t* w0;  // multi W or gate
+    const uint8_t* w1;  // up (else null)
+    const float* x;
+    float* y;           // out or sh_a
+    int M, N, K;
+    float limit;
+};
+
+template<int FAM, int MT, int R>
+struct Dsv41LosslessQ5kPrefillKernel {
+    static constexpr int NA = FAM == pf::shexp ? 2 : 1;  // accumulators per (row, token)
+    static constexpr int KC = pf::kc;
+    static constexpr int WG = wg_sg * pf_sg;
+    static constexpr int WG_ROWS = wg_sg * R;
+    static constexpr int ROW_F4 = KC / 4;  // float4 per token row of a stage
+    static constexpr int STAGE_F4 = MT * ROW_F4;
+    static constexpr int PER = STAGE_F4 / WG;
+    static_assert(pf_sg == 16 && R >= 1 && R <= 4 && MT >= 1 && PER >= 1 && PER * WG == STAGE_F4 &&
+                  2 * STAGE_F4 * sizeof(sycl::float4) <= 16384);
+
+    PfArgs a;
+    uint32_t mtiles, band, rbs;
+    sycl::local_accessor<sycl::float4, 1> slm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag tag) const { return kernel_properties(tag); }
+
+    void load_stage(int lid, int m0, int k0, sycl::float4 (&v)[PER]) const {
+#pragma unroll
+        for (int i = 0; i < PER; ++i) {
+            const int e = lid + i * WG;
+            const int t = e / ROW_F4, c4 = e % ROW_F4;
+            v[i] = m0 + t < a.M
+                ? *reinterpret_cast<const sycl::float4*>(a.x + size_t(m0 + t) * size_t(a.K) + size_t(k0 + c4 * 4))
+                : sycl::float4(0.0f);
+        }
+    }
+
+    void store_stage(int lid, int buf, const sycl::float4 (&v)[PER]) const {
+#pragma unroll
+        for (int i = 0; i < PER; ++i) slm[buf * STAGE_F4 + lid + i * WG] = v[i];
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int lid = it.get_local_linear_id();
+        const uint32_t g = it.get_group(0), span = band * mtiles, grp = g / span;
+        const uint32_t first = grp * band, width = sycl::min(band, rbs - first), within = g - grp * span;
+        const int m0 = int(within / width) * MT;
+        const int row0 = int(first + within % width) * WG_ROWS + int(sg.get_group_linear_id()) * R;
+        const size_t rb = row_bytes(a.K);
+        const uint8_t* rows[NA][R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            rows[0][r] = a.w0 + size_t(row0 + r) * rb;
+            if constexpr (NA == 2) rows[NA - 1][r] = a.w1 + size_t(row0 + r) * rb;
+        }
+        float acc[NA][R][MT];
+#pragma unroll
+        for (int n = 0; n < NA; ++n)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int m = 0; m < MT; ++m) acc[n][r][m] = 0.0f;
+
+        // Stage float4 index of quartet side 0 (side 1 is + 8).
+        const int lsel = (lane >> 3) * 16 + (lane & 7);
+        const int blocks = a.K / 256;
+        sycl::float4 pre[PER];
+        load_stage(lid, m0, 0, pre);
+        store_stage(lid, 0, pre);
+        it.barrier(sycl::access::fence_space::local_space);
+#pragma nounroll
+        for (int b = 0; b < blocks; ++b) {
+            const size_t boff = size_t(b) * 176;
+            // Stage c = 2 b + H lives in SLM buffer H.
+            auto stage = [&]<int H>() {
+                const bool more = H == 0 || b + 1 < blocks;
+                if (more) load_stage(lid, m0, (2 * b + H + 1) * KC, pre);
+                LaneBlock lb[NA][R];
+#pragma unroll
+                for (int n = 0; n < NA; ++n)
+#pragma unroll
+                    for (int r = 0; r < R; ++r) lb[n][r] = LaneBlock::template read_half<H>(rows[n][r] + boff, lane);
+                auto step = [&]<int J>() {
+                    Quartet qw[NA][R];
+#pragma unroll
+                    for (int n = 0; n < NA; ++n)
+#pragma unroll
+                        for (int r = 0; r < R; ++r) qw[n][r] = lb[n][r].template unpack<J>();
+                    const int sbase = H * STAGE_F4 + lsel + (J % 2) * 8;
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        const sycl::float4 v = slm[sbase + m * ROW_F4];
+                        const float sum = v[0] + v[1] + v[2] + v[3];
+#pragma unroll
+                        for (int n = 0; n < NA; ++n)
+#pragma unroll
+                            for (int r = 0; r < R; ++r) acc[n][r][m] = qw[n][r].update(acc[n][r][m], v, sum);
+                    }
+                };
+                step.template operator()<2 * H>();
+                step.template operator()<2 * H + 1>();
+                if (more) store_stage(lid, H ^ 1, pre);
+                it.barrier(sycl::access::fence_space::local_space);
+            };
+            stage.template operator()<0>();
+            stage.template operator()<1>();
+        }
+
+        // Lane r stores row0 + r: R adjacent floats per token, one store per token.
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float mine[NA];
+#pragma unroll
+            for (int n = 0; n < NA; ++n) {
+                mine[n] = 0.0f;
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float total = sycl::reduce_over_group(sg, acc[n][r][m], sycl::plus<float>()) + 0.0f;
+                    mine[n] = lane == r ? total : mine[n];
+                }
+            }
+            float v = mine[0];
+            if constexpr (FAM == pf::shexp) {
+                const float gg = sycl::fmin(mine[0], a.limit);
+                const float uu = sycl::fmax(-a.limit, sycl::fmin(mine[NA - 1], a.limit));
+                v = (gg / (1.0f + sycl::exp(-gg))) * uu;
+            }
+            const int tok = m0 + m;
+            if (lane < R && tok < a.M) a.y[size_t(tok) * size_t(a.N) + row0 + lane] = v;
+        }
+    }
+};
+
+template<int FAM, int MT, int R>
+inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
+    using Kernel = Dsv41LosslessQ5kPrefillKernel<FAM, MT, R>;
+    const uint32_t rbs = uint32_t(a.N / Kernel::WG_ROWS);
+    const uint32_t mtiles = uint32_t((a.M + MT - 1) / MT);
+    const uint32_t bnd = uint32_t(band < 1 ? 1 : band) > rbs ? rbs : uint32_t(band < 1 ? 1 : band);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::float4, 1> slm(size_t(2 * Kernel::STAGE_F4), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(rbs) * mtiles * Kernel::WG, Kernel::WG),
+                       Kernel{a, mtiles, bnd, rbs, slm});
+    });
+}
+
+template<int FAM>
+inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
+    constexpr PfCfg c = pf_cfg(FAM);
+    submit_prefill<FAM, c.mt, c.r>(q, a, c.band);
+}
+#endif
+} // namespace detail
+
+#ifndef B70_SHARED_HOST_ONLY
+// M = 9 .. 512 only; a false return means nothing was submitted.
+[[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_multirow_q5k(
+    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K) {
+    if (!detail::valid_pf_multi_io(q.is_in_order(), w, x, out, M, N, K) ||
+        !detail::pf_geometry_ok(pf::multi, N, K, detail::pf_cfg(pf::multi))) return false;
+#ifdef B70_XE_LPG
+    return false;
+#else
+    detail::submit_prefill_default<pf::multi>(q, {static_cast<const uint8_t*>(w), nullptr, x, out, M, N, K, 0.0f});
     return true;
 #endif
 }

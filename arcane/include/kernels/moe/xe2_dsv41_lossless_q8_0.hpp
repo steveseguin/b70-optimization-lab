@@ -478,6 +478,17 @@ inline bool valid_pf_multi_io(bool in_order, const void* w, const void* x, const
     return pf_valid_bufs(b);
 }
 
+// Wave-21Z: wq_a (1280 x 5120) is prefill-only. supported_shape (the M <= 8 decode
+// contract and valid_pf_multi_io) stays without it: M = 1 runs wq_a on the graph's
+// GemvMRKernel<GGML_Q8_0> path, whose per-row chain the multi prefill kernel keeps.
+inline constexpr bool supported_pf_wq_a_shape(int N, int K) noexcept { return N == nq && K == kqkv; }
+
+inline bool valid_pf_wq_a_io(bool in_order, const void* w, const void* x, const void* out, int M) noexcept {
+    if (!pf_m_ok(in_order, M)) return false;
+    const PfBuf b[] = {{w, weight_bytes(nq, kqkv), 2}, {x, pf_rows_bytes(M, kqkv), 64}, {out, pf_rows_bytes(M, nq), 64}};
+    return pf_valid_bufs(b);
+}
+
 inline bool valid_pf_dual_qkv_io(bool in_order, const void* wq, const void* wkv, const void* x,
                                  const void* out_q, const void* out_kv, int M) noexcept {
     if (!pf_m_ok(in_order, M)) return false;
@@ -524,6 +535,7 @@ inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c) noexcept
 static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, nsh, ksh, pf_cfg(pf::multi)));
+static_assert(pf_geometry_ok(pf::multi, nq, kqkv, pf_cfg(pf::multi)));  // wq_a: same kernel instantiation
 static_assert(pf_geometry_ok(pf::dual_qkv, 0, kqkv, pf_cfg(pf::dual_qkv)));
 static_assert(pf_geometry_ok(pf::shexp, 0, kqkv, pf_cfg(pf::shexp)));
 static_assert(pf_geometry_ok(pf::woa, 0, woa_k, pf_cfg(pf::woa)));
@@ -712,6 +724,21 @@ inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
 #else
     detail::submit_prefill_default<pf::multi>(
         q, {static_cast<const uint8_t*>(w), nullptr, x, out, nullptr, M, N, K, 0.0f});
+    return true;
+#endif
+}
+
+// wq_a (N = 1280, K = 5120) on the multi prefill kernel (same instantiation as wq_b / wo_b /
+// sh_down). M > 8 only; a false return means nothing was submitted.
+[[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_wq_a_q8_0(
+    sycl::queue& q, const void* w, const float* x, float* out, int M) {
+    if (!detail::valid_pf_wq_a_io(q.is_in_order(), w, x, out, M) ||
+        !detail::pf_geometry_ok(pf::multi, detail::nq, detail::kqkv, detail::pf_cfg(pf::multi))) return false;
+#ifdef B70_XE_LPG
+    return false;
+#else
+    detail::submit_prefill_default<pf::multi>(
+        q, {static_cast<const uint8_t*>(w), nullptr, x, out, nullptr, M, detail::nq, detail::kqkv, 0.0f});
     return true;
 #endif
 }
