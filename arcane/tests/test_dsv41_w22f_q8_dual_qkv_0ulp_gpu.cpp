@@ -52,8 +52,10 @@ void host_checks() {
         require(!qd::valid_pf_dual_qkv_io(true, fake(W), fake(W2), fake(X), fake(Y), fake(Y2), M), "pf M");
     const auto c = qd::pf_cfg(q8::pf::dual_qkv);
     require(qd::pf_geometry_ok(q8::pf::dual_qkv, 0, qd::kqkv, c), "pf geometry");
-    require(qd::pf_row_blocks(q8::pf::dual_qkv, 0, c) == qd::nq / (8 * c.r) + qd::nkv / (8 * qd::pf_kv_r), "blocks");
-    require(qd::pf_row_blocks(q8::pf::multi, qd::nq_b, qd::pf_cfg(q8::pf::multi)) == qd::nq_b / 32, "multi blocks");
+    require(qd::pf_row_blocks(q8::pf::dual_qkv, 0, c) == qd::nq / (c.wgsg * c.r) + qd::nkv / (c.wgsg * qd::pf_kv_r),
+            "blocks");
+    const auto pm = qd::pf_cfg(q8::pf::multi);
+    require(qd::pf_row_blocks(q8::pf::multi, qd::nq_b, pm) == qd::nq_b / (pm.wgsg * pm.r), "multi blocks");
     // Chain-major order: chain s visits exactly b = s, s + 8, ... in increasing order (= gemv_kpar sub-group s).
     const int kc_blocks = c.kc / 32, cpc = (qd::kqkv / 32 / qd::kpar_sg) / kc_blocks;
     std::vector<int> seen(qd::kqkv / 32, 0);

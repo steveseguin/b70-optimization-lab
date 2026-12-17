@@ -73,6 +73,7 @@
 #include "deepseek41_moe_hits.hpp"
 #include "xe2_dsv41_lossless_shexp.hpp"
 #include "deepseek41_lossless_hits_mr.hpp"
+#include "deepseek41_lossless_hits_decode.hpp"
 #include "xe2_dsv41_lossless_q5k.hpp"
 #include "xe2_dsv41_lossless_q6k.hpp"
 #include "xe2_dsv41_lossless_q8_0.hpp"
@@ -564,6 +565,7 @@ class DeepSeek41Graph final : public ModelGraph {
     bool lossless_q8_mr_ = env_flag("B70_DSV41_LOSSLESS_Q8_MR", true);
     bool lossless_q8_dual_qkv_ = env_flag("B70_DSV41_LOSSLESS_Q8_DUAL_QKV", true);
     bool lossless_hits_mr_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR", true);
+    bool lossless_hits_dec_opt_ = dsv41_lossless_hits_dec::env_enabled();
     // Wave-21Z pinned sycl::malloc_host ring + MaxCnt bucketed prefill (IQ2_S gate_up/down eligible).
     bool lossless_hits_mr_pf_ = env_flag("B70_DSV41_LOSSLESS_HITS_MR_PF", true);
     // Wave-22A: also run the pinned pair on blocks where only one pass (or neither) is prefill-eligible,
@@ -3314,6 +3316,10 @@ private:
                 const bool mr_down = fuse_down && use_mr(e.down.type, mr::Pass::down);
                 const auto launch_gate_up = [&](const Dsv41HitPack36& pack, int slice) {
                     record_slice_hist(pack, slice);
+                    if (lossless_hits_dec_opt_ && dsv41_lossless_hits_dec::try_launch_gate_up_clamp(
+                            q, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
+                            x, rk.ex_a_batch, pack, slice, M, kLocalExperts, kFf, kEmbd, b.clamp_exp,
+                            group_routed_hits, uniform_cnt_hits)) return;
                     if (mr_gate_up && mr::try_launch_dsv41_routed_hits_gate_up_clamp(
                             q, e.gate.type, e.gate.ptr, e.gate.expert_bytes, e.up.ptr, e.up.expert_bytes,
                             x, rk.ex_a_batch, pack, slice, M, kLocalExperts, kFf, kEmbd, b.clamp_exp,
@@ -3325,6 +3331,10 @@ private:
                 const auto launch_down = [&](const Dsv41HitPack36& pack, int slice, float* dst,
                                              const uint16_t* out_slots = nullptr, int out_rows = 0) {
                     if (hits_hist) ++hist_for(M).launches_down_fused;
+                    if (fuse_down && lossless_hits_dec_opt_ && dsv41_lossless_hits_dec::try_launch_down_scale(
+                            q, e.down.type, e.down.ptr, e.down.expert_bytes, rk.ex_a_batch, dst, pack, slice,
+                            kLocalExperts, kEmbd, kFf, group_routed_hits, uniform_cnt_hits, out_slots, out_rows))
+                        return;
                     if (mr_down && mr::try_launch_dsv41_routed_hits_down_scale(
                             q, e.down.type, e.down.ptr, e.down.expert_bytes, rk.ex_a_batch, dst, pack, slice,
                             kLocalExperts, kEmbd, kFf, group_routed_hits, uniform_cnt_hits, out_slots, out_rows)) return;

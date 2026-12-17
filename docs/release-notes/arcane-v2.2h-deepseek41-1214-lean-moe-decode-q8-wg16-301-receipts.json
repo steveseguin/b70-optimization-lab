@@ -1,0 +1,144 @@
+{
+  "wave": "Wave-22H (Z182) — DeepSeek-V4.1-Flash-1214 0-ULP Lean 32-Bit I-Quant MoE Decode (Canon +4.14% to 60.82 tok/s) + WG_SG=16 Lossless Q8_0 Prefill (P4096 275.99 tok/s) + Issue #301 CLI Runtime Caps",
+  "version": "v2.2h",
+  "label": "arcane-v2.2h",
+  "timestamp_utc": "2026-12-17T12:06:00Z",
+  "status": "ok",
+  "total_new_gpu_faults": 0,
+  "git_base_rev": "97732d4544",
+  "git_track_c_commit": "fa445e2e99",
+  "model": {
+    "name": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF (UD-IQ2_XXS v3.1) + MXFP8 Engram + DSpark-1214-Q8_0",
+    "cards": "0,1,2,3,4,5 (6x Intel Arc Pro B70, EP=6, NEO 26.44)",
+    "ctx": 32768,
+    "kv": "f16 (lossless & balanced)"
+  },
+  "binary": {
+    "path": "arcane/build/b70_engine",
+    "installed_path": "/home/steve/.local/bin/b70_engine",
+    "bytes": 186582768,
+    "sha256": "9283b99d933a919365d4dceb62d2e2a2329904e1742d2f2b8efe5646b09d72a3",
+    "tokenizer_bytes": 330416,
+    "tokenizer_sha256": "f2810eef67783111cc4e4275f44c5302c0bf8695902e91600109c761c78fcee5",
+    "zebins": 52,
+    "matched_w22h_kernels": 162,
+    "lean_decode_kernels": 21,
+    "bad_spills": 0
+  },
+  "tracks": {
+    "track_a_lossless_lean_moe_decode": {
+      "decision": "KEEP DEFAULT ON (B70_DSV41_LOSSLESS_HITS_DEC_OPT=1): 21 promoted XSlm=false cells with strict >=1.05x M=6 & M=4 gate",
+      "description": "Added zero-spill 0-ULP Dsv41LeanGateUpHitsKernel and Dsv41LeanDownHitsKernel using 32-bit packed SLM grids and direct global activation loads (zero K-loop barriers), forwarding out_slots/out_rows and falling back cleanly when non-promoted or disabled.",
+      "files": [
+        "arcane/src/models/deepseek41_lossless_hits_decode.hpp",
+        "arcane/src/models/deepseek41_graph.hpp",
+        "arcane/tests/test_dsv41_w22h_lossless_moe_decode_gpu.cpp",
+        "arcane/tests/test_dsv41_w22h_lossless_moe_decode_gpu.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "card4_w22h_gate": {
+        "kernels": 261,
+        "lean_kernels": 21,
+        "grf": 128,
+        "simd": 16,
+        "spill": 0,
+        "private": 0,
+        "scratch": 0,
+        "per_thread_memory_buffers": 0,
+        "slm_range_bytes": "1024..8192",
+        "parity_checks": 1062,
+        "parity_memcmp0": "244/244",
+        "promoted_cells_verified": "21/21 (M=6 min 1.0614x..1.8336x, M=4 min 1.0557x..1.7885x)",
+        "host_policy_checks": 108,
+        "new_gpu_faults": 0
+      }
+    },
+    "track_b_lossless_q8_prefill_wgsg16": {
+      "decision": "KEEP (WG_SG=16 / 256 work-items across all 4 Q8_0 prefill families; dual_qkv spill=1536/ptmb=1 eliminated)",
+      "description": "Promoted WG_SG=16 in xe2_dsv41_lossless_q8_0.hpp with bounds-guarded load_stage_kv/store_stage_kv loops and updated w22f dual QKV test geometry.",
+      "files": [
+        "arcane/include/kernels/moe/xe2_dsv41_lossless_q8_0.hpp",
+        "arcane/tests/test_dsv41_w22f_q8_dual_qkv_0ulp_gpu.cpp"
+      ],
+      "card4_gates": {
+        "w22f_gpu": "108/108 0-ULP memcmp=0, M=1..8 1.33x..1.86x, M=32..512 1.36x..1.51x, all Dsv41LosslessQ8* 0 spill/ptmb, 0 faults",
+        "w21y_gpu": "4/4 Dsv41LosslessQ8PrefillKernel grf=128 simd=16 0 spill/priv/scratch, ABBA_PASS 35 selected cells min=1.1351x, 0 faults",
+        "w21z_gpu": "12/12 prefill kernels 0 spill, ABBA_PASS 53 selected cells min=1.0759x, 0 faults"
+      }
+    },
+    "track_c_issue_301_cli_runtime_caps": {
+      "decision": "KEEP (committed at fa445e2e99, CI test registered in Wave-22H)",
+      "description": "Gated Wave-16B MLA models (deepseek2, glm4moelite, lfm2, lfm2moe, minicpm5, deepseek41) and embedded NextN on verified runtime capabilities before download/pull, added test_issue301_runtime_caps, and registered it in repository-hygiene.yml.",
+      "files": [
+        "cli/b70_cli/catalog.py",
+        "cli/b70_cli/downloader.py",
+        "cli/b70_cli/main.py",
+        "cli/b70_cli/planner.py",
+        "cli/test_b70.py",
+        "cli/test_issue301_runtime_caps.py",
+        "cli/test_w16n_vision_cli.py",
+        "cli/test_wave16b_migrated_models.py",
+        ".github/workflows/repository-hygiene.yml"
+      ],
+      "cli_tests": "test_issue301_runtime_caps 9/9 OK"
+    }
+  },
+  "audits": {
+    "carbon_pro_full_diff_0e9b0744": "0 P0, 0 P1; 2 C++ P2 fixes applied & re-verified before build.sh, 1 CLI P2 deferred to Wave-22I Track C (#487)",
+    "tu_coupling": "Boundary violations (0)",
+    "elf_zeinfo_w22h": "zebins=52 matched_kernels=162 bad_spills=0"
+  },
+  "live_6xb70_ep6": {
+    "phase1a_lossless_p4096_prof": {
+      "p4096_ms": 14840.95,
+      "p4096_tok_s": 275.99,
+      "hash": "06e275dfb05594d7",
+      "block_profile": {
+        "wo_ab_s": 2.902,
+        "qkv_proj_s": 1.967,
+        "shexp_s": 1.369,
+        "ep_moe_s": 5.263,
+        "mla_attn_s": 2.323,
+        "handoff_engram_s": 0.471
+      }
+    },
+    "phase1b_lossless_decode_abba": {
+      "order": "DEC_OPT=1 -> 0 -> 0 -> 1",
+      "on_arms_canon_mean": [60.87, 60.77],
+      "off_arms_canon_mean": [58.38, 58.42],
+      "on_canon_mean_tok_s": 60.82,
+      "off_canon_mean_tok_s": 58.4,
+      "canon_speedup": 1.0414,
+      "on_verify_s": 12.178,
+      "off_verify_s": 12.73,
+      "verify_speedup": 1.0454,
+      "on_arm0": {"code": 73.7, "math": 67.61, "prose": 41.29, "verify_s": 12.178, "draft_s": 1.524},
+      "on_arm3": {"code": 73.49, "math": 67.59, "prose": 41.23, "verify_s": 12.177, "draft_s": 1.526},
+      "golden_hashes_all_4_arms": {
+        "code": "ea20eccf3947c71a",
+        "math": "3e163cef7c0f5088",
+        "prose": "43fdcbfc7649b8cb"
+      }
+    },
+    "phase1c_lossless_unprofiled_defaults": {
+      "paris64": 76.97,
+      "paris64_hash": "70a012834451e580",
+      "sampled_prose_temp06_seed42": 40.04,
+      "sampled_prose_hash": "1c2d8e1afc36a8a0",
+      "sampled_code_rep11_seed42": 49.35,
+      "sampled_code_rep_hash": "eefd25a765aa6975",
+      "p4096_ms": 14855.32,
+      "p4096_tok_s": 275.73,
+      "p4096_hash": "06e275dfb05594d7"
+    },
+    "phase2_balanced_smoke": {
+      "canon_mean_tok_s": 97.55,
+      "code": 124.26,
+      "math": 110.43,
+      "prose": 57.97,
+      "p8192_ms": 4983.7,
+      "p8192_prefill_tok_s": 1643.76,
+      "p8192_decode_tok_s": 71.05
+    }
+  }
+}

@@ -576,28 +576,34 @@ inline bool valid_pf_woa_io(bool in_order, const void* weights, const void* attn
 }
 
 // Launch geometry shared by the launchers and the host tests.
+// Wave-22H Track B: WG_SG=16 (256 work-items) across all 4 Q8_0 prefill families
+// (KC=64 8 KiB SLM on woa & dual_shexp; KC=128 on multi & dual_qkv, fixing dual_qkv spill=1536).
 struct PfCfg {
-    int mt, r, kc, band;
+    int mt, r, kc, band, wgsg;
 };
 inline constexpr PfCfg pf_cfg(int family) noexcept {
-    return family == pf::shexp ? PfCfg{16, 2, 128, 16} : PfCfg{16, 4, 128, 16};
+    return family == pf::shexp ? PfCfg{16, 2, 64, 16, 16}
+         : family == pf::woa   ? PfCfg{16, 4, 64, 16, 16}
+                               : PfCfg{16, 4, 128, 16, 16};
 }
 inline constexpr int pf_rows(int family, int N) noexcept {
     return family == pf::dual_qkv ? nq + nkv : family == pf::shexp ? ff : family == pf::woa ? woa_y_pitch : N;
 }
-// Wave-22F: dual QKV wkv work-groups hold pf_kv_r rows per sub-group (wg_sg * pf_kv_r rows).
+// Wave-22F: dual QKV wkv work-groups hold pf_kv_r rows per sub-group (wgsg * pf_kv_r rows).
 inline constexpr int pf_kv_r = 2;
 inline constexpr int pf_row_blocks(int family, int N, PfCfg c) noexcept {
-    return family == pf::dual_qkv ? nq / (wg_sg * c.r) + nkv / (wg_sg * pf_kv_r) : pf_rows(family, N) / (wg_sg * c.r);
+    return family == pf::dual_qkv ? nq / (c.wgsg * c.r) + nkv / (c.wgsg * pf_kv_r) : pf_rows(family, N) / (c.wgsg * c.r);
 }
 inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c) noexcept {
     const int rows = pf_rows(family, N);
-    return c.mt > 0 && c.r > 0 && c.kc >= 32 && c.kc % 32 == 0 && c.band > 0 && K > 0 && K % c.kc == 0 &&
-           rows % (wg_sg * c.r) == 0 && (family != pf::dual_qkv || nq % (wg_sg * c.r) == 0) &&
-           (family != pf::woa || woa_n % (wg_sg * c.r) == 0) &&
-           (family != pf::dual_qkv || (nkv % (wg_sg * pf_kv_r) == 0 && (K / 32) % kpar_sg == 0 &&
-                                       (K / 32 / kpar_sg) % (c.kc / 32) == 0 && (c.mt * c.kc / 8) % (wg_sg * q8_sg) == 0)) &&
-           (c.mt * c.kc / 4) % (wg_sg * q8_sg) == 0 && 2 * c.mt * c.kc * sizeof(float) <= 32768;
+    const int wg = c.wgsg * q8_sg;
+    return c.mt > 0 && c.r > 0 && (c.wgsg == 8 || c.wgsg == 16) && c.kc >= 32 && c.kc % 32 == 0 &&
+           c.band > 0 && K > 0 && K % c.kc == 0 && rows % (c.wgsg * c.r) == 0 &&
+           (family != pf::dual_qkv || nq % (c.wgsg * c.r) == 0) &&
+           (family != pf::woa || woa_n % (c.wgsg * c.r) == 0) &&
+           (family != pf::dual_qkv || (nkv % (c.wgsg * pf_kv_r) == 0 && (K / 32) % kpar_sg == 0 &&
+                                       (K / 32 / kpar_sg) % (c.kc / 32) == 0 && (c.mt * c.kc / 8) >= 1)) &&
+           (c.mt * c.kc / 4) % wg == 0 && 2 * c.mt * c.kc * sizeof(float) <= 32768;
 }
 static_assert(pf_geometry_ok(pf::multi, nq_b, kq_b, pf_cfg(pf::multi)));
 static_assert(pf_geometry_ok(pf::multi, no_b, ko_b, pf_cfg(pf::multi)));
@@ -618,15 +624,15 @@ struct PfArgs {
     float limit;
 };
 
-template<int FAM, int MT, int R, int KC>
+template<int FAM, int MT, int R, int KC, int WG_SG = 16>
 struct Dsv41LosslessQ8PrefillKernel {
     static constexpr int NA = FAM == pf::shexp ? 2 : 1;  // accumulators per (row, token)
-    static constexpr int WG = wg_sg * q8_sg;
-    static constexpr int WG_ROWS = wg_sg * R;
+    static constexpr int WG = WG_SG * q8_sg;
+    static constexpr int WG_ROWS = WG_SG * R;
     static constexpr int STAGE_F2 = MT * KC / 2;
     static constexpr int PER = MT * KC / 4 / WG;
-    static_assert(q8_sg == 16 && R >= 1 && R <= 4 && MT >= 1 && KC % 32 == 0 && PER >= 1 &&
-                  PER * WG * 4 == MT * KC && 2 * MT * KC * sizeof(float) <= 32768);
+    static_assert(q8_sg == 16 && (WG_SG == 8 || WG_SG == 16) && R >= 1 && R <= 4 && MT >= 1 && KC % 32 == 0 &&
+                  PER >= 1 && PER * WG * 4 == MT * KC && 2 * MT * KC * sizeof(float) <= 32768);
 
     PfArgs a;
     int x_stride, y_pitch;
@@ -664,17 +670,22 @@ struct Dsv41LosslessQ8PrefillKernel {
     static constexpr int RK = pf_kv_r;
     static constexpr int Q_BLOCKS = nq / WG_ROWS;
     static constexpr int CPC = (kqkv / 32 / kpar_sg) / (KC / 32);
-    static constexpr int PER2 = MT * KC / 8 / WG;
+    static constexpr int KV_ITEMS = MT * KC / 8;
+    static constexpr int KV_ACTIVE = WG < KV_ITEMS ? WG : KV_ITEMS;
+    static constexpr int PER2 = (KV_ITEMS + WG - 1) / WG;
     static_assert(FAM != pf::dual_qkv ||
-                  (nq % WG_ROWS == 0 && CPC * (KC / 32) * kpar_sg == kqkv / 32 && PER2 >= 1 &&
-                   PER2 * WG * 8 == MT * KC));
+                  (nq % WG_ROWS == 0 && nkv % (WG_SG * RK) == 0 &&
+                   CPC * (KC / 32) * kpar_sg == kqkv / 32 && PER2 >= 1 &&
+                   PER2 * WG >= KV_ITEMS && (PER2 - 1) * WG < KV_ITEMS));
 
     static constexpr int kv_block(int s, int j, int ib) { return s + kpar_sg * (j * (KC / 32) + ib); }
 
     void load_stage_kv(int lid, int m0, int s, int j, sycl::float4 (&lo)[PER2], sycl::float4 (&hi)[PER2]) const {
+        if (lid >= KV_ACTIVE) return;
 #pragma unroll
         for (int i = 0; i < PER2; ++i) {
             const int e = lid + i * WG;
+            if (e >= KV_ITEMS) break;
             const int t = e / (KC / 8), ib = (e % (KC / 8)) / 4, q4 = e % 4;
             const float* p = a.x + size_t(m0 + t) * size_t(x_stride) + size_t(kv_block(s, j, ib)) * 32 + q4 * 4;
             const bool live = m0 + t < a.M;
@@ -684,9 +695,11 @@ struct Dsv41LosslessQ8PrefillKernel {
     }
 
     void store_stage_kv(int lid, int buf, const sycl::float4 (&lo)[PER2], const sycl::float4 (&hi)[PER2]) const {
+        if (lid >= KV_ACTIVE) return;
 #pragma unroll
         for (int i = 0; i < PER2; ++i) {
             const int e = lid + i * WG;
+            if (e >= KV_ITEMS) break;
             const int o = buf * STAGE_F2 + (e / (KC / 8)) * (KC / 2) + ((e % (KC / 8)) / 4) * 16 + (e % 4) * 4;
             slm[o] = sycl::float2(lo[i].x(), hi[i].x());
             slm[o + 1] = sycl::float2(lo[i].y(), hi[i].y());
@@ -699,7 +712,7 @@ struct Dsv41LosslessQ8PrefillKernel {
         const auto sg = it.get_sub_group();
         const int lane = sg.get_local_linear_id();
         const int lid = it.get_local_linear_id();
-        const int row0 = kv_wg_block * (wg_sg * RK) + int(sg.get_group_linear_id()) * RK;
+        const int row0 = kv_wg_block * (WG_SG * RK) + int(sg.get_group_linear_id()) * RK;
         constexpr size_t rb = row_bytes(kqkv);
         const uint8_t* rows[RK];
 #pragma unroll
@@ -870,10 +883,10 @@ struct Dsv41LosslessQ8PrefillKernel {
     }
 };
 
-template<int FAM, int MT, int R, int KC>
+template<int FAM, int MT, int R, int KC, int WG_SG>
 inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
-    using Kernel = Dsv41LosslessQ8PrefillKernel<FAM, MT, R, KC>;
-    const uint32_t rbs = uint32_t(pf_row_blocks(FAM, a.N, PfCfg{MT, R, KC, band}));
+    using Kernel = Dsv41LosslessQ8PrefillKernel<FAM, MT, R, KC, WG_SG>;
+    const uint32_t rbs = uint32_t(pf_row_blocks(FAM, a.N, PfCfg{MT, R, KC, band, WG_SG}));
     const uint32_t mtiles = uint32_t((a.M + MT - 1) / MT);
     const uint32_t bnd = uint32_t(band < 1 ? 1 : band) > rbs ? rbs : uint32_t(band < 1 ? 1 : band);
     const int x_stride = FAM == pf::woa ? woa_x_pitch : a.K;
@@ -888,7 +901,7 @@ inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
 template<int FAM>
 inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
     constexpr PfCfg c = pf_cfg(FAM);
-    submit_prefill<FAM, c.mt, c.r, c.kc>(q, a, c.band);
+    submit_prefill<FAM, c.mt, c.r, c.kc, c.wgsg>(q, a, c.band);
 }
 #endif
 } // namespace detail
