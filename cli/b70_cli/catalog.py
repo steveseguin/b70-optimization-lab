@@ -252,7 +252,7 @@ _DSV41_Q8_PREFIX = (5782086, 50536121984, 50536121984, 50536122016, 50536122016,
 
 
 def _unsloth_dsv41_1214_entry(quant: str, aliases: list[str], sizes: tuple[int, ...],
-                              placement: str = "") -> ModelEntry:
+                              placement: str = "", *, verified_tps: str = "") -> ModelEntry:
     repo = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"
     rev = "d84dcdef7b153330554f89c54070152486b12b8f"
     base = "DeepSeek-V4.1-Flash-1214"
@@ -280,6 +280,7 @@ def _unsloth_dsv41_1214_entry(quant: str, aliases: list[str], sizes: tuple[int, 
         f"{quant} with NVMe-mapped Engram, FP16 KV and a Q8_0 DSpark drafter. {placement}".strip(),
     )
     entry.min_b70_cards = DEEPSEEK41_MIN_CARDS
+    entry.verified_tps = verified_tps
     return entry
 
 
@@ -719,6 +720,11 @@ def built_in_catalog() -> list[ModelEntry]:
         _unsloth_dsv41_1214_entry(
             "UD-Q3_K_XL", ["dsv41-1214-ud-q3-k-xl", "dsv41-1214-q3kxl", "deepseek41-1214-q3kxl"],
             (5782365, 48856798016, 48089733952, 49795071296, 49964721728, 49332670272, 36265845312, 208902215392),
+            "262.9 GiB backbone runs via 3-tier offload on 4x-6x B70 with standalone MXFP8 Engram and --xeh.",
+            verified_tps="Wave-23A (Gen5 NVMe, engram-MXFP8 + DSpark Q8_0 --spec 5, warm .xeh, 0-ULP): "
+                         "6x B70 decode-warm: 36.62 lossless (50.28 code, 51.40 restored) / 36.28 balanced (62.46 code) tok/s; "
+                         "combined warm (0.5%-0.9% miss, P512): 16.55 lossless (76.58 P512) / 21.28 balanced (124.61 P512) tok/s | "
+                         "4x B70 (--embed-host, 122.3 GiB VRAM): 6.95 lossless (43.15 P512) / 6.91 balanced (49.18 P512) tok/s",
         ),
         _unsloth_dsv41_1214_entry(
             "UD-Q4_K_XL", ["dsv41-1214-ud-q4-k-xl", "dsv41-1214-q4kxl", "deepseek41-1214-q4kxl"],
@@ -1247,6 +1253,9 @@ def _complete_shard_set(primary: Path, files: list[ModelFileSpec]) -> bool:
                         slot = 8 if count == 9 else count
                         sib = primary.with_name(f"{primary.name[:split.start()]}-{slot:05d}-of-{count:05d}.gguf")
                         ok = sib.is_file() and sib.stat().st_size > 0
+                elif not ok and spec.filename.startswith("DeepSeek-V4.1-"):
+                    ple = find_dsv41_engram_ple(primary)
+                    ok = bool(ple and Path(ple).stat().st_size > 0)
                 if not ok:
                     return False
                 continue

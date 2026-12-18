@@ -613,6 +613,39 @@ class LocalTests(unittest.TestCase):
         server_py.write_text("DEEPSEEK41_MAX_CARDS = 8\nDEEPSEEK41_EP_RANGE = (1, DEEPSEEK41_MAX_CARDS)\n", encoding="utf-8")
         self.assertTrue(planner._deepseek41_server_supports_ep(server_py, 6))
 
+    def test_deepseek_split_engram_accepts_standalone_ple_sidecar(self):
+        repo_dir = self.models / "unsloth-DeepSeek-V4.1-Flash-1214-GGUF"
+        qdir = repo_dir / "UD-Q3_K_XL"
+        qdir.mkdir(parents=True)
+        for i in range(1, 8):
+            p = qdir / f"DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-{i:05d}-of-00008.gguf"
+            if i == 1:
+                _make_synthetic_gguf(p, "deepseek41", "DeepSeek")
+            else:
+                p.write_bytes(b"weights")
+        draft = _make_synthetic_gguf(repo_dir / "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", "dflash", "DSpark")
+        ple_dir = repo_dir / "engram"
+        ple_dir.mkdir()
+        ple = ple_dir / "DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file"
+        ple.write_bytes(b"engram")
+
+        original = catalog.built_in_catalog
+
+        def tiny():
+            entry = next(f for f in original() if f.id == "deepseek-v4.1-flash-1214-ud-q3-k-xl")
+            for spec in entry.files:
+                if spec.role == "main":
+                    spec.bytes_size = 0
+                elif spec.role == "shard":
+                    spec.bytes_size = len(b"weights")
+            return [entry]
+
+        with mock.patch.object(catalog, "built_in_catalog", side_effect=tiny):
+            found = catalog.resolve_model("dsv41-1214-ud-q3-k-xl")
+        self.assertEqual(found.local_path, str(qdir / "DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00001-of-00008.gguf"))
+        self.assertEqual(found.ple_path, str(ple))
+        self.assertEqual(found.drafter_path, str(draft))
+
 
 if __name__ == "__main__":
     unittest.main()
