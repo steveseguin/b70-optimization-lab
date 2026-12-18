@@ -753,6 +753,10 @@ class TestDaemonControlPlane(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
                 h = json.loads(r.read().decode())
                 self.assertEqual(h["status"], "idle")
+            payload = {"model": "fixture", "xeh": "auto", "prefill_borrow": False}
+            with mock.patch.object(ctrl, "load_model", return_value={}) as load:
+                main._http_json(f"http://127.0.0.1:{port}/admin/load", payload=payload, timeout=5)
+                load.assert_called_once_with(payload)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -3150,6 +3154,7 @@ def _make_tensor_gguf(path: Path, tensor_names: list[str]) -> Path:
 
 _DSV41_SHARDS = [f"DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-{i:05d}-of-00006.gguf" for i in range(1, 7)]
 _DSV41_ENGINE = b"\x7fELF Architectures: deepseek41\nUsage: b70_engine --embed-host --moe-host-gb --lookup (0..5 on deepseek41)\0"
+_DSV41_W22V_ENGINE = _DSV41_ENGINE + b"--xeh --prefill-borrow --no-prefill-borrow\0"
 _DSV41_LEGACY_STUB_SERVER = (
     "DRAFT_ARCHS = ('deepseek41',)\n"
     "import argparse\n"
@@ -3449,6 +3454,14 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                 args = parser.parse_args([command, "m", "--gpus", "2", "--embed-host", "--moe-host-gb", "0.5"])
                 opts = main._opts_from_args(args)
                 self.assertEqual((opts.gpus, opts.embed_host, opts.moe_host_gb), (2, True, "0.5"))
+                args = parser.parse_args([command, "m", "--xeh=auto", "--prefill-borrow", "--no-prefill-borrow"])
+                self.assertEqual(cli.deepseek41_options(args), {"xeh": "auto", "prefill_borrow": False})
+                opts = main._opts_from_args(args)
+                self.assertEqual((opts.xeh, opts.prefill_borrow), ("auto", False))
+        for flags in (["--xeh"], ["--xeh="], ["--xeh", " \t"], ["--prefill-borrow=false"]):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                parser.parse_args(["plan", "m", *flags])
+            self.assertEqual(err.exception.code, 2)
         for value in ("", "AUTO", "-1", "NaN", "inf", "1e309", "1.0GiB", "4097"):
             with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parser.parse_args(["plan", "m", "--moe-host-gb", value])
@@ -3458,13 +3471,17 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         with mock.patch.object(sys, "path", [str(srv_dir), *sys.path]):
             import universal_server as server
         (self.eng / "serve" / "universal_server.py").write_bytes((srv_dir / "universal_server.py").read_bytes())
-        plan = self.plan(cards=[7, 4, 1], embed_host=True, moe_host_gb="1.25")
+        (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_W22V_ENGINE)
+        plan = self.plan(cards=[7, 4, 1], embed_host=True, moe_host_gb="1.25", xeh="my profile.xeh", prefill_borrow=False)
         with (mock.patch.object(server.subprocess, "Popen", side_effect=RuntimeError("captured")) as popen,
               self.assertRaisesRegex(RuntimeError, "captured")):
             server.main(plan.command[2:])
         worker = popen.call_args.args[0]
         self.assertIn("--embed-host", worker)
         self.assertEqual(self.flag(worker, "--moe-host-gb"), "1.25")
+        self.assertEqual(self.flag(worker, "--xeh"), "my profile.xeh")
+        self.assertIn("--no-prefill-borrow", worker)
+        self.assertNotIn("--prefill-borrow", worker)
         self.assertEqual(self.flag(worker, "--kv"), "f16")
         self.assertEqual(self.flag(worker, "--cards"), "7,4,1" if planner.WINDOWS else "0,1,2")
 
@@ -3482,6 +3499,73 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         for options in ({"embed_host": True}, {"moe_host_gb": "auto"}):
             with self.assertRaisesRegex(ValueError, "deepseek41 only"):
                 self.plan(entry=dataclasses.replace(self.entry, architecture="llama"), **options)
+
+    def test_deepseek41_xeh_and_prefill_plan(self):
+        flags = {"--xeh", "--prefill-borrow", "--no-prefill-borrow"}
+        self.assertTrue(flags.isdisjoint(self.plan().command))
+        for options in ({"xeh": "off"}, {"prefill_borrow": True}, {"prefill_borrow": False}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "engine predates.*--"):
+                self.plan(**options)
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "deepseek41 only"):
+                self.plan(entry=dataclasses.replace(self.entry, architecture="llama"), **options)
+        (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_W22V_ENGINE)
+        for value in ("auto", "off", "/tmp/heat map.xeh"):
+            with self.subTest(xeh=value):
+                cmd = self.plan(xeh=value).command
+                self.assertEqual(flags.intersection(cmd), {"--xeh"})
+                self.assertEqual(self.flag(cmd, "--xeh"), value)
+        self.assertIn("--xeh=-profile", self.plan(xeh="-profile").command)
+        for enabled, flag in ((False, "--no-prefill-borrow"), (True, "--prefill-borrow")):
+            self.assertEqual(flags.intersection(self.plan(prefill_borrow=enabled).command), {flag})
+        for options in ({"xeh": " "}, {"xeh": 2}, {"prefill_borrow": "false"}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.plan(**options)
+
+    def test_deepseek41_serve_and_switch_overrides(self):
+        flags = ["--xeh", "my profile.xeh", "--no-prefill-borrow"]
+        active = dict(model="fixture", backend="b70-universal", topology="1", fidelity_badge="lossless")
+        with (mock.patch.object(main, "get_b70_home", return_value=self.root),
+              mock.patch.object(main, "_ensure_model_present", return_value=self.entry),
+              mock.patch.object(main, "run_daemon", return_value=0) as run,
+              mock.patch.object(main, "_http_json", return_value={"active": active}) as http,
+              mock.patch.object(main.subprocess, "Popen") as spawn, mock.patch("sys.stdout")):
+            spawn.return_value.poll.return_value = None
+            argv = ["serve", self.entry.id, "--port", "8001", *flags]
+            self.assertEqual(main.main(argv), 0)
+            initial = run.call_args.kwargs["initial_load"]
+            self.assertEqual(initial["xeh"], "my profile.xeh")
+            self.assertIs(initial["prefill_borrow"], False)
+            self.assertEqual(main.main([*argv, "--daemon"]), 0)
+            child = spawn.call_args.args[0]
+            self.assertEqual(self.flag(child, "--xeh"), "my profile.xeh")
+            self.assertIn("--no-prefill-borrow", child)
+            self.assertNotIn("--prefill-borrow", child)
+            for command in ("load", "switch"):
+                self.assertEqual(main.main([command, self.entry.id, "--port", "8001", *flags]), 0)
+                payload = http.call_args.kwargs["payload"]
+                self.assertEqual(payload["xeh"], "my profile.xeh")
+                self.assertIs(payload["prefill_borrow"], False)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main.main(["serve", "--no-prefill-borrow"]), 1)
+            self.assertIn("requires an initial model", err.getvalue())
+
+    def test_deepseek41_daemon_validates_and_preserves_overrides(self):
+        ctrl = daemon.DaemonController(host="127.0.0.1", port=8001)
+        with (mock.patch.object(daemon, "resolve_model", return_value=self.entry),
+              mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=self.SIX)) as doctor,
+              mock.patch.object(daemon, "build_launch_plan", side_effect=RuntimeError("captured")) as plan):
+            for bad in ({"xeh": ""}, {"xeh": "  "}, {"xeh": False}, {"xeh": 1}, {"xeh": "a\0b"},
+                        {"prefill_borrow": "false"}, {"prefill_borrow": 0}):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "xeh|prefill_borrow"):
+                    ctrl.load_model({"model": self.entry.id, **bad})
+            doctor.assert_not_called()
+            for fields in ({}, {"xeh": None, "prefill_borrow": None}, {"xeh": "off", "prefill_borrow": False},
+                           {"xeh": "auto", "prefill_borrow": True}):
+                with self.subTest(fields=fields), self.assertRaisesRegex(RuntimeError, "captured"):
+                    ctrl.load_model({"model": self.entry.id, **fields})
+                opts = plan.call_args.args[1]
+                self.assertEqual(opts.xeh, fields.get("xeh"))
+                self.assertIs(opts.prefill_borrow, fields.get("prefill_borrow"))
 
     def test_spec_controls_the_dspark_drafter(self):
         plan = self.plan(spec=0)

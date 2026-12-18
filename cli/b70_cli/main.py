@@ -45,6 +45,7 @@ from .planner import (
     VALID_QUALITIES,
     LaunchOptions,
     build_launch_plan,
+    deepseek41_flags,
     estimate_model_info,
     is_safetensors_model_dir,
     normalize_dflash_dir,
@@ -709,7 +710,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise ValueError("--lookup requires an initial model for serve")
     dsv41_opts = deepseek41_options(args)
     if dsv41_opts and not args.model:
-        raise ValueError("--embed-host and --moe-host-gb require an initial model for serve")
+        flag = next(iter(dsv41_opts)).replace("_", "-")
+        raise ValueError(f"--{flag} requires an initial model for serve")
     http_options = _http_options(args)
     if http_options and not args.model:
         flag = next(iter(http_options)).replace("_", "-")
@@ -825,10 +827,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--replica-cards", args.replica_cards])
         if getattr(args, "p2p", None) is not None:
             cmd.extend(["--p2p", args.p2p])
-        if dsv41_opts.get("embed_host"):
-            cmd.append("--embed-host")
-        if "moe_host_gb" in dsv41_opts:
-            cmd.extend(["--moe-host-gb", str(dsv41_opts["moe_host_gb"])])
+        if args.model:
+            cmd.extend(deepseek41_flags(opts))
         if args.vision != "auto":
             cmd.append("--vision" if args.vision else "--no-vision")
         if getattr(args, "vision_helper", None) is not None:

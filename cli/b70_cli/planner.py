@@ -50,7 +50,7 @@ from .catalog import (
     gguf_prism_quants,
     qwen4_dflash_config_error,
 )
-from .cli import validate_moe_host_gb
+from .cli import validate_moe_host_gb, validate_xeh_path
 from .downloader import (
     BUNDLE_UPGRADE,
     ensure_universal_runtime,
@@ -163,6 +163,23 @@ class LaunchOptions:
     prefix_cache_max_bytes: int | None = None
     embed_host: bool = False
     moe_host_gb: str | None = None
+    xeh: str | None = None
+    prefill_borrow: bool | None = None
+
+
+def deepseek41_flags(opts: LaunchOptions) -> list[str]:
+    """Use the same explicit overrides for the detached daemon and universal server."""
+    flags = []
+    if opts.embed_host:
+        flags.append("--embed-host")
+    if opts.moe_host_gb is not None:
+        flags.extend(["--moe-host-gb", opts.moe_host_gb])
+    if opts.xeh is not None:
+        # Keep a leading dash in the path from being parsed as another option.
+        flags.extend([f"--xeh={opts.xeh}"] if opts.xeh.startswith("-") else ["--xeh", opts.xeh])
+    if opts.prefill_borrow is not None:
+        flags.append("--prefill-borrow" if opts.prefill_borrow else "--no-prefill-borrow")
+    return flags
 
 
 def normalize_dflash_dir(raw: str | None) -> str | None:
@@ -639,6 +656,8 @@ def _inkling_bundle(entry: ModelEntry) -> tuple[Path, Path | None, bool]:
 def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     if (opts.embed_host or opts.moe_host_gb is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
         raise ValueError("--embed-host / --moe-host-gb are supported for deepseek41 only")
+    if (opts.xeh is not None or opts.prefill_borrow is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
+        raise ValueError("--xeh / --prefill-borrow are supported for deepseek41 only")
     if opts.tool_dialect not in TOOL_DIALECTS or type(opts.strict_params) is not bool:
         raise ValueError("Invalid tool dialect or strict_params setting")
     if opts.vision_helper_mode not in VISION_HELPER_MODES:
@@ -1847,6 +1866,10 @@ class B70UniversalAdapter:
         cards = self._deepseek41_cards(opts, free_cards)
         if opts.moe_host_gb is not None:
             validate_moe_host_gb(opts.moe_host_gb)
+        if opts.xeh is not None:
+            validate_xeh_path(opts.xeh)
+        if opts.prefill_borrow is not None and type(opts.prefill_borrow) is not bool:
+            raise ValueError("--prefill-borrow must be a boolean")
         if not entry.local_path:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         model_path = str(Path(entry.local_path).resolve())
@@ -1875,6 +1898,11 @@ class B70UniversalAdapter:
                 if requested and not _server_supports_flag(server_py, flag):
                     raise ValueError(f"The installed universal_server.py does not support {flag}. "
                                      "Update to a Wave-22U+ bundle.")
+        for flag, value in (("--xeh", opts.xeh), ("--prefill-borrow", opts.prefill_borrow)):
+            if value is not None and not _deepseek41_engine_supports(
+                    engine_bin, required=flag.encode(), allow_standin=False):
+                raise ValueError(f"The bundled engine predates deepseek41 {flag} support. "
+                                 "Update to a Wave-22V+ bundle.")
 
         if use_lookup and not _server_supports_flag(server_py, "--lookup"):
             raise ValueError("Installed Arcane bundle does not support --lookup; update the B70 runtime release.")
@@ -1973,10 +2001,7 @@ class B70UniversalAdapter:
         ]
         if has_mode:
             cmd.extend(["--mode", effective_quality])
-        if opts.embed_host:
-            cmd.append("--embed-host")
-        if opts.moe_host_gb is not None:
-            cmd.extend(["--moe-host-gb", opts.moe_host_gb])
+        cmd.extend(deepseek41_flags(opts))
         if ple_path is not None:
             if not _server_supports_flag(server_py, "--ple"):
                 raise ValueError("Installed Arcane bundle does not support --ple; update the B70 runtime release.")

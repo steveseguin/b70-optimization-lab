@@ -1180,6 +1180,9 @@ int main(int argc, char** argv) {
     bool embed_host_explicit = false, embed_host_cli = false;
     bool moe_host_gb_explicit = false;
     std::string moe_host_gb_cli;
+    bool xeh_explicit = false;
+    std::string xeh_cli;
+    bool prefill_borrow_explicit = false, prefill_borrow_cli = false;
     // Direct GPU P2P toggle: --p2p auto|off or --no-p2p (overrides B70_TP_P2P when given; default honors B70_TP_P2P or auto).
     bool p2p_explicit = false;
     bool spec_explicit = false;
@@ -1362,6 +1365,21 @@ int main(int argc, char** argv) {
             moe_host_gb_explicit = true;
             moe_host_gb_cli = val;
         }
+        else if (a == "--xeh" || a.starts_with("--xeh=")) {
+            std::string_view val;
+            if (a != "--xeh") val = std::string_view(a).substr(sizeof("--xeh=") - 1);
+            else if (i + 1 < argc && argv[i + 1][0] != '-') val = argv[++i];
+            if (val.find_first_not_of(" \t\r\n\f\v") == std::string_view::npos) {
+                std::fprintf(stderr, "ERROR: --xeh requires a non-empty value ('auto', 'off', or file path)\n");
+                return 2;
+            }
+            xeh_explicit = true;
+            xeh_cli = val;
+        }
+        else if (a == "--prefill-borrow" || a == "--no-prefill-borrow") {
+            prefill_borrow_explicit = true;
+            prefill_borrow_cli = (a == "--prefill-borrow");
+        }
         else if (a == "--p2p") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "ERROR: --p2p requires a value: auto or off\n");
@@ -1469,6 +1487,8 @@ int main(int argc, char** argv) {
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--embed-host | --no-embed-host] (deepseek41: enable or disable host embeddings)\n"
                 "                  [--moe-host-gb auto|N] (deepseek41: host RAM for experts, 0..4096 GiB)\n"
+                "                  [--xeh <auto|off|PATH>] (deepseek41: expert usage profile)\n"
+                "                  [--prefill-borrow | --no-prefill-borrow] (deepseek41: enable or disable borrowing during prefill)\n"
                 "                  [--draft <dspark-DeepSeek-V4.1-*.gguf> [--spec 1..5]]   (deepseek41 DSpark; default k=5;\n"
                 "                    lossless: the target verifies every draft; B70_DSV41_DSPARK_PMIN=0..1 confidence cut)\n"
                 "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1; 0..5 on deepseek41)\n"
@@ -1688,6 +1708,10 @@ int main(int argc, char** argv) {
 
     if ((embed_host_explicit || moe_host_gb_explicit) && detected_arch != "deepseek41") {
         std::fprintf(stderr, "ERROR: --embed-host / --moe-host-gb are currently supported for deepseek41 only\n");
+        return 2;
+    }
+    if ((xeh_explicit || prefill_borrow_explicit) && detected_arch != "deepseek41") {
+        std::fprintf(stderr, "ERROR: --xeh / --prefill-borrow are currently supported for deepseek41 only\n");
         return 2;
     }
     if (tokenize_only) {
@@ -2281,6 +2305,8 @@ int main(int argc, char** argv) {
             std::printf(" ep=%zu", cards.size());
             if (embed_host_explicit) std::printf(" embed_host=%d", int(embed_host_cli));
             if (moe_host_gb_explicit) std::printf(" moe_host_gb=%s", moe_host_gb_cli.c_str());
+            if (xeh_explicit) std::printf(" xeh=%s", xeh_cli.c_str());
+            if (prefill_borrow_explicit) std::printf(" prefill_borrow=%d", int(prefill_borrow_cli));
         }
         if (detected_arch == "deepseek41" && quality == b70::QualityMode::Speed) {
             std::printf(" topk=%d delta=%g", speed_topk_cfg, double(speed_delta_cfg));
@@ -2339,6 +2365,12 @@ int main(int argc, char** argv) {
     };
     if (embed_host_explicit && !set_handoff_env("B70_DSV41_EMBED_HOST", embed_host_cli ? "1" : "0")) return 2;
     if (moe_host_gb_explicit && !set_handoff_env("B70_DSV41_MOE_HOST_GB", moe_host_gb_cli.c_str())) return 2;
+    if (xeh_explicit) {
+        if (!set_handoff_env("B70_DSV41_XEH_PATH", xeh_cli.c_str())) return 2;
+    }
+    if (prefill_borrow_explicit) {
+        if (!set_handoff_env("B70_DSV41_PREFILL_BORROW", prefill_borrow_cli ? "1" : "0")) return 2;
+    }
     unset_env_var("B70_QWEN35_MTP_DRAFT");
     unset_env_var("B70_QWEN35_MTP_K");
     unset_env_var("B70_DSV41_DSPARK_DRAFT");

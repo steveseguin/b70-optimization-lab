@@ -23,11 +23,28 @@ def _moe_host_gb(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def validate_xeh_path(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError("--xeh requires a non-empty value ('auto', 'off', or file path)")
+    return value
+
+
+def _xeh_path(value: str) -> str:
+    try:
+        return validate_xeh_path(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def add_deepseek41_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--embed-host", action="store_true",
                         help="Keep embeddings in host RAM (deepseek41 only).")
     parser.add_argument("--moe-host-gb", type=_moe_host_gb, default=None, metavar="auto|GiB",
                         help="Host RAM for expert offload, auto or 0..4096 GiB (deepseek41 only).")
+    parser.add_argument("--xeh", type=_xeh_path, default=None, metavar="auto|off|PATH",
+                        help="Select the expert usage profile automatically, disable it, or use a file (deepseek41 only).")
+    parser.add_argument("--prefill-borrow", action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable or disable borrowing during prefill (deepseek41 only).")
 
 
 def deepseek41_options(args: argparse.Namespace) -> dict[str, bool | str]:
@@ -35,6 +52,8 @@ def deepseek41_options(args: argparse.Namespace) -> dict[str, bool | str]:
     options: dict[str, bool | str] = {}
     if getattr(args, "embed_host", False):
         options["embed_host"] = True
-    if getattr(args, "moe_host_gb", None) is not None:
-        options["moe_host_gb"] = args.moe_host_gb
+    for name in ("moe_host_gb", "xeh", "prefill_borrow"):
+        value = getattr(args, name, None)
+        if value is not None:
+            options[name] = value
     return options

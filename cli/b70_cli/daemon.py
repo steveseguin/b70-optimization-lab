@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .catalog import discover_models, entry_to_dict, resolve_model
-from .cli import validate_moe_host_gb
+from .cli import validate_moe_host_gb, validate_xeh_path
 from .dashboard import DASHBOARD_HTML
 from .downloader import pull_model
 from .hardware import WINDOWS, get_b70_home, report_to_dict, run_doctor, sample_gpus_with_telemetry
@@ -564,6 +564,8 @@ class DaemonController:
             if isinstance(moe_host_gb_raw, bool):
                 raise ValueError("--moe-host-gb expects 'auto' or a non-negative number of GiB (0..4096)")
             moe_host_gb_val = validate_moe_host_gb(str(moe_host_gb_raw))
+        xeh = payload.get("xeh")
+        prefill_borrow = payload.get("prefill_borrow")
         kv = payload.get("kv")
         if kv is not None and kv not in ("f16", "q8_0"):
             raise ValueError("kv must be f16 or q8_0")
@@ -627,6 +629,8 @@ class DaemonController:
             p2p=p2p_val,
             embed_host=embed_host_val,
             moe_host_gb=moe_host_gb_val,
+            xeh=validate_xeh_path(xeh) if xeh is not None else None,
+            prefill_borrow=_payload_bool(prefill_borrow, "prefill_borrow") if prefill_borrow is not None else None,
             vision_helper=payload.get("vision_helper"),
             vision_helper_card=payload.get("vision_helper_card"),
             vision_helper_mode=str(payload.get("vision_helper_mode") or "auto"),
@@ -1240,7 +1244,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             body = self._read_body()
             if body is None:
                 return
-            if self.path in ("/admin/models/load", "/v1/admin/load"):
+            if self.path in ("/admin/models/load", "/v1/admin/load", "/admin/load"):
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     res = ctrl.load_model(payload)

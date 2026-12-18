@@ -3253,12 +3253,26 @@ def _moe_host_gb(value: str) -> str:
     raise argparse.ArgumentTypeError("expected 'auto' or a non-negative number of GiB (0..4096)")
 
 
+def _xeh_path(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise argparse.ArgumentTypeError("expected a non-empty value ('auto', 'off', or file path)")
+    return value
+
+
 def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mtp: int, lookup: int | None,
-                             draft: str, spec: int | None) -> None:
+                             draft: str, spec: int | None, xeh: str | None = None,
+                             prefill_borrow: bool | None = None) -> None:
     """b70_engine's deepseek41 launch rules, checked before any worker starts loading 154 GiB of weights.
 
     Drafting is a DSpark --draft <dspark.gguf> [--spec 1..5], or prompt lookup --lookup 1..5 without --draft
     (--lookup 0 or omitted leaves it off); never both."""
+    if xeh is not None:
+        try:
+            _xeh_path(xeh)
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError(f"--xeh: {exc}") from exc
+    if prefill_borrow is not None and not isinstance(prefill_borrow, bool):
+        raise ValueError("--prefill-borrow must be a boolean")
     if not card_groups:
         raise ValueError("deepseek41 requires at least one card group")
     for group in card_groups:
@@ -3285,6 +3299,21 @@ def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mt
             raise ValueError("--spec needs --draft <dspark.gguf> with deepseek41")
         if not 1 <= spec <= DSPARK_SPEC_MAX:
             raise ValueError(f"--spec must be 1..{DSPARK_SPEC_MAX} with a deepseek41 DSpark --draft (got {spec})")
+
+
+def _deepseek41_offload_args(embed_host: bool | None, moe_host_gb: str | None,
+                             xeh: str | None, prefill_borrow: bool | None) -> list[str]:
+    """Only explicit options override the worker's inherited environment."""
+    flags = []
+    if embed_host is not None:
+        flags.append("--embed-host" if embed_host else "--no-embed-host")
+    if moe_host_gb is not None:
+        flags.extend(["--moe-host-gb", moe_host_gb])
+    if xeh is not None:
+        flags.extend([f"--xeh={xeh}"] if xeh.startswith("-") else ["--xeh", xeh])
+    if prefill_borrow is not None:
+        flags.append("--prefill-borrow" if prefill_borrow else "--no-prefill-borrow")
+    return flags
 
 
 def validate_dflash_args(dflash: str, dflash_spec: int, mtp: int, slots: int, mtp_weights: str | None = None) -> None:
@@ -4768,6 +4797,8 @@ class EngineWorker:
         drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
         embed_host: bool | None = None,
         moe_host_gb: str | None = None,
+        xeh: str | None = None,
+        prefill_borrow: bool | None = None,
     ):
         if not math.isfinite(drain_timeout) or drain_timeout <= 0:
             raise ValueError("--drain-timeout must be finite and greater than zero")
@@ -4806,10 +4837,7 @@ class EngineWorker:
             extra.extend(["--decode-wire", decode_wire])
         if p2p is not None:
             extra.extend(["--p2p", p2p])
-        if embed_host is not None:
-            extra.append("--embed-host" if embed_host else "--no-embed-host")
-        if moe_host_gb is not None:
-            extra.extend(["--moe-host-gb", moe_host_gb])
+        extra.extend(_deepseek41_offload_args(embed_host, moe_host_gb, xeh, prefill_borrow))
         if mtp >= 0:
             extra.extend(["--mtp", str(mtp)])
         if lookup is not None:
@@ -6397,6 +6425,8 @@ def _spawn_replicas(
     drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
     embed_host: bool | None = None,
     moe_host_gb: str | None = None,
+    xeh: str | None = None,
+    prefill_borrow: bool | None = None,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -6424,6 +6454,8 @@ def _spawn_replicas(
             p2p=p2p,
             embed_host=embed_host,
             moe_host_gb=moe_host_gb,
+            xeh=xeh,
+            prefill_borrow=prefill_borrow,
             draft=draft,
             vision=vision,
             lookup=lookup,
@@ -7583,6 +7615,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Enable or disable host embeddings (deepseek41 only)")
     ap.add_argument("--moe-host-gb", type=_moe_host_gb, default=None, metavar="auto|GiB",
                     help="Host RAM for expert offload, auto or 0..4096 GiB (deepseek41 only)")
+    ap.add_argument("--xeh", type=_xeh_path, default=None, metavar="auto|off|PATH",
+                    help="Expert usage profile (deepseek41 only)")
+    ap.add_argument("--prefill-borrow", action=argparse.BooleanOptionalAction, default=None,
+                    help="Enable or disable borrowing during prefill (deepseek41 only)")
     ap.add_argument("--mtp", type=int, default=-1,
                     help="MTP speculative draft depth 0..7 (-1 = auto); Qwen4 wide MTP uses depths 1..3 with 2..8 slots")
     ap.add_argument("--lookup", "--prompt-lookup", dest="lookup", type=int, default=None,
@@ -9601,9 +9637,11 @@ def main(argv: list[str] | None = None) -> int:
         eff_mode, eff_kv = resolve_mode_kv(args.mode, args.kv, model_arch)
         if model_arch == "deepseek41":
             validate_deepseek41_args(card_groups, args.slots, args.dflash, args.mtp, args.lookup, args.draft,
-                                     args.dflash_spec)
+                                     args.dflash_spec, xeh=args.xeh, prefill_borrow=args.prefill_borrow)
         elif args.embed_host is not None or args.moe_host_gb is not None:
             raise ValueError("--embed-host / --no-embed-host / --moe-host-gb are supported for deepseek41 only")
+        elif args.xeh is not None or args.prefill_borrow is not None:
+            raise ValueError("--xeh / --prefill-borrow / --no-prefill-borrow are supported for deepseek41 only")
         validate_decode_wire(args.decode_wire, eff_mode)
         validate_p2p_mode(args.p2p)
     except ValueError as exc:
@@ -9662,6 +9700,8 @@ def main(argv: list[str] | None = None) -> int:
             p2p=args.p2p,
             embed_host=args.embed_host,
             moe_host_gb=args.moe_host_gb,
+            xeh=args.xeh,
+            prefill_borrow=args.prefill_borrow,
             draft=args.draft,
             vision=args.vision,
             lookup=args.lookup,
