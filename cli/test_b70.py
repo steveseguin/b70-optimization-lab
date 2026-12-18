@@ -3149,7 +3149,7 @@ def _make_tensor_gguf(path: Path, tensor_names: list[str]) -> Path:
 
 
 _DSV41_SHARDS = [f"DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-{i:05d}-of-00006.gguf" for i in range(1, 7)]
-_DSV41_ENGINE = b"\x7fELF Architectures: deepseek41\nUsage: b70_engine --lookup (0..5 on deepseek41)\0"
+_DSV41_ENGINE = b"\x7fELF Architectures: deepseek41\nUsage: b70_engine --embed-host --moe-host-gb --lookup (0..5 on deepseek41)\0"
 _DSV41_LEGACY_STUB_SERVER = (
     "DRAFT_ARCHS = ('deepseek41',)\n"
     "import argparse\n"
@@ -3161,6 +3161,8 @@ _DSV41_LEGACY_STUB_SERVER = (
     "ap.add_argument('--p2p')\n"
 )
 _DSV41_STUB_SERVER = _DSV41_LEGACY_STUB_SERVER + (
+    "ap.add_argument('--embed-host')\n"
+    "ap.add_argument('--moe-host-gb')\n"
     "DEEPSEEK41_LOOKUP_MAX = 5\n"
     "ap.add_argument('--lookup', '--prompt-lookup')\n"
 )
@@ -3221,7 +3223,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
     def test_catalog_entry_metadata(self):
         entry = {e.id: e for e in catalog.built_in_catalog()}["deepseek-v4.1-flash"]
         self.assertEqual((entry.architecture, entry.engine, entry.tier, entry.min_b70_cards),
-                         ("deepseek41", "b70-universal", 1, 6))
+                         ("deepseek41", "b70-universal", 1, 1))
         self.assertIn("deepseek41", entry.aliases)
         self.assertEqual(entry.hf_repo, "unsloth/DeepSeek-V4.1-Flash-1017-GGUF")
         roles = [(f.role, f.filename) for f in entry.files]
@@ -3249,7 +3251,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
     def test_local_path_routes_native_and_finds_parent_dspark(self):
         entry = self.entry
         self.assertEqual((entry.architecture, entry.engine, entry.tier, entry.min_b70_cards),
-                         ("deepseek41", "b70-universal", 1, 6))
+                         ("deepseek41", "b70-universal", 1, 1))
         self.assertEqual(planner._select_adapter(entry).name, "b70-universal")
         self.assertEqual(entry.drafter_path, str(self.tree["dspark"]))
         for aux in (self.tree["dspark"], self.tree["engram"], self.tree["repo"] / "mmproj-BF16.gguf",
@@ -3393,16 +3395,100 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.assertEqual(plan.effective_quality, "lossless")
         self.assertIn("predates --mode", plan.quality_warning)
 
-    def test_fewer_than_six_gpus_is_a_clear_error(self):
-        for free in ([0, 1, 2, 3], [0], []):
-            with self.subTest(free=free), self.assertRaisesRegex(RuntimeError, r"exactly 6 B70 GPUs \(EP=6\)"):
-                self.plan(free=free)
-        with self.assertRaisesRegex(RuntimeError, r"only 4 free B70 card\(s\)"):
-            self.plan(free=[0, 1, 2, 3])
-        for kwargs in ({"gpus": 4}, {"gpus": 1}, {"cards": [0, 1]}, {"cards": [0, 0, 1, 2, 3, 4]},
-                       {"cards": [0, 1, 2, 3, 4, 5, 6]}):
-            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "EP=6"):
+    def test_deepseek41_ep_selection(self):
+        self.assertEqual((catalog.DEEPSEEK41_MIN_CARDS, catalog.DEEPSEEK41_EP_CARDS, catalog.DEEPSEEK41_MAX_CARDS),
+                         (1, 6, 8))
+        for n in range(1, 9):
+            cards = list(reversed(range(n)))
+            with self.subTest(n=n):
+                self.assertEqual(self.plan(free=cards).cards, cards[:6])
+                self.assertEqual(self.plan(gpus=n, free=range(8)).cards, list(range(n)))
+                plan = self.plan(cards=cards, free=[])
+                self.assertEqual(plan.cards, cards)
+                self.assertEqual(self.flag(plan.command, "--cards"), ",".join(map(str, cards)))
+                self.assertIn(f"EP={n}", plan.topology_label)
+                self.assertEqual(self.flag(plan.command, "--kv"), "f16")
+                self.assertEqual("--moe-host-gb" in (plan.quality_warning or ""), n < 6)
+                self.assertNotIn("--moe-host-gb", plan.command)
+                self.assertNotIn("--embed-host", plan.command)
+
+    def test_deepseek41_invalid_ep(self):
+        with self.assertRaisesRegex(RuntimeError, "only 0 free"):
+            self.plan(free=[])
+        with self.assertRaisesRegex(RuntimeError, "only 4 free"):
+            self.plan(gpus=5, free=range(4))
+        for kwargs in ({"gpus": 0}, {"gpus": 9}, {"gpus": True}, {"cards": []}, {"cards": [0, 0]},
+                       {"cards": [-1]}, {"cards": [False]}, {"cards": list(range(9))}, {"cards": [2], "gpus": 2}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "deepseek41"):
                 self.plan(**kwargs)
+
+    def test_deepseek41_legacy_engine_and_server(self):
+        engine = self.eng / "bin" / "b70_engine"
+        server = self.eng / "serve" / "universal_server.py"
+        engine.write_bytes(b"\x7fELF Architectures: deepseek41\nUsage: --draft\0ERROR: deepseek41 needs exactly six GPUs")
+        self.assertEqual(self.plan().cards, self.SIX)
+        for n in (1, 4, 7, 8):
+            with self.subTest(n=n), self.assertRaisesRegex(ValueError, "predates deepseek41.*EP != 6"):
+                self.plan(gpus=n, free=range(8))
+        for options in ({"embed_host": True}, {"moe_host_gb": "0"}):
+            with self.assertRaisesRegex(ValueError, "engine predates.*--moe-host-gb"):
+                self.plan(**options)
+        engine.write_bytes(_DSV41_ENGINE)
+        server.write_text(_DSV41_LEGACY_STUB_SERVER, encoding="utf-8")
+        for option, value in (("embed_host", True), ("moe_host_gb", "auto")):
+            with self.assertRaisesRegex(ValueError, "universal_server.py does not support --" + option.replace("_", "-")):
+                self.plan(**{option: value})
+
+    def test_deepseek41_argument_group(self):
+        import argparse
+        from b70_cli import cli
+
+        parser = argparse.ArgumentParser(prog="b70")
+        commands = parser.add_subparsers(dest="command", required=True)
+        for command in ("run", "serve", "plan"):
+            sub = commands.add_parser(command)
+            sub.add_argument("model")
+            main._add_launch_args(sub)
+            cli.add_deepseek41_args(sub)
+        for command in ("run", "serve", "plan"):
+            with self.subTest(command=command):
+                self.assertEqual(cli.deepseek41_options(parser.parse_args([command, "m"])), {})
+                args = parser.parse_args([command, "m", "--gpus", "2", "--embed-host", "--moe-host-gb", "0.5"])
+                opts = dataclasses.replace(main._opts_from_args(args), **cli.deepseek41_options(args))
+                self.assertEqual((opts.gpus, opts.embed_host, opts.moe_host_gb), (2, True, "0.5"))
+        for value in ("", "AUTO", "-1", "NaN", "inf", "1e309", "1.0GiB", "4097"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(["plan", "m", "--moe-host-gb", value])
+
+    def test_deepseek41_plan_through_real_server(self):
+        srv_dir = CLI_ROOT.parent / "arcane" / "serve"
+        with mock.patch.object(sys, "path", [str(srv_dir), *sys.path]):
+            import universal_server as server
+        (self.eng / "serve" / "universal_server.py").write_bytes((srv_dir / "universal_server.py").read_bytes())
+        plan = self.plan(cards=[7, 4, 1], embed_host=True, moe_host_gb="1.25")
+        with (mock.patch.object(server.subprocess, "Popen", side_effect=RuntimeError("captured")) as popen,
+              self.assertRaisesRegex(RuntimeError, "captured")):
+            server.main(plan.command[2:])
+        worker = popen.call_args.args[0]
+        self.assertIn("--embed-host", worker)
+        self.assertEqual(self.flag(worker, "--moe-host-gb"), "1.25")
+        self.assertEqual(self.flag(worker, "--kv"), "f16")
+        self.assertEqual(self.flag(worker, "--cards"), "7,4,1" if planner.WINDOWS else "0,1,2")
+
+    def test_deepseek41_offload_plan(self):
+        for value in ("0", "auto", "0.25", "1e2", "4096"):
+            with self.subTest(value=value):
+                plan = self.plan(cards=[3], embed_host=True, moe_host_gb=value)
+                self.assertEqual(plan.command.count("--embed-host"), 1)
+                self.assertEqual(self.flag(plan.command, "--moe-host-gb"), value)
+                for word in ("VRAM", "RAM", "NVMe"):
+                    self.assertIn(word, plan.quality_warning)
+        for value in ("", "-1", "AUTO", "NaN", "inf", "1e999", "1.2GB", "0x1", "4096.1", True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "--moe-host-gb"):
+                self.plan(moe_host_gb=value)
+        for options in ({"embed_host": True}, {"moe_host_gb": "auto"}):
+            with self.assertRaisesRegex(ValueError, "deepseek41 only"):
+                self.plan(entry=dataclasses.replace(self.entry, architecture="llama"), **options)
 
     def test_spec_controls_the_dspark_drafter(self):
         plan = self.plan(spec=0)
@@ -3814,8 +3900,28 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                     self.assertTrue(any("Excluded NVMe Engram shard" in w for w in info["warnings"]))
                     self.assertEqual(info["drafter"], {"kind": "DSpark", "source": "external",
                                                        "path": str(self.tree["dspark"])})
-            with self.assertRaisesRegex(ValueError, "exactly 6"):
-                planner.estimate_model_info(self.entry, planner.LaunchOptions(cards=[0, 1], use_vision="auto"))
+
+    def test_info_deepseek41_all_ep_sizes(self):
+        target = sum((self.tree["quant"] / name).stat().st_size for name in _DSV41_SHARDS[:5])
+        draft = self.tree["dspark"].stat().st_size
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
+            for n in range(1, 9):
+                cards = list(reversed(range(n)))
+                with self.subTest(n=n):
+                    info = planner.estimate_model_info(self.entry, planner.LaunchOptions(cards=cards))
+                    self.assertEqual((info["cards"], info["rank_count"], info["kv_dtype"]), (cards, n, "FP16"))
+                    self.assertEqual(info["weights_per_rank_gib"] * 1024**3, (target + n - 1) // n)
+                    self.assertEqual(info["companions_gib"] * 1024**3, (draft + n - 1) // n)
+                    self.assertIsNone(info["headroom_per_rank_gib"])
+                    by_count = planner.estimate_model_info(self.entry, planner.LaunchOptions(gpus=n))
+                    self.assertEqual(by_count["rank_count"], n)
+            for cards in ([], [-1], [0, 0], list(range(9))):
+                with self.subTest(cards=cards), self.assertRaises(ValueError):
+                    planner.estimate_model_info(self.entry, planner.LaunchOptions(cards=cards))
+        devices = [hardware.GpuInfo(i, "", "0x8086", "0xe223", "Intel Arc Pro B70", True, 32) for i in range(5)]
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=devices):
+            auto = planner.estimate_model_info(self.entry, planner.LaunchOptions())
+        self.assertEqual((auto["cards"], auto["rank_count"]), (list(range(5)), 5))
 
     @staticmethod
     def _write_sparse_gguf(path: Path, kvs: list[tuple[str, int, object]],
@@ -3958,6 +4064,14 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             info = planner.estimate_model_info(entry, planner.LaunchOptions(use_vision="auto"))
             plain = planner.estimate_model_info(plain_entry, planner.LaunchOptions(use_vision="auto"))
 
+            for n in (1, 2, 4, 8):
+                other = planner.estimate_model_info(entry, planner.LaunchOptions(cards=list(range(n))))
+                for field in ("busiest_rank", "busiest_card", "per_rank_weights_gib", "per_rank_companions_gib"):
+                    self.assertIsNone(other[field])
+                self.assertTrue(any("full-residency averages" in w for w in other["warnings"]))
+                self.assertAlmostEqual(other["weights_per_rank_gib"], sum(info["per_rank_weights_gib"]) / n)
+                self.assertAlmostEqual(other["companions_gib"], sum(info["per_rank_companions_gib"]) / n)
+
         # Plain vs DSpark: 22/22/21/21/21/21 experts + Rank-5 owner tensors cleanly separated from averages.
         self.assertEqual(plain["per_rank_companions_gib"], [0.0] * 6)
         self.assertEqual(plain["busiest_rank"], 5)
@@ -4072,7 +4186,7 @@ class TestArcaneV21Catalog(unittest.TestCase):
 
         unsloth = by_id["deepseek-v4.1-flash-1214"]
         self.assertEqual((unsloth.architecture, unsloth.engine, unsloth.tier, unsloth.min_b70_cards),
-                         ("deepseek41", "b70-universal", 1, 6))
+                         ("deepseek41", "b70-universal", 1, 1))
         self.assertEqual(unsloth.hf_repo, "unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
         self.assertEqual(unsloth.size_bytes, 368061486509)
         self.assertNotIn("vision", {f.role for f in unsloth.files})
@@ -4084,7 +4198,7 @@ class TestArcaneV21Catalog(unittest.TestCase):
 
         gsq = by_id["deepseek-v4.1-flash-1214-gsq"]
         self.assertEqual((gsq.architecture, gsq.engine, gsq.tier, gsq.min_b70_cards),
-                         ("deepseek41", "b70-universal", 1, 6))
+                         ("deepseek41", "b70-universal", 1, 1))
         self.assertEqual(gsq.hf_repo, "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
         self.assertNotIn("vision", {f.role for f in gsq.files})
         self.assertEqual(sum(1 for f in gsq.files if f.role in ("main", "shard", "engram")), 7)

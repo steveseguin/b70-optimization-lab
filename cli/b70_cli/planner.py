@@ -31,11 +31,16 @@ from .catalog import (
     B70_UNIVERSAL_TP_ARCHS,
     DEEPSEEK41_ARCH,
     DEEPSEEK41_EP_CARDS,
+    DEEPSEEK41_MIN_CARDS,
+    DEEPSEEK41_MAX_CARDS,
     DSPARK_SPEC_DEFAULT,
     DSPARK_SPEC_MAX,
     QWEN35_EMBEDDED_MTP_ARCHS,
     QWEN35_EMBEDDED_MTP_DEFAULT,
     ModelEntry,
+    _deepseek41_engine_supports,
+    _deepseek41_engine_supports_multi_ep,
+    _deepseek41_engine_supports_offload_flags,
     _find_sidecars,
     _gguf_tensor_info,
     _model_tokens,
@@ -45,6 +50,7 @@ from .catalog import (
     gguf_prism_quants,
     qwen4_dflash_config_error,
 )
+from .cli import validate_moe_host_gb
 from .downloader import (
     BUNDLE_UPGRADE,
     ensure_universal_runtime,
@@ -155,6 +161,8 @@ class LaunchOptions:
     cors_origins: str | None = None
     prefix_cache_dir: str | None = None
     prefix_cache_max_bytes: int | None = None
+    embed_host: bool = False
+    moe_host_gb: str | None = None
 
 
 def normalize_dflash_dir(raw: str | None) -> str | None:
@@ -446,21 +454,6 @@ _DSV41_LOSSLESS_ONLY_MARKER = b"deepseek41 requires lossless FP16 KV"
 _DSV41_NO_SPEED_MARKER = b"deepseek41 supports --mode lossless or --mode balanced only"
 
 
-def _deepseek41_engine_supports(engine_bin: Path, *refusals: bytes, required: bytes | None = None) -> bool:
-    """Missing or empty stand-ins count as capable, like the lookup probe. Unreadable images do not."""
-    try:
-        if engine_bin.stat().st_size == 0:
-            return True
-        with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
-            if required is not None and image.find(required) < 0:
-                return False
-            return all(image.find(marker) < 0 for marker in refusals)
-    except FileNotFoundError:
-        return True
-    except (OSError, ValueError):
-        return False
-
-
 def deepseek41_engine_supports_balanced(engine_bin: Path) -> bool:
     return _deepseek41_engine_supports(engine_bin, _DSV41_LOSSLESS_ONLY_MARKER)
 
@@ -644,6 +637,8 @@ def _inkling_bundle(entry: ModelEntry) -> tuple[Path, Path | None, bool]:
 
 
 def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
+    if (opts.embed_host or opts.moe_host_gb is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
+        raise ValueError("--embed-host / --moe-host-gb are supported for deepseek41 only")
     if opts.tool_dialect not in TOOL_DIALECTS or type(opts.strict_params) is not bool:
         raise ValueError("Invalid tool dialect or strict_params setting")
     if opts.vision_helper_mode not in VISION_HELPER_MODES:
@@ -1791,31 +1786,35 @@ class B70UniversalAdapter:
         )
 
     @staticmethod
-    def _deepseek41_cards(opts: LaunchOptions, free_cards: list[int]) -> list[int]:
-        """Exactly six cards for the one DeepSeek-V4.1 EP=6 engine: explicit --cards, else the first six free."""
-        need = DEEPSEEK41_EP_CARDS
-        why = f"DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly {need} B70 GPUs (EP={need})"
-        example = ",".join(map(str, range(need)))
-        if opts.cards:
+    def _validate_deepseek41_selection(opts: LaunchOptions) -> None:
+        if opts.gpus is not None and (type(opts.gpus) is not int or
+                                      not DEEPSEEK41_MIN_CARDS <= opts.gpus <= DEEPSEEK41_MAX_CARDS):
+            raise ValueError(f"deepseek41 requires --gpus 1..8 (got {opts.gpus!r})")
+        if opts.cards is not None:
             cards = list(opts.cards)
-            if len(cards) != need or len(set(cards)) != need or min(cards) < 0:
-                raise ValueError(f"{why}; --cards must name {need} distinct cards (e.g. --cards {example}), "
-                                 f"got --cards {','.join(map(str, cards))}")
-            return cards
-        if opts.gpus is not None and int(opts.gpus) != need:
-            raise ValueError(f"{why}; got --gpus {opts.gpus}. Use --gpus {need} or --cards {example}.")
-        if len(free_cards) < need:
-            raise RuntimeError(
-                f"{why}, but only {len(free_cards)} free B70 card(s) detected: {free_cards}. Free the busy cards, or "
-                f"pass --cards with {need} card indices on a host with {need} B70s."
-            )
+            if opts.gpus is not None and len(cards) != opts.gpus:
+                raise ValueError("deepseek41 --gpus must match the number of --cards")
+            if (not DEEPSEEK41_MIN_CARDS <= len(cards) <= DEEPSEEK41_MAX_CARDS
+                    or any(type(c) is not int or c < 0 for c in cards) or len(set(cards)) != len(cards)):
+                raise ValueError("deepseek41 --cards requires 1..8 distinct non-negative card indices")
+
+    @staticmethod
+    def _deepseek41_cards(opts: LaunchOptions, free_cards: list[int]) -> list[int]:
+        """Honor explicit EP sizes, otherwise use up to six free cards in detection order."""
+        B70UniversalAdapter._validate_deepseek41_selection(opts)
+        if opts.cards is not None:
+            return list(opts.cards)
+        need = opts.gpus or min(len(free_cards), DEEPSEEK41_EP_CARDS)
+        if not need or len(free_cards) < need:
+            raise RuntimeError(f"deepseek41 needs {need or 1} GPU(s), but only {len(free_cards)} free B70 card(s) "
+                               "detected. Free more cards or pass explicit --cards.")
         return list(free_cards[:need])
 
     def _plan_deepseek41(
         self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int], draft_override: str | None,
         *, ple_override: str | None = None,
     ) -> LaunchPlan:
-        """DeepSeek-V4.1-Flash uses six cards (EP=6), one sequence and FP16 KV in all modes.
+        """DeepSeek-V4.1-Flash uses 1..8 cards, one sequence and FP16 KV in all modes.
         Use either DSpark (--spec 1..5, default 5) or prompt lookup (--lookup 1..5)."""
         name = "DeepSeek-V4.1-Flash (deepseek41)"
         if ple_override is None and opts.ple is not None:
@@ -1841,11 +1840,13 @@ class B70UniversalAdapter:
         if spec == 0 and draft_override is not None:
             raise ValueError("--spec 0 runs the plain target but --draft names a DSpark drafter; pass only one")
         if opts.profile == "concurrent" or opts.slots not in (None, 1) or opts.replicas != 1 or opts.replica_cards:
-            raise ValueError(f"{name} runs one sequence on one EP={DEEPSEEK41_EP_CARDS} engine: use --profile single "
+            raise ValueError(f"{name} runs one sequence on one expert-parallel engine: use --profile single "
                              "or long-ctx with --slots 1 and no --replicas/--replica-cards")
         if opts.use_vision is True:
             raise ValueError(f"--vision is not supported for {name} on b70_engine (text-only); use --vision-helper")
         cards = self._deepseek41_cards(opts, free_cards)
+        if opts.moe_host_gb is not None:
+            validate_moe_host_gb(opts.moe_host_gb)
         if not entry.local_path:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         model_path = str(Path(entry.local_path).resolve())
@@ -1862,6 +1863,18 @@ class B70UniversalAdapter:
         server_py = engine_dir / "serve" / "universal_server.py"
         engine_bin = universal_engine_binary(engine_dir)
         on_card = engine_dir / "scripts" / "on-card.sh"
+
+        if len(cards) != DEEPSEEK41_EP_CARDS and not _deepseek41_engine_supports_multi_ep(engine_bin):
+            raise ValueError("The bundled engine predates deepseek41 multi-card (EP != 6) support. "
+                             "Use six cards or update to a Wave-22U+ bundle.")
+        if opts.embed_host or opts.moe_host_gb is not None:
+            if not _deepseek41_engine_supports_offload_flags(engine_bin):
+                raise ValueError("The bundled engine predates deepseek41 --embed-host / --moe-host-gb support. "
+                                 "Update to a Wave-22U+ bundle.")
+            for flag, requested in (("--embed-host", opts.embed_host), ("--moe-host-gb", opts.moe_host_gb is not None)):
+                if requested and not _server_supports_flag(server_py, flag):
+                    raise ValueError(f"The installed universal_server.py does not support {flag}. "
+                                     "Update to a Wave-22U+ bundle.")
 
         if use_lookup and not _server_supports_flag(server_py, "--lookup"):
             raise ValueError("Installed Arcane bundle does not support --lookup; update the B70 runtime release.")
@@ -1883,6 +1896,9 @@ class B70UniversalAdapter:
         # DeepSeek keeps FP16 KV even in Speed. A bundle may predate either mode.
         quality_warning: str | None = None
         warnings: list[str] = []
+        if len(cards) < DEEPSEEK41_EP_CARDS:
+            warnings.append(f"EP={len(cards)} uses 3-tier expert offload across VRAM, host RAM and NVMe. "
+                            "Set the host RAM budget with --moe-host-gb auto|GiB.")
         effective_quality = opts.quality
         has_mode = _server_supports_flag(server_py, "--mode")
         if opts.quality != "lossless":
@@ -1957,6 +1973,10 @@ class B70UniversalAdapter:
         ]
         if has_mode:
             cmd.extend(["--mode", effective_quality])
+        if opts.embed_host:
+            cmd.append("--embed-host")
+        if opts.moe_host_gb is not None:
+            cmd.extend(["--moe-host-gb", opts.moe_host_gb])
         if ple_path is not None:
             if not _server_supports_flag(server_py, "--ple"):
                 raise ValueError("Installed Arcane bundle does not support --ple; update the B70 runtime release.")
@@ -2649,11 +2669,11 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     ctx = opts.ctx if opts.ctx is not None else default_ctx
     if ctx <= 0:
         raise ValueError("--ctx must be a positive token count")
-    if opts.cards is not None and (not opts.cards or min(opts.cards) < 0 or len(set(opts.cards)) != len(opts.cards)):
+    if dsv41 and (opts.cards is not None or opts.gpus is not None):
+        # Offline sizing accepts an explicit topology even on hosts without those devices.
+        B70UniversalAdapter._validate_deepseek41_selection(opts)
+    elif opts.cards is not None and (not opts.cards or min(opts.cards) < 0 or len(set(opts.cards)) != len(opts.cards)):
         raise ValueError("--cards must contain distinct non-negative card indices")
-    if dsv41 and opts.cards and len(opts.cards) != DEEPSEEK41_EP_CARDS:
-        raise ValueError(f"DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly {DEEPSEEK41_EP_CARDS} "
-                         f"B70 GPUs (EP={DEEPSEEK41_EP_CARDS}); --cards must name {DEEPSEEK41_EP_CARDS} cards")
 
     model = Path(entry.local_path) if entry.local_path else None
     dims = _info_metadata(model) if model else _catalog_dimensions(entry.id)
@@ -2671,13 +2691,13 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
                 target_ranks = _dsv41_target_rank_bytes(weight_shards)
             except (OSError, ValueError, KeyError, struct.error):
                 notes.append("Per-rank target weight layout is unvalidated; "
-                             "weights_per_rank_gib is a six-rank disk-size average.")
+                             "weights_per_rank_gib is a per-card disk-size average.")
         elif not model:
             notes.append("Offline catalog estimate has no per-rank header table; "
-                         "weights_per_rank_gib is a six-rank file-size average.")
+                         "weights_per_rank_gib is a per-card file-size average.")
         else:
             notes.append("Per-rank target weight layout is unvalidated; "
-                         "weights_per_rank_gib is a six-rank disk-size average.")
+                         "weights_per_rank_gib is a per-card disk-size average.")
     if not model:
         notes.append("Catalog estimate only. Run info again after downloading the checkpoint.")
     limit = dims.get("max_position_embeddings")
@@ -2691,8 +2711,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         if backend == "b70-universal" and opts.quality == "speed" and arch != "qwen4exp" and not dsv41:
             notes.append(f"The planner falls back to balanced for {arch}.")
     if dsv41:
-        notes.append(f"DeepSeek-V4.1-Flash runs expert-parallel over exactly {DEEPSEEK41_EP_CARDS} cards (EP="
-                     f"{DEEPSEEK41_EP_CARDS}); its compressed sparse-attention KV cache is not modeled here.")
+        notes.append("DeepSeek-V4.1-Flash supports EP=1..8. Its sparse-attention FP16 KV cache is not modeled here.")
     if backend == "llama-server":
         notes.append("Single-card equivalent only. The llama-server fallback may run on CPU.")
 
@@ -2706,6 +2725,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             vision = Path(companion)
             notes.append("Found a projector in the checkpoint directory. This launcher only auto-attaches it for GGUF.")
     extras = Path(entry.vision_path).stat().st_size if vision and entry.vision_path else 0
+    dspark_total = 0
     dspark_ranks: list[int] | None = [0] * DEEPSEEK41_EP_CARDS if dsv41 and not draft["path"] else None
     if draft["path"]:
         drafter = Path(draft["path"])
@@ -2716,11 +2736,10 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             try:
                 dspark_ranks = _dspark_rank_bytes(drafter)
             except (OSError, ValueError, KeyError, struct.error):
-                notes.append("DSpark companion layout is unvalidated; rank-5 owner overhead above the "
-                             "six-rank file-size average is unknown.")
-                extras += (drafter.stat().st_size + DEEPSEEK41_EP_CARDS - 1) // DEEPSEEK41_EP_CARDS
+                notes.append("DSpark companion layout is unvalidated. Owner overhead above the average is unknown.")
+                dspark_total = drafter.stat().st_size
             else:
-                extras += (sum(dspark_ranks) + DEEPSEEK41_EP_CARDS - 1) // DEEPSEEK41_EP_CARDS
+                dspark_total = sum(dspark_ranks)
         else:
             extras += drafter.stat().st_size
 
@@ -2728,7 +2747,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         if ink:
             return Inkling2Adapter._inkling_tp(cards)[0]
         if dsv41:
-            return cards[:DEEPSEEK41_EP_CARDS]
+            return cards[:DEEPSEEK41_MAX_CARDS]
         if backend == "b70-universal":
             return B70UniversalAdapter.single_cards(arch, cards)
         return cards[:1]
@@ -2744,11 +2763,11 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         group = [by_index[i] for i in chosen if i in by_index]
     else:
         group = _auto_group(available or devices)
-    # EP6 requires independent device memory on every selected rank, not
-    # merely on the device with the smallest estimated budget.
+        if dsv41:
+            group = group[:opts.gpus or DEEPSEEK41_EP_CARDS]
+    # EP requires independent device memory on every selected rank.
     if dsv41 and any(g.profile.shared_memory for g in group):
-        raise ValueError(f"DeepSeek-V4.1-Flash needs {DEEPSEEK41_EP_CARDS} discrete GPUs (EP={DEEPSEEK41_EP_CARDS}); "
-                         "a shared-memory GPU cannot supply them")
+        raise ValueError("DeepSeek-V4.1-Flash needs discrete GPU memory pools. A shared-memory GPU cannot supply them")
     ram = 0
     free = [g.index for g in group if not g.busy]
     if not devices:
@@ -2775,12 +2794,24 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     if not budget:
         notes.append("No usable GPU memory budget is known.")
 
+    if dsv41:
+        # Match automatic launch selection when hardware is known. Offline, keep the EP6 reference layout.
+        ep = len(chosen) if opts.cards else (opts.gpus or (len(free) if budget and free else DEEPSEEK41_EP_CARDS))
+        extras += (dspark_total + ep - 1) // ep
+        if ep != DEEPSEEK41_EP_CARDS:
+            # The native byte models above describe only the six-rank placement. Reuse totals, never its owners.
+            if target_ranks is not None:
+                weights = sum(target_ranks)
+            target_ranks = dspark_ranks = None
+            notes.append(f"EP={ep} uses full-residency averages. Actual VRAM depends on expert placement "
+                         "across VRAM, host RAM and NVMe (--moe-host-gb).")
+
     # Work in bytes until presentation. Count unsharded companions on the
     # busiest rank and keep a deficit visible instead of rounding it up to zero.
     per_rank_used = ([t + d for t, d in zip(target_ranks, dspark_ranks)]
                      if dsv41 and target_ranks is not None and dspark_ranks is not None else None)
     estimates = {}
-    for n in ((DEEPSEEK41_EP_CARDS,) if dsv41 else (1, 2, 4)):
+    for n in ((ep,) if dsv41 else (1, 2, 4)):
         if len(selected(list(range(n)))) != n:
             continue
         if profile.shared_memory and n > 1:
@@ -2797,9 +2828,6 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             kv = _kv_rank_bytes(dims, ctx, n, dtype)
             used = (weight or 0) + (kv or 0) + extras
         estimates[n] = (weight, kv, used)
-    if not estimates:  # only DeepSeek-V4.1, whose single EP=6 topology needs six separate VRAM pools
-        raise ValueError(f"DeepSeek-V4.1-Flash needs {DEEPSEEK41_EP_CARDS} discrete GPUs (EP={DEEPSEEK41_EP_CARDS}); "
-                         "a shared-memory GPU cannot supply them")
     if dsv41 and per_rank_used is not None and opts.cards and len(group) == DEEPSEEK41_EP_CARDS:
         fits_ep6 = all(per_rank_used[r] <= int(group[r].safe_vram_gib(ram) * _GIB)
                        for r in range(DEEPSEEK41_EP_CARDS))
@@ -2809,7 +2837,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
                             if budget and n >= entry.min_b70_cards and supports_ctx(n)
                             and used <= int(budget * _GIB)), None)
     if recommended is None and (budget or not dsv41):
-        notes.append("No supported card count covers this estimate." if dsv41
+        notes.append("The selected GPU count does not cover the full-residency estimate." if dsv41
                      else "No supported card count covers this estimate. Try a shorter context.")
     if opts.cards:
         cards = chosen

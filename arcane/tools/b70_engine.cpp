@@ -1177,6 +1177,9 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    bool embed_host_explicit = false, embed_host_cli = false;
+    bool moe_host_gb_explicit = false;
+    std::string moe_host_gb_cli;
     // Direct GPU P2P toggle: --p2p auto|off or --no-p2p (overrides B70_TP_P2P when given; default honors B70_TP_P2P or auto).
     bool p2p_explicit = false;
     bool spec_explicit = false;
@@ -1340,6 +1343,25 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--embed-host" || a == "--no-embed-host") {
+            embed_host_explicit = true;
+            embed_host_cli = a == "--embed-host";
+        }
+        else if (a == "--moe-host-gb") {
+            const char* val = i + 1 < argc ? argv[++i] : "";
+            if (std::strcmp(val, "auto") != 0) {
+                char* end = nullptr;
+                const double gib = std::strtod(val, &end);
+                // strtod also accepts leading whitespace and hexadecimal floats.
+                if (end == val || *end || *val == '-' || val[std::strspn(val, "0123456789.eE+-")] ||
+                    !std::isfinite(gib) || gib < 0.0 || gib > 4096.0) {
+                    std::fprintf(stderr, "ERROR: --moe-host-gb expects 'auto' or a non-negative number of GiB (0..4096), got '%s'\n", val);
+                    return 2;
+                }
+            }
+            moe_host_gb_explicit = true;
+            moe_host_gb_cli = val;
+        }
         else if (a == "--p2p") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "ERROR: --p2p requires a value: auto or off\n");
@@ -1440,11 +1462,13 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
-                "                 qwen2, llama, phi3, deepseek41 (DeepSeek-V4.1-Flash: exactly 6 cards, --slots 1,\n"
-                "                 lossless or balanced, FP16 KV only)\n"
+                "                 qwen2, llama, phi3, deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1,\n"
+                "                 lossless, balanced or speed, FP16 KV only)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
+                "                  [--embed-host | --no-embed-host] (deepseek41: enable or disable host embeddings)\n"
+                "                  [--moe-host-gb auto|N] (deepseek41: host RAM for experts, 0..4096 GiB)\n"
                 "                  [--draft <dspark-DeepSeek-V4.1-*.gguf> [--spec 1..5]]   (deepseek41 DSpark; default k=5;\n"
                 "                    lossless: the target verifies every draft; B70_DSV41_DSPARK_PMIN=0..1 confidence cut)\n"
                 "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1; 0..5 on deepseek41)\n"
@@ -1662,6 +1686,10 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if ((embed_host_explicit || moe_host_gb_explicit) && detected_arch != "deepseek41") {
+        std::fprintf(stderr, "ERROR: --embed-host / --moe-host-gb are currently supported for deepseek41 only\n");
+        return 2;
+    }
     if (tokenize_only) {
         try {
             auto tok = b70::GGUFTokenizer::from_gguf(model_path);
@@ -2138,13 +2166,12 @@ int main(int argc, char** argv) {
 
     int speed_topk_cfg = speed_topk_cli;
     float speed_delta_cfg = speed_delta_set ? speed_delta_cli : b70::kSpeedDeltaDefault;
-    // Wave-17H: DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly six cards (blocks split 8/6/6/8/4/8,
-    // 64 routed experts of every block per card), one sequence, FP16 KV in every mode. Checked before
+    // DeepSeek-V4.1-Flash runs expert-parallel over 1..8 cards, one sequence, FP16 KV in every mode. Checked before
     // --print-dispatch so a wrong topology exits 2 without touching 154 GiB of weights.
     int dsv41_spec_k = 0;   // deepseek41 DSpark depth (0 = no drafter)
     if (detected_arch == "deepseek41") {
-        if (cards.size() != 6) {
-            std::fprintf(stderr, "ERROR: deepseek41 needs exactly six GPUs (--cards 0,1,2,3,4,5; got %zu)\n",
+        if (cards.empty() || cards.size() > 8) {
+            std::fprintf(stderr, "ERROR: deepseek41 requires 1..8 GPUs (--card N or --cards ...; got %zu)\n",
                          cards.size());
             return 2;
         }
@@ -2180,7 +2207,7 @@ int main(int argc, char** argv) {
         }
         dsv41_spec_k = draft_path.empty() ? 0 : (spec_explicit ? spec_k : 5);
 #if defined(__linux__)
-        // Live free VRAM on all six cards for the load preflight: Sysman must be on before the first SYCL call.
+        // Live free VRAM on all selected cards for the load preflight: Sysman must be on before the first SYCL call.
         setenv("ZES_ENABLE_SYSMAN", "1", 0);
 #endif
     }
@@ -2250,6 +2277,11 @@ int main(int argc, char** argv) {
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
                     vision_path.empty() ? "none" : vision_path.c_str(),
                     effective_lookup_k, prefix_disp.c_str());
+        if (detected_arch == "deepseek41") {
+            std::printf(" ep=%zu", cards.size());
+            if (embed_host_explicit) std::printf(" embed_host=%d", int(embed_host_cli));
+            if (moe_host_gb_explicit) std::printf(" moe_host_gb=%s", moe_host_gb_cli.c_str());
+        }
         if (detected_arch == "deepseek41" && quality == b70::QualityMode::Speed) {
             std::printf(" topk=%d delta=%g", speed_topk_cfg, double(speed_delta_cfg));
             if (dsv41_spec_k > 0)
@@ -2274,7 +2306,7 @@ int main(int argc, char** argv) {
     }
 #endif
     if (cards.size() > 1 && !p2p_enabled) {
-        const std::string tag = detected_arch == "deepseek41" ? "EP=6" : ("TP=" + std::to_string(cards.size()));
+        const std::string tag = (detected_arch == "deepseek41" ? "EP=" : "TP=") + std::to_string(cards.size());
         std::fprintf(stderr, "[b70_engine] %s P2P disabled (%s); using %s\n",
                      tag.c_str(),
                      p2p_explicit ? "--p2p off / --no-p2p"
@@ -2305,6 +2337,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: failed to set environment variable %s\n", k);
         return false;
     };
+    if (embed_host_explicit && !set_handoff_env("B70_DSV41_EMBED_HOST", embed_host_cli ? "1" : "0")) return 2;
+    if (moe_host_gb_explicit && !set_handoff_env("B70_DSV41_MOE_HOST_GB", moe_host_gb_cli.c_str())) return 2;
     unset_env_var("B70_QWEN35_MTP_DRAFT");
     unset_env_var("B70_QWEN35_MTP_K");
     unset_env_var("B70_DSV41_DSPARK_DRAFT");

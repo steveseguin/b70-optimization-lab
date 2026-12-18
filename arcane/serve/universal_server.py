@@ -3202,9 +3202,9 @@ def validate_p2p_mode(p2p: str | None) -> None:
 # Wave-18H: architectures whose b70_engine keeps a 16-bit KV cache in every mode. A balanced launch without --kv must
 # not default them to Q8_0 (b70_engine refuses an explicit Q8_0 KV for them), and /health must report f16.
 FP16_KV_ONLY_ARCHS = ("deepseek41",)
-# DeepSeek-V4.1-Flash: one engine expert-parallel over exactly six cards (EP=6), one sequence, lossless, balanced,
+# DeepSeek-V4.1-Flash: one engine expert-parallel over 1..8 cards, one sequence, lossless, balanced,
 # or speed (XMX dense prefill, FP16 KV), DSpark block drafter --draft <dspark.gguf> [--spec 1..5] (b70_engine.cpp guard).
-DEEPSEEK41_EP_CARDS = 6
+DEEPSEEK41_MAX_CARDS = 8
 DEEPSEEK41_MODES = ("lossless", "balanced", "speed")
 DSPARK_SPEC_MAX = 5
 # Wave-21X: prompt-lookup n-gram drafting (--lookup K, verified by the unchanged target) instead of a DSpark --draft.
@@ -3243,17 +3243,31 @@ def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[s
     return eff_mode, eff_kv
 
 
+def _moe_host_gb(value: str) -> str:
+    if value == "auto":
+        return value
+    if re.fullmatch(r"\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value):
+        gib = float(value)
+        if math.isfinite(gib) and 0 <= gib <= 4096:
+            return value
+    raise argparse.ArgumentTypeError("expected 'auto' or a non-negative number of GiB (0..4096)")
+
+
 def validate_deepseek41_args(card_groups: list[str], slots: int, dflash: str, mtp: int, lookup: int | None,
                              draft: str, spec: int | None) -> None:
     """b70_engine's deepseek41 launch rules, checked before any worker starts loading 154 GiB of weights.
 
     Drafting is a DSpark --draft <dspark.gguf> [--spec 1..5], or prompt lookup --lookup 1..5 without --draft
     (--lookup 0 or omitted leaves it off); never both."""
+    if not card_groups:
+        raise ValueError("deepseek41 requires at least one card group")
     for group in card_groups:
-        count = len([c for c in group.split(",") if c.strip()])
-        if count != DEEPSEEK41_EP_CARDS:
-            raise ValueError(f"deepseek41 (DeepSeek-V4.1-Flash) runs expert-parallel over exactly {DEEPSEEK41_EP_CARDS}"
-                             f" cards (EP={DEEPSEEK41_EP_CARDS}); got cards '{group}' (e.g. --cards 0,1,2,3,4,5)")
+        ids = [c.strip() for c in group.split(",")]
+        if (not 1 <= len(ids) <= DEEPSEEK41_MAX_CARDS
+                or not all(c.isascii() and c.isdecimal() for c in ids)
+                or len(set(map(int, ids))) != len(ids)):
+            raise ValueError(f"deepseek41 requires 1..{DEEPSEEK41_MAX_CARDS} distinct non-negative card indices "
+                             f"per replica, got {group!r}")
     if slots != 1:
         raise ValueError(f"deepseek41 runs one sequence (--slots 1, got {slots})")
     if dflash or mtp > 0:
@@ -4569,7 +4583,7 @@ DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41")
 
 def validate_draft_arch(draft: str, arch: str) -> None:
     """--draft is the Inkling-2 DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
-    nextn MTP GGUF (--spec 1..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5, six cards, one slot)."""
+    nextn MTP GGUF (--spec 1..4) or the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
             f"--draft (Inkling-2 DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 DSpark drafter) requires an"
@@ -4752,6 +4766,8 @@ class EngineWorker:
         prefix_cache_dir: str | None = None,
         prefix_cache_max_bytes: int | None = None,
         drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
+        embed_host: bool | None = None,
+        moe_host_gb: str | None = None,
     ):
         if not math.isfinite(drain_timeout) or drain_timeout <= 0:
             raise ValueError("--drain-timeout must be finite and greater than zero")
@@ -4790,6 +4806,10 @@ class EngineWorker:
             extra.extend(["--decode-wire", decode_wire])
         if p2p is not None:
             extra.extend(["--p2p", p2p])
+        if embed_host is not None:
+            extra.append("--embed-host" if embed_host else "--no-embed-host")
+        if moe_host_gb is not None:
+            extra.extend(["--moe-host-gb", moe_host_gb])
         if mtp >= 0:
             extra.extend(["--mtp", str(mtp)])
         if lookup is not None:
@@ -6375,6 +6395,8 @@ def _spawn_replicas(
     prefix_cache_dir: str | None = None,
     prefix_cache_max_bytes: int | None = None,
     drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
+    embed_host: bool | None = None,
+    moe_host_gb: str | None = None,
 ) -> ReplicaPool:
     def _build_one(idx: int, cspec: str) -> ReplicaWorker:
         first_card = int(cspec.split(",")[0]) if cspec.split(",")[0].isdigit() else 0
@@ -6400,6 +6422,8 @@ def _spawn_replicas(
             speed_delta=speed_delta,
             decode_wire=decode_wire,
             p2p=p2p,
+            embed_host=embed_host,
+            moe_host_gb=moe_host_gb,
             draft=draft,
             vision=vision,
             lookup=lookup,
@@ -7525,7 +7549,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Qwen3.5 Python fallback only: preserve whitespace or trim rendered message bodies "
                          "(B70_QWEN35_CHAT_FRAMING, default preserve)")
     ap.add_argument("--card", type=int, default=0)
-    ap.add_argument("--cards", default="", help="Comma-separated card indices for Tensor Parallelism (e.g. 4,5)")
+    ap.add_argument("--cards", default="", help="Comma-separated card indices for TP or deepseek41 EP (1..8 cards)")
     ap.add_argument("--replicas", type=int, default=1, help="Number of independent data-parallel b70_engine replicas")
     ap.add_argument("--exit-on-replica-exhaustion", action="store_true",
                     default=os.environ.get("B70_SERVER_EXIT_ON_REPLICA_EXHAUSTION") == "1",
@@ -7555,6 +7579,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Direct GPU P2P on TP>1: auto (default, with host fallback) or off (host-staging AllReduce)")
     ap.add_argument("--no-p2p", dest="p2p", action="store_const", const="off",
                     help="Disable direct GPU P2P on TP>1 (alias for --p2p off)")
+    ap.add_argument("--embed-host", action=argparse.BooleanOptionalAction, default=None,
+                    help="Enable or disable host embeddings (deepseek41 only)")
+    ap.add_argument("--moe-host-gb", type=_moe_host_gb, default=None, metavar="auto|GiB",
+                    help="Host RAM for expert offload, auto or 0..4096 GiB (deepseek41 only)")
     ap.add_argument("--mtp", type=int, default=-1,
                     help="MTP speculative draft depth 0..7 (-1 = auto); Qwen4 wide MTP uses depths 1..3 with 2..8 slots")
     ap.add_argument("--lookup", "--prompt-lookup", dest="lookup", type=int, default=None,
@@ -9574,6 +9602,8 @@ def main(argv: list[str] | None = None) -> int:
         if model_arch == "deepseek41":
             validate_deepseek41_args(card_groups, args.slots, args.dflash, args.mtp, args.lookup, args.draft,
                                      args.dflash_spec)
+        elif args.embed_host is not None or args.moe_host_gb is not None:
+            raise ValueError("--embed-host / --no-embed-host / --moe-host-gb are supported for deepseek41 only")
         validate_decode_wire(args.decode_wire, eff_mode)
         validate_p2p_mode(args.p2p)
     except ValueError as exc:
@@ -9630,6 +9660,8 @@ def main(argv: list[str] | None = None) -> int:
             speed_delta=args.speed_delta,
             decode_wire=args.decode_wire,
             p2p=args.p2p,
+            embed_host=args.embed_host,
+            moe_host_gb=args.moe_host_gb,
             draft=args.draft,
             vision=args.vision,
             lookup=args.lookup,

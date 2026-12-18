@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import re
 import struct
@@ -53,13 +54,15 @@ INKLING2_RELEASE = B70_RUNTIME_RELEASE
 B70_UNIVERSAL_MOE_ARCHS = frozenset({
     "qwen4exp", "qwen35moe", "gemma4", "deepseek2", "glm4moelite", "qwen3moe", "lfm2moe", "deepseek41",
 })
-# Wave-18H: DeepSeek-V4.1-Flash (deepseek41) runs expert-parallel over exactly six B70s (EP=6, b70_engine refuses any
-# other card count), one sequence, with a 16-bit KV cache in every mode (lossless and balanced; never --kv q8_0). Its
+# DeepSeek-V4.1-Flash runs expert-parallel over 1..8 B70s (six by default when available),
+# one sequence, with a 16-bit KV cache in every mode (never --kv q8_0). Its
 # speculative drafter is the DSpark block drafter GGUF (--draft dspark-*.gguf, --spec 1..5, default 5); the target
 # model verifies every draft. Shards 1..5 hold the 153.9 GiB GPU backbone; shard 6 is the 125.9 GiB Q5_K Engram table
 # (per_layer_token_embd), memory-mapped from NVMe rather than loaded into VRAM.
 DEEPSEEK41_ARCH = "deepseek41"
-DEEPSEEK41_EP_CARDS = 6
+DEEPSEEK41_EP_CARDS = 6  # Legacy topology and automatic selection ceiling.
+DEEPSEEK41_MIN_CARDS = 1
+DEEPSEEK41_MAX_CARDS = 8
 DSPARK_SPEC_MAX = 5
 DSPARK_SPEC_DEFAULT = 5
 # Wave-16C: LFM2.5 dense (lfm2) and MoE (lfm2moe) run on the native LFM3 graph: one card, one slot.
@@ -76,6 +79,30 @@ B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
 # on one-sequence launches; an explicit --mtp N (including 0), --draft or --no-drafter always wins.
 QWEN35_EMBEDDED_MTP_ARCHS = frozenset({"qwen35", "qwen35moe"})
 QWEN35_EMBEDDED_MTP_DEFAULT = 2
+
+
+def _deepseek41_engine_supports(engine_bin: Path, *refusals: bytes, required: bytes | None = None,
+                               allow_standin: bool = True) -> bool:
+    """Older probes accept missing or empty stand-ins. New offload options require a real marker."""
+    try:
+        if engine_bin.stat().st_size == 0:
+            return allow_standin
+        with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            if required is not None and image.find(required) < 0:
+                return False
+            return all(image.find(marker) < 0 for marker in refusals)
+    except FileNotFoundError:
+        return allow_standin
+    except (OSError, ValueError):
+        return False
+
+
+def _deepseek41_engine_supports_multi_ep(engine_bin: Path) -> bool:
+    return _deepseek41_engine_supports(engine_bin, b"ERROR: deepseek41 needs exactly six GPUs")
+
+
+def _deepseek41_engine_supports_offload_flags(engine_bin: Path) -> bool:
+    return _deepseek41_engine_supports(engine_bin, required=b"--moe-host-gb", allow_standin=False)
 
 
 def _gguf_tensor_info(path: Path) -> Iterator[tuple[bytes, int]]:
@@ -325,14 +352,14 @@ def built_in_catalog() -> list[ModelEntry]:
             architecture=DEEPSEEK41_ARCH,
             aliases=["deepseek41", "dsv41", "deepseek-v4.1", "deepseek-v4.1-flash-1017",
                      "deepseek-v4.1-flash-1017-ud-iq2-xxs"],
-            summary="384-expert MoE on native Xe2 Arcane, expert-parallel over exactly 6x B70 (EP=6, one sequence). "
+            summary="384-expert MoE on native Xe2 Arcane, 1..8 B70s with Wave-22U (one sequence). "
                     "153.9 GiB GPU backbone (shards 1-5) + 125.9 GiB Q5_K Engram table (shard 6) memory-mapped "
                     "from NVMe. FP16 KV in every mode: lossless by default, opt-in balanced keeps FP16 KV (no Q8_0 "
                     "KV; speed runs as balanced). DSpark-MXFP4 block drafter auto-attached with --draft (--spec 1..5, "
                     "default 5; --spec 0 or --no-drafter runs the plain target).",
             verified_tps="v2.0 sweep (6xB70 EP=6, DSpark-MXFP4 --spec 5): 42.5 lossless / 69.5 balanced tok/s mean decode | "
                          "Wave-18M lab: 72.1 tok/s mean decode",
-            min_b70_cards=DEEPSEEK41_EP_CARDS,
+            min_b70_cards=DEEPSEEK41_MIN_CARDS,
             hf_repo="unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
             files=[
                 ModelFileSpec(
@@ -382,7 +409,7 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture=DEEPSEEK41_ARCH,
             aliases=["deepseek41-1214", "dsv41-1214", "deepseek-v4.1-flash-1214-unsloth", "dsv41-1214-ud-iq2xxs"],
-            summary="DeepSeek-V4.1-Flash-1214 Unsloth UD-IQ2_XXS (v3.1) on native Xe2 Arcane (6x B70 EP=6, one sequence, FP16 KV "
+            summary="DeepSeek-V4.1-Flash-1214 Unsloth UD-IQ2_XXS (v3.1) on native Xe2 Arcane (1..8 B70s with Wave-22U, one sequence, FP16 KV "
                     "in every mode). 153.95 GiB GPU backbone (shards 00001..00005) + 188.83 GiB lossless --ple MXFP8 Engram "
                     "memory-mapped from NVMe. The tagged arcane-v2.1-universal binary supports dspark-Q8_0 (managed default) "
                     "and BF16 DSpark (--spec 1..5, default 5). Until the next tagged tarball ships, the Wave-21S through Wave-21V "
@@ -393,7 +420,7 @@ def built_in_catalog() -> list[ModelEntry]:
                          "(qtile 40/40 blocks overall, incl. 27 Q8_0_P + Q6_K wo_a->wo_b FP16 + Ramp256: 1,610.2 uncached P8192 [134.8 avg dec] / "
                          "1,865.6 uncached P16384 Balanced, 1,699.0 uncached Speed P8192; HostCache P8192 2.53 ms Speed / 6.16 ms Bal). "
                          "Wave-21U P4096 pf +22.05% (136.4); Wave-21S DSpark-MRE-IQ2_XXS: 51.43 lossless 0-ULP / 87.73 balanced @ 1.144 GiB rank-5 VRAM",
-            min_b70_cards=DEEPSEEK41_EP_CARDS,
+            min_b70_cards=DEEPSEEK41_MIN_CARDS,
             hf_repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
             files=[
                 ModelFileSpec(
@@ -450,12 +477,12 @@ def built_in_catalog() -> list[ModelEntry]:
             engine="b70-universal",
             architecture=DEEPSEEK41_ARCH,
             aliases=["deepseek41-1214-gsq", "dsv41-1214-gsq"],
-            summary="DeepSeek-V4.1-Flash-1214 GSQ-RCO-IQ2_XXS on native Xe2 Arcane (6x B70 EP=6, one sequence, FP16 KV "
+            summary="DeepSeek-V4.1-Flash-1214 GSQ-RCO-IQ2_XXS on native Xe2 Arcane (1..8 B70s with Wave-22U, one sequence, FP16 KV "
                     "in every mode). 128.8 GiB GPU backbone (shards 1-2 & 4-7) + 103.0 GiB IQ4_NL Engram table (shard 3, "
                     "or standalone --ple lossless MXFP8 Engram) memory-mapped from NVMe, paired with DSpark-BF16 (--spec 1..5, default 5).",
             verified_tps="v2.1 / Wave-21N (6x B70 EP=6, DSpark --spec 5): 57.2 lossless / 99.9 balanced tok/s mean decode "
                          "(1,375.1 P2048 / 1,397.1 P8192 Balanced prefill; 2.19 ms HostCache)",
-            min_b70_cards=DEEPSEEK41_EP_CARDS,
+            min_b70_cards=DEEPSEEK41_MIN_CARDS,
             hf_repo="AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
             files=[
                 ModelFileSpec(
@@ -996,7 +1023,7 @@ def discover_models(
                 architecture=arch,
                 aliases=[p.stem, p.name],
                 summary=f"Discovered local GGUF ({arch}, {meta.get('file_type_name') or 'unknown'})",
-                min_b70_cards=DEEPSEEK41_EP_CARDS if arch == DEEPSEEK41_ARCH else 1,
+                min_b70_cards=1,
                 local_path=str(p),
                 drafter_path=drafter,
                 vision_path=vision,
@@ -1122,7 +1149,7 @@ def resolve_model(
             engine=engine,
             architecture=arch,
             summary=f"Local GGUF ({arch})",
-            min_b70_cards=DEEPSEEK41_EP_CARDS if arch == DEEPSEEK41_ARCH else 1,
+            min_b70_cards=1,
             local_path=str(p.resolve()),
             drafter_path=drafter,
             vision_path=vision,
